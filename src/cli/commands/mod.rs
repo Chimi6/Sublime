@@ -22,6 +22,7 @@ pub(crate) fn convert_options(
         delimiter: args.delimiter,
         base,
         page: args.page,
+        width: args.width,
         font: font_option(args.font.as_deref())?,
     })
 }
@@ -47,6 +48,9 @@ fn given_settings(args: &crate::cli::args::ConvertArgs) -> Vec<crate::format::Se
     }
     if args.delimiter.is_some() {
         given.push(Setting::Delimiter);
+    }
+    if args.width.is_some() {
+        given.push(Setting::Width);
     }
     given
 }

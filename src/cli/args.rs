@@ -7,7 +7,7 @@ pub const HELP: &str = "\
 sublime: universal efficient file conversion
 
 USAGE
-  sublime convert <input> [output] [--to <format>] [--from <format>] [--strict] [--via <format>] [--sheet <name|number>] [--page <n>] [--font <file.ttf>] [--quality <1-100>] [--effort <level>] [--delimiter <char>]
+  sublime convert <input> [output] [--to <format>] [--from <format>] [--strict] [--via <format>] [--sheet <name|number>] [--page <n>] [--font <file.ttf>] [--quality <1-100>] [--effort <level>] [--delimiter <char>] [--width <pixels>]
   sublime convert <inputs...> [out-dir/] --to <format> [--out-dir <dir>] [-r] [--jobs <n>] [--dry-run]
   sublime convert <images...> <output.pdf>
   sublime check <from> <to> [--strict]
@@ -36,6 +36,7 @@ FLAGS
   --effort <level>    fast, balanced (the default), or max: how much work a writer spends on smaller output at the same fidelity.
                       A flag the conversion does not use is warned about, and refused under --strict;
                       'sublime formats' lists the options each format honours, 'sublime check' a path's.
+  --width <pixels>    SVG: the width to draw the image at, its height in proportion (its own size when absent).
   --delimiter <char>  CSV: the delimiter read and written (; | or tab). Read CSV finds its own (a semicolon export reads as one) when absent; written CSV uses commas.
   --out-dir <dir>     Batch: write outputs into this directory (created if needed), keeping each input's name with the new extension. A trailing positional ending in / does the same. Without it, outputs go beside their inputs.
   -r, --recursive     Batch: descend into directories given as inputs, mirroring their structure under --out-dir.
@@ -111,6 +112,8 @@ pub struct ConvertArgs {
     /// The delimiter of CSV read and written.
     pub delimiter: Option<u8>,
     pub page: Option<u32>,
+    /// The width to draw a vector image at, in pixels.
+    pub width: Option<u32>,
     /// A font file to set written PDFs' body text in.
     pub font: Option<String>,
     pub via: Option<String>,
@@ -185,6 +188,7 @@ impl fmt::Display for ArgsError {
                     "--effort" => "fast, balanced, or max",
                     "--jobs" => "a number from 1",
                     "--delimiter" => "one character (such as ; or |) or tab",
+                    "--width" => "a number of pixels from 1 to 100000",
                     _ => "another value",
                 };
                 write!(
@@ -309,6 +313,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
     let mut effort: Option<crate::format::Effort> = None;
     let mut delimiter: Option<u8> = None;
     let mut page: Option<u32> = None;
+    let mut width: Option<u32> = None;
     let mut font: Option<String> = None;
     let mut out_dir: Option<String> = None;
     let mut jobs: Option<usize> = None;
@@ -330,6 +335,18 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
                     _ => {
                         return Err(ArgsError::InvalidValue {
                             flag: "--page".to_string(),
+                            value,
+                        });
+                    }
+                });
+            }
+            "--width" => {
+                let value = take_value(&mut iterator, "--width")?;
+                width = Some(match value.parse::<u32>() {
+                    Ok(number) if (1..=100_000).contains(&number) => number,
+                    _ => {
+                        return Err(ArgsError::InvalidValue {
+                            flag: "--width".to_string(),
                             value,
                         });
                     }
@@ -441,6 +458,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
         effort,
         delimiter,
         page,
+        width,
         font,
     })
 }

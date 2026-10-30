@@ -24,6 +24,7 @@ fn convert_with(
         delimiter: None,
         base: None,
         page: None,
+        width: None,
         font: None,
     };
     let mut sink = NullSink;

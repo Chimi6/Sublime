@@ -29,6 +29,7 @@ pub mod qoi;
 pub mod rtf;
 pub mod scan;
 pub mod snappy;
+pub mod svg;
 pub mod text;
 pub mod tga;
 pub mod tiff;

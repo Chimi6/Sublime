@@ -32,7 +32,8 @@ The API (`sublime.js`):
   `{ status, bytes, message, parts, warnings }`. `options` is optional and
   takes the command line's flags without their dashes, with the same
   meanings: `{ quality: 60, effort: "fast", sheet: "Data", page: 2,
-  delimiter: ";" }` (`DOCS/FORMATS.md` lists which formats honour which).
+  delimiter: ";", width: 1200 }` (`DOCS/FORMATS.md` lists which formats
+  honour which).
   An option the conversion does not use comes back in `warnings`; a value
   out of range fails the conversion.
   `status` is `converted`, `converted-with-loss` (the message says what

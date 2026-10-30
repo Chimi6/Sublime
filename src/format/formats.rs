@@ -154,6 +154,17 @@ pub static CUR: Format = Format {
     write_options: &[],
 };
 
+pub static SVG: Format = Format {
+    id: "svg",
+    display_name: "SVG image",
+    extensions: &["svg", "svgz"],
+    // Text that starts with `<?xml` or `<svg`: known by its extension.
+    magic: None,
+    category: Category::Image,
+    read_options: &[Setting::Width],
+    write_options: &[],
+};
+
 pub static TIFF: Format = Format {
     id: "tiff",
     display_name: "TIFF image",

@@ -20,6 +20,7 @@ use crate::io::netpbm::{Kind, NetpbmNotes, NetpbmRows, read_netpbm_rows};
 use crate::io::pdf::{PdfDocument, PdfNotes, page_jpeg, read_pdf_rows};
 use crate::io::png::{PngError, PngNotes, PngRows, RowSink, RowsError, read_png_rows};
 use crate::io::qoi::{QoiRows, read_qoi_rows};
+use crate::io::svg::{SvgNotes, SvgOptions, read_svg_rows};
 use crate::io::tga::{TgaRows, read_tga_rows};
 use crate::io::tiff::{TiffNotes, TiffRows, read_tiff_rows};
 use crate::io::webp::{WebpNotes, WebpRows, read_webp_rows};
@@ -37,6 +38,7 @@ pub enum ImageFormat {
     Tiff,
     Pdf,
     Heic,
+    Svg,
 }
 
 pub struct ImagePair {
@@ -145,6 +147,10 @@ impl Converter for ImagePair {
                 document.finish()?;
                 Ok(())
             }
+            // No pair writes SVG: the codec table gives it no writer.
+            ImageFormat::Svg => Err(ConvertError::Unsupported(
+                "SVG is read, not written".to_string(),
+            )),
             ImageFormat::Heic => {
                 let quality = context
                     .options
@@ -245,6 +251,20 @@ fn read_rows(
         ImageFormat::Netpbm(_) => {
             let notes = read_netpbm_rows(input, sink).map_err(rows_error)?;
             report_netpbm_notes(notes, name, context);
+        }
+        ImageFormat::Svg => {
+            // Pictures an SVG embeds are read by the codecs here.
+            let decode = |bytes: &[u8]| {
+                let mut collect = crate::io::png::Collect::default();
+                decode_image(bytes, &mut collect).ok()?;
+                Some(collect.image)
+            };
+            let options = SvgOptions {
+                width: context.options.width,
+                decode: &decode,
+            };
+            let notes = read_svg_rows(input, sink, &options).map_err(rows_error)?;
+            report_svg_notes(notes, name, context);
         }
         ImageFormat::Heic => {
             // The container's items sit anywhere in the file: a file is
@@ -397,6 +417,26 @@ fn report_heif_notes(notes: HeifNotes, name: &'static str, context: &mut Context
     }
 }
 
+fn report_svg_notes(notes: SvgNotes, name: &'static str, context: &mut Context<'_>) {
+    let counted = [
+        (notes.text, "text element", "text is not drawn"),
+        (notes.filters, "filter", "filters (blur, shadows) are not applied"),
+        (notes.patterns, "pattern paint", "patterns are not drawn (their fallback colour is, when given)"),
+        (notes.markers, "element with markers", "markers (arrowheads, dots on lines) are not drawn"),
+        (notes.external_images, "linked picture", "pictures linked by file name or URL are not loaded"),
+        (notes.unreadable_images, "embedded picture", "embedded pictures in a format there is no reader for are not drawn"),
+    ];
+    for (count, what, why) in counted {
+        if count > 0 {
+            let plural = if count == 1 { "" } else { "s" };
+            context.loss(name, Location::default(), format!("{count} {what}{plural}: {why}"));
+        }
+    }
+    for (element, count) in notes.skipped {
+        context.loss(name, Location::default(), format!("{count} <{element}> not drawn"));
+    }
+}
+
 fn report_webp_notes(notes: WebpNotes, context: &mut Context<'_>) {
     for name in notes.dropped {
         context.warning(format!("{name} chunk dropped (metadata is not carried)"));
@@ -460,7 +500,7 @@ struct Codec {
 
 const JPEG_LOSS: &str = "JPEG is lossy: the image is re-encoded at the quality given (85 by default, 4:2:0 chroma below 90) and alpha is flattened onto white";
 
-static CODECS: [Codec; 15] = [
+static CODECS: [Codec; 16] = [
     Codec {
         format: &formats::PNG,
         kind: ImageFormat::Png,
@@ -568,6 +608,14 @@ static CODECS: [Codec; 15] = [
         write: Some(Fidelity::Lossy(
             "HEIC is lossy: the image is coded with HEVC at the quality given (50 by default, as heif-enc), 4:2:0 chroma, 16-bit samples at 10 bits; the color profile and Exif are carried",
         )),
+    },
+    Codec {
+        format: &formats::SVG,
+        kind: ImageFormat::Svg,
+        read: Some(Fidelity::Lossy(
+            "the drawing becomes pixels at its own size (or --width), transparent where nothing is drawn; text, filters, patterns, markers, and linked pictures are not drawn, and each one found is reported",
+        )),
+        write: None,
     },
     Codec {
         format: &formats::CUR,

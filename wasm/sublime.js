@@ -38,7 +38,7 @@ export class Sublime {
   /**
    * Converts `input` (Uint8Array) from one format id to another. `options`
    * takes the command line's flags without their dashes:
-   * `{ quality: 60, effort: "fast", sheet: "Data", page: 2, delimiter: ";" }`.
+   * `{ quality: 60, effort: "fast", sheet: "Data", page: 2, delimiter: ";", width: 1200 }`.
    * One the conversion does not use comes back in `warnings`.
    */
   convert(input, from, to, options = {}) {

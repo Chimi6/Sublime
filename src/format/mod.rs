@@ -82,6 +82,8 @@ pub enum Setting {
     Font,
     /// `--delimiter`: the field delimiter read and written.
     Delimiter,
+    /// `--width`: the width in pixels a vector image is drawn at.
+    Width,
 }
 
 impl Setting {
@@ -93,6 +95,7 @@ impl Setting {
             Setting::Page => "--page",
             Setting::Font => "--font",
             Setting::Delimiter => "--delimiter",
+            Setting::Width => "--width",
         }
     }
 

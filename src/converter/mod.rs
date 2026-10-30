@@ -284,6 +284,9 @@ pub struct ConvertOptions {
     /// semicolon or pipe; read input's own (from its first records) and a
     /// comma when absent.
     pub delimiter: Option<u8>,
+    /// The width in pixels to draw a vector image (SVG) at; its own size,
+    /// the height following the width's scale, when absent.
+    pub width: Option<u32>,
     /// The folder the input is in, when it is a file: where a document's
     /// images given by path (Markdown, HTML) are found.
     pub base: Option<std::path::PathBuf>,

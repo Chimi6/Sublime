@@ -169,6 +169,15 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 options.page = Some(page);
                 given.push(Setting::Page);
             }
+            "width" => {
+                let width = value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|width| (1..=100_000).contains(width))
+                    .ok_or_else(|| invalid("a number of pixels from 1 to 100000"))?;
+                options.width = Some(width);
+                given.push(Setting::Width);
+            }
             "delimiter" => {
                 let delimiter = match value {
                     "tab" => b'\t',

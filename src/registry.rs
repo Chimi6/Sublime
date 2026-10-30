@@ -368,6 +368,7 @@ mod tests {
                 "ppm",
                 "qoi",
                 "rtf",
+                "svg",
                 "text",
                 "tga",
                 "tiff",
