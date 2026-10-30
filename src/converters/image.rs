@@ -259,9 +259,11 @@ fn read_rows(
                 decode_image(bytes, &mut collect).ok()?;
                 Some(collect.image)
             };
+            let base = context.options.base.clone();
             let options = SvgOptions {
                 width: context.options.width,
                 decode: &decode,
+                base: base.as_deref(),
             };
             let notes = read_svg_rows(input, sink, &options).map_err(rows_error)?;
             report_svg_notes(notes, name, context);
@@ -420,20 +422,38 @@ fn report_heif_notes(notes: HeifNotes, name: &'static str, context: &mut Context
 fn report_svg_notes(notes: SvgNotes, name: &'static str, context: &mut Context<'_>) {
     let counted = [
         (notes.text, "text element", "text is not drawn"),
-        (notes.filters, "filter", "filters (blur, shadows) are not applied"),
-        (notes.patterns, "pattern paint", "patterns are not drawn (their fallback colour is, when given)"),
-        (notes.markers, "element with markers", "markers (arrowheads, dots on lines) are not drawn"),
-        (notes.external_images, "linked picture", "pictures linked by file name or URL are not loaded"),
-        (notes.unreadable_images, "embedded picture", "embedded pictures in a format there is no reader for are not drawn"),
+        (
+            notes.filters,
+            "filter",
+            "filters (blur, shadows) are not applied",
+        ),
+        (
+            notes.external_images,
+            "linked picture",
+            "pictures linked by file name or URL are not loaded",
+        ),
+        (
+            notes.unreadable_images,
+            "embedded picture",
+            "embedded pictures in a format there is no reader for are not drawn",
+        ),
     ];
     for (count, what, why) in counted {
         if count > 0 {
             let plural = if count == 1 { "" } else { "s" };
-            context.loss(name, Location::default(), format!("{count} {what}{plural}: {why}"));
+            context.loss(
+                name,
+                Location::default(),
+                format!("{count} {what}{plural}: {why}"),
+            );
         }
     }
     for (element, count) in notes.skipped {
-        context.loss(name, Location::default(), format!("{count} <{element}> not drawn"));
+        context.loss(
+            name,
+            Location::default(),
+            format!("{count} <{element}> not drawn"),
+        );
     }
 }
 
@@ -613,7 +633,7 @@ static CODECS: [Codec; 16] = [
         format: &formats::SVG,
         kind: ImageFormat::Svg,
         read: Some(Fidelity::Lossy(
-            "the drawing becomes pixels at its own size (or --width), transparent where nothing is drawn; text, filters, patterns, markers, and linked pictures are not drawn, and each one found is reported",
+            "the drawing becomes pixels at its own size (or --width), transparent where nothing is drawn; text, filters, and linked pictures are not drawn, and each one found is reported",
         )),
         write: None,
     },

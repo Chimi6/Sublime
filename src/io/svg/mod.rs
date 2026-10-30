@@ -14,6 +14,7 @@
 //! markers, and pictures by external reference; each is counted in the
 //! notes so the conversion can say so.
 
+pub mod blend;
 pub mod compose;
 pub mod css;
 pub mod document;
@@ -21,6 +22,7 @@ pub mod geom;
 pub mod paint;
 pub mod raster;
 pub mod scene;
+pub mod shape;
 pub mod stroke;
 pub mod values;
 
@@ -36,6 +38,9 @@ pub use scene::Notes as SvgNotes;
 pub struct SvgOptions<'a> {
     pub width: Option<u32>,
     pub decode: &'a dyn Fn(&[u8]) -> Option<Image>,
+    /// The folder the SVG is in: pictures it names by file are read from
+    /// there or below. `None` reads none (standard input, the browser).
+    pub base: Option<&'a std::path::Path>,
 }
 
 fn fail<T>(message: impl Into<String>) -> Result<T, RowsError> {
@@ -65,7 +70,12 @@ pub fn read_svg_rows(
     let Some(document) = document::Document::parse(text) else {
         return fail("not an SVG image: there is no <svg> root element");
     };
-    let scene = match scene::build(&document, options.width, options.decode) {
+    let sources = scene::Sources {
+        decode: options.decode,
+        base: options.base,
+        depth: 0,
+    };
+    let scene = match scene::build(&document, options.width, sources) {
         Ok(scene) => scene,
         Err(scene::SceneError::Size(message)) => return fail(message),
     };
@@ -75,7 +85,7 @@ pub fn read_svg_rows(
 
 /// The data of a gzip member (RFC 1952): its header skipped, its deflate
 /// stream inflated.
-fn gunzip(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn gunzip(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.len() < 18 || bytes[2] != 8 {
         return None;
     }
@@ -133,6 +143,7 @@ mod tests {
         let options = SvgOptions {
             width,
             decode: &decode,
+            base: None,
         };
         read_svg_rows(&mut svg.as_bytes(), &mut sink, &options).expect("draws");
         sink
@@ -216,6 +227,7 @@ mod tests {
         let options = SvgOptions {
             width: None,
             decode: &decode,
+            base: None,
         };
         assert!(read_svg_rows(&mut "<html></html>".as_bytes(), &mut sink, &options).is_err());
     }

@@ -429,6 +429,97 @@ impl Path {
     }
 }
 
+/// A vertex of a path, where markers go: its point and the directions
+/// (in degrees) the path arrives and leaves in, when it does.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Vertex {
+    pub point: Point,
+    pub incoming: Option<f64>,
+    pub outgoing: Option<f64>,
+}
+
+impl Path {
+    /// Every vertex in order: each subpath's start, each segment's end,
+    /// and a closed subpath's return to its start. A closed subpath's
+    /// first and last vertices take each other's direction, as the path
+    /// runs on through them.
+    pub fn vertices(&self) -> Vec<Vertex> {
+        let mut vertices: Vec<Vertex> = Vec::new();
+        let mut current = Point::default();
+        let mut start = Point::default();
+        let mut start_index = 0;
+        let angle = |from: Point, to: Point| -> Option<f64> {
+            let delta = to.minus(from);
+            (delta.length() > 1e-12).then(|| delta.y.atan2(delta.x).to_degrees())
+        };
+        // The direction a segment leaves `from` in and arrives at `to` in,
+        // from its first and last control points that differ from its ends.
+        let directions =
+            |from: Point, controls: &[Point], to: Point| -> (Option<f64>, Option<f64>) {
+                let leaving = controls
+                    .iter()
+                    .chain(std::iter::once(&to))
+                    .find_map(|point| angle(from, *point));
+                let arriving = controls
+                    .iter()
+                    .rev()
+                    .chain(std::iter::once(&from))
+                    .find_map(|point| angle(*point, to));
+                (leaving, arriving)
+            };
+        let add_segment =
+            |vertices: &mut Vec<Vertex>, from: Point, controls: &[Point], to: Point| {
+                let (leaving, arriving) = directions(from, controls, to);
+                if let Some(last) = vertices.last_mut() {
+                    last.outgoing = leaving;
+                }
+                vertices.push(Vertex {
+                    point: to,
+                    incoming: arriving,
+                    outgoing: None,
+                });
+            };
+        for segment in &self.segments {
+            match *segment {
+                Segment::Move(point) => {
+                    vertices.push(Vertex {
+                        point,
+                        incoming: None,
+                        outgoing: None,
+                    });
+                    start = point;
+                    start_index = vertices.len() - 1;
+                    current = point;
+                }
+                Segment::Line(point) => {
+                    add_segment(&mut vertices, current, &[], point);
+                    current = point;
+                }
+                Segment::Quad(control, end) => {
+                    add_segment(&mut vertices, current, &[control], end);
+                    current = end;
+                }
+                Segment::Cubic(first, second, end) => {
+                    add_segment(&mut vertices, current, &[first, second], end);
+                    current = end;
+                }
+                Segment::Close => {
+                    add_segment(&mut vertices, current, &[], start);
+                    let last = vertices.len() - 1;
+                    let closing = vertices[last].incoming;
+                    let first_out = vertices.get(start_index).and_then(|vertex| vertex.outgoing);
+                    vertices[last].outgoing = first_out;
+                    if let Some(first) = vertices.get_mut(start_index) {
+                        first.incoming = closing;
+                    }
+                    current = start;
+                }
+            }
+        }
+        vertices
+    }
+}
+
 /// The most pieces one curve is cut into.
 const MAX_PIECES: f64 = 500.0;
 

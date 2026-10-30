@@ -42,6 +42,16 @@ impl Node {
             .map(str::trim)
     }
 
+    /// A property CSS alone sets (`mix-blend-mode`, `isolation`): no
+    /// presentation attribute of that name counts.
+    pub fn css_property(&self, name: &str) -> Option<&str> {
+        self.styles
+            .iter()
+            .rev()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.trim())
+    }
+
     /// The `href` (SVG 2) or `xlink:href` (SVG 1.1) target.
     pub fn href(&self) -> Option<&str> {
         self.attribute("href")

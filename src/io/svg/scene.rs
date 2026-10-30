@@ -8,16 +8,15 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use super::blend::Blend;
 use super::document::{Document, Node};
 use super::geom::{Path, Point, Rect, Transform};
-use super::paint::{Gradient, Paint, Shape, Spread, Stop, premultiply};
-use super::raster::{Edges, FillRule};
-use super::stroke::{LineCap, LineJoin, StrokeStyle, stroke};
+use super::paint::{Gradient, Paint, Pattern, Ramp, Spread, Stop, premultiply, ramp_table};
+use super::raster::FillRule;
+use super::shape::Shape;
+use super::stroke::{LineCap, LineJoin, StrokeStyle};
 use super::values::{self, Color, Length, Unit};
 use crate::image::Image;
-
-/// How far a flattened curve may stray from the true one, in device pixels.
-const TOLERANCE: f64 = 0.05;
 
 /// The deepest `use` and reference nesting followed.
 const MAX_DEPTH: usize = 32;
@@ -29,7 +28,7 @@ pub enum Item {
 }
 
 pub struct Fill {
-    pub edges: Edges,
+    pub shape: Shape,
     pub rule: FillRule,
     pub paint: Paint,
 }
@@ -40,7 +39,7 @@ pub struct Picture {
     /// From device pixels to the picture's pixels.
     pub inverse: Transform,
     /// Where the picture is drawn: its rectangle, mapped.
-    pub area: Edges,
+    pub area: Shape,
     pub opacity: f32,
     pub smooth: bool,
 }
@@ -48,6 +47,8 @@ pub struct Picture {
 pub struct Group {
     pub items: Vec<Item>,
     pub opacity: f32,
+    /// How the group's colours combine with what is beneath it.
+    pub blend: Blend,
     pub clip: Option<Rc<Clip>>,
     pub mask: Option<Rc<Mask>>,
     pub bounds: Rect,
@@ -61,7 +62,7 @@ pub struct Clip {
 }
 
 pub struct ClipShape {
-    pub edges: Edges,
+    pub shape: Shape,
     pub rule: FillRule,
     pub clip: Option<Rc<Clip>>,
 }
@@ -69,7 +70,7 @@ pub struct ClipShape {
 pub struct Mask {
     pub items: Vec<Item>,
     /// The mask's region: nothing outside it shows.
-    pub region: Edges,
+    pub region: Shape,
     pub luminance: bool,
     pub mask: Option<Rc<Mask>>,
 }
@@ -77,22 +78,25 @@ pub struct Mask {
 impl Item {
     pub fn bounds(&self) -> Rect {
         match self {
-            Item::Fill(fill) => edges_rect(&fill.edges),
-            Item::Picture(picture) => edges_rect(&picture.area),
+            Item::Fill(fill) => fill.shape.bounds,
+            Item::Picture(picture) => picture.area.bounds,
             Item::Group(group) => group.bounds,
         }
     }
-}
 
-fn edges_rect(edges: &Edges) -> Rect {
-    if edges.is_empty() {
-        return Rect::EMPTY;
-    }
-    Rect {
-        left: f64::from(edges.left),
-        top: f64::from(edges.top),
-        right: f64::from(edges.right),
-        bottom: f64::from(edges.bottom),
+    /// The bounds of what the item draws, exactly (its shapes flattened).
+    pub fn exact_bounds(&self) -> Rect {
+        match self {
+            Item::Fill(fill) => fill.shape.exact_bounds(),
+            Item::Picture(picture) => picture.area.exact_bounds(),
+            Item::Group(group) => {
+                let mut bounds = Rect::EMPTY;
+                for item in &group.items {
+                    bounds = bounds.union(&item.exact_bounds());
+                }
+                bounds.intersect(&group.bounds)
+            }
+        }
     }
 }
 
@@ -101,8 +105,6 @@ fn edges_rect(edges: &Edges) -> Rect {
 pub struct Notes {
     pub text: usize,
     pub filters: usize,
-    pub patterns: usize,
-    pub markers: usize,
     pub external_images: usize,
     pub unreadable_images: usize,
     /// Elements drawn as nothing, by name, with how many.
@@ -131,6 +133,17 @@ enum PaintSpec {
     Color(Color),
     CurrentColor,
     Url(String, Option<Box<PaintSpec>>),
+    /// The fill or stroke of the element a marker or `use` draws for.
+    ContextFill,
+    ContextStroke,
+}
+
+/// What a shape draws, in the order `paint-order` gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layer {
+    Fill,
+    Stroke,
+    Markers,
 }
 
 /// The inherited properties, computed.
@@ -151,8 +164,10 @@ struct Style {
     visible: bool,
     font_size: f64,
     clip_rule: FillRule,
-    stroke_first: bool,
     smooth_images: bool,
+    paint_order: [Layer; 3],
+    /// The markers at a path's start, middle vertices, and end.
+    markers: [Option<String>; 3],
 }
 
 impl Default for Style {
@@ -173,8 +188,9 @@ impl Default for Style {
             visible: true,
             font_size: 16.0,
             clip_rule: FillRule::NonZero,
-            stroke_first: false,
             smooth_images: true,
+            paint_order: [Layer::Fill, Layer::Stroke, Layer::Markers],
+            markers: [None, None, None],
         }
     }
 }
@@ -230,76 +246,41 @@ impl Context {
 
 struct Builder<'d> {
     document: &'d Document,
-    decode: Decoder<'d>,
+    sources: Sources<'d>,
     notes: Notes,
     /// Elements being instantiated by `use`, and the masks being built,
     /// to stop a cycle.
     active: Vec<usize>,
     /// The clip paths being built: a reference back to one is dropped.
     active_clips: Vec<usize>,
+    /// The fill and stroke a marker's or `use`'s `context-fill` and
+    /// `context-stroke` take, innermost last.
+    context_paints: Vec<(Option<Paint>, Option<Paint>)>,
+    /// Gradient colour tables made so far, by gradient and opacity.
+    tables: std::collections::HashMap<(usize, u32), Rc<[super::paint::Rgba; 256]>>,
 }
+
+/// What a drawing may draw on besides its own text: a decoder for raster
+/// pictures, the folder pictures named by file come from (none: they are
+/// not loaded), and how deep in pictures within pictures it is.
+#[derive(Clone, Copy)]
+pub struct Sources<'a> {
+    pub decode: Decoder<'a>,
+    pub base: Option<&'a std::path::Path>,
+    pub depth: usize,
+}
+
+/// The deepest an SVG picture inside an SVG is drawn.
+const MAX_PICTURE_DEPTH: usize = 4;
 
 /// Builds the scene, the root drawn `width` pixels across when given
 /// (the height following its aspect), at its own size otherwise.
 pub fn build(
     document: &Document,
     width: Option<u32>,
-    decode: Decoder<'_>,
+    sources: Sources<'_>,
 ) -> Result<Scene, SceneError> {
-    let root = &document.nodes[document.root];
-    let view_box = view_box(root);
-    let initial = Context {
-        transform: Transform::IDENTITY,
-        viewport: (100.0, 100.0),
-        style: Style::default(),
-    };
-    // A missing or percentage size takes the view box's (resvg and the
-    // browsers' rule for a standalone file); with neither, the drawing's
-    // own extent from the origin, measured by drawing it once at scale 1.
-    let size_of = |name: &str, fallback: f64| -> f64 {
-        match root.attribute(name).and_then(values::length) {
-            Some(length) if length.unit == Unit::Percent => fallback * length.value / 100.0,
-            Some(length) => initial.resolve(length, Axis::X, 16.0),
-            None => fallback,
-        }
-    };
-    let sized = root.attribute("width").is_some() || root.attribute("height").is_some();
-    let extent = if view_box.is_none() && !sized {
-        let mut measure = Builder {
-            document,
-            decode,
-            notes: Notes::default(),
-            active: Vec::new(),
-            active_clips: Vec::new(),
-        };
-        let context = Context {
-            style: compute_style(root, &initial.style, &initial),
-            ..initial.clone()
-        };
-        let mut items = Vec::new();
-        measure.children(document.root, &context, &mut items);
-        let mut bounds = Rect::EMPTY;
-        for item in &items {
-            bounds = bounds.union(&item.bounds());
-        }
-        if bounds.is_empty() || !(bounds.right > 0.0 && bounds.bottom > 0.0) {
-            (100.0, 100.0)
-        } else {
-            (bounds.right.ceil(), bounds.bottom.ceil())
-        }
-    } else {
-        (100.0, 100.0)
-    };
-    let natural_width = size_of("width", view_box.map_or(extent.0, |rect| rect.width()));
-    let natural_height = size_of("height", view_box.map_or(extent.1, |rect| rect.height()));
-    if !(natural_width > 0.0 && natural_height > 0.0)
-        || !natural_width.is_finite()
-        || !natural_height.is_finite()
-    {
-        return Err(SceneError::Size(format!(
-            "the SVG's size is {natural_width} by {natural_height}"
-        )));
-    }
+    let (natural_width, natural_height) = natural_size(document, sources)?;
     let (out_width, out_height) = match width {
         Some(width) => {
             let height = (natural_height * f64::from(width) / natural_width)
@@ -315,6 +296,90 @@ pub fn build(
         )));
     }
     let scale = Transform::scale(out_width / natural_width, out_height / natural_height);
+    let mut notes = Notes::default();
+    let items = root_items(document, sources, scale, &mut notes);
+    Ok(Scene {
+        width: out_width as u32,
+        height: out_height as u32,
+        items,
+        notes,
+    })
+}
+
+/// The root's size in user units. A missing or percentage size takes the
+/// view box's (resvg and the browsers' rule for a standalone file); with
+/// neither, the drawing's own extent from the origin, measured by drawing
+/// it once at scale 1.
+fn natural_size(document: &Document, sources: Sources<'_>) -> Result<(f64, f64), SceneError> {
+    let root = &document.nodes[document.root];
+    let view_box = view_box(root);
+    let initial = Context {
+        transform: Transform::IDENTITY,
+        viewport: (100.0, 100.0),
+        style: Style::default(),
+    };
+    let size_of = |name: &str, fallback: f64| -> f64 {
+        match root.attribute(name).and_then(values::length) {
+            Some(length) if length.unit == Unit::Percent => fallback * length.value / 100.0,
+            Some(length) => initial.resolve(length, Axis::X, 16.0),
+            None => fallback,
+        }
+    };
+    let sized = root.attribute("width").is_some() || root.attribute("height").is_some();
+    let extent = if view_box.is_none() && !sized {
+        let mut measure = Builder::new(document, sources);
+        let context = Context {
+            style: compute_style(root, &initial.style, &initial),
+            ..initial.clone()
+        };
+        let mut items = Vec::new();
+        measure.children(document.root, &context, &mut items);
+        let mut bounds = Rect::EMPTY;
+        for item in &items {
+            bounds = bounds.union(&item.exact_bounds());
+        }
+        if bounds.is_empty() || bounds.right <= 0.0 || bounds.bottom <= 0.0 {
+            (100.0, 100.0)
+        } else {
+            (bounds.right.ceil(), bounds.bottom.ceil())
+        }
+    } else {
+        (100.0, 100.0)
+    };
+    let width = size_of("width", view_box.map_or(extent.0, |rect| rect.width()));
+    let height = size_of("height", view_box.map_or(extent.1, |rect| rect.height()));
+    if width.is_nan()
+        || height.is_nan()
+        || width <= 0.0
+        || height <= 0.0
+        || !width.is_finite()
+        || !height.is_finite()
+    {
+        return Err(SceneError::Size(format!(
+            "the SVG's size is {width} by {height}"
+        )));
+    }
+    Ok((width, height))
+}
+
+/// The root drawn as items, `placement` mapping its viewport (its natural
+/// size, from the origin) to device pixels.
+fn root_items(
+    document: &Document,
+    sources: Sources<'_>,
+    placement: Transform,
+    notes: &mut Notes,
+) -> Vec<Item> {
+    let root = &document.nodes[document.root];
+    let Ok((natural_width, natural_height)) = natural_size(document, sources) else {
+        return Vec::new();
+    };
+    let view_box = view_box(root);
+    let initial = Context {
+        transform: Transform::IDENTITY,
+        viewport: (100.0, 100.0),
+        style: Style::default(),
+    };
     let mapping = match view_box {
         Some(rect) => view_box_transform(
             rect,
@@ -341,30 +406,30 @@ pub fn build(
         Point::new(natural_width / 2.0, natural_height / 2.0),
     );
     let context = Context {
-        transform: scale.then(&own).then(&mapping),
+        transform: placement.then(&own).then(&mapping),
         viewport,
         style,
     };
-    let mut builder = Builder {
-        document,
-        decode,
-        notes: Notes::default(),
-        active: Vec::new(),
-        active_clips: Vec::new(),
-    };
+    let mut builder = Builder::new(document, sources);
     let mut items = Vec::new();
     // The root's own opacity, clip, and mask apply as on any element.
-    if root.property("display") != Some("none") {
+    if root.property("display") != Some("none") && conditions_pass(root) {
         let mut children = Vec::new();
         builder.children(document.root, &context, &mut children);
         builder.wrap(document.root, &context, children, &mut items);
     }
-    Ok(Scene {
-        width: out_width as u32,
-        height: out_height as u32,
-        items,
-        notes: builder.notes,
-    })
+    merge_notes(notes, builder.notes);
+    items
+}
+
+fn merge_notes(into: &mut Notes, from: Notes) {
+    into.text += from.text;
+    into.filters += from.filters;
+    into.external_images += from.external_images;
+    into.unreadable_images += from.unreadable_images;
+    for (name, count) in from.skipped {
+        *into.skipped.entry(name).or_default() += count;
+    }
 }
 
 fn view_box(node: &Node) -> Option<Rect> {
@@ -435,8 +500,10 @@ fn paint_spec(text: &str) -> Option<PaintSpec> {
     if text.eq_ignore_ascii_case("currentcolor") {
         return Some(PaintSpec::CurrentColor);
     }
-    if text.starts_with("context-") {
-        return Some(PaintSpec::None);
+    match text {
+        "context-fill" => return Some(PaintSpec::ContextFill),
+        "context-stroke" => return Some(PaintSpec::ContextStroke),
+        _ => {}
     }
     if let Some(rest) = text.strip_prefix("url(") {
         let close = rest.find(')')?;
@@ -509,10 +576,9 @@ fn compute_style(node: &Node, parent: &Style, context: &Context) -> Style {
         style.clip_rule = value;
     }
     if let Some(value) = own("stroke-width").and_then(values::length) {
+        // A negative width draws no stroke (resvg's reading).
         let width = context.resolve(value, Axis::Diagonal, style.font_size);
-        if width >= 0.0 {
-            style.stroke_width = width;
-        }
+        style.stroke_width = width.max(0.0);
     }
     match own("stroke-linecap") {
         Some("butt") => style.cap = LineCap::Butt,
@@ -551,13 +617,49 @@ fn compute_style(node: &Node, parent: &Style, context: &Context) -> Style {
         _ => {}
     }
     if let Some(value) = own("paint-order") {
-        let stroke = value.find("stroke");
-        let fill = value.find("fill");
-        style.stroke_first = match (stroke, fill) {
-            (Some(stroke), Some(fill)) => stroke < fill,
-            (Some(_), None) => true,
-            _ => false,
-        };
+        // The layers named, in order, then the rest in the usual order;
+        // anything else (or a repeat) is the usual order.
+        let mut order = Vec::new();
+        let mut valid = value != "normal";
+        for word in value.split_whitespace() {
+            let layer = match word {
+                "fill" => Layer::Fill,
+                "stroke" => Layer::Stroke,
+                "markers" => Layer::Markers,
+                _ => {
+                    valid = false;
+                    break;
+                }
+            };
+            if order.contains(&layer) {
+                valid = false;
+                break;
+            }
+            order.push(layer);
+        }
+        if valid {
+            for layer in [Layer::Fill, Layer::Stroke, Layer::Markers] {
+                if !order.contains(&layer) {
+                    order.push(layer);
+                }
+            }
+            style.paint_order = [order[0], order[1], order[2]];
+        } else {
+            style.paint_order = [Layer::Fill, Layer::Stroke, Layer::Markers];
+        }
+    }
+    // `marker` (CSS only) sets all three.
+    if let Some(value) = node.css_property("marker") {
+        let reference = (value != "none" && value != "inherit").then(|| value.to_string());
+        style.markers = [reference.clone(), reference.clone(), reference];
+    }
+    for (slot, name) in ["marker-start", "marker-mid", "marker-end"]
+        .iter()
+        .enumerate()
+    {
+        if let Some(value) = own(name) {
+            style.markers[slot] = (value != "none").then(|| value.to_string());
+        }
     }
     match own("image-rendering") {
         Some("optimizeSpeed" | "pixelated" | "crisp-edges") => style.smooth_images = false,
@@ -620,6 +722,33 @@ fn transform_origin(text: &str, context: &Context) -> Point {
     Point::new(x.unwrap_or(width / 2.0), y.unwrap_or(height / 2.0))
 }
 
+/// A paint server's own transform about its `transform-origin`: in the
+/// viewport's units, or the bounding box's (a unit square) when its
+/// coordinates are fractions of the element's box.
+fn about_origin(
+    transform: Transform,
+    origin: Option<&str>,
+    context: &Context,
+    unit_box: bool,
+) -> Transform {
+    let Some(origin) = origin else {
+        return transform;
+    };
+    let space = Context {
+        transform: Transform::IDENTITY,
+        viewport: if unit_box {
+            (1.0, 1.0)
+        } else {
+            context.viewport
+        },
+        style: context.style.clone(),
+    };
+    let point = transform_origin(origin, &space);
+    Transform::translate(point.x, point.y)
+        .then(&transform)
+        .then(&Transform::translate(-point.x, -point.y))
+}
+
 /// Whether the conditional attributes let an element draw: no
 /// `requiredExtensions` (none is supported), and a `systemLanguage`, when
 /// given, that names English (the language assumed).
@@ -636,12 +765,19 @@ fn conditions_pass(node: &Node) -> bool {
     }
 }
 
-/// Polygons from flattened lines, closed or not (a fill closes them).
-fn polygons_of(lines: Vec<super::geom::Polyline>) -> Vec<Vec<Point>> {
-    lines.into_iter().map(|line| line.points).collect()
-}
+impl<'d> Builder<'d> {
+    fn new(document: &'d Document, sources: Sources<'d>) -> Builder<'d> {
+        Builder {
+            document,
+            sources,
+            notes: Notes::default(),
+            active: Vec::new(),
+            active_clips: Vec::new(),
+            context_paints: Vec::new(),
+            tables: std::collections::HashMap::new(),
+        }
+    }
 
-impl Builder<'_> {
     fn node(&self, index: usize) -> &Node {
         &self.document.nodes[index]
     }
@@ -703,25 +839,6 @@ impl Builder<'_> {
             }
             _ => {}
         }
-        if self
-            .node(index)
-            .property("marker-start")
-            .is_some_and(|value| value != "none")
-            || self
-                .node(index)
-                .property("marker-mid")
-                .is_some_and(|value| value != "none")
-            || self
-                .node(index)
-                .property("marker-end")
-                .is_some_and(|value| value != "none")
-            || self
-                .node(index)
-                .property("marker")
-                .is_some_and(|value| value != "none")
-        {
-            self.notes.markers += 1;
-        }
         self.wrap(index, &context, items, out);
     }
 
@@ -778,12 +895,25 @@ impl Builder<'_> {
                 _ => {}
             }
         }
-        if opacity >= 1.0 && clip.is_none() && mask.is_none() {
+        let blend = self
+            .node(index)
+            .css_property("mix-blend-mode")
+            .and_then(Blend::parse)
+            .unwrap_or_default();
+        // An isolated group is its own layer even with nothing else to do:
+        // what it holds blends with it, not with what is beneath.
+        let isolate = self.node(index).css_property("isolation") == Some("isolate");
+        let plain = blend == Blend::Normal && !isolate;
+        if opacity >= 1.0 && clip.is_none() && mask.is_none() && plain {
             out.extend(items);
             return;
         }
         // One fill needs no layer: its paint takes the opacity.
-        if clip.is_none() && mask.is_none() && items.len() == 1 && matches!(items[0], Item::Fill(_))
+        if clip.is_none()
+            && mask.is_none()
+            && plain
+            && items.len() == 1
+            && matches!(items[0], Item::Fill(_))
         {
             let mut items = items;
             if let Some(Item::Fill(mut fill)) = items.pop() {
@@ -800,7 +930,7 @@ impl Builder<'_> {
             bounds = bounds.intersect(&clip_bounds(clip));
         }
         if let Some(mask) = &mask {
-            bounds = bounds.intersect(&edges_rect(&mask.region));
+            bounds = bounds.intersect(&mask.region.bounds);
         }
         if bounds.is_empty() {
             return;
@@ -808,6 +938,7 @@ impl Builder<'_> {
         out.push(Item::Group(Group {
             items,
             opacity,
+            blend,
             clip,
             mask,
             bounds,
@@ -863,17 +994,9 @@ impl Builder<'_> {
             out.extend(items);
             return;
         }
-        let mut path = Path::default();
-        let corners = Rect::new(x, y, width, height).corners();
-        path.move_to(corners[0]);
-        for corner in &corners[1..] {
-            path.line_to(*corner);
-        }
-        path.close();
-        let edges = Edges::from_polygons(&polygons_of(path.flatten(&context.transform, TOLERANCE)));
         let clip = Rc::new(Clip {
             shapes: vec![ClipShape {
-                edges,
+                shape: Shape::rect(Rect::new(x, y, width, height), &context.transform),
                 rule: FillRule::NonZero,
                 clip: None,
             }],
@@ -890,6 +1013,7 @@ impl Builder<'_> {
         out.push(Item::Group(Group {
             items,
             opacity: 1.0,
+            blend: Blend::Normal,
             clip: Some(clip),
             mask: None,
             bounds,
@@ -923,6 +1047,11 @@ impl Builder<'_> {
             viewport: context.viewport,
             style: context.style.clone(),
         };
+        // What the `use` instantiates may paint with its fill and stroke.
+        let local = self.object_bounds(index, context, &Transform::IDENTITY, 0);
+        let fill = self.paint(&context.style.fill.clone(), 1.0, local, context);
+        let stroke = self.paint(&context.style.stroke.clone(), 1.0, local, context);
+        self.context_paints.push((fill, stroke));
         self.active.push(target);
         let target_name = self.node(target).name.clone();
         match target_name.as_str() {
@@ -940,6 +1069,7 @@ impl Builder<'_> {
             _ => self.element(target, &placed, out),
         }
         self.active.pop();
+        self.context_paints.pop();
     }
 
     fn symbol(
@@ -1097,30 +1227,24 @@ impl Builder<'_> {
         if path.is_empty() || !context.style.visible {
             return;
         }
+        let path = Rc::new(path);
         let style = &context.style;
         let mut bounds = None;
         let mut fill_item = None;
         if style.fill != PaintSpec::None {
             let local = *bounds.get_or_insert_with(|| path.bounds());
             if let Some(paint) = self.paint(&style.fill, style.fill_opacity, local, context) {
-                let polygons = polygons_of(path.flatten(&context.transform, TOLERANCE));
-                let edges = Edges::from_polygons(&polygons);
-                if !edges.is_empty() {
-                    fill_item = Some(Item::Fill(Fill {
-                        edges,
-                        rule: style.fill_rule,
-                        paint,
-                    }));
-                }
+                fill_item = Some(Item::Fill(Fill {
+                    shape: Shape::fill(Rc::clone(&path), context.transform),
+                    rule: style.fill_rule,
+                    paint,
+                }));
             }
         }
         let mut stroke_item = None;
         if style.stroke != PaintSpec::None && style.stroke_width > 0.0 {
             let local = *bounds.get_or_insert_with(|| path.bounds());
             if let Some(paint) = self.paint(&style.stroke, style.stroke_opacity, local, context) {
-                let scale = context.transform.max_scale().max(1e-9);
-                let tolerance = TOLERANCE / scale;
-                let lines = path.flatten(&Transform::IDENTITY, tolerance);
                 let stroke_style = StrokeStyle {
                     width: style.stroke_width,
                     cap: style.cap,
@@ -1129,29 +1253,198 @@ impl Builder<'_> {
                     dashes: style.dashes.clone().unwrap_or_default(),
                     dash_offset: style.dash_offset,
                 };
-                let mut polygons = stroke(&lines, &stroke_style, tolerance);
-                for polygon in &mut polygons {
-                    for point in polygon.iter_mut() {
-                        *point = context.transform.apply(*point);
-                    }
-                }
-                let edges = Edges::from_polygons(&polygons);
-                if !edges.is_empty() {
-                    stroke_item = Some(Item::Fill(Fill {
-                        edges,
-                        rule: FillRule::NonZero,
-                        paint,
-                    }));
-                }
+                stroke_item = Some(Item::Fill(Fill {
+                    shape: Shape::stroke(
+                        Rc::clone(&path),
+                        context.transform,
+                        Rc::new(stroke_style),
+                    ),
+                    rule: FillRule::NonZero,
+                    paint,
+                }));
             }
         }
-        let (first, second) = if style.stroke_first {
-            (stroke_item, fill_item)
+        let is_marked = matches!(
+            self.node(index).name.as_str(),
+            "path" | "line" | "polyline" | "polygon"
+        ) && style.markers.iter().any(Option::is_some);
+        let mut marker_items = Vec::new();
+        if is_marked {
+            let paints = (
+                fill_item.as_ref().and_then(item_paint),
+                stroke_item.as_ref().and_then(item_paint),
+            );
+            self.markers(&path, context, paints, &mut marker_items);
+        }
+        for layer in context.style.paint_order {
+            match layer {
+                Layer::Fill => out.extend(fill_item.take()),
+                Layer::Stroke => out.extend(stroke_item.take()),
+                Layer::Markers => out.append(&mut marker_items),
+            }
+        }
+    }
+
+    /// Draws the markers of `path` at its vertices.
+    fn markers(
+        &mut self,
+        path: &Path,
+        context: &Context,
+        paints: (Option<Paint>, Option<Paint>),
+        out: &mut Vec<Item>,
+    ) {
+        let vertices = path.vertices();
+        if vertices.is_empty() {
+            return;
+        }
+        self.context_paints.push(paints);
+        let last = vertices.len() - 1;
+        for (position, vertex) in vertices.iter().enumerate() {
+            let slot = if position == 0 {
+                0
+            } else if position == last {
+                2
+            } else {
+                1
+            };
+            let Some(reference) = context.style.markers[slot].clone() else {
+                continue;
+            };
+            let Some(marker) = self.document.reference(&reference) else {
+                continue;
+            };
+            if self.node(marker).name != "marker" || self.active.contains(&marker) {
+                continue;
+            }
+            self.marker(marker, vertex, slot == 0, context, out);
+        }
+        self.context_paints.pop();
+    }
+
+    /// One marker placed at `vertex`: its view box fitted to its size,
+    /// its reference point on the vertex, turned by its `orient`, scaled
+    /// by the stroke width unless its units are the user's, and clipped
+    /// to its size unless its overflow shows.
+    fn marker(
+        &mut self,
+        index: usize,
+        vertex: &super::geom::Vertex,
+        is_start: bool,
+        context: &Context,
+        out: &mut Vec<Item>,
+    ) {
+        let node = self.node(index);
+        let width = context.length_of(node, "markerWidth", Axis::X, 3.0);
+        let height = context.length_of(node, "markerHeight", Axis::Y, 3.0);
+        if width.is_nan() || height.is_nan() || width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let scale = if node.attribute("markerUnits") == Some("userSpaceOnUse") {
+            1.0
         } else {
-            (fill_item, stroke_item)
+            context.style.stroke_width
         };
-        out.extend(first);
-        out.extend(second);
+        if scale <= 0.0 {
+            return;
+        }
+        let orient = node.attribute("orient").unwrap_or("0").trim();
+        let bisector = || -> f64 {
+            match (vertex.incoming, vertex.outgoing) {
+                (Some(incoming), Some(outgoing)) => {
+                    let mut turn = outgoing - incoming;
+                    while turn > 180.0 {
+                        turn -= 360.0;
+                    }
+                    while turn <= -180.0 {
+                        turn += 360.0;
+                    }
+                    incoming + turn / 2.0
+                }
+                (Some(direction), None) | (None, Some(direction)) => direction,
+                (None, None) => 0.0,
+            }
+        };
+        let angle = match orient {
+            "auto" => bisector(),
+            "auto-start-reverse" if is_start => bisector() + 180.0,
+            "auto-start-reverse" => bisector(),
+            other => angle_of(other).unwrap_or(0.0),
+        };
+        let rect = view_box(node);
+        let fit = match rect {
+            Some(rect) => {
+                view_box_transform(rect, node.attribute("preserveAspectRatio"), width, height)
+            }
+            None => Transform::IDENTITY,
+        };
+        let reference_point = |name: &str, axis: Axis| -> f64 {
+            let (low, high) = match (rect, axis) {
+                (Some(rect), Axis::X) => (rect.left, rect.right),
+                (Some(rect), _) => (rect.top, rect.bottom),
+                (None, Axis::X) => (0.0, width),
+                (None, _) => (0.0, height),
+            };
+            match node.attribute(name).map(str::trim) {
+                Some("left" | "top") => low,
+                Some("center") => (low + high) / 2.0,
+                Some("right" | "bottom") => high,
+                Some(text) => values::length(text).map_or(0.0, |length| {
+                    context.resolve(length, axis, context.style.font_size)
+                }),
+                None => 0.0,
+            }
+        };
+        let anchor = fit.apply(Point::new(
+            reference_point("refX", Axis::X),
+            reference_point("refY", Axis::Y),
+        ));
+        let base = context
+            .transform
+            .then(&Transform::translate(vertex.point.x, vertex.point.y))
+            .then(&Transform::rotate(angle))
+            .then(&Transform::scale(scale, scale))
+            .then(&Transform::translate(-anchor.x, -anchor.y));
+        let overflow_visible = matches!(node.property("overflow"), Some("visible" | "auto"));
+        let inner = Context {
+            transform: base.then(&fit),
+            viewport: rect.map_or((width, height), |rect| (rect.width(), rect.height())),
+            style: self.ancestry_style(index, context),
+        };
+        self.active.push(index);
+        let mut items = Vec::new();
+        self.children(index, &inner, &mut items);
+        self.active.pop();
+        if items.is_empty() {
+            return;
+        }
+        if overflow_visible {
+            out.append(&mut items);
+            return;
+        }
+        let clip = Rc::new(Clip {
+            shapes: vec![ClipShape {
+                shape: Shape::rect(Rect::new(0.0, 0.0, width, height), &base),
+                rule: FillRule::NonZero,
+                clip: None,
+            }],
+            clip: None,
+        });
+        let mut bounds = Rect::EMPTY;
+        for item in &items {
+            bounds = bounds.union(&item.bounds());
+        }
+        let bounds = bounds.intersect(&clip_bounds(&clip));
+        if bounds.is_empty() {
+            return;
+        }
+        out.push(Item::Group(Group {
+            items,
+            opacity: 1.0,
+            blend: Blend::Normal,
+            clip: Some(clip),
+            mask: None,
+            bounds,
+        }));
     }
 
     /// A paint in device space, `None` when nothing is to be drawn.
@@ -1167,6 +1460,17 @@ impl Builder<'_> {
             PaintSpec::Color(color) => Some(Paint::Solid(premultiply(*color, opacity))),
             PaintSpec::CurrentColor => {
                 Some(Paint::Solid(premultiply(context.style.color, opacity)))
+            }
+            PaintSpec::ContextFill | PaintSpec::ContextStroke => {
+                let (fill, stroke) = self.context_paints.last()?;
+                let chosen = if *spec == PaintSpec::ContextFill {
+                    fill
+                } else {
+                    stroke
+                };
+                let mut paint = chosen.clone()?;
+                fade(&mut paint, opacity);
+                Some(paint)
             }
             PaintSpec::Url(reference, fallback) => {
                 let target = self.document.reference(reference);
@@ -1185,9 +1489,11 @@ impl Builder<'_> {
                             None => fallback_paint(self),
                         }
                     }
-                    "pattern" => {
-                        self.notes.patterns += 1;
-                        fallback_paint(self)
+                    "pattern" if !self.active.contains(&target) => {
+                        match self.pattern(target, opacity, bounds, context) {
+                            Some(paint) => Some(paint),
+                            None => fallback_paint(self),
+                        }
                     }
                     _ => fallback_paint(self),
                 }
@@ -1229,6 +1535,153 @@ impl Builder<'_> {
             current = node.parent;
         }
         Color::BLACK
+    }
+
+    /// A pattern: its tile drawn once, at the resolution the tile has on
+    /// the device, and repeated by the paint.
+    fn pattern(
+        &mut self,
+        index: usize,
+        opacity: f32,
+        bounds: Rect,
+        context: &Context,
+    ) -> Option<Paint> {
+        let chain = self.pattern_chain(index);
+        let attribute = |name: &str| -> Option<&str> {
+            chain
+                .iter()
+                .find_map(|link| self.node(*link).attribute(name))
+        };
+        let bounding_units = attribute("patternUnits") != Some("userSpaceOnUse");
+        let content_bounding = attribute("patternContentUnits") == Some("objectBoundingBox");
+        let has_bounds = bounds.width() > 0.0 && bounds.height() > 0.0;
+        if (bounding_units || content_bounding) && !has_bounds {
+            return None;
+        }
+        let part = |name: &str, axis: Axis| -> f64 {
+            match attribute(name).and_then(values::length) {
+                Some(length) if bounding_units => {
+                    let fraction = if length.unit == Unit::Percent {
+                        length.value / 100.0
+                    } else {
+                        length.value
+                    };
+                    let (origin, size) = match axis {
+                        Axis::X => (bounds.left, bounds.width()),
+                        _ => (bounds.top, bounds.height()),
+                    };
+                    if name == "x" || name == "y" {
+                        origin + fraction * size
+                    } else {
+                        fraction * size
+                    }
+                }
+                Some(length) => context.resolve(length, axis, context.style.font_size),
+                None if bounding_units && (name == "x" || name == "y") => match axis {
+                    Axis::X => bounds.left,
+                    _ => bounds.top,
+                },
+                None => 0.0,
+            }
+        };
+        let tile = Rect::new(
+            part("x", Axis::X),
+            part("y", Axis::Y),
+            part("width", Axis::X),
+            part("height", Axis::Y),
+        );
+        if tile.is_empty() {
+            return None;
+        }
+        let pattern_transform = attribute("patternTransform")
+            .and_then(values::transform_list)
+            .filter(|transform| transform.determinant().abs() > 1e-12)
+            .unwrap_or(Transform::IDENTITY);
+        let pattern_transform = about_origin(
+            pattern_transform,
+            self.node(index).property("transform-origin"),
+            context,
+            false,
+        );
+        let to_device = context.transform.then(&pattern_transform);
+        // The tile's size in device pixels, capped.
+        let scale_x = to_device.a.hypot(to_device.b);
+        let scale_y = to_device.c.hypot(to_device.d);
+        let mut pixels_wide = (tile.width() * scale_x).ceil().max(1.0);
+        let mut pixels_high = (tile.height() * scale_y).ceil().max(1.0);
+        let limit = 4096.0;
+        if pixels_wide > limit || pixels_high > limit {
+            let shrink = limit / pixels_wide.max(pixels_high);
+            pixels_wide = (pixels_wide * shrink).ceil();
+            pixels_high = (pixels_high * shrink).ceil();
+        }
+        let to_tile = Transform::scale(pixels_wide / tile.width(), pixels_high / tile.height())
+            .then(&Transform::translate(-tile.left, -tile.top));
+        let content = match view_box(
+            self.node(
+                *chain
+                    .iter()
+                    .find(|link| self.node(**link).attribute("viewBox").is_some())
+                    .unwrap_or(&index),
+            ),
+        ) {
+            Some(rect) => Transform::translate(tile.left, tile.top).then(&view_box_transform(
+                rect,
+                attribute("preserveAspectRatio"),
+                tile.width(),
+                tile.height(),
+            )),
+            // The content's origin is the tile's corner, its units the
+            // element's box when `patternContentUnits` says so.
+            None if content_bounding => Transform::translate(tile.left, tile.top)
+                .then(&Transform::scale(bounds.width(), bounds.height())),
+            None => Transform::translate(tile.left, tile.top),
+        };
+        let owner = chain
+            .iter()
+            .copied()
+            .find(|link| !self.node(*link).children.is_empty())
+            .unwrap_or(index);
+        let inner = Context {
+            transform: to_tile.then(&content),
+            viewport: context.viewport,
+            style: self.ancestry_style(owner, context),
+        };
+        self.active.push(index);
+        let mut items = Vec::new();
+        self.children(owner, &inner, &mut items);
+        self.active.pop();
+        let (width, height) = (pixels_wide as usize, pixels_high as usize);
+        let pixels = super::compose::render_items(&items, width, height);
+        let inverse = to_device.then(&to_tile.invert()?).invert()?;
+        Some(Paint::Pattern(Pattern {
+            pixels: Rc::new(pixels),
+            width,
+            height,
+            inverse,
+            opacity,
+        }))
+    }
+
+    /// A pattern's chain of `href` templates, itself first.
+    fn pattern_chain(&self, index: usize) -> Vec<usize> {
+        let mut chain = vec![index];
+        let mut current = index;
+        while chain.len() < 16 {
+            let Some(next) = self
+                .node(current)
+                .href()
+                .and_then(|href| self.document.reference(href))
+            else {
+                break;
+            };
+            if chain.contains(&next) || self.node(next).name != "pattern" {
+                break;
+            }
+            chain.push(next);
+            current = next;
+        }
+        chain
     }
 
     /// The gradient's chain of `href` templates, itself first.
@@ -1313,6 +1766,12 @@ impl Builder<'_> {
             .and_then(values::transform_list)
             .filter(|transform| transform.determinant().abs() > 1e-12)
             .unwrap_or(Transform::IDENTITY);
+        let own_transform = about_origin(
+            own_transform,
+            self.node(index).property("transform-origin"),
+            context,
+            !user_space,
+        );
         let to_device = context.transform.then(&base).then(&own_transform);
         let inverse = to_device.invert()?;
         let coordinate = |name: &str, axis: Axis, default: f64| -> f64 {
@@ -1340,7 +1799,7 @@ impl Builder<'_> {
             _ => Spread::Pad,
         };
         let shape = if self.node(index).name == "linearGradient" {
-            Shape::Linear {
+            Ramp::Linear {
                 start: Point::new(
                     coordinate("x1", Axis::X, 0.0),
                     coordinate("y1", Axis::Y, 0.0),
@@ -1373,14 +1832,20 @@ impl Builder<'_> {
                     center.y
                 },
             );
-            Shape::Radial {
+            Ramp::Radial {
                 center,
                 radius,
                 focal,
             }
         };
-        Some(Paint::Gradient(Gradient::new(
-            inverse, shape, spread, &stops, opacity,
+        // Every element a gradient paints at one opacity shares its table.
+        let table = Rc::clone(
+            self.tables
+                .entry((index, opacity.to_bits()))
+                .or_insert_with(|| ramp_table(&stops, opacity)),
+        );
+        Some(Paint::Gradient(Gradient::with_table(
+            inverse, shape, spread, table,
         )))
     }
 
@@ -1541,15 +2006,18 @@ impl Builder<'_> {
                 && !self.active_clips.contains(&target)
             {
                 let child_context = Context {
-                    transform: base,
+                    transform: base.then(&transform_of(
+                        self.node(child),
+                        context,
+                        Point::default(),
+                    )),
                     viewport: context.viewport,
                     style: style.clone(),
                 };
                 own_clip = Some(self.clip(target, child, &child_context, depth + 1)?);
             }
-            let polygons = polygons_of(path.flatten(&child_transform, TOLERANCE));
             shapes.push(ClipShape {
-                edges: Edges::from_polygons(&polygons),
+                shape: Shape::fill(Rc::new(path), child_transform),
                 rule: style.clip_rule,
                 clip: own_clip,
             });
@@ -1633,15 +2101,7 @@ impl Builder<'_> {
         if region.is_empty() {
             return None;
         }
-        let mut path = Path::default();
-        let corners = region.corners();
-        path.move_to(corners[0]);
-        for corner in &corners[1..] {
-            path.line_to(*corner);
-        }
-        path.close();
-        let region_edges =
-            Edges::from_polygons(&polygons_of(path.flatten(&context.transform, TOLERANCE)));
+        let region_shape = Shape::rect(region, &context.transform);
         let mut content_transform = context.transform;
         if content_box {
             if !(bounds.width() > 0.0 && bounds.height() > 0.0) {
@@ -1679,7 +2139,7 @@ impl Builder<'_> {
         self.active.pop();
         Some(Rc::new(Mask {
             items,
-            region: region_edges,
+            region: region_shape,
             luminance,
             mask: outer,
         }))
@@ -1693,72 +2153,51 @@ impl Builder<'_> {
         let Some(href) = node.href().map(str::trim) else {
             return;
         };
-        let Some(data) = href.strip_prefix("data:") else {
-            self.notes.external_images += 1;
-            return;
-        };
-        let Some((header, payload)) = data.split_once(',') else {
-            self.notes.unreadable_images += 1;
-            return;
-        };
-        let mut bytes = Vec::new();
-        if header.ends_with(";base64") {
-            let compact: String = payload
-                .chars()
-                .filter(|ch| !ch.is_ascii_whitespace())
-                .collect();
-            if crate::io::base64::decode(&compact, &mut bytes).is_none() {
-                self.notes.unreadable_images += 1;
-                return;
+        let bytes = match href.strip_prefix("data:") {
+            Some(data) => {
+                let Some((header, payload)) = data.split_once(',') else {
+                    self.notes.unreadable_images += 1;
+                    return;
+                };
+                let mut bytes = Vec::new();
+                if header.ends_with(";base64") {
+                    let compact: String = payload
+                        .chars()
+                        .filter(|ch| !ch.is_ascii_whitespace())
+                        .collect();
+                    if crate::io::base64::decode(&compact, &mut bytes).is_none() {
+                        self.notes.unreadable_images += 1;
+                        return;
+                    }
+                } else {
+                    bytes = percent_decode(payload);
+                }
+                bytes
             }
-        } else {
-            bytes = percent_decode(payload);
-        }
-        if header.starts_with("image/svg") {
-            *self
-                .notes
-                .skipped
-                .entry("image (SVG)".to_string())
-                .or_default() += 1;
+            None => match self.load(href) {
+                Some(bytes) => bytes,
+                None => {
+                    self.notes.external_images += 1;
+                    return;
+                }
+            },
+        };
+        if looks_like_svg(&bytes) {
+            self.svg_picture(index, &bytes, context, out);
             return;
         }
-        let Some(image) = (self.decode)(&bytes) else {
+        let Some(image) = (self.sources.decode)(&bytes) else {
             self.notes.unreadable_images += 1;
             return;
         };
         let image = to_rgba(image);
-        let node = self.node(index);
-        let x = context.length_of(node, "x", Axis::X, 0.0);
-        let y = context.length_of(node, "y", Axis::Y, 0.0);
         let (image_width, image_height) = (f64::from(image.width), f64::from(image.height));
-        // A missing size is the picture's own (SVG 2), or kept in proportion.
-        let width_attribute = node
-            .attribute("width")
-            .and_then(values::length)
-            .filter(|length| length.value > 0.0);
-        let height_attribute = node
-            .attribute("height")
-            .and_then(values::length)
-            .filter(|length| length.value > 0.0);
-        let font = context.style.font_size;
-        let (width, height) = match (width_attribute, height_attribute) {
-            (Some(width), Some(height)) => (
-                context.resolve(width, Axis::X, font),
-                context.resolve(height, Axis::Y, font),
-            ),
-            (Some(width), None) => {
-                let width = context.resolve(width, Axis::X, font);
-                (width, width * image_height / image_width)
-            }
-            (None, Some(height)) => {
-                let height = context.resolve(height, Axis::Y, font);
-                (height * image_width / image_height, height)
-            }
-            (None, None) => (image_width, image_height),
-        };
-        if !(width > 0.0 && height > 0.0) {
+        let Some((x, y, width, height)) =
+            self.picture_box(index, context, image_width, image_height)
+        else {
             return;
-        }
+        };
+        let node = self.node(index);
         let aspect = node.attribute("preserveAspectRatio");
         let fit = view_box_transform(
             Rect::new(0.0, 0.0, image_width, image_height),
@@ -1779,20 +2218,15 @@ impl Builder<'_> {
         if viewport.is_empty() {
             return;
         }
-        let mut path = Path::default();
-        let corners = Rect::new(
-            x + viewport.left,
-            y + viewport.top,
-            viewport.width(),
-            viewport.height(),
-        )
-        .corners();
-        path.move_to(corners[0]);
-        for corner in &corners[1..] {
-            path.line_to(*corner);
-        }
-        path.close();
-        let area = Edges::from_polygons(&polygons_of(path.flatten(&context.transform, TOLERANCE)));
+        let area = Shape::rect(
+            Rect::new(
+                x + viewport.left,
+                y + viewport.top,
+                viewport.width(),
+                viewport.height(),
+            ),
+            &context.transform,
+        );
         out.push(Item::Picture(Picture {
             image: Rc::new(image),
             inverse,
@@ -1801,6 +2235,173 @@ impl Builder<'_> {
             smooth: context.style.smooth_images,
         }));
     }
+
+    /// Where a picture goes: x, y, and a size that is the picture's own
+    /// when missing (SVG 2), or kept in proportion when one side is given.
+    fn picture_box(
+        &self,
+        index: usize,
+        context: &Context,
+        natural_width: f64,
+        natural_height: f64,
+    ) -> Option<(f64, f64, f64, f64)> {
+        let node = self.node(index);
+        let x = context.length_of(node, "x", Axis::X, 0.0);
+        let y = context.length_of(node, "y", Axis::Y, 0.0);
+        let given = |name: &str| {
+            node.attribute(name)
+                .filter(|value| value.trim() != "auto")
+                .and_then(values::length)
+                .filter(|length| length.value > 0.0)
+        };
+        let font = context.style.font_size;
+        let (width, height) = match (given("width"), given("height")) {
+            (Some(width), Some(height)) => (
+                context.resolve(width, Axis::X, font),
+                context.resolve(height, Axis::Y, font),
+            ),
+            (Some(width), None) => {
+                let width = context.resolve(width, Axis::X, font);
+                (width, width * natural_height / natural_width)
+            }
+            (None, Some(height)) => {
+                let height = context.resolve(height, Axis::Y, font);
+                (height * natural_width / natural_height, height)
+            }
+            (None, None) => (natural_width, natural_height),
+        };
+        (width > 0.0 && height > 0.0 && width.is_finite() && height.is_finite())
+            .then_some((x, y, width, height))
+    }
+
+    /// An SVG picture: drawn as vectors into its box, its view of the
+    /// picture fitted by `preserveAspectRatio` and clipped to the box. It
+    /// loads nothing by file name, as a browser draws an SVG image.
+    fn svg_picture(&mut self, index: usize, bytes: &[u8], context: &Context, out: &mut Vec<Item>) {
+        if self.sources.depth >= MAX_PICTURE_DEPTH {
+            *self
+                .notes
+                .skipped
+                .entry("image (SVG nested too deep)".to_string())
+                .or_default() += 1;
+            return;
+        }
+        let inflated;
+        let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
+            match super::gunzip(bytes) {
+                Some(data) => {
+                    inflated = data;
+                    &inflated[..]
+                }
+                None => {
+                    self.notes.unreadable_images += 1;
+                    return;
+                }
+            }
+        } else {
+            bytes
+        };
+        let text = String::from_utf8_lossy(bytes);
+        let Some(document) = Document::parse(text.trim_start_matches('\u{feff}')) else {
+            self.notes.unreadable_images += 1;
+            return;
+        };
+        let sources = Sources {
+            decode: self.sources.decode,
+            base: None,
+            depth: self.sources.depth + 1,
+        };
+        let Ok((natural_width, natural_height)) = natural_size(&document, sources) else {
+            return;
+        };
+        let Some((x, y, width, height)) =
+            self.picture_box(index, context, natural_width, natural_height)
+        else {
+            return;
+        };
+        let aspect = self.node(index).attribute("preserveAspectRatio");
+        let fit = view_box_transform(
+            Rect::new(0.0, 0.0, natural_width, natural_height),
+            aspect,
+            width,
+            height,
+        );
+        let placement = context
+            .transform
+            .then(&Transform::translate(x, y))
+            .then(&fit);
+        let items = root_items(&document, sources, placement, &mut self.notes);
+        if items.is_empty() {
+            return;
+        }
+        let clip = Rc::new(Clip {
+            shapes: vec![ClipShape {
+                shape: Shape::rect(Rect::new(x, y, width, height), &context.transform),
+                rule: FillRule::NonZero,
+                clip: None,
+            }],
+            clip: None,
+        });
+        let mut bounds = Rect::EMPTY;
+        for item in &items {
+            bounds = bounds.union(&item.bounds());
+        }
+        let bounds = bounds.intersect(&clip_bounds(&clip));
+        if bounds.is_empty() {
+            return;
+        }
+        out.push(Item::Group(Group {
+            items,
+            opacity: 1.0,
+            blend: Blend::Normal,
+            clip: Some(clip),
+            mask: None,
+            bounds,
+        }));
+    }
+
+    /// A picture named by file: read from the SVG's folder or one below
+    /// it (librsvg's rule), never by URL, absolute path, or `..`.
+    fn load(&self, href: &str) -> Option<Vec<u8>> {
+        let base = self.sources.base?;
+        let href = href.strip_prefix("file:").unwrap_or(href);
+        if href.contains("://") || href.starts_with('/') || href.contains('\\') {
+            return None;
+        }
+        let relative = std::path::Path::new(href);
+        let safe = relative.components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        });
+        if !safe {
+            return None;
+        }
+        let path = base.join(relative);
+        let metadata = std::fs::metadata(&path).ok()?;
+        if !metadata.is_file() || metadata.len() > 256 << 20 {
+            return None;
+        }
+        std::fs::read(path).ok()
+    }
+}
+
+/// Whether a picture's bytes are an SVG (or SVGZ) rather than a raster.
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        return true;
+    }
+    let start = bytes
+        .iter()
+        .position(|byte| {
+            !byte.is_ascii_whitespace() && *byte != 0xEF && *byte != 0xBB && *byte != 0xBF
+        })
+        .unwrap_or(bytes.len());
+    let head = &bytes[start..bytes.len().min(start + 512)];
+    head.starts_with(b"<svg")
+        || ((head.starts_with(b"<?xml") || head.starts_with(b"<!"))
+            && head.windows(4).any(|window| window == b"<svg"))
 }
 
 fn is_drawable(name: &str) -> bool {
@@ -1822,6 +2423,36 @@ fn is_drawable(name: &str) -> bool {
     )
 }
 
+/// The paint a fill item draws with.
+fn item_paint(item: &Item) -> Option<Paint> {
+    match item {
+        Item::Fill(fill) => Some(fill.paint.clone()),
+        _ => None,
+    }
+}
+
+/// An angle (`45`, `45deg`, `0.5turn`, `1rad`, `50grad`) in degrees.
+fn angle_of(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let (number, factor) = if let Some(number) = text.strip_suffix("deg") {
+        (number, 1.0)
+    } else if let Some(number) = text.strip_suffix("grad") {
+        (number, 0.9)
+    } else if let Some(number) = text.strip_suffix("rad") {
+        (number, 180.0 / std::f64::consts::PI)
+    } else if let Some(number) = text.strip_suffix("turn") {
+        (number, 360.0)
+    } else {
+        (text, 1.0)
+    };
+    number
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .map(|value| value * factor)
+}
+
 /// Multiplies a paint's alpha by `opacity`.
 fn fade(paint: &mut Paint, opacity: f32) {
     match paint {
@@ -1831,12 +2462,13 @@ fn fade(paint: &mut Paint, opacity: f32) {
             }
         }
         Paint::Gradient(gradient) => {
-            for entry in gradient.table.iter_mut() {
+            for entry in Rc::make_mut(&mut gradient.table).iter_mut() {
                 for channel in entry.iter_mut() {
                     *channel *= opacity;
                 }
             }
         }
+        Paint::Pattern(pattern) => pattern.opacity *= opacity,
     }
 }
 
@@ -1844,7 +2476,7 @@ fn fade(paint: &mut Paint, opacity: f32) {
 pub fn clip_bounds(clip: &Clip) -> Rect {
     let mut bounds = Rect::EMPTY;
     for shape in &clip.shapes {
-        let mut shape_bounds = edges_rect(&shape.edges);
+        let mut shape_bounds = shape.shape.bounds;
         if let Some(own) = &shape.clip {
             shape_bounds = shape_bounds.intersect(&clip_bounds(own));
         }

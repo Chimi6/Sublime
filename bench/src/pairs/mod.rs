@@ -28,6 +28,7 @@ pub mod jpeg_png;
 pub mod png_bmp;
 pub mod ppm_png;
 pub mod qoi_png;
+pub mod svg_png;
 pub mod webp_png;
 pub mod text_markdown;
 pub mod tga_png;
@@ -67,6 +68,7 @@ pub const NAMES: &[&str] = &[
     "png-bmp",
     "webp-png",
     "qoi-png",
+    "svg-png",
     "ppm-png",
     "tga-png",
     "ico-png",
@@ -112,6 +114,7 @@ pub fn run(pair: &str, mode: &str, args: &[String]) -> Result<(), String> {
         "png-bmp" => png_bmp::run(mode, args),
         "webp-png" => webp_png::run(mode, args),
         "qoi-png" => qoi_png::run(mode, args),
+        "svg-png" => svg_png::run(mode, args),
         "ppm-png" => ppm_png::run(mode, args),
         "tga-png" => tga_png::run(mode, args),
         "ico-png" => ico_png::run(mode, args),

@@ -25,7 +25,7 @@ pub enum Spread {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Shape {
+pub enum Ramp {
     /// From `start` (t = 0) to `end` (t = 1).
     Linear { start: Point, end: Point },
     /// Circles from the focal point (t = 0) to the outer circle (t = 1).
@@ -40,15 +40,58 @@ pub enum Shape {
 pub struct Gradient {
     /// From device pixels to the gradient's own space.
     pub inverse: Transform,
-    pub shape: Shape,
+    pub shape: Ramp,
     pub spread: Spread,
-    pub table: Box<[Rgba; 256]>,
+    /// The ramp's colours, shared by every element the gradient paints.
+    pub table: std::rc::Rc<[Rgba; 256]>,
 }
 
 #[derive(Debug, Clone)]
 pub enum Paint {
     Solid(Rgba),
     Gradient(Gradient),
+    Pattern(Pattern),
+}
+
+/// A pattern's tile, drawn once at device resolution and repeated.
+#[derive(Debug, Clone)]
+pub struct Pattern {
+    /// Premultiplied RGBA, `width` by `height`.
+    pub pixels: std::rc::Rc<Vec<f32>>,
+    pub width: usize,
+    pub height: usize,
+    /// From device pixels to the tile's pixels.
+    pub inverse: Transform,
+    pub opacity: f32,
+}
+
+impl Pattern {
+    /// The colour at the centre of device pixel `(x, y)`: bilinear
+    /// between tile pixels, wrapping at the tile's edges.
+    pub fn at(&self, x: f32, y: f32) -> Rgba {
+        let point = self.inverse.apply(Point::new(f64::from(x), f64::from(y)));
+        let (width, height) = (self.width as f64, self.height as f64);
+        let u = (point.x - 0.5).rem_euclid(width);
+        let v = (point.y - 0.5).rem_euclid(height);
+        let x0 = (u.floor() as usize).min(self.width - 1);
+        let y0 = (v.floor() as usize).min(self.height - 1);
+        let x1 = (x0 + 1) % self.width;
+        let y1 = (y0 + 1) % self.height;
+        let fx = (u - u.floor()) as f32;
+        let fy = (v - v.floor()) as f32;
+        let texel = |x: usize, y: usize| -> &[f32] {
+            let at = (y * self.width + x) * 4;
+            &self.pixels[at..at + 4]
+        };
+        let (a, b, c, d) = (texel(x0, y0), texel(x1, y0), texel(x0, y1), texel(x1, y1));
+        let mut out = [0.0f32; 4];
+        for channel in 0..4 {
+            let top = a[channel] + (b[channel] - a[channel]) * fx;
+            let bottom = c[channel] + (d[channel] - c[channel]) * fx;
+            out[channel] = (top + (bottom - top) * fy) * self.opacity;
+        }
+        out
+    }
 }
 
 /// A stop: where (0 to 1) and its colour with its opacity applied.
@@ -61,20 +104,25 @@ pub struct Stop {
 impl Gradient {
     pub fn new(
         inverse: Transform,
-        shape: Shape,
+        shape: Ramp,
         spread: Spread,
         stops: &[Stop],
         opacity: f32,
     ) -> Gradient {
-        let mut table = Box::new([[0.0f32; 4]; 256]);
-        for (index, entry) in table.iter_mut().enumerate() {
-            let t = index as f32 / 255.0;
-            *entry = premultiply(color_at(stops, t), opacity);
-        }
+        Gradient::with_table(inverse, shape, spread, ramp_table(stops, opacity))
+    }
+
+    /// A gradient whose colour table is already made.
+    pub fn with_table(
+        inverse: Transform,
+        shape: Ramp,
+        spread: Spread,
+        table: std::rc::Rc<[Rgba; 256]>,
+    ) -> Gradient {
         let shape = match shape {
             // A focal point on or outside the circle is moved just inside
             // it, as the specification asks.
-            Shape::Radial {
+            Ramp::Radial {
                 center,
                 radius,
                 focal,
@@ -87,7 +135,7 @@ impl Gradient {
                 } else {
                     focal
                 };
-                Shape::Radial {
+                Ramp::Radial {
                     center,
                     radius,
                     focal,
@@ -107,7 +155,7 @@ impl Gradient {
     pub fn at(&self, x: f32, y: f32) -> Rgba {
         let point = self.inverse.apply(Point::new(f64::from(x), f64::from(y)));
         let t = match self.shape {
-            Shape::Linear { start, end } => {
+            Ramp::Linear { start, end } => {
                 let direction = end.minus(start);
                 let length = direction.dot(direction);
                 if length <= 0.0 {
@@ -116,7 +164,7 @@ impl Gradient {
                     point.minus(start).dot(direction) / length
                 }
             }
-            Shape::Radial {
+            Ramp::Radial {
                 center,
                 radius,
                 focal,
@@ -137,6 +185,16 @@ impl Gradient {
         };
         self.table[index.min(255)]
     }
+}
+
+/// The colours of `stops` at 256 steps, premultiplied, at `opacity`.
+pub fn ramp_table(stops: &[Stop], opacity: f32) -> std::rc::Rc<[Rgba; 256]> {
+    let mut table = [[0.0f32; 4]; 256];
+    for (index, entry) in table.iter_mut().enumerate() {
+        let t = index as f32 / 255.0;
+        *entry = premultiply(color_at(stops, t), opacity);
+    }
+    std::rc::Rc::new(table)
 }
 
 /// The t whose circle (centred on the line from the focal point to the
@@ -206,7 +264,7 @@ mod tests {
     fn a_linear_gradient_runs_from_start_to_end() {
         let gradient = Gradient::new(
             Transform::IDENTITY,
-            Shape::Linear {
+            Ramp::Linear {
                 start: Point::new(0.0, 0.0),
                 end: Point::new(100.0, 0.0),
             },
@@ -224,7 +282,7 @@ mod tests {
         let make = |spread| {
             Gradient::new(
                 Transform::IDENTITY,
-                Shape::Linear {
+                Ramp::Linear {
                     start: Point::new(0.0, 0.0),
                     end: Point::new(10.0, 0.0),
                 },
@@ -241,7 +299,7 @@ mod tests {
     fn a_centred_radial_gradient_is_the_distance() {
         let gradient = Gradient::new(
             Transform::IDENTITY,
-            Shape::Radial {
+            Ramp::Radial {
                 center: Point::new(50.0, 50.0),
                 radius: 50.0,
                 focal: Point::new(50.0, 50.0),
@@ -255,7 +313,7 @@ mod tests {
         // Off-centre focal point: t is 0 there and 1 on the circle.
         let focal = Gradient::new(
             Transform::IDENTITY,
-            Shape::Radial {
+            Ramp::Radial {
                 center: Point::new(50.0, 50.0),
                 radius: 50.0,
                 focal: Point::new(30.0, 50.0),

@@ -29,6 +29,7 @@ lopdf = "0.34"
 printpdf = { version = "0.8", default-features = false }
 pdf-extract = "0.9"
 n64romconvert = "=1.1.0"
+resvg = { version = "=0.49.0", default-features = false, features = ["raster-images"] }
 
 [profile.release]
 lto = "fat"

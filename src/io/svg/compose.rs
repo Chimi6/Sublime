@@ -3,14 +3,30 @@
 //! rasterized again for each band it touches. Colours are premultiplied
 //! floats while drawing and straight eight-bit RGBA when written.
 
+use super::blend::blend;
 use super::paint::{Paint, Rgba};
-use super::raster::{FillRule, Rasterizer, Region};
+use super::raster::{Edges, FillRule, Rasterizer, Region};
 use super::scene::{Clip, Group, Item, Mask, Picture, Scene};
+use super::shape::Shape;
 use crate::image::ColorType;
 use crate::io::png::RowSink;
 
 /// About how many floats a band holds (four a pixel): 4 MB of them.
 const BAND_FLOATS: usize = 1 << 20;
+
+/// Draws `items` into a transparent premultiplied buffer `width` by
+/// `height` (a pattern's tile).
+pub fn render_items(items: &[Item], width: usize, height: usize) -> Vec<f32> {
+    let frame = Region {
+        left: 0,
+        top: 0,
+        width,
+        height,
+    };
+    let mut pixels = vec![0.0f32; width * height * 4];
+    Composer::default().draw(items, &mut pixels, frame, frame);
+    pixels
+}
 
 pub fn render(scene: &Scene, sink: &mut dyn RowSink) -> std::io::Result<()> {
     let width = scene.width as usize;
@@ -62,17 +78,25 @@ fn unpremultiply(pixel: &[f32]) -> [u8; 4] {
 #[derive(Default)]
 struct Composer {
     rasterizer: Rasterizer,
+    /// The edges of the shape being drawn, rebuilt for each.
+    edges: Edges,
     /// Spare buffers for coverage and layers, reused across items.
     spare_coverage: Vec<Vec<f32>>,
     spare_layers: Vec<Vec<f32>>,
 }
 
 impl Composer {
+    /// The coverage of `shape` over `region`, its edges built for it.
+    fn cover(&mut self, shape: &Shape, rule: FillRule, region: Region, coverage: &mut Vec<f32>) {
+        shape.edges_into(&mut self.edges);
+        self.rasterizer.fill(&self.edges, rule, region, coverage);
+    }
+
     fn coverage_buffer(&mut self) -> Vec<f32> {
         self.spare_coverage.pop().unwrap_or_default()
     }
 
-    /// A transparent layer the size of `frame`.
+    /// A transparent layer the size of `frame`, from the spares.
     fn layer(&mut self, frame: Region) -> Vec<f32> {
         let mut layer = self.spare_layers.pop().unwrap_or_default();
         layer.clear();
@@ -97,15 +121,13 @@ impl Composer {
             match item {
                 Item::Fill(fill) => {
                     let mut coverage = self.coverage_buffer();
-                    self.rasterizer
-                        .fill(&fill.edges, fill.rule, region, &mut coverage);
+                    self.cover(&fill.shape, fill.rule, region, &mut coverage);
                     paint_region(&fill.paint, &coverage, target, frame, region);
                     self.spare_coverage.push(coverage);
                 }
                 Item::Picture(picture) => {
                     let mut coverage = self.coverage_buffer();
-                    self.rasterizer
-                        .fill(&picture.area, FillRule::NonZero, region, &mut coverage);
+                    self.cover(&picture.area, FillRule::NonZero, region, &mut coverage);
                     draw_picture(picture, &coverage, target, frame, region);
                     self.spare_coverage.push(coverage);
                 }
@@ -115,8 +137,9 @@ impl Composer {
     }
 
     fn group(&mut self, group: &Group, target: &mut [f32], frame: Region, region: Region) {
-        let mut layer = self.layer(frame);
-        self.draw(&group.items, &mut layer, frame, region);
+        // The layer covers only the group's part of the band.
+        let mut layer = self.layer(region);
+        self.draw(&group.items, &mut layer, region, region);
         // What lets the layer through, pixel by pixel over the region.
         let mut factor = self.coverage_buffer();
         factor.clear();
@@ -131,7 +154,7 @@ impl Composer {
         }
         if let Some(mask) = &group.mask {
             let mut coverage = self.coverage_buffer();
-            self.mask_coverage(mask, frame, region, &mut coverage);
+            self.mask_coverage(mask, region, &mut coverage);
             for (value, cover) in factor.iter_mut().zip(&coverage) {
                 *value *= cover;
             }
@@ -140,7 +163,7 @@ impl Composer {
         for row in 0..region.height {
             let y = region.top + row as i32 - frame.top;
             let start = (y as usize * frame.width + (region.left - frame.left) as usize) * 4;
-            let source = &layer[start..start + region.width * 4];
+            let source = &layer[row * region.width * 4..(row + 1) * region.width * 4];
             let destination = &mut target[start..start + region.width * 4];
             let factors = &factor[row * region.width..(row + 1) * region.width];
             for ((src, dst), amount) in source
@@ -151,10 +174,13 @@ impl Composer {
                 if *amount <= 0.0 || src[3] <= 0.0 {
                     continue;
                 }
-                let keep = 1.0 - src[3] * amount;
-                for channel in 0..4 {
-                    dst[channel] = src[channel] * amount + dst[channel] * keep;
-                }
+                let scaled = [
+                    src[0] * amount,
+                    src[1] * amount,
+                    src[2] * amount,
+                    src[3] * amount,
+                ];
+                blend(group.blend, scaled, dst);
             }
         }
         self.spare_coverage.push(factor);
@@ -167,8 +193,7 @@ impl Composer {
         out.resize(region.width * region.height, 0.0);
         let mut shape = self.coverage_buffer();
         for clip_shape in &clip.shapes {
-            self.rasterizer
-                .fill(&clip_shape.edges, clip_shape.rule, region, &mut shape);
+            self.cover(&clip_shape.shape, clip_shape.rule, region, &mut shape);
             if let Some(own) = &clip_shape.clip {
                 let mut own_coverage = self.coverage_buffer();
                 self.clip_coverage(own, region, &mut own_coverage);
@@ -194,18 +219,15 @@ impl Composer {
 
     /// A mask's value over `region`: its content's luminance (or alpha)
     /// within its region, cut by its own mask.
-    fn mask_coverage(&mut self, mask: &Mask, frame: Region, region: Region, out: &mut Vec<f32>) {
-        let mut layer = self.layer(frame);
-        self.draw(&mask.items, &mut layer, frame, region);
+    fn mask_coverage(&mut self, mask: &Mask, region: Region, out: &mut Vec<f32>) {
+        let mut layer = self.layer(region);
+        self.draw(&mask.items, &mut layer, region, region);
         let mut inside = self.coverage_buffer();
-        self.rasterizer
-            .fill(&mask.region, FillRule::NonZero, region, &mut inside);
+        self.cover(&mask.region, FillRule::NonZero, region, &mut inside);
         out.clear();
         out.resize(region.width * region.height, 0.0);
         for row in 0..region.height {
-            let y = region.top + row as i32 - frame.top;
-            let start = (y as usize * frame.width + (region.left - frame.left) as usize) * 4;
-            let pixels = &layer[start..start + region.width * 4];
+            let pixels = &layer[row * region.width * 4..(row + 1) * region.width * 4];
             for (column, pixel) in pixels.chunks_exact(4).enumerate() {
                 // Premultiplied, so the luminance is already times alpha.
                 let value = if mask.luminance {
@@ -221,7 +243,7 @@ impl Composer {
         self.spare_layers.push(layer);
         if let Some(outer) = &mask.mask {
             let mut coverage = self.coverage_buffer();
-            self.mask_coverage(outer, frame, region, &mut coverage);
+            self.mask_coverage(outer, region, &mut coverage);
             for (value, cover) in out.iter_mut().zip(&coverage) {
                 *value *= cover;
             }
@@ -248,7 +270,7 @@ fn paint_region(
             Paint::Solid(color) => {
                 for (dst, cover) in destination.chunks_exact_mut(4).zip(covers) {
                     if *cover > 0.0 {
-                        blend(dst, color, *cover);
+                        paint_over(dst, color, *cover);
                     }
                 }
             }
@@ -260,7 +282,19 @@ fn paint_region(
                     if *cover > 0.0 {
                         let x = (region.left + column as i32) as f32 + 0.5;
                         let color = gradient.at(x, center_y);
-                        blend(dst, &color, *cover);
+                        paint_over(dst, &color, *cover);
+                    }
+                }
+            }
+            Paint::Pattern(pattern) => {
+                let center_y = y as f32 + 0.5;
+                for (column, (dst, cover)) in
+                    destination.chunks_exact_mut(4).zip(covers).enumerate()
+                {
+                    if *cover > 0.0 {
+                        let x = (region.left + column as i32) as f32 + 0.5;
+                        let color = pattern.at(x, center_y);
+                        paint_over(dst, &color, *cover);
                     }
                 }
             }
@@ -269,7 +303,7 @@ fn paint_region(
 }
 
 #[inline]
-fn blend(dst: &mut [f32], color: &Rgba, cover: f32) {
+fn paint_over(dst: &mut [f32], color: &Rgba, cover: f32) {
     let alpha = color[3] * cover;
     let keep = 1.0 - alpha;
     dst[0] = color[0] * cover + dst[0] * keep;
@@ -314,18 +348,32 @@ fn draw_picture(
                 .inverse
                 .apply(super::geom::Point::new(x, f64::from(y) + 0.5));
             let color = if picture.smooth {
-                // Bilinear, between the four nearest texel centres.
-                let u = (point.x - 0.5).clamp(0.0, (width - 1) as f64);
-                let v = (point.y - 0.5).clamp(0.0, (height - 1) as f64);
-                let (x0, y0) = (u.floor() as usize, v.floor() as usize);
-                let (x1, y1) = ((x0 + 1).min(width - 1), (y0 + 1).min(height - 1));
-                let (fx, fy) = ((u - x0 as f64) as f32, (v - y0 as f64) as f32);
-                let (a, b, c, d) = (texel(x0, y0), texel(x1, y0), texel(x0, y1), texel(x1, y1));
+                // Bicubic over the sixteen nearest texel centres (the
+                // Mitchell-Netravali filter, B = C = 1/3, as resvg uses).
+                let u = point.x - 0.5;
+                let v = point.y - 0.5;
+                let (x0, y0) = (u.floor(), v.floor());
+                let weights_x = mitchell_weights((u - x0) as f32);
+                let weights_y = mitchell_weights((v - y0) as f32);
+                let clamp = |value: f64, limit: usize| -> usize {
+                    value.clamp(0.0, (limit - 1) as f64) as usize
+                };
                 let mut mixed = [0.0f32; 4];
-                for channel in 0..4 {
-                    let top = a[channel] + (b[channel] - a[channel]) * fx;
-                    let bottom = c[channel] + (d[channel] - c[channel]) * fx;
-                    mixed[channel] = top + (bottom - top) * fy;
+                for (row, weight_y) in weights_y.iter().enumerate() {
+                    let ty = clamp(y0 + row as f64 - 1.0, height);
+                    for (column, weight_x) in weights_x.iter().enumerate() {
+                        let tx = clamp(x0 + column as f64 - 1.0, width);
+                        let sample = texel(tx, ty);
+                        let weight = weight_x * weight_y;
+                        for channel in 0..4 {
+                            mixed[channel] += sample[channel] * weight;
+                        }
+                    }
+                }
+                // The filter rings a little: keep a valid premultiplied colour.
+                mixed[3] = mixed[3].clamp(0.0, 1.0);
+                for channel in 0..3 {
+                    mixed[channel] = mixed[channel].clamp(0.0, mixed[3]);
                 }
                 mixed
             } else {
@@ -333,7 +381,28 @@ fn draw_picture(
                 let v = (point.y.floor().max(0.0) as usize).min(height - 1);
                 texel(u, v)
             };
-            blend(dst, &color, cover * picture.opacity);
+            paint_over(dst, &color, cover * picture.opacity);
         }
     }
+}
+
+/// The Mitchell-Netravali weights (B = C = 1/3) of the four texels at
+/// offsets -1, 0, 1, 2 from a sample `fraction` past the second.
+fn mitchell_weights(fraction: f32) -> [f32; 4] {
+    let kernel = |distance: f32| -> f32 {
+        let x = distance.abs();
+        if x < 1.0 {
+            (7.0 * x * x * x - 12.0 * x * x + 16.0 / 3.0) / 6.0
+        } else if x < 2.0 {
+            (-7.0 / 3.0 * x * x * x + 12.0 * x * x - 20.0 * x + 32.0 / 3.0) / 6.0
+        } else {
+            0.0
+        }
+    };
+    [
+        kernel(fraction + 1.0),
+        kernel(fraction),
+        kernel(1.0 - fraction),
+        kernel(2.0 - fraction),
+    ]
 }

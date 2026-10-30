@@ -1,10 +1,12 @@
-//! Strokes as polygons. Each segment becomes a quadrilateral, each join
-//! and cap its own piece (a circle for round ones, a triangle or a
-//! four-sided miter for the others), every piece wound the same way, so
-//! that filling them all with the nonzero rule draws their union: the
-//! stroke's outline without computing one.
+//! Strokes as outlines. Each run of a path becomes one polygon: its left
+//! offset forward with the joins on the outside of each turn, the end
+//! cap, its right offset backward, and the start cap (a closed run is two
+//! loops, one each side). On the inside of a turn the outline passes
+//! through the vertex itself (Skia's inner join), which keeps every part
+//! of the stroke at a positive winding, so the nonzero rule fills the
+//! stroke whole, overlaps included, without computing a union.
 
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 use super::geom::{Point, Polyline};
 
@@ -33,8 +35,9 @@ pub struct StrokeStyle {
     pub dash_offset: f64,
 }
 
-/// The stroke of `lines` as polygons; `tolerance` is how far a circle's
-/// sides may stray from the true circle, in the lines' units.
+/// The stroke of `lines` as polygons to fill with the nonzero rule;
+/// `tolerance` is how far a round join or cap may stray from the true
+/// arc, in the lines' units.
 pub fn stroke(lines: &[Polyline], style: &StrokeStyle, tolerance: f64) -> Vec<Vec<Point>> {
     let mut polygons = Vec::new();
     if style.width.is_nan() || style.width <= 0.0 || !style.width.is_finite() {
@@ -53,14 +56,10 @@ pub fn stroke(lines: &[Polyline], style: &StrokeStyle, tolerance: f64) -> Vec<Ve
             stroke_polyline(piece, style, half, tolerance, &mut polygons);
         }
     }
-    for polygon in &mut polygons {
-        if signed_area(polygon) < 0.0 {
-            polygon.reverse();
-        }
-    }
     polygons
 }
 
+/// The outline of one run, its repeated points dropped.
 fn stroke_polyline(
     line: &Polyline,
     style: &StrokeStyle,
@@ -104,157 +103,173 @@ fn stroke_polyline(
         }
         return;
     }
-    let closed = line.closed && points.len() > 2;
-    let count = points.len();
-    let segment_count = if closed { count } else { count - 1 };
-    let direction = |index: usize| -> Point {
-        let from = points[index];
-        let to = points[(index + 1) % count];
-        let delta = to.minus(from);
-        delta.scale(1.0 / delta.length())
+    let outline = Outline {
+        style,
+        half,
+        tolerance,
     };
-    for index in 0..segment_count {
-        let from = points[index];
-        let to = points[(index + 1) % count];
-        let unit = direction(index);
-        let normal = Point::new(-unit.y, unit.x).scale(half);
-        polygons.push(vec![
-            from.plus(normal),
-            to.plus(normal),
-            to.minus(normal),
-            from.minus(normal),
-        ]);
+    if line.closed && points.len() > 2 {
+        // Two loops: the left side forward, the right side backward (the
+        // left side of the run reversed).
+        let mut left = Vec::with_capacity(points.len() * 2);
+        outline.side(&points, &smooth, true, &mut left);
+        polygons.push(left);
+        points.reverse();
+        smooth.reverse();
+        let mut right = Vec::with_capacity(points.len() * 2);
+        outline.side(&points, &smooth, true, &mut right);
+        polygons.push(right);
+        return;
     }
-    // Joins: at every inner point, and at the first point of a closed line.
-    let first_join = if closed { 0 } else { 1 };
-    let last_join = if closed { count } else { count - 1 };
-    for index in first_join..last_join {
-        let incoming = direction((index + segment_count - 1) % segment_count);
-        let outgoing = direction(index % segment_count);
-        let at = index % count;
-        if smooth[at] {
-            smooth_join(points[at], incoming, outgoing, half, polygons);
-        } else {
-            join(
-                points[at], incoming, outgoing, style, half, tolerance, polygons,
-            );
-        }
-    }
-    if !closed {
-        let start_direction = direction(0);
-        let end_direction = direction(segment_count - 1);
-        cap(
-            points[0],
-            start_direction.scale(-1.0),
-            style.cap,
-            half,
-            tolerance,
-            polygons,
-        );
-        cap(
-            points[count - 1],
-            end_direction,
-            style.cap,
-            half,
-            tolerance,
-            polygons,
-        );
-    }
+    let count = points.len();
+    let mut polygon = Vec::with_capacity(count * 2 + 8);
+    outline.side(&points, &smooth, false, &mut polygon);
+    let end_direction = unit(points[count - 2], points[count - 1]);
+    outline.cap(points[count - 1], end_direction, &mut polygon);
+    points.reverse();
+    smooth.reverse();
+    outline.side(&points, &smooth, false, &mut polygon);
+    let start_direction = unit(points[count - 2], points[count - 1]);
+    outline.cap(points[count - 1], start_direction, &mut polygon);
+    polygons.push(polygon);
 }
 
-fn join(
-    point: Point,
-    incoming: Point,
-    outgoing: Point,
-    style: &StrokeStyle,
+fn unit(from: Point, to: Point) -> Point {
+    let delta = to.minus(from);
+    delta.scale(1.0 / delta.length())
+}
+
+/// The left normal of a direction, `half` long.
+fn left(direction: Point, half: f64) -> Point {
+    Point::new(-direction.y, direction.x).scale(half)
+}
+
+struct Outline<'a> {
+    style: &'a StrokeStyle,
     half: f64,
     tolerance: f64,
-    polygons: &mut Vec<Vec<Point>>,
-) {
-    let cross = incoming.cross(outgoing);
-    let dot = incoming.dot(outgoing);
-    if cross.abs() < 1e-9 && dot > 0.0 {
-        return;
+}
+
+impl Outline<'_> {
+    /// The left side of `points` in order, with the joins at the inner
+    /// points (and, for a closed loop, at every point).
+    fn side(&self, points: &[Point], smooth: &[bool], closed: bool, out: &mut Vec<Point>) {
+        let count = points.len();
+        let direction = |index: usize| unit(points[index], points[(index + 1) % count]);
+        if !closed {
+            out.push(points[0].plus(left(direction(0), self.half)));
+        }
+        let (first, last) = if closed { (0, count) } else { (1, count - 1) };
+        for index in first..last {
+            let incoming = direction((index + count - 1) % count);
+            let outgoing = direction(index % count);
+            self.turn(points[index], incoming, outgoing, smooth[index], out);
+        }
+        if !closed {
+            out.push(points[count - 1].plus(left(direction(count - 2), self.half)));
+        }
     }
-    if style.join == LineJoin::Round {
-        polygons.push(circle(point, half, tolerance));
-        return;
+
+    /// The left side's points where the run turns at `point`.
+    fn turn(
+        &self,
+        point: Point,
+        incoming: Point,
+        outgoing: Point,
+        smooth: bool,
+        out: &mut Vec<Point>,
+    ) {
+        let before = point.plus(left(incoming, self.half));
+        let after = point.plus(left(outgoing, self.half));
+        let cross = incoming.cross(outgoing);
+        let dot = incoming.dot(outgoing);
+        if cross.abs() < 1e-12 && dot > 0.0 {
+            out.push(before);
+            return;
+        }
+        if cross > 0.0 {
+            // A turn to the left side's... other side: the left is inside.
+            // Through the vertex, so the overlap winds positive.
+            out.push(before);
+            out.push(point);
+            out.push(after);
+            return;
+        }
+        // The left side is outside the turn: the join.
+        out.push(before);
+        let join = if smooth {
+            LineJoin::Miter
+        } else {
+            self.style.join
+        };
+        match join {
+            LineJoin::Round => {
+                let start = (before.y - point.y).atan2(before.x - point.x);
+                let mut end = (after.y - point.y).atan2(after.x - point.x);
+                // Round the outside of the turn: the short way, clockwise
+                // in angle as the outside of a turn to the right is.
+                while end > start {
+                    end -= TAU;
+                }
+                while end < start - TAU {
+                    end += TAU;
+                }
+                arc(point, self.half, start, end, self.tolerance, out);
+            }
+            LineJoin::Miter => {
+                let sum = before.minus(point).plus(after.minus(point));
+                let sum_length = sum.length();
+                let limit = if smooth { 4.0 } else { self.style.miter_limit };
+                if sum_length > 1e-12 && 2.0 * self.half / sum_length <= limit {
+                    out.push(
+                        point.plus(
+                            sum.scale(2.0 * self.half * self.half / (sum_length * sum_length)),
+                        ),
+                    );
+                }
+            }
+            LineJoin::Bevel => {}
+        }
+        out.push(after);
     }
-    // The outer side is away from the turn.
-    let side = if cross > 0.0 { -1.0 } else { 1.0 };
-    let normal_in = Point::new(-incoming.y, incoming.x).scale(half * side);
-    let normal_out = Point::new(-outgoing.y, outgoing.x).scale(half * side);
-    let outer_in = point.plus(normal_in);
-    let outer_out = point.plus(normal_out);
-    if style.join == LineJoin::Miter {
-        let sum = normal_in.plus(normal_out);
-        let sum_length = sum.length();
-        if sum_length > 1e-12 {
-            // The miter's length over the stroke width is 1 / sin(angle / 2).
-            let ratio = 2.0 * half / sum_length;
-            if ratio <= style.miter_limit {
-                let tip = point.plus(sum.scale(2.0 * half * half / (sum_length * sum_length)));
-                polygons.push(vec![point, outer_in, tip, outer_out]);
-                return;
+
+    /// The cap at the end `point` of a run heading `direction`, from the
+    /// left side round to the right.
+    fn cap(&self, point: Point, direction: Point, out: &mut Vec<Point>) {
+        let side = left(direction, self.half);
+        match self.style.cap {
+            LineCap::Butt => {}
+            LineCap::Square => {
+                let ahead = direction.scale(self.half);
+                out.push(point.plus(side).plus(ahead));
+                out.push(point.minus(side).plus(ahead));
+            }
+            LineCap::Round => {
+                let start = side.y.atan2(side.x);
+                arc(point, self.half, start, start - PI, self.tolerance, out);
             }
         }
     }
-    if cross.abs() > 1e-12 {
-        polygons.push(vec![point, outer_in, outer_out]);
-    }
 }
 
-/// Where a curve was cut into lines the stroke follows the curve: the
-/// outer side gets the small miter that closes the gap, whatever the
-/// join style (round joins there would only cost circles), and a cusp's
-/// sharp turn a bevel.
-fn smooth_join(
-    point: Point,
-    incoming: Point,
-    outgoing: Point,
-    half: f64,
-    polygons: &mut Vec<Vec<Point>>,
-) {
-    let cross = incoming.cross(outgoing);
-    if cross.abs() < 1e-12 {
-        return;
-    }
-    let side = if cross > 0.0 { -1.0 } else { 1.0 };
-    let normal_in = Point::new(-incoming.y, incoming.x).scale(half * side);
-    let normal_out = Point::new(-outgoing.y, outgoing.x).scale(half * side);
-    let sum = normal_in.plus(normal_out);
-    let sum_length = sum.length();
-    let outer_in = point.plus(normal_in);
-    let outer_out = point.plus(normal_out);
-    if sum_length > 1e-12 && 2.0 * half / sum_length <= 4.0 {
-        let tip = point.plus(sum.scale(2.0 * half * half / (sum_length * sum_length)));
-        polygons.push(vec![point, outer_in, tip, outer_out]);
+/// The points strictly between the angles `start` and `end` on a circle,
+/// close enough that no chord strays more than `tolerance` from it.
+fn arc(center: Point, radius: f64, start: f64, end: f64, tolerance: f64, out: &mut Vec<Point>) {
+    let ratio = (1.0 - tolerance / radius).clamp(-1.0, 1.0);
+    let step = 2.0 * ratio.acos();
+    let sweep = end - start;
+    let pieces = if step > 0.0 {
+        (sweep.abs() / step).ceil().clamp(1.0, 720.0)
     } else {
-        polygons.push(vec![point, outer_in, outer_out]);
-    }
-}
-
-fn cap(
-    point: Point,
-    outward: Point,
-    cap: LineCap,
-    half: f64,
-    tolerance: f64,
-    polygons: &mut Vec<Vec<Point>>,
-) {
-    match cap {
-        LineCap::Butt => {}
-        LineCap::Round => polygons.push(circle(point, half, tolerance)),
-        LineCap::Square => {
-            let normal = Point::new(-outward.y, outward.x).scale(half);
-            let ahead = outward.scale(half);
-            polygons.push(vec![
-                point.plus(normal),
-                point.plus(normal).plus(ahead),
-                point.minus(normal).plus(ahead),
-                point.minus(normal),
-            ]);
-        }
+        4.0
+    };
+    let count = pieces as usize;
+    for index in 1..count {
+        let angle = start + sweep * index as f64 / pieces;
+        out.push(Point::new(
+            center.x + radius * angle.cos(),
+            center.y + radius * angle.sin(),
+        ));
     }
 }
 
@@ -279,6 +294,7 @@ pub fn circle(center: Point, radius: f64, tolerance: f64) -> Vec<Point> {
         .collect()
 }
 
+#[cfg(test)]
 fn signed_area(polygon: &[Point]) -> f64 {
     let mut area = 0.0;
     for (index, point) in polygon.iter().enumerate() {
@@ -376,6 +392,7 @@ pub fn dash(line: &Polyline, pattern: &[f64], offset: f64, out: &mut Vec<Polylin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::svg::raster::{Edges, FillRule, Rasterizer, Region};
 
     fn style(width: f64, cap: LineCap, join: LineJoin) -> StrokeStyle {
         StrokeStyle {
@@ -396,43 +413,119 @@ mod tests {
         }
     }
 
+    /// The area the stroke covers, filled as drawn.
+    fn covered(polygons: &[Vec<Point>]) -> f32 {
+        let edges = Edges::from_polygons(polygons);
+        let region = Region {
+            left: -20,
+            top: -20,
+            width: 60,
+            height: 60,
+        };
+        let mut coverage = Vec::new();
+        Rasterizer::default().fill(&edges, FillRule::NonZero, region, &mut coverage);
+        coverage.iter().sum()
+    }
+
     #[test]
-    fn a_butt_line_is_one_rectangle() {
+    fn a_butt_line_is_its_rectangle() {
         let polygons = stroke(
             &[line(&[(0.0, 0.0), (10.0, 0.0)], false)],
             &style(2.0, LineCap::Butt, LineJoin::Miter),
             0.1,
         );
         assert_eq!(polygons.len(), 1);
-        let area = signed_area(&polygons[0]);
-        assert!((area - 20.0).abs() < 1e-9);
+        assert!((covered(&polygons) - 20.0).abs() < 1e-3);
     }
 
     #[test]
-    fn a_right_angle_miter_fills_the_corner() {
+    fn a_right_angle_miter_covers_both_arms_and_the_corner() {
+        // Two 10 by 2 arms overlapping in a unit square, and the miter's
+        // unit square outside the corner.
         let polygons = stroke(
             &[line(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)], false)],
             &style(2.0, LineCap::Butt, LineJoin::Miter),
             0.1,
         );
-        // Two segments and one miter, whose tip is the outer corner.
-        assert_eq!(polygons.len(), 3);
-        let miter = &polygons[2];
         assert!(
-            miter
-                .iter()
-                .any(|point| (point.x - 11.0).abs() < 1e-9 && (point.y + 1.0).abs() < 1e-9)
+            (covered(&polygons) - 40.0).abs() < 1e-3,
+            "{}",
+            covered(&polygons)
+        );
+        let bevel = stroke(
+            &[line(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)], false)],
+            &style(2.0, LineCap::Butt, LineJoin::Bevel),
+            0.1,
+        );
+        assert!((covered(&bevel) - 39.5).abs() < 1e-3, "{}", covered(&bevel));
+    }
+
+    #[test]
+    fn turning_either_way_covers_the_same() {
+        let right = stroke(
+            &[line(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)], false)],
+            &style(2.0, LineCap::Square, LineJoin::Round),
+            0.01,
+        );
+        let left = stroke(
+            &[line(&[(0.0, 10.0), (10.0, 10.0), (10.0, 0.0)], false)],
+            &style(2.0, LineCap::Square, LineJoin::Round),
+            0.01,
+        );
+        // Two arms with square caps, a round outer corner.
+        let expected = 20.0 + 20.0 - 1.0 + std::f32::consts::PI / 4.0 + 2.0 + 2.0;
+        assert!(
+            (covered(&right) - expected).abs() < 0.01,
+            "{}",
+            covered(&right)
+        );
+        assert!(
+            (covered(&left) - expected).abs() < 0.01,
+            "{}",
+            covered(&left)
         );
     }
 
     #[test]
-    fn a_sharp_miter_past_the_limit_is_a_bevel() {
+    fn a_closed_square_is_a_ring() {
         let polygons = stroke(
-            &[line(&[(0.0, 0.0), (10.0, 0.0), (0.0, 1.0)], false)],
+            &[line(
+                &[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)],
+                true,
+            )],
             &style(2.0, LineCap::Butt, LineJoin::Miter),
             0.1,
         );
-        assert_eq!(polygons[2].len(), 3);
+        assert_eq!(polygons.len(), 2);
+        // 12 by 12 outside less 8 by 8 inside.
+        assert!(
+            (covered(&polygons) - 80.0).abs() < 1e-3,
+            "{}",
+            covered(&polygons)
+        );
+    }
+
+    #[test]
+    fn a_self_crossing_stroke_has_no_hole() {
+        // A Z folded back over itself: where the arms cross, still covered.
+        let polygons = stroke(
+            &[line(
+                &[(0.0, 0.0), (10.0, 10.0), (10.0, 0.0), (0.0, 10.0)],
+                false,
+            )],
+            &style(2.0, LineCap::Butt, LineJoin::Miter),
+            0.1,
+        );
+        let edges = Edges::from_polygons(&polygons);
+        let region = Region {
+            left: 4,
+            top: 4,
+            width: 2,
+            height: 2,
+        };
+        let mut coverage = Vec::new();
+        Rasterizer::default().fill(&edges, FillRule::NonZero, region, &mut coverage);
+        assert!(coverage.iter().all(|value| *value > 0.99), "{coverage:?}");
     }
 
     #[test]
@@ -466,7 +559,7 @@ mod tests {
             0.01,
         );
         assert_eq!(polygons.len(), 1);
-        let area = signed_area(&polygons[0]);
+        let area = signed_area(&polygons[0]).abs();
         assert!((area - std::f64::consts::PI * 4.0).abs() < 1e-9);
     }
 }

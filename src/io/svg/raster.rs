@@ -8,7 +8,7 @@
 //! even-odd folds it. Exact for a single edge per pixel; where edges meet
 //! inside one pixel the areas add, as in every area rasterizer.
 
-use super::geom::Point;
+use super::geom::{Point, Rect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FillRule {
@@ -40,56 +40,81 @@ pub struct Edges {
 impl Edges {
     /// Edges from closed polygons (each polygon's last point joins its first).
     pub fn from_polygons(polygons: &[Vec<Point>]) -> Edges {
-        let mut lines = Vec::new();
-        let mut left = f32::INFINITY;
-        let mut top = f32::INFINITY;
-        let mut right = f32::NEG_INFINITY;
-        let mut bottom = f32::NEG_INFINITY;
+        let mut edges = Edges::default();
+        edges.clear();
         for polygon in polygons {
-            if polygon.len() < 2 {
+            edges.add_polygon(polygon.iter().copied());
+        }
+        edges.finish();
+        edges
+    }
+
+    /// Empties the edges for reuse, keeping their memory.
+    pub fn clear(&mut self) {
+        self.lines.clear();
+        self.tops.clear();
+        self.left = f32::INFINITY;
+        self.top = f32::INFINITY;
+        self.right = f32::NEG_INFINITY;
+        self.bottom = f32::NEG_INFINITY;
+    }
+
+    /// Adds a closed polygon: its points in order, the last joining the
+    /// first. Points that are not finite are skipped.
+    pub fn add_polygon(&mut self, points: impl Iterator<Item = Point>) {
+        let mut first: Option<[f32; 2]> = None;
+        let mut previous: Option<[f32; 2]> = None;
+        for point in points {
+            let at = [point.x as f32, point.y as f32];
+            if !(at[0].is_finite() && at[1].is_finite()) {
                 continue;
             }
-            for (index, point) in polygon.iter().enumerate() {
-                let next = polygon[(index + 1) % polygon.len()];
-                let from = [point.x as f32, point.y as f32];
-                let to = [next.x as f32, next.y as f32];
-                if !(from[0].is_finite()
-                    && from[1].is_finite()
-                    && to[0].is_finite()
-                    && to[1].is_finite())
-                {
-                    continue;
-                }
-                left = left.min(from[0]);
-                right = right.max(from[0]);
-                top = top.min(from[1]);
-                bottom = bottom.max(from[1]);
-                if from[1] != to[1] {
-                    lines.push(Line { from, to });
-                }
+            self.left = self.left.min(at[0]);
+            self.right = self.right.max(at[0]);
+            self.top = self.top.min(at[1]);
+            self.bottom = self.bottom.max(at[1]);
+            if let Some(from) = previous
+                && from[1] != at[1]
+            {
+                self.lines.push(Line { from, to: at });
             }
+            first.get_or_insert(at);
+            previous = Some(at);
         }
-        lines.sort_by(|first, second| {
+        if let (Some(from), Some(to)) = (previous, first)
+            && from[1] != to[1]
+        {
+            self.lines.push(Line { from, to });
+        }
+    }
+
+    /// Sorts the lines by their tops, ready to draw.
+    pub fn finish(&mut self) {
+        self.lines.sort_unstable_by(|first, second| {
             let a = first.from[1].min(first.to[1]);
             let b = second.from[1].min(second.to[1]);
             a.total_cmp(&b)
         });
-        let tops = lines
-            .iter()
-            .map(|line| line.from[1].min(line.to[1]))
-            .collect();
-        Edges {
-            lines,
-            tops,
-            left,
-            top,
-            right,
-            bottom,
-        }
+        self.tops.clear();
+        self.tops
+            .extend(self.lines.iter().map(|line| line.from[1].min(line.to[1])));
     }
 
     pub fn is_empty(&self) -> bool {
         self.lines.is_empty()
+    }
+
+    /// The bounds of the points added, empty when none were.
+    pub fn bounds(&self) -> Rect {
+        if self.left > self.right {
+            return Rect::EMPTY;
+        }
+        Rect {
+            left: f64::from(self.left),
+            top: f64::from(self.top),
+            right: f64::from(self.right),
+            bottom: f64::from(self.bottom),
+        }
     }
 }
 
