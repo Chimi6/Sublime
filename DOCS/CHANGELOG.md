@@ -21,6 +21,7 @@ section under a version heading.
 - BMP files with a V4 or V5 header and no bit-fields compression read as the picture (they came out black), and a 16-bit BMP's alpha mask (ARGB4444, ARGB1555) is kept.
 - EUC-KR and GBK text is refused as before instead of being misread as Japanese EUC-JP: legacy text now counts as Japanese only when it carries kana. Japanese written entirely in kanji, with no kana, is refused too (`DOCS/LANGUAGES.md`).
 - ISO-2022-JP is decoded in text, Markdown, HTML, and CSV (it is 7-bit, so it was read as the raw escape codes).
+- PDFs made by Adobe's tools (Acrobat PDFMaker, InDesign, the Adobe PDF Library) read in full. Their one-byte fonts state a two-byte code space in the ToUnicode map, and most of their text was silently dropped (40 to 97% of the words on Adobe's own sample files).
 
 ## [1.1.0] - 2026-10-31
 
