@@ -7,8 +7,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use sublime::converter::{ConvertError, ConvertOptions, Converter, Input};
-use sublime::converters::json_to_yaml::JsonToYaml;
-use sublime::converters::yaml_to_json::YamlToJson;
+use sublime::converters::hub;
 use sublime::event::{CollectingSink, Context, Event};
 
 fn fixture_dir(sub: &str) -> PathBuf {
@@ -68,7 +67,7 @@ fn fixtures(sub: &str, extension: &str) -> Vec<(String, Vec<u8>)> {
 fn every_valid_yaml_reads_to_the_json_beside_it() {
     for (name, yaml) in fixtures("", "yaml") {
         let expected = fs::read(fixture_dir("").join(format!("{name}.json"))).expect("json");
-        let (result, _) = convert(&YamlToJson, &yaml);
+        let (result, _) = convert(&hub::YAML_TO_JSON, &yaml);
         let json = result.unwrap_or_else(|error| panic!("{name}: {error}"));
         assert_eq!(
             String::from_utf8_lossy(&json),
@@ -81,7 +80,7 @@ fn every_valid_yaml_reads_to_the_json_beside_it() {
 #[test]
 fn every_invalid_yaml_is_refused_as_malformed() {
     for (name, yaml) in fixtures("invalid", "yaml") {
-        let (result, _) = convert(&YamlToJson, &yaml);
+        let (result, _) = convert(&hub::YAML_TO_JSON, &yaml);
         match result {
             Err(ConvertError::Malformed { .. }) => {}
             Err(other) => panic!("{name}: expected Malformed, got {other}"),
@@ -95,7 +94,7 @@ fn json_writes_the_yaml_beside_it() {
     for (name, json) in fixtures("from-json", "json") {
         let expected =
             fs::read(fixture_dir("from-json").join(format!("{name}.yaml"))).expect("yaml");
-        let (result, events) = convert(&JsonToYaml, &json);
+        let (result, events) = convert(&hub::JSON_TO_YAML, &json);
         let yaml = result.unwrap_or_else(|error| panic!("{name}: {error}"));
         assert_eq!(
             String::from_utf8_lossy(&yaml),
@@ -121,9 +120,9 @@ fn json_survives_yaml_and_back_byte_for_byte() {
             }),
     );
     for (name, json) in inputs {
-        let (to_yaml, _) = convert(&JsonToYaml, &json);
+        let (to_yaml, _) = convert(&hub::JSON_TO_YAML, &json);
         let yaml = to_yaml.unwrap_or_else(|error| panic!("{name}: json -> yaml: {error}"));
-        let (back, events) = convert(&YamlToJson, &yaml);
+        let (back, events) = convert(&hub::YAML_TO_JSON, &yaml);
         let json_again = back.unwrap_or_else(|error| {
             panic!(
                 "{name}: our YAML does not read back: {error}\n{}",
@@ -146,7 +145,7 @@ fn json_survives_yaml_and_back_byte_for_byte() {
 #[test]
 fn yaml_to_json_reports_what_it_could_not_keep() {
     let yaml = b"a: !custom thing\nb: .inf\n? [1, 2]\n: seq key\nc: !custom other\n";
-    let (result, events) = convert(&YamlToJson, yaml);
+    let (result, events) = convert(&hub::YAML_TO_JSON, yaml);
     assert_eq!(
         String::from_utf8_lossy(&result.expect("yaml -> json")),
         r#"{"a":"thing","b":"inf","[1,2]":"seq key","c":"other"}"#

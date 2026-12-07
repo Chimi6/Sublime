@@ -83,7 +83,9 @@ fn decode(bytes: &[u8], sink: &mut dyn RowSink) -> Result<WebpNotes, RowsError> 
         )));
     }
     let declared = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    let end = (8 + declared).min(bytes.len());
+    // The size counts the "WEBP" tag too; one that stops short of it
+    // (damage) holds no chunks.
+    let end = declared.saturating_add(8).clamp(12, bytes.len());
     let list = chunks(&bytes[12..end]).map_err(to_rows)?;
     let mut notes = WebpNotes::default();
     let first = list

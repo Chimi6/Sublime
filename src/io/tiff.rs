@@ -570,6 +570,13 @@ fn decode(bytes: &[u8], sink: &mut dyn RowSink) -> Result<TiffNotes, RowsError> 
     };
     let across = layout.width.div_ceil(chunk_width);
     let down = layout.height.div_ceil(chunk_height);
+    // Tiles side by side and planes apart are put together in whole bytes.
+    if bits < 8 && planar {
+        return Err(fail(error("planar TIFF under 8 bits is not supported")));
+    }
+    if bits < 8 && across > 1 {
+        return Err(fail(error("tiled TIFF under 8 bits is not supported")));
+    }
     let per_plane = across * down;
     if tags.offsets.len() < per_plane * planes || tags.counts.len() < tags.offsets.len() {
         return Err(fail(error(
@@ -627,15 +634,9 @@ fn decode(bytes: &[u8], sink: &mut dyn RowSink) -> Result<TiffNotes, RowsError> 
                     let size = pixels * layout.samples * sample_bytes.max(1);
                     let from = &tile[line * chunk_row_bytes..][..size];
                     let at = x0 * layout.samples * sample_bytes.max(1);
-                    if bits < 8 {
-                        return Err(fail(error("tiled TIFF under 8 bits is not supported")));
-                    }
                     stored[at..at + size].copy_from_slice(from);
                 }
             } else {
-                if bits < 8 {
-                    return Err(fail(error("planar TIFF under 8 bits is not supported")));
-                }
                 for plane in 0..planes {
                     for column in 0..across {
                         let x0 = column * chunk_width;

@@ -444,6 +444,9 @@ struct Decoder<'a> {
     /// The end-of-band run carried between blocks of a progressive AC
     /// scan.
     eob_run: u32,
+    /// A baseline image went to the sink as its one scan was read: no
+    /// scan may follow.
+    emitted: bool,
     /// The Exif TIFF structure, and the ICC profile's parts by number.
     exif: Option<&'a [u8]>,
     profile_parts: Vec<(u8, u8, &'a [u8])>,
@@ -464,6 +467,7 @@ impl<'a> Decoder<'a> {
             notes: JpegNotes::default(),
             coefficients: Vec::new(),
             eob_run: 0,
+            emitted: false,
             exif: None,
             profile_parts: Vec::new(),
         }
@@ -761,6 +765,12 @@ impl<'a> Decoder<'a> {
             components[0].v = 1;
         }
         let (h_max, v_max) = if count == 1 { (1, 1) } else { (h_max, v_max) };
+        // A component is upsampled by a whole factor: libjpeg refuses the
+        // rest too ("fractional sampling not implemented").
+        let whole = |c: &Component| h_max % c.h == 0 && v_max % c.v == 0;
+        if !components.iter().all(whole) {
+            return fail("sampling factors that do not divide the largest are not supported");
+        }
         let mcus_wide = (width as usize).div_ceil(8 * h_max);
         let mcus_high = (height as usize).div_ceil(8 * v_max);
         for component in &mut components {
@@ -791,9 +801,15 @@ impl<'a> Decoder<'a> {
         if payload.is_empty() {
             return Err(JpegError("scan header cut short".to_string()).into());
         }
+        if self.emitted {
+            return Err(JpegError("a scan after the image is complete".to_string()).into());
+        }
         let count = usize::from(payload[0]);
         if payload.len() < 1 + 2 * count + 3 {
             return Err(JpegError("scan header cut short".to_string()).into());
+        }
+        if count == 0 {
+            return Err(JpegError("a scan of no components".to_string()).into());
         }
         let mut members: Vec<usize> = Vec::with_capacity(count);
         let mut components = frame.components.clone();
@@ -804,6 +820,9 @@ impl<'a> Decoder<'a> {
                 .iter()
                 .position(|c| c.id == id)
                 .ok_or_else(|| JpegError("scan names an unknown component".to_string()))?;
+            if members.contains(&position) {
+                return Err(JpegError("scan names a component twice".to_string()).into());
+            }
             components[position].dc_table = usize::from(tables >> 4);
             components[position].ac_table = usize::from(tables & 15);
             if components[position].dc_table > 3 || components[position].ac_table > 3 {
@@ -872,6 +891,7 @@ impl<'a> Decoder<'a> {
             ColorType::Rgb
         };
         self.metadata(sink);
+        self.emitted = true;
         sink.start(frame.width, frame.height, color)?;
         let mut bits = Bits::new(self.bytes, self.at);
         let mut predictions = [0i32; 4];
@@ -1517,7 +1537,10 @@ impl Decoder<'_> {
                 .map(|c| Plane::new(c.blocks_wide * 8, c.v * 8))
                 .collect();
             for (index, component) in frame.components.iter().enumerate() {
-                let quant = self.quant[component.quant].as_ref().expect("checked");
+                // A component no scan named was never checked.
+                let quant = self.quant[component.quant].as_ref().ok_or_else(|| {
+                    JpegError("a quantization table that was never defined".to_string())
+                })?;
                 for by in 0..component.v {
                     let block_y = mcu_y * component.v + by;
                     for block_x in 0..component.blocks_wide {
