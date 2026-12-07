@@ -74,6 +74,7 @@
 1c-c8-jpeg_prog_component_never_scanned.jpg png error
 1c-c9-jpeg_prog_444_26754.jpg png error
 1c-c9-jpeg_prog_420_26754.jpg png error
+1c-c10-webp_riff_size_0.webp png error
 1c-c11-webp_anim_canvas_16M.webp png error
 1c-c15-pbm_to_ico_tall.pbm ico error
 1c-c15-pbm_to_ico_wide.pbm ico error
