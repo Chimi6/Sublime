@@ -10,6 +10,7 @@ section under a version heading.
 
 - A Word, Excel, OpenDocument, or EPUB file whose XML ends inside a tag or a CDATA section no longer crashes: the part reads up to where it was cut.
 - An EPUB whose cover image has an empty `href`, or one that names no file, no longer crashes; the book reads without a cover.
+- CSV or TSV to JSON (and any path through it) no longer holds 64 KB of memory per column: a 100 KB line of commas took 415 MB and now takes 16 MB.
 
 ## [1.1.1] - 2026-12-07
 
