@@ -91,6 +91,15 @@ pub fn decode_picture_in<'a>(
                     // The next picture: the first is done.
                     break;
                 }
+                // Every slice segment of a picture names one PPS.
+                let other_sets = segments
+                    .first()
+                    .is_some_and(|(_, _, _, first)| first.id != pps.id);
+                if other_sets {
+                    return Err(HevcError::new(
+                        "a picture whose slices name different parameter sets",
+                    ));
+                }
                 if !header.dependent {
                     previous = Some(header.clone());
                 }

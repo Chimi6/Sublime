@@ -588,6 +588,11 @@ impl Decoder {
             return Err(HevcError::new("a slice QP out of range"));
         }
         let ctbs = self.width_ctbs * self.height_ctbs;
+        // The header was checked against its own parameter sets, which
+        // need not be the ones this picture was sized from.
+        if header.address as usize >= ctbs {
+            return Err(HevcError::new("a slice address past the picture"));
+        }
         let mut ts = self.rs_to_ts[header.address as usize];
         // An independent segment starts a slice; a dependent one continues
         // the slice before it.
@@ -1947,7 +1952,12 @@ impl Rows<'_> {
             .pcm
             .ok_or_else(|| HevcError::new("PCM without its parameters"))?;
         let data = cabac.data();
-        let mut reader = super::bits::BitReader::new(&data[cabac.byte_position()..]);
+        // The arithmetic decoder reads zeros past the end and keeps
+        // counting, so its position may lie past the data.
+        let samples = data
+            .get(cabac.byte_position()..)
+            .ok_or_else(|| HevcError::new("PCM samples past the slice data"))?;
+        let mut reader = super::bits::BitReader::new(samples);
         let size = 1usize << log2;
         let (bit_depth_luma, bit_depth_chroma) = (
             self.layout.sps.bit_depth_luma,

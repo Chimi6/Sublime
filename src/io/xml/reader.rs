@@ -69,9 +69,12 @@ impl<'a> Iterator for XmlReader<'a> {
                     continue;
                 }
                 if let Some(cdata) = after.strip_prefix("![CDATA[") {
-                    let end = cdata.find("]]>").unwrap_or(cdata.len());
-                    let text = &cdata[..end];
-                    self.position += 9 + end + 3;
+                    // A section cut short is text to the end of the input.
+                    let (text, closing) = match cdata.find("]]>") {
+                        Some(end) => (&cdata[..end], 3),
+                        None => (cdata, 0),
+                    };
+                    self.position += 9 + text.len() + closing;
                     return Some(XmlEvent::Text(Cow::Borrowed(text)));
                 }
                 if after.starts_with('?') || after.starts_with('!') {
@@ -79,7 +82,11 @@ impl<'a> Iterator for XmlReader<'a> {
                     self.position += end;
                     continue;
                 }
-                let end = find_byte(rest, b'>').unwrap_or(rest.len() - 1);
+                // A tag cut short is no tag: the events end with the input.
+                let Some(end) = find_byte(rest, b'>') else {
+                    self.position = self.text.len();
+                    return None;
+                };
                 let tag = &rest[1..end];
                 self.position += end + 1;
                 if let Some(name) = tag.strip_prefix('/') {
@@ -226,5 +233,26 @@ mod tests {
             XmlEvent::Text(Cow::Owned("hi & bye".to_string()))
         );
         assert_eq!(events[3], XmlEvent::End { name: "a" });
+    }
+
+    #[test]
+    fn unterminated_cdata_is_text_to_the_end() {
+        let mut reader = XmlReader::new("<a><![CDATA[cut");
+        assert!(matches!(
+            reader.next(),
+            Some(XmlEvent::Start { name: "a", .. })
+        ));
+        assert_eq!(reader.next(), Some(XmlEvent::Text(Cow::Borrowed("cut"))));
+        assert_eq!(reader.next(), None);
+        assert_eq!(reader.position(), reader.text().len());
+    }
+
+    #[test]
+    fn unterminated_tag_ends_the_events() {
+        for text in ["<a>x<", "<a>x<b", "<a>x<b\u{e9}", "<a>x</b", "<"] {
+            let events: Vec<XmlEvent<'_>> = XmlReader::new(text).collect();
+            let tags_after_text = events.len().saturating_sub(2);
+            assert_eq!(tags_after_text, 0, "{text:?}: {events:?}");
+        }
     }
 }
