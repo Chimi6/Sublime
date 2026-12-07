@@ -8,6 +8,7 @@ section under a version heading.
 
 ### Fixed
 
+- A Pages document with more than about 680 MB of pictures or movies converts instead of failing with "expands past the 2 GiB limit": the media was read three times, and each read counted against the limit. Media is now read once and no longer copied unless the output uses it: a 316 MB document with 300 MB of unused media converts to text at a 306 MB peak, from 606 MB.
 - Markdown to CSV or TSV takes a third of the memory on a large table: since 0.27.0 every table's rows were gathered before the first was written. A 74 MB table of a million rows went from 665 MB to 221 MB; the output is unchanged, and a document with several tables still gives a file per table.
 - XML in Shift_JIS, EUC-JP, or ISO-2022-JP converts to YAML and TOML as it already did to JSON; it was refused with "invalid UTF-8".
 - JSON to TOML refuses a root that is not an object in the same words as YAML and XML to TOML ("a TOML document is a table; the input is an array").

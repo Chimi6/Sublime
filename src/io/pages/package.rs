@@ -4,6 +4,7 @@
 //! exact bytes of the streams they came from (the ZIP and Snappy layers
 //! are rebuilt, so those bytes differ, their contents do not).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -85,12 +86,16 @@ pub struct Stream {
     pub objects: Vec<Object>,
 }
 
-pub enum Entry {
+/// An entry of the package. A file (a picture, a movie, a preview, a
+/// property list) that the ZIP stores uncompressed, as Pages writes them,
+/// is the bytes of the input it was read from, not a copy: media is the
+/// bulk of a large document, and most conversions never look at it.
+pub enum Entry<'a> {
     Stream(Stream),
-    File { name: String, bytes: Vec<u8> },
+    File { name: String, bytes: Cow<'a, [u8]> },
 }
 
-impl Entry {
+impl Entry<'_> {
     pub fn name(&self) -> &str {
         match self {
             Entry::Stream(stream) => &stream.name,
@@ -99,9 +104,11 @@ impl Entry {
     }
 }
 
+/// A package read from bytes borrows its stored files from them (see
+/// `Entry`); one built or read from JSON owns everything.
 #[derive(Default)]
-pub struct Package {
-    pub entries: Vec<Entry>,
+pub struct Package<'a> {
+    pub entries: Vec<Entry<'a>>,
 }
 
 /// How much of the package to decode.
@@ -212,12 +219,12 @@ fn view_objects(objects: &[crate::io::iwa::IwaObject<'_>]) -> HashSet<u64> {
     keep
 }
 
-impl Package {
-    pub fn read(bytes: &[u8]) -> Result<Package, PackageError> {
+impl<'a> Package<'a> {
+    pub fn read(bytes: &'a [u8]) -> Result<Package<'a>, PackageError> {
         Package::read_scope(bytes, Scope::Everything)
     }
 
-    pub fn read_scope(bytes: &[u8], scope: Scope) -> Result<Package, PackageError> {
+    pub fn read_scope(bytes: &'a [u8], scope: Scope) -> Result<Package<'a>, PackageError> {
         let archive = ZipArchive::parse(bytes)?;
         // A password-protected document carries its hint (`.iwph`) and
         // encrypts every stream.
@@ -238,13 +245,12 @@ impl Package {
         }
         // Every entry is read first; the reachable set needs all streams'
         // object headers before any stream is decoded.
-        let mut raw: Vec<(String, Vec<u8>, bool)> = Vec::new();
+        let mut raw: Vec<(String, Cow<'a, [u8]>, bool)> = Vec::new();
         for entry in archive.entries() {
             if entry.is_directory() {
                 continue;
             }
-            let mut data = Vec::new();
-            archive.read(entry, &mut data)?;
+            let data = archive.contents(entry)?;
             // A stream Apple compressed with LZFSE (`bvxn`, the operation
             // log of a shared document) is kept as its bytes: nothing the
             // readers use is in it, and it is written back as it was.
@@ -254,7 +260,7 @@ impl Package {
                     stream: entry.name.clone(),
                     error,
                 })?;
-                raw.push((entry.name.clone(), decompressed, true));
+                raw.push((entry.name.clone(), Cow::Owned(decompressed), true));
             } else {
                 raw.push((entry.name.clone(), data, false));
             }
@@ -296,32 +302,34 @@ impl Package {
     /// passes over the streams so no two are held decompressed at once:
     /// the first keeps each object's identifier, type, and references for
     /// the walk; the second decompresses each stream again and decodes the
-    /// reachable objects alone.
-    fn read_document(archive: &ZipArchive<'_>) -> Result<Package, PackageError> {
-        let read_stream = |entry: &crate::io::zip::Entry| -> Result<Option<Vec<u8>>, PackageError> {
-            let mut data = Vec::new();
-            archive.read(entry, &mut data)?;
+    /// reachable objects alone. Only the streams are read twice: every
+    /// other entry (the media) is read once, in the second pass, and so
+    /// charged to the archive's budget once.
+    fn read_document(archive: &ZipArchive<'a>) -> Result<Package<'a>, PackageError> {
+        let decompress = |entry: &crate::io::zip::Entry, data: &[u8]| {
+            decompress_stream(data).map_err(|error| PackageError::Iwa {
+                stream: entry.name.clone(),
+                error,
+            })
+        };
+        let mut headers: Vec<ObjectHeader> = Vec::new();
+        // The `.iwa` entries that are not streams, by position, kept from
+        // the first pass so the second does not read them again.
+        let mut kept: HashMap<usize, Cow<'a, [u8]>> = HashMap::new();
+        for (position, entry) in archive.entries().iter().enumerate() {
+            if entry.is_directory() || !entry.name.ends_with(".iwa") {
+                continue;
+            }
+            let data = archive.contents(entry)?;
             // A stream Apple compressed with LZFSE (`bvxn`, the operation
             // log of a shared document) is kept as its bytes: nothing the
             // readers use is in it, and it is written back as it was.
-            if !entry.name.ends_with(".iwa") || data.starts_with(b"bvx") {
-                return Ok(None);
-            }
-            decompress_stream(&data)
-                .map(Some)
-                .map_err(|error| PackageError::Iwa {
-                    stream: entry.name.clone(),
-                    error,
-                })
-        };
-        let mut headers: Vec<ObjectHeader> = Vec::new();
-        for entry in archive.entries() {
-            if entry.is_directory() {
+            if data.starts_with(b"bvx") {
+                kept.insert(position, data);
                 continue;
             }
-            let Some(bytes) = read_stream(entry)? else {
-                continue;
-            };
+            let bytes = decompress(entry, &data)?;
+            drop(data);
             let objects = parse_objects(&bytes).map_err(|error| PackageError::Iwa {
                 stream: entry.name.clone(),
                 error,
@@ -342,33 +350,36 @@ impl Package {
         drop(headers);
         let deferred = deferred_fields();
         let mut entries = Vec::new();
-        for entry in archive.entries() {
+        for (position, entry) in archive.entries().iter().enumerate() {
             if entry.is_directory() {
                 continue;
             }
-            match read_stream(entry)? {
-                Some(bytes) => {
-                    let objects = parse_objects(&bytes).map_err(|error| PackageError::Iwa {
-                        stream: entry.name.clone(),
-                        error,
-                    })?;
-                    entries.push(Entry::Stream(decode_objects(
-                        &entry.name,
-                        &bytes,
-                        objects,
-                        |identifier| reachable.contains(&identifier),
-                        &deferred,
-                    )?));
-                }
-                None => {
-                    let mut bytes = Vec::new();
-                    archive.read(entry, &mut bytes)?;
-                    entries.push(Entry::File {
-                        name: entry.name.clone(),
-                        bytes,
-                    });
-                }
+            let is_stream = entry.name.ends_with(".iwa") && !kept.contains_key(&position);
+            if !is_stream {
+                let bytes = match kept.remove(&position) {
+                    Some(bytes) => bytes,
+                    None => archive.contents(entry)?,
+                };
+                entries.push(Entry::File {
+                    name: entry.name.clone(),
+                    bytes,
+                });
+                continue;
             }
+            let data = archive.contents(entry)?;
+            let bytes = decompress(entry, &data)?;
+            drop(data);
+            let objects = parse_objects(&bytes).map_err(|error| PackageError::Iwa {
+                stream: entry.name.clone(),
+                error,
+            })?;
+            entries.push(Entry::Stream(decode_objects(
+                &entry.name,
+                &bytes,
+                objects,
+                |identifier| reachable.contains(&identifier),
+                &deferred,
+            )?));
         }
         Ok(Package { entries })
     }
@@ -376,15 +387,14 @@ impl Package {
     /// `Scope::Workbook`: each stream decompressed, decoded without the
     /// skipped types and the row headers, and freed before the next, since
     /// the workbook reads every other object and needs no walk.
-    fn read_workbook(archive: &ZipArchive<'_>) -> Result<Package, PackageError> {
+    fn read_workbook(archive: &ZipArchive<'a>) -> Result<Package<'a>, PackageError> {
         let deferred = deferred_fields();
         let mut entries = Vec::new();
         for entry in archive.entries() {
             if entry.is_directory() {
                 continue;
             }
-            let mut data = Vec::new();
-            archive.read(entry, &mut data)?;
+            let data = archive.contents(entry)?;
             if !entry.name.ends_with(".iwa") || data.starts_with(b"bvx") {
                 entries.push(Entry::File {
                     name: entry.name.clone(),
@@ -428,9 +438,9 @@ impl Package {
     /// `Index.zip`. The outer files join the package under the names they
     /// have inside the folder.
     fn read_bundle(
-        archive: &ZipArchive<'_>,
+        archive: &ZipArchive<'a>,
         scope: Scope,
-    ) -> Result<Option<Package>, PackageError> {
+    ) -> Result<Option<Package<'a>>, PackageError> {
         let entries = archive.entries();
         if entries.iter().any(|entry| entry.name.ends_with(".iwa")) {
             return Ok(None);
@@ -442,9 +452,10 @@ impl Package {
             return Ok(None);
         };
         let prefix = &index.name[..index.name.len() - "Index.zip".len()];
-        let mut inner = Vec::new();
-        archive.read(index, &mut inner)?;
-        let mut package = Package::read_scope(&inner, scope)?;
+        let mut package = match archive.contents(index)? {
+            Cow::Borrowed(inner) => Package::read_scope(inner, scope)?,
+            Cow::Owned(inner) => Package::read_scope(&inner, scope)?.into_owned(),
+        };
         for entry in entries {
             if entry.is_directory() || entry.name == index.name {
                 continue;
@@ -452,14 +463,30 @@ impl Package {
             let Some(name) = entry.name.strip_prefix(prefix) else {
                 continue;
             };
-            let mut bytes = Vec::new();
-            archive.read(entry, &mut bytes)?;
+            let bytes = archive.contents(entry)?;
             package.entries.push(Entry::File {
                 name: name.to_string(),
                 bytes,
             });
         }
         Ok(Some(package))
+    }
+
+    /// The package with its files copied out of the bytes it was read
+    /// from, so it can outlive them.
+    fn into_owned(self) -> Package<'static> {
+        let entries = self
+            .entries
+            .into_iter()
+            .map(|entry| match entry {
+                Entry::Stream(stream) => Entry::Stream(stream),
+                Entry::File { name, bytes } => Entry::File {
+                    name,
+                    bytes: Cow::Owned(bytes.into_owned()),
+                },
+            })
+            .collect();
+        Package { entries }
     }
 
     /// Writes the package as a ZIP with stored entries, as Pages does;
@@ -827,4 +854,83 @@ pub fn object_type_name(object: &Object) -> &'static str {
         .first()
         .and_then(|message| type_name(message.message_type))
         .unwrap_or("?")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::limits::Budget;
+
+    fn fixture(name: &str) -> Vec<u8> {
+        let path = format!("{}/tests/fixtures/pages/{name}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::read(path).expect("fixture")
+    }
+
+    /// What reading the document should charge the archive's budget: each
+    /// stream twice (once per pass) and every other entry once.
+    fn document_charge(archive: &ZipArchive<'_>) -> u64 {
+        let mut charge = 0;
+        let mut media = 0;
+        for entry in archive.entries() {
+            if entry.is_directory() {
+                continue;
+            }
+            if entry.name.ends_with(".iwa") {
+                charge += 2 * entry.uncompressed_size;
+            } else {
+                charge += entry.uncompressed_size;
+                media += entry.uncompressed_size;
+            }
+        }
+        assert!(media > 0, "the fixture carries media");
+        charge
+    }
+
+    #[test]
+    fn document_scope_charges_media_once() {
+        let bytes = fixture("images.pages");
+        let archive = ZipArchive::parse(&bytes).expect("archive");
+        let charge = document_charge(&archive);
+        let archive = archive.with_budget(Budget::new(charge));
+        let package = Package::read_document(&archive).expect("media fits a budget it meets once");
+        let files = package
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry, Entry::File { .. }))
+            .count();
+        assert!(files > 0);
+    }
+
+    #[test]
+    fn stored_files_are_the_input_bytes_in_every_scope() {
+        let bytes = fixture("images.pages");
+        let input = bytes.as_ptr_range();
+        for scope in [Scope::Everything, Scope::Document, Scope::Workbook] {
+            let package = Package::read_scope(&bytes, scope).expect("package");
+            let picture = package
+                .entries
+                .iter()
+                .find_map(|entry| match entry {
+                    Entry::File { name, bytes } if name == "Data/image1-31.png" => Some(bytes),
+                    _ => None,
+                })
+                .expect("the picture");
+            let Cow::Borrowed(picture) = picture else {
+                panic!("{scope:?} copied a stored picture");
+            };
+            assert!(input.contains(&picture.as_ptr()));
+        }
+    }
+
+    #[test]
+    fn document_scope_still_stops_at_the_budget() {
+        let bytes = fixture("images.pages");
+        let archive = ZipArchive::parse(&bytes).expect("archive");
+        let charge = document_charge(&archive);
+        let archive = archive.with_budget(Budget::new(charge - 1));
+        assert!(matches!(
+            Package::read_document(&archive),
+            Err(PackageError::Zip(ZipError::TooLarge { .. }))
+        ));
+    }
 }
