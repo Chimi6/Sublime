@@ -8,6 +8,7 @@ section under a version heading.
 
 ### Fixed
 
+- Markdown to CSV or TSV takes a third of the memory on a large table: since 0.27.0 every table's rows were gathered before the first was written. A 74 MB table of a million rows went from 665 MB to 221 MB; the output is unchanged, and a document with several tables still gives a file per table.
 - XML in Shift_JIS, EUC-JP, or ISO-2022-JP converts to YAML and TOML as it already did to JSON; it was refused with "invalid UTF-8".
 - JSON to TOML refuses a root that is not an object in the same words as YAML and XML to TOML ("a TOML document is a table; the input is an array").
 - A Word, Excel, OpenDocument, or EPUB file whose XML ends inside a tag or a CDATA section no longer crashes: the part reads up to where it was cut.

@@ -295,6 +295,15 @@ pub trait Parts {
     /// Starts the part named `name` (a sheet's name, `Page 3`); what is
     /// written to the returned writer until the next call is that part.
     fn part(&mut self, name: &str) -> io::Result<&mut dyn Write>;
+
+    /// The writer of the part started last, for a converter that writes a
+    /// part piece by piece as it reads; an error when none was started.
+    fn current(&mut self) -> io::Result<&mut dyn Write>;
+}
+
+/// The error `Parts::current` gives before the first part.
+pub fn no_part_started() -> io::Error {
+    io::Error::other("no part was started before writing")
 }
 
 /// One edge in the format graph as the planner reads it: plain data, so
@@ -412,6 +421,13 @@ impl Parts for MemoryParts {
         self.parts.push((name.to_string(), Vec::new()));
         let last = self.parts.len() - 1;
         Ok(&mut self.parts[last].1)
+    }
+
+    fn current(&mut self) -> io::Result<&mut dyn Write> {
+        match self.parts.last_mut() {
+            Some((_, bytes)) => Ok(bytes),
+            None => Err(no_part_started()),
+        }
     }
 }
 

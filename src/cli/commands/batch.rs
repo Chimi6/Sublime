@@ -489,6 +489,13 @@ impl crate::converter::Parts for FileParts {
         self.written.push((name.to_string(), temporary));
         Ok(self.current.insert(BufWriter::new(file)))
     }
+
+    fn current(&mut self) -> std::io::Result<&mut dyn Write> {
+        match &mut self.current {
+            Some(writer) => Ok(writer),
+            None => Err(crate::converter::no_part_started()),
+        }
+    }
 }
 
 /// The output for `input`: its name with the target's extension, under
