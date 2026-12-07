@@ -15,6 +15,7 @@ section under a version heading.
 - JPEG files that crashed the reader are refused with an error: sampling factors that do not divide the largest (libjpeg refuses them too), a scan that lists no component or one component twice, and a component whose quantization table is never defined. A scan after a complete baseline image is refused as well; the picture was written twice into one BMP, TGA, or QOI.
 - A WebP whose RIFF size is under 4 no longer crashes; it is refused as empty.
 - A tiled TIFF under 8 bits is refused as not supported instead of crashing.
+- A BMP whose channel mask is all 32 bits no longer crashes (a division by zero).
 
 ## [1.1.1] - 2026-12-07
 

@@ -77,6 +77,7 @@
 1c-c10-webp_riff_size_0.webp png error
 1c-c11-webp_anim_canvas_16M.webp png error
 1c-c12-tiff_tiled_1bit.tif png error
+1c-c14-bmp_bitfield_mask_all_ones.bmp png ok
 1c-c15-pbm_to_ico_tall.pbm ico error
 1c-c15-pbm_to_ico_wide.pbm ico error
 1c-m1-jpeg_scan_twice.jpg bmp error
