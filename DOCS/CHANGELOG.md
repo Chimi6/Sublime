@@ -28,6 +28,10 @@ section under a version heading.
 - PDF to Markdown, HTML, or Word keeps paragraphs and lists apart. On a page of short paragraphs or list items (LibreOffice's lists with paragraph spacing) every paragraph and item ran into one, and a list set right under a paragraph line joined it; text output had no blank lines between those paragraphs either.
 - Tables in PDFs written from Markdown, HTML, Word, and other documents no longer lose text off the page. A row taller than a page breaks across pages between its lines (a long cell lost everything below the first page); a table wider than the text area narrows its columns and breaks long words by characters, and one with too many columns for that is set as lines of text with its cells between bars (columns past the right edge were lost).
 
+### Changed
+
+- The binary size budget is 5,840,000 bytes (from 5,780,000) for the November audit fixes: the PDF reader fixes, the shared hostile-input limits, and the quick fixes add about 56 KB on CI's Linux build.
+
 ## [1.1.0] - 2026-10-31
 
 ### Added
