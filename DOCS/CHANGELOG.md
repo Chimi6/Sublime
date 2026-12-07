@@ -12,6 +12,7 @@ section under a version heading.
 - An EPUB whose cover image has an empty `href`, or one that names no file, no longer crashes; the book reads without a cover.
 - CSV or TSV to JSON (and any path through it) no longer holds 64 KB of memory per column: a 100 KB line of commas took 415 MB and now takes 16 MB.
 - HEIC files that crashed the reader are refused with an error: a box inside the metadata whose 64-bit size wraps around, a conformance window that leaves no picture (some outputs were written with zero pixels or zero bytes), a slice that names other parameter sets than the picture's first, PCM samples past the end of the slice data, and a grid with a row or column of tiles outside its canvas.
+- JPEG files that crashed the reader are refused with an error: sampling factors that do not divide the largest (libjpeg refuses them too), a scan that lists no component or one component twice, and a component whose quantization table is never defined. A scan after a complete baseline image is refused as well; the picture was written twice into one BMP, TGA, or QOI.
 
 ## [1.1.1] - 2026-12-07
 

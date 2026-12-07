@@ -67,11 +67,17 @@
 1c-c4-heic_slice_other_sps_address.heic png error
 1c-c5-heic_pcm_past_end.heic png error
 1c-c6-heic_grid_surplus_rows.heic png error
+1c-c7-jpeg_sampling_v2_v3.jpg png error
+1c-c7-jpeg_prog_sampling_v3_v2.jpg png error
+1c-c8-jpeg_scan_zero_components.jpg png error
+1c-c8-jpeg_scan_repeats_component.jpg png error
+1c-c8-jpeg_prog_component_never_scanned.jpg png error
 1c-c9-jpeg_prog_444_26754.jpg png error
 1c-c9-jpeg_prog_420_26754.jpg png error
 1c-c11-webp_anim_canvas_16M.webp png error
 1c-c15-pbm_to_ico_tall.pbm ico error
 1c-c15-pbm_to_ico_wide.pbm ico error
+1c-m1-jpeg_scan_twice.jpg bmp error
 1d-c1-itap_memory.rtf md ok
 1d-c1-itap_depth.rtf md ok
 1d-c1-tbl_itap.rtf md ok
