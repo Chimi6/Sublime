@@ -175,6 +175,7 @@ WebP color cache stays).
   - 31 registry types without a schema; they decode raw. Resolve as the document reader needs them.
   - The schema comes from community protos of two vintages; fields Pages 12 added since decode raw. Coverage is measured by the round-trip test, not by name.
   - No peer reference for the Pages pairs: the harness scales fixtures into large documents and measures against the decompression floor and our own package round trip (`DOCS/benchmarks/pages-json.md`).
+  - 2026-12-07, media (audit 2026-12, perf-iwork F2): a package's stored files are now the input's own bytes (`Entry::File` holds a `Cow`, `ZipArchive::contents`), read and charged to the ZIP budget once. Left: a picture the document uses is still copied once into `Document::media` whatever the output (a 300 MB picture peaks at 605 MB to text, from 906), since the model owns its media; the streams are still inflated and charged twice by the two-pass document read (F4); a deflated file is cloned once more in `Scope::Everything`; and the bench shapes carry no media, so none of this is on a benchmark line.
 - 2026-09-23: Markdown leftovers, deliberately deferred in favor of the next flagship:
   - Text -> Markdown (paragraphs only, conditional). Do it when a second text-shaped input can share it.
   - Unicode general-category tables for exact delimiter-run classification; today an approximation that no corpus example reaches (`DOCS/formats/markdown.md`, known deviations). Costs binary size; do it when a real document hits it.

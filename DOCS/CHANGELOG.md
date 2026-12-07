@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- A Pages document with more than about 680 MB of pictures or movies converts instead of failing with "expands past the 2 GiB limit": the media was read three times, and each read counted against the limit. Media is now read once and no longer copied unless the output uses it: a 316 MB document with 300 MB of unused media converts to text at a 306 MB peak, from 606 MB.
+
 ## [1.1.1] - 2026-12-07
 
 ### Fixed

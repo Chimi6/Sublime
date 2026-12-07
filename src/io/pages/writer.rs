@@ -5,6 +5,7 @@
 //! setting the text and one paragraph-style run per paragraph. Everything the
 //! template already holds (the named styles, page setup) is reused.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 mod numbers;
@@ -1217,7 +1218,7 @@ fn reference_of(value: Option<Node>) -> Option<u64> {
 
 /// The tree and message-chain start of the object with `id`, in whatever
 /// stream holds it.
-fn object_message(package: &Package, id: u64) -> Option<(&Tree, u32)> {
+fn object_message<'p>(package: &'p Package<'_>, id: u64) -> Option<(&'p Tree, u32)> {
     let (index, position) = locate_object(package, id)?;
     let Entry::Stream(stream) = &package.entries[index] else {
         return None;
@@ -1229,7 +1230,7 @@ fn object_message(package: &Package, id: u64) -> Option<(&Tree, u32)> {
 }
 
 /// The object with `id` in whatever stream holds it.
-fn package_object(package: &Package, id: u64) -> Option<&Object> {
+fn package_object<'p>(package: &'p Package<'_>, id: u64) -> Option<&'p Object> {
     let (index, position) = locate_object(package, id)?;
     match &package.entries[index] {
         Entry::Stream(stream) => stream.objects.get(position),
@@ -2036,12 +2037,12 @@ fn set_message_data_id(tree: &mut Tree, message_first: u32, field: &str, new: u6
 fn add_data_file(package: &mut Package, name: &str, bytes: &[u8]) {
     package.entries.push(Entry::File {
         name: format!("Data/{name}"),
-        bytes: bytes.to_vec(),
+        bytes: Cow::Owned(bytes.to_vec()),
     });
 }
 
 /// The stream holding the package metadata, and the metadata message's chain.
-fn metadata_message(package: &mut Package) -> Option<(&mut Stream, u32)> {
+fn metadata_message<'p>(package: &'p mut Package<'_>) -> Option<(&'p mut Stream, u32)> {
     let (index, position) = metadata_at(package)?;
     let Entry::Stream(stream) = &mut package.entries[index] else {
         return None;
@@ -2888,7 +2889,7 @@ fn replace_data_file(package: &mut Package, name: &str, bytes: &[u8]) {
         } = entry
             && *file_name == path
         {
-            *file_bytes = bytes.to_vec();
+            *file_bytes = Cow::Owned(bytes.to_vec());
             return;
         }
     }
@@ -3080,7 +3081,7 @@ fn add_object_references(
 }
 
 /// The `Index/Document.iwa` stream.
-fn document_stream(package: &mut Package) -> Result<&mut Stream, PackageError> {
+fn document_stream<'p>(package: &'p mut Package<'_>) -> Result<&'p mut Stream, PackageError> {
     for entry in &mut package.entries {
         if let Entry::Stream(stream) = entry
             && stream.name == "Index/Document.iwa"
@@ -3095,7 +3096,10 @@ fn document_stream(package: &mut Package) -> Result<&mut Stream, PackageError> {
 /// stream as one component and expects the list's payloads and cell storages to
 /// live in it, so rich cells must be built into the list's own stream, not the
 /// document stream.
-fn stream_containing(package: &mut Package, id: u64) -> Result<&mut Stream, PackageError> {
+fn stream_containing<'p>(
+    package: &'p mut Package<'_>,
+    id: u64,
+) -> Result<&'p mut Stream, PackageError> {
     match locate_object(package, id).map(|(index, _)| &mut package.entries[index]) {
         Some(Entry::Stream(stream)) => Ok(stream),
         _ => Err(malformed("the object's stream is missing")),
@@ -5022,7 +5026,7 @@ fn table_object_refs(tree: &Tree, table_first: u32) -> Vec<u64> {
 
 /// The tree and first message chain of the document's body storage (what
 /// `DocumentArchive.body_storage` points at), read-only.
-fn body_storage_message(package: &Package) -> Option<(&Tree, u32)> {
+fn body_storage_message<'p>(package: &'p Package<'_>) -> Option<(&'p Tree, u32)> {
     for entry in &package.entries {
         let Entry::Stream(stream) = entry else {
             continue;
@@ -7327,7 +7331,7 @@ fn renew_document_identity(package: &mut Package) {
                     new
                 }
             };
-            bytes[at..at + 36].copy_from_slice(&fresh);
+            bytes.to_mut()[at..at + 36].copy_from_slice(&fresh);
             at += 36;
         }
     }
@@ -8121,7 +8125,7 @@ fn component_locator(package: &Package, name: &str) -> Option<String> {
     None
 }
 
-fn metadata_view(package: &Package) -> Option<(&Tree, u32)> {
+fn metadata_view<'p>(package: &'p Package<'_>) -> Option<(&'p Tree, u32)> {
     let (index, position) = metadata_at(package)?;
     let Entry::Stream(stream) = &package.entries[index] else {
         return None;
@@ -8285,7 +8289,7 @@ fn add_uuid_map_clones(package: &mut Package, maps: &[CloneMap]) -> Result<(), P
     Ok(())
 }
 
-fn stream_at(package: &Package, index: usize) -> Option<&Stream> {
+fn stream_at<'p>(package: &'p Package<'_>, index: usize) -> Option<&'p Stream> {
     match &package.entries[index] {
         Entry::Stream(stream) => Some(stream),
         _ => None,
@@ -10559,7 +10563,7 @@ fn set_origin(package: &mut Package, origin: &str) {
             return;
         };
         let replaced = format!("{}<string>{origin}{}", &text[..start], &text[end..]);
-        *bytes = replaced.into_bytes();
+        *bytes = Cow::Owned(replaced.into_bytes());
         return;
     }
 }

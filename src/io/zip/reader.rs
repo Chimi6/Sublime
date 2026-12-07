@@ -2,6 +2,7 @@
 //! any entry on demand. Handles stored and deflated entries and the ZIP64
 //! extensions for sizes and offsets.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::fmt;
 
@@ -174,6 +175,16 @@ impl<'a> ZipArchive<'a> {
         })
     }
 
+    /// The archive with `budget` in place of the default, so a test can
+    /// tell how many times an entry was read.
+    #[cfg(test)]
+    pub(crate) fn with_budget(self, budget: Budget) -> ZipArchive<'a> {
+        ZipArchive {
+            budget: Cell::new(budget),
+            ..self
+        }
+    }
+
     pub fn entries(&self) -> &[Entry] {
         &self.entries
     }
@@ -186,27 +197,7 @@ impl<'a> ZipArchive<'a> {
     /// verifying its checksum at the end, so a large part is never held
     /// whole.
     pub fn stream(&self, entry: &Entry) -> Result<EntryStream<'a>, ZipError> {
-        if entry.flags & 1 != 0 {
-            return Err(ZipError::Encrypted {
-                name: entry.name.clone(),
-            });
-        }
-        let header = entry.local_header_offset as usize;
-        if read_u32(self.bytes, header)? != LOCAL_SIGNATURE {
-            return Err(ZipError::BadSignature {
-                what: "local file header",
-                offset: header,
-            });
-        }
-        let name_length = usize::from(read_u16(self.bytes, header + 26)?);
-        let extra_length = usize::from(read_u16(self.bytes, header + 28)?);
-        let data_start = header + 30 + name_length + extra_length;
-        let data = slice(
-            self.bytes,
-            data_start,
-            entry.compressed_size as usize,
-            "entry data",
-        )?;
+        let data = self.data(entry)?;
         self.spend(entry)?;
         let inflater = match entry.method {
             METHOD_STORED => None,
@@ -244,8 +235,8 @@ impl<'a> ZipArchive<'a> {
         Ok(())
     }
 
-    /// Decompresses `entry` into `out` and verifies its checksum.
-    pub fn read(&self, entry: &Entry, out: &mut Vec<u8>) -> Result<(), ZipError> {
+    /// The bytes `entry` holds in the archive, still compressed.
+    fn data(&self, entry: &Entry) -> Result<&'a [u8], ZipError> {
         if entry.flags & 1 != 0 {
             return Err(ZipError::Encrypted {
                 name: entry.name.clone(),
@@ -261,12 +252,36 @@ impl<'a> ZipArchive<'a> {
         let name_length = usize::from(read_u16(self.bytes, header + 26)?);
         let extra_length = usize::from(read_u16(self.bytes, header + 28)?);
         let data_start = header + 30 + name_length + extra_length;
-        let data = slice(
+        slice(
             self.bytes,
             data_start,
             entry.compressed_size as usize,
             "entry data",
-        )?;
+        )
+    }
+
+    /// The contents of `entry`, checksum verified and charged to the
+    /// budget once: a stored entry as the archive's own bytes, with no
+    /// copy, and a deflated one inflated.
+    pub fn contents(&self, entry: &Entry) -> Result<Cow<'a, [u8]>, ZipError> {
+        if entry.method != METHOD_STORED {
+            let mut inflated = Vec::new();
+            self.read(entry, &mut inflated)?;
+            return Ok(Cow::Owned(inflated));
+        }
+        let data = self.data(entry)?;
+        self.spend(entry)?;
+        if data.len() as u64 != entry.uncompressed_size || crc32(data) != entry.crc32 {
+            return Err(ZipError::BadData {
+                name: entry.name.clone(),
+            });
+        }
+        Ok(Cow::Borrowed(data))
+    }
+
+    /// Decompresses `entry` into `out` and verifies its checksum.
+    pub fn read(&self, entry: &Entry, out: &mut Vec<u8>) -> Result<(), ZipError> {
+        let data = self.data(entry)?;
         self.spend(entry)?;
         let start = out.len();
         match entry.method {
@@ -510,6 +525,39 @@ mod tests {
         let mut out = Vec::new();
         assert!(matches!(
             archive.read(entry, &mut out),
+            Err(ZipError::BadData { .. })
+        ));
+    }
+
+    #[test]
+    fn contents_of_a_stored_entry_are_the_archive_bytes() {
+        let bytes = stored_archive();
+        let archive = ZipArchive::parse(&bytes).unwrap();
+        let entry = archive.find("a.txt").unwrap();
+        let contents = archive.contents(entry).unwrap();
+        assert!(matches!(contents, Cow::Borrowed(b"hello")));
+    }
+
+    #[test]
+    fn contents_spend_the_budget_and_fail_the_checksum() {
+        let mut bytes = stored_archive();
+        let archive = ZipArchive::parse(&bytes).unwrap();
+        let archive = archive.with_budget(Budget::new(9));
+        let entry = archive.find("a.txt").unwrap();
+        archive.contents(entry).unwrap();
+        assert!(matches!(
+            archive.contents(entry),
+            Err(ZipError::TooLarge { .. })
+        ));
+        let position = bytes
+            .windows(5)
+            .position(|window| window == b"hello")
+            .unwrap();
+        bytes[position] = b'j';
+        let archive = ZipArchive::parse(&bytes).unwrap();
+        let entry = archive.find("a.txt").unwrap();
+        assert!(matches!(
+            archive.contents(entry),
             Err(ZipError::BadData { .. })
         ));
     }

@@ -19,6 +19,7 @@
 //! decoded as its kind carries the same wrappers. In a message object,
 //! `@type` and `@id` come before the fields.
 
+use std::borrow::Cow;
 use std::io::{self, Read, Write};
 
 use super::package::{Entry, Object, ObjectMessage, Package, Stream};
@@ -313,7 +314,7 @@ impl<R: Read> Reader<R> {
         Ok(())
     }
 
-    fn package(&mut self) -> Result<Package, ReadError> {
+    fn package(&mut self) -> Result<Package<'static>, ReadError> {
         self.tokens.expect(Token::BeginObject)?;
         let mut package = Package::default();
         let mut format_ok = false;
@@ -350,7 +351,7 @@ impl<R: Read> Reader<R> {
         }
     }
 
-    fn entry(&mut self) -> Result<Entry, ReadError> {
+    fn entry(&mut self) -> Result<Entry<'static>, ReadError> {
         let mut name = None;
         let mut is_stream = false;
         let mut bytes = None;
@@ -398,7 +399,10 @@ impl<R: Read> Reader<R> {
             }));
         }
         let bytes = bytes.ok_or_else(|| self.shape("file without base64"))?;
-        Ok(Entry::File { name, bytes })
+        Ok(Entry::File {
+            name,
+            bytes: Cow::Owned(bytes),
+        })
     }
 
     fn object(&mut self, tree: &mut Tree) -> Result<Object, ReadError> {
@@ -653,7 +657,7 @@ impl<R: Read> Reader<R> {
     }
 }
 
-pub fn read_json<R: Read>(source: R) -> Result<Package, ReadError> {
+pub fn read_json<R: Read>(source: R) -> Result<Package<'static>, ReadError> {
     let mut reader = Reader {
         tokens: JsonTokenizer::new(source),
     };

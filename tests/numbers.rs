@@ -63,8 +63,8 @@ fn names(parts: &[(String, String)]) -> Vec<&str> {
 
 #[test]
 fn sheets_hold_their_tables_in_order() {
-    let package =
-        Package::read_scope(&fixture("sheets.numbers"), Scope::Workbook).expect("package");
+    let numbers = fixture("sheets.numbers");
+    let package = Package::read_scope(&numbers, Scope::Workbook).expect("package");
     let mut workbook = WorkbookReader::new(&package);
     let layout: Vec<(&str, Vec<TableShape<'_>>)> = workbook
         .sheets()

@@ -496,7 +496,7 @@ fn within(spans: &[Span], from: usize, to: usize) -> &[Span] {
 pub struct Reader<'p> {
     /// The document lays one full-width header and footer, not three zones.
     single_header_footer: bool,
-    package: &'p Package,
+    package: &'p Package<'p>,
     graph: Graph<'p>,
     document: Document,
     /// Pages style object -> model style, per table.
@@ -2321,7 +2321,7 @@ impl Reader<'_> {
         let file_name = self.data_files.as_ref()?.get(&data)?.clone();
         let path = format!("Data/{file_name}");
         let bytes = self.package.entries.iter().find_map(|entry| match entry {
-            Entry::File { name, bytes } if *name == path => Some(bytes.clone()),
+            Entry::File { name, bytes } if *name == path => Some(bytes.to_vec()),
             _ => None,
         })?;
         let id = self.document.media.len();
