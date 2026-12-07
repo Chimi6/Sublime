@@ -1798,7 +1798,9 @@ impl<'a> Reader<'a> {
                 }
             }
             "itap" => {
-                para.depth = value.max(0) as usize;
+                // Word nests tables 64 deep at most; a larger value is
+                // damage, and each level is a table builder.
+                para.depth = value.clamp(0, 64) as usize;
                 para.in_table = value > 0;
             }
             "tqr" => para.tab_alignment = Some(TabAlignment::Right),
@@ -3029,8 +3031,8 @@ fn build_table(builder: TableBuilder) -> Option<Table> {
                 // its left.
                 let span = end - origin;
                 row.cells[origin].column_span = span as u32;
-                for column in start..end {
-                    row.cells[column] = Cell {
+                for cell in &mut row.cells[start..end] {
+                    *cell = Cell {
                         merge: Merge::Left,
                         ..Cell::default()
                     };
@@ -3056,8 +3058,8 @@ fn build_table(builder: TableBuilder) -> Option<Table> {
                 margins: cell_def.margins,
             };
             row.cells[start] = cell;
-            for column in start + 1..end {
-                row.cells[column] = Cell {
+            for cell in &mut row.cells[start + 1..end] {
+                *cell = Cell {
                     merge: Merge::Left,
                     ..Cell::default()
                 };
