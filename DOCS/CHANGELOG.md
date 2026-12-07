@@ -9,6 +9,7 @@ section under a version heading.
 ### Fixed
 
 - A Word, Excel, OpenDocument, or EPUB file whose XML ends inside a tag or a CDATA section no longer crashes: the part reads up to where it was cut.
+- An EPUB whose cover image has an empty `href`, or one that names no file, no longer crashes; the book reads without a cover.
 
 ## [1.1.1] - 2026-12-07
 

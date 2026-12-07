@@ -85,7 +85,7 @@ describes.
   - PDF amplification on the text path: `/Contents` arrays decoded and joined per entry (1a C7), ToUnicode and `/ActualText` text per glyph (1a C7), form XObject fan-out (1a C9), and the quadratic and per-lookup copies 1a C8, C10 to C14, C18, C19, M1 to M5. The text-path files belong to the PDF fixes in flight.
   - A 1 GiB part inside a 1 MB ZIP (1b C18) is within the 2 GiB package budget and still peaks at about 2.1 GB (the part, then its parse); a per-part ratio limit would refuse it but risks large real spreadsheets.
   - Images: the checked row sink of 7b P1 (zero-pixel images written, a second `start`, short rows: 1c C3, M1), BMP allocating its pixels before reading them (7b M1) and writing sizes past 4 GiB (7b M2), and the 2 GiB hub cap's memory cost (1c M3). The decoder panics of 1c (C1, C3 to C8, C10, C12, C14) and its quadratic cases (C16 to C19) are bugs, not limits.
-  - Not limits, left for a bug-fix pass: an EPUB cover with an empty `href` panics (1b C15), and CSV to JSON reserves 64 KB per column (1d C7).
+  - Not limits, left for a bug-fix pass: CSV to JSON reserves 64 KB per column (1d C7).
   - The HTML reader has no depth cap (its open-element scans are quadratic past a few thousand levels, 1d M2, 1b's `epub-nested-ul-50000`), and the table normaliser of 7a 2.3(a) is not written: each writer still derives its own column count.
   - What is skipped is not reported: content past the nesting limit in DOCX and ODT, rows a Pages table declares past 2^20 cells, ODT repeats past the copy budget, and HTML and Markdown padding past the cap are dropped without a loss line.
 

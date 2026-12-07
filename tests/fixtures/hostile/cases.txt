@@ -49,6 +49,8 @@
 1b-c12-ods-repeat-16384x1048576.ods csv error
 1b-c13-odt-text-s-count-4e9.odt md ok
 1b-c14-odt-table-repeat-1024x1024.odt md ok
+1b-c15-epub-cover-empty-href.epub md ok
+1b-c15-epub-cover-href-slash.epub md ok
 1b-c17-zip64-usize-2e62.docx md error
 1b-c17-zip64-usize-max.docx md error
 1b-h1-odt-list-12-levels.odt rtf ok
