@@ -21,6 +21,9 @@
 1a-c17-i_w_2e62.pdf png error
 1a-c17-i_w_i64max.pdf png error
 1a-c17-i_w_wrap3.pdf png error
+1b-c1-xml-cdata-unterminated.docx md ok
+1b-c1-xml-lt-at-eof.docx md ok
+1b-c1-xml-tag-eof-multibyte.docx md ok
 1b-c2-docx-nested-tables-20000.docx md ok
 1b-c2-docx-nested-textboxes-20000.docx md ok
 1b-c2-docx-nested-vml-textboxes-20000.docx md ok

@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- A Word, Excel, OpenDocument, or EPUB file whose XML ends inside a tag or a CDATA section no longer crashes: the part reads up to where it was cut.
+
 ## [1.1.1] - 2026-12-07
 
 ### Fixed
