@@ -55,7 +55,7 @@ describes.
 ## Next
 
 - 2026-10-21: v1 is done (`ROADMAP.md`, v1) and released as 1.0.0. The next cycle is audio and video (`ROADMAP.md`, After v1): our own codecs first, judged against ffmpeg and each codec's reference tool, with an installed ffmpeg as the External-tier fallback for what is not written yet. In order: the containers (ISO BMFF, EBML, RIFF) and remuxing; WAV, AIFF, FLAC, and ALAC both ways; MP3, AAC, Vorbis, and Opus decoders; video decoders (H.264, HEVC video, VP9, AV1); then encoders one at a time.
-- 2026-10-21: Record the v1.0.0 musl asset and gzipped module in `DOCS/benchmarks/binary.md` (this Mac has neither toolchain), and rerun the failing bench lines (Tech Debt) on an idle machine.
+- 2026-10-21 (updated 2026-12-07): Rerun the failing bench lines (Tech Debt) on an idle machine. The v1.0.0 musl asset and gzipped module are recorded in `DOCS/benchmarks/binary.md`.
 - Left from the earlier plans, after the media cycle unless a user needs them sooner: SQLite read; the cheap hub batch (INI, plist, MessagePack, CBOR); the `markdown-pdf` bench pair; PDF pictures in table cells, inline, floating, and cropped, and Markdown to Word carrying images by path; complex scripts and CFF fonts in PDF (Tech Debt); the Pages reader's memory on large tables (1.8 GB on 100,000 rows against the 64 MB goal; Optimization); Excel-made fixtures and number formats beyond dates into CSV, JSON, and documents.
 
 ## Future
