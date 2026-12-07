@@ -6,6 +6,15 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- XML in Shift_JIS, EUC-JP, or ISO-2022-JP converts to YAML and TOML as it already did to JSON; it was refused with "invalid UTF-8".
+- JSON to TOML refuses a root that is not an object in the same words as YAML and XML to TOML ("a TOML document is a table; the input is an array").
+
+### Changed
+
+- The twelve pairs between JSON, TOML, YAML, and XML share one reader and one writer per format (`src/converters/hub.rs`), so a fix to one reaches every target; the six JSON pair files are gone and the binary is 7 KB smaller.
+
 ## [1.1.1] - 2026-12-07
 
 ### Fixed
