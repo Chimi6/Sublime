@@ -21,6 +21,16 @@ section under a version heading.
 - BMP files with a V4 or V5 header and no bit-fields compression read as the picture (they came out black), and a 16-bit BMP's alpha mask (ARGB4444, ARGB1555) is kept.
 - EUC-KR and GBK text is refused as before instead of being misread as Japanese EUC-JP: legacy text now counts as Japanese only when it carries kana. Japanese written entirely in kanji, with no kana, is refused too (`DOCS/LANGUAGES.md`).
 - ISO-2022-JP is decoded in text, Markdown, HTML, and CSV (it is 7-bit, so it was read as the raw escape codes).
+- PDFs made by Adobe's tools (Acrobat PDFMaker, InDesign, the Adobe PDF Library) read in full. Their one-byte fonts state a two-byte code space in the ToUnicode map, and most of their text was silently dropped (40 to 97% of the words on Adobe's own sample files).
+- Reading a PDF takes a fraction of the memory and less time: each compressed stream was given a zeroed buffer sized for the worst compression ratio (8 MB for a 5 KB page). A 1,390-page PDF to text went from 234 MB and 1.64 s to 23 MB and 0.94 s.
+- Ligatures and Indic or Thai clusters that a PDF draws as several glyphs under one `/ActualText` (LibreOffice, Quartz) no longer read with a false space inside the word (`offic e`, `कृ पया`).
+- Bullets, arrows, and math symbols in PDFs made by pdfTeX (every LaTeX document) read: a font with no `/Encoding` and no ToUnicode map is read through the encoding built into its embedded Type 1 or Type 1C program. They were dropped, so LaTeX lists read as plain lines.
+- PDF to Markdown, HTML, or Word keeps paragraphs and lists apart. On a page of short paragraphs or list items (LibreOffice's lists with paragraph spacing) every paragraph and item ran into one, and a list set right under a paragraph line joined it; text output had no blank lines between those paragraphs either.
+- Tables in PDFs written from Markdown, HTML, Word, and other documents no longer lose text off the page. A row taller than a page breaks across pages between its lines (a long cell lost everything below the first page); a table wider than the text area narrows its columns and breaks long words by characters, and one with too many columns for that is set as lines of text with its cells between bars (columns past the right edge were lost).
+
+### Changed
+
+- The binary size budget is 5,840,000 bytes (from 5,780,000) for the November audit fixes: the PDF reader fixes, the shared hostile-input limits, and the quick fixes add about 56 KB on CI's Linux build.
 
 ## [1.1.0] - 2026-10-31
 
