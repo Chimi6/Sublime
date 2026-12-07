@@ -8,6 +8,8 @@ section under a version heading.
 
 ### Fixed
 
+- XML in Shift_JIS, EUC-JP, or ISO-2022-JP converts to YAML and TOML as it already did to JSON; it was refused with "invalid UTF-8".
+- JSON to TOML refuses a root that is not an object in the same words as YAML and XML to TOML ("a TOML document is a table; the input is an array").
 - A Word, Excel, OpenDocument, or EPUB file whose XML ends inside a tag or a CDATA section no longer crashes: the part reads up to where it was cut.
 - An EPUB whose cover image has an empty `href`, or one that names no file, no longer crashes; the book reads without a cover.
 - CSV or TSV to JSON (and any path through it) no longer holds 64 KB of memory per column: a 100 KB line of commas took 415 MB and now takes 16 MB.
@@ -17,6 +19,10 @@ section under a version heading.
 - A tiled TIFF under 8 bits is refused as not supported instead of crashing.
 - A BMP whose channel mask is all 32 bits no longer crashes (a division by zero).
 - Every image reader's rows now pass one check on their way to the writer: an image of no pixels, an image that starts twice, a row of the wrong length, and rows past or short of the height are refused as a damaged file, whichever reader lets them through.
+
+### Changed
+
+- The twelve pairs between JSON, TOML, YAML, and XML share one reader and one writer per format (`src/converters/hub.rs`), so a fix to one reaches every target; the six JSON pair files are gone and the binary is 7 KB smaller.
 
 ## [1.1.1] - 2026-12-07
 
