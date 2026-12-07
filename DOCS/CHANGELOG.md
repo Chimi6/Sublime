@@ -6,6 +6,8 @@ section under a version heading.
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-07
+
 ### Fixed
 
 - A bare email address after non-ASCII text in Markdown no longer crashes the converter.
@@ -43,7 +45,7 @@ section under a version heading.
 
 ### Changed
 
-- The binary size budget is 5,840,000 bytes (from 5,780,000) for the November audit fixes: the PDF reader fixes, the shared hostile-input limits, and the quick fixes add about 56 KB on CI's Linux build.
+- The binary size budget is 5,840,000 bytes (from 5,780,000) for the November audit fixes: the PDF reader fixes, the shared hostile-input limits, and the quick fixes bring CI's Linux build to 5,809,464 bytes; the WebAssembly module is 3,114,872 (budget unchanged at 3,140,000).
 
 ## [1.1.0] - 2026-10-31
 
