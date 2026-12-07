@@ -16,6 +16,7 @@ section under a version heading.
 - A WebP whose RIFF size is under 4 no longer crashes; it is refused as empty.
 - A tiled TIFF under 8 bits is refused as not supported instead of crashing.
 - A BMP whose channel mask is all 32 bits no longer crashes (a division by zero).
+- Every image reader's rows now pass one check on their way to the writer: an image of no pixels, an image that starts twice, a row of the wrong length, and rows past or short of the height are refused as a damaged file, whichever reader lets them through.
 
 ## [1.1.1] - 2026-12-07
 

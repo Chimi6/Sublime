@@ -12,6 +12,7 @@ use crate::converter::{
 use crate::event::Context;
 use crate::format::Format;
 use crate::format::formats;
+use crate::image::checked::Checked;
 use crate::io::bmp::{BmpError, BmpRows, BmpRowsError, read_bmp_rows, read_bmp_rows_seekable};
 use crate::io::heif::{HeifNotes, HeifRowsError, read_heif_rows, read_heif_rows_from};
 use crate::io::ico::{IcoNotes, IcoRows, read_ico_rows};
@@ -199,8 +200,33 @@ pub fn read_image(
 }
 
 /// Reads `format` from the input into `sink`, reporting what the reader
-/// dropped.
+/// dropped. The sink is guarded: an image of no pixels, one that starts
+/// twice, or rows that are not the image's is the file's fault, whichever
+/// reader let it through.
 fn read_rows(
+    format: ImageFormat,
+    input: &mut Input<'_>,
+    sink: &mut dyn RowSink,
+    name: &'static str,
+    context: &mut Context<'_>,
+) -> Result<(), ConvertError> {
+    let mut checked = Checked::new(sink);
+    let read = read_unguarded(format, input, &mut checked, name, context);
+    let refused = match (checked.failure(), &read) {
+        (Some(message), _) => Some(message),
+        (None, Ok(())) => checked.finish().err(),
+        (None, Err(_)) => None,
+    };
+    match refused {
+        Some(message) => Err(ConvertError::Malformed {
+            location: Location::default(),
+            message: message.to_string(),
+        }),
+        None => read,
+    }
+}
+
+fn read_unguarded(
     format: ImageFormat,
     input: &mut Input<'_>,
     sink: &mut dyn RowSink,
