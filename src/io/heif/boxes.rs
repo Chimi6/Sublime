@@ -143,7 +143,8 @@ pub fn boxes(data: &[u8]) -> Result<Vec<BoxRef<'_>>, HeifError> {
             }
             size => (8, size as usize),
         };
-        if size < header || at + size > data.len() {
+        // `at` is inside `data`; a 64-bit size may be anything.
+        if size < header || size > data.len() - at {
             return Err(HeifError::new("a box running past its container"));
         }
         found.push(BoxRef {

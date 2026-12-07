@@ -44,15 +44,17 @@ impl Mask {
         Some(Mask { shift, bits })
     }
 
-    /// The channel's value scaled to eight bits.
+    /// The channel's value scaled to eight bits. A mask may be all 32
+    /// bits, so the scaling is done in 64.
     fn extract(self, pixel: u32) -> u8 {
-        let raw = (pixel >> self.shift) & ((1u32 << self.bits) - 1);
+        let largest = (1u64 << self.bits) - 1;
+        let raw = u64::from(pixel >> self.shift) & largest;
         if self.bits == 8 {
             raw as u8
         } else if self.bits == 0 {
             0
         } else {
-            ((raw * 255 + (1 << (self.bits - 1))) / ((1 << self.bits) - 1)) as u8
+            ((raw * 255 + largest / 2 + 1) / largest) as u8
         }
     }
 }
