@@ -7,8 +7,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use sublime::converter::{ConvertError, ConvertOptions, Converter, Input};
-use sublime::converters::json_to_toml::JsonToToml;
-use sublime::converters::toml_to_json::TomlToJson;
+use sublime::converters::hub;
 use sublime::event::{CollectingSink, Context, Event};
 
 fn fixture_dir(sub: &str) -> PathBuf {
@@ -69,7 +68,7 @@ fn toml_fixtures(sub: &str, extension: &str) -> Vec<(String, Vec<u8>)> {
 fn every_valid_toml_reads_to_the_json_beside_it() {
     for (name, toml) in toml_fixtures("", "toml") {
         let expected = fs::read(fixture_dir("").join(format!("{name}.json"))).expect("json");
-        let (result, _) = convert(&TomlToJson, &toml);
+        let (result, _) = convert(&hub::TOML_TO_JSON, &toml);
         let json = result.unwrap_or_else(|error| panic!("{name}: {error}"));
         assert_eq!(
             String::from_utf8_lossy(&json),
@@ -82,11 +81,11 @@ fn every_valid_toml_reads_to_the_json_beside_it() {
 #[test]
 fn every_valid_toml_survives_the_round_trip_through_the_writer() {
     for (name, toml) in toml_fixtures("", "toml") {
-        let (first, _) = convert(&TomlToJson, &toml);
+        let (first, _) = convert(&hub::TOML_TO_JSON, &toml);
         let json = first.expect("toml -> json");
-        let (back, _) = convert(&JsonToToml, &json);
+        let (back, _) = convert(&hub::JSON_TO_TOML, &json);
         let toml_again = back.unwrap_or_else(|error| panic!("{name}: {error}"));
-        let (second, _) = convert(&TomlToJson, &toml_again);
+        let (second, _) = convert(&hub::TOML_TO_JSON, &toml_again);
         let json_again = second.unwrap_or_else(|error| {
             panic!(
                 "{name}: our TOML does not read back: {error}\n{}",
@@ -134,7 +133,7 @@ fn sort_members(tree: &mut sublime::value::Tree, node: u32) {
 #[test]
 fn every_invalid_toml_is_refused_as_malformed() {
     for (name, toml) in toml_fixtures("invalid", "toml") {
-        let (result, _) = convert(&TomlToJson, &toml);
+        let (result, _) = convert(&hub::TOML_TO_JSON, &toml);
         match result {
             Err(ConvertError::Malformed { .. }) => {}
             Err(other) => panic!("{name}: expected Malformed, got {other}"),
@@ -147,7 +146,7 @@ fn every_invalid_toml_is_refused_as_malformed() {
 fn json_writes_the_toml_beside_it_and_reports_dropped_nulls() {
     let json = fs::read(fixture_dir("from-json").join("kitchen.json")).expect("json");
     let expected = fs::read(fixture_dir("from-json").join("kitchen.toml")).expect("toml");
-    let (result, events) = convert(&JsonToToml, &json);
+    let (result, events) = convert(&hub::JSON_TO_TOML, &json);
     let toml = result.expect("json -> toml");
     assert_eq!(
         String::from_utf8_lossy(&toml),
@@ -163,7 +162,7 @@ fn json_writes_the_toml_beside_it_and_reports_dropped_nulls() {
 fn json_roots_that_are_not_objects_are_unsupported() {
     for name in ["array_root.json", "scalar_root.json"] {
         let json = fs::read(fixture_dir("from-json").join(name)).expect("json");
-        let (result, _) = convert(&JsonToToml, &json);
+        let (result, _) = convert(&hub::JSON_TO_TOML, &json);
         match result {
             Err(ConvertError::Unsupported(message)) => {
                 assert!(message.contains("table"), "{name}: {message}")
@@ -177,7 +176,7 @@ fn json_roots_that_are_not_objects_are_unsupported() {
 #[test]
 fn toml_to_json_reports_what_became_strings() {
     let toml = b"when = 1979-05-27\nhuge = inf\nmissing = nan\n[[row]]\nat = 07:32:00\n[[row]]\nat = 07:33:00\n";
-    let (result, events) = convert(&TomlToJson, toml);
+    let (result, events) = convert(&hub::TOML_TO_JSON, toml);
     assert_eq!(
         String::from_utf8_lossy(&result.expect("toml -> json")),
         r#"{"when":"1979-05-27","huge":"inf","missing":"nan","row":[{"at":"07:32:00"},{"at":"07:33:00"}]}"#

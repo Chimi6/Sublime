@@ -5,7 +5,7 @@ pub mod table;
 pub mod writer;
 
 pub use reader::{CsvError, CsvReader, Record};
-pub use table::{DocumentTables, TableNotes, TableRows, emit_table};
+pub use table::{DocumentTables, StreamedTables, TableNotes, TableRows, TableSink, emit_table};
 pub use writer::CsvWriter;
 
 /// The delimiter a comma-separated file is really written with, from its

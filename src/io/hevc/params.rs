@@ -417,7 +417,19 @@ impl Sps {
                 _ => (1, 1),
             };
             for (index, value) in crop.iter_mut().enumerate() {
-                *value = reader.ue()? * if index < 2 { unit_x } else { unit_y };
+                let unit = if index < 2 { unit_x } else { unit_y };
+                *value = reader
+                    .ue()?
+                    .checked_mul(unit)
+                    .ok_or_else(|| HevcError::new("a conformance window out of range"))?;
+            }
+            // The window leaves at least one sample each way.
+            let across = u64::from(crop[0]) + u64::from(crop[1]);
+            let down = u64::from(crop[2]) + u64::from(crop[3]);
+            if across >= u64::from(width) || down >= u64::from(height) {
+                return Err(HevcError::new(
+                    "a conformance window that leaves no picture",
+                ));
             }
         }
         let bit_depth_luma = reader.ue()? + 8;

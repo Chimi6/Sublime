@@ -3,7 +3,8 @@
 //! stream's table (first record as the header, every row padded or
 //! trimmed to the header's width, line breaks inside cells folded to
 //! spaces); `TableRows` is a sink that writes the first table it sees out
-//! as records and ignores everything else.
+//! as records and ignores everything else; `StreamedTables` hands every
+//! table's rows on as they arrive, and `DocumentTables` gathers them.
 
 use std::borrow::Cow;
 use std::io::{self, Read, Write};
@@ -184,6 +185,128 @@ impl<W: Write> EventSink<'_> for TableRows<W> {
     }
 }
 
+/// Where `StreamedTables` hands each table of a document.
+pub trait TableSink {
+    /// A table begins: the rows that follow are its rows, until the next.
+    fn open(&mut self, name: &str) -> io::Result<()>;
+
+    /// One row of the table opened last, the header row first.
+    fn row(&mut self, cells: &[String]) -> io::Result<()>;
+}
+
+/// Hands a document's tables, every one, to a `TableSink` row by row as
+/// the events arrive, so no table is held: only the row being read. The
+/// tables are named as `DocumentTables` names them.
+pub struct StreamedTables<S: TableSink> {
+    sink: S,
+    tables: usize,
+    heading: Option<String>,
+    in_heading: bool,
+    depth: u32,
+    /// Cell buffers reused row after row; `count` says how many are live.
+    cells: Vec<String>,
+    count: usize,
+    current: String,
+    failure: Option<io::Error>,
+}
+
+impl<S: TableSink> StreamedTables<S> {
+    pub fn new(sink: S) -> StreamedTables<S> {
+        StreamedTables {
+            sink,
+            tables: 0,
+            heading: None,
+            in_heading: false,
+            depth: 0,
+            cells: Vec::new(),
+            count: 0,
+            current: String::new(),
+            failure: None,
+        }
+    }
+
+    /// How many tables were handed on, or the first failure of the sink.
+    pub fn finish(self) -> io::Result<usize> {
+        match self.failure {
+            Some(failure) => Err(failure),
+            None => Ok(self.tables),
+        }
+    }
+
+    fn open_table(&mut self) {
+        self.tables += 1;
+        self.count = 0;
+        let number = self.tables;
+        let name = self
+            .heading
+            .take()
+            .map(|heading| heading.trim().to_string())
+            .filter(|heading| !heading.is_empty())
+            .unwrap_or_else(|| format!("Table {number}"));
+        if let Err(error) = self.sink.open(&name) {
+            self.failure = Some(error);
+        }
+    }
+
+    fn end_cell(&mut self) {
+        if self.count == self.cells.len() {
+            self.cells.push(String::new());
+        }
+        let cell = &mut self.cells[self.count];
+        cell.clear();
+        std::mem::swap(cell, &mut self.current);
+        self.count += 1;
+    }
+
+    fn end_row(&mut self) {
+        let row = &self.cells[..self.count];
+        if let Err(error) = self.sink.row(row) {
+            self.failure = Some(error);
+        }
+        self.count = 0;
+    }
+}
+
+impl<S: TableSink> EventSink<'_> for StreamedTables<S> {
+    /// Cell text is copied into the row as it arrives, so a transient
+    /// event needs no owned copy first.
+    fn transient(&mut self, event: Event<'_>) {
+        self.event(event);
+    }
+
+    fn event(&mut self, event: Event<'_>) {
+        if self.failure.is_some() {
+            return;
+        }
+        match event {
+            Event::Start(Tag::Heading(_)) if self.depth == 0 => {
+                self.in_heading = true;
+                self.heading = Some(String::new());
+            }
+            Event::End(TagEnd::Heading(_)) if self.depth == 0 => self.in_heading = false,
+            Event::Start(Tag::Table(_)) => {
+                if self.depth == 0 {
+                    self.open_table();
+                }
+                self.depth += 1;
+            }
+            Event::End(TagEnd::Table) => self.depth = self.depth.saturating_sub(1),
+            Event::Text(text) | Event::Code(text) if self.in_heading => {
+                if let Some(heading) = &mut self.heading {
+                    heading.push_str(&text);
+                }
+            }
+            _ if self.depth != 1 => {}
+            Event::Start(Tag::TableCell) => self.current.clear(),
+            Event::End(TagEnd::TableCell) => self.end_cell(),
+            Event::End(TagEnd::TableHead) | Event::End(TagEnd::TableRow) => self.end_row(),
+            Event::Text(text) | Event::Code(text) => self.current.push_str(&text),
+            Event::SoftBreak | Event::HardBreak => self.current.push(' '),
+            _ => {}
+        }
+    }
+}
+
 /// A document's tables, every one, each named after the heading before
 /// it (`Table N` when none is): what a workbook makes a sheet of each.
 #[derive(Debug, Default)]
@@ -298,5 +421,93 @@ mod tests {
             rows.finish().unwrap();
         }
         assert_eq!(String::from_utf8(bytes).unwrap(), "a,b\n1,x y\n");
+    }
+
+    /// What a `TableSink` was told, in order.
+    #[derive(Default)]
+    struct Told {
+        steps: Vec<String>,
+        fail_on_row: Option<usize>,
+        rows: usize,
+    }
+
+    impl TableSink for &mut Told {
+        fn open(&mut self, name: &str) -> io::Result<()> {
+            self.steps.push(format!("open {name}"));
+            Ok(())
+        }
+
+        fn row(&mut self, cells: &[String]) -> io::Result<()> {
+            self.rows += 1;
+            if self.fail_on_row == Some(self.rows) {
+                return Err(io::Error::other("full"));
+            }
+            self.steps.push(cells.join("|"));
+            Ok(())
+        }
+    }
+
+    const TWO_TABLES: &str = "# Sales *now*\n\n| a | b |\n|---|---|\n| 1 | **x** y |\n| 2 |\n\ntext\n\n| c |\n|---|\n| 3 |\n";
+
+    #[test]
+    fn every_table_is_handed_on_named_like_the_gathered_ones() {
+        let mut told = Told::default();
+        let mut streamed = StreamedTables::new(&mut told);
+        let options = crate::io::markdown::Options::default();
+        crate::io::markdown::parse_into(TWO_TABLES, options, &mut streamed);
+        assert_eq!(streamed.finish().unwrap(), 2);
+        assert_eq!(
+            told.steps,
+            vec![
+                "open Sales now",
+                "a|b",
+                "1|x y",
+                "2|",
+                "open Table 2",
+                "c",
+                "3"
+            ]
+        );
+
+        let mut gathered = DocumentTables::new();
+        crate::io::markdown::parse_into(TWO_TABLES, options, &mut gathered);
+        let mut steps = Vec::new();
+        for (name, rows) in &gathered.tables {
+            steps.push(format!("open {name}"));
+            for row in rows {
+                steps.push(row.join("|"));
+            }
+        }
+        assert_eq!(told.steps, steps);
+    }
+
+    #[test]
+    fn a_row_reaches_the_sink_before_the_next_is_read() {
+        let mut told = Told::default();
+        let mut streamed = StreamedTables::new(&mut told);
+        streamed.event(Event::Start(Tag::Table(vec![Alignment::None])));
+        assert_eq!(streamed.sink.steps, vec!["open Table 1"]);
+        let ends = [TagEnd::TableHead, TagEnd::TableRow, TagEnd::TableRow];
+        for (index, end) in ends.into_iter().enumerate() {
+            streamed.event(Event::Start(Tag::TableCell));
+            streamed.event(Event::Text(Cow::Owned(format!("cell {index}"))));
+            streamed.event(Event::End(TagEnd::TableCell));
+            streamed.event(Event::End(end));
+            assert_eq!(streamed.sink.steps.len(), index + 2);
+            assert_eq!(streamed.sink.steps[index + 1], format!("cell {index}"));
+        }
+    }
+
+    #[test]
+    fn the_first_failure_of_the_sink_is_kept() {
+        let mut told = Told {
+            fail_on_row: Some(2),
+            ..Told::default()
+        };
+        let mut streamed = StreamedTables::new(&mut told);
+        let options = crate::io::markdown::Options::default();
+        crate::io::markdown::parse_into(TWO_TABLES, options, &mut streamed);
+        assert_eq!(streamed.finish().unwrap_err().to_string(), "full");
+        assert_eq!(told.steps, vec!["open Sales now", "a|b"]);
     }
 }

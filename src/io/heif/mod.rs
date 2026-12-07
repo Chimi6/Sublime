@@ -298,6 +298,13 @@ impl Grid {
         {
             return Err(HeifError::new("a grid whose tiles do not cover it"));
         }
+        // Every row and column of tiles shows on the canvas: the streamed
+        // path cuts the last band at the canvas's edge.
+        if tile.width * (self.columns - 1) >= self.width
+            || tile.height * (self.rows - 1) >= self.height
+        {
+            return Err(HeifError::new("a grid with tiles outside its canvas"));
+        }
         Ok(())
     }
 

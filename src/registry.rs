@@ -19,9 +19,6 @@ use crate::converters::hub;
 use crate::converters::image;
 use crate::converters::json_to_csv;
 use crate::converters::json_to_pages::JsonToPages;
-use crate::converters::json_to_toml::JsonToToml;
-use crate::converters::json_to_xml::JsonToXml;
-use crate::converters::json_to_yaml::JsonToYaml;
 use crate::converters::markdown_json_to_markdown::MarkdownJsonToMarkdown;
 use crate::converters::markdown_to_docx::MarkdownToDocx;
 use crate::converters::markdown_to_html::MarkdownToHtml;
@@ -48,10 +45,7 @@ use crate::converters::text_to_markdown::TextToMarkdown;
 use crate::converters::text_to_pages::TextToPages;
 use crate::converters::to_numbers;
 use crate::converters::to_pdf;
-use crate::converters::toml_to_json::TomlToJson;
 use crate::converters::xlsx_to_csv;
-use crate::converters::xml_to_json::XmlToJson;
-use crate::converters::yaml_to_json::YamlToJson;
 use crate::format::Format;
 
 static CONVERTERS: [Entry; 140] = [
@@ -131,12 +125,12 @@ static CONVERTERS: [Entry; 140] = [
     rtf::MARKDOWN_TO_RTF.entry(),
     rtf::HTML_TO_RTF.entry(),
     rtf::TEXT_TO_RTF.entry(),
-    TomlToJson.entry(),
-    JsonToToml.entry(),
-    YamlToJson.entry(),
-    JsonToYaml.entry(),
-    XmlToJson.entry(),
-    JsonToXml.entry(),
+    hub::TOML_TO_JSON.entry(),
+    hub::JSON_TO_TOML.entry(),
+    hub::YAML_TO_JSON.entry(),
+    hub::JSON_TO_YAML.entry(),
+    hub::XML_TO_JSON.entry(),
+    hub::JSON_TO_XML.entry(),
     hub::TOML_TO_YAML.entry(),
     hub::YAML_TO_TOML.entry(),
     hub::TOML_TO_XML.entry(),

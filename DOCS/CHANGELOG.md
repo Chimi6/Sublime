@@ -9,6 +9,22 @@ section under a version heading.
 ### Fixed
 
 - A Pages document with more than about 680 MB of pictures or movies converts instead of failing with "expands past the 2 GiB limit": the media was read three times, and each read counted against the limit. Media is now read once and no longer copied unless the output uses it: a 316 MB document with 300 MB of unused media converts to text at a 306 MB peak, from 606 MB.
+- Markdown to CSV or TSV takes a third of the memory on a large table: since 0.27.0 every table's rows were gathered before the first was written. A 74 MB table of a million rows went from 665 MB to 221 MB; the output is unchanged, and a document with several tables still gives a file per table.
+- XML in Shift_JIS, EUC-JP, or ISO-2022-JP converts to YAML and TOML as it already did to JSON; it was refused with "invalid UTF-8".
+- JSON to TOML refuses a root that is not an object in the same words as YAML and XML to TOML ("a TOML document is a table; the input is an array").
+- A Word, Excel, OpenDocument, or EPUB file whose XML ends inside a tag or a CDATA section no longer crashes: the part reads up to where it was cut.
+- An EPUB whose cover image has an empty `href`, or one that names no file, no longer crashes; the book reads without a cover.
+- CSV or TSV to JSON (and any path through it) no longer holds 64 KB of memory per column: a 100 KB line of commas took 415 MB and now takes 16 MB.
+- HEIC files that crashed the reader are refused with an error: a box inside the metadata whose 64-bit size wraps around, a conformance window that leaves no picture (some outputs were written with zero pixels or zero bytes), a slice that names other parameter sets than the picture's first, PCM samples past the end of the slice data, and a grid with a row or column of tiles outside its canvas.
+- JPEG files that crashed the reader are refused with an error: sampling factors that do not divide the largest (libjpeg refuses them too), a scan that lists no component or one component twice, and a component whose quantization table is never defined. A scan after a complete baseline image is refused as well; the picture was written twice into one BMP, TGA, or QOI.
+- A WebP whose RIFF size is under 4 no longer crashes; it is refused as empty.
+- A tiled TIFF under 8 bits is refused as not supported instead of crashing.
+- A BMP whose channel mask is all 32 bits no longer crashes (a division by zero).
+- Every image reader's rows now pass one check on their way to the writer: an image of no pixels, an image that starts twice, a row of the wrong length, and rows past or short of the height are refused as a damaged file, whichever reader lets them through.
+
+### Changed
+
+- The twelve pairs between JSON, TOML, YAML, and XML share one reader and one writer per format (`src/converters/hub.rs`), so a fix to one reaches every target; the six JSON pair files are gone and the binary is 7 KB smaller.
 
 ## [1.1.1] - 2026-12-07
 

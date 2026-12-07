@@ -34,16 +34,18 @@ a comparison. Startup is implemented in `bench/src/startup.rs`.
 
 The gnu size and the module are CI's measurements on ec68950, the code
 1.0.0 ships (the release commit changes only the version). The musl
-asset and the gzipped module are not recorded here: the musl target and
-CI's toolchain are not on this Mac; they are read from the v1.0.0
-release assets in the next block. Startup was measured on a Mac with the
+size and the gzipped module were not on that Mac; they were read on
+2026-12-07 from the v1.0.0 release assets (`gzip -9`, as the harness
+does). Startup was measured on a Mac with the
 harness's `startup` and `spawn-baseline` commands, five alternated rounds
 against the commit before (93a37d4), median.
 
 | Target | Ours | Reference | Result |
 |---|---|---|---|
 | Binary size, gnu (bytes) | 5596192 | <= 5620000 (size-budget, what CI checks) | PASS |
+| Binary size, musl static (bytes, the release asset) | 5714976 | recorded | n/a |
 | WebAssembly module (bytes) | 2951471 | <= 3140000 (wasm/size-budget, what CI checks) | PASS |
+| WebAssembly module, gzipped (bytes, what a browser downloads) | 1232425 | recorded | n/a |
 | Startup above spawn floor (ms, 1 KB file) | 0.783 (spawn 2.053, floor 1.270) | < 1 | PASS |
 | Startup, the commit before (ms, 1 KB file) [extra] | 0.932 (spawn 2.202, floor 1.270) | recorded | n/a |
 

@@ -8,12 +8,6 @@ use std::path::PathBuf;
 
 use sublime::converter::{ConvertError, ConvertOptions, Converter, Entry, Input};
 use sublime::converters::hub;
-use sublime::converters::json_to_toml::JsonToToml;
-use sublime::converters::json_to_xml::JsonToXml;
-use sublime::converters::json_to_yaml::JsonToYaml;
-use sublime::converters::toml_to_json::TomlToJson;
-use sublime::converters::xml_to_json::XmlToJson;
-use sublime::converters::yaml_to_json::YamlToJson;
 use sublime::event::{Context, NullSink};
 
 fn convert(converter: &dyn Converter, bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {
@@ -99,16 +93,16 @@ fn toml_pairs_match_the_json_route() {
     check(
         "toml",
         hub::TOML_TO_YAML.entry(),
-        &TomlToJson,
-        &JsonToYaml,
-        &YamlToJson,
+        &hub::TOML_TO_JSON,
+        &hub::JSON_TO_YAML,
+        &hub::YAML_TO_JSON,
     );
     check(
         "toml",
         hub::TOML_TO_XML.entry(),
-        &TomlToJson,
-        &JsonToXml,
-        &XmlToJson,
+        &hub::TOML_TO_JSON,
+        &hub::JSON_TO_XML,
+        &hub::XML_TO_JSON,
     );
 }
 
@@ -117,16 +111,16 @@ fn yaml_pairs_match_the_json_route() {
     check(
         "yaml",
         hub::YAML_TO_TOML.entry(),
-        &YamlToJson,
-        &JsonToToml,
-        &TomlToJson,
+        &hub::YAML_TO_JSON,
+        &hub::JSON_TO_TOML,
+        &hub::TOML_TO_JSON,
     );
     check(
         "yaml",
         hub::YAML_TO_XML.entry(),
-        &YamlToJson,
-        &JsonToXml,
-        &XmlToJson,
+        &hub::YAML_TO_JSON,
+        &hub::JSON_TO_XML,
+        &hub::XML_TO_JSON,
     );
 }
 
@@ -135,16 +129,16 @@ fn xml_pairs_match_the_json_route() {
     check(
         "xml",
         hub::XML_TO_TOML.entry(),
-        &XmlToJson,
-        &JsonToToml,
-        &TomlToJson,
+        &hub::XML_TO_JSON,
+        &hub::JSON_TO_TOML,
+        &hub::TOML_TO_JSON,
     );
     check(
         "xml",
         hub::XML_TO_YAML.entry(),
-        &XmlToJson,
-        &JsonToYaml,
-        &YamlToJson,
+        &hub::XML_TO_JSON,
+        &hub::JSON_TO_YAML,
+        &hub::YAML_TO_JSON,
     );
 }
 
@@ -200,4 +194,81 @@ fn the_planner_takes_the_direct_edge() {
         text.contains("xml -> yaml: conditional via xml-to-yaml\n"),
         "{text}"
     );
+}
+
+/// An XML declaration naming `encoding`, then `<item><name>` around the
+/// Japanese in the bytes given.
+fn japanese_xml(encoding: &str, japanese: &[u8]) -> Vec<u8> {
+    let declaration = format!("<?xml version=\"1.0\" encoding=\"{encoding}\"?>\n<item><name>");
+    let mut bytes = declaration.into_bytes();
+    bytes.extend_from_slice(japanese);
+    bytes.extend_from_slice(b"</name></item>\n");
+    bytes
+}
+
+/// "寿司のすし" in Shift_JIS.
+const SUSHI_SHIFT_JIS: &[u8] = b"\x8E\xF5\x8E\x69\x82\xCC\x82\xB7\x82\xB5";
+
+/// XML in a Japanese encoding reads as the same tree whatever it is
+/// written as: every pair reads XML with the one reader.
+#[test]
+fn japanese_xml_reads_the_same_on_every_target() {
+    let euc_jp = b"\xBC\xF7\xBB\xCA\xA4\xCE\xA4\xB9\xA4\xB7";
+    let iso_2022_jp = b"\x1B$B\x3C\x77\x3B\x4A\x24\x4E\x24\x39\x24\x37\x1B(B";
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/japanese-input/shift-jis.xml");
+    let inputs = [
+        ("Shift_JIS", japanese_xml("Shift_JIS", SUSHI_SHIFT_JIS)),
+        ("EUC-JP", japanese_xml("EUC-JP", euc_jp)),
+        ("ISO-2022-JP", japanese_xml("ISO-2022-JP", iso_2022_jp)),
+        ("shift-jis.xml", fs::read(fixture).expect("read fixture")),
+    ];
+    for (name, xml) in inputs {
+        let json = convert(&hub::XML_TO_JSON, &xml).expect("XML reads to JSON");
+        let json = String::from_utf8(json).expect("UTF-8 JSON");
+        assert!(json.contains("寿司"), "{name}: {json}");
+        let targets: [(&dyn Converter, &dyn Converter); 2] = [
+            (&hub::XML_TO_YAML, &hub::YAML_TO_JSON),
+            (&hub::XML_TO_TOML, &hub::TOML_TO_JSON),
+        ];
+        for (direct, back) in targets {
+            let written = match convert(direct, &xml) {
+                Ok(written) => written,
+                Err(error) => panic!("{name}: {error}"),
+            };
+            let read_back = convert(back, &written).expect("output reads back");
+            assert_eq!(String::from_utf8_lossy(&read_back), json, "{name}");
+        }
+    }
+}
+
+/// The same holds for input that cannot be rewound (standard input).
+#[test]
+fn japanese_xml_reads_from_a_stream() {
+    let xml = japanese_xml("Shift_JIS", SUSHI_SHIFT_JIS);
+    let options = ConvertOptions::default();
+    let mut sink = NullSink;
+    let mut context = Context::new(&mut sink, &options);
+    let mut output = Vec::new();
+    let mut stream: &[u8] = &xml;
+    hub::XML_TO_YAML
+        .convert(Input::Stream(&mut stream), &mut output, &mut context)
+        .expect("converts");
+    assert_eq!(
+        String::from_utf8_lossy(&output),
+        "item:\n  name: 寿司のすし\n"
+    );
+}
+
+/// TOML refuses a document that is not a table in the same words
+/// whatever the document was read from.
+#[test]
+fn a_document_that_is_not_a_table_is_refused_in_the_same_words() {
+    let cases: [(&[u8], &[u8]); 2] = [(b"[1, 2]", b"- 1\n- 2\n"), (b"7", b"7\n")];
+    for (json, yaml) in cases {
+        let from_json = convert(&hub::JSON_TO_TOML, json).expect_err("JSON refused");
+        let from_yaml = convert(&hub::YAML_TO_TOML, yaml).expect_err("YAML refused");
+        assert!(matches!(from_json, ConvertError::Unsupported(_)));
+        assert_eq!(from_json.to_string(), from_yaml.to_string());
+    }
 }

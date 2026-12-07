@@ -9,8 +9,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
-use sublime::converters::json_to_xml::JsonToXml;
-use sublime::converters::xml_to_json::XmlToJson;
+use sublime::converters::hub;
 
 use crate::common::{parse_rows, run_ours};
 
@@ -20,8 +19,8 @@ pub fn run(mode: &str, args: &[String]) -> Result<(), String> {
         ("gen-xml-prose", [units, path]) => generate_xml_prose(units, path),
         ("gen-json", [units, path]) => generate_json(units, path),
         ("gen-json-prose", [units, path]) => generate_json_prose(units, path),
-        ("ours-xml-json", [input, output]) => run_ours(&XmlToJson, input, output),
-        ("ours-json-xml", [input, output]) => run_ours(&JsonToXml, input, output),
+        ("ours-xml-json", [input, output]) => run_ours(&hub::XML_TO_JSON, input, output),
+        ("ours-json-xml", [input, output]) => run_ours(&hub::JSON_TO_XML, input, output),
         ("crates-xml-json", [input, output]) => crates_xml_to_json(input, output),
         ("crates-json-xml", [input, output]) => crates_json_to_xml(input, output),
         _ => Err(

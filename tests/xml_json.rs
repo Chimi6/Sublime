@@ -8,8 +8,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use sublime::converter::{ConvertError, ConvertOptions, Converter, Input};
-use sublime::converters::json_to_xml::JsonToXml;
-use sublime::converters::xml_to_json::XmlToJson;
+use sublime::converters::hub;
 use sublime::event::{CollectingSink, Context, Event};
 
 fn fixture_dir(sub: &str) -> PathBuf {
@@ -69,7 +68,7 @@ fn fixtures(sub: &str, extension: &str) -> Vec<(String, Vec<u8>)> {
 fn every_well_formed_xml_reads_to_the_json_beside_it() {
     for (name, xml) in fixtures("", "xml") {
         let expected = fs::read(fixture_dir("").join(format!("{name}.json"))).expect("json");
-        let (result, _) = convert(&XmlToJson, &xml);
+        let (result, _) = convert(&hub::XML_TO_JSON, &xml);
         let json = result.unwrap_or_else(|error| panic!("{name}: {error}"));
         assert_eq!(
             String::from_utf8_lossy(&json),
@@ -82,11 +81,11 @@ fn every_well_formed_xml_reads_to_the_json_beside_it() {
 #[test]
 fn every_well_formed_xml_survives_the_round_trip() {
     for (name, xml) in fixtures("", "xml") {
-        let (first, _) = convert(&XmlToJson, &xml);
+        let (first, _) = convert(&hub::XML_TO_JSON, &xml);
         let json = first.expect("xml -> json");
-        let (back, _) = convert(&JsonToXml, &json);
+        let (back, _) = convert(&hub::JSON_TO_XML, &json);
         let xml_again = back.unwrap_or_else(|error| panic!("{name}: json -> xml: {error}"));
-        let (second, events) = convert(&XmlToJson, &xml_again);
+        let (second, events) = convert(&hub::XML_TO_JSON, &xml_again);
         let json_again = second.unwrap_or_else(|error| {
             panic!(
                 "{name}: our XML does not read back: {error}\n{}",
@@ -110,7 +109,7 @@ fn every_well_formed_xml_survives_the_round_trip() {
 #[test]
 fn every_malformed_xml_is_refused() {
     for (name, xml) in fixtures("invalid", "xml") {
-        let (result, _) = convert(&XmlToJson, &xml);
+        let (result, _) = convert(&hub::XML_TO_JSON, &xml);
         match result {
             Err(ConvertError::Malformed { .. }) => {}
             Err(other) => panic!("{name}: expected Malformed, got {other}"),
@@ -123,7 +122,7 @@ fn every_malformed_xml_is_refused() {
 fn json_writes_the_xml_beside_it_or_is_refused() {
     for (name, json) in fixtures("from-json", "json") {
         let expected_path = fixture_dir("from-json").join(format!("{name}.xml"));
-        let (result, _) = convert(&JsonToXml, &json);
+        let (result, _) = convert(&hub::JSON_TO_XML, &json);
         match fs::read(&expected_path) {
             Ok(expected) => {
                 let xml = result.unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -145,7 +144,7 @@ fn json_writes_the_xml_beside_it_or_is_refused() {
 #[test]
 fn xml_to_json_reports_what_the_mapping_drops() {
     let xml = b"<!-- c --><?p i?><!DOCTYPE r><r><m>a<b/>z</m><m>q<b/></m></r>";
-    let (result, events) = convert(&XmlToJson, xml);
+    let (result, events) = convert(&hub::XML_TO_JSON, xml);
     assert_eq!(
         String::from_utf8_lossy(&result.expect("xml -> json")),
         r##"{"r":{"m":[{"b":null,"#text":"a z"},{"b":null,"#text":"q"}]}}"##

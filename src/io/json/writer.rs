@@ -66,7 +66,13 @@ impl<W: Write> JsonWriter<W> {
 
     /// Escapes a key once so it can be written many times without rescanning.
     pub fn prepare_key(key: &str) -> PreparedKey {
-        let mut scratch = JsonWriter::new(Vec::new());
+        // Sized for the key, not for a writer's flush buffer: a wide table
+        // has one of these per column.
+        let mut scratch = JsonWriter {
+            sink: Vec::new(),
+            buffer: Vec::with_capacity(key.len() + 3),
+            needs_comma: Vec::new(),
+        };
         scratch.push_escaped(key);
         scratch.buffer.push(b':');
         PreparedKey {
@@ -182,6 +188,13 @@ impl<W: Write> JsonWriter<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_key_holds_no_more_than_the_key() {
+        let key = JsonWriter::<Vec<u8>>::prepare_key("a\"b");
+        assert_eq!(key.bytes, b"\"a\\\"b\":");
+        assert!(key.bytes.capacity() < 64, "{}", key.bytes.capacity());
+    }
 
     fn finish(writer: JsonWriter<Vec<u8>>) -> String {
         let bytes = writer.into_inner().unwrap();
