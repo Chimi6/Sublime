@@ -262,6 +262,14 @@ impl crate::converter::Parts for StdoutParts<'_> {
             Ok(&mut self.rest)
         }
     }
+
+    fn current(&mut self) -> io::Result<&mut dyn Write> {
+        match self.names.len() {
+            0 => Err(crate::converter::no_part_started()),
+            1 => Ok(&mut *self.writer),
+            _ => Ok(&mut self.rest),
+        }
+    }
 }
 
 fn convert_to_file(

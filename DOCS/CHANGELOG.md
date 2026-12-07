@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- Markdown to CSV or TSV takes a third of the memory on a large table: since 0.27.0 every table's rows were gathered before the first was written. A 74 MB table of a million rows went from 665 MB to 221 MB; the output is unchanged, and a document with several tables still gives a file per table.
+
 ## [1.1.1] - 2026-12-07
 
 ### Fixed

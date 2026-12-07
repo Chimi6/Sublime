@@ -10,7 +10,9 @@ use crate::converters::input::read_text_document;
 use crate::event::Context;
 use crate::format::Format;
 use crate::format::formats;
-use crate::io::csv::{CsvReader, CsvWriter, DocumentTables, TableRows, emit_table};
+use crate::io::csv::{
+    CsvReader, CsvWriter, DocumentTables, StreamedTables, TableRows, TableSink, emit_table,
+};
 use crate::io::markdown::{MarkdownWriter, Options, parse_into};
 
 /// Rows -> Markdown: one table, the first row as its header.
@@ -136,25 +138,44 @@ impl Converter for MarkdownToRows {
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
         let text = read_text_document(&mut input)?;
-        let mut tables = DocumentTables::new();
+        let delimiter = crate::converters::input::written_delimiter(self.delimiter, context);
+        let rows = PartRows {
+            parts: &mut *parts,
+            delimiter,
+            line: Vec::new(),
+        };
+        let mut tables = StreamedTables::new(rows);
         parse_into(&text, Options::default(), &mut tables);
-        if tables.tables.is_empty() {
+        let found = tables.finish()?;
+        if found == 0 {
             context.warning("the document has no table; the output is empty");
             parts.part("")?;
-            return Ok(());
-        }
-        for (name, rows) in &tables.tables {
-            let output = parts.part(name)?;
-            let mut writer = CsvWriter::with_delimiter(
-                output,
-                crate::converters::input::written_delimiter(self.delimiter, context),
-            );
-            for row in rows {
-                writer.write_record(row.iter().map(String::as_str))?;
-            }
-            writer.flush()?;
         }
         Ok(())
+    }
+}
+
+/// Each table a part, its rows written as they arrive: the tables of a
+/// document are never held, however long one is.
+struct PartRows<'p> {
+    parts: &'p mut dyn Parts,
+    delimiter: u8,
+    /// One row as delimited text, reused: a row is one write to the part.
+    line: Vec<u8>,
+}
+
+impl TableSink for PartRows<'_> {
+    fn open(&mut self, name: &str) -> std::io::Result<()> {
+        self.parts.part(name)?;
+        Ok(())
+    }
+
+    fn row(&mut self, cells: &[String]) -> std::io::Result<()> {
+        self.line.clear();
+        let mut writer = CsvWriter::with_delimiter(&mut self.line, self.delimiter);
+        writer.write_record(cells.iter().map(String::as_str))?;
+        let output = self.parts.current()?;
+        output.write_all(&self.line)
     }
 }
 
