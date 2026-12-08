@@ -1299,7 +1299,7 @@ fn reuse_table(
             for (index, cell) in mark.cells.iter().enumerate() {
                 // An empty cell has no text storage: Pages writes it as a bare
                 // record naming its styles, and an empty storage is "repaired".
-                if covered.contains(&index) || cell.is_empty() {
+                if covered.contains(&index) || cell.is_empty() || cell.is_plain() {
                     continue;
                 }
                 let storage_id = *next_id;
@@ -1484,12 +1484,12 @@ fn reuse_table(
         }
         set_model_tiles(package, table.model_id, &tiles)?;
     }
-    // When cells are rich their text lives in their own storages, so the string
-    // table stays empty (as Pages writes it); otherwise plain cells use it.
-    let string_cells: &[CellContent] = if styled { &[] } else { &mark.cells };
+    // With cell styles, plain cells' text goes in the string table and a
+    // rich cell's in its own storage (as Pages writes them); without, every
+    // cell's text is in the string table.
     if mark.data.is_empty() {
         rewrite_object(package, table.string_id, |tree| {
-            build_string_list(tree, string_cells)
+            build_string_list(tree, &mark.cells, styled)
         })?;
     } else {
         rewrite_object(package, table.string_id, |tree| {
@@ -3734,6 +3734,28 @@ impl CellContent {
     fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
+
+    /// Text only: one paragraph in the cell's default formatting, no
+    /// character formatting, fields, or list. Pages keeps such a cell in the
+    /// table's string list, not in a text storage of its own. A tab or any
+    /// other control character keeps the cell rich: a storage's text is
+    /// split at them (a tab is a run of its own), a string's is not.
+    fn is_plain(&self) -> bool {
+        let special = |character: char| {
+            character.is_control() || matches!(character, '\u{2029}' | '\u{2028}' | '\u{fffc}')
+        };
+        !self.text.contains(special)
+            && self.fields.is_empty()
+            && self.lists.is_empty()
+            && self
+                .marks
+                .iter()
+                .all(|(_, format)| *format == Format::default())
+            && self
+                .paragraphs
+                .iter()
+                .all(|(_, format)| *format == ParaFormat::default())
+    }
 }
 
 /// A table anchored at a `U+FFFC` character: its offset and its grid of cell
@@ -5371,7 +5393,11 @@ fn build_data_strings(tree: &mut Tree, data: &[DataCell]) -> Result<u32, Package
 
 /// A `stringTable` data list (listType 1): one entry per cell, keyed by cell
 /// index + 1, holding the cell's text.
-fn build_string_list(tree: &mut Tree, cells: &[CellContent]) -> Result<u32, PackageError> {
+fn build_string_list(
+    tree: &mut Tree,
+    cells: &[CellContent],
+    plain_only: bool,
+) -> Result<u32, PackageError> {
     let data_list = message_ref("TST.TableDataList")?;
     let entry_ref = message_ref("TST.TableDataList.ListEntry")?;
     let mut chain = Chain::new();
@@ -5384,6 +5410,11 @@ fn build_string_list(tree: &mut Tree, cells: &[CellContent]) -> Result<u32, Pack
         Node::Uint(cells.len() as u64 + 1),
     )?;
     for (index, cell) in cells.iter().enumerate() {
+        // With cell styles, only plain cells keep their text here; a rich
+        // cell's is its own storage.
+        if plain_only && (cell.is_empty() || !cell.is_plain()) {
+            continue;
+        }
         let mut entry = Chain::new();
         push_field(
             tree,
@@ -6297,6 +6328,9 @@ fn build_tile(
             let style = cell_styles.get(&cell).copied().unwrap_or(CELL_STYLE_KEY);
             if covered.contains(&cell) {
                 buffer.extend_from_slice(&covered_record_bytes());
+            } else if styled && !rich.contains_key(&cell) && !mark.cells[cell].is_empty() {
+                // A plain cell: its text in the string list, as Pages writes it.
+                buffer.extend_from_slice(&plain_record_bytes(key, style));
             } else if styled && !rich.contains_key(&cell) {
                 buffer.extend_from_slice(&empty_record_bytes(style));
             } else {
@@ -6447,6 +6481,20 @@ fn cell_record_bytes(string_key: u32, rich_key: Option<u32>, cell_style_key: u32
             bytes
         }
     }
+}
+
+/// A plain text cell's record: its string list key, cell style, and text
+/// style.
+fn plain_record_bytes(string_key: u32, cell_style_key: u32) -> Vec<u8> {
+    let mut bytes = vec![0u8; 24];
+    bytes[0] = 5;
+    bytes[1] = 3;
+    // string | cell_style | text_style
+    bytes[8..12].copy_from_slice(&(0x08u32 | 0x20 | 0x40).to_le_bytes());
+    bytes[12..16].copy_from_slice(&string_key.to_le_bytes());
+    bytes[16..20].copy_from_slice(&cell_style_key.to_le_bytes());
+    bytes[20..24].copy_from_slice(&TEXT_STYLE_KEY.to_le_bytes());
+    bytes
 }
 
 /// An empty cell's record, as Pages writes one: no value, only its cell
@@ -6921,6 +6969,65 @@ mod tests {
         assert_eq!(cell(0, 1), "Value");
         assert_eq!(cell(1, 0), "alpha");
         assert_eq!(cell(2, 1), "2");
+    }
+
+    /// A plain cell's text is an entry of the table's string list, as Pages
+    /// keeps it; a cell with formatting or a tab is a text storage of its
+    /// own. Both read back as written.
+    #[test]
+    fn plain_cells_are_strings_and_formatted_cells_storages() {
+        use crate::document::Block;
+        use crate::io::protobuf::tree::Node;
+
+        let markdown =
+            "| Name | Value |\n| --- | --- |\n| alpha | **strong** |\n| a&#9;tab | 2 |\n";
+        let mut builder = crate::document::from_events::DocumentBuilder::new();
+        crate::io::markdown::parse_into(markdown, Default::default(), &mut builder);
+        let document = builder.finish();
+        let bytes = write(&document).expect("write the package");
+
+        let whole = Package::read(&bytes).expect("read it whole");
+        let mut strings: Vec<String> = Vec::new();
+        for entry in &whole.entries {
+            let Entry::Stream(stream) = entry else {
+                continue;
+            };
+            let tree = &stream.tree;
+            for field in &tree.entries {
+                if let Node::Str(span) = field.value
+                    && tree.field(field).map(|field| field.name) == Some("string")
+                {
+                    strings.push(tree.str(span).to_string());
+                }
+            }
+        }
+        for plain in ["Name", "Value", "alpha", "2"] {
+            assert!(strings.iter().any(|text| text == plain), "{plain}");
+        }
+        for rich in ["strong", "a\ttab"] {
+            assert!(!strings.iter().any(|text| text == rich), "{rich}");
+        }
+
+        let package = Package::read_scope(&bytes, Scope::Document).expect("read it back");
+        let round = read_document(&package);
+        let table = round.sections[0]
+            .blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::Table(table) => Some(table),
+                Block::Paragraph(_) => None,
+            })
+            .expect("a table block");
+        let text = |row: usize, column: usize| {
+            let Block::Paragraph(paragraph) = &table.rows[row].cells[column].blocks[0] else {
+                panic!("nested table");
+            };
+            round.paragraph_text(paragraph)
+        };
+        assert_eq!(text(1, 0), "alpha");
+        assert_eq!(text(1, 1), "strong");
+        assert_eq!(text(2, 0), "a\ttab");
+        assert_eq!(text(2, 1), "2");
     }
 }
 
