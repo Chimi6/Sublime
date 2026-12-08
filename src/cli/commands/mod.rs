@@ -164,7 +164,7 @@ fn zip_folder(root: &std::path::Path) -> std::io::Result<Vec<u8>> {
             }
         }
     }
-    files.sort();
+    crate::order::sort(&mut files);
     let mut zip = crate::io::zip::ZipWriter::new(Vec::new());
     for path in files {
         let Ok(relative) = path.strip_prefix(root) else {

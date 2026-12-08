@@ -549,7 +549,7 @@ fn collect_directory(
         let mut names: Vec<PathBuf> = entries
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
             .collect();
-        names.sort();
+        crate::order::sort(&mut names);
         for path in names {
             if path.is_dir() && !super::is_package_folder(&path) {
                 if recursive {
@@ -606,7 +606,7 @@ fn expand_glob(pattern: &str) -> Result<Vec<PathBuf>, CliError> {
     };
     let mut matches = Vec::new();
     walk_glob(&start, &segments, &mut matches);
-    matches.sort();
+    crate::order::sort(&mut matches);
     // Paths under "." read better without the prefix.
     let cleaned = matches
         .into_iter()

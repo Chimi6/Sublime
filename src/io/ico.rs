@@ -267,7 +267,7 @@ fn plan(width: u32, height: u32) -> Vec<(u32, u32)> {
     if width <= 256 && height <= 256 && !sizes.contains(&(width, height)) {
         sizes.push((width, height));
     }
-    sizes.sort_by_key(|(w, h)| (u64::from(*w) * u64::from(*h), *w));
+    crate::order::sort_by_key(&mut sizes, |(w, h)| (u64::from(*w) * u64::from(*h), *w));
     sizes.dedup();
     sizes
 }

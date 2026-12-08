@@ -146,7 +146,7 @@ fn heading_sizes(blocks: &[Block], body: f64) -> Vec<f64> {
             sizes.push(size);
         }
     }
-    sizes.sort_by(|a, b| b.total_cmp(a));
+    crate::order::sort_by(&mut sizes, |a, b| b.total_cmp(a));
     sizes.truncate(3);
     sizes
 }

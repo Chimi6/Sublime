@@ -512,7 +512,7 @@ impl<'o> TextWriter<'o> {
         if referenced.is_empty() {
             return;
         }
-        referenced.sort_by_key(|index| self.footnotes[*index].number);
+        crate::order::sort_by_key(&mut referenced, |index| self.footnotes[*index].number);
         self.close_open_line();
         self.end_line();
         for index in referenced {

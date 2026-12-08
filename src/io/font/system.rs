@@ -130,7 +130,7 @@ fn font_files(directory: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .collect();
-    entries.sort();
+    crate::order::sort(&mut entries);
     for path in entries {
         if path.is_dir() {
             if depth > 0 {
@@ -184,7 +184,7 @@ impl SystemFonts {
             for directory in font_directories() {
                 font_files(&directory, 4, &mut all);
             }
-            all.sort_by_key(|path| rank(path));
+            crate::order::sort_by_key(&mut all, |path| rank(path));
             all
         })
     }

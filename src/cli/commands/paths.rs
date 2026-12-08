@@ -120,7 +120,9 @@ pub fn render_markdown() -> String {
     text.push_str("Two flags tune what a writer makes, each with one meaning everywhere. `--quality` (1 to 100) is the fidelity a lossy format keeps, with each format's own default. `--effort` (`fast`, `balanced`, or `max`; `balanced` when absent) is how much work a writer spends on smaller output at the same fidelity. The other options pick what is read or name what is written. The tables below give the options each format honours when read and when written; a flag the conversion does not use is warned about, and refused under `--strict`. `sublime check <from> <to>` lists a path's.\n");
     text.push_str("\n## Formats\n\n");
     let mut formats = registry::all_formats();
-    formats.sort_by(|left, right| (left.category, left.id).cmp(&(right.category, right.id)));
+    crate::order::sort_by(&mut formats, |left, right| {
+        (left.category, left.id).cmp(&(right.category, right.id))
+    });
     let mut categories: Vec<Category> = formats.iter().map(|format| format.category).collect();
     categories.dedup();
     for category in categories {
@@ -209,7 +211,9 @@ pub fn render_conversions() -> String {
 #[inline(never)]
 fn render_mermaid() -> String {
     let mut formats = registry::all_formats();
-    formats.sort_by(|left, right| (left.category, left.id).cmp(&(right.category, right.id)));
+    crate::order::sort_by(&mut formats, |left, right| {
+        (left.category, left.id).cmp(&(right.category, right.id))
+    });
     let converters = registry::all_converters();
     let plans = all_plans();
     let mut text = String::new();

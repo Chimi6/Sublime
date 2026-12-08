@@ -48,7 +48,7 @@ pub fn emit_events<'a>(document: &'a Document, sink: &mut dyn EventSink<'a>) {
     emitter.close_lists(0);
     emitter.close_quotes(0);
     let mut floating: Vec<&FloatingObject> = document.floating.iter().collect();
-    floating.sort_by(|left, right| {
+    crate::order::sort_by(&mut floating, |left, right| {
         (left.page, left.y, left.x)
             .partial_cmp(&(right.page, right.y, right.x))
             .unwrap_or(std::cmp::Ordering::Equal)
