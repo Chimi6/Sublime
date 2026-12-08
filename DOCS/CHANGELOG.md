@@ -9,6 +9,7 @@ section under a version heading.
 ### Changed
 
 - Reading a PNG is faster: rows filtered with Sub, Average, or Paeth are undone in loops the compiler turns into vector code. In instructions on x86-64, a 4000-pixel flat RGB PNG to PPM takes 44% fewer, the photo 13% fewer, and an RGBA image with Paeth rows 37% fewer; the output is unchanged.
+- Everything stored with deflate reads faster (PNG, PDF, Word, Excel, OpenDocument, EPUB, TIFF, icons): a block's tables are built in a fraction of the work and are no longer allocated and zeroed for every stream, streams under 4 KB take the fast decoding loop, and a match decodes from one table entry and copies sixteen bytes at a time. In instructions on x86-64, a 3.2 MB PDF of 14,400 small streams to text takes 50% fewer, a stream under 4 KB inflates in 3.6 to 6 times fewer, and PNG decoding takes a further 4 to 20% fewer (a 4000-pixel photo to PPM 25% fewer than 1.1.2 in all); the output is unchanged.
 
 ## [1.1.2] - 2026-12-07
 
