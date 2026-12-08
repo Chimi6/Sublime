@@ -25,10 +25,11 @@ pages_xlsx_inputs() {
     else
       [ "$units" -gt 100000 ] && units=100000
     fi
-    if [ ! -f "$data/$shape-tables.pages" ]; then
+    if stale "$data/$shape-tables.pages" pages-xlsx-gen.py "$shape" "$units"; then
       echo "== generating ${shape} at ${units} table rows" >&2
       python3 bench/pairs/pages-xlsx-gen.py "$shape" "$units" "$data/$shape-tables.md"
       "$sublime" -q convert "$data/$shape-tables.md" "$data/$shape-tables.pages"
+      made "$data/$shape-tables.pages" pages-xlsx-gen.py "$shape" "$units"
     fi
   done
 }

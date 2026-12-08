@@ -10,10 +10,10 @@ toml_inputs() {
     units=300000
   fi
   echo "== generating ${units} units" >&2
-  [ -f "$data/toml-dense.toml" ] || "$bench" toml-json gen-toml "$units" "$data/toml-dense.toml"
-  [ -f "$data/toml-prose.toml" ] || "$bench" toml-json gen-toml-prose "$units" "$data/toml-prose.toml"
-  [ -f "$data/toml-dense.json" ] || "$bench" toml-json gen-json "$units" "$data/toml-dense.json"
-  [ -f "$data/toml-prose.json" ] || "$bench" toml-json gen-json-prose "$units" "$data/toml-prose.json"
+  gen "$data/toml-dense.toml" "$bench" toml-json gen-toml "$units" "$data/toml-dense.toml"
+  gen "$data/toml-prose.toml" "$bench" toml-json gen-toml-prose "$units" "$data/toml-prose.toml"
+  gen "$data/toml-dense.json" "$bench" toml-json gen-json "$units" "$data/toml-dense.json"
+  gen "$data/toml-prose.json" "$bench" toml-json gen-json-prose "$units" "$data/toml-prose.json"
 }
 
 run_pair() {

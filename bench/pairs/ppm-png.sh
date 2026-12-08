@@ -9,8 +9,8 @@
 run_pair() {
   local side=4000
   echo "== generating ${side}x${side}" >&2
-  [ -f "$data/jphoto.png" ] || "$bench" jpeg-png gen-photo "$side" "$data/jphoto.png"
-  [ -f "$data/jflat.png" ] || "$bench" jpeg-png gen-flat "$side" "$data/jflat.png"
+  gen "$data/jphoto.png" "$bench" jpeg-png gen-photo "$side" "$data/jphoto.png"
+  gen "$data/jflat.png" "$bench" jpeg-png gen-flat "$side" "$data/jflat.png"
   local stock="${SUBLIME_STOCK_PNG:-$data/stock.png}"
   local shapes="photo flat"
   [ -f "$stock" ] && shapes="photo flat stock"
@@ -19,7 +19,7 @@ run_pair() {
     local png="$data/j$shape.png" kind=ppm tag=""
     [ "$shape" = stock ] && { png="$stock"; kind=pam; tag=" [stock]"; }
     local netpbm="$data/n$shape.$kind"
-    [ -f "$netpbm" ] || "$sublime" -q convert "$png" "$netpbm"
+    gen "$netpbm" "$sublime" -q convert "$png" "$netpbm"
     local png_bytes pixels ours crates
     png_bytes="$(wc -c < "$png" | tr -d ' ')"
     pixels="$(wc -c < "$netpbm" | tr -d ' ')"

@@ -12,16 +12,18 @@
 run_pair() {
   local side=4000
   echo "== generating ${side}x${side}" >&2
-  [ -f "$data/jphoto.png" ] || "$bench" jpeg-png gen-photo "$side" "$data/jphoto.png"
-  [ -f "$data/jflat.png" ] || "$bench" jpeg-png gen-flat "$side" "$data/jflat.png"
+  gen "$data/jphoto.png" "$bench" jpeg-png gen-photo "$side" "$data/jphoto.png"
+  gen "$data/jflat.png" "$bench" jpeg-png gen-flat "$side" "$data/jflat.png"
   for shape in photo flat; do
-    if [ ! -f "$data/w$shape-lossless.webp" ] || [ ! -f "$data/w$shape-lossy.webp" ]; then
+    if stale "$data/w$shape-lossless.webp" pillow-webp-lossless "$data/j$shape.png" || stale "$data/w$shape-lossy.webp" pillow-webp-quality-80 "$data/j$shape.png"; then
       python3 -c "
 from PIL import Image
 image = Image.open('$data/j$shape.png'); image.load()
 image.save('$data/w$shape-lossless.webp', lossless=True)
 image.save('$data/w$shape-lossy.webp', quality=80)
 " || { echo "Pillow with WebP is needed to generate the WebP inputs" >&2; return 1; }
+      made "$data/w$shape-lossless.webp" pillow-webp-lossless "$data/j$shape.png"
+      made "$data/w$shape-lossy.webp" pillow-webp-quality-80 "$data/j$shape.png"
     fi
   done
 

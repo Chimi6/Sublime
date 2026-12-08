@@ -13,7 +13,13 @@ pass/fail column is not meaningful because process spawn and timer overhead
 dominate a file of a few megabytes. Only a full run is recorded.
 
 Generated inputs land in `bench/data/` (gitignored, several GB for a full
-run). Delete the directory to regenerate with a different row count.
+run), or in the directory `$SUBLIME_BENCH_DATA` names. Each keeps a
+`.recipe` file beside it (the command and parameters that made it), and
+is made again when a run asks for another recipe, so a small run's files
+are never measured by a full run; see "Generated inputs" in
+`DOCS/benchmarks/README.md`. A pair script makes its inputs with
+`gen <file> <command...>`, and puts `$tool_missing` in the column of a
+reference tool that `have <tool>` does not find.
 
 The `sublime-bench` binary exposes each pair's modes directly:
 
@@ -35,7 +41,8 @@ The `sublime-bench` binary exposes each pair's modes directly:
 
 1. `src/pairs/<name>.rs` with a `pub fn run(mode, args)`.
 2. A line in `src/pairs/mod.rs` (`pub mod`, `NAMES`, one match arm).
-3. `pairs/<name>.sh` defining `run_pair`, printing rows with `row`.
+3. `pairs/<name>.sh` defining `run_pair`, making inputs with `gen` and
+   printing rows with `row`.
 4. `DOCS/benchmarks/<name>.md` following the template in that folder's README.
 
 ## When to run

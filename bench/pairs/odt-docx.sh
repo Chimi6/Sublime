@@ -12,8 +12,8 @@ source "bench/pairs/pages-json.sh"
 odt_inputs() {
   pages_inputs
   for name in styled prose; do
-    [ -f "$data/$name.docx" ] || "$sublime" -q convert "$data/$name.pages" "$data/$name.docx" --to docx
-    [ -f "$data/$name.odt" ] || "$sublime" -q convert "$data/$name.docx" "$data/$name.odt" --to odt
+    gen "$data/$name.docx" "$sublime" -q convert "$data/$name.pages" "$data/$name.docx" --to docx
+    gen "$data/$name.odt" "$sublime" -q convert "$data/$name.docx" "$data/$name.odt" --to odt
   done
 }
 

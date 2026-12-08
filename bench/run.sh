@@ -16,7 +16,9 @@ if [ -z "$pair" ] || { [ "$pair" != binary ] && [ ! -f "bench/pairs/${pair}.sh" 
   exit 4
 fi
 
-data="bench/data"
+# Inputs and outputs: bench/data, or the directory $SUBLIME_BENCH_DATA
+# names (a scratch disk, or a set kept apart from another run's).
+data="${SUBLIME_BENCH_DATA:-bench/data}"
 mkdir -p "$data"
 
 echo "== building"
@@ -27,6 +29,77 @@ bench="bench/target/release/sublime-bench"
 
 # GNU time: `/usr/bin/time` on Linux, `gtime` on macOS (brew install gnu-time).
 time_bin="$(command -v gtime || echo /usr/bin/time)"
+
+# What a reference column holds when its tool is not on this machine:
+# never a timing (a command that is not there fails at once, which would
+# read as the fastest converter in the table), and never a line ours is
+# judged against.
+tool_missing="n/a (tool not installed)"
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# Generated inputs. Each is kept from run to run with a recipe beside it
+# (<file>.recipe): the command that made it, the size of every file under
+# $data that command read, and the size it came out at. An input is made
+# again when its recipe is not the one this run would write: made with
+# other parameters (another row count, another side), from a source that
+# has since changed, by a harness that recorded none, cut short while it
+# was being written, or changed in size since. So a file left by an
+# earlier, smaller run is never measured as if it were this run's.
+#
+#   gen <file> <command...>     make <file> with the command unless it is fresh
+#   fresh <file> <words...>     whether <file> is there and its recipe is this one
+#   stale <file> <words...>     the opposite, saying why on standard error
+#   made <file> <words...>      record the recipe after making <file> by hand
+#
+# <words> are the command for `gen`; where several commands make a file,
+# they are whatever names the method and its parameters.
+recipe_text() {
+  local file="$1" word; shift
+  printf 'made by:'; printf ' %q' "$@"; printf '\n'
+  for word in "$@"; do
+    case "$word" in
+      "$file") ;;
+      "$data"/*) [ -f "$word" ] && printf 'from: %s (%s bytes)\n' "$word" "$(wc -c < "$word" | tr -d ' ')" ;;
+    esac
+  done
+  return 0
+}
+fresh() {
+  local file="$1"
+  [ -f "$file" ] && [ -f "$file.recipe" ] || return 1
+  [ "$(cat "$file.recipe")" = "$(recipe_text "$@"; printf 'bytes: %s\n' "$(wc -c < "$file" | tr -d ' ')")" ]
+}
+stale() {
+  local file="$1"
+  fresh "$@" && return 1
+  if [ -f "$file" ]; then
+    if [ ! -f "$file.recipe" ]; then
+      echo "== making $file again: nothing records how it was made" >&2
+    elif [ "$(head -n 1 "$file.recipe")" != "$(recipe_text "$@" | head -n 1)" ]; then
+      echo "== making $file again: it was made another way" >&2
+      echo "   was:  $(head -n 1 "$file.recipe")" >&2
+      echo "   want: $(recipe_text "$@" | head -n 1)" >&2
+    elif [ "$(sed '$d' "$file.recipe")" != "$(recipe_text "$@")" ]; then
+      echo "== making $file again: a file it was made from has changed" >&2
+    else
+      echo "== making $file again: it is not the size it was made at (cut short, or replaced)" >&2
+    fi
+  fi
+  rm -f "$file.recipe"
+  return 0
+}
+made() {
+  local file="$1"
+  [ -f "$file" ] || { echo "== $file was not made" >&2; return 1; }
+  { recipe_text "$@"; printf 'bytes: %s\n' "$(wc -c < "$file" | tr -d ' ')"; } > "$file.recipe"
+}
+gen() {
+  local file="$1"; shift
+  stale "$file" "$@" || return 0
+  rm -f "$file"
+  "$@" || { rm -f "$file"; echo "== $file could not be made: $1 failed" >&2; return 1; }
+  made "$file" "$@"
+}
 
 # time_cmd <label> <command...> : prints "label median_seconds max_rss_kb"
 # over three runs (or $bench_runs, which a pair whose commands take
@@ -44,9 +117,15 @@ time_cmd() {
   for run in $(seq "${bench_runs:-3}"); do
     case "$(basename -- "$last")" in out-*) rm -f -- "$last" ;; esac
     local start end
+    local status=0
     start="$(date +%s.%N)"
-    "$time_bin" -f "%M" -o "$data/rss.txt" "$@"
+    "$time_bin" -f "%M" -o "$data/rss.txt" "$@" || status=$?
     end="$(date +%s.%N)"
+    # 2 is a conversion that reported a loss. Anything else is a command
+    # that did not do the work, and its time is not a measurement.
+    if [ "$status" != 0 ] && [ "$status" != 2 ]; then
+      echo "== WARNING: $label exited with status $status ($*): its row is not a measurement" >&2
+    fi
     results+=("$(echo "$end - $start" | bc -l)")
     # A conversion that reports losses exits 2, and GNU time then puts a
     # status line ahead of the number; the number is always the last line.

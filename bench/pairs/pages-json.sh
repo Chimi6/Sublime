@@ -14,8 +14,8 @@ pages_inputs() {
   [ "$styled_units" -gt 5000 ] && styled_units=5000
   [ "$prose_units" -gt 2000 ] && prose_units=2000
   echo "== generating styled x${styled_units}, prose x${prose_units}" >&2
-  [ -f "$data/styled.pages" ] || "$bench" pages-json gen tests/fixtures/pages/text-styles.pages "$styled_units" "$data/styled.pages"
-  [ -f "$data/prose.pages" ] || "$bench" pages-json gen tests/fixtures/pages/paragraphs.pages "$prose_units" "$data/prose.pages"
+  gen "$data/styled.pages" "$bench" pages-json gen tests/fixtures/pages/text-styles.pages "$styled_units" "$data/styled.pages"
+  gen "$data/prose.pages" "$bench" pages-json gen tests/fixtures/pages/paragraphs.pages "$prose_units" "$data/prose.pages"
 }
 
 # pages_rows <from> <to> <shape> <input bytes> <timing> : the standard

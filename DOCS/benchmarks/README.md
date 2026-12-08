@@ -68,10 +68,38 @@ against each other: `csv -> json` at 333 MB/s and `pages -> docx` at
   on one core, each timed from its spawn to its exit (`binary.md`,
   Method); a difference below zero is reported as INVALID.
 
+- **A reference tool that is not installed** leaves
+  `n/a (tool not installed)` in its cells: never a timing (a command that
+  is not there fails at once, and would read as the fastest converter in
+  the table), and never a line ours is judged against. A row whose only
+  reference is missing has `n/a` for its result. `time_cmd` also warns on
+  standard error when any timed command exits with a status other than 0
+  or 2 (2 is a conversion that reported a loss): that row is not a
+  measurement.
+
 An owner-supplied input that is not committed (a real photograph, a
 real document) may carry rows marked `[stock]`, run only when the file
 is present; the pair document says which file and why. They are not
 pass lines for anyone else.
+
+## Generated inputs
+
+Inputs are kept in `bench/data` (or the directory `$SUBLIME_BENCH_DATA`
+names) from run to run, and several pairs share one (`big.md`,
+`prose.md`, `big.csv`, `medium.csv`, the 4000-pixel images). Each has a
+recipe beside it, `<file>.recipe`: the command that made it with every
+parameter, the size of each file under the data directory that command
+read, and the size it came out at. A pair script makes an input through
+`gen <file> <command...>` (or `stale`/`made` around several commands;
+`bench/run.sh` has the four helpers), and the input is made again, with
+a line on standard error saying why, when its recipe is not the one this
+run would write: other parameters (a smaller row count left by a quick
+run), a source that has since been made again, no recipe (a file from
+before 2026-12-08, or one cut short while it was written), or a size
+that is no longer the one recorded. What a recipe does not see: a change
+in the generator's own code, or in our converter where an input is
+converted from another (the `.txt` from the `.md`); delete the file
+after such a change.
 
 ## Template
 

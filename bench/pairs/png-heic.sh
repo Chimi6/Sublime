@@ -26,12 +26,12 @@ run_pair() {
   }
   local side=4000
   echo "== generating ${side}x${side}" >&2
-  [ -f "$data/jphoto.png" ] || "$bench" jpeg-png gen-photo "$side" "$data/jphoto.png"
-  [ -f "$data/jflat.png" ] || "$bench" jpeg-png gen-flat "$side" "$data/jflat.png"
+  gen "$data/jphoto.png" "$bench" jpeg-png gen-photo "$side" "$data/jphoto.png"
+  gen "$data/jflat.png" "$bench" jpeg-png gen-flat "$side" "$data/jflat.png"
   local inputs="jphoto jflat"
   local stock="/System/Library/Desktop Pictures/Sonoma.heic"
   if [ -f "$stock" ]; then
-    [ -f "$data/hstock.png" ] || "$sublime" -q convert "$stock" "$data/hstock.png"
+    gen "$data/hstock.png" "$sublime" -q convert "$stock" "$data/hstock.png"
     inputs="$inputs hstock"
   fi
   echo "== speed and memory" >&2

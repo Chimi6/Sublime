@@ -18,10 +18,10 @@ run_pair() {
   }
   local side=4000
   echo "== generating ${side}x${side}" >&2
-  [ -f "$data/jphoto.png" ] || "$bench" jpeg-png gen-photo "$side" "$data/jphoto.png"
-  [ -f "$data/jflat.png" ] || "$bench" jpeg-png gen-flat "$side" "$data/jflat.png"
+  gen "$data/jphoto.png" "$bench" jpeg-png gen-photo "$side" "$data/jphoto.png"
+  gen "$data/jflat.png" "$bench" jpeg-png gen-flat "$side" "$data/jflat.png"
   # 16 bits: the photo's samples above, a slow ramp below.
-  if [ ! -f "$data/hphoto16.png" ]; then
+  if stale "$data/hphoto16.png" photo-above-a-slow-ramp "$data/jphoto.png"; then
   "$sublime" -q convert "$data/jphoto.png" "$data/hphoto16.pam"
   python3 - "$data/hphoto16.pam" "$data/hphoto16.png" <<'EOF'
 import sys, zlib, struct
@@ -40,13 +40,14 @@ chunk = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.
 open(sys.argv[2], 'wb').write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 16, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(bytes(raw), 6)) + chunk(b'IEND', b''))
 EOF
   rm -f "$data/hphoto16.pam"
+  made "$data/hphoto16.png" photo-above-a-slow-ramp "$data/jphoto.png"
   fi
-  [ -f "$data/hphoto-x265-q50.heic" ] || heif-enc -q 50 "$data/jphoto.png" -o "$data/hphoto-x265-q50.heic" >/dev/null
-  [ -f "$data/hphoto-x265-q90.heic" ] || heif-enc -q 90 "$data/jphoto.png" -o "$data/hphoto-x265-q90.heic" >/dev/null
-  [ -f "$data/hflat-x265-q75.heic" ] || heif-enc -q 75 "$data/jflat.png" -o "$data/hflat-x265-q75.heic" >/dev/null
-  [ -f "$data/hphoto-x265-10bit.heic" ] || heif-enc -b 10 -q 75 "$data/hphoto16.png" -o "$data/hphoto-x265-10bit.heic" >/dev/null
+  gen "$data/hphoto-x265-q50.heic" heif-enc -q 50 "$data/jphoto.png" -o "$data/hphoto-x265-q50.heic" >/dev/null
+  gen "$data/hphoto-x265-q90.heic" heif-enc -q 90 "$data/jphoto.png" -o "$data/hphoto-x265-q90.heic" >/dev/null
+  gen "$data/hflat-x265-q75.heic" heif-enc -q 75 "$data/jflat.png" -o "$data/hflat-x265-q75.heic" >/dev/null
+  gen "$data/hphoto-x265-10bit.heic" heif-enc -b 10 -q 75 "$data/hphoto16.png" -o "$data/hphoto-x265-10bit.heic" >/dev/null
   if command -v sips >/dev/null; then
-    [ -f "$data/hphoto-apple.heic" ] || sips -s format heic "$data/jphoto.png" --out "$data/hphoto-apple.heic" >/dev/null
+    gen "$data/hphoto-apple.heic" sips -s format heic "$data/jphoto.png" --out "$data/hphoto-apple.heic" >/dev/null
   fi
 
   echo "== running" >&2
@@ -56,7 +57,7 @@ EOF
   for name in $inputs stock; do
     local heic="$data/$name.heic" tag=""
     if [ "$name" = stock ]; then
-      [ -f "$stock" ] || continue
+      gen "$stock" continue
       cp "$stock" "$data/stock.heic"
       heic="$data/stock.heic"; tag=" [stock]"
     fi

@@ -16,15 +16,17 @@ kb() { awk "BEGIN{printf \"%.1f\", $1 / 1024}"; }
 run_pair() {
   local side=4000
   echo "== generating" >&2
-  [ -f "$data/jphoto.png" ] || "$bench" jpeg-png gen-photo "$side" "$data/jphoto.png"
-  [ -f "$data/jflat.png" ] || "$bench" jpeg-png gen-flat "$side" "$data/jflat.png"
-  if [ ! -f "$data/icon256.png" ] || [ ! -f "$data/icon.ico" ]; then
+  gen "$data/jphoto.png" "$bench" jpeg-png gen-photo "$side" "$data/jphoto.png"
+  gen "$data/jflat.png" "$bench" jpeg-png gen-flat "$side" "$data/jflat.png"
+  if stale "$data/icon256.png" pillow-lanczos-256 "$data/jphoto.png" || stale "$data/icon.ico" pillow-lanczos-256 "$data/jphoto.png"; then
     python3 -c "
 from PIL import Image
 image = Image.open('$data/jphoto.png').convert('RGBA').resize((256, 256), Image.Resampling.LANCZOS)
 image.save('$data/icon256.png')
 image.save('$data/icon.ico')
 " || { echo "Pillow is needed to generate the icon inputs" >&2; return 1; }
+    made "$data/icon256.png" pillow-lanczos-256 "$data/jphoto.png"
+    made "$data/icon.ico" pillow-lanczos-256 "$data/jphoto.png"
   fi
   echo "== running" >&2
   local ours crates bytes

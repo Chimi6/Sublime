@@ -10,21 +10,22 @@
 run_pair() {
   local side=4000
   echo "== generating ${side}x${side}" >&2
-  [ -f "$data/jphoto.png" ] || "$bench" jpeg-png gen-photo "$side" "$data/jphoto.png"
-  [ -f "$data/jflat.png" ] || "$bench" jpeg-png gen-flat "$side" "$data/jflat.png"
+  gen "$data/jphoto.png" "$bench" jpeg-png gen-photo "$side" "$data/jphoto.png"
+  gen "$data/jflat.png" "$bench" jpeg-png gen-flat "$side" "$data/jflat.png"
   local stock="${SUBLIME_STOCK_PNG:-$data/stock.png}"
   local shapes="photo flat"
   [ -f "$stock" ] && shapes="photo flat stock"
   for shape in $shapes; do
     local png="$data/j$shape.png"
     [ "$shape" = stock ] && png="$stock"
-    if [ ! -f "$data/q$shape.qoi" ]; then
+    if stale "$data/q$shape.qoi" pillow-qoi "$png"; then
       python3 -c "
 from PIL import Image
 Image.MAX_IMAGE_PIXELS = None
 image = Image.open('$png'); image.load()
 image.save('$data/q$shape.qoi', 'QOI')
 " || { echo "Pillow with QOI is needed to generate the QOI inputs" >&2; return 1; }
+      made "$data/q$shape.qoi" pillow-qoi "$png"
     fi
   done
 

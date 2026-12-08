@@ -39,6 +39,19 @@ first sheet. The real file is one of the ODS check's held-out set, and
 the reader's speed and memory work was done on it; the generated file
 was not looked at until the second run below.
 
+Without LibreOffice on the machine (from 2026-12-08; before, the pair
+stopped without a word while generating): the generated spreadsheet is
+our own writer's from the same CSV unless the LibreOffice-made one is
+still in `bench/data` with its recipe, the rows are labelled
+`generated, written by sublime`, the LibreOffice column reads
+`n/a (tool not installed)`, the read lines are judged against calamine
+alone, and the write lines, whose only reference is LibreOffice, are
+recorded with `n/a` for a result. Our writer's sheet is not
+LibreOffice's (583.7 MB of XML against
+764.0 for a million rows), so those rows are not like for like with the
+blocks below and are not recorded here as results. The real input is
+skipped, with a line saying so, when it cannot be fetched.
+
 **Statistics.** `bench/run.sh ods-csv`: three runs per command, median
 wall clock of the whole process, peak resident memory from GNU `time`.
 

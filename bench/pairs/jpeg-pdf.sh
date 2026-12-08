@@ -59,7 +59,7 @@ run_pair() {
   for shape in $shapes; do
     local source="$data/j$shape.jpg"
     [ "$shape" = stock ] && source="$stock"
-    [ -f "$data/e$shape.pdf" ] || "$bench" jpeg-pdf crates-jpeg-pdf "$source" "$data/e$shape.pdf"
+    gen "$data/e$shape.pdf" "$bench" jpeg-pdf crates-jpeg-pdf "$source" "$data/e$shape.pdf"
   done
 
   echo "== running" >&2
