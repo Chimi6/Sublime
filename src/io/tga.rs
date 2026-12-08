@@ -203,17 +203,28 @@ fn convert(layout: &Layout, stored: &[u8], row: &mut [u8]) -> Result<(), RowsErr
         .zip(stored.chunks_exact(layout.stored));
     match layout.pixel {
         Pixel::Gray | Pixel::GrayAlpha => row.copy_from_slice(stored),
+        // Pixels of a constant width: a copy whose length is only known
+        // when the file is read is a call for every pixel.
         Pixel::Bgr => {
-            for (target, cell) in cells {
-                target.copy_from_slice(&[cell[2], cell[1], cell[0]]);
+            for (target, cell) in row.chunks_exact_mut(3).zip(stored.chunks_exact(3)) {
+                target[0] = cell[2];
+                target[1] = cell[1];
+                target[2] = cell[0];
             }
         }
-        Pixel::Bgra { alpha } => {
-            for (target, cell) in cells {
-                target[..3].copy_from_slice(&[cell[2], cell[1], cell[0]]);
-                if alpha {
-                    target[3] = cell[3];
-                }
+        Pixel::Bgra { alpha: true } => {
+            for (target, cell) in row.chunks_exact_mut(4).zip(stored.chunks_exact(4)) {
+                target[0] = cell[2];
+                target[1] = cell[1];
+                target[2] = cell[0];
+                target[3] = cell[3];
+            }
+        }
+        Pixel::Bgra { alpha: false } => {
+            for (target, cell) in row.chunks_exact_mut(3).zip(stored.chunks_exact(4)) {
+                target[0] = cell[2];
+                target[1] = cell[1];
+                target[2] = cell[0];
             }
         }
         Pixel::Packed { alpha } => {
@@ -520,21 +531,30 @@ impl RowSink for TgaRows<'_> {
     }
 
     fn row(&mut self, pixels: &[u8]) -> io::Result<()> {
-        let size = self.color.channels();
+        // Each pixel width is its own loop, so a pixel is moved and
+        // compared in registers (a width known only here is a call to
+        // copy and a call to compare for every pixel).
         match self.color {
-            ColorType::Gray | ColorType::GrayAlpha => self.stored.copy_from_slice(pixels),
-            ColorType::Rgb | ColorType::Rgba => {
-                for (target, cell) in self
-                    .stored
-                    .chunks_exact_mut(size)
-                    .zip(pixels.chunks_exact(size))
-                {
-                    target.copy_from_slice(cell);
-                    target.swap(0, 2);
+            ColorType::Gray => encode_row::<1>(pixels, &mut self.out),
+            ColorType::GrayAlpha => encode_row::<2>(pixels, &mut self.out),
+            ColorType::Rgb => {
+                for (target, cell) in self.stored.chunks_exact_mut(3).zip(pixels.chunks_exact(3)) {
+                    target[0] = cell[2];
+                    target[1] = cell[1];
+                    target[2] = cell[0];
                 }
+                encode_row::<3>(&self.stored, &mut self.out);
+            }
+            ColorType::Rgba => {
+                for (target, cell) in self.stored.chunks_exact_mut(4).zip(pixels.chunks_exact(4)) {
+                    target[0] = cell[2];
+                    target[1] = cell[1];
+                    target[2] = cell[0];
+                    target[3] = cell[3];
+                }
+                encode_row::<4>(&self.stored, &mut self.out);
             }
         }
-        encode_row(&self.stored, size, &mut self.out);
         self.rows_left -= 1;
         if self.rows_left == 0 {
             self.out.extend_from_slice(FOOTER);
@@ -552,18 +572,23 @@ impl RowSink for TgaRows<'_> {
 
 /// Run-length encodes one row: a run packet for two or more equal
 /// pixels, a raw packet up to the next such pair, 128 pixels at most.
-fn encode_row(row: &[u8], size: usize, out: &mut Vec<u8>) {
-    let count = row.len() / size;
-    let pixel = |index: usize| &row[index * size..(index + 1) * size];
+fn encode_row<const N: usize>(row: &[u8], out: &mut Vec<u8>) {
+    let count = row.len() / N;
+    let pixel = |index: usize| -> [u8; N] {
+        let mut value = [0u8; N];
+        value.copy_from_slice(&row[index * N..(index + 1) * N]);
+        value
+    };
     let mut at = 0;
     while at < count {
+        let first = pixel(at);
         let mut run = 1;
-        while at + run < count && run < 128 && pixel(at + run) == pixel(at) {
+        while at + run < count && run < 128 && pixel(at + run) == first {
             run += 1;
         }
         if run >= 2 {
             out.push(0x80 | (run - 1) as u8);
-            out.extend_from_slice(pixel(at));
+            out.extend_from_slice(&first);
             at += run;
             continue;
         }
@@ -572,7 +597,7 @@ fn encode_row(row: &[u8], size: usize, out: &mut Vec<u8>) {
             end += 1;
         }
         out.push((end - at - 1) as u8);
-        out.extend_from_slice(&row[at * size..end * size]);
+        out.extend_from_slice(&row[at * N..end * N]);
         at = end;
     }
 }

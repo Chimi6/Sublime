@@ -8,6 +8,8 @@ section under a version heading.
 
 ### Changed
 
+- TGA is read and written two to three times faster, to the same bytes: a 24-bit or 32-bit pixel is reordered, compared, and repeated in registers, where a pixel width known only once the file was open made each a call. A flat 4000 by 4000 image goes from TGA to PNG in 34 ms where it took 88 and from PNG to TGA in 27 where it took 72; a photograph in 85 and 89 where it took 140 and 130.
+
 - The WebAssembly module's size budget is 3,180,000 bytes (from 3,140,000) for the December performance work: Pages, PNG and inflate, WebP, PDF, and Excel together add about 31 KB to the module (1.1.2: 3,117,164), while the native binary shrinks.
 - Documents reach Markdown, HTML, and plain text with less work, from Word, OpenDocument, RTF, EPUB, and Pages alike: whether a run is hidden text is read from the style chains already resolved (it was two walks and two allocations a run), and a run is searched for bare web and email addresses only when it holds an `@`, a `://`, or a `www.`. Pages -> text takes 15% fewer instructions on the benchmark's styled shape and 28% fewer on prose; the output is unchanged.
 - Pages documents read in about half the work: an attribute table's entries are read in a straight line where three nested field readers ran for each, a paragraph is scanned once for its end, its tabs, and its length in UTF-16 units, and a document whose streams decompress to under 16 MB is decompressed once, not twice. With the line above, Pages -> text, Markdown, and HTML take 44 to 46% fewer instructions on the benchmark's styled shape and 55 to 59% fewer on prose, at 40 and 26 MB peak where they took 48 and 31; the output is the same byte for byte on every fixture.
