@@ -8,6 +8,7 @@ section under a version heading.
 
 ### Changed
 
+- PNG output is compressed on several threads, to the same bytes: the rows are deflated in 256 KiB parts that share nothing, so up to eight are gathered and compressed at once (6 MB more memory at the peak: 11 MB for a large image where it was 5). A 3940 by 2160 graphic is written in 177 ms where it took 334, a 1080p screenshot in 47 where it took 80, on a machine busy with other work; an image under 256 KiB of pixels (an icon) is one part and takes what it did. The images in a PDF are compressed the same way. The WebAssembly build has no threads and writes each part as it fills, as before.
 - Deflate writes the same bytes with less work, so every compressed output (PNG, TIFF, PDF, ICO, DOCX, XLSX, ODF, EPUB) is written faster and none changes by a byte: 22% fewer instructions over 24 screenshots, graphics, icons, and photographs at the default effort (10 to 58% each; a noise photograph's deflate takes less than half), 10% at fast, 34% at max. A block is kept as its matches alone and its literals read from the input, where every symbol was stored and read three times; the chain walk tests a candidate with one word; the chains are indexed in half the instructions.
 
 ## [1.1.2] - 2026-12-07

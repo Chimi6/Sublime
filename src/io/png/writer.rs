@@ -1,7 +1,8 @@
 //! Encodes an image as PNG: eight bits per channel, the hub's color type
 //! as is, each row under the filter with the smallest absolute sum (the
 //! heuristic every encoder uses), the rows deflated in 256 KiB parts
-//! that each become an IDAT chunk, so the output streams.
+//! that each become an IDAT chunk, so the output streams; the parts are
+//! deflated several at once, a thread each, where there are threads.
 
 use std::io::{self, Write};
 
@@ -33,15 +34,42 @@ pub fn write_png_with(
     Ok(())
 }
 
+/// Parts deflated at once at most: each waits as 256 KiB of filtered
+/// rows and takes about 0.6 MB more while it is compressed.
+const MOST_PARTS: usize = 8;
+
+/// How many parts are gathered and deflated together, a thread each:
+/// one (each part as it fills, nothing held) where there are no threads.
+fn parts_at_once() -> usize {
+    if cfg!(target_family = "wasm") {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(MOST_PARTS)
+}
+
 /// Rows filtered as PNG does (the filter chosen by trial every fourth
 /// row) and deflated into a zlib stream in parts of about 256 KiB: what
 /// a PNG's IDAT chunks hold and a PDF image's `/FlateDecode` stream with
-/// PNG predictors holds. Each part is handed back as it is made.
+/// PNG predictors holds. A part shares nothing with the others (deflate
+/// starts each afresh and ends it on a byte), so several are gathered
+/// and deflated on a thread each, to the bytes one at a time gives; they
+/// are handed back in order as they are made.
 pub(crate) struct FilteredZlib {
     unit: usize,
-    filtered: Vec<u8>,
+    /// The filtered parts waiting, the last of them the one rows go
+    /// into, and what each deflates to.
+    filtered: Vec<Vec<u8>>,
+    deflated: Vec<Vec<u8>>,
+    /// The part rows go into, and how many deflate together.
+    filling: usize,
+    at_once: usize,
+    /// How many of `deflated` the last batch made.
+    made: usize,
+    /// A batch as one run of bytes, for a caller that wants no parts.
+    joined: Vec<u8>,
     scratch: Vec<u8>,
-    deflated: Vec<u8>,
     previous: Vec<u8>,
     adler: u32,
     first_part: bool,
@@ -57,9 +85,13 @@ impl FilteredZlib {
     pub(crate) fn new(stride: usize, unit: usize) -> FilteredZlib {
         FilteredZlib {
             unit,
-            filtered: Vec::with_capacity(PART_SIZE + stride + 1),
+            filtered: vec![Vec::with_capacity(PART_SIZE + stride + 1)],
+            deflated: vec![Vec::new()],
+            filling: 0,
+            at_once: parts_at_once(),
+            made: 0,
+            joined: Vec::new(),
             scratch: vec![0; stride],
-            deflated: Vec::new(),
             // The row above the first is zeros, as the filters define it.
             previous: vec![0; stride],
             adler: 1,
@@ -101,40 +133,112 @@ impl FilteredZlib {
             &self.previous,
             self.unit,
             &mut self.scratch,
-            &mut self.filtered,
+            &mut self.filtered[self.filling],
         );
         self.previous.copy_from_slice(pixels);
     }
 
-    /// A compressed part when enough rows are pending (call `finish`
+    /// Compressed bytes when enough rows are pending (call `finish`
     /// instead after the last row, so the stream ends in one part).
     #[inline]
     pub(crate) fn take_part(&mut self) -> Option<&[u8]> {
-        if self.filtered.len() >= PART_SIZE {
-            self.part(false);
-            return Some(&self.deflated);
+        if self.take_parts() {
+            return Some(self.join());
         }
         None
     }
 
-    /// The last part, ending the stream.
+    /// The last bytes, ending the stream.
     pub(crate) fn finish(&mut self) -> &[u8] {
-        self.part(true);
-        &self.deflated
+        self.finish_parts();
+        self.join()
     }
 
-    fn part(&mut self, is_final: bool) {
-        self.adler = adler32_update(self.adler, &self.filtered);
-        self.deflated.clear();
-        if self.first_part {
-            self.deflated.extend_from_slice(&[0x78, 0x9c]);
-            self.first_part = false;
+    /// True when enough rows were pending and have been deflated:
+    /// `parts` then gives the compressed parts, in order.
+    #[inline]
+    pub(crate) fn take_parts(&mut self) -> bool {
+        if self.filtered[self.filling].len() < PART_SIZE {
+            return false;
         }
-        deflate_part(&self.filtered, &mut self.deflated, self.level, is_final);
+        if self.filling + 1 < self.at_once {
+            // Room for another part before the batch is deflated.
+            self.filling += 1;
+            if self.filling == self.filtered.len() {
+                let capacity = self.filtered[0].capacity();
+                self.filtered.push(Vec::with_capacity(capacity));
+                self.deflated.push(Vec::new());
+            }
+            return false;
+        }
+        self.deflate_parts(false);
+        true
+    }
+
+    /// Deflates what is pending as the stream's end: `parts` gives it.
+    pub(crate) fn finish_parts(&mut self) {
+        self.deflate_parts(true);
+    }
+
+    /// The compressed parts the last `take_parts` or `finish_parts` made.
+    pub(crate) fn parts(&self) -> &[Vec<u8>] {
+        &self.deflated[..self.made]
+    }
+
+    fn join(&mut self) -> &[u8] {
+        self.joined.clear();
+        for part in &self.deflated[..self.made] {
+            self.joined.extend_from_slice(part);
+        }
+        &self.joined
+    }
+
+    /// Deflates the pending parts, the first here and each other on a
+    /// thread of its own; the checksum runs over them here meanwhile.
+    #[inline(never)]
+    fn deflate_parts(&mut self, is_final: bool) {
+        let count = self.filling + 1;
+        let level = self.level;
+        let first_part = self.first_part;
+        let filtered = &self.filtered[..count];
+        let mut adler = self.adler;
+        let deflate = move |index: usize, input: &[u8], out: &mut Vec<u8>| {
+            out.clear();
+            if first_part && index == 0 {
+                out.extend_from_slice(&[0x78, 0x9c]);
+            }
+            deflate_part(input, out, level, is_final && index + 1 == count);
+        };
+        let mut jobs = filtered.iter().zip(self.deflated.iter_mut()).enumerate();
+        let own = jobs.next();
+        let own_work = || {
+            for input in filtered {
+                adler = adler32_update(adler, input);
+            }
+            if let Some((index, (input, out))) = own {
+                deflate(index, input, out);
+            }
+        };
+        if count == 1 {
+            own_work();
+        } else {
+            std::thread::scope(|scope| {
+                for (index, (input, out)) in jobs {
+                    scope.spawn(move || deflate(index, input, out));
+                }
+                own_work();
+            });
+        }
+        self.adler = adler;
         if is_final {
-            self.deflated.extend_from_slice(&self.adler.to_be_bytes());
+            self.deflated[count - 1].extend_from_slice(&adler.to_be_bytes());
         }
-        self.filtered.clear();
+        for part in &mut self.filtered[..count] {
+            part.clear();
+        }
+        self.first_part = false;
+        self.filling = 0;
+        self.made = count;
     }
 }
 
@@ -173,7 +277,10 @@ impl<'a> PngRows<'a> {
 
     fn finish(&mut self) -> io::Result<()> {
         if let Some(stream) = self.stream.as_mut() {
-            write_chunk(self.sink, b"IDAT", stream.finish())?;
+            stream.finish_parts();
+            for part in stream.parts() {
+                write_chunk(self.sink, b"IDAT", part)?;
+            }
         }
         write_chunk(self.sink, b"IEND", &[])?;
         self.sink.flush()
@@ -241,8 +348,10 @@ impl RowSink for PngRows<'_> {
         if self.rows_left == 0 {
             return self.finish();
         }
-        if let Some(part) = stream.take_part() {
-            write_chunk(self.sink, b"IDAT", part)?;
+        if stream.take_parts() {
+            for part in stream.parts() {
+                write_chunk(self.sink, b"IDAT", part)?;
+            }
         }
         Ok(())
     }
