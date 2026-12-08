@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Changed
+
+- The WebAssembly module's size budget is 3,180,000 bytes (from 3,140,000) for the December performance work: Pages, PNG and inflate, WebP, PDF, and Excel together add about 31 KB to the module (1.1.2: 3,117,164), while the native binary shrinks.
+
 ## [1.1.2] - 2026-12-07
 
 ### Fixed
