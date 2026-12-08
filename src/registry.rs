@@ -209,7 +209,8 @@ pub fn all_converters() -> &'static [Entry] {
 /// converters into or out of one are PDF's, so a path between formats that
 /// are not images never takes a pair (it would leave PDF and come back):
 /// building the pairs, about 400 KB of a conversion's memory, is left to
-/// conversions with an image at one end.
+/// conversions with an image at one end. PDF is a document at the other
+/// end of such a path, so it does not count as one here.
 pub fn converters_for(
     from: &'static Format,
     to: &'static Format,
@@ -218,7 +219,9 @@ pub fn converters_for(
     let touches_images = [Some(from), Some(to), via]
         .into_iter()
         .flatten()
-        .any(image::is_image_format);
+        .any(|format| {
+            format.id != crate::format::formats::PDF.id && image::is_image_format(format)
+        });
     if touches_images {
         all_converters()
     } else {
