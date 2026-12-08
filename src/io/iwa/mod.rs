@@ -7,5 +7,6 @@
 pub mod stream;
 
 pub use stream::{
-    IwaError, IwaObject, MessageInfo, decompress_stream, parse_object_payloads, parse_objects,
+    IwaError, IwaObject, MessageInfo, ObjectScan, ObjectSlot, decompress_stream, object_slots,
+    parse_object_payloads, parse_objects,
 };

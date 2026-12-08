@@ -26,6 +26,11 @@ pub fn execute(
     if plan.hops.len() == 1 {
         return run_hop(plan.hops[0], input, output, context);
     }
+    if let [first, second] = plan.hops.as_slice()
+        && let Some(joined) = first.converter.joined_with(second)
+    {
+        return run_joined(first, second, joined, input, output, context);
+    }
     #[cfg(target_arch = "wasm32")]
     {
         execute_in_memory(plan, input, output, context)
@@ -172,6 +177,39 @@ fn report_dropped(converter: &'static str, context: &mut Context<'_>) {
             format!("{dropped} character(s) XML 1.0 cannot carry (control characters) dropped"),
         );
     }
+}
+
+/// Runs two hops as the one converter that does both, reported as the
+/// two steps they are.
+fn run_joined(
+    first: &'static Entry,
+    second: &'static Entry,
+    joined: &'static dyn crate::converter::Converter,
+    input: Input<'_>,
+    output: &mut dyn Write,
+    context: &mut Context<'_>,
+) -> Result<(), ConvertError> {
+    for step in [first, second] {
+        context.emit(Event::StepStarted {
+            converter: step.name,
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let started = Instant::now();
+    crate::io::xml::take_dropped();
+    let result = joined.convert(input, output, context);
+    report_dropped(second.name, context);
+    #[cfg(not(target_arch = "wasm32"))]
+    let elapsed = started.elapsed();
+    #[cfg(target_arch = "wasm32")]
+    let elapsed = std::time::Duration::ZERO;
+    for step in [first, second] {
+        context.emit(Event::StepFinished {
+            converter: step.name,
+            elapsed,
+        });
+    }
+    result
 }
 
 pub(super) fn run_hop(
@@ -418,6 +456,78 @@ mod tests {
                 "finish exclaim"
             ]
         );
+    }
+
+    /// Upper, which with Exclaim after it runs as `Both`.
+    struct Joins;
+    struct Both;
+
+    impl Converter for Joins {
+        fn convert(
+            &self,
+            input: Input<'_>,
+            output: &mut dyn Write,
+            context: &mut Context<'_>,
+        ) -> Result<(), ConvertError> {
+            Upper.convert(input, output, context)
+        }
+
+        fn joined_with(&self, next: &'static Entry) -> Option<&'static dyn Converter> {
+            (next.name == EXCLAIM.name).then_some(&Both as &'static dyn Converter)
+        }
+    }
+
+    impl Converter for Both {
+        fn convert(
+            &self,
+            mut input: Input<'_>,
+            output: &mut dyn Write,
+            context: &mut Context<'_>,
+        ) -> Result<(), ConvertError> {
+            let mut text = String::new();
+            input.read_to_string(&mut text)?;
+            context.debug("both ran");
+            output.write_all(format!("{}!", text.to_uppercase()).as_bytes())?;
+            Ok(())
+        }
+    }
+
+    static JOINS: Entry = Entry {
+        name: "joins",
+        from: &A,
+        to: &B,
+        fidelity: Fidelity::Lossless,
+        tier: Tier::Native,
+        converter: &Joins,
+    };
+
+    #[test]
+    fn two_hops_that_join_run_as_one_and_are_reported_as_two() {
+        let plan = Plan {
+            hops: vec![&JOINS, &EXCLAIM],
+        };
+        let (result, output, sink) = run(&plan, b"hi");
+        result.unwrap();
+        assert_eq!(output, b"HI!");
+        assert_eq!(
+            step_names(&sink),
+            vec![
+                "start joins",
+                "start exclaim",
+                "both ran",
+                "finish joins",
+                "finish exclaim"
+            ]
+        );
+        // With any other converter after it, and in a longer plan, the
+        // hops run as themselves.
+        let plan = Plan {
+            hops: vec![&JOINS, &EXCLAIM, &TAIL],
+        };
+        let (result, _, sink) = run(&plan, b"hi");
+        result.unwrap();
+        assert!(!step_names(&sink).contains(&"both ran".to_string()));
+        assert!(step_names(&sink).contains(&"exclaim ran".to_string()));
     }
 
     #[test]

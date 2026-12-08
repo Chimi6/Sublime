@@ -52,6 +52,9 @@ struct Location {
 struct Graph<'p> {
     streams: Vec<&'p Stream>,
     index: HashMap<u64, Location>,
+    /// The graph this one lies over: what it does not hold itself is
+    /// looked for there (a table's objects over the document's).
+    under: Option<&'p Graph<'p>>,
 }
 
 /// A message of an object: its tree and the first entry of its chain.
@@ -80,11 +83,17 @@ impl<'p> Graph<'p> {
                 }
             }
         }
-        Graph { streams, index }
+        Graph {
+            streams,
+            index,
+            under: None,
+        }
     }
 
     fn object(&self, identifier: u64) -> Option<Message<'p>> {
-        let location = self.index.get(&identifier)?;
+        let Some(location) = self.index.get(&identifier) else {
+            return self.under?.object(identifier);
+        };
         let stream = self.streams[location.stream];
         let object = &stream.objects[location.object];
         let message = object.messages.first()?;
@@ -95,13 +104,18 @@ impl<'p> Graph<'p> {
     }
 
     fn object_type(&self, identifier: u64) -> Option<u32> {
-        let location = self.index.get(&identifier)?;
+        let Some(location) = self.index.get(&identifier) else {
+            return self.under?.object_type(identifier);
+        };
         let object = &self.streams[location.stream].objects[location.object];
         Some(object.messages.first()?.message_type)
     }
 
     fn objects_of_type(&self, message_type: u32) -> Vec<(u64, Message<'p>)> {
-        let mut found = Vec::new();
+        let mut found = match self.under {
+            Some(under) => under.objects_of_type(message_type),
+            None => Vec::new(),
+        };
         for stream in &self.streams {
             for object in &stream.objects {
                 if let Some(message) = object.messages.first()
@@ -584,6 +598,11 @@ fn within(spans: &[Span], from: usize, to: usize) -> &[Span] {
     &spans[first..end.max(first)]
 }
 
+mod direct;
+#[cfg(test)]
+pub(crate) use direct::is_simple as reads_back_as_itself;
+pub use direct::{Cells, Models, Outline, Tables, outline};
+
 pub struct Reader<'p> {
     /// The document lays one full-width header and footer, not three zones.
     single_header_footer: bool,
@@ -632,10 +651,16 @@ pub struct Reader<'p> {
     data_files: Option<HashMap<u64, String>>,
     /// Merge owner UUID -> merged regions, from the calculation engine,
     /// built on first use.
-    merges: Option<HashMap<[u64; 4], Vec<Region>>>,
+    merges: Option<Merges>,
     /// Cell style object -> the fill it states and where it sets text,
     /// each read through the style's parents once.
     cell_styles: HashMap<u64, CellLook>,
+    /// When set, a table with cells is not read: its model is listed
+    /// here and a table of one cell, the model's place in the list,
+    /// stands for it (`direct`).
+    stand_ins: Option<Vec<u64>>,
+    /// A picture's file was asked for.
+    asked_data_files: bool,
 }
 
 /// What a cell takes from its own style: the stated fill (`Some(None)` an
@@ -659,10 +684,12 @@ struct Region {
 }
 
 /// Reads the document the package holds.
+#[inline(never)]
 pub fn read_document(package: &Package) -> Document {
     let mut reader = Reader::new(package);
     reader.read();
-    reader.document
+    // Taken, not moved out: the reader is then dropped as one.
+    std::mem::take(&mut reader.document)
 }
 
 impl<'p> Reader<'p> {
@@ -694,6 +721,8 @@ impl<'p> Reader<'p> {
             merges: None,
             cell_styles: HashMap::new(),
             single_header_footer: false,
+            stand_ins: None,
+            asked_data_files: false,
         }
     }
 }
@@ -885,11 +914,24 @@ impl<'p> StringTable<'p> {
     fn new(mut entries: Vec<(u32, &'p str)>) -> StringTable<'p> {
         let ascending = entries.windows(2).all(|pair| pair[0].0 < pair[1].0);
         if !ascending {
-            // A key given twice keeps its last string, as a map would:
-            // the stable sort of the reversed list puts it first.
-            entries.reverse();
-            entries.sort_by_key(|entry| entry.0);
-            entries.dedup_by_key(|entry| entry.0);
+            // A key given twice keeps its last string, as a map would.
+            // Sorted as words of key and place, the sort every list of
+            // numbers shares.
+            let mut order: Vec<u64> = entries
+                .iter()
+                .enumerate()
+                .map(|(place, entry)| u64::from(entry.0) << 32 | place as u64 & 0xFFFF_FFFF)
+                .collect();
+            order.sort_unstable();
+            let mut sorted: Vec<(u32, &'p str)> = Vec::with_capacity(order.len());
+            for packed in order {
+                let entry = entries[(packed & 0xFFFF_FFFF) as usize];
+                match sorted.last_mut() {
+                    Some(last) if last.0 == entry.0 => *last = entry,
+                    _ => sorted.push(entry),
+                }
+            }
+            entries = sorted;
         }
         StringTable { entries }
     }
@@ -2506,6 +2548,7 @@ impl<'p> Reader<'p> {
             return Some(*id);
         }
         if self.data_files.is_none() {
+            self.asked_data_files = true;
             self.data_files = Some(self.read_data_files());
         }
         let file_name = self.data_files.as_ref()?.get(&data)?.clone();
@@ -2554,6 +2597,14 @@ impl<'p> Reader<'p> {
         let row_count = row_count.min(TABLE_CELLS / column_count.max(1));
         let header_rows = view.integer("number_of_header_rows").unwrap_or(0) as u32;
         let store = view.message("base_data_store")?;
+        if row_count > 0
+            && column_count > 0
+            && let Some(stand_ins) = &mut self.stand_ins
+        {
+            let place = stand_ins.len().to_string();
+            stand_ins.push(model);
+            return Some(self.stand_in(&place));
+        }
         let mut columns = vec![view.float("default_column_width").unwrap_or(100.0); column_count];
         if let Some(bucket) = store.reference("columnHeaders") {
             self.header_sizes(bucket, &mut columns);
@@ -2733,6 +2784,51 @@ impl<'p> Reader<'p> {
             .and_then(|id| lists.styles.get(&id))
             .copied()
             .or(default_text_style);
+        let numeric = matches!(record.kind, 2 | 5 | 7 | 10);
+        self.plain_cell(cell, &text, style_object, numeric);
+    }
+
+    /// What stands for a table that is read apart from the document: one
+    /// cell of one plain paragraph, `place`.
+    fn stand_in(&mut self, place: &str) -> Table {
+        let span = self.document.push_text(place);
+        let paragraph = Paragraph {
+            runs: vec![Run {
+                style: None,
+                properties: None,
+                link: None,
+                revision: None,
+                content: Inline::Text(span),
+            }],
+            ..Paragraph::default()
+        };
+        let cell = Cell {
+            column_span: 1,
+            row_span: 1,
+            blocks: vec![Block::Paragraph(paragraph)],
+            ..Cell::default()
+        };
+        Table {
+            rows: vec![Row {
+                cells: vec![cell],
+                height: None,
+            }],
+            header_rows: 1,
+            columns: vec![100.0],
+            ..Table::default()
+        }
+    }
+
+    /// A cell of plain text: one paragraph in the text style `style_object`
+    /// (the cell's own, or its row's), a number or a date against the
+    /// right edge.
+    fn plain_cell(
+        &mut self,
+        cell: &mut Cell,
+        text: &str,
+        style_object: Option<u64>,
+        numeric: bool,
+    ) {
         let mut paragraph = Paragraph::default();
         if let Some(style_object) = style_object {
             let (style, properties, run) = self.resolve_paragraph_style(style_object);
@@ -2742,14 +2838,14 @@ impl<'p> Reader<'p> {
         }
         // Pages sets numbers and dates against the right edge unless the
         // cell's style aligns them.
-        if matches!(record.kind, 2 | 5 | 7 | 10) {
+        if numeric {
             let mut properties = self.document.paragraph_properties(&paragraph);
             if properties.alignment.is_none() {
                 properties.alignment = Some(Alignment::Right);
                 paragraph.properties = self.document.intern_paragraph_properties(properties);
             }
         }
-        let span = self.document.push_text(&text);
+        let span = self.document.push_text(text);
         paragraph.runs = vec![Run {
             style: None,
             properties: None,
@@ -2864,6 +2960,7 @@ impl<'p> Reader<'p> {
     /// Key -> string of a `TST.TableDataList`: entries kept encoded are
     /// read for their key and string alone, straight from their bytes (a
     /// workbook's strings are most of what it reads).
+    #[inline(never)]
     fn data_list_strings(&self, list: Option<u64>) -> StringTable<'p> {
         let Some(message) = list.and_then(|id| self.graph.object(id)) else {
             return StringTable::default();
@@ -2892,6 +2989,7 @@ impl<'p> Reader<'p> {
 
     /// Key -> referenced object of a `TST.TableDataList`, for the field
     /// that holds the reference.
+    #[inline(never)]
     fn data_list_references(&self, list: Option<u64>, field: &str) -> HashMap<u32, u64> {
         let mut references = HashMap::new();
         if let Some((key, reference)) = list_entry_numbers(field, Kind::Reference)
@@ -2948,6 +3046,7 @@ impl<'p> Reader<'p> {
     /// them: the merge owner's formulas (each a range, as a colon tract),
     /// the calculation engine's dependencies on the merge owner, and an
     /// older document's merge region map.
+    #[inline(never)]
     fn table_merges(&mut self, model: View<'_>) -> Vec<Region> {
         let owner = model.message("merge_owner");
         let mut regions = Vec::new();
@@ -3046,47 +3145,12 @@ impl<'p> Reader<'p> {
     }
 
     #[inline(never)]
-    fn read_merges(&self) -> HashMap<[u64; 4], Vec<Region>> {
-        let mut merges: HashMap<[u64; 4], Vec<Region>> = HashMap::new();
-        let mut collect = |owner: View<'_>, id_field: &str| {
-            let Some(id) = owner.message(id_field).and_then(uuid) else {
-                return;
-            };
-            let Some(dependencies) = owner.message("range_dependencies") else {
-                return;
-            };
-            for dependency in dependencies.messages("back_dependency") {
-                let range = dependency
-                    .message("internal_range_reference")
-                    .and_then(|reference| reference.message("range"));
-                let Some(range) = range else {
-                    continue;
-                };
-                let left = range.integer("top_left_column").unwrap_or(0).max(0) as usize;
-                let top = range.integer("top_left_row").unwrap_or(0).max(0) as usize;
-                let right = range.integer("bottom_right_column").unwrap_or(0).max(0) as usize;
-                let bottom = range.integer("bottom_right_row").unwrap_or(0).max(0) as usize;
-                if right < left || bottom < top {
-                    continue;
-                }
-                merges.entry(id).or_default().push(Region {
-                    row: top,
-                    column: left,
-                    rows: bottom - top + 1,
-                    columns: right - left + 1,
-                });
-            }
-        };
+    fn read_merges(&self) -> Merges {
+        let mut merges = Merges::new();
         for (_, message) in self.graph.objects_of_type(CALCULATION_ENGINE) {
-            let Some(tracker) = View::of(message).message("dependency_tracker") else {
-                continue;
-            };
-            for owner in tracker.messages("formula_owner_info") {
-                collect(owner, "formula_owner_id");
-            }
-            for owner in tracker.references("formula_owner_dependencies") {
+            for owner in engine_owners(View::of(message), &mut merges) {
                 if let Some(owner) = self.graph.object(owner) {
-                    collect(View::of(owner), "formula_owner_uid");
+                    merge_owner(View::of(owner), "formula_owner_uid", &mut merges);
                 }
             }
         }
@@ -3483,6 +3547,68 @@ fn paragraph_style_view(view: View<'_>) -> View<'_> {
         Some(base) if base.message("super").is_some() => base,
         _ => view,
     }
+}
+
+/// Merge owner -> merged regions, from the calculation engine.
+type Merges = HashMap<[u64; 4], Vec<Region>>;
+
+/// The regions a formula owner's range dependencies give, added under
+/// the owner's identifier (field `id_field`).
+fn merge_owner(owner: View<'_>, id_field: &str, merges: &mut Merges) {
+    let Some(id) = owner.message(id_field).and_then(uuid) else {
+        return;
+    };
+    let Some(dependencies) = owner.message("range_dependencies") else {
+        return;
+    };
+    for dependency in dependencies.messages("back_dependency") {
+        let range = dependency
+            .message("internal_range_reference")
+            .and_then(|reference| reference.message("range"));
+        let Some(range) = range else {
+            continue;
+        };
+        let left = range.integer("top_left_column").unwrap_or(0).max(0) as usize;
+        let top = range.integer("top_left_row").unwrap_or(0).max(0) as usize;
+        let right = range.integer("bottom_right_column").unwrap_or(0).max(0) as usize;
+        let bottom = range.integer("bottom_right_row").unwrap_or(0).max(0) as usize;
+        if right < left || bottom < top {
+            continue;
+        }
+        merges.entry(id).or_default().push(Region {
+            row: top,
+            column: left,
+            rows: bottom - top + 1,
+            columns: right - left + 1,
+        });
+    }
+}
+
+/// The merged regions of the owners a calculation engine holds itself
+/// (decoded, or kept as their bytes by a reader that takes the engine
+/// in pieces), and the formula owner objects it names, whose regions
+/// follow in that order.
+fn engine_owners(engine: View<'_>, merges: &mut Merges) -> Vec<u64> {
+    let Some(tracker) = engine.message("dependency_tracker") else {
+        return Vec::new();
+    };
+    for owner in tracker.messages("formula_owner_info") {
+        merge_owner(owner, "formula_owner_id", merges);
+    }
+    if let Some(schema) = super::schema::SCHEMA.message("TSCE.FormulaOwnerInfoArchive") {
+        let mut scratch = Tree::new(&super::schema::SCHEMA);
+        for bytes in tracker.deferred_all("formula_owner_info") {
+            scratch.clear();
+            if let Ok(first) = scratch.decode(bytes, Some(schema)) {
+                let owner = View {
+                    tree: &scratch,
+                    first,
+                };
+                merge_owner(owner, "formula_owner_id", merges);
+            }
+        }
+    }
+    tracker.references("formula_owner_dependencies")
 }
 
 /// Marks the cells a merged region covers and sizes its origin.
@@ -4720,16 +4846,15 @@ fn tile_rows<'p>(tile: View<'p>) -> Vec<TileRow<'p>> {
             })
         })
         .collect();
-    let Some(schema) = super::schema::SCHEMA.message("TST.TileRowInfo") else {
-        return rows;
-    };
-    let number = |name: &str| schema.slot_named(name).map(|(_, field)| field.number);
-    let (Some(index), Some(offsets), Some(buffer), Some(wide)) = (
-        number("tile_row_index"),
-        number("cell_offsets"),
-        number("cell_storage_buffer"),
-        number("has_wide_offsets"),
-    ) else {
+    let names = [
+        "tile_row_index",
+        "cell_offsets",
+        "cell_storage_buffer",
+        "has_wide_offsets",
+    ];
+    let mut numbers = Vec::new();
+    super::package::named_fields("TST.TileRowInfo", &names, &mut numbers);
+    let [(_, index), (_, offsets), (_, buffer), (_, wide)] = numbers[..] else {
         return rows;
     };
     for bytes in tile.deferred_all("rowInfos") {

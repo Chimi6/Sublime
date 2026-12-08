@@ -1,13 +1,15 @@
 # Pages -> Excel
 
-**Latest** (2026-12-08, instructions and peak memory only, the machine being shared: with the writer's plain cells `tables` reads at 281 MB and `report` at 135 MB, from 511 and 238 MB for the same packages at 1.1.2, in 8.1 and 4.1 G instructions from 10.7 and 5.2; the `rich` shape, what `tables` was, at 842 MB from 1,676. Every memory line still FAILS against 64 MB. Last timed run: 2026-10-21, the 1.0.0 release run, 13.4 and 16.3 MB/s of input against the 50 MB/s goal on the then all-rich inputs)
+**Latest** (2026-12-08, the table-at-a-time route, on a shared machine with 5 to 7 of 24 cores busy: `tables` 70 MB/s at 27 MB peak, `rich` 78 MB/s at 29 MB, `report` 60 MB/s at 39 MB, from 40, 23, and 45 MB/s at 280, 840, and 134 MB for the same packages the commit before. Every line passes both goals in that run; rerun `bench/run.sh pages-xlsx 100000` on a quiet machine before quoting it)
 
 ## Purpose
 
 A Pages document's tables into a workbook, a worksheet per table
-(`pages -> markdown -> xlsx`, the second hop `markdown-to-xlsx`). One
-direction: a workbook into Pages is `xlsx -> markdown -> pages` and is not
-timed here.
+(`pages -> markdown -> xlsx`, the second hop `markdown-to-xlsx`; since
+2026-12-08 the two run as one converter that reads the package a table at
+a time and writes the same workbook, `src/converters/pages_to_xlsx.rs`).
+One direction: a workbook into Pages is `xlsx -> markdown -> pages` and is
+not timed here.
 
 ## Reference
 
@@ -167,6 +169,49 @@ package (56 MB of tree entries, 20 MB of rows and strings, the 23 MB
 input). The memory line needs the tables read one at a time straight to
 the workbook; `STATE.md` has the measurements and the route.
 
+### 2026-12-08, a table at a time, straight to the workbook
+
+The two converters of the path run as one (`STATE.md`, Now): the file's
+entries are read as they are needed, the document is read with a stand-in
+for each table, and each table's rows go from its tiles to its sheet
+before the next table is opened. Not the harness: the machine was shared
+(load average 4.5 to 5 on 24 cores), so each shape was converted nine times
+by the commit before and by this one in turn, and the medians are below,
+with peak resident memory from GNU `time` and user-space instructions
+from a hardware counter, neither of which moves with load. MB are the
+harness's (2^20 bytes). Inputs as in Method, written by this tree's
+writer: 21.9, 57.4, and 12.7 MB. The workbook is the same bytes before
+and after for all three.
+
+| Target | Commit before | This commit | Reference | Result |
+|---|---|---|---|---|
+| pages -> xlsx, tables (21.9 MB): throughput (MB/s of input) | 39.9 | 70.1 | goal: 50 | PASS |
+| pages -> xlsx, tables: peak memory (MB) | 279.7 | 27.5 | goal: <= 64.0 | PASS |
+| pages -> xlsx, tables: instructions (G) | 7.42 | 4.73 | n/a | n/a |
+| pages -> xlsx, rich (57.4 MB): throughput (MB/s of input) | 23.2 | 77.5 | goal: 50 | PASS |
+| pages -> xlsx, rich: peak memory (MB) | 840.1 | 29.5 | goal: <= 64.0 | PASS |
+| pages -> xlsx, rich: instructions (G) | 30.52 | 12.54 | n/a | n/a |
+| pages -> xlsx, report (12.7 MB): throughput (MB/s of input) | 44.6 | 59.7 | goal: 50 | PASS |
+| pages -> xlsx, report: peak memory (MB) | 134.0 | 38.7 | goal: <= 64.0 | PASS |
+| pages -> xlsx, report: instructions (G) | 3.41 | 2.60 | n/a | n/a |
+
+commit: this one (on `bench/integration-1.1.3`, 8336480)
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(TM) i7-13700K
+
+The packages the 1.1.2 writer made of the same Markdown (every cell rich:
+57.6 and 21.6 MB, what a harness data folder from before the plain-cell
+writer still holds) convert at 77.4 MB/s and 29.1 MB peak, and 66.0 MB/s
+and 39.1 MB, from 24.7 MB/s and 843.3 MB, and 30.5 MB/s and 277.3 MB.
+
+What the peak is now (resident memory at the converter's steps): about
+8 MB once the streams have been passed over for their objects'
+identifiers (10 MB on `report`), 23 MB on `tables` and `rich` while the
+document is read with its stand-ins, and 28 to 30 MB at the end, with up
+to 8 MB of streams kept loaded and the workbook's writer. `report`
+reaches nearly all of its 39 MB before the first table is read: its
+1,000 table models, the calculation engine read for the merges, and the
+prose with its Markdown.
+
 ### 2026-10-06, 0.27.1
 
 | Target | Ours | Reference | Result |
@@ -206,6 +251,9 @@ a plain cell in the string table. Written that way (branch
 60 and `pages -> markdown` takes 0.9 s at 551 MB.
 
 ## Conclusions
+
+2026-12-08: streaming is taken for this pair and both lines pass on the
+shared machine; what is left is in `STATE.md` (Optimization).
 
 2026-10-08: the levers below are taken except streaming; the rest is tech
 debt in `STATE.md` (plain cells in the writer, then streaming tables, the

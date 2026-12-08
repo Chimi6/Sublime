@@ -158,23 +158,23 @@ enum Kept<'a> {
 /// Object types the document walk starts from: the Pages document, the
 /// package metadata, the calculation engine, and the Numbers document
 /// (`TN.DocumentArchive`, a type Pages does not use).
-const ROOT_TYPES: [u32; 4] = [10000, 11006, 4000, 1];
+pub(super) const ROOT_TYPES: [u32; 4] = [10000, 11006, 4000, 1];
 /// Object types whose references are not followed: hubs that list every
 /// style, theme preset, or view state in the package.
-const HUB_TYPES: [u32; 7] = [401, 10001, 210, 10133, 10131, 10147, 213];
+pub(super) const HUB_TYPES: [u32; 7] = [401, 10001, 210, 10133, 10131, 10147, 213];
 /// Object types no reader looks at, left undecoded: the formula engine's
 /// cell records, reference and name tracking, the tables' row and column
 /// identity maps, header-name caches, filters, and categories. A large
 /// spreadsheet's engine is mostly these.
 /// `TST.HeaderStorageBucket`: a table's row or column sizes.
 const ROW_HEADERS: u32 = 6006;
-const SKIPPED_TYPES: [u32; 11] = [
+pub(super) const SKIPPED_TYPES: [u32; 11] = [
     4003, 4004, 4009, 6220, 6267, 6316, 6317, 6365, 6366, 6373, 6383,
 ];
 
 /// `TST.TableModelArchive`, `TST.TableInfoArchive`, `TST.SummaryModelArchive`,
 /// `TST.ColumnRowUIDMapArchive`, and `TST.GroupByArchive`.
-const TABLE_MODEL: u32 = 6001;
+pub(super) const TABLE_MODEL: u32 = 6001;
 const TABLE_INFO: u32 = 6000;
 const SUMMARY_MODEL: u32 = 6316;
 const UID_MAP: u32 = 6267;
@@ -313,7 +313,7 @@ impl<'a> Package<'a> {
                         name,
                         bytes,
                         objects,
-                        |_| true,
+                        &|_| true,
                         &deferred,
                         true,
                     )?));
@@ -422,7 +422,7 @@ impl<'a> Package<'a> {
                 &entry.name,
                 &bytes,
                 objects,
-                |identifier| reachable.contains(&identifier),
+                &|identifier| reachable.contains(&identifier),
                 &deferred,
                 false,
             )?));
@@ -472,7 +472,7 @@ impl<'a> Package<'a> {
                 &entry.name,
                 &bytes,
                 objects,
-                keep,
+                &keep,
                 &deferred,
                 false,
             )?));
@@ -624,53 +624,58 @@ pub fn decode_stream(name: &str, compressed: &[u8]) -> Result<Stream, PackageErr
         stream: name.to_string(),
         error,
     })?;
-    decode_objects(name, &bytes, raw_objects, |_| true, &[], true)
+    decode_objects(name, &bytes, raw_objects, &|_| true, &[], true)
+}
+
+/// The fields `names` of the schema's message `message`, as the pairs a
+/// tree's field lists hold, appended to `out`. One loop for every list:
+/// each is a handful of lookups by name.
+#[inline(never)]
+pub(super) fn named_fields(message: &str, names: &[&str], out: &mut Vec<(u16, u32)>) {
+    let Some(schema) = SCHEMA.message(message) else {
+        return;
+    };
+    for name in names {
+        if let Some((_, field)) = schema.slot_named(name) {
+            out.push((schema.index(), field.number));
+        }
+    }
 }
 
 /// The attribute tables of `TSWP.StorageArchive`: the bulk of a text
 /// stream, which the document reader parses itself (see
 /// `Tree::deferred`).
 #[inline(never)]
-fn deferred_fields() -> Vec<(u16, u32)> {
-    let Some(storage) = SCHEMA.message("TSWP.StorageArchive") else {
-        return Vec::new();
-    };
-    [
-        "table_para_style",
-        "table_char_style",
-        "table_list_style",
-        "table_smartfield",
-        "table_attachment",
-        "table_footnote",
-        "table_insertion",
-        "table_deletion",
-        "table_section",
-        "table_layout_style",
-        "table_para_data",
-        "table_para_starts",
-    ]
-    .iter()
-    .filter_map(|name| storage.slot_named(name))
-    .map(|(_, field)| (storage.index(), field.number))
+pub(super) fn deferred_fields() -> Vec<(u16, u32)> {
+    let mut fields = Vec::new();
+    named_fields(
+        "TSWP.StorageArchive",
+        &[
+            "table_para_style",
+            "table_char_style",
+            "table_list_style",
+            "table_smartfield",
+            "table_attachment",
+            "table_footnote",
+            "table_insertion",
+            "table_deletion",
+            "table_section",
+            "table_layout_style",
+            "table_para_data",
+            "table_para_starts",
+        ],
+        &mut fields,
+    );
     // A table's layout cache, which no reader opens.
-    .chain(SCHEMA.message("TST.TableInfoArchive").and_then(|info| {
-        info.slot_named("layout_engine")
-            .map(|(_, field)| (info.index(), field.number))
-    }))
+    named_fields("TST.TableInfoArchive", &["layout_engine"], &mut fields);
     // A data list's entries (a table's strings, styles, formats), which the
     // readers decode one at a time.
-    .chain(SCHEMA.message("TST.TableDataList").and_then(|list| {
-        list.slot_named("entries")
-            .map(|(_, field)| (list.index(), field.number))
-    }))
+    named_fields("TST.TableDataList", &["entries"], &mut fields);
     // A tile's rows, which the table readers parse themselves (a row is nine
     // fields, and a large table has a million rows).
-    .chain(SCHEMA.message("TST.Tile").and_then(|tile| {
-        tile.slot_named("rowInfos")
-            .map(|(_, field)| (tile.index(), field.number))
-    }))
-    .chain(dropped_fields())
-    .collect()
+    named_fields("TST.Tile", &["rowInfos"], &mut fields);
+    fields.extend(dropped_fields());
+    fields
 }
 
 /// The fields of `TSWP.StorageArchive` that are object attribute tables,
@@ -693,14 +698,10 @@ fn attribute_table_fields() -> Vec<(u16, u32)> {
 /// readers never open (they want its `datas`) and which is a tenth of a
 /// table document's fields.
 fn dropped_fields() -> Vec<(u16, u32)> {
-    let Some(metadata) = SCHEMA.message("TSP.PackageMetadata") else {
-        return Vec::new();
-    };
-    ["components", "versioned_components"]
-        .iter()
-        .filter_map(|name| metadata.slot_named(name))
-        .map(|(_, field)| (metadata.index(), field.number))
-        .collect()
+    let mut fields = Vec::new();
+    let names = ["components", "versioned_components"];
+    named_fields("TSP.PackageMetadata", &names, &mut fields);
+    fields
 }
 
 /// Fields a reading scope leaves out of the deferred messages that hold
@@ -708,14 +709,10 @@ fn dropped_fields() -> Vec<(u16, u32)> {
 /// Numbers keep beside the current one and no reader opens (half a row's
 /// bytes).
 fn stripped_fields() -> Vec<(u16, u32)> {
-    let Some(row) = SCHEMA.message("TST.TileRowInfo") else {
-        return Vec::new();
-    };
-    ["cell_storage_buffer_pre_bnc", "cell_offsets_pre_bnc"]
-        .iter()
-        .filter_map(|name| row.slot_named(name))
-        .map(|(_, field)| (row.index(), field.number))
-        .collect()
+    let mut fields = Vec::new();
+    let names = ["cell_storage_buffer_pre_bnc", "cell_offsets_pre_bnc"];
+    named_fields("TST.TileRowInfo", &names, &mut fields);
+    fields
 }
 
 /// A tile row's cell offsets: two bytes a column for 255 columns, `FF FF`
@@ -723,14 +720,9 @@ fn stripped_fields() -> Vec<(u16, u32)> {
 /// readers stop at the end of the list, which is where an absent tail
 /// leaves them anyway.
 fn trimmed_fields() -> Vec<(u16, u32)> {
-    SCHEMA
-        .message("TST.TileRowInfo")
-        .and_then(|row| {
-            let (_, field) = row.slot_named("cell_offsets")?;
-            Some((row.index(), field.number))
-        })
-        .into_iter()
-        .collect()
+    let mut fields = Vec::new();
+    named_fields("TST.TileRowInfo", &["cell_offsets"], &mut fields);
+    fields
 }
 
 /// The stripped, dropped, and trimmed fields of a scoped read, looked up
@@ -746,11 +738,12 @@ fn scope_lists() -> &'static [Vec<(u16, u32)>; 3] {
 /// nothing (`Scope::Everything`, `Scope::Json`): each object keeps its
 /// header, and no field is stripped, dropped, or trimmed, whatever is
 /// deferred.
-fn decode_objects(
+#[inline(never)]
+pub(super) fn decode_objects(
     name: &str,
     bytes: &[u8],
     raw_objects: Vec<IwaObject<'_>>,
-    keep: impl Fn(u64) -> bool,
+    keep: &dyn Fn(u64) -> bool,
     deferred: &[(u16, u32)],
     whole: bool,
 ) -> Result<Stream, PackageError> {
@@ -824,6 +817,23 @@ fn decode_objects(
         tree,
         objects,
     })
+}
+
+/// One message decoded as a scoped read decodes it: the only message of
+/// the only object (identifier 0) of a stream of its own.
+pub(super) fn decode_message(message_type: u32, payload: &[u8]) -> Result<Stream, PackageError> {
+    let object = IwaObject {
+        identifier: 0,
+        messages: vec![crate::io::iwa::MessageInfo {
+            message_type,
+            object_references: Vec::new(),
+            payload,
+        }],
+        offset: 0,
+        info: &[],
+    };
+    let deferred = deferred_fields();
+    decode_objects("", payload, vec![object], &|_| true, &deferred, false)
 }
 
 /// Re-encodes a stream's objects into one decompressed stream. Each

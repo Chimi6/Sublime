@@ -33,6 +33,16 @@ impl Converter for PagesToMarkdown {
         output.flush()?;
         Ok(())
     }
+
+    /// Straight to a workbook, the tables read one at a time. Not in
+    /// the WebAssembly module, which holds its input whole whatever the
+    /// converter does and has no room for a second reader.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn joined_with(&self, next: &'static Entry) -> Option<&'static dyn Converter> {
+        let workbook = crate::converters::rows_document::MARKDOWN_TO_XLSX.entry();
+        (next.name == workbook.name)
+            .then_some(&crate::converters::pages_to_xlsx::PAGES_TO_XLSX as &'static dyn Converter)
+    }
 }
 
 impl PagesToMarkdown {
