@@ -5,5 +5,5 @@
 pub mod decode;
 pub mod encode;
 
-pub use decode::{SnappyError, decompress_block, uncompressed_length};
+pub use decode::{SnappyError, decompress_block, decompress_block_into, uncompressed_length};
 pub use encode::{compress_block, encode_literal_block};

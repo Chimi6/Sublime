@@ -1,6 +1,6 @@
 # Pages -> plain text
 
-**Latest** (2026-12-08, not timed: 46% fewer instructions on the styled shape and 59% fewer on prose than 1.1.2, at 40.5 and 25.1 MB peak, the throughput rows owed a quiet machine; last timed 2026-10-21, the 1.0.0 release run: pages -> text 29.3 MB/s of input on the styled shape and 28.0 on prose, at 29.9 and 43.4 MB peak; memory PASSES on both shapes, throughput FAILS on both, see Conclusions and `STATE.md`)
+**Latest** (2026-12-08, timed on Linux with the harness pinning its commands and writing new files: pages -> text 75.1 MB/s of input on the styled shape and 85.8 on prose, at 38.5 and 25.4 MB peak; throughput and memory PASS on both shapes)
 
 ## Purpose
 
@@ -44,14 +44,15 @@ stream stay exactly as Pages wrote them. Two shapes:
   30,000 paragraphs, 34,000 runs, with line and page breaks. What most
   documents look like.
 
-**Statistics.** `bench/run.sh <pair>`: three runs per command, median wall
+**Statistics.** `bench/run.sh <pair>`: nine runs per command (three before 2026-12-08), each on one
+fast core and writing a new file (`bench_runs=9` in the pair script; the pinning is the harness default), median wall
 clock of the whole process, peak resident memory from GNU `time`,
 throughput in MB/s over the input file's bytes on disk. Rows and units
 follow `DOCS/benchmarks/README.md`.
 
 **Commands.** `bench/run.sh pages-text` runs, per shape:
 
-- ours: `sublime -q convert styled.pages styled.txt --to text`
+- ours: `sublime -q convert styled.pages out-styled.txt --to text`
 
 The harness module (`bench/src/pairs/pages_text.rs`) exposes `ours` for
 in-process runs; inputs come from the `pages-json` pair's generator.
@@ -68,11 +69,67 @@ in-process runs; inputs come from the `pages-json` pair's generator.
 - The scaled document reuses the seed's forty style objects 5,000 times; a
   document with thousands of distinct styles would stress the stylesheet
   reader instead.
-- Single machine, sometimes busy; medians of three absorb most of it.
+- Single machine, sometimes busy; medians of nine runs pinned to one fast
+  core since 2026-12-08 (medians of three unpinned runs before, which a
+  processor with two kinds of core did not let absorb it).
 - The text writer is a few milliseconds; this pair is the clearest
   measure of the document model's own cost.
 
 ## Results
+
+### 2026-12-08, timed: the harness pins its commands and writes new files; the tree keeps its stream and the body is read in one scan
+
+commit: 6f882e9 (branch `perf/pages-prose`, on `bench/integration-1.1.3` at 8336480)
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(TM) i7-13700K
+
+| Target | Ours | Reference | Result |
+|---|---|---|---|
+| pages -> text, styled (2.5 MB): throughput (MB/s of input) | 75.1 | goal: 50 | PASS |
+| pages -> text, styled: peak memory (MB) | 38.5 | goal: <= 64.0 | PASS |
+| pages -> text, prose (1.5 MB): throughput (MB/s of input) | 85.8 | goal: 50 | PASS |
+| pages -> text, prose: peak memory (MB) | 25.4 | goal: <= 64.0 | PASS |
+| [extra] pages -> text, styled: instructions in user space (millions) | 406.9 | integration: 537.7; 1.1.2: 1,014.1 | n/a |
+| [extra] pages -> text, prose: instructions in user space (millions) | 164.6 | integration: 229.2; 1.1.2: 578.1 | n/a |
+
+Timed, and the first block of this pair that can be: load average 3 on
+24 threads (other work compiling), nine runs a command, each pinned to
+one performance core and writing a new file. Two things in the harness,
+not in the converter, had made the rows of this pair unreadable, and
+both are fixed in `bench/run.sh` and the Pages pair scripts as of this
+block:
+
+- **The scheduler.** The machine's processor has two kinds of core, and
+  a process that lives 15 to 40 ms lands on either and moves between
+  them. One binary (the integration branch's) ran this pair's prose row
+  five times in a row at 51.0, 53.7, 35.3, 36.5, and 47.0 MB/s; pinned
+  to a performance core it gave 71.4, 69.7, 70.8, and 71.7, and to an
+  efficiency core 45.4 and 43.1. A median of three does not absorb that.
+  This is why the row "did not move" between 1.1.2 (36.8) and a binary
+  that retires 60% fewer instructions (36.7): the second was a slow draw.
+- **Replacing the output.** The pair wrote `prose.txt` over the last
+  run's. The harness removes an output named `out-*` before each run,
+  because a rename into place over an existing file costs a writeback on
+  btrfs and ext4, but it looked only at the command's last word, and
+  these commands end in `--to text`. Replacing costs 2.7 ms of a 14 ms
+  conversion here and 7 to 14 ms where the output is 17 to 34 MB
+  (`pages-json`). The harness now looks at every word, and the Pages
+  pairs name their outputs `out-*`.
+
+The same harness on the integration branch's binary (before the changes
+below): styled 58.6 MB/s, prose 70.6 MB/s. What changed in the converter, all with the same
+output byte for byte (28 Pages fixtures and both shapes to eight
+formats): the object tree keeps the stream's decompressed buffer as its
+own bytes and no longer copies the text out of it (a fifth fewer page
+faults); a ZIP entry's CRC-32 parts are joined with polynomial products
+where matrices were squared (a tenth of this row's processor time,
+mispredicted branches); a paragraph is scanned once for its end, whether
+it is ASCII, and whether it holds a tab; the body's blocks are read into
+a vector sized for them and moved to their sections once; a paragraph's
+section is found by walking the tables; style lookups try the last few
+objects before hashing; Snappy writes by position into a buffer sized
+once. A third of what is left of the wall clock is the kernel (page
+faults for the 25 and 38 MB the model takes, the read, the write), which
+instructions do not show.
 
 ### 2026-12-08, attribute tables read in a straight line, a paragraph scanned once, streams decompressed once
 
@@ -196,6 +253,15 @@ machine: Linux 7.1.5-ogc5.1.fc44.x86_64 x86_64, 24 cpus
 
 ## Conclusions
 
+- 2026-12-08: both rows pass, at 75.1 and 85.8 MB/s against 50 (the 1.1.2
+  binary, pinned to the same core and writing new files, converts them
+  at 40.6 and 44.6 without the harness's own two milliseconds). The rows had failed for the binary before this one too,
+  and that was the harness: an unpinned 15 ms process on a processor
+  with two kinds of core, and an output that replaced the last run's
+  (the block of this date). What is left is a third kernel (page faults
+  for the model's memory, file I/O) and two thirds the reader; the
+  model's size (a run is 56 bytes, a paragraph 80) is the next lever,
+  and it belongs to every document format.
 - 2026-12-08: the cheap levers were not spent (the bullets below are
   the standing before this date). Reading a Pages
   document takes 44 to 46% fewer instructions on the styled shape and

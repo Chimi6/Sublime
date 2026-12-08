@@ -577,6 +577,59 @@ struct Cursors {
     boundaries: [Cursor; 6],
 }
 
+/// The object of the last entry of a table that starts at `start`.
+/// `cursor` is where the last call stopped: when the table is `ordered`
+/// and the calls come with `start` never decreasing, each entry is passed
+/// once; an unordered table is searched as `within` does.
+fn starting_at(spans: &[Span], cursor: &mut usize, start: usize, ordered: bool) -> Option<u64> {
+    if !ordered {
+        return within(spans, start, start + 1)
+            .last()
+            .and_then(Span::object);
+    }
+    while *cursor < spans.len() && (spans[*cursor].start as usize) < start {
+        *cursor += 1;
+    }
+    let mut last = None;
+    let mut probe = *cursor;
+    while probe < spans.len() && spans[probe].start as usize == start {
+        last = Some(&spans[probe]);
+        probe += 1;
+    }
+    last.and_then(Span::object)
+}
+
+/// A few recent lookups of a map from object identifiers to indices:
+/// each identifier has one slot, by its low bits and some higher ones, and
+/// a slot holds the last identifier that used it. A miss costs a compare
+/// and the map's own lookup; identifier zero, which Pages never uses,
+/// marks an empty slot.
+#[derive(Clone, Copy, Default)]
+struct Recent {
+    slots: [(u64, u32); 16],
+}
+
+impl Recent {
+    fn slot(object: u64) -> usize {
+        ((object ^ (object >> 4)) & 15) as usize
+    }
+
+    fn get(&self, object: u64) -> Option<usize> {
+        let (held, index) = self.slots[Recent::slot(object)];
+        (held == object && object != 0).then_some(index as usize)
+    }
+
+    fn set(&mut self, object: u64, index: usize) {
+        if let Ok(index) = u32::try_from(index) {
+            self.slots[Recent::slot(object)] = (object, index);
+        }
+    }
+}
+
+const RECENT_LIST: usize = 0;
+const RECENT_PARAGRAPH: usize = 1;
+const RECENT_CHARACTER: usize = 2;
+
 /// The entries of a table that start inside `[from, to)`.
 fn within(spans: &[Span], from: usize, to: usize) -> &[Span] {
     let first = spans.partition_point(|span| (span.start as usize) < from);
@@ -604,6 +657,11 @@ pub struct Reader<'p> {
     resolved_paragraphs: Vec<ResolvedParagraph>,
     resolved_character: HashMap<u64, usize>,
     resolved_characters: Vec<(Option<StyleId>, Option<Id>)>,
+    /// The style objects looked up last, in front of the three maps above
+    /// (list, paragraph, character): a document's runs name a handful of
+    /// styles over and over, and hashing the identifier was a twentieth
+    /// of reading one.
+    recent_styles: [Recent; 3],
     /// Change objects -> interned revisions.
     revision_ids: HashMap<u64, usize>,
     /// Run boundaries of the paragraph being split, reused.
@@ -679,6 +737,7 @@ impl<'p> Reader<'p> {
             resolved_paragraphs: Vec::new(),
             resolved_character: HashMap::new(),
             resolved_characters: Vec::new(),
+            recent_styles: [Recent::default(); 3],
             revision_ids: HashMap::new(),
             boundary_scratch: Vec::new(),
             storage_base: 0,
@@ -999,10 +1058,20 @@ impl<'p> Reader<'p> {
         let storage = View::of(body);
         let section_starts = attribute_table(&storage, "table_section");
         let layout_starts = attribute_table(&storage, "table_layout_style");
-        let paragraphs = self.storage_paragraphs(storage);
+        let mut starts = Vec::new();
+        let blocks = self.storage_paragraphs(storage, Some(&mut starts));
+        // The blocks go to their sections in order, a section's at once
+        // when it ends: `placed` of them have gone.
+        let mut blocks = blocks.into_iter();
+        let mut placed = 0usize;
         // Sections start at the entries of the section table (a new
         // page) and at the entries of the layout table (continuous, for
         // a column change). Both tables cover the whole text from 0.
+        // Blocks come in text order, so each table is walked once.
+        let ordered = section_starts.is_sorted_by_key(|span| span.start)
+            && layout_starts.is_sorted_by_key(|span| span.start);
+        let mut section_cursor = 0usize;
+        let mut layout_cursor = 0usize;
         let mut sections: Vec<Section> = Vec::new();
         let mut current = Section {
             page: page.clone(),
@@ -1010,19 +1079,17 @@ impl<'p> Reader<'p> {
             ..Section::default()
         };
         let mut boundary_done = usize::MAX;
-        for (start, block) in paragraphs {
-            let section_here = within(&section_starts, start, start + 1)
-                .last()
-                .and_then(Span::object);
-            let layout_here = within(&layout_starts, start, start + 1)
-                .last()
-                .and_then(Span::object);
+        for (index, start) in starts.iter().copied().enumerate() {
+            let section_here = starting_at(&section_starts, &mut section_cursor, start, ordered);
+            let layout_here = starting_at(&layout_starts, &mut layout_cursor, start, ordered);
             let is_boundary =
                 (section_here.is_some() || layout_here.is_some()) && boundary_done != start;
             if is_boundary {
                 boundary_done = start;
-                let first = sections.is_empty() && current.blocks.is_empty();
+                let first = sections.is_empty() && index == 0;
                 if !first {
+                    current.blocks.extend(blocks.by_ref().take(index - placed));
+                    placed = index;
                     let mut next = Section {
                         page: page.clone(),
                         columns: current.columns,
@@ -1071,8 +1138,10 @@ impl<'p> Reader<'p> {
                     current.column_widths = widths;
                 }
             }
-            current.blocks.push(block);
         }
+        // A document of one section keeps the vector the blocks were read
+        // into.
+        current.blocks = blocks.collect();
         sections.push(current);
         self.document.sections = sections;
         if let Some(floating) = root.and_then(|root| View::of(root).reference("floating_drawables"))
@@ -1639,19 +1708,17 @@ impl<'p> Reader<'p> {
 
     /// The paragraphs of a text storage, in order.
     fn storage_blocks(&mut self, storage: View<'_>) -> Vec<Block> {
-        // A vector of its own, exactly sized: collecting in place would
-        // keep the paragraphs' larger slots, and a table cell is a
-        // storage of one paragraph.
-        let paragraphs = self.storage_paragraphs(storage);
-        let mut blocks = Vec::with_capacity(paragraphs.len());
-        blocks.extend(paragraphs.into_iter().map(|(_, block)| block));
-        blocks
+        self.storage_paragraphs(storage, None)
     }
 
     /// The blocks of a text storage with the UTF-16 offset of the
     /// paragraph each came from. A table sits before the paragraph that
     /// held its attachment, as Pages exports it.
-    fn storage_paragraphs(&mut self, storage: View<'_>) -> Vec<(usize, Block)> {
+    fn storage_paragraphs(
+        &mut self,
+        storage: View<'_>,
+        mut block_units: Option<&mut Vec<usize>>,
+    ) -> Vec<Block> {
         // A storage's text is one string; it is joined only when it is not.
         let parts = storage.strings("text");
         let joined: String;
@@ -1674,10 +1741,12 @@ impl<'p> Reader<'p> {
         let footnotes = attribute_table(&storage, "table_footnote");
         let insertions = attribute_table(&storage, "table_insertion");
         let deletions = attribute_table(&storage, "table_deletion");
-        self.comment_marks = self.comment_marks_of(
-            &attribute_table(&storage, "table_highlight"),
-            scan::utf16_units(text.as_bytes()),
-        );
+        let highlights = attribute_table(&storage, "table_highlight");
+        self.comment_marks = if highlights.is_empty() {
+            Vec::new()
+        } else {
+            self.comment_marks_of(&highlights, scan::utf16_units(text.as_bytes()))
+        };
         // Comments kept as overlapping ranges, as current Pages writes them.
         let overlapping: Vec<(usize, usize, u64)> = storage
             .message("table_overlapping_highlight")
@@ -1703,19 +1772,55 @@ impl<'p> Reader<'p> {
         self.comment_marks_done = 0;
         let data = paragraph_data(&storage);
         let starts = paragraph_starts(&storage);
-        let mut blocks = Vec::new();
-        let mut start = 0usize;
         let bytes = text.as_bytes();
+        // Sized for a block per paragraph, which is all of them unless the
+        // text holds tables or breaks: a body of a hundred thousand
+        // paragraphs is megabytes, and growing to it by doubling would
+        // copy it twice over; a table cell is a storage of one paragraph.
+        let ends = scan::count_either(bytes, b'\n', b'\r');
+        let mut blocks: Vec<Block> = Vec::with_capacity(ends + 1);
+        if let Some(units) = block_units.as_deref_mut() {
+            units.reserve_exact(ends + 1);
+        }
+        let mut push = |blocks: &mut Vec<Block>, unit: usize, block: Block| {
+            blocks.push(block);
+            if let Some(units) = block_units.as_deref_mut() {
+                units.push(unit);
+            }
+        };
+        let mut start = 0usize;
         // Character indices in Pages count UTF-16 units; they are tracked
         // paragraph by paragraph as the text is walked, each paragraph's
         // text counted once.
         let mut units_so_far = 0usize;
         loop {
             // Paragraphs end at a newline, or at a carriage return in
-            // documents written by scripts.
-            let end = scan::find_either(&bytes[start..], b'\n', b'\r')
-                .map_or(bytes.len(), |relative| start + relative);
-            let mut units = scan::utf16_units(&bytes[start..end]);
+            // documents written by scripts. The one pass that finds the
+            // end also says whether the paragraph is ASCII, its units
+            // then being its bytes, and whether it holds any other
+            // control character (a tab, a footnote mark, a break).
+            let mut ascii = true;
+            let mut controls = false;
+            let mut probe = start;
+            let end = loop {
+                let (found, ascii_before) = scan::find_control(&bytes[probe..]);
+                ascii &= ascii_before;
+                match found {
+                    None => break bytes.len(),
+                    Some(relative) if matches!(bytes[probe + relative], b'\n' | b'\r') => {
+                        break probe + relative;
+                    }
+                    Some(relative) => {
+                        controls = true;
+                        probe += relative + 1;
+                    }
+                }
+            };
+            let mut units = if ascii {
+                end - start
+            } else {
+                scan::utf16_units(&bytes[start..end])
+            };
             let mut start_units = units_so_far;
             // The next paragraph starts after this one's text and the
             // character that ends it.
@@ -1742,7 +1847,7 @@ impl<'p> Reader<'p> {
                         content,
                     });
                 }
-                blocks.push((start_units, Block::Paragraph(marker)));
+                push(&mut blocks, start_units, Block::Paragraph(marker));
                 start += leading.len_utf8();
                 start_units += 1;
                 units -= 1;
@@ -1750,6 +1855,7 @@ impl<'p> Reader<'p> {
             let mut paragraph = self.paragraph(
                 &text[start..end],
                 units,
+                controls,
                 start,
                 start_units,
                 &paragraph_styles,
@@ -1807,11 +1913,11 @@ impl<'p> Reader<'p> {
                         .indent
                         .or(holder.left_indent.filter(|indent| *indent > 0.0));
                 }
-                blocks.push((start_units, table));
+                push(&mut blocks, start_units, table);
             }
-            blocks.push((start_units, Block::Paragraph(paragraph)));
+            push(&mut blocks, start_units, Block::Paragraph(paragraph));
             for entry in self.following_blocks.drain(..) {
-                blocks.push((start_units, entry));
+                push(&mut blocks, start_units, entry);
             }
             if end >= bytes.len() {
                 break;
@@ -1821,11 +1927,16 @@ impl<'p> Reader<'p> {
         // A newline at the very end leaves an empty paragraph Pages does
         // not show; it is dropped, as Pages' own export drops it.
         if text.ends_with(['\n', '\r'])
-            && let Some((_, Block::Paragraph(last))) = blocks.last()
+            && let Some(Block::Paragraph(last)) = blocks.last()
             && last.runs.is_empty()
         {
             blocks.pop();
+            if let Some(units) = block_units {
+                units.pop();
+            }
         }
+        // A storage with tables or breaks outgrew the estimate.
+        blocks.shrink_to_fit();
         blocks
     }
 
@@ -1853,6 +1964,7 @@ impl<'p> Reader<'p> {
         &mut self,
         text: &str,
         units: usize,
+        controls: bool,
         byte_start: usize,
         unit_start: usize,
         paragraph_styles: &[Span],
@@ -1957,7 +2069,13 @@ impl<'p> Reader<'p> {
                 scan::find_either(&bytes[from..], b'\t', 0x0E)
                     .map_or(usize::MAX, |relative| from + relative)
             };
-            let mut next_special = special_from(0);
+            // `controls`: the paragraph holds a control character at all,
+            // as the scan that found its end saw.
+            let mut next_special = if controls {
+                special_from(0)
+            } else {
+                usize::MAX
+            };
             while position < bytes.len() {
                 let next_boundary = boundaries
                     .get(boundary_index)
@@ -3135,7 +3253,11 @@ impl<'p> Reader<'p> {
         &mut self,
         object: u64,
     ) -> (Option<StyleId>, Option<Id>, Option<Id>) {
+        if let Some(index) = self.recent_styles[RECENT_PARAGRAPH].get(object) {
+            return self.resolved_paragraphs[index];
+        }
         if let Some(index) = self.resolved_paragraph.get(&object) {
+            self.recent_styles[RECENT_PARAGRAPH].set(object, *index);
             return self.resolved_paragraphs[*index];
         }
         let (style, properties, run) = self.resolve_paragraph_chain(object);
@@ -3195,7 +3317,11 @@ impl<'p> Reader<'p> {
 
     #[inline(never)]
     fn resolve_character_style(&mut self, object: u64) -> (Option<StyleId>, Option<Id>) {
+        if let Some(index) = self.recent_styles[RECENT_CHARACTER].get(object) {
+            return self.resolved_characters[index];
+        }
         if let Some(index) = self.resolved_character.get(&object) {
+            self.recent_styles[RECENT_CHARACTER].set(object, *index);
             return self.resolved_characters[*index];
         }
         let (style, run) = self.resolve_character_chain(object);
@@ -3343,7 +3469,12 @@ impl<'p> Reader<'p> {
     /// The list style, unless it is the "no list" style.
     #[inline(never)]
     fn resolve_list_style(&mut self, object: u64) -> Option<StyleId> {
+        // Held as the style plus one, zero for an object that is no list.
+        if let Some(code) = self.recent_styles[RECENT_LIST].get(object) {
+            return code.checked_sub(1);
+        }
         if let Some(id) = self.list_styles.get(&object) {
+            self.recent_styles[RECENT_LIST].set(object, id.map_or(0, |id| id + 1));
             return *id;
         }
         let message = self.graph.object(object)?;

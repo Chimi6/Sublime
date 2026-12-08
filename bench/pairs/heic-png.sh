@@ -11,6 +11,12 @@
 table_header="| Target | Ours | Reference (heif-dec) | Context (sips) | Result |"
 table_sep="|---|---|---|---|---|"
 
+# Not one core: our PNG, JPEG, WebP, and HEIC writers (and the HEIC reader)
+# work on every core they are given, and so do some references. Ours and
+# the references all get the performance cores (`fast_set` in
+# bench/run.sh), which keeps the threads and leaves out the slow cores.
+bench_pin=set
+
 run_pair() {
   command -v heif-enc >/dev/null && command -v heif-dec >/dev/null || {
     echo "libheif's heif-enc and heif-dec are needed (brew install libheif)" >&2

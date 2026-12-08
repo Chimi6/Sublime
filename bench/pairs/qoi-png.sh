@@ -7,6 +7,12 @@
 # image at bench/data/stock.png (or $SUBLIME_STOCK_PNG) adds [stock]
 # rows when present.
 
+# Not one core: our PNG, JPEG, WebP, and HEIC writers (and the HEIC reader)
+# work on every core they are given, and so do some references. Ours and
+# the references all get the performance cores (`fast_set` in
+# bench/run.sh), which keeps the threads and leaves out the slow cores.
+bench_pin=set
+
 run_pair() {
   local side=4000
   echo "== generating ${side}x${side}" >&2

@@ -101,25 +101,95 @@ gen() {
   made "$file" "$@"
 }
 
+# Pinning. Every timed command runs under `taskset` on the machine's
+# fastest core: left to the scheduler, a process lands on either kind of
+# core of a hybrid processor and moves between them (one binary measured
+# 35 to 54 MB/s from run to run where pinned runs agree within 2%), and a
+# short one may start on a core that has to wake first. A pair sets
+# `bench_pin` before `run_pair` to choose otherwise, and says why:
+#
+#   bench_pin=core   the default: the core with the highest top frequency
+#                    (the lowest numbered of those), `fast_cpu`
+#   bench_pin=set    for a pair whose converter or reference works on many
+#                    threads: every core whose top frequency is within a
+#                    tenth of the highest (the performance cores of a
+#                    hybrid processor, every core of any other),
+#                    `fast_set`; ours and the references get the same set
+#   bench_pin=none   the scheduler's choice
+#
+# Without `taskset` or the kernel's frequency files (macOS) nothing is
+# pinned. Time rows carry what was used in brackets, and so does the
+# `pinning:` line under the table.
+fast_cpu=""
+fast_set=""
+if command -v taskset >/dev/null 2>&1; then
+  cpu_frequencies="$(for file in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq; do
+    [ -r "$file" ] || continue
+    cpu="${file#/sys/devices/system/cpu/cpu}"
+    echo "$(cat "$file") ${cpu%%/*}"
+  done | sort -k1,1nr -k2,2n)"
+  fast_cpu="$(echo "$cpu_frequencies" | awk 'NR == 1 {print $2}')"
+  fast_set="$(echo "$cpu_frequencies" | awk 'NR == 1 {top = $1} $1 * 10 >= top * 9 {print $2}' | sort -n | paste -sd, -)"
+  if [ -z "$fast_cpu" ] || ! taskset -c "$fast_cpu" true 2>/dev/null; then fast_cpu=""; fi
+  if [ -z "$fast_set" ] || ! taskset -c "$fast_set" true 2>/dev/null; then fast_set=""; fi
+fi
+# cpu_ranges 0,1,2,3,8 : 0-3,8
+cpu_ranges() {
+  echo "$1" | tr ',' '\n' | awk '
+    NR == 1 {first = $1; last = $1; next}
+    $1 == last + 1 {last = $1; next}
+    {printf "%s%s", separator, (first == last ? first : first "-" last); separator = ","; first = $1; last = $1}
+    END {if (NR) printf "%s%s\n", separator, (first == last ? first : first "-" last)}'
+}
+# The cores `time_cmd` gives a command under the pair's `bench_pin`
+# (empty: not pinned), and the words for it.
+pin_cpus() {
+  case "${bench_pin:-core}" in
+    core) echo "$fast_cpu" ;;
+    set) echo "$fast_set" ;;
+    none) echo "" ;;
+    *) echo "bench_pin must be core, set, or none, not '${bench_pin}'" >&2; return 1 ;;
+  esac
+}
+pin_note() {
+  local cpus
+  cpus="$(pin_cpus)"
+  case "$cpus" in
+    "") echo "not pinned" ;;
+    *,*) echo "cpus $(cpu_ranges "$cpus")" ;;
+    *) echo "cpu $cpus" ;;
+  esac
+}
+
 # time_cmd <label> <command...> : prints "label median_seconds max_rss_kb"
-# over three runs (or $bench_runs, which a pair whose commands take
-# milliseconds raises), wall clock per run, peak RSS from GNU time.
+# over three runs, or nine when the first took under a tenth of a second
+# (a process that short is mostly its start, and three medians of it do
+# not repeat), or $bench_runs where a pair sets it; wall clock per run,
+# peak RSS from GNU time.
+# Each run is pinned as the pair's `bench_pin` says (above).
 time_cmd() {
   local label="$1"; shift
   local rss=""
   local results=()
-  # An output under $data/out-* is removed before each run, so every
-  # run writes a fresh file: replacing an existing one costs a writeback
-  # on btrfs and ext4 for a rename into place (ours, atomic) and not for
-  # a truncate (the crates'), which is the file system, not the converter.
-  local last="${!#}"
-  local run
-  for run in $(seq "${bench_runs:-3}"); do
-    case "$(basename -- "$last")" in out-*) rm -f -- "$last" ;; esac
+  local pin=() cpus
+  cpus="$(pin_cpus)"
+  if [ -n "$cpus" ]; then pin=(taskset -c "$cpus"); fi
+  # An output named out-* is removed before each run, wherever it stands
+  # in the command, so every run writes a fresh file: replacing an
+  # existing one costs a writeback on btrfs and ext4 for a rename into
+  # place (ours, atomic) and not for a truncate (the crates'), which is
+  # the file system, not the converter (7 ms of a 15 ms conversion that
+  # writes 17 MB).
+  local run=0 runs="${bench_runs:-3}" argument
+  while [ "$run" -lt "$runs" ]; do
+    run=$((run + 1))
+    for argument in "$@"; do
+      case "$(basename -- "$argument")" in out-*) rm -f -- "$argument" ;; esac
+    done
     local start end
     local status=0
     start="$(date +%s.%N)"
-    "$time_bin" -f "%M" -o "$data/rss.txt" "$@" || status=$?
+    ${pin[@]+"${pin[@]}"} "$time_bin" -f "%M" -o "$data/rss.txt" "$@" || status=$?
     end="$(date +%s.%N)"
     # 2 is a conversion that reported a loss. Anything else is a command
     # that did not do the work, and its time is not a measurement.
@@ -127,6 +197,9 @@ time_cmd() {
       echo "== WARNING: $label exited with status $status ($*): its row is not a measurement" >&2
     fi
     results+=("$(echo "$end - $start" | bc -l)")
+    if [ "$run" = 1 ] && [ -z "${bench_runs:-}" ] && [ "$(echo "$end - $start < 0.1" | bc -l)" = 1 ]; then
+      runs=9
+    fi
     # A conversion that reports losses exits 2, and GNU time then puts a
     # status line ahead of the number; the number is always the last line.
     rss="$(tail -n 1 "$data/rss.txt")"
@@ -135,28 +208,23 @@ time_cmd() {
   median="$(printf '%s\n' "${results[@]}" | sort -n | sed -n "$(( (${#results[@]} + 1) / 2 ))p")"
   echo "$label $median $rss"
 }
-# The core the startup line is pinned to: the one with the highest top
-# frequency (a performance core where there are two kinds), the lowest
-# numbered of those; 0 where the kernel does not say.
-fastest_cpu() {
-  local best=0 best_khz=0 file cpu khz
-  for file in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq; do
-    [ -r "$file" ] || continue
-    cpu="${file#/sys/devices/system/cpu/cpu}"; cpu="${cpu%%/*}"
-    khz="$(cat "$file")"
-    if [ "$khz" -gt "$best_khz" ] || { [ "$khz" -eq "$best_khz" ] && [ "$cpu" -lt "$best" ]; }; then
-      best="$cpu"; best_khz="$khz"
-    fi
-  done
-  echo "$best"
-}
 mbps() { awk "BEGIN{printf \"%.1f\", $1 / $2 / 1048576}"; }
 mb() { awk "BEGIN{printf \"%.1f\", $1 / 1048576}"; }
 seconds_of() { echo "$1" | awk '{print $2}'; }
 rss_of() { echo "$1" | awk '{print $3}'; }
 rss_mb() { awk "BEGIN{printf \"%.1f\", $1 / 1024}"; }
 pass() { if [ "$1" = "1" ]; then echo PASS; else echo FAIL; fi; }
-row() { local out="|"; local cell; for cell in "$@"; do out="$out $cell |"; done; echo "$out"; }
+# row <target> <cells...> : one table row. A pair's time rows (throughput,
+# wall time) end with the cores their commands were given.
+row() {
+  local out="|" cell target="$1"; shift
+  if [ "$pair" != binary ]; then
+    case "$target" in *throughput*|*"wall time"*|*"(ms)"*) target="$target [$(pin_note)]" ;; esac
+  fi
+  out="$out $target |"
+  for cell in "$@"; do out="$out $cell |"; done
+  echo "$out"
+}
 
 # One reference column by default. A pair with two reference tools overrides
 # table_header and table_sep before run_pair to add a column, and calls `row`
@@ -199,9 +267,8 @@ if [ "$pair" = binary ]; then
   # Printed: the difference of the two medians, each median, ours to its
   # first byte of output, and the floor's 10th and 90th percentiles.
   startup_pin=(); startup_where="not pinned"
-  startup_cpu="$(fastest_cpu)"
-  if command -v taskset >/dev/null && taskset -c "$startup_cpu" true 2>/dev/null; then
-    startup_pin=(taskset -c "$startup_cpu"); startup_where="pinned to cpu $startup_cpu"
+  if [ -n "$fast_cpu" ]; then
+    startup_pin=(taskset -c "$fast_cpu"); startup_where="pinned to cpu $fast_cpu"
   fi
   startup_line="$(${startup_pin[@]+"${startup_pin[@]}"} "$bench" startup "$sublime" "$data/tiny.csv" "$true_bin")"
   read -r above_floor ours_ms floor_ms first_byte_ms floor_low floor_high <<< "$startup_line"
@@ -227,5 +294,8 @@ fi
 cpus="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
 brand="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || awk -F: '/model name/{print $2; exit}' /proc/cpuinfo 2>/dev/null | sed 's/^ *//')"
 echo
+if [ "$pair" != binary ]; then
+  echo "pinning: $(pin_note) (bench_pin=${bench_pin:-core}); runs a command: ${bench_runs:-3, or 9 when it takes under 0.1 s}"
+fi
 echo "commit: $(git rev-parse --short HEAD)"
 echo "machine: $(uname -srm), ${cpus} cpus${brand:+, ${brand}}"

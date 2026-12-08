@@ -42,10 +42,13 @@ against each other: `csv -> json` at 333 MB/s and `pages -> docx` at
   bytes, a stdin variant, a floor), marked `[extra]` in the target or
   named in the reference cell; they never replace the standard rows.
 - **Units.** MB is 1,048,576 bytes everywhere: sizes, throughput, memory.
-  Time is the median of three runs of the whole process (more for a pair
-  whose commands take milliseconds, set by `bench_runs` and said in its
-  document). Nothing is
-  reported per second of CPU or in-process.
+  Time is the median of three runs of the whole process, or of nine when
+  the command's first run took under a tenth of a second (from
+  2026-12-08; a pair may fix the count with `bench_runs`, said in its
+  document), each run pinned as "Pinning" below says. An output is named
+  `out-*`, which the harness removes before each run wherever it stands
+  in the command: replacing a file is the file system's cost, not the
+  converter's. Nothing is reported per second of CPU or in-process.
 - **Reference cell.** The named reference's number, run in the same session
   on the same input: a peer crate compiled into the bench binary, or an
   external tool (pandoc, lynx) spawned and timed the same way, labelled with
@@ -81,6 +84,49 @@ An owner-supplied input that is not committed (a real photograph, a
 real document) may carry rows marked `[stock]`, run only when the file
 is present; the pair document says which file and why. They are not
 pass lines for anyone else.
+
+## Pinning
+
+From 2026-12-08 every timed command, ours and each reference alike, runs
+under `taskset` on chosen cores, and each time row ends with them in
+brackets (`[cpu 8]`, `[cpus 0-15]`, `[not pinned]`); the `pinning:` line
+under the table repeats it with the run count, and goes into the results
+block with the commit and machine lines.
+
+- **Why.** Left to the scheduler, a process lands on either kind of core
+  of a hybrid processor (performance and efficiency cores: the bench
+  machine's i7-13700K has eight and eight) and moves between them. One
+  binary read 51.0, 53.7, 35.3, 36.5, and 47.0 MB/s in five `pages-text`
+  runs; pinned to a performance core 71.4, 69.7, 70.8, 71.7, and to an
+  efficiency core 45.4 and 43.1. A short process may also start on a core
+  that has to wake first, which made the startup line negative
+  (`binary.md`, Method).
+- **The default, `bench_pin=core`:** the core with the highest top
+  frequency (`cpuinfo_max_freq`; the lowest numbered of those), for every
+  command of the pair. A reference that would use several threads
+  (LibreOffice, a runtime with a collector thread) gets the one core as
+  ours does.
+- **`bench_pin=set`, for work on many threads:** the pair's commands run
+  on every core whose top frequency is within a tenth of the highest: the
+  performance cores of a hybrid processor, every core of any other. Ours
+  and the references get the same set, so each keeps its threads and none
+  is timed on the slow cores; within the set the scheduler still moves
+  them, so these rows are steadier than unpinned ones and less steady
+  than one core's. The pairs: the image pairs (`heic-png`, `png-heic`,
+  `ico-png`, `jpeg-pdf`, `jpeg-png`, `png-bmp`, `png-pdf`, `ppm-png`,
+  `qoi-png`, `tga-png`, `tiff-png`, `webp-png`), whose PNG, JPEG, WebP,
+  and HEIC writers and HEIC reader work on every core they are given, and
+  `pages-xlsx`, two converters on two threads with a pipe between them.
+  Each script says so beside the setting.
+- **`bench_pin=none`** leaves a pair to the scheduler; none uses it.
+- **Where it cannot pin** (no `taskset`, or no frequency files: macOS)
+  the rows say `[not pinned]`.
+
+Blocks before 2026-12-08 were not pinned (the Pages document pairs'
+blocks of that date were, on one core, by the first form of this), so on
+a hybrid machine their time rows are the scheduler's mixture of the two
+kinds of core and are not like for like with pinned blocks: expect a
+pinned row to read higher and to repeat. The Mac's blocks are unpinned.
 
 ## Generated inputs
 

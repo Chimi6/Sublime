@@ -21,6 +21,11 @@ are never measured by a full run; see "Generated inputs" in
 `gen <file> <command...>`, and puts `$tool_missing` in the column of a
 reference tool that `have <tool>` does not find.
 
+Every timed command is pinned with `taskset`: to the fastest core by
+default, or to the performance cores when the pair sets `bench_pin=set`
+because its work runs on many threads ("Pinning" in
+`DOCS/benchmarks/README.md`). The rows name the cores.
+
 The `sublime-bench` binary exposes each pair's modes directly:
 
     bench/target/release/sublime-bench csv-json gen-csv 1000000 data.csv

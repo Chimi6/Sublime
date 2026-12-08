@@ -39,6 +39,11 @@ pages_xlsx_unzipped() {
   python3 -c 'import sys, zipfile; print(sum(info.file_size for info in zipfile.ZipFile(sys.argv[1]).infolist()))' "$1"
 }
 
+# Not one core: pages -> xlsx is two converters on two threads with a pipe
+# between them. Ours and the references get the performance cores
+# (`fast_set` in bench/run.sh).
+bench_pin=set
+
 run_pair() {
   pages_xlsx_inputs
   echo "== running" >&2
