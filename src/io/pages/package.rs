@@ -289,39 +289,17 @@ impl<'a> Package<'a> {
                 raw.push((entry.name.clone(), data, false));
             }
         }
-        let mut parsed: Vec<Option<Vec<IwaObject<'_>>>> = Vec::with_capacity(raw.len());
-        for (name, bytes, is_stream) in &raw {
-            if *is_stream {
-                let objects = parse_object_payloads(bytes).map_err(|error| PackageError::Iwa {
-                    stream: name.clone(),
-                    error,
-                })?;
-                parsed.push(Some(objects));
-            } else {
-                parsed.push(None);
-            }
-        }
         let deferred = match scope {
             Scope::Json => attribute_table_fields(),
             _ => Vec::new(),
         };
         let mut entries = Vec::with_capacity(raw.len());
-        for ((name, bytes, _), objects) in raw.iter().zip(parsed) {
-            match objects {
-                Some(objects) => {
-                    entries.push(Entry::Stream(decode_objects(
-                        name,
-                        bytes,
-                        objects,
-                        |_| true,
-                        &deferred,
-                        true,
-                    )?));
-                }
-                None => entries.push(Entry::File {
-                    name: name.clone(),
-                    bytes: bytes.clone(),
-                }),
+        for (name, bytes, is_stream) in raw {
+            if is_stream {
+                let stream = decode_owned(&name, bytes.into_owned(), |_| true, &deferred, true)?;
+                entries.push(Entry::Stream(stream));
+            } else {
+                entries.push(Entry::File { name, bytes });
             }
         }
         Ok(Package { entries })
@@ -414,14 +392,9 @@ impl<'a> Package<'a> {
                     continue;
                 }
             };
-            let objects = parse_object_payloads(&bytes).map_err(|error| PackageError::Iwa {
-                stream: entry.name.clone(),
-                error,
-            })?;
-            entries.push(Entry::Stream(decode_objects(
+            entries.push(Entry::Stream(decode_owned(
                 &entry.name,
-                &bytes,
-                objects,
+                bytes,
                 |identifier| reachable.contains(&identifier),
                 &deferred,
                 false,
@@ -620,11 +593,7 @@ pub fn decode_stream(name: &str, compressed: &[u8]) -> Result<Stream, PackageErr
         stream: name.to_string(),
         error,
     })?;
-    let raw_objects = parse_object_payloads(&bytes).map_err(|error| PackageError::Iwa {
-        stream: name.to_string(),
-        error,
-    })?;
-    decode_objects(name, &bytes, raw_objects, |_| true, &[], true)
+    decode_owned(name, bytes, |_| true, &[], true)
 }
 
 /// The attribute tables of `TSWP.StorageArchive`: the bulk of a text
@@ -754,7 +723,49 @@ fn decode_objects(
     deferred: &[(u16, u32)],
     whole: bool,
 ) -> Result<Stream, PackageError> {
-    let info_schema = SCHEMA.message("TSP.ArchiveInfo");
+    let mut tree = scoped_tree(deferred, whole);
+    tree.entries.reserve(bytes.len() / 8);
+    tree.text.reserve(bytes.len() / 2);
+    let objects = decode_into(&mut tree, name, raw_objects, keep, whole)?;
+    settle(&mut tree);
+    Ok(Stream {
+        name: name.to_string(),
+        tree,
+        objects,
+    })
+}
+
+/// `decode_objects` for a reader that is done with the decompressed
+/// stream: the tree takes `bytes` as its byte buffer, so the text and the
+/// deferred tables of a document are not copied out of it
+/// (`Tree::decode_adopting`).
+fn decode_owned(
+    name: &str,
+    bytes: Vec<u8>,
+    keep: impl Fn(u64) -> bool,
+    deferred: &[(u16, u32)],
+    whole: bool,
+) -> Result<Stream, PackageError> {
+    let mut tree = scoped_tree(deferred, whole);
+    tree.entries.reserve(bytes.len() / 8);
+    let objects = tree.decode_adopting(bytes, |tree, bytes| {
+        let raw_objects = parse_object_payloads(bytes).map_err(|error| PackageError::Iwa {
+            stream: name.to_string(),
+            error,
+        })?;
+        decode_into(tree, name, raw_objects, keep, whole)
+    })?;
+    settle(&mut tree);
+    Ok(Stream {
+        name: name.to_string(),
+        tree,
+        objects,
+    })
+}
+
+/// An empty tree that decodes as a scope asks: `deferred` kept as bytes
+/// and, unless the read is `whole`, the scoped lists applied.
+fn scoped_tree(deferred: &[(u16, u32)], whole: bool) -> Tree {
     let mut tree = Tree::new(&SCHEMA);
     tree.deferred = deferred.to_vec();
     if !whole {
@@ -763,8 +774,33 @@ fn decode_objects(
         tree.dropped = dropped.clone();
         tree.trimmed = trimmed.clone();
     }
-    tree.entries.reserve(bytes.len() / 8);
-    tree.text.reserve(bytes.len() / 2);
+    tree
+}
+
+/// Gives back what a decode reserved and no longer needs.
+fn settle(tree: &mut Tree) {
+    if !tree.deferred.is_empty() {
+        // A scoped read keeps a fraction of what the stream's size
+        // reserved, and a table document has thousands of streams; the
+        // lists that steered the decode are done with.
+        tree.entries.shrink_to_fit();
+        tree.text.shrink_to_fit();
+        tree.deferred = Vec::new();
+        tree.stripped = Vec::new();
+        tree.dropped = Vec::new();
+        tree.trimmed = Vec::new();
+    }
+}
+
+/// Decodes the objects `keep` selects into `tree`, in stream order.
+fn decode_into(
+    tree: &mut Tree,
+    name: &str,
+    raw_objects: Vec<IwaObject<'_>>,
+    keep: impl Fn(u64) -> bool,
+    whole: bool,
+) -> Result<Vec<Object>, PackageError> {
+    let info_schema = SCHEMA.message("TSP.ArchiveInfo");
     let mut objects = Vec::with_capacity(raw_objects.len());
     for raw in raw_objects {
         if !keep(raw.identifier) {
@@ -808,22 +844,7 @@ fn decode_objects(
             messages,
         });
     }
-    if !deferred.is_empty() {
-        // A scoped read keeps a fraction of what the stream's size
-        // reserved, and a table document has thousands of streams; the
-        // lists that steered the decode are done with.
-        tree.entries.shrink_to_fit();
-        tree.text.shrink_to_fit();
-        tree.deferred = Vec::new();
-        tree.stripped = Vec::new();
-        tree.dropped = Vec::new();
-        tree.trimmed = Vec::new();
-    }
-    Ok(Stream {
-        name: name.to_string(),
-        tree,
-        objects,
-    })
+    Ok(objects)
 }
 
 /// Re-encodes a stream's objects into one decompressed stream. Each
