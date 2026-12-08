@@ -45,8 +45,12 @@ pub fn find_json_escape(bytes: &[u8]) -> Option<usize> {
 
 /// Index of the first `&`, `<`, `>`, or `"` in `bytes`.
 pub fn find_html_special(bytes: &[u8]) -> Option<usize> {
+    // `<` and `>` differ in one bit, and so do `"` and `&`: with that bit
+    // cleared, one test finds either of a pair.
+    const NOT_BIT_1: u64 = !(LOW_BITS * 0x02);
+    const NOT_BIT_2: u64 = !(LOW_BITS * 0x04);
     scan(bytes, |word| {
-        has_byte(word, b'&') | has_byte(word, b'<') | has_byte(word, b'>') | has_byte(word, b'"')
+        has_byte(word & NOT_BIT_1, b'<') | has_byte(word & NOT_BIT_2, b'"')
     })
 }
 

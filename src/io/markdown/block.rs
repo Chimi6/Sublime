@@ -192,9 +192,10 @@ pub enum Kind {
     HtmlBlock {
         kind: u8,
     },
-    /// Its lines are the header row, the delimiter row, then the body
-    /// rows, each from its first non-blank byte; cells are split when the
-    /// table is rendered.
+    /// Its lines are the header row, a line that is not text, then the
+    /// body rows, each from its first non-blank byte; cells are split when
+    /// the table is rendered. The second line is the range of
+    /// `Document::alignments` that holds one alignment for each column.
     Table,
     /// Its one line is the label.
     FootnoteDefinition,
@@ -246,6 +247,8 @@ pub struct Document {
     /// Every leaf block's lines, contiguous per block. One arena instead of
     /// a vector per node.
     pub lines: Vec<Line>,
+    /// Every table's column alignments, one table after the other.
+    pub alignments: Vec<Alignment>,
     pub references: HashMap<String, Reference>,
     pub footnote_labels: HashMap<String, String>,
     pub options: Options,
@@ -363,6 +366,8 @@ struct BlockParser<'s> {
     /// Reused by every delimiter row and header that is tried.
     cells: Vec<Cell>,
     alignments: Vec<Alignment>,
+    /// The alignments of the tables opened so far.
+    table_alignments: Vec<Alignment>,
 }
 
 impl<'s> BlockParser<'s> {
@@ -400,6 +405,7 @@ impl<'s> BlockParser<'s> {
             try_open_table_result: 0,
             cells: Vec::new(),
             alignments: Vec::new(),
+            table_alignments: Vec::new(),
         }
     }
 
@@ -410,6 +416,7 @@ impl<'s> BlockParser<'s> {
         Document {
             nodes: self.nodes,
             lines: self.lines,
+            alignments: self.table_alignments,
             references: self.references,
             footnote_labels: self.footnote_labels,
             options: self.options,
@@ -730,6 +737,26 @@ impl<'s> BlockParser<'s> {
     /// closes a top-level leaf. Returns whether the line was taken.
     fn process_plain_line(&mut self, line_start: usize, line: &[u8]) -> bool {
         let tip = self.tip;
+        if let Kind::FencedCode {
+            fence_char,
+            fence_offset: 0,
+            ..
+        } = self.nodes[tip].kind
+        {
+            // A line of a top-level fenced block that cannot close it:
+            // the block takes it whole.
+            let content = line.iter().find(|byte| !is_space_or_tab(**byte));
+            let under_document =
+                self.nodes[tip].parent == 0 && self.nodes[0].last_child == tip as u32;
+            if !under_document || content == Some(&fence_char) {
+                return false;
+            }
+            self.nodes[tip].last_line_blank = false;
+            self.nodes[0].last_line_blank = false;
+            let line = Line::new(line_start, line_start + line.len(), 0);
+            self.push_line(tip, line);
+            return true;
+        }
         let first = match line.first() {
             Some(first) => *first,
             None => {
@@ -757,7 +784,22 @@ impl<'s> BlockParser<'s> {
                 return true;
             }
         };
-        if STARTS_BLOCK[first as usize] || is_space_or_tab(first) {
+        let is_text = !STARTS_BLOCK[first as usize] && !is_space_or_tab(first);
+        if matches!(self.nodes[tip].kind, Kind::Table) {
+            // A row of a top-level table: a line that begins with a pipe
+            // or with text starts no block, so the table takes it.
+            let under_document =
+                self.nodes[tip].parent == 0 && self.nodes[0].last_child == tip as u32;
+            if !under_document || !(is_text || first == b'|') {
+                return false;
+            }
+            self.nodes[tip].last_line_blank = false;
+            self.nodes[0].last_line_blank = false;
+            let row = Line::new(line_start, line_start + line.len(), 0);
+            self.push_line(tip, row);
+            return true;
+        }
+        if !is_text {
             return false;
         }
         if matches!(self.nodes[tip].kind, Kind::Paragraph) {
@@ -931,9 +973,8 @@ impl<'s> BlockParser<'s> {
                 container = self.add_child(container, Kind::BlockQuote);
             } else if !indented
                 && first == b'#'
-                && scan_atx_heading(line, self.first_nonspace).is_some()
+                && let Some(level) = scan_atx_heading(line, self.first_nonspace)
             {
-                let level = scan_atx_heading(line, self.first_nonspace).unwrap_or(1);
                 let to_content = self.first_nonspace + level as usize - self.offset;
                 self.advance_offset(line, to_content, false);
                 container = self.add_child(
@@ -945,10 +986,9 @@ impl<'s> BlockParser<'s> {
                 );
             } else if !indented
                 && (first == b'`' || first == b'~')
-                && scan_opening_fence(line, self.first_nonspace).is_some()
+                && let Some((fence_char, fence_length)) =
+                    scan_opening_fence(line, self.first_nonspace)
             {
-                let (fence_char, fence_length) =
-                    scan_opening_fence(line, self.first_nonspace).unwrap_or((b'`', 3));
                 let fence_offset = self.first_nonspace - self.offset;
                 let kind = Kind::FencedCode {
                     fence_char,
@@ -964,18 +1004,16 @@ impl<'s> BlockParser<'s> {
                 );
             } else if !indented
                 && first == b'<'
-                && scan_html_block_start(&line[self.first_nonspace..], in_paragraph).is_some()
+                && let Some(kind) =
+                    scan_html_block_start(&line[self.first_nonspace..], in_paragraph)
             {
-                let kind =
-                    scan_html_block_start(&line[self.first_nonspace..], in_paragraph).unwrap_or(7);
                 container = self.add_child(container, Kind::HtmlBlock { kind });
             } else if !indented
                 && in_paragraph
                 && (first == b'=' || first == b'-')
-                && scan_setext_underline(line, self.first_nonspace).is_some()
+                && let Some(level) = scan_setext_underline(line, self.first_nonspace)
                 && self.resolve_reference_definitions(container)
             {
-                let level = scan_setext_underline(line, self.first_nonspace).unwrap_or(1);
                 self.nodes[container].kind = Kind::Heading {
                     level,
                     setext: true,
@@ -986,9 +1024,7 @@ impl<'s> BlockParser<'s> {
                 && in_paragraph
                 && self.options.tables
                 && matches!(first, b'|' | b'-' | b':')
-                && self
-                    .try_open_table(container, line_start, raw_line)
-                    .is_some()
+                && self.try_open_table(container, raw_line).is_some()
             {
                 container = self.try_open_table_result;
                 let to_end = line.len().saturating_sub(self.offset);
@@ -1003,10 +1039,9 @@ impl<'s> BlockParser<'s> {
             } else if !indented
                 && self.options.footnotes
                 && first == b'['
-                && scan_footnote_definition(line, self.first_nonspace).is_some()
+                && let Some((label_end, consumed)) =
+                    scan_footnote_definition(line, self.first_nonspace)
             {
-                let (label_end, consumed) =
-                    scan_footnote_definition(line, self.first_nonspace).unwrap_or_default();
                 let label_start = self.first_nonspace + 2;
                 let to_content = self.first_nonspace + consumed - self.offset;
                 self.advance_offset(line, to_content, false);
@@ -1022,11 +1057,9 @@ impl<'s> BlockParser<'s> {
                 let label_line = Line::new(line_start + label_start, line_start + label_end, 0);
                 self.push_line(container, label_line);
             } else if self.indent < CODE_INDENT
-                && parse_list_marker(line, self.first_nonspace, in_paragraph).is_some()
-            {
-                let (ordered, start, marker, marker_width) =
+                && let Some((ordered, start, marker, marker_width)) =
                     parse_list_marker(line, self.first_nonspace, in_paragraph)
-                        .unwrap_or((false, 0, b'-', 1));
+            {
                 let to_marker = self.first_nonspace - self.offset;
                 self.advance_offset(line, to_marker, false);
                 self.advance_offset(line, marker_width, false);
@@ -1189,20 +1222,15 @@ impl<'s> BlockParser<'s> {
 
     /// GFM table: the current line is a delimiter row and the paragraph's
     /// last line has the same number of cells. The table takes that line
-    /// as its first, then the delimiter row.
-    fn try_open_table(
-        &mut self,
-        paragraph: usize,
-        line_start: usize,
-        raw_line: &str,
-    ) -> Option<usize> {
+    /// as its first, then its columns' alignments.
+    fn try_open_table(&mut self, paragraph: usize, raw_line: &str) -> Option<usize> {
         let row_start = self.first_nonspace.min(raw_line.len());
         let rest = &raw_line[row_start..];
         parse_delimiter_row(rest, &mut self.cells, &mut self.alignments)?;
         let header_line = *self.node_lines(paragraph).last()?;
         let header = &self.source[header_line.start()..header_line.end()];
         self.cells.clear();
-        split_table_row_into(header, Some(header_line.start()), &mut self.cells);
+        split_table_row_into(header, header_line.start(), &mut self.cells);
         if self.cells.len() != self.alignments.len() {
             return None;
         }
@@ -1228,8 +1256,10 @@ impl<'s> BlockParser<'s> {
         let index = self.add_child(parent, Kind::Table);
         self.nodes[index].lines_start = header_index as u32;
         self.nodes[index].lines_len = 1;
-        let delimiter = Line::new(line_start + row_start, line_start + raw_line.len(), 0);
-        self.push_line(index, delimiter);
+        let alignments_start = self.table_alignments.len();
+        self.table_alignments.extend_from_slice(&self.alignments);
+        let columns = Line::new(alignments_start, self.table_alignments.len(), 0);
+        self.push_line(index, columns);
         self.try_open_table_result = index;
         Some(index)
     }
@@ -1418,30 +1448,41 @@ pub fn parse_delimiter_row(
 ) -> Option<()> {
     // Cheap rejection before splitting: only pipes, dashes, colons, and
     // whitespace may appear, and at least one dash must.
-    let only_delimiter_bytes = line
-        .bytes()
-        .all(|byte| matches!(byte, b'|' | b'-' | b':' | b' ' | b'\t'));
-    if !only_delimiter_bytes || !line.contains('-') {
+    let bytes = line.as_bytes();
+    let mut has_dash = false;
+    for byte in bytes {
+        match byte {
+            b'-' => has_dash = true,
+            b'|' | b':' | b' ' | b'\t' => {}
+            _ => return None,
+        }
+    }
+    if !has_dash {
         return None;
     }
     cells.clear();
     alignments.clear();
-    split_table_row_into(line, Some(0), cells);
-    if cells.is_empty() {
-        return None;
-    }
+    split_table_row_into(line, 0, cells);
     for cell in cells.iter() {
         // A row of delimiter bytes has no escapes: every cell is a range.
         let cell = match cell {
-            Cell::Range(start, end) => &line[*start..*end],
+            Cell::Range(start, end) => &bytes[*start..*end],
             Cell::Owned(_) => return None,
         };
-        let left = cell.starts_with(':');
-        let right = cell.ends_with(':') && cell.len() > 1;
-        let dashes = cell.trim_start_matches(':').trim_end_matches(':');
-        if dashes.is_empty() || !dashes.bytes().all(|byte| byte == b'-') {
+        let mut dashes_start = 0usize;
+        while cell.get(dashes_start) == Some(&b':') {
+            dashes_start += 1;
+        }
+        let mut dashes_end = cell.len();
+        while dashes_end > dashes_start && cell[dashes_end - 1] == b':' {
+            dashes_end -= 1;
+        }
+        let dashes = &cell[dashes_start..dashes_end];
+        if dashes.is_empty() || !dashes.iter().all(|byte| *byte == b'-') {
             return None;
         }
+        let left = dashes_start > 0;
+        let right = dashes_end < cell.len();
         let alignment = match (left, right) {
             (true, true) => Alignment::Center,
             (true, false) => Alignment::Left,
@@ -1451,9 +1492,12 @@ pub fn parse_delimiter_row(
         alignments.push(alignment);
     }
     // A single-cell row must be delimited by pipes to count as a table.
-    let trimmed = line.trim();
-    if cells.len() == 1 && !trimmed.starts_with('|') && !trimmed.ends_with('|') {
-        return None;
+    if cells.len() == 1 {
+        let first = bytes.iter().find(|byte| !is_space_or_tab(**byte));
+        let last = bytes.iter().rfind(|byte| !is_space_or_tab(**byte));
+        if first != Some(&b'|') && last != Some(&b'|') {
+            return None;
+        }
     }
     Some(())
 }
@@ -1461,75 +1505,259 @@ pub fn parse_delimiter_row(
 /// Splits a table row into trimmed cells, appended to `cells` so rows
 /// share one vector. Leading and trailing pipes are optional; `\|` yields
 /// a literal pipe. Pipes inside code spans still split (GFM requires
-/// escaping them). With `base`, plain cells are ranges of the source
-/// starting there; without it, every cell is owned.
-pub fn split_table_row_into(line: &str, base: Option<usize>, cells: &mut Vec<Cell>) {
+/// escaping them). Plain cells are ranges of the source, where the row
+/// starts at `base`.
+pub fn split_table_row_into(line: &str, base: usize, cells: &mut Vec<Cell>) {
     let bytes = line.as_bytes();
     let mut index = 0usize;
     // Skip leading whitespace and one leading pipe.
-    while index < bytes.len() && (bytes[index] == b' ' || bytes[index] == b'\t') {
+    while index < bytes.len() && is_space_or_tab(bytes[index]) {
         index += 1;
     }
     if index < bytes.len() && bytes[index] == b'|' {
         index += 1;
     }
     let mut end = bytes.len();
-    while end > index && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t') {
+    while end > index && is_space_or_tab(bytes[end - 1]) {
         end -= 1;
     }
+    let row = &bytes[..end];
     let mut cell_start = index;
-    let mut escaped = false;
     let mut needs_unescape = false;
-    let mut ended_with_pipe = false;
+    // The byte after a backslash never splits: bytes before this index
+    // have been dealt with.
+    let mut unescaped_from = index;
     let mut cursor = index;
-    let push_cell = |cells: &mut Vec<Cell>, start: usize, stop: usize, needs_unescape: bool| {
-        let mut trimmed_start = start;
-        let mut trimmed_end = stop;
-        while trimmed_start < trimmed_end
-            && (bytes[trimmed_start] == b' ' || bytes[trimmed_start] == b'\t')
-        {
-            trimmed_start += 1;
-        }
-        while trimmed_end > trimmed_start
-            && (bytes[trimmed_end - 1] == b' ' || bytes[trimmed_end - 1] == b'\t')
-        {
-            trimmed_end -= 1;
-        }
-        let cell = match (needs_unescape, base) {
-            (false, Some(base)) => Cell::Range(base + trimmed_start, base + trimmed_end),
-            (false, None) => Cell::Owned(line[trimmed_start..trimmed_end].to_string()),
-            (true, _) => Cell::Owned(line[trimmed_start..trimmed_end].replace("\\|", "|")),
+    // Eight bytes at a step: a row is mostly cell text.
+    for chunk in row[index..].chunks_exact(8) {
+        let word = match <[u8; 8]>::try_from(chunk) {
+            Ok(loaded) => u64::from_le_bytes(loaded),
+            Err(_) => break,
         };
-        cells.push(cell);
-    };
-    while cursor < end {
-        let byte = bytes[cursor];
-        ended_with_pipe = false;
-        if escaped {
-            if byte == b'|' {
-                needs_unescape = true;
+        let mut stops = bytes_equal_to(word, b'|') | bytes_equal_to(word, b'\\');
+        while stops != 0 {
+            let at = cursor + stops.trailing_zeros() as usize / 8;
+            stops &= stops - 1;
+            if at < unescaped_from {
+                continue;
             }
-            escaped = false;
-            cursor += 1;
-            continue;
+            if row[at] == b'|' {
+                push_cell(line, base, cell_start, at, needs_unescape, cells);
+                needs_unescape = false;
+                cell_start = at + 1;
+            } else {
+                needs_unescape |= row.get(at + 1) == Some(&b'|');
+                unescaped_from = at + 2;
+            }
         }
-        if byte == b'\\' {
-            escaped = true;
-            cursor += 1;
-            continue;
-        }
+        cursor += 8;
+    }
+    cursor = cursor.max(unescaped_from);
+    while cursor < row.len() {
+        let byte = row[cursor];
         if byte == b'|' {
-            push_cell(cells, cell_start, cursor, needs_unescape);
+            push_cell(line, base, cell_start, cursor, needs_unescape, cells);
             needs_unescape = false;
             cursor += 1;
             cell_start = cursor;
-            ended_with_pipe = true;
-            continue;
+        } else if byte == b'\\' {
+            needs_unescape |= row.get(cursor + 1) == Some(&b'|');
+            cursor += 2;
+        } else {
+            cursor += 1;
         }
-        cursor += 1;
     }
-    let trailing_is_blank = line[cell_start..end].trim_matches([' ', '\t']).is_empty();
-    if !(ended_with_pipe && trailing_is_blank) {
-        push_cell(cells, cell_start, end, needs_unescape);
+    // A row that ends with a pipe has no cell after it.
+    let ended_with_pipe = cell_start == end && cell_start > index;
+    if !ended_with_pipe {
+        push_cell(line, base, cell_start, end, needs_unescape, cells);
+    }
+}
+
+/// The high bit of every byte of `word` that equals `byte`, and of no
+/// other: exact for every byte, not only the lowest.
+fn bytes_equal_to(word: u64, byte: u8) -> u64 {
+    const LOW_SEVEN: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    let differing = word ^ (0x0101_0101_0101_0101 * u64::from(byte));
+    !(((differing & LOW_SEVEN) + LOW_SEVEN) | differing | LOW_SEVEN)
+}
+
+/// One cell of a row: `line[start..stop]` without the spaces and tabs
+/// around it.
+fn push_cell(
+    line: &str,
+    base: usize,
+    start: usize,
+    stop: usize,
+    needs_unescape: bool,
+    cells: &mut Vec<Cell>,
+) {
+    let bytes = line.as_bytes();
+    let mut trimmed_start = start;
+    let mut trimmed_end = stop;
+    while trimmed_start < trimmed_end && is_space_or_tab(bytes[trimmed_start]) {
+        trimmed_start += 1;
+    }
+    while trimmed_end > trimmed_start && is_space_or_tab(bytes[trimmed_end - 1]) {
+        trimmed_end -= 1;
+    }
+    let cell = if needs_unescape {
+        Cell::Owned(line[trimmed_start..trimmed_end].replace("\\|", "|"))
+    } else {
+        Cell::Range(base + trimmed_start, base + trimmed_end)
+    };
+    cells.push(cell);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nodes_and_lines_stay_small() {
+        assert_eq!(std::mem::size_of::<Kind>(), 8);
+        assert_eq!(std::mem::size_of::<Node>(), 36);
+        assert_eq!(std::mem::size_of::<Line>(), 12);
+    }
+
+    #[test]
+    fn a_line_keeps_its_offsets() {
+        let line = Line::new(7, 4_000_000_000, 3);
+        assert_eq!(
+            (line.start(), line.end(), line.leading_spaces),
+            (7, 4_000_000_000, 3)
+        );
+        assert_eq!(line.len(), 4_000_000_000 - 7 + 3);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_line_keeps_offsets_past_four_gibibytes() {
+        let start = (5usize << 32) | 7;
+        let end = (0xFFusize << 32) | 0xFFFF_FFFF;
+        let line = Line::new(start, end, 0);
+        assert_eq!((line.start(), line.end()), (start, end));
+        assert_eq!(end as u64, SOURCE_LIMIT);
+    }
+
+    /// The row splitter one byte at a time, as it was first written.
+    fn split_by_bytes(line: &str) -> Vec<String> {
+        let bytes = line.as_bytes();
+        let blank = |byte: u8| byte == b' ' || byte == b'\t';
+        let mut index = 0usize;
+        while index < bytes.len() && blank(bytes[index]) {
+            index += 1;
+        }
+        if index < bytes.len() && bytes[index] == b'|' {
+            index += 1;
+        }
+        let mut end = bytes.len();
+        while end > index && blank(bytes[end - 1]) {
+            end -= 1;
+        }
+        let mut cells = Vec::new();
+        let cell = |from: usize, to: usize, unescape: bool| {
+            let text = line[from..to].trim_matches([' ', '\t']);
+            if unescape {
+                text.replace("\\|", "|")
+            } else {
+                text.to_string()
+            }
+        };
+        let mut cell_start = index;
+        let mut escaped = false;
+        let mut needs_unescape = false;
+        let mut ended_with_pipe = false;
+        for (cursor, byte) in bytes.iter().copied().enumerate().take(end).skip(index) {
+            ended_with_pipe = false;
+            if escaped {
+                needs_unescape |= byte == b'|';
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'|' {
+                cells.push(cell(cell_start, cursor, needs_unescape));
+                needs_unescape = false;
+                cell_start = cursor + 1;
+                ended_with_pipe = true;
+            }
+        }
+        if !ended_with_pipe {
+            cells.push(cell(cell_start, end, needs_unescape));
+        }
+        cells
+    }
+
+    #[test]
+    fn rows_split_a_word_at_a_time_as_they_do_a_byte_at_a_time() {
+        let pieces = ["a", "bc", "|", "\\", " ", "\t", "é", "\\|", "||", "xyz12"];
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut cells = Vec::new();
+        for _ in 0..20_000 {
+            let mut line = String::new();
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let count = (state >> 33) % 24;
+            for _ in 0..count {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                line.push_str(pieces[((state >> 33) % pieces.len() as u64) as usize]);
+            }
+            cells.clear();
+            split_table_row_into(&line, 0, &mut cells);
+            let split: Vec<String> = cells
+                .iter()
+                .cloned()
+                .map(|cell| cell.text(&line).into_owned())
+                .collect();
+            assert_eq!(split, split_by_bytes(&line), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn delimiter_rows_give_alignments() {
+        let mut cells = Vec::new();
+        let mut alignments = Vec::new();
+        let mut parse = |line: &str| {
+            parse_delimiter_row(line, &mut cells, &mut alignments).map(|()| alignments.clone())
+        };
+        assert_eq!(
+            parse("|:--|:-:|--:|---|"),
+            Some(vec![
+                Alignment::Left,
+                Alignment::Center,
+                Alignment::Right,
+                Alignment::None
+            ])
+        );
+        assert_eq!(
+            parse(" - | ::--:: "),
+            Some(vec![Alignment::None, Alignment::Center])
+        );
+        assert_eq!(parse("|-"), Some(vec![Alignment::None]));
+        assert_eq!(parse("-"), None);
+        assert_eq!(parse("| - - |"), None);
+        assert_eq!(parse("|:|"), None);
+        assert_eq!(parse("||"), None);
+        assert_eq!(parse("| a |"), None);
+    }
+
+    #[test]
+    fn a_table_keeps_its_rows_as_lines() {
+        let text = "| a | b |\n|:-|-:|\n| 1 | 2 |\nlast | row\n\nafter\n";
+        let document = parse(text, Options::default());
+        let table = document
+            .nodes
+            .iter()
+            .position(|node| node.kind == Kind::Table)
+            .unwrap();
+        let lines = document.lines_of(table);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(&text[lines[0].start()..lines[0].end()], "| a | b |");
+        let columns = &document.alignments[lines[1].start()..lines[1].end()];
+        assert_eq!(columns, [Alignment::Left, Alignment::Right]);
+        assert_eq!(&text[lines[3].start()..lines[3].end()], "last | row");
     }
 }

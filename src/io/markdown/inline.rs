@@ -5,10 +5,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use super::block::{
-    Cell, Document, Kind, Line, Node, Reference, join_lines, parse_delimiter_row,
-    split_table_row_into,
-};
+use super::block::{Cell, Document, Kind, Line, Node, Reference, join_lines, split_table_row_into};
 use crate::io::scan::find_any_of3;
 
 use super::scan::{
@@ -51,6 +48,10 @@ pub struct InlineScratch {
     walk: Vec<usize>,
     /// The cells of the table row being rendered.
     cells: Vec<Cell>,
+    /// Text of the block's inline nodes that is not a range of its source.
+    strings: Vec<String>,
+    /// Destination and title of the block's links and images.
+    links: Vec<LinkData>,
 }
 
 /// Rebuilds an event with every borrowed string copied, for text that was
@@ -283,19 +284,18 @@ impl<'a> Renderer<'_, 'a> {
         }
     }
 
-    /// A table's lines are its header row, its delimiter row, and its
-    /// body rows; each is split into cells here, as it is rendered.
+    /// A table's lines are its header row, the range of its columns'
+    /// alignments, and its body rows; each row is split into cells here,
+    /// as it is rendered.
     fn table(&mut self, index: usize) {
         let document = self.document;
-        let source: &'a str = self.source;
-        let (header, delimiter, rows) = match document.lines_of(index) {
-            [header, delimiter, rows @ ..] => (header, delimiter, rows),
+        let (header, columns, rows) = match document.lines_of(index) {
+            [header, columns, rows @ ..] => (header, columns, rows),
             _ => return,
         };
         let mut cells = std::mem::take(&mut self.scratch.cells);
-        let mut alignments = Vec::new();
-        let delimiter_text = &source[delimiter.start()..delimiter.end()];
-        let _ = parse_delimiter_row(delimiter_text, &mut cells, &mut alignments);
+        let alignments = document.alignments.get(columns.start()..columns.end());
+        let alignments = alignments.unwrap_or_default().to_vec();
         let column_count = alignments.len();
         self.sink.event(Event::Start(Tag::Table(alignments)));
         // Short rows are padded to the header's width until the padding
@@ -326,7 +326,7 @@ impl<'a> Renderer<'_, 'a> {
         let source: &'a str = self.source;
         let start = row.start();
         cells.clear();
-        split_table_row_into(&source[start..row.end()], Some(start), cells);
+        split_table_row_into(&source[start..row.end()], start, cells);
         let missing = column_count.saturating_sub(cells.len());
         let width = match padding.map(|padding| padding.take(missing as u64)) {
             Some(Err(_)) => cells.len().min(column_count),
@@ -348,7 +348,7 @@ impl<'a> Renderer<'_, 'a> {
         let sink = &mut *self.sink;
         match content {
             Cow::Borrowed(text) => {
-                let trimmed = text.trim_end_matches(['\n', ' ', '\t']);
+                let trimmed = trim_block_end(text);
                 if is_plain_inline(trimmed) {
                     // Nothing to parse: one text event, no node machinery.
                     if !trimmed.is_empty() {
@@ -362,7 +362,7 @@ impl<'a> Renderer<'_, 'a> {
                 parser.emit(&mut |event| sink.event(event));
             }
             Cow::Owned(text) => {
-                let trimmed = text.trim_end_matches(['\n', ' ', '\t']);
+                let trimmed = trim_block_end(&text);
                 let mut parser =
                     InlineParser::new(trimmed, self.document, self.options, self.scratch);
                 parser.parse();
@@ -377,8 +377,37 @@ impl<'a> Renderer<'_, 'a> {
 /// email's `@`, a scheme's `:`, or `www`). Table cells of plain data
 /// take this path; prose rarely does, and need not.
 fn is_plain_inline(text: &str) -> bool {
-    text.bytes()
-        .all(|byte| !SPECIAL[byte as usize] && !matches!(byte, b'@' | b':' | b'w' | b'W'))
+    plain_run(text.as_bytes(), SYNTAX | AUTOLINK) == text.len()
+}
+
+/// How many bytes at the start of `bytes` are of no class in `mask`.
+/// Four bytes are classed at a step: most of a paragraph is such runs.
+fn plain_run(bytes: &[u8], mask: u8) -> usize {
+    let mut length = 0usize;
+    for chunk in bytes.chunks_exact(4) {
+        let classes = INLINE_CLASS[chunk[0] as usize]
+            | INLINE_CLASS[chunk[1] as usize]
+            | INLINE_CLASS[chunk[2] as usize]
+            | INLINE_CLASS[chunk[3] as usize];
+        if classes & mask != 0 {
+            break;
+        }
+        length += 4;
+    }
+    while length < bytes.len() && INLINE_CLASS[bytes[length] as usize] & mask == 0 {
+        length += 1;
+    }
+    length
+}
+
+/// `text` without the line endings, spaces, and tabs at its end.
+fn trim_block_end(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && matches!(bytes[end - 1], b'\n' | b' ' | b'\t') {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 fn split_task_marker(content: &str) -> Option<(bool, &str)> {
@@ -447,15 +476,19 @@ pub fn apply_tagfilter(html: &str) -> Cow<'_, str> {
 
 // ----- inline tree -----
 
-/// Text of an inline node: a range of the block's text, or an owned string
-/// when escapes or entities changed it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Text of an inline node: a range of the block's text, or, when escapes
+/// or entities changed it, a string of its own: an index into the
+/// parser's `strings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Span {
     Range(usize, usize),
-    Owned(String),
+    Owned(u32),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a node is. It owns nothing, so the arena is cleared without a
+/// look at each node: strings, and a link's destination and title, are
+/// kept beside the nodes and named by index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InlineKind {
     Text(Span),
     Code(Span),
@@ -465,13 +498,15 @@ enum InlineKind {
     Emphasis,
     Strong,
     Strikethrough,
-    Link(Box<LinkData>),
-    Image(Box<LinkData>),
-    FootnoteReference(String),
+    /// An index into the parser's `links`.
+    Link(u32),
+    Image(u32),
+    /// The label: an index into the parser's `strings`.
+    FootnoteReference(u32),
 }
 
-/// Destination and title of a link or image, boxed to keep nodes small.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Destination and title of a link or image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LinkData {
     destination: Span,
     title: Span,
@@ -520,7 +555,7 @@ impl InlineNode {
     };
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct Delimiter {
     node: usize,
     ch: u8,
@@ -553,26 +588,39 @@ struct InlineParser<'t, 'd> {
     delimiters: &'d mut Vec<Delimiter>,
     brackets: &'d mut Vec<Bracket>,
     walk: &'d mut Vec<usize>,
+    strings: &'d mut Vec<String>,
+    links: &'d mut Vec<LinkData>,
     references: &'d HashMap<String, Reference>,
     footnotes: &'d HashMap<String, String>,
     options: Options,
+    /// Where the first place an autolink literal could be is in the
+    /// block's text: a text node that ends before it has none.
+    first_autolink_start: usize,
     /// Spans open while emitting: past the limit the rest is flattened.
     depth: crate::limits::Depth,
 }
 
-const SPECIAL: [bool; 256] = {
-    let mut table = [false; 256];
-    table[b'\\' as usize] = true;
-    table[b'`' as usize] = true;
-    table[b'*' as usize] = true;
-    table[b'_' as usize] = true;
-    table[b'~' as usize] = true;
-    table[b'[' as usize] = true;
-    table[b']' as usize] = true;
-    table[b'!' as usize] = true;
-    table[b'<' as usize] = true;
-    table[b'&' as usize] = true;
-    table[b'\n' as usize] = true;
+/// A byte the inline parser stops at.
+const SYNTAX: u8 = 1;
+/// A byte an autolink literal needs: an email's `@`, a scheme's `:`, or
+/// the `w` of `www`.
+const AUTOLINK: u8 = 2;
+
+/// The classes of each byte: `SYNTAX`, `AUTOLINK`, or neither.
+const INLINE_CLASS: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let syntax = b"\\`*_~[]!<&\n";
+    let mut index = 0usize;
+    while index < syntax.len() {
+        table[syntax[index] as usize] = SYNTAX;
+        index += 1;
+    }
+    let autolink = b"@:wW";
+    let mut index = 0usize;
+    while index < autolink.len() {
+        table[autolink[index] as usize] = AUTOLINK;
+        index += 1;
+    }
     table
 };
 
@@ -587,6 +635,8 @@ impl<'t, 'd> InlineParser<'t, 'd> {
         scratch.delimiters.clear();
         scratch.brackets.clear();
         scratch.walk.clear();
+        scratch.strings.clear();
+        scratch.links.clear();
         scratch.nodes.push(InlineNode::TEMPLATE);
         InlineParser {
             text,
@@ -597,9 +647,12 @@ impl<'t, 'd> InlineParser<'t, 'd> {
             delimiters: &mut scratch.delimiters,
             brackets: &mut scratch.brackets,
             walk: &mut scratch.walk,
+            strings: &mut scratch.strings,
+            links: &mut scratch.links,
             references: &document.references,
             footnotes: &document.footnote_labels,
             options,
+            first_autolink_start: 0,
             depth: crate::limits::Depth::default(),
         }
     }
@@ -613,8 +666,7 @@ impl<'t, 'd> InlineParser<'t, 'd> {
         let prev = self.nodes[self.root].last_child;
         self.nodes.push(InlineNode::TEMPLATE);
         let node = &mut self.nodes[index];
-        // The template's kind owns nothing, so skipping its drop glue is safe.
-        std::mem::forget(std::mem::replace(&mut node.kind, kind));
+        node.kind = kind;
         node.parent = self.root as u32;
         node.prev = prev;
         node.is_delimiter_run = is_delimiter_run;
@@ -626,11 +678,28 @@ impl<'t, 'd> InlineParser<'t, 'd> {
         index
     }
 
-    fn span_text<'s>(&'s self, span: &'s Span) -> &'s str {
+    fn span_text(&self, span: Span) -> &str {
         match span {
-            Span::Range(start, end) => &self.text[*start..*end],
-            Span::Owned(text) => text,
+            Span::Range(start, end) => &self.text[start..end],
+            Span::Owned(index) => &self.strings[index as usize],
         }
+    }
+
+    /// Keeps `text` beside the nodes and returns its index.
+    fn new_string(&mut self, text: String) -> u32 {
+        let index = self.strings.len() as u32;
+        self.strings.push(text);
+        index
+    }
+
+    fn owned(&mut self, text: String) -> Span {
+        Span::Owned(self.new_string(text))
+    }
+
+    fn new_link(&mut self, destination: Span, title: Span) -> u32 {
+        let index = self.links.len() as u32;
+        self.links.push(LinkData { destination, title });
+        index
     }
 
     /// Appends text that is a slice of the block's text, extending the
@@ -655,15 +724,25 @@ impl<'t, 'd> InlineParser<'t, 'd> {
         if let Some(last) = link_get(self.nodes[self.root].last_child) {
             let mergeable = !self.nodes[last].is_delimiter_run;
             if mergeable {
-                if let InlineKind::Text(span) = &self.nodes[last].kind {
-                    let mut merged = self.span_text(span).to_string();
-                    merged.push_str(text);
-                    self.nodes[last].kind = InlineKind::Text(Span::Owned(merged));
-                    return;
+                match self.nodes[last].kind {
+                    InlineKind::Text(Span::Owned(index)) => {
+                        self.strings[index as usize].push_str(text);
+                        return;
+                    }
+                    InlineKind::Text(Span::Range(start, end)) => {
+                        let mut merged = String::with_capacity(end - start + text.len());
+                        merged.push_str(&self.text[start..end]);
+                        merged.push_str(text);
+                        let merged = self.owned(merged);
+                        self.nodes[last].kind = InlineKind::Text(merged);
+                        return;
+                    }
+                    _ => {}
                 }
             }
         }
-        self.append(InlineKind::Text(Span::Owned(text.to_string())), false);
+        let span = self.owned(text.to_string());
+        self.append(InlineKind::Text(span), false);
     }
 
     fn unlink(&mut self, node: usize) {
@@ -744,7 +823,7 @@ impl<'t, 'd> InlineParser<'t, 'd> {
     fn new_node(&mut self, kind: InlineKind) -> usize {
         let index = self.nodes.len();
         self.nodes.push(InlineNode::TEMPLATE);
-        std::mem::forget(std::mem::replace(&mut self.nodes[index].kind, kind));
+        self.nodes[index].kind = kind;
         index
     }
 
@@ -753,12 +832,9 @@ impl<'t, 'd> InlineParser<'t, 'd> {
     fn parse(&mut self) {
         while self.position < self.bytes.len() {
             let byte = self.bytes[self.position];
-            if !SPECIAL[byte as usize] {
+            if INLINE_CLASS[byte as usize] & SYNTAX == 0 {
                 let start = self.position;
-                let mut end = start + 1;
-                while end < self.bytes.len() && !SPECIAL[self.bytes[end] as usize] {
-                    end += 1;
-                }
+                let end = start + 1 + plain_run(&self.bytes[start + 1..], SYNTAX);
                 self.append_range(start, end);
                 self.position = end;
                 continue;
@@ -801,7 +877,11 @@ impl<'t, 'd> InlineParser<'t, 'd> {
         self.process_emphasis(0);
         // Adjacent text nodes only need joining for the autolink pass, and
         // that pass only matters when the text could hold an autolink.
-        if self.options.autolinks && autolink_candidate(self.bytes) {
+        if !self.options.autolinks {
+            return;
+        }
+        if let Some(first) = first_autolink_start(self.bytes) {
+            self.first_autolink_start = first;
             self.merge_text();
             self.autolink_literals(self.root);
         }
@@ -845,7 +925,7 @@ impl<'t, 'd> InlineParser<'t, 'd> {
             if closing == run {
                 let raw = &self.text[start + run..index];
                 let span = match normalize_code_span(raw) {
-                    Some(normalized) => Span::Owned(normalized),
+                    Some(normalized) => self.owned(normalized),
                     None => Span::Range(start + run, index),
                 };
                 self.append(InlineKind::Code(span), false);
@@ -953,8 +1033,10 @@ impl<'t, 'd> InlineParser<'t, 'd> {
                         .any(|ch| ch.is_whitespace() || ch == '[' || ch == ']');
                 if valid {
                     let key = normalize_label(label);
-                    if let Some(original) = self.footnotes.get(&key) {
-                        let node = self.new_node(InlineKind::FootnoteReference(original.clone()));
+                    let footnotes = self.footnotes;
+                    if let Some(original) = footnotes.get(&key) {
+                        let label = self.new_string(original.clone());
+                        let node = self.new_node(InlineKind::FootnoteReference(label));
                         self.replace_bracket_content(&opener, node);
                         self.remove_delimiters_from(opener.delimiter_bottom);
                         return;
@@ -992,13 +1074,12 @@ impl<'t, 'd> InlineParser<'t, 'd> {
                 let valid_label = !key.is_empty()
                     && label.len() <= 999
                     && scan_link_label(format!("[{label}]").as_bytes()).is_some();
+                let references = self.references;
                 if valid_label {
-                    if let Some(reference) = self.references.get(&key) {
-                        link = Some((
-                            Span::Owned(reference.destination.clone()),
-                            Span::Owned(reference.title.clone()),
-                            self.position + consumed,
-                        ));
+                    if let Some(reference) = references.get(&key) {
+                        let destination = self.owned(reference.destination.clone());
+                        let title = self.owned(reference.title.clone());
+                        link = Some((destination, title, self.position + consumed));
                     }
                 }
             }
@@ -1011,7 +1092,7 @@ impl<'t, 'd> InlineParser<'t, 'd> {
                 return;
             }
         };
-        let data = Box::new(LinkData { destination, title });
+        let data = self.new_link(destination, title);
         let kind = if opener.is_image {
             InlineKind::Image(data)
         } else {
@@ -1045,9 +1126,9 @@ impl<'t, 'd> InlineParser<'t, 'd> {
         }
         self.insert_after(opener.node, node);
         if opener.is_image {
-            let bang = match &self.nodes[opener.node].kind {
-                InlineKind::Text(Span::Range(start, _)) => Span::Range(*start, *start + 1),
-                _ => Span::Owned("!".to_string()),
+            let bang = match self.nodes[opener.node].kind {
+                InlineKind::Text(Span::Range(start, _)) => Span::Range(start, start + 1),
+                _ => self.owned("!".to_string()),
             };
             self.nodes[opener.node].kind = InlineKind::Text(bang);
             self.nodes[opener.node].is_delimiter_run = false;
@@ -1064,7 +1145,7 @@ impl<'t, 'd> InlineParser<'t, 'd> {
 
     /// `(` destination title `)` at `at`. Returns decoded destination and
     /// title plus the bytes consumed including both parentheses.
-    fn scan_inline_link(&self, at: usize) -> Option<(Span, Span, usize)> {
+    fn scan_inline_link(&mut self, at: usize) -> Option<(Span, Span, usize)> {
         let bytes = self.bytes;
         let mut index = at + 1;
         index = skip_whitespace(bytes, index);
@@ -1097,40 +1178,37 @@ impl<'t, 'd> InlineParser<'t, 'd> {
 
     /// A range of the block text with escapes and entities resolved:
     /// borrowed when there are none.
-    fn decoded_span(&self, start: usize, end: usize) -> Span {
-        match unescape_and_decode_cow(&self.text[start..end]) {
+    fn decoded_span(&mut self, start: usize, end: usize) -> Span {
+        let text = self.text;
+        match unescape_and_decode_cow(&text[start..end]) {
             Cow::Borrowed(_) => Span::Range(start, end),
-            Cow::Owned(decoded) => Span::Owned(decoded),
+            Cow::Owned(decoded) => self.owned(decoded),
         }
     }
 
     fn angle(&mut self) {
-        let rest = &self.bytes[self.position..];
+        let text = self.text;
+        let rest = &text.as_bytes()[self.position..];
         if let Some((length, is_email)) = scan_autolink(rest) {
             let inner_start = self.position + 1;
             let inner_end = self.position + length - 1;
             let destination = if is_email {
-                Span::Owned(format!("mailto:{}", &self.text[inner_start..inner_end]))
+                self.owned(format!("mailto:{}", &text[inner_start..inner_end]))
             } else {
                 Span::Range(inner_start, inner_end)
             };
-            let link = self.append(
-                InlineKind::Link(Box::new(LinkData {
-                    destination,
-                    title: Span::Range(inner_end, inner_end),
-                })),
-                false,
-            );
+            let data = self.new_link(destination, Span::Range(inner_end, inner_end));
+            let link = self.append(InlineKind::Link(data), false);
             let text = self.new_node(InlineKind::Text(Span::Range(inner_start, inner_end)));
             self.push_child(link, text);
             self.position += length;
             return;
         }
         if let Some(length) = scan_inline_html(rest) {
-            let html = &self.text[self.position..self.position + length];
+            let html = &text[self.position..self.position + length];
             let span = if self.options.tagfilter {
                 match apply_tagfilter(html) {
-                    Cow::Owned(filtered) => Span::Owned(filtered),
+                    Cow::Owned(filtered) => self.owned(filtered),
                     Cow::Borrowed(_) => Span::Range(self.position, self.position + length),
                 }
             } else {
@@ -1171,7 +1249,8 @@ impl<'t, 'd> InlineParser<'t, 'd> {
                     *end = *start + trimmed_length;
                     became_empty = *end == *start;
                 }
-                InlineKind::Text(Span::Owned(text)) => {
+                InlineKind::Text(Span::Owned(index)) => {
+                    let text = &mut self.strings[*index as usize];
                     let trimmed_length = text.trim_end_matches(' ').len();
                     hard = text.len() - trimmed_length >= 2;
                     text.truncate(trimmed_length);
@@ -1205,7 +1284,7 @@ impl<'t, 'd> InlineParser<'t, 'd> {
         let mut openers_bottom = [[[bottom; 3]; 2]; 3];
         let mut closer_index = bottom;
         while closer_index < self.delimiters.len() {
-            let closer = self.delimiters[closer_index].clone();
+            let closer = self.delimiters[closer_index];
             if closer.removed || !closer.can_close {
                 closer_index += 1;
                 continue;
@@ -1293,7 +1372,8 @@ impl<'t, 'd> InlineParser<'t, 'd> {
             InlineKind::Text(Span::Range(start, end)) => {
                 *end = (*end).saturating_sub(count).max(*start);
             }
-            InlineKind::Text(Span::Owned(text)) => {
+            InlineKind::Text(Span::Owned(index)) => {
+                let text = &mut self.strings[*index as usize];
                 let keep = text.len().saturating_sub(count);
                 text.truncate(keep);
             }
@@ -1306,7 +1386,8 @@ impl<'t, 'd> InlineParser<'t, 'd> {
             InlineKind::Text(Span::Range(start, end)) => {
                 *start = (*start + count).min(*end);
             }
-            InlineKind::Text(Span::Owned(text)) => {
+            InlineKind::Text(Span::Owned(index)) => {
+                let text = &mut self.strings[*index as usize];
                 let drained: String = text.chars().skip(count).collect();
                 *text = drained;
             }
@@ -1327,15 +1408,15 @@ impl<'t, 'd> InlineParser<'t, 'd> {
                         .is_some_and(|next| matches!(self.nodes[next].kind, InlineKind::Text(_)));
                 if both_text {
                     let next_index = next.unwrap_or(node);
-                    let merged = match (&self.nodes[node].kind, &self.nodes[next_index].kind) {
+                    let merged = match (self.nodes[node].kind, self.nodes[next_index].kind) {
                         (
                             InlineKind::Text(Span::Range(a, b)),
                             InlineKind::Text(Span::Range(c, d)),
-                        ) if b == c => Span::Range(*a, *d),
+                        ) if b == c => Span::Range(a, d),
                         (InlineKind::Text(left), InlineKind::Text(right)) => {
                             let mut joined = self.span_text(left).to_string();
                             joined.push_str(self.span_text(right));
-                            Span::Owned(joined)
+                            self.owned(joined)
                         }
                         _ => continue,
                     };
@@ -1357,10 +1438,12 @@ impl<'t, 'd> InlineParser<'t, 'd> {
         let mut cursor = link_get(self.nodes[parent].first_child);
         while let Some(node) = cursor {
             cursor = link_get(self.nodes[node].next);
-            match &self.nodes[node].kind {
+            match self.nodes[node].kind {
                 InlineKind::Link(_) => continue,
                 InlineKind::Text(Span::Range(start, end)) => {
-                    let (start, end) = (*start, *end);
+                    if end <= self.first_autolink_start {
+                        continue;
+                    }
                     let text: &'t str = self.text;
                     let slice = &text[start..end];
                     if !autolink_candidate(slice.as_bytes()) {
@@ -1368,7 +1451,8 @@ impl<'t, 'd> InlineParser<'t, 'd> {
                     }
                     self.split_autolinks(node, slice, Some(start));
                 }
-                InlineKind::Text(Span::Owned(owned)) => {
+                InlineKind::Text(Span::Owned(index)) => {
+                    let owned = &self.strings[index as usize];
                     if !autolink_candidate(owned.as_bytes()) {
                         continue;
                     }
@@ -1399,20 +1483,23 @@ impl<'t, 'd> InlineParser<'t, 'd> {
             };
             found = true;
             if start > plain_start {
-                let plain = self.new_node(InlineKind::Text(piece(text, plain_start, start, base)));
+                let plain = self.piece(text, plain_start, start, base);
+                let plain = self.new_node(InlineKind::Text(plain));
                 self.insert_after(after, plain);
                 after = plain;
             }
             let destination = if prefix.is_empty() {
-                piece(text, start, end, base)
+                self.piece(text, start, end, base)
             } else {
-                Span::Owned(format!("{prefix}{}", &text[start..end]))
+                let mut destination = String::with_capacity(prefix.len() + end - start);
+                destination.push_str(prefix);
+                destination.push_str(&text[start..end]);
+                self.owned(destination)
             };
-            let link = self.new_node(InlineKind::Link(Box::new(LinkData {
-                destination,
-                title: Span::Owned(String::new()),
-            })));
-            let inner = self.new_node(InlineKind::Text(piece(text, start, end, base)));
+            let data = self.new_link(destination, Span::Range(0, 0));
+            let link = self.new_node(InlineKind::Link(data));
+            let inner = self.piece(text, start, end, base);
+            let inner = self.new_node(InlineKind::Text(inner));
             self.push_child(link, inner);
             self.insert_after(after, link);
             after = link;
@@ -1423,10 +1510,20 @@ impl<'t, 'd> InlineParser<'t, 'd> {
             return;
         }
         if plain_start < text.len() {
-            let plain = self.new_node(InlineKind::Text(piece(text, plain_start, text.len(), base)));
+            let plain = self.piece(text, plain_start, text.len(), base);
+            let plain = self.new_node(InlineKind::Text(plain));
             self.insert_after(after, plain);
         }
         self.unlink(node);
+    }
+
+    /// A piece of a split text node: a range of the block text when the
+    /// node was one, otherwise a copy.
+    fn piece(&mut self, text: &str, start: usize, end: usize, base: Option<usize>) -> Span {
+        match base {
+            Some(base) => Span::Range(base + start, base + end),
+            None => self.owned(text[start..end].to_string()),
+        }
     }
 
     // ----- emit -----
@@ -1448,81 +1545,54 @@ impl<'t, 'd> InlineParser<'t, 'd> {
     }
 
     fn emit_node<F: FnMut(Event<'t>)>(&mut self, node: usize, events: &mut F) {
-        // Kinds that own nothing are read in place; the rest are moved out.
         let text = self.text;
-        match &self.nodes[node].kind {
+        match self.nodes[node].kind {
             InlineKind::Text(Span::Range(start, end)) => {
                 if end > start {
-                    events(Event::Text(Cow::Borrowed(&text[*start..*end])));
+                    events(Event::Text(Cow::Borrowed(&text[start..end])));
                 }
-                return;
             }
-            InlineKind::Code(Span::Range(start, end)) => {
-                events(Event::Code(Cow::Borrowed(&text[*start..*end])));
-                return;
-            }
-            InlineKind::Html(Span::Range(start, end)) => {
-                events(Event::InlineHtml(Cow::Borrowed(&text[*start..*end])));
-                return;
-            }
-            InlineKind::SoftBreak => {
-                events(Event::SoftBreak);
-                return;
-            }
-            InlineKind::HardBreak => {
-                events(Event::HardBreak);
-                return;
-            }
-            InlineKind::Emphasis => {
-                self.emit_container(node, Tag::Emphasis, events);
-                return;
-            }
-            InlineKind::Strong => {
-                self.emit_container(node, Tag::Strong, events);
-                return;
-            }
-            InlineKind::Strikethrough => {
-                self.emit_container(node, Tag::Strikethrough, events);
-                return;
-            }
-            _ => {}
-        }
-        let kind = std::mem::replace(&mut self.nodes[node].kind, InlineKind::SoftBreak);
-        match kind {
-            InlineKind::Text(Span::Owned(owned)) => {
+            InlineKind::Text(Span::Owned(index)) => {
+                let owned = std::mem::take(&mut self.strings[index as usize]);
                 if !owned.is_empty() {
                     events(Event::Text(Cow::Owned(owned)));
                 }
             }
             InlineKind::Code(code) => events(Event::Code(self.take_span(code))),
             InlineKind::Html(html) => events(Event::InlineHtml(self.take_span(html))),
-            InlineKind::FootnoteReference(label) => {
+            InlineKind::SoftBreak => events(Event::SoftBreak),
+            InlineKind::HardBreak => events(Event::HardBreak),
+            InlineKind::Emphasis => self.emit_container(node, Tag::Emphasis, events),
+            InlineKind::Strong => self.emit_container(node, Tag::Strong, events),
+            InlineKind::Strikethrough => self.emit_container(node, Tag::Strikethrough, events),
+            InlineKind::FootnoteReference(index) => {
+                let label = std::mem::take(&mut self.strings[index as usize]);
                 events(Event::FootnoteReference(Cow::Owned(label)));
             }
-            InlineKind::Link(data) => {
-                let data = *data;
+            InlineKind::Link(index) => {
+                let data = self.links[index as usize];
                 let tag = Tag::Link {
                     destination: self.take_span(data.destination),
                     title: self.take_span(data.title),
                 };
                 self.emit_container(node, tag, events);
             }
-            InlineKind::Image(data) => {
-                let data = *data;
+            InlineKind::Image(index) => {
+                let data = self.links[index as usize];
                 let tag = Tag::Image {
                     destination: self.take_span(data.destination),
                     title: self.take_span(data.title),
                 };
                 self.emit_container(node, tag, events);
             }
-            _ => {}
         }
     }
 
-    fn take_span(&self, span: Span) -> Cow<'t, str> {
+    /// The text of `span`, moved out when it is a string of its own.
+    fn take_span(&mut self, span: Span) -> Cow<'t, str> {
         match span {
             Span::Range(start, end) => Cow::Borrowed(&self.text[start..end]),
-            Span::Owned(text) => Cow::Owned(text),
+            Span::Owned(index) => Cow::Owned(std::mem::take(&mut self.strings[index as usize])),
         }
     }
 
@@ -1598,45 +1668,43 @@ fn normalize_code_span(raw: &str) -> Option<String> {
 
 /// Cheap single pass: could this text hold an autolink literal at all?
 fn autolink_candidate(bytes: &[u8]) -> bool {
+    first_autolink_start(bytes).is_some()
+}
+
+/// Where the first `@`, `:` after a scheme, or `.` after `www` is.
+fn first_autolink_start(bytes: &[u8]) -> Option<usize> {
     let mut from = 0usize;
     while let Some(relative) = find_any_of3(&bytes[from..], b'@', b':', b'.') {
         let index = from + relative;
-        match bytes[index] {
-            b'@' => return true,
-            b':' => {
-                // Every scheme we recognize ends right before this colon.
-                let head = &bytes[..index];
-                let schemes: [&[u8]; 5] = [b"http", b"https", b"ftp", b"mailto", b"xmpp"];
-                for scheme in schemes {
-                    if head.len() >= scheme.len()
-                        && head[head.len() - scheme.len()..].eq_ignore_ascii_case(scheme)
-                    {
-                        return true;
-                    }
-                }
-            }
-            _ => {
-                if index >= 3 && bytes[index - 3..index].eq_ignore_ascii_case(b"www") {
-                    return true;
-                }
-            }
+        if ends_autolink_start(bytes, index) {
+            return Some(index);
         }
         from = index + 1;
     }
-    false
+    None
 }
 
-/// Finds the next `www.`, `http://`, `https://`, `mailto:`, `xmpp:`, or
-/// email autolink in `text` at or after `from`. Returns `(start, end, url)`.
-/// A piece of a split text node: a range of the block text when the node
-/// was one, otherwise a copy.
-fn piece(text: &str, start: usize, end: usize, base: Option<usize>) -> Span {
-    match base {
-        Some(base) => Span::Range(base + start, base + end),
-        None => Span::Owned(text[start..end].to_string()),
+/// Whether the byte at `index` is an `@`, a `:` right after a scheme, or
+/// a `.` right after `www`.
+fn ends_autolink_start(bytes: &[u8], index: usize) -> bool {
+    match bytes[index] {
+        b'@' => true,
+        b':' => {
+            // Every scheme we recognize ends right before this colon.
+            let head = &bytes[..index];
+            let schemes: [&[u8]; 5] = [b"http", b"https", b"ftp", b"mailto", b"xmpp"];
+            schemes.iter().any(|scheme| {
+                head.len() >= scheme.len()
+                    && head[head.len() - scheme.len()..].eq_ignore_ascii_case(scheme)
+            })
+        }
+        b'.' => index >= 3 && bytes[index - 3..index].eq_ignore_ascii_case(b"www"),
+        _ => false,
     }
 }
 
+/// Finds the next `www.`, `http://`, `https://`, `mailto:`, `xmpp:`, or
+/// email autolink in `text` at or after `from`.
 /// Returns `(start, end, prefix)`: the literal's bounds and the scheme the
 /// destination needs in front of it (empty when the text already has one).
 fn find_autolink_literal(text: &str, from: usize) -> Option<(usize, usize, &'static str)> {
@@ -1644,8 +1712,7 @@ fn find_autolink_literal(text: &str, from: usize) -> Option<(usize, usize, &'sta
     let mut index = from;
     while index < bytes.len() {
         let byte = bytes[index];
-        let could_start_scheme = matches!(byte, b'w' | b'W' | b'h' | b'H' | b'f' | b'F');
-        if !could_start_scheme && byte != b'@' {
+        if !STARTS_AUTOLINK[byte as usize] {
             index += 1;
             continue;
         }
@@ -1709,16 +1776,23 @@ fn scan_www_or_scheme(text: &str, start: usize) -> Option<(usize, &'static str, 
 /// no `_` in the last two segments. Returns the end of the domain.
 fn scan_domain(bytes: &[u8], start: usize, requires_dot: bool) -> Option<usize> {
     let mut index = start;
-    let mut segments: Vec<(usize, usize)> = Vec::new();
+    let mut segments = 0usize;
+    // Whether the last segment, and the one before it, hold a `_`.
+    let mut last_has_underscore = false;
+    let mut previous_has_underscore = false;
     loop {
         let segment_start = index;
+        let mut has_underscore = false;
         while index < bytes.len() && is_domain_byte(bytes[index]) {
+            has_underscore |= bytes[index] == b'_';
             index += 1;
         }
         if index == segment_start {
             break;
         }
-        segments.push((segment_start, index));
+        segments += 1;
+        previous_has_underscore = last_has_underscore;
+        last_has_underscore = has_underscore;
         if bytes.get(index) == Some(&b'.')
             && bytes
                 .get(index + 1)
@@ -1729,23 +1803,44 @@ fn scan_domain(bytes: &[u8], start: usize, requires_dot: bool) -> Option<usize> 
         }
         break;
     }
-    if segments.is_empty() || (requires_dot && segments.len() < 2) {
+    if segments == 0 || (requires_dot && segments < 2) {
         return None;
     }
-    let last_two_start = segments.len().saturating_sub(2);
-    let last_two = &segments[last_two_start..];
-    for (segment_start, segment_end) in last_two {
-        if bytes[*segment_start..*segment_end].contains(&b'_') {
-            return None;
-        }
+    if last_has_underscore || previous_has_underscore {
+        return None;
     }
     Some(index)
 }
 
 /// Alphanumerics, `_`, `-`, and any non-ASCII byte.
 fn is_domain_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' || byte >= 0x80
+    DOMAIN_BYTE[byte as usize]
 }
+
+const DOMAIN_BYTE: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut byte = 0usize;
+    while byte < 256 {
+        let value = byte as u8;
+        table[byte] =
+            value.is_ascii_alphanumeric() || value == b'_' || value == b'-' || value >= 0x80;
+        byte += 1;
+    }
+    table
+};
+
+/// The first letter of `www` or of a scheme, in either case, or an `@`:
+/// where an autolink literal can be found from.
+const STARTS_AUTOLINK: [bool; 256] = {
+    let mut table = [false; 256];
+    let starts = b"wWhHfF@";
+    let mut index = 0usize;
+    while index < starts.len() {
+        table[starts[index] as usize] = true;
+        index += 1;
+    }
+    table
+};
 
 /// Trailing punctuation, unbalanced `)`, and a trailing entity are not part
 /// of the link.

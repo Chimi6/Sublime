@@ -90,6 +90,12 @@ pub fn escape_href(out: &mut String, url: &str) {
     }
 }
 
+/// The tags of the six heading levels; any other level is formatted.
+const HEADING_OPEN: [&str; 6] = ["<h1>", "<h2>", "<h3>", "<h4>", "<h5>", "<h6>"];
+const HEADING_CLOSE: [&str; 6] = [
+    "</h1>\n", "</h2>\n", "</h3>\n", "</h4>\n", "</h5>\n", "</h6>\n",
+];
+
 /// Bytes buffered before `write_html` hands a chunk to its sink.
 const FLUSH_THRESHOLD: usize = 256 * 1024;
 
@@ -307,7 +313,12 @@ impl<'o> HtmlWriter<'o> {
             }
             Tag::Heading(level) => {
                 self.cr();
-                let _ = write!(self.out, "<h{level}>");
+                match HEADING_OPEN.get(usize::from(level).wrapping_sub(1)) {
+                    Some(tag) => self.out.push_str(tag),
+                    None => {
+                        let _ = write!(self.out, "<h{level}>");
+                    }
+                }
             }
             Tag::BlockQuote => {
                 self.cr();
@@ -415,7 +426,12 @@ impl<'o> HtmlWriter<'o> {
                 self.out.push_str("</p>\n");
             }
             TagEnd::Heading(level) => {
-                let _ = writeln!(self.out, "</h{level}>");
+                match HEADING_CLOSE.get(usize::from(level).wrapping_sub(1)) {
+                    Some(tag) => self.out.push_str(tag),
+                    None => {
+                        let _ = writeln!(self.out, "</h{level}>");
+                    }
+                }
             }
             TagEnd::BlockQuote => {
                 self.cr();
