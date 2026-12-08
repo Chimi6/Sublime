@@ -22,7 +22,8 @@ becomes its own file; where it holds several, the workbook stays one file:
 
 The other way, a workbook is built whole: a document's tables become a
 sheet each, named after the heading before each (`markdown-to-xlsx`, and
-Word, Pages, HTML, and PDF through it), and a JSON object of arrays a
+Word, Pages, HTML, and PDF through it; from Pages the two converters run
+as one that reads a table at a time and writes the same workbook), and a JSON object of arrays a
 sheet per member (`json-to-xlsx`). The same split serves documents: a
 document's tables into CSV are a folder of CSVs, and into JSON one object
 of arrays (`markdown-tables-to-json`).

@@ -14,11 +14,17 @@
 # photograph at bench/data/stock.jpg (or $SUBLIME_STOCK_JPG) adds
 # [stock] rows when present.
 
+# Not one core: our PNG, JPEG, WebP, and HEIC writers (and the HEIC reader)
+# work on every core they are given, and so do some references. Ours and
+# the references all get the performance cores (`fast_set` in
+# bench/run.sh), which keeps the threads and leaves out the slow cores.
+bench_pin=set
+
 run_pair() {
   local side=4000
   echo "== generating ${side}x${side}" >&2
-  [ -f "$data/jphoto.png" ] || "$bench" jpeg-png gen-photo "$side" "$data/jphoto.png"
-  [ -f "$data/jflat.png" ] || "$bench" jpeg-png gen-flat "$side" "$data/jflat.png"
+  gen "$data/jphoto.png" "$bench" jpeg-png gen-photo "$side" "$data/jphoto.png"
+  gen "$data/jflat.png" "$bench" jpeg-png gen-flat "$side" "$data/jflat.png"
 
   echo "== running" >&2
   for shape in photo flat; do
@@ -50,7 +56,7 @@ run_pair() {
     echo "== stock image $stock" >&2
     local png jpg jpg_bytes png_bytes pixels ours crates encoder
     jpg="$stock"; png="$data/stock-from-jpg.png"
-    [ -f "$png" ] || "$sublime" -q convert "$jpg" "$png"
+    gen "$png" "$sublime" -q convert "$jpg" "$png"
     jpg_bytes="$(wc -c < "$jpg" | tr -d ' ')"; png_bytes="$(wc -c < "$png" | tr -d ' ')"
     pixels="$("$bench" jpeg-png pixels "$png")"
     ours="$(time_cmd ours "$sublime" -q convert "$jpg" "$data/out-stock-ours.png")"

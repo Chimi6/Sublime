@@ -8,21 +8,25 @@
 # A stock image at bench/data/stock.png (or $SUBLIME_STOCK_PNG) adds
 # [stock] rows.
 
+# Not one core: our PNG, JPEG, WebP, and HEIC writers (and the HEIC reader)
+# work on every core they are given, and so do some references. Ours and
+# the references all get the performance cores (`fast_set` in
+# bench/run.sh), which keeps the threads and leaves out the slow cores.
+bench_pin=set
+
 run_pair() {
   local side=4000
   echo "== generating ${side}x${side}" >&2
-  [ -f "$data/jphoto.png" ] || "$bench" jpeg-png gen-photo "$side" "$data/jphoto.png"
-  [ -f "$data/jflat.png" ] || "$bench" jpeg-png gen-flat "$side" "$data/jflat.png"
+  gen "$data/jphoto.png" "$bench" jpeg-png gen-photo "$side" "$data/jphoto.png"
+  gen "$data/jflat.png" "$bench" jpeg-png gen-flat "$side" "$data/jflat.png"
   local stock="${SUBLIME_STOCK_PNG:-$data/stock.png}"
   local shapes="photo flat"
   [ -f "$stock" ] && shapes="photo flat stock"
   for shape in $shapes; do
     local png="$data/j$shape.png"
     [ "$shape" = stock ] && png="$stock"
-    if [ ! -f "$data/f$shape.tif" ]; then
-      magick "$png" -compress LZW -define tiff:predictor=2 "$data/f$shape.tif" \
-        || { echo "ImageMagick is needed to generate the TIFF inputs" >&2; return 1; }
-    fi
+    gen "$data/f$shape.tif" magick "$png" -compress LZW -define tiff:predictor=2 "$data/f$shape.tif" \
+      || { echo "ImageMagick is needed to generate the TIFF inputs" >&2; return 1; }
   done
 
   echo "== running" >&2

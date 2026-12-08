@@ -5,8 +5,8 @@
 
 run_pair() {
   echo "== generating ${rows} rows" >&2
-  [ -f "$data/big.csv" ] || "$bench" csv-json gen-csv "$rows" "$data/big.csv"
-  [ -f "$data/big.json" ] || "$bench" csv-json gen-json "$rows" "$data/big.json"
+  gen "$data/big.csv" "$bench" csv-json gen-csv "$rows" "$data/big.csv"
+  gen "$data/big.json" "$bench" csv-json gen-json "$rows" "$data/big.json"
   local csv_bytes json_bytes
   csv_bytes="$(wc -c < "$data/big.csv" | tr -d ' ')"
   json_bytes="$(wc -c < "$data/big.json" | tr -d ' ')"

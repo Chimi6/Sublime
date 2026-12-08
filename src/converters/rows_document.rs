@@ -139,12 +139,12 @@ impl Converter for MarkdownToRows {
     ) -> Result<(), ConvertError> {
         let text = read_text_document(&mut input)?;
         let delimiter = crate::converters::input::written_delimiter(self.delimiter, context);
-        let rows = PartRows {
+        let mut rows = PartRows {
             parts: &mut *parts,
             delimiter,
             line: Vec::new(),
         };
-        let mut tables = StreamedTables::new(rows);
+        let mut tables = StreamedTables::new(&mut rows as &mut dyn TableSink);
         parse_into(&text, Options::default(), &mut tables);
         let found = tables.finish()?;
         if found == 0 {

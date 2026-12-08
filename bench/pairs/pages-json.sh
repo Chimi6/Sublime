@@ -14,8 +14,8 @@ pages_inputs() {
   [ "$styled_units" -gt 5000 ] && styled_units=5000
   [ "$prose_units" -gt 2000 ] && prose_units=2000
   echo "== generating styled x${styled_units}, prose x${prose_units}" >&2
-  [ -f "$data/styled.pages" ] || "$bench" pages-json gen tests/fixtures/pages/text-styles.pages "$styled_units" "$data/styled.pages"
-  [ -f "$data/prose.pages" ] || "$bench" pages-json gen tests/fixtures/pages/paragraphs.pages "$prose_units" "$data/prose.pages"
+  gen "$data/styled.pages" "$bench" pages-json gen tests/fixtures/pages/text-styles.pages "$styled_units" "$data/styled.pages"
+  gen "$data/prose.pages" "$bench" pages-json gen tests/fixtures/pages/paragraphs.pages "$prose_units" "$data/prose.pages"
 }
 
 # pages_rows <from> <to> <shape> <input bytes> <timing> : the standard
@@ -28,14 +28,21 @@ pages_rows() {
   row "${from} -> ${to}, ${shape}: peak memory (MB)" "$(rss_mb "$rss")" "goal: <= $(rss_mb "$pages_goal_rss_kb")" "$(pass "$(echo "$rss <= $pages_goal_rss_kb" | bc -l)")"
 }
 
+# A conversion here takes 15 to 40 ms on one thread, so each is timed 9
+# times (on the fastest core, the harness's default), into an output
+# named out-* so that each run writes a new file.
+
 run_pair() {
+  bench_runs=9
   pages_inputs
   echo "== running" >&2
   for name in styled prose; do
     local input="$data/$name.pages" pages_bytes json_bytes forward backward
     pages_bytes="$(wc -c < "$input" | tr -d ' ')"
-    forward="$(time_cmd to-json "$sublime" -q convert "$input" "$data/$name.json" --to pages-json)"
-    backward="$(time_cmd back "$sublime" -q convert "$data/$name.json" "$data/$name-back.pages" --from pages-json --to pages)"
+    forward="$(time_cmd to-json "$sublime" -q convert "$input" "$data/out-$name.json" --to pages-json)"
+    # The way back reads it under a name `time_cmd` does not remove.
+    mv "$data/out-$name.json" "$data/$name.json"
+    backward="$(time_cmd back "$sublime" -q convert "$data/$name.json" "$data/out-$name-back.pages" --from pages-json --to pages)"
     json_bytes="$(wc -c < "$data/$name.json" | tr -d ' ')"
     pages_rows pages pages-json "$name" "$pages_bytes" "$forward"
     pages_rows pages-json pages "$name" "$json_bytes" "$backward"

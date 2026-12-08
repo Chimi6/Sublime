@@ -10,13 +10,19 @@
 # bench/data/stock.png (or $SUBLIME_STOCK_PNG), never committed, adds
 # [stock] rows when present.
 
+# Not one core: our PNG, JPEG, WebP, and HEIC writers (and the HEIC reader)
+# work on every core they are given, and so do some references. Ours and
+# the references all get the performance cores (`fast_set` in
+# bench/run.sh), which keeps the threads and leaves out the slow cores.
+bench_pin=set
+
 run_pair() {
   local side=4000
   echo "== generating ${side}x${side}" >&2
-  [ -f "$data/photo.png" ] || "$bench" png-bmp gen-photo "$side" "$data/photo.png"
-  [ -f "$data/flat.png" ] || "$bench" png-bmp gen-flat "$side" "$data/flat.png"
-  [ -f "$data/photo.bmp" ] || "$sublime" -q convert "$data/photo.png" "$data/photo.bmp"
-  [ -f "$data/flat.bmp" ] || "$sublime" -q convert "$data/flat.png" "$data/flat.bmp"
+  gen "$data/photo.png" "$bench" png-bmp gen-photo "$side" "$data/photo.png"
+  gen "$data/flat.png" "$bench" png-bmp gen-flat "$side" "$data/flat.png"
+  gen "$data/photo.bmp" "$sublime" -q convert "$data/photo.png" "$data/photo.bmp"
+  gen "$data/flat.bmp" "$sublime" -q convert "$data/flat.png" "$data/flat.bmp"
 
   echo "== running" >&2
   for shape in photo flat; do
@@ -49,7 +55,7 @@ run_pair() {
     echo "== stock image $stock" >&2
     local png bmp png_bytes bmp_bytes pixels ours crates
     png="$stock"; bmp="$data/stock.bmp"
-    [ -f "$bmp" ] || "$sublime" -q convert "$png" "$bmp"
+    gen "$bmp" "$sublime" -q convert "$png" "$bmp"
     png_bytes="$(wc -c < "$png" | tr -d ' ')"
     bmp_bytes="$(wc -c < "$bmp" | tr -d ' ')"
     pixels="$("$bench" png-bmp pixels "$png")"

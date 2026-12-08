@@ -125,6 +125,12 @@ pub trait RewindableRead: Read + Send {
     fn rewind(&mut self) -> io::Result<()>;
     /// Moves to `position` bytes from the start.
     fn seek_to(&mut self, position: u64) -> io::Result<()>;
+    /// How many bytes the source holds, when it can say without reading
+    /// them: what lets a reader of a package take its entries one at a
+    /// time rather than the whole file.
+    fn length(&self) -> Option<u64> {
+        None
+    }
 }
 
 impl RewindableRead for File {
@@ -137,6 +143,11 @@ impl RewindableRead for File {
         self.seek(SeekFrom::Start(position))?;
         Ok(())
     }
+
+    fn length(&self) -> Option<u64> {
+        let metadata = self.metadata().ok()?;
+        metadata.is_file().then_some(metadata.len())
+    }
 }
 
 impl<T: AsRef<[u8]> + Send> RewindableRead for Cursor<T> {
@@ -148,6 +159,10 @@ impl<T: AsRef<[u8]> + Send> RewindableRead for Cursor<T> {
     fn seek_to(&mut self, position: u64) -> io::Result<()> {
         self.set_position(position);
         Ok(())
+    }
+
+    fn length(&self) -> Option<u64> {
+        Some(self.get_ref().as_ref().len() as u64)
     }
 }
 
@@ -210,6 +225,13 @@ impl RewindableRead for Rewound<'_> {
         match self {
             Rewound::Borrowed(reader) => reader.seek_to(position),
             Rewound::Buffered(cursor) => cursor.seek_to(position),
+        }
+    }
+
+    fn length(&self) -> Option<u64> {
+        match self {
+            Rewound::Borrowed(reader) => reader.length(),
+            Rewound::Buffered(cursor) => cursor.length(),
         }
     }
 }
@@ -344,6 +366,14 @@ pub trait Converter: Sync {
         let mut options = from.read_options.to_vec();
         options.extend_from_slice(to.write_options);
         options
+    }
+
+    /// A converter that does this one's work and `next`'s in one step,
+    /// writing what the two would write one after the other: the planner
+    /// runs it in their place when a plan is exactly the two. The path
+    /// stays the two converters'; only how it is walked differs.
+    fn joined_with(&self, _next: &'static Entry) -> Option<&'static dyn Converter> {
+        None
     }
 
     /// Whether `convert_parts` writes each part of a many-part input (every

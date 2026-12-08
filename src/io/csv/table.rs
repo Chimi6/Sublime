@@ -194,6 +194,18 @@ pub trait TableSink {
     fn row(&mut self, cells: &[String]) -> io::Result<()>;
 }
 
+/// A sink behind a reference is a sink: converters hand `StreamedTables`
+/// theirs this way, so the binary carries it once for them all.
+impl TableSink for &mut dyn TableSink {
+    fn open(&mut self, name: &str) -> io::Result<()> {
+        (**self).open(name)
+    }
+
+    fn row(&mut self, cells: &[String]) -> io::Result<()> {
+        (**self).row(cells)
+    }
+}
+
 /// Hands a document's tables, every one, to a `TableSink` row by row as
 /// the events arrive, so no table is held: only the row being read. The
 /// tables are named as `DocumentTables` names them.
@@ -223,6 +235,14 @@ impl<S: TableSink> StreamedTables<S> {
             current: String::new(),
             failure: None,
         }
+    }
+
+    /// Takes back the table opened last as `name`, when what stood for
+    /// it is to be read again in full: the next table opened is given
+    /// that name and that number, and one after it the next.
+    pub fn reopen(&mut self, name: &str) {
+        self.tables = self.tables.saturating_sub(1);
+        self.heading = Some(name.to_string());
     }
 
     /// How many tables were handed on, or the first failure of the sink.

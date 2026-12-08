@@ -6,9 +6,9 @@
 
 run_pair() {
   echo "== generating ${rows} rows" >&2
-  [ -f "$data/big.csv" ] || "$bench" csv-json gen-csv "$rows" "$data/big.csv"
-  [ -f "$data/big.json" ] || "$bench" csv-json gen-json "$rows" "$data/big.json"
-  [ -f "$data/big.tsv" ] || "$sublime" -q convert "$data/big.csv" "$data/big.tsv"
+  gen "$data/big.csv" "$bench" csv-json gen-csv "$rows" "$data/big.csv"
+  gen "$data/big.json" "$bench" csv-json gen-json "$rows" "$data/big.json"
+  gen "$data/big.tsv" "$sublime" -q convert "$data/big.csv" "$data/big.tsv"
   local tsv_bytes json_bytes
   tsv_bytes="$(wc -c < "$data/big.tsv" | tr -d ' ')"
   json_bytes="$(wc -c < "$data/big.json" | tr -d ' ')"

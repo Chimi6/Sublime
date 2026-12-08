@@ -59,6 +59,62 @@ pub fn find_line_ending(bytes: &[u8]) -> Option<usize> {
     scan(bytes, |word| has_byte(word, b'\n') | has_byte(word, b'\r'))
 }
 
+/// Index of the first byte where a web or email address could show: an
+/// `@`, a `:`, or a `w` with a `w` after it. A `w` that is the last byte
+/// of a word of eight is reported too, the next word not being looked
+/// at, so the caller checks what it is given. Prose has a `.` every
+/// sentence and next to none of these.
+pub fn find_address_hint(bytes: &[u8]) -> Option<usize> {
+    scan(bytes, |word| {
+        let not_w = word ^ (LOW_BITS * u64::from(b'w'));
+        has_byte(word, b'@') | has_byte(word, b':') | has_zero_byte(not_w | (not_w >> 8))
+    })
+}
+
+/// How many bytes of `bytes` equal either needle. Counted in bytes over
+/// pieces short enough that a byte cannot overflow, which the compiler
+/// turns into vector compares.
+pub fn count_either(bytes: &[u8], first: u8, second: u8) -> usize {
+    let mut total = 0usize;
+    for piece in bytes.chunks(240) {
+        let mut count = 0u8;
+        for byte in piece {
+            count += u8::from(*byte == first) | u8::from(*byte == second);
+        }
+        total += usize::from(count);
+    }
+    total
+}
+
+/// Index of the first byte below 0x20 in `bytes`, and whether every byte
+/// before it (every byte, when there is none) is ASCII: where a paragraph
+/// ends or holds a tab, and whether its UTF-16 length is its byte length,
+/// in one pass.
+pub fn find_control(bytes: &[u8]) -> (Option<usize>, bool) {
+    let mut seen = 0u64;
+    let mut offset = 0usize;
+    let mut words = bytes.chunks_exact(8);
+    for chunk in &mut words {
+        let word = load_word(chunk, 0);
+        let hits = has_byte_below(word, 0x20);
+        if hits != 0 {
+            let first = first_flagged_byte(hits);
+            // The bytes of this word before the one found.
+            let before = word & ((1u64 << (8 * first)) - 1);
+            return (Some(offset + first), (seen | before) & HIGH_BITS == 0);
+        }
+        seen |= word;
+        offset += 8;
+    }
+    for (index, byte) in words.remainder().iter().enumerate() {
+        if *byte < 0x20 {
+            return (Some(offset + index), seen & HIGH_BITS == 0);
+        }
+        seen |= u64::from(*byte);
+    }
+    (None, seen & HIGH_BITS == 0)
+}
+
 /// Index of the first byte equal to any of the three needles.
 pub fn find_any_of3(bytes: &[u8], first: u8, second: u8, third: u8) -> Option<usize> {
     scan(bytes, |word| {
@@ -209,6 +265,37 @@ pub fn percent_decoded(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn either_needle_is_counted_at_every_length() {
+        let bytes: Vec<u8> = (0..1000u32).map(|index| (index * 7 % 16) as u8).collect();
+        for length in [0usize, 1, 15, 16, 239, 240, 241, 481, 1000] {
+            let slice = &bytes[..length];
+            let expected = slice
+                .iter()
+                .filter(|byte| matches!(**byte, 10 | 13))
+                .count();
+            assert_eq!(count_either(slice, 10, 13), expected, "{length}");
+        }
+    }
+
+    #[test]
+    fn controls_are_found_with_whether_the_text_before_is_ascii() {
+        let text = "plain words, then a caf\u{e9} and a tab\there, then more\nnext";
+        let bytes = text.as_bytes();
+        for start in 0..bytes.len() {
+            for end in start..=bytes.len() {
+                let slice = &bytes[start..end];
+                let at = slice.iter().position(|byte| *byte < 0x20);
+                let before = &slice[..at.unwrap_or(slice.len())];
+                assert_eq!(
+                    find_control(slice),
+                    (at, before.is_ascii()),
+                    "{start}..{end}"
+                );
+            }
+        }
+    }
 
     fn scalar_csv(bytes: &[u8]) -> Option<usize> {
         bytes

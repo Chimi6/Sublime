@@ -129,6 +129,13 @@ impl crate::converter::RewindableRead for InputSource {
             InputSource::Package(bytes) => bytes.seek_to(position),
         }
     }
+
+    fn length(&self) -> Option<u64> {
+        match self {
+            InputSource::File(file) => crate::converter::RewindableRead::length(file),
+            InputSource::Package(bytes) => crate::converter::RewindableRead::length(bytes),
+        }
+    }
 }
 
 /// Opens `path`: a package folder is zipped, anything else opened.

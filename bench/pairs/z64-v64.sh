@@ -30,7 +30,7 @@ same() { if cmp -s "$1" "$2"; then echo "identical"; else echo "DIFFERS"; fi; }
 
 run_pair() {
   local generated="$data/rom-generated.z64"
-  [ -f "$generated" ] || "$bench" z64-v64 gen 67108864 "$generated"
+  gen "$generated" "$bench" z64-v64 gen 67108864 "$generated"
   local real="${SUBLIME_N64_ROM:-}"
   local shapes="generated"
   [ -n "$real" ] && [ -f "$real" ] && shapes="generated real"
@@ -54,19 +54,30 @@ run_pair() {
       local check="crate $(same "$data/out-ours.$to" "$data/out-crate.$to")"
       local slowest="$(seconds_of "$crate")" most="$(rss_of "$crate")"
       if [ "$to" != n64 ]; then
-        uc="$(ucon64_time "--$to" "$input" "$data/out-ucon64.$to")"
         dd="$(time_cmd dd dd if="$input" bs=1048576 conv=swab status=none of="$data/out-dd.$to")"
-        check="$check, ucon64 $(same "$data/out-ours.$to" "$data/out-ucon64.$to"), dd $(same "$data/out-ours.$to" "$data/out-dd.$to")"
-        uc_cell="$(mbps "$bytes" "$(seconds_of "$uc")")"; dd_cell="$(mbps "$bytes" "$(seconds_of "$dd")")"
-        uc_mem="$(rss_mb "$(rss_of "$uc")")"; dd_mem="$(rss_mb "$(rss_of "$dd")")"
+        check="$check, dd $(same "$data/out-ours.$to" "$data/out-dd.$to")"
+        dd_cell="$(mbps "$bytes" "$(seconds_of "$dd")")"; dd_mem="$(rss_mb "$(rss_of "$dd")")"
+        # ucon64 is timed and judged against only where it is installed.
+        if have ucon64; then
+          uc="$(ucon64_time "--$to" "$input" "$data/out-ucon64.$to")"
+          check="$check, ucon64 $(same "$data/out-ours.$to" "$data/out-ucon64.$to")"
+          uc_cell="$(mbps "$bytes" "$(seconds_of "$uc")")"; uc_mem="$(rss_mb "$(rss_of "$uc")")"
+        else
+          check="$check, ucon64 not installed"
+          uc_cell="$tool_missing"; uc_mem="$tool_missing"
+        fi
       fi
       echo "== $direction $shape: $check" >&2
       local fastest_ok mem_ok
       fastest_ok="$(echo "$(seconds_of "$ours") <= $slowest" | bc -l)"
       mem_ok="$(echo "$(rss_of "$ours") <= $most" | bc -l)"
+      if [ -n "$dd" ]; then
+        fastest_ok="$(echo "$fastest_ok && $(seconds_of "$ours") <= $(seconds_of "$dd")" | bc -l)"
+        mem_ok="$(echo "$mem_ok && $(rss_of "$ours") <= $(rss_of "$dd")" | bc -l)"
+      fi
       if [ -n "$uc" ]; then
-        fastest_ok="$(echo "$fastest_ok && $(seconds_of "$ours") <= $(seconds_of "$uc") && $(seconds_of "$ours") <= $(seconds_of "$dd")" | bc -l)"
-        mem_ok="$(echo "$mem_ok && $(rss_of "$ours") <= $(rss_of "$uc") && $(rss_of "$ours") <= $(rss_of "$dd")" | bc -l)"
+        fastest_ok="$(echo "$fastest_ok && $(seconds_of "$ours") <= $(seconds_of "$uc")" | bc -l)"
+        mem_ok="$(echo "$mem_ok && $(rss_of "$ours") <= $(rss_of "$uc")" | bc -l)"
       fi
       row "$from -> $to, ${shape} ($(mb "$bytes") MB): throughput (MB/s)$tag" "$(mbps "$bytes" "$(seconds_of "$ours")")" "$(mbps "$bytes" "$(seconds_of "$crate")")" "$uc_cell" "$dd_cell" "$(pass "$fastest_ok")"
       row "$from -> $to, ${shape}: peak memory (MB)$tag" "$(rss_mb "$(rss_of "$ours")")" "$(rss_mb "$(rss_of "$crate")")" "$uc_mem" "$dd_mem" "$(pass "$mem_ok")"

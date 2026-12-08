@@ -259,13 +259,18 @@ pub fn has_iso_2022_jp_escape(bytes: &[u8]) -> bool {
     let mut from = 0usize;
     while let Some(relative) = crate::io::scan::find_byte(&bytes[from..], 0x1B) {
         let escape = from + relative;
-        let designator = bytes.get(escape + 1..escape + 3);
-        if matches!(designator, Some(b"$B" | b"$@" | b"(J")) {
+        if is_iso_2022_jp_escape(&bytes[escape..]) {
             return true;
         }
         from = escape + 1;
     }
     false
+}
+
+/// Whether `bytes` begin with one of the escapes `has_iso_2022_jp_escape`
+/// looks for.
+pub fn is_iso_2022_jp_escape(bytes: &[u8]) -> bool {
+    matches!(bytes.get(..3), Some(b"\x1B$B" | b"\x1B$@" | b"\x1B(J"))
 }
 
 /// The Japanese encoding bytes that are not UTF-8 are most plausibly in:
