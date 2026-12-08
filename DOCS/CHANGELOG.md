@@ -8,6 +8,7 @@ section under a version heading.
 
 ### Changed
 
+- The HEIC encoder's three rankings of a block's prediction modes share one compiled sort (about 10 KB less in the binary); the encoded bytes are unchanged.
 - The binary and the WebAssembly module are smaller with nothing removed: short lists that are sorted once (file lists, font tables, footnotes, icon sizes) share one copy of the stable sort where the compiler had made one for each, about six kilobytes a call. Outputs are unchanged.
 - A plain text file converts to Markdown and to HTML without being held in memory: it is checked and then read a piece at a time, so a 56 MB text reaches Markdown at a 4.5 MB peak, from 60 MB, in 57 ms, from 80 (HTML: 38 ms, from 55); the output is unchanged. Text from a pipe, in UTF-16, or in a Japanese encoding is read whole, as before. Reading any text document (Markdown, HTML, plain text) looks for NUL and the ISO-2022-JP escape in one pass where it made two.
 - The WebAssembly module's size budget is 3,180,000 bytes (from 3,140,000) for the December performance work: Pages, PNG and inflate, WebP, PDF, and Excel together add about 31 KB to the module (1.1.2: 3,117,164), while the native binary shrinks.
