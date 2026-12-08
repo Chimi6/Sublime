@@ -809,6 +809,31 @@ mod tests {
         }
     }
 
+    /// `Scope::Json` defers fields, as the scoped reads do, but loses
+    /// nothing: object headers, package metadata, and tile rows are all
+    /// there, and the JSON is what `Scope::Everything` gives.
+    #[test]
+    fn json_scope_writes_what_everything_scope_writes() {
+        use crate::io::pages::Scope;
+        for name in ["text-styles.pages", "table.pages", "everything.pages"] {
+            let path = format!("{}/tests/fixtures/pages/{name}", env!("CARGO_MANIFEST_DIR"));
+            let bytes = std::fs::read(path).expect("fixture");
+            let written = |scope: Scope| {
+                let package = Package::read_scope(&bytes, scope).expect("package");
+                let mut json = Vec::new();
+                write_json(&package, &mut json).expect("json");
+                json
+            };
+            let deferred = written(Scope::Json);
+            assert!(deferred == written(Scope::Everything), "{name}");
+            let text = String::from_utf8(deferred).expect("utf-8");
+            assert!(
+                text.contains("\"TSP.ArchiveInfo\",\"identifier\""),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn the_object_attribute_tables_of_a_storage_are_what_json_scope_defers() {
         let storage = SCHEMA.message("TSWP.StorageArchive").expect("storage");
