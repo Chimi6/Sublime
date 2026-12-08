@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Changed
+
+- Documents reach Markdown, HTML, and plain text with less work, from Word, OpenDocument, RTF, EPUB, and Pages alike: whether a run is hidden text is read from the style chains already resolved (it was two walks and two allocations a run), and a run is searched for bare web and email addresses only when it holds an `@`, a `://`, or a `www.`. Pages -> text takes 15% fewer instructions on the benchmark's styled shape and 28% fewer on prose; the output is unchanged.
+
 ## [1.1.2] - 2026-12-07
 
 ### Fixed
