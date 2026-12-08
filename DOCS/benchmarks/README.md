@@ -44,7 +44,12 @@ against each other: `csv -> json` at 333 MB/s and `pages -> docx` at
 - **Units.** MB is 1,048,576 bytes everywhere: sizes, throughput, memory.
   Time is the median of three runs of the whole process (more for a pair
   whose commands take milliseconds, set by `bench_runs` and said in its
-  document). Nothing is
+  document; such a pair whose commands also run on one thread sets
+  `bench_pin`, and each command then runs on the machine's fastest core,
+  since a process that short is otherwise timed on whichever kind of
+  core the scheduler gave it). An output is named `out-*`, which the
+  harness removes before each run: replacing a file is the file
+  system's cost, not the converter's. Nothing is
   reported per second of CPU or in-process.
 - **Reference cell.** The named reference's number, run in the same session
   on the same input: a peer crate compiled into the bench binary, or an

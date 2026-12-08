@@ -18,6 +18,14 @@ pages_inputs() {
   [ -f "$data/prose.pages" ] || "$bench" pages-json gen tests/fixtures/pages/paragraphs.pages "$prose_units" "$data/prose.pages"
 }
 
+# The document pairs convert a megabyte or two in 15 to 40 ms on one
+# thread: nine runs each, on one fast core (`time_cmd` in bench/run.sh),
+# into outputs named out-* so that each run writes a new file.
+pages_quick() {
+  bench_runs=9
+  bench_pin=1
+}
+
 # pages_rows <from> <to> <shape> <input bytes> <timing> : the standard
 # throughput and memory rows against the shared goals.
 pages_rows() {
@@ -30,12 +38,15 @@ pages_rows() {
 
 run_pair() {
   pages_inputs
+  pages_quick
   echo "== running" >&2
   for name in styled prose; do
     local input="$data/$name.pages" pages_bytes json_bytes forward backward
     pages_bytes="$(wc -c < "$input" | tr -d ' ')"
-    forward="$(time_cmd to-json "$sublime" -q convert "$input" "$data/$name.json" --to pages-json)"
-    backward="$(time_cmd back "$sublime" -q convert "$data/$name.json" "$data/$name-back.pages" --from pages-json --to pages)"
+    forward="$(time_cmd to-json "$sublime" -q convert "$input" "$data/out-$name.json" --to pages-json)"
+    # The way back reads it under a name `time_cmd` does not remove.
+    mv "$data/out-$name.json" "$data/$name.json"
+    backward="$(time_cmd back "$sublime" -q convert "$data/$name.json" "$data/out-$name-back.pages" --from pages-json --to pages)"
     json_bytes="$(wc -c < "$data/$name.json" | tr -d ' ')"
     pages_rows pages pages-json "$name" "$pages_bytes" "$forward"
     pages_rows pages-json pages "$name" "$json_bytes" "$backward"

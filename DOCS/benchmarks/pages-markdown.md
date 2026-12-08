@@ -1,6 +1,6 @@
 # Pages -> Markdown
 
-**Latest** (2026-12-08, not timed: 44% fewer instructions on the styled shape and 55% fewer on prose than 1.1.2, at 40.3 and 25.6 MB peak, the throughput rows owed a quiet machine; last timed 2026-10-21, the 1.0.0 release run: pages -> markdown 31.5 MB/s of input on the styled shape and 26.1 on prose, at 26.2 and 44.2 MB peak; memory PASSES on both shapes, throughput FAILS on both, see Conclusions and `STATE.md`)
+**Latest** (2026-12-08, timed on Linux with the harness pinning its commands and writing new files: pages -> markdown 71.0 MB/s of input on the styled shape and 78.2 on prose, at 38.6 and 25.2 MB peak; throughput and memory PASS on both shapes)
 
 ## Purpose
 
@@ -44,14 +44,15 @@ stream stay exactly as Pages wrote them. Two shapes:
   30,000 paragraphs, 34,000 runs, with line and page breaks. What most
   documents look like.
 
-**Statistics.** `bench/run.sh <pair>`: three runs per command, median wall
+**Statistics.** `bench/run.sh <pair>`: nine runs per command (three before 2026-12-08), each on one
+fast core and writing a new file (`pages_quick` in `bench/pairs/pages-json.sh`), median wall
 clock of the whole process, peak resident memory from GNU `time`,
 throughput in MB/s over the input file's bytes on disk. Rows and units
 follow `DOCS/benchmarks/README.md`.
 
 **Commands.** `bench/run.sh pages-markdown` runs, per shape:
 
-- ours: `sublime -q convert styled.pages styled.md --to markdown`
+- ours: `sublime -q convert styled.pages out-styled.md --to markdown`
 
 The harness module (`bench/src/pairs/pages_markdown.rs`) exposes `ours` for
 in-process runs; inputs come from the `pages-json` pair's generator.
@@ -68,12 +69,40 @@ in-process runs; inputs come from the `pages-json` pair's generator.
 - The scaled document reuses the seed's forty style objects 5,000 times; a
   document with thousands of distinct styles would stress the stylesheet
   reader instead.
-- Single machine, sometimes busy; medians of three absorb most of it.
+- Single machine, sometimes busy; medians of nine runs pinned to one fast
+  core since 2026-12-08 (medians of three unpinned runs before, which a
+  processor with two kinds of core did not let absorb it).
 - The Markdown writer is a small part of the cost (22 ms of 170 ms on
   `styled` in-process); this pair measures the document model and the
   package decode more than the writer.
 
 ## Results
+
+### 2026-12-08, timed: the harness pins its commands and writes new files; the tree keeps its stream and the body is read in one scan
+
+commit: 6f882e9 (branch `perf/pages-prose`, on `bench/integration-1.1.3` at 8336480)
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(TM) i7-13700K
+
+| Target | Ours | Reference | Result |
+|---|---|---|---|
+| pages -> markdown, styled (2.5 MB): throughput (MB/s of input) | 71.0 | goal: 50 | PASS |
+| pages -> markdown, styled: peak memory (MB) | 38.6 | goal: <= 64.0 | PASS |
+| pages -> markdown, prose (1.5 MB): throughput (MB/s of input) | 78.2 | goal: 50 | PASS |
+| pages -> markdown, prose: peak memory (MB) | 25.2 | goal: <= 64.0 | PASS |
+| [extra] pages -> markdown, styled: instructions in user space (millions) | 455.8 | integration: 586.5; 1.1.2: 1,062.0 | n/a |
+| [extra] pages -> markdown, prose: instructions in user space (millions) | 204.7 | integration: 269.4; 1.1.2: 617.9 | n/a |
+
+Timed, nine runs a command, each pinned to one performance core and
+writing a new file, at load average 3 on 24 threads. The rows of this
+pair could not be read before this block for two reasons in the harness,
+not in the converter, set out in `pages-text.md` under this date: a
+process this short lands on either kind of the processor's cores (one
+binary measured 35 to 54 MB/s from run to run, 70 to 72 pinned), and the
+output replaced the last run's file, which costs a writeback at the
+rename (about 3 ms of 17 to 35 here). The same harness on the integration branch's binary
+(before the converter changes of this block): styled 57.3 MB/s, prose 61.8 MB/s. The converter
+changes are listed in `pages-text.md`; the output is the same byte for
+byte.
 
 ### 2026-12-08, attribute tables read in a straight line, a paragraph scanned once, streams decompressed once
 
@@ -192,6 +221,10 @@ machine: Linux 7.1.5-ogc5.1.fc44.x86_64 x86_64, 24 cpus
 
 ## Conclusions
 
+- 2026-12-08: both rows pass, at 71.0 and 78.2 MB/s against 50. The rows
+  could not be read before: see the block of this date and
+  `pages-text.md`. This is the slowest of the text paths by the Markdown
+  writer's escaping, which looks at prose a byte at a time.
 - 2026-12-08: the cheap levers were not spent (the bullets below are
   the standing before this date). Reading a Pages
   document takes 44 to 46% fewer instructions on the styled shape and

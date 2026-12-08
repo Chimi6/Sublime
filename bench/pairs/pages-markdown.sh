@@ -8,11 +8,12 @@ source "bench/pairs/pages-json.sh"
 
 run_pair() {
   pages_inputs
+  pages_quick
   echo "== running" >&2
   for name in styled prose; do
     local input="$data/$name.pages" bytes ours
     bytes="$(wc -c < "$input" | tr -d ' ')"
-    ours="$(time_cmd ours "$sublime" -q convert "$input" "$data/$name.md" --to markdown)"
+    ours="$(time_cmd ours "$sublime" -q convert "$input" "$data/out-$name.md" --to markdown)"
     pages_rows pages markdown "$name" "$bytes" "$ours"
   done
 }

@@ -28,24 +28,48 @@ bench="bench/target/release/sublime-bench"
 # GNU time: `/usr/bin/time` on Linux, `gtime` on macOS (brew install gnu-time).
 time_bin="$(command -v gtime || echo /usr/bin/time)"
 
+# The fastest core this process may run on, for the pairs that pin their
+# commands to it (`bench_pin`): the one with the highest top frequency,
+# which on a processor with two kinds of core is a performance core. Empty
+# without `taskset` or the frequency files (macOS), and then nothing pins.
+fast_cpu=""
+if command -v taskset >/dev/null 2>&1; then
+  fast_cpu="$(for file in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq; do
+    [ -r "$file" ] || continue
+    cpu="${file#/sys/devices/system/cpu/cpu}"
+    echo "$(cat "$file") ${cpu%%/*}"
+  done | sort -k1,1nr -k2,2n | head -n 1 | awk '{print $2}')"
+  if [ -n "$fast_cpu" ] && ! taskset -c "$fast_cpu" true 2>/dev/null; then fast_cpu=""; fi
+fi
+
 # time_cmd <label> <command...> : prints "label median_seconds max_rss_kb"
 # over three runs (or $bench_runs, which a pair whose commands take
 # milliseconds raises), wall clock per run, peak RSS from GNU time.
+# A pair whose commands run on one thread for milliseconds also sets
+# bench_pin=1, and each then runs on `fast_cpu`: left to the scheduler, a
+# process that short lands on either kind of core of a hybrid processor
+# and moves between them, and one binary measured 35 to 54 MB/s from run
+# to run where pinned runs agree within 2%.
 time_cmd() {
   local label="$1"; shift
   local rss=""
   local results=()
-  # An output under $data/out-* is removed before each run, so every
-  # run writes a fresh file: replacing an existing one costs a writeback
-  # on btrfs and ext4 for a rename into place (ours, atomic) and not for
-  # a truncate (the crates'), which is the file system, not the converter.
-  local last="${!#}"
-  local run
+  local pin=()
+  if [ -n "${bench_pin:-}" ] && [ -n "$fast_cpu" ]; then pin=(taskset -c "$fast_cpu"); fi
+  # An output named out-* is removed before each run, wherever it stands
+  # in the command, so every run writes a fresh file: replacing an
+  # existing one costs a writeback on btrfs and ext4 for a rename into
+  # place (ours, atomic) and not for a truncate (the crates'), which is
+  # the file system, not the converter (7 ms of a 15 ms conversion that
+  # writes 17 MB).
+  local run argument
   for run in $(seq "${bench_runs:-3}"); do
-    case "$(basename -- "$last")" in out-*) rm -f -- "$last" ;; esac
+    for argument in "$@"; do
+      case "$(basename -- "$argument")" in out-*) rm -f -- "$argument" ;; esac
+    done
     local start end
     start="$(date +%s.%N)"
-    "$time_bin" -f "%M" -o "$data/rss.txt" "$@"
+    ${pin[@]+"${pin[@]}"} "$time_bin" -f "%M" -o "$data/rss.txt" "$@"
     end="$(date +%s.%N)"
     results+=("$(echo "$end - $start" | bc -l)")
     # A conversion that reports losses exits 2, and GNU time then puts a
