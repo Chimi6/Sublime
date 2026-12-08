@@ -790,7 +790,7 @@ impl Decoder {
         Ok(())
     }
 
-    fn finish(self) -> Result<Image, PngError> {
+    fn finish(mut self) -> Result<Image, PngError> {
         if !self.rows.done {
             return Err(PngError("image data cut short".to_string()));
         }
@@ -798,7 +798,17 @@ impl Decoder {
         // CRC-32 already covers the compressed bytes, and a second sum
         // over the pixels only rechecks our inflater (7% of a large
         // decode; the png crate's reader skips it by default too).
-        Ok(self.rows.image)
+        Ok(std::mem::take(&mut self.rows.image))
+    }
+}
+
+impl Drop for Decoder {
+    /// However the reader is left, the inflating thread is told and
+    /// waited for: it never outlives the decoder.
+    fn drop(&mut self) {
+        if THREADS {
+            let _ = self.hang_up();
+        }
     }
 }
 
