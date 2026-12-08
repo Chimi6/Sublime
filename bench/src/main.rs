@@ -2,9 +2,10 @@
 //! pipelines on the same inputs. Never part of the shipped binary.
 //!
 //! Usage:
-//!   bench startup <binary> <csv>       median ms from spawn to first output byte
-//!   bench spawn-baseline <binary>      median ms to spawn and exit (the floor)
-//!   bench <pair> <mode> [args...]      a pair's generator, pipelines, or reader
+//!   bench startup <binary> <csv> <floor>   median ms our binary's conversion of
+//!                                          <csv> takes above <floor> (`/bin/true`),
+//!                                          the two run alternately
+//!   bench <pair> <mode> [args...]          a pair's generator, pipelines, or reader
 //!
 //! Pairs live in `src/pairs/`, one module per conversion pair.
 
@@ -15,12 +16,13 @@ mod startup;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.as_slice() {
-        [command, binary, input] if command == "startup" => startup::measure_startup(binary, input),
-        [command, binary] if command == "spawn-baseline" => startup::measure_spawn_baseline(binary),
+        [command, binary, input, floor] if command == "startup" => {
+            startup::measure_startup(binary, input, floor)
+        }
         [pair, mode, rest @ ..] => pairs::run(pair, mode, rest),
         _ => {
             eprintln!(
-                "usage: bench startup <binary> <csv> | spawn-baseline <binary> | <pair> <mode> [args...]"
+                "usage: bench startup <binary> <csv> <floor-binary> | <pair> <mode> [args...]"
             );
             eprintln!("pairs: {}", pairs::NAMES.join(", "));
             std::process::exit(4);

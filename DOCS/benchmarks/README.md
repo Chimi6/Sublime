@@ -64,7 +64,9 @@ against each other: `csv -> json` at 333 MB/s and `pages -> docx` at
 - **Binary size and startup** are binary-wide, not per pair; they are
   measured with `bench/run.sh binary` and recorded per release in
   `binary.md`, never in a pair document, where they would go stale with
-  the next change.
+  the next change. Startup is our binary and `/bin/true` run alternately
+  on one core, each timed from its spawn to its exit (`binary.md`,
+  Method); a difference below zero is reported as INVALID.
 
 An owner-supplied input that is not committed (a real photograph, a
 real document) may carry rows marked `[stock]`, run only when the file

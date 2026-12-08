@@ -56,6 +56,21 @@ time_cmd() {
   median="$(printf '%s\n' "${results[@]}" | sort -n | sed -n "$(( (${#results[@]} + 1) / 2 ))p")"
   echo "$label $median $rss"
 }
+# The core the startup line is pinned to: the one with the highest top
+# frequency (a performance core where there are two kinds), the lowest
+# numbered of those; 0 where the kernel does not say.
+fastest_cpu() {
+  local best=0 best_khz=0 file cpu khz
+  for file in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq; do
+    [ -r "$file" ] || continue
+    cpu="${file#/sys/devices/system/cpu/cpu}"; cpu="${cpu%%/*}"
+    khz="$(cat "$file")"
+    if [ "$khz" -gt "$best_khz" ] || { [ "$khz" -eq "$best_khz" ] && [ "$cpu" -lt "$best" ]; }; then
+      best="$cpu"; best_khz="$khz"
+    fi
+  done
+  echo "$best"
+}
 mbps() { awk "BEGIN{printf \"%.1f\", $1 / $2 / 1048576}"; }
 mb() { awk "BEGIN{printf \"%.1f\", $1 / 1048576}"; }
 seconds_of() { echo "$1" | awk '{print $2}'; }
@@ -97,12 +112,30 @@ if [ "$pair" = binary ]; then
     row "WebAssembly module, gzipped (bytes, what a browser downloads)" "$wasm_gzip_bytes" "recorded" "n/a"
   fi
   printf 'a,b\n1,2\n' > "$data/tiny.csv"
-  startup_ms="$("$bench" startup "$sublime" "$data/tiny.csv")"
   # `true` is /bin/true on Linux and /usr/bin/true on macOS.
   true_bin=/bin/true; [ -x "$true_bin" ] || true_bin=/usr/bin/true
-  floor_ms="$("$bench" spawn-baseline "$true_bin")"
-  above_floor="$(echo "$startup_ms - $floor_ms" | bc -l)"
-  row "Startup above spawn floor (ms, 1 KB file)" "$(printf '%.3f' "$above_floor") (spawn $(printf '%.3f' "$startup_ms"), floor $(printf '%.3f' "$floor_ms"))" "< 1" "$(pass "$(echo "$above_floor < 1" | bc -l)")"
+  # Ours and the floor run alternately, each from its spawn to its exit
+  # (bench/src/startup.rs), pinned to one core where `taskset` exists: the
+  # children inherit it, so none starts on a core that has to wake first.
+  # Printed: the difference of the two medians, each median, ours to its
+  # first byte of output, and the floor's 10th and 90th percentiles.
+  startup_pin=(); startup_where="not pinned"
+  startup_cpu="$(fastest_cpu)"
+  if command -v taskset >/dev/null && taskset -c "$startup_cpu" true 2>/dev/null; then
+    startup_pin=(taskset -c "$startup_cpu"); startup_where="pinned to cpu $startup_cpu"
+  fi
+  startup_line="$(${startup_pin[@]+"${startup_pin[@]}"} "$bench" startup "$sublime" "$data/tiny.csv" "$true_bin")"
+  read -r above_floor ours_ms floor_ms first_byte_ms floor_low floor_high <<< "$startup_line"
+  startup_result="$(pass "$(echo "$above_floor < 1" | bc -l)")"
+  # Ours does everything the floor does and more, so a difference below
+  # zero is a measurement that went wrong, never a pass; and a floor whose
+  # runs differ by half again was measured on a disturbed machine.
+  if [ "$(echo "$above_floor < 0" | bc -l)" = 1 ]; then
+    startup_result="INVALID (below the floor: run again)"
+  elif [ "$(echo "$floor_high > $floor_low * 1.5" | bc -l)" = 1 ]; then
+    startup_result="$startup_result (disturbed: the floor ran $floor_low to $floor_high; run again)"
+  fi
+  row "Startup above spawn floor (ms, 1 KB file)" "$above_floor (ours $ours_ms, floor $floor_ms, spawn to exit, $startup_where; first output byte at $first_byte_ms)" "< 1" "$startup_result"
 else
   # shellcheck source=/dev/null
   source "bench/pairs/${pair}.sh"

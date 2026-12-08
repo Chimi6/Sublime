@@ -19,7 +19,7 @@ The `sublime-bench` binary exposes each pair's modes directly:
 
     bench/target/release/sublime-bench csv-json gen-csv 1000000 data.csv
     bench/target/release/sublime-bench csv-json ours-csv-read data.csv
-    bench/target/release/sublime-bench startup target/release/sublime tiny.csv
+    taskset -c 2 bench/target/release/sublime-bench startup target/release/sublime tiny.csv /bin/true
     bench/target/release/sublime-bench pages-json gen tests/fixtures/pages/text-styles.pages 5000 big.pages
 
 ## Layout
@@ -28,7 +28,7 @@ The `sublime-bench` binary exposes each pair's modes directly:
     pairs/<pair>.sh   one script per pair, defines run_pair
     src/main.rs       dispatch only
     src/common.rs     helpers every pair uses
-    src/startup.rs    spawn-to-first-byte and spawn floor
+    src/startup.rs    startup above the spawn floor, the two run alternately
     src/pairs/        one module per pair
 
 ## Adding a pair
