@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Pages -> xlsx. Sourced by bench/run.sh. Inputs are Markdown documents of
 # tables written to Pages by our own writer (bench/pairs/pages-xlsx-gen.py):
-# `tables`, tables of 200 rows each, and `report`, prose with a 25-row
-# table every four paragraphs. `tables` is capped at 100,000 rows (500
-# tables) and `report` at 25,000 (1,000 tables): the Pages writer gives
+# `tables`, tables of 200 rows each, `rich`, the same tables with every
+# body cell in italics (a rich-text cell with a storage of its own, where
+# `tables` has plain string cells), and `report`, prose with a 25-row
+# table every four paragraphs. `tables` and `rich` are capped at 100,000
+# rows (500 tables) and `report` at 25,000 (1,000 tables): the Pages writer gives
 # each table its own entries and writes no ZIP64, so a package holds about
 # 2,000 tables (DOCS/STATE.md). No other tool
 # converts Pages to Excel (LibreOffice opens Pages as a text document, and
@@ -16,12 +18,12 @@ source "bench/pairs/pages-json.sh"
 
 pages_xlsx_inputs() {
   local shape units
-  for shape in tables report; do
+  for shape in tables rich report; do
     units="$rows"
-    if [ "$shape" = tables ]; then
-      [ "$units" -gt 100000 ] && units=100000
-    else
+    if [ "$shape" = report ]; then
       [ "$units" -gt 25000 ] && units=25000
+    else
+      [ "$units" -gt 100000 ] && units=100000
     fi
     if [ ! -f "$data/$shape-tables.pages" ]; then
       echo "== generating ${shape} at ${units} table rows" >&2
@@ -39,7 +41,7 @@ pages_xlsx_unzipped() {
 run_pair() {
   pages_xlsx_inputs
   echo "== running" >&2
-  for shape in tables report; do
+  for shape in tables rich report; do
     local input="$data/$shape-tables.pages" bytes timing out_bytes seconds
     bytes="$(wc -c < "$input" | tr -d ' ')"
     timing="$(time_cmd ours "$sublime" -q convert "$input" "$data/out-$shape.xlsx")"

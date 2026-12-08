@@ -16,11 +16,24 @@ pub use package::{Entry, Object, ObjectMessage, Package, PackageError, Scope, St
 pub use types::type_name;
 pub use writer::{
     NumbersRows, NumbersSheet, NumbersTable, write as write_package, write_numbers_to,
-    write_to as write_package_to,
+    write_owned_to as write_owned_package_to, write_to as write_package_to,
 };
 
 /// Schema of a message type, when the registry and the schema both know it.
 pub fn message_schema(message_type: u32) -> Option<crate::io::protobuf::schema::MessageRef> {
-    let name = type_name(message_type)?;
-    schema::SCHEMA.message(name)
+    let index = types::schema_index(message_type)?;
+    schema::SCHEMA.message_at(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_type_resolves_to_the_message_its_name_finds() {
+        for message_type in 0..20_000u32 {
+            let by_name = type_name(message_type).and_then(|name| schema::SCHEMA.message(name));
+            assert_eq!(message_schema(message_type), by_name, "type {message_type}");
+        }
+    }
 }
