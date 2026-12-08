@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Changed
+
+- PDF to text, Markdown, HTML, and Word does less work per page: an object kept in an object stream is copied alone, not with every other object of its stream, a font dictionary written in a page's resources is read where it is at each font change, a standard font's widths are looked up once per font, and a line's length is no longer counted at every glyph. A 300-page report rewritten by Ghostscript reads in 24% fewer instructions and 44% fewer allocations, one from our own writer in 13% and 55% fewer; the output is unchanged.
+
 ## [1.1.2] - 2026-12-07
 
 ### Fixed
