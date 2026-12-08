@@ -10,6 +10,7 @@ section under a version heading.
 
 - Pages documents with tables and Numbers workbooks read in less memory and less work; the output is unchanged. A Pages document of 100,000 table rows to Excel peaks at 976 MB, from 1,662 MB, in a third fewer instructions; a Numbers table of 200,000 rows to CSV peaks at 92 MB, from 109 MB. The binary is 46 KB smaller.
 - A table cell of plain text is written to Pages as an entry of the table's string list, as Pages itself keeps one, instead of a text storage of its own; a cell with formatting, several paragraphs, a list, a field, or a tab is written as before. A document of 100,000 table rows is 23 MB instead of 60, takes 1.16 GB to write instead of 2.49, and reads back to Excel at a 395 MB peak in a sixth of the instructions. The files read back to the same Markdown, HTML, Word, text, and Excel output as before. Not yet opened in Apple Pages: see `STATE.md`, Blockers.
+- Word, Markdown, HTML, and text to Pages take less memory on a long document: the body's style tables are encoded as they are computed instead of listed first, and the document is released before the package is compressed. A 15.6 MB Word document of 170,000 formatted runs peaks at 57.8 MB, from 65.8 MB (the 64 MB line it narrowly missed), in a tenth fewer instructions; the package written is the same.
 
 ## [1.1.2] - 2026-12-07
 

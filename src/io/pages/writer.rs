@@ -65,6 +65,26 @@ pub fn write(document: &Document) -> Result<Vec<u8>, PackageError> {
 /// Writes the document as a Pages package into `sink`, a part at a time, so
 /// the package is never held whole.
 pub fn write_to(document: &Document, sink: &mut dyn std::io::Write) -> Result<(), PackageError> {
+    let package = build(document)?;
+    package.write(sink)?;
+    Ok(())
+}
+
+/// `write_to` for a document the caller is done with: it is dropped once
+/// the package is built from it, before the package is encoded, so the
+/// model and the encoder's buffers are not held together.
+pub fn write_owned_to(
+    document: Document,
+    sink: &mut dyn std::io::Write,
+) -> Result<(), PackageError> {
+    let package = build(&document)?;
+    drop(document);
+    package.write(sink)?;
+    Ok(())
+}
+
+/// The package of a document: the template with its body rebuilt.
+fn build(document: &Document) -> Result<Package<'static>, PackageError> {
     // Identities drawn for this output vary with its text, which is all a
     // WebAssembly build has to vary them with.
     let digest = document
@@ -140,8 +160,7 @@ pub fn write_to(document: &Document, sink: &mut dyn std::io::Write) -> Result<()
     // sidecar keyed by the document UUID, and reusing the template's would pair
     // every converted file with another file's stale objects.
     renew_document_identity(&mut package);
-    package.write(sink)?;
-    Ok(())
+    Ok(package)
 }
 
 /// Maps each named paragraph and character style in the template to its
@@ -3307,10 +3326,17 @@ fn build_storage(
     drop(text);
     push_field(tree, &mut chain, storage, "text", Node::Str(span))?;
 
-    let paragraph_entries: Vec<(u32, Option<u64>)> = body
-        .paragraphs
-        .iter()
-        .map(|paragraph| {
+    // Each table's rows are encoded as they are computed, with no list of
+    // them in between: a long document has a row per paragraph and per run,
+    // and the lists of every table together were a quarter of the peak.
+    emit_reference_rows(
+        tree,
+        &mut chain,
+        storage,
+        "table_para_style",
+        body.paragraphs.len(),
+        &|index| {
+            let paragraph = &body.paragraphs[index];
             let identifier =
                 style_identifier(document, styles, body.style_name(document, paragraph));
             let identifier = paras
@@ -3318,14 +3344,7 @@ fn build_storage(
                 .copied()
                 .unwrap_or(identifier);
             (paragraph.offset, Some(identifier))
-        })
-        .collect();
-    emit_reference_table_encoded(
-        tree,
-        &mut chain,
-        storage,
-        "table_para_style",
-        &paragraph_entries,
+        },
     )?;
 
     // The character-style table must start at offset 0 and give every run a
@@ -3334,19 +3353,35 @@ fn build_storage(
     // table that starts partway in, or names a style the storage never
     // declares, is dropped whole by Pages and nothing renders.
     let base = template_base_char(tree, old_first);
-    let mut char_entries: Vec<(u32, Option<u64>)> = body
-        .char_marks
+    // The style of each distinct formatting, looked up once.
+    let format_styles: Vec<Option<u64>> = body
+        .char_formats
         .iter()
-        .map(|mark| {
-            let format = body.char_formats[mark.format as usize];
-            (mark.offset, char_style_for(format, formats).or(base))
-        })
+        .map(|format| char_style_for(*format, formats).or(base))
         .collect();
-    if char_entries.first().is_none_or(|(offset, _)| *offset != 0) {
-        char_entries.insert(0, (0, base));
-    }
-    if char_entries.iter().any(|(_, object)| object.is_some()) {
-        emit_reference_table_encoded(tree, &mut chain, storage, "table_char_style", &char_entries)?;
+    let mark_style = |mark: &CharMark| format_styles.get(mark.format as usize).copied().flatten();
+    // An entry at offset 0 leads when the first run starts later.
+    let lead = usize::from(body.char_marks.first().is_none_or(|mark| mark.offset != 0));
+    let any_style = (lead == 1 && base.is_some())
+        || body
+            .char_marks
+            .iter()
+            .any(|mark| mark_style(mark).is_some());
+    if any_style {
+        emit_reference_rows(
+            tree,
+            &mut chain,
+            storage,
+            "table_char_style",
+            body.char_marks.len() + lead,
+            &|index| match index.checked_sub(lead) {
+                Some(index) => {
+                    let mark = &body.char_marks[index];
+                    (mark.offset, mark_style(mark))
+                }
+                None => (0, base),
+            },
+        )?;
     }
 
     // Objects the new tables reference that the template's storage did not
@@ -5192,14 +5227,29 @@ fn emit_reference_table_encoded(
     field_name: &str,
     entries: &[(u32, Option<u64>)],
 ) -> Result<(), PackageError> {
+    emit_reference_rows(tree, chain, parent, field_name, entries.len(), &|index| {
+        entries[index]
+    })
+}
+
+/// `emit_reference_table_encoded` for `rows` entries that `entry_at` gives
+/// by index, so a long table needs no list of its own.
+fn emit_reference_rows(
+    tree: &mut Tree,
+    chain: &mut Chain,
+    parent: MessageRef,
+    field_name: &str,
+    rows: usize,
+    entry_at: &dyn Fn(usize) -> (u32, Option<u64>),
+) -> Result<(), PackageError> {
     emit_encoded_table(
         tree,
         chain,
         parent,
         field_name,
-        entries.len(),
+        rows,
         |row, entry_chain, entry, index| {
-            let (character_index, identifier) = entries[index];
+            let (character_index, identifier) = entry_at(index);
             push_field(
                 row,
                 entry_chain,
@@ -5272,8 +5322,9 @@ fn emit_encoded_table(
     let entry = message_of(entries_field.kind)?;
     let tag = (u64::from(entries_field.number) << 3) | 2;
     let mut scratch = Tree::new(&SCHEMA);
-    let mut encoded = Vec::new();
     let mut row = Vec::new();
+    // Encoded into the tree's own bytes, not a buffer copied there after.
+    let start = tree.text.len();
     for index in 0..rows {
         scratch.clear();
         let mut entry_chain = Chain::new();
@@ -5282,11 +5333,11 @@ fn emit_encoded_table(
         scratch
             .encode(entry_chain.first, &mut row)
             .map_err(tree_error)?;
-        write_varint(&mut encoded, tag);
-        write_varint(&mut encoded, row.len() as u64);
-        encoded.extend_from_slice(&row);
+        write_varint(&mut tree.text, tag);
+        write_varint(&mut tree.text, row.len() as u64);
+        tree.text.extend_from_slice(&row);
     }
-    let span = tree.push_bytes(&encoded).map_err(tree_error)?;
+    let span = tree.span_since(start).map_err(tree_error)?;
     tree.push_known(
         chain,
         parent,

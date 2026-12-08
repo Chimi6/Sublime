@@ -304,6 +304,16 @@ impl Tree {
         Ok(Span { start, length })
     }
 
+    /// The bytes appended to `text` since it was `start` long, as a span:
+    /// for a writer that encodes straight into the buffer.
+    pub fn span_since(&self, start: usize) -> Result<Span, TreeError> {
+        let length = self.text.len().saturating_sub(start);
+        Ok(Span {
+            start: u32::try_from(start).map_err(|_| TreeError::TooLarge)?,
+            length: u32::try_from(length).map_err(|_| TreeError::TooLarge)?,
+        })
+    }
+
     /// Builds an unknown-field entry for a chain being read from JSON.
     pub fn push_unknown(
         &mut self,
