@@ -15,10 +15,10 @@ html_inputs() {
     units=20000
   fi
   echo "== generating ${units} units" >&2
-  [ -f "$data/html-big.md" ] || "$bench" markdown-html gen "$units" "$data/html-big.md"
-  [ -f "$data/html-prose.md" ] || "$bench" markdown-html gen-prose "$units" "$data/html-prose.md"
+  gen "$data/html-big.md" "$bench" markdown-html gen "$units" "$data/html-big.md"
+  gen "$data/html-prose.md" "$bench" markdown-html gen-prose "$units" "$data/html-prose.md"
   for shape in big prose; do
-    [ -f "$data/html-$shape.html" ] || "$sublime" -q convert "$data/html-$shape.md" "$data/html-$shape.html" --to html
+    gen "$data/html-$shape.html" "$sublime" -q convert "$data/html-$shape.md" "$data/html-$shape.html" --to html
   done
 }
 

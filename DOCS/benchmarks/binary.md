@@ -6,14 +6,15 @@ with the next change. The size line is `size-budget` on the gnu binary
 (what CI checks); the musl static binary is the release asset and is
 recorded beside it. The WebAssembly module (`wasm/`) has its own line
 against `wasm/size-budget`, and its gzipped size is recorded because
-that is what a browser downloads. Startup is spawn to first output byte on a 1 KB CSV,
-less the spawn floor of `/bin/true`, median of runs from
-`bench/src/startup.rs`.
+that is what a browser downloads. Startup is our conversion of a 1 KB
+CSV from its spawn to its exit, less the same for `/bin/true`, the two
+run alternately on one core (`bench/src/startup.rs`; the method changed
+on 2026-12-08, see Method).
 
 ## Reference
 
 Startup has a real reference: the `/bin/true` process-spawn floor, the same
-spawn-to-first-byte measurement for the smallest possible program on the same
+spawn-to-exit measurement for the smallest possible program on the same
 machine, so the reported number is what our binary adds above the OS floor, not
 raw spawn time. Size has no peer tool — a general converter's binary is not
 comparable to any single-format utility — so it is held to the project's
@@ -28,7 +29,94 @@ a comparison. Startup is implemented in `bench/src/startup.rs`.
 | WebAssembly module | <= `wasm/size-budget` |
 | Startup above spawn floor | < 1 ms |
 
+A difference below zero is reported as INVALID, never as a pass: ours
+does everything the floor does and more.
+
+## Method
+
+**Startup, from 2026-12-08.** `sublime-bench startup <binary> <csv>
+<floor>` spawns the floor (`/bin/true`) and ours (`sublime -q convert
+tiny.csv --to json`, an 8-byte CSV) the same way: standard output a
+pipe, read to its end, the process waited for, timed with `Instant` from
+before the spawn until the wait returns. One round is one run of each,
+floor first in even rounds and ours first in odd ones; 30 rounds are
+thrown away as warm-up and 400 are measured (about half a second). The
+line is the difference of the two medians, with both medians beside it
+and, for continuity with the old figure, the median of ours to its first
+byte of output. `bench/run.sh` runs the command under `taskset -c N`
+where `taskset` exists (N the lowest-numbered core with the highest top
+frequency, a performance core on a hybrid processor; the row names it),
+so parent and children share one core that stays awake; on macOS, which
+has no affinity, the row says "not pinned". The floor's 10th and 90th
+percentiles are checked: more than half again apart, and the result cell
+says the run was disturbed and to run it again.
+
+**Startup, until 2026-12-08.** Two commands one after the other,
+`startup` and `spawn-baseline`, 25 runs each (10 to 20 ms of measuring
+apiece), unpinned, the difference of their medians. They timed different
+events, ours to its first byte of output and the floor to its exit, and
+at different moments. The blocks below that date were measured this way
+and are not like for like with the ones above it: the old figure left
+out our exit and the wait for it (about 0.08 ms here), and on this
+machine it was usually taken on the efficiency cores.
+
+**Why it changed.** The first 1.1.3 run printed `-0.685 (spawn 0.783,
+floor 1.468)`, and three earlier blocks had read -0.028 to -0.044.
+Left to the scheduler, a spawned child is often put on an idle core,
+which must first leave its sleep state and raise its frequency (this
+machine runs the `powersave` governor); how often depends on what else
+the machine is doing, and it changes from one second to the next.
+Measured on 2026-12-08 with other builds running: unpinned, 400
+alternated rounds read ours 3.4 to 3.7 ms and the floor 1.47 to 1.51
+(10th percentiles 0.76 and 0.29: two populations), while the same
+command pinned to core 2 a second later read 0.445 and 0.177, and pinned
+to an efficiency core 0.707 and 0.283. The old harness took its two
+medians in two separate windows of 25 runs, so one could fall in the
+fast population and the other in the slow one: the floor's 1.468 is the
+slow population's median to the microsecond. Alternating the runs makes
+both see the same conditions, which stops the sign from flipping but not
+the inflation (the unpinned difference read 1.9 to 2.2 ms then, a false
+FAIL); pinning removes the cause. Six runs of `bench/run.sh binary` in a
+row under that load read 0.268 to 0.270 ms.
+
+## Threats to validity
+
+- The pinned core must be free: another process busy on it lengthens
+  both medians. The floor's spread in the result cell is the check.
+- One core type: on a hybrid processor the line is the performance
+  cores' (0.27 ms here; 0.42 on the efficiency cores, where an unpinned
+  run mostly lands). Both are well inside the pass line.
+- `/bin/true` is dynamically linked, as our gnu binary is; the musl
+  release binary starts without the loader and is not what is timed.
+- Where `taskset` is missing the line is unpinned and can inflate under
+  load; it cannot go below zero by more than noise, since the runs
+  alternate.
+
 ## Results
+
+### 2026-12-08, the startup line measured again (`perf/text-and-harness`)
+
+Six runs of `bench/run.sh binary` in a row, other agents' builds running
+(load average 5 to 6). The sizes are this branch's on the 1.1.3
+integration branch; startup is the new method (Method, above), so its
+figure is not like for like with the blocks below.
+
+| Target | Ours | Reference | Result |
+|---|---|---|---|
+| Binary size, gnu (bytes) | 5781264 | <= 5840000 (size-budget, what CI checks) | PASS |
+| Binary size, musl static (bytes, the release asset) | 5891104 | recorded | n/a |
+| WebAssembly module (bytes) | 3154527 | <= 3180000 (wasm/size-budget, what CI checks) | PASS |
+| WebAssembly module, gzipped (bytes, what a browser downloads) | 1343772 | recorded | n/a |
+| Startup above spawn floor (ms, 1 KB file) | 0.269 (ours 0.447, floor 0.178, spawn to exit, pinned to cpu 8; first output byte at 0.372) | < 1 | PASS |
+
+The other five startup lines: 0.269 (0.446, 0.177), 0.270 (0.447,
+0.177), 0.268 (0.446, 0.178), 0.269 (0.448, 0.178), 0.270 (0.448,
+0.177). The old commands, run ten times in the same minute, read 0.365
+to 0.410 (spawn 0.654 to 0.697, floor 0.273 to 0.296): the efficiency
+cores' figures, in a quiet spell.
+
+commit: this one (on 8336480)
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(TM) i7-13700K
 
 ### 2026-12-08, PDF paths without the image pairs (`perf/pdf-xlsx-memory`)
 

@@ -10,10 +10,10 @@ yaml_inputs() {
     units=300000
   fi
   echo "== generating ${units} units" >&2
-  [ -f "$data/yaml-dense.yaml" ] || "$bench" yaml-json gen-yaml "$units" "$data/yaml-dense.yaml"
-  [ -f "$data/yaml-prose.yaml" ] || "$bench" yaml-json gen-yaml-prose "$units" "$data/yaml-prose.yaml"
-  [ -f "$data/yaml-dense.json" ] || "$bench" yaml-json gen-json "$units" "$data/yaml-dense.json"
-  [ -f "$data/yaml-prose.json" ] || "$bench" yaml-json gen-json-prose "$units" "$data/yaml-prose.json"
+  gen "$data/yaml-dense.yaml" "$bench" yaml-json gen-yaml "$units" "$data/yaml-dense.yaml"
+  gen "$data/yaml-prose.yaml" "$bench" yaml-json gen-yaml-prose "$units" "$data/yaml-prose.yaml"
+  gen "$data/yaml-dense.json" "$bench" yaml-json gen-json "$units" "$data/yaml-dense.json"
+  gen "$data/yaml-prose.json" "$bench" yaml-json gen-json-prose "$units" "$data/yaml-prose.json"
 }
 
 run_pair() {

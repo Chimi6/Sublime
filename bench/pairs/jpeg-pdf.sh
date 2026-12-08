@@ -44,6 +44,12 @@ interleave() {
   echo "$(echo "$ours_median / 1000000" | bc -l) $(echo "$crates_median / 1000000" | bc -l)"
 }
 
+# Not one core: our PNG, JPEG, WebP, and HEIC writers (and the HEIC reader)
+# work on every core they are given, and so do some references. Ours and
+# the references all get the performance cores (`fast_set` in
+# bench/run.sh), which keeps the threads and leaves out the slow cores.
+bench_pin=set
+
 run_pair() {
   local shapes=""
   for shape in photo flat; do
@@ -59,7 +65,7 @@ run_pair() {
   for shape in $shapes; do
     local source="$data/j$shape.jpg"
     [ "$shape" = stock ] && source="$stock"
-    [ -f "$data/e$shape.pdf" ] || "$bench" jpeg-pdf crates-jpeg-pdf "$source" "$data/e$shape.pdf"
+    gen "$data/e$shape.pdf" "$bench" jpeg-pdf crates-jpeg-pdf "$source" "$data/e$shape.pdf"
   done
 
   echo "== running" >&2

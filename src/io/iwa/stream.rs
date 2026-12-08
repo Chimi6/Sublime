@@ -16,7 +16,9 @@
 use std::fmt;
 
 use crate::io::protobuf::{Field, FieldReader, ProtobufError, Value, read_varint};
-use crate::io::snappy::{SnappyError, decompress_block};
+use crate::io::snappy::{
+    SnappyError, decompress_block, decompress_block_into, uncompressed_length,
+};
 
 /// Largest decompressed stream accepted, to bound memory on corrupt input
 /// (512 MiB: Snappy copies expand a chunk about twentyfold, and iWork
@@ -76,33 +78,75 @@ impl std::error::Error for IwaError {}
 
 /// Decompresses every chunk of an `.iwa` file into one protobuf stream.
 pub fn decompress_stream(iwa: &[u8]) -> Result<Vec<u8>, IwaError> {
-    let mut out = Vec::new();
+    // Allocated once and zeroed by the allocator, at the length the
+    // chunks declare (`declared_length`); a chunk past that grows it.
+    let mut out = vec![0u8; declared_length(iwa)];
+    let mut produced = 0usize;
     let mut offset = 0usize;
     while offset < iwa.len() {
-        let header = iwa.get(offset..offset + 4).ok_or(IwaError::Truncated {
-            offset,
-            what: "chunk header",
-        })?;
-        if header[0] != 0 {
-            return Err(IwaError::UnknownChunkType {
-                offset,
-                kind: header[0],
-            });
+        let block = chunk_at(iwa, offset)?;
+        let remaining_limit = STREAM_LIMIT.saturating_sub(produced);
+        let snappy = |error| IwaError::Snappy { offset, error };
+        let (declared, _) = uncompressed_length(block).map_err(snappy)?;
+        if declared > remaining_limit as u64 {
+            return Err(snappy(SnappyError::TooLarge { declared }));
         }
-        let length =
-            usize::from(header[1]) | (usize::from(header[2]) << 8) | (usize::from(header[3]) << 16);
-        let block = iwa
-            .get(offset + 4..offset + 4 + length)
-            .ok_or(IwaError::Truncated {
-                offset,
-                what: "chunk",
-            })?;
-        let remaining_limit = STREAM_LIMIT.saturating_sub(out.len());
-        decompress_block(block, &mut out, remaining_limit)
-            .map_err(|error| IwaError::Snappy { offset, error })?;
-        offset += 4 + length;
+        let end = produced + declared as usize;
+        if out.len() < end {
+            out.resize(end, 0);
+        }
+        decompress_block_into(block, &mut out[produced..end]).map_err(snappy)?;
+        produced = end;
+        offset += 4 + block.len();
     }
+    out.truncate(produced);
     Ok(out)
+}
+
+/// The Snappy block of the chunk at `offset`.
+fn chunk_at(iwa: &[u8], offset: usize) -> Result<&[u8], IwaError> {
+    let header = iwa.get(offset..offset + 4).ok_or(IwaError::Truncated {
+        offset,
+        what: "chunk header",
+    })?;
+    if header[0] != 0 {
+        return Err(IwaError::UnknownChunkType {
+            offset,
+            kind: header[0],
+        });
+    }
+    let length =
+        usize::from(header[1]) | (usize::from(header[2]) << 8) | (usize::from(header[3]) << 16);
+    iwa.get(offset + 4..offset + 4 + length)
+        .ok_or(IwaError::Truncated {
+            offset,
+            what: "chunk",
+        })
+}
+
+/// What the chunks of a stream declare they decompress to, added up as
+/// far as they can be believed: up to the first chunk that is malformed,
+/// that would pass the stream limit, or that declares more than Snappy
+/// can make of its bytes (a copy is at most 64 bytes from three), so a
+/// corrupt header cannot ask for memory the file does not account for.
+fn declared_length(iwa: &[u8]) -> usize {
+    let mut total = 0usize;
+    let mut offset = 0usize;
+    while offset < iwa.len() {
+        let Ok(block) = chunk_at(iwa, offset) else {
+            break;
+        };
+        let Ok((declared, _)) = uncompressed_length(block) else {
+            break;
+        };
+        let believable = (block.len() as u64).saturating_mul(32);
+        if declared > believable || declared > (STREAM_LIMIT - total) as u64 {
+            break;
+        }
+        total += declared as usize;
+        offset += 4 + block.len();
+    }
+    total
 }
 
 /// One message of an object: its type id and its bytes. The header's

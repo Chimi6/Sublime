@@ -10,13 +10,20 @@
 # shellcheck source=/dev/null
 source "bench/pairs/pages-json.sh"
 
+# A conversion here takes 15 to 40 ms on one thread, so each is timed 9
+# times (on the fastest core, the harness's default), into an output
+# named out-* so that each run writes a new file.
+
 run_pair() {
+  bench_runs=9
   pages_inputs
   echo "== running" >&2
   for name in styled prose; do
     local input="$data/$name.pages" bytes ours
     bytes="$(wc -c < "$input" | tr -d ' ')"
-    ours="$(time_cmd ours "$sublime" -q convert "$input" "$data/$name.docx" --to docx)"
+    ours="$(time_cmd ours "$sublime" -q convert "$input" "$data/out-$name.docx" --to docx)"
+    # The way back reads it under a name `time_cmd` does not remove.
+    mv "$data/out-$name.docx" "$data/$name.docx"
     local out_bytes seconds rss
     out_bytes="$(unzip -l "$data/$name.docx" | tail -1 | awk '{print $1}')"
     seconds="$(seconds_of "$ours")"; rss="$(rss_of "$ours")"
