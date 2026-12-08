@@ -46,6 +46,7 @@ section under a version heading.
 
 ### Fixed
 
+- Writing QOI no longer crashes on an image with transparency where one row ends in a run of equal pixels and the next row's pixels each bring a new alpha value: the row's buffer had no room for the byte that ends the run. An image one pixel wide needed only three such pixels.
 - A document no longer crashes on its way to Markdown, HTML, or plain text when a run of its text holds a non-breaking space, an ideographic space, or any other space wider than one byte, and a web or email address after it: the address was looked for a byte or two before where it starts. From Word, OpenDocument, RTF, EPUB, and Pages alike.
 
 ## [1.1.2] - 2026-12-07

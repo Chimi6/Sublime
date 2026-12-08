@@ -205,7 +205,8 @@ pub fn read_qoi(bytes: &[u8]) -> Result<Image, QoiError> {
 pub struct QoiRows<'a> {
     sink: &'a mut dyn Write,
     out: Vec<u8>,
-    /// One row's worst case (five bytes a pixel), zeroed once.
+    /// One row's worst case (five bytes a pixel, and the end of a run
+    /// the row before left open), zeroed once.
     scratch: Vec<u8>,
     color: ColorType,
     remaining: u64,
@@ -239,7 +240,7 @@ impl RowSink for QoiRows<'_> {
     fn start(&mut self, width: u32, height: u32, color: ColorType) -> io::Result<()> {
         self.color = color;
         self.remaining = u64::from(width) * u64::from(height);
-        self.scratch = vec![0; width as usize * 5];
+        self.scratch = vec![0; width as usize * 5 + 1];
         let channels = match color {
             ColorType::Rgba | ColorType::GrayAlpha => 4,
             ColorType::Rgb | ColorType::Gray => 3,
@@ -255,8 +256,9 @@ impl RowSink for QoiRows<'_> {
     fn row(&mut self, pixels: &[u8]) -> io::Result<()> {
         // The encoder state in locals for the row and the chunks written
         // into a scratch slice sized once for the worst case (five bytes
-        // a pixel): through `self` every pixel reloaded the state and each
-        // push checked capacity.
+        // a pixel, after one that ends a run carried in from the row
+        // before): through `self` every pixel reloaded the state and
+        // each push checked capacity.
         let mut encoder = Encoder {
             out: &mut self.scratch,
             at: 0,
@@ -393,6 +395,35 @@ pub fn write_qoi(image: &Image, sink: &mut dyn Write) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_carried_into_a_row_of_new_alphas_fits() {
+        // Each row ends in a run of the pixel before it, and the next
+        // row is all pixels of a new alpha: six bytes for its first.
+        for width in [1u32, 2, 5] {
+            let mut image = Image::new(width, 6, ColorType::Rgba);
+            let mut value = 0u8;
+            for (row, cells) in image
+                .pixels
+                .chunks_exact_mut(width as usize * 4)
+                .enumerate()
+            {
+                for cell in cells.chunks_exact_mut(4) {
+                    if row % 2 == 0 {
+                        value = value.wrapping_add(41);
+                    }
+                    cell.copy_from_slice(&[value, value / 2, 255 - value, value | 1]);
+                }
+            }
+            let mut bytes = Vec::new();
+            write_qoi(&image, &mut bytes).unwrap();
+            assert_eq!(
+                read_qoi(&bytes).unwrap().pixels,
+                image.pixels,
+                "width {width}"
+            );
+        }
+    }
 
     #[test]
     fn the_one_multiply_hash_is_the_spec_hash() {
