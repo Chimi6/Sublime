@@ -1777,10 +1777,7 @@ impl<'p> Reader<'p> {
         // text holds tables or breaks: a body of a hundred thousand
         // paragraphs is megabytes, and growing to it by doubling would
         // copy it twice over; a table cell is a storage of one paragraph.
-        let ends = bytes
-            .iter()
-            .filter(|byte| matches!(**byte, b'\n' | b'\r'))
-            .count();
+        let ends = scan::count_either(bytes, b'\n', b'\r');
         let mut blocks: Vec<Block> = Vec::with_capacity(ends + 1);
         if let Some(units) = block_units.as_deref_mut() {
             units.reserve_exact(ends + 1);

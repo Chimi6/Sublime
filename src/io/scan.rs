@@ -59,6 +59,21 @@ pub fn find_line_ending(bytes: &[u8]) -> Option<usize> {
     scan(bytes, |word| has_byte(word, b'\n') | has_byte(word, b'\r'))
 }
 
+/// How many bytes of `bytes` equal either needle. Counted in bytes over
+/// pieces short enough that a byte cannot overflow, which the compiler
+/// turns into vector compares.
+pub fn count_either(bytes: &[u8], first: u8, second: u8) -> usize {
+    let mut total = 0usize;
+    for piece in bytes.chunks(240) {
+        let mut count = 0u8;
+        for byte in piece {
+            count += u8::from(*byte == first) | u8::from(*byte == second);
+        }
+        total += usize::from(count);
+    }
+    total
+}
+
 /// Index of the first byte below 0x20 in `bytes`, and whether every byte
 /// before it (every byte, when there is none) is ASCII: where a paragraph
 /// ends or holds a tab, and whether its UTF-16 length is its byte length,
@@ -238,6 +253,19 @@ pub fn percent_decoded(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn either_needle_is_counted_at_every_length() {
+        let bytes: Vec<u8> = (0..1000u32).map(|index| (index * 7 % 16) as u8).collect();
+        for length in [0usize, 1, 15, 16, 239, 240, 241, 481, 1000] {
+            let slice = &bytes[..length];
+            let expected = slice
+                .iter()
+                .filter(|byte| matches!(**byte, 10 | 13))
+                .count();
+            assert_eq!(count_either(slice, 10, 13), expected, "{length}");
+        }
+    }
 
     #[test]
     fn controls_are_found_with_whether_the_text_before_is_ascii() {
