@@ -217,14 +217,13 @@ pub fn tables_to_json(
         output.write_all(only)?;
         return Ok(());
     }
-    let mut names: Vec<String> = Vec::new();
+    let mut names = crate::converter::PartNames::default();
     let mut writer = crate::io::json::JsonWriter::new(&mut *output);
     writer.begin_object()?;
     for (index, ((name, _), json)) in tables.iter().zip(&arrays).enumerate() {
         // Keys stay unique: a repeated name is numbered.
-        let key = crate::converter::part_file_stem(name, index, &names);
+        let key = names.stem(name, index);
         writer.key(&key)?;
-        names.push(key);
         let text = String::from_utf8_lossy(json);
         writer.raw(text.trim_end())?;
     }

@@ -7,6 +7,7 @@
 //! booleans. Everything else is an inline string, so no shared string
 //! table is held.
 
+use std::collections::HashSet;
 use std::io::{self, Write};
 
 use crate::io::deflate::Level;
@@ -24,6 +25,8 @@ pub struct XlsxWriter<W: Write> {
     reference: String,
     /// Every sheet's title, in order; the last is the one being written.
     sheets: Vec<String>,
+    /// The sheet titles taken (`unique_title`).
+    titles: HashSet<String>,
     /// Number formats typed cells named, in order: style `FIRST_CUSTOM_STYLE + i`.
     formats: Vec<String>,
     /// The sheet's merged ranges as (row, column, rows, columns) from 0.
@@ -84,6 +87,7 @@ impl<W: Write> XlsxWriter<W> {
             row: 0,
             reference: String::new(),
             sheets: Vec::new(),
+            titles: HashSet::new(),
             formats: Vec::new(),
             merges: Vec::new(),
         };
@@ -98,7 +102,7 @@ impl<W: Write> XlsxWriter<W> {
     }
 
     fn open_sheet(&mut self, name: &str) -> io::Result<()> {
-        let title = unique_title(&sheet_title(name), &self.sheets);
+        let title = unique_title(&sheet_title(name), &mut self.titles);
         self.sheets.push(title);
         let path = format!("xl/worksheets/sheet{}.xml", self.sheets.len());
         self.zip.begin_deflated(&path)?;
@@ -325,14 +329,12 @@ fn sheet_title(name: &str) -> String {
 }
 
 /// `title`, or `title (2)` and on when an earlier sheet has it (Excel
-/// compares sheet names without case), kept within 31 characters.
-fn unique_title(title: &str, taken: &[String]) -> String {
+/// compares sheet names without case), kept within 31 characters. `taken`
+/// holds each title in lower case.
+fn unique_title(title: &str, taken: &mut HashSet<String>) -> String {
     let mut candidate = title.to_string();
     let mut number = 2;
-    while taken
-        .iter()
-        .any(|taken| taken.to_lowercase() == candidate.to_lowercase())
-    {
+    while !taken.insert(candidate.to_lowercase()) {
         let suffix = format!(" ({number})");
         let room = 31usize.saturating_sub(suffix.chars().count());
         let base: String = title.chars().take(room).collect();
@@ -690,6 +692,58 @@ mod tests {
         push_column(&mut out, 26);
         push_column(&mut out, 701);
         assert_eq!(out, "AZAAZZ");
+    }
+
+    /// The titles as comparing each with every earlier one gives them.
+    fn compared_title(title: &str, taken: &[String]) -> String {
+        let mut candidate = title.to_string();
+        let mut number = 2;
+        while taken
+            .iter()
+            .any(|taken| taken.to_lowercase() == candidate.to_lowercase())
+        {
+            let suffix = format!(" ({number})");
+            let room = 31usize.saturating_sub(suffix.chars().count());
+            let base: String = title.chars().take(room).collect();
+            candidate = format!("{base}{suffix}");
+            number += 1;
+        }
+        candidate
+    }
+
+    #[test]
+    fn sheet_titles_looked_up_are_the_titles_compared() {
+        let long = "x".repeat(31);
+        let cut = format!("{} (2)", "x".repeat(27));
+        let wanted = [
+            "Data",
+            "data",
+            "DATA",
+            "Data (2)",
+            "data",
+            &long,
+            &long,
+            &cut,
+            &long,
+            "\u{130}x",
+            "i\u{307}x",
+            "\u{130}x",
+            "i\u{307}x",
+            "\u{212a}",
+            "k",
+            "K",
+            "\u{212a}",
+            "Data",
+        ];
+        let mut looked_up = HashSet::new();
+        let mut taken: Vec<String> = Vec::new();
+        for title in wanted {
+            let compared = compared_title(title, &taken);
+            assert_eq!(unique_title(title, &mut looked_up), compared);
+            taken.push(compared);
+        }
+        assert_eq!(taken[2], "DATA (3)");
+        assert_eq!(taken[4], "data (4)");
     }
 
     #[test]
