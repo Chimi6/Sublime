@@ -880,10 +880,14 @@ fn may_hold_address(text: &[u8]) -> bool {
 }
 
 fn next_bare_address(text: &str) -> Option<(&str, &str, &str)> {
+    let ends_word = |ch: char| ch.is_whitespace() || ch == '|' || ch == '(' || ch == '<';
     let mut position = 0usize;
-    for word in text.split(|ch: char| ch.is_whitespace() || ch == '|' || ch == '(' || ch == '<') {
+    // Each piece is a word and the character that ends it, which may be
+    // wider than a byte (a non-breaking or ideographic space).
+    for piece in text.split_inclusive(ends_word) {
+        let word = piece.strip_suffix(ends_word).unwrap_or(piece);
         let start = position;
-        position += word.len() + 1;
+        position += piece.len();
         let trimmed = word.trim_end_matches(['.', ',', ';', ':', ')', '>', '!', '?', '"', '\'']);
         if trimmed.is_empty() {
             continue;
@@ -1020,6 +1024,21 @@ mod tests {
                 }
                 assert_eq!(emitted, expected, "{default_paragraph:?} code {code}");
             }
+        }
+    }
+
+    #[test]
+    fn an_address_is_found_after_a_space_wider_than_a_byte() {
+        // A non-breaking space, an ideographic space, an em space.
+        for space in ['\u{a0}', '\u{3000}', '\u{2003}', ' '] {
+            let text = format!("see{space}www.example.com, or{space}me@example.com.");
+            let (before, address, after) = next_bare_address(&text).expect("an address");
+            assert_eq!(before, format!("see{space}"));
+            assert_eq!(address, "www.example.com");
+            let (before, address, after) = next_bare_address(after).expect("an address");
+            assert_eq!(before, format!(", or{space}"));
+            assert_eq!(address, "me@example.com");
+            assert_eq!(after, ".");
         }
     }
 
