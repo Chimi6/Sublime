@@ -11,6 +11,7 @@ use std::fmt;
 use super::schema::SCHEMA;
 use super::{message_schema, type_name};
 use crate::io::iwa::{IwaError, IwaObject, decompress_stream, parse_objects};
+use crate::io::protobuf::schema::Kind;
 use crate::io::protobuf::tree::{NONE, Node, Tree, TreeError, write_varint};
 use crate::io::snappy::compress_block;
 use crate::io::zip::{ZipArchive, ZipError, ZipWriter};
@@ -116,6 +117,11 @@ pub struct Package<'a> {
 pub enum Scope {
     /// Every object of every stream: the lossless form.
     Everything,
+    /// Everything, for the JSON form: a text storage's object attribute
+    /// tables (most of a text document's fields) stay as their encoded
+    /// bytes, which `json::write_json` writes as the messages they are
+    /// without a tree entry per field.
+    Json,
     /// The objects a document reader reaches from the document root, the
     /// package metadata, and the calculation engine, following object
     /// references but never through the hubs (the stylesheet, the theme,
@@ -293,6 +299,10 @@ impl<'a> Package<'a> {
                 parsed.push(None);
             }
         }
+        let deferred = match scope {
+            Scope::Json => attribute_table_fields(),
+            _ => Vec::new(),
+        };
         let mut entries = Vec::with_capacity(raw.len());
         for ((name, bytes, _), objects) in raw.iter().zip(parsed) {
             match objects {
@@ -302,7 +312,7 @@ impl<'a> Package<'a> {
                         bytes,
                         objects,
                         |_| true,
-                        &[],
+                        &deferred,
                     )?));
                 }
                 None => entries.push(Entry::File {
@@ -657,6 +667,21 @@ fn deferred_fields() -> Vec<(u16, u32)> {
     .collect()
 }
 
+/// The fields of `TSWP.StorageArchive` that are object attribute tables,
+/// which `Scope::Json` defers.
+fn attribute_table_fields() -> Vec<(u16, u32)> {
+    let storage = SCHEMA.message("TSWP.StorageArchive");
+    let table = SCHEMA.message("TSWP.ObjectAttributeTable");
+    let (Some(storage), Some(table)) = (storage, table) else {
+        return Vec::new();
+    };
+    storage
+        .fields()
+        .filter(|field| field.kind == Kind::Message(table.index()))
+        .map(|field| (storage.index(), field.number))
+        .collect()
+}
+
 /// Fields a reading scope leaves out of the deferred messages that hold
 /// them: a tile row's legacy (pre-BNC) copy of its cells, which Pages and
 /// Numbers keep beside the current one and no reader opens (half a row's
@@ -1008,7 +1033,12 @@ mod tests {
     fn stored_files_are_the_input_bytes_in_every_scope() {
         let bytes = fixture("images.pages");
         let input = bytes.as_ptr_range();
-        for scope in [Scope::Everything, Scope::Document, Scope::Workbook] {
+        for scope in [
+            Scope::Everything,
+            Scope::Json,
+            Scope::Document,
+            Scope::Workbook,
+        ] {
             let package = Package::read_scope(&bytes, scope).expect("package");
             let picture = package
                 .entries

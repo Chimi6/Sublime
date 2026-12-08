@@ -425,7 +425,10 @@ impl CanonicalEntries<'_> {
 /// `12 length 08 identifier`, either of which may be absent. `false` at
 /// the first byte that is anything else, with the entries before it
 /// already handed over.
-fn attribute_entries(bytes: &[u8], each: &mut dyn FnMut(Option<u64>, Option<u64>)) -> bool {
+pub(super) fn attribute_entries(
+    bytes: &[u8],
+    each: &mut dyn FnMut(Option<u64>, Option<u64>),
+) -> bool {
     let mut walk = || {
         let mut entries = CanonicalEntries { bytes, position: 0 };
         while entries.position < bytes.len() {

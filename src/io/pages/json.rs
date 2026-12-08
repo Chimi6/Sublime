@@ -22,10 +22,12 @@
 use std::borrow::Cow;
 use std::io::{self, Read, Write};
 
+use super::document::attribute_entries;
 use super::package::{Entry, Object, ObjectMessage, Package, Stream};
 use super::schema::SCHEMA;
 use super::{message_schema, type_name};
 use crate::io::base64;
+use crate::io::json::writer::push_decimal;
 use crate::io::json::{JsonError, JsonTokenizer, JsonWriter, Token};
 use crate::io::protobuf::schema::{Field, Kind, MessageRef};
 use crate::io::protobuf::tree::{Chain, NONE, Node, Tree, TreeError};
@@ -110,14 +112,15 @@ fn write_fields<W: Write>(json: &mut JsonWriter<W>, tree: &Tree, first: u32) -> 
         let mut run_length = 1usize;
         while run_end != NONE {
             let candidate = &tree.entries[run_end as usize];
-            if candidate.number != entry.number || tree.field(candidate) != field {
+            if candidate.number != entry.number || !candidate.same_field(entry) {
                 break;
             }
             run_end = candidate.next;
             run_length += 1;
         }
         match field {
-            Some(field) => json.key(field.name)?,
+            // A schema name is an identifier: nothing in it to escape.
+            Some(field) => json.plain_key(field.name)?,
             None => json.key(&format!("#{}", entry.number))?,
         }
         let repeated = field.is_some_and(|field| field.repeated) || run_length > 1;
@@ -145,11 +148,13 @@ fn write_node<W: Write>(
     field: Option<Field>,
 ) -> io::Result<()> {
     match node {
-        Node::Int(value) => json.raw(&value.to_string()),
-        Node::Uint(value) => json.raw(&value.to_string()),
+        Node::Int(value) => match u64::try_from(value) {
+            Ok(value) => json.unsigned(value),
+            Err(_) => json.raw(&value.to_string()),
+        },
+        Node::Uint(value) | Node::Fixed64(value) | Node::Reference(value) => json.unsigned(value),
         Node::Bool(value) => json.raw(if value { "true" } else { "false" }),
-        Node::Fixed32(value) => json.raw(&value.to_string()),
-        Node::Fixed64(value) => json.raw(&value.to_string()),
+        Node::Fixed32(value) => json.unsigned(u64::from(value)),
         Node::Float(value) => {
             if value.is_finite() {
                 json.raw(&value.to_string())
@@ -166,13 +171,12 @@ fn write_node<W: Write>(
         }
         Node::Str(span) => json.string(tree.str(span)),
         Node::Bytes(span) => json.base64_string(tree.bytes(span)),
-        Node::Reference(identifier) => json.raw(&identifier.to_string()),
         Node::Message(first) => {
             json.begin_object()?;
             if let Some(Kind::Message(index)) = field.map(|field| field.kind)
                 && let Some(nested) = SCHEMA.message_at(index)
             {
-                json.key("@type")?;
+                json.plain_key("@type")?;
                 json.string(nested.name())?;
             }
             write_fields(json, tree, first)?;
@@ -187,15 +191,81 @@ fn write_node<W: Write>(
             json.base64_string(tree.bytes(span))?;
             json.end_object()
         }
-        // Only a document-scope package holds deferred fields; the JSON
-        // form decodes everything, so this is the raw form for completeness.
+        // A message a reading scope left as its bytes (`Scope::Json`: a
+        // text storage's attribute tables), written as the message it is.
         Node::Deferred(span) => {
-            json.begin_object()?;
-            json.key("deferred")?;
-            json.base64_string(tree.bytes(span))?;
-            json.end_object()
+            let bytes = tree.bytes(span);
+            let nested = match field.map(|field| field.kind) {
+                Some(Kind::Message(index)) => SCHEMA.message_at(index),
+                _ => None,
+            };
+            if let Some(table) = nested
+                && write_attribute_table(json, bytes, table)?
+            {
+                return Ok(());
+            }
+            // Anything else goes the way the tree would have taken it: its
+            // entries, or its bytes when it does not decode.
+            let mut scratch = Tree::new(&SCHEMA);
+            match scratch.decode(bytes, nested) {
+                Ok(first) => write_node(json, &scratch, Node::Message(first), field),
+                Err(_) => write_node(json, tree, Node::RawBytes(span), field),
+            }
         }
     }
+}
+
+/// The message `write_attribute_table` writes, and the text of one of its
+/// entries up to each value, as `write_node` writes the decoded message.
+/// The names are the schema's, which hold nothing to escape; a test holds
+/// the two writers to the same bytes.
+const ATTRIBUTE_TABLE: &str = "TSWP.ObjectAttributeTable";
+const ATTRIBUTE_HEAD: &[u8] = b"{\"@type\":\"TSWP.ObjectAttributeTable.ObjectAttribute\"";
+const ATTRIBUTE_INDEX: &[u8] = b",\"character_index\":";
+const ATTRIBUTE_OBJECT: &[u8] = b",\"object\":";
+
+/// Writes a `TSWP.ObjectAttributeTable` from its encoded bytes: `entries`
+/// of a `character_index` and an `object` reference. Most of a text
+/// document is these entries, and a tree holds each as three. `false`,
+/// with nothing written, when `table` is not that message or the bytes are
+/// not the canonical encoding of one (`attribute_entries`).
+fn write_attribute_table<W: Write>(
+    json: &mut JsonWriter<W>,
+    bytes: &[u8],
+    table: MessageRef,
+) -> io::Result<bool> {
+    if table.name() != ATTRIBUTE_TABLE || !attribute_entries(bytes, &mut |_, _| {}) {
+        return Ok(false);
+    }
+    json.begin_object()?;
+    json.plain_key("@type")?;
+    json.string(ATTRIBUTE_TABLE)?;
+    if !bytes.is_empty() {
+        json.plain_key("entries")?;
+        json.begin_array()?;
+        let mut result = Ok(());
+        attribute_entries(bytes, &mut |index, object| {
+            if result.is_err() {
+                return;
+            }
+            result = json.raw_with(|buffer| {
+                buffer.extend_from_slice(ATTRIBUTE_HEAD);
+                if let Some(index) = index {
+                    buffer.extend_from_slice(ATTRIBUTE_INDEX);
+                    push_decimal(buffer, index);
+                }
+                if let Some(object) = object {
+                    buffer.extend_from_slice(ATTRIBUTE_OBJECT);
+                    push_decimal(buffer, object);
+                }
+                buffer.push(b'}');
+            });
+        });
+        result?;
+        json.end_array()?;
+    }
+    json.end_object()?;
+    Ok(true)
 }
 
 fn wrapped<W: Write>(json: &mut JsonWriter<W>, key: &str, raw: &str) -> io::Result<()> {
@@ -662,4 +732,91 @@ pub fn read_json<R: Read>(source: R) -> Result<Package<'static>, ReadError> {
         tokens: JsonTokenizer::new(source),
     };
     reader.package()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::protobuf::tree::write_varint;
+
+    /// What is written for a text storage whose paragraph style table is
+    /// `table`: with the table left as its bytes, as `Scope::Json` reads
+    /// it, or decoded into the tree.
+    fn storage_json(table: &[u8], deferred: bool) -> String {
+        let storage = SCHEMA.message("TSWP.StorageArchive").expect("storage");
+        let (_, field) = storage.slot_named("table_para_style").expect("field");
+        let mut bytes = Vec::new();
+        write_varint(&mut bytes, u64::from(field.number) << 3 | 2);
+        write_varint(&mut bytes, table.len() as u64);
+        bytes.extend_from_slice(table);
+        let mut tree = Tree::new(&SCHEMA);
+        if deferred {
+            tree.deferred = vec![(storage.index(), field.number)];
+        }
+        let first = tree.decode(&bytes, Some(storage)).expect("storage");
+        let mut json = JsonWriter::new(Vec::new());
+        json.begin_object().unwrap();
+        write_fields(&mut json, &tree, first).unwrap();
+        json.end_object().unwrap();
+        String::from_utf8(json.into_inner().unwrap()).unwrap()
+    }
+
+    fn written_directly(table: &[u8]) -> bool {
+        let schema = SCHEMA.message(ATTRIBUTE_TABLE).expect("table");
+        let mut json = JsonWriter::new(Vec::new());
+        write_attribute_table(&mut json, table, schema).unwrap()
+    }
+
+    #[test]
+    fn an_attribute_table_is_written_the_same_from_its_bytes() {
+        let canonical: [&[u8]; 6] = [
+            b"",
+            b"\x0A\x06\x08\x00\x12\x02\x08\x07",
+            b"\x0A\x02\x08\x05\x0A\x04\x12\x02\x08\x09\x0A\x00",
+            b"\x0A\x09\x08\xAC\x02\x12\x04\x08\xE1\xFA\x66",
+            // The widest varints: an index past 32 bits, an identifier of
+            // 64, and a zero written in two bytes.
+            b"\x0A\x14\x08\xFF\xFF\xFF\xFF\xFF\x01\x12\x0B\x08\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x01\x0A\x03\x08\x80\x00",
+            b"\x0A\x06\x08\x01\x12\x02\x08\x00\x0A\x06\x08\x02\x12\x02\x08\x03",
+        ];
+        for table in canonical {
+            assert!(written_directly(table), "{table:?}");
+            let written = storage_json(table, true);
+            assert_eq!(written, storage_json(table, false), "{table:?}");
+            assert_eq!(written.contains("ObjectAttribute\""), !table.is_empty());
+        }
+        let other: [&[u8]; 8] = [
+            // An empty reference, the reference first, an index twice, a
+            // field nothing knows, a reference holding more than its
+            // identifier, a field after the entries.
+            b"\x0A\x04\x08\x01\x12\x00",
+            b"\x0A\x06\x12\x02\x08\x07\x08\x01",
+            b"\x0A\x04\x08\x01\x08\x02",
+            b"\x0A\x04\x08\x01\x18\x05",
+            b"\x0A\x08\x08\x01\x12\x04\x08\x07\x10\x01",
+            b"\x0A\x02\x08\x05\x10\x01",
+            // An entry longer than the table, and bytes that are no fields.
+            b"\x0A\x02\x08\x05\x0A\x09\x08\x01",
+            b"\xFF\xFF",
+        ];
+        for table in other {
+            assert!(!written_directly(table), "{table:?}");
+            assert_eq!(
+                storage_json(table, true),
+                storage_json(table, false),
+                "{table:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_object_attribute_tables_of_a_storage_are_what_json_scope_defers() {
+        let storage = SCHEMA.message("TSWP.StorageArchive").expect("storage");
+        let table = SCHEMA.message(ATTRIBUTE_TABLE).expect("table");
+        let tables = storage
+            .fields()
+            .filter(|field| field.kind == Kind::Message(table.index()))
+            .count();
+        assert!(tables >= 8, "{tables}");
+    }
 }

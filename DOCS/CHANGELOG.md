@@ -10,6 +10,7 @@ section under a version heading.
 
 - Documents reach Markdown, HTML, and plain text with less work, from Word, OpenDocument, RTF, EPUB, and Pages alike: whether a run is hidden text is read from the style chains already resolved (it was two walks and two allocations a run), and a run is searched for bare web and email addresses only when it holds an `@`, a `://`, or a `www.`. Pages -> text takes 15% fewer instructions on the benchmark's styled shape and 28% fewer on prose; the output is unchanged.
 - Pages documents read in about half the work: an attribute table's entries are read in a straight line where three nested field readers ran for each, a paragraph is scanned once for its end, its tabs, and its length in UTF-16 units, and a document whose streams decompress to under 16 MB is decompressed once, not twice. With the line above, Pages -> text, Markdown, and HTML take 44 to 46% fewer instructions on the benchmark's styled shape and 55 to 59% fewer on prose, at 40 and 26 MB peak where they took 48 and 31; the output is the same byte for byte on every fixture.
+- Pages -> `pages-json` takes 56% fewer instructions on the benchmark's styled shape and 43% fewer on prose, at 26 and 22 MB peak where it took 47 and 28: a text storage's attribute tables, most of a text document's fields, are written from their encoded bytes without a tree entry for each field, numbers are written without a string of their own, and schema names without a scan for escapes. The JSON is the same byte for byte.
 
 ## [1.1.2] - 2026-12-07
 
