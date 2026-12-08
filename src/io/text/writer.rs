@@ -3,6 +3,7 @@
 //! as `text (url)`, tables as aligned columns, footnotes numbered and
 //! listed at the end.
 
+use std::collections::HashMap;
 use std::io;
 
 use crate::io::markdown::{Event, EventSink, Tag, TagEnd};
@@ -38,7 +39,6 @@ struct Table {
 }
 
 struct Footnote {
-    label: String,
     number: usize,
     body: Option<String>,
 }
@@ -56,6 +56,10 @@ pub struct TextWriter<'o> {
     table: Option<Table>,
     in_html_block: bool,
     footnotes: Vec<Footnote>,
+    /// Where each label is in `footnotes`.
+    footnote_indexes: HashMap<String, usize>,
+    /// Footnotes numbered so far.
+    numbered: usize,
     /// While rendering a footnote definition: its label and the main
     /// output swapped out so the body lands in its own buffer.
     capture: Option<(String, String)>,
@@ -86,6 +90,8 @@ impl<'o> TextWriter<'o> {
             table: None,
             in_html_block: false,
             footnotes: Vec::new(),
+            footnote_indexes: HashMap::new(),
+            numbered: 0,
             capture: None,
         }
     }
@@ -397,23 +403,25 @@ impl<'o> TextWriter<'o> {
 
     // ----- footnotes -----
 
+    /// Where `label`'s footnote is, added unnumbered when it is new.
+    fn footnote_index(&mut self, label: &str) -> usize {
+        if let Some(index) = self.footnote_indexes.get(label) {
+            return *index;
+        }
+        let index = self.footnotes.len();
+        self.footnotes.push(Footnote {
+            number: 0,
+            body: None,
+        });
+        self.footnote_indexes.insert(label.to_string(), index);
+        index
+    }
+
     fn footnote_number(&mut self, label: &str) -> usize {
-        let existing = self.footnotes.iter().position(|note| note.label == label);
-        let index = match existing {
-            Some(index) => index,
-            None => {
-                let number = self.footnotes.iter().filter(|note| note.number > 0).count() + 1;
-                self.footnotes.push(Footnote {
-                    label: label.to_string(),
-                    number,
-                    body: None,
-                });
-                self.footnotes.len() - 1
-            }
-        };
+        let index = self.footnote_index(label);
         if self.footnotes[index].number == 0 {
-            let number = self.footnotes.iter().filter(|note| note.number > 0).count() + 1;
-            self.footnotes[index].number = number;
+            self.numbered += 1;
+            self.footnotes[index].number = self.numbered;
         }
         self.footnotes[index].number
     }
@@ -425,14 +433,8 @@ impl<'o> TextWriter<'o> {
         };
         let body = std::mem::replace(&mut self.out, main_output);
         self.at_line_start = self.out.is_empty() || self.out.ends_with('\n');
-        match self.footnotes.iter_mut().find(|note| note.label == label) {
-            Some(note) => note.body = Some(body),
-            None => self.footnotes.push(Footnote {
-                label,
-                number: 0,
-                body: Some(body),
-            }),
-        }
+        let index = self.footnote_index(&label);
+        self.footnotes[index].body = Some(body);
     }
 
     /// Referenced footnotes, in number order, each as `[n] body`.

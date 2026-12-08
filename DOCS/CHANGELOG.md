@@ -9,6 +9,7 @@ section under a version heading.
 ### Changed
 
 - Markdown takes about 40% less memory to read: a 74 MB document of headings, lists, code, and tables converts to HTML at a 193 MB peak, from 316 MB. A block is 36 bytes instead of 56 and a line 12 instead of 24, a table's rows are split into cells as they are written instead of being held, and a line of paragraph text is no longer tried as every kind of block. The output is unchanged.
+- A Markdown document with thousands of footnotes converts to HTML and to text in time proportional to their number; each reference used to search every footnote before it (5,000 footnotes were 9% of a conversion).
 
 ## [1.1.2] - 2026-12-07
 
