@@ -8,6 +8,8 @@ section under a version heading.
 
 ### Changed
 
+- PNG output is written faster on a machine with several cores, to the same bytes: each 256 KiB part's rows are now filtered and checksummed on the thread that compresses the part, where one thread did both for every part, and choosing a row's filter takes a quarter of the instructions. A flat 4000 by 4000 image goes from PPM to PNG in 15 ms where it took 24 and from QOI in 18 where it took 26; a photograph from PPM in 47 where it took 59. PDF images share the path.
+
 - TGA is read and written two to three times faster, to the same bytes: a 24-bit or 32-bit pixel is reordered, compared, and repeated in registers, where a pixel width known only once the file was open made each a call. A flat 4000 by 4000 image goes from TGA to PNG in 34 ms where it took 88 and from PNG to TGA in 27 where it took 72; a photograph in 85 and 89 where it took 140 and 130.
 
 - The WebAssembly module's size budget is 3,180,000 bytes (from 3,140,000) for the December performance work: Pages, PNG and inflate, WebP, PDF, and Excel together add about 31 KB to the module (1.1.2: 3,117,164), while the native binary shrinks.

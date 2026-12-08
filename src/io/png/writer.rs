@@ -10,7 +10,7 @@ use crate::image::{ColorType, Image};
 use crate::io::deflate::Level;
 use crate::io::deflate::compress::deflate_part;
 use crate::io::png::RowSink;
-use crate::io::png::adler32_update;
+use crate::io::png::{adler32_combine, adler32_update};
 use crate::io::zip::crc32::crc32_update;
 
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
@@ -54,14 +54,25 @@ fn parts_at_once() -> usize {
 /// a PNG's IDAT chunks hold and a PDF image's `/FlateDecode` stream with
 /// PNG predictors holds. A part shares nothing with the others (deflate
 /// starts each afresh and ends it on a byte), so several are gathered
-/// and deflated on a thread each, to the bytes one at a time gives; they
-/// are handed back in order as they are made.
+/// and each is filtered, summed, and deflated on a thread of its own, to
+/// the bytes one at a time gives; they are handed back in order as they
+/// are made. A row arrives as a copy into its part; everything else
+/// about it happens on the part's thread.
 pub(crate) struct FilteredZlib {
+    stride: usize,
     unit: usize,
-    /// The filtered parts waiting, the last of them the one rows go
-    /// into, and what each deflates to.
+    /// The parts waiting, the last of them the one rows go into: each
+    /// row with a byte before it for its filter, unfiltered until the
+    /// part is deflated. And what each deflates to.
     filtered: Vec<Vec<u8>>,
     deflated: Vec<Vec<u8>>,
+    /// What a part needs from the rows before it: the row above its
+    /// first, how many rows came before, and the filter the last trial
+    /// before it chose. One more than the parts, for the part to come.
+    above: Vec<Vec<u8>>,
+    starts: Vec<(u64, u8)>,
+    /// A part's working rows while it is filtered, and its checksum.
+    scratch: Vec<Scratch>,
     /// The part rows go into, and how many deflate together.
     filling: usize,
     at_once: usize,
@@ -69,35 +80,44 @@ pub(crate) struct FilteredZlib {
     made: usize,
     /// A batch as one run of bytes, for a caller that wants no parts.
     joined: Vec<u8>,
-    scratch: Vec<u8>,
-    previous: Vec<u8>,
+    /// A trial's residuals, for the one trial a part's end runs here.
+    trial: Vec<u8>,
     adler: u32,
     first_part: bool,
-    rows_seen: u32,
-    last_filter: u8,
     /// Rows between filter trials, and the deflate level (`--effort`).
-    trial_every: u32,
+    trial_every: u64,
     level: Level,
+}
+
+/// What a part's thread works in: a copy of the row being filtered (it
+/// is filtered where it lies), a trial's residuals, and the checksum of
+/// the part once filtered.
+#[derive(Default)]
+struct Scratch {
+    row: Vec<u8>,
+    trial: Vec<u8>,
+    adler: u32,
 }
 
 impl FilteredZlib {
     /// For rows of `stride` bytes, `unit` bytes a pixel.
     pub(crate) fn new(stride: usize, unit: usize) -> FilteredZlib {
         FilteredZlib {
+            stride,
             unit,
             filtered: vec![Vec::with_capacity(PART_SIZE + stride + 1)],
             deflated: vec![Vec::new()],
+            // The row above the first is zeros, as the filters define it.
+            above: vec![vec![0; stride]],
+            starts: vec![(0, 1)],
+            scratch: vec![Scratch::default()],
             filling: 0,
             at_once: parts_at_once(),
             made: 0,
             joined: Vec::new(),
-            scratch: vec![0; stride],
-            // The row above the first is zeros, as the filters define it.
-            previous: vec![0; stride],
+            trial: vec![0; stride],
             adler: 1,
             first_part: true,
-            rows_seen: 0,
-            last_filter: 1,
             trial_every: 4,
             level: Level::Default,
         }
@@ -115,27 +135,13 @@ impl FilteredZlib {
         self
     }
 
-    /// Filters a row into the pending part.
+    /// Adds a row to the pending part, a byte ahead of it for its
+    /// filter.
     #[inline]
     pub(crate) fn row(&mut self, pixels: &[u8]) {
-        // The filter is chosen by trial every few rows (four at balanced
-        // effort) and kept for the rows between: image statistics change
-        // slowly down the rows, and the trials cost four passes a row.
-        let keep = if self.rows_seen % self.trial_every == 0 {
-            None
-        } else {
-            Some(self.last_filter)
-        };
-        self.rows_seen += 1;
-        self.last_filter = filter_row(
-            keep,
-            pixels,
-            &self.previous,
-            self.unit,
-            &mut self.scratch,
-            &mut self.filtered[self.filling],
-        );
-        self.previous.copy_from_slice(pixels);
+        let part = &mut self.filtered[self.filling];
+        part.push(0);
+        part.extend_from_slice(pixels);
     }
 
     /// Compressed bytes when enough rows are pending (call `finish`
@@ -161,6 +167,7 @@ impl FilteredZlib {
         if self.filtered[self.filling].len() < PART_SIZE {
             return false;
         }
+        self.hand_on();
         if self.filling + 1 < self.at_once {
             // Room for another part before the batch is deflated.
             self.filling += 1;
@@ -168,11 +175,47 @@ impl FilteredZlib {
                 let capacity = self.filtered[0].capacity();
                 self.filtered.push(Vec::with_capacity(capacity));
                 self.deflated.push(Vec::new());
+                self.scratch.push(Scratch::default());
             }
             return false;
         }
         self.deflate_parts(false);
         true
+    }
+
+    /// Leaves the part after the one just filled what it needs from the
+    /// rows so far: the last row as the row above its first, the rows
+    /// seen, and the filter its first rows keep. That filter is the
+    /// choice of the last trial in the part just filled, so that one
+    /// trial runs here (and again with the part's others, on its
+    /// thread): no part waits for the one before it.
+    fn hand_on(&mut self) {
+        let row_length = self.stride + 1;
+        let part = &self.filtered[self.filling];
+        let rows = part.len() / row_length;
+        let (first_row, mut filter) = self.starts[self.filling];
+        let next = self.filling + 1;
+        if self.above.len() == next {
+            self.above.push(vec![0; self.stride]);
+            self.starts.push((0, 1));
+        }
+        let Some(last) = rows.checked_sub(1) else {
+            self.starts[next] = (first_row, filter);
+            return;
+        };
+        let last_seen = first_row + last as u64;
+        let trial_seen = last_seen - last_seen % self.trial_every;
+        if trial_seen >= first_row {
+            let index = (trial_seen - first_row) as usize;
+            let row = &part[index * row_length + 1..(index + 1) * row_length];
+            let above = match index.checked_sub(1) {
+                Some(before) => &part[before * row_length + 1..index * row_length],
+                None => &self.above[self.filling],
+            };
+            (_, filter) = try_filters(row, above, self.unit, &mut self.trial, None);
+        }
+        self.above[next].copy_from_slice(&part[last * row_length + 1..(last + 1) * row_length]);
+        self.starts[next] = (first_row + rows as u64, filter);
     }
 
     /// Deflates what is pending as the stream's end: `parts` gives it.
@@ -193,52 +236,109 @@ impl FilteredZlib {
         &self.joined
     }
 
-    /// Deflates the pending parts, the first here and each other on a
-    /// thread of its own; the checksum runs over them here meanwhile.
+    /// Filters and deflates the pending parts, the first here and each
+    /// other on a thread of its own. Each part's checksum is taken where
+    /// it is filtered, and the stream's is joined from them.
     #[inline(never)]
     fn deflate_parts(&mut self, is_final: bool) {
         let count = self.filling + 1;
         let level = self.level;
         let first_part = self.first_part;
-        let filtered = &self.filtered[..count];
-        let mut adler = self.adler;
-        let deflate = move |index: usize, input: &[u8], out: &mut Vec<u8>| {
-            out.clear();
+        let shape = (self.stride, self.unit, self.trial_every);
+        let work = move |index: usize, job: PartJob<'_>| {
+            filter_part(job.part, job.above, job.start, shape, job.scratch);
+            job.scratch.adler = adler32_update(1, job.part);
+            job.out.clear();
             if first_part && index == 0 {
-                out.extend_from_slice(&[0x78, 0x9c]);
+                job.out.extend_from_slice(&[0x78, 0x9c]);
             }
-            deflate_part(input, out, level, is_final && index + 1 == count);
+            deflate_part(job.part, job.out, level, is_final && index + 1 == count);
         };
-        let mut jobs = filtered.iter().zip(self.deflated.iter_mut()).enumerate();
+        let mut jobs = self.filtered[..count]
+            .iter_mut()
+            .zip(self.deflated.iter_mut())
+            .zip(self.above.iter_mut())
+            .zip(self.starts.iter())
+            .zip(self.scratch.iter_mut())
+            .map(|((((part, out), above), start), scratch)| PartJob {
+                part,
+                out,
+                above,
+                start: *start,
+                scratch,
+            })
+            .enumerate();
         let own = jobs.next();
-        let own_work = || {
-            for input in filtered {
-                adler = adler32_update(adler, input);
-            }
-            if let Some((index, (input, out))) = own {
-                deflate(index, input, out);
-            }
-        };
         if count == 1 {
-            own_work();
+            if let Some((index, job)) = own {
+                work(index, job);
+            }
         } else {
             std::thread::scope(|scope| {
-                for (index, (input, out)) in jobs {
-                    scope.spawn(move || deflate(index, input, out));
+                for (index, job) in jobs {
+                    scope.spawn(move || work(index, job));
                 }
-                own_work();
+                if let Some((index, job)) = own {
+                    work(index, job);
+                }
             });
         }
-        self.adler = adler;
-        if is_final {
-            self.deflated[count - 1].extend_from_slice(&adler.to_be_bytes());
-        }
-        for part in &mut self.filtered[..count] {
+        for (part, scratch) in self.filtered[..count].iter_mut().zip(&self.scratch) {
+            self.adler = adler32_combine(self.adler, scratch.adler, part.len());
             part.clear();
+        }
+        if is_final {
+            let adler = self.adler;
+            self.deflated[count - 1].extend_from_slice(&adler.to_be_bytes());
+        } else {
+            // What the last part handed on is the next batch's start.
+            self.above.swap(0, count);
+            self.starts[0] = self.starts[count];
         }
         self.first_part = false;
         self.filling = 0;
         self.made = count;
+    }
+}
+
+/// One part's work: its rows (filtered where they lie), where it
+/// deflates to, the row above its first (used up as the rows go), the
+/// rows before it with the filter they left, and its working rows.
+struct PartJob<'a> {
+    part: &'a mut Vec<u8>,
+    out: &'a mut Vec<u8>,
+    above: &'a mut Vec<u8>,
+    start: (u64, u8),
+    scratch: &'a mut Scratch,
+}
+
+/// Filters a part's rows where they lie, each under the filter a trial
+/// chooses every `trial_every` rows and the rows between keep: image
+/// statistics change slowly down the rows, and the trials cost four
+/// passes a row.
+fn filter_part(
+    part: &mut [u8],
+    above: &mut Vec<u8>,
+    (first_row, mut filter): (u64, u8),
+    (stride, unit, trial_every): (usize, usize, u64),
+    scratch: &mut Scratch,
+) {
+    scratch.row.resize(stride, 0);
+    scratch.trial.resize(stride, 0);
+    for (seen, slot) in (first_row..).zip(part.chunks_exact_mut(stride + 1)) {
+        let (kind, residuals) = slot.split_at_mut(1);
+        scratch.row.copy_from_slice(residuals);
+        let row = &scratch.row;
+        if seen % trial_every == 0 {
+            (kind[0], filter) = try_filters(row, above, unit, &mut scratch.trial, Some(residuals));
+        } else {
+            kind[0] = filter;
+            if filter != 0 {
+                apply_filter(filter, row, above, unit, residuals);
+            }
+        }
+        // This row is the next one's row above.
+        std::mem::swap(above, &mut scratch.row);
     }
 }
 
@@ -357,35 +457,23 @@ impl RowSink for PngRows<'_> {
     }
 }
 
-/// Appends the row under the filter with the smallest sum of absolute
-/// residuals, filter byte first, or under `keep` with no trial. Each
-/// filter is its own tight loop; a trial writes the residuals to
-/// `scratch` and sums them, and the best row is kept.
-fn filter_row(
-    keep: Option<u8>,
+/// The filter with the smallest sum of absolute residuals for `row`,
+/// by trial. Each filter is its own tight loop; a trial writes the
+/// residuals to `scratch` and sums them, and the best so far is copied
+/// to `keep`. Returns the filter `keep` was left under and the filter
+/// the rows after this one keep. They differ when no filter at all
+/// scores best: the row itself stays under the best of the four (it
+/// always has), and only the rows after it go unfiltered.
+fn try_filters(
     row: &[u8],
     above: &[u8],
     unit: usize,
     scratch: &mut [u8],
-    out: &mut Vec<u8>,
-) -> u8 {
-    let start = out.len();
-    if let Some(filter) = keep {
-        // No trial: the filter chosen on a recent row, written straight
-        // into the part, unsummed.
-        out.push(filter);
-        if filter == 0 {
-            out.extend_from_slice(row);
-        } else {
-            out.resize(start + 1 + row.len(), 0);
-            apply_filter(filter, row, above, unit, &mut out[start + 1..]);
-        }
-        return filter;
-    }
+    mut keep: Option<&mut [u8]>,
+) -> (u8, u8) {
     let mut best_filter = 0u8;
+    let mut stored_filter = 0u8;
     let mut best_sum = u64::MAX;
-    out.push(0);
-    out.extend_from_slice(row);
     // Sub first: it wins most rows, and a low early bar lets the other
     // trials stop after a few hundred bytes. None goes last for the same
     // reason (it rarely wins and its sum is the largest). Scoring all
@@ -404,8 +492,10 @@ fn filter_row(
             best_sum = sum;
             best_filter = filter;
             if filter > 0 {
-                out[start] = filter;
-                out[start + 1..].copy_from_slice(scratch);
+                stored_filter = filter;
+                if let Some(keep) = keep.as_deref_mut() {
+                    keep.copy_from_slice(scratch);
+                }
             }
             // A filter whose residuals average under a sixteenth leaves
             // nothing worth another pass (a flat area or a repeated row);
@@ -415,7 +505,7 @@ fn filter_row(
             }
         }
     }
-    best_filter
+    (stored_filter, best_filter)
 }
 
 /// Writes `row` under `filter` (1 to 4) into `out`. One copy of the
@@ -432,14 +522,18 @@ fn apply_filter(filter: u8, row: &[u8], above: &[u8], unit: usize, out: &mut [u8
 
 /// The sum of the residuals' magnitudes (as signed bytes), the standard
 /// guide to which filter compresses best; `u64::MAX` as soon as the
-/// running sum passes `limit`.
+/// running sum passes `limit`. A byte's magnitude is the smaller of it
+/// and its negation, at most 128, so 256 of them sum in sixteen bits:
+/// eight lanes of a vector register, where a sum kept in 64 bits took
+/// two (four instructions a byte against one).
 fn residual_cost(residuals: &[u8], limit: u64) -> u64 {
     let mut sum = 0u64;
-    for piece in residuals.chunks(1024) {
-        sum += piece
+    for piece in residuals.chunks(256) {
+        let magnitudes = piece
             .iter()
-            .map(|byte| u64::from((*byte as i8).unsigned_abs()))
-            .sum::<u64>();
+            .map(|byte| u16::from((*byte).min(byte.wrapping_neg())))
+            .sum::<u16>();
+        sum += u64::from(magnitudes);
         if sum > limit {
             return u64::MAX;
         }
