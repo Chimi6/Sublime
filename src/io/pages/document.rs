@@ -14,8 +14,9 @@ use crate::document::{
     ParagraphStyle, Placement, Row, Run, RunProperties, Section, SectionStart, StyleId, Table,
 };
 use crate::document::{FloatingContent, FloatingObject, Id, Revision, RevisionKind};
-use crate::io::protobuf::reader::{FieldReader, Value};
+use crate::io::protobuf::reader::{FieldReader, Value, read_varint};
 use crate::io::protobuf::tree::{Node, Tree};
+use crate::io::scan;
 
 /// The most cells a document table builds (each is a full cell) and a
 /// sheet emits: the declared row and column counts are each capped, but
@@ -330,6 +331,18 @@ fn attribute_table(view: &View<'_>, name: &str) -> Vec<Span> {
 #[inline(never)]
 fn parse_attribute_table(bytes: &[u8]) -> Vec<Span> {
     let mut spans = Vec::with_capacity(bytes.len() / 8);
+    let canonical = attribute_entries(bytes, &mut |index, object| {
+        spans.push(Span {
+            start: index.unwrap_or(0) as usize as u32,
+            object: object.and_then(std::num::NonZeroU64::new),
+        });
+    });
+    if canonical {
+        return spans;
+    }
+    // Any other encoding is read by the general field reader, from the
+    // start of the table.
+    spans.clear();
     for field in FieldReader::new(bytes).flatten() {
         let Value::Bytes(entry) = field.value else {
             continue;
@@ -359,6 +372,81 @@ fn parse_attribute_table(bytes: &[u8]) -> Vec<Span> {
         });
     }
     spans
+}
+
+/// A cursor over an attribute table's bytes in the encoding every writer
+/// produces: the fields of an entry in schema order, each once, read in a
+/// straight line. A `None` from it is any other encoding.
+struct CanonicalEntries<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl CanonicalEntries<'_> {
+    #[inline]
+    fn varint(&mut self) -> Option<u64> {
+        let first = *self.bytes.get(self.position)?;
+        if first < 0x80 {
+            self.position += 1;
+            return Some(u64::from(first));
+        }
+        let (value, length) = read_varint(self.bytes, self.position).ok()?;
+        self.position += length;
+        Some(value)
+    }
+
+    /// Enters the length-delimited field that must come next with `tag`,
+    /// inside `limit`: where it ends.
+    #[inline]
+    fn enter(&mut self, tag: u8, limit: usize) -> Option<usize> {
+        if *self.bytes.get(self.position)? != tag {
+            return None;
+        }
+        self.position += 1;
+        let length = usize::try_from(self.varint()?).ok()?;
+        let end = self.position.checked_add(length)?;
+        (end <= limit).then_some(end)
+    }
+
+    /// The varint field with `tag` when it comes next before `end`.
+    #[inline]
+    fn optional(&mut self, tag: u8, end: usize) -> Option<Option<u64>> {
+        if self.position >= end || self.bytes.get(self.position) != Some(&tag) {
+            return Some(None);
+        }
+        self.position += 1;
+        self.varint().map(Some)
+    }
+}
+
+/// The entries of a `TSWP.ObjectAttributeTable` in canonical bytes, each
+/// handed to `each` as its `character_index` and its `object`'s
+/// identifier, where present: `0A length`, then `08 index` and
+/// `12 length 08 identifier`, either of which may be absent. `false` at
+/// the first byte that is anything else, with the entries before it
+/// already handed over.
+fn attribute_entries(bytes: &[u8], each: &mut dyn FnMut(Option<u64>, Option<u64>)) -> bool {
+    let mut walk = || {
+        let mut entries = CanonicalEntries { bytes, position: 0 };
+        while entries.position < bytes.len() {
+            let end = entries.enter(0x0A, bytes.len())?;
+            let index = entries.optional(0x08, end)?;
+            let mut object = None;
+            if entries.position < end {
+                let reference_end = entries.enter(0x12, end)?;
+                object = Some(entries.optional(0x08, reference_end)??);
+                if entries.position != reference_end {
+                    return None;
+                }
+            }
+            if entries.position != end {
+                return None;
+            }
+            each(index, object);
+        }
+        Some(())
+    };
+    walk().is_some()
 }
 
 /// `TSWP.ParaDataAttributeTable` from its encoded bytes: entries of
@@ -1493,7 +1581,7 @@ impl Reader<'_> {
         let deletions = attribute_table(&storage, "table_deletion");
         self.comment_marks = self.comment_marks_of(
             &attribute_table(&storage, "table_highlight"),
-            text.encode_utf16().count(),
+            scan::utf16_units(text.as_bytes()),
         );
         // Comments kept as overlapping ranges, as current Pages writes them.
         let overlapping: Vec<(usize, usize, u64)> = storage
@@ -1524,20 +1612,19 @@ impl Reader<'_> {
         let mut start = 0usize;
         let bytes = text.as_bytes();
         // Character indices in Pages count UTF-16 units; they are tracked
-        // paragraph by paragraph as the text is walked.
+        // paragraph by paragraph as the text is walked, each paragraph's
+        // text counted once.
         let mut units_so_far = 0usize;
-        let mut units_at_byte = 0usize;
         loop {
             // Paragraphs end at a newline, or at a carriage return in
             // documents written by scripts.
-            let end = bytes[start..]
-                .iter()
-                .position(|byte| matches!(*byte, b'\n' | b'\r'))
+            let end = scan::find_either(&bytes[start..], b'\n', b'\r')
                 .map_or(bytes.len(), |relative| start + relative);
-            // Units of the text before this paragraph, advanced in one pass.
-            units_so_far += text[units_at_byte..start].encode_utf16().count();
-            units_at_byte = start;
+            let mut units = scan::utf16_units(&bytes[start..end]);
             let mut start_units = units_so_far;
+            // The next paragraph starts after this one's text and the
+            // character that ends it.
+            units_so_far += units + 1;
             // A break character is an empty paragraph of its own before
             // the paragraph it leads: a page break run, or the end of a
             // section.
@@ -1563,9 +1650,11 @@ impl Reader<'_> {
                 blocks.push((start_units, Block::Paragraph(marker)));
                 start += leading.len_utf8();
                 start_units += 1;
+                units -= 1;
             }
             let mut paragraph = self.paragraph(
                 &text[start..end],
+                units,
                 start,
                 start_units,
                 &paragraph_styles,
@@ -1587,7 +1676,7 @@ impl Reader<'_> {
                     .iter()
                     .any(|run| matches!(run.content, Inline::Text(_)))
             {
-                let end_units = start_units + text[start..end].encode_utf16().count();
+                let end_units = start_units + units;
                 if let (_, Some(id)) = self.run_formatting(end_units, &character_styles) {
                     let mark = self.document.run_properties(&Run {
                         style: None,
@@ -1668,6 +1757,7 @@ impl Reader<'_> {
     fn paragraph(
         &mut self,
         text: &str,
+        units: usize,
         byte_start: usize,
         unit_start: usize,
         paragraph_styles: &[Span],
@@ -1722,12 +1812,10 @@ impl Reader<'_> {
         }
         // Split the text at every boundary of the character style, link,
         // attachment, and change tables, and at the special characters.
-        let ascii = text.is_ascii();
-        let paragraph_unit_end = if ascii {
-            unit_start + text.len()
-        } else {
-            unit_start + text.encode_utf16().count()
-        };
+        // `units` counts the text's UTF-16 units: as many as its bytes
+        // only when every character is ASCII.
+        let ascii = units == text.len();
+        let paragraph_unit_end = unit_start + units;
         let mut boundaries = std::mem::take(&mut self.boundary_scratch);
         boundaries.clear();
         let tables = [
@@ -1758,7 +1846,7 @@ impl Reader<'_> {
         );
         boundaries.sort_unstable();
         boundaries.dedup();
-        paragraph.runs.reserve(boundaries.len() + 1);
+        paragraph.runs.reserve_exact(boundaries.len() + 1);
         self.place_comment_marks(&mut paragraph, unit_start);
         let tracked = !insertions.is_empty() || !deletions.is_empty();
         let bytes = text.as_bytes();
@@ -1767,14 +1855,21 @@ impl Reader<'_> {
             let mut piece_start = 0usize;
             let mut boundary_index = 0usize;
             let mut position = 0usize;
+            // The next tab or footnote mark, found again only once the
+            // walk has passed it: a paragraph is scanned once, not once
+            // per run.
+            let special_from = |from: usize| {
+                scan::find_either(&bytes[from..], b'\t', 0x0E)
+                    .map_or(usize::MAX, |relative| from + relative)
+            };
+            let mut next_special = special_from(0);
             while position < bytes.len() {
                 let next_boundary = boundaries
                     .get(boundary_index)
                     .map_or(usize::MAX, |unit| unit - unit_start);
-                let next_special = bytes[position..]
-                    .iter()
-                    .position(|byte| matches!(*byte, b'\t' | 0x0E))
-                    .map_or(usize::MAX, |relative| position + relative);
+                if next_special < position {
+                    next_special = special_from(position);
+                }
                 let next = next_boundary.min(next_special);
                 if next >= bytes.len() {
                     break;
@@ -4545,6 +4640,50 @@ fn raw_reference(bytes: &[u8]) -> Option<u64> {
         },
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod attribute_table_tests {
+    use super::{Span, parse_attribute_table};
+
+    fn spans(bytes: &[u8]) -> Vec<(u32, Option<u64>)> {
+        parse_attribute_table(bytes)
+            .iter()
+            .map(|span: &Span| (span.start, span.object()))
+            .collect()
+    }
+
+    #[test]
+    fn attribute_tables_read_the_same_in_either_encoding() {
+        // Canonical: index then reference, either absent, wide varints.
+        assert_eq!(spans(b""), []);
+        assert_eq!(
+            spans(
+                b"\x0A\x06\x08\x00\x12\x02\x08\x07\x0A\x02\x08\x05\x0A\x04\x12\x02\x08\x09\x0A\x00"
+            ),
+            [(0, Some(7)), (5, None), (0, Some(9)), (0, None)]
+        );
+        assert_eq!(
+            spans(b"\x0A\x09\x08\xAC\x02\x12\x04\x08\xE1\xFA\x66"),
+            [(300, Some(1_686_881))]
+        );
+        // An identifier of zero is no object.
+        assert_eq!(spans(b"\x0A\x06\x08\x01\x12\x02\x08\x00"), [(1, None)]);
+        // Not canonical, so read by the general reader from the start: the
+        // reference first, an empty reference, a field nothing knows, and a
+        // canonical entry before them that must not be counted twice.
+        assert_eq!(
+            spans(b"\x0A\x02\x08\x05\x0A\x06\x12\x02\x08\x07\x08\x01"),
+            [(5, None), (1, Some(7))]
+        );
+        assert_eq!(spans(b"\x0A\x04\x08\x01\x12\x00"), [(1, None)]);
+        assert_eq!(
+            spans(b"\x0A\x08\x08\x01\x18\x05\x12\x02\x08\x07"),
+            [(1, Some(7))]
+        );
+        // A table that ends inside an entry keeps what came whole.
+        assert_eq!(spans(b"\x0A\x02\x08\x05\x0A\x09\x08\x01"), [(5, None)]);
+    }
 }
 
 #[cfg(test)]

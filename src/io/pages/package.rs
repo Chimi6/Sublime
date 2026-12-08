@@ -131,6 +131,22 @@ pub enum Scope {
     Workbook,
 }
 
+/// How many decompressed bytes of streams `Scope::Document` keeps from its
+/// first pass for its second. A text document's streams fit and are
+/// decompressed once; a package of large tables goes past it and keeps the
+/// one-stream-at-a-time peak it had.
+const HELD_STREAMS: usize = 16 << 20;
+
+/// What `Scope::Document`'s first pass keeps of an entry.
+enum Kept<'a> {
+    /// The second pass reads the entry.
+    Nothing,
+    /// An `.iwa` entry that is not a stream, as its bytes.
+    File(Cow<'a, [u8]>),
+    /// A stream, decompressed.
+    Stream(Vec<u8>),
+}
+
 /// Object types the document walk starts from: the Pages document, the
 /// package metadata, the calculation engine, and the Numbers document
 /// (`TN.DocumentArchive`, a type Pages does not use).
@@ -241,7 +257,7 @@ impl<'a> Package<'a> {
             return Package::read_workbook(&archive);
         }
         if scope == Scope::Document {
-            return Package::read_document(&archive);
+            return Package::read_document(&archive, HELD_STREAMS);
         }
         // Every entry is read first; the reachable set needs all streams'
         // object headers before any stream is decoded.
@@ -299,13 +315,19 @@ impl<'a> Package<'a> {
     }
 
     /// `Scope::Document`: the objects a document reader reaches, in two
-    /// passes over the streams so no two are held decompressed at once:
-    /// the first keeps each object's identifier, type, and references for
-    /// the walk; the second decompresses each stream again and decodes the
-    /// reachable objects alone. Only the streams are read twice: every
-    /// other entry (the media) is read once, in the second pass, and so
-    /// charged to the archive's budget once.
-    fn read_document(archive: &ZipArchive<'a>) -> Result<Package<'a>, PackageError> {
+    /// passes over the streams so that a large package never has two of
+    /// them decompressed at once: the first keeps each object's
+    /// identifier, type, and references for the walk; the second decodes
+    /// the reachable objects alone. The first pass keeps what it
+    /// decompressed while that stays under `held_limit` (`HELD_STREAMS`),
+    /// so an ordinary document is decompressed once; past that the second
+    /// pass reads and decompresses a stream again. Every other entry (the
+    /// media) is read once, in the second pass, and so charged to the
+    /// archive's budget once.
+    fn read_document(
+        archive: &ZipArchive<'a>,
+        held_limit: usize,
+    ) -> Result<Package<'a>, PackageError> {
         let decompress = |entry: &crate::io::zip::Entry, data: &[u8]| {
             decompress_stream(data).map_err(|error| PackageError::Iwa {
                 stream: entry.name.clone(),
@@ -313,11 +335,13 @@ impl<'a> Package<'a> {
             })
         };
         let mut headers: Vec<ObjectHeader> = Vec::new();
-        // The `.iwa` entries that are not streams, by position, kept from
-        // the first pass so the second does not read them again.
-        let mut kept: HashMap<usize, Cow<'a, [u8]>> = HashMap::new();
-        for (position, entry) in archive.entries().iter().enumerate() {
+        // What the first pass keeps of each entry for the second, by
+        // position.
+        let mut kept: Vec<Kept<'a>> = Vec::with_capacity(archive.entries().len());
+        let mut held_bytes = 0usize;
+        for entry in archive.entries() {
             if entry.is_directory() || !entry.name.ends_with(".iwa") {
+                kept.push(Kept::Nothing);
                 continue;
             }
             let data = archive.contents(entry)?;
@@ -325,7 +349,7 @@ impl<'a> Package<'a> {
             // log of a shared document) is kept as its bytes: nothing the
             // readers use is in it, and it is written back as it was.
             if data.starts_with(b"bvx") {
-                kept.insert(position, data);
+                kept.push(Kept::File(data));
                 continue;
             }
             let bytes = decompress(entry, &data)?;
@@ -345,30 +369,38 @@ impl<'a> Package<'a> {
                         .collect(),
                 }
             }));
+            drop(objects);
+            if held_bytes + bytes.len() <= held_limit {
+                held_bytes += bytes.len();
+                kept.push(Kept::Stream(bytes));
+            } else {
+                kept.push(Kept::Nothing);
+            }
         }
         let reachable = reachable_objects(&headers);
         drop(headers);
         let deferred = deferred_fields();
         let mut entries = Vec::new();
-        for (position, entry) in archive.entries().iter().enumerate() {
+        for (entry, kept) in archive.entries().iter().zip(kept) {
             if entry.is_directory() {
                 continue;
             }
-            let is_stream = entry.name.ends_with(".iwa") && !kept.contains_key(&position);
-            if !is_stream {
-                let bytes = match kept.remove(&position) {
-                    Some(bytes) => bytes,
-                    None => archive.contents(entry)?,
-                };
-                entries.push(Entry::File {
-                    name: entry.name.clone(),
-                    bytes,
-                });
-                continue;
-            }
-            let data = archive.contents(entry)?;
-            let bytes = decompress(entry, &data)?;
-            drop(data);
+            let is_stream = entry.name.ends_with(".iwa");
+            let bytes = match kept {
+                Kept::Stream(bytes) => bytes,
+                Kept::Nothing if is_stream => decompress(entry, &archive.contents(entry)?)?,
+                other => {
+                    let bytes = match other {
+                        Kept::File(bytes) => bytes,
+                        _ => archive.contents(entry)?,
+                    };
+                    entries.push(Entry::File {
+                        name: entry.name.clone(),
+                        bytes,
+                    });
+                    continue;
+                }
+            };
             let objects = parse_objects(&bytes).map_err(|error| PackageError::Iwa {
                 stream: entry.name.clone(),
                 error,
@@ -867,8 +899,10 @@ mod tests {
     }
 
     /// What reading the document should charge the archive's budget: each
-    /// stream twice (once per pass) and every other entry once.
-    fn document_charge(archive: &ZipArchive<'_>) -> u64 {
+    /// stream once for every time it is read (`stream_reads`: once when
+    /// the first pass keeps it, twice when it does not) and every other
+    /// entry once.
+    fn document_charge(archive: &ZipArchive<'_>, stream_reads: u64) -> u64 {
         let mut charge = 0;
         let mut media = 0;
         for entry in archive.entries() {
@@ -876,7 +910,7 @@ mod tests {
                 continue;
             }
             if entry.name.ends_with(".iwa") {
-                charge += 2 * entry.uncompressed_size;
+                charge += stream_reads * entry.uncompressed_size;
             } else {
                 charge += entry.uncompressed_size;
                 media += entry.uncompressed_size;
@@ -890,15 +924,84 @@ mod tests {
     fn document_scope_charges_media_once() {
         let bytes = fixture("images.pages");
         let archive = ZipArchive::parse(&bytes).expect("archive");
-        let charge = document_charge(&archive);
+        let charge = document_charge(&archive, 1);
         let archive = archive.with_budget(Budget::new(charge));
-        let package = Package::read_document(&archive).expect("media fits a budget it meets once");
+        let package = Package::read_document(&archive, HELD_STREAMS)
+            .expect("media fits a budget it meets once");
         let files = package
             .entries
             .iter()
             .filter(|entry| matches!(entry, Entry::File { .. }))
             .count();
         assert!(files > 0);
+    }
+
+    /// Two readings of a package hold the same entries, objects, and trees.
+    fn assert_same(left: &Package<'_>, right: &Package<'_>, what: &str) {
+        assert_eq!(left.entries.len(), right.entries.len(), "{what}");
+        for pair in left.entries.iter().zip(&right.entries) {
+            match pair {
+                (Entry::Stream(left), Entry::Stream(right)) => {
+                    assert_eq!(left.name, right.name, "{what}");
+                    // Compared as text: a tree holds floats, and a NaN is
+                    // not equal to itself.
+                    let entries = |stream: &Stream| format!("{:?}", stream.tree.entries);
+                    assert!(entries(left) == entries(right), "{what} {}", left.name);
+                    assert!(left.tree.text == right.tree.text, "{what} {}", left.name);
+                    let identifiers = |stream: &Stream| -> Vec<(u64, usize)> {
+                        stream
+                            .objects
+                            .iter()
+                            .map(|object| (object.identifier, object.messages.len()))
+                            .collect()
+                    };
+                    assert_eq!(identifiers(left), identifiers(right), "{what}");
+                }
+                (
+                    Entry::File { name, bytes },
+                    Entry::File {
+                        name: other_name,
+                        bytes: other_bytes,
+                    },
+                ) => {
+                    assert_eq!(name, other_name, "{what}");
+                    assert!(bytes == other_bytes, "{what} {name}");
+                }
+                _ => panic!("{what}: a stream in one reading is a file in the other"),
+            }
+        }
+    }
+
+    #[test]
+    fn document_scope_reads_the_same_whether_or_not_it_keeps_its_streams() {
+        for name in ["images.pages", "everything.pages", "table.pages"] {
+            let bytes = fixture(name);
+            let archive = ZipArchive::parse(&bytes).expect("archive");
+            let kept = Package::read_document(&archive, HELD_STREAMS).expect("kept");
+            // No room for any stream, then room for the small ones only:
+            // the second pass decompresses the others again.
+            for held_limit in [0, 4096] {
+                let archive = ZipArchive::parse(&bytes).expect("archive");
+                let again = Package::read_document(&archive, held_limit).expect("again");
+                assert_same(&kept, &again, &format!("{name}, limit {held_limit}"));
+            }
+        }
+    }
+
+    #[test]
+    fn document_scope_charges_a_stream_it_does_not_keep_twice() {
+        let bytes = fixture("images.pages");
+        let archive = ZipArchive::parse(&bytes).expect("archive");
+        let charge = document_charge(&archive, 2);
+        let within = ZipArchive::parse(&bytes)
+            .expect("archive")
+            .with_budget(Budget::new(charge));
+        assert!(Package::read_document(&within, 0).is_ok());
+        let short = archive.with_budget(Budget::new(charge - 1));
+        assert!(matches!(
+            Package::read_document(&short, 0),
+            Err(PackageError::Zip(ZipError::TooLarge { .. }))
+        ));
     }
 
     #[test]
@@ -926,10 +1029,10 @@ mod tests {
     fn document_scope_still_stops_at_the_budget() {
         let bytes = fixture("images.pages");
         let archive = ZipArchive::parse(&bytes).expect("archive");
-        let charge = document_charge(&archive);
+        let charge = document_charge(&archive, 1);
         let archive = archive.with_budget(Budget::new(charge - 1));
         assert!(matches!(
-            Package::read_document(&archive),
+            Package::read_document(&archive, HELD_STREAMS),
             Err(PackageError::Zip(ZipError::TooLarge { .. }))
         ));
     }
