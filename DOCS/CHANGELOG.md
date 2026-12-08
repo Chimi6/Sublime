@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Changed
+
+- Deflate writes the same bytes with less work, so every compressed output (PNG, TIFF, PDF, ICO, DOCX, XLSX, ODF, EPUB) is written faster and none changes by a byte: 22% fewer instructions over 24 screenshots, graphics, icons, and photographs at the default effort (10 to 58% each; a noise photograph's deflate takes less than half), 10% at fast, 34% at max. A block is kept as its matches alone and its literals read from the input, where every symbol was stored and read three times; the chain walk tests a candidate with one word; the chains are indexed in half the instructions.
+
 ## [1.1.2] - 2026-12-07
 
 ### Fixed
