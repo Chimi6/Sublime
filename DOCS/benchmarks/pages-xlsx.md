@@ -76,6 +76,38 @@ still FAILS, as before. Against 2026-10-08, throughput read 13.4 and
 596.7 MB where it was 1,777.2 and 618.0. The plain-cell writer and
 streaming tables are still the tech debt in `STATE.md`.
 
+### 2026-12-08, the table reader's levers (instructions and peak memory)
+
+No wall clock: the machine was compiling for other work throughout, so
+this block records user-space instructions retired (a hardware counter
+around the whole process, pinned to one P-core; repeats agree to four
+digits) and peak resident memory from GNU `time`, neither of which moves
+with load. The throughput rows are not restated; rerun `bench/run.sh
+pages-xlsx 100000` on a quiet machine before quoting MB/s. Inputs as in
+Method, regenerated on this machine (60.4 and 22.6 MB packages); output
+bytes are identical before and after.
+
+| Target | 1.1.2 | This commit |
+|---|---|---|
+| pages -> xlsx, tables (60.4 MB): instructions (G) | 47.74 | 30.68 |
+| pages -> xlsx, tables: peak memory (MB) | 1662.0 | 975.9 |
+| pages -> xlsx, report (22.6 MB): instructions (G) | 14.79 | 9.96 |
+| pages -> xlsx, report: peak memory (MB) | 548.9 | 341.4 |
+| pages -> markdown, tables of 20,000 rows (11.8 MB): instructions (G) | 9.07 | 5.66 |
+| pages -> markdown, tables of 20,000 rows: peak memory (MB) | 344.9 | 203.7 |
+
+commit: this one (on f35980c, 1.1.2)
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(TM) i7-13700K
+
+Both memory lines still FAIL against 64 MB. What moved, by lever on the
+20,000-row input: lookups by name without building the schema field
+(9.07 to 6.27 G with the header and list changes below), no
+`ArchiveInfo` header trees and no version or data-reference lists in a
+scoped read (345 to 279 MB), exact vectors for a cell's blocks and runs,
+a cell style read once, the strings and rich-text references read from
+their entries' bytes (to 5.88 G and 231 MB), and the package metadata's
+component map not kept (to 5.66 G and 204 MB).
+
 ### 2026-10-06, 0.27.1
 
 | Target | Ours | Reference | Result |

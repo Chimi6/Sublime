@@ -10,7 +10,9 @@ use std::fmt;
 
 use super::schema::SCHEMA;
 use super::{message_schema, type_name};
-use crate::io::iwa::{IwaError, IwaObject, decompress_stream, parse_objects};
+use crate::io::iwa::{
+    IwaError, IwaObject, decompress_stream, parse_object_payloads, parse_objects,
+};
 use crate::io::protobuf::tree::{NONE, Node, Tree, TreeError, write_varint};
 use crate::io::snappy::compress_block;
 use crate::io::zip::{ZipArchive, ZipError, ZipWriter};
@@ -268,7 +270,7 @@ impl<'a> Package<'a> {
         let mut parsed: Vec<Option<Vec<IwaObject<'_>>>> = Vec::with_capacity(raw.len());
         for (name, bytes, is_stream) in &raw {
             if *is_stream {
-                let objects = parse_objects(bytes).map_err(|error| PackageError::Iwa {
+                let objects = parse_object_payloads(bytes).map_err(|error| PackageError::Iwa {
                     stream: name.clone(),
                     error,
                 })?;
@@ -369,7 +371,7 @@ impl<'a> Package<'a> {
             let data = archive.contents(entry)?;
             let bytes = decompress(entry, &data)?;
             drop(data);
-            let objects = parse_objects(&bytes).map_err(|error| PackageError::Iwa {
+            let objects = parse_object_payloads(&bytes).map_err(|error| PackageError::Iwa {
                 stream: entry.name.clone(),
                 error,
             })?;
@@ -573,7 +575,7 @@ pub fn decode_stream(name: &str, compressed: &[u8]) -> Result<Stream, PackageErr
         stream: name.to_string(),
         error,
     })?;
-    let raw_objects = parse_objects(&bytes).map_err(|error| PackageError::Iwa {
+    let raw_objects = parse_object_payloads(&bytes).map_err(|error| PackageError::Iwa {
         stream: name.to_string(),
         error,
     })?;
@@ -622,7 +624,23 @@ fn deferred_fields() -> Vec<(u16, u32)> {
         tile.slot_named("rowInfos")
             .map(|(_, field)| (tile.index(), field.number))
     }))
+    .chain(dropped_fields())
     .collect()
+}
+
+/// Deferred fields a reading scope does not keep at all: the package
+/// metadata's map of every component and the objects it holds, which the
+/// readers never open (they want its `datas`) and which is a tenth of a
+/// table document's fields.
+fn dropped_fields() -> Vec<(u16, u32)> {
+    let Some(metadata) = SCHEMA.message("TSP.PackageMetadata") else {
+        return Vec::new();
+    };
+    ["components", "versioned_components"]
+        .iter()
+        .filter_map(|name| metadata.slot_named(name))
+        .map(|(_, field)| (metadata.index(), field.number))
+        .collect()
 }
 
 /// Fields a reading scope leaves out of the deferred messages that hold
@@ -655,6 +673,7 @@ fn decode_objects(
     tree.deferred = deferred.to_vec();
     if !deferred.is_empty() {
         tree.stripped = stripped_fields();
+        tree.dropped = dropped_fields();
     }
     tree.entries.reserve(bytes.len() / 8);
     tree.text.reserve(bytes.len() / 2);
@@ -668,12 +687,19 @@ fn decode_objects(
             });
             continue;
         }
-        let info = tree
-            .decode(raw.info, info_schema)
-            .map_err(|error| PackageError::Tree {
-                stream: name.to_string(),
-                error,
-            })?;
+        // A scoped read (one with deferred fields) keeps no header: its
+        // readers never open one, a table has an object or two per cell,
+        // and such a package is not written back (`encode_info` refuses
+        // an object without its header).
+        let info = if deferred.is_empty() {
+            tree.decode(raw.info, info_schema)
+                .map_err(|error| PackageError::Tree {
+                    stream: name.to_string(),
+                    error,
+                })?
+        } else {
+            NONE
+        };
         let mut messages = Vec::with_capacity(raw.messages.len());
         for message in &raw.messages {
             let schema = message_schema(message.message_type);

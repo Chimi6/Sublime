@@ -171,6 +171,9 @@ pub struct Tree {
     /// message's bytes: what its reader never opens (a tile row's legacy
     /// copy of its cells).
     pub stripped: Vec<(u16, u32)>,
+    /// Deferred fields that are not kept at all, bytes included: what no
+    /// reader of the tree opens. Each is listed in `deferred` too.
+    pub dropped: Vec<(u16, u32)>,
 }
 
 /// Where a chain being built starts and currently ends.
@@ -203,6 +206,7 @@ impl Tree {
             text: Vec::new(),
             deferred: Vec::new(),
             stripped: Vec::new(),
+            dropped: Vec::new(),
         }
     }
 
@@ -244,6 +248,11 @@ impl Tree {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.text.clear();
+    }
+
+    /// Whether the entry's schema field is called `name`.
+    pub fn field_is(&self, entry: &Entry, name: &str) -> bool {
+        entry.message != NO_SCHEMA && self.schema.field_is(entry.message, entry.slot, name)
     }
 
     /// The schema field of an entry, when it has one.
@@ -345,7 +354,8 @@ impl Tree {
             let slot = message.and_then(|message| message.slot(field.number));
             match (message, slot) {
                 (Some(message), Some(slot)) => {
-                    let known = message.field_at(slot).ok_or(TreeError::KindMismatch {
+                    let known = message.field_at_unnamed(slot);
+                    let known = known.ok_or(TreeError::KindMismatch {
                         number: field.number,
                     })?;
                     self.decode_known(&mut chain, message, slot, known, field.number, field.value)?;
@@ -399,6 +409,9 @@ impl Tree {
             (Kind::Message(nested_index), Value::Bytes(bytes))
                 if !self.deferred.is_empty() && self.deferred.contains(&(index, number)) =>
             {
+                if self.dropped.contains(&(index, number)) {
+                    return Ok(());
+                }
                 if self
                     .stripped
                     .iter()
@@ -663,7 +676,7 @@ impl<'t> Iterator for ChainIter<'t> {
 
 /// `TSP.Reference` is `{ required uint64 identifier = 1 }`; anything else
 /// in it would be lost, so only that exact shape becomes a reference.
-fn reference_identifier(bytes: &[u8]) -> Option<u64> {
+pub fn reference_identifier(bytes: &[u8]) -> Option<u64> {
     if bytes.first() != Some(&0x08) {
         return None;
     }

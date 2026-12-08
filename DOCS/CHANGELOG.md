@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Changed
+
+- Pages documents with tables and Numbers workbooks read in less memory and less work; the output is unchanged. A Pages document of 100,000 table rows to Excel peaks at 976 MB, from 1,662 MB, in a third fewer instructions; a Numbers table of 200,000 rows to CSV peaks at 92 MB, from 109 MB. The binary is 46 KB smaller.
+
 ## [1.1.2] - 2026-12-07
 
 ### Fixed
