@@ -11,7 +11,7 @@ use crate::io::deflate::Level;
 use crate::io::deflate::compress::deflate_part;
 use crate::io::png::RowSink;
 use crate::io::png::adler32_update;
-use crate::io::zip::crc32::crc32;
+use crate::io::zip::crc32::crc32_update;
 
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
 const PART_SIZE: usize = 256 * 1024;
@@ -358,9 +358,9 @@ impl RowSink for PngRows<'_> {
 }
 
 /// Appends the row under the filter with the smallest sum of absolute
-/// residuals, filter byte first. Each filter is its own tight loop that
-/// writes the residuals and sums them in one pass; the best row is
-/// kept and the others thrown away.
+/// residuals, filter byte first, or under `keep` with no trial. Each
+/// filter is its own tight loop; a trial writes the residuals to
+/// `scratch` and sums them, and the best row is kept.
 fn filter_row(
     keep: Option<u8>,
     row: &[u8],
@@ -369,48 +369,36 @@ fn filter_row(
     scratch: &mut [u8],
     out: &mut Vec<u8>,
 ) -> u8 {
-    let mut best_filter = 0u8;
-    let mut best_sum = u64::MAX;
     let start = out.len();
-    out.push(0);
-    out.extend_from_slice(row);
     if let Some(filter) = keep {
-        // No trial: the filter chosen on a recent row, written in one pass.
-        match filter {
-            0 => {}
-            1 => {
-                filter_sub(row, unit, scratch, u64::MAX);
-            }
-            2 => {
-                filter_up(row, above, scratch, u64::MAX);
-            }
-            3 => {
-                filter_average(row, above, unit, scratch, u64::MAX);
-            }
-            _ => {
-                filter_paeth(row, above, unit, scratch, u64::MAX);
-            }
-        }
-        if filter > 0 {
-            out[start] = filter;
-            out[start + 1..].copy_from_slice(scratch);
+        // No trial: the filter chosen on a recent row, written straight
+        // into the part, unsummed.
+        out.push(filter);
+        if filter == 0 {
+            out.extend_from_slice(row);
+        } else {
+            out.resize(start + 1 + row.len(), 0);
+            apply_filter(filter, row, above, unit, &mut out[start + 1..]);
         }
         return filter;
     }
+    let mut best_filter = 0u8;
+    let mut best_sum = u64::MAX;
+    out.push(0);
+    out.extend_from_slice(row);
     // Sub first: it wins most rows, and a low early bar lets the other
     // trials stop after a few hundred bytes. None goes last for the same
     // reason (it rarely wins and its sum is the largest). Scoring all
     // five in one pass was tried and lost: the combined loop does not
     // vectorize, the separate ones do.
     for filter in [1u8, 2, 3, 4, 0] {
-        // Each trial stops as soon as its running sum passes the best
-        // (libpng's rule), so only the winner is computed in full.
-        let sum = match filter {
-            0 => residual_cost(row, best_sum),
-            1 => filter_sub(row, unit, scratch, best_sum),
-            2 => filter_up(row, above, scratch, best_sum),
-            3 => filter_average(row, above, unit, scratch, best_sum),
-            _ => filter_paeth(row, above, unit, scratch, best_sum),
+        // Each trial's sum stops as soon as it passes the best
+        // (libpng's rule).
+        let sum = if filter == 0 {
+            residual_cost(row, best_sum)
+        } else {
+            apply_filter(filter, row, above, unit, scratch);
+            residual_cost(scratch, best_sum)
         };
         if sum < best_sum {
             best_sum = sum;
@@ -428,6 +416,18 @@ fn filter_row(
         }
     }
     best_filter
+}
+
+/// Writes `row` under `filter` (1 to 4) into `out`. One copy of the
+/// four loops serves the trials and the rows between them.
+#[inline(never)]
+fn apply_filter(filter: u8, row: &[u8], above: &[u8], unit: usize, out: &mut [u8]) {
+    match filter {
+        1 => filter_sub(row, unit, out),
+        2 => filter_up(row, above, out),
+        3 => filter_average(row, above, unit, out),
+        _ => filter_paeth(row, above, unit, out),
+    }
 }
 
 /// The sum of the residuals' magnitudes (as signed bytes), the standard
@@ -450,23 +450,21 @@ fn residual_cost(residuals: &[u8], limit: u64) -> u64 {
 /// The filters run over zipped slices rather than indices, so each is
 /// one pass the compiler vectorizes; the first pixel, with nothing to
 /// its left, is handled apart.
-fn filter_sub(row: &[u8], unit: usize, out: &mut [u8], limit: u64) -> u64 {
+fn filter_sub(row: &[u8], unit: usize, out: &mut [u8]) {
     let head = unit.min(row.len());
     out[..head].copy_from_slice(&row[..head]);
     for ((target, byte), left) in out[head..].iter_mut().zip(&row[head..]).zip(row) {
         *target = byte.wrapping_sub(*left);
     }
-    residual_cost(out, limit)
 }
 
-fn filter_up(row: &[u8], above: &[u8], out: &mut [u8], limit: u64) -> u64 {
+fn filter_up(row: &[u8], above: &[u8], out: &mut [u8]) {
     for ((target, byte), up) in out.iter_mut().zip(row).zip(above) {
         *target = byte.wrapping_sub(*up);
     }
-    residual_cost(out, limit)
 }
 
-fn filter_average(row: &[u8], above: &[u8], unit: usize, out: &mut [u8], limit: u64) -> u64 {
+fn filter_average(row: &[u8], above: &[u8], unit: usize, out: &mut [u8]) {
     let head = unit.min(row.len());
     for ((target, byte), up) in out[..head].iter_mut().zip(row).zip(above) {
         *target = byte.wrapping_sub(*up / 2);
@@ -480,10 +478,9 @@ fn filter_average(row: &[u8], above: &[u8], unit: usize, out: &mut [u8], limit: 
         let predicted = ((u16::from(*left) + u16::from(*up)) / 2) as u8;
         *target = byte.wrapping_sub(predicted);
     }
-    residual_cost(out, limit)
 }
 
-fn filter_paeth(row: &[u8], above: &[u8], unit: usize, out: &mut [u8], limit: u64) -> u64 {
+fn filter_paeth(row: &[u8], above: &[u8], unit: usize, out: &mut [u8]) {
     let head = unit.min(row.len());
     for ((target, byte), up) in out[..head].iter_mut().zip(row).zip(above) {
         *target = byte.wrapping_sub(*up);
@@ -497,7 +494,6 @@ fn filter_paeth(row: &[u8], above: &[u8], unit: usize, out: &mut [u8], limit: u6
     for ((((target, byte), left), up), up_left) in rest {
         *target = byte.wrapping_sub(paeth(*left, *up, *up_left));
     }
-    residual_cost(out, limit)
 }
 
 fn paeth(left: u8, up: u8, up_left: u8) -> u8 {
@@ -524,8 +520,57 @@ fn write_chunk(sink: &mut dyn Write, kind: &[u8; 4], data: &[u8]) -> io::Result<
     sink.write_all(&(data.len() as u32).to_be_bytes())?;
     sink.write_all(kind)?;
     sink.write_all(data)?;
-    let mut checked = Vec::with_capacity(4 + data.len());
-    checked.extend_from_slice(kind);
-    checked.extend_from_slice(data);
-    sink.write_all(&crc32(&checked).to_be_bytes())
+    let checksum = crc32_update(crc32_update(0, kind), data);
+    sink.write_all(&checksum.to_be_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parts_deflated_together_are_the_bytes_of_one_at_a_time() {
+        // 700 rows of 2,101 filtered bytes: five full parts and a tail.
+        let stride = 3 * 700;
+        let height = 700usize;
+        let mut one = FilteredZlib::new(stride, 3);
+        one.at_once = 1;
+        let mut four = FilteredZlib::new(stride, 3);
+        four.at_once = 4;
+        let mut bytes_one = Vec::new();
+        let mut bytes_four = Vec::new();
+        let mut batches = Vec::new();
+        let mut state = 9u32;
+        for y in 0..height {
+            let row: Vec<u8> = (0..stride)
+                .map(|x| {
+                    state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    ((x / 7 + y) as u8) ^ ((state >> 29) as u8)
+                })
+                .collect();
+            one.row(&row);
+            four.row(&row);
+            if y + 1 == height {
+                bytes_one.extend_from_slice(one.finish());
+                bytes_four.extend_from_slice(four.finish());
+                batches.push(four.parts().len());
+                continue;
+            }
+            if let Some(part) = one.take_part() {
+                bytes_one.extend_from_slice(part);
+            }
+            if let Some(parts) = four.take_part() {
+                bytes_four.extend_from_slice(parts);
+                batches.push(four.parts().len());
+            }
+        }
+        assert_eq!(batches, [4, 2]);
+        assert_eq!(bytes_one, bytes_four);
+        // A zlib stream of every row, a filter byte before each.
+        let mut rows = Vec::new();
+        crate::io::deflate::inflate(&bytes_one[2..], &mut rows, 1 << 24).unwrap();
+        assert_eq!(rows.len(), height * (stride + 1));
+        let checksum = &bytes_one[bytes_one.len() - 4..];
+        assert_eq!(checksum, adler32_update(1, &rows).to_be_bytes());
+    }
 }
