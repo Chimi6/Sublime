@@ -5,7 +5,10 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use super::block::{Cell, Document, Kind, Line, Node, Reference, TableData, join_lines};
+use super::block::{
+    Cell, Document, Kind, Line, Node, Reference, join_lines, parse_delimiter_row,
+    split_table_row_into,
+};
 use crate::io::scan::find_any_of3;
 
 use super::scan::{
@@ -46,6 +49,8 @@ pub struct InlineScratch {
     brackets: Vec<Bracket>,
     /// Tree-walk stack for the post-parse passes.
     walk: Vec<usize>,
+    /// The cells of the table row being rendered.
+    cells: Vec<Cell>,
 }
 
 /// Rebuilds an event with every borrowed string copied, for text that was
@@ -104,10 +109,6 @@ struct Renderer<'d, 'a> {
     sink: &'d mut dyn EventSink<'a>,
 }
 
-fn owned<'a>(text: &str) -> Cow<'a, str> {
-    Cow::Owned(text.to_string())
-}
-
 impl<'a> Renderer<'_, 'a> {
     fn node(&self, index: usize) -> &Node {
         &self.document.nodes[index]
@@ -125,24 +126,29 @@ impl<'a> Renderer<'_, 'a> {
 
     fn block(&mut self, index: usize) {
         let document = self.document;
-        match &document.nodes[index].kind {
+        match document.nodes[index].kind {
             Kind::Document => self.block_children(index),
             Kind::BlockQuote => {
                 self.sink.event(Event::Start(Tag::BlockQuote));
                 self.block_children(index);
                 self.sink.event(Event::End(TagEnd::BlockQuote));
             }
-            Kind::List(data) => {
-                let start = if data.ordered { Some(data.start) } else { None };
-                let ordered = data.ordered;
-                self.sink.event(Event::Start(Tag::List {
-                    start,
-                    tight: data.tight,
-                }));
+            Kind::List {
+                ordered,
+                start,
+                tight,
+                ..
+            } => {
+                let start = if ordered {
+                    Some(u64::from(start))
+                } else {
+                    None
+                };
+                self.sink.event(Event::Start(Tag::List { start, tight }));
                 self.block_children(index);
                 self.sink.event(Event::End(TagEnd::List(ordered)));
             }
-            Kind::Item(_) => {
+            Kind::Item { .. } => {
                 self.sink.event(Event::Start(Tag::Item));
                 self.item_children(index);
                 self.sink.event(Event::End(TagEnd::Item));
@@ -154,7 +160,6 @@ impl<'a> Renderer<'_, 'a> {
                 self.sink.event(Event::End(TagEnd::Paragraph));
             }
             Kind::Heading { level, .. } => {
-                let level = *level;
                 self.sink.event(Event::Start(Tag::Heading(level)));
                 let content = join_lines(self.source, document.lines_of(index));
                 let trimmed = match content {
@@ -173,11 +178,10 @@ impl<'a> Renderer<'_, 'a> {
                 self.code_lines(index);
                 self.sink.event(Event::End(TagEnd::CodeBlock));
             }
-            Kind::FencedCode { info, .. } => {
+            Kind::FencedCode { has_info, .. } => {
+                let info = self.fence_info(index, has_info);
                 self.sink
-                    .event(Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(owned(
-                        info,
-                    )))));
+                    .event(Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))));
                 self.code_lines(index);
                 self.sink.event(Event::End(TagEnd::CodeBlock));
             }
@@ -197,10 +201,15 @@ impl<'a> Renderer<'_, 'a> {
                 }
                 self.sink.event(Event::End(TagEnd::HtmlBlock));
             }
-            Kind::Table(data) => self.table(data),
-            Kind::FootnoteDefinition { label } => {
+            Kind::Table => self.table(index),
+            Kind::FootnoteDefinition => {
+                let source: &'a str = self.source;
+                let label = match document.lines_of(index).first() {
+                    Some(line) => &source[line.start()..line.end()],
+                    None => "",
+                };
                 self.sink
-                    .event(Event::Start(Tag::FootnoteDefinition(owned(label))));
+                    .event(Event::Start(Tag::FootnoteDefinition(Cow::Borrowed(label))));
                 self.block_children(index);
                 self.sink.event(Event::End(TagEnd::FootnoteDefinition));
             }
@@ -217,10 +226,25 @@ impl<'a> Renderer<'_, 'a> {
         }
     }
 
+    /// A fenced block's info string: the rest of its opening fence, the
+    /// line before its content, with escapes and entities resolved.
+    fn fence_info(&self, index: usize, has_info: bool) -> Cow<'a, str> {
+        let source: &'a str = self.source;
+        let before_content = (self.document.nodes[index].lines_start as usize).checked_sub(1);
+        let line = before_content.and_then(|at| self.document.lines.get(at));
+        match line {
+            Some(line) if has_info => {
+                unescape_and_decode_cow(source[line.start()..line.end()].trim())
+            }
+            _ => Cow::Borrowed(""),
+        }
+    }
+
     fn line_with_newline(&self, line: &Line) -> Cow<'a, str> {
-        let followed_by_newline = self.source.as_bytes().get(line.end) == Some(&b'\n');
+        let end = line.end();
+        let followed_by_newline = self.source.as_bytes().get(end) == Some(&b'\n');
         if line.leading_spaces == 0 && followed_by_newline {
-            return Cow::Borrowed(&self.source[line.start..line.end + 1]);
+            return Cow::Borrowed(&self.source[line.start()..end + 1]);
         }
         let mut owned = line.text(self.source).into_owned();
         owned.push('\n');
@@ -259,38 +283,60 @@ impl<'a> Renderer<'_, 'a> {
         }
     }
 
-    fn table(&mut self, data: &TableData) {
-        let column_count = data.alignments.len();
-        self.sink
-            .event(Event::Start(Tag::Table(data.alignments.to_vec())));
+    /// A table's lines are its header row, its delimiter row, and its
+    /// body rows; each is split into cells here, as it is rendered.
+    fn table(&mut self, index: usize) {
+        let document = self.document;
+        let source: &'a str = self.source;
+        let (header, delimiter, rows) = match document.lines_of(index) {
+            [header, delimiter, rows @ ..] => (header, delimiter, rows),
+            _ => return,
+        };
+        let mut cells = std::mem::take(&mut self.scratch.cells);
+        let mut alignments = Vec::new();
+        let delimiter_text = &source[delimiter.start()..delimiter.end()];
+        let _ = parse_delimiter_row(delimiter_text, &mut cells, &mut alignments);
+        let column_count = alignments.len();
+        self.sink.event(Event::Start(Tag::Table(alignments)));
         // Short rows are padded to the header's width until the padding
         // passes the cap; later short rows keep only their own cells.
         let mut padding = crate::limits::Budget::new(crate::limits::FILLER_CELLS);
-        let mut rows = data.rows();
-        if let Some(header) = rows.next() {
-            self.sink.event(Event::Start(Tag::TableHead));
-            self.table_cells(header, column_count);
-            self.sink.event(Event::End(TagEnd::TableHead));
-        }
+        self.sink.event(Event::Start(Tag::TableHead));
+        self.table_cells(header, column_count, None, &mut cells);
+        self.sink.event(Event::End(TagEnd::TableHead));
         for row in rows {
             self.sink.event(Event::Start(Tag::TableRow));
-            let missing = column_count.saturating_sub(row.len());
-            let width = match padding.take(missing as u64) {
-                Ok(()) => column_count,
-                Err(_) => row.len().min(column_count),
-            };
-            self.table_cells(row, width);
+            self.table_cells(row, column_count, Some(&mut padding), &mut cells);
             self.sink.event(Event::End(TagEnd::TableRow));
         }
         self.sink.event(Event::End(TagEnd::Table));
+        cells.clear();
+        self.scratch.cells = cells;
     }
 
-    fn table_cells(&mut self, cells: &[Cell], column_count: usize) {
-        for column in 0..column_count {
+    /// One row's cells, padded or cut to `column_count`. A short body
+    /// row is padded only while `padding` lasts.
+    fn table_cells(
+        &mut self,
+        row: &Line,
+        column_count: usize,
+        padding: Option<&mut crate::limits::Budget>,
+        cells: &mut Vec<Cell>,
+    ) {
+        let source: &'a str = self.source;
+        let start = row.start();
+        cells.clear();
+        split_table_row_into(&source[start..row.end()], Some(start), cells);
+        let missing = column_count.saturating_sub(cells.len());
+        let width = match padding.map(|padding| padding.take(missing as u64)) {
+            Some(Err(_)) => cells.len().min(column_count),
+            _ => column_count,
+        };
+        let mut row_cells = cells.drain(..);
+        for _ in 0..width {
             self.sink.event(Event::Start(Tag::TableCell));
-            if let Some(cell) = cells.get(column) {
-                let text = cell.text(self.source);
-                self.inlines(text);
+            if let Some(cell) = row_cells.next() {
+                self.inlines(cell.text(source));
             }
             self.sink.event(Event::End(TagEnd::TableCell));
         }
