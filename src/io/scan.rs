@@ -230,6 +230,31 @@ mod tests {
     }
 
     #[test]
+    fn html_finder_matches_scalar_on_every_byte_value_in_every_lane() {
+        let scalar = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .position(|byte| matches!(byte, b'&' | b'<' | b'>' | b'"'))
+        };
+        for value in 0..=255u8 {
+            for lane in 0..8usize {
+                let mut sample = [b'a'; 16];
+                sample[lane] = value;
+                assert_eq!(
+                    find_html_special(&sample),
+                    scalar(&sample),
+                    "html {value} {lane}"
+                );
+                assert_eq!(
+                    find_html_special(&sample[..lane + 1]),
+                    scalar(&sample[..lane + 1]),
+                    "html tail {value} {lane}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn finders_agree_with_scalar_on_every_byte_value_in_every_lane() {
         for value in 0..=255u8 {
             for lane in 0..8usize {

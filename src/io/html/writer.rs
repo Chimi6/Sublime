@@ -425,14 +425,12 @@ impl<'o> HtmlWriter<'o> {
                 }
                 self.out.push_str("</p>\n");
             }
-            TagEnd::Heading(level) => {
-                match HEADING_CLOSE.get(usize::from(level).wrapping_sub(1)) {
-                    Some(tag) => self.out.push_str(tag),
-                    None => {
-                        let _ = writeln!(self.out, "</h{level}>");
-                    }
+            TagEnd::Heading(level) => match HEADING_CLOSE.get(usize::from(level).wrapping_sub(1)) {
+                Some(tag) => self.out.push_str(tag),
+                None => {
+                    let _ = writeln!(self.out, "</h{level}>");
                 }
-            }
+            },
             TagEnd::BlockQuote => {
                 self.cr();
                 self.out.push_str("</blockquote>\n");
@@ -633,5 +631,66 @@ impl<'a> EventSink<'a> for HtmlWriter<'_> {
         }
         self.render(event);
         self.flush_if_full();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::markdown::Parser;
+
+    /// The numbers of the footnote references in `html`, in order.
+    fn reference_numbers(html: &str) -> Vec<usize> {
+        html.split("data-footnote-ref>")
+            .skip(1)
+            .filter_map(|rest| rest.split('<').next())
+            .filter_map(|number| number.parse().ok())
+            .collect()
+    }
+
+    #[test]
+    fn footnotes_are_numbered_by_the_referenced_ones_held_before() {
+        // Definitions first, in another order than the references: a
+        // number counts the referenced footnotes ahead in the list, which
+        // is in order of first sight.
+        let source = "[^b]: B\n\n[^a]: A\n\n[^c]: C\n\nx[^c] y[^a] z[^c] w[^b]\n";
+        let mut html = String::new();
+        push_html(&mut html, Parser::new(source));
+        assert_eq!(reference_numbers(&html), [1, 1, 2, 1]);
+        let listed: Vec<&str> = html
+            .split("<li id=\"fn-")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        assert_eq!(listed, ["b", "a", "c"]);
+    }
+
+    #[test]
+    fn many_footnotes_number_as_a_count_of_those_before() {
+        let mut source = String::new();
+        for index in 0..300 {
+            source.push_str(&format!("[^n{index}]: note {index}\n\n"));
+        }
+        // Reference every third one, last to first, then all in order.
+        for index in (0..300).rev().step_by(3) {
+            source.push_str(&format!("r[^n{index}]\n\n"));
+        }
+        for index in 0..300 {
+            source.push_str(&format!("s[^n{index}]\n\n"));
+        }
+        let mut html = String::new();
+        push_html(&mut html, Parser::new(&source));
+        let numbers = reference_numbers(&html);
+        // What each reference's number was when it was written: the
+        // referenced footnotes held before it, plus one.
+        let mut referenced = [false; 300];
+        let mut expected = Vec::new();
+        let order = (0..300).rev().step_by(3).chain(0..300);
+        for index in order {
+            referenced[index] = true;
+            let before = referenced[..index].iter().filter(|seen| **seen).count();
+            expected.push(before + 1);
+        }
+        assert_eq!(numbers, expected);
     }
 }

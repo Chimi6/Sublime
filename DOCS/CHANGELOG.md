@@ -8,12 +8,14 @@ section under a version heading.
 
 ### Changed
 
-- Markdown takes about 40% less memory to read: a 74 MB document of headings, lists, code, and tables converts to HTML at a 193 MB peak, from 316 MB. A block is 36 bytes instead of 56 and a line 12 instead of 24, a table's rows are split into cells as they are written instead of being held, and a line of paragraph text is no longer tried as every kind of block. The output is unchanged.
+- Markdown takes about 40% less memory to read: a 74 MB document of headings, lists, code, and tables converts to HTML at a 189 MB peak, from 308 MB. A block is 36 bytes instead of 56 and a line 12 instead of 24, a table's rows are split into cells as they are written instead of being held, and a line of paragraph text is no longer tried as every kind of block. The output is unchanged.
 - A Markdown document with thousands of footnotes converts to HTML and to text in time proportional to their number; each reference used to search every footnote before it (5,000 footnotes were 9% of a conversion).
 - Reading any text document (Markdown, HTML, plain text) is a little faster: the check for ISO-2022-JP escapes looks for the escape byte a word at a time (4% of a Markdown to HTML conversion).
 - Markdown is read faster, to every output: a line of a table or of a fenced code block under the document goes straight to its block, a block start is scanned once instead of twice, a table's rows are split eight bytes at a step, inline nodes own nothing (their strings and link targets are kept beside them, so a block's nodes are dropped without a look at each), plain text between inline markers is classed four bytes at a step, and a text node that ends before the first possible autolink is not scanned for one. The output is unchanged.
 - A large Markdown table takes less than half the memory to convert: a table of a million rows (81 MB) goes to CSV at a 96 MB peak, from 226 MB, and to HTML at 97 MB, from 227 MB.
 - Plain text is written without an allocation for each list item, table cell, and link: Markdown to text does 7% less work on a markup-dense document, and a table of a million rows converts at a 288 MB peak, from 722 MB.
+- HTML is written a little faster: escaping tests `<` with `>` and `"` with `&` in one step each, and heading tags are no longer formatted.
+- Together these take 29% of the work (instructions executed) out of converting a 74 MB markup-dense Markdown document to HTML and 32% to text, and 29% and 30% for 57 MB of prose (`DOCS/benchmarks/markdown-html.md`, `markdown-text.md`).
 
 ## [1.1.2] - 2026-12-07
 
