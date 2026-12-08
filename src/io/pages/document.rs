@@ -599,6 +599,37 @@ fn starting_at(spans: &[Span], cursor: &mut usize, start: usize, ordered: bool) 
     last.and_then(Span::object)
 }
 
+/// A few recent lookups of a map from object identifiers to indices:
+/// each identifier has one slot, by its low bits and some higher ones, and
+/// a slot holds the last identifier that used it. A miss costs a compare
+/// and the map's own lookup; identifier zero, which Pages never uses,
+/// marks an empty slot.
+#[derive(Clone, Copy, Default)]
+struct Recent {
+    slots: [(u64, u32); 16],
+}
+
+impl Recent {
+    fn slot(object: u64) -> usize {
+        ((object ^ (object >> 4)) & 15) as usize
+    }
+
+    fn get(&self, object: u64) -> Option<usize> {
+        let (held, index) = self.slots[Recent::slot(object)];
+        (held == object && object != 0).then_some(index as usize)
+    }
+
+    fn set(&mut self, object: u64, index: usize) {
+        if let Ok(index) = u32::try_from(index) {
+            self.slots[Recent::slot(object)] = (object, index);
+        }
+    }
+}
+
+const RECENT_LIST: usize = 0;
+const RECENT_PARAGRAPH: usize = 1;
+const RECENT_CHARACTER: usize = 2;
+
 /// The entries of a table that start inside `[from, to)`.
 fn within(spans: &[Span], from: usize, to: usize) -> &[Span] {
     let first = spans.partition_point(|span| (span.start as usize) < from);
@@ -626,6 +657,11 @@ pub struct Reader<'p> {
     resolved_paragraphs: Vec<ResolvedParagraph>,
     resolved_character: HashMap<u64, usize>,
     resolved_characters: Vec<(Option<StyleId>, Option<Id>)>,
+    /// The style objects looked up last, in front of the three maps above
+    /// (list, paragraph, character): a document's runs name a handful of
+    /// styles over and over, and hashing the identifier was a twentieth
+    /// of reading one.
+    recent_styles: [Recent; 3],
     /// Change objects -> interned revisions.
     revision_ids: HashMap<u64, usize>,
     /// Run boundaries of the paragraph being split, reused.
@@ -701,6 +737,7 @@ impl<'p> Reader<'p> {
             resolved_paragraphs: Vec::new(),
             resolved_character: HashMap::new(),
             resolved_characters: Vec::new(),
+            recent_styles: [Recent::default(); 3],
             revision_ids: HashMap::new(),
             boundary_scratch: Vec::new(),
             storage_base: 0,
@@ -3219,7 +3256,11 @@ impl<'p> Reader<'p> {
         &mut self,
         object: u64,
     ) -> (Option<StyleId>, Option<Id>, Option<Id>) {
+        if let Some(index) = self.recent_styles[RECENT_PARAGRAPH].get(object) {
+            return self.resolved_paragraphs[index];
+        }
         if let Some(index) = self.resolved_paragraph.get(&object) {
+            self.recent_styles[RECENT_PARAGRAPH].set(object, *index);
             return self.resolved_paragraphs[*index];
         }
         let (style, properties, run) = self.resolve_paragraph_chain(object);
@@ -3279,7 +3320,11 @@ impl<'p> Reader<'p> {
 
     #[inline(never)]
     fn resolve_character_style(&mut self, object: u64) -> (Option<StyleId>, Option<Id>) {
+        if let Some(index) = self.recent_styles[RECENT_CHARACTER].get(object) {
+            return self.resolved_characters[index];
+        }
         if let Some(index) = self.resolved_character.get(&object) {
+            self.recent_styles[RECENT_CHARACTER].set(object, *index);
             return self.resolved_characters[*index];
         }
         let (style, run) = self.resolve_character_chain(object);
@@ -3427,7 +3472,12 @@ impl<'p> Reader<'p> {
     /// The list style, unless it is the "no list" style.
     #[inline(never)]
     fn resolve_list_style(&mut self, object: u64) -> Option<StyleId> {
+        // Held as the style plus one, zero for an object that is no list.
+        if let Some(code) = self.recent_styles[RECENT_LIST].get(object) {
+            return code.checked_sub(1);
+        }
         if let Some(id) = self.list_styles.get(&object) {
+            self.recent_styles[RECENT_LIST].set(object, id.map_or(0, |id| id + 1));
             return *id;
         }
         let message = self.graph.object(object)?;
