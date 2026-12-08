@@ -1,8 +1,10 @@
 //! DEFLATE compression: LZ77 over a 32 KiB window with hash chains, then
 //! dynamic Huffman blocks, falling back to stored blocks when they would
 //! be smaller. The default level is zlib's lazy evaluation with a price
-//! check on short matches; it writes zlib level 6's ratio or better at
-//! about its speed.
+//! check on short matches and a chain walk as long as the matches it
+//! finds allow. On filtered PNG rows it is 0 to 7% behind zlib-ng's
+//! level 6 (2.3.3) in bytes for a sixth fewer instructions, and 5%
+//! ahead on noise; `DOCS/STATE.md` has what closing the rest costs.
 
 use super::inflate::{CODE_LENGTH_ORDER, DISTANCE_BASE, DISTANCE_EXTRA, LENGTH_BASE, LENGTH_EXTRA};
 
@@ -18,7 +20,7 @@ const DISTANCES: usize = 30;
 const END_OF_BLOCK: u16 = 256;
 
 /// How hard the matcher looks: `Default` is lazy matching over chains of
-/// up to 32 positions; `Fast` is greedy on the first candidate, for
+/// 32 to 64 positions; `Fast` is greedy on the first candidate, for
 /// output nobody keeps compressed long (a Word body a reader re-saves);
 /// `Max` searches far longer (`--effort max`).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,18 +48,30 @@ impl Level {
 #[derive(Clone, Copy)]
 struct Search {
     lazy_length: usize,
+    /// The accepted-length average (times 16) from which a held match
+    /// of four or more is kept, whatever `lazy_length` says.
+    long_at: u32,
     nice_length: usize,
-    lazy_chain: usize,
-    short_chain: usize,
+    /// A walk is `chain_per_byte` positions for each byte of the
+    /// average accepted match, within these two.
+    least_chain: usize,
+    most_chain: usize,
+    chain_per_byte: usize,
+    /// A search past a held match walks a chain this many halvings
+    /// shorter.
+    held_shift: u32,
     noise_stride: usize,
 }
 
 impl Search {
     const DEFAULT: Search = Search {
         lazy_length: LAZY_LENGTH,
+        long_at: LONG,
         nice_length: NICE_LENGTH,
-        lazy_chain: LAZY_CHAIN,
-        short_chain: SHORT_CHAIN,
+        least_chain: LEAST_CHAIN,
+        most_chain: MOST_CHAIN,
+        chain_per_byte: 4,
+        held_shift: 2,
         noise_stride: NOISE_STRIDE,
     };
 
@@ -67,9 +81,12 @@ impl Search {
     /// that again.
     const MAX: Search = Search {
         lazy_length: 32,
+        long_at: u32::MAX,
         nice_length: MAX_MATCH,
-        lazy_chain: 512,
-        short_chain: 64,
+        least_chain: 64,
+        most_chain: 512,
+        chain_per_byte: 64,
+        held_shift: 0,
         noise_stride: NOISE_STRIDE,
     };
 }
@@ -109,7 +126,22 @@ pub fn deflate_part(input: &[u8], out: &mut Vec<u8>, level: Level, is_final: boo
         return;
     }
     match level {
-        Level::Default => return deflate_lazy(input, out, is_final, Search::DEFAULT),
+        Level::Default if input.len() > BOTH_UNDER => {
+            return deflate_lazy(input, out, is_final, Search::DEFAULT);
+        }
+        Level::Default => {
+            let mut lazy = Vec::new();
+            deflate_lazy(input, &mut lazy, is_final, Search::DEFAULT);
+            let mut greedy = Vec::new();
+            deflate_part(input, &mut greedy, Level::Fast, is_final);
+            let smaller = if greedy.len() < lazy.len() {
+                greedy
+            } else {
+                lazy
+            };
+            out.extend_from_slice(&smaller);
+            return;
+        }
         Level::Max => {
             // No one search wins everywhere: the long one on smooth
             // images and text in XML, the default where it does not,
@@ -134,16 +166,20 @@ pub fn deflate_part(input: &[u8], out: &mut Vec<u8>, level: Level, is_final: boo
     }
     let mut writer = BitWriter::new(out);
     let mut matcher = Matcher::new();
-    let mut symbols: Vec<Symbol> = Vec::with_capacity(BLOCK_SYMBOLS);
+    let mut sequences: Vec<Sequence> = Vec::with_capacity(BLOCK_SYMBOLS / 8);
     let mut position = 0usize;
     let mut block_start = 0usize;
+    // The position less the block's symbols so far (see `deflate_lazy`).
+    let mut symbol_base = 0usize;
     while position < input.len() {
         let (length, distance) = matcher.find(input, position);
         if length >= MIN_MATCH {
-            symbols.push(Symbol::Match {
+            sequences.push(Sequence {
+                start: (position - block_start) as u32,
                 length: length as u16,
                 distance: distance as u16,
             });
+            symbol_base += length - 1;
             // The inside of a long match is not indexed past eight bytes,
             // as zlib's fast strategy does.
             if length <= 8 {
@@ -151,23 +187,23 @@ pub fn deflate_part(input: &[u8], out: &mut Vec<u8>, level: Level, is_final: boo
             }
             position += length;
         } else {
-            symbols.push(Symbol::Literal(input[position]));
             position += 1;
         }
-        if symbols.len() >= BLOCK_SYMBOLS {
+        if position - symbol_base >= BLOCK_SYMBOLS {
             let ends_stream = is_final && position >= input.len();
             write_block(
                 &mut writer,
                 &input[block_start..position],
-                &symbols,
+                &mut sequences,
                 ends_stream,
             );
-            symbols.clear();
+            sequences.clear();
             block_start = position;
+            symbol_base = position;
         }
     }
-    if !symbols.is_empty() || block_start < input.len() {
-        write_block(&mut writer, &input[block_start..], &symbols, is_final);
+    if block_start < input.len() {
+        write_block(&mut writer, &input[block_start..], &mut sequences, is_final);
     }
     if !is_final {
         write_stored(&mut writer, &[], false);
@@ -175,21 +211,42 @@ pub fn deflate_part(input: &[u8], out: &mut Vec<u8>, level: Level, is_final: boo
     writer.finish();
 }
 
-/// A held match shorter than this is searched past (lazy evaluation);
-/// zlib's 16 searched past the five- to seven-byte matches that fill a
-/// photograph, nearly doubling the searches for 1.5% of size.
-const LAZY_LENGTH: usize = 4;
+/// An input up to this long is parsed both ways at the default level,
+/// lazily and greedily, and the smaller kept: the greedy parse chains
+/// three-byte matches, which the lazy one's four-byte chains never
+/// find and a short text lives on. In 1 KiB pieces greedy is 1 to 23%
+/// smaller on XML, prose, CSV, source code, and a binary; in 16 KiB
+/// pieces lazy is a fifth to a quarter smaller on three of those and
+/// greedy 3 to 5% smaller on the other two; on filtered image rows
+/// lazy wins at any size. The second parse costs a short input about
+/// half as much again.
+const BOTH_UNDER: usize = 16 * 1024;
+/// A held match shorter than this is searched past (lazy evaluation),
+/// over a quarter of the chain (zlib's rule for a good match, applied
+/// to every held one). On 24 filtered images zlib's 16 bought 0.2% for
+/// 7% more instructions, and 4 (the level through 1.1.2, where a held
+/// match was all but never searched past) was 1.1% larger.
+const LAZY_LENGTH: usize = 8;
+/// The accepted-length average (times 16) from which a held match of
+/// four or more is not searched past: a worksheet's XML (rows of
+/// thirty bytes that differ in a digit, 27 bits a row) was 9.7% larger
+/// searched past, a literal a row; at 24 it still was, and at 12 the
+/// images gave back 0.04%.
+const LONG: u32 = 16 * 16;
 /// A match this long ends a search.
 const NICE_LENGTH: usize = 128;
-/// Chain positions walked per search where matches pay (text, flat
-/// images). zlib's 128 bought 0.6% on a real photograph for 40% more
-/// time; libdeflate's middle levels walk about this many.
-const LAZY_CHAIN: usize = 32;
-/// Where accepted matches average under `SHORT` bytes (photographs),
-/// the walk is this long: a longer one found little better, at two to
-/// four times the time.
-const SHORT_CHAIN: usize = 2;
-const SHORT: u32 = 8 * 16;
+/// The chain positions walked per search: four for each byte of the
+/// average accepted match, between these. Where matches are long there
+/// are few searches a byte and each affords a longer walk (an icon of
+/// flat areas and gradients is 10% smaller for it); where they are
+/// short the walk stays at the least. Measured on 24 filtered images
+/// (screenshots, graphics, icons, photographs) against a walk of 2
+/// where matches average under eight bytes and 32 elsewhere, the level
+/// through 1.1.2: 4.8% smaller for 40% more instructions. Each tenth
+/// more instructions past here buys about 0.4%: zlib's 128 everywhere
+/// is 1.5% smaller again at three times the instructions.
+const LEAST_CHAIN: usize = 32;
+const MOST_CHAIN: usize = 64;
 /// A three-byte match farther than this costs more than its literals.
 const TOO_FAR: usize = 4096;
 /// Of a maximal match (a run or a long repeat), only this many final
@@ -267,64 +324,95 @@ fn deflate_lazy(input: &[u8], out: &mut Vec<u8>, is_final: bool, search: Search)
     let mut costs = Costs::new();
     let mut writer = BitWriter::new(out);
     let mut matcher = Matcher::new();
-    let mut symbols: Vec<Symbol> = Vec::with_capacity(BLOCK_SYMBOLS);
+    let mut sequences: Vec<Sequence> = Vec::with_capacity(BLOCK_SYMBOLS / 8);
     let mut block_start = 0usize;
     let mut position = 0usize;
-    // The match found at the previous position, and whether that
-    // position's byte is still owed (as a literal or the match's start).
+    // A block ends by its count of symbols, which nothing counts one by
+    // one: every byte before the one still owed is a literal or inside
+    // a match, so the count is the position less this, which starts at
+    // the block's start and moves up by the bytes each match spans past
+    // its first.
+    let mut symbol_base = 0usize;
+    // The match found at the previous position; that position's byte is
+    // owed (as a literal or the match's start) until this one decides.
     let mut previous_length = 0usize;
     let mut previous_distance = 0usize;
-    let mut pending = false;
     let total = input.len();
+    // Positions with the four bytes a chain hashes.
+    let hashable = total.saturating_sub(3);
     while position < total {
         // On noise (nothing accepted lately) most positions are written
         // as literals without a search: a search every `NOISE_STRIDE`
         // positions keeps the average current, so matching resumes when
         // the data turns compressible.
         if accepted < NOISE && previous_length < MIN_MATCH && position % search.noise_stride != 0 {
-            if pending {
-                symbols.push(Symbol::Literal(input[position - 1]));
-                pending = false;
-            }
-            symbols.push(Symbol::Literal(input[position]));
             position += 1;
             previous_length = 0;
-            if symbols.len() >= BLOCK_SYMBOLS {
-                let (literal_lengths, distance_lengths) =
-                    write_block(&mut writer, &input[block_start..position], &symbols, false);
+            let symbols = position - symbol_base;
+            if symbols < BLOCK_SYMBOLS {
+                // The literals up to the next search, in one step (a
+                // block still ends on its last symbol).
+                let to_search = position.next_multiple_of(search.noise_stride) - position;
+                let room = BLOCK_SYMBOLS - symbols;
+                position += to_search.min(total - position).min(room);
+            }
+            if position - symbol_base >= BLOCK_SYMBOLS {
+                let (literal_lengths, distance_lengths) = write_block(
+                    &mut writer,
+                    &input[block_start..position],
+                    &mut sequences,
+                    false,
+                );
                 costs.learn(&literal_lengths, &distance_lengths);
-                symbols.clear();
+                sequences.clear();
                 block_start = position;
+                symbol_base = position;
             }
             continue;
         }
         // Chains hash four bytes, as libdeflate's do: a three-byte hash
         // chained every short repeat of a photograph, walked for matches
         // the price check then refused (4% larger and slower).
-        let candidate = if position + 4 <= total {
+        let first = if position < hashable {
             let hash = Matcher::hash4(input, position);
             matcher.link(hash, position)
         } else {
-            u32::MAX
+            WINDOW
         };
         let mut length = 0;
         let mut distance = 0;
-        if previous_length < search.lazy_length {
+        // Where matches run long a byte inside one costs a fraction of a
+        // bit, and the literal a later match leaves behind costs more
+        // than the match gains: a held match of four or more is kept.
+        let lazy_length = if accepted < search.long_at {
+            search.lazy_length
+        } else {
+            search.lazy_length.min(4)
+        };
+        if previous_length < lazy_length {
             let chain = if accepted < NOISE {
                 1
-            } else if accepted < SHORT {
-                search.short_chain
             } else {
-                search.lazy_chain
+                let afforded = accepted as usize * search.chain_per_byte / 16;
+                let chain = afforded.clamp(search.least_chain, search.most_chain);
+                if previous_length >= MIN_MATCH {
+                    (chain >> search.held_shift).max(1)
+                } else {
+                    chain
+                }
             };
-            (length, distance) = matcher.longest(
-                input,
-                position,
-                candidate,
-                previous_length,
-                chain,
-                search.nice_length,
-            );
+            // Most searches on a photograph end here, with no call:
+            // nothing in the window shares the hash.
+            if first < WINDOW {
+                (length, distance) = matcher.longest(
+                    input,
+                    position,
+                    first,
+                    previous_length,
+                    chain,
+                    search.nice_length,
+                );
+            }
             if length == MIN_MATCH && distance > TOO_FAR {
                 length = 0;
             }
@@ -335,63 +423,74 @@ fn deflate_lazy(input: &[u8], out: &mut Vec<u8>, is_final: bool, search: Search)
             }
             // A running average of accepted match lengths (times 16): on
             // noise, where nothing past the first candidate pays, the walk
-            // stops there.
-            accepted = accepted - accepted / 16 + length as u32;
+            // stops there. A search past a held match is not counted: it
+            // finds nothing longer most times, which says nothing of the
+            // data (counted, a longer lazy length dragged the average
+            // into the noise).
+            if previous_length < MIN_MATCH {
+                accepted = accepted - accepted / 16 + length as u32;
+            }
         }
+        let owed;
         if previous_length >= MIN_MATCH && length <= previous_length {
             // The held match wins: it starts at the previous position.
-            symbols.push(Symbol::Match {
+            sequences.push(Sequence {
+                start: (position - 1 - block_start) as u32,
                 length: previous_length as u16,
                 distance: previous_distance as u16,
             });
+            symbol_base += previous_length - 1;
             let end = position - 1 + previous_length;
             let index_from = if previous_length == MAX_MATCH {
                 (end - MAXIMAL_TAIL).max(position + 1)
             } else {
                 position + 1
             };
-            for inside in index_from..end.min(total) {
-                if inside + 4 <= total {
-                    let hash = Matcher::hash4(input, inside);
-                    matcher.link(hash, inside);
-                }
+            let index_to = end.min(hashable);
+            if index_from < index_to {
+                matcher.link_range(input, index_from, index_to);
             }
             position = end;
             previous_length = 0;
-            pending = false;
+            owed = 0;
         } else {
-            if pending {
-                symbols.push(Symbol::Literal(input[position - 1]));
-            }
-            pending = true;
             previous_length = length;
             previous_distance = distance;
             position += 1;
+            owed = 1;
         }
-        if symbols.len() >= BLOCK_SYMBOLS {
-            // The block ends before any byte still owed.
-            let block_end = if pending { position - 1 } else { position };
-            let (literal_lengths, distance_lengths) =
-                write_block(&mut writer, &input[block_start..block_end], &symbols, false);
+        // The block ends before any byte still owed.
+        let block_end = position - owed;
+        if block_end - symbol_base >= BLOCK_SYMBOLS {
+            let (literal_lengths, distance_lengths) = write_block(
+                &mut writer,
+                &input[block_start..block_end],
+                &mut sequences,
+                false,
+            );
             costs.learn(&literal_lengths, &distance_lengths);
-            symbols.clear();
+            sequences.clear();
             block_start = block_end;
+            symbol_base = block_end;
         }
     }
-    if pending {
-        symbols.push(Symbol::Literal(input[total - 1]));
-    }
-    write_block(&mut writer, &input[block_start..], &symbols, is_final);
+    write_block(&mut writer, &input[block_start..], &mut sequences, is_final);
     if !is_final {
         write_stored(&mut writer, &[], false);
     }
     writer.finish();
 }
 
+/// A match, by where it starts in its block. A block is its bytes and
+/// these: the bytes between matches are literals, read from the input
+/// when the block is written, so a photograph (nearly all literals)
+/// stores next to nothing per byte where a symbol each was six bytes
+/// written once and read three times.
 #[derive(Clone, Copy)]
-enum Symbol {
-    Literal(u8),
-    Match { length: u16, distance: u16 },
+struct Sequence {
+    start: u32,
+    length: u16,
+    distance: u16,
 }
 
 /// Finds earlier occurrences through hash chains. The chain links are a
@@ -399,17 +498,48 @@ enum Symbol {
 /// walk (a dependent load per step) stays in cache; an array of
 /// positions the size of the input missed on every step.
 struct Matcher {
-    head: Vec<u32>,
+    /// The last position with each hash, a window ahead of itself, so
+    /// that an empty slot (zero) is a window or more behind any position
+    /// and needs no test of its own. Arrays of known length: no lookup
+    /// is checked against one.
+    head: Box<[u32; HASH_SIZE]>,
     /// Distance from a position to the previous one with the same hash,
     /// indexed by position modulo the window; zero ends the chain.
-    prev: Vec<u16>,
+    prev: Box<[u16; WINDOW]>,
+}
+
+/// An array on the heap, made there (not on the stack and moved).
+fn boxed<T: Copy, const N: usize>(value: T) -> Box<[T; N]> {
+    match vec![value; N].into_boxed_slice().try_into() {
+        Ok(array) => array,
+        // Not reached: the slice has `N` elements.
+        Err(_) => Box::new([value; N]),
+    }
+}
+
+/// The four bytes at `at` as a word; zero past the end.
+#[inline(always)]
+fn word(input: &[u8], at: usize) -> u32 {
+    match input.get(at..).and_then(|rest| rest.first_chunk::<4>()) {
+        Some(bytes) => u32::from_le_bytes(*bytes),
+        None => 0,
+    }
+}
+
+/// The last four bytes of `bytes` as a word; zero when there are fewer.
+#[inline(always)]
+fn last_word(bytes: &[u8]) -> u32 {
+    match bytes.last_chunk::<4>() {
+        Some(four) => u32::from_le_bytes(*four),
+        None => 0,
+    }
 }
 
 impl Matcher {
     fn new() -> Matcher {
         Matcher {
-            head: vec![u32::MAX; HASH_SIZE],
-            prev: vec![0; WINDOW],
+            head: boxed(0),
+            prev: boxed(0),
         }
     }
 
@@ -420,23 +550,40 @@ impl Matcher {
         (word.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize
     }
 
+    #[inline(always)]
     fn hash4(input: &[u8], position: usize) -> usize {
-        let bytes: [u8; 4] = input[position..position + 4].try_into().unwrap();
-        let word = u32::from_le_bytes(bytes);
-        (word.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize
+        (word(input, position).wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize
     }
 
-    /// Links `position` into its chain; returns the previous head.
-    fn link(&mut self, hash: usize, position: usize) -> u32 {
-        let previous = self.head[hash];
-        let step = if previous == u32::MAX || position - previous as usize >= WINDOW {
-            0
+    /// Links `position` into its chain; returns the distance back to
+    /// the chain's previous head, a window or more when there is none.
+    /// (Past 4 GiB the positions wrap: a distance is then still to a
+    /// real earlier position, and every match is compared in full.)
+    #[inline(always)]
+    fn link(&mut self, hash: usize, position: usize) -> usize {
+        let ahead = (position as u32).wrapping_add(WINDOW as u32);
+        let distance = ahead.wrapping_sub(self.head[hash]);
+        let step = if distance < WINDOW as u32 {
+            distance as u16
         } else {
-            (position - previous as usize) as u16
+            0
         };
         self.prev[position & (WINDOW - 1)] = step;
-        self.head[hash] = position as u32;
-        previous
+        self.head[hash] = ahead;
+        distance as usize
+    }
+
+    /// Links the positions `from..to` (each with four bytes to hash).
+    #[inline(always)]
+    fn link_range(&mut self, input: &[u8], from: usize, to: usize) {
+        let Some(bytes) = input.get(from..to + 3) else {
+            return;
+        };
+        for (offset, four) in bytes.windows(4).enumerate() {
+            let word = u32::from_le_bytes([four[0], four[1], four[2], four[3]]);
+            let hash = (word.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize;
+            self.link(hash, from + offset);
+        }
     }
 
     fn insert(&mut self, input: &[u8], position: usize) {
@@ -453,15 +600,18 @@ impl Matcher {
         }
     }
 
-    /// zlib's `longest_match`: walks the chain from `candidate` for a
+    /// zlib's `longest_match`: walks the chain from `first` back for a
     /// match longer than `previous`, at most `chain` steps, stopping at
-    /// `nice`. A candidate is compared in full only when the two bytes
-    /// ending a longer match agree (miniz's and zlib's `scan_end`).
+    /// `nice`. A candidate is compared in full only when the four bytes
+    /// ending a longer match agree (zlib's `scan_end`, as one word).
+    /// Kept out of line: inside the caller's loop its own loop ran out
+    /// of registers.
+    #[inline(never)]
     fn longest(
         &self,
         input: &[u8],
         position: usize,
-        candidate: u32,
+        first: usize,
         previous: usize,
         mut chain: usize,
         nice: usize,
@@ -470,39 +620,53 @@ impl Matcher {
         let nice = nice.min(limit);
         let mut best_length = previous.max(MIN_MATCH - 1);
         let mut best_distance = 0usize;
-        if candidate == u32::MAX || best_length >= limit {
+        // The farthest back a match may start.
+        let reach = position.min(WINDOW - 1);
+        if first > reach || best_length >= limit {
             return (0, 0);
         }
-        let mut start = candidate as usize;
-        loop {
-            let distance = position - start;
-            if distance >= WINDOW || distance == 0 {
-                break;
-            }
-            // The two bytes at the end of a match one longer than the best.
-            let end = best_length - 1;
-            if input[start + end] == input[position + end]
-                && input[start + end + 1] == input[position + end + 1]
-                && input[start] == input[position]
-            {
-                let length = common_prefix(input, start, position, limit);
+        // `ends` stops with the word that ends a match one longer than
+        // the best, so a candidate's word is the same four bytes
+        // `distance` earlier: one subtraction finds it and checks it.
+        // With nothing held yet the word is a match's first three bytes.
+        let mut mask = if best_length < 3 {
+            0x00FF_FFFF
+        } else {
+            u32::MAX
+        };
+        let Some(mut ends) = input.get(..position + best_length.max(3) + 1) else {
+            return (0, 0);
+        };
+        let mut wanted = last_word(ends) & mask;
+        let mut distance = first;
+        while let Some(at) = ends.len().checked_sub(distance + 4) {
+            let candidate =
+                u32::from_le_bytes([ends[at], ends[at + 1], ends[at + 2], ends[at + 3]]);
+            if candidate & mask == wanted {
+                let length = common_prefix(input, position - distance, position, limit);
                 if length > best_length {
                     best_length = length;
                     best_distance = distance;
                     if length >= nice {
                         break;
                     }
+                    let Some(longer) = input.get(..position + length + 1) else {
+                        break;
+                    };
+                    ends = longer;
+                    mask = u32::MAX;
+                    wanted = last_word(ends);
                 }
             }
             chain -= 1;
             if chain == 0 {
                 break;
             }
-            let step = usize::from(self.prev[start & (WINDOW - 1)]);
-            if step == 0 || step > start {
+            let step = usize::from(self.prev[(position - distance) & (WINDOW - 1)]);
+            distance += step;
+            if step == 0 || distance > reach {
                 break;
             }
-            start -= step;
         }
         if best_distance == 0 {
             (0, 0)
@@ -518,37 +682,42 @@ impl Matcher {
             return (0, 0);
         }
         let hash = Self::hash(input, position);
-        let candidate = self.link(hash, position);
-        if candidate == u32::MAX {
+        let distance = self.link(hash, position);
+        if distance >= WINDOW || distance > position {
             return (0, 0);
         }
-        let start = candidate as usize;
-        let distance = position - start;
-        if distance >= WINDOW {
-            return (0, 0);
-        }
+        let start = position - distance;
         let limit = (input.len() - position).min(MAX_MATCH);
         (common_prefix(input, start, position, limit), distance)
     }
 }
 
+/// How many bytes at `left` and at `right` agree, up to `limit`.
 #[inline(always)]
 fn common_prefix(input: &[u8], left: usize, right: usize, limit: usize) -> usize {
+    // Both spans sliced once, so the loop checks nothing.
+    let (Some(earlier), Some(later)) = (
+        input.get(left..left + limit),
+        input.get(right..right + limit),
+    ) else {
+        return 0;
+    };
     let mut length = 0usize;
     while length + 8 <= limit {
-        let a = u64::from_le_bytes(eight(input, left + length));
-        let b = u64::from_le_bytes(eight(input, right + length));
+        let a = u64::from_le_bytes(eight(earlier, length));
+        let b = u64::from_le_bytes(eight(later, length));
         if a != b {
             return length + ((a ^ b).trailing_zeros() / 8) as usize;
         }
         length += 8;
     }
-    while length < limit && input[left + length] == input[right + length] {
+    while length < limit && earlier[length] == later[length] {
         length += 1;
     }
     length
 }
 
+#[inline(always)]
 fn eight(input: &[u8], at: usize) -> [u8; 8] {
     let mut array = [0u8; 8];
     array.copy_from_slice(&input[at..at + 8]);
@@ -657,11 +826,7 @@ pub(crate) fn canonical_codes(lengths: &[u8]) -> Vec<u16> {
 }
 
 fn reverse(code: u16, length: u8) -> u16 {
-    let mut reversed = 0u16;
-    for bit in 0..length {
-        reversed |= ((code >> bit) & 1) << (length - 1 - bit);
-    }
-    reversed
+    code.reverse_bits() >> (16 - u32::from(length))
 }
 
 // ----- blocks -----
@@ -724,13 +889,20 @@ fn length_symbol(length: u16) -> (u16, u8, u16) {
     )
 }
 
-fn distance_symbol(distance: u16) -> (u16, u8, u16) {
-    let slot = if distance <= 256 {
-        usize::from(distance) - 1
+/// The distance code of a distance, 1 to 32,768.
+#[inline(always)]
+fn distance_code(distance: u16) -> usize {
+    let below = usize::from(distance.wrapping_sub(1));
+    let slot = if below < 256 {
+        below
     } else {
-        256 + ((usize::from(distance) - 1) >> 7)
+        256 + (below >> 7)
     };
-    let index = usize::from(DISTANCE_CODES[slot]);
+    usize::from(DISTANCE_CODES[slot & 511])
+}
+
+fn distance_symbol(distance: u16) -> (u16, u8, u16) {
+    let index = distance_code(distance);
     (
         index as u16,
         DISTANCE_EXTRA[index],
@@ -738,28 +910,45 @@ fn distance_symbol(distance: u16) -> (u16, u8, u16) {
     )
 }
 
-/// Writes one block; returns its literal/length and distance code
-/// lengths (the lazy level prices its next block's matches by them).
+/// Writes one block, the bytes `raw` as `sequences` (the bytes after
+/// the last match are literals); returns its literal/length and
+/// distance code lengths (the lazy level prices its next block's
+/// matches by them).
 fn write_block(
     writer: &mut BitWriter<'_>,
     raw: &[u8],
-    symbols: &[Symbol],
+    sequences: &mut Vec<Sequence>,
     is_final: bool,
 ) -> (Vec<u8>, Vec<u8>) {
+    // The literals after the last match are written as those before a
+    // match are, ahead of a last entry that is no match.
+    sequences.push(Sequence {
+        start: raw.len() as u32,
+        length: 0,
+        distance: 0,
+    });
     let mut literal_frequencies = [0u32; LITERALS];
-    let mut distance_frequencies = [0u32; DISTANCES];
-    for symbol in symbols {
-        match *symbol {
-            Symbol::Literal(byte) => literal_frequencies[usize::from(byte)] += 1,
-            Symbol::Match { length, distance } => {
-                literal_frequencies[usize::from(length_symbol(length).0)] += 1;
-                distance_frequencies[usize::from(distance_symbol(distance).0)] += 1;
-            }
+    // Thirty-two slots, so a code masked to five bits needs no check.
+    let mut length_frequencies = [0u32; 32];
+    let mut distance_frequencies = [0u32; 32];
+    let mut at = 0usize;
+    for sequence in sequences.iter() {
+        let start = sequence.start as usize;
+        for byte in raw.get(at..start).unwrap_or(&[]) {
+            literal_frequencies[usize::from(*byte)] += 1;
         }
+        if sequence.length == 0 {
+            break;
+        }
+        at = start + usize::from(sequence.length);
+        let length_code = LENGTH_CODES[usize::from(sequence.length).min(MAX_MATCH)];
+        length_frequencies[usize::from(length_code)] += 1;
+        distance_frequencies[distance_code(sequence.distance) & 31] += 1;
     }
+    literal_frequencies[257..].copy_from_slice(&length_frequencies[..LITERALS - 257]);
     literal_frequencies[usize::from(END_OF_BLOCK)] += 1;
     let literal_lengths = code_lengths(&literal_frequencies, 15);
-    let mut distance_lengths = code_lengths(&distance_frequencies, 15);
+    let mut distance_lengths = code_lengths(&distance_frequencies[..DISTANCES], 15);
     // At least one distance code must be present.
     if distance_lengths.iter().all(|length| *length == 0) {
         distance_lengths[0] = 1;
@@ -791,26 +980,29 @@ fn write_block(
         .rposition(|index| code_length_lengths[*index] > 0)
         .map_or(4, |last| (last + 1).max(4));
 
-    // Size of the dynamic block in bits, to compare with stored blocks.
+    // Size of the dynamic block in bits, to compare with stored blocks:
+    // each symbol's count times its code's length, and the extra bits,
+    // which the code alone decides.
     let mut dynamic_bits = 3 + 5 + 5 + 4 + 3 * code_length_count;
     for (symbol, extra_bits, _) in &runs {
         dynamic_bits +=
             usize::from(code_length_lengths[usize::from(*symbol)]) + usize::from(*extra_bits);
     }
-    for symbol in symbols {
-        dynamic_bits += match *symbol {
-            Symbol::Literal(byte) => usize::from(literal_lengths[usize::from(byte)]),
-            Symbol::Match { length, distance } => {
-                let (length_code, length_extra, _) = length_symbol(length);
-                let (distance_code, distance_extra, _) = distance_symbol(distance);
-                usize::from(literal_lengths[usize::from(length_code)])
-                    + usize::from(length_extra)
-                    + usize::from(distance_lengths[usize::from(distance_code)])
-                    + usize::from(distance_extra)
-            }
-        };
+    let mut body_bits = 0usize;
+    for (frequency, length) in literal_frequencies.iter().zip(&literal_lengths) {
+        body_bits += *frequency as usize * usize::from(*length);
     }
-    dynamic_bits += usize::from(literal_lengths[usize::from(END_OF_BLOCK)]);
+    for (frequency, extra_bits) in literal_frequencies[257..].iter().zip(&LENGTH_EXTRA) {
+        body_bits += *frequency as usize * usize::from(*extra_bits);
+    }
+    let distances = distance_frequencies
+        .iter()
+        .zip(&distance_lengths)
+        .zip(&DISTANCE_EXTRA);
+    for ((frequency, length), extra_bits) in distances {
+        body_bits += *frequency as usize * (usize::from(*length) + usize::from(*extra_bits));
+    }
+    dynamic_bits += body_bits;
     let stored_bits = raw.len().div_ceil(65535).max(1) * 40 + raw.len() * 8;
     if stored_bits <= dynamic_bits {
         write_stored(writer, raw, is_final);
@@ -834,37 +1026,149 @@ fn write_block(
             writer.bits(u32::from(*extra), u32::from(*extra_bits));
         }
     }
-    for symbol in symbols {
-        match *symbol {
-            Symbol::Literal(byte) => writer.code(
-                literal_codes[usize::from(byte)],
-                literal_lengths[usize::from(byte)],
-            ),
-            Symbol::Match { length, distance } => {
-                let (length_code, length_extra, length_rest) = length_symbol(length);
-                writer.code(
-                    literal_codes[usize::from(length_code)],
-                    literal_lengths[usize::from(length_code)],
-                );
-                if length_extra > 0 {
-                    writer.bits(u32::from(length_rest), u32::from(length_extra));
-                }
-                let (distance_code, distance_extra, distance_rest) = distance_symbol(distance);
-                writer.code(
-                    distance_codes[usize::from(distance_code)],
-                    distance_lengths[usize::from(distance_code)],
-                );
-                if distance_extra > 0 {
-                    writer.bits(u32::from(distance_rest), u32::from(distance_extra));
-                }
-            }
+
+    // Each literal's code with its length above it, one load a literal.
+    let mut literal_table = [0u32; 256];
+    for (byte, entry) in literal_table.iter_mut().enumerate() {
+        *entry = u32::from(literal_codes[byte]) | (u32::from(literal_lengths[byte]) << 16);
+    }
+    // Each match length's code and extra bits together (at most twenty
+    // bits), their count above them.
+    let mut length_table = [0u32; MAX_MATCH + 1];
+    // Each distance code with its length, the count of all its bits
+    // (extra ones too), and the first distance it covers, to take the
+    // extra bits from.
+    let mut distance_table = [0u64; 32];
+    if sequences.len() > 1 {
+        for (length, entry) in length_table.iter_mut().enumerate().skip(MIN_MATCH) {
+            let (symbol, extra_bits, rest) = length_symbol(length as u16);
+            let code_length = u32::from(literal_lengths[usize::from(symbol)]);
+            let bits =
+                u32::from(literal_codes[usize::from(symbol)]) | (u32::from(rest) << code_length);
+            *entry = bits | ((code_length + u32::from(extra_bits)) << 24);
+        }
+        for (symbol, entry) in distance_table.iter_mut().enumerate().take(DISTANCES) {
+            let code_length = u64::from(distance_lengths[symbol]);
+            *entry = u64::from(distance_codes[symbol])
+                | (code_length << 16)
+                | ((code_length + u64::from(DISTANCE_EXTRA[symbol])) << 24)
+                | (u64::from(DISTANCE_BASE[symbol]) << 32);
         }
     }
-    writer.code(
-        literal_codes[usize::from(END_OF_BLOCK)],
-        literal_lengths[usize::from(END_OF_BLOCK)],
+    let end_of_block = (
+        u64::from(literal_codes[usize::from(END_OF_BLOCK)]),
+        u32::from(literal_lengths[usize::from(END_OF_BLOCK)]),
     );
+    let mut packer = Packer::open(writer, body_bits);
+    let mut at = 0usize;
+    for sequence in sequences.iter() {
+        let start = sequence.start as usize;
+        packer.literals(raw.get(at..start).unwrap_or(&[]), &literal_table);
+        if sequence.length == 0 {
+            break;
+        }
+        at = start + usize::from(sequence.length);
+        // A match is at most 48 bits: one flush.
+        let length_entry = length_table[usize::from(sequence.length).min(MAX_MATCH)];
+        packer.put(u64::from(length_entry & 0x00FF_FFFF), length_entry >> 24);
+        let entry = distance_table[distance_code(sequence.distance) & 31];
+        let rest = u64::from(sequence.distance).wrapping_sub(entry >> 32);
+        let bits = (entry & 0xFFFF) | (rest << ((entry >> 16) & 0xFF));
+        packer.put(bits, ((entry >> 24) & 0xFF) as u32);
+        packer.flush();
+    }
+    packer.put(end_of_block.0, end_of_block.1);
+    packer.flush();
+    packer.close();
     (literal_lengths, distance_lengths)
+}
+
+/// A block's symbols packed into bytes reserved for them at once (the
+/// block's size is known before it is written): the bits gather in a
+/// word that goes out eight bytes at a time, whole bytes kept, with no
+/// growth check per symbol.
+struct Packer<'w, 'o> {
+    writer: &'w mut BitWriter<'o>,
+    at: usize,
+    buffer: u64,
+    count: u32,
+}
+
+impl<'w, 'o> Packer<'w, 'o> {
+    /// Takes over `writer` for `bits` more bits.
+    fn open(writer: &'w mut BitWriter<'o>, bits: usize) -> Packer<'w, 'o> {
+        writer.whole_bytes();
+        let start = writer.out.len();
+        // A flush writes eight bytes wherever it stands.
+        let reserved = (writer.count as usize + bits).div_ceil(8) + 8;
+        writer.out.resize(start + reserved, 0);
+        let buffer = writer.buffer;
+        let count = writer.count;
+        Packer {
+            writer,
+            at: start,
+            buffer,
+            count,
+        }
+    }
+
+    /// Adds bits to the word; under 57 between flushes.
+    #[inline(always)]
+    fn put(&mut self, bits: u64, count: u32) {
+        self.buffer |= bits << self.count;
+        self.count += count;
+    }
+
+    /// Writes the word and keeps what did not fill a byte.
+    #[inline(always)]
+    fn flush(&mut self) {
+        if let Some(slot) = self.writer.out.get_mut(self.at..self.at + 8) {
+            slot.copy_from_slice(&self.buffer.to_le_bytes());
+        }
+        let whole = self.count >> 3;
+        self.at += whole as usize;
+        self.buffer >>= whole * 8;
+        self.count &= 7;
+    }
+
+    /// Three literals a flush: 45 bits at most.
+    #[inline(always)]
+    fn literals(&mut self, bytes: &[u8], table: &[u32; 256]) {
+        if bytes.len() < 3 {
+            // Most runs between matches: nothing to set up.
+            if !bytes.is_empty() {
+                for byte in bytes {
+                    let entry = table[usize::from(*byte)];
+                    self.put(u64::from(entry & 0xFFFF), entry >> 16);
+                }
+                self.flush();
+            }
+            return;
+        }
+        let mut triples = bytes.chunks_exact(3);
+        for triple in &mut triples {
+            for byte in triple {
+                let entry = table[usize::from(*byte)];
+                self.put(u64::from(entry & 0xFFFF), entry >> 16);
+            }
+            self.flush();
+        }
+        let rest = triples.remainder();
+        if !rest.is_empty() {
+            for byte in rest {
+                let entry = table[usize::from(*byte)];
+                self.put(u64::from(entry & 0xFFFF), entry >> 16);
+            }
+            self.flush();
+        }
+    }
+
+    /// Hands the bits not yet a byte back to the writer.
+    fn close(self) {
+        self.writer.out.truncate(self.at);
+        self.writer.buffer = self.buffer;
+        self.writer.count = self.count;
+    }
 }
 
 fn write_stored(writer: &mut BitWriter<'_>, raw: &[u8], is_final: bool) {
@@ -968,6 +1272,15 @@ impl<'o> BitWriter<'o> {
         self.bits(u32::from(code), u32::from(length));
     }
 
+    /// Writes the whole bytes held, leaving under eight bits.
+    fn whole_bytes(&mut self) {
+        while self.count >= 8 {
+            self.out.push(self.buffer as u8);
+            self.buffer >>= 8;
+            self.count -= 8;
+        }
+    }
+
     fn align(&mut self) {
         while self.count > 0 {
             self.out.push(self.buffer as u8);
@@ -1067,6 +1380,23 @@ mod tests {
             }
             let max = sizes[2];
             assert!(sizes.iter().all(|&size| max <= size), "{sizes:?}");
+        }
+    }
+
+    #[test]
+    fn a_short_input_is_never_larger_than_its_greedy_parse() {
+        let rows = br#"<row r="7"><c r="A7" t="s"><v>31</v></c><c r="B7"><v>12.5</v></c></row>"#;
+        let text = rows.repeat(40);
+        for size in [1usize, 60, 700, text.len(), BOTH_UNDER] {
+            let data: Vec<u8> = text.iter().cycle().take(size).copied().collect();
+            let mut default = Vec::new();
+            deflate_with(&data, &mut default, Level::Default);
+            let mut greedy = Vec::new();
+            deflate_with(&data, &mut greedy, Level::Fast);
+            assert!(default.len() <= greedy.len(), "{size} bytes");
+            let mut back = Vec::new();
+            inflate(&default, &mut back, 1 << 20).unwrap();
+            assert_eq!(back, data, "{size} bytes");
         }
     }
 
