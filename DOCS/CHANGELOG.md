@@ -8,6 +8,7 @@ section under a version heading.
 
 ### Changed
 
+- The binary's size budget is 5,920,000 bytes (from 5,840,000) for the direct route from Pages tables to Excel workbooks, which reads a document's tables one at a time instead of building the whole document (about 62 KB; the module does not carry it).
 - The WebAssembly module's size budget is 3,180,000 bytes (from 3,140,000) for the December performance work: Pages, PNG and inflate, WebP, PDF, and Excel together add about 31 KB to the module (1.1.2: 3,117,164), while the native binary shrinks.
 
 ## [1.1.2] - 2026-12-07
