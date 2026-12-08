@@ -59,6 +59,18 @@ pub fn find_line_ending(bytes: &[u8]) -> Option<usize> {
     scan(bytes, |word| has_byte(word, b'\n') | has_byte(word, b'\r'))
 }
 
+/// Index of the first byte where a web or email address could show: an
+/// `@`, a `:`, or a `w` with a `w` after it. A `w` that is the last byte
+/// of a word of eight is reported too, the next word not being looked
+/// at, so the caller checks what it is given. Prose has a `.` every
+/// sentence and next to none of these.
+pub fn find_address_hint(bytes: &[u8]) -> Option<usize> {
+    scan(bytes, |word| {
+        let not_w = word ^ (LOW_BITS * u64::from(b'w'));
+        has_byte(word, b'@') | has_byte(word, b':') | has_zero_byte(not_w | (not_w >> 8))
+    })
+}
+
 /// How many bytes of `bytes` equal either needle. Counted in bytes over
 /// pieces short enough that a byte cannot overflow, which the compiler
 /// turns into vector compares.

@@ -869,12 +869,12 @@ fn is_email_host(host: &str) -> bool {
 /// never split into words; `next_bare_address` decides what is one.
 fn may_hold_address(text: &[u8]) -> bool {
     let mut from = 0usize;
-    while let Some(relative) = scan::find_any_of3(&text[from..], b'@', b':', b'.') {
+    while let Some(relative) = scan::find_address_hint(&text[from..]) {
         let at = from + relative;
         let found = match text[at] {
             b'@' => true,
             b':' => text[at + 1..].starts_with(b"//"),
-            _ => text[..at].ends_with(b"www"),
+            _ => text[at..].starts_with(b"www."),
         };
         if found {
             return true;
@@ -1072,5 +1072,36 @@ mod tests {
         assert!(may_hold_address(b"me@example.com"));
         assert!(may_hold_address(b"http://example.com"));
         assert!(may_hold_address(b"www.example.com"));
+    }
+
+    /// The prefilter says what its definition says (an `@`, a `://`, or a
+    /// `www.`) wherever the marker falls in the eight-byte words it is
+    /// searched by, and with runs of `w` around it.
+    #[test]
+    fn the_address_prefilter_matches_its_definition_at_every_offset() {
+        let holds = |text: &[u8]| {
+            text.contains(&b'@')
+                || text.windows(3).any(|window| window == b"://")
+                || text.windows(4).any(|window| window == b"www.")
+        };
+        let pieces: [&[u8]; 12] = [
+            b"@", b"://", b"www.", b"ww.", b"wwww.", b"w", b"ww", b"www", b":/", b".", b"w.w", b":",
+        ];
+        for piece in pieces {
+            for before in 0..20 {
+                for after in [0usize, 1, 7, 9] {
+                    for filler in *b"aw" {
+                        let mut text = vec![b'a'; before];
+                        text.extend_from_slice(piece);
+                        text.extend(std::iter::repeat_n(filler, after));
+                        assert_eq!(may_hold_address(&text), holds(&text), "{text:?}");
+                        let mut text = vec![b'w'; before];
+                        text.extend_from_slice(piece);
+                        text.extend(std::iter::repeat_n(b'a', after));
+                        assert_eq!(may_hold_address(&text), holds(&text), "{text:?}");
+                    }
+                }
+            }
+        }
     }
 }
