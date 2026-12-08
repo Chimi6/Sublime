@@ -6,6 +6,11 @@
 //! and `FALSE`, errors as their code. Rows are padded to the sheet's
 //! dimension so the output is rectangular, and gaps in row numbers are
 //! empty rows.
+//!
+//! A worksheet's rows and the shared strings are read a piece at a time
+//! as they inflate (`read_events`), so neither part is held whole for
+//! them, and the strings are kept as one text with each one's end.
+//! `merges` still inflates the sheet whole to find its ranges.
 
 use std::borrow::Cow;
 
@@ -43,7 +48,7 @@ pub struct Workbook<'a> {
     archive: ZipArchive<'a>,
     /// Sheet names and their part paths, in workbook order.
     sheets: Vec<(String, String)>,
-    shared: Vec<String>,
+    shared: SharedStrings,
     /// Per cell style index: whether its number format is a date.
     date_styles: Vec<bool>,
     /// Per cell style index: its number format code, `None` for General.
@@ -63,10 +68,7 @@ impl<'a> Workbook<'a> {
         }
         let date1904 =
             workbook_xml.contains("date1904=\"1\"") || workbook_xml.contains("date1904=\"true\"");
-        let shared = match read_text(&archive, "xl/sharedStrings.xml") {
-            Some(text) => shared_strings(&text),
-            None => Vec::new(),
-        };
+        let shared = shared_strings(&archive);
         let (date_styles, style_formats) = match read_text(&archive, "xl/styles.xml") {
             Some(text) => cell_styles(&text),
             None => (Vec::new(), Vec::new()),
@@ -147,110 +149,36 @@ impl<'a> Workbook<'a> {
     where
         E: From<XlsxError>,
     {
-        let mut merges = Vec::new();
-        let mut styles: Vec<Option<usize>> = Vec::new();
-        let mut no_styles: Vec<Option<usize>> = Vec::new();
-        let mut texts: Vec<bool> = Vec::new();
-        let mut no_texts: Vec<bool> = Vec::new();
-        let part = &self.sheets[sheet].1;
-        let xml = read_text(&self.archive, part).ok_or(XlsxError::Part("worksheet part"))?;
-        let reader = XmlReader::new(&xml);
-        let mut width = 0usize;
-        let mut cells: Vec<String> = Vec::new();
-        let mut next_row: u64 = 1;
-        let mut in_sheet_data = false;
-        let mut current = Cell::default();
-        let mut text_target = TextTarget::None;
-        // A row the file skips is an empty row of the sheet's width.
-        let mut gap: Vec<String> = Vec::new();
-        for event in reader {
-            match event {
-                XmlEvent::Start {
-                    name,
-                    attributes,
-                    self_closing,
-                } => match local(name) {
-                    "dimension" => {
-                        if let Some(reference) = attribute(&attributes, "ref") {
-                            width = dimension_width(reference);
-                            pad(&mut gap, width);
-                        }
-                    }
-                    "sheetData" => in_sheet_data = !self_closing,
-                    "row" if in_sheet_data => {
-                        // Past Excel's last row is damage, not a gap to fill.
-                        let number = attribute(&attributes, "r")
-                            .and_then(|text| text.parse::<u64>().ok())
-                            .unwrap_or(next_row)
-                            .min(MAX_ROWS);
-                        while next_row < number {
-                            no_styles.resize(gap.len(), None);
-                            no_texts.resize(gap.len(), false);
-                            on_row(&gap, &no_styles, &no_texts)?;
-                            next_row += 1;
-                        }
-                        cells.clear();
-                        styles.clear();
-                        texts.clear();
-                        if self_closing {
-                            pad(&mut cells, width);
-                            styles.resize(cells.len(), None);
-                            texts.resize(cells.len(), false);
-                            on_row(&cells, &styles, &texts)?;
-                            next_row = number + 1;
-                        }
-                    }
-                    "c" if in_sheet_data => {
-                        current = Cell {
-                            column: attribute(&attributes, "r")
-                                .map(column_index)
-                                .unwrap_or(cells.len()),
-                            kind: attribute(&attributes, "t").unwrap_or("n").to_string(),
-                            style: attribute(&attributes, "s").and_then(|text| text.parse().ok()),
-                            value: String::new(),
-                        };
-                        if self_closing {
-                            self.place(&mut cells, &current);
-                            place_style(&mut styles, &mut texts, &current);
-                        }
-                    }
-                    "mergeCell" => {
-                        if let Some(range) = attribute(&attributes, "ref").and_then(merge_range) {
-                            merges.push(range);
-                        }
-                    }
-                    "v" | "t" if in_sheet_data => {
-                        text_target = TextTarget::Value;
-                        if self_closing {
-                            text_target = TextTarget::None;
-                        }
-                    }
-                    _ => {}
-                },
-                XmlEvent::Text(text) => {
-                    if text_target == TextTarget::Value {
-                        current.value.push_str(&text);
-                    }
-                }
-                XmlEvent::End { name } => match local(name) {
-                    "v" | "t" => text_target = TextTarget::None,
-                    "c" if in_sheet_data => {
-                        self.place(&mut cells, &current);
-                        place_style(&mut styles, &mut texts, &current);
-                    }
-                    "row" if in_sheet_data => {
-                        pad(&mut cells, width);
-                        styles.resize(cells.len(), None);
-                        texts.resize(cells.len(), false);
-                        on_row(&cells, &styles, &texts)?;
-                        next_row += 1;
-                    }
-                    "sheetData" => in_sheet_data = false,
-                    _ => {}
-                },
+        let mut failed: Option<E> = None;
+        let merges = self.read_sheet_part(sheet, &mut |cells, styles, texts| match on_row(
+            cells, styles, texts,
+        ) {
+            Ok(()) => true,
+            Err(error) => {
+                failed = Some(error);
+                false
             }
+        });
+        if let Some(error) = failed {
+            return Err(error);
         }
-        Ok(merges)
+        Ok(merges.ok_or(XlsxError::Part("worksheet part"))?)
+    }
+
+    /// Reads the sheet's part, handing each row to `on_row` until it
+    /// returns false; the merged ranges, or `None` when the part cannot
+    /// be read.
+    fn read_sheet_part(
+        &self,
+        sheet: usize,
+        on_row: &mut RowTaker<'_>,
+    ) -> Option<Vec<(usize, usize, usize, usize)>> {
+        let mut pass = SheetPass::new();
+        let part = &self.sheets[sheet].1;
+        let readable = read_events(&self.archive, part, &mut |event| {
+            pass.event(self, event, on_row)
+        });
+        readable.then_some(pass.merges)
     }
 
     /// The sheet's merged ranges as (row, column, rows, columns) from 0,
@@ -274,33 +202,21 @@ impl<'a> Workbook<'a> {
             .collect()
     }
 
-    /// Puts the cell's text at its column, filling the gap with empties.
-    fn place(&self, cells: &mut Vec<String>, cell: &Cell) {
-        while cells.len() < cell.column {
-            cells.push(String::new());
-        }
-        let text = self.cell_text(cell);
-        if cells.len() == cell.column {
-            cells.push(text);
-        } else {
-            cells[cell.column] = text;
-        }
-    }
-
-    fn cell_text(&self, cell: &Cell) -> String {
-        match cell.kind.as_str() {
-            "s" => {
+    /// Writes the cell's text as the sheet shows it.
+    fn cell_text(&self, cell: &Cell, out: &mut String) {
+        match cell.kind {
+            Kind::Shared => {
                 let index: usize = cell.value.trim().parse().unwrap_or(usize::MAX);
-                self.shared.get(index).cloned().unwrap_or_default()
+                out.push_str(self.shared.get(index).unwrap_or_default());
             }
-            "b" => {
+            Kind::Boolean => {
                 if cell.value.trim() == "1" {
-                    "TRUE".to_string()
+                    out.push_str("TRUE");
                 } else {
-                    "FALSE".to_string()
+                    out.push_str("FALSE");
                 }
             }
-            "n" => {
+            Kind::Number => {
                 let is_date = cell
                     .style
                     .and_then(|style| self.date_styles.get(style).copied())
@@ -312,25 +228,195 @@ impl<'a> Workbook<'a> {
                             .and_then(|style| self.style_formats.get(style)?.as_deref())
                             .is_some_and(format_code_is_elapsed);
                         if elapsed && serial >= 0.0 {
-                            return elapsed_text(serial);
+                            out.push_str(&elapsed_text(serial));
+                        } else {
+                            write_serial_iso(serial, self.date1904, out);
                         }
-                        return serial_to_iso(serial, self.date1904);
+                        return;
                     }
                 }
-                cell.value.trim().to_string()
+                out.push_str(cell.value.trim());
             }
-            "inlineStr" | "str" => decode_escapes(&cell.value),
-            _ => cell.value.clone(),
+            Kind::Text => decode_escapes(&cell.value, out),
+            Kind::Other => out.push_str(&cell.value),
         }
+    }
+}
+
+/// What is known while a worksheet is read, from one piece of it to the
+/// next.
+struct SheetPass {
+    merges: Vec<(usize, usize, usize, usize)>,
+    /// The row's cells are the first `live` of these: the texts are kept
+    /// from row to row and written over.
+    cells: Vec<String>,
+    live: usize,
+    styles: Vec<Option<usize>>,
+    texts: Vec<bool>,
+    /// A row the file skips is an empty row of the sheet's width.
+    gap: Vec<String>,
+    no_styles: Vec<Option<usize>>,
+    no_texts: Vec<bool>,
+    width: usize,
+    next_row: u64,
+    in_sheet_data: bool,
+    in_value: bool,
+    current: Cell,
+}
+
+impl SheetPass {
+    fn new() -> SheetPass {
+        SheetPass {
+            merges: Vec::new(),
+            cells: Vec::new(),
+            live: 0,
+            styles: Vec::new(),
+            texts: Vec::new(),
+            gap: Vec::new(),
+            no_styles: Vec::new(),
+            no_texts: Vec::new(),
+            width: 0,
+            next_row: 1,
+            in_sheet_data: false,
+            in_value: false,
+            current: Cell::default(),
+        }
+    }
+
+    /// Takes one event of the part; false once `on_row` has had enough.
+    fn event(
+        &mut self,
+        workbook: &Workbook<'_>,
+        event: XmlEvent<'_>,
+        on_row: &mut RowTaker<'_>,
+    ) -> bool {
+        match event {
+            XmlEvent::Start {
+                name,
+                attributes,
+                self_closing,
+            } => match local(name) {
+                "dimension" => {
+                    if let Some(reference) = attribute(&attributes, "ref") {
+                        self.width = dimension_width(reference);
+                        pad(&mut self.gap, self.width);
+                    }
+                }
+                "sheetData" => self.in_sheet_data = !self_closing,
+                "row" if self.in_sheet_data => {
+                    // Past Excel's last row is damage, not a gap to fill.
+                    let number = attribute(&attributes, "r")
+                        .and_then(|text| text.parse::<u64>().ok())
+                        .unwrap_or(self.next_row)
+                        .min(MAX_ROWS);
+                    while self.next_row < number {
+                        self.no_styles.resize(self.gap.len(), None);
+                        self.no_texts.resize(self.gap.len(), false);
+                        if !on_row(&self.gap, &self.no_styles, &self.no_texts) {
+                            return false;
+                        }
+                        self.next_row += 1;
+                    }
+                    self.live = 0;
+                    self.styles.clear();
+                    self.texts.clear();
+                    if self_closing {
+                        self.next_row = number + 1;
+                        return self.row(on_row);
+                    }
+                }
+                "c" if self.in_sheet_data => {
+                    self.current.column = attribute(&attributes, "r")
+                        .map(column_index)
+                        .unwrap_or(self.live);
+                    self.current.kind = match attribute(&attributes, "t") {
+                        None | Some("n") => Kind::Number,
+                        Some("s") => Kind::Shared,
+                        Some("b") => Kind::Boolean,
+                        Some("inlineStr" | "str") => Kind::Text,
+                        Some(_) => Kind::Other,
+                    };
+                    self.current.style =
+                        attribute(&attributes, "s").and_then(|text| text.parse().ok());
+                    self.current.value.clear();
+                    if self_closing {
+                        self.place(workbook);
+                    }
+                }
+                "mergeCell" => {
+                    if let Some(range) = attribute(&attributes, "ref").and_then(merge_range) {
+                        self.merges.push(range);
+                    }
+                }
+                "v" | "t" if self.in_sheet_data => self.in_value = !self_closing,
+                _ => {}
+            },
+            XmlEvent::Text(text) => {
+                if self.in_value {
+                    self.current.value.push_str(&text);
+                }
+            }
+            XmlEvent::End { name } => match local(name) {
+                "v" | "t" => self.in_value = false,
+                "c" if self.in_sheet_data => self.place(workbook),
+                "row" if self.in_sheet_data => {
+                    self.next_row += 1;
+                    return self.row(on_row);
+                }
+                "sheetData" => self.in_sheet_data = false,
+                _ => {}
+            },
+        }
+        true
+    }
+
+    /// Hands over the open row, padded to the sheet's width.
+    fn row(&mut self, on_row: &mut RowTaker<'_>) -> bool {
+        while self.live < self.width {
+            self.empty_cell();
+        }
+        self.styles.resize(self.live, None);
+        self.texts.resize(self.live, false);
+        on_row(&self.cells[..self.live], &self.styles, &self.texts)
+    }
+
+    /// Adds an empty cell to the row.
+    fn empty_cell(&mut self) {
+        match self.cells.get_mut(self.live) {
+            Some(cell) => cell.clear(),
+            None => self.cells.push(String::new()),
+        }
+        self.live += 1;
+    }
+
+    /// Puts the cell's text, its style, and whether it is text at its
+    /// column, filling the gap before it with empties.
+    fn place(&mut self, workbook: &Workbook<'_>) {
+        let column = self.current.column;
+        while self.live <= column {
+            self.empty_cell();
+        }
+        let text = &mut self.cells[column];
+        text.clear();
+        workbook.cell_text(&self.current, text);
+        if self.styles.len() <= column {
+            self.styles.resize(column + 1, None);
+        }
+        self.styles[column] = self.current.style;
+        if self.texts.len() <= column {
+            self.texts.resize(column + 1, false);
+        }
+        self.texts[column] = matches!(self.current.kind, Kind::Shared | Kind::Text);
     }
 }
 
 /// Excel's `_xHHHH_` escapes in a string: a control character it cannot
 /// write raw, a surrogate pair as two escapes, or `_x005F_` for a literal
 /// underscore that would otherwise start one.
-fn decode_escapes(text: &str) -> String {
+fn decode_escapes(text: &str, out: &mut String) {
     if !text.contains("_x") {
-        return text.to_string();
+        out.push_str(text);
+        return;
     }
     let escape = |at: usize| -> Option<u32> {
         let bytes = text.as_bytes();
@@ -341,7 +427,6 @@ fn decode_escapes(text: &str) -> String {
             && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .then(|| u32::from_str_radix(hex, 16).ok())?
     };
-    let mut out = String::with_capacity(text.len());
     let mut at = 0;
     while at < text.len() {
         if let Some(code) = escape(at) {
@@ -363,21 +448,30 @@ fn decode_escapes(text: &str) -> String {
         out.push(character);
         at += character.len_utf8();
     }
-    out
 }
 
 #[derive(Default)]
 struct Cell {
     column: usize,
-    kind: String,
+    kind: Kind,
     style: Option<usize>,
     value: String,
 }
 
-#[derive(PartialEq, Eq)]
-enum TextTarget {
-    None,
-    Value,
+/// How a cell's value is stored (its `t` attribute).
+#[derive(Default, Clone, Copy)]
+enum Kind {
+    /// `n`, or no attribute: a number, or a date by its style.
+    #[default]
+    Number,
+    /// `s`: an index into the shared strings.
+    Shared,
+    /// `b`
+    Boolean,
+    /// `inlineStr` and `str`: text in the cell itself.
+    Text,
+    /// Anything else (`e`, `d`): shown as written.
+    Other,
 }
 
 /// A handler of a row's cells and their styles (`Workbook::read_sheet`).
@@ -388,18 +482,8 @@ pub type StyledRow<'a, E> = dyn FnMut(&[String], &[Option<usize>]) -> Result<(),
 /// numbers, dates, or booleans (`Workbook::read_sheet_kinds`).
 pub type KindedRow<'a, E> = dyn FnMut(&[String], &[Option<usize>], &[bool]) -> Result<(), E> + 'a;
 
-/// Puts the cell's style, and whether it is text, at its column, as
-/// `place` puts its text.
-fn place_style(styles: &mut Vec<Option<usize>>, texts: &mut Vec<bool>, cell: &Cell) {
-    if styles.len() <= cell.column {
-        styles.resize(cell.column + 1, None);
-    }
-    styles[cell.column] = cell.style;
-    if texts.len() <= cell.column {
-        texts.resize(cell.column + 1, false);
-    }
-    texts[cell.column] = matches!(cell.kind.as_str(), "s" | "inlineStr" | "str");
-}
+/// `KindedRow` inside the reader: false stops the read.
+type RowTaker<'a> = dyn FnMut(&[String], &[Option<usize>], &[bool]) -> bool + 'a;
 
 /// `B2:C4` as (row, column, rows, columns) from 0.
 fn merge_range(reference: &str) -> Option<(usize, usize, usize, usize)> {
@@ -427,9 +511,81 @@ fn read_text(archive: &ZipArchive<'_>, name: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// How much of a part is inflated at a time.
+const PIECE: usize = 1 << 20;
+
+/// Hands a part's XML events to `each`, which returns whether to go on,
+/// reading the part a piece at a time: an event is handed over once all
+/// of it has been read, so the events are those of the whole part while
+/// only a piece and the event it cut short are held. False when the part
+/// is missing, damaged, longer than it declares, or not UTF-8.
+fn read_events(
+    archive: &ZipArchive<'_>,
+    name: &str,
+    each: &mut dyn FnMut(XmlEvent<'_>) -> bool,
+) -> bool {
+    let Some(entry) = archive.find(name) else {
+        return false;
+    };
+    let Ok(mut stream) = archive.stream(entry) else {
+        return false;
+    };
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut produced = 0u64;
+    let mut piece = PIECE;
+    loop {
+        let held = buffer.len();
+        let Ok(more) = stream.next_piece(&mut buffer, piece) else {
+            return false;
+        };
+        produced += (buffer.len() - held) as u64;
+        if produced > entry.uncompressed_size {
+            return false;
+        }
+        // A character cut by the end of the piece waits for the next.
+        let text = match std::str::from_utf8(&buffer) {
+            Ok(text) => text,
+            Err(error) if more && error.error_len().is_none() => {
+                match std::str::from_utf8(&buffer[..error.valid_up_to()]) {
+                    Ok(text) => text,
+                    Err(_) => return false,
+                }
+            }
+            Err(_) => return false,
+        };
+        let mut reader = XmlReader::new(text);
+        let mut consumed = 0;
+        while let Some(event) = reader.next() {
+            // An event that reaches the end of the piece may go on.
+            if more && reader.position() == text.len() {
+                break;
+            }
+            if !each(event) {
+                return true;
+            }
+            consumed = reader.position();
+        }
+        if !more {
+            return true;
+        }
+        // An event longer than the piece is read in doubling steps, not
+        // looked at again after every piece.
+        piece = if consumed == 0 {
+            buffer.len().max(PIECE)
+        } else {
+            PIECE
+        };
+        buffer.drain(..consumed);
+    }
+}
+
 /// An element's name without its namespace prefix (`x:row` is `row`).
 fn local(name: &str) -> &str {
-    name.rsplit(':').next().unwrap_or(name)
+    let prefix = name.bytes().rposition(|byte| byte == b':');
+    match prefix {
+        Some(colon) => &name[colon + 1..],
+        None => name,
+    }
 }
 
 fn attribute<'e>(attributes: &'e [(&str, Cow<'_, str>)], name: &str) -> Option<&'e str> {
@@ -480,14 +636,46 @@ fn sheet_list(workbook_xml: &str, rels: &str) -> Vec<(String, String)> {
     sheets
 }
 
-/// The shared string table: each `si` is its `t` runs joined.
-fn shared_strings(xml: &str) -> Vec<String> {
-    let mut strings = Vec::new();
+/// The shared strings as one text, each ending where the next begins.
+#[derive(Default)]
+struct SharedStrings {
+    text: String,
+    ends: Vec<u32>,
+}
+
+impl SharedStrings {
+    fn get(&self, index: usize) -> Option<&str> {
+        let end = *self.ends.get(index)? as usize;
+        let start = match index.checked_sub(1) {
+            Some(previous) => *self.ends.get(previous)? as usize,
+            None => 0,
+        };
+        self.text.get(start..end)
+    }
+
+    /// Adds a string as the file writes it; false when the table is full.
+    fn push(&mut self, written: &str) -> bool {
+        decode_escapes(written, &mut self.text);
+        match u32::try_from(self.text.len()) {
+            Ok(end) => {
+                self.ends.push(end);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// The shared string table: each `si` is its `t` runs joined. A table
+/// that cannot be read is no table.
+fn shared_strings(archive: &ZipArchive<'_>) -> SharedStrings {
+    let mut strings = SharedStrings::default();
     let mut current = String::new();
     let mut in_item = false;
     let mut in_text = false;
     let mut in_phonetic = false;
-    for event in XmlReader::new(xml) {
+    let mut fits = true;
+    let readable = read_events(archive, "xl/sharedStrings.xml", &mut |event| {
         match event {
             XmlEvent::Start {
                 name, self_closing, ..
@@ -496,7 +684,7 @@ fn shared_strings(xml: &str) -> Vec<String> {
                     in_item = true;
                     current.clear();
                     if self_closing {
-                        strings.push(String::new());
+                        fits = strings.push("");
                         in_item = false;
                     }
                 }
@@ -513,14 +701,20 @@ fn shared_strings(xml: &str) -> Vec<String> {
                 "t" => in_text = false,
                 "rPh" => in_phonetic = false,
                 "si" => {
-                    strings.push(decode_escapes(&std::mem::take(&mut current)));
+                    fits = strings.push(&current);
+                    current.clear();
                     in_item = false;
                 }
                 _ => {}
             },
         }
+        fits
+    });
+    if readable && fits {
+        strings
+    } else {
+        SharedStrings::default()
     }
-    strings
 }
 
 /// Per `cellXfs` entry, whether its number format shows a date or time, and
@@ -703,6 +897,14 @@ fn dimension_width(reference: &str) -> usize {
 /// An Excel serial as ISO 8601: a date when it has no time part, a time
 /// when it has no date part, otherwise both.
 pub fn serial_to_iso(serial: f64, date1904: bool) -> String {
+    let mut text = String::new();
+    write_serial_iso(serial, date1904, &mut text);
+    text
+}
+
+/// `serial_to_iso`, appended to `out`.
+fn write_serial_iso(serial: f64, date1904: bool, out: &mut String) {
+    use std::fmt::Write;
     // Rounded to whole seconds first, so a moment just before midnight
     // carries into the next day instead of showing the old one.
     let rounded = (serial * 86_400.0).round();
@@ -721,8 +923,10 @@ pub fn serial_to_iso(serial: f64, date1904: bool) -> String {
         seconds_total % 60,
     );
     let has_time = seconds_total > 0;
+    // Writing to a `String` does not fail.
     if days < 1.0 && !date1904 {
-        return format!("{hour:02}:{minute:02}:{second:02}");
+        let _ = write!(out, "{hour:02}:{minute:02}:{second:02}");
+        return;
     }
     let unix_days = if date1904 {
         days as i64 - 24_107
@@ -732,10 +936,9 @@ pub fn serial_to_iso(serial: f64, date1904: bool) -> String {
         days as i64 - 25_569
     };
     let (year, month, day) = civil_from_days(unix_days);
+    let _ = write!(out, "{year:04}-{month:02}-{day:02}");
     if has_time {
-        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}")
-    } else {
-        format!("{year:04}-{month:02}-{day:02}")
+        let _ = write!(out, "T{hour:02}:{minute:02}:{second:02}");
     }
 }
 
@@ -762,6 +965,8 @@ pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::Effort;
+    use crate::io::xlsx::XlsxWriter;
 
     #[test]
     fn serials_become_iso_dates_and_times() {
@@ -772,6 +977,39 @@ mod tests {
         assert_eq!(serial_to_iso(45_296.5, false), "2024-01-05T12:00:00");
         assert_eq!(serial_to_iso(0.75, false), "18:00:00");
         assert_eq!(serial_to_iso(43_834.0, true), "2024-01-05");
+    }
+
+    #[test]
+    fn a_sheet_longer_than_a_piece_reads_back_whole() {
+        // Rows whose characters and entities fall on the ends of the
+        // pieces the reader inflates.
+        let mut writer = XlsxWriter::new(Vec::new(), "Sheet1", Effort::default()).expect("opens");
+        let mut written: Vec<Vec<String>> = Vec::new();
+        for row in 0..30_000u32 {
+            let cells = vec![
+                format!("r{row}"),
+                format!("caf\u{e9} & <{row}> \u{65e5}\u{672c}\u{8a9e} \u{1f600}"),
+                String::new(),
+                (row % 97).to_string(),
+                "\u{3042}".repeat((row % 7) as usize),
+            ];
+            writer
+                .write_row(cells.iter().map(String::as_str))
+                .expect("writes");
+            written.push(cells);
+        }
+        let bytes = writer.finish().expect("finishes");
+        let workbook = Workbook::open(&bytes).expect("reads");
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        workbook
+            .read_rows(0, |cells| -> Result<(), XlsxError> {
+                rows.push(cells.to_vec());
+                Ok(())
+            })
+            .expect("rows");
+        assert_eq!(rows.len(), written.len());
+        assert!(rows == written);
+        assert!(workbook.merges(0).is_empty());
     }
 
     #[test]
