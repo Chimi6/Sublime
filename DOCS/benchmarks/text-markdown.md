@@ -1,6 +1,6 @@
 # Text -> Markdown
 
-**Latest** (2026-10-21, the 1.0.0 release run: text -> markdown 282.1 MB/s of input on the dense shape and 612.5 on prose, at 16.2 and 58.5 MB peak; every line PASSES)
+**Latest** (2026-12-08, the text file read a piece at a time: text -> markdown 450.8 MB/s of input on the dense shape and 690.5 on prose, at 4.3 MB peak on both; every line PASSES)
 
 ## Purpose
 
@@ -49,6 +49,54 @@ text would.
 
 ## Results
 
+### 2026-12-08, a text file read a piece at a time (`perf/text-and-harness`)
+
+commit: this one (on 8336480)
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(TM) i7-13700K
+
+| Target | Ours | Reference | Result |
+|---|---|---|---|
+| text -> markdown, dense (13.8 MB): throughput (MB/s of input) | 450.8 | goal: 50 | PASS |
+| text -> markdown, dense: peak memory (MB) | 4.3 | goal: <= 64.0 | PASS |
+| text -> markdown, prose (56.1 MB): throughput (MB/s of input) | 690.5 | goal: 50 | PASS |
+| text -> markdown, prose: peak memory (MB) | 4.3 | goal: <= 64.0 | PASS |
+
+The same harness on the commit before (8336480, the 1.1.3 integration
+run earlier the same day) read 386.6 and 568.2 MB/s at 18.2 and 60.4 MB:
+the prose memory line had 3.6 MB to spare, the thinnest of any pair, and
+it was the input held whole. A text file (a rewindable input) is now
+passed over twice, 256 KB at a time: once to see that it is UTF-8 to its
+end with no ISO-2022-JP escape (the two things that would have it
+decoded whole), noting a NUL on the way, and once to read its lines into
+the writer. Nothing but one piece and the writer's 64 KB is held, so the
+peak is the process's own 4 MB whatever the file's size; a line longer
+than a piece grows the buffer to that line. A pipe, UTF-16, the Japanese
+encodings, and bytes to refuse are read whole as before (a pipe of the
+prose shape still peaks at 60.4 MB).
+
+Alternated with the commit before, 21 rounds each, medians of the whole
+process (other agents' builds were running, load average 5 to 6; the
+order of the pairs was the same in every round):
+
+| Conversion | Before | After | Peak before | Peak after |
+|---|---|---|---|---|
+| text -> markdown, prose | 80.2 ms | 56.6 ms | 60.2 MB | 4.5 MB |
+| text -> markdown, dense | 28.3 ms | 24.2 ms | 17.8 MB | 4.6 MB |
+| text -> html, prose | 55.0 ms | 37.8 ms | 60.4 MB | 4.5 MB |
+| text -> html, dense | 18.7 ms | 16.7 ms | 18.1 MB | 4.9 MB |
+
+The time saved is the 56 MB buffer never allocated and faulted in; the
+second pass over the file costs less than that did. Output is
+byte-identical to the commit before on 1,266 conversions: 211 inputs
+(every text, Markdown, CSV, HTML, and JSON fixture read as text, the two
+bench shapes, and 56 made for this change: a character, an
+escape, a NUL, and a CRLF cut at each offset around it, byte-order
+marks, UTF-16, Shift_JIS, EUC-JP, ISO-2022-JP, invalid bytes, one
+2 MB line) to Markdown, HTML, Word, and JSON from a file and to Markdown
+and HTML from a pipe, exit codes and messages included. `text -> docx`
+and the other document outputs still read the text whole: their builder
+keeps the text itself.
+
 ### 2026-10-21, the `v1-wrapup` branch, the 1.0.0 release run
 
 commit: ec68950
@@ -88,3 +136,7 @@ converter would read line by line, which nothing here needs yet.
 
 2026-10-21, the 1.0.0 release run on the M1 Max laptop: 282.1 and
 612.5 MB/s, five to twelve times the goal.
+
+2026-12-08: nine to fourteen times the goal, and the memory lines pass
+by a factor of fifteen: a text file to Markdown or HTML holds one piece
+of it. What is left of the peak is the process itself.
