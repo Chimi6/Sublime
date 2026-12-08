@@ -439,6 +439,27 @@ impl<'a> NetpbmRows<'a> {
     }
 }
 
+/// Appends `convert` of every pixel of a row. The row's room is made
+/// once and both pixel widths are constants, so the loop is loads,
+/// arithmetic, and stores (a push for each pixel checked the vector's
+/// room every time, and a width read from the color was a call to copy).
+fn each_pixel<const FROM: usize, const TO: usize>(
+    out: &mut Vec<u8>,
+    pixels: &[u8],
+    convert: impl Fn(&[u8; FROM]) -> [u8; TO],
+) {
+    let start = out.len();
+    out.resize(start + pixels.len() / FROM * TO, 0);
+    for (target, cell) in out[start..]
+        .chunks_exact_mut(TO)
+        .zip(pixels.chunks_exact(FROM))
+    {
+        let mut pixel = [0u8; FROM];
+        pixel.copy_from_slice(cell);
+        target.copy_from_slice(&convert(&pixel));
+    }
+}
+
 impl RowSink for NetpbmRows<'_> {
     fn start(&mut self, width: u32, height: u32, color: ColorType) -> io::Result<()> {
         self.color = color;
@@ -492,6 +513,9 @@ impl RowSink for NetpbmRows<'_> {
             Kind::Pam => self.out.extend_from_slice(pixels),
             Kind::Ppm => match self.color {
                 ColorType::Rgb => self.out.extend_from_slice(pixels),
+                // Pushed a pixel at a time: filled in place like the
+                // others, this loop became vector code that is slower
+                // than the pushes (8% of an RGBA image's conversion).
                 ColorType::Rgba => {
                     for cell in pixels.chunks_exact(4) {
                         self.out.extend_from_slice(&[
@@ -501,23 +525,27 @@ impl RowSink for NetpbmRows<'_> {
                         ]);
                     }
                 }
-                ColorType::Gray | ColorType::GrayAlpha => {
-                    for cell in pixels.chunks_exact(channels) {
-                        let value = self.gray(cell);
-                        self.out.extend_from_slice(&[value, value, value]);
-                    }
-                }
+                ColorType::Gray => each_pixel(&mut self.out, pixels, |cell: &[u8; 1]| [cell[0]; 3]),
+                ColorType::GrayAlpha => each_pixel(&mut self.out, pixels, |cell: &[u8; 2]| {
+                    [flatten(cell[0], cell[1]); 3]
+                }),
             },
-            Kind::Pgm => {
-                if self.color == ColorType::Gray {
-                    self.out.extend_from_slice(pixels);
-                } else {
-                    for cell in pixels.chunks_exact(channels) {
-                        let value = self.gray(cell);
-                        self.out.push(value);
-                    }
-                }
-            }
+            Kind::Pgm => match self.color {
+                ColorType::Gray => self.out.extend_from_slice(pixels),
+                ColorType::GrayAlpha => each_pixel(&mut self.out, pixels, |cell: &[u8; 2]| {
+                    [flatten(cell[0], cell[1])]
+                }),
+                ColorType::Rgb => each_pixel(&mut self.out, pixels, |cell: &[u8; 3]| {
+                    [luma_of(cell[0], cell[1], cell[2])]
+                }),
+                ColorType::Rgba => each_pixel(&mut self.out, pixels, |cell: &[u8; 4]| {
+                    [luma_of(
+                        flatten(cell[0], cell[3]),
+                        flatten(cell[1], cell[3]),
+                        flatten(cell[2], cell[3]),
+                    )]
+                }),
+            },
             Kind::Pbm => {
                 let width = pixels.len() / channels;
                 let start = self.out.len();
