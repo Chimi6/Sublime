@@ -8,6 +8,7 @@ section under a version heading.
 
 ### Changed
 
+- A large PNG is read faster on a machine with several cores, to the same pixels: an image of 2 MiB or more has its data inflated on a thread of its own while the reading thread checks the file, undoes the row filters, and writes. A 4000 by 4000 photograph goes to PPM in 50 ms where it took 69 and to QOI in 115 where it took 154 (1.5 MB more memory at the peak). The WebAssembly module, which has no threads, reads as before.
 - PNG output is written faster on a machine with several cores, to the same bytes: each 256 KiB part's rows are now filtered and checksummed on the thread that compresses the part, where one thread did both for every part, and choosing a row's filter takes a quarter of the instructions. A flat 4000 by 4000 image goes from PPM to PNG in 15 ms where it took 24 and from QOI in 18 where it took 26; a photograph from PPM in 47 where it took 59. PDF images share the path.
 
 - TGA is read and written two to three times faster, to the same bytes: a 24-bit or 32-bit pixel is reordered, compared, and repeated in registers, where a pixel width known only once the file was open made each a call. A flat 4000 by 4000 image goes from TGA to PNG in 34 ms where it took 88 and from PNG to TGA in 27 where it took 72; a photograph in 85 and 89 where it took 140 and 130.
