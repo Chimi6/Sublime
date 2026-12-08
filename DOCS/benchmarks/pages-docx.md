@@ -1,6 +1,6 @@
 # Pages <-> Word
 
-**Latest** (2026-10-21, the 1.0.0 release run: Pages -> Word at 129.3 MB/s of input plus uncompressed output on the styled shape and 140.0 on prose, peaking at 30.0 and 46.8 MB; Word -> Pages at 66.5 and 89.2 MB/s of uncompressed input, peaking at 42.8 and 54.1 MB; every goal PASSES)
+**Latest** (2026-12-08, instructions and peak memory only, on Linux: Word -> Pages peaks at 57.8 MB on the styled shape, from 65.8 MB at 1.1.2, where it had missed the 64 MB line on this machine, and 39.4 MB on prose. Last timed run: 2026-10-21, the 1.0.0 release run: Pages -> Word at 129.3 MB/s of input plus uncompressed output on the styled shape and 140.0 on prose, peaking at 30.0 and 46.8 MB; Word -> Pages at 66.5 and 89.2 MB/s of uncompressed input, peaking at 42.8 and 54.1 MB; every goal PASSES)
 
 ## Purpose
 

@@ -174,6 +174,11 @@ pub struct Tree {
     /// Deferred fields that are not kept at all, bytes included: what no
     /// reader of the tree opens. Each is listed in `deferred` too.
     pub dropped: Vec<(u16, u32)>,
+    /// Bytes fields of a deferred message with stripped fields, kept
+    /// without their trailing `FF FF` pairs: a list of 16-bit offsets
+    /// whose tail says "none" (a tile row's, 510 bytes for 255 columns
+    /// whatever the table's width), read as far as it goes.
+    pub trimmed: Vec<(u16, u32)>,
 }
 
 /// Where a chain being built starts and currently ends.
@@ -207,6 +212,7 @@ impl Tree {
             deferred: Vec::new(),
             stripped: Vec::new(),
             dropped: Vec::new(),
+            trimmed: Vec::new(),
         }
     }
 
@@ -231,9 +237,19 @@ impl Tree {
                     kept.extend_from_slice(&value.to_le_bytes());
                 }
                 Value::Bytes(value) => {
+                    let mut length = value.len();
+                    if length % 2 == 0 && self.trimmed.contains(&(message, field.number)) {
+                        // Four pairs at a time, then the last few.
+                        while length >= 8 && value[length - 8..length] == [0xFF; 8] {
+                            length -= 8;
+                        }
+                        while length >= 2 && value[length - 2..length] == [0xFF; 2] {
+                            length -= 2;
+                        }
+                    }
                     write_tag(&mut kept, field.number, 2);
-                    write_varint(&mut kept, value.len() as u64);
-                    kept.extend_from_slice(value);
+                    write_varint(&mut kept, length as u64);
+                    kept.extend_from_slice(&value[..length]);
                 }
                 Value::Fixed32(value) => {
                     write_tag(&mut kept, field.number, 5);
@@ -729,6 +745,40 @@ pub fn write_tag(out: &mut Vec<u8>, number: u32, wire_type: u8) {
 mod tests {
     use super::*;
     use crate::io::protobuf::schema::{FieldRecord, MessageRecord};
+
+    /// A deferred message is kept as its bytes without its stripped
+    /// fields and without the `FF FF` tail of its trimmed ones (an odd
+    /// length is left alone); a dropped one is not kept.
+    #[test]
+    fn deferred_messages_are_stripped_trimmed_or_dropped() {
+        let inner = [
+            0x3A, 6, 1, 0, 0xFF, 0xFF, 0xFF, 0xFF, // field 7: an offset, then none
+            0x4A, 1, b'x', // field 9: stripped
+            0x42, 3, 0xFF, 0xFF, 0xFF, // field 8: odd, kept whole
+        ];
+        let mut outer = vec![0x12, inner.len() as u8];
+        outer.extend_from_slice(&inner);
+
+        let mut tree = Tree::new(&SCHEMA);
+        tree.deferred = vec![(1, 2)];
+        tree.stripped = vec![(0, 9)];
+        tree.trimmed = vec![(0, 7), (0, 8)];
+        let first = tree.decode(&outer, SCHEMA.message_at(1)).unwrap();
+        let Node::Deferred(span) = tree.entries[first as usize].value else {
+            panic!("the message is deferred");
+        };
+        assert_eq!(
+            tree.bytes(span),
+            &[0x3A, 2, 1, 0, 0x42, 3, 0xFF, 0xFF, 0xFF]
+        );
+
+        let mut tree = Tree::new(&SCHEMA);
+        tree.deferred = vec![(1, 2)];
+        tree.dropped = vec![(1, 2)];
+        assert_eq!(tree.decode(&outer, SCHEMA.message_at(1)).unwrap(), NONE);
+        assert!(tree.entries.is_empty());
+        assert!(tree.text.is_empty());
+    }
 
     // Inner { 1 count: repeated packed uint }, Outer { 1 name: string,
     // 2 inner: Inner, 3 target: reference, 4 delta: sint, 5 ratio: float }.

@@ -658,6 +658,28 @@ fn stripped_fields() -> Vec<(u16, u32)> {
         .collect()
 }
 
+/// A tile row's cell offsets: two bytes a column for 255 columns, `FF FF`
+/// where the row has no cell, so nearly all of a narrow table's row. The
+/// readers stop at the end of the list, which is where an absent tail
+/// leaves them anyway.
+fn trimmed_fields() -> Vec<(u16, u32)> {
+    SCHEMA
+        .message("TST.TileRowInfo")
+        .and_then(|row| {
+            let (_, field) = row.slot_named("cell_offsets")?;
+            Some((row.index(), field.number))
+        })
+        .into_iter()
+        .collect()
+}
+
+/// The stripped, dropped, and trimmed fields of a scoped read, looked up
+/// in the schema once: a table document has a stream per table part.
+fn scope_lists() -> &'static [Vec<(u16, u32)>; 3] {
+    static LISTS: std::sync::OnceLock<[Vec<(u16, u32)>; 3]> = std::sync::OnceLock::new();
+    LISTS.get_or_init(|| [stripped_fields(), dropped_fields(), trimmed_fields()])
+}
+
 /// Decodes the objects `keep` selects into a stream; the others keep
 /// their identifier with no messages, so lookups by identifier still
 /// resolve and readers see them as absent.
@@ -672,8 +694,10 @@ fn decode_objects(
     let mut tree = Tree::new(&SCHEMA);
     tree.deferred = deferred.to_vec();
     if !deferred.is_empty() {
-        tree.stripped = stripped_fields();
-        tree.dropped = dropped_fields();
+        let [stripped, dropped, trimmed] = scope_lists();
+        tree.stripped = stripped.clone();
+        tree.dropped = dropped.clone();
+        tree.trimmed = trimmed.clone();
     }
     tree.entries.reserve(bytes.len() / 8);
     tree.text.reserve(bytes.len() / 2);
@@ -719,6 +743,17 @@ fn decode_objects(
             info,
             messages,
         });
+    }
+    if !deferred.is_empty() {
+        // A scoped read keeps a fraction of what the stream's size
+        // reserved, and a table document has thousands of streams; the
+        // lists that steered the decode are done with.
+        tree.entries.shrink_to_fit();
+        tree.text.shrink_to_fit();
+        tree.deferred = Vec::new();
+        tree.stripped = Vec::new();
+        tree.dropped = Vec::new();
+        tree.trimmed = Vec::new();
     }
     Ok(Stream {
         name: name.to_string(),

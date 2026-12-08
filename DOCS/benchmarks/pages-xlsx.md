@@ -1,6 +1,6 @@
 # Pages -> Excel
 
-**Latest** (2026-10-21, the 1.0.0 release run: 13.4 and 16.3 MB/s of input on `tables` and `report` against the 50 MB/s goal, and 1,746 and 597 MB peak against 64 MB; every line still FAILS; what remains is listed in Conclusions and in `STATE.md` as tech debt)
+**Latest** (2026-12-08, instructions and peak memory only, the machine being shared: with the writer's plain cells `tables` reads at 281 MB and `report` at 135 MB, from 511 and 238 MB for the same packages at 1.1.2, in 8.1 and 4.1 G instructions from 10.7 and 5.2; the `rich` shape, what `tables` was, at 842 MB from 1,676. Every memory line still FAILS against 64 MB. Last timed run: 2026-10-21, the 1.0.0 release run, 13.4 and 16.3 MB/s of input against the 50 MB/s goal on the then all-rich inputs)
 
 ## Purpose
 
@@ -137,6 +137,35 @@ machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(
 
 The plain-cell packages have not been opened in Apple Pages
 (`STATE.md`, Blockers).
+
+### 2026-12-08, row offsets trimmed and trees shrunk (instructions and peak memory)
+
+As the two blocks above: no wall clock. A tile row's cell offsets are
+kept without the `FF FF` pairs that end them (Pages and our writer store
+255 columns' worth for every row), a scoped stream's tree is shrunk to
+its contents once decoded, and the schema lookups a scoped decode makes
+per stream are made once. Output bytes are unchanged.
+
+| Target | 1.1.2 reader | This commit | Reference | Result |
+|---|---|---|---|---|
+| pages -> xlsx, tables (23.0 MB): instructions (G) | 10.65 | 8.14 | n/a | n/a |
+| pages -> xlsx, tables: peak memory (MB) | 510.9 | 281.2 | goal: <= 64.0 | FAIL |
+| pages -> xlsx, rich (60.2 MB): instructions (G) | 48.46 | 31.82 | n/a | n/a |
+| pages -> xlsx, rich: peak memory (MB) | 1676.0 | 841.5 | goal: <= 64.0 | FAIL |
+| pages -> xlsx, report (13.3 MB): instructions (G) | 5.23 | 4.07 | n/a | n/a |
+| pages -> xlsx, report: peak memory (MB) | 238.0 | 134.9 | goal: <= 64.0 | FAIL |
+
+commit: this one
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(TM) i7-13700K
+
+The 1.1.2 packages (every cell rich: 60.4 MB `tables`, 22.6 MB `report`)
+read at 30.66 G and 843.9 MB, and 9.86 G and 279.0 MB, from 47.74 G and
+1,662.0 MB, and 14.79 G and 548.9 MB. Where the 281 MB of plain `tables`
+is (counting allocator and resident memory at the converter's steps):
+162 MB the document model (600,000 cells at 270 bytes), 120 MB the
+package (56 MB of tree entries, 20 MB of rows and strings, the 23 MB
+input). The memory line needs the tables read one at a time straight to
+the workbook; `STATE.md` has the measurements and the route.
 
 ### 2026-10-06, 0.27.1
 
