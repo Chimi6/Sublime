@@ -1,8 +1,10 @@
 //! DEFLATE compression: LZ77 over a 32 KiB window with hash chains, then
 //! dynamic Huffman blocks, falling back to stored blocks when they would
 //! be smaller. The default level is zlib's lazy evaluation with a price
-//! check on short matches; it writes zlib level 6's ratio or better at
-//! about its speed.
+//! check on short matches and a chain walk as long as the matches it
+//! finds allow. On filtered PNG rows it is 0 to 7% behind zlib-ng's
+//! level 6 (2.3.3) in bytes for a sixth fewer instructions, and 5%
+//! ahead on noise; `DOCS/STATE.md` has what closing the rest costs.
 
 use super::inflate::{CODE_LENGTH_ORDER, DISTANCE_BASE, DISTANCE_EXTRA, LENGTH_BASE, LENGTH_EXTRA};
 
@@ -18,7 +20,7 @@ const DISTANCES: usize = 30;
 const END_OF_BLOCK: u16 = 256;
 
 /// How hard the matcher looks: `Default` is lazy matching over chains of
-/// up to 32 positions; `Fast` is greedy on the first candidate, for
+/// 32 to 64 positions; `Fast` is greedy on the first candidate, for
 /// output nobody keeps compressed long (a Word body a reader re-saves);
 /// `Max` searches far longer (`--effort max`).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,18 +48,30 @@ impl Level {
 #[derive(Clone, Copy)]
 struct Search {
     lazy_length: usize,
+    /// The accepted-length average (times 16) from which a held match
+    /// of four or more is kept, whatever `lazy_length` says.
+    long_at: u32,
     nice_length: usize,
-    lazy_chain: usize,
-    short_chain: usize,
+    /// A walk is `chain_per_byte` positions for each byte of the
+    /// average accepted match, within these two.
+    least_chain: usize,
+    most_chain: usize,
+    chain_per_byte: usize,
+    /// A search past a held match walks a chain this many halvings
+    /// shorter.
+    held_shift: u32,
     noise_stride: usize,
 }
 
 impl Search {
     const DEFAULT: Search = Search {
         lazy_length: LAZY_LENGTH,
+        long_at: LONG,
         nice_length: NICE_LENGTH,
-        lazy_chain: LAZY_CHAIN,
-        short_chain: SHORT_CHAIN,
+        least_chain: LEAST_CHAIN,
+        most_chain: MOST_CHAIN,
+        chain_per_byte: 4,
+        held_shift: 2,
         noise_stride: NOISE_STRIDE,
     };
 
@@ -67,9 +81,12 @@ impl Search {
     /// that again.
     const MAX: Search = Search {
         lazy_length: 32,
+        long_at: u32::MAX,
         nice_length: MAX_MATCH,
-        lazy_chain: 512,
-        short_chain: 64,
+        least_chain: 64,
+        most_chain: 512,
+        chain_per_byte: 64,
+        held_shift: 0,
         noise_stride: NOISE_STRIDE,
     };
 }
@@ -109,7 +126,22 @@ pub fn deflate_part(input: &[u8], out: &mut Vec<u8>, level: Level, is_final: boo
         return;
     }
     match level {
-        Level::Default => return deflate_lazy(input, out, is_final, Search::DEFAULT),
+        Level::Default if input.len() > BOTH_UNDER => {
+            return deflate_lazy(input, out, is_final, Search::DEFAULT);
+        }
+        Level::Default => {
+            let mut lazy = Vec::new();
+            deflate_lazy(input, &mut lazy, is_final, Search::DEFAULT);
+            let mut greedy = Vec::new();
+            deflate_part(input, &mut greedy, Level::Fast, is_final);
+            let smaller = if greedy.len() < lazy.len() {
+                greedy
+            } else {
+                lazy
+            };
+            out.extend_from_slice(&smaller);
+            return;
+        }
         Level::Max => {
             // No one search wins everywhere: the long one on smooth
             // images and text in XML, the default where it does not,
@@ -179,21 +211,42 @@ pub fn deflate_part(input: &[u8], out: &mut Vec<u8>, level: Level, is_final: boo
     writer.finish();
 }
 
-/// A held match shorter than this is searched past (lazy evaluation);
-/// zlib's 16 searched past the five- to seven-byte matches that fill a
-/// photograph, nearly doubling the searches for 1.5% of size.
-const LAZY_LENGTH: usize = 4;
+/// An input up to this long is parsed both ways at the default level,
+/// lazily and greedily, and the smaller kept: the greedy parse chains
+/// three-byte matches, which the lazy one's four-byte chains never
+/// find and a short text lives on. In 1 KiB pieces greedy is 1 to 23%
+/// smaller on XML, prose, CSV, source code, and a binary; in 16 KiB
+/// pieces lazy is a fifth to a quarter smaller on three of those and
+/// greedy 3 to 5% smaller on the other two; on filtered image rows
+/// lazy wins at any size. The second parse costs a short input about
+/// half as much again.
+const BOTH_UNDER: usize = 16 * 1024;
+/// A held match shorter than this is searched past (lazy evaluation),
+/// over a quarter of the chain (zlib's rule for a good match, applied
+/// to every held one). On 24 filtered images zlib's 16 bought 0.2% for
+/// 7% more instructions, and 4 (the level through 1.1.2, where a held
+/// match was all but never searched past) was 1.1% larger.
+const LAZY_LENGTH: usize = 8;
+/// The accepted-length average (times 16) from which a held match of
+/// four or more is not searched past: a worksheet's XML (rows of
+/// thirty bytes that differ in a digit, 27 bits a row) was 9.7% larger
+/// searched past, a literal a row; at 24 it still was, and at 12 the
+/// images gave back 0.04%.
+const LONG: u32 = 16 * 16;
 /// A match this long ends a search.
 const NICE_LENGTH: usize = 128;
-/// Chain positions walked per search where matches pay (text, flat
-/// images). zlib's 128 bought 0.6% on a real photograph for 40% more
-/// time; libdeflate's middle levels walk about this many.
-const LAZY_CHAIN: usize = 32;
-/// Where accepted matches average under `SHORT` bytes (photographs),
-/// the walk is this long: a longer one found little better, at two to
-/// four times the time.
-const SHORT_CHAIN: usize = 2;
-const SHORT: u32 = 8 * 16;
+/// The chain positions walked per search: four for each byte of the
+/// average accepted match, between these. Where matches are long there
+/// are few searches a byte and each affords a longer walk (an icon of
+/// flat areas and gradients is 10% smaller for it); where they are
+/// short the walk stays at the least. Measured on 24 filtered images
+/// (screenshots, graphics, icons, photographs) against a walk of 2
+/// where matches average under eight bytes and 32 elsewhere, the level
+/// through 1.1.2: 4.8% smaller for 40% more instructions. Each tenth
+/// more instructions past here buys about 0.4%: zlib's 128 everywhere
+/// is 1.5% smaller again at three times the instructions.
+const LEAST_CHAIN: usize = 32;
+const MOST_CHAIN: usize = 64;
 /// A three-byte match farther than this costs more than its literals.
 const TOO_FAR: usize = 4096;
 /// Of a maximal match (a run or a long repeat), only this many final
@@ -328,13 +381,25 @@ fn deflate_lazy(input: &[u8], out: &mut Vec<u8>, is_final: bool, search: Search)
         };
         let mut length = 0;
         let mut distance = 0;
-        if previous_length < search.lazy_length {
+        // Where matches run long a byte inside one costs a fraction of a
+        // bit, and the literal a later match leaves behind costs more
+        // than the match gains: a held match of four or more is kept.
+        let lazy_length = if accepted < search.long_at {
+            search.lazy_length
+        } else {
+            search.lazy_length.min(4)
+        };
+        if previous_length < lazy_length {
             let chain = if accepted < NOISE {
                 1
-            } else if accepted < SHORT {
-                search.short_chain
             } else {
-                search.lazy_chain
+                let afforded = accepted as usize * search.chain_per_byte / 16;
+                let chain = afforded.clamp(search.least_chain, search.most_chain);
+                if previous_length >= MIN_MATCH {
+                    (chain >> search.held_shift).max(1)
+                } else {
+                    chain
+                }
             };
             // Most searches on a photograph end here, with no call:
             // nothing in the window shares the hash.
@@ -358,8 +423,13 @@ fn deflate_lazy(input: &[u8], out: &mut Vec<u8>, is_final: bool, search: Search)
             }
             // A running average of accepted match lengths (times 16): on
             // noise, where nothing past the first candidate pays, the walk
-            // stops there.
-            accepted = accepted - accepted / 16 + length as u32;
+            // stops there. A search past a held match is not counted: it
+            // finds nothing longer most times, which says nothing of the
+            // data (counted, a longer lazy length dragged the average
+            // into the noise).
+            if previous_length < MIN_MATCH {
+                accepted = accepted - accepted / 16 + length as u32;
+            }
         }
         let owed;
         if previous_length >= MIN_MATCH && length <= previous_length {
@@ -840,28 +910,6 @@ fn distance_symbol(distance: u16) -> (u16, u8, u16) {
     )
 }
 
-/// Counts `bytes` into four histograms by turns, so a run of one value
-/// does not wait on its own last store.
-#[inline(always)]
-fn count_literals(bytes: &[u8], split: &mut [[u32; 256]; 4]) {
-    if bytes.len() < 4 {
-        for byte in bytes {
-            split[0][usize::from(*byte)] += 1;
-        }
-        return;
-    }
-    let mut quads = bytes.chunks_exact(4);
-    for quad in &mut quads {
-        split[0][usize::from(quad[0])] += 1;
-        split[1][usize::from(quad[1])] += 1;
-        split[2][usize::from(quad[2])] += 1;
-        split[3][usize::from(quad[3])] += 1;
-    }
-    for byte in quads.remainder() {
-        split[0][usize::from(*byte)] += 1;
-    }
-}
-
 /// Writes one block, the bytes `raw` as `sequences` (the bytes after
 /// the last match are literals); returns its literal/length and
 /// distance code lengths (the lazy level prices its next block's
@@ -879,7 +927,6 @@ fn write_block(
         length: 0,
         distance: 0,
     });
-    let mut split = [[0u32; 256]; 4];
     let mut literal_frequencies = [0u32; LITERALS];
     // Thirty-two slots, so a code masked to five bits needs no check.
     let mut length_frequencies = [0u32; 32];
@@ -887,7 +934,9 @@ fn write_block(
     let mut at = 0usize;
     for sequence in sequences.iter() {
         let start = sequence.start as usize;
-        count_literals(raw.get(at..start).unwrap_or(&[]), &mut split);
+        for byte in raw.get(at..start).unwrap_or(&[]) {
+            literal_frequencies[usize::from(*byte)] += 1;
+        }
         if sequence.length == 0 {
             break;
         }
@@ -897,9 +946,6 @@ fn write_block(
         distance_frequencies[distance_code(sequence.distance) & 31] += 1;
     }
     literal_frequencies[257..].copy_from_slice(&length_frequencies[..LITERALS - 257]);
-    for (byte, frequency) in literal_frequencies[..256].iter_mut().enumerate() {
-        *frequency = split[0][byte] + split[1][byte] + split[2][byte] + split[3][byte];
-    }
     literal_frequencies[usize::from(END_OF_BLOCK)] += 1;
     let literal_lengths = code_lengths(&literal_frequencies, 15);
     let mut distance_lengths = code_lengths(&distance_frequencies[..DISTANCES], 15);
@@ -1334,6 +1380,23 @@ mod tests {
             }
             let max = sizes[2];
             assert!(sizes.iter().all(|&size| max <= size), "{sizes:?}");
+        }
+    }
+
+    #[test]
+    fn a_short_input_is_never_larger_than_its_greedy_parse() {
+        let rows = br#"<row r="7"><c r="A7" t="s"><v>31</v></c><c r="B7"><v>12.5</v></c></row>"#;
+        let text = rows.repeat(40);
+        for size in [1usize, 60, 700, text.len(), BOTH_UNDER] {
+            let data: Vec<u8> = text.iter().cycle().take(size).copied().collect();
+            let mut default = Vec::new();
+            deflate_with(&data, &mut default, Level::Default);
+            let mut greedy = Vec::new();
+            deflate_with(&data, &mut greedy, Level::Fast);
+            assert!(default.len() <= greedy.len(), "{size} bytes");
+            let mut back = Vec::new();
+            inflate(&default, &mut back, 1 << 20).unwrap();
+            assert_eq!(back, data, "{size} bytes");
         }
     }
 
