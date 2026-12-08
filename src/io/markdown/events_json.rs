@@ -411,10 +411,11 @@ impl Key {
 /// Objects are read one at a time; the whole stream is never held, and
 /// each event borrows the reader's buffers.
 pub fn read_events_json<R: Read>(
-    source: R,
+    mut source: R,
     sink: &mut dyn EventSink<'static>,
 ) -> Result<(), JsonError> {
-    let mut tokens = JsonTokenizer::new(source);
+    // Through `dyn Read`, so the reader below is compiled for one source.
+    let mut tokens = JsonTokenizer::new(&mut source as &mut dyn Read);
     tokens.expect(Token::BeginArray)?;
     let mut first = true;
     let mut fields = Fields::new();

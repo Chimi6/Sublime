@@ -147,11 +147,12 @@ fn first_byte(reader: &mut dyn RewindableRead) -> Result<Option<u8>, ConvertErro
 }
 
 /// An object's members as `(key, the member's JSON)`, each an array.
-fn object_members<R: Read>(source: R) -> Result<Vec<(String, Vec<u8>)>, ConvertError> {
-    let malformed = |tokens: &JsonTokenizer<R>, message: String| ConvertError::Malformed {
-        location: tokens.location(),
-        message,
-    };
+fn object_members(source: &mut dyn Read) -> Result<Vec<(String, Vec<u8>)>, ConvertError> {
+    let malformed =
+        |tokens: &JsonTokenizer<&mut dyn Read>, message: String| ConvertError::Malformed {
+            location: tokens.location(),
+            message,
+        };
     let mut tokens = JsonTokenizer::new(source);
     let mut members = Vec::new();
     let first = tokens.next_token()?;

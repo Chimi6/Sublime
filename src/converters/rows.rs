@@ -96,7 +96,10 @@ impl Converter for JsonlToJson {
         output: &mut dyn Write,
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
-        let mut tokens = JsonTokenizer::new(input);
+        // Read through `dyn Read`: the tokenizer is compiled for that one
+        // source, whatever the input is.
+        let mut input = input;
+        let mut tokens = JsonTokenizer::new(&mut input as &mut dyn std::io::Read);
         let mut writer = JsonWriter::new(output);
         writer.begin_array()?;
         let mut count: u64 = 0;
@@ -144,7 +147,10 @@ impl Converter for JsonToJsonl {
         output: &mut dyn Write,
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
-        let mut tokens = JsonTokenizer::new(input);
+        // Read through `dyn Read`: the tokenizer is compiled for that one
+        // source, whatever the input is.
+        let mut input = input;
+        let mut tokens = JsonTokenizer::new(&mut input as &mut dyn std::io::Read);
         let mut writer = JsonWriter::new(output);
         let root = tokens.next_token()?;
         if root == Token::End {

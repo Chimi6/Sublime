@@ -15,8 +15,11 @@ pub fn parse<R: Read>(source: R) -> Result<Tree, JsonError> {
 }
 
 /// Pushes one JSON document from `source` into `sink`.
-pub fn parse_into<R: Read>(source: R, sink: &mut dyn ValueSink) -> Result<(), JsonError> {
-    let mut tokens = JsonTokenizer::new(source);
+///
+/// The tokenizer reads through `dyn Read`, so it and the parser under it
+/// are compiled once rather than once for every kind of source.
+pub fn parse_into<R: Read>(mut source: R, sink: &mut dyn ValueSink) -> Result<(), JsonError> {
+    let mut tokens = JsonTokenizer::new(&mut source as &mut dyn Read);
     let first = tokens.next_token()?;
     push_value(&mut tokens, first, sink)?;
     match tokens.next_token()? {

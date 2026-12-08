@@ -20,13 +20,16 @@ impl Converter for JsonToPages {
         output: &mut dyn Write,
         _context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
-        let package = read_json(input).map_err(|error| match error {
-            ReadError::Json(error) => error.into(),
-            other => ConvertError::Malformed {
-                location: Location { line: 0, column: 0 },
-                message: other.to_string(),
-            },
-        })?;
+        // Through `dyn Read`, as every JSON reader is: one tokenizer in the binary.
+        let mut input = input;
+        let package =
+            read_json(&mut input as &mut dyn std::io::Read).map_err(|error| match error {
+                ReadError::Json(error) => error.into(),
+                other => ConvertError::Malformed {
+                    location: Location { line: 0, column: 0 },
+                    message: other.to_string(),
+                },
+            })?;
         package.write(&mut *output).map_err(package_error)?;
         output.flush()?;
         Ok(())
