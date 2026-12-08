@@ -27,3 +27,7 @@ Eric Biggers, Copyright 2024 Google LLC; MIT License) in its fast loop: a
 table entry whose low bits are every bit a symbol consumes, the count of
 buffered bits kept only in its low bits, and the word-at-a-time copy of a
 match from a few bytes back. They are written anew here, not copied.
+
+src/io/zip/crc32.rs joins two checksums as zlib's crc32_combine does since
+1.2.12 (Copyright 1995-2022 Jean-loup Gailly and Mark Adler; zlib License),
+by multiplying polynomials. It is written anew here, not copied.
