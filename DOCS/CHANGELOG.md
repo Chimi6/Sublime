@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Changed
+
+- Lossless WebP is written faster, and every file is byte for byte what it was at each `--effort`. A large image is worked on every core (the predictor search, the residuals, and both coding passes), and one core does less: 174 instructions a pixel from 216 on a 16-megapixel photograph, 2 from 43 on a flat image of few colors (a row equal to the row above is indexed and packed once, and runs are compared eight pixels at a time). Alternated on a busy 24-thread machine, that photograph took 214 ms from PNG where it took 516, and 119 ms from PPM where it took 390; the flat image 85 ms where it took 125. `--effort max` still chooses its predictors on one core. Peak memory is unchanged.
+
 ## [1.1.2] - 2026-12-07
 
 ### Fixed
