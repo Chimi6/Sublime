@@ -13,6 +13,7 @@ section under a version heading.
 - Reading any text document (Markdown, HTML, plain text) is a little faster: the check for ISO-2022-JP escapes looks for the escape byte a word at a time (4% of a Markdown to HTML conversion).
 - Markdown is read faster, to every output: a line of a table or of a fenced code block under the document goes straight to its block, a block start is scanned once instead of twice, a table's rows are split eight bytes at a step, inline nodes own nothing (their strings and link targets are kept beside them, so a block's nodes are dropped without a look at each), plain text between inline markers is classed four bytes at a step, and a text node that ends before the first possible autolink is not scanned for one. The output is unchanged.
 - A large Markdown table takes less than half the memory to convert: a table of a million rows (81 MB) goes to CSV at a 96 MB peak, from 226 MB, and to HTML at 97 MB, from 227 MB.
+- Plain text is written without an allocation for each list item, table cell, and link: Markdown to text does 7% less work on a markup-dense document, and a table of a million rows converts at a 288 MB peak, from 722 MB.
 
 ## [1.1.2] - 2026-12-07
 
