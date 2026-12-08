@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Changed
+
+- Reading a PNG is faster: rows filtered with Sub, Average, or Paeth are undone in loops the compiler turns into vector code. In instructions on x86-64, a 4000-pixel flat RGB PNG to PPM takes 44% fewer, the photo 13% fewer, and an RGBA image with Paeth rows 37% fewer; the output is unchanged.
+
 ## [1.1.2] - 2026-12-07
 
 ### Fixed
