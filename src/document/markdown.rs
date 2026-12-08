@@ -38,6 +38,7 @@ pub fn emit_events<'a>(document: &'a Document, sink: &mut dyn EventSink<'a>) {
             .map(|style| is_code_character_style(&style.name))
             .collect(),
         run_scratch: Vec::new(),
+        mark_scratch: Vec::new(),
         lists: Vec::new(),
         quote_depth: 0,
     };
@@ -119,6 +120,8 @@ struct Emitter<'a, 's> {
     /// The runs of the paragraph being emitted with their formatting,
     /// reused across paragraphs.
     run_scratch: Vec<(&'a Run, Formatting)>,
+    /// The marks open at a point of a paragraph, reused the same way.
+    mark_scratch: Vec<Mark>,
     /// What each paragraph style stands for (code, quote, rule), and which
     /// character styles mark code, by the names in `from_events`.
     paragraph_kinds: Vec<StyleKind>,
@@ -426,7 +429,8 @@ impl<'a> Emitter<'a, '_> {
             runs.pop();
         }
         let mut open_link: Option<&'a str> = None;
-        let mut open: Vec<Mark> = Vec::with_capacity(3);
+        let mut open = std::mem::take(&mut self.mark_scratch);
+        open.clear();
         for (index, (run, wanted)) in runs.iter().enumerate() {
             let wanted = *wanted;
             let link = self.document.link(run);
@@ -513,6 +517,7 @@ impl<'a> Emitter<'a, '_> {
             }
         }
         self.run_scratch = runs;
+        self.mark_scratch = open;
     }
 
     /// Whether the paragraph hides its runs' text, before any run has its
