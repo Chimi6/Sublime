@@ -154,7 +154,9 @@ commit as the code.
    and confirm all five targets succeed before tagging.
 1. Move the `## [Unreleased]` entries in `CHANGELOG.md` under a new
    `## [x.y.z] - YYYY-MM-DD` heading and leave an empty Unreleased section.
-2. Set `version` in `Cargo.toml` to `x.y.z`. Commit as `chore: release x.y.z`.
+2. Set `version` in `Cargo.toml` and `wasm/Cargo.toml` to `x.y.z`, and refresh the
+   lockfiles that record it (`Cargo.lock`, `wasm/Cargo.lock`, `bench/Cargo.lock`).
+   Commit as `chore: release x.y.z`.
 3. Tag and push: `git tag vx.y.z && git push origin vx.y.z`.
 4. The release workflow verifies the tag, builds five targets, and publishes
    a GitHub release with archives, `SHA256SUMS`, and the changelog section.
