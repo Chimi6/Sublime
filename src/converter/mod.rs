@@ -369,20 +369,7 @@ pub trait Converter: Sync {
 /// A part's file name: its name made safe for a file system, `Part N` when
 /// it has none, and numbered when an earlier part took it.
 pub fn part_file_stem(name: &str, index: usize, taken: &[String]) -> String {
-    let cleaned: String = name
-        .chars()
-        .map(|character| match character {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            character if character.is_control() => '_',
-            character => character,
-        })
-        .collect();
-    let cleaned = cleaned.trim().trim_matches('.').to_string();
-    let base = if cleaned.is_empty() {
-        format!("Part {}", index + 1)
-    } else {
-        cleaned
-    };
+    let base = part_base(name, index);
     let mut candidate = base.clone();
     let mut number = 2;
     while taken
@@ -393,6 +380,46 @@ pub fn part_file_stem(name: &str, index: usize, taken: &[String]) -> String {
         number += 1;
     }
     candidate
+}
+
+/// The file names parts have taken (`part_file_stem` for many parts: each
+/// name is looked up, not compared with every earlier one).
+#[derive(Default)]
+pub struct PartNames {
+    /// Each name taken, in lower case.
+    taken: std::collections::HashSet<String>,
+}
+
+impl PartNames {
+    /// The next part's file name, as `part_file_stem` gives it.
+    pub fn stem(&mut self, name: &str, index: usize) -> String {
+        let base = part_base(name, index);
+        let mut candidate = base.clone();
+        let mut number = 2;
+        while !self.taken.insert(candidate.to_ascii_lowercase()) {
+            candidate = format!("{base} ({number})");
+            number += 1;
+        }
+        candidate
+    }
+}
+
+/// A part's name made safe for a file system, `Part N` when it has none.
+fn part_base(name: &str, index: usize) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|character| match character {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            character if character.is_control() => '_',
+            character => character,
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').to_string();
+    if cleaned.is_empty() {
+        format!("Part {}", index + 1)
+    } else {
+        cleaned
+    }
 }
 
 /// Parts gathered in memory, in order, each with its name.
@@ -406,11 +433,10 @@ impl MemoryParts {
     /// `extension`, as the command line names them.
     pub fn zip(&self, extension: &str) -> io::Result<Vec<u8>> {
         let mut zip = crate::io::zip::ZipWriter::new(Vec::new());
-        let mut names: Vec<String> = Vec::new();
+        let mut names = PartNames::default();
         for (index, (name, bytes)) in self.parts.iter().enumerate() {
-            let stem = part_file_stem(name, index, &names);
+            let stem = names.stem(name, index);
             zip.add_deflated(&format!("{stem}.{extension}"), bytes)?;
-            names.push(stem);
         }
         zip.finish()
     }
@@ -435,6 +461,35 @@ impl Parts for MemoryParts {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn part_names_looked_up_are_the_names_compared() {
+        let wanted = [
+            "sales",
+            "Sales",
+            "sales (2)",
+            "SALES",
+            "",
+            "Part 5",
+            "",
+            "a/b",
+            "a_b",
+            "sales",
+            "",
+            "Part 7",
+            "sales (3)",
+            "sales",
+        ];
+        let mut names = PartNames::default();
+        let mut taken: Vec<String> = Vec::new();
+        for (index, name) in wanted.iter().enumerate() {
+            let compared = part_file_stem(name, index, &taken);
+            assert_eq!(names.stem(name, index), compared);
+            taken.push(compared);
+        }
+        assert_eq!(taken[3], "SALES (3)");
+        assert_eq!(taken[13], "sales (5)");
+    }
 
     #[test]
     fn fidelity_costs_follow_the_spec() {

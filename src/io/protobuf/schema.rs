@@ -118,6 +118,28 @@ impl Schema {
         &self.names[start..start + usize::from(length)]
     }
 
+    /// Whether the field at `slot` of the message at `message` is called
+    /// `name`: the test a lookup by name makes per entry, without
+    /// building the field.
+    pub fn field_is(&'static self, message: u16, slot: u16, name: &str) -> bool {
+        let Some(record) = self.messages.get(usize::from(message)) else {
+            return false;
+        };
+        if slot >= record.fields_length {
+            return false;
+        }
+        let index = record.fields_start as usize + usize::from(slot);
+        let Some(field) = self.fields.get(index) else {
+            return false;
+        };
+        if usize::from(field.name_length) != name.len() {
+            return false;
+        }
+        let start = field.name_offset as usize;
+        let stored = self.names.as_bytes().get(start..start + name.len());
+        stored == Some(name.as_bytes())
+    }
+
     pub fn message_at(&'static self, index: u16) -> Option<MessageRef> {
         if usize::from(index) >= self.messages.len() {
             return None;
@@ -186,6 +208,19 @@ impl MessageRef {
     pub fn field_at(&self, slot: u16) -> Option<Field> {
         let record = self.records().get(usize::from(slot))?;
         Some(self.field_from(record))
+    }
+
+    /// `field_at` with an empty name, for decoding, which never reads it.
+    #[inline]
+    pub fn field_at_unnamed(&self, slot: u16) -> Option<Field> {
+        let record = self.records().get(usize::from(slot))?;
+        Some(Field {
+            number: u32::from(record.number),
+            name: "",
+            kind: Kind::from_record(record.kind, record.message_index),
+            repeated: record.flags & 1 != 0,
+            packed: record.flags & 2 != 0,
+        })
     }
 
     pub fn field(&self, number: u32) -> Option<Field> {
