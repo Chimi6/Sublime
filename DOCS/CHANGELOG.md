@@ -8,6 +8,7 @@ section under a version heading.
 
 ### Changed
 
+- The binary is 170 KB smaller than the December work left it (5,615,168 bytes, 224,832 under its budget) and the WebAssembly module 67 KB smaller (3,092,349, 87,651 under), with every fixture converting to the same bytes and no benchmark shape slower; `DOCS/benchmarks/binary.md` has the map of where the bytes are and what was tried.
 - The WebAssembly module no longer carries the directory it was built in: its 125 source locations read `src/...` as the binary's do, where each held the full path of the checkout. The module is about 4 KB smaller as released and the same size wherever it is built.
 - Searches for a single character in the Word, HTML, RTF, EPUB, Markdown, and PDF code go through one shared search instead of a copy compiled into each call (8 KB less in the binary); HTML to Markdown and to text take 1.2% fewer instructions.
 - JSON to CSV and to JSON Lines, JSON Lines to JSON, and YAML to JSON take 1.0 to 1.3% fewer instructions: the tokenizer's and the YAML parser's error paths are out of their loops. 3 KB less in the binary.
@@ -15,7 +16,7 @@ section under a version heading.
 - The Adobe-Japan1 table that reads Japanese PDF text without a ToUnicode map no longer repeats the JIS X 0208 table: the runs of kanji the two share are stored once (15 KB less in the binary and the WebAssembly module). Every CID reads as before.
 - Error messages of the HEIC, JPEG, TIFF, TOML, and font readers are built in one place each rather than at every point an error can arise (7 KB less in the binary); TOML to JSON, HEIC to PNG, and TIFF to PNG take 0.5% fewer instructions.
 - The Word and OpenDocument readers look up an attribute read a few times a document (a style's, a section's, a drawing's) through one function, where the search was compiled into each of 37 places; the lookups made for every run and paragraph stay inlined. 22 KB less in the binary, and Word to Markdown, HTML and text take 0.2% fewer instructions.
-- Whole numbers in attribute text (counts, levels, indices, sizes in the Word, OpenDocument, Excel, RTF, HTML and PDF readers) are parsed by one shared function where the parse was compiled into each of about seventy places (15 KB less in the binary); what is accepted is unchanged.
+- Whole numbers in attribute text (counts, levels, indices, sizes in the Word, OpenDocument, Excel, RTF, HTML and PDF readers) are parsed by one shared function where the parse was compiled into each of about seventy places (14 KB less in the binary); what is accepted is unchanged.
 - CSV and TSV are read by one compiled reader where three were built, one for each kind of input (about 6 KB less in the binary); the output is unchanged.
 - JSON is read by one compiled tokenizer where three were built, one for each kind of input the converters hand it (about 16 KB less in the binary); it reads through its own buffer, so nothing is slower and the output is unchanged.
 - The HEIC encoder's three rankings of a block's prediction modes share one compiled sort (about 10 KB less in the binary); the encoded bytes are unchanged.
