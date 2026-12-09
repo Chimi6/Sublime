@@ -1,6 +1,7 @@
 //! Renders Markdown events to HTML in the form the CommonMark and GFM
 //! specifications expect, byte for byte. Footnotes follow cmark-gfm.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io;
 
@@ -89,6 +90,12 @@ pub fn escape_href(out: &mut String, url: &str) {
     }
 }
 
+/// The tags of the six heading levels; any other level is formatted.
+const HEADING_OPEN: [&str; 6] = ["<h1>", "<h2>", "<h3>", "<h4>", "<h5>", "<h6>"];
+const HEADING_CLOSE: [&str; 6] = [
+    "</h1>\n", "</h2>\n", "</h3>\n", "</h4>\n", "</h5>\n", "</h6>\n",
+];
+
 /// Bytes buffered before `write_html` hands a chunk to its sink.
 const FLUSH_THRESHOLD: usize = 256 * 1024;
 
@@ -152,6 +159,11 @@ pub struct HtmlWriter<'o> {
     image_depth: usize,
     pending_image_title: String,
     footnotes: Vec<Footnote>,
+    /// Where each label is in `footnotes`.
+    footnote_indexes: HashMap<String, usize>,
+    /// A Fenwick tree over `footnotes` counting the referenced ones, so a
+    /// footnote's number is a walk of a few steps, not of every footnote.
+    referenced: Vec<usize>,
     /// While rendering a footnote definition: the label and the main output
     /// swapped out so the body lands in a separate buffer.
     capture: Option<(String, String)>,
@@ -177,6 +189,8 @@ impl<'o> HtmlWriter<'o> {
             image_depth: 0,
             pending_image_title: String::new(),
             footnotes: Vec::new(),
+            footnote_indexes: HashMap::new(),
+            referenced: Vec::new(),
             capture: None,
         }
     }
@@ -299,7 +313,12 @@ impl<'o> HtmlWriter<'o> {
             }
             Tag::Heading(level) => {
                 self.cr();
-                let _ = write!(self.out, "<h{level}>");
+                match HEADING_OPEN.get(usize::from(level).wrapping_sub(1)) {
+                    Some(tag) => self.out.push_str(tag),
+                    None => {
+                        let _ = write!(self.out, "<h{level}>");
+                    }
+                }
             }
             Tag::BlockQuote => {
                 self.cr();
@@ -406,9 +425,12 @@ impl<'o> HtmlWriter<'o> {
                 }
                 self.out.push_str("</p>\n");
             }
-            TagEnd::Heading(level) => {
-                let _ = writeln!(self.out, "</h{level}>");
-            }
+            TagEnd::Heading(level) => match HEADING_CLOSE.get(usize::from(level).wrapping_sub(1)) {
+                Some(tag) => self.out.push_str(tag),
+                None => {
+                    let _ = writeln!(self.out, "</h{level}>");
+                }
+            },
             TagEnd::BlockQuote => {
                 self.cr();
                 self.out.push_str("</blockquote>\n");
@@ -470,24 +492,46 @@ impl<'o> HtmlWriter<'o> {
     }
 
     fn footnote_index(&mut self, label: &str) -> usize {
-        let existing = self.footnotes.iter().position(|note| note.label == label);
-        match existing {
-            Some(index) => index,
-            None => {
-                self.footnotes.push(Footnote {
-                    label: label.to_string(),
-                    reference_count: 0,
-                    body: None,
-                });
-                self.footnotes.len() - 1
-            }
+        if let Some(index) = self.footnote_indexes.get(label) {
+            return *index;
         }
+        let index = self.footnotes.len();
+        self.footnotes.push(Footnote {
+            label: label.to_string(),
+            reference_count: 0,
+            body: None,
+        });
+        self.footnote_indexes.insert(label.to_string(), index);
+        // The new tree node covers the `span` footnotes that end here.
+        let position = index + 1;
+        let span = position & position.wrapping_neg();
+        let covered = self.referenced_before(index) - self.referenced_before(position - span);
+        self.referenced.push(covered);
+        index
+    }
+
+    /// How many of the first `count` footnotes have been referenced.
+    fn referenced_before(&self, count: usize) -> usize {
+        let mut position = count;
+        let mut total = 0usize;
+        while position > 0 {
+            total += self.referenced[position - 1];
+            position -= position & position.wrapping_neg();
+        }
+        total
     }
 
     fn footnote_reference(&mut self, label: &str) {
         let index = self.footnote_index(label);
         self.footnotes[index].reference_count += 1;
         let count = self.footnotes[index].reference_count;
+        if count == 1 {
+            let mut position = index + 1;
+            while position <= self.referenced.len() {
+                self.referenced[position - 1] += 1;
+                position += position & position.wrapping_neg();
+            }
+        }
         let number = self.footnote_number(index);
         self.out
             .push_str("<sup class=\"footnote-ref\"><a href=\"#fn-");
@@ -503,11 +547,7 @@ impl<'o> HtmlWriter<'o> {
     /// Footnotes are numbered by order of first reference; definitions seen
     /// before any reference are numbered after all referenced ones.
     fn footnote_number(&self, index: usize) -> usize {
-        let referenced_before = self.footnotes[..index]
-            .iter()
-            .filter(|note| note.reference_count > 0)
-            .count();
-        referenced_before + 1
+        self.referenced_before(index) + 1
     }
 
     fn end_footnote_definition(&mut self) {
@@ -521,20 +561,21 @@ impl<'o> HtmlWriter<'o> {
     }
 
     fn render_footnotes(&mut self) {
-        let mut referenced: Vec<usize> = (0..self.footnotes.len())
+        // In the order they are held, which is the order of their numbers:
+        // a number counts the referenced footnotes held before it.
+        let referenced: Vec<usize> = (0..self.footnotes.len())
             .filter(|index| self.footnotes[*index].reference_count > 0)
             .filter(|index| self.footnotes[*index].body.is_some())
             .collect();
         if referenced.is_empty() {
             return;
         }
-        referenced.sort_by_key(|index| self.footnote_number(*index));
         self.out
             .push_str("<section class=\"footnotes\" data-footnotes>\n<ol>\n");
         for index in referenced {
             let number = self.footnote_number(index);
-            let label = self.footnotes[index].label.clone();
-            let body = self.footnotes[index].body.clone().unwrap_or_default();
+            let label = std::mem::take(&mut self.footnotes[index].label);
+            let body = self.footnotes[index].body.take().unwrap_or_default();
             let references = self.footnotes[index].reference_count;
             let mut backrefs = String::new();
             for count in 1..=references {
@@ -590,5 +631,66 @@ impl<'a> EventSink<'a> for HtmlWriter<'_> {
         }
         self.render(event);
         self.flush_if_full();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::markdown::Parser;
+
+    /// The numbers of the footnote references in `html`, in order.
+    fn reference_numbers(html: &str) -> Vec<usize> {
+        html.split("data-footnote-ref>")
+            .skip(1)
+            .filter_map(|rest| rest.split('<').next())
+            .filter_map(|number| number.parse().ok())
+            .collect()
+    }
+
+    #[test]
+    fn footnotes_are_numbered_by_the_referenced_ones_held_before() {
+        // Definitions first, in another order than the references: a
+        // number counts the referenced footnotes ahead in the list, which
+        // is in order of first sight.
+        let source = "[^b]: B\n\n[^a]: A\n\n[^c]: C\n\nx[^c] y[^a] z[^c] w[^b]\n";
+        let mut html = String::new();
+        push_html(&mut html, Parser::new(source));
+        assert_eq!(reference_numbers(&html), [1, 1, 2, 1]);
+        let listed: Vec<&str> = html
+            .split("<li id=\"fn-")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        assert_eq!(listed, ["b", "a", "c"]);
+    }
+
+    #[test]
+    fn many_footnotes_number_as_a_count_of_those_before() {
+        let mut source = String::new();
+        for index in 0..300 {
+            source.push_str(&format!("[^n{index}]: note {index}\n\n"));
+        }
+        // Reference every third one, last to first, then all in order.
+        for index in (0..300).rev().step_by(3) {
+            source.push_str(&format!("r[^n{index}]\n\n"));
+        }
+        for index in 0..300 {
+            source.push_str(&format!("s[^n{index}]\n\n"));
+        }
+        let mut html = String::new();
+        push_html(&mut html, Parser::new(&source));
+        let numbers = reference_numbers(&html);
+        // What each reference's number was when it was written: the
+        // referenced footnotes held before it, plus one.
+        let mut referenced = [false; 300];
+        let mut expected = Vec::new();
+        let order = (0..300).rev().step_by(3).chain(0..300);
+        for index in order {
+            referenced[index] = true;
+            let before = referenced[..index].iter().filter(|seen| **seen).count();
+            expected.push(before + 1);
+        }
+        assert_eq!(numbers, expected);
     }
 }

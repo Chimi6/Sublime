@@ -70,7 +70,7 @@ pub fn blocks(page: &PageText) -> Vec<Block> {
             let open_vertical = lines.last().is_some_and(|(line, _)| line.vertical);
             let open_single = lines
                 .last()
-                .is_some_and(|(line, _)| line.text.chars().count() <= 1);
+                .is_some_and(|(line, _)| line.text.chars().nth(1).is_none());
             column_follows(previous, glyph, &page.text[previous.text.clone()], text)
                 && (open_vertical || open_single)
         });

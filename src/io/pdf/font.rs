@@ -36,6 +36,8 @@ pub struct Font {
     /// Codes the encoding maps to more than one character (ligatures).
     spelled: HashMap<u8, &'static str>,
     widths: FontWidths,
+    /// A core font's width for each one-byte code, through `encoding`.
+    core_widths: [u16; 256],
     /// The glyph space to text space scale: 1/1000 except Type3 fonts.
     scale: f64,
     /// How much larger the glyphs are drawn than the font size says: 1
@@ -160,7 +162,7 @@ impl Font {
         } else {
             simple_encoding(document, dictionary, &lower)
         };
-        Font {
+        let mut font = Font {
             composite,
             code_map,
             japan1,
@@ -169,12 +171,19 @@ impl Font {
             encoding,
             spelled,
             widths,
+            core_widths: [0; 256],
             scale,
             size_factor,
             bold,
             italic,
             name: family,
+        };
+        if let FontWidths::Core(table) = &font.widths {
+            for (width, unicode) in font.core_widths.iter_mut().zip(font.encoding) {
+                *width = core_width(table, unicode);
+            }
         }
+        font
     }
 
     /// The codes a string holds, in order.
@@ -274,16 +283,10 @@ impl Font {
                 .copied()
                 .unwrap_or(*missing),
             FontWidths::Core(table) => {
-                let unicode = if code < 256 {
-                    self.encoding[code as usize]
-                } else {
-                    0
+                let width = match self.core_widths.get(code as usize) {
+                    Some(width) => *width,
+                    None => core_width(table, 0),
                 };
-                let width = table
-                    .pairs
-                    .binary_search_by_key(&unicode, |pair| pair.0)
-                    .map(|index| table.pairs[index].1)
-                    .unwrap_or(table.default);
                 f64::from(width)
             }
             FontWidths::Fixed(width) => *width,
@@ -652,6 +655,15 @@ fn core_widths(lower: &str) -> Option<FontWidths> {
         return None;
     };
     Some(FontWidths::Core(table))
+}
+
+/// A core font's width for a character.
+fn core_width(table: &Widths, unicode: u16) -> u16 {
+    table
+        .pairs
+        .binary_search_by_key(&unicode, |pair| pair.0)
+        .map(|index| table.pairs[index].1)
+        .unwrap_or(table.default)
 }
 
 fn simple_widths(
@@ -1128,30 +1140,31 @@ impl FontCache {
         resources: Option<&Dictionary>,
         name: &[u8],
     ) -> Result<Option<std::rc::Rc<Font>>, PdfError> {
-        let Some(fonts) = resources
-            .and_then(|resources| resources.get(b"Font"))
-            .and_then(|object| document.resolve(object).ok())
-        else {
-            return Ok(None);
+        // A font dictionary written in the resources is read where it
+        // is: only one that is an object of its own is fetched.
+        let fetched;
+        let fonts = match resources.and_then(|resources| resources.get(b"Font")) {
+            Some(Object::Dictionary(fonts)) => Some(fonts),
+            Some(reference @ Object::Reference(..)) => {
+                fetched = document.resolve(reference).ok();
+                fetched.as_ref().and_then(Object::as_dictionary)
+            }
+            _ => None,
         };
-        let Some(entry) = fonts
-            .as_dictionary()
-            .and_then(|fonts| fonts.get(name))
-            .cloned()
-        else {
+        let Some(entry) = fonts.and_then(|fonts| fonts.get(name)) else {
             return Ok(None);
         };
         if let Object::Reference(number, _) = entry
-            && let Some(font) = self.loaded.get(&number)
+            && let Some(font) = self.loaded.get(number)
         {
             return Ok(Some(font.clone()));
         }
-        let Some(dictionary) = document.resolve(&entry)?.as_dictionary().cloned() else {
+        let Some(dictionary) = document.resolve(entry)?.as_dictionary().cloned() else {
             return Ok(None);
         };
         let font = std::rc::Rc::new(Font::load(document, &dictionary));
         if let Object::Reference(number, _) = entry {
-            self.loaded.insert(number, font.clone());
+            self.loaded.insert(*number, font.clone());
         }
         Ok(Some(font))
     }

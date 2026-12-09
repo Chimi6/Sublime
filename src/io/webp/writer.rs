@@ -4,6 +4,10 @@
 //! symbols for the prefix codes, the second writes them, so no symbol
 //! stream is stored.
 //!
+//! A large image is worked on every thread there is (one in the
+//! browser): the predictor in bands of tile rows, the two passes in
+//! parts of the pixels. The bytes are the same for any number of them.
+//!
 //! What it uses: a palette with packed indices when the image has at
 //! most 256 colors; otherwise subtract-green and a predictor chosen per
 //! 16x16 tile by the smallest sum of residual magnitudes. Then runs that
@@ -44,17 +48,13 @@ impl BitWriter {
         }
     }
 
-    /// Appends `length` bits (at most 32) of `value`, least significant first.
-    #[inline]
+    /// Appends `length` bits (at most 32) of `value`, least significant
+    /// first. For headers and code descriptions: compiled once, not into
+    /// each of their many calls. The buffer holds under 64 bits between
+    /// calls and goes out a word at a time.
+    #[inline(never)]
     fn put(&mut self, value: u32, length: u32) {
-        self.put_wide(u64::from(value), length);
-    }
-
-    /// Appends `length` bits (at most 63) of `value`: a whole literal
-    /// pixel's four codes in one call. The buffer holds under 64 bits
-    /// between calls and goes out a word at a time.
-    #[inline]
-    fn put_wide(&mut self, value: u64, length: u32) {
+        let value = u64::from(value);
         self.buffer |= value << self.count;
         let total = self.count + length;
         if total >= 64 {
@@ -232,128 +232,340 @@ fn prefix_encode(value: usize) -> (usize, u32, u32) {
     )
 }
 
-/// The histograms of one entropy-coded image's symbols.
-struct Histograms {
-    green: Vec<u32>,
-    // One spare slot past the 256 symbols, counted for a pixel found in
-    // the color cache, so the count is a select and not a branch.
-    red: [u32; 257],
-    blue: [u32; 257],
-    alpha: [u32; 257],
-    distance: [u32; 40],
-}
+/// The symbols of an entropy-coded image's five codes in one array, so
+/// counts and codes are each one table behind one pointer: green (256
+/// literals, 24 lengths, the color cache's indices), then red, blue and
+/// alpha, then distances.
+///
+/// Past them is a sink the size of the three byte channels. A pixel
+/// found in the color cache has no red, blue or alpha symbol: its three
+/// are counted there, where nothing reads them, and written from there,
+/// where every code is no bits, so a cached pixel is one select and not
+/// a branch or a select per channel.
+const CACHE_SYMBOLS: usize = 1 << CACHE_BITS;
+const RED: usize = 256 + 24 + CACHE_SYMBOLS;
+const BLUE: usize = RED + 256;
+const ALPHA: usize = BLUE + 256;
+const DISTANCE: usize = ALPHA + 256;
+const SYMBOLS: usize = DISTANCE + 40;
+/// From a byte channel's symbols to its place in the sink.
+const SINK: usize = SYMBOLS - RED;
+const SLOTS: usize = SYMBOLS + 3 * 256;
 
-/// The first pass's decisions, kept for the writing pass so it neither
-/// searches for runs nor hashes again: a bit per pixel for a cache hit,
-/// a bit per pixel for the start of a copy, and each copy's length
-/// (shifted left one, the low bit set for a copy of the pixel above).
-struct Decisions {
+/// A part needs this many pixels to be worth a thread.
+const PART_PIXELS: usize = 1 << 16;
+
+/// A color cache slot no pixel of its part has been stored in yet (no
+/// pixel is this wide).
+const UNWRITTEN: u64 = u64::MAX;
+
+/// A stretch of an image's pixels and the first pass's decisions over
+/// it, kept for the writing pass so it neither searches for runs nor
+/// hashes again: a bit per pixel for a cache hit, a bit per pixel for the
+/// start of a copy, and each copy's length (shifted left one, the low bit
+/// set for a copy of the pixel above). Bits are counted from `start`.
+///
+/// Parts are analyzed and written apart, on a thread each, and come out
+/// as one pass over the whole image would have it. No copy reaches
+/// across a part's start (`part_starts`). The color cache does carry
+/// across: a part starts with every slot unwritten, a pixel that looks
+/// in an unwritten slot is left in `pending`, and `resolve` settles
+/// those part by part with the slots as the parts before left them.
+struct Part {
+    start: usize,
+    end: usize,
     cached_bits: Vec<u64>,
     copy_bits: Vec<u64>,
     copies: Vec<u32>,
+    /// How often the part uses each symbol.
+    counts: [u32; SLOTS],
+    /// The color cache as the part leaves it.
+    cache: [u64; CACHE_SYMBOLS],
+    /// The pixels (counted from `start`) that looked in an unwritten slot.
+    pending: Vec<u32>,
+    /// The extra bits of the part's lengths and distances.
+    extra_bits: u64,
+    /// How many whole words of the output the part finishes.
+    words: usize,
+    /// The bits of the word the part stops in, and how many of that
+    /// word are written (before the part writes: of the word it starts
+    /// in).
+    buffer: u64,
+    count: u32,
 }
 
-/// Chooses each symbol of an image (runs copying the pixel to the left
-/// or above, color cache hits, literals), counting them into
-/// `histograms` and recording the choices. One function with its state
-/// in locals: behind a closure's captured references the position and
-/// the bit words were reloaded from memory on every pixel.
-fn analyze(
-    pixels: &[u32],
-    width: usize,
-    cache_bits: u32,
-    histograms: &mut Histograms,
-) -> Decisions {
-    let total = pixels.len();
-    let words = total.div_ceil(64);
+/// The bits a part writes: whole words into its stretch of the output,
+/// the word it stops in left in `buffer`.
+struct PartBits<'a> {
+    out: &'a mut [u8],
+    buffer: u64,
+    count: u32,
+}
+
+impl PartBits<'_> {
+    /// Puts a finished word in the next eight bytes.
+    #[inline]
+    fn word(&mut self, word: u64) {
+        let out = std::mem::take(&mut self.out);
+        if let Some((first, rest)) = out.split_first_chunk_mut::<8>() {
+            *first = word.to_le_bytes();
+            self.out = rest;
+        }
+    }
+
+    /// Appends `length` bits (at most 63) of `value`: a whole literal
+    /// pixel's four codes in one call.
+    #[inline]
+    fn put_wide(&mut self, value: u64, length: u32) {
+        let filled = self.buffer | (value << self.count);
+        let total = self.count + length;
+        if total >= 64 {
+            self.word(filled);
+            // What did not fit; `count` is not zero here, since a
+            // single value is under 64 bits.
+            self.buffer = value >> (64 - self.count);
+            self.count = total - 64;
+        } else {
+            self.buffer = filled;
+            self.count = total;
+        }
+    }
+
+    /// Appends a copy's bits (at most 32): compiled once.
+    #[inline(never)]
+    fn put(&mut self, value: u32, length: u32) {
+        self.put_wide(u64::from(value), length);
+    }
+}
+
+/// Where an image's pixels divide into at most `count` parts: each part
+/// starts at a pixel that differs from the pixel to its left and from
+/// the pixel above, which no copy covers, so a pass that starts there
+/// makes the choices a pass over the whole image makes. A start is
+/// looked for a little way past each even division and left out when
+/// there is none (a flat image has few, and little to gain).
+fn part_starts(pixels: &[u32], width: usize, count: usize) -> Vec<usize> {
+    let step = pixels.len() / count.max(1);
+    let mut starts = vec![0];
+    for part in 1..count {
+        let from = (step * part).max(1);
+        let until = from + step.min(PART_PIXELS);
+        let found = (from..until.min(pixels.len())).find(|at| {
+            let pixel = pixels[*at];
+            pixel != pixels[*at - 1] && (*at < width || pixel != pixels[*at - width])
+        });
+        if let Some(at) = found {
+            starts.push(at);
+        }
+    }
+    starts
+}
+
+/// Chooses each symbol of a part (runs copying the pixel to the left or
+/// above, color cache hits, literals), counting them and recording the
+/// choices, with the color cache (`cache_on`) or without.
+///
+/// Most of a photo is pixels that match neither neighbor: those go
+/// through a loop of their own, a word of cache bits at a time, with
+/// nothing else live. A pixel that matches one leaves it for the run
+/// search.
+fn analyze(pixels: &[u32], width: usize, cache_on: bool, part: &mut Part) {
+    let start = part.start;
+    // Nothing past the part is read: a run ends before the next part,
+    // whose first pixel matches neither neighbor.
+    let pixels = &pixels[..part.end];
+    let end = pixels.len();
+    let words = (end - start).div_ceil(64);
     let mut cached_bits = vec![0u64; words];
     let mut copy_bits = vec![0u64; words];
     let mut copies: Vec<u32> = Vec::new();
-    let mut cache = vec![0u32; if cache_bits > 0 { 1 << cache_bits } else { 0 }];
-    let green = &mut histograms.green[..];
-    let red = &mut histograms.red;
-    let blue = &mut histograms.blue;
-    let alpha = &mut histograms.alpha;
-    let mut word = 0u64;
-    let mut word_index = 0usize;
-    let mut at = 0;
-    while at < total {
-        if at >> 6 != word_index {
-            cached_bits[word_index] = word;
-            word_index = at >> 6;
-            word = 0;
-        }
-        let pixel = pixels[at];
-        // Runs copying the pixel to the left or the pixel above, tried
-        // only when that neighbor matches this pixel at all.
-        let left_matches = at >= 1 && pixels[at - 1] == pixel;
-        let above_matches = at >= width && width > 1 && pixels[at - width] == pixel;
-        if left_matches || above_matches {
-            let limit = (total - at).min(MAX_COPY);
-            let run = |distance: usize| {
-                let mut length = 1;
-                while length < limit && pixels[at + length] == pixels[at + length - distance] {
-                    length += 1;
+    // A slot is unwritten once at most, so this many at most are pending.
+    let mut pending = vec![0u32; CACHE_SYMBOLS];
+    let mut pending_count = 0usize;
+    let mut extra_bits = 0u64;
+    let counts = &mut part.counts;
+    let cache = &mut part.cache;
+    let mut at = start;
+    while at < end {
+        // The image's first pixel has no neighbor and goes below.
+        if at > 0 {
+            // Pixels that match neither neighbor, to the end of a word of
+            // bits or of the first row, where the pixel above is the
+            // pixel to the left again.
+            let offset = at - start;
+            let first_bit = offset & 63;
+            let mut stretch = (64 - first_bit).min(end - at);
+            let mut back = 1;
+            if at >= width && width > 1 {
+                back = width;
+            } else if at < width {
+                stretch = stretch.min(width - at);
+            }
+            let lefts = &pixels[at - 1..];
+            let aboves = &pixels[at - back..];
+            let mut word = 0u64;
+            let mut done = 0usize;
+            for ((pixel, left), above) in pixels[at..at + stretch].iter().zip(lefts).zip(aboves) {
+                if *pixel == *left || *pixel == *above {
+                    break;
                 }
-                length
-            };
-            let left_run = if left_matches { run(1) } else { 0 };
-            let above_run = if above_matches { run(width) } else { 0 };
-            let (length, distance) = if above_run > left_run {
-                (above_run, width)
-            } else {
-                (left_run, 1)
-            };
-            if length >= MIN_COPY {
-                copy_bits[at >> 6] |= 1 << (at & 63);
-                copies.push(((length as u32) << 1) | u32::from(distance != 1));
-                green[256 + prefix_encode(length).0] += 1;
-                histograms.distance[prefix_encode(distance_code(distance, width)).0] += 1;
-                if cache_bits > 0 {
-                    for value in &pixels[at..at + length] {
-                        cache[cache_index_bits(*value, cache_bits)] = *value;
+                match literal(cache_on, cache, counts, *pixel) {
+                    Some(cached) => word |= u64::from(cached) << (first_bit + done),
+                    None => {
+                        pending[pending_count] = (offset + done) as u32;
+                        pending_count += 1;
                     }
                 }
-                at += length;
+                done += 1;
+            }
+            cached_bits[offset >> 6] |= word;
+            at += done;
+            if done == stretch {
                 continue;
             }
         }
-        // A photo's cache hits come at no pattern: store every time (a
-        // hit stores the same value) and count by selects, not branches.
-        let (cached, index) = if cache_bits > 0 {
-            let index = cache_index_bits(pixel, cache_bits);
-            let cached = cache[index] == pixel;
-            cache[index] = pixel;
-            (cached, index)
+        // Runs copying the pixel to the left or the pixel above, tried
+        // only when that neighbor matches this pixel at all.
+        let offset = at - start;
+        let pixel = pixels[at];
+        let left_matches = at >= 1 && pixels[at - 1] == pixel;
+        let above_matches = at >= width && width > 1 && pixels[at - width] == pixel;
+        let limit = (end - at).min(MAX_COPY);
+        let run = |distance: usize| run_length(&pixels[at - distance..], distance, limit);
+        let left_run = if left_matches { run(1) } else { 0 };
+        let above_run = if above_matches { run(width) } else { 0 };
+        let (length, distance) = if above_run > left_run {
+            (above_run, width)
         } else {
-            (false, 0)
+            (left_run, 1)
         };
-        word |= u64::from(cached) << (at & 63);
-        let green_symbol = if cached {
-            280 + index
-        } else {
-            ((pixel >> 8) & 0xff) as usize
-        };
-        let spare = |symbol: u32| if cached { 256 } else { symbol as usize };
-        green[green_symbol] += 1;
-        red[spare((pixel >> 16) & 0xff)] += 1;
-        blue[spare(pixel & 0xff)] += 1;
-        alpha[spare(pixel >> 24)] += 1;
+        if length >= MIN_COPY {
+            copy_bits[offset >> 6] |= 1 << (offset & 63);
+            copies.push(((length as u32) << 1) | u32::from(distance != 1));
+            let (length_symbol, _, length_extra) = prefix_encode(length);
+            let (distance_symbol, _, distance_extra) =
+                prefix_encode(distance_code(distance, width));
+            counts[256 + length_symbol] += 1;
+            counts[DISTANCE + distance_symbol] += 1;
+            extra_bits += u64::from(length_extra + distance_extra);
+            if cache_on {
+                for value in &pixels[at..at + length] {
+                    cache[cache_index(*value)] = u64::from(*value);
+                }
+            }
+            at += length;
+            continue;
+        }
+        match literal(cache_on, cache, counts, pixel) {
+            Some(cached) => cached_bits[offset >> 6] |= u64::from(cached) << (offset & 63),
+            None => {
+                pending[pending_count] = offset as u32;
+                pending_count += 1;
+            }
+        }
         at += 1;
     }
-    if let Some(last) = cached_bits.get_mut(word_index) {
-        *last = word;
+    pending.truncate(pending_count);
+    part.cached_bits = cached_bits;
+    part.copy_bits = copy_bits;
+    part.copies = copies;
+    part.pending = pending;
+    part.extra_bits = extra_bits;
+}
+
+/// How many of the pixels from `distance` into `pixels` equal the pixel
+/// `distance` before them, `limit` at most (the first is known to).
+/// Most runs in a photo are too short to copy, so that many are tried
+/// singly; a run that goes on is compared eight pixels at a time.
+fn run_length(pixels: &[u32], distance: usize, limit: usize) -> usize {
+    let behind = &pixels[..limit];
+    let ahead = &pixels[distance..distance + limit];
+    let mut length = 1;
+    while length < limit.min(MIN_COPY) && ahead[length] == behind[length] {
+        length += 1;
     }
-    Decisions {
-        cached_bits,
-        copy_bits,
-        copies,
+    if length < MIN_COPY {
+        return length;
+    }
+    let ahead_rest = ahead[length..].chunks_exact(8);
+    let behind_rest = behind[length..].chunks_exact(8);
+    for (ahead, behind) in ahead_rest.zip(behind_rest) {
+        if ahead != behind {
+            break;
+        }
+        length += 8;
+    }
+    while length < limit && ahead[length] == behind[length] {
+        length += 1;
+    }
+    length
+}
+
+/// Looks a pixel that is no copy up in the color cache, stores it there,
+/// and counts it: whether it was found, or `None` when its slot was
+/// unwritten (it is counted later, by `resolve`).
+///
+/// A photo's cache hits come at no pattern: the store is made every time
+/// (a hit stores the same value) and the count is by selects.
+#[inline(always)]
+fn literal(
+    cache_on: bool,
+    cache: &mut [u64; CACHE_SYMBOLS],
+    counts: &mut [u32; SLOTS],
+    pixel: u32,
+) -> Option<bool> {
+    if !cache_on {
+        count_literal(counts, pixel, false, 0);
+        return Some(false);
+    }
+    let index = cache_index(pixel);
+    let held = cache[index];
+    cache[index] = u64::from(pixel);
+    if held == UNWRITTEN {
+        return None;
+    }
+    let cached = held == u64::from(pixel);
+    count_literal(counts, pixel, cached, index);
+    Some(cached)
+}
+
+/// Counts a pixel written as itself, or as its place in the color cache.
+#[inline(always)]
+fn count_literal(counts: &mut [u32; SLOTS], pixel: u32, cached: bool, index: usize) {
+    let green_symbol = if cached {
+        280 + index
+    } else {
+        ((pixel >> 8) & 0xff) as usize
+    };
+    let sink = if cached { SINK } else { 0 };
+    counts[green_symbol] += 1;
+    counts[RED + sink + ((pixel >> 16) & 0xff) as usize] += 1;
+    counts[BLUE + sink + (pixel & 0xff) as usize] += 1;
+    counts[ALPHA + sink + (pixel >> 24) as usize] += 1;
+}
+
+/// Settles a part's pending pixels against `slots`, the color cache as
+/// the parts before it left it, then leaves the part's own stores there.
+fn resolve(pixels: &[u32], part: &mut Part, slots: &mut [u32; CACHE_SYMBOLS]) {
+    for offset in &part.pending {
+        let offset = *offset as usize;
+        let pixel = pixels[part.start + offset];
+        let index = cache_index(pixel);
+        let cached = slots[index] == pixel;
+        part.cached_bits[offset >> 6] |= u64::from(cached) << (offset & 63);
+        count_literal(&mut part.counts, pixel, cached, index);
+    }
+    for (slot, held) in slots.iter_mut().zip(&part.cache) {
+        if *held != UNWRITTEN {
+            *slot = *held as u32;
+        }
     }
 }
 
-#[inline]
-fn cache_index_bits(argb: u32, bits: u32) -> usize {
-    (0x1e35_a7bd_u32.wrapping_mul(argb) >> (32 - bits)) as usize
+/// A pixel's slot in the color cache.
+#[inline(always)]
+fn cache_index(argb: u32) -> usize {
+    (0x1e35_a7bd_u32.wrapping_mul(argb) >> (32 - CACHE_BITS)) as usize
 }
 
 /// The plane code for a distance: the two copies used here have short
@@ -369,108 +581,81 @@ fn distance_code(distance: usize, width: usize) -> usize {
     }
 }
 
-/// Writes one entropy-coded image: color cache, (for the main image) no
-/// meta codes, five prefix codes, then the symbols.
-fn write_image(bits: &mut BitWriter, pixels: &[u32], width: usize, main: bool, cache_bits: u32) {
-    if cache_bits > 0 {
-        bits.put(1, 1);
-        bits.put(cache_bits, 4);
-    } else {
-        bits.put(0, 1);
-    }
-    if main {
-        bits.put(0, 1);
-    }
-    let cache_size = if cache_bits > 0 {
-        1usize << cache_bits
-    } else {
-        0
+/// A piece of work for `run_all`.
+type Task<'a> = Box<dyn FnOnce() + Send + 'a>;
+
+/// Runs every task: the first on this thread, the others on a thread
+/// each (a lone task starts none: the browser has none to start).
+/// Boxed, so the thread start is compiled once for them all.
+fn run_all(tasks: Vec<Task>) {
+    let mut tasks = tasks.into_iter();
+    let Some(first) = tasks.next() else {
+        return;
     };
-    let mut histograms = Histograms {
-        green: vec![0; 256 + 24 + cache_size],
-        red: [0; 257],
-        blue: [0; 257],
-        alpha: [0; 257],
-        distance: [0; 40],
-    };
-    let Decisions {
-        cached_bits,
-        copy_bits,
-        copies,
-    } = analyze(pixels, width, cache_bits, &mut histograms);
-    let codes = [
-        Code::from_histogram(&histograms.green),
-        Code::from_histogram(&histograms.red[..256]),
-        Code::from_histogram(&histograms.blue[..256]),
-        Code::from_histogram(&histograms.alpha[..256]),
-        Code::from_histogram(&histograms.distance),
-    ];
-    for code in &codes {
-        write_code(bits, code);
+    if tasks.len() == 0 {
+        return first();
     }
-    // The exact size of what follows, so the output never regrows.
-    let mut total_bits: u64 = 0;
-    for (histogram, code) in [
-        (&histograms.green[..], &codes[0]),
-        (&histograms.red[..256], &codes[1]),
-        (&histograms.blue[..256], &codes[2]),
-        (&histograms.alpha[..256], &codes[3]),
-        (&histograms.distance[..], &codes[4]),
-    ] {
-        for (count, length) in histogram.iter().zip(&code.lengths) {
-            total_bits += u64::from(*count) * u64::from(*length);
+    std::thread::scope(|scope| {
+        for task in tasks {
+            scope.spawn(task);
         }
+        first();
+    });
+}
+
+/// How many threads an image of `pixels` is worth, of those there are
+/// (one in the browser).
+fn threads_for(pixels: usize) -> usize {
+    let available = std::thread::available_parallelism().map_or(1, |count| count.get());
+    available.min(pixels / PART_PIXELS).max(1)
+}
+
+/// The exact number of bits the symbols counted in `counts` take under
+/// `table`, the extra bits of copies left out.
+fn coded_bits(counts: &[u32; SLOTS], table: &[u32; SLOTS]) -> u64 {
+    let mut total = 0u64;
+    for (count, entry) in counts.iter().zip(table) {
+        total += u64::from(*count) * u64::from(*entry >> 16);
     }
-    // Extra bits of lengths and distances: at most thirty per copy.
-    total_bits += copies.len() as u64 * 30;
-    bits.out.reserve((total_bits / 8) as usize + 64);
-    // A code of one used symbol reads no bits: writing it with length
-    // zero keeps the encoder in step without a branch per symbol.
-    let mut codes = codes;
-    for code in codes.iter_mut() {
-        if code.lengths.iter().filter(|length| **length > 0).count() <= 1 {
-            code.lengths.iter_mut().for_each(|length| *length = 0);
-        }
-    }
-    // Each symbol's code and length packed in one word (`code | length
-    // << 16`); the byte-indexed channels as fixed arrays.
-    let pack = |code: &Code| -> Vec<u32> {
-        code.codes
-            .iter()
-            .zip(&code.lengths)
-            .map(|(bits, length)| u32::from(*bits) | (u32::from(*length) << 16))
-            .collect()
+    total
+}
+
+/// Writes a part's symbols from the choices `analyze` recorded, with
+/// each symbol's code and length from `table`, into `out`: the words of
+/// the output the part finishes.
+fn write_symbols(
+    pixels: &[u32],
+    width: usize,
+    part: &mut Part,
+    table: &[u32; SLOTS],
+    out: &mut [u8],
+) {
+    let pixels = &pixels[part.start..part.end];
+    let cached_bits = &part.cached_bits[..];
+    let copy_bits = &part.copy_bits[..];
+    let copies = &part.copies[..];
+    let mut bits = PartBits {
+        out,
+        buffer: 0,
+        count: part.count,
     };
-    // The spare 257th entry writes nothing, for a cached pixel.
-    let byte_table = |code: &Code| -> [u32; 257] {
-        let mut table = [0u32; 257];
-        for (slot, value) in table.iter_mut().zip(pack(code)) {
-            *slot = value;
-        }
-        table
-    };
-    let green = pack(&codes[0]);
-    let red = byte_table(&codes[1]);
-    let blue = byte_table(&codes[2]);
-    let alpha = byte_table(&codes[3]);
-    let distances = pack(&codes[4]);
-    let put_packed = |bits: &mut BitWriter, entry: u32| bits.put(entry & 0xffff, entry >> 16);
+    let bits = &mut bits;
+    let put_packed = |bits: &mut PartBits, entry: u32| bits.put(entry & 0xffff, entry >> 16);
     // A literal's codes as one value of at most sixty bits and its
-    // length; a cached pixel is its index and three empty codes. The
-    // hash is computed either way and the choice made by selects.
-    let cache_shift = cache_bits.max(1);
+    // length; a cached pixel is its index and three empty codes from the
+    // sink. The hash is computed either way and the choice made by a
+    // mask (written as selects it compiled to a branch, which a photo's
+    // cache hits mispredict).
     let literal_code = |pixel: u32, cached: bool| -> (u64, u32) {
-        let index = cache_index_bits(pixel, cache_shift);
-        let green_symbol = if cached {
-            280 + index
-        } else {
-            ((pixel >> 8) & 0xff) as usize
-        };
-        let spare = |symbol: u32| if cached { 256 } else { symbol as usize };
-        let g = green[green_symbol];
-        let r = red[spare((pixel >> 16) & 0xff)];
-        let b = blue[spare(pixel & 0xff)];
-        let a = alpha[spare(pixel >> 24)];
+        let mask = usize::from(cached).wrapping_neg();
+        let green = ((pixel >> 8) & 0xff) as usize;
+        let index = 280 + cache_index(pixel);
+        let green_symbol = green ^ ((green ^ index) & mask);
+        let sink = SINK & mask;
+        let g = table[green_symbol];
+        let r = table[RED + sink + ((pixel >> 16) & 0xff) as usize];
+        let b = table[BLUE + sink + (pixel & 0xff) as usize];
+        let a = table[ALPHA + sink + (pixel >> 24) as usize];
         let mut value = u64::from(g & 0xffff);
         let mut length = g >> 16;
         value |= u64::from(r & 0xffff) << length;
@@ -480,10 +665,6 @@ fn write_image(bits: &mut BitWriter, pixels: &[u32], width: usize, main: bool, c
         value |= u64::from(a & 0xffff) << length;
         length += a >> 16;
         (value, length)
-    };
-    let literal = |bits: &mut BitWriter, pixel: u32, cached: bool| {
-        let (value, length) = literal_code(pixel, cached);
-        bits.put_wide(value, length);
     };
     let mut next_copy = 0;
     let mut at = 0;
@@ -504,7 +685,7 @@ fn write_image(bits: &mut BitWriter, pixels: &[u32], width: usize, main: bool, c
                 buffer |= value << count;
                 let total = count + length;
                 if total >= 64 {
-                    bits.out.extend_from_slice(&buffer.to_le_bytes());
+                    bits.word(buffer);
                     buffer = value >> (64 - count);
                     count = total - 64;
                 } else {
@@ -522,16 +703,138 @@ fn write_image(bits: &mut BitWriter, pixels: &[u32], width: usize, main: bool, c
             let length = (copy >> 1) as usize;
             let distance = if copy & 1 != 0 { width } else { 1 };
             let (symbol, extra, extra_bits) = prefix_encode(length);
-            put_packed(bits, green[256 + symbol]);
+            put_packed(bits, table[256 + symbol]);
             bits.put(extra, extra_bits);
             let (symbol, extra, extra_bits) = prefix_encode(distance_code(distance, width));
-            put_packed(bits, distances[symbol]);
+            put_packed(bits, table[DISTANCE + symbol]);
             bits.put(extra, extra_bits);
             at += length;
             continue;
         }
-        literal(bits, pixels[at], (cached_bits[word] >> bit) & 1 != 0);
+        let (value, length) = literal_code(pixels[at], (cached_bits[word] >> bit) & 1 != 0);
+        bits.put_wide(value, length);
         at += 1;
+    }
+    debug_assert!(bits.out.is_empty());
+    part.buffer = bits.buffer;
+    part.count = bits.count;
+}
+
+/// Writes one entropy-coded image: color cache, (for the main image) no
+/// meta codes, five prefix codes, then the symbols. The symbols are
+/// chosen and written in parts on up to `threads` threads; the bytes are
+/// the same for any number of them.
+#[inline(never)]
+fn write_image(
+    bits: &mut BitWriter,
+    pixels: &[u32],
+    width: usize,
+    main: bool,
+    cache_bits: u32,
+    threads: usize,
+) {
+    if cache_bits > 0 {
+        bits.put(1, 1);
+        bits.put(cache_bits, 4);
+    } else {
+        bits.put(0, 1);
+    }
+    if main {
+        bits.put(0, 1);
+    }
+    let count = threads.min(pixels.len() / PART_PIXELS).max(1);
+    let starts = part_starts(pixels, width, count);
+    let mut parts: Vec<Part> = starts
+        .iter()
+        .enumerate()
+        .map(|(index, start)| Part {
+            start: *start,
+            end: starts.get(index + 1).copied().unwrap_or(pixels.len()),
+            cached_bits: Vec::new(),
+            copy_bits: Vec::new(),
+            copies: Vec::new(),
+            counts: [0; SLOTS],
+            cache: [UNWRITTEN; CACHE_SYMBOLS],
+            pending: Vec::new(),
+            extra_bits: 0,
+            words: 0,
+            buffer: 0,
+            count: 0,
+        })
+        .collect();
+    let tasks = parts
+        .iter_mut()
+        .map(|part| -> Task { Box::new(move || analyze(pixels, width, cache_bits > 0, part)) });
+    run_all(tasks.collect());
+    let mut slots = [0u32; CACHE_SYMBOLS];
+    let mut counts = [0u32; SLOTS];
+    for part in parts.iter_mut() {
+        resolve(pixels, part, &mut slots);
+        for (sum, count) in counts.iter_mut().zip(&part.counts) {
+            *sum += *count;
+        }
+    }
+    // Each symbol's code and length in one word (`code | length << 16`);
+    // the sink stays zero and writes nothing.
+    let mut table = [0u32; SLOTS];
+    let cache_size = if cache_bits > 0 { CACHE_SYMBOLS } else { 0 };
+    let spans = [
+        (0, 256 + 24 + cache_size),
+        (RED, 256),
+        (BLUE, 256),
+        (ALPHA, 256),
+        (DISTANCE, 40),
+    ];
+    for (first, length) in spans {
+        let code = Code::from_histogram(&counts[first..first + length]);
+        write_code(bits, &code);
+        // A code of one used symbol reads no bits: writing it with length
+        // zero keeps the encoder in step without a branch per symbol.
+        let single = code.lengths.iter().filter(|length| **length > 0).count() <= 1;
+        let entries = table[first..].iter_mut();
+        for (entry, (code, length)) in entries.zip(code.codes.iter().zip(&code.lengths)) {
+            let length = if single { 0 } else { u32::from(*length) };
+            *entry = u32::from(*code) | (length << 16);
+        }
+    }
+    // Each part's exact size says where in the output it starts and
+    // stops, so the parts write straight into it: each the whole words
+    // it finishes, starting part of the way into its first.
+    let mut position = bits.out.len() as u64 * 8 + u64::from(bits.count);
+    let first_word = bits.out.len();
+    let mut last_word = first_word;
+    for part in parts.iter_mut() {
+        let end = position + coded_bits(&part.counts, &table) + part.extra_bits;
+        part.count = (position & 63) as u32;
+        part.words = (end / 64 - position / 64) as usize;
+        last_word += part.words * 8;
+        position = end;
+    }
+    bits.out.resize(last_word, 0);
+    let table = &table;
+    let mut rest = &mut bits.out[first_word..];
+    let mut tasks: Vec<Task> = Vec::new();
+    for part in parts.iter_mut() {
+        let (out, later) = std::mem::take(&mut rest).split_at_mut(part.words * 8);
+        rest = later;
+        tasks.push(Box::new(move || {
+            write_symbols(pixels, width, part, table, out)
+        }));
+    }
+    run_all(tasks);
+    // A part's first word began in the part before (the first part's,
+    // in the codes above): those bits go in now.
+    let mut at = first_word;
+    for part in &parts {
+        match bits.out[at..].first_chunk_mut::<8>() {
+            Some(word) if part.words > 0 => {
+                *word = (u64::from_le_bytes(*word) | bits.buffer).to_le_bytes();
+                bits.buffer = part.buffer;
+                at += part.words * 8;
+            }
+            _ => bits.buffer |= part.buffer,
+        }
+        bits.count = part.count;
     }
 }
 
@@ -571,7 +874,10 @@ fn subtract_pixels(a: u32, b: u32) -> u32 {
 }
 
 /// A row's pixels as bytes, blue first (the byte order of the
-/// little-endian words), so predictors run as byte loops.
+/// little-endian words), so predictors run as byte loops. Compiled once
+/// for its six callers (as are `mode_residuals` and `subtract_green`):
+/// a call a row or a tile, for a kilobyte each of the binary.
+#[inline(never)]
 fn row_bytes(row: &[u32], bytes: &mut [u8]) {
     for (cell, pixel) in bytes.chunks_exact_mut(4).zip(row) {
         cell.copy_from_slice(&pixel.to_le_bytes());
@@ -652,6 +958,9 @@ fn mode_cost(mode: u32, row: &[u8], above: &[u8], start: usize, end: usize) -> u
     }
 }
 
+/// Writes the residuals of the bytes `start..end` of `row` under `mode`
+/// into `out`.
+#[inline(never)]
 fn mode_residuals(mode: u32, row: &[u8], above: &[u8], out: &mut [u8], start: usize, end: usize) {
     match mode {
         2 => span_residuals::<2>(row, above, out, start, end),
@@ -705,15 +1014,17 @@ impl Tiles {
 }
 
 /// Each tile's mode by the smallest sum of residual magnitudes on every
-/// other row.
-fn magnitude_modes(pixels: &[u32], width: usize, height: usize, tiles: &Tiles) -> Vec<u32> {
+/// other row, for the whole tile rows in `pixels`: `over` is the row
+/// above them, empty at the top of the image.
+fn magnitude_modes(pixels: &[u32], over: &[u32], width: usize, tiles: &Tiles, modes: &mut [u32]) {
     let spans = &tiles.spans;
+    let height = pixels.len() / width;
     let mut row = vec![0u8; width * 4];
     let mut above = vec![0u8; width * 4];
     let mut costs = vec![0u32; CANDIDATES.len() * spans.len()];
-    let mut modes = vec![2u32; tiles.wide * tiles.high];
-    for tile_y in 0..tiles.high {
-        let first_row = (tile_y * tiles.size).max(1);
+    for (tile_y, tile_modes) in modes.chunks_mut(tiles.wide).enumerate() {
+        // The image's first row has no row above.
+        let first_row = (tile_y * tiles.size).max(usize::from(over.is_empty()));
         let last_row = ((tile_y + 1) * tiles.size).min(height);
         if first_row >= last_row {
             continue;
@@ -721,7 +1032,12 @@ fn magnitude_modes(pixels: &[u32], width: usize, height: usize, tiles: &Tiles) -
         costs.fill(0);
         for y in (first_row..last_row).step_by(2) {
             row_bytes(&pixels[y * width..(y + 1) * width], &mut row);
-            row_bytes(&pixels[(y - 1) * width..y * width], &mut above);
+            let row_above = if y == 0 {
+                over
+            } else {
+                &pixels[(y - 1) * width..y * width]
+            };
+            row_bytes(row_above, &mut above);
             for (candidate, mode) in CANDIDATES.iter().enumerate() {
                 let tile_costs = &mut costs[candidate * spans.len()..(candidate + 1) * spans.len()];
                 for (cost, (start, end)) in tile_costs.iter_mut().zip(spans) {
@@ -737,10 +1053,9 @@ fn magnitude_modes(pixels: &[u32], width: usize, height: usize, tiles: &Tiles) -
                     best = (cost, *mode);
                 }
             }
-            modes[tile_y * tiles.wide + tiles.first + index] = best.1;
+            tile_modes[tiles.first + index] = best.1;
         }
     }
-    modes
 }
 
 /// The cost in bits (times 16) of each residual byte value per channel,
@@ -848,55 +1163,137 @@ fn entropy_modes(pixels: &[u32], width: usize, height: usize, tiles: &Tiles) -> 
     modes
 }
 
-/// Chooses a predictor per tile as `effort` says, then turns the pixels
-/// into residuals in place (bottom row first, so each row still sees the
-/// original row above). Returns the modes.
+/// Whole tile rows of the image, worked on one thread: their pixels,
+/// their tiles' modes, and the row above them (empty at the top of the
+/// image), copied before any row became residuals.
+struct Band<'a> {
+    pixels: &'a mut [u32],
+    modes: &'a mut [u32],
+    over: Vec<u32>,
+}
+
+/// Subtracts green from red and blue.
+#[inline(never)]
+fn subtract_green(pixels: &mut [u32]) {
+    for pixel in pixels.iter_mut() {
+        let green = (*pixel >> 8) & 0xff;
+        // The green byte set to 0xff absorbs the blue lane's borrow.
+        let red_blue = (*pixel | 0xff00_ff00).wrapping_sub((green << 16) | green) & 0x00ff_00ff;
+        *pixel = (*pixel & 0xff00_ff00) | red_blue;
+    }
+}
+
+/// Turns a band's pixels into residuals in place (bottom row first, so
+/// each row still sees the original row above).
 ///
 /// Rows are worked as bytes, a whole row per mode at a time, so every
 /// loop is a straight byte loop the compiler vectorizes.
+fn band_residuals(band: &mut Band, width: usize, tiles: &Tiles) {
+    let spans = &tiles.spans;
+    let row_length = width * 4;
+    let height = band.pixels.len() / width;
+    let mut row = vec![0u8; row_length];
+    let mut above = vec![0u8; row_length];
+    let mut out = vec![0u8; row_length];
+    let top = usize::from(band.over.is_empty());
+    row_bytes(&band.pixels[(height - 1) * width..], &mut row);
+    for y in (top..height).rev() {
+        let start_of_row = y * width;
+        let row_above = if y == 0 {
+            &band.over[..]
+        } else {
+            &band.pixels[start_of_row - width..start_of_row]
+        };
+        row_bytes(row_above, &mut above);
+        let tile_row = (y >> PREDICTOR_BITS) * tiles.wide;
+        for (index, (start, end)) in spans.iter().enumerate() {
+            let mode = band.modes[tile_row + tiles.first + index];
+            mode_residuals(mode, &row, &above, &mut out, *start, *end);
+        }
+        // The left column predicts from the pixel above.
+        let first = subtract_pixels(band.pixels[start_of_row], row_above[0]);
+        let target = &mut band.pixels[start_of_row..start_of_row + width];
+        // (Skipping the first pixel in the iterator costs the loop its
+        // vector form; its slot is rewritten below.)
+        for (pixel, cell) in target.iter_mut().zip(out.chunks_exact(4)) {
+            *pixel = u32::from_le_bytes([cell[0], cell[1], cell[2], cell[3]]);
+        }
+        target[0] = first;
+        // The row above is the next row worked.
+        std::mem::swap(&mut row, &mut above);
+    }
+    if top == 1 {
+        // The top row predicts from the left, its first pixel from black.
+        for x in (1..width).rev() {
+            band.pixels[x] = subtract_pixels(band.pixels[x], band.pixels[x - 1]);
+        }
+        band.pixels[0] = subtract_pixels(band.pixels[0], 0xff00_0000);
+    }
+}
+
+/// Subtracts green, chooses a predictor per tile as `effort` says, and
+/// turns the pixels into residuals in place, in bands of tile rows on up
+/// to `threads` threads. Returns the modes as the predictor image.
 fn predictor_residuals(
     pixels: &mut [u32],
     width: usize,
     height: usize,
     effort: Effort,
+    threads: usize,
 ) -> Vec<u32> {
     let tiles = Tiles::new(width, height);
-    let modes = match effort {
-        Effort::Fast => vec![12u32; tiles.wide * tiles.high],
-        Effort::Balanced => magnitude_modes(pixels, width, height, &tiles),
-        Effort::Max => entropy_modes(pixels, width, height, &tiles),
+    let single = if matches!(effort, Effort::Fast) {
+        12
+    } else {
+        2
     };
-    let spans = &tiles.spans;
-    let first_tile = tiles.first;
-    let tiles_wide = tiles.wide;
-    let row_length = width * 4;
-    let mut row = vec![0u8; row_length];
-    let mut above = vec![0u8; row_length];
-    let mut out = vec![0u8; row_length];
-    for y in (1..height).rev() {
-        let start_of_row = y * width;
-        row_bytes(&pixels[start_of_row..start_of_row + width], &mut row);
-        row_bytes(&pixels[start_of_row - width..start_of_row], &mut above);
-        let tile_row = (y >> PREDICTOR_BITS) * tiles_wide;
-        for (index, (start, end)) in spans.iter().enumerate() {
-            let mode = modes[tile_row + first_tile + index];
-            mode_residuals(mode, &row, &above, &mut out, *start, *end);
-        }
-        // The left column predicts from the pixel above.
-        let first = subtract_pixels(pixels[start_of_row], pixels[start_of_row - width]);
-        let target = &mut pixels[start_of_row..start_of_row + width];
-        for (pixel, cell) in target.iter_mut().zip(out.chunks_exact(4)).skip(1) {
-            *pixel = u32::from_le_bytes([cell[0], cell[1], cell[2], cell[3]]);
-        }
-        target[0] = first;
+    let mut modes = vec![single; tiles.wide * tiles.high];
+    // The entropy choice prices each tile row by the rows above it, so it
+    // is one pass over the whole image, green subtracted first.
+    let whole = matches!(effort, Effort::Max);
+    if whole {
+        subtract_green(pixels);
+        modes = entropy_modes(pixels, width, height, &tiles);
     }
-    // The top row predicts from the left, its first pixel from black.
-    for x in (1..width).rev() {
-        pixels[x] = subtract_pixels(pixels[x], pixels[x - 1]);
-    }
-    if let Some(first) = pixels.first_mut() {
-        *first = subtract_pixels(*first, 0xff00_0000);
-    }
+    let tile_rows = tiles.high.div_ceil(threads.clamp(1, tiles.high));
+    let band_pixels = tile_rows * tiles.size * width;
+    let overs: Vec<Vec<u32>> = (0..pixels.len().div_ceil(band_pixels))
+        .map(|band| {
+            if band == 0 {
+                return Vec::new();
+            }
+            let end = band * band_pixels;
+            let mut over = pixels[end - width..end].to_vec();
+            if !whole {
+                subtract_green(&mut over);
+            }
+            over
+        })
+        .collect();
+    let mut bands: Vec<Band> = pixels
+        .chunks_mut(band_pixels)
+        .zip(modes.chunks_mut(tile_rows * tiles.wide))
+        .zip(overs)
+        .map(|((pixels, modes), over)| Band {
+            pixels,
+            modes,
+            over,
+        })
+        .collect();
+    let tiles = &tiles;
+    let tasks = bands.iter_mut().map(|band| -> Task {
+        Box::new(move || {
+            if !whole {
+                subtract_green(band.pixels);
+            }
+            if matches!(effort, Effort::Balanced) {
+                magnitude_modes(band.pixels, &band.over, width, tiles, band.modes);
+            }
+            band_residuals(band, width, tiles);
+        })
+    });
+    run_all(tasks.collect());
+    drop(bands);
     modes.iter().map(|mode| 0xff00_0000 | (mode << 8)).collect()
 }
 
@@ -953,6 +1350,46 @@ fn header(width: usize, height: usize, has_alpha: bool) -> BitWriter {
     bits
 }
 
+/// Packs rows of palette indices `1 << width_bits` to a pixel, each
+/// index through `remap`, the first of a pixel in the low bits of its
+/// green. A packed pixel is built in a register and stored once; a row
+/// equal to the row above copies that row's pixels.
+fn pack_indices(
+    indices: &[u8],
+    width: usize,
+    width_bits: u32,
+    remap: &[u32; 256],
+    packed: &mut [u32],
+) {
+    let packed_width = width.div_ceil(1 << width_bits);
+    let index_bits = 8 >> width_bits;
+    let mut above: &[u8] = &[];
+    let mut start = 0;
+    for row in indices.chunks_exact(width) {
+        let (before, targets) = packed.split_at_mut(start);
+        let targets = &mut targets[..packed_width];
+        if row == above {
+            targets.copy_from_slice(&before[start - packed_width..]);
+        } else if width_bits == 0 {
+            for (target, index) in targets.iter_mut().zip(row) {
+                *target = 0xff00_0000 | (remap[usize::from(*index)] << 8);
+            }
+        } else {
+            for (target, group) in targets.iter_mut().zip(row.chunks(1 << width_bits)) {
+                let mut green = 0u32;
+                let mut shift = 0u32;
+                for index in group {
+                    green |= remap[usize::from(*index)] << shift;
+                    shift += index_bits;
+                }
+                *target = 0xff00_0000 | (green << 8);
+            }
+        }
+        above = row;
+        start += packed_width;
+    }
+}
+
 /// Encodes an image of at most 256 colors, given as indices into
 /// `colors`, as a VP8L bitstream: color indexing with the palette
 /// sorted and written as deltas, then the indices packed several to a
@@ -963,6 +1400,7 @@ fn encode_indexed(
     width: usize,
     height: usize,
     has_alpha: bool,
+    threads: usize,
 ) -> Vec<u8> {
     let mut bits = header(width, height, has_alpha);
     let mut sorted = colors.to_vec();
@@ -979,27 +1417,18 @@ fn encode_indexed(
     for index in (1..deltas.len()).rev() {
         deltas[index] = subtract_pixels(sorted[index], sorted[index - 1]);
     }
-    write_image(&mut bits, &deltas, deltas.len(), false, 0);
+    write_image(&mut bits, &deltas, deltas.len(), false, 0, 1);
     let width_bits = match sorted.len() {
         0..=2 => 3,
         3..=4 => 2,
         5..=16 => 1,
         _ => 0,
     };
-    let per_pixel = 8 >> width_bits;
     let packed_width = width.div_ceil(1 << width_bits);
-    let mut packed = vec![0xff00_0000u32; packed_width * height];
-    for (packed_row, row) in packed
-        .chunks_exact_mut(packed_width)
-        .zip(indices.chunks_exact(width))
-    {
-        for (x, index) in row.iter().enumerate() {
-            let shift = (x & ((1 << width_bits) - 1)) as u32 * per_pixel;
-            packed_row[x >> width_bits] |= remap[usize::from(*index)] << (8 + shift);
-        }
-    }
+    let mut packed = vec![0u32; packed_width * height];
+    pack_indices(indices, width, width_bits, &remap, &mut packed);
     bits.put(0, 1);
-    write_image(&mut bits, &packed, packed_width, true, 0);
+    write_image(&mut bits, &packed, packed_width, true, 0, threads);
     bits.finish()
 }
 
@@ -1011,17 +1440,12 @@ fn encode(
     height: usize,
     has_alpha: bool,
     effort: Effort,
+    threads: usize,
 ) -> Vec<u8> {
     let mut bits = header(width, height, has_alpha);
     bits.put(1, 1);
     bits.put(2, 2);
-    for pixel in pixels.iter_mut() {
-        let green = (*pixel >> 8) & 0xff;
-        // The green byte set to 0xff absorbs the blue lane's borrow.
-        let red_blue = (*pixel | 0xff00_ff00).wrapping_sub((green << 16) | green) & 0x00ff_00ff;
-        *pixel = (*pixel & 0xff00_ff00) | red_blue;
-    }
-    let modes = predictor_residuals(pixels, width, height, effort);
+    let modes = predictor_residuals(pixels, width, height, effort, threads);
     bits.put(1, 1);
     bits.put(0, 2);
     bits.put(PREDICTOR_BITS - 2, 3);
@@ -1031,9 +1455,10 @@ fn encode(
         width.div_ceil(1 << PREDICTOR_BITS),
         false,
         0,
+        1,
     );
     bits.put(0, 1);
-    write_image(&mut bits, pixels, width, true, CACHE_BITS);
+    write_image(&mut bits, pixels, width, true, CACHE_BITS, threads);
     bits.finish()
 }
 
@@ -1050,6 +1475,9 @@ pub struct WebpRows<'a> {
     rows_seen: usize,
     palette: Option<Palette>,
     indices: Vec<u8>,
+    /// The last row taken while there is a palette: a row equal to it
+    /// repeats its indices.
+    previous: Vec<u8>,
     scratch: Vec<u32>,
     pixels: Vec<u32>,
     has_alpha: bool,
@@ -1066,6 +1494,7 @@ impl<'a> WebpRows<'a> {
             rows_seen: 0,
             palette: None,
             indices: Vec::new(),
+            previous: Vec::new(),
             scratch: Vec::new(),
             pixels: Vec::new(),
             has_alpha: false,
@@ -1080,6 +1509,7 @@ impl<'a> WebpRows<'a> {
     }
 
     fn finish(&mut self) -> io::Result<()> {
+        let threads = threads_for(self.width * self.height);
         let stream = match self.palette.take() {
             Some(palette) => encode_indexed(
                 &self.indices,
@@ -1087,6 +1517,7 @@ impl<'a> WebpRows<'a> {
                 self.width,
                 self.height,
                 self.has_alpha,
+                threads,
             ),
             None => {
                 let mut pixels = std::mem::take(&mut self.pixels);
@@ -1096,6 +1527,7 @@ impl<'a> WebpRows<'a> {
                     self.height,
                     self.has_alpha,
                     self.effort,
+                    threads,
                 )
             }
         };
@@ -1133,22 +1565,25 @@ impl<'a> WebpRows<'a> {
                 self.has_alpha |= !opaque;
             }
             ColorType::Rgb => {
-                for (argb, cell) in target.iter_mut().zip(pixels.chunks_exact(3)) {
-                    *argb = 0xff00_0000
-                        | (u32::from(cell[0]) << 16)
-                        | (u32::from(cell[1]) << 8)
-                        | u32::from(cell[2]);
+                // Four bytes read as one word and the next pixel's red
+                // shifted out: one load a pixel, not three. The last
+                // pixel has no byte after it.
+                let words = pixels.windows(4).step_by(3);
+                for (argb, cell) in target.iter_mut().zip(words) {
+                    let word = u32::from_be_bytes([cell[0], cell[1], cell[2], cell[3]]);
+                    *argb = 0xff00_0000 | (word >> 8);
+                }
+                let last = pixels.chunks_exact(3).last();
+                if let Some((argb, cell)) = target.last_mut().zip(last) {
+                    *argb = u32::from_be_bytes([0xff, cell[0], cell[1], cell[2]]);
                 }
             }
             ColorType::Rgba => {
                 let mut opaque = true;
                 for (argb, cell) in target.iter_mut().zip(pixels.chunks_exact(4)) {
-                    let a = u32::from(cell[3]);
-                    opaque &= a == 255;
-                    *argb = (a << 24)
-                        | (u32::from(cell[0]) << 16)
-                        | (u32::from(cell[1]) << 8)
-                        | u32::from(cell[2]);
+                    let word = u32::from_be_bytes([cell[0], cell[1], cell[2], cell[3]]);
+                    opaque &= word & 0xff == 0xff;
+                    *argb = word.rotate_right(8);
                 }
                 self.has_alpha |= !opaque;
             }
@@ -1212,16 +1647,24 @@ impl RowSink for WebpRows<'_> {
         self.rows_seen = 0;
         self.palette = Some(Palette::new());
         self.indices = Vec::with_capacity(self.width * self.height);
+        self.previous = Vec::new();
         self.scratch = vec![0; self.width];
         Ok(())
     }
 
     fn row(&mut self, pixels: &[u8]) -> io::Result<()> {
-        if self.palette.is_some() {
+        if self.palette.is_some() && self.previous == pixels {
+            // Flat images repeat rows: the same bytes are the same
+            // indices (and no new alpha).
+            let end = self.indices.len();
+            self.indices.extend_from_within(end - self.width..);
+        } else if self.palette.is_some() {
             let mut scratch = std::mem::take(&mut self.scratch);
             self.argb_row(pixels, &mut scratch);
             self.scratch = scratch;
             self.index_row();
+            self.previous.clear();
+            self.previous.extend_from_slice(pixels);
         } else {
             let start = self.pixels.len();
             self.pixels.resize(start + self.width, 0);
@@ -1254,4 +1697,209 @@ pub fn write_webp_with(
         rows.row(image.row(y))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::Image;
+    use crate::io::webp::read_webp;
+
+    /// The next of a fixed stream of numbers.
+    fn next(state: &mut u32) -> u32 {
+        *state ^= *state << 13;
+        *state ^= *state >> 17;
+        *state ^= *state << 5;
+        *state
+    }
+
+    /// A VP8L bitstream in its RIFF container.
+    fn container(stream: &[u8]) -> Vec<u8> {
+        let padded = stream.len() + (stream.len() & 1);
+        let mut file = b"RIFF".to_vec();
+        file.extend_from_slice(&((4 + 8 + padded) as u32).to_le_bytes());
+        file.extend_from_slice(b"WEBPVP8L");
+        file.extend_from_slice(&(stream.len() as u32).to_le_bytes());
+        file.extend_from_slice(stream);
+        file.resize(20 + padded, 0);
+        file
+    }
+
+    /// An image's pixels as ARGB.
+    fn argb(image: &Image) -> Vec<u32> {
+        let cells = image.pixels.chunks_exact(image.color.channels());
+        cells
+            .map(|cell| match image.color {
+                ColorType::Gray => u32::from_be_bytes([255, cell[0], cell[0], cell[0]]),
+                ColorType::GrayAlpha => u32::from_be_bytes([cell[1], cell[0], cell[0], cell[0]]),
+                ColorType::Rgb => u32::from_be_bytes([255, cell[0], cell[1], cell[2]]),
+                ColorType::Rgba => u32::from_be_bytes([cell[3], cell[0], cell[1], cell[2]]),
+            })
+            .collect()
+    }
+
+    /// What a WebP file decodes to, as ARGB.
+    fn decoded(file: &[u8]) -> Vec<u32> {
+        let (image, _) = read_webp(file).expect("the file decodes");
+        argb(&image)
+    }
+
+    const WIDTH: usize = 641;
+    const HEIGHT: usize = 420;
+
+    /// A smooth image with noise: literals, with few runs or cache hits.
+    fn photo() -> Vec<u32> {
+        let mut state = 7;
+        (0..WIDTH * HEIGHT)
+            .map(|at| {
+                let (x, y) = ((at % WIDTH) as u32, (at / WIDTH) as u32);
+                let grain = next(&mut state) & 0x0003_0703;
+                (0xff00_0000 | ((x / 3) << 16) | ((y / 2) << 8) | ((x + y) / 5)) ^ grain
+            })
+            .collect()
+    }
+
+    /// Two thousand colors at no pattern, some transparent: the color
+    /// cache hits everywhere, across the parts' starts too.
+    fn confetti() -> Vec<u32> {
+        let mut state = 99;
+        let colors: Vec<u32> = (0..2000).map(|_| next(&mut state)).collect();
+        (0..WIDTH * HEIGHT)
+            .map(|_| colors[(next(&mut state) % 97 * (next(&mut state) % 21)) as usize])
+            .collect()
+    }
+
+    /// Blocks of one color each (more than 256 of them) under a few rows
+    /// of noise: copies of both kinds, up to the longest, and stretches
+    /// where no part can start.
+    fn blocks() -> Vec<u32> {
+        let mut state = 3;
+        (0..WIDTH * HEIGHT)
+            .map(|at| {
+                let (x, y) = ((at % WIDTH) as u32, (at / WIDTH) as u32);
+                if y % 90 < 3 {
+                    return 0xff00_0000 | (next(&mut state) & 0x00ff_ffff);
+                }
+                0xff00_0000 | ((x / 37) * 0x0003_0509) ^ ((y / 20) * 0x0001_1100)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn any_number_of_threads_writes_the_same_bytes() {
+        let images = [(photo(), false), (confetti(), true), (blocks(), false)];
+        for (pixels, has_alpha) in &images {
+            for effort in [Effort::Fast, Effort::Balanced, Effort::Max] {
+                let encode_on = |threads: usize| {
+                    let mut residuals = pixels.clone();
+                    encode(&mut residuals, WIDTH, HEIGHT, *has_alpha, effort, threads)
+                };
+                let alone = encode_on(1);
+                assert_eq!(&decoded(&container(&alone)), pixels);
+                for threads in [2, 3, 4, 9] {
+                    assert!(encode_on(threads) == alone, "{threads} threads, {effort:?}");
+                }
+            }
+        }
+    }
+
+    /// Without the predictor the pixels reach the color cache as they
+    /// are, so most of a part's first looks find what the part before
+    /// stored.
+    #[test]
+    fn the_color_cache_carries_from_part_to_part() {
+        let pixels = confetti();
+        let write_on = |threads: usize| {
+            let mut bits = header(WIDTH, HEIGHT, true);
+            bits.put(0, 1);
+            write_image(&mut bits, &pixels, WIDTH, true, CACHE_BITS, threads);
+            bits.finish()
+        };
+        let alone = write_on(1);
+        assert_eq!(decoded(&container(&alone)), pixels);
+        for threads in [2, 3, 4] {
+            assert!(write_on(threads) == alone, "{threads} threads");
+        }
+    }
+
+    #[test]
+    fn indexed_images_pack_the_same_on_any_number_of_threads() {
+        for count in [2usize, 3, 4, 5, 16, 17, 200] {
+            let mut state = count as u32;
+            let colors: Vec<u32> = (0..count as u32)
+                .map(|index| 0xff00_0000 | (index * 0x0001_0307) ^ 0x0055_0000)
+                .collect();
+            // Rows of noise, rows that repeat, and rows of runs.
+            let mut indices: Vec<u8> = Vec::new();
+            for y in 0..HEIGHT {
+                if y % 7 == 3 && y > 0 {
+                    indices.extend_from_within((y - 1) * WIDTH..);
+                } else if y % 5 == 0 {
+                    indices.extend((0..WIDTH).map(|x| ((x / 50 + y) % count) as u8));
+                } else {
+                    indices.extend((0..WIDTH).map(|_| (next(&mut state) as usize % count) as u8));
+                }
+            }
+            let expected: Vec<u32> = indices
+                .iter()
+                .map(|index| colors[usize::from(*index)])
+                .collect();
+            let alone = encode_indexed(&indices, &colors, WIDTH, HEIGHT, false, 1);
+            assert_eq!(decoded(&container(&alone)), expected, "{count} colors");
+            for threads in [2, 4] {
+                let together = encode_indexed(&indices, &colors, WIDTH, HEIGHT, false, threads);
+                assert!(together == alone, "{count} colors, {threads} threads");
+            }
+        }
+    }
+
+    #[test]
+    fn parts_start_where_no_copy_reaches() {
+        let pixels = blocks();
+        let starts = part_starts(&pixels, WIDTH, 4);
+        assert!(starts.len() > 1);
+        assert_eq!(starts[0], 0);
+        for pair in starts.windows(2) {
+            let at = pair[1];
+            assert!(pair[0] < at);
+            assert_ne!(pixels[at], pixels[at - 1]);
+            assert_ne!(pixels[at], pixels[at - WIDTH]);
+        }
+        let flat = vec![0xff12_3456u32; WIDTH * HEIGHT];
+        assert_eq!(part_starts(&flat, WIDTH, 4), [0]);
+    }
+
+    #[test]
+    fn rows_of_every_kind_and_width_round_trip() {
+        let kinds = [
+            ColorType::Gray,
+            ColorType::GrayAlpha,
+            ColorType::Rgb,
+            ColorType::Rgba,
+        ];
+        for color in kinds {
+            for (width, height) in [(1u32, 1u32), (1, 40), (2, 3), (5, 300), (33, 17), (700, 2)] {
+                for palette in [false, true] {
+                    let mut state = width * 31 + height;
+                    let mut image = Image::new(width, height, color);
+                    for byte in image.pixels.iter_mut() {
+                        let value = next(&mut state);
+                        *byte = if palette {
+                            (value % 3 * 100) as u8
+                        } else {
+                            value as u8
+                        };
+                    }
+                    // A row that repeats the row above.
+                    let row = width as usize * color.channels();
+                    if height > 2 {
+                        image.pixels.copy_within(row..2 * row, 2 * row);
+                    }
+                    let mut file = Vec::new();
+                    write_webp(&image, &mut file).expect("the image is written");
+                    assert_eq!(decoded(&file), argb(&image), "{color:?} {width}x{height}");
+                }
+            }
+        }
+    }
 }

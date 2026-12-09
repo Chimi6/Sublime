@@ -45,8 +45,12 @@ pub fn find_json_escape(bytes: &[u8]) -> Option<usize> {
 
 /// Index of the first `&`, `<`, `>`, or `"` in `bytes`.
 pub fn find_html_special(bytes: &[u8]) -> Option<usize> {
+    // `<` and `>` differ in one bit, and so do `"` and `&`: with that bit
+    // cleared, one test finds either of a pair.
+    const NOT_BIT_1: u64 = !(LOW_BITS * 0x02);
+    const NOT_BIT_2: u64 = !(LOW_BITS * 0x04);
     scan(bytes, |word| {
-        has_byte(word, b'&') | has_byte(word, b'<') | has_byte(word, b'>') | has_byte(word, b'"')
+        has_byte(word & NOT_BIT_1, b'<') | has_byte(word & NOT_BIT_2, b'"')
     })
 }
 
@@ -60,6 +64,38 @@ pub fn find_any_of3(bytes: &[u8], first: u8, second: u8, third: u8) -> Option<us
     scan(bytes, |word| {
         has_byte(word, first) | has_byte(word, second) | has_byte(word, third)
     })
+}
+
+/// Index of the first byte equal to either needle.
+pub fn find_either(bytes: &[u8], first: u8, second: u8) -> Option<usize> {
+    scan(bytes, |word| has_byte(word, first) | has_byte(word, second))
+}
+
+/// The UTF-16 code units UTF-8 `bytes` stand for: one per character, two
+/// for a character of four bytes. Counted from the bytes, a word at a
+/// time: every byte is a unit but a continuation byte, and a lead byte of
+/// four adds one.
+pub fn utf16_units(bytes: &[u8]) -> usize {
+    let mut units = bytes.len();
+    let mut words = bytes.chunks_exact(8);
+    for chunk in &mut words {
+        let word = load_word(chunk, 0);
+        let high = word & HIGH_BITS;
+        if high == 0 {
+            continue;
+        }
+        // Bit 7 without bit 6: a continuation byte.
+        let continuations = high & !(word << 1);
+        // Bits 7 to 4 all set: the lead byte of four.
+        let leads_of_four = high & (word << 1) & (word << 2) & (word << 3);
+        units -= continuations.count_ones() as usize;
+        units += leads_of_four.count_ones() as usize;
+    }
+    for byte in words.remainder() {
+        units -= usize::from(*byte & 0xC0 == 0x80);
+        units += usize::from(*byte >= 0xF0);
+    }
+    units
 }
 
 /// Index of the first `needle` in `bytes`.
@@ -187,6 +223,42 @@ mod tests {
     }
 
     #[test]
+    fn utf16_units_match_the_encoder_at_every_alignment() {
+        let samples = [
+            "",
+            "plain ascii, longer than one word of eight bytes",
+            "h\u{e9}llo \u{2713} w\u{f6}rld \u{1F600} and \u{10FFFF}\u{1F600}\u{1F600} tail",
+            "\u{5d0}\u{5d1}\u{5d2} \u{3042}\u{3044}\u{3046}\u{3048}\u{304a} \u{2028}\u{fffc}",
+        ];
+        for sample in samples {
+            for (start, _) in sample.char_indices() {
+                let tail = &sample[start..];
+                assert_eq!(
+                    utf16_units(tail.as_bytes()),
+                    tail.encode_utf16().count(),
+                    "{tail:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn either_finder_matches_scalar() {
+        let samples: Vec<&[u8]> = vec![
+            b"",
+            b"abc",
+            b"abcdefgh\tx",
+            b"\x0e",
+            b"abcdefghijk\x0e\t",
+            b"none of them here",
+        ];
+        for sample in samples {
+            let scalar = sample.iter().position(|byte| matches!(byte, b'\t' | 0x0E));
+            assert_eq!(find_either(sample, b'\t', 0x0E), scalar, "{sample:?}");
+        }
+    }
+
+    #[test]
     fn csv_finder_matches_scalar_on_varied_inputs() {
         let samples: Vec<&[u8]> = vec![
             b"",
@@ -222,6 +294,31 @@ mod tests {
         ];
         for sample in samples {
             assert_eq!(find_json_escape(sample), scalar_json(sample), "{sample:?}");
+        }
+    }
+
+    #[test]
+    fn html_finder_matches_scalar_on_every_byte_value_in_every_lane() {
+        let scalar = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .position(|byte| matches!(byte, b'&' | b'<' | b'>' | b'"'))
+        };
+        for value in 0..=255u8 {
+            for lane in 0..8usize {
+                let mut sample = [b'a'; 16];
+                sample[lane] = value;
+                assert_eq!(
+                    find_html_special(&sample),
+                    scalar(&sample),
+                    "html {value} {lane}"
+                );
+                assert_eq!(
+                    find_html_special(&sample[..lane + 1]),
+                    scalar(&sample[..lane + 1]),
+                    "html tail {value} {lane}"
+                );
+            }
         }
     }
 

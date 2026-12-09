@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::io::pdf::PdfError;
 use crate::io::pdf::filter;
@@ -26,12 +27,16 @@ pub struct Page {
     pub resources: Option<Dictionary>,
 }
 
+/// The objects of one object stream, with their numbers.
+type ObjectStream = Rc<[(u32, Object)]>;
+
 pub struct Document<'a> {
     bytes: &'a [u8],
     entries: HashMap<u32, Entry>,
     trailer: Dictionary,
-    /// Decoded object streams, by object number.
-    object_streams: RefCell<HashMap<u32, Vec<(u32, Object)>>>,
+    /// Decoded object streams, by object number: shared, so a lookup
+    /// copies the one object it wants and not the stream.
+    object_streams: RefCell<HashMap<u32, ObjectStream>>,
     /// Lookups under way: a stream's `/Length` or an object stream that
     /// leads back to itself is refused instead of overflowing the stack.
     lookups: std::cell::Cell<u32>,
@@ -281,9 +286,9 @@ impl<'a> Document<'a> {
         }
     }
 
-    fn object_stream(&self, stream: u32) -> Result<Vec<(u32, Object)>, PdfError> {
+    fn object_stream(&self, stream: u32) -> Result<ObjectStream, PdfError> {
         if let Some(objects) = self.object_streams.borrow().get(&stream) {
-            return Ok(objects.clone());
+            return Ok(Rc::clone(objects));
         }
         let Object::Stream(dictionary, range) = self.get(stream)? else {
             return Err(fail("object stream is not a stream"));
@@ -318,9 +323,10 @@ impl<'a> Document<'a> {
             let object = Parser::new(&data, first + offset).object()?;
             objects.push((number, object));
         }
+        let objects: ObjectStream = objects.into();
         self.object_streams
             .borrow_mut()
-            .insert(stream, objects.clone());
+            .insert(stream, Rc::clone(&objects));
         Ok(objects)
     }
 

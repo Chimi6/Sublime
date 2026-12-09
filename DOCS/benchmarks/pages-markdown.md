@@ -1,6 +1,6 @@
 # Pages -> Markdown
 
-**Latest** (2026-10-21, the 1.0.0 release run: pages -> markdown 31.5 MB/s of input on the styled shape and 26.1 on prose, at 26.2 and 44.2 MB peak; memory PASSES on both shapes, throughput FAILS on both, see Conclusions and `STATE.md`)
+**Latest** (2026-12-08, not timed: 44% fewer instructions on the styled shape and 55% fewer on prose than 1.1.2, at 40.3 and 25.6 MB peak, the throughput rows owed a quiet machine; last timed 2026-10-21, the 1.0.0 release run: pages -> markdown 31.5 MB/s of input on the styled shape and 26.1 on prose, at 26.2 and 44.2 MB peak; memory PASSES on both shapes, throughput FAILS on both, see Conclusions and `STATE.md`)
 
 ## Purpose
 
@@ -74,6 +74,31 @@ in-process runs; inputs come from the `pages-json` pair's generator.
   package decode more than the writer.
 
 ## Results
+
+### 2026-12-08, attribute tables read in a straight line, a paragraph scanned once, streams decompressed once
+
+commit: the head of `perf/pages-documents` (on f35980c, 1.1.2)
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus (i7-13700K)
+
+| Target | Ours | Reference | Result |
+|---|---|---|---|
+| pages -> markdown, styled (2.5 MB): peak memory (MB) | 40.3 | goal: <= 64.0 | PASS |
+| pages -> markdown, prose (1.5 MB): peak memory (MB) | 25.6 | goal: <= 64.0 | PASS |
+| [extra] pages -> markdown, styled: instructions in user space (millions) | 597.6 | 1.1.2: 1,068.9 | n/a |
+| [extra] pages -> markdown, prose: instructions in user space (millions) | 276.2 | 1.1.2: 618.0 | n/a |
+
+Not timed. The machine was building for other work throughout (load
+average 18 to 34 on 24 threads), so this block records what load does
+not move: the instructions the whole process retires in user space (a
+`perf_event_open` counter, the process pinned to one performance core;
+repeated runs agree to four digits) and peak memory. The throughput
+rows are owed a run of `bench/run.sh` on a quiet machine. The 1.1.2
+binary measured 36.6 and 35.4 MB/s here at low load; if wall clock
+followed instructions that would be 65 and 79, and it will not
+quite, because process start, file I/O, and page faults do not shrink
+with them (runs of the two binaries in turn, under that load, had this
+one at 1.4 to 1.9 times 1.1.2's speed). The output is 1.1.2's byte for
+byte on both shapes. Where the instructions went is in `pages-text.md`'s block of this date.
 
 ### 2026-10-21, the `v1-wrapup` branch, the 1.0.0 release run
 
@@ -167,6 +192,13 @@ machine: Linux 7.1.5-ogc5.1.fc44.x86_64 x86_64, 24 cpus
 
 ## Conclusions
 
+- 2026-12-08: the cheap levers were not spent (the bullets below are
+  the standing before this date). Reading a Pages
+  document takes 44 to 46% fewer instructions on the styled shape and
+  55 to 59% fewer on prose, in five small changes (the block of that
+  date), and peak memory is 40 and 26 MB.
+  The throughput rows have not been timed since; by instructions both
+  shapes project past the goal, and a run on a quiet machine decides.
 - Standing: memory passes on both shapes (45 and 28 MB against 64);
   throughput fails on both (39 and 33 MB/s against 50), a fifth to a
   third short. A real resume converts in 3 ms at 4.5 MB.
