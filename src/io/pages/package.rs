@@ -10,7 +10,9 @@ use std::fmt;
 
 use super::schema::SCHEMA;
 use super::{message_schema, type_name};
-use crate::io::iwa::{IwaError, IwaObject, decompress_stream, parse_objects};
+use crate::io::iwa::{
+    IwaError, IwaObject, decompress_stream, parse_object_payloads, parse_objects,
+};
 use crate::io::protobuf::tree::{NONE, Node, Tree, TreeError, write_varint};
 use crate::io::snappy::compress_block;
 use crate::io::zip::{ZipArchive, ZipError, ZipWriter};
@@ -268,7 +270,7 @@ impl<'a> Package<'a> {
         let mut parsed: Vec<Option<Vec<IwaObject<'_>>>> = Vec::with_capacity(raw.len());
         for (name, bytes, is_stream) in &raw {
             if *is_stream {
-                let objects = parse_objects(bytes).map_err(|error| PackageError::Iwa {
+                let objects = parse_object_payloads(bytes).map_err(|error| PackageError::Iwa {
                     stream: name.clone(),
                     error,
                 })?;
@@ -369,7 +371,7 @@ impl<'a> Package<'a> {
             let data = archive.contents(entry)?;
             let bytes = decompress(entry, &data)?;
             drop(data);
-            let objects = parse_objects(&bytes).map_err(|error| PackageError::Iwa {
+            let objects = parse_object_payloads(&bytes).map_err(|error| PackageError::Iwa {
                 stream: entry.name.clone(),
                 error,
             })?;
@@ -573,7 +575,7 @@ pub fn decode_stream(name: &str, compressed: &[u8]) -> Result<Stream, PackageErr
         stream: name.to_string(),
         error,
     })?;
-    let raw_objects = parse_objects(&bytes).map_err(|error| PackageError::Iwa {
+    let raw_objects = parse_object_payloads(&bytes).map_err(|error| PackageError::Iwa {
         stream: name.to_string(),
         error,
     })?;
@@ -622,7 +624,23 @@ fn deferred_fields() -> Vec<(u16, u32)> {
         tile.slot_named("rowInfos")
             .map(|(_, field)| (tile.index(), field.number))
     }))
+    .chain(dropped_fields())
     .collect()
+}
+
+/// Deferred fields a reading scope does not keep at all: the package
+/// metadata's map of every component and the objects it holds, which the
+/// readers never open (they want its `datas`) and which is a tenth of a
+/// table document's fields.
+fn dropped_fields() -> Vec<(u16, u32)> {
+    let Some(metadata) = SCHEMA.message("TSP.PackageMetadata") else {
+        return Vec::new();
+    };
+    ["components", "versioned_components"]
+        .iter()
+        .filter_map(|name| metadata.slot_named(name))
+        .map(|(_, field)| (metadata.index(), field.number))
+        .collect()
 }
 
 /// Fields a reading scope leaves out of the deferred messages that hold
@@ -640,6 +658,28 @@ fn stripped_fields() -> Vec<(u16, u32)> {
         .collect()
 }
 
+/// A tile row's cell offsets: two bytes a column for 255 columns, `FF FF`
+/// where the row has no cell, so nearly all of a narrow table's row. The
+/// readers stop at the end of the list, which is where an absent tail
+/// leaves them anyway.
+fn trimmed_fields() -> Vec<(u16, u32)> {
+    SCHEMA
+        .message("TST.TileRowInfo")
+        .and_then(|row| {
+            let (_, field) = row.slot_named("cell_offsets")?;
+            Some((row.index(), field.number))
+        })
+        .into_iter()
+        .collect()
+}
+
+/// The stripped, dropped, and trimmed fields of a scoped read, looked up
+/// in the schema once: a table document has a stream per table part.
+fn scope_lists() -> &'static [Vec<(u16, u32)>; 3] {
+    static LISTS: std::sync::OnceLock<[Vec<(u16, u32)>; 3]> = std::sync::OnceLock::new();
+    LISTS.get_or_init(|| [stripped_fields(), dropped_fields(), trimmed_fields()])
+}
+
 /// Decodes the objects `keep` selects into a stream; the others keep
 /// their identifier with no messages, so lookups by identifier still
 /// resolve and readers see them as absent.
@@ -654,7 +694,10 @@ fn decode_objects(
     let mut tree = Tree::new(&SCHEMA);
     tree.deferred = deferred.to_vec();
     if !deferred.is_empty() {
-        tree.stripped = stripped_fields();
+        let [stripped, dropped, trimmed] = scope_lists();
+        tree.stripped = stripped.clone();
+        tree.dropped = dropped.clone();
+        tree.trimmed = trimmed.clone();
     }
     tree.entries.reserve(bytes.len() / 8);
     tree.text.reserve(bytes.len() / 2);
@@ -668,12 +711,19 @@ fn decode_objects(
             });
             continue;
         }
-        let info = tree
-            .decode(raw.info, info_schema)
-            .map_err(|error| PackageError::Tree {
-                stream: name.to_string(),
-                error,
-            })?;
+        // A scoped read (one with deferred fields) keeps no header: its
+        // readers never open one, a table has an object or two per cell,
+        // and such a package is not written back (`encode_info` refuses
+        // an object without its header).
+        let info = if deferred.is_empty() {
+            tree.decode(raw.info, info_schema)
+                .map_err(|error| PackageError::Tree {
+                    stream: name.to_string(),
+                    error,
+                })?
+        } else {
+            NONE
+        };
         let mut messages = Vec::with_capacity(raw.messages.len());
         for message in &raw.messages {
             let schema = message_schema(message.message_type);
@@ -693,6 +743,17 @@ fn decode_objects(
             info,
             messages,
         });
+    }
+    if !deferred.is_empty() {
+        // A scoped read keeps a fraction of what the stream's size
+        // reserved, and a table document has thousands of streams; the
+        // lists that steered the decode are done with.
+        tree.entries.shrink_to_fit();
+        tree.text.shrink_to_fit();
+        tree.deferred = Vec::new();
+        tree.stripped = Vec::new();
+        tree.dropped = Vec::new();
+        tree.trimmed = Vec::new();
     }
     Ok(Stream {
         name: name.to_string(),
