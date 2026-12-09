@@ -94,6 +94,114 @@ row under that load read 0.268 to 0.270 ms.
 
 ## Results
 
+### 2026-12-08, where the bytes are (`chore/size`)
+
+Not a harness run. Both budgets were nearly spent (gnu 5,785,184 of
+5,840,000; the module 3,159,092 of 3,180,000 as built on this machine),
+so the binary was mapped and the copies that buy nothing removed.
+Method:
+
+- **The map.** A release build with `strip = false` and v0 symbols;
+  `nm --size-sort -S -C` summed by module path. A second build with
+  `debug = "limited"`, every eighth byte of `.text` asked of
+  `addr2line -i`, the bytes credited to the innermost inlined function:
+  this finds a helper compiled into many callers, which symbols cannot.
+  The module: a build with its name section, summed the same way.
+- **Identity.** The base binary and the new one each convert every
+  fixture under `tests/fixtures` to every format it reaches (57,916
+  conversions); exit code, standard error, standard output and the
+  output's bytes are compared. An EPUB's `dcterms:modified` is masked.
+  Pages and Numbers output is compared as its `pages-json` dump with
+  UUIDs masked and the objects as an unordered set: the writer names
+  new objects in a per-process hash order, so one binary's own output
+  differs from run to run in the order of a few style references.
+- **Speed.** User-space instructions (`perf_event_open`, one pinned
+  core, least of three runs) on 76 shapes over the bench inputs; a
+  change may not cost more than 0.5% on any. The PDF and OpenDocument
+  shapes move by 0.3 to 0.8% between runs of one binary (hash seeds,
+  threads), and a start by 2,600 instructions with whether `.bss`
+  crosses a page (one more line of `/proc/self/maps` for the standard
+  library's stack-guard lookup to read), so those are read with care.
+
+**The base** (`perf/text-and-harness` at 15a630f), 5,785,184 bytes:
+
+| Section | Bytes | What |
+|---|---|---|
+| `.text` | 4,561,929 | code |
+| `.rodata` | 657,603 | tables and text |
+| `.eh_frame`, `.eh_frame_hdr` | 263,496 | unwind tables |
+| `.rela.dyn` | 157,632 | 6,568 load-time relocations, 24 bytes each |
+| `.data.rel.ro` | 125,880 | what they relocate: about 5,000 panic locations and vtables, and the registry |
+
+By module, of the 4.94 MB that symbols name: Pages 791 KB (16.0%), HEVC
+516 KB, PDF 256 KB, Word 240 KB, OpenDocument text 207 KB, the
+converters 255 KB, RTF 188 KB, ODS 139 KB, the command line 120 KB,
+Markdown 116 KB, WebP 114 KB, HEIF 110 KB, JPEG 101 KB, the Japanese
+tables 85 KB. Symbols that name no type of ours come to about 500 KB
+(`core` 193, `std` 127, `alloc` 50, `hashbrown` 48, the symbolizer's
+crates 80); the backtrace symbolizer itself (gimli, addr2line, the
+demangler, an inflater, and `std::backtrace_rs`) is 169 KB. Generic
+library code compiled for our types is larger than that: 227 KB of
+sorts (29 copies of the stable sort), 124 KB of hash tables (58 element
+types, each with SipHash inlined), 71 KB of drop glue. The module:
+2,451,402 bytes of code and 700,240 of data.
+
+**What changed**, each commit measured alone (gnu bytes; module bytes
+built from one directory):
+
+| Change | gnu | module |
+|---|---|---|
+| Short lists off the hot paths share one stable sort (`src/order.rs`, 14 call sites) | -58,248 | -22,387 |
+| The HEVC mode search's three rankings share one sort | -9,744 | -7,172 |
+| Every JSON reader tokenizes through `dyn Read` (the tokenizer was compiled three times) | -16,448 | -10,342 |
+| Every CSV reader reads through `dyn Read` | -6,592 | -6,153 |
+| Integers in attribute text parsed by one function (`io::digits`, 64 calls) | -13,552 | +533 |
+| `attribute` out of line in the Word and OpenDocument text readers, the 33 per-run lookups kept inlined | -21,648 | +327 |
+| Error constructors cold and out of line (HEVC, HEIF, TOML, font, JPEG, TIFF) | -7,168 | +290 |
+| Adobe-Japan1 stores the 22 runs it shares with JIS X 0208 once | -15,408 | -16,257 |
+| Writer constructors, `Context::loss`/`warning`, the XML parser's `error` out of line | -10,752 | +134 |
+| JSON, YAML and PDF error helpers cold | -2,888 | +703 |
+| One-character searches through `scan::AsciiSearch` (38 calls) | -7,568 | +341 |
+| The module built with the checkout's path mapped away (125 panic locations) | 0 | -6,752 here, about -4,100 as CI builds it |
+
+The module is built with `opt-level = "z"`, which already keeps out of
+line what six of these changes move there; those are for the binary
+and cost the module 2,328 bytes together.
+
+Gnu 5,785,184 -> 5,615,168 (-170,016, 2.9%), 224,832 under the budget.
+The module 3,159,092 -> 3,092,349 as built here (-66,743), 87,651 under
+its budget wherever it is built; gzipped 1,346,187 -> 1,318,458.
+
+Identity: 0 of 57,916 conversions differ. Instructions, base to head,
+all 76 shapes: the worst is CSV to JSON at +0.35%; 7 shapes are more
+than 0.1% up and 30 more than 0.1% down. XML to JSON -7.0%, Markdown to text -3.4% and
+to HTML -3.1%, ODS to CSV -1.7%, JSON Lines to JSON and back -1.3%,
+HTML to text and Markdown -1.2%, JSON to CSV -1.2%, YAML to JSON -0.9%.
+OpenDocument to Word read +0.88% in one pass and +0.27% in twelve runs,
+where the base against itself reads 0.27% either way.
+
+**Tried and left out**, each measured on this tree:
+
+| What | Bytes | Why not |
+|---|---|---|
+| `opt-level = 2` | -289,000 | PNG to WebP +21% instructions, PNG to HEIC +5%, Pages to Markdown +4%, CSV to JSON +3.5% |
+| `opt-level = "s"` | -1,123,000 | +10 to +40% on every shape tried |
+| `lto = "thin"` | +79,000 | larger |
+| `codegen-units = 16` | +164,000 | larger |
+| `-C force-unwind-tables=no` | 0 | the standard library's objects carry their tables; the binary is identical |
+| A panic hook set in `main` | +984 | the default hook and its symbolizer stay reachable; nothing on stable removes them (`build-std` with `panic_immediate_abort` is nightly) |
+| `-Wl,-z,pack-relative-relocs` | -153,208 gnu, -155,576 musl | on gnu the binary then needs glibc 2.36 (not Ubuntu 22.04 or RHEL 9); a link argument has no place in `Cargo.toml` without a build script. Safe for the musl release asset, which relocates itself: see Tech Debt |
+| `-C relocation-model=static` | -147,168 | gives up address-space randomisation |
+| `-Wl,--icf=all` | -45,264 | folds functions whose addresses may be compared; `--icf=safe` needs address-significance tables the standard library's objects lack |
+| `attribute` out of line in every reader | -30,032 | Excel +3.8%, ODS +6.3% (their lookups are per cell); kept for Word and OpenDocument text only, with the per-run lookups inlined |
+| `JsonWriter::flush_buffer` out of line | -3,800 | CSV to JSON +0.6% |
+| `fail<T>` helpers cold | +8,000 | out of line they are compiled once per result type |
+| The registry's format list through the shared sort | -6,856 | +5,000 instructions at every start |
+| `#[optimize(size)]` on cold functions | n/a | unstable |
+
+commit: this one (on 6ac1d4f)
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(TM) i7-13700K
+
 ### 2026-12-08, the startup line measured again (`perf/text-and-harness`)
 
 Six runs of `bench/run.sh binary` in a row, other agents' builds running

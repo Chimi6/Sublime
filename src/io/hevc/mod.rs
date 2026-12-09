@@ -30,6 +30,8 @@ use params::{Pps, SliceHeader, Sps};
 pub struct HevcError(pub String);
 
 impl HevcError {
+    #[cold]
+    #[inline(never)]
     pub fn new(message: &str) -> HevcError {
         HevcError(message.to_string())
     }

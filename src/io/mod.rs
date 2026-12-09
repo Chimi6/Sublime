@@ -5,6 +5,7 @@ pub mod bmp;
 pub mod cjk;
 pub mod csv;
 pub mod deflate;
+pub mod digits;
 pub mod docx;
 pub mod epub;
 pub mod font;

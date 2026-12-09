@@ -14,6 +14,7 @@
 //! sign, which the sections spell out themselves (`-`, parentheses), as in
 //! both LibreOffice and Excel.
 
+use crate::io::digits::Digits;
 use std::fmt::Write as _;
 
 use crate::io::xml::{XmlEvent, XmlReader, escape_attribute, escape_text};
@@ -748,7 +749,7 @@ fn number_run(run: &str) -> Part {
             Some((whole, numerator)) => (Some(whole), numerator),
             None => (None, left.trim_end()),
         };
-        let fixed = right.trim().parse::<u32>().ok().filter(|value| *value > 0);
+        let fixed = right.trim().unsigned::<u32>().filter(|value| *value > 0);
         return Part::Fraction {
             min_integer: whole.map(|whole| count(whole, &['0', '?'])),
             numerator: count(numerator, &placeholders).max(1),
@@ -1154,7 +1155,7 @@ impl OdsStyles {
                             .map(|(_, value)| value.as_ref())
                     };
                     let long = get("number:style") == Some("long");
-                    let number = |name: &str| get(name).and_then(|v| v.parse::<u8>().ok());
+                    let number = |name: &str| get(name).and_then(|v| v.unsigned::<u8>());
                     let part = match child {
                         "number:number" => {
                             let decimals = number("number:decimal-places");
@@ -1199,7 +1200,7 @@ impl OdsStyles {
                                 .or_else(|| number("loext:max-denominator-value").map(|_| 1))
                                 .unwrap_or(1),
                             fixed: get("number:denominator-value")
-                                .and_then(|value| value.parse::<u32>().ok())
+                                .and_then(|value| value.unsigned::<u32>())
                                 .filter(|value| *value > 0),
                         }),
                         "number:day" => Some(Part::Day(long)),

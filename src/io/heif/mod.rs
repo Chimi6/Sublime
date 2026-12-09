@@ -20,6 +20,8 @@ use crate::io::png::RowSink;
 pub struct HeifError(pub String);
 
 impl HeifError {
+    #[cold]
+    #[inline(never)]
     pub fn new(message: &str) -> HeifError {
         HeifError(message.to_string())
     }

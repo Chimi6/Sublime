@@ -22,6 +22,8 @@ impl std::fmt::Display for JpegError {
 
 impl std::error::Error for JpegError {}
 
+#[cold]
+#[inline(never)]
 fn fail<T>(message: impl Into<String>) -> Result<T, JpegError> {
     Err(JpegError(message.into()))
 }
@@ -478,7 +480,7 @@ impl<'a> Decoder<'a> {
     fn metadata(&mut self, sink: &mut dyn RowSink) {
         if !self.profile_parts.is_empty() {
             let mut parts = std::mem::take(&mut self.profile_parts);
-            parts.sort_by_key(|&(number, _, _)| number);
+            crate::order::sort_by_key(&mut parts, |&(number, _, _)| number);
             let whole = parts
                 .iter()
                 .enumerate()

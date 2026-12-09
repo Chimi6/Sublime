@@ -14,6 +14,8 @@ use crate::limits::Budget;
 /// of small bombs cannot multiply (512 MiB).
 const STREAM_BUDGET: u64 = crate::limits::BUDGET / 4;
 
+#[cold]
+#[inline(never)]
 fn fail(message: impl Into<String>) -> PdfError {
     PdfError(message.into())
 }

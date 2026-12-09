@@ -7,6 +7,7 @@
 //! join with spaces, a word hyphenated across a line end joins whole,
 //! and a block that is only a page number is dropped.
 
+use crate::io::digits::Digits;
 use std::borrow::Cow;
 
 use crate::io::markdown::{Event, EventSink, Tag, TagEnd};
@@ -146,7 +147,7 @@ fn heading_sizes(blocks: &[Block], body: f64) -> Vec<f64> {
             sizes.push(size);
         }
     }
-    sizes.sort_by(|a, b| b.total_cmp(a));
+    crate::order::sort_by(&mut sizes, |a, b| b.total_cmp(a));
     sizes.truncate(3);
     sizes
 }
@@ -244,7 +245,7 @@ fn number_marker(line: &str) -> Option<(u64, &str)> {
     if !rest.starts_with(' ') {
         return None;
     }
-    let number = line[..digits].parse().ok()?;
+    let number = line[..digits].unsigned()?;
     Some((number, rest.trim_start()))
 }
 

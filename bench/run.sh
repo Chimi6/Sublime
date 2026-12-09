@@ -250,7 +250,13 @@ if [ "$pair" = binary ]; then
     row "Binary size, musl static (bytes, the release asset)" "$musl_bytes" "recorded" "n/a"
   fi
   if command -v rustup >/dev/null && rustup target list --installed | grep -q wasm32-unknown-unknown; then
-    cargo build --release --quiet --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml
+    # As scripts/check-wasm.sh builds it: without this checkout's path in it.
+    wasm_flags="--remap-path-prefix=$(pwd)/="
+    if [ -n "${RUSTFLAGS:-}" ]; then
+      wasm_flags="$(printf '%s' "$RUSTFLAGS" | tr -s ' ' $'\037')"$'\037'"${wasm_flags}"
+    fi
+    CARGO_ENCODED_RUSTFLAGS="$wasm_flags" \
+      cargo build --release --quiet --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml
     wasm_module="wasm/target/wasm32-unknown-unknown/release/sublime_wasm.wasm"
     wasm_bytes="$(wc -c < "$wasm_module" | tr -d ' ')"
     wasm_budget="$(tr -d '[:space:]' < wasm/size-budget)"

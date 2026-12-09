@@ -511,7 +511,7 @@ fn encode_with(settings: &Settings, planes: [Vec<u16>; 3], keep: bool) -> Encode
         .done
         .into_inner()
         .unwrap_or_else(|poison| poison.into_inner());
-    finished.sort_by_key(|row| row.0);
+    crate::order::sort_by_key(&mut finished, |row| row.0);
     let mut recon = [Vec::new(), Vec::new(), Vec::new()];
     let mut substreams = Vec::with_capacity(high);
     for (_, substream, band) in finished {

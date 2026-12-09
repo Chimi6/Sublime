@@ -5,6 +5,7 @@
 //! font file, each read only as far as its character map. Only fonts
 //! with TrueType outlines are chosen, since only those are subset.
 
+use crate::io::scan::AsciiSearch;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -87,7 +88,7 @@ fn rank(path: &Path) -> (usize, usize) {
     let script_sans = (stem.starts_with("notosans")
         || stem.starts_with("notonaskh")
         || stem.starts_with("droidsans"))
-        && (stem.ends_with("-regular") || !stem.contains('-'));
+        && (stem.ends_with("-regular") || !stem.contains_ascii(b'-'));
     if script_sans {
         return (1, JAPANESE.len());
     }
@@ -130,7 +131,7 @@ fn font_files(directory: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .collect();
-    entries.sort();
+    crate::order::sort(&mut entries);
     for path in entries {
         if path.is_dir() {
             if depth > 0 {
@@ -184,7 +185,7 @@ impl SystemFonts {
             for directory in font_directories() {
                 font_files(&directory, 4, &mut all);
             }
-            all.sort_by_key(|path| rank(path));
+            crate::order::sort_by_key(&mut all, |path| rank(path));
             all
         })
     }

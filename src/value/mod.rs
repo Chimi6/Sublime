@@ -118,6 +118,7 @@ impl<'a> ChunkedText<'a> {
         }
     }
 
+    #[inline(never)]
     fn flush_buffer(&mut self) {
         if self.failure.is_none() {
             if let Err(error) = self.sink.write_all(self.buffer.as_bytes()) {

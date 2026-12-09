@@ -43,6 +43,8 @@ impl PagesToJson {
     }
 }
 
+#[cold]
+#[inline(never)]
 pub(crate) fn package_error(error: PackageError) -> ConvertError {
     match error {
         PackageError::Io(error) => ConvertError::Io(error),

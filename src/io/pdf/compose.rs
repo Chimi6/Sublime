@@ -8,6 +8,7 @@
 //! (nothing embedded); text is WinAnsi, and a character outside it is
 //! set as `?` and counted as a loss.
 
+use crate::io::scan::AsciiSearch;
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, OnceLock};
@@ -1104,7 +1105,9 @@ impl<'a> EventSink<'a> for Composer<'_, '_> {
                 Some(code) => code.push_str(&text),
                 // A tab in running text is spacing (tab stops are not
                 // laid out); no font draws it.
-                None if text.contains('\t') => self.push_text(&text.replace('\t', " "), false),
+                None if text.contains_ascii(b'\t') => {
+                    self.push_text(&text.replace('\t', " "), false)
+                }
                 None => self.push_text(&text, false),
             },
             Event::Code(text) => self.push_text(&text, true),

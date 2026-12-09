@@ -9,6 +9,7 @@
 //! headers and footers, comments, and deleted text have no place in a
 //! reflowing book and are left out.
 
+use crate::io::scan::AsciiSearch;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io;
@@ -352,7 +353,7 @@ impl<'d> EpubWriter<'d> {
             );
             match notes[start..].find("<p").and_then(|at| {
                 notes[start + at..]
-                    .find('>')
+                    .find_ascii(b'>')
                     .map(|end| start + at + end + 1)
             }) {
                 Some(at) => notes.insert_str(at, &label),

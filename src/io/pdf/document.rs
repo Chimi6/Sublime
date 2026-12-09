@@ -10,6 +10,8 @@ use crate::io::pdf::PdfError;
 use crate::io::pdf::filter;
 use crate::io::pdf::object::{Dictionary, Object, Parser};
 
+#[cold]
+#[inline(never)]
 fn fail(message: impl Into<String>) -> PdfError {
     PdfError(message.into())
 }

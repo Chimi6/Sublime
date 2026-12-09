@@ -1977,6 +1977,7 @@ fn border_text(border: Border) -> String {
 }
 
 /// Points as an ODF length, without trailing zeros.
+#[inline(never)]
 fn points(value: f32) -> String {
     let mut text = format!("{value:.3}");
     while text.ends_with('0') {

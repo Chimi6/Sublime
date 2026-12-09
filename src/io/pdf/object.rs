@@ -83,6 +83,8 @@ fn is_delimiter(byte: u8) -> bool {
     )
 }
 
+#[cold]
+#[inline(never)]
 fn fail(message: &str) -> PdfError {
     PdfError(message.to_string())
 }

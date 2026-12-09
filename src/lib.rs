@@ -14,6 +14,7 @@ pub mod image;
 pub mod inspect;
 pub mod io;
 pub mod limits;
+pub mod order;
 pub mod planner;
 pub mod registry;
 pub mod value;

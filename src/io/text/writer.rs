@@ -112,6 +112,7 @@ impl<'o> TextWriter<'o> {
         TextWriter::new(String::with_capacity(FLUSH_THRESHOLD), Some(sink))
     }
 
+    #[inline(never)]
     fn new(out: String, sink: Option<&'o mut dyn io::Write>) -> TextWriter<'o> {
         TextWriter {
             out,
@@ -512,7 +513,7 @@ impl<'o> TextWriter<'o> {
         if referenced.is_empty() {
             return;
         }
-        referenced.sort_by_key(|index| self.footnotes[*index].number);
+        crate::order::sort_by_key(&mut referenced, |index| self.footnotes[*index].number);
         self.close_open_line();
         self.end_line();
         for index in referenced {

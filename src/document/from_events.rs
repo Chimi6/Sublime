@@ -15,6 +15,7 @@ use crate::document::{
     ParagraphStyle, Placement, Row, Run, RunProperties, Section, StyleId, Table,
 };
 use crate::io::markdown::{Alignment as ColumnAlignment, Event, EventSink, Tag, TagEnd};
+use crate::io::scan::AsciiSearch;
 
 /// Points of indent per quote or list level.
 const LEVEL_INDENT: f32 = 36.0;
@@ -513,8 +514,8 @@ impl<'s> DocumentBuilder<'s> {
 
     fn embed_data_uri(&mut self, destination: &str) -> Option<usize> {
         let rest = destination.strip_prefix("data:")?;
-        let (header, payload) = rest.split_once(',')?;
-        let (media_type, encoding) = header.split_once(';').unwrap_or((header, ""));
+        let (header, payload) = rest.split_once_ascii(b',')?;
+        let (media_type, encoding) = header.split_once_ascii(b';').unwrap_or((header, ""));
         if encoding != "base64" {
             return None;
         }

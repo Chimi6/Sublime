@@ -159,6 +159,45 @@ pub fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
     scan(bytes, |word| has_byte(word, needle))
 }
 
+/// `str::find`, `contains` and `split_once` for one ASCII character,
+/// through a search kept out of line.
+///
+/// The standard library inlines its byte search at every call, about 300
+/// bytes each, which came to 45 KB of the binary over the readers' 130
+/// calls. An ASCII byte is never part of a longer UTF-8 sequence, so the
+/// first byte equal to it is the character `str::find` would report.
+pub trait AsciiSearch {
+    /// The byte index of the first `byte`, as `find(char)`.
+    fn find_ascii(&self, byte: u8) -> Option<usize>;
+    /// Whether `byte` occurs, as `contains(char)`.
+    fn contains_ascii(&self, byte: u8) -> bool;
+    /// The text before and after the first `byte`, as `split_once(char)`.
+    fn split_once_ascii(&self, byte: u8) -> Option<(&str, &str)>;
+}
+
+impl AsciiSearch for str {
+    fn find_ascii(&self, byte: u8) -> Option<usize> {
+        position_of(self.as_bytes(), byte)
+    }
+
+    fn contains_ascii(&self, byte: u8) -> bool {
+        position_of(self.as_bytes(), byte).is_some()
+    }
+
+    fn split_once_ascii(&self, byte: u8) -> Option<(&str, &str)> {
+        let at = position_of(self.as_bytes(), byte)?;
+        let before = self.get(..at)?;
+        let after = self.get(at + 1..)?;
+        Some((before, after))
+    }
+}
+
+#[inline(never)]
+fn position_of(bytes: &[u8], byte: u8) -> Option<usize> {
+    debug_assert!(byte.is_ascii());
+    find_byte(bytes, byte)
+}
+
 /// Runs `flag` over `bytes` a word at a time and returns the index of the
 /// lowest flagged byte. `flag` sets the high bit of every byte it matches.
 fn scan(bytes: &[u8], flag: impl Fn(u64) -> u64) -> Option<usize> {
@@ -265,6 +304,38 @@ pub fn percent_decoded(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascii_search_agrees_with_the_standard_search() {
+        let texts = [
+            "",
+            ":",
+            "a:b",
+            "a:b:c",
+            "no separator here",
+            "trailing:",
+            ":leading",
+            "日本語:テキスト",
+            "é:è",
+            "a longer line of text, with a comma past the first eight bytes",
+            "sixteen bytes ok:and then some more text after the colon",
+        ];
+        for text in texts {
+            for (byte, character) in [(b':', ':'), (b',', ','), (b' ', ' '), (b'x', 'x')] {
+                assert_eq!(text.find_ascii(byte), text.find(character), "{text:?}");
+                assert_eq!(
+                    text.contains_ascii(byte),
+                    text.contains(character),
+                    "{text:?}"
+                );
+                assert_eq!(
+                    text.split_once_ascii(byte),
+                    text.split_once(character),
+                    "{text:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn either_needle_is_counted_at_every_length() {
