@@ -18,6 +18,7 @@
 //! `role="doc-noteref"`, and notes in a section of them or on their own
 //! (`epub:type="footnote"`, `role="doc-endnote"`), wherever they live.
 
+use crate::io::digits::Digits;
 use std::borrow::Cow;
 
 use crate::io::markdown::entities;
@@ -312,7 +313,7 @@ impl<'a> Reader<'a, '_> {
                 let start = if lower.is("ol") {
                     Some(
                         attribute(attributes, "start")
-                            .and_then(|value| value.trim().parse::<u64>().ok())
+                            .and_then(|value| value.trim().unsigned::<u64>())
                             .unwrap_or(1),
                     )
                 } else {
@@ -419,7 +420,7 @@ impl<'a> Reader<'a, '_> {
                 self.push(name, Node::TableCell, Tag::TableCell);
                 let span = |key: &str| {
                     attribute(attributes, key)
-                        .and_then(|value| value.trim().parse::<u32>().ok())
+                        .and_then(|value| value.trim().unsigned::<u32>())
                         .unwrap_or(1)
                         .clamp(1, 1000)
                 };
@@ -1313,7 +1314,7 @@ fn decode_into(text: &str, out: &mut String) {
             let code = if let Some(hex) = number.strip_prefix(['x', 'X']) {
                 u32::from_str_radix(hex, 16).ok()
             } else {
-                number.parse::<u32>().ok()
+                number.unsigned::<u32>()
             };
             code.and_then(char::from_u32).map(|ch| {
                 if ch == '\0' {

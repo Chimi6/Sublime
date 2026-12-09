@@ -12,6 +12,7 @@
 //!
 //! Units: points for lengths and font sizes, sRGB bytes for colors.
 
+use crate::io::digits::Digits;
 use std::collections::HashMap;
 
 pub mod from_events;
@@ -263,7 +264,7 @@ impl StyleTable {
 pub fn heading_number(name: &str) -> Option<u8> {
     let lower = name.trim().to_ascii_lowercase();
     let rest = lower.strip_prefix("heading")?.trim();
-    let level: u8 = rest.parse().ok()?;
+    let level: u8 = rest.unsigned()?;
     (1..=9).contains(&level).then_some(level)
 }
 

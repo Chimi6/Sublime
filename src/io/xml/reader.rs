@@ -4,6 +4,7 @@
 //! instructions, and the prolog are skipped; CDATA is text). Enough for
 //! the Office and OpenDocument formats, which are machine-written.
 
+use crate::io::digits::Digits;
 use std::borrow::Cow;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,7 +189,7 @@ pub fn decode_entities(text: &str) -> Cow<'_, str> {
                 .strip_prefix('#')
                 .and_then(|number| match number.strip_prefix('x') {
                     Some(hex) => u32::from_str_radix(hex, 16).ok(),
-                    None => number.parse::<u32>().ok(),
+                    None => number.unsigned::<u32>(),
                 })
                 .and_then(char::from_u32),
         };

@@ -12,6 +12,7 @@
 //! next line is its own by looking ahead at the line's indentation.
 
 use crate::converter::Location;
+use crate::io::digits::Digits;
 use crate::io::json::from_tree::compact_text;
 use crate::limits::{BUDGET, Budget, Depth, LimitError};
 use crate::value::{Data, MemberIndex, Span, Tree, push_float};
@@ -1659,7 +1660,7 @@ pub fn resolve_plain(text: &str) -> Plain {
     };
     if !unsigned.is_empty() && unsigned.bytes().all(|byte| byte.is_ascii_digit()) {
         let digits = text.strip_prefix('+').unwrap_or(text);
-        if let Ok(number) = digits.parse::<i64>() {
+        if let Some(number) = digits.signed::<i64>() {
             return Plain::Integer(number);
         }
         if let Ok(number) = digits.parse::<f64>() {

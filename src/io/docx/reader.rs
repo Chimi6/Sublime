@@ -11,6 +11,7 @@
 // same reader to the reader of a nested element mid-loop.
 #![allow(clippy::while_let_on_iterator)]
 
+use crate::io::digits::Digits;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
@@ -646,14 +647,14 @@ impl Reader<'_> {
             match name {
                 "w:abstractNum" if !self_closing => {
                     let id = attribute(&attributes, "w:abstractNumId")
-                        .and_then(|value| value.parse().ok())
+                        .and_then(|value| value.signed())
                         .unwrap_or(-1);
                     let numbering = read_abstract_numbering(&mut reader, id);
                     abstracts.push(numbering);
                 }
                 "w:num" if !self_closing => {
                     let id = attribute(&attributes, "w:numId")
-                        .and_then(|value| value.parse().ok())
+                        .and_then(|value| value.signed())
                         .unwrap_or(-1);
                     let (abstract_id, start) = read_num(&mut reader);
                     nums.push((id, abstract_id, start));
@@ -735,7 +736,7 @@ impl Reader<'_> {
                 continue;
             }
             let id: i64 = attribute(&attributes, "w:id")
-                .and_then(|value| value.parse().ok())
+                .and_then(|value| value.signed())
                 .unwrap_or(-1);
             let is_separator = attribute(&attributes, "w:type").is_some();
             let anchoring = std::mem::replace(&mut self.anchoring, false);
@@ -772,7 +773,7 @@ impl Reader<'_> {
                 continue;
             };
             let id: i64 = attribute(&attributes, "w:id")
-                .and_then(|value| value.parse().ok())
+                .and_then(|value| value.signed())
                 .unwrap_or(-1);
             let comment = crate::document::Comment {
                 author: attribute(&attributes, "w:author")
@@ -820,7 +821,7 @@ impl Reader<'_> {
             {
                 match name {
                     "w:comment" => {
-                        current = attribute(&attributes, "w:id").and_then(|id| id.parse().ok());
+                        current = attribute(&attributes, "w:id").and_then(|id| id.signed());
                     }
                     "w:p" => {
                         if let (Some(id), Some(paragraph)) =
@@ -875,7 +876,7 @@ impl Reader<'_> {
 
     /// The model comment a `w:id` attribute names.
     fn comment_for(&self, attributes: &[(&str, Cow<'_, str>)]) -> Option<Id> {
-        let id: i64 = attribute(attributes, "w:id")?.parse().ok()?;
+        let id: i64 = attribute(attributes, "w:id")?.signed()?;
         self.comments
             .iter()
             .find(|(word, _)| *word == id)
@@ -1598,7 +1599,7 @@ impl Reader<'_> {
                     }
                     "w:footnoteReference" | "w:endnoteReference" if !hidden => {
                         let id: i64 = attribute(&attributes, "w:id")
-                            .and_then(|value| value.parse().ok())
+                            .and_then(|value| value.signed())
                             .unwrap_or(-1);
                         if let Some((_, _, note)) =
                             self.footnotes.iter().find(|(endnote, note_id, _)| {
@@ -1825,8 +1826,8 @@ impl Reader<'_> {
                             header.style =
                                 value.and_then(|id| self.paragraph_styles.get(id)).copied();
                         }
-                        "w:ilvl" => level = value.and_then(|v| v.parse().ok()).unwrap_or(0),
-                        "w:numId" => num_id = value.and_then(|v| v.parse().ok()),
+                        "w:ilvl" => level = value.and_then(|v| v.unsigned()).unwrap_or(0),
+                        "w:numId" => num_id = value.and_then(|v| v.signed()),
                         "w:jc" => {
                             header.properties.alignment = match value {
                                 Some("center") => Some(Alignment::Center),
@@ -1909,7 +1910,7 @@ impl Reader<'_> {
                         }
                         "w:widowControl" => header.properties.widow_control = Some(toggle(value)),
                         "w:outlineLvl" => {
-                            let outline: Option<u8> = value.and_then(|v| v.parse().ok());
+                            let outline: Option<u8> = value.and_then(|v| v.unsigned());
                             header.properties.outline_level = outline.filter(|level| *level < 9);
                         }
                         "w:shd" => {
@@ -2149,7 +2150,7 @@ impl Reader<'_> {
                     }
                     "w:pgNumType" => {
                         header.page.page_number_start =
-                            attribute(&attributes, "w:start").and_then(|start| start.parse().ok());
+                            attribute(&attributes, "w:start").and_then(|start| start.unsigned());
                     }
                     "w:pgMar" => {
                         let fields: [(&str, &mut f32); 6] = [
@@ -2170,7 +2171,7 @@ impl Reader<'_> {
                     }
                     "w:cols" => {
                         header.columns = attribute(&attributes, "w:num")
-                            .and_then(|num| num.parse().ok())
+                            .and_then(|num| num.unsigned())
                             .unwrap_or(1);
                         header.column_gap =
                             attribute(&attributes, "w:space").and_then(twips_to_points);
@@ -3427,7 +3428,7 @@ fn read_abstract_numbering(reader: &mut XmlReader<'_>, id: i64) -> AbstractNumbe
                 }
                 "w:lvl" if !self_closing => {
                     let level_index: usize = attribute(&attributes, "w:ilvl")
-                        .and_then(|value| value.parse().ok())
+                        .and_then(|value| value.unsigned())
                         .unwrap_or(numbering.levels.len());
                     // Word defines levels 0 to 8; a level past them is
                     // damage, and the level list is sized by it.
@@ -3470,7 +3471,7 @@ fn read_level(reader: &mut XmlReader<'_>, index: usize) -> (ListLevel, u32) {
             } => match name {
                 "w:start" => {
                     start = attribute(&attributes, "w:val")
-                        .and_then(|value| value.parse().ok())
+                        .and_then(|value| value.unsigned())
                         .unwrap_or(1);
                 }
                 "w:numFmt" => {
@@ -3558,16 +3559,16 @@ fn read_num(reader: &mut XmlReader<'_>) -> (i64, Option<u32>) {
             } => match name {
                 "w:abstractNumId" => {
                     abstract_id = attribute(&attributes, "w:val")
-                        .and_then(|value| value.parse().ok())
+                        .and_then(|value| value.signed())
                         .unwrap_or(-1);
                 }
                 "w:lvlOverride" => {
                     level = attribute(&attributes, "w:ilvl")
-                        .and_then(|value| value.parse().ok())
+                        .and_then(|value| value.unsigned())
                         .unwrap_or(0);
                 }
                 "w:startOverride" if level == 0 => {
-                    start = attribute(&attributes, "w:val").and_then(|value| value.parse().ok());
+                    start = attribute(&attributes, "w:val").and_then(|value| value.unsigned());
                 }
                 _ => {}
             },

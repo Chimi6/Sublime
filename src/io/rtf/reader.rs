@@ -14,6 +14,7 @@
 //! the page colour. Text in 8-bit code pages is decoded through the single-
 //! byte tables in `codepage`; Unicode escapes (`\uN`) are taken as written.
 
+use crate::io::digits::Digits;
 use std::collections::HashMap;
 
 use super::codepage;
@@ -2355,7 +2356,7 @@ impl<'a> Reader<'a> {
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| value.as_str())
         };
-        let number = |name: &str| -> Option<i64> { property(name)?.trim().parse().ok() };
+        let number = |name: &str| -> Option<i64> { property(name)?.trim().signed() };
         let color_of = |value: i64| Color {
             red: (value & 0xFF) as u8,
             green: ((value >> 8) & 0xFF) as u8,
@@ -2538,10 +2539,10 @@ impl<'a> Reader<'a> {
             }
             OnClose::AnnotationDate => {
                 let text = self.collected(group);
-                self.annotation.date =
-                    text.trim().parse::<i64>().ok().and_then(|value| {
-                        packed_date(i32::try_from(value).unwrap_or(value as i32))
-                    });
+                self.annotation.date = text
+                    .trim()
+                    .signed::<i64>()
+                    .and_then(|value| packed_date(i32::try_from(value).unwrap_or(value as i32)));
             }
             OnClose::AnnotationParent => {
                 let text = self.collected(group);
@@ -3350,7 +3351,7 @@ fn custom_path(
         Some(text) => text
             .split(';')
             .skip(2)
-            .filter_map(|value| value.trim().parse().ok())
+            .filter_map(|value| value.trim().unsigned())
             .collect(),
         // Without segments the points are one open polyline.
         None => std::iter::once(0x4000)
@@ -3399,7 +3400,7 @@ fn custom_path(
 /// A list number written in `kind`: 12, l, L, xii, XII.
 fn parse_number(kind: NumberKind, text: &str) -> Option<u32> {
     match kind {
-        NumberKind::Decimal => text.parse().ok(),
+        NumberKind::Decimal => text.unsigned(),
         NumberKind::LowerLetter | NumberKind::UpperLetter => {
             let first = text.chars().next()?.to_ascii_lowercase();
             if !first.is_ascii_lowercase() || !text.chars().all(|c| c.eq_ignore_ascii_case(&first))

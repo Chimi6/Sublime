@@ -2,6 +2,7 @@
 //! and `parse`, which builds the whole tree. For converters that can stream
 //! (JSON -> CSV), the tokenizer is used directly instead.
 
+use crate::io::digits::Digits;
 use std::io::Read;
 
 use crate::io::json::tokenizer::{JsonError, JsonTokenizer, Token};
@@ -107,7 +108,7 @@ fn push_object<R: Read>(
 fn number_scalar(text: &str) -> Scalar<'_> {
     let has_fraction_or_exponent = text.contains(['.', 'e', 'E']);
     if !has_fraction_or_exponent {
-        if let Ok(integer) = text.parse::<i64>() {
+        if let Some(integer) = text.signed::<i64>() {
             return Scalar::Integer(integer);
         }
     }

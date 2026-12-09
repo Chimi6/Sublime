@@ -4,6 +4,7 @@
 //! 20). Properties map onto the document model's; names are the
 //! escaped `style:name`s (`Heading_20_1`), shown by `style:display-name`.
 
+use crate::io::digits::Digits;
 use std::collections::HashMap;
 
 use crate::document::{
@@ -357,11 +358,11 @@ pub(super) fn list_level(
     attributes: &Attributes<'_>,
 ) -> (usize, ListLevel, u32) {
     let level = attribute(attributes, "text:level")
-        .and_then(|level| level.parse::<usize>().ok())
+        .and_then(|level| level.unsigned::<usize>())
         .unwrap_or(1)
         .saturating_sub(1);
     let start = attribute(attributes, "text:start-value")
-        .and_then(|value| value.parse().ok())
+        .and_then(|value| value.unsigned())
         .unwrap_or(1);
     let label = if element == "text:list-level-style-bullet" {
         let bullet = attribute(attributes, "text:bullet-char").unwrap_or("•");
@@ -380,7 +381,7 @@ pub(super) fn list_level(
                 let prefix = attribute(attributes, "style:num-prefix").unwrap_or("");
                 let suffix = attribute(attributes, "style:num-suffix").unwrap_or("");
                 let shown = attribute(attributes, "text:display-levels")
-                    .and_then(|levels| levels.parse::<u32>().ok())
+                    .and_then(|levels| levels.unsigned::<u32>())
                     .unwrap_or(1);
                 ListLabel::Number(NumberFormat {
                     kind,
@@ -528,7 +529,7 @@ pub(super) fn page_layout(reader: &mut XmlReader<'_>) -> PageLayout {
                 page.margin_right =
                     get("fo:margin-right").or(all).unwrap_or(page.margin_right) + inside("right");
                 if let Some(first) = attribute(&attributes, "style:first-page-number")
-                    .and_then(|value| value.parse().ok())
+                    .and_then(|value| value.unsigned())
                 {
                     page.page_number_start = Some(first);
                 }
@@ -546,7 +547,7 @@ pub(super) fn page_layout(reader: &mut XmlReader<'_>) -> PageLayout {
                 ..
             } => {
                 layout.columns = attribute(&attributes, "fo:column-count")
-                    .and_then(|count| count.parse().ok())
+                    .and_then(|count| count.unsigned())
                     .unwrap_or(1)
                     .max(1);
                 layout.column_gap = attribute(&attributes, "fo:column-gap").and_then(length);

@@ -13,6 +13,7 @@
 //! Shift_JIS, EUC-JP, and JIS CMaps give Japanese bytes, decoded. CJK
 //! radicals a ToUnicode map gives for ideographs read as the ideographs.
 
+use crate::io::digits::Digits;
 use std::collections::HashMap;
 
 use crate::io::pdf::PdfError;
@@ -927,7 +928,7 @@ fn type1_encoding(program: &[u8]) -> Option<Vec<(u8, String)>> {
             && let Some(name) = name.strip_prefix(b"/")
             && let Some(code) = std::str::from_utf8(code)
                 .ok()
-                .and_then(|code| code.parse::<u8>().ok())
+                .and_then(|code| code.unsigned::<u8>())
         {
             names.push((code, String::from_utf8_lossy(name).into_owned()));
         }

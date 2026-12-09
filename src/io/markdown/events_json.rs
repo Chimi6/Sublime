@@ -20,6 +20,7 @@
 //! html_block, list, item, footnote_definition, table, table_head,
 //! table_row, table_cell, emphasis, strong, strikethrough, link, image.
 
+use crate::io::digits::Digits;
 use std::borrow::Cow;
 use std::io::{self, Read, Write};
 
@@ -483,8 +484,8 @@ fn read_fields<R: Read>(
             (Key::Info, Token::String) => fields.info.push_str(tokens.text()),
             (Key::Destination, Token::String) => fields.destination.push_str(tokens.text()),
             (Key::Title, Token::String) => fields.title.push_str(tokens.text()),
-            (Key::Level, Token::Number) => fields.level = tokens.text().parse().ok(),
-            (Key::First, Token::Number) => fields.first = tokens.text().parse().ok(),
+            (Key::Level, Token::Number) => fields.level = tokens.text().unsigned(),
+            (Key::First, Token::Number) => fields.first = tokens.text().unsigned(),
             (Key::First, Token::Null) => fields.first = None,
             (Key::Tight, _) if is_bool => fields.tight = Some(flag),
             (Key::Ordered, _) if is_bool => fields.ordered = Some(flag),

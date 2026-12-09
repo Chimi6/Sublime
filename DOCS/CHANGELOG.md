@@ -8,6 +8,7 @@ section under a version heading.
 
 ### Changed
 
+- Whole numbers in attribute text (counts, levels, indices, sizes in the Word, OpenDocument, Excel, RTF, HTML and PDF readers) are parsed by one shared function where the parse was compiled into each of about seventy places (15 KB less in the binary); what is accepted is unchanged.
 - CSV and TSV are read by one compiled reader where three were built, one for each kind of input (about 6 KB less in the binary); the output is unchanged.
 - JSON is read by one compiled tokenizer where three were built, one for each kind of input the converters hand it (about 16 KB less in the binary); it reads through its own buffer, so nothing is slower and the output is unchanged.
 - The HEIC encoder's three rankings of a block's prediction modes share one compiled sort (about 10 KB less in the binary); the encoded bytes are unchanged.

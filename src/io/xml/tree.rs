@@ -13,6 +13,7 @@
 //! the stream; the window keeps bytes from `mark` on, and every scan
 //! that will slice its bytes sets `mark` first.
 
+use crate::io::digits::Digits;
 use std::io::Read;
 
 use crate::io::scan::{find_any_of3, find_byte};
@@ -696,7 +697,7 @@ impl<'a> Parser<'a> {
                 .strip_prefix('#')
                 .and_then(|number| match number.strip_prefix('x') {
                     Some(hex) => u32::from_str_radix(hex, 16).ok(),
-                    None => number.parse::<u32>().ok(),
+                    None => number.unsigned::<u32>(),
                 })
                 .and_then(char::from_u32),
         };

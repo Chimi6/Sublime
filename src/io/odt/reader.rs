@@ -7,6 +7,7 @@
 //! sections, and fields' shown text. Text boxes and shapes' text follow
 //! the paragraph they are anchored in.
 
+use crate::io::digits::Digits;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -358,7 +359,7 @@ impl Reader<'_> {
                         .filter(|master| !master.is_empty())
                         .map(str::to_string);
                     let outline = attribute(&attributes, "style:default-outline-level")
-                        .and_then(|level| level.parse::<u8>().ok())
+                        .and_then(|level| level.unsigned::<u8>())
                         .filter(|level| *level >= 1);
                     let mut style = ParaStyle {
                         parent,
@@ -396,7 +397,7 @@ impl Reader<'_> {
                                     }
                                     if let Some(number) =
                                         attribute(&attributes, "style:page-number")
-                                            .and_then(|number| number.parse::<u32>().ok())
+                                            .and_then(|number| number.unsigned::<u32>())
                                     {
                                         // A restart of the page numbers,
                                         // kept with the master page change.
@@ -462,7 +463,7 @@ impl Reader<'_> {
                                 } => {
                                     section = (
                                         attribute(&attributes, "fo:column-count")
-                                            .and_then(|count| count.parse().ok())
+                                            .and_then(|count| count.unsigned())
                                             .unwrap_or(1u16)
                                             .max(1),
                                         attribute(&attributes, "fo:column-gap").and_then(length),
@@ -1039,7 +1040,7 @@ impl Reader<'_> {
                     self_closing: false,
                 } => {
                     let restart = attribute(&attributes, "text:start-value")
-                        .and_then(|value| value.parse::<u32>().ok());
+                        .and_then(|value| value.unsigned::<u32>());
                     let item_style = match attribute(&attributes, "text:style-override") {
                         Some(name) => self.list_style(Some(name)),
                         None => style,
@@ -1153,7 +1154,7 @@ impl Reader<'_> {
         }
         if name == "text:h" {
             let level = attribute(attributes, "text:outline-level")
-                .and_then(|level| level.parse::<u8>().ok())
+                .and_then(|level| level.unsigned::<u8>())
                 .unwrap_or(1)
                 .clamp(1, 10);
             direct.outline_level = Some(level - 1);
@@ -1808,7 +1809,7 @@ impl Reader<'_> {
                         .copied()
                         .unwrap_or(0.0);
                     let repeated = attribute(&attributes, "table:number-columns-repeated")
-                        .and_then(|count| count.parse::<usize>().ok())
+                        .and_then(|count| count.unsigned::<usize>())
                         .unwrap_or(1)
                         .min(1024);
                     table.columns.extend(std::iter::repeat_n(width, repeated));
@@ -1830,7 +1831,7 @@ impl Reader<'_> {
                         .and_then(|style| self.scopes[self.scope].rows.get(style))
                         .copied();
                     let repeated = attribute(&attributes, "table:number-rows-repeated")
-                        .and_then(|count| count.parse::<usize>().ok())
+                        .and_then(|count| count.unsigned::<usize>())
                         .unwrap_or(1)
                         .min(1024);
                     let row = self.read_row(reader, height);
@@ -1895,7 +1896,7 @@ impl Reader<'_> {
                         span("table:number-rows-spanned"),
                     );
                     let repeated = attribute(&attributes, "table:number-columns-repeated")
-                        .and_then(|count| count.parse::<usize>().ok())
+                        .and_then(|count| count.unsigned::<usize>())
                         .unwrap_or(1)
                         .min(1024);
                     let style = attribute(&attributes, "table:style-name")
@@ -2016,7 +2017,7 @@ fn read_list_style(reader: &mut XmlReader<'_>, name: String) -> (ListStyle, Vec<
                 let (level, list_level, start) = if self_closing {
                     let (level, mut list_level, start) = (
                         attribute(&attributes, "text:level")
-                            .and_then(|level| level.parse::<usize>().ok())
+                            .and_then(|level| level.unsigned::<usize>())
                             .unwrap_or(1)
                             .saturating_sub(1),
                         crate::document::ListLevel::default(),

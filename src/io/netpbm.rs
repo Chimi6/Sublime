@@ -3,6 +3,7 @@
 //! from it. One reader takes every form whatever the extension; each
 //! writer writes its own kind. Rows stream both ways.
 
+use crate::io::digits::Digits;
 use std::io::{self, Read, Write};
 
 use crate::image::{ColorType, Image, flatten, luma_of};
@@ -221,7 +222,7 @@ fn read_pam_header(source: &mut Source<'_>) -> Result<Layout, RowsError> {
         let value = || -> Result<u32, RowsError> {
             line.split_ascii_whitespace()
                 .nth(1)
-                .and_then(|value| value.parse().ok())
+                .and_then(|value| value.unsigned())
                 .ok_or_else(|| RowsError::Png(PngError(format!("PAM {key} is not a number"))))
         };
         match key {
