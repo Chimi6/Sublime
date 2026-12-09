@@ -47,6 +47,29 @@ outputs are removed before each run.
 
 ## Results
 
+### 2026-12-08, lookups that copied (`perf/pdf-xlsx-memory`)
+
+Not a harness run: other builds were running on the machine, so wall
+clock was not taken and the pass lines were not rerun. What was
+measured instead, on inputs of the same three shapes made without
+PyMuPDF (the report set by our own writer, 1.3 MB; Ghostscript 10's
+rewrite of it, 0.37 MB; the 14,400-stream Helvetica file written by
+hand, 3.2 MB): user-space instructions of the whole process (median of
+three, one pinned core), allocator calls from a counting allocator, and
+peak resident memory from GNU `time`. Before is 1.1.2 (f35980c).
+
+| Input | Instructions (millions) | Allocator calls | Peak memory (MB) |
+|---|---|---|---|
+| story, our writer (1.3 MB) | 2,179 -> 1,903 | 1,217,958 -> 544,833 | 7.1 -> 6.9 |
+| gs (0.37 MB) | 1,091 -> 829 | 627,591 -> 354,472 | 6.3 -> 6.0 |
+| base14 (3.2 MB) | 2,773 -> 2,567 | 538,588 -> 508,963 | 10.0 -> 10.1 |
+
+The text written is byte for byte the same on all three and on the 103
+PDF fixtures (to text, Markdown, HTML, and Word).
+
+commit: this one (on f35980c)
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(TM) i7-13700K
+
 ### 2026-10-21, the `v1-wrapup` branch, the 1.0.0 release run
 
 | Target | Ours | Reference | Result |

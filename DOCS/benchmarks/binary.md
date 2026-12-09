@@ -30,6 +30,31 @@ a comparison. Startup is implemented in `bench/src/startup.rs`.
 
 ## Results
 
+### 2026-12-08, PDF paths without the image pairs (`perf/pdf-xlsx-memory`)
+
+Not a harness run: other builds were running on the machine, so the
+startup line was not rerun. User-space instructions of the whole
+process (median of three, one pinned core), minor page faults from GNU
+`time`, and allocator calls from a counting allocator. Before is 1.1.2
+(f35980c).
+
+| Command | Instructions | Page faults | Allocator calls |
+|---|---|---|---|
+| `check pdf text` | 2,669,738 -> 591,647 | 184 -> 156 | 879 -> 53 |
+| `convert` of a one-page PDF to text | 2,739,177 -> 674,086 | 197 -> 178 | 956 -> 131 |
+| `check docx text` | 630,605 -> 615,004 | 160 -> 152 | not counted |
+| `version` | 452,276 -> 441,197 | 148 -> 138 | not counted |
+| `convert` of an 8-byte CSV to JSON | 620,957 -> 620,408 | 183 -> 187 | not counted |
+
+The last row is the startup line's own shape and does not move: a
+conversion still runs on its 8 MiB thread. The same build without the
+thread ran that conversion in 602,410 instructions and 176 page faults,
+and 3,000 alternated spawns read 517 microseconds at the fastest
+against 562 with the thread (`/bin/true` 201).
+
+commit: this one (on 38eb963)
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(TM) i7-13700K
+
 ### 2026-10-21, 1.0.0: the registry as data
 
 The gnu size and the module are CI's measurements on ec68950, the code
