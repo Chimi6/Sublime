@@ -442,7 +442,10 @@ impl Converter for ToOds {
                 let (delimiter, input) = crate::converters::input::delimited_input(
                     input, delimiter, context, &mut rest,
                 )?;
-                let mut reader = CsvReader::with_delimiter(input, delimiter);
+                // Through `dyn Read`: one CSV reader in the binary for every source.
+                let mut input = input;
+                let mut reader =
+                    CsvReader::with_delimiter(&mut input as &mut dyn std::io::Read, delimiter);
                 let name = context.options.sheet.as_deref().unwrap_or("Sheet1");
                 let mut writer = OdsWriter::new(&mut *output, name, effort)?;
                 let mut record = Record::new();
@@ -526,7 +529,9 @@ impl Converter for ToOds {
                     if index > 0 {
                         writer.next_sheet(name)?;
                     }
-                    let mut reader = CsvReader::with_delimiter(csv.as_slice(), delimiter);
+                    let mut cells = csv.as_slice();
+                    let mut reader =
+                        CsvReader::with_delimiter(&mut cells as &mut dyn std::io::Read, delimiter);
                     let mut record = Record::new();
                     while reader.read_record(&mut record)? {
                         writer.write_row(record.fields())?;

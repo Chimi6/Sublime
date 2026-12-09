@@ -8,6 +8,7 @@ section under a version heading.
 
 ### Changed
 
+- CSV and TSV are read by one compiled reader where three were built, one for each kind of input (about 6 KB less in the binary); the output is unchanged.
 - JSON is read by one compiled tokenizer where three were built, one for each kind of input the converters hand it (about 16 KB less in the binary); it reads through its own buffer, so nothing is slower and the output is unchanged.
 - The HEIC encoder's three rankings of a block's prediction modes share one compiled sort (about 10 KB less in the binary); the encoded bytes are unchanged.
 - The binary and the WebAssembly module are smaller with nothing removed: short lists that are sorted once (file lists, font tables, footnotes, icon sizes) share one copy of the stable sort where the compiler had made one for each, about six kilobytes a call. Outputs are unchanged.

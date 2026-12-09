@@ -54,7 +54,9 @@ impl Converter for Delimited {
             context,
             &mut rest,
         )?;
-        let mut reader = CsvReader::with_delimiter(input, delimiter);
+        // Through `dyn Read`: one CSV reader in the binary for every source.
+        let mut input = input;
+        let mut reader = CsvReader::with_delimiter(&mut input as &mut dyn std::io::Read, delimiter);
         let mut writer = CsvWriter::with_delimiter(
             output,
             crate::converters::input::written_delimiter(self.write_delimiter, context),

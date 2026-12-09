@@ -234,7 +234,9 @@ impl Converter for JsonToXlsx {
             }
             // As `JSON_TO_CSV` wrote it, `--delimiter` and all.
             let delimiter = crate::converters::input::written_delimiter(b',', context);
-            let mut reader = crate::io::csv::CsvReader::with_delimiter(csv.as_slice(), delimiter);
+            let mut cells = csv.as_slice();
+            let mut reader =
+                crate::io::csv::CsvReader::with_delimiter(&mut cells as &mut dyn Read, delimiter);
             let mut record = crate::io::csv::Record::new();
             while reader.read_record(&mut record)? {
                 writer.write_row(record.fields())?;
