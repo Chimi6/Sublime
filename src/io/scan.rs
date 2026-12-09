@@ -45,8 +45,12 @@ pub fn find_json_escape(bytes: &[u8]) -> Option<usize> {
 
 /// Index of the first `&`, `<`, `>`, or `"` in `bytes`.
 pub fn find_html_special(bytes: &[u8]) -> Option<usize> {
+    // `<` and `>` differ in one bit, and so do `"` and `&`: with that bit
+    // cleared, one test finds either of a pair.
+    const NOT_BIT_1: u64 = !(LOW_BITS * 0x02);
+    const NOT_BIT_2: u64 = !(LOW_BITS * 0x04);
     scan(bytes, |word| {
-        has_byte(word, b'&') | has_byte(word, b'<') | has_byte(word, b'>') | has_byte(word, b'"')
+        has_byte(word & NOT_BIT_1, b'<') | has_byte(word & NOT_BIT_2, b'"')
     })
 }
 
@@ -290,6 +294,31 @@ mod tests {
         ];
         for sample in samples {
             assert_eq!(find_json_escape(sample), scalar_json(sample), "{sample:?}");
+        }
+    }
+
+    #[test]
+    fn html_finder_matches_scalar_on_every_byte_value_in_every_lane() {
+        let scalar = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .position(|byte| matches!(byte, b'&' | b'<' | b'>' | b'"'))
+        };
+        for value in 0..=255u8 {
+            for lane in 0..8usize {
+                let mut sample = [b'a'; 16];
+                sample[lane] = value;
+                assert_eq!(
+                    find_html_special(&sample),
+                    scalar(&sample),
+                    "html {value} {lane}"
+                );
+                assert_eq!(
+                    find_html_special(&sample[..lane + 1]),
+                    scalar(&sample[..lane + 1]),
+                    "html tail {value} {lane}"
+                );
+            }
         }
     }
 

@@ -10,7 +10,6 @@ use crate::io::scan::{find_byte, find_line_ending};
 
 use super::scan::{
     normalize_label, parse_reference_definition, scan_html_block_end, scan_html_block_start,
-    unescape_and_decode_cow,
 };
 
 const TAB_STOP: usize = 4;
@@ -40,42 +39,6 @@ impl Default for Options {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ListData {
-    pub ordered: bool,
-    pub start: u64,
-    /// Bullet character, or the delimiter (`.` or `)`) for ordered lists.
-    pub marker: u8,
-    pub tight: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ItemData {
-    pub marker_offset: u32,
-    pub padding: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TableData {
-    pub alignments: Vec<Alignment>,
-    /// Every row's cells in one vector, header row first, already split
-    /// and trimmed; `row_ends[i]` is where row `i` stops.
-    pub cells: Vec<Cell>,
-    pub row_ends: Vec<u32>,
-}
-
-impl TableData {
-    /// The rows, header first.
-    pub fn rows(&self) -> impl Iterator<Item = &[Cell]> {
-        let mut start = 0usize;
-        self.row_ends.iter().map(move |end| {
-            let row = &self.cells[start..*end as usize];
-            start = *end as usize;
-            row
-        })
-    }
-}
-
 /// A table cell: a trimmed range of the source, or an owned string when a
 /// `\|` escape had to be resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,26 +48,54 @@ pub enum Cell {
 }
 
 impl Cell {
-    pub fn text<'a>(&self, source: &'a str) -> std::borrow::Cow<'a, str> {
+    pub fn text<'a>(self, source: &'a str) -> std::borrow::Cow<'a, str> {
         match self {
-            Cell::Range(start, end) => std::borrow::Cow::Borrowed(&source[*start..*end]),
-            Cell::Owned(text) => std::borrow::Cow::Owned(text.clone()),
+            Cell::Range(start, end) => std::borrow::Cow::Borrowed(&source[start..end]),
+            Cell::Owned(text) => std::borrow::Cow::Owned(text),
         }
     }
 }
+
+/// The block parser reads this much of a document: offsets into it are
+/// kept in 40 bits, so every `Line` is 12 bytes. Text past the first
+/// tebibyte, which no machine holds as one string, is not read.
+const SOURCE_LIMIT: u64 = (1 << 40) - 1;
 
 /// One line of a leaf block's text: a byte range of the source plus spaces
 /// synthesized from a partially consumed tab. Nothing is copied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Line {
-    pub start: usize,
-    pub end: usize,
+    start_low: u32,
+    end_low: u32,
+    /// Bits 32 to 39 of the start (low byte) and of the end (high byte).
+    high: u16,
     pub leading_spaces: u8,
 }
 
 impl Line {
+    pub fn new(start: usize, end: usize, leading_spaces: u8) -> Line {
+        let start_high = (start as u64 >> 32) as u16 & 0xFF;
+        let end_high = (end as u64 >> 32) as u16 & 0xFF;
+        Line {
+            start_low: start as u32,
+            end_low: end as u32,
+            high: start_high | (end_high << 8),
+            leading_spaces,
+        }
+    }
+
+    pub fn start(&self) -> usize {
+        let high = u64::from(self.high & 0xFF) << 32;
+        (high | u64::from(self.start_low)) as usize
+    }
+
+    pub fn end(&self) -> usize {
+        let high = u64::from(self.high >> 8) << 32;
+        (high | u64::from(self.end_low)) as usize
+    }
+
     pub fn text<'a>(&self, source: &'a str) -> std::borrow::Cow<'a, str> {
-        let text = &source[self.start..self.end];
+        let text = &source[self.start()..self.end()];
         if self.leading_spaces == 0 {
             return std::borrow::Cow::Borrowed(text);
         }
@@ -117,12 +108,13 @@ impl Line {
     }
 
     pub fn len(&self) -> usize {
-        self.end - self.start + usize::from(self.leading_spaces)
+        self.end() - self.start() + usize::from(self.leading_spaces)
     }
 
     pub fn is_blank(&self, source: &str) -> bool {
-        source[self.start..self.end]
-            .bytes()
+        source.as_bytes()[self.start()..self.end()]
+            .iter()
+            .copied()
             .all(|byte| byte == b' ' || byte == b'\t')
     }
 }
@@ -137,19 +129,19 @@ pub fn join_lines<'a>(source: &'a str, lines: &[Line]) -> std::borrow::Cow<'a, s
     // Lines that sit back to back in the source, separated by a single
     // `\n`, are already the joined text; that is every top-level paragraph.
     let mut contiguous = first.leading_spaces == 0;
-    let mut previous_end = first.end;
+    let mut previous_end = first.end();
     for line in &lines[1..] {
         let adjacent = line.leading_spaces == 0
-            && line.start == previous_end + 1
+            && line.start() == previous_end + 1
             && source.as_bytes().get(previous_end) == Some(&b'\n');
         if !adjacent {
             contiguous = false;
             break;
         }
-        previous_end = line.end;
+        previous_end = line.end();
     }
     if contiguous {
-        return std::borrow::Cow::Borrowed(&source[first.start..previous_end]);
+        return std::borrow::Cow::Borrowed(&source[first.start()..previous_end]);
     }
     let total: usize = lines.iter().map(|line| line.len() + 1).sum();
     let mut joined = String::with_capacity(total);
@@ -162,12 +154,26 @@ pub fn join_lines<'a>(source: &'a str, lines: &[Line]) -> std::borrow::Cow<'a, s
     std::borrow::Cow::Owned(joined)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a block is, in eight bytes and owning nothing: a document is
+/// mostly nodes, and each is read once per line while it is open. Text
+/// a kind needs (a fence's info string, a table's rows, a footnote's
+/// label) stays in the node's lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Document,
     BlockQuote,
-    List(ListData),
-    Item(ItemData),
+    List {
+        ordered: bool,
+        /// At most nine digits, so it fits.
+        start: u32,
+        /// Bullet character, or the delimiter (`.` or `)`) for ordered lists.
+        marker: u8,
+        tight: bool,
+    },
+    Item {
+        marker_offset: u16,
+        padding: u16,
+    },
     Paragraph,
     Heading {
         level: u8,
@@ -175,48 +181,23 @@ pub enum Kind {
     },
     ThematicBreak,
     IndentedCode,
+    /// Once closed, `has_info` says the line before the node's lines is
+    /// the rest of the opening fence: the info string.
     FencedCode {
         fence_char: u8,
         fence_length: u16,
         fence_offset: u8,
-        closed: bool,
-        info: Box<str>,
+        has_info: bool,
     },
     HtmlBlock {
         kind: u8,
     },
-    Table(Box<TableData>),
-    FootnoteDefinition {
-        label: Box<str>,
-    },
-}
-
-/// The parts of a node's kind the per-line algorithm needs, copied out so
-/// no line ever clones a `Kind` (which can hold table rows).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Shape {
-    Document,
-    BlockQuote,
-    List,
-    Item {
-        marker_offset: usize,
-        padding: usize,
-    },
-    Paragraph,
-    Heading {
-        setext: bool,
-    },
-    ThematicBreak,
-    IndentedCode,
-    FencedCode {
-        fence_char: u8,
-        fence_length: usize,
-        fence_offset: usize,
-    },
-    HtmlBlock {
-        kind: u8,
-    },
+    /// Its lines are the header row, a line that is not text, then the
+    /// body rows, each from its first non-blank byte; cells are split when
+    /// the table is rendered. The second line is the range of
+    /// `Document::alignments` that holds one alignment for each column.
     Table,
+    /// Its one line is the label.
     FootnoteDefinition,
 }
 
@@ -233,7 +214,6 @@ pub struct Node {
     /// This block's text lines: a range of `Document::lines`.
     pub lines_start: u32,
     pub lines_len: u32,
-    pub start_line: u32,
     pub open: bool,
     pub last_line_blank: bool,
     /// Set when a paragraph turned out to hold only reference definitions.
@@ -250,7 +230,6 @@ impl Node {
         next_sibling: NONE,
         lines_start: 0,
         lines_len: 0,
-        start_line: 0,
         open: true,
         last_line_blank: false,
         deleted: false,
@@ -268,6 +247,8 @@ pub struct Document {
     /// Every leaf block's lines, contiguous per block. One arena instead of
     /// a vector per node.
     pub lines: Vec<Line>,
+    /// Every table's column alignments, one table after the other.
+    pub alignments: Vec<Alignment>,
     pub references: HashMap<String, Reference>,
     pub footnote_labels: HashMap<String, String>,
     pub options: Options,
@@ -311,10 +292,10 @@ impl Iterator for Children<'_> {
 /// at `\n`, `\r\n`, or `\r`; a final unterminated line counts, and a
 /// terminator at the very end does not add an empty line.
 pub fn parse(text: &str, options: Options) -> Document {
+    let text = within_limit(text);
     let bytes = text.as_bytes();
     let estimated_lines = bytes.len() / 40 + 1;
     let mut parser = BlockParser::new(text, options, estimated_lines);
-    let mut line_number = 0usize;
     let mut start = 0usize;
     while start < bytes.len() {
         let (end, next) = match find_line_ending(&bytes[start..]) {
@@ -328,12 +309,38 @@ pub fn parse(text: &str, options: Options) -> Document {
             }
             None => (bytes.len(), bytes.len()),
         };
-        line_number += 1;
-        parser.process_line(start, &text[start..end], line_number);
+        parser.process_line(start, &text[start..end]);
         start = next;
     }
     parser.finish()
 }
+
+/// The part of `text` whose offsets fit a `Line`: all of it, in practice.
+fn within_limit(text: &str) -> &str {
+    if text.len() as u64 <= SOURCE_LIMIT {
+        return text;
+    }
+    let mut end = SOURCE_LIMIT as usize;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Bytes a line that starts or interrupts a block can begin with, once
+/// its indentation is skipped: every block marker, a table delimiter
+/// row's `|`, `-`, and `:`, and a digit. A line that begins with any
+/// other byte is paragraph text wherever it lands.
+const STARTS_BLOCK: [bool; 256] = {
+    let mut table = [false; 256];
+    let markers = b">#`~<=-*_[+|:0123456789";
+    let mut index = 0usize;
+    while index < markers.len() {
+        table[markers[index] as usize] = true;
+        index += 1;
+    }
+    table
+};
 
 struct BlockParser<'s> {
     source: &'s str,
@@ -352,8 +359,15 @@ struct BlockParser<'s> {
     first_nonspace_column: usize,
     indent: usize,
     blank: bool,
-    line_number: usize,
+    /// Nodes there were before the current line: a node at or past this
+    /// index was opened by it.
+    nodes_before_line: usize,
     try_open_table_result: usize,
+    /// Reused by every delimiter row and header that is tried.
+    cells: Vec<Cell>,
+    alignments: Vec<Alignment>,
+    /// The alignments of the tables opened so far.
+    table_alignments: Vec<Alignment>,
 }
 
 impl<'s> BlockParser<'s> {
@@ -366,12 +380,11 @@ impl<'s> BlockParser<'s> {
             next_sibling: NONE,
             lines_start: 0,
             lines_len: 0,
-            start_line: 1,
             open: true,
             last_line_blank: false,
             deleted: false,
         };
-        let mut nodes = Vec::with_capacity(line_count / 2 + 8);
+        let mut nodes = Vec::with_capacity(line_count + line_count / 4 + 8);
         nodes.push(root);
         BlockParser {
             source,
@@ -388,8 +401,11 @@ impl<'s> BlockParser<'s> {
             first_nonspace_column: 0,
             indent: 0,
             blank: false,
-            line_number: 0,
+            nodes_before_line: 0,
             try_open_table_result: 0,
+            cells: Vec::new(),
+            alignments: Vec::new(),
+            table_alignments: Vec::new(),
         }
     }
 
@@ -400,6 +416,7 @@ impl<'s> BlockParser<'s> {
         Document {
             nodes: self.nodes,
             lines: self.lines,
+            alignments: self.table_alignments,
             references: self.references,
             footnote_labels: self.footnote_labels,
             options: self.options,
@@ -468,37 +485,8 @@ impl<'s> BlockParser<'s> {
 
     // ----- tree helpers -----
 
-    fn kind(&self, node: usize) -> &Kind {
-        &self.nodes[node].kind
-    }
-
-    fn shape(&self, node: usize) -> Shape {
-        match &self.nodes[node].kind {
-            Kind::Document => Shape::Document,
-            Kind::BlockQuote => Shape::BlockQuote,
-            Kind::List(_) => Shape::List,
-            Kind::Item(data) => Shape::Item {
-                marker_offset: data.marker_offset as usize,
-                padding: data.padding as usize,
-            },
-            Kind::Paragraph => Shape::Paragraph,
-            Kind::Heading { setext, .. } => Shape::Heading { setext: *setext },
-            Kind::ThematicBreak => Shape::ThematicBreak,
-            Kind::IndentedCode => Shape::IndentedCode,
-            Kind::FencedCode {
-                fence_char,
-                fence_length,
-                fence_offset,
-                ..
-            } => Shape::FencedCode {
-                fence_char: *fence_char,
-                fence_length: *fence_length as usize,
-                fence_offset: *fence_offset as usize,
-            },
-            Kind::HtmlBlock { kind } => Shape::HtmlBlock { kind: *kind },
-            Kind::Table(_) => Shape::Table,
-            Kind::FootnoteDefinition { .. } => Shape::FootnoteDefinition,
-        }
+    fn kind(&self, node: usize) -> Kind {
+        self.nodes[node].kind
     }
 
     fn last_open_child(&self, node: usize) -> Option<usize> {
@@ -514,12 +502,12 @@ impl<'s> BlockParser<'s> {
         }
     }
 
-    fn can_contain(&self, parent: usize, child: &Kind) -> bool {
+    fn can_contain(&self, parent: usize, child: Kind) -> bool {
         match self.kind(parent) {
-            Kind::Document | Kind::BlockQuote | Kind::Item(_) | Kind::FootnoteDefinition { .. } => {
-                !matches!(child, Kind::Item(_))
+            Kind::Document | Kind::BlockQuote | Kind::Item { .. } | Kind::FootnoteDefinition => {
+                !matches!(child, Kind::Item { .. })
             }
-            Kind::List(_) => matches!(child, Kind::Item(_)),
+            Kind::List { .. } => matches!(child, Kind::Item { .. }),
             _ => false,
         }
     }
@@ -532,12 +520,12 @@ impl<'s> BlockParser<'s> {
                 | Kind::IndentedCode
                 | Kind::FencedCode { .. }
                 | Kind::HtmlBlock { .. }
-                | Kind::Table(_)
+                | Kind::Table
         )
     }
 
     fn add_child(&mut self, mut parent: usize, kind: Kind) -> usize {
-        while !self.can_contain(parent, &kind) {
+        while !self.can_contain(parent, kind) {
             parent = match self.finalize(parent) {
                 Some(grandparent) => grandparent,
                 None => break,
@@ -548,10 +536,8 @@ impl<'s> BlockParser<'s> {
         let index = self.nodes.len();
         self.nodes.push(Node::TEMPLATE);
         let node = &mut self.nodes[index];
-        // The template's kind owns nothing, so skipping its drop glue is safe.
-        std::mem::forget(std::mem::replace(&mut node.kind, kind));
+        node.kind = kind;
         node.parent = parent as u32;
-        node.start_line = self.line_number as u32;
         let last = self.nodes[parent].last_child;
         if last == NONE {
             self.nodes[parent].first_child = index as u32;
@@ -587,14 +573,7 @@ impl<'s> BlockParser<'s> {
         }
         let end = line_start + line.len();
         let start = start.min(end);
-        self.push_line(
-            node,
-            Line {
-                start,
-                end,
-                leading_spaces,
-            },
-        );
+        self.push_line(node, Line::new(start, end, leading_spaces));
     }
 
     /// Closes `node`, post-processing its content. Returns its parent.
@@ -607,7 +586,7 @@ impl<'s> BlockParser<'s> {
             return parent;
         }
         self.nodes[node].open = false;
-        match &self.nodes[node].kind {
+        match self.nodes[node].kind {
             Kind::Paragraph => {
                 let has_content = self.resolve_reference_definitions(node);
                 if !has_content {
@@ -623,21 +602,16 @@ impl<'s> BlockParser<'s> {
                 }
             }
             Kind::FencedCode { .. } => {
-                let info: Box<str> = match self.node_lines(node).first() {
-                    Some(first) => {
-                        Box::from(&*unescape_and_decode_cow(first.text(self.source).trim()))
-                    }
-                    None => Box::from(""),
-                };
+                // The first line is the rest of the opening fence.
                 if self.nodes[node].lines_len > 0 {
                     self.nodes[node].lines_start += 1;
                     self.nodes[node].lines_len -= 1;
-                }
-                if let Kind::FencedCode { info: slot, .. } = &mut self.nodes[node].kind {
-                    *slot = info;
+                    if let Kind::FencedCode { has_info, .. } = &mut self.nodes[node].kind {
+                        *has_info = true;
+                    }
                 }
             }
-            Kind::List(_) => self.finalize_list(node),
+            Kind::List { .. } => self.finalize_list(node),
             _ => {}
         }
         parent
@@ -668,8 +642,8 @@ impl<'s> BlockParser<'s> {
             }
             item = self.nodes[item_index].next_sibling;
         }
-        if let Kind::List(data) = &mut self.nodes[list].kind {
-            data.tight = tight;
+        if let Kind::List { tight: slot, .. } = &mut self.nodes[list].kind {
+            *slot = tight;
         }
     }
 
@@ -679,7 +653,7 @@ impl<'s> BlockParser<'s> {
                 return true;
             }
             match self.kind(node) {
-                Kind::List(_) | Kind::Item(_) => {
+                Kind::List { .. } | Kind::Item { .. } => {
                     let last = self.nodes[node].last_child;
                     if last == NONE {
                         return false;
@@ -700,7 +674,9 @@ impl<'s> BlockParser<'s> {
                 Some(first) => *first,
                 None => break,
             };
-            if first.leading_spaces > 0 || !self.source[first.start..first.end].starts_with('[') {
+            let opens_label = first.end() > first.start()
+                && self.source.as_bytes().get(first.start()) == Some(&b'[');
+            if first.leading_spaces > 0 || !opens_label {
                 break;
             }
             if !self.has_label_close(node) {
@@ -741,7 +717,7 @@ impl<'s> BlockParser<'s> {
     fn has_label_close(&self, node: usize) -> bool {
         let source = self.source.as_bytes();
         self.node_lines(node).iter().any(|line| {
-            let bytes = &source[line.start..line.end];
+            let bytes = &source[line.start()..line.end()];
             let mut from = 0usize;
             while let Some(relative) = find_byte(&bytes[from..], b']') {
                 let index = from + relative;
@@ -756,9 +732,101 @@ impl<'s> BlockParser<'s> {
 
     // ----- the per-line algorithm -----
 
-    fn process_line(&mut self, line_start: usize, raw_line: &str, line_number: usize) {
-        self.line_number = line_number;
+    /// Lines the general algorithm below would only carry to one place:
+    /// paragraph text that cannot start a block, and an empty line that
+    /// closes a top-level leaf. Returns whether the line was taken.
+    fn process_plain_line(&mut self, line_start: usize, line: &[u8]) -> bool {
+        let tip = self.tip;
+        if let Kind::FencedCode {
+            fence_char,
+            fence_offset: 0,
+            ..
+        } = self.nodes[tip].kind
+        {
+            // A line of a top-level fenced block that cannot close it:
+            // the block takes it whole.
+            let content = line.iter().find(|byte| !is_space_or_tab(**byte));
+            let under_document =
+                self.nodes[tip].parent == 0 && self.nodes[0].last_child == tip as u32;
+            if !under_document || content == Some(&fence_char) {
+                return false;
+            }
+            self.nodes[tip].last_line_blank = false;
+            self.nodes[0].last_line_blank = false;
+            let line = Line::new(line_start, line_start + line.len(), 0);
+            self.push_line(tip, line);
+            return true;
+        }
+        let first = match line.first() {
+            Some(first) => *first,
+            None => {
+                // An empty line under the document: the open leaf (if any)
+                // ends, and both remember the blank line.
+                let closes_leaf = self.nodes[tip].parent == 0
+                    && self.nodes[0].last_child == tip as u32
+                    && matches!(
+                        self.nodes[tip].kind,
+                        Kind::Paragraph | Kind::Heading { .. } | Kind::ThematicBreak | Kind::Table
+                    );
+                if closes_leaf {
+                    self.nodes[tip].last_line_blank = true;
+                    self.finalize(tip);
+                    self.tip = 0;
+                } else if tip == 0 && self.last_open_child(0).is_none() {
+                    let last = self.nodes[0].last_child;
+                    if last != NONE {
+                        self.nodes[last as usize].last_line_blank = true;
+                    }
+                } else {
+                    return false;
+                }
+                self.nodes[0].last_line_blank = true;
+                return true;
+            }
+        };
+        let is_text = !STARTS_BLOCK[first as usize] && !is_space_or_tab(first);
+        if matches!(self.nodes[tip].kind, Kind::Table) {
+            // A row of a top-level table: a line that begins with a pipe
+            // or with text starts no block, so the table takes it.
+            let under_document =
+                self.nodes[tip].parent == 0 && self.nodes[0].last_child == tip as u32;
+            if !under_document || !(is_text || first == b'|') {
+                return false;
+            }
+            self.nodes[tip].last_line_blank = false;
+            self.nodes[0].last_line_blank = false;
+            let row = Line::new(line_start, line_start + line.len(), 0);
+            self.push_line(tip, row);
+            return true;
+        }
+        if !is_text {
+            return false;
+        }
+        if matches!(self.nodes[tip].kind, Kind::Paragraph) {
+            // A continuation line, lazy or not: no container consumes
+            // anything from a line that begins with text, and nothing
+            // above an open paragraph remembers a blank line.
+            let line = Line::new(line_start, line_start + line.len(), 0);
+            self.push_line(tip, line);
+            return true;
+        }
+        if tip == 0 && self.last_open_child(0).is_none() {
+            self.nodes[0].last_line_blank = false;
+            let paragraph = self.add_child(0, Kind::Paragraph);
+            let line = Line::new(line_start, line_start + line.len(), 0);
+            self.push_line(paragraph, line);
+            self.tip = paragraph;
+            return true;
+        }
+        false
+    }
+
+    fn process_line(&mut self, line_start: usize, raw_line: &str) {
         let line = raw_line.as_bytes();
+        if self.process_plain_line(line_start, line) {
+            return;
+        }
+        self.nodes_before_line = self.nodes.len();
         self.offset = 0;
         self.column = 0;
         self.partially_consumed_tab = false;
@@ -772,8 +840,8 @@ impl<'s> BlockParser<'s> {
         while let Some(child) = self.last_open_child(container) {
             container = child;
             self.find_first_nonspace(line);
-            let matched = match self.shape(container) {
-                Shape::BlockQuote => {
+            let matched = match self.kind(container) {
+                Kind::BlockQuote => {
                     if !self.indented() && self.peek(line, self.first_nonspace) == b'>' {
                         let to_marker = self.first_nonspace + 1 - self.offset;
                         self.advance_offset(line, to_marker, false);
@@ -785,10 +853,11 @@ impl<'s> BlockParser<'s> {
                         false
                     }
                 }
-                Shape::Item {
+                Kind::Item {
                     marker_offset,
                     padding,
                 } => {
+                    let content_indent = usize::from(marker_offset) + usize::from(padding);
                     if self.blank {
                         let has_children = self.nodes[container].first_child != NONE;
                         if has_children {
@@ -798,14 +867,14 @@ impl<'s> BlockParser<'s> {
                         } else {
                             false
                         }
-                    } else if self.indent >= marker_offset + padding {
-                        self.advance_offset(line, marker_offset + padding, true);
+                    } else if self.indent >= content_indent {
+                        self.advance_offset(line, content_indent, true);
                         true
                     } else {
                         false
                     }
                 }
-                Shape::FootnoteDefinition => {
+                Kind::FootnoteDefinition => {
                     if self.blank {
                         let to_end = self.first_nonspace - self.offset;
                         self.advance_offset(line, to_end, false);
@@ -817,7 +886,7 @@ impl<'s> BlockParser<'s> {
                         false
                     }
                 }
-                Shape::IndentedCode => {
+                Kind::IndentedCode => {
                     if self.indent >= CODE_INDENT {
                         self.advance_offset(line, CODE_INDENT, true);
                         true
@@ -829,21 +898,19 @@ impl<'s> BlockParser<'s> {
                         false
                     }
                 }
-                Shape::FencedCode {
+                Kind::FencedCode {
                     fence_char,
                     fence_length,
                     fence_offset,
+                    ..
                 } => {
                     let closes = !self.indented()
                         && self.peek(line, self.first_nonspace) == fence_char
                         && scan_closing_fence(line, self.first_nonspace, fence_char)
-                            >= fence_length;
+                            >= usize::from(fence_length);
                     if closes {
                         let to_end = line.len().saturating_sub(self.offset);
                         self.advance_offset(line, to_end, false);
-                        if let Kind::FencedCode { closed, .. } = &mut self.nodes[container].kind {
-                            *closed = true;
-                        }
                         let parent = self.finalize(container);
                         self.tip = parent.unwrap_or(0);
                         line_consumed = true;
@@ -857,11 +924,11 @@ impl<'s> BlockParser<'s> {
                         true
                     }
                 }
-                Shape::HtmlBlock { kind } => !(self.blank && (kind == 6 || kind == 7)),
-                Shape::Paragraph => !self.blank,
-                Shape::Table => !self.blank,
-                Shape::Heading { .. } | Shape::ThematicBreak => false,
-                Shape::Document | Shape::List => true,
+                Kind::HtmlBlock { kind } => !(self.blank && (kind == 6 || kind == 7)),
+                Kind::Paragraph => !self.blank,
+                Kind::Table => !self.blank,
+                Kind::Heading { .. } | Kind::ThematicBreak => false,
+                Kind::Document | Kind::List { .. } => true,
             };
             if line_consumed {
                 return;
@@ -878,11 +945,11 @@ impl<'s> BlockParser<'s> {
         let last_matched_container = container;
 
         // 2. Try new block starts.
-        let maybe_lazy = matches!(self.shape(self.tip), Shape::Paragraph);
+        let maybe_lazy = matches!(self.kind(self.tip), Kind::Paragraph);
         loop {
             let is_code_or_html = matches!(
-                self.shape(container),
-                Shape::IndentedCode | Shape::FencedCode { .. } | Shape::HtmlBlock { .. }
+                self.kind(container),
+                Kind::IndentedCode | Kind::FencedCode { .. } | Kind::HtmlBlock { .. }
             );
             if is_code_or_html || nesting >= crate::limits::NESTING {
                 break;
@@ -891,7 +958,11 @@ impl<'s> BlockParser<'s> {
             self.find_first_nonspace(line);
             let indented = self.indented();
             let first = self.peek(line, self.first_nonspace);
-            let in_paragraph = matches!(self.shape(container), Shape::Paragraph);
+            if !indented && !STARTS_BLOCK[first as usize] {
+                // Text (or the end of the line): no block starts here.
+                break;
+            }
+            let in_paragraph = matches!(self.kind(container), Kind::Paragraph);
 
             if !indented && first == b'>' {
                 let to_marker = self.first_nonspace + 1 - self.offset;
@@ -902,9 +973,8 @@ impl<'s> BlockParser<'s> {
                 container = self.add_child(container, Kind::BlockQuote);
             } else if !indented
                 && first == b'#'
-                && scan_atx_heading(line, self.first_nonspace).is_some()
+                && let Some(level) = scan_atx_heading(line, self.first_nonspace)
             {
-                let level = scan_atx_heading(line, self.first_nonspace).unwrap_or(1);
                 let to_content = self.first_nonspace + level as usize - self.offset;
                 self.advance_offset(line, to_content, false);
                 container = self.add_child(
@@ -916,17 +986,15 @@ impl<'s> BlockParser<'s> {
                 );
             } else if !indented
                 && (first == b'`' || first == b'~')
-                && scan_opening_fence(line, self.first_nonspace).is_some()
+                && let Some((fence_char, fence_length)) =
+                    scan_opening_fence(line, self.first_nonspace)
             {
-                let (fence_char, fence_length) =
-                    scan_opening_fence(line, self.first_nonspace).unwrap_or((b'`', 3));
                 let fence_offset = self.first_nonspace - self.offset;
                 let kind = Kind::FencedCode {
                     fence_char,
                     fence_length: fence_length.min(u16::MAX as usize) as u16,
                     fence_offset: fence_offset as u8,
-                    closed: false,
-                    info: Box::from(""),
+                    has_info: false,
                 };
                 container = self.add_child(container, kind);
                 self.advance_offset(
@@ -936,18 +1004,16 @@ impl<'s> BlockParser<'s> {
                 );
             } else if !indented
                 && first == b'<'
-                && scan_html_block_start(&line[self.first_nonspace..], in_paragraph).is_some()
+                && let Some(kind) =
+                    scan_html_block_start(&line[self.first_nonspace..], in_paragraph)
             {
-                let kind =
-                    scan_html_block_start(&line[self.first_nonspace..], in_paragraph).unwrap_or(7);
                 container = self.add_child(container, Kind::HtmlBlock { kind });
             } else if !indented
                 && in_paragraph
                 && (first == b'=' || first == b'-')
-                && scan_setext_underline(line, self.first_nonspace).is_some()
+                && let Some(level) = scan_setext_underline(line, self.first_nonspace)
                 && self.resolve_reference_definitions(container)
             {
-                let level = scan_setext_underline(line, self.first_nonspace).unwrap_or(1);
                 self.nodes[container].kind = Kind::Heading {
                     level,
                     setext: true,
@@ -957,7 +1023,8 @@ impl<'s> BlockParser<'s> {
             } else if !indented
                 && in_paragraph
                 && self.options.tables
-                && self.try_open_table(container, line).is_some()
+                && matches!(first, b'|' | b'-' | b':')
+                && self.try_open_table(container, raw_line).is_some()
             {
                 container = self.try_open_table_result;
                 let to_end = line.len().saturating_sub(self.offset);
@@ -972,29 +1039,27 @@ impl<'s> BlockParser<'s> {
             } else if !indented
                 && self.options.footnotes
                 && first == b'['
-                && scan_footnote_definition(line, self.first_nonspace).is_some()
+                && let Some((label_end, consumed)) =
+                    scan_footnote_definition(line, self.first_nonspace)
             {
-                let (label, consumed) =
-                    scan_footnote_definition(line, self.first_nonspace).unwrap_or_default();
+                let label_start = self.first_nonspace + 2;
                 let to_content = self.first_nonspace + consumed - self.offset;
                 self.advance_offset(line, to_content, false);
                 while is_space_or_tab(self.peek(line, self.offset)) {
                     self.advance_offset(line, 1, true);
                 }
-                let key = normalize_label(&label);
-                self.footnote_labels.entry(key).or_insert(label.clone());
-                container = self.add_child(
-                    container,
-                    Kind::FootnoteDefinition {
-                        label: label.into_boxed_str(),
-                    },
-                );
+                let label = &raw_line[label_start..label_end];
+                let key = normalize_label(label);
+                self.footnote_labels
+                    .entry(key)
+                    .or_insert_with(|| label.to_string());
+                container = self.add_child(container, Kind::FootnoteDefinition);
+                let label_line = Line::new(line_start + label_start, line_start + label_end, 0);
+                self.push_line(container, label_line);
             } else if self.indent < CODE_INDENT
-                && parse_list_marker(line, self.first_nonspace, in_paragraph).is_some()
-            {
-                let (ordered, start, marker, marker_width) =
+                && let Some((ordered, start, marker, marker_width)) =
                     parse_list_marker(line, self.first_nonspace, in_paragraph)
-                        .unwrap_or((false, 0, b'-', 1));
+            {
                 let to_marker = self.first_nonspace - self.offset;
                 self.advance_offset(line, to_marker, false);
                 self.advance_offset(line, marker_width, false);
@@ -1021,24 +1086,30 @@ impl<'s> BlockParser<'s> {
                 };
                 let marker_offset = self.indent;
                 let same_list = match self.kind(container) {
-                    Kind::List(data) => data.ordered == ordered && data.marker == marker,
+                    Kind::List {
+                        ordered: list_ordered,
+                        marker: list_marker,
+                        ..
+                    } => list_ordered == ordered && list_marker == marker,
                     _ => false,
                 };
                 if !same_list {
-                    let data = ListData {
+                    let list = Kind::List {
                         ordered,
                         start,
                         marker,
                         tight: true,
                     };
-                    container = self.add_child(container, Kind::List(data));
+                    container = self.add_child(container, list);
                 }
+                // The marker sits under the code indent and is at most
+                // ten bytes with up to four spaces: both fit.
                 container = self.add_child(
                     container,
-                    Kind::Item(ItemData {
-                        marker_offset: marker_offset as u32,
-                        padding: padding as u32,
-                    }),
+                    Kind::Item {
+                        marker_offset: marker_offset as u16,
+                        padding: padding as u16,
+                    },
                 );
             } else if indented && !maybe_lazy && !self.blank {
                 self.advance_offset(line, CODE_INDENT, true);
@@ -1059,17 +1130,14 @@ impl<'s> BlockParser<'s> {
                 self.nodes[last as usize].last_line_blank = true;
             }
         }
-        let shape = self.shape(container);
+        let kind = self.kind(container);
         let never_blank = matches!(
-            shape,
-            Shape::BlockQuote
-                | Shape::Heading { .. }
-                | Shape::ThematicBreak
-                | Shape::FencedCode { .. }
+            kind,
+            Kind::BlockQuote | Kind::Heading { .. } | Kind::ThematicBreak | Kind::FencedCode { .. }
         );
-        let is_empty_new_item = matches!(shape, Shape::Item { .. })
+        let is_empty_new_item = matches!(kind, Kind::Item { .. })
             && self.nodes[container].first_child == NONE
-            && self.nodes[container].start_line as usize == self.line_number;
+            && container >= self.nodes_before_line;
         let last_line_blank = self.blank && !never_blank && !is_empty_new_item;
         self.nodes[container].last_line_blank = last_line_blank;
         let mut ancestor = self.nodes[container].parent;
@@ -1079,7 +1147,7 @@ impl<'s> BlockParser<'s> {
             ancestor = self.nodes[node].parent;
         }
 
-        let tip_is_paragraph = matches!(self.shape(self.tip), Shape::Paragraph);
+        let tip_is_paragraph = matches!(self.kind(self.tip), Kind::Paragraph);
         let is_lazy = self.tip != last_matched_container
             && container == last_matched_container
             && !self.blank
@@ -1097,11 +1165,11 @@ impl<'s> BlockParser<'s> {
             }
         }
 
-        match self.shape(container) {
-            Shape::IndentedCode | Shape::FencedCode { .. } => {
+        match kind {
+            Kind::IndentedCode | Kind::FencedCode { .. } => {
                 self.add_line(container, line_start, line)
             }
-            Shape::HtmlBlock { kind } => {
+            Kind::HtmlBlock { kind } => {
                 self.add_line(container, line_start, line);
                 if scan_html_block_end(kind, &line[self.first_nonspace.min(line.len())..]) {
                     let parent = self.finalize(container);
@@ -1109,18 +1177,15 @@ impl<'s> BlockParser<'s> {
                     return;
                 }
             }
-            Shape::Table => {
+            Kind::Table => {
                 if !self.blank {
-                    let cell_start = self.first_nonspace.min(line.len());
-                    let rest = &raw_line[cell_start..];
-                    if let Kind::Table(data) = &mut self.nodes[container].kind {
-                        split_table_row_into(rest, Some(line_start + cell_start), &mut data.cells);
-                        data.row_ends.push(data.cells.len() as u32);
-                    }
+                    let row_start = line_start + self.first_nonspace.min(line.len());
+                    let row = Line::new(row_start, line_start + line.len(), 0);
+                    self.push_line(container, row);
                 }
             }
             _ if self.blank => {}
-            Shape::Heading { setext: false } => {
+            Kind::Heading { setext: false, .. } => {
                 let to_content = self.first_nonspace - self.offset;
                 self.advance_offset(line, to_content, false);
                 let rest = &raw_line[self.offset.min(line.len())..];
@@ -1133,16 +1198,9 @@ impl<'s> BlockParser<'s> {
                 let skipped = content.as_ptr() as usize - rest.as_ptr() as usize;
                 let start = line_start + self.offset + skipped;
                 let end = start + content.len();
-                self.push_line(
-                    container,
-                    Line {
-                        start,
-                        end,
-                        leading_spaces: 0,
-                    },
-                );
+                self.push_line(container, Line::new(start, end, 0));
             }
-            Shape::Paragraph | Shape::Heading { .. } => {
+            Kind::Paragraph | Kind::Heading { .. } => {
                 let to_content = self.first_nonspace - self.offset;
                 self.advance_offset(line, to_content, false);
                 self.add_line(container, line_start, line);
@@ -1163,24 +1221,30 @@ impl<'s> BlockParser<'s> {
     }
 
     /// GFM table: the current line is a delimiter row and the paragraph's
-    /// last line has the same number of cells.
-    fn try_open_table(&mut self, paragraph: usize, line: &[u8]) -> Option<usize> {
-        let rest = std::str::from_utf8(&line[self.first_nonspace.min(line.len())..]).ok()?;
-        let alignments = parse_delimiter_row(rest)?;
+    /// last line has the same number of cells. The table takes that line
+    /// as its first, then its columns' alignments.
+    fn try_open_table(&mut self, paragraph: usize, raw_line: &str) -> Option<usize> {
+        let row_start = self.first_nonspace.min(raw_line.len());
+        let rest = &raw_line[row_start..];
+        parse_delimiter_row(rest, &mut self.cells, &mut self.alignments)?;
         let header_line = *self.node_lines(paragraph).last()?;
-        let header_base = if header_line.leading_spaces == 0 {
-            Some(header_line.start)
-        } else {
-            None
-        };
-        let header = split_table_row(&header_line.text(self.source), header_base);
-        if header.len() != alignments.len() {
+        let header = &self.source[header_line.start()..header_line.end()];
+        self.cells.clear();
+        split_table_row_into(header, header_line.start(), &mut self.cells);
+        if self.cells.len() != self.alignments.len() {
             return None;
         }
         let parent = match self.nodes[paragraph].parent {
             NONE => 0,
             parent => parent as usize,
         };
+        // The header is the last line in the arena: the paragraph gives
+        // it up and the table starts there.
+        let header_index = self.lines.len() - 1;
+        let paragraph_end = self.nodes[paragraph].lines_start + self.nodes[paragraph].lines_len;
+        if paragraph_end as usize != self.lines.len() {
+            return None;
+        }
         if self.nodes[paragraph].lines_len > 1 {
             self.nodes[paragraph].lines_len -= 1;
             self.finalize(paragraph);
@@ -1188,13 +1252,14 @@ impl<'s> BlockParser<'s> {
             self.nodes[paragraph].open = false;
             self.nodes[paragraph].deleted = true;
         }
-        let header_end = header.len() as u32;
-        let table = Kind::Table(Box::new(TableData {
-            alignments,
-            cells: header,
-            row_ends: vec![header_end],
-        }));
-        let index = self.add_child(parent, table);
+        self.lines[header_index] = Line::new(header_line.start(), header_line.end(), 0);
+        let index = self.add_child(parent, Kind::Table);
+        self.nodes[index].lines_start = header_index as u32;
+        self.nodes[index].lines_len = 1;
+        let alignments_start = self.table_alignments.len();
+        self.table_alignments.extend_from_slice(&self.alignments);
+        let columns = Line::new(alignments_start, self.table_alignments.len(), 0);
+        self.push_line(index, columns);
         self.try_open_table_result = index;
         Some(index)
     }
@@ -1297,8 +1362,9 @@ fn scan_thematic_break(line: &[u8], at: usize) -> bool {
     count >= 3
 }
 
-/// `[^label]:` at `at`. Returns the label and the bytes consumed.
-fn scan_footnote_definition(line: &[u8], at: usize) -> Option<(String, usize)> {
+/// `[^label]:` at `at`. Returns where the label ends in `line` and the
+/// bytes consumed; the label starts two bytes past `at`.
+fn scan_footnote_definition(line: &[u8], at: usize) -> Option<(usize, usize)> {
     if line.get(at) != Some(&b'[') || line.get(at + 1) != Some(&b'^') {
         return None;
     }
@@ -1318,8 +1384,7 @@ fn scan_footnote_definition(line: &[u8], at: usize) -> Option<(String, usize)> {
     if index == at + 2 {
         return None;
     }
-    let label = std::str::from_utf8(&line[at + 2..index]).ok()?.to_string();
-    Some((label, index + 2 - at))
+    Some((index, index + 2 - at))
 }
 
 /// Returns `(ordered, start, marker, marker width)` for a list marker at
@@ -1329,22 +1394,22 @@ fn parse_list_marker(
     line: &[u8],
     at: usize,
     interrupts_paragraph: bool,
-) -> Option<(bool, u64, u8, usize)> {
+) -> Option<(bool, u32, u8, usize)> {
     let first = *line.get(at)?;
     let (ordered, start, marker, width) = if first == b'*' || first == b'+' || first == b'-' {
-        (false, 0u64, first, 1usize)
+        (false, 0u32, first, 1usize)
     } else if first.is_ascii_digit() {
         let mut digits = 0usize;
-        let mut value: u64 = 0;
+        let mut value: u32 = 0;
         while let Some(byte) = line.get(at + digits) {
             if !byte.is_ascii_digit() {
                 break;
             }
-            value = value * 10 + u64::from(byte - b'0');
             digits += 1;
             if digits > 9 {
                 return None;
             }
+            value = value * 10 + u32::from(byte - b'0');
         }
         let delimiter = *line.get(at + digits)?;
         if delimiter != b'.' && delimiter != b')' {
@@ -1375,33 +1440,49 @@ fn parse_list_marker(
 }
 
 /// GFM delimiter row: cells of `-`+ with optional leading/trailing `:`.
-fn parse_delimiter_row(line: &str) -> Option<Vec<Alignment>> {
+/// Fills `alignments`, one for each column; `cells` is working space.
+pub fn parse_delimiter_row(
+    line: &str,
+    cells: &mut Vec<Cell>,
+    alignments: &mut Vec<Alignment>,
+) -> Option<()> {
     // Cheap rejection before splitting: only pipes, dashes, colons, and
     // whitespace may appear, and at least one dash must.
-    let only_delimiter_bytes = line
-        .bytes()
-        .all(|byte| matches!(byte, b'|' | b'-' | b':' | b' ' | b'\t'));
-    if !only_delimiter_bytes || !line.contains('-') {
+    let bytes = line.as_bytes();
+    let mut has_dash = false;
+    for byte in bytes {
+        match byte {
+            b'-' => has_dash = true,
+            b'|' | b':' | b' ' | b'\t' => {}
+            _ => return None,
+        }
+    }
+    if !has_dash {
         return None;
     }
-    let cells = split_table_row(line, Some(0));
-    if cells.is_empty() {
-        return None;
-    }
-    let trimmed = line.trim();
-    if !trimmed.contains('-') {
-        return None;
-    }
-    let mut alignments = Vec::with_capacity(cells.len());
-    for cell in &cells {
-        let cell_text = cell.text(line);
-        let cell = cell_text.trim();
-        let left = cell.starts_with(':');
-        let right = cell.ends_with(':') && cell.len() > 1;
-        let dashes = cell.trim_start_matches(':').trim_end_matches(':');
-        if dashes.is_empty() || !dashes.bytes().all(|byte| byte == b'-') {
+    cells.clear();
+    alignments.clear();
+    split_table_row_into(line, 0, cells);
+    for cell in cells.iter() {
+        // A row of delimiter bytes has no escapes: every cell is a range.
+        let cell = match cell {
+            Cell::Range(start, end) => &bytes[*start..*end],
+            Cell::Owned(_) => return None,
+        };
+        let mut dashes_start = 0usize;
+        while cell.get(dashes_start) == Some(&b':') {
+            dashes_start += 1;
+        }
+        let mut dashes_end = cell.len();
+        while dashes_end > dashes_start && cell[dashes_end - 1] == b':' {
+            dashes_end -= 1;
+        }
+        let dashes = &cell[dashes_start..dashes_end];
+        if dashes.is_empty() || !dashes.iter().all(|byte| *byte == b'-') {
             return None;
         }
+        let left = dashes_start > 0;
+        let right = dashes_end < cell.len();
         let alignment = match (left, right) {
             (true, true) => Alignment::Center,
             (true, false) => Alignment::Left,
@@ -1411,91 +1492,272 @@ fn parse_delimiter_row(line: &str) -> Option<Vec<Alignment>> {
         alignments.push(alignment);
     }
     // A single-cell row must be delimited by pipes to count as a table.
-    if cells.len() == 1 && !trimmed.starts_with('|') && !trimmed.ends_with('|') {
-        return None;
+    if cells.len() == 1 {
+        let first = bytes.iter().find(|byte| !is_space_or_tab(**byte));
+        let last = bytes.iter().rfind(|byte| !is_space_or_tab(**byte));
+        if first != Some(&b'|') && last != Some(&b'|') {
+            return None;
+        }
     }
-    Some(alignments)
+    Some(())
 }
 
-/// Splits a table row into trimmed cells. Leading and trailing pipes are
-/// optional; `\|` yields a literal pipe. Pipes inside code spans still split
-/// (GFM requires escaping them). With `base`, plain cells are ranges of the
-/// source starting there; without it, every cell is owned.
-pub fn split_table_row(line: &str, base: Option<usize>) -> Vec<Cell> {
-    let mut cells: Vec<Cell> = Vec::new();
-    split_table_row_into(line, base, &mut cells);
-    cells
-}
-
-/// `split_table_row` appending to `cells`, so a table's rows share one
-/// vector instead of one allocation each.
-pub fn split_table_row_into(line: &str, base: Option<usize>, cells: &mut Vec<Cell>) {
+/// Splits a table row into trimmed cells, appended to `cells` so rows
+/// share one vector. Leading and trailing pipes are optional; `\|` yields
+/// a literal pipe. Pipes inside code spans still split (GFM requires
+/// escaping them). Plain cells are ranges of the source, where the row
+/// starts at `base`.
+pub fn split_table_row_into(line: &str, base: usize, cells: &mut Vec<Cell>) {
     let bytes = line.as_bytes();
     let mut index = 0usize;
     // Skip leading whitespace and one leading pipe.
-    while index < bytes.len() && (bytes[index] == b' ' || bytes[index] == b'\t') {
+    while index < bytes.len() && is_space_or_tab(bytes[index]) {
         index += 1;
     }
     if index < bytes.len() && bytes[index] == b'|' {
         index += 1;
     }
     let mut end = bytes.len();
-    while end > index && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t') {
+    while end > index && is_space_or_tab(bytes[end - 1]) {
         end -= 1;
     }
+    let row = &bytes[..end];
     let mut cell_start = index;
-    let mut escaped = false;
     let mut needs_unescape = false;
-    let mut ended_with_pipe = false;
+    // The byte after a backslash never splits: bytes before this index
+    // have been dealt with.
+    let mut unescaped_from = index;
     let mut cursor = index;
-    let push_cell = |cells: &mut Vec<Cell>, start: usize, stop: usize, needs_unescape: bool| {
-        let mut trimmed_start = start;
-        let mut trimmed_end = stop;
-        while trimmed_start < trimmed_end
-            && (bytes[trimmed_start] == b' ' || bytes[trimmed_start] == b'\t')
-        {
-            trimmed_start += 1;
-        }
-        while trimmed_end > trimmed_start
-            && (bytes[trimmed_end - 1] == b' ' || bytes[trimmed_end - 1] == b'\t')
-        {
-            trimmed_end -= 1;
-        }
-        let cell = match (needs_unescape, base) {
-            (false, Some(base)) => Cell::Range(base + trimmed_start, base + trimmed_end),
-            (false, None) => Cell::Owned(line[trimmed_start..trimmed_end].to_string()),
-            (true, _) => Cell::Owned(line[trimmed_start..trimmed_end].replace("\\|", "|")),
+    // Eight bytes at a step: a row is mostly cell text.
+    for chunk in row[index..].chunks_exact(8) {
+        let word = match <[u8; 8]>::try_from(chunk) {
+            Ok(loaded) => u64::from_le_bytes(loaded),
+            Err(_) => break,
         };
-        cells.push(cell);
-    };
-    while cursor < end {
-        let byte = bytes[cursor];
-        ended_with_pipe = false;
-        if escaped {
-            if byte == b'|' {
-                needs_unescape = true;
+        let mut stops = bytes_equal_to(word, b'|') | bytes_equal_to(word, b'\\');
+        while stops != 0 {
+            let at = cursor + stops.trailing_zeros() as usize / 8;
+            stops &= stops - 1;
+            if at < unescaped_from {
+                continue;
             }
-            escaped = false;
-            cursor += 1;
-            continue;
+            if row[at] == b'|' {
+                push_cell(line, base, cell_start, at, needs_unescape, cells);
+                needs_unescape = false;
+                cell_start = at + 1;
+            } else {
+                needs_unescape |= row.get(at + 1) == Some(&b'|');
+                unescaped_from = at + 2;
+            }
         }
-        if byte == b'\\' {
-            escaped = true;
-            cursor += 1;
-            continue;
-        }
+        cursor += 8;
+    }
+    cursor = cursor.max(unescaped_from);
+    while cursor < row.len() {
+        let byte = row[cursor];
         if byte == b'|' {
-            push_cell(cells, cell_start, cursor, needs_unescape);
+            push_cell(line, base, cell_start, cursor, needs_unescape, cells);
             needs_unescape = false;
             cursor += 1;
             cell_start = cursor;
-            ended_with_pipe = true;
-            continue;
+        } else if byte == b'\\' {
+            needs_unescape |= row.get(cursor + 1) == Some(&b'|');
+            cursor += 2;
+        } else {
+            cursor += 1;
         }
-        cursor += 1;
     }
-    let trailing_is_blank = line[cell_start..end].trim_matches([' ', '\t']).is_empty();
-    if !(ended_with_pipe && trailing_is_blank) {
-        push_cell(cells, cell_start, end, needs_unescape);
+    // A row that ends with a pipe has no cell after it.
+    let ended_with_pipe = cell_start == end && cell_start > index;
+    if !ended_with_pipe {
+        push_cell(line, base, cell_start, end, needs_unescape, cells);
+    }
+}
+
+/// The high bit of every byte of `word` that equals `byte`, and of no
+/// other: exact for every byte, not only the lowest.
+fn bytes_equal_to(word: u64, byte: u8) -> u64 {
+    const LOW_SEVEN: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    let differing = word ^ (0x0101_0101_0101_0101 * u64::from(byte));
+    !(((differing & LOW_SEVEN) + LOW_SEVEN) | differing | LOW_SEVEN)
+}
+
+/// One cell of a row: `line[start..stop]` without the spaces and tabs
+/// around it.
+fn push_cell(
+    line: &str,
+    base: usize,
+    start: usize,
+    stop: usize,
+    needs_unescape: bool,
+    cells: &mut Vec<Cell>,
+) {
+    let bytes = line.as_bytes();
+    let mut trimmed_start = start;
+    let mut trimmed_end = stop;
+    while trimmed_start < trimmed_end && is_space_or_tab(bytes[trimmed_start]) {
+        trimmed_start += 1;
+    }
+    while trimmed_end > trimmed_start && is_space_or_tab(bytes[trimmed_end - 1]) {
+        trimmed_end -= 1;
+    }
+    let cell = if needs_unescape {
+        Cell::Owned(line[trimmed_start..trimmed_end].replace("\\|", "|"))
+    } else {
+        Cell::Range(base + trimmed_start, base + trimmed_end)
+    };
+    cells.push(cell);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nodes_and_lines_stay_small() {
+        assert_eq!(std::mem::size_of::<Kind>(), 8);
+        assert_eq!(std::mem::size_of::<Node>(), 36);
+        assert_eq!(std::mem::size_of::<Line>(), 12);
+    }
+
+    #[test]
+    fn a_line_keeps_its_offsets() {
+        let line = Line::new(7, 4_000_000_000, 3);
+        assert_eq!(
+            (line.start(), line.end(), line.leading_spaces),
+            (7, 4_000_000_000, 3)
+        );
+        assert_eq!(line.len(), 4_000_000_000 - 7 + 3);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_line_keeps_offsets_past_four_gibibytes() {
+        let start = (5usize << 32) | 7;
+        let end = (0xFFusize << 32) | 0xFFFF_FFFF;
+        let line = Line::new(start, end, 0);
+        assert_eq!((line.start(), line.end()), (start, end));
+        assert_eq!(end as u64, SOURCE_LIMIT);
+    }
+
+    /// The row splitter one byte at a time, as it was first written.
+    fn split_by_bytes(line: &str) -> Vec<String> {
+        let bytes = line.as_bytes();
+        let blank = |byte: u8| byte == b' ' || byte == b'\t';
+        let mut index = 0usize;
+        while index < bytes.len() && blank(bytes[index]) {
+            index += 1;
+        }
+        if index < bytes.len() && bytes[index] == b'|' {
+            index += 1;
+        }
+        let mut end = bytes.len();
+        while end > index && blank(bytes[end - 1]) {
+            end -= 1;
+        }
+        let mut cells = Vec::new();
+        let cell = |from: usize, to: usize, unescape: bool| {
+            let text = line[from..to].trim_matches([' ', '\t']);
+            if unescape {
+                text.replace("\\|", "|")
+            } else {
+                text.to_string()
+            }
+        };
+        let mut cell_start = index;
+        let mut escaped = false;
+        let mut needs_unescape = false;
+        let mut ended_with_pipe = false;
+        for (cursor, byte) in bytes.iter().copied().enumerate().take(end).skip(index) {
+            ended_with_pipe = false;
+            if escaped {
+                needs_unescape |= byte == b'|';
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'|' {
+                cells.push(cell(cell_start, cursor, needs_unescape));
+                needs_unescape = false;
+                cell_start = cursor + 1;
+                ended_with_pipe = true;
+            }
+        }
+        if !ended_with_pipe {
+            cells.push(cell(cell_start, end, needs_unescape));
+        }
+        cells
+    }
+
+    #[test]
+    fn rows_split_a_word_at_a_time_as_they_do_a_byte_at_a_time() {
+        let pieces = ["a", "bc", "|", "\\", " ", "\t", "é", "\\|", "||", "xyz12"];
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut cells = Vec::new();
+        for _ in 0..20_000 {
+            let mut line = String::new();
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let count = (state >> 33) % 24;
+            for _ in 0..count {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                line.push_str(pieces[((state >> 33) % pieces.len() as u64) as usize]);
+            }
+            cells.clear();
+            split_table_row_into(&line, 0, &mut cells);
+            let split: Vec<String> = cells
+                .iter()
+                .cloned()
+                .map(|cell| cell.text(&line).into_owned())
+                .collect();
+            assert_eq!(split, split_by_bytes(&line), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn delimiter_rows_give_alignments() {
+        let mut cells = Vec::new();
+        let mut alignments = Vec::new();
+        let mut parse = |line: &str| {
+            parse_delimiter_row(line, &mut cells, &mut alignments).map(|()| alignments.clone())
+        };
+        assert_eq!(
+            parse("|:--|:-:|--:|---|"),
+            Some(vec![
+                Alignment::Left,
+                Alignment::Center,
+                Alignment::Right,
+                Alignment::None
+            ])
+        );
+        assert_eq!(
+            parse(" - | ::--:: "),
+            Some(vec![Alignment::None, Alignment::Center])
+        );
+        assert_eq!(parse("|-"), Some(vec![Alignment::None]));
+        assert_eq!(parse("-"), None);
+        assert_eq!(parse("| - - |"), None);
+        assert_eq!(parse("|:|"), None);
+        assert_eq!(parse("||"), None);
+        assert_eq!(parse("| a |"), None);
+    }
+
+    #[test]
+    fn a_table_keeps_its_rows_as_lines() {
+        let text = "| a | b |\n|:-|-:|\n| 1 | 2 |\nlast | row\n\nafter\n";
+        let document = parse(text, Options::default());
+        let table = document
+            .nodes
+            .iter()
+            .position(|node| node.kind == Kind::Table)
+            .unwrap();
+        let lines = document.lines_of(table);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(&text[lines[0].start()..lines[0].end()], "| a | b |");
+        let columns = &document.alignments[lines[1].start()..lines[1].end()];
+        assert_eq!(columns, [Alignment::Left, Alignment::Right]);
+        assert_eq!(&text[lines[3].start()..lines[3].end()], "last | row");
     }
 }

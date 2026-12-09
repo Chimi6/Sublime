@@ -3,6 +3,8 @@
 //! as `text (url)`, tables as aligned columns, footnotes numbered and
 //! listed at the end.
 
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io;
 
 use crate::io::markdown::{Event, EventSink, Tag, TagEnd};
@@ -19,10 +21,36 @@ pub fn push_text<'a, I: Iterator<Item = Event<'a>>>(out: &mut String, events: I)
     *out = writer.out;
 }
 
+/// A list item's marker: `- `, or a number as `12. `.
+#[derive(Clone, Copy)]
+enum Marker {
+    Bullet,
+    Number(u64),
+}
+
+impl Marker {
+    /// The marker's length as written.
+    fn width(self) -> usize {
+        match self {
+            Marker::Bullet => 2,
+            Marker::Number(number) => {
+                let mut digits = 1usize;
+                let mut rest = number / 10;
+                while rest > 0 {
+                    digits += 1;
+                    rest /= 10;
+                }
+                digits + 2
+            }
+        }
+    }
+}
+
 struct Container {
-    indent: String,
-    /// Written instead of `indent` on the first line inside, then cleared.
-    marker: Option<String>,
+    /// Spaces at the start of every line inside.
+    indent: usize,
+    /// Written instead of the indent on the first line inside, then cleared.
+    marker: Option<Marker>,
     has_block: bool,
     /// Blocks inside are separated by a blank line.
     loose: bool,
@@ -31,14 +59,26 @@ struct Container {
     is_list: bool,
 }
 
+/// The table being read: its cells are held until it ends, since a
+/// column is as wide as its widest cell. The vectors and the two buffers
+/// are kept from one table to the next.
+#[derive(Default)]
 struct Table {
-    rows: Vec<Vec<String>>,
+    open: bool,
+    /// Every finished cell's text, one after the other.
+    text: String,
+    /// Where each cell ends in `text`, and its width in characters.
+    cells: Vec<(usize, usize)>,
+    /// How many cells came before each row.
+    rows: Vec<usize>,
+    widths: Vec<usize>,
     /// Text written before the table started, put back when it ends.
     outer: String,
+    /// The buffer cells are written in, kept while no table is open.
+    cell: String,
 }
 
 struct Footnote {
-    label: String,
     number: usize,
     body: Option<String>,
 }
@@ -49,13 +89,18 @@ pub struct TextWriter<'o> {
     error: Option<io::Error>,
     containers: Vec<Container>,
     at_line_start: bool,
-    /// Byte offset in `out` where each open link's text starts, with its
-    /// destination, innermost last.
-    links: Vec<(usize, String)>,
+    /// Byte offset in `out` where each open link's text starts, and in
+    /// `destinations` where its destination does, innermost last.
+    links: Vec<(usize, usize)>,
+    destinations: String,
     image_depth: usize,
-    table: Option<Table>,
+    table: Table,
     in_html_block: bool,
     footnotes: Vec<Footnote>,
+    /// Where each label is in `footnotes`.
+    footnote_indexes: HashMap<String, usize>,
+    /// Footnotes numbered so far.
+    numbered: usize,
     /// While rendering a footnote definition: its label and the main
     /// output swapped out so the body lands in its own buffer.
     capture: Option<(String, String)>,
@@ -73,7 +118,7 @@ impl<'o> TextWriter<'o> {
             sink,
             error: None,
             containers: vec![Container {
-                indent: String::new(),
+                indent: 0,
                 marker: None,
                 has_block: false,
                 loose: true,
@@ -82,10 +127,13 @@ impl<'o> TextWriter<'o> {
             }],
             at_line_start: true,
             links: Vec::new(),
+            destinations: String::new(),
             image_depth: 0,
-            table: None,
+            table: Table::default(),
             in_html_block: false,
             footnotes: Vec::new(),
+            footnote_indexes: HashMap::new(),
+            numbered: 0,
             capture: None,
         }
     }
@@ -115,7 +163,7 @@ impl<'o> TextWriter<'o> {
 
     /// Flushes at a line end when nothing still refers to buffer offsets.
     fn flush_if_full(&mut self) {
-        let safe = self.links.is_empty() && self.table.is_none() && self.capture.is_none();
+        let safe = self.links.is_empty() && !self.table.open && self.capture.is_none();
         if !safe || self.out.len() < FLUSH_THRESHOLD || self.error.is_some() {
             return;
         }
@@ -133,8 +181,11 @@ impl<'o> TextWriter<'o> {
         self.at_line_start = false;
         for container in &mut self.containers {
             match container.marker.take() {
-                Some(marker) => self.out.push_str(&marker),
-                None => self.out.push_str(&container.indent),
+                Some(Marker::Bullet) => self.out.push_str("- "),
+                Some(Marker::Number(number)) => {
+                    let _ = write!(self.out, "{number}. ");
+                }
+                None => push_spaces(&mut self.out, container.indent),
             }
         }
     }
@@ -169,8 +220,8 @@ impl<'o> TextWriter<'o> {
 
     fn push_container(
         &mut self,
-        indent: String,
-        marker: Option<String>,
+        indent: usize,
+        marker: Option<Marker>,
         loose: bool,
         is_list: bool,
         next_number: Option<u64>,
@@ -217,7 +268,7 @@ impl<'o> TextWriter<'o> {
             }
             Event::Html(_) | Event::InlineHtml(_) => {}
             Event::SoftBreak | Event::HardBreak => {
-                if self.table.is_some() || self.image_depth > 0 {
+                if self.table.open || self.image_depth > 0 {
                     self.out.push(' ');
                 } else {
                     self.end_line();
@@ -232,7 +283,7 @@ impl<'o> TextWriter<'o> {
             Event::FootnoteReference(label) => {
                 self.begin_content();
                 let number = self.footnote_number(&label);
-                self.out.push_str(&format!("[{number}]"));
+                let _ = write!(self.out, "[{number}]");
             }
             Event::TaskListMarker(checked) => {
                 self.begin_content();
@@ -247,44 +298,49 @@ impl<'o> TextWriter<'o> {
             Tag::HtmlBlock => self.in_html_block = true,
             Tag::BlockQuote => {
                 self.begin_block();
-                self.push_container("  ".to_string(), None, true, false, None);
+                self.push_container(2, None, true, false, None);
             }
             Tag::List { start, tight } => {
                 self.begin_block();
-                self.push_container(String::new(), None, !tight, true, start);
+                self.push_container(0, None, !tight, true, start);
             }
             Tag::Item => {
                 self.begin_block();
                 let marker = self.next_item_marker();
-                let indent = " ".repeat(marker.len());
+                let indent = marker.width();
                 let loose = self.containers.last().is_some_and(|list| list.loose);
                 self.push_container(indent, Some(marker), loose, false, None);
             }
             Tag::FootnoteDefinition(label) => {
                 let body = std::mem::take(&mut self.out);
                 self.capture = Some((label.into_owned(), body));
-                self.push_container(String::new(), None, true, false, None);
+                self.push_container(0, None, true, false, None);
                 self.at_line_start = true;
             }
             Tag::Table(_) => {
                 self.begin_block();
-                let outer = std::mem::take(&mut self.out);
-                self.table = Some(Table {
-                    rows: Vec::new(),
-                    outer,
-                });
+                // A table inside a table replaces it, as it always has.
+                let table = &mut self.table;
+                table.outer = std::mem::take(&mut self.out);
+                self.out = std::mem::take(&mut table.cell);
+                self.out.clear();
+                table.text.clear();
+                table.cells.clear();
+                table.rows.clear();
+                table.open = true;
                 self.at_line_start = false;
             }
             Tag::TableHead | Tag::TableRow => {
-                if let Some(table) = self.table.as_mut() {
-                    table.rows.push(Vec::new());
+                if self.table.open {
+                    self.table.rows.push(self.table.cells.len());
                 }
             }
             Tag::TableCell => self.out.clear(),
             Tag::Emphasis | Tag::Strong | Tag::Strikethrough => self.begin_content(),
             Tag::Link { destination, .. } => {
                 self.begin_content();
-                self.links.push((self.out.len(), destination.into_owned()));
+                self.links.push((self.out.len(), self.destinations.len()));
+                self.destinations.push_str(&destination);
             }
             Tag::Image { .. } => {
                 self.begin_content();
@@ -308,112 +364,130 @@ impl<'o> TextWriter<'o> {
             TagEnd::Table => self.render_table(),
             TagEnd::TableHead | TagEnd::TableRow => {}
             TagEnd::TableCell => {
-                let cell = std::mem::take(&mut self.out);
-                if let Some(row) = self.table.as_mut().and_then(|table| table.rows.last_mut()) {
-                    row.push(cell);
+                let table = &mut self.table;
+                if table.open && !table.rows.is_empty() {
+                    table.text.push_str(&self.out);
+                    let width = self.out.chars().count();
+                    table.cells.push((table.text.len(), width));
                 }
+                self.out.clear();
             }
             TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {}
             TagEnd::Link => {
-                if let Some((start, destination)) = self.links.pop() {
+                if let Some((start, destination_start)) = self.links.pop() {
+                    let destination = &self.destinations[destination_start..];
                     let text = &self.out[start.min(self.out.len())..];
                     let show_destination = !destination.is_empty() && text != destination;
                     if show_destination {
                         self.out.push_str(" (");
-                        self.out.push_str(&destination);
+                        self.out.push_str(destination);
                         self.out.push(')');
                     }
+                    self.destinations.truncate(destination_start);
                 }
             }
             TagEnd::Image => self.image_depth = self.image_depth.saturating_sub(1),
         }
     }
 
-    fn next_item_marker(&mut self) -> String {
+    fn next_item_marker(&mut self) -> Marker {
         let list = self
             .containers
             .last_mut()
             .filter(|container| container.is_list);
         match list.and_then(|list| list.next_number.as_mut()) {
             Some(number) => {
-                let marker = format!("{number}. ");
+                let marker = Marker::Number(*number);
                 *number = number.wrapping_add(1);
                 marker
             }
-            None => "- ".to_string(),
+            None => Marker::Bullet,
         }
     }
 
     /// Pads every column to its widest cell and separates columns with two
     /// spaces; a line of dashes sits under the header row.
     fn render_table(&mut self) {
-        let table = match self.table.take() {
-            Some(table) => table,
-            None => return,
-        };
-        self.out = table.outer;
+        if !self.table.open {
+            return;
+        }
+        let mut table = std::mem::take(&mut self.table);
+        table.open = false;
+        table.cell = std::mem::replace(&mut self.out, std::mem::take(&mut table.outer));
         self.at_line_start = true;
-        let column_count = table.rows.iter().map(Vec::len).max().unwrap_or(0);
-        let mut widths = vec![0usize; column_count];
-        for row in &table.rows {
-            for (index, cell) in row.iter().enumerate() {
-                widths[index] = widths[index].max(cell.chars().count());
+        let cell_count = table.cells.len();
+        table.widths.clear();
+        for (row_index, row_start) in table.rows.iter().enumerate() {
+            let row_end = table.rows.get(row_index + 1).copied().unwrap_or(cell_count);
+            for (column, cell) in table.cells[*row_start..row_end].iter().enumerate() {
+                match table.widths.get_mut(column) {
+                    Some(width) => *width = (*width).max(cell.1),
+                    None => table.widths.push(cell.1),
+                }
             }
         }
-        for (row_index, row) in table.rows.iter().enumerate() {
+        for (row_index, row_start) in table.rows.iter().enumerate() {
+            let row_end = table.rows.get(row_index + 1).copied().unwrap_or(cell_count);
             self.begin_content();
-            self.write_table_row(row, &widths);
+            self.write_table_row(&table, *row_start, row_end);
             self.end_line();
             if row_index == 0 {
                 self.begin_content();
-                let mut line = String::new();
-                for (index, width) in widths.iter().enumerate() {
+                for (index, width) in table.widths.iter().enumerate() {
                     if index > 0 {
-                        line.push_str("  ");
+                        self.out.push_str("  ");
                     }
-                    line.push_str(&"-".repeat((*width).max(1)));
+                    for _ in 0..(*width).max(1) {
+                        self.out.push('-');
+                    }
                 }
-                self.out.push_str(&line);
                 self.end_line();
             }
         }
+        self.table = table;
     }
 
-    fn write_table_row(&mut self, row: &[String], widths: &[usize]) {
-        let last = row.len().saturating_sub(1);
-        for (index, cell) in row.iter().enumerate() {
-            if index > 0 {
+    /// The cells `from..to` of `table`, each but the last padded to its
+    /// column's width.
+    fn write_table_row(&mut self, table: &Table, from: usize, to: usize) {
+        let mut text_start = match from.checked_sub(1) {
+            Some(before) => table.cells[before].0,
+            None => 0,
+        };
+        for (column, cell) in table.cells[from..to].iter().enumerate() {
+            let (text_end, width) = *cell;
+            if column > 0 {
                 self.out.push_str("  ");
             }
-            self.out.push_str(cell);
-            if index < last {
-                let padding = widths[index].saturating_sub(cell.chars().count());
-                for _ in 0..padding {
-                    self.out.push(' ');
-                }
+            self.out.push_str(&table.text[text_start..text_end]);
+            text_start = text_end;
+            if from + column + 1 < to {
+                push_spaces(&mut self.out, table.widths[column].saturating_sub(width));
             }
         }
     }
 
     // ----- footnotes -----
 
+    /// Where `label`'s footnote is, added unnumbered when it is new.
+    fn footnote_index(&mut self, label: &str) -> usize {
+        if let Some(index) = self.footnote_indexes.get(label) {
+            return *index;
+        }
+        let index = self.footnotes.len();
+        self.footnotes.push(Footnote {
+            number: 0,
+            body: None,
+        });
+        self.footnote_indexes.insert(label.to_string(), index);
+        index
+    }
+
     fn footnote_number(&mut self, label: &str) -> usize {
-        let existing = self.footnotes.iter().position(|note| note.label == label);
-        let index = match existing {
-            Some(index) => index,
-            None => {
-                let number = self.footnotes.iter().filter(|note| note.number > 0).count() + 1;
-                self.footnotes.push(Footnote {
-                    label: label.to_string(),
-                    number,
-                    body: None,
-                });
-                self.footnotes.len() - 1
-            }
-        };
+        let index = self.footnote_index(label);
         if self.footnotes[index].number == 0 {
-            let number = self.footnotes.iter().filter(|note| note.number > 0).count() + 1;
-            self.footnotes[index].number = number;
+            self.numbered += 1;
+            self.footnotes[index].number = self.numbered;
         }
         self.footnotes[index].number
     }
@@ -425,14 +499,8 @@ impl<'o> TextWriter<'o> {
         };
         let body = std::mem::replace(&mut self.out, main_output);
         self.at_line_start = self.out.is_empty() || self.out.ends_with('\n');
-        match self.footnotes.iter_mut().find(|note| note.label == label) {
-            Some(note) => note.body = Some(body),
-            None => self.footnotes.push(Footnote {
-                label,
-                number: 0,
-                body: Some(body),
-            }),
-        }
+        let index = self.footnote_index(&label);
+        self.footnotes[index].body = Some(body);
     }
 
     /// Referenced footnotes, in number order, each as `[n] body`.
@@ -463,6 +531,17 @@ impl<'o> TextWriter<'o> {
             }
         }
         self.at_line_start = true;
+    }
+}
+
+/// Appends `count` spaces.
+fn push_spaces(out: &mut String, count: usize) {
+    const SPACES: &str = "                                ";
+    let mut left = count;
+    while left > 0 {
+        let run = left.min(SPACES.len());
+        out.push_str(&SPACES[..run]);
+        left -= run;
     }
 }
 

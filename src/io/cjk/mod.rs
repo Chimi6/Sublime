@@ -254,9 +254,18 @@ pub fn declared(head: &[u8]) -> Option<Encoding> {
 /// does (ESC `$B`, ESC `$@`, or ESC `(J`). The encoding is 7-bit, so such
 /// bytes can be valid UTF-8 and must be looked for there too.
 pub fn has_iso_2022_jp_escape(bytes: &[u8]) -> bool {
-    bytes
-        .windows(3)
-        .any(|window| matches!(window, b"\x1b$B" | b"\x1b$@" | b"\x1b(J"))
+    // Most text has no escape byte at all: look for that one byte a word
+    // at a time, and only then at what follows it.
+    let mut from = 0usize;
+    while let Some(relative) = crate::io::scan::find_byte(&bytes[from..], 0x1B) {
+        let escape = from + relative;
+        let designator = bytes.get(escape + 1..escape + 3);
+        if matches!(designator, Some(b"$B" | b"$@" | b"(J")) {
+            return true;
+        }
+        from = escape + 1;
+    }
+    false
 }
 
 /// The Japanese encoding bytes that are not UTF-8 are most plausibly in:
