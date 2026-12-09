@@ -8,6 +8,7 @@ section under a version heading.
 
 ### Changed
 
+- Error messages of the HEIC, JPEG, TIFF, TOML, and font readers are built in one place each rather than at every point an error can arise (7 KB less in the binary); TOML to JSON, HEIC to PNG, and TIFF to PNG take 0.5% fewer instructions.
 - The Word and OpenDocument readers look up an attribute read a few times a document (a style's, a section's, a drawing's) through one function, where the search was compiled into each of 37 places; the lookups made for every run and paragraph stay inlined. 22 KB less in the binary, and Word to Markdown, HTML and text take 0.2% fewer instructions.
 - Whole numbers in attribute text (counts, levels, indices, sizes in the Word, OpenDocument, Excel, RTF, HTML and PDF readers) are parsed by one shared function where the parse was compiled into each of about seventy places (15 KB less in the binary); what is accepted is unchanged.
 - CSV and TSV are read by one compiled reader where three were built, one for each kind of input (about 6 KB less in the binary); the output is unchanged.

@@ -31,6 +31,8 @@ pub struct TiffNotes {
     pub cmyk: bool,
 }
 
+#[cold]
+#[inline(never)]
 fn error(message: impl Into<String>) -> TiffError {
     TiffError(message.into())
 }

@@ -25,6 +25,8 @@ impl std::fmt::Display for FontError {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn fail(message: impl Into<String>) -> FontError {
     FontError(message.into())
 }

@@ -22,6 +22,8 @@ impl std::fmt::Display for JpegError {
 
 impl std::error::Error for JpegError {}
 
+#[cold]
+#[inline(never)]
 fn fail<T>(message: impl Into<String>) -> Result<T, JpegError> {
     Err(JpegError(message.into()))
 }

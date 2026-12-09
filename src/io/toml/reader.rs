@@ -137,6 +137,8 @@ impl<'a> Parser<'a> {
         Err(self.error_at(self.pos, message))
     }
 
+    #[cold]
+    #[inline(never)]
     fn error_at(&self, pos: usize, message: impl Into<String>) -> TomlError {
         let column = pos.saturating_sub(self.line_start) as u64 + 1;
         TomlError {
