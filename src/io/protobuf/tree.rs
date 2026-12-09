@@ -71,6 +71,13 @@ const FLAG_SINT: u8 = 2;
 const FLAG_VERBATIM: u8 = 4;
 
 impl Entry {
+    /// Whether `other`, an entry of the same chain with the same number,
+    /// is an occurrence of the same schema field (or both have none):
+    /// what comparing the two `Tree::field`s says, without building them.
+    pub fn same_field(&self, other: &Entry) -> bool {
+        self.message == other.message && (self.message == NO_SCHEMA || self.slot == other.slot)
+    }
+
     fn unknown(number: u32, value: Node) -> Entry {
         Entry {
             number,
