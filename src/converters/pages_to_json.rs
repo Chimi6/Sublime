@@ -8,7 +8,7 @@ use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Location
 use crate::event::Context;
 use crate::format::formats;
 use crate::io::pages::json::write_json;
-use crate::io::pages::{Package, PackageError};
+use crate::io::pages::{Package, PackageError, Scope};
 
 const NAME: &str = "pages-to-json";
 
@@ -23,7 +23,7 @@ impl Converter for PagesToJson {
     ) -> Result<(), ConvertError> {
         let mut bytes = Vec::new();
         input.read_to_end(&mut bytes)?;
-        let package = Package::read(&bytes).map_err(package_error)?;
+        let package = Package::read_scope(&bytes, Scope::Json).map_err(package_error)?;
         write_json(&package, &mut *output)?;
         output.flush()?;
         Ok(())

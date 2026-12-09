@@ -64,6 +64,19 @@ impl<W: Write> JsonWriter<W> {
         self.flush_if_full()
     }
 
+    /// A key that holds nothing to escape (a schema identifier), written
+    /// without the scan `key` makes.
+    pub fn plain_key(&mut self, key: &str) -> io::Result<()> {
+        self.before_value();
+        self.buffer.push(b'"');
+        self.buffer.extend_from_slice(key.as_bytes());
+        self.buffer.extend_from_slice(b"\":");
+        if let Some(flag) = self.needs_comma.last_mut() {
+            *flag = false;
+        }
+        self.flush_if_full()
+    }
+
     /// Escapes a key once so it can be written many times without rescanning.
     pub fn prepare_key(key: &str) -> PreparedKey {
         // Sized for the key, not for a writer's flush buffer: a wide table
@@ -109,6 +122,21 @@ impl<W: Write> JsonWriter<W> {
     pub fn raw(&mut self, text: &str) -> io::Result<()> {
         self.before_value();
         self.buffer.extend_from_slice(text.as_bytes());
+        self.flush_if_full()
+    }
+
+    /// Writes an unsigned integer, its digits formed in place instead of
+    /// in a string of their own.
+    pub fn unsigned(&mut self, value: u64) -> io::Result<()> {
+        self.raw_with(|buffer| push_decimal(buffer, value))
+    }
+
+    /// Writes one value whose text `form` appends to the buffer as valid
+    /// JSON: for a caller that writes many small values of one shape and
+    /// forms the text of each itself.
+    pub fn raw_with(&mut self, form: impl FnOnce(&mut Vec<u8>)) -> io::Result<()> {
+        self.before_value();
+        form(&mut self.buffer);
         self.flush_if_full()
     }
 
@@ -185,6 +213,23 @@ impl<W: Write> JsonWriter<W> {
     }
 }
 
+/// Appends `value` in decimal.
+#[inline(never)]
+pub fn push_decimal(buffer: &mut Vec<u8>, value: u64) {
+    let mut digits = [0u8; 20];
+    let mut start = digits.len();
+    let mut rest = value;
+    for digit in digits.iter_mut().rev() {
+        start -= 1;
+        *digit = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    buffer.extend_from_slice(&digits[start..]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,6 +239,27 @@ mod tests {
         let key = JsonWriter::<Vec<u8>>::prepare_key("a\"b");
         assert_eq!(key.bytes, b"\"a\\\"b\":");
         assert!(key.bytes.capacity() < 64, "{}", key.bytes.capacity());
+    }
+
+    #[test]
+    fn unsigned_and_plain_key_write_what_the_general_forms_do() {
+        for value in [0u64, 7, 10, 99, 100, 1_686_817, u64::MAX] {
+            let mut fast = JsonWriter::new(Vec::new());
+            fast.begin_object().unwrap();
+            fast.plain_key("character_index").unwrap();
+            fast.unsigned(value).unwrap();
+            fast.plain_key("next").unwrap();
+            fast.unsigned(value).unwrap();
+            fast.end_object().unwrap();
+            let mut general = JsonWriter::new(Vec::new());
+            general.begin_object().unwrap();
+            general.key("character_index").unwrap();
+            general.raw(&value.to_string()).unwrap();
+            general.key("next").unwrap();
+            general.raw(&value.to_string()).unwrap();
+            general.end_object().unwrap();
+            assert_eq!(finish(fast), finish(general));
+        }
     }
 
     fn finish(writer: JsonWriter<Vec<u8>>) -> String {

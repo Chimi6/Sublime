@@ -65,6 +65,26 @@ pub fn write(document: &Document) -> Result<Vec<u8>, PackageError> {
 /// Writes the document as a Pages package into `sink`, a part at a time, so
 /// the package is never held whole.
 pub fn write_to(document: &Document, sink: &mut dyn std::io::Write) -> Result<(), PackageError> {
+    let package = build(document)?;
+    package.write(sink)?;
+    Ok(())
+}
+
+/// `write_to` for a document the caller is done with: it is dropped once
+/// the package is built from it, before the package is encoded, so the
+/// model and the encoder's buffers are not held together.
+pub fn write_owned_to(
+    document: Document,
+    sink: &mut dyn std::io::Write,
+) -> Result<(), PackageError> {
+    let package = build(&document)?;
+    drop(document);
+    package.write(sink)?;
+    Ok(())
+}
+
+/// The package of a document: the template with its body rebuilt.
+fn build(document: &Document) -> Result<Package<'static>, PackageError> {
     // Identities drawn for this output vary with its text, which is all a
     // WebAssembly build has to vary them with.
     let digest = document
@@ -140,8 +160,7 @@ pub fn write_to(document: &Document, sink: &mut dyn std::io::Write) -> Result<()
     // sidecar keyed by the document UUID, and reusing the template's would pair
     // every converted file with another file's stale objects.
     renew_document_identity(&mut package);
-    package.write(sink)?;
-    Ok(())
+    Ok(package)
 }
 
 /// Maps each named paragraph and character style in the template to its
@@ -1299,7 +1318,7 @@ fn reuse_table(
             for (index, cell) in mark.cells.iter().enumerate() {
                 // An empty cell has no text storage: Pages writes it as a bare
                 // record naming its styles, and an empty storage is "repaired".
-                if covered.contains(&index) || cell.is_empty() {
+                if covered.contains(&index) || cell.is_empty() || cell.is_plain() {
                     continue;
                 }
                 let storage_id = *next_id;
@@ -1484,12 +1503,12 @@ fn reuse_table(
         }
         set_model_tiles(package, table.model_id, &tiles)?;
     }
-    // When cells are rich their text lives in their own storages, so the string
-    // table stays empty (as Pages writes it); otherwise plain cells use it.
-    let string_cells: &[CellContent] = if styled { &[] } else { &mark.cells };
+    // With cell styles, plain cells' text goes in the string table and a
+    // rich cell's in its own storage (as Pages writes them); without, every
+    // cell's text is in the string table.
     if mark.data.is_empty() {
         rewrite_object(package, table.string_id, |tree| {
-            build_string_list(tree, string_cells)
+            build_string_list(tree, &mark.cells, styled)
         })?;
     } else {
         rewrite_object(package, table.string_id, |tree| {
@@ -3307,10 +3326,17 @@ fn build_storage(
     drop(text);
     push_field(tree, &mut chain, storage, "text", Node::Str(span))?;
 
-    let paragraph_entries: Vec<(u32, Option<u64>)> = body
-        .paragraphs
-        .iter()
-        .map(|paragraph| {
+    // Each table's rows are encoded as they are computed, with no list of
+    // them in between: a long document has a row per paragraph and per run,
+    // and the lists of every table together were a quarter of the peak.
+    emit_reference_rows(
+        tree,
+        &mut chain,
+        storage,
+        "table_para_style",
+        body.paragraphs.len(),
+        &|index| {
+            let paragraph = &body.paragraphs[index];
             let identifier =
                 style_identifier(document, styles, body.style_name(document, paragraph));
             let identifier = paras
@@ -3318,14 +3344,7 @@ fn build_storage(
                 .copied()
                 .unwrap_or(identifier);
             (paragraph.offset, Some(identifier))
-        })
-        .collect();
-    emit_reference_table_encoded(
-        tree,
-        &mut chain,
-        storage,
-        "table_para_style",
-        &paragraph_entries,
+        },
     )?;
 
     // The character-style table must start at offset 0 and give every run a
@@ -3334,19 +3353,35 @@ fn build_storage(
     // table that starts partway in, or names a style the storage never
     // declares, is dropped whole by Pages and nothing renders.
     let base = template_base_char(tree, old_first);
-    let mut char_entries: Vec<(u32, Option<u64>)> = body
-        .char_marks
+    // The style of each distinct formatting, looked up once.
+    let format_styles: Vec<Option<u64>> = body
+        .char_formats
         .iter()
-        .map(|mark| {
-            let format = body.char_formats[mark.format as usize];
-            (mark.offset, char_style_for(format, formats).or(base))
-        })
+        .map(|format| char_style_for(*format, formats).or(base))
         .collect();
-    if char_entries.first().is_none_or(|(offset, _)| *offset != 0) {
-        char_entries.insert(0, (0, base));
-    }
-    if char_entries.iter().any(|(_, object)| object.is_some()) {
-        emit_reference_table_encoded(tree, &mut chain, storage, "table_char_style", &char_entries)?;
+    let mark_style = |mark: &CharMark| format_styles.get(mark.format as usize).copied().flatten();
+    // An entry at offset 0 leads when the first run starts later.
+    let lead = usize::from(body.char_marks.first().is_none_or(|mark| mark.offset != 0));
+    let any_style = (lead == 1 && base.is_some())
+        || body
+            .char_marks
+            .iter()
+            .any(|mark| mark_style(mark).is_some());
+    if any_style {
+        emit_reference_rows(
+            tree,
+            &mut chain,
+            storage,
+            "table_char_style",
+            body.char_marks.len() + lead,
+            &|index| match index.checked_sub(lead) {
+                Some(index) => {
+                    let mark = &body.char_marks[index];
+                    (mark.offset, mark_style(mark))
+                }
+                None => (0, base),
+            },
+        )?;
     }
 
     // Objects the new tables reference that the template's storage did not
@@ -3733,6 +3768,28 @@ impl CellContent {
     /// No text at all (a field stands in the text as U+FFFC, so it counts).
     fn is_empty(&self) -> bool {
         self.text.is_empty()
+    }
+
+    /// Text only: one paragraph in the cell's default formatting, no
+    /// character formatting, fields, or list. Pages keeps such a cell in the
+    /// table's string list, not in a text storage of its own. A tab or any
+    /// other control character keeps the cell rich: a storage's text is
+    /// split at them (a tab is a run of its own), a string's is not.
+    fn is_plain(&self) -> bool {
+        let special = |character: char| {
+            character.is_control() || matches!(character, '\u{2029}' | '\u{2028}' | '\u{fffc}')
+        };
+        !self.text.contains(special)
+            && self.fields.is_empty()
+            && self.lists.is_empty()
+            && self
+                .marks
+                .iter()
+                .all(|(_, format)| *format == Format::default())
+            && self
+                .paragraphs
+                .iter()
+                .all(|(_, format)| *format == ParaFormat::default())
     }
 }
 
@@ -5170,14 +5227,29 @@ fn emit_reference_table_encoded(
     field_name: &str,
     entries: &[(u32, Option<u64>)],
 ) -> Result<(), PackageError> {
+    emit_reference_rows(tree, chain, parent, field_name, entries.len(), &|index| {
+        entries[index]
+    })
+}
+
+/// `emit_reference_table_encoded` for `rows` entries that `entry_at` gives
+/// by index, so a long table needs no list of its own.
+fn emit_reference_rows(
+    tree: &mut Tree,
+    chain: &mut Chain,
+    parent: MessageRef,
+    field_name: &str,
+    rows: usize,
+    entry_at: &dyn Fn(usize) -> (u32, Option<u64>),
+) -> Result<(), PackageError> {
     emit_encoded_table(
         tree,
         chain,
         parent,
         field_name,
-        entries.len(),
+        rows,
         |row, entry_chain, entry, index| {
-            let (character_index, identifier) = entries[index];
+            let (character_index, identifier) = entry_at(index);
             push_field(
                 row,
                 entry_chain,
@@ -5250,8 +5322,9 @@ fn emit_encoded_table(
     let entry = message_of(entries_field.kind)?;
     let tag = (u64::from(entries_field.number) << 3) | 2;
     let mut scratch = Tree::new(&SCHEMA);
-    let mut encoded = Vec::new();
     let mut row = Vec::new();
+    // Encoded into the tree's own bytes, not a buffer copied there after.
+    let start = tree.text.len();
     for index in 0..rows {
         scratch.clear();
         let mut entry_chain = Chain::new();
@@ -5260,11 +5333,11 @@ fn emit_encoded_table(
         scratch
             .encode(entry_chain.first, &mut row)
             .map_err(tree_error)?;
-        write_varint(&mut encoded, tag);
-        write_varint(&mut encoded, row.len() as u64);
-        encoded.extend_from_slice(&row);
+        write_varint(&mut tree.text, tag);
+        write_varint(&mut tree.text, row.len() as u64);
+        tree.text.extend_from_slice(&row);
     }
-    let span = tree.push_bytes(&encoded).map_err(tree_error)?;
+    let span = tree.span_since(start).map_err(tree_error)?;
     tree.push_known(
         chain,
         parent,
@@ -5371,7 +5444,11 @@ fn build_data_strings(tree: &mut Tree, data: &[DataCell]) -> Result<u32, Package
 
 /// A `stringTable` data list (listType 1): one entry per cell, keyed by cell
 /// index + 1, holding the cell's text.
-fn build_string_list(tree: &mut Tree, cells: &[CellContent]) -> Result<u32, PackageError> {
+fn build_string_list(
+    tree: &mut Tree,
+    cells: &[CellContent],
+    plain_only: bool,
+) -> Result<u32, PackageError> {
     let data_list = message_ref("TST.TableDataList")?;
     let entry_ref = message_ref("TST.TableDataList.ListEntry")?;
     let mut chain = Chain::new();
@@ -5384,6 +5461,11 @@ fn build_string_list(tree: &mut Tree, cells: &[CellContent]) -> Result<u32, Pack
         Node::Uint(cells.len() as u64 + 1),
     )?;
     for (index, cell) in cells.iter().enumerate() {
+        // With cell styles, only plain cells keep their text here; a rich
+        // cell's is its own storage.
+        if plain_only && (cell.is_empty() || !cell.is_plain()) {
+            continue;
+        }
         let mut entry = Chain::new();
         push_field(
             tree,
@@ -6297,6 +6379,9 @@ fn build_tile(
             let style = cell_styles.get(&cell).copied().unwrap_or(CELL_STYLE_KEY);
             if covered.contains(&cell) {
                 buffer.extend_from_slice(&covered_record_bytes());
+            } else if styled && !rich.contains_key(&cell) && !mark.cells[cell].is_empty() {
+                // A plain cell: its text in the string list, as Pages writes it.
+                buffer.extend_from_slice(&plain_record_bytes(key, style));
             } else if styled && !rich.contains_key(&cell) {
                 buffer.extend_from_slice(&empty_record_bytes(style));
             } else {
@@ -6447,6 +6532,20 @@ fn cell_record_bytes(string_key: u32, rich_key: Option<u32>, cell_style_key: u32
             bytes
         }
     }
+}
+
+/// A plain text cell's record: its string list key, cell style, and text
+/// style.
+fn plain_record_bytes(string_key: u32, cell_style_key: u32) -> Vec<u8> {
+    let mut bytes = vec![0u8; 24];
+    bytes[0] = 5;
+    bytes[1] = 3;
+    // string | cell_style | text_style
+    bytes[8..12].copy_from_slice(&(0x08u32 | 0x20 | 0x40).to_le_bytes());
+    bytes[12..16].copy_from_slice(&string_key.to_le_bytes());
+    bytes[16..20].copy_from_slice(&cell_style_key.to_le_bytes());
+    bytes[20..24].copy_from_slice(&TEXT_STYLE_KEY.to_le_bytes());
+    bytes
 }
 
 /// An empty cell's record, as Pages writes one: no value, only its cell
@@ -6921,6 +7020,65 @@ mod tests {
         assert_eq!(cell(0, 1), "Value");
         assert_eq!(cell(1, 0), "alpha");
         assert_eq!(cell(2, 1), "2");
+    }
+
+    /// A plain cell's text is an entry of the table's string list, as Pages
+    /// keeps it; a cell with formatting or a tab is a text storage of its
+    /// own. Both read back as written.
+    #[test]
+    fn plain_cells_are_strings_and_formatted_cells_storages() {
+        use crate::document::Block;
+        use crate::io::protobuf::tree::Node;
+
+        let markdown =
+            "| Name | Value |\n| --- | --- |\n| alpha | **strong** |\n| a&#9;tab | 2 |\n";
+        let mut builder = crate::document::from_events::DocumentBuilder::new();
+        crate::io::markdown::parse_into(markdown, Default::default(), &mut builder);
+        let document = builder.finish();
+        let bytes = write(&document).expect("write the package");
+
+        let whole = Package::read(&bytes).expect("read it whole");
+        let mut strings: Vec<String> = Vec::new();
+        for entry in &whole.entries {
+            let Entry::Stream(stream) = entry else {
+                continue;
+            };
+            let tree = &stream.tree;
+            for field in &tree.entries {
+                if let Node::Str(span) = field.value
+                    && tree.field(field).map(|field| field.name) == Some("string")
+                {
+                    strings.push(tree.str(span).to_string());
+                }
+            }
+        }
+        for plain in ["Name", "Value", "alpha", "2"] {
+            assert!(strings.iter().any(|text| text == plain), "{plain}");
+        }
+        for rich in ["strong", "a\ttab"] {
+            assert!(!strings.iter().any(|text| text == rich), "{rich}");
+        }
+
+        let package = Package::read_scope(&bytes, Scope::Document).expect("read it back");
+        let round = read_document(&package);
+        let table = round.sections[0]
+            .blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::Table(table) => Some(table),
+                Block::Paragraph(_) => None,
+            })
+            .expect("a table block");
+        let text = |row: usize, column: usize| {
+            let Block::Paragraph(paragraph) = &table.rows[row].cells[column].blocks[0] else {
+                panic!("nested table");
+            };
+            round.paragraph_text(paragraph)
+        };
+        assert_eq!(text(1, 0), "alpha");
+        assert_eq!(text(1, 1), "strong");
+        assert_eq!(text(2, 0), "a\ttab");
+        assert_eq!(text(2, 1), "2");
     }
 }
 
