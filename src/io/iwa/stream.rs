@@ -15,7 +15,6 @@
 
 use std::fmt;
 
-use crate::io::protobuf::reader::packed_varints;
 use crate::io::protobuf::{FieldReader, ProtobufError, Value, read_varint};
 use crate::io::snappy::{SnappyError, decompress_block};
 
@@ -106,13 +105,14 @@ pub fn decompress_stream(iwa: &[u8]) -> Result<Vec<u8>, IwaError> {
     Ok(out)
 }
 
-/// One message of an object: its type id and its bytes.
+/// One message of an object: its type id and its bytes. The header's
+/// versions and data references are not kept: nothing reads them, and a
+/// document can hold an object or two per table cell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageInfo<'a> {
     pub message_type: u32,
-    pub versions: Vec<u32>,
+    /// Empty when read by `parse_object_payloads`.
     pub object_references: Vec<u64>,
-    pub data_references: Vec<u64>,
     /// The serialized message, to be read with a schema.
     pub payload: &'a [u8],
 }
@@ -137,7 +137,18 @@ impl IwaObject<'_> {
 
 /// Splits a decompressed stream into its objects.
 pub fn parse_objects(stream: &[u8]) -> Result<Vec<IwaObject<'_>>, IwaError> {
+    split_objects(stream, true)
+}
+
+/// `parse_objects` without the object references, for a reader that has
+/// walked them already or never does: no list is allocated per object.
+pub fn parse_object_payloads(stream: &[u8]) -> Result<Vec<IwaObject<'_>>, IwaError> {
+    split_objects(stream, false)
+}
+
+fn split_objects(stream: &[u8], references: bool) -> Result<Vec<IwaObject<'_>>, IwaError> {
     let mut objects = Vec::new();
+    let mut lengths: Vec<usize> = Vec::new();
     let mut offset = 0usize;
     while offset < stream.len() {
         let object_offset = offset;
@@ -154,7 +165,7 @@ pub fn parse_objects(stream: &[u8]) -> Result<Vec<IwaObject<'_>>, IwaError> {
         offset = info_end;
         let mut identifier = 0u64;
         let mut messages = Vec::new();
-        let mut lengths = Vec::new();
+        lengths.clear();
         for field in FieldReader::new(info) {
             let field = field.map_err(|error| IwaError::Protobuf {
                 object_offset,
@@ -163,19 +174,19 @@ pub fn parse_objects(stream: &[u8]) -> Result<Vec<IwaObject<'_>>, IwaError> {
             match (field.number, field.value) {
                 (1, Value::Varint(value)) => identifier = value,
                 (2, Value::Bytes(bytes)) => {
-                    let (message, length) =
-                        parse_message_info(bytes).map_err(|error| IwaError::Protobuf {
-                            object_offset,
-                            error,
-                        })?;
+                    let parsed = parse_message_info(bytes, references);
+                    let (message, length) = parsed.map_err(|error| IwaError::Protobuf {
+                        object_offset,
+                        error,
+                    })?;
                     messages.push(message);
                     lengths.push(length);
                 }
                 _ => {}
             }
         }
-        for (message, length) in messages.iter_mut().zip(lengths) {
-            let end = offset.saturating_add(length);
+        for (message, length) in messages.iter_mut().zip(&lengths) {
+            let end = offset.saturating_add(*length);
             message.payload = stream
                 .get(offset..end)
                 .ok_or(IwaError::ObjectTruncated { object_offset })?;
@@ -193,12 +204,13 @@ pub fn parse_objects(stream: &[u8]) -> Result<Vec<IwaObject<'_>>, IwaError> {
 
 /// Reads a `MessageInfo`, returning it with an empty payload and the
 /// declared payload length; `parse_objects` attaches the data.
-fn parse_message_info(bytes: &[u8]) -> Result<(MessageInfo<'static>, usize), ProtobufError> {
+fn parse_message_info(
+    bytes: &[u8],
+    references: bool,
+) -> Result<(MessageInfo<'static>, usize), ProtobufError> {
     let mut message = MessageInfo {
         message_type: 0,
-        versions: Vec::new(),
         object_references: Vec::new(),
-        data_references: Vec::new(),
         payload: &[],
     };
     let mut length = 0usize;
@@ -206,17 +218,20 @@ fn parse_message_info(bytes: &[u8]) -> Result<(MessageInfo<'static>, usize), Pro
         let field = field?;
         match (field.number, field.value) {
             (1, Value::Varint(value)) => message.message_type = value as u32,
-            (2, Value::Varint(value)) => message.versions.push(value as u32),
-            (2, Value::Bytes(packed)) => message.versions.extend(
-                packed_varints(packed)?
-                    .into_iter()
-                    .map(|value| value as u32),
-            ),
             (3, Value::Varint(value)) => length = value as usize,
-            (5, Value::Varint(value)) => message.object_references.push(value),
-            (5, Value::Bytes(packed)) => message.object_references.extend(packed_varints(packed)?),
-            (6, Value::Varint(value)) => message.data_references.push(value),
-            (6, Value::Bytes(packed)) => message.data_references.extend(packed_varints(packed)?),
+            (5, Value::Varint(value)) if references => message.object_references.push(value),
+            (5, Value::Bytes(packed)) if references => {
+                // Packed varints read in place; each ends at a byte
+                // without the continuation bit.
+                let count = packed.iter().filter(|byte| **byte < 0x80).count();
+                message.object_references.reserve_exact(count);
+                let mut offset = 0usize;
+                while offset < packed.len() {
+                    let (value, length) = read_varint(packed, offset)?;
+                    message.object_references.push(value);
+                    offset += length;
+                }
+            }
             _ => {}
         }
     }

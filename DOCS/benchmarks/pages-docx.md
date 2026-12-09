@@ -1,6 +1,6 @@
 # Pages <-> Word
 
-**Latest** (2026-10-21, the 1.0.0 release run: Pages -> Word at 129.3 MB/s of input plus uncompressed output on the styled shape and 140.0 on prose, peaking at 30.0 and 46.8 MB; Word -> Pages at 66.5 and 89.2 MB/s of uncompressed input, peaking at 42.8 and 54.1 MB; every goal PASSES)
+**Latest** (2026-12-08, instructions and peak memory only, on Linux: Word -> Pages peaks at 57.8 MB on the styled shape, from 65.8 MB at 1.1.2, where it had missed the 64 MB line on this machine, and 39.4 MB on prose. Last timed run: 2026-10-21, the 1.0.0 release run: Pages -> Word at 129.3 MB/s of input plus uncompressed output on the styled shape and 140.0 on prose, peaking at 30.0 and 46.8 MB; Word -> Pages at 66.5 and 89.2 MB/s of uncompressed input, peaking at 42.8 and 54.1 MB; every goal PASSES)
 
 ## Purpose
 
@@ -81,6 +81,37 @@ in-process runs; inputs come from the `pages-json` pair's generator.
   work the Markdown, HTML, and text pairs do not.
 
 ## Results
+
+### 2026-12-08, Word -> Pages memory (instructions and peak memory)
+
+No wall clock: the machine was compiling for other work, so this block
+records user-space instructions retired (a hardware counter around the
+whole process, pinned to one P-core) and peak resident memory from GNU
+`time`, neither of which moves with load. Rerun `bench/run.sh pages-docx`
+on a quiet machine before quoting MB/s. Inputs are the Word files
+`pages -> docx` writes from the two shapes (15.6 MB of XML for `styled`).
+
+| Target | 1.1.2 | This commit | Reference | Result |
+|---|---|---|---|---|
+| docx -> pages, styled: instructions (G) | 2.52 | 2.26 | n/a | n/a |
+| docx -> pages, styled: peak memory (MB) | 65.8 | 57.8 | goal: <= 64.0 | PASS |
+| docx -> pages, prose: instructions (G) | 0.92 | 0.86 | n/a | n/a |
+| docx -> pages, prose: peak memory (MB) | 41.0 | 39.4 | goal: <= 64.0 | PASS |
+
+commit: this one
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(TM) i7-13700K
+
+The styled line failed by 1.6 MB on this machine at 1.1.2 (the Mac
+blocks below read lower throughout: a different allocator). Measured
+with a counting allocator, the writer's peak was the body storage being
+built: the model (31 MB), the flattened body (10 MB), and for each
+attribute table a list of its rows, a buffer of their encoding, and the
+tree's bytes they were copied to, 60 MB of heap in all. The rows are now
+encoded into the tree's bytes as they are computed (53 MB), and the
+converters hand the document over so it is dropped before the package is
+compressed, which had become the peak (65 MB resident with the model
+held, 58 MB without). The tables written are the same bytes
+(`pages-json` of the output, identities aside).
 
 ### 2026-10-21, the `v1-wrapup` branch, the 1.0.0 release run
 
