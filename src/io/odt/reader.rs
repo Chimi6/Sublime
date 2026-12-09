@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 use super::styles::{
-    CellStyle, PageLayout, attribute, cell_properties, display_name, length, list_level,
-    page_layout, paragraph_properties, skip, tab_stops, text_properties,
+    CellStyle, PageLayout, attribute, cell_properties, display_name, hot_attribute, length,
+    list_level, page_layout, paragraph_properties, skip, tab_stops, text_properties,
 };
 use crate::document::{
     Alignment, Anchor, AnchorBase, Block, Cell, CharacterStyle, Comment, Document, Id, Inline,
@@ -862,7 +862,7 @@ impl Reader<'_> {
         if !matches!(name, "text:p" | "text:h") {
             return None;
         }
-        let style = attribute(attributes, "text:style-name")?;
+        let style = hot_attribute(attributes, "text:style-name")?;
         self.paragraph_style(style)?.master_page.clone()
     }
 
@@ -1130,7 +1130,7 @@ impl Reader<'_> {
             list,
             ..Paragraph::default()
         };
-        let style = attribute(attributes, "text:style-name")
+        let style = hot_attribute(attributes, "text:style-name")
             .and_then(|style| self.paragraph_style(style))
             .cloned();
         let mut direct = ParagraphProperties::default();
@@ -1153,7 +1153,7 @@ impl Reader<'_> {
             column_break = style.column_break;
         }
         if name == "text:h" {
-            let level = attribute(attributes, "text:outline-level")
+            let level = hot_attribute(attributes, "text:outline-level")
                 .and_then(|level| level.unsigned::<u8>())
                 .unwrap_or(1)
                 .clamp(1, 10);
@@ -1225,8 +1225,8 @@ impl Reader<'_> {
         match name {
             "text:span" => {
                 let mut inner = style;
-                if let Some(found) =
-                    attribute(attributes, "text:style-name").and_then(|name| self.text_style(name))
+                if let Some(found) = hot_attribute(attributes, "text:style-name")
+                    .and_then(|name| self.text_style(name))
                 {
                     if found.named.is_some() {
                         inner.named = found.named;

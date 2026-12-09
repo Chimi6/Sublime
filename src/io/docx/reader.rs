@@ -653,7 +653,7 @@ impl Reader<'_> {
                     abstracts.push(numbering);
                 }
                 "w:num" if !self_closing => {
-                    let id = attribute(&attributes, "w:numId")
+                    let id = hot_attribute(&attributes, "w:numId")
                         .and_then(|value| value.signed())
                         .unwrap_or(-1);
                     let (abstract_id, start) = read_num(&mut reader);
@@ -735,10 +735,10 @@ impl Reader<'_> {
             if name != element || self_closing {
                 continue;
             }
-            let id: i64 = attribute(&attributes, "w:id")
+            let id: i64 = hot_attribute(&attributes, "w:id")
                 .and_then(|value| value.signed())
                 .unwrap_or(-1);
-            let is_separator = attribute(&attributes, "w:type").is_some();
+            let is_separator = hot_attribute(&attributes, "w:type").is_some();
             let anchoring = std::mem::replace(&mut self.anchoring, false);
             let blocks = self.read_blocks(&mut reader, element);
             self.anchoring = anchoring;
@@ -1238,7 +1238,7 @@ impl Reader<'_> {
                         revision = Some(self.push_revision(RevisionKind::Deletion, &attributes));
                     }
                     "w:fldSimple" if !self_closing => {
-                        let instr = attribute(&attributes, "w:instr").unwrap_or("");
+                        let instr = hot_attribute(&attributes, "w:instr").unwrap_or("");
                         let (target, page) = self.field_meaning(instr, &mut paragraph);
                         if page {
                             skip_element(reader, "w:fldSimple");
@@ -1528,7 +1528,7 @@ impl Reader<'_> {
                         });
                     }
                     "w:br" if !hidden => {
-                        let content = match attribute(&attributes, "w:type") {
+                        let content = match hot_attribute(&attributes, "w:type") {
                             Some("page") => {
                                 self.page += 1;
                                 Inline::PageBreak
@@ -1598,7 +1598,7 @@ impl Reader<'_> {
                         }
                     }
                     "w:footnoteReference" | "w:endnoteReference" if !hidden => {
-                        let id: i64 = attribute(&attributes, "w:id")
+                        let id: i64 = hot_attribute(&attributes, "w:id")
                             .and_then(|value| value.signed())
                             .unwrap_or(-1);
                         if let Some((_, _, note)) =
@@ -1795,7 +1795,7 @@ impl Reader<'_> {
                     attributes,
                     self_closing,
                 } => {
-                    let value = attribute(&attributes, "w:val");
+                    let value = hot_attribute(&attributes, "w:val");
                     match name {
                         "w:framePr" => {
                             let points =
@@ -1838,10 +1838,10 @@ impl Reader<'_> {
                             };
                         }
                         "w:ind" => {
-                            let left = attribute(&attributes, "w:left")
-                                .or_else(|| attribute(&attributes, "w:start"));
-                            let right = attribute(&attributes, "w:right")
-                                .or_else(|| attribute(&attributes, "w:end"));
+                            let left = hot_attribute(&attributes, "w:left")
+                                .or_else(|| hot_attribute(&attributes, "w:start"));
+                            let right = hot_attribute(&attributes, "w:right")
+                                .or_else(|| hot_attribute(&attributes, "w:end"));
                             if let Some(points) = left.and_then(twips_to_points) {
                                 header.properties.left_indent = Some(points);
                             }
@@ -1852,12 +1852,12 @@ impl Reader<'_> {
                             // the model from the margin (resolved when the
                             // properties close, once the left indent is known).
                             if let Some(points) =
-                                attribute(&attributes, "w:firstLine").and_then(twips_to_points)
+                                hot_attribute(&attributes, "w:firstLine").and_then(twips_to_points)
                             {
                                 first_relative = Some(points);
                             }
                             if let Some(points) =
-                                attribute(&attributes, "w:hanging").and_then(twips_to_points)
+                                hot_attribute(&attributes, "w:hanging").and_then(twips_to_points)
                             {
                                 first_relative = Some(-points);
                             }
@@ -1879,25 +1879,25 @@ impl Reader<'_> {
                         }
                         "w:spacing" => {
                             if let Some(points) =
-                                attribute(&attributes, "w:before").and_then(twips_to_points)
+                                hot_attribute(&attributes, "w:before").and_then(twips_to_points)
                             {
                                 header.properties.space_before = Some(points);
                             }
                             if let Some(points) =
-                                attribute(&attributes, "w:after").and_then(twips_to_points)
+                                hot_attribute(&attributes, "w:after").and_then(twips_to_points)
                             {
                                 header.properties.space_after = Some(points);
                             }
-                            if let Some(line) = attribute(&attributes, "w:line")
+                            if let Some(line) = hot_attribute(&attributes, "w:line")
                                 .and_then(|line| line.parse::<f32>().ok())
                             {
                                 header.properties.line_spacing =
-                                    Some(match attribute(&attributes, "w:lineRule") {
+                                    Some(match hot_attribute(&attributes, "w:lineRule") {
                                         Some("exact") => LineSpacing::Exact(line / 20.0),
                                         Some("atLeast") => LineSpacing::Minimum(line / 20.0),
                                         _ => LineSpacing::Relative(line / 240.0),
                                     });
-                            } else if attribute(&attributes, "w:lineRule") == Some("auto") {
+                            } else if hot_attribute(&attributes, "w:lineRule") == Some("auto") {
                                 // A rule without a value (as Google Docs
                                 // writes it) is single spacing, as
                                 // LibreOffice reads it.
@@ -1981,7 +1981,7 @@ impl Reader<'_> {
                     attributes,
                     self_closing,
                 } => {
-                    let value = attribute(&attributes, "w:val");
+                    let value = hot_attribute(&attributes, "w:val");
                     match name {
                         "w:rStyle" => {
                             read.style =
@@ -2138,12 +2138,13 @@ impl Reader<'_> {
                         ));
                     }
                     "w:pgSz" => {
-                        if let Some(width) = attribute(&attributes, "w:w").and_then(twips_to_points)
+                        if let Some(width) =
+                            hot_attribute(&attributes, "w:w").and_then(twips_to_points)
                         {
                             header.page.width = width;
                         }
                         if let Some(height) =
-                            attribute(&attributes, "w:h").and_then(twips_to_points)
+                            hot_attribute(&attributes, "w:h").and_then(twips_to_points)
                         {
                             header.page.height = height;
                         }
@@ -2163,7 +2164,7 @@ impl Reader<'_> {
                         ];
                         for (key, slot) in fields {
                             if let Some(points) =
-                                attribute(&attributes, key).and_then(twips_to_points)
+                                hot_attribute(&attributes, key).and_then(twips_to_points)
                             {
                                 *slot = points.abs();
                             }
@@ -2234,7 +2235,7 @@ impl Reader<'_> {
                     self_closing,
                 } => match name {
                     "w:gridCol" => {
-                        let width = attribute(&attributes, "w:w")
+                        let width = hot_attribute(&attributes, "w:w")
                             .and_then(twips_to_points)
                             .unwrap_or(0.0);
                         table.columns.push(width);
@@ -2347,7 +2348,7 @@ impl Reader<'_> {
                     attributes,
                     self_closing,
                 } => match name {
-                    "w:tblHeader" => is_header = toggle(attribute(&attributes, "w:val")),
+                    "w:tblHeader" => is_header = toggle(hot_attribute(&attributes, "w:val")),
                     "w:gridBefore" => {
                         before = attribute(&attributes, "w:val")
                             .and_then(|value| crate::limits::count(value, MAX_COLUMNS))
@@ -3558,17 +3559,17 @@ fn read_num(reader: &mut XmlReader<'_>) -> (i64, Option<u32>) {
                 name, attributes, ..
             } => match name {
                 "w:abstractNumId" => {
-                    abstract_id = attribute(&attributes, "w:val")
+                    abstract_id = hot_attribute(&attributes, "w:val")
                         .and_then(|value| value.signed())
                         .unwrap_or(-1);
                 }
                 "w:lvlOverride" => {
-                    level = attribute(&attributes, "w:ilvl")
+                    level = hot_attribute(&attributes, "w:ilvl")
                         .and_then(|value| value.unsigned())
                         .unwrap_or(0);
                 }
                 "w:startOverride" if level == 0 => {
-                    start = attribute(&attributes, "w:val").and_then(|value| value.unsigned());
+                    start = hot_attribute(&attributes, "w:val").and_then(|value| value.unsigned());
                 }
                 _ => {}
             },
@@ -3806,7 +3807,25 @@ fn read_element_text(reader: &mut XmlReader<'_>, name: &str) -> String {
     text
 }
 
+/// The value of the attribute `name`. Kept out of line: inlined, the search
+/// is unrolled with the name's comparison in every arm, 400 bytes a call,
+/// which was 24 KB of this reader for lookups that run a few times a
+/// document. The lookups that run for every run or paragraph use
+/// `hot_attribute`.
+#[inline(never)]
 fn attribute<'e>(attributes: &'e [(&str, Cow<'_, str>)], name: &str) -> Option<&'e str> {
+    attributes
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value.as_ref())
+}
+
+/// `attribute`, inlined: for the lookups a document makes once a run or a
+/// paragraph (measured on the benchmark documents), where a call and a
+/// comparison against a name not known at compile time cost about 1% of a
+/// conversion.
+#[inline]
+fn hot_attribute<'e>(attributes: &'e [(&str, Cow<'_, str>)], name: &str) -> Option<&'e str> {
     attributes
         .iter()
         .find(|(key, _)| *key == name)
@@ -4866,7 +4885,7 @@ fn read_table_properties(reader: &mut XmlReader<'_>) -> (Option<String>, TableSi
                 attributes,
                 self_closing,
             } => match name {
-                "w:tblStyle" => style = attribute(&attributes, "w:val").map(str::to_string),
+                "w:tblStyle" => style = hot_attribute(&attributes, "w:val").map(str::to_string),
                 "w:tblBorders" if !self_closing => in_borders = true,
                 "w:tblCellMar" if !self_closing => in_margins = true,
                 "w:jc" if !in_margins && !in_borders => {
@@ -4877,7 +4896,7 @@ fn read_table_properties(reader: &mut XmlReader<'_>) -> (Option<String>, TableSi
                         _ => None,
                     };
                 }
-                "w:tblW" if attribute(&attributes, "w:type") == Some("pct") => {
+                "w:tblW" if hot_attribute(&attributes, "w:type") == Some("pct") => {
                     // Fiftieths of a percent, or a percentage ("100%").
                     borders.share = attribute(&attributes, "w:w").and_then(|value| {
                         match value.strip_suffix('%') {

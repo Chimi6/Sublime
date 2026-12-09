@@ -17,7 +17,25 @@ use crate::io::xml::{XmlEvent, XmlReader};
 /// An attribute list as the XML reader hands it.
 pub(super) type Attributes<'a> = [(&'a str, std::borrow::Cow<'a, str>)];
 
+/// The value of the attribute `name`. Kept out of line: inlined, the search
+/// is unrolled with the name's comparison in every arm, 400 bytes a call,
+/// which was 24 KB of this reader for lookups that run a few times a
+/// document. The lookups that run for every run or paragraph use
+/// `hot_attribute`.
+#[inline(never)]
 pub(super) fn attribute<'e>(attributes: &'e Attributes<'_>, name: &str) -> Option<&'e str> {
+    attributes
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value.as_ref())
+}
+
+/// `attribute`, inlined: for the lookups a document makes once a run or a
+/// paragraph (measured on the benchmark documents), where a call and a
+/// comparison against a name not known at compile time cost about 1% of a
+/// conversion.
+#[inline]
+pub(super) fn hot_attribute<'e>(attributes: &'e Attributes<'_>, name: &str) -> Option<&'e str> {
     attributes
         .iter()
         .find(|(key, _)| *key == name)
