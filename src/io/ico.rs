@@ -33,6 +33,8 @@ pub struct IcoNotes {
     pub cursor: bool,
 }
 
+#[cold]
+#[inline(never)]
 fn error(message: &str) -> IcoError {
     IcoError(message.to_string())
 }

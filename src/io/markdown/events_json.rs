@@ -621,6 +621,8 @@ fn build_tag_end<R: Read>(tokens: &JsonTokenizer<R>, fields: &Fields) -> Result<
     Ok(tag)
 }
 
+#[cold]
+#[inline(never)]
 fn unexpected<R: Read>(tokens: &JsonTokenizer<R>, message: String) -> JsonError {
     JsonError::Unexpected {
         location: tokens.location(),

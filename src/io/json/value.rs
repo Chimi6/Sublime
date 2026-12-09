@@ -118,6 +118,8 @@ fn number_scalar(text: &str) -> Scalar<'_> {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn unexpected<R: Read>(tokens: &JsonTokenizer<R>, token: Token) -> JsonError {
     JsonError::Unexpected {
         location: tokens.location(),

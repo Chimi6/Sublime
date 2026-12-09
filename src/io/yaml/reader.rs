@@ -186,6 +186,8 @@ impl<'a> Parser<'a> {
 
     /// An error at an earlier position: its line is found by counting the
     /// line breaks back from the current position.
+    #[cold]
+    #[inline(never)]
     fn error_at(&self, pos: usize, message: impl Into<String>) -> YamlError {
         let pos = pos.min(self.bytes.len());
         let breaks_since = self.bytes[pos..self.pos.max(pos)]
