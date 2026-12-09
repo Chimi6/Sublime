@@ -6,4 +6,6 @@
 
 pub mod stream;
 
-pub use stream::{IwaError, IwaObject, MessageInfo, decompress_stream, parse_objects};
+pub use stream::{
+    IwaError, IwaObject, MessageInfo, decompress_stream, parse_object_payloads, parse_objects,
+};

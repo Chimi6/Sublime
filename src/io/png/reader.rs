@@ -812,97 +812,206 @@ pub(crate) fn unfilter_row(
     Ok(())
 }
 
-/// Sub over pixels of `N` bytes: the pixel's bytes sit in one word and
-/// add lane by lane without carries between them. Pixels up to four
-/// bytes go two per word: the second pixel takes the first one first,
-/// off the chain, so the chain from one word to the next is one add.
+/// Sub over pixels of `N` bytes: each pixel is an array added to the
+/// one before it, which the compiler turns into one vector add per
+/// pixel. Eight bytes go as one word instead, its lanes added without
+/// carries between them (the array form compiles three times larger
+/// there).
 fn unfilter_sub<const N: usize>(source: &[u8], current: &mut [u8]) {
-    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
-    const HIGH: u64 = 0x8080_8080_8080_8080;
-    fn add(a: u64, b: u64) -> u64 {
-        ((a & LOW) + (b & LOW)) ^ ((a ^ b) & HIGH)
-    }
-    let mut left: u64 = 0;
-    let mut done = 0usize;
-    if N <= 4 {
-        let pair = 2 * N;
-        let shift = 8 * N;
-        let pairs = current.len() / pair;
-        for index in 0..pairs {
-            let at = index * pair;
-            // One load and one store per pair: the bytes go through a
-            // zero-padded eight-byte array the compiler turns into a
-            // single unaligned move when the pair is eight bytes.
-            let mut bytes = [0u8; 8];
-            bytes[..pair].copy_from_slice(&source[at..at + pair]);
-            let word = u64::from_le_bytes(bytes);
-            let stepped = add(word, word << shift);
-            let sum = add(stepped, left | (left << shift));
-            current[at..at + pair].copy_from_slice(&sum.to_le_bytes()[..pair]);
-            left = (sum >> shift) & ((1u64 << shift) - 1);
-        }
-        done = pairs * pair;
-    }
-    let rest = current.len() - done;
-    let whole = (rest / N) * N;
-    let (source_rest, current_rest) = (
-        &source[done..done + whole],
-        &mut current[done..done + whole],
-    );
-    for (target, bytes) in current_rest
+    let whole = (current.len() / N) * N;
+    let pixels = current[..whole]
         .chunks_exact_mut(N)
-        .zip(source_rest.chunks_exact(N))
-    {
-        let mut word: u64 = 0;
-        for (lane, byte) in bytes.iter().enumerate() {
-            word |= u64::from(*byte) << (lane * 8);
+        .zip(source[..whole].chunks_exact(N));
+    if N == 8 {
+        const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+        let mut left: u64 = 0;
+        for (target, bytes) in pixels {
+            let mut padded = [0u8; 8];
+            padded[..N].copy_from_slice(bytes);
+            let word = u64::from_le_bytes(padded);
+            let sum = ((word & LOW) + (left & LOW)) ^ ((word ^ left) & !LOW);
+            target.copy_from_slice(&sum.to_le_bytes()[..N]);
+            left = sum;
         }
-        let sum = add(word, left);
-        for (lane, byte) in target.iter_mut().enumerate() {
-            *byte = (sum >> (lane * 8)) as u8;
-        }
-        left = sum;
-    }
-    let tail = done + whole;
-    current[tail..].copy_from_slice(&source[tail..]);
-}
-
-/// Average and Paeth over pixels of `N` bytes. A missing row above
-/// counts as zeros, as the specification says.
-fn unfilter_lanes<const N: usize>(filter: u8, source: &[u8], previous: &[u8], current: &mut [u8]) {
-    let zeros = [0u8; N];
-    let mut left = [0u8; N];
-    let mut above_left = [0u8; N];
-    let mut above_pixels = previous.chunks_exact(N);
-    for (target, bytes) in current.chunks_exact_mut(N).zip(source.chunks_exact(N)) {
-        let above: [u8; N] = match above_pixels.next() {
-            Some(pixel) => pixel.try_into().unwrap_or(zeros),
-            None => zeros,
-        };
-        let mut pixel = [0u8; N];
-        match filter {
-            3 => {
-                for lane in 0..N {
-                    let mean = (u16::from(left[lane]) + u16::from(above[lane])) / 2;
-                    pixel[lane] = bytes[lane].wrapping_add(mean as u8);
-                }
+    } else {
+        let mut left = [0u8; N];
+        for (target, bytes) in pixels {
+            let mut pixel = [0u8; N];
+            for lane in 0..N {
+                pixel[lane] = bytes[lane].wrapping_add(left[lane]);
             }
-            _ => {
-                for lane in 0..N {
-                    let predicted = paeth(left[lane], above[lane], above_left[lane]);
-                    pixel[lane] = bytes[lane].wrapping_add(predicted);
-                }
-            }
+            target.copy_from_slice(&pixel);
+            left = pixel;
         }
-        target.copy_from_slice(&pixel);
-        left = pixel;
-        above_left = above;
     }
     // A row whose length is not a whole number of pixels only happens
     // below eight bits per pixel, where the unit is one byte.
+    current[whole..].copy_from_slice(&source[whole..]);
+}
+
+/// Average and Paeth over pixels of `N` bytes. A missing row above
+/// counts as zeros, as the specification says: Paeth then predicts the
+/// pixel to the left (Sub) and Average half of it.
+///
+/// With a row above, the three rows are walked as zipped iterators,
+/// so no bounds check or missing-row test is left inside the loop.
+/// Average has its loop in two shapes that walk the same pixels: the
+/// rows above and to decode read as chunks, or as windows stepped a
+/// pixel at a time. Which one the compiler turns into vector code
+/// differs with the pixel size, so each size takes the shape that
+/// measured shorter (rustc 1.100, x86-64). Each loop is its own
+/// function, cut to whole pixels inside it, so that its caller does not
+/// change what it compiles to.
+fn unfilter_lanes<const N: usize>(filter: u8, source: &[u8], previous: &[u8], current: &mut [u8]) {
     let whole = (current.len() / N) * N;
-    let length = current.len();
-    current[whole..].copy_from_slice(&source[whole..length]);
+    current[whole..].copy_from_slice(&source[whole..]);
+    if previous.len() < whole {
+        if filter == 4 {
+            return unfilter_sub::<N>(source, current);
+        }
+        let mut left = [0u8; N];
+        let pixels = current[..whole]
+            .chunks_exact_mut(N)
+            .zip(source[..whole].chunks_exact(N));
+        for (target, bytes) in pixels {
+            let mut pixel = [0u8; N];
+            for lane in 0..N {
+                pixel[lane] = bytes[lane].wrapping_add(left[lane] / 2);
+            }
+            target.copy_from_slice(&pixel);
+            left = pixel;
+        }
+        return;
+    }
+    if filter == 3 {
+        if N == 4 || N == 8 {
+            average_stepped::<N>(source, previous, current);
+        } else {
+            average_chunked::<N>(source, previous, current);
+        }
+    } else if !PAETH_WIDE || N == 2 {
+        paeth_bytes::<N>(source, previous, current);
+    } else {
+        paeth_wide_chunked::<N>(source, previous, current);
+    }
+}
+
+#[inline(always)]
+fn average_pixel<const N: usize>(
+    left: &mut [u8; N],
+    bytes: &[u8],
+    above: &[u8],
+    target: &mut [u8],
+) {
+    let mut pixel = [0u8; N];
+    for lane in 0..N {
+        let mean = (u16::from(left[lane]) + u16::from(above[lane])) / 2;
+        pixel[lane] = bytes[lane].wrapping_add(mean as u8);
+    }
+    target.copy_from_slice(&pixel);
+    *left = pixel;
+}
+
+#[inline(never)]
+fn average_chunked<const N: usize>(source: &[u8], previous: &[u8], current: &mut [u8]) {
+    let whole = (current.len() / N) * N;
+    let (source, previous, current) = (&source[..whole], &previous[..whole], &mut current[..whole]);
+    let mut left = [0u8; N];
+    let rows = source.chunks_exact(N).zip(previous.chunks_exact(N));
+    for (target, (bytes, above)) in current.chunks_exact_mut(N).zip(rows) {
+        average_pixel(&mut left, bytes, above, target);
+    }
+}
+
+#[inline(never)]
+fn average_stepped<const N: usize>(source: &[u8], previous: &[u8], current: &mut [u8]) {
+    let whole = (current.len() / N) * N;
+    let (source, previous, current) = (&source[..whole], &previous[..whole], &mut current[..whole]);
+    let mut left = [0u8; N];
+    let rows = source
+        .windows(N)
+        .step_by(N)
+        .zip(previous.windows(N).step_by(N));
+    for (target, (bytes, above)) in current.chunks_exact_mut(N).zip(rows) {
+        average_pixel(&mut left, bytes, above, target);
+    }
+}
+
+/// Whether Paeth keeps its neighbours as sixteen-bit lanes. On x86-64
+/// that form becomes vector code at four and eight bytes a pixel and
+/// is shorter at the other sizes, except two bytes, where it timed
+/// slower. Elsewhere the byte form stays: the wide form timed 1.6 times
+/// slower on Apple silicon (2026-09-27).
+const PAETH_WIDE: bool = cfg!(target_arch = "x86_64");
+
+/// One Paeth pixel with the pixel to the left and the one above it
+/// kept widened from one pixel to the next, so the widening is off the
+/// chain.
+#[inline(always)]
+fn paeth_wide_pixel<const N: usize>(
+    left: &mut [i16; N],
+    above_left: &mut [i16; N],
+    bytes: &[u8],
+    above: &[u8],
+    target: &mut [u8],
+) {
+    let mut up = [0i16; N];
+    let mut pixel = [0u8; N];
+    for lane in 0..N {
+        up[lane] = i16::from(above[lane]);
+        let predicted = paeth_wide(left[lane], up[lane], above_left[lane]);
+        pixel[lane] = bytes[lane].wrapping_add(predicted);
+    }
+    target.copy_from_slice(&pixel);
+    for lane in 0..N {
+        left[lane] = i16::from(pixel[lane]);
+    }
+    *above_left = up;
+}
+
+#[inline(never)]
+fn paeth_wide_chunked<const N: usize>(source: &[u8], previous: &[u8], current: &mut [u8]) {
+    let whole = (current.len() / N) * N;
+    let (source, previous, current) = (&source[..whole], &previous[..whole], &mut current[..whole]);
+    let mut left = [0i16; N];
+    let mut above_left = [0i16; N];
+    let rows = source.chunks_exact(N).zip(previous.chunks_exact(N));
+    for (target, (bytes, above)) in current.chunks_exact_mut(N).zip(rows) {
+        paeth_wide_pixel(&mut left, &mut above_left, bytes, above, target);
+    }
+}
+
+/// Paeth a byte at a time, each lane its own chain.
+#[inline(never)]
+fn paeth_bytes<const N: usize>(source: &[u8], previous: &[u8], current: &mut [u8]) {
+    let whole = (current.len() / N) * N;
+    let (source, previous, current) = (&source[..whole], &previous[..whole], &mut current[..whole]);
+    let mut left = [0u8; N];
+    let mut above_left = [0u8; N];
+    let rows = source.chunks_exact(N).zip(previous.chunks_exact(N));
+    for (target, (bytes, above)) in current.chunks_exact_mut(N).zip(rows) {
+        let mut up = [0u8; N];
+        up.copy_from_slice(above);
+        let mut pixel = [0u8; N];
+        for lane in 0..N {
+            let predicted = paeth(left[lane], up[lane], above_left[lane]);
+            pixel[lane] = bytes[lane].wrapping_add(predicted);
+        }
+        target.copy_from_slice(&pixel);
+        left = pixel;
+        above_left = up;
+    }
+}
+
+/// `paeth` over samples already widened to sixteen bits.
+#[inline(always)]
+fn paeth_wide(left: i16, up: i16, up_left: i16) -> u8 {
+    let threshold = up_left * 3 - (left + up);
+    let low = left.min(up);
+    let high = left.max(up);
+    let first = if high <= threshold { low } else { up_left };
+    let second = if threshold <= low { high } else { first };
+    second as u8
 }
 
 fn paeth(left: u8, up: u8, up_left: u8) -> u8 {
@@ -910,19 +1019,7 @@ fn paeth(left: u8, up: u8, up_left: u8) -> u8 {
     // specification's, written as a threshold against three times the
     // corner and two selects, which the compiler makes branch-free (a
     // noisy row mispredicts the textbook form once per pixel).
-    let threshold = i16::from(up_left) * 3 - (i16::from(left) + i16::from(up));
-    let low = left.min(up);
-    let high = left.max(up);
-    let first = if i16::from(high) <= threshold {
-        low
-    } else {
-        up_left
-    };
-    if threshold <= i16::from(low) {
-        high
-    } else {
-        first
-    }
+    paeth_wide(i16::from(left), i16::from(up), i16::from(up_left))
 }
 
 /// The hub color type the file's pixels become.
@@ -1106,5 +1203,109 @@ mod tests {
         assert_eq!(paeth(10, 20, 10), 20);
         assert_eq!(paeth(10, 20, 20), 10);
         assert_eq!(paeth(0, 0, 0), 0);
+    }
+
+    /// The specification's predictor, byte by byte.
+    fn reference_unfilter(filter: u8, source: &[u8], previous: &[u8], unit: usize) -> Vec<u8> {
+        let mut row = vec![0u8; source.len()];
+        for index in 0..source.len() {
+            let left = if index >= unit { row[index - unit] } else { 0 };
+            let up = previous.get(index).copied().unwrap_or(0);
+            let up_left = if index >= unit {
+                previous.get(index - unit).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            let predicted = match filter {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+                _ => {
+                    let estimate = i32::from(left) + i32::from(up) - i32::from(up_left);
+                    let from_left = (estimate - i32::from(left)).abs();
+                    let from_up = (estimate - i32::from(up)).abs();
+                    let from_corner = (estimate - i32::from(up_left)).abs();
+                    if from_left <= from_up && from_left <= from_corner {
+                        left
+                    } else if from_up <= from_corner {
+                        up
+                    } else {
+                        up_left
+                    }
+                }
+            };
+            row[index] = source[index].wrapping_add(predicted);
+        }
+        row
+    }
+
+    /// Every filter at every pixel size, on a first row (nothing above)
+    /// and on a later one, at lengths that leave the vector paths a
+    /// remainder, against the specification's byte-by-byte form.
+    #[test]
+    fn unfilter_matches_the_specification_at_every_pixel_size() {
+        let mut state = 0x2545_F491u32;
+        let mut noise = |length: usize| -> Vec<u8> {
+            let mut bytes = Vec::with_capacity(length);
+            for _ in 0..length {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                // Small steps as well as wild ones, so every Paeth
+                // branch is taken.
+                let byte = (state >> 24) as u8;
+                bytes.push(if state & 0x300 == 0 { byte } else { byte & 7 });
+            }
+            bytes
+        };
+        for unit in [1usize, 2, 3, 4, 6, 8] {
+            for pixels in [1usize, 2, 3, 5, 16, 17, 67] {
+                let length = unit * pixels;
+                let source = noise(length);
+                let above = noise(length);
+                for filter in 0..=4u8 {
+                    for previous in [&[][..], &above[..]] {
+                        let mut current = vec![0xAAu8; length];
+                        unfilter_row(filter, &source, previous, unit, &mut current).unwrap();
+                        let expected = reference_unfilter(filter, &source, previous, unit);
+                        assert_eq!(
+                            current,
+                            expected,
+                            "filter {filter}, unit {unit}, {pixels} pixels, above {}",
+                            previous.len()
+                        );
+                    }
+                }
+            }
+        }
+        let mut current = [0u8; 4];
+        // Every form of every loop at every size, whichever this
+        // target and size take.
+        fn both_forms<const N: usize>(source: &[u8], above: &[u8]) {
+            let expected = reference_unfilter(4, source, above, N);
+            let mut wide = vec![0u8; source.len()];
+            paeth_wide_chunked::<N>(source, above, &mut wide);
+            assert_eq!(wide, expected, "wide form, unit {N}");
+            let mut bytes = vec![0u8; source.len()];
+            paeth_bytes::<N>(source, above, &mut bytes);
+            assert_eq!(bytes, expected, "byte form, unit {N}");
+            average_chunked::<N>(source, above, &mut bytes);
+            let expected = reference_unfilter(3, source, above, N);
+            assert_eq!(bytes, expected, "average, unit {N}");
+            average_stepped::<N>(source, above, &mut bytes);
+            assert_eq!(bytes, expected, "average stepped, unit {N}");
+        }
+        for pixels in [1usize, 2, 9, 40] {
+            let source = noise(pixels * 24);
+            let above = noise(pixels * 24);
+            both_forms::<1>(&source, &above);
+            both_forms::<2>(&source, &above);
+            both_forms::<3>(&source, &above);
+            both_forms::<4>(&source, &above);
+            both_forms::<6>(&source, &above);
+            both_forms::<8>(&source, &above);
+        }
+        assert!(unfilter_row(5, &[0; 4], &[], 1, &mut current).is_err());
     }
 }

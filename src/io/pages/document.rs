@@ -3,6 +3,7 @@
 //! links, footnotes, breaks, tables, images, page-number fields, and the
 //! sections with their page setup, columns, headers, and footers.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::format::{self as cell_format, CustomFormat, Format};
@@ -14,8 +15,10 @@ use crate::document::{
     ParagraphStyle, Placement, Row, Run, RunProperties, Section, SectionStart, StyleId, Table,
 };
 use crate::document::{FloatingContent, FloatingObject, Id, Revision, RevisionKind};
-use crate::io::protobuf::reader::{FieldReader, Value};
-use crate::io::protobuf::tree::{Node, Tree};
+use crate::io::protobuf::reader::{FieldReader, Value, read_varint};
+use crate::io::protobuf::schema::Kind;
+use crate::io::protobuf::tree::{Node, Tree, reference_identifier};
+use crate::io::scan;
 
 /// The most cells a document table builds (each is a full cell) and a
 /// sheet emits: the declared row and column counts are each capped, but
@@ -136,11 +139,7 @@ impl<'p> View<'p> {
     fn entries<'a>(&'a self, name: &'a str) -> impl Iterator<Item = Node> + 'a {
         self.tree
             .chain(self.first)
-            .filter(move |(_, entry)| {
-                self.tree
-                    .field(entry)
-                    .is_some_and(|field| field.name == name)
-            })
+            .filter(move |(_, entry)| self.tree.field_is(entry, name))
             .map(|(_, entry)| entry.value)
     }
 
@@ -156,6 +155,8 @@ impl<'p> View<'p> {
             })
     }
 
+    /// One copy of the chain walk for every single-valued accessor.
+    #[inline(never)]
     fn node(&self, name: &str) -> Option<Node> {
         self.entries(name).next()
     }
@@ -330,6 +331,18 @@ fn attribute_table(view: &View<'_>, name: &str) -> Vec<Span> {
 #[inline(never)]
 fn parse_attribute_table(bytes: &[u8]) -> Vec<Span> {
     let mut spans = Vec::with_capacity(bytes.len() / 8);
+    let canonical = attribute_entries(bytes, &mut |index, object| {
+        spans.push(Span {
+            start: index.unwrap_or(0) as usize as u32,
+            object: object.and_then(std::num::NonZeroU64::new),
+        });
+    });
+    if canonical {
+        return spans;
+    }
+    // Any other encoding is read by the general field reader, from the
+    // start of the table.
+    spans.clear();
     for field in FieldReader::new(bytes).flatten() {
         let Value::Bytes(entry) = field.value else {
             continue;
@@ -359,6 +372,84 @@ fn parse_attribute_table(bytes: &[u8]) -> Vec<Span> {
         });
     }
     spans
+}
+
+/// A cursor over an attribute table's bytes in the encoding every writer
+/// produces: the fields of an entry in schema order, each once, read in a
+/// straight line. A `None` from it is any other encoding.
+struct CanonicalEntries<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl CanonicalEntries<'_> {
+    #[inline]
+    fn varint(&mut self) -> Option<u64> {
+        let first = *self.bytes.get(self.position)?;
+        if first < 0x80 {
+            self.position += 1;
+            return Some(u64::from(first));
+        }
+        let (value, length) = read_varint(self.bytes, self.position).ok()?;
+        self.position += length;
+        Some(value)
+    }
+
+    /// Enters the length-delimited field that must come next with `tag`,
+    /// inside `limit`: where it ends.
+    #[inline]
+    fn enter(&mut self, tag: u8, limit: usize) -> Option<usize> {
+        if *self.bytes.get(self.position)? != tag {
+            return None;
+        }
+        self.position += 1;
+        let length = usize::try_from(self.varint()?).ok()?;
+        let end = self.position.checked_add(length)?;
+        (end <= limit).then_some(end)
+    }
+
+    /// The varint field with `tag` when it comes next before `end`.
+    #[inline]
+    fn optional(&mut self, tag: u8, end: usize) -> Option<Option<u64>> {
+        if self.position >= end || self.bytes.get(self.position) != Some(&tag) {
+            return Some(None);
+        }
+        self.position += 1;
+        self.varint().map(Some)
+    }
+}
+
+/// The entries of a `TSWP.ObjectAttributeTable` in canonical bytes, each
+/// handed to `each` as its `character_index` and its `object`'s
+/// identifier, where present: `0A length`, then `08 index` and
+/// `12 length 08 identifier`, either of which may be absent. `false` at
+/// the first byte that is anything else, with the entries before it
+/// already handed over.
+pub(super) fn attribute_entries(
+    bytes: &[u8],
+    each: &mut dyn FnMut(Option<u64>, Option<u64>),
+) -> bool {
+    let mut walk = || {
+        let mut entries = CanonicalEntries { bytes, position: 0 };
+        while entries.position < bytes.len() {
+            let end = entries.enter(0x0A, bytes.len())?;
+            let index = entries.optional(0x08, end)?;
+            let mut object = None;
+            if entries.position < end {
+                let reference_end = entries.enter(0x12, end)?;
+                object = Some(entries.optional(0x08, reference_end)??);
+                if entries.position != reference_end {
+                    return None;
+                }
+            }
+            if entries.position != end {
+                return None;
+            }
+            each(index, object);
+        }
+        Some(())
+    };
+    walk().is_some()
 }
 
 /// `TSWP.ParaDataAttributeTable` from its encoded bytes: entries of
@@ -542,7 +633,17 @@ pub struct Reader<'p> {
     /// Merge owner UUID -> merged regions, from the calculation engine,
     /// built on first use.
     merges: Option<HashMap<[u64; 4], Vec<Region>>>,
+    /// Cell style object -> the fill it states and where it sets text,
+    /// each read through the style's parents once.
+    cell_styles: HashMap<u64, CellLook>,
 }
+
+/// What a cell takes from its own style: the stated fill (`Some(None)` an
+/// empty one) and the vertical alignment.
+type CellLook = (
+    Option<Option<Color>>,
+    Option<crate::document::VerticalAlignment>,
+);
 
 /// A paragraph style object resolved: the named style, the interned
 /// paragraph properties, and the interned run properties of its chain.
@@ -591,6 +692,7 @@ impl<'p> Reader<'p> {
             media: HashMap::new(),
             data_files: None,
             merges: None,
+            cell_styles: HashMap::new(),
             single_header_footer: false,
         }
     }
@@ -659,13 +761,16 @@ struct CellRecord {
 
 /// The text of a cell that holds a value: a string, a number, a boolean,
 /// a date, or a duration. Rich text is read from its own storage.
-fn record_text(record: &CellRecord, lists: &TableLists) -> Option<String> {
-    match record.kind {
-        3 => record.string.and_then(|id| lists.strings.get(&id)).cloned(),
-        2 | 10 => record
-            .decimal
-            .clone()
-            .or_else(|| record.double.map(format_number)),
+fn record_text<'a>(record: &'a CellRecord, lists: &TableLists<'a>) -> Option<Cow<'a, str>> {
+    let made = match record.kind {
+        3 => {
+            let text = record.string.and_then(|id| lists.strings.get(id))?;
+            return Some(Cow::Borrowed(text));
+        }
+        2 | 10 => match &record.decimal {
+            Some(decimal) => return Some(Cow::Borrowed(decimal)),
+            None => record.double.map(format_number),
+        },
         6 => record.double.map(|value| {
             if value != 0.0 {
                 "TRUE".to_string()
@@ -676,7 +781,8 @@ fn record_text(record: &CellRecord, lists: &TableLists) -> Option<String> {
         5 => record.seconds.map(format_date),
         7 => record.double.map(format_duration),
         _ => None,
-    }
+    };
+    made.map(Cow::Owned)
 }
 
 /// Decodes one cell record (storage version 5).
@@ -767,9 +873,83 @@ pub(crate) fn decimal128_text(bytes: &[u8]) -> Option<String> {
     Some(text)
 }
 
+/// A table's strings by key, as slices of the package: nothing is copied
+/// until a cell takes its text.
+#[derive(Default)]
+struct StringTable<'p> {
+    /// In key order, one entry a key.
+    entries: Vec<(u32, &'p str)>,
+}
+
+impl<'p> StringTable<'p> {
+    fn new(mut entries: Vec<(u32, &'p str)>) -> StringTable<'p> {
+        let ascending = entries.windows(2).all(|pair| pair[0].0 < pair[1].0);
+        if !ascending {
+            // A key given twice keeps its last string, as a map would:
+            // the stable sort of the reversed list puts it first.
+            entries.reverse();
+            entries.sort_by_key(|entry| entry.0);
+            entries.dedup_by_key(|entry| entry.0);
+        }
+        StringTable { entries }
+    }
+
+    fn get(&self, key: u32) -> Option<&'p str> {
+        // Pages and Numbers number a list's keys upward without gaps, so
+        // the key says where its entry is; any other list is searched.
+        let first = self.entries.first()?.0;
+        let guess = key.wrapping_sub(first) as usize;
+        if let Some((found, text)) = self.entries.get(guess)
+            && *found == key
+        {
+            return Some(text);
+        }
+        let index = self
+            .entries
+            .binary_search_by_key(&key, |entry| entry.0)
+            .ok()?;
+        Some(self.entries[index].1)
+    }
+}
+
+/// The field numbers of a `TST.TableDataList.ListEntry`'s key and of its
+/// field `name`, when the schema gives the key as a plain varint and the
+/// field as `kind`: what `list_entry_pair` reads without a tree.
+fn list_entry_numbers(name: &str, kind: Kind) -> Option<(u32, u32)> {
+    let entry = super::schema::SCHEMA.message("TST.TableDataList.ListEntry")?;
+    let (_, key) = entry.slot_named("key")?;
+    let (_, value) = entry.slot_named(name)?;
+    let plain_key = matches!(key.kind, Kind::Uint | Kind::Int | Kind::Enum);
+    if !plain_key || value.kind != kind || key.repeated || value.repeated {
+        return None;
+    }
+    Some((key.number, value.number))
+}
+
+/// An encoded list entry's key and the bytes of its field `value`: the
+/// first of each with the right wire type, as a lookup by name finds
+/// them in a decoded entry. An entry that does not parse has neither.
+fn list_entry_pair(bytes: &[u8], key: u32, value: u32) -> Option<(u32, &[u8])> {
+    let mut found_key = None;
+    let mut found_value = None;
+    for field in FieldReader::new(bytes) {
+        let field = field.ok()?;
+        match field.value {
+            Value::Varint(number) if field.number == key && found_key.is_none() => {
+                found_key = Some(number as u32);
+            }
+            Value::Bytes(held) if field.number == value && found_value.is_none() => {
+                found_value = Some(held);
+            }
+            _ => {}
+        }
+    }
+    Some((found_key?, found_value?))
+}
+
 /// The lookup tables of one table's data store.
-struct TableLists {
-    strings: HashMap<u32, String>,
+struct TableLists<'p> {
+    strings: StringTable<'p>,
     /// Rich text id -> its storage object.
     rich_text: HashMap<u32, u64>,
     /// Style id -> the style object (a cell style or a paragraph style).
@@ -779,7 +959,7 @@ struct TableLists {
     formats: HashMap<u32, std::rc::Rc<CellFormat>>,
 }
 
-impl Reader<'_> {
+impl<'p> Reader<'p> {
     fn read(&mut self) {
         let root = self
             .graph
@@ -1459,10 +1639,13 @@ impl Reader<'_> {
 
     /// The paragraphs of a text storage, in order.
     fn storage_blocks(&mut self, storage: View<'_>) -> Vec<Block> {
-        self.storage_paragraphs(storage)
-            .into_iter()
-            .map(|(_, block)| block)
-            .collect()
+        // A vector of its own, exactly sized: collecting in place would
+        // keep the paragraphs' larger slots, and a table cell is a
+        // storage of one paragraph.
+        let paragraphs = self.storage_paragraphs(storage);
+        let mut blocks = Vec::with_capacity(paragraphs.len());
+        blocks.extend(paragraphs.into_iter().map(|(_, block)| block));
+        blocks
     }
 
     /// The blocks of a text storage with the UTF-16 offset of the
@@ -1493,7 +1676,7 @@ impl Reader<'_> {
         let deletions = attribute_table(&storage, "table_deletion");
         self.comment_marks = self.comment_marks_of(
             &attribute_table(&storage, "table_highlight"),
-            text.encode_utf16().count(),
+            scan::utf16_units(text.as_bytes()),
         );
         // Comments kept as overlapping ranges, as current Pages writes them.
         let overlapping: Vec<(usize, usize, u64)> = storage
@@ -1524,20 +1707,19 @@ impl Reader<'_> {
         let mut start = 0usize;
         let bytes = text.as_bytes();
         // Character indices in Pages count UTF-16 units; they are tracked
-        // paragraph by paragraph as the text is walked.
+        // paragraph by paragraph as the text is walked, each paragraph's
+        // text counted once.
         let mut units_so_far = 0usize;
-        let mut units_at_byte = 0usize;
         loop {
             // Paragraphs end at a newline, or at a carriage return in
             // documents written by scripts.
-            let end = bytes[start..]
-                .iter()
-                .position(|byte| matches!(*byte, b'\n' | b'\r'))
+            let end = scan::find_either(&bytes[start..], b'\n', b'\r')
                 .map_or(bytes.len(), |relative| start + relative);
-            // Units of the text before this paragraph, advanced in one pass.
-            units_so_far += text[units_at_byte..start].encode_utf16().count();
-            units_at_byte = start;
+            let mut units = scan::utf16_units(&bytes[start..end]);
             let mut start_units = units_so_far;
+            // The next paragraph starts after this one's text and the
+            // character that ends it.
+            units_so_far += units + 1;
             // A break character is an empty paragraph of its own before
             // the paragraph it leads: a page break run, or the end of a
             // section.
@@ -1563,9 +1745,11 @@ impl Reader<'_> {
                 blocks.push((start_units, Block::Paragraph(marker)));
                 start += leading.len_utf8();
                 start_units += 1;
+                units -= 1;
             }
             let mut paragraph = self.paragraph(
                 &text[start..end],
+                units,
                 start,
                 start_units,
                 &paragraph_styles,
@@ -1587,7 +1771,7 @@ impl Reader<'_> {
                     .iter()
                     .any(|run| matches!(run.content, Inline::Text(_)))
             {
-                let end_units = start_units + text[start..end].encode_utf16().count();
+                let end_units = start_units + units;
                 if let (_, Some(id)) = self.run_formatting(end_units, &character_styles) {
                     let mark = self.document.run_properties(&Run {
                         style: None,
@@ -1668,6 +1852,7 @@ impl Reader<'_> {
     fn paragraph(
         &mut self,
         text: &str,
+        units: usize,
         byte_start: usize,
         unit_start: usize,
         paragraph_styles: &[Span],
@@ -1722,12 +1907,10 @@ impl Reader<'_> {
         }
         // Split the text at every boundary of the character style, link,
         // attachment, and change tables, and at the special characters.
-        let ascii = text.is_ascii();
-        let paragraph_unit_end = if ascii {
-            unit_start + text.len()
-        } else {
-            unit_start + text.encode_utf16().count()
-        };
+        // `units` counts the text's UTF-16 units: as many as its bytes
+        // only when every character is ASCII.
+        let ascii = units == text.len();
+        let paragraph_unit_end = unit_start + units;
         let mut boundaries = std::mem::take(&mut self.boundary_scratch);
         boundaries.clear();
         let tables = [
@@ -1758,7 +1941,7 @@ impl Reader<'_> {
         );
         boundaries.sort_unstable();
         boundaries.dedup();
-        paragraph.runs.reserve(boundaries.len() + 1);
+        paragraph.runs.reserve_exact(boundaries.len() + 1);
         self.place_comment_marks(&mut paragraph, unit_start);
         let tracked = !insertions.is_empty() || !deletions.is_empty();
         let bytes = text.as_bytes();
@@ -1767,14 +1950,21 @@ impl Reader<'_> {
             let mut piece_start = 0usize;
             let mut boundary_index = 0usize;
             let mut position = 0usize;
+            // The next tab or footnote mark, found again only once the
+            // walk has passed it: a paragraph is scanned once, not once
+            // per run.
+            let special_from = |from: usize| {
+                scan::find_either(&bytes[from..], b'\t', 0x0E)
+                    .map_or(usize::MAX, |relative| from + relative)
+            };
+            let mut next_special = special_from(0);
             while position < bytes.len() {
                 let next_boundary = boundaries
                     .get(boundary_index)
                     .map_or(usize::MAX, |unit| unit - unit_start);
-                let next_special = bytes[position..]
-                    .iter()
-                    .position(|byte| matches!(*byte, b'\t' | 0x0E))
-                    .map_or(usize::MAX, |relative| position + relative);
+                if next_special < position {
+                    next_special = special_from(position);
+                }
                 let next = next_boundary.min(next_special);
                 if next >= bytes.len() {
                     break;
@@ -2467,7 +2657,7 @@ impl Reader<'_> {
         &mut self,
         info: &TileRow<'_>,
         cells: &mut [Cell],
-        lists: &TableLists,
+        lists: &TableLists<'_>,
         default_text_style: Option<u64>,
     ) {
         let (offsets, buffer, wide) = (info.offsets, info.buffer, info.wide);
@@ -2495,7 +2685,7 @@ impl Reader<'_> {
         &mut self,
         cell: &mut Cell,
         record: &CellRecord,
-        lists: &TableLists,
+        lists: &TableLists<'_>,
         default_text_style: Option<u64>,
     ) {
         // The cell's own style decides its fill (an empty one is none, over
@@ -2505,10 +2695,19 @@ impl Reader<'_> {
             .and_then(|id| lists.styles.get(&id))
             .copied()
         {
-            if let Some(fill) = self.cell_fill_stated(style) {
+            let (fill, vertical_alignment) = match self.cell_styles.get(&style) {
+                Some(look) => *look,
+                None => {
+                    let fill = self.cell_fill_stated(style);
+                    let look = (fill, self.cell_vertical_alignment(style));
+                    self.cell_styles.insert(style, look);
+                    look
+                }
+            };
+            if let Some(fill) = fill {
                 cell.background = fill;
             }
-            cell.vertical_alignment = self.cell_vertical_alignment(style);
+            cell.vertical_alignment = vertical_alignment;
         }
         let text = match record.kind {
             // Rich text: a storage of its own.
@@ -2551,13 +2750,13 @@ impl Reader<'_> {
             }
         }
         let span = self.document.push_text(&text);
-        paragraph.runs.push(Run {
+        paragraph.runs = vec![Run {
             style: None,
             properties: None,
             link: None,
             revision: None,
             content: Inline::Text(span),
-        });
+        }];
         cell.blocks = vec![Block::Paragraph(paragraph)];
     }
 
@@ -2662,23 +2861,59 @@ impl Reader<'_> {
         }
     }
 
-    /// Key -> string of a `TST.TableDataList`.
-    fn data_list_strings(&self, list: Option<u64>) -> HashMap<u32, String> {
-        let mut strings = HashMap::new();
-        self.data_list_entries(list, &mut |entry| {
+    /// Key -> string of a `TST.TableDataList`: entries kept encoded are
+    /// read for their key and string alone, straight from their bytes (a
+    /// workbook's strings are most of what it reads).
+    fn data_list_strings(&self, list: Option<u64>) -> StringTable<'p> {
+        let Some(message) = list.and_then(|id| self.graph.object(id)) else {
+            return StringTable::default();
+        };
+        let view = View::of(message);
+        let mut strings: Vec<(u32, &'p str)> = Vec::new();
+        for entry in view.messages("entries") {
             if let Some(key) = entry.integer("key")
                 && let Some(text) = entry.string("string")
             {
-                strings.insert(key as u32, text.to_string());
+                strings.push((key as u32, text));
             }
-        });
-        strings
+        }
+        let Some((key, string)) = list_entry_numbers("string", Kind::String) else {
+            return StringTable::new(strings);
+        };
+        for bytes in view.deferred_all("entries") {
+            if let Some((key, text)) = list_entry_pair(bytes, key, string)
+                && let Ok(text) = std::str::from_utf8(text)
+            {
+                strings.push((key, text));
+            }
+        }
+        StringTable::new(strings)
     }
 
     /// Key -> referenced object of a `TST.TableDataList`, for the field
     /// that holds the reference.
     fn data_list_references(&self, list: Option<u64>, field: &str) -> HashMap<u32, u64> {
         let mut references = HashMap::new();
+        if let Some((key, reference)) = list_entry_numbers(field, Kind::Reference)
+            && let Some(message) = list.and_then(|id| self.graph.object(id))
+        {
+            let view = View::of(message);
+            for entry in view.messages("entries") {
+                if let Some(key) = entry.integer("key")
+                    && let Some(reference) = entry.reference(field)
+                {
+                    references.insert(key as u32, reference);
+                }
+            }
+            for bytes in view.deferred_all("entries") {
+                if let Some((key, held)) = list_entry_pair(bytes, key, reference)
+                    && let Some(reference) = reference_identifier(held)
+                {
+                    references.insert(key, reference);
+                }
+            }
+            return references;
+        }
         self.data_list_entries(list, &mut |entry| {
             if let Some(key) = entry.integer("key")
                 && let Some(reference) = entry.reference(field)
@@ -4080,7 +4315,7 @@ impl Reader<'_> {
         &mut self,
         info: &TileRow<'_>,
         cells: &mut [WorkbookCell],
-        lists: &TableLists,
+        lists: &TableLists<'_>,
     ) {
         let (offsets, buffer, wide) = (info.offsets, info.buffer, info.wide);
         for (column, cell) in cells.iter_mut().enumerate() {
@@ -4112,7 +4347,7 @@ impl Reader<'_> {
     }
 
     /// A rich text cell's paragraphs, one line each.
-    fn rich_cell_text(&mut self, record: &CellRecord, lists: &TableLists) -> Option<String> {
+    fn rich_cell_text(&mut self, record: &CellRecord, lists: &TableLists<'_>) -> Option<String> {
         let storage = record
             .rich_text
             .and_then(|id| lists.rich_text.get(&id))
@@ -4302,7 +4537,7 @@ fn group_value(value: View<'_>) -> Option<GroupValue> {
 /// A cell as Numbers shows it: the duration, date, text, currency,
 /// boolean, or number format the cell names, in that order, applied to its
 /// value; a cell without one as its plain value.
-fn shown_cell(record: &CellRecord, lists: &TableLists) -> Option<WorkbookCell> {
+fn shown_cell(record: &CellRecord, lists: &TableLists<'_>) -> Option<WorkbookCell> {
     let format = |id: Option<u32>| id.and_then(|id| lists.formats.get(&id)).cloned();
     let number = record
         .decimal
@@ -4312,19 +4547,16 @@ fn shown_cell(record: &CellRecord, lists: &TableLists) -> Option<WorkbookCell> {
     match record.kind {
         // Text, under a custom text format when it names one.
         3 => {
-            let text = record
-                .string
-                .and_then(|id| lists.strings.get(&id))
-                .cloned()?;
+            let text = record.string.and_then(|id| lists.strings.get(id))?;
             let named = format(record.text_format);
             let text = match named.as_deref() {
                 Some(CellFormat {
                     custom: Some(custom),
                     ..
                 }) if custom.format.kind == cell_format::CUSTOM_TEXT => {
-                    cell_format::custom_text(&text, custom)
+                    cell_format::custom_text(text, custom)
                 }
-                _ => text,
+                _ => text.to_string(),
             };
             Some(WorkbookCell {
                 text,
@@ -4545,6 +4777,88 @@ fn raw_reference(bytes: &[u8]) -> Option<u64> {
         },
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod attribute_table_tests {
+    use super::{Span, parse_attribute_table};
+
+    fn spans(bytes: &[u8]) -> Vec<(u32, Option<u64>)> {
+        parse_attribute_table(bytes)
+            .iter()
+            .map(|span: &Span| (span.start, span.object()))
+            .collect()
+    }
+
+    #[test]
+    fn attribute_tables_read_the_same_in_either_encoding() {
+        // Canonical: index then reference, either absent, wide varints.
+        assert_eq!(spans(b""), []);
+        assert_eq!(
+            spans(
+                b"\x0A\x06\x08\x00\x12\x02\x08\x07\x0A\x02\x08\x05\x0A\x04\x12\x02\x08\x09\x0A\x00"
+            ),
+            [(0, Some(7)), (5, None), (0, Some(9)), (0, None)]
+        );
+        assert_eq!(
+            spans(b"\x0A\x09\x08\xAC\x02\x12\x04\x08\xE1\xFA\x66"),
+            [(300, Some(1_686_881))]
+        );
+        // An identifier of zero is no object.
+        assert_eq!(spans(b"\x0A\x06\x08\x01\x12\x02\x08\x00"), [(1, None)]);
+        // Not canonical, so read by the general reader from the start: the
+        // reference first, an empty reference, a field nothing knows, and a
+        // canonical entry before them that must not be counted twice.
+        assert_eq!(
+            spans(b"\x0A\x02\x08\x05\x0A\x06\x12\x02\x08\x07\x08\x01"),
+            [(5, None), (1, Some(7))]
+        );
+        assert_eq!(spans(b"\x0A\x04\x08\x01\x12\x00"), [(1, None)]);
+        assert_eq!(
+            spans(b"\x0A\x08\x08\x01\x18\x05\x12\x02\x08\x07"),
+            [(1, Some(7))]
+        );
+        // A table that ends inside an entry keeps what came whole.
+        assert_eq!(spans(b"\x0A\x02\x08\x05\x0A\x09\x08\x01"), [(5, None)]);
+    }
+}
+
+#[cfg(test)]
+mod data_list_tests {
+    use super::{Kind, StringTable, list_entry_numbers, list_entry_pair};
+
+    #[test]
+    fn strings_are_found_by_key_in_order_or_not() {
+        let dense = StringTable::new(vec![(1, "a"), (2, "b"), (3, "c")]);
+        assert_eq!(dense.get(1), Some("a"));
+        assert_eq!(dense.get(3), Some("c"));
+        assert_eq!(dense.get(0), None);
+        assert_eq!(dense.get(4), None);
+        // Gaps, disorder, and a key given twice (the last one counts).
+        let loose = StringTable::new(vec![(9, "nine"), (2, "old"), (700, "far"), (2, "new")]);
+        assert_eq!(loose.get(2), Some("new"));
+        assert_eq!(loose.get(9), Some("nine"));
+        assert_eq!(loose.get(700), Some("far"));
+        assert_eq!(loose.get(3), None);
+        assert_eq!(loose.get(u32::MAX), None);
+        assert_eq!(StringTable::default().get(1), None);
+    }
+
+    #[test]
+    fn a_list_entry_is_read_from_its_bytes() {
+        let (key, string) = list_entry_numbers("string", Kind::String).expect("schema");
+        assert_eq!((key, string), (1, 3));
+        assert!(list_entry_numbers("reference", Kind::Reference).is_some());
+        assert!(list_entry_numbers("rich_text_payload", Kind::Reference).is_some());
+        assert!(list_entry_numbers("string", Kind::Reference).is_none());
+        // key 7, refcount 1, string "hi", then a second string that a
+        // lookup by name would not reach.
+        let entry = [0x08, 7, 0x10, 1, 0x1A, 2, b'h', b'i', 0x1A, 1, b'x'];
+        assert_eq!(list_entry_pair(&entry, key, string), Some((7, &b"hi"[..])));
+        // No string, and a truncated entry.
+        assert_eq!(list_entry_pair(&entry[..4], key, string), None);
+        assert_eq!(list_entry_pair(&entry[..7], key, string), None);
+    }
 }
 
 #[cfg(test)]
