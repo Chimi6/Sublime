@@ -6,6 +6,8 @@ section under a version heading.
 
 ## [Unreleased]
 
+## [1.1.3] - 2026-12-09
+
 ### Changed
 
 - A large PNG is read faster on a machine with several cores, to the same pixels: an image of 2 MiB or more has its data inflated on a thread of its own while the reading thread checks the file, undoes the row filters, and writes. A 4000 by 4000 photograph goes to PPM in 50 ms where it took 69 and to QOI in 115 where it took 154 (1.5 MB more memory at the peak). The WebAssembly module, which has no threads, reads as before.
