@@ -97,6 +97,8 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn error<T>(&self, message: &'static str) -> Result<T, XmlError> {
         Err(XmlError {
             location: Location {

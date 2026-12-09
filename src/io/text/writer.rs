@@ -112,6 +112,7 @@ impl<'o> TextWriter<'o> {
         TextWriter::new(String::with_capacity(FLUSH_THRESHOLD), Some(sink))
     }
 
+    #[inline(never)]
     fn new(out: String, sink: Option<&'o mut dyn io::Write>) -> TextWriter<'o> {
         TextWriter {
             out,

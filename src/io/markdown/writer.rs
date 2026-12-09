@@ -103,6 +103,7 @@ impl<'o> MarkdownWriter<'o> {
         MarkdownWriter::new(String::with_capacity(FLUSH_THRESHOLD), Some(sink))
     }
 
+    #[inline(never)]
     fn new(out: String, sink: Option<&'o mut dyn io::Write>) -> MarkdownWriter<'o> {
         MarkdownWriter {
             out,
