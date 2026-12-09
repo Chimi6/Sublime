@@ -6,6 +6,7 @@
 //! file stores beside the value, as LibreOffice's CSV export writes it);
 //! Excel and Numbers get the value with its number format.
 
+use crate::io::scan::AsciiSearch;
 use std::io::Write;
 
 use crate::converter::{
@@ -715,10 +716,10 @@ fn is_stored_number(text: &str) -> bool {
         Some(at) => (&body[..at], Some(&body[at + 1..])),
         None => (body, None),
     };
-    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let (integer, fraction) = mantissa.split_once_ascii(b'.').unwrap_or((mantissa, ""));
     let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
     let integer_ok = digits(integer) && (integer == "0" || !integer.starts_with('0'));
-    let fraction_ok = !mantissa.contains('.') || digits(fraction);
+    let fraction_ok = !mantissa.contains_ascii(b'.') || digits(fraction);
     let exponent_ok = exponent
         .is_none_or(|exponent| digits(exponent.strip_prefix(['+', '-']).unwrap_or(exponent)));
     integer_ok && fraction_ok && exponent_ok

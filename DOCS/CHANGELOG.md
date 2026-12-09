@@ -8,6 +8,7 @@ section under a version heading.
 
 ### Changed
 
+- Searches for a single character in the Word, HTML, RTF, EPUB, Markdown, and PDF code go through one shared search instead of a copy compiled into each call (8 KB less in the binary); HTML to Markdown and to text take 1.2% fewer instructions.
 - JSON to CSV and to JSON Lines, JSON Lines to JSON, and YAML to JSON take 1.0 to 1.3% fewer instructions: the tokenizer's and the YAML parser's error paths are out of their loops. 3 KB less in the binary.
 - XML to JSON takes 7% fewer instructions and Markdown to HTML and to text 3% fewer, in a binary 11 KB smaller: the XML parser's error paths and the Markdown, HTML, and text writers' set-up are no longer compiled into the loops and callers around them. Output is unchanged.
 - The Adobe-Japan1 table that reads Japanese PDF text without a ToUnicode map no longer repeats the JIS X 0208 table: the runs of kanji the two share are stored once (15 KB less in the binary and the WebAssembly module). Every CID reads as before.

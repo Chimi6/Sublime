@@ -4,6 +4,7 @@
 //! sizes, and colors are left out; text boxes follow the body in page
 //! order; footnotes come last as definitions.
 
+use crate::io::scan::AsciiSearch;
 use std::borrow::Cow;
 
 use super::from_events::{StyleKind, is_code_character_style, paragraph_kind_of};
@@ -673,7 +674,7 @@ impl<'a> Emitter<'a, '_> {
             if !before.is_empty() {
                 self.sink.event(Event::Text(Cow::Borrowed(before)));
             }
-            let destination = if address.contains('@') {
+            let destination = if address.contains_ascii(b'@') {
                 Cow::Owned(format!("mailto:{address}"))
             } else if address.starts_with("www.") {
                 Cow::Owned(format!("http://{address}"))
@@ -857,7 +858,7 @@ fn is_email_user(user: &str) -> bool {
 }
 
 fn is_email_host(host: &str) -> bool {
-    host.contains('.')
+    host.contains_ascii(b'.')
         && host
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
@@ -903,7 +904,7 @@ fn next_bare_address(text: &str) -> Option<(&str, &str, &str)> {
         let is_email = !is_web
             && trimmed.matches('@').count() == 1
             && trimmed
-                .split_once('@')
+                .split_once_ascii(b'@')
                 .is_some_and(|(user, host)| is_email_user(user) && is_email_host(host));
         if (is_web && trimmed.len() > 8) || is_email {
             let end = start + trimmed.len();

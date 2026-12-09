@@ -19,6 +19,7 @@
 //! (`epub:type="footnote"`, `role="doc-endnote"`), wherever they live.
 
 use crate::io::digits::Digits;
+use crate::io::scan::AsciiSearch;
 use std::borrow::Cow;
 
 use crate::io::markdown::entities;
@@ -154,12 +155,14 @@ impl<'a> Reader<'a, '_> {
             return;
         }
         if after.starts_with('!') || after.starts_with('?') {
-            let end = after.find('>').map_or(after.len(), |index| index + 1);
+            let end = after
+                .find_ascii(b'>')
+                .map_or(after.len(), |index| index + 1);
             self.position += 1 + end;
             return;
         }
         if let Some(end_tag) = after.strip_prefix('/') {
-            let end = end_tag.find('>').unwrap_or(end_tag.len());
+            let end = end_tag.find_ascii(b'>').unwrap_or(end_tag.len());
             let name = end_tag[..end].trim();
             self.position += 2 + end + 1;
             self.position = self.position.min(self.html.len());
@@ -194,7 +197,9 @@ impl<'a> Reader<'a, '_> {
                 && after_slash.is_char_boundary(name.len())
                 && after_slash[..name.len()].eq_ignore_ascii_case(name)
             {
-                let close = after_slash.find('>').map_or(after_slash.len(), |i| i + 1);
+                let close = after_slash
+                    .find_ascii(b'>')
+                    .map_or(after_slash.len(), |i| i + 1);
                 self.position += at + 2 + close;
                 return;
             }
@@ -883,7 +888,7 @@ impl<'a> Reader<'a, '_> {
             return;
         }
         let ended_with_newline = text.ends_with('\n');
-        if text.contains('&') {
+        if text.contains_ascii(b'&') {
             self.scratch.clear();
             decode_into(text, &mut self.scratch);
             let owned = std::mem::take(&mut self.scratch);
@@ -904,7 +909,7 @@ impl<'a> Reader<'a, '_> {
 
     /// A word of text, entities decoded.
     fn emit_text(&mut self, word: &'a str) {
-        if word.contains('&') {
+        if word.contains_ascii(b'&') {
             self.scratch.clear();
             decode_into(word, &mut self.scratch);
             let owned = std::mem::take(&mut self.scratch);
@@ -1012,7 +1017,7 @@ impl<'a> Reader<'a, '_> {
         let Some(after) = rest.strip_prefix("<code") else {
             return "";
         };
-        let tag_end = after.find('>').unwrap_or(after.len());
+        let tag_end = after.find_ascii(b'>').unwrap_or(after.len());
         let tag = &after[..tag_end];
         let Some(class_at) = tag.find("class=") else {
             return "";
@@ -1042,7 +1047,7 @@ impl<'a> Reader<'a, '_> {
         };
         let mut depth = 0usize;
         let mut cursor = after_li;
-        while let Some(at) = cursor.find('<') {
+        while let Some(at) = cursor.find_ascii(b'<') {
             let tag = &cursor[at + 1..];
             let (closing, body) = match tag.strip_prefix('/') {
                 Some(body) => (true, body),
@@ -1080,7 +1085,7 @@ impl<'a> Reader<'a, '_> {
             return None;
         }
         let tag = &inner[at + 6..];
-        let tag = &tag[..tag.find('>').unwrap_or(tag.len())];
+        let tag = &tag[..tag.find_ascii(b'>').unwrap_or(tag.len())];
         let (attributes, _, _) = parse_attributes(tag);
         attribute(&attributes, "xlink:href").or_else(|| attribute(&attributes, "href"))
     }
@@ -1275,7 +1280,7 @@ fn cell_alignment(attributes: &[(&str, &str)]) -> Alignment {
         let at = lower.find("text-align")?;
         let value = lower[at + 10..].trim_start_matches([':', ' ']);
         Some(
-            value[..value.find(';').unwrap_or(value.len())]
+            value[..value.find_ascii(b';').unwrap_or(value.len())]
                 .trim()
                 .to_string(),
         )
@@ -1289,7 +1294,7 @@ fn cell_alignment(attributes: &[(&str, &str)]) -> Alignment {
 }
 
 fn decode_attribute(value: &str) -> Cow<'_, str> {
-    if value.contains('&') {
+    if value.contains_ascii(b'&') {
         let mut decoded = String::with_capacity(value.len());
         decode_into(value, &mut decoded);
         Cow::Owned(decoded)
@@ -1302,7 +1307,7 @@ fn decode_attribute(value: &str) -> Cow<'_, str> {
 /// malformed reference stays as written.
 fn decode_into(text: &str, out: &mut String) {
     let mut rest = text;
-    while let Some(at) = rest.find('&') {
+    while let Some(at) = rest.find_ascii(b'&') {
         out.push_str(&rest[..at]);
         let after = &rest[at + 1..];
         let end = after

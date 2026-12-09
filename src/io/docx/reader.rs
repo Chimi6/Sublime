@@ -12,6 +12,7 @@
 #![allow(clippy::while_let_on_iterator)]
 
 use crate::io::digits::Digits;
+use crate::io::scan::AsciiSearch;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
@@ -2095,7 +2096,7 @@ impl Reader<'_> {
         while let Some(found) = text[from..].find("<w:sectPr") {
             let start = from + found;
             from = start + 1;
-            let Some(open_end) = text[start..].find('>').map(|end| start + end + 1) else {
+            let Some(open_end) = text[start..].find_ascii(b'>').map(|end| start + end + 1) else {
                 break;
             };
             // Not `w:sectPrChange`, and not an empty element.
@@ -4150,7 +4151,7 @@ enum Pict {
 /// A length from a VML style (`width:72pt`, `height:1.5in`), in points.
 fn vml_length(style: &str, key: &str) -> Option<f32> {
     let value = style.split(';').find_map(|part| {
-        let (name, value) = part.split_once(':')?;
+        let (name, value) = part.split_once_ascii(b':')?;
         (name.trim() == key).then(|| value.trim())
     })?;
     let number_end = value

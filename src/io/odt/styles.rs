@@ -5,6 +5,7 @@
 //! escaped `style:name`s (`Heading_20_1`), shown by `style:display-name`.
 
 use crate::io::digits::Digits;
+use crate::io::scan::AsciiSearch;
 use std::collections::HashMap;
 
 use crate::document::{
@@ -643,10 +644,10 @@ pub(super) fn display_name(attributes: &Attributes<'_>, name: &str) -> String {
 pub(super) fn unescape_name(name: &str) -> String {
     let mut out = String::new();
     let mut rest = name;
-    while let Some(start) = rest.find('_') {
+    while let Some(start) = rest.find_ascii(b'_') {
         out.push_str(&rest[..start]);
         let after = &rest[start + 1..];
-        match after.find('_') {
+        match after.find_ascii(b'_') {
             Some(end)
                 if end > 0
                     && end <= 6

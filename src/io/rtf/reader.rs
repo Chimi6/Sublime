@@ -15,6 +15,7 @@
 //! byte tables in `codepage`; Unicode escapes (`\uN`) are taken as written.
 
 use crate::io::digits::Digits;
+use crate::io::scan::AsciiSearch;
 use std::collections::HashMap;
 
 use super::codepage;
@@ -812,7 +813,7 @@ impl<'a> Reader<'a> {
             return;
         }
         // A literal tab in the text is a tab.
-        if text.contains('\t') {
+        if text.contains_ascii(b'\t') {
             let mut first = true;
             for piece in text.split('\t') {
                 if !first {
@@ -3334,7 +3335,7 @@ fn custom_path(
         .skip(2)
         .filter_map(|pair| {
             let pair = pair.trim().trim_start_matches('(').trim_end_matches(')');
-            let (x, y) = pair.split_once(',')?;
+            let (x, y) = pair.split_once_ascii(b',')?;
             Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
         })
         .collect();

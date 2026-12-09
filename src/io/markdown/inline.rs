@@ -2,6 +2,7 @@
 //! block's text into inline nodes (delimiter stack for emphasis, bracket
 //! stack for links), and emits the event stream.
 
+use crate::io::scan::AsciiSearch;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -1647,7 +1648,7 @@ fn skip_whitespace(bytes: &[u8], mut index: usize) -> usize {
 /// when both exist and the content is not all spaces. Returns `None` when
 /// the content is already in normal form.
 fn normalize_code_span(raw: &str) -> Option<String> {
-    let has_newline = raw.contains('\n');
+    let has_newline = raw.contains_ascii(b'\n');
     let all_spaces = raw.bytes().all(|byte| byte == b' ' || byte == b'\n');
     let strippable =
         !all_spaces && raw.len() >= 2 && raw.starts_with([' ', '\n']) && raw.ends_with([' ', '\n']);

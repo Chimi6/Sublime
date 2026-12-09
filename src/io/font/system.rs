@@ -5,6 +5,7 @@
 //! font file, each read only as far as its character map. Only fonts
 //! with TrueType outlines are chosen, since only those are subset.
 
+use crate::io::scan::AsciiSearch;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -87,7 +88,7 @@ fn rank(path: &Path) -> (usize, usize) {
     let script_sans = (stem.starts_with("notosans")
         || stem.starts_with("notonaskh")
         || stem.starts_with("droidsans"))
-        && (stem.ends_with("-regular") || !stem.contains('-'));
+        && (stem.ends_with("-regular") || !stem.contains_ascii(b'-'));
     if script_sans {
         return (1, JAPANESE.len());
     }

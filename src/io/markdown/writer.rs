@@ -5,6 +5,7 @@
 //! bullets, `*` emphasis, backtick fences, pipe tables) and text is escaped
 //! wherever it could otherwise be read as markup.
 
+use crate::io::scan::AsciiSearch;
 use std::io;
 
 use super::{Alignment, CodeBlockKind, Event, EventSink, Tag, TagEnd};
@@ -492,7 +493,7 @@ impl<'o> MarkdownWriter<'o> {
         };
         let content = std::mem::replace(&mut self.out, outer);
         let content = content.trim_end_matches('\n');
-        let multiline = content.contains('\n');
+        let multiline = content.contains_ascii(b'\n');
         if multiline && level <= 2 {
             let mut prefix = String::new();
             for container in &self.containers {
@@ -813,7 +814,11 @@ fn is_marker_delimiter(bytes: &[u8]) -> bool {
 /// fence when the info string holds a backtick (which a backtick fence
 /// forbids).
 fn choose_fence(content: &str, info: &str) -> String {
-    let fence_char = if info.contains('`') { b'~' } else { b'`' };
+    let fence_char = if info.contains_ascii(b'`') {
+        b'~'
+    } else {
+        b'`'
+    };
     let length = (longest_run(content, fence_char) + 1).max(3);
     (fence_char as char).to_string().repeat(length)
 }
@@ -863,8 +868,8 @@ fn autolink(written: &str, destination: &str) -> Option<String> {
     let email = destination.strip_prefix("mailto:")?;
     if email == plain
         && email
-            .split_once('@')
-            .is_some_and(|(user, host)| !user.is_empty() && host.contains('.'))
+            .split_once_ascii(b'@')
+            .is_some_and(|(user, host)| !user.is_empty() && host.contains_ascii(b'.'))
     {
         return Some(plain);
     }
@@ -874,7 +879,7 @@ fn autolink(written: &str, destination: &str) -> Option<String> {
 /// An absolute URI scheme, as CommonMark autolinks require: a letter, then
 /// up to 31 letters, digits, `+`, `.`, or `-`, then a colon.
 fn has_scheme(uri: &str) -> bool {
-    let Some((scheme, _)) = uri.split_once(':') else {
+    let Some((scheme, _)) = uri.split_once_ascii(b':') else {
         return false;
     };
     let mut chars = scheme.chars();
