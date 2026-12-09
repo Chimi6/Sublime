@@ -83,6 +83,8 @@ fn copy_nested<R: Read, W: Write>(
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
 fn unexpected<R: Read>(tokens: &JsonTokenizer<R>, token: Token) -> JsonError {
     JsonError::Unexpected {
         location: tokens.location(),

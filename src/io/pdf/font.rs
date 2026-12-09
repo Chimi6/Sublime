@@ -13,6 +13,8 @@
 //! Shift_JIS, EUC-JP, and JIS CMaps give Japanese bytes, decoded. CJK
 //! radicals a ToUnicode map gives for ideographs read as the ideographs.
 
+use crate::io::digits::Digits;
+use crate::io::scan::AsciiSearch;
 use std::collections::HashMap;
 
 use crate::io::pdf::PdfError;
@@ -88,7 +90,7 @@ impl Font {
         let subtype = name_of(b"Subtype");
         let base = name_of(b"BaseFont");
         // A subset prefix (ABCDEF+) is not part of the family name.
-        let family = match base.split_once('+') {
+        let family = match base.split_once_ascii(b'+') {
             Some((prefix, rest)) if prefix.len() == 6 => rest.to_string(),
             _ => base.clone(),
         };
@@ -927,7 +929,7 @@ fn type1_encoding(program: &[u8]) -> Option<Vec<(u8, String)>> {
             && let Some(name) = name.strip_prefix(b"/")
             && let Some(code) = std::str::from_utf8(code)
                 .ok()
-                .and_then(|code| code.parse::<u8>().ok())
+                .and_then(|code| code.unsigned::<u8>())
         {
             names.push((code, String::from_utf8_lossy(name).into_owned()));
         }

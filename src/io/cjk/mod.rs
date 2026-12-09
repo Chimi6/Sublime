@@ -10,8 +10,8 @@ pub fn japan1(cid: u32, out: &mut String) -> bool {
     let Ok(index) = usize::try_from(cid) else {
         return false;
     };
-    match tables::JAPAN1.get(index) {
-        Some(&code) if code != 0 => {
+    match japan1_unit(index) {
+        Some(code) if code != 0 => {
             if let Some(ch) = char::from_u32(u32::from(code)) {
                 out.push(ch);
                 return true;
@@ -35,6 +35,27 @@ pub fn japan1(cid: u32, out: &mut String) -> bool {
         }
         None => false,
     }
+}
+
+/// The entry of a CID in the Adobe-Japan1 table: its character in the Basic
+/// Multilingual Plane, 0 for none or for a CID in `JAPAN1_OTHER`, `None`
+/// past the collection. A CID in a run the collection shares with JIS X
+/// 0208 is read from that table; the others are stored without those runs.
+fn japan1_unit(index: usize) -> Option<u16> {
+    let mut shared_before = 0usize;
+    for &(first, length, pointer) in &tables::JAPAN1_SHARED {
+        let first = usize::from(first);
+        let length = usize::from(length);
+        if index < first {
+            break;
+        }
+        if index < first + length {
+            let pointer = usize::from(pointer) + (index - first);
+            return tables::JIS0208.get(pointer).copied();
+        }
+        shared_before += length;
+    }
+    tables::JAPAN1.get(index - shared_before).copied()
 }
 
 /// The character at a JIS X 0208 pointer (row times 94 plus cell, from
@@ -259,13 +280,18 @@ pub fn has_iso_2022_jp_escape(bytes: &[u8]) -> bool {
     let mut from = 0usize;
     while let Some(relative) = crate::io::scan::find_byte(&bytes[from..], 0x1B) {
         let escape = from + relative;
-        let designator = bytes.get(escape + 1..escape + 3);
-        if matches!(designator, Some(b"$B" | b"$@" | b"(J")) {
+        if is_iso_2022_jp_escape(&bytes[escape..]) {
             return true;
         }
         from = escape + 1;
     }
     false
+}
+
+/// Whether `bytes` begin with one of the escapes `has_iso_2022_jp_escape`
+/// looks for.
+pub fn is_iso_2022_jp_escape(bytes: &[u8]) -> bool {
+    matches!(bytes.get(..3), Some(b"\x1B$B" | b"\x1B$@" | b"\x1B(J"))
 }
 
 /// The Japanese encoding bytes that are not UTF-8 are most plausibly in:
@@ -521,6 +547,32 @@ mod tests {
         assert!(japan1(7641, &mut text));
         assert_eq!(text, "\u{28cdd}");
         assert!(!japan1(999_999, &mut text));
+    }
+
+    #[test]
+    fn reads_japan1_cids_on_both_sides_of_the_shared_runs() {
+        // The kanji of JIS X 0208 are read from that table (CIDs 1125 to
+        // 4089 and 4090 to 7477 are two of the shared runs); their
+        // neighbours, and the last CID, from the collection's own.
+        let cases = [
+            (841, "ｚ"),
+            (842, "ぁ"),
+            (924, "ん"),
+            (1125, "亜"),
+            (4089, "腕"),
+            (4090, "弌"),
+            (7477, "瑤"),
+            (7478, "♂"),
+            (23059, "㋿"),
+        ];
+        for (cid, expected) in cases {
+            let mut text = String::new();
+            assert!(japan1(cid, &mut text), "CID {cid}");
+            assert_eq!(text, expected, "CID {cid}");
+        }
+        let mut text = String::new();
+        assert!(!japan1(23060, &mut text));
+        assert!(text.is_empty());
     }
 
     #[test]

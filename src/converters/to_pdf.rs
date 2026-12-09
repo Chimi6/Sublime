@@ -2,6 +2,7 @@
 //! event stream is set as pages by the composer (`io::pdf::compose`):
 //! Letter pages, one-inch margins, the base-14 Helvetica and Courier.
 
+use crate::io::scan::AsciiSearch;
 use std::io::{Read, Write};
 use std::sync::Arc;
 
@@ -232,7 +233,7 @@ impl ImageSource for FileImages {
     fn resolve(&mut self, destination: &str) -> Option<Picture> {
         let destination = destination.trim();
         if let Some(data) = destination.strip_prefix("data:") {
-            let (header, payload) = data.split_once(',')?;
+            let (header, payload) = data.split_once_ascii(b',')?;
             if !header.ends_with(";base64") {
                 return None;
             }

@@ -160,6 +160,7 @@ impl<'a> Context<'a> {
         self.sink.emit(&event);
     }
 
+    #[inline(never)]
     pub fn loss(
         &mut self,
         converter: &'static str,
@@ -174,6 +175,7 @@ impl<'a> Context<'a> {
         self.emit(event);
     }
 
+    #[inline(never)]
     pub fn warning(&mut self, message: impl Into<String>) {
         let event = Event::Warning {
             message: message.into(),

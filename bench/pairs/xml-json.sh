@@ -10,10 +10,10 @@ xml_inputs() {
     units=300000
   fi
   echo "== generating ${units} units" >&2
-  [ -f "$data/xml-dense.xml" ] || "$bench" xml-json gen-xml "$units" "$data/xml-dense.xml"
-  [ -f "$data/xml-prose.xml" ] || "$bench" xml-json gen-xml-prose "$units" "$data/xml-prose.xml"
-  [ -f "$data/xml-dense.json" ] || "$bench" xml-json gen-json "$units" "$data/xml-dense.json"
-  [ -f "$data/xml-prose.json" ] || "$bench" xml-json gen-json-prose "$units" "$data/xml-prose.json"
+  gen "$data/xml-dense.xml" "$bench" xml-json gen-xml "$units" "$data/xml-dense.xml"
+  gen "$data/xml-prose.xml" "$bench" xml-json gen-xml-prose "$units" "$data/xml-prose.xml"
+  gen "$data/xml-dense.json" "$bench" xml-json gen-json "$units" "$data/xml-dense.json"
+  gen "$data/xml-prose.json" "$bench" xml-json gen-json-prose "$units" "$data/xml-prose.json"
 }
 
 run_pair() {

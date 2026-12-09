@@ -6,6 +6,7 @@
 //! escapes, and tables as `\trowd` rows with their merges, borders, and
 //! shading, nested tables as Word nests them.
 
+use crate::io::digits::Digits;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io;
@@ -1509,7 +1510,7 @@ fn initials_of(name: &str) -> String {
 /// An ISO 8601 date as RTF's packed date: minutes, hours, day, month, and
 /// years since 1900 in bit fields.
 fn packed_date(iso: &str) -> Option<i32> {
-    let number = |range: std::ops::Range<usize>| -> Option<u32> { iso.get(range)?.parse().ok() };
+    let number = |range: std::ops::Range<usize>| -> Option<u32> { iso.get(range)?.unsigned() };
     let year = number(0..4)?;
     let month = number(5..7)?;
     let day = number(8..10)?;

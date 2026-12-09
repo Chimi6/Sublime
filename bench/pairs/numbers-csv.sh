@@ -27,10 +27,10 @@ numbers_inputs() {
   local units="$rows"
   [ "$units" -gt 200000 ] && units=200000
   echo "== generating dense and sheets at ${units} rows" >&2
-  [ -f "$data/real.numbers" ] || curl -sSfL -o "$data/real.numbers" \
+  gen "$data/real.numbers" curl -sSfL -o "$data/real.numbers" \
     "https://raw.githubusercontent.com/masaccio/numbers-parser/${numbers_parser_commit}/tests/data/issue-50.numbers"
-  [ -f "$data/dense.numbers" ] || "$python" bench/pairs/numbers-gen.py dense "$units" "$data/dense.numbers"
-  [ -f "$data/sheets.numbers" ] || "$python" bench/pairs/numbers-gen.py sheets "$units" "$data/sheets.numbers"
+  gen "$data/dense.numbers" "$python" bench/pairs/numbers-gen.py dense "$units" "$data/dense.numbers"
+  gen "$data/sheets.numbers" "$python" bench/pairs/numbers-gen.py sheets "$units" "$data/sheets.numbers"
 }
 
 run_pair() {

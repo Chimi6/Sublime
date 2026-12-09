@@ -14,6 +14,8 @@ use crate::io::pdf::filter::{self, Samples};
 use crate::io::pdf::object::{Dictionary, Object, Parser};
 use crate::io::png::{Collect, PngError, RowSink, RowsError};
 
+#[cold]
+#[inline(never)]
 fn fail(message: impl Into<String>) -> PdfError {
     PdfError(message.into())
 }

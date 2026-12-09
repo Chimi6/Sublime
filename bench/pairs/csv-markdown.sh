@@ -17,8 +17,8 @@ run_pair() {
     units=1000000
   fi
   echo "== generating ${units} rows" >&2
-  [ -f "$data/medium.csv" ] || "$bench" csv-json gen-csv "$units" "$data/medium.csv"
-  [ -f "$data/medium-table.md" ] || "$sublime" -q convert "$data/medium.csv" "$data/medium-table.md"
+  gen "$data/medium.csv" "$bench" csv-json gen-csv "$units" "$data/medium.csv"
+  gen "$data/medium-table.md" "$sublime" -q convert "$data/medium.csv" "$data/medium-table.md"
   local csv_bytes md_bytes
   csv_bytes="$(wc -c < "$data/medium.csv" | tr -d ' ')"
   md_bytes="$(wc -c < "$data/medium-table.md" | tr -d ' ')"

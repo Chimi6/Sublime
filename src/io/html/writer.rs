@@ -175,6 +175,7 @@ impl<'o> HtmlWriter<'o> {
         HtmlWriter::new(String::with_capacity(FLUSH_THRESHOLD), Some(sink))
     }
 
+    #[inline(never)]
     fn new(out: String, sink: Option<&'o mut dyn io::Write>) -> HtmlWriter<'o> {
         HtmlWriter {
             out,

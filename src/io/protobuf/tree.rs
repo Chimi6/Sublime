@@ -186,6 +186,12 @@ pub struct Tree {
     /// whose tail says "none" (a tile row's, 510 bytes for 255 columns
     /// whatever the table's width), read as far as it goes.
     pub trimmed: Vec<(u16, u32)>,
+    /// The buffer being decoded while the tree adopts it
+    /// (`decode_adopting`): its address and length. Bytes inside it are
+    /// kept as ranges of it instead of being copied.
+    adopting: Option<(usize, usize)>,
+    /// How many bytes of an adopted buffer the entries refer to.
+    referenced: usize,
 }
 
 /// Where a chain being built starts and currently ends.
@@ -220,6 +226,8 @@ impl Tree {
             stripped: Vec::new(),
             dropped: Vec::new(),
             trimmed: Vec::new(),
+            adopting: None,
+            referenced: 0,
         }
     }
 
@@ -321,10 +329,79 @@ impl Tree {
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Result<Span, TreeError> {
-        let start = u32::try_from(self.text.len()).map_err(|_| TreeError::TooLarge)?;
         let length = u32::try_from(bytes.len()).map_err(|_| TreeError::TooLarge)?;
+        let mut base = 0usize;
+        if let Some((address, adopted)) = self.adopting {
+            // A slice of the adopted buffer is already where it will
+            // stay; anything else (a message rebuilt without its stripped
+            // fields) goes after the buffer.
+            let offset = (bytes.as_ptr() as usize).wrapping_sub(address);
+            if offset <= adopted && bytes.len() <= adopted - offset {
+                self.referenced += bytes.len();
+                // `decode_adopting` takes no buffer past the 32-bit range.
+                let start = offset as u32;
+                return Ok(Span { start, length });
+            }
+            base = adopted;
+        }
+        let start = u32::try_from(base + self.text.len()).map_err(|_| TreeError::TooLarge)?;
         self.text.extend_from_slice(bytes);
         Ok(Span { start, length })
+    }
+
+    /// Runs `decode` over `source` with the tree's byte buffer being
+    /// `source` itself: what `decode` stores of it is kept in place, not
+    /// copied, and the buffer becomes the tree's when it returns. A
+    /// megabyte of text in a stream is then read where Snappy wrote it.
+    /// When under half the buffer turns out to be referred to (a scoped
+    /// read that kept few of its objects), the tree is packed down to
+    /// what a copying decode would have built. A tree that already holds
+    /// bytes, or a buffer past the 32-bit range, decodes by copying.
+    pub fn decode_adopting<T, E>(
+        &mut self,
+        source: Vec<u8>,
+        decode: impl FnOnce(&mut Tree, &[u8]) -> Result<T, E>,
+    ) -> Result<T, E> {
+        if !self.text.is_empty() || u32::try_from(source.len()).is_err() {
+            return decode(self, &source);
+        }
+        self.adopting = Some((source.as_ptr() as usize, source.len()));
+        self.referenced = 0;
+        let result = decode(self, &source);
+        self.adopting = None;
+        let appended = std::mem::take(&mut self.text);
+        if self.referenced < source.len() / 2 {
+            self.pack(&source, &appended);
+        } else {
+            let mut text = source;
+            text.extend_from_slice(&appended);
+            self.text = text;
+        }
+        result
+    }
+
+    /// Rebuilds the byte buffer from an adopted `source` and the bytes
+    /// `appended` after it, keeping only what the entries refer to.
+    fn pack(&mut self, source: &[u8], appended: &[u8]) {
+        let mut text = Vec::with_capacity(self.referenced + appended.len());
+        for entry in &mut self.entries {
+            let span = match &mut entry.value {
+                Node::Str(span) | Node::Bytes(span) | Node::RawBytes(span) => span,
+                Node::Deferred(span) => span,
+                _ => continue,
+            };
+            let start = span.start as usize;
+            let end = start + span.length as usize;
+            let bytes = match start.checked_sub(source.len()) {
+                Some(start) => appended.get(start..end - source.len()),
+                None => source.get(start..end),
+            };
+            // Every span came from `push_bytes`, so it is in range; the
+            // lengths are at most the adopted buffer's, which fits.
+            span.start = text.len() as u32;
+            text.extend_from_slice(bytes.unwrap_or(&[]));
+        }
+        self.text = text;
     }
 
     /// The bytes appended to `text` since it was `start` long, as a span:
@@ -913,6 +990,59 @@ mod tests {
         let mut out = Vec::new();
         tree.encode(first, &mut out).unwrap();
         assert_eq!(out, bytes);
+    }
+
+    /// A tree that adopts the buffer it decodes reads as one that copied
+    /// out of it, whether it keeps the buffer (most of it referred to),
+    /// packs it down (little of it), or holds a rebuilt message beside it.
+    #[test]
+    fn an_adopted_buffer_reads_as_a_copied_one() {
+        let long_name = "a name long enough to be most of the message";
+        let mut mostly_text = vec![0x0A, long_name.len() as u8];
+        mostly_text.extend_from_slice(long_name.as_bytes());
+        mostly_text.extend_from_slice(&[0x20, 0x03]);
+        let inner = [0x3A, 4, 1, 0, 0xFF, 0xFF, 0x4A, 1, b'x'];
+        let mut rebuilt = vec![0x12, inner.len() as u8];
+        rebuilt.extend_from_slice(&inner);
+        rebuilt.extend_from_slice(&[0x0A, 2, b'h', b'i']);
+        for (bytes, deferred) in [(sample(), false), (mostly_text, false), (rebuilt, true)] {
+            let scoped = || {
+                let mut tree = Tree::new(&SCHEMA);
+                if deferred {
+                    tree.deferred = vec![(1, 2)];
+                    tree.stripped = vec![(0, 9)];
+                    tree.trimmed = vec![(0, 7)];
+                }
+                tree
+            };
+            let mut copied = scoped();
+            let first = copied.decode(&bytes, SCHEMA.message("Outer")).unwrap();
+            let mut adopted = scoped();
+            let adopted_first = adopted
+                .decode_adopting(bytes.clone(), |tree, bytes| {
+                    tree.decode(bytes, SCHEMA.message("Outer"))
+                })
+                .unwrap();
+            assert_eq!(adopted_first, first);
+            assert_eq!(adopted.entries.len(), copied.entries.len());
+            for (left, right) in adopted.entries.iter().zip(&copied.entries) {
+                assert_eq!((left.number, left.next), (right.number, right.next));
+                match (left.value, right.value) {
+                    (Node::Str(left), Node::Str(right))
+                    | (Node::Bytes(left), Node::Bytes(right))
+                    | (Node::RawBytes(left), Node::RawBytes(right))
+                    | (Node::Deferred(left), Node::Deferred(right)) => {
+                        assert_eq!(adopted.bytes(left), copied.bytes(right));
+                    }
+                    (left, right) => assert_eq!(left, right),
+                }
+            }
+            let mut out = Vec::new();
+            adopted.encode(adopted_first, &mut out).unwrap();
+            let mut expected = Vec::new();
+            copied.encode(first, &mut expected).unwrap();
+            assert_eq!(out, expected);
+        }
     }
 
     #[test]

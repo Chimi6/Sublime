@@ -54,7 +54,9 @@ impl Converter for Delimited {
             context,
             &mut rest,
         )?;
-        let mut reader = CsvReader::with_delimiter(input, delimiter);
+        // Through `dyn Read`: one CSV reader in the binary for every source.
+        let mut input = input;
+        let mut reader = CsvReader::with_delimiter(&mut input as &mut dyn std::io::Read, delimiter);
         let mut writer = CsvWriter::with_delimiter(
             output,
             crate::converters::input::written_delimiter(self.write_delimiter, context),
@@ -96,7 +98,10 @@ impl Converter for JsonlToJson {
         output: &mut dyn Write,
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
-        let mut tokens = JsonTokenizer::new(input);
+        // Read through `dyn Read`: the tokenizer is compiled for that one
+        // source, whatever the input is.
+        let mut input = input;
+        let mut tokens = JsonTokenizer::new(&mut input as &mut dyn std::io::Read);
         let mut writer = JsonWriter::new(output);
         writer.begin_array()?;
         let mut count: u64 = 0;
@@ -144,7 +149,10 @@ impl Converter for JsonToJsonl {
         output: &mut dyn Write,
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
-        let mut tokens = JsonTokenizer::new(input);
+        // Read through `dyn Read`: the tokenizer is compiled for that one
+        // source, whatever the input is.
+        let mut input = input;
+        let mut tokens = JsonTokenizer::new(&mut input as &mut dyn std::io::Read);
         let mut writer = JsonWriter::new(output);
         let root = tokens.next_token()?;
         if root == Token::End {

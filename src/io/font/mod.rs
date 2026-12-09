@@ -25,6 +25,8 @@ impl std::fmt::Display for FontError {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn fail(message: impl Into<String>) -> FontError {
     FontError(message.into())
 }
@@ -458,7 +460,7 @@ impl Font {
                 tables.push((*tag, table.to_vec()));
             }
         }
-        tables.sort_by_key(|table| table.0);
+        crate::order::sort_by_key(&mut tables, |table| table.0);
         Ok(write_sfnt(tables))
     }
 }

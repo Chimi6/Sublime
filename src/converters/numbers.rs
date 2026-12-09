@@ -6,6 +6,7 @@
 //! sheet when the sheet holds only it, and "Sheet - Table" otherwise, as
 //! Numbers names worksheets when it exports to Excel.
 
+use crate::io::digits::Digits;
 use std::io::{Read, Write};
 
 use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Location, Parts, Tier};
@@ -324,8 +325,7 @@ pub(crate) fn pick_tables(
         return Ok(tables.into_iter().map(|(_, table)| table).collect());
     };
     let picked: Vec<Picked> = if let Some(index) = selector
-        .parse::<usize>()
-        .ok()
+        .unsigned::<usize>()
         .filter(|number| (1..=tables.len()).contains(number))
     {
         vec![tables.swap_remove(index - 1).1]

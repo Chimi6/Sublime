@@ -12,6 +12,7 @@
 //! them, and the strings are kept as one text with each one's end.
 //! `merges` still inflates the sheet whole to find its ranges.
 
+use crate::io::digits::Digits;
 use std::borrow::Cow;
 
 use crate::io::xml::{XmlEvent, XmlReader};
@@ -96,7 +97,7 @@ impl<'a> Workbook<'a> {
         if let Some(index) = self.sheets.iter().position(|(name, _)| name == selector) {
             return Ok(index);
         }
-        if let Ok(number) = selector.parse::<usize>() {
+        if let Some(number) = selector.unsigned::<usize>() {
             if number >= 1 && number <= self.sheets.len() {
                 return Ok(number - 1);
             }
@@ -306,7 +307,7 @@ impl SheetPass {
                 "row" if self.in_sheet_data => {
                     // Past Excel's last row is damage, not a gap to fill.
                     let number = attribute(&attributes, "r")
-                        .and_then(|text| text.parse::<u64>().ok())
+                        .and_then(|text| text.unsigned::<u64>())
                         .unwrap_or(self.next_row)
                         .min(MAX_ROWS);
                     while self.next_row < number {
@@ -337,7 +338,7 @@ impl SheetPass {
                         Some(_) => Kind::Other,
                     };
                     self.current.style =
-                        attribute(&attributes, "s").and_then(|text| text.parse().ok());
+                        attribute(&attributes, "s").and_then(|text| text.unsigned());
                     self.current.value.clear();
                     if self_closing {
                         self.place(workbook);
@@ -490,7 +491,7 @@ fn merge_range(reference: &str) -> Option<(usize, usize, usize, usize)> {
     let (start, end) = reference.split_once(':')?;
     let point = |cell: &str| -> Option<(usize, usize)> {
         let split = cell.find(|c: char| c.is_ascii_digit())?;
-        let row: usize = cell[split..].parse().ok()?;
+        let row: usize = cell[split..].unsigned()?;
         Some((row.checked_sub(1)?, column_index(&cell[..split])))
     };
     let (top, left) = point(start)?;
@@ -733,8 +734,8 @@ fn cell_styles(xml: &str) -> (Vec<bool>, Vec<Option<String>>) {
                 self_closing,
             } => match local(name) {
                 "numFmt" => {
-                    let id = attribute(&attributes, "numFmtId")
-                        .and_then(|text| text.parse::<u32>().ok());
+                    let id =
+                        attribute(&attributes, "numFmtId").and_then(|text| text.unsigned::<u32>());
                     let code = attribute(&attributes, "formatCode").unwrap_or("");
                     if let Some(id) = id {
                         if format_code_is_date(code) {
@@ -746,7 +747,7 @@ fn cell_styles(xml: &str) -> (Vec<bool>, Vec<Option<String>>) {
                 "cellXfs" => in_cell_xfs = !self_closing,
                 "xf" if in_cell_xfs => {
                     let id = attribute(&attributes, "numFmtId")
-                        .and_then(|text| text.parse::<u32>().ok())
+                        .and_then(|text| text.unsigned::<u32>())
                         .unwrap_or(0);
                     styles.push(builtin_is_date(id) || custom_dates.contains(&id));
                     formats.push(

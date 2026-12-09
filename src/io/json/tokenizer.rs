@@ -192,6 +192,8 @@ impl<R: Read> JsonTokenizer<R> {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
     fn unexpected(&self, message: impl Into<String>) -> JsonError {
         JsonError::Unexpected {
             location: self.location(),

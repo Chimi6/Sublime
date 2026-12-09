@@ -129,6 +129,13 @@ impl crate::converter::RewindableRead for InputSource {
             InputSource::Package(bytes) => bytes.seek_to(position),
         }
     }
+
+    fn length(&self) -> Option<u64> {
+        match self {
+            InputSource::File(file) => crate::converter::RewindableRead::length(file),
+            InputSource::Package(bytes) => crate::converter::RewindableRead::length(bytes),
+        }
+    }
 }
 
 /// Opens `path`: a package folder is zipped, anything else opened.
@@ -164,7 +171,7 @@ fn zip_folder(root: &std::path::Path) -> std::io::Result<Vec<u8>> {
             }
         }
     }
-    files.sort();
+    crate::order::sort(&mut files);
     let mut zip = crate::io::zip::ZipWriter::new(Vec::new());
     for path in files {
         let Ok(relative) = path.strip_prefix(root) else {

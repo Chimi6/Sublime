@@ -12,8 +12,8 @@ run_pair() {
     units=20000
   fi
   echo "== generating ${units} units" >&2
-  [ -f "$data/docx-big.md" ] || "$bench" markdown-html gen "$units" "$data/docx-big.md"
-  [ -f "$data/docx-prose.md" ] || "$bench" markdown-html gen-prose "$units" "$data/docx-prose.md"
+  gen "$data/docx-big.md" "$bench" markdown-html gen "$units" "$data/docx-big.md"
+  gen "$data/docx-prose.md" "$bench" markdown-html gen-prose "$units" "$data/docx-prose.md"
   echo "== running" >&2
   for shape in big prose; do
     local label input bytes ours crates out_bytes crates_out_bytes seconds cs

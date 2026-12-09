@@ -46,7 +46,9 @@ impl Converter for RowsToMarkdown {
         let mut rest = None;
         let (delimiter, input) =
             crate::converters::input::delimited_input(input, self.delimiter, context, &mut rest)?;
-        let mut reader = CsvReader::with_delimiter(input, delimiter);
+        // Through `dyn Read`: one CSV reader in the binary for every source.
+        let mut input = input;
+        let mut reader = CsvReader::with_delimiter(&mut input as &mut dyn std::io::Read, delimiter);
         let mut writer = MarkdownWriter::streaming(output);
         let notes = emit_table(&mut reader, &mut writer)?;
         writer.finish()?;
@@ -139,12 +141,12 @@ impl Converter for MarkdownToRows {
     ) -> Result<(), ConvertError> {
         let text = read_text_document(&mut input)?;
         let delimiter = crate::converters::input::written_delimiter(self.delimiter, context);
-        let rows = PartRows {
+        let mut rows = PartRows {
             parts: &mut *parts,
             delimiter,
             line: Vec::new(),
         };
-        let mut tables = StreamedTables::new(rows);
+        let mut tables = StreamedTables::new(&mut rows as &mut dyn TableSink);
         parse_into(&text, Options::default(), &mut tables);
         let found = tables.finish()?;
         if found == 0 {

@@ -52,6 +52,8 @@ impl<'a> Checked<'a> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn refuse(&mut self, message: &'static str) -> io::Error {
         self.failure = Some(message);
         io::Error::new(io::ErrorKind::InvalidData, message)

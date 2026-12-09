@@ -19,6 +19,12 @@
 table_header="| Target | Ours | Reference (heif-enc) | Context (sips) | Result |"
 table_sep="|---|---|---|---|---|"
 
+# Not one core: our PNG, JPEG, WebP, and HEIC writers (and the HEIC reader)
+# work on every core they are given, and so do some references. Ours and
+# the references all get the performance cores (`fast_set` in
+# bench/run.sh), which keeps the threads and leaves out the slow cores.
+bench_pin=set
+
 run_pair() {
   command -v heif-enc >/dev/null || {
     echo "libheif's heif-enc is needed (brew install libheif)" >&2
@@ -26,12 +32,12 @@ run_pair() {
   }
   local side=4000
   echo "== generating ${side}x${side}" >&2
-  [ -f "$data/jphoto.png" ] || "$bench" jpeg-png gen-photo "$side" "$data/jphoto.png"
-  [ -f "$data/jflat.png" ] || "$bench" jpeg-png gen-flat "$side" "$data/jflat.png"
+  gen "$data/jphoto.png" "$bench" jpeg-png gen-photo "$side" "$data/jphoto.png"
+  gen "$data/jflat.png" "$bench" jpeg-png gen-flat "$side" "$data/jflat.png"
   local inputs="jphoto jflat"
   local stock="/System/Library/Desktop Pictures/Sonoma.heic"
   if [ -f "$stock" ]; then
-    [ -f "$data/hstock.png" ] || "$sublime" -q convert "$stock" "$data/hstock.png"
+    gen "$data/hstock.png" "$sublime" -q convert "$stock" "$data/hstock.png"
     inputs="$inputs hstock"
   fi
   echo "== speed and memory" >&2

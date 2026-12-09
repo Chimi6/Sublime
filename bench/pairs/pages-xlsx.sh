@@ -25,10 +25,11 @@ pages_xlsx_inputs() {
     else
       [ "$units" -gt 100000 ] && units=100000
     fi
-    if [ ! -f "$data/$shape-tables.pages" ]; then
+    if stale "$data/$shape-tables.pages" pages-xlsx-gen.py "$shape" "$units"; then
       echo "== generating ${shape} at ${units} table rows" >&2
       python3 bench/pairs/pages-xlsx-gen.py "$shape" "$units" "$data/$shape-tables.md"
       "$sublime" -q convert "$data/$shape-tables.md" "$data/$shape-tables.pages"
+      made "$data/$shape-tables.pages" pages-xlsx-gen.py "$shape" "$units"
     fi
   done
 }
@@ -37,6 +38,11 @@ pages_xlsx_inputs() {
 pages_xlsx_unzipped() {
   python3 -c 'import sys, zipfile; print(sum(info.file_size for info in zipfile.ZipFile(sys.argv[1]).infolist()))' "$1"
 }
+
+# Not one core: pages -> xlsx is two converters on two threads with a pipe
+# between them. Ours and the references get the performance cores
+# (`fast_set` in bench/run.sh).
+bench_pin=set
 
 run_pair() {
   pages_xlsx_inputs

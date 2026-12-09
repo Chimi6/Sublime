@@ -11,7 +11,7 @@ source "bench/pairs/pages-json.sh"
 docx_inputs() {
   pages_inputs
   for name in styled prose; do
-    [ -f "$data/$name.docx" ] || "$sublime" -q convert "$data/$name.pages" "$data/$name.docx" --to docx
+    gen "$data/$name.docx" "$sublime" -q convert "$data/$name.pages" "$data/$name.docx" --to docx
   done
 }
 

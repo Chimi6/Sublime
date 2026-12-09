@@ -4,6 +4,7 @@
 //! sizes, and colors are left out; text boxes follow the body in page
 //! order; footnotes come last as definitions.
 
+use crate::io::scan::AsciiSearch;
 use std::borrow::Cow;
 
 use super::from_events::{StyleKind, is_code_character_style, paragraph_kind_of};
@@ -38,6 +39,7 @@ pub fn emit_events<'a>(document: &'a Document, sink: &mut dyn EventSink<'a>) {
             .map(|style| is_code_character_style(&style.name))
             .collect(),
         run_scratch: Vec::new(),
+        mark_scratch: Vec::new(),
         lists: Vec::new(),
         quote_depth: 0,
     };
@@ -47,7 +49,7 @@ pub fn emit_events<'a>(document: &'a Document, sink: &mut dyn EventSink<'a>) {
     emitter.close_lists(0);
     emitter.close_quotes(0);
     let mut floating: Vec<&FloatingObject> = document.floating.iter().collect();
-    floating.sort_by(|left, right| {
+    crate::order::sort_by(&mut floating, |left, right| {
         (left.page, left.y, left.x)
             .partial_cmp(&(right.page, right.y, right.x))
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -119,6 +121,8 @@ struct Emitter<'a, 's> {
     /// The runs of the paragraph being emitted with their formatting,
     /// reused across paragraphs.
     run_scratch: Vec<(&'a Run, Formatting)>,
+    /// The marks open at a point of a paragraph, reused the same way.
+    mark_scratch: Vec<Mark>,
     /// What each paragraph style stands for (code, quote, rule), and which
     /// character styles mark code, by the names in `from_events`.
     paragraph_kinds: Vec<StyleKind>,
@@ -426,7 +430,8 @@ impl<'a> Emitter<'a, '_> {
             runs.pop();
         }
         let mut open_link: Option<&'a str> = None;
-        let mut open: Vec<Mark> = Vec::with_capacity(3);
+        let mut open = std::mem::take(&mut self.mark_scratch);
+        open.clear();
         for (index, (run, wanted)) in runs.iter().enumerate() {
             let wanted = *wanted;
             let link = self.document.link(run);
@@ -513,6 +518,7 @@ impl<'a> Emitter<'a, '_> {
             }
         }
         self.run_scratch = runs;
+        self.mark_scratch = open;
     }
 
     /// Whether the paragraph hides its runs' text, before any run has its
@@ -668,7 +674,7 @@ impl<'a> Emitter<'a, '_> {
             if !before.is_empty() {
                 self.sink.event(Event::Text(Cow::Borrowed(before)));
             }
-            let destination = if address.contains('@') {
+            let destination = if address.contains_ascii(b'@') {
                 Cow::Owned(format!("mailto:{address}"))
             } else if address.starts_with("www.") {
                 Cow::Owned(format!("http://{address}"))
@@ -852,7 +858,7 @@ fn is_email_user(user: &str) -> bool {
 }
 
 fn is_email_host(host: &str) -> bool {
-    host.contains('.')
+    host.contains_ascii(b'.')
         && host
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
@@ -864,12 +870,12 @@ fn is_email_host(host: &str) -> bool {
 /// never split into words; `next_bare_address` decides what is one.
 fn may_hold_address(text: &[u8]) -> bool {
     let mut from = 0usize;
-    while let Some(relative) = scan::find_any_of3(&text[from..], b'@', b':', b'.') {
+    while let Some(relative) = scan::find_address_hint(&text[from..]) {
         let at = from + relative;
         let found = match text[at] {
             b'@' => true,
             b':' => text[at + 1..].starts_with(b"//"),
-            _ => text[..at].ends_with(b"www"),
+            _ => text[at..].starts_with(b"www."),
         };
         if found {
             return true;
@@ -898,7 +904,7 @@ fn next_bare_address(text: &str) -> Option<(&str, &str, &str)> {
         let is_email = !is_web
             && trimmed.matches('@').count() == 1
             && trimmed
-                .split_once('@')
+                .split_once_ascii(b'@')
                 .is_some_and(|(user, host)| is_email_user(user) && is_email_host(host));
         if (is_web && trimmed.len() > 8) || is_email {
             let end = start + trimmed.len();
@@ -1067,5 +1073,36 @@ mod tests {
         assert!(may_hold_address(b"me@example.com"));
         assert!(may_hold_address(b"http://example.com"));
         assert!(may_hold_address(b"www.example.com"));
+    }
+
+    /// The prefilter says what its definition says (an `@`, a `://`, or a
+    /// `www.`) wherever the marker falls in the eight-byte words it is
+    /// searched by, and with runs of `w` around it.
+    #[test]
+    fn the_address_prefilter_matches_its_definition_at_every_offset() {
+        let holds = |text: &[u8]| {
+            text.contains(&b'@')
+                || text.windows(3).any(|window| window == b"://")
+                || text.windows(4).any(|window| window == b"www.")
+        };
+        let pieces: [&[u8]; 12] = [
+            b"@", b"://", b"www.", b"ww.", b"wwww.", b"w", b"ww", b"www", b":/", b".", b"w.w", b":",
+        ];
+        for piece in pieces {
+            for before in 0..20 {
+                for after in [0usize, 1, 7, 9] {
+                    for filler in *b"aw" {
+                        let mut text = vec![b'a'; before];
+                        text.extend_from_slice(piece);
+                        text.extend(std::iter::repeat_n(filler, after));
+                        assert_eq!(may_hold_address(&text), holds(&text), "{text:?}");
+                        let mut text = vec![b'w'; before];
+                        text.extend_from_slice(piece);
+                        text.extend(std::iter::repeat_n(b'a', after));
+                        assert_eq!(may_hold_address(&text), holds(&text), "{text:?}");
+                    }
+                }
+            }
+        }
     }
 }

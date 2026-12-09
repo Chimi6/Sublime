@@ -6,12 +6,17 @@
 pub mod document;
 pub mod format;
 pub mod json;
+pub mod lazy;
 pub mod package;
 pub mod schema;
 pub mod types;
 pub mod writer;
 
-pub use document::{WorkbookReader, WorkbookSheet, WorkbookTable, read_document};
+pub use document::{
+    Cells, Models, Outline, Tables, WorkbookReader, WorkbookSheet, WorkbookTable, outline,
+    read_document,
+};
+pub use lazy::Lazy;
 pub use package::{Entry, Object, ObjectMessage, Package, PackageError, Scope, Stream};
 pub use types::type_name;
 pub use writer::{

@@ -147,11 +147,12 @@ fn first_byte(reader: &mut dyn RewindableRead) -> Result<Option<u8>, ConvertErro
 }
 
 /// An object's members as `(key, the member's JSON)`, each an array.
-fn object_members<R: Read>(source: R) -> Result<Vec<(String, Vec<u8>)>, ConvertError> {
-    let malformed = |tokens: &JsonTokenizer<R>, message: String| ConvertError::Malformed {
-        location: tokens.location(),
-        message,
-    };
+fn object_members(source: &mut dyn Read) -> Result<Vec<(String, Vec<u8>)>, ConvertError> {
+    let malformed =
+        |tokens: &JsonTokenizer<&mut dyn Read>, message: String| ConvertError::Malformed {
+            location: tokens.location(),
+            message,
+        };
     let mut tokens = JsonTokenizer::new(source);
     let mut members = Vec::new();
     let first = tokens.next_token()?;
@@ -233,7 +234,9 @@ impl Converter for JsonToXlsx {
             }
             // As `JSON_TO_CSV` wrote it, `--delimiter` and all.
             let delimiter = crate::converters::input::written_delimiter(b',', context);
-            let mut reader = crate::io::csv::CsvReader::with_delimiter(csv.as_slice(), delimiter);
+            let mut cells = csv.as_slice();
+            let mut reader =
+                crate::io::csv::CsvReader::with_delimiter(&mut cells as &mut dyn Read, delimiter);
             let mut record = crate::io::csv::Record::new();
             while reader.read_record(&mut record)? {
                 writer.write_row(record.fields())?;

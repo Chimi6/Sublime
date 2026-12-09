@@ -5,7 +5,10 @@
 //! (gamma, color profiles, text, timing) are skipped. Chunk CRCs are
 //! checked, so a damaged file is refused rather than misread.
 
+use std::collections::VecDeque;
 use std::io::Read;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 
 use crate::image::{ColorType, Image};
 use crate::io::deflate::{InflateError, Inflater, Progress};
@@ -205,121 +208,139 @@ fn read_png_inner(
     let mut notes = PngNotes::default();
     let mut decoder: Option<Decoder> = None;
     let mut deep_rows = false;
-    loop {
-        let head = source.exact(8)?;
-        let length = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
-        let kind: [u8; 4] = [head[4], head[5], head[6], head[7]];
-        if !kind.iter().all(u8::is_ascii_alphabetic) {
-            return Err(PngError("bad chunk type".to_string()).into());
-        }
-        let mut crc = crc32_update(0, &kind);
-        match &kind {
-            b"IHDR" => {
-                if header.is_some() {
-                    return Err(PngError("two IHDR chunks".to_string()).into());
+    let mut chunks = || -> Result<(), RowsError> {
+        loop {
+            let head = source.exact(8)?;
+            let length = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+            let kind: [u8; 4] = [head[4], head[5], head[6], head[7]];
+            if !kind.iter().all(u8::is_ascii_alphabetic) {
+                return Err(PngError("bad chunk type".to_string()).into());
+            }
+            let mut crc = crc32_update(0, &kind);
+            match &kind {
+                b"IHDR" => {
+                    if header.is_some() {
+                        return Err(PngError("two IHDR chunks".to_string()).into());
+                    }
+                    let data = source.whole_chunk(length, &kind)?;
+                    crc = crc32_update(crc, data);
+                    header = Some(parse_header(data)?);
                 }
-                let data = source.whole_chunk(length, &kind)?;
-                crc = crc32_update(crc, data);
-                header = Some(parse_header(data)?);
-            }
-            b"PLTE" => {
-                let data = source.whole_chunk(length, &kind)?;
-                crc = crc32_update(crc, data);
-                if data.len() % 3 != 0 || data.is_empty() || data.len() > 768 {
-                    return Err(PngError("bad palette length".to_string()).into());
+                b"PLTE" => {
+                    let data = source.whole_chunk(length, &kind)?;
+                    crc = crc32_update(crc, data);
+                    if data.len() % 3 != 0 || data.is_empty() || data.len() > 768 {
+                        return Err(PngError("bad palette length".to_string()).into());
+                    }
+                    palette = data.chunks(3).map(|rgb| [rgb[0], rgb[1], rgb[2]]).collect();
                 }
-                palette = data.chunks(3).map(|rgb| [rgb[0], rgb[1], rgb[2]]).collect();
-            }
-            b"tRNS" => {
-                let data = source.whole_chunk(length, &kind)?;
-                crc = crc32_update(crc, data);
-                transparency = data.to_vec();
-            }
-            // Pixels per metre across and down, when the unit is metres.
-            b"pHYs" => {
-                let data = source.whole_chunk(length, &kind)?;
-                crc = crc32_update(crc, data);
-                if let (Some(sink), 9, Some(1)) = (sink.as_deref_mut(), data.len(), data.get(8)) {
-                    let across = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
-                    let down = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-                    if across > 0 && down > 0 {
-                        sink.density(f64::from(across) * 0.0254, f64::from(down) * 0.0254);
+                b"tRNS" => {
+                    let data = source.whole_chunk(length, &kind)?;
+                    crc = crc32_update(crc, data);
+                    transparency = data.to_vec();
+                }
+                // Pixels per metre across and down, when the unit is metres.
+                b"pHYs" => {
+                    let data = source.whole_chunk(length, &kind)?;
+                    crc = crc32_update(crc, data);
+                    if let (Some(sink), 9, Some(1)) = (sink.as_deref_mut(), data.len(), data.get(8))
+                    {
+                        let across = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                        let down = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                        if across > 0 && down > 0 {
+                            sink.density(f64::from(across) * 0.0254, f64::from(down) * 0.0254);
+                        }
                     }
                 }
-            }
-            b"IDAT" => {
-                let decoder = match decoder.as_mut() {
-                    Some(decoder) => decoder,
-                    None => {
-                        let header = header
-                            .as_ref()
-                            .ok_or_else(|| PngError("IDAT before IHDR".to_string()))?;
-                        if header.color == 3 && palette.is_empty() {
-                            return Err(PngError(
-                                "a palette image without a PLTE chunk".to_string(),
-                            )
-                            .into());
-                        }
-                        let streams = sink.is_some() && !header.interlaced;
-                        let mut deep = false;
-                        if streams {
-                            let color = output_color(header, &transparency);
-                            if let Some(sink) = sink.as_deref_mut() {
-                                // A 16-bit row with no palette or key colour
-                                // unfilters to big-endian samples as they are.
-                                deep = header.depth == 16
-                                    && header.color != 3
-                                    && transparency.is_empty()
-                                    && sink.accept_deep(color);
-                                sink.start(header.width, header.height, color)?;
+                b"IDAT" => {
+                    let decoder = match decoder.as_mut() {
+                        Some(decoder) => decoder,
+                        None => {
+                            let header = header
+                                .as_ref()
+                                .ok_or_else(|| PngError("IDAT before IHDR".to_string()))?;
+                            if header.color == 3 && palette.is_empty() {
+                                return Err(PngError(
+                                    "a palette image without a PLTE chunk".to_string(),
+                                )
+                                .into());
                             }
+                            let streams = sink.is_some() && !header.interlaced;
+                            let mut deep = false;
+                            if streams {
+                                let color = output_color(header, &transparency);
+                                if let Some(sink) = sink.as_deref_mut() {
+                                    // A 16-bit row with no palette or key colour
+                                    // unfilters to big-endian samples as they are.
+                                    deep = header.depth == 16
+                                        && header.color != 3
+                                        && transparency.is_empty()
+                                        && sink.accept_deep(color);
+                                    sink.start(header.width, header.height, color)?;
+                                }
+                            }
+                            deep_rows = deep;
+                            decoder.insert(Decoder::new(
+                                header,
+                                &palette,
+                                &transparency,
+                                streams,
+                                deep,
+                            ))
                         }
-                        deep_rows = deep;
-                        decoder.insert(Decoder::new(header, &palette, &transparency, streams, deep))
+                    };
+                    let mut remaining = length;
+                    while remaining > 0 {
+                        let piece = source.take(remaining)?;
+                        if piece.is_empty() {
+                            return Err(PngError("chunk cut short".to_string()).into());
+                        }
+                        crc = crc32_update(crc, piece);
+                        remaining -= piece.len();
+                        decoder.feed(piece, sink.as_deref_mut())?;
                     }
-                };
-                let mut remaining = length;
-                while remaining > 0 {
-                    let piece = source.take(remaining)?;
-                    if piece.is_empty() {
-                        return Err(PngError("chunk cut short".to_string()).into());
+                }
+                b"IEND" => {
+                    if length != 0 {
+                        return Err(PngError("IEND chunk with data".to_string()).into());
                     }
-                    crc = crc32_update(crc, piece);
-                    remaining -= piece.len();
-                    decoder.feed(piece, sink.as_deref_mut())?;
+                    source.check_crc(crc, &kind)?;
+                    break;
+                }
+                other => {
+                    if other[0].is_ascii_uppercase() {
+                        return Err(PngError(format!(
+                            "unknown critical chunk {}",
+                            String::from_utf8_lossy(other)
+                        ))
+                        .into());
+                    }
+                    if !notes.dropped_chunks.contains(other) {
+                        notes.dropped_chunks.push(*other);
+                    }
+                    let mut remaining = length;
+                    while remaining > 0 {
+                        let piece = source.take(remaining)?;
+                        if piece.is_empty() {
+                            return Err(PngError("chunk cut short".to_string()).into());
+                        }
+                        crc = crc32_update(crc, piece);
+                        remaining -= piece.len();
+                    }
                 }
             }
-            b"IEND" => {
-                if length != 0 {
-                    return Err(PngError("IEND chunk with data".to_string()).into());
-                }
-                source.check_crc(crc, &kind)?;
-                break;
-            }
-            other => {
-                if other[0].is_ascii_uppercase() {
-                    return Err(PngError(format!(
-                        "unknown critical chunk {}",
-                        String::from_utf8_lossy(other)
-                    ))
-                    .into());
-                }
-                if !notes.dropped_chunks.contains(other) {
-                    notes.dropped_chunks.push(*other);
-                }
-                let mut remaining = length;
-                while remaining > 0 {
-                    let piece = source.take(remaining)?;
-                    if piece.is_empty() {
-                        return Err(PngError("chunk cut short".to_string()).into());
-                    }
-                    crc = crc32_update(crc, piece);
-                    remaining -= piece.len();
-                }
-            }
+            source.check_crc(crc, &kind)?;
         }
-        source.check_crc(crc, &kind)?;
+        Ok(())
+    };
+    let read = chunks();
+    // Image data still on its way through the inflating thread comes
+    // before whatever stopped the chunks: its rows are delivered, and an
+    // error in it is the earlier one.
+    if let Some(decoder) = decoder.as_mut() {
+        decoder.settle(sink)?;
     }
+    read?;
     let header = header.ok_or_else(|| PngError("no IHDR chunk".to_string()))?;
     let decoder = decoder.ok_or_else(|| PngError("no IDAT chunk".to_string()))?;
     let image = decoder.finish()?;
@@ -412,12 +433,129 @@ impl<'a> Source<'a> {
     }
 }
 
+/// Image data of at least this many bytes inflated is inflated on a
+/// thread of its own, where there are threads: below it the thread's
+/// start costs what it saves.
+const THREAD_FROM: usize = 2 << 20;
+/// Pieces of input and of output waiting between the two threads at
+/// most, each about 256 KiB.
+const WAITING: usize = 2;
+/// No threads in a WebAssembly module: every use of the inflating thread
+/// is behind this, so none of it is built there.
+const THREADS: bool = !cfg!(target_family = "wasm");
+
 /// The image data path: zlib header, the inflater, rows, the trailer.
+/// A large image's inflater runs on a thread of its own, fed the pieces
+/// as they are read and handing back what they inflate to, so reading,
+/// checking, unfiltering, and the sink run beside it instead of after.
 struct Decoder {
     zlib_header: Vec<u8>,
     inflater: Inflater,
     rows: Rows,
     trailer: Vec<u8>,
+    worker: Option<Worker>,
+    /// The inflating thread saw the stream's end: what follows is the
+    /// trailer, which nobody reads.
+    ended: bool,
+    /// The start of a row whose rest is in the next piece of output.
+    carry: Vec<u8>,
+}
+
+/// The inflating thread and what it shares with the reader.
+struct Worker {
+    shared: Arc<Shared>,
+    thread: JoinHandle<Result<(), InflateError>>,
+}
+
+/// What waits between the reader and the inflating thread, under one
+/// lock with one signal for any change: each side waits for whichever
+/// change lets it go on, so neither waits for the other's wait.
+#[derive(Default)]
+struct Shared {
+    between: Mutex<Between>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Between {
+    /// Pieces of the stream to inflate, and what earlier ones became.
+    pieces: VecDeque<Vec<u8>>,
+    inflated: VecDeque<Vec<u8>>,
+    /// The reader has no more pieces to give.
+    closed: bool,
+    /// The reader wants nothing more: the thread stops where it is.
+    abandoned: bool,
+    /// The thread is done: the stream ended, failed, or was closed.
+    ended: bool,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Between> {
+        self.between
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Waits for the other side to change something.
+    fn wait<'a>(&self, guard: MutexGuard<'a, Between>) -> MutexGuard<'a, Between> {
+        self.changed
+            .wait(guard)
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+/// The inflating thread: every piece pushed as the reader would push
+/// it, all of its output handed on. It ends with the stream, at an
+/// error, or when the reader closes or abandons it.
+fn inflate_pieces(mut inflater: Inflater, shared: &Shared) -> Result<(), InflateError> {
+    loop {
+        let piece = {
+            let mut between = shared.lock();
+            loop {
+                if between.abandoned {
+                    return Ok(());
+                }
+                if let Some(piece) = between.pieces.pop_front() {
+                    break piece;
+                }
+                if between.closed {
+                    return Ok(());
+                }
+                between = shared.wait(between);
+            }
+        };
+        shared.changed.notify_all();
+        let mut rest = piece.as_slice();
+        loop {
+            let (consumed, progress) = inflater.push(rest, OUTPUT_STEP)?;
+            rest = &rest[consumed..];
+            let inflated = inflater.output();
+            if !inflated.is_empty() {
+                let held = inflated.len();
+                let inflated = inflated.to_vec();
+                let mut between = shared.lock();
+                while between.inflated.len() >= WAITING && !between.abandoned {
+                    between = shared.wait(between);
+                }
+                if between.abandoned {
+                    return Ok(());
+                }
+                between.inflated.push_back(inflated);
+                drop(between);
+                shared.changed.notify_all();
+                inflater.drain(held);
+            }
+            match progress {
+                Progress::Done => return Ok(()),
+                Progress::OutputFull => {}
+                Progress::NeedInput => {
+                    if rest.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl Decoder {
@@ -428,12 +566,40 @@ impl Decoder {
         streams: bool,
         deep: bool,
     ) -> Decoder {
-        Decoder {
+        let inflated = header
+            .row_bytes(header.width)
+            .saturating_mul(header.height as usize);
+        let threads = !cfg!(target_family = "wasm")
+            && inflated >= THREAD_FROM
+            && std::thread::available_parallelism().is_ok_and(|count| count.get() > 1);
+        #[cfg(test)]
+        let threads = tests::THREADS.get().unwrap_or(threads);
+        let mut decoder = Decoder {
             zlib_header: Vec::with_capacity(2),
             inflater: Inflater::new(),
             rows: Rows::new(header, palette, transparency, streams, deep),
             trailer: Vec::with_capacity(4),
+            worker: None,
+            ended: false,
+            carry: Vec::new(),
+        };
+        if THREADS && threads {
+            let shared = Arc::new(Shared::default());
+            let inflater = std::mem::take(&mut decoder.inflater);
+            let theirs = Arc::clone(&shared);
+            let spawned = std::thread::Builder::new().spawn(move || {
+                let outcome = inflate_pieces(inflater, &theirs);
+                theirs.lock().ended = true;
+                theirs.changed.notify_all();
+                outcome
+            });
+            // No thread to be had: the inflater it took is replaced and
+            // the image decodes here.
+            if let Ok(thread) = spawned {
+                decoder.worker = Some(Worker { shared, thread });
+            }
         }
+        decoder
     }
 
     fn feed(
@@ -451,6 +617,12 @@ impl Decoder {
                     return Err(PngError("bad zlib header".to_string()).into());
                 }
             }
+        }
+        if THREADS && self.ended {
+            return Ok(());
+        }
+        if THREADS && self.worker.is_some() {
+            return self.feed_worker(piece, sink);
         }
         let want = OUTPUT_STEP.max(self.rows.row_len());
         loop {
@@ -485,6 +657,128 @@ impl Decoder {
         }
     }
 
+    /// Hands a piece to the inflating thread and takes the output that
+    /// is ready, waiting only while the thread has pieces enough and
+    /// nothing to hand back.
+    fn feed_worker(
+        &mut self,
+        piece: &[u8],
+        mut sink: Option<&mut (dyn RowSink + '_)>,
+    ) -> Result<(), RowsError> {
+        if piece.is_empty() {
+            return Ok(());
+        }
+        let mut waiting = Some(piece.to_vec());
+        loop {
+            let Some(worker) = self.worker.as_ref() else {
+                return Ok(());
+            };
+            let shared = Arc::clone(&worker.shared);
+            let mut between = shared.lock();
+            if let Some(inflated) = between.inflated.pop_front() {
+                drop(between);
+                shared.changed.notify_all();
+                if let Err(error) = self.rows_from(&inflated, sink.as_deref_mut()) {
+                    // Nothing after an error is delivered.
+                    let _ = self.hang_up();
+                    return Err(error);
+                }
+                continue;
+            }
+            let Some(piece) = waiting.take() else {
+                return Ok(());
+            };
+            if between.ended {
+                // The stream has ended, with the trailer still to come,
+                // or it has failed: either way the thread is done.
+                drop(between);
+                return self.settle(sink);
+            }
+            if between.pieces.len() < WAITING {
+                between.pieces.push_back(piece);
+                drop(between);
+                shared.changed.notify_all();
+                continue;
+            }
+            waiting = Some(piece);
+            drop(shared.wait(between));
+        }
+    }
+
+    /// Waits for the inflating thread to finish what it was given and
+    /// takes its rows; nothing to do for an image decoded here.
+    fn settle(&mut self, mut sink: Option<&mut (dyn RowSink + '_)>) -> Result<(), RowsError> {
+        if !THREADS {
+            return Ok(());
+        }
+        let Some(worker) = self.worker.as_ref() else {
+            return Ok(());
+        };
+        let shared = Arc::clone(&worker.shared);
+        shared.lock().closed = true;
+        shared.changed.notify_all();
+        loop {
+            let mut between = shared.lock();
+            if let Some(inflated) = between.inflated.pop_front() {
+                drop(between);
+                shared.changed.notify_all();
+                if let Err(error) = self.rows_from(&inflated, sink.as_deref_mut()) {
+                    let _ = self.hang_up();
+                    return Err(error);
+                }
+                continue;
+            }
+            if between.ended {
+                break;
+            }
+            drop(shared.wait(between));
+        }
+        self.ended = true;
+        self.hang_up()
+            .map_err(|error| PngError(format!("bad deflate data: {error}")).into())
+    }
+
+    /// Ends the inflating thread without taking what it still holds;
+    /// returns how it ended.
+    fn hang_up(&mut self) -> Result<(), InflateError> {
+        let Some(worker) = self.worker.take() else {
+            return Ok(());
+        };
+        worker.shared.lock().abandoned = true;
+        worker.shared.changed.notify_all();
+        // A thread that died did not reach the stream's end.
+        worker.thread.join().unwrap_or(Err(InflateError::Truncated))
+    }
+
+    /// Takes the rows out of a piece of inflated data from the thread;
+    /// a row cut by the piece's end waits in `carry` for its rest.
+    fn rows_from(
+        &mut self,
+        mut data: &[u8],
+        mut sink: Option<&mut (dyn RowSink + '_)>,
+    ) -> Result<(), RowsError> {
+        let surplus =
+            || RowsError::from(PngError("more image data than the image holds".to_string()));
+        if !self.carry.is_empty() {
+            let missing = self.rows.row_len().saturating_sub(self.carry.len());
+            let taken = missing.min(data.len());
+            self.carry.extend_from_slice(&data[..taken]);
+            data = &data[taken..];
+            let used = self.rows.feed(&self.carry, sink.as_deref_mut())?;
+            if used == 0 {
+                // Still short of a row.
+                return Ok(());
+            }
+            self.carry.clear();
+        }
+        let used = self.rows.feed(data, sink)?;
+        if self.rows.done && used < data.len() {
+            return Err(surplus());
+        }
+        self.carry.extend_from_slice(&data[used..]);
+        Ok(())
+    }
+
     /// Moves every complete row out of the inflater into the image.
     fn deliver(&mut self, sink: Option<&mut (dyn RowSink + '_)>) -> Result<(), RowsError> {
         let output = self.inflater.output();
@@ -496,7 +790,7 @@ impl Decoder {
         Ok(())
     }
 
-    fn finish(self) -> Result<Image, PngError> {
+    fn finish(mut self) -> Result<Image, PngError> {
         if !self.rows.done {
             return Err(PngError("image data cut short".to_string()));
         }
@@ -504,7 +798,17 @@ impl Decoder {
         // CRC-32 already covers the compressed bytes, and a second sum
         // over the pixels only rechecks our inflater (7% of a large
         // decode; the png crate's reader skips it by default too).
-        Ok(self.rows.image)
+        Ok(std::mem::take(&mut self.rows.image))
+    }
+}
+
+impl Drop for Decoder {
+    /// However the reader is left, the inflating thread is told and
+    /// waited for: it never outlives the decoder.
+    fn drop(&mut self) {
+        if THREADS {
+            let _ = self.hang_up();
+        }
     }
 }
 
@@ -1186,6 +1490,132 @@ fn pass_size(header: &Header, pass: usize) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Whether the image data inflates on a thread of its own, for a
+        /// test that wants one answer whatever the image's size.
+        pub(super) static THREADS: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// A reader that hands out a few bytes at a time, never the same
+    /// count twice running.
+    struct Dribble<'a> {
+        bytes: &'a [u8],
+        step: usize,
+    }
+
+    impl Read for Dribble<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.step = self.step % 7919 + 613;
+            let count = self.step.min(buffer.len()).min(self.bytes.len());
+            buffer[..count].copy_from_slice(&self.bytes[..count]);
+            self.bytes = &self.bytes[count..];
+            Ok(count)
+        }
+    }
+
+    /// The image and notes, or the error's text, with the inflater here
+    /// or on a thread; rows go through a sink when `rows` is set.
+    fn decode(bytes: &[u8], threads: bool, rows: bool) -> Result<(Vec<u8>, u32, u32), String> {
+        THREADS.set(Some(threads));
+        let mut reader = Dribble { bytes, step: 1 };
+        let outcome = if rows {
+            let mut sink = Collect::default();
+            match read_png_rows(&mut reader, &mut sink) {
+                Ok(_) => Ok(sink.image),
+                Err(RowsError::Png(error)) => Err(error.0),
+                Err(RowsError::Io(error)) => Err(error.to_string()),
+            }
+        } else {
+            read_png_from(&mut reader)
+                .map(|(image, _)| image)
+                .map_err(|error| error.0)
+        };
+        THREADS.set(None);
+        outcome.map(|image| (image.pixels, image.width, image.height))
+    }
+
+    fn both_ways(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+        let here = decode(bytes, false, false);
+        assert_eq!(decode(bytes, true, false), here);
+        let rows_here = decode(bytes, false, true);
+        assert_eq!(decode(bytes, true, true), rows_here);
+        here
+    }
+
+    #[test]
+    fn the_inflating_thread_decodes_every_suite_file_as_this_thread_does() {
+        let mut files = 0;
+        for folder in ["png", "hostile"] {
+            let path = format!("{}/tests/fixtures/{folder}", env!("CARGO_MANIFEST_DIR"));
+            for entry in std::fs::read_dir(path).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|extension| extension == "png") {
+                    let _ = both_ways(&std::fs::read(&path).unwrap());
+                    files += 1;
+                }
+            }
+        }
+        assert!(files > 100);
+    }
+
+    #[test]
+    fn the_inflating_thread_reports_what_this_thread_reports() {
+        // An image of several pieces of input and of output, its rows
+        // unlike each other so that the stream is long.
+        let (width, height) = (700u32, 600u32);
+        let mut image = Image::new(width, height, ColorType::Rgb);
+        let mut state = 7u32;
+        for (index, byte) in image.pixels.iter_mut().enumerate() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = (index / 5) as u8 ^ (state >> 25) as u8;
+        }
+        let mut png = Vec::new();
+        crate::io::png::write_png(&image, &mut png).unwrap();
+        assert!(png.len() > 3 * PIECE);
+        let whole = both_ways(&png).unwrap();
+        assert_eq!(whole.0, image.pixels);
+        // Cut short anywhere: inside the header, a chunk, the trailer.
+        for cut in [
+            0,
+            7,
+            20,
+            40,
+            100,
+            PIECE - 1,
+            PIECE + 5,
+            png.len() / 2,
+            png.len() - 13,
+            png.len() - 1,
+        ] {
+            assert!(both_ways(&png[..cut]).is_err());
+        }
+        // A byte changed anywhere: the chunk's CRC, or the data before it.
+        for at in [
+            36,
+            60,
+            5000,
+            PIECE,
+            2 * PIECE + 17,
+            png.len() - 30,
+            png.len() - 14,
+            png.len() - 6,
+        ] {
+            let mut damaged = png.clone();
+            damaged[at] ^= 0x40;
+            assert!(both_ways(&damaged).is_err());
+        }
+        // The same image data in a file that says it is one row shorter,
+        // and one row taller.
+        for rows in [height - 1, height + 1] {
+            let mut resized = png.clone();
+            resized[20..24].copy_from_slice(&rows.to_be_bytes());
+            let crc = crc32_update(0, &resized[12..29]);
+            resized[29..33].copy_from_slice(&crc.to_be_bytes());
+            assert!(both_ways(&resized).is_err());
+        }
+    }
 
     #[test]
     fn samples_unpack_at_every_depth() {

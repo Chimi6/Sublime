@@ -111,6 +111,8 @@ impl Reorder {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn malformed(message: String) -> ConvertError {
     ConvertError::Malformed {
         location: Location::default(),

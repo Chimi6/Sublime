@@ -1,6 +1,6 @@
 # Pages <-> Word
 
-**Latest** (2026-12-08, instructions and peak memory only, on Linux: Word -> Pages peaks at 57.8 MB on the styled shape, from 65.8 MB at 1.1.2, where it had missed the 64 MB line on this machine, and 39.4 MB on prose. Last timed run: 2026-10-21, the 1.0.0 release run: Pages -> Word at 129.3 MB/s of input plus uncompressed output on the styled shape and 140.0 on prose, peaking at 30.0 and 46.8 MB; Word -> Pages at 66.5 and 89.2 MB/s of uncompressed input, peaking at 42.8 and 54.1 MB; every goal PASSES)
+**Latest** (2026-12-08, timed on Linux with the harness pinning its commands and writing new files: pages -> docx 245.9 MB/s of input plus uncompressed output on the styled shape and 299.3 on prose, docx -> pages 112.2 and 127.3 of uncompressed input, peaks 25 to 58 MB; throughput and memory PASS on every row)
 
 ## Purpose
 
@@ -51,14 +51,15 @@ stream stay exactly as Pages wrote them. Two shapes:
   30,000 paragraphs, 34,000 runs, with line and page breaks. What most
   documents look like.
 
-**Statistics.** `bench/run.sh <pair>`: three runs per command, median wall
+**Statistics.** `bench/run.sh <pair>`: nine runs per command (three before 2026-12-08), each on one
+fast core and writing a new file (`bench_runs=9` in the pair script; the pinning is the harness default), median wall
 clock of the whole process, peak resident memory from GNU `time`,
 throughput in MB/s over the input file's bytes on disk. Rows and units
 follow `DOCS/benchmarks/README.md`.
 
 **Commands.** `bench/run.sh pages-docx` runs, per shape:
 
-- ours: `sublime -q convert styled.pages styled.docx --to docx`
+- ours: `sublime -q convert styled.pages out-styled.docx --to docx`
 
 The harness module (`bench/src/pairs/pages_docx.rs`) exposes `ours` for
 in-process runs; inputs come from the `pages-json` pair's generator.
@@ -75,12 +76,46 @@ in-process runs; inputs come from the `pages-json` pair's generator.
 - The scaled document reuses the seed's forty style objects 5,000 times; a
   document with thousands of distinct styles would stress the stylesheet
   reader instead.
-- Single machine, sometimes busy; medians of three absorb most of it.
+- Single machine, sometimes busy; medians of nine runs pinned to one fast
+  core since 2026-12-08 (medians of three unpinned runs before, which a
+  processor with two kinds of core did not let absorb it).
 - The Word output is a ZIP of XML: the writer deflates a 30 MB
   `document.xml` for the dense shape, so this pair carries compression
   work the Markdown, HTML, and text pairs do not.
 
 ## Results
+
+### 2026-12-08, timed: the harness pins its commands and writes new files; the tree keeps its stream and the body is read in one scan
+
+commit: 6f882e9 (branch `perf/pages-prose`, on `bench/integration-1.1.3` at 8336480)
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(TM) i7-13700K
+
+| Target | Ours | Reference | Result |
+|---|---|---|---|
+| pages -> docx, styled (2.5 MB in + 14.9 MB out): throughput (MB/s of input plus uncompressed output) | 245.9 | goal: 50 | PASS |
+| pages -> docx, styled: throughput (MB/s of input) [extra] | 35.8 | recorded | n/a |
+| pages -> docx, styled: peak memory (MB) | 38.6 | goal: <= 64.0 | PASS |
+| pages -> docx, prose (1.5 MB in + 7.5 MB out): throughput (MB/s of input plus uncompressed output) | 299.3 | goal: 50 | PASS |
+| pages -> docx, prose: throughput (MB/s of input) [extra] | 50.3 | recorded | n/a |
+| pages -> docx, prose: peak memory (MB) | 25.2 | goal: <= 64.0 | PASS |
+| docx -> pages, styled (14.9 MB uncompressed): throughput (MB/s of uncompressed input) | 112.2 | goal: 50 | PASS |
+| docx -> pages, styled: throughput (MB/s of input) [extra] | 3.8 | recorded | n/a |
+| docx -> pages, styled: peak memory (MB) | 58.2 | goal: <= 64.0 | PASS |
+| docx -> pages, prose (7.5 MB uncompressed): throughput (MB/s of uncompressed input) | 127.3 | goal: 50 | PASS |
+| docx -> pages, prose: throughput (MB/s of input) [extra] | 3.7 | recorded | n/a |
+| docx -> pages, prose: peak memory (MB) | 39.3 | goal: <= 64.0 | PASS |
+
+Timed, nine runs a command, each pinned to one performance core and
+writing a new file, at load average 3 on 24 threads. The rows of this
+pair could not be read before this block for two reasons in the harness,
+not in the converter, set out in `pages-text.md` under this date: a
+process this short lands on either kind of the processor's cores (one
+binary measured 35 to 54 MB/s from run to run, 70 to 72 pinned), and the
+output replaced the last run's file, which costs a writeback at the
+rename (the Word file here is 1 to 2 MB, so little). The same harness on the integration branch's binary
+(before the converter changes of this block): styled 239.5 MB/s, prose 252.7 MB/s, styled 108.9 MB/s, prose 123.2 MB/s (to Word, then back). The converter
+changes are listed in `pages-text.md`; the output is the same byte for
+byte.
 
 ### 2026-12-08, Word -> Pages memory (instructions and peak memory)
 
@@ -300,6 +335,9 @@ machine: Linux 7.1.5-ogc5.1.fc44.x86_64 x86_64, 24 cpus
 
 ## Conclusions
 
+- 2026-12-08: every row passes on Linux, timed for the first time
+  there (the block of this date); Word -> Pages on the styled shape
+  peaks at 58.2 MB against 64.
 - Every goal passes: 150 and 156 MB/s of bytes handled against 50, and 46
   and 28 MB peak against 64. Per input byte the path runs at 22 and
   26 MB/s, which the deflate of 15 MB of XML bounds at about 35 even with

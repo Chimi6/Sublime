@@ -724,6 +724,31 @@ fn inverse_cross_color(
     }
 }
 
+/// A palette image's colors, one for every index a pixel can hold (zero
+/// past the table's end, so a lookup needs no check), and how its
+/// indexes are packed: `1 << width_bits` to a pixel of the coded image,
+/// in the green channel, the first in the low bits.
+pub(crate) struct Palette {
+    pub(crate) colors: [u32; 256],
+    pub(crate) width_bits: u32,
+}
+
+impl Palette {
+    fn new(table: &[u32], width_bits: u32) -> Palette {
+        let mut colors = [0u32; 256];
+        for (slot, color) in colors.iter_mut().zip(table) {
+            *slot = *color;
+        }
+        Palette { colors, width_bits }
+    }
+
+    /// The bits of one index, and the mask that cuts one out.
+    pub(crate) fn index_bits(&self) -> (u32, u32) {
+        let bits = 8 >> self.width_bits;
+        (bits, (1u32 << bits) - 1)
+    }
+}
+
 /// Reads a VP8L image stream (after the header): the transforms, then
 /// the main image, then applies the transforms in reverse.
 pub(crate) fn decode_stream(
@@ -731,6 +756,21 @@ pub(crate) fn decode_stream(
     width: usize,
     height: usize,
 ) -> Result<Vec<u32>, WebpError> {
+    let (pixels, _) = decode_packed(reader, width, height, false)?;
+    Ok(pixels)
+}
+
+/// `decode_stream`, but with `keep_palette` a palette image whose
+/// indexing is the last transform to undo comes back as its packed
+/// indexes and its palette: the caller turns them straight into its own
+/// pixels, where expanding them here wrote four bytes a pixel for the
+/// caller to read back.
+fn decode_packed(
+    reader: &mut BitReader<'_>,
+    width: usize,
+    height: usize,
+    keep_palette: bool,
+) -> Result<(Vec<u32>, Option<Palette>), WebpError> {
     let mut transforms: Vec<Transform> = Vec::new();
     let mut coded_width = width;
     let mut seen = [false; 4];
@@ -783,7 +823,8 @@ pub(crate) fn decode_stream(
         }
     }
     let mut pixels = decode_image(reader, coded_width, height, true)?;
-    for transform in transforms.iter().rev() {
+    let mut kept = None;
+    for (order, transform) in transforms.iter().enumerate().rev() {
         match transform {
             Transform::Predictor { bits, data, width } => {
                 let tiles_wide = div_round_up(*width, *bits);
@@ -805,28 +846,52 @@ pub(crate) fn decode_stream(
                 width_bits,
                 width,
             } => {
+                let palette = Palette::new(table, *width_bits);
+                // The transform read first is undone last: nothing
+                // comes after it.
+                if keep_palette && order == 0 {
+                    kept = Some(palette);
+                    continue;
+                }
                 let packed_width = div_round_up(*width, *width_bits);
-                let per_pixel = 8 >> width_bits;
-                let mask = (1u32 << per_pixel) - 1;
+                let (per_pixel, mask) = palette.index_bits();
+                // The rows walked as rows, a packed pixel's indexes
+                // shifted out one after another, so no pixel computes
+                // where it is.
+                let group = 1usize << width_bits;
                 let mut expanded = vec![0u32; width * height];
-                for y in 0..height {
-                    for x in 0..*width {
-                        let packed = pixels[y * packed_width + (x >> width_bits)];
-                        let shift = (x & ((1 << width_bits) - 1)) as u32 * per_pixel;
-                        let index = ((packed >> 8) >> shift) & mask;
-                        expanded[y * width + x] = table.get(index as usize).copied().unwrap_or(0);
+                let rows = expanded
+                    .chunks_exact_mut((*width).max(1))
+                    .zip(pixels.chunks_exact(packed_width.max(1)));
+                for (row, packed_row) in rows {
+                    for (cells, packed) in row.chunks_mut(group).zip(packed_row) {
+                        let mut indexes = *packed >> 8;
+                        for cell in cells {
+                            *cell = palette.colors[((indexes & mask) & 0xff) as usize];
+                            indexes >>= per_pixel;
+                        }
                     }
                 }
                 pixels = expanded;
             }
         }
     }
-    Ok(pixels)
+    Ok((pixels, kept))
 }
 
-/// A whole VP8L chunk: the header, then the image stream. Returns the
-/// dimensions, whether alpha is used, and the ARGB pixels.
-pub(crate) fn decode(bytes: &[u8]) -> Result<(u32, u32, bool, Vec<u32>), WebpError> {
+/// A decoded VP8L chunk: its size, whether alpha is used, and its
+/// pixels, as ARGB or, with a palette, as packed indexes into it.
+pub(crate) struct Lossless {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) alpha: bool,
+    pub(crate) pixels: Vec<u32>,
+    pub(crate) palette: Option<Palette>,
+}
+
+/// A whole VP8L chunk: the header, then the image stream. A palette
+/// image may come back as its packed indexes (see `decode_packed`).
+pub(crate) fn decode_indexed(bytes: &[u8]) -> Result<Lossless, WebpError> {
     if bytes.first() != Some(&0x2f) {
         return fail("bad lossless signature");
     }
@@ -837,6 +902,12 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<(u32, u32, bool, Vec<u32>), WebpErr
     if reader.bits(3)? != 0 {
         return fail("unknown lossless version");
     }
-    let pixels = decode_stream(&mut reader, width as usize, height as usize)?;
-    Ok((width, height, alpha, pixels))
+    let (pixels, palette) = decode_packed(&mut reader, width as usize, height as usize, true)?;
+    Ok(Lossless {
+        width,
+        height,
+        alpha,
+        pixels,
+        palette,
+    })
 }
