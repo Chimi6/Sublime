@@ -256,6 +256,60 @@ module (16 with `effort: "fast"`), 45 with the small one, and under 2 on
 the command line. Run conversions in a Worker. `DOCS/benchmarks/wasm.md`
 has the measurements.
 
+## Bundles
+
+A page that converts one kind of file can load a module with only those
+formats. The zip holds four bundles beside the full modules, each small
+and fast like them (`-fast` is the fast build, with the same fallback):
+
+| Bundle | Formats | Small: bytes, gzip, brotli | Fast: bytes, gzip, brotli |
+|---|---|---|---|
+| `sublime.wasm` | every one | 3,113,983, 1,328,778, 1,052,247 | 5,000,153, 1,839,469, 1,390,279 |
+| `sublime-images.wasm` | PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 444,275, 191,149, 161,379 | 650,125, 248,762, 202,416 |
+| `sublime-images-heic.wasm` | the same and HEIC | 753,006, 316,028, 260,853 | 1,197,300, 438,336, 344,972 |
+| `sublime-data.wasm` | CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, Excel, OpenDocument spreadsheet | 551,458, 242,089, 201,796 | 855,641, 330,127, 258,392 |
+| `sublime-documents.wasm` | Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,584,409, 1,120,661, 894,172 | 4,041,488, 1,514,410, 1,153,856 |
+
+A bundle converts between its own formats exactly as the full module
+does, byte for byte, and loads the same way:
+
+```js
+const sublime = await Sublime.load(new URL("./sublime-images.wasm", import.meta.url));
+```
+
+What it leaves out it says so of. `formats()` and `paths()` list only
+what the bundle converts (so `formatFor("photo.heic")` is `null` in
+`sublime-images.wasm`), and `convert` with a format it leaves out comes
+back `unknown-format` with a message naming the bundle's families:
+`'heic' (HEIC image) is not in this build: it comes with the heic family,
+and this build has the images family`. A bundle without PDF
+(`images`, `images-heic`, `data`) has no fonts to take: `addFont` throws
+"fonts are for writing PDF, which is not in this build" and
+`uncovered(text)` finds nothing. In `sublime-documents.wasm`, pictures a
+document holds are set in a PDF as in the full module, except HEIC
+pictures (it has no HEIC decoder), which are shown by their alt text and
+reported, as an unreadable picture is.
+
+Why these four: the document formats are most of the module (Pages, PDF,
+Word, OpenDocument, RTF and their shared model), so `sublime-documents.wasm`
+is still five sixths of the full one, while images and data come to a
+sixth or a seventh of it. HEIC is a bundle of its own because its decoder
+and encoder (HEVC) are as large as all the other image formats together.
+Other sets are a build away (the families are Cargo features, listed in
+`DOCS/CONTRIBUTING.md`):
+
+```
+CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$(pwd)/=" cargo build --release \
+  --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml --features images,pdf
+```
+
+which is images with PDF (an image into a PDF page, a scan's image out):
+444,275, 191,160, 161,560 | 650,123, 248,757, 202,199_PDF. `scripts/check-bundles.sh` builds the four, tests each
+with `wasm/bundle.mjs` (what it lists and refuses, a sample conversion of
+each family, the hostile inputs it reads, the small and fast builds
+agreeing), and holds each to `wasm/size-budget-<bundle>` and
+`wasm/size-budget-<bundle>-fast`; `scripts/check-wasm.sh` runs it.
+
 ## Build it
 
 ```

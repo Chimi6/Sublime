@@ -14,6 +14,19 @@ crate-type = ["cdylib"]
 [dependencies]
 sublime = { path = ".." }
 
+# The library's format families, passed on: a module of some families only
+# (the bundles) is built with `--features images,heic` and the like, and a
+# build that names none has them all, as the library's own does.
+[features]
+data = ["sublime/data"]
+spreadsheets = ["sublime/spreadsheets"]
+documents = ["sublime/documents"]
+pdf = ["sublime/pdf"]
+iwork = ["sublime/iwork"]
+images = ["sublime/images"]
+heic = ["sublime/heic"]
+game = ["sublime/game"]
+
 # Its own workspace root: the parent manifest excludes this crate, and without
 # this table cargo goes on looking upward, so a checkout nested inside another
 # (a git worktree under the main checkout) would be claimed by that one.

@@ -63,8 +63,11 @@ running on the visitor's machine with nothing uploaded. Each release
 publishes `sublime-<version>-wasm.zip` with `sublime.wasm`, a small
 `sublime.js` that loads it, and a working page; `sublime-fast.wasm` in
 the same zip is the same converter built for speed (about twice as fast
-on images, 60% larger, for browsers from 2021 on and Safari 16.4). See
-`wasm/README.md`.
+on images, 60% larger, for browsers from 2021 on and Safari 16.4). Four
+bundles beside them carry some formats only, for a page that needs no
+more: `sublime-images.wasm` (161 KB with brotli, against 1.05 MB for the
+whole), `sublime-images-heic.wasm`, `sublime-data.wasm` and
+`sublime-documents.wasm`. See `wasm/README.md`.
 
     import { Sublime } from "./sublime.js";
     const sublime = await Sublime.load("./sublime.wasm");

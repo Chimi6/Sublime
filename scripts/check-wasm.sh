@@ -45,4 +45,6 @@ fits() {
 }
 fits "wasm module" "$module" wasm/size-budget
 fits "fast wasm module" "$fast_module" wasm/size-budget-fast
+# The browser bundles: the module with some format families only.
+scripts/check-bundles.sh || failed=1
 exit "$failed"
