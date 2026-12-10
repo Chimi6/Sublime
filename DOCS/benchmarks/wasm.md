@@ -1,6 +1,8 @@
 # The WebAssembly module's speed
 
-**Latest** (2026-12-10, on 1.1.3: the fast module converts a 4000 by 3000 photograph in half to two thirds of the small module's time, a quarter for lossless WebP: PNG to JPEG 270 ms against 543, JPEG to PNG 689 against 1,262, PNG to HEIC 22.7 s against 46.5; it is 4,961,006 bytes, 1,826,862 gzipped, against 3,093,385 and 1,318,919)
+**Latest** (2026-12-10, on 1.1.4 with seven hand-written vector kernels in the fast module's JPEG codec: PNG to JPEG 217 ms to 181, PAM to JPEG 100 to 68, JPEG decoded alone 95 to 70, JPEG to PNG 557 to 525; in Firefox PNG to JPEG 150 to 120 where canvas takes 155; the fast module is 5,007,834 bytes, 7,681 more)
+
+**Before that** (2026-12-10, on 1.1.3: the fast module converts a 4000 by 3000 photograph in half to two thirds of the small module's time, a quarter for lossless WebP: PNG to JPEG 270 ms against 543, JPEG to PNG 689 against 1,262, PNG to HEIC 22.7 s against 46.5; it is 4,961,006 bytes, 1,826,862 gzipped, against 3,093,385 and 1,318,919)
 
 ## Purpose
 
@@ -121,6 +123,60 @@ document, 23.6 MB of CSV, a 41.4 MB workbook, 3.6 MB of Markdown, from
 commit: this one (on 94f2574)
 machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(TM) i7-13700K
 
+### 2026-12-10, vector kernels (on 1.1.4)
+
+The fast module of 1.1.4 against the same with the seven kernels of
+"Vector kernels" below. Same machine, node and photograph as above
+(PAM is the PPM's pixels under the other header; the 4:2:2 file is
+cjpeg's of it at quality 85). Median milliseconds of `convert` (fastest
+run; runs): each build in six fresh processes pinned to one core, the
+builds in rotation, one conversion per process eight times over. The
+first sitting had a load average of 12 falling to 6 and its runs lie
+close; the second 14 to 15. In the first the module also held a kernel
+that was then taken out (RGB to Y, Cb and Cr, see Rejected), which only
+the quality 95 row runs through.
+
+| | 1.1.4 fast | With kernels | | 1.1.4 fast, second sitting | With kernels | |
+|---|---|---|---|---|---|---|
+| png -> jpeg | 217 (200; 48) | 181 (167; 48) | -16.5% | 211 (202; 48) | 173 (168; 48) | -17.8% |
+| jpeg -> png | 557 (547; 48) | 525 (519; 48) | -5.8% | 595 (561; 48) | 571 (536; 48) | -4.0% |
+| pam -> jpeg | 100 (97; 48) | 68 (63; 48) | -32.2% | 141 (101; 48) | 95 (64; 48) | -32.9% |
+| jpeg -> pam (decoding alone) | 95 (92; 48) | 70 (66; 48) | -26.8% | 119 (98; 48) | 91 (75; 48) | -23.7% |
+| pam -> jpeg, quality 95 | 167 (165; 48) | 122 (118; 48) | -27.2% | 198 (174; 48) | 155 (133; 48) | -21.5% |
+| jpeg (4:2:2) -> pam | 106 (102; 48) | 84 (80; 48) | -21.0% | 112 (105; 48) | 89 (82; 48) | -20.5% |
+
+JPEG to PNG moves least because 76% of it is deflate. Native on one
+core, from the table above for scale: PPM to JPEG 80, JPEG to PPM 80.
+
+LimeKit's page in headless Firefox 162 (their image and method, as in
+the block above; the released 1.1.4 fast module and this one served in
+turn, two loads each, the page's medians of five; load average 7 to
+10):
+
+| | png -> jpeg (quality 85) | jpeg -> png | webp -> jpeg | pixels -> jpeg |
+|---|---|---|---|---|
+| Canvas (four loads) | 154 to 159 | 464 to 488 | 268 to 282 | 50 to 60 |
+| 1.1.4 fast | 150, 152 | 458, 464 | 325, 329 | 149, 162 |
+| With kernels | 120, 119 | 429, 420 | 299, 292 | 125, 115 |
+
+Writing PNG is not touched: WebP to PNG read 668 and 684 before, 715
+and 670 after, and pixels to PNG 732 and 738 before, 786 after and
+1,538 in a load that was disturbed.
+
+Sizes: the fast module 5,007,834 bytes (5,000,153 in 1.1.4; budget
+5,050,000), 1,843,254 gzipped (1,839,464). The small module, which has
+no kernels, 3,114,138 (3,113,967). The command line's binary has none
+either, but it is not the same bytes: 5,720,800 against 5,754,392 built
+the same way from 1.1.4, 33,592 fewer, from the scalar loops being
+regrouped into functions the kernels and the check can call. It writes
+the same files (the photograph to JPEG at qualities 85 and 95, and the
+4:2:0 and 4:2:2 files decoded, compared byte for byte, the decoded one
+against djpeg as well) in the same time (PNG to JPEG 0.15 s, JPEG to
+PPM 0.06 s, before and after).
+
+commit: this one (on d86cec6)
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(TM) i7-13700K
+
 ### 2026-12-10, against the browser's own encoders (Firefox 162)
 
 LimeKit's page (`scripts/bench-sublime-canvas` in their repository,
@@ -179,7 +235,8 @@ as a product of four factors, each a ratio of two rows above:
   almost nothing; `s` already gives back most of it (1.4 to 2.3) for 575
   KB, because it inlines again, and levels 2 and 3 add the loops.
 - **SIMD** is 4 to 17%, and 38% for lossless WebP, on top of level 3. It
-  is all automatic: the library has no vector code of its own, and LLVM
+  was all automatic when this was measured (the library had no vector
+  code of its own; "Vector kernels" below is what it has since), and LLVM
   turns loops into 128-bit ones only at levels 2 and 3. Counted in the
   library's code before linking, instructions that compute on vectors
   (not the loads and stores that copy structs): 0 at `z`, 20 at `s`,
@@ -247,6 +304,132 @@ Not chosen:
   dependency the build does not assume.
 - **`panic = "abort"`** is already set, and is the only strategy
   `wasm32-unknown-unknown` has.
+
+## Vector kernels
+
+Added 2026-12-10 on 1.1.4 (branch `perf/wasm-simd`). The fast module's
+SIMD had been the compiler's alone. This section is what the compiler
+made of the JPEG, PNG and checksum loops, the seven loops that now have
+a hand-written kernel (`src/simd/wasm32.rs`), and the ones that were
+tried or weighed and left alone. The rule for keeping one: 5% or more
+off a whole conversion, the kernel alone against the same source
+without it.
+
+### What the vectoriser emitted
+
+Counted in the 1.1.4 fast module built with its name section kept (a
+throwaway decoder of the code section: per function, the instructions
+that compute on vectors, loads, stores and constants apart), beside
+each function's share of a profile (`node --cpu-prof`, six conversions
+of the photograph; milliseconds per conversion).
+
+| Function | ms | Instructions | Vector | What it is |
+|---|---|---|---|---|
+| `jpeg::writer::encode_block` | 47 of 104 (PAM to JPEG) | 666 | 16 | The quantizer as 64-bit multiplies, two lanes a vector; the zigzag gather and its mask scalar, 63 steps; then entropy coding |
+| `JpegRows::row` (luma of RGB) | 14 | 2,445 | 108 | Bytes gathered one lane at a time (36 `load8_lane`, 12 `load8_splat`), then 32-bit lanes |
+| `jpeg::writer::fdct` | 13 | 673 | 217 | Vectorised, 48 shuffles to turn the block |
+| `JpegRows::chroma_row` | 11 | 949 | 246 | 32-bit lanes, 60 shuffles |
+| `jpeg::writer::encode_band` | 6 | 2,931 | 0 | Samples centred on zero one at a time |
+| `jpeg::reader::emit_mcu_row` (upsampling, YCbCr to RGB) | 27 of 100 (JPEG to PAM) | 3,141 | 206 | Four pixels a vector in 32-bit lanes; 50 `extract_lane` and 16 `replace_lane` to interleave the three channels |
+| `jpeg::reader::idct` | 22 | 761 | 142 | Half vector: 16 `extract_lane`, 16 `replace_lane`, 28 shuffles |
+| `jpeg::reader::decode_block`, `Bits::decode` | 19, 8 | 1,630 | 0 | Entropy decoding, serial |
+| `Inflater::fast_symbols` | 58 of 218 (PNG to JPEG) | 1,027 | 0 | Huffman decoding, serial; matches copied a word at a time |
+| `png::reader::unfilter_row` and `paeth_bytes::<3>` | 30 | 2,700 and 169 | 15 and 19 | Paeth a pixel at a time: each pixel waits for the one before |
+| `crc32_update` | 5 | 866 | 0 | Sixteen table lookups a step, four streams |
+| `adler32_update` | 7 of 571 (JPEG to PNG) | 720 | 0 | Sums kept in the lanes of 64-bit words |
+| `png::writer::apply_filter` | 7 | 882 | 37 | Vectorised |
+| `Matcher::longest`, `deflate_lazy`, `write_block` | 236, 136, 64 | | | Deflate, 76% of JPEG to PNG; not touched here |
+
+### Kept
+
+Each row is one kernel alone in the fast module, against the same
+source built with no kernel (which is itself 2 to 3% faster than 1.1.4
+at writing JPEG: the scalar loops were regrouped around the kernels,
+and a block's samples no longer wait in an array for the other chroma
+block). Median milliseconds of `convert` in node, pinned; one
+conversion per process, eight times over, in six or eight processes
+per build taken in rotation. Three sittings: 48 runs under a load
+average of 6 to 7, 120 runs as it rose from 7 to 20, and 48 or 64 runs
+at 5 to 6.
+
+| Kernel | Replaces | Conversion | Gain, three sittings |
+|---|---|---|---|
+| `idct` | Both passes of the inverse DCT, four lanes at a time in the scalar code's own 32-bit arithmetic; samples packed by saturating narrows | JPEG to PAM | 11.2%, 11.9%, 13.3% |
+| `ycbcr_to_rgb` | YCbCr to RGB sixteen pixels a step in 16-bit lanes (the factors over 2^15 split as libjpeg-turbo splits them), three channels interleaved by shuffles | JPEG to PAM | 7.9%, 8.4%, 6.8% |
+| `h2v2_fancy` | The 2 by 2 "fancy" chroma upsampling, sixteen columns a step | JPEG to PAM | 5.7%, 8.9%, 5.5% |
+| `quantize` | The quantizer by one 32-bit multiply a lane, and the zigzag mask from a byte per coefficient moved to zigzag order by sixteen swizzles; the coefficients stay in natural order and the coding loop looks up the few that are not zero | PAM to JPEG | 7.9%, 8.4%, 8.2% (quality 95: 10.9%, 17.3%, 11.6%) |
+| `fdct_samples` | A block's samples centred on zero and both passes of the forward DCT | PAM to JPEG | 5.9%, 8.4%, 5.2% (quality 95: 6.3%, 9.7%, 6.1%) |
+| `luma_row` | Luma of a row of RGB, sixteen pixels a step, by two `i32x4.dot_i16x8_s` | PAM to JPEG | 5.9%, 3.5%, 6.2%, and 8.1% in a fourth sitting of 64 |
+| `chroma_pair` | Cb and Cr of each 2 by 2 block of RGB, eight a step | PAM to JPEG | 2.0%, 4.6%, 6.2%, and 6.8% in a fourth sitting of 64 |
+
+`chroma_pair` is the nearest the line: over 5% in the two quiet
+sittings and under it in the two disturbed ones; the profile puts it
+at 5.9 ms of 104 (`chroma_row` 10.9 to 5.0 ms). The same profile:
+`row` 13.7 to 5.4 ms, `idct` 22 to 13, `emit_mcu_row` 27 to 12,
+`encode_block` 46 to 36 (the quantizer and the mask took 17 of the 46
+and take 8; the rest is entropy coding), `fdct` with the centring 19
+to 11.
+
+### Rejected
+
+| Tried | Measured | Why not |
+|---|---|---|
+| Paeth unfiltering a pixel at a time, its bytes side by side in 16-bit lanes (3 and 4 bytes a pixel) | PNG to PAM, RGB: 154 to 149 ms (2.9%, 24 runs). An RGBA PNG: 178 to 167 (5.8%) | Each pixel waits for the one before, and the scalar code already runs the three bytes' chains at once. Over the line only for decoding an RGBA PNG alone; under it once the pixels go on to any writer |
+| `h2v1_fancy` (4:2:2 files, written by cjpeg) | JPEG to PAM 121 to 115 (4.4%, 27 runs; a first sitting 2.4%) | Under 5% |
+| RGB to all three of Y, Cb, Cr (quality 90 and over, where chroma is not halved) | PAM to JPEG at quality 95: 3.7%, 4.0%, 5.3%, 10.2% (48, 48, 64 and 120 runs) | On the line, mostly under it |
+| The forward DCT without the centring of samples | PAM to JPEG 3% by the fastest run, 7.6% by a disturbed median of 16 | Replaced by `fdct_samples` |
+
+Not written, because the profile bounds what they could give: Adler-32
+(7 ms of 571 in JPEG to PNG, 1.2% if it cost nothing), CRC-32 (5 of
+218 in PNG to JPEG, 2.4%; WebAssembly SIMD has no carry-less multiply,
+so a vector CRC is table lookups again), the PNG writer's filters (7
+of 571, vectorised already), PNG's Average filter (3.5 of 119), and
+inflate's match copy (not among the functions the profile names; the
+58 ms of `fast_symbols` is Huffman decoding). Weighed and left: an
+inverse DCT in 16-bit lanes with `i32x4.dot_i16x8_s` where the
+coefficients fit (two range tests a block to keep it exact for any
+file; 2 to 3 ms of 70 by a count of instructions). What is left of
+JPEG in either direction is entropy coding, which is serial.
+
+### No `unsafe`
+
+The exception to `unsafe_code = "forbid"` that these kernels were
+allowed was not needed. In a build with `simd128` on, the intrinsics of
+`core::arch::wasm32` are safe functions except those that take a
+pointer, and a vector can be had without one: sixteen bytes of an array
+read as a `u128` and split into two 64-bit lanes compile to one
+`v128.load`, the reverse to one `v128.store`, and four `i32` of a block
+through `i32x4(..)` and back nearly always the same (in the built
+module `idct` has 24 `v128.load`, 15 `v128.load32_lane` and 25
+`v128.store`; `fdct_samples` eight `v128.load8x8_u` and sixteen
+`v128.store`). Slices are indexed with
+their bounds checked like any others. No instruction of relaxed SIMD is
+used.
+
+### The same bytes
+
+A kernel does the start of a scalar loop and the loop does the rest;
+the loop is all there is in the small module and on the command line.
+
+- `sublime::simd::check` runs every kernel beside its loop: rows of
+  every length from 0 to 70 at three places in their buffers, 4,000
+  blocks through the inverse DCT (coefficients as files hold them,
+  sparse and dense, and of any 32-bit value at all, which wraps the
+  same way in both), 2,000 through the forward one, and the quantizer
+  at every table entry from 1 to 255 around each step of the quotient
+  and past its range. `cargo test` runs it where there are no kernels;
+  `scripts/check-wasm.sh` builds it as the fast module is built
+  (`wasm/examples/simd_check.rs`) and runs it in node. Nine deliberate
+  faults, one or two in each kernel, were each named by it; a
+  tenth, one factor of the colour conversion off by one, was not,
+  and changes no pixel: no value of Cr reaches the rounding it moves.
+- `wasm/agree.mjs` now also converts noise of every width from 1 to 70
+  (heights 1, 2 and 19, qualities 85 and 95) to JPEG and back in both
+  modules, and the bytes must be the same.
+- Every JPEG, PNG and Netpbm fixture and the big inputs, a 4:2:2 file
+  among them (796 conversions) through the 1.1.4 fast
+  module and this one: the same bytes each time. `tests/jpeg_suite.rs`
+  (bit-exact against libjpeg-turbo) passes as before.
 
 ## Threads
 

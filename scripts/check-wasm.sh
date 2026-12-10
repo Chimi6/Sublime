@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds the two WebAssembly modules, runs the smoke and hostile-input tests
-# on each under node, checks that they convert to the same bytes, and fails
+# on each under node, checks that they convert to the same bytes and that the
+# fast one's vector kernels write what their scalar loops write, and fails
 # when either is larger than its byte count: the small module (`sublime.wasm`,
 # optimised for size, runs on any engine) against wasm/size-budget, the fast
 # one (`sublime-fast.wasm`, optimised for speed with 128-bit SIMD) against
@@ -24,6 +25,10 @@ CARGO_ENCODED_RUSTFLAGS="$flags" \
 # SIMD, which a profile cannot ask for, so the flag is given here.
 CARGO_ENCODED_RUSTFLAGS="${flags}${separator}-Ctarget-feature=+simd128" \
   cargo build --profile fast --quiet --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml
+# The fast module's vector kernels beside their scalar references
+# (wasm/examples/simd_check.rs), built the same way.
+CARGO_ENCODED_RUSTFLAGS="${flags}${separator}-Ctarget-feature=+simd128" \
+  cargo build --profile fast --quiet --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml --example simd_check
 module="wasm/target/wasm32-unknown-unknown/release/sublime_wasm.wasm"
 fast_module="wasm/target/wasm32-unknown-unknown/fast/sublime_wasm.wasm"
 node wasm/smoke.mjs
@@ -31,6 +36,7 @@ node wasm/hostile.mjs
 node wasm/smoke.mjs "$fast_module"
 node wasm/hostile.mjs "$fast_module"
 node wasm/agree.mjs "$module" "$fast_module"
+node wasm/simd-check.mjs wasm/target/wasm32-unknown-unknown/fast/examples/simd_check.wasm
 failed=0
 fits() {
   local name=$1 path=$2 budget_file=$3
