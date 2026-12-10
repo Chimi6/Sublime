@@ -9,7 +9,7 @@
 //! - `alloc(len)` returns a place to write `len` bytes; `dealloc(ptr, len)`
 //!   gives it back.
 //! - `convert(from, from_len, to, to_len, input, input_len)` converts and
-//!   returns a status: 0 converted losslessly, 2 converted with loss (the
+//!   returns a status: 0 converted with nothing of this file lost, 2 converted with loss (the
 //!   message says what), 1 a conversion error, 3 no path between the
 //!   formats, 4 an unknown format id. The result is read through
 //!   `output_ptr()` and `output_len()`, the message through `message_ptr()`
@@ -468,12 +468,20 @@ fn encode(
         Fidelity::Lossless => "",
         Fidelity::Conditional(text) | Fidelity::Lossy(text) => text,
     };
-    finish_message(declared.to_string(), &sink.losses)
+    let always = matches!(fidelity, Fidelity::Lossy(_));
+    finish_message(declared.to_string(), &sink.losses, always)
 }
 
 /// Sets the message of a conversion that came out, what it may lose (as
 /// declared) and then what was reported lost, and returns its status.
-fn finish_message(mut message: String, losses: &[String]) -> u32 {
+///
+/// The status follows this file: with loss when a converter reported one,
+/// or when the path is declared lossy (`always`: it loses something of
+/// every file, a JPEG's re-encoding, a document's layout). A path that is
+/// lossless for some files and not others, and lost nothing of this one,
+/// is `CONVERTED`, as the command line exits 0; its message still says
+/// what the path may lose.
+fn finish_message(mut message: String, losses: &[String], always: bool) -> u32 {
     if !losses.is_empty() {
         if !message.is_empty() {
             message.push_str(". ");
@@ -481,10 +489,12 @@ fn finish_message(mut message: String, losses: &[String]) -> u32 {
         message.push_str("In this file: ");
         message.push_str(&losses.join("; "));
     }
-    if message.is_empty() {
+    if !message.is_empty() {
+        set_message(&message);
+    }
+    if losses.is_empty() && !always {
         CONVERTED
     } else {
-        set_message(&message);
         CONVERTED_WITH_LOSS
     }
 }
@@ -591,7 +601,8 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
     OUTPUT.with(|output| *output.borrow_mut() = result);
     // The message: what the path may lose (as declared), then what the
     // converters reported losing from this file.
-    finish_message(plan.loss_descriptions().join("; "), &sink.losses)
+    let always = plan.worst_fidelity() == sublime::converter::FidelityKind::Lossy;
+    finish_message(plan.loss_descriptions().join("; "), &sink.losses, always)
 }
 
 /// Adds a font file (TrueType or OpenType; `face` picks one of a

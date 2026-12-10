@@ -41,10 +41,14 @@ The API (`sublime.js`):
   with anything the converters warned of in this file (an image not
   found, raw HTML dropped); a value out of range fails the conversion.
   `status` is `converted`, `converted-with-loss`, `failed` (the message
-  is the error), `no-path`, or `unknown-format`. With
-  `converted-with-loss` the message says what the path may lose, for any
-  file, and then, after `In this file:`, what this one did lose;
-  `losses` is that second part as an array, empty when nothing was
+  is the error), `no-path`, or `unknown-format`. It is
+  `converted-with-loss` when this file lost something (`losses` is not
+  empty) or the path loses something of every file (into JPEG, HEIC, a
+  document into Markdown); a path that only may lose something and lost
+  nothing of this file, an 8-bit PPM into PNG, is `converted`, as the
+  command line exits 0. Either way the message says what the path may
+  lose, for any file, and then, after `In this file:`, what this one did
+  lose; `losses` is that second part as an array, empty when nothing was
   reported lost. `uncovered` is `null`, or for a PDF written without a
   font for some of its text, what was missing (see Fonts below).
   `bytes` is a `Uint8Array` you own (see Copies below for

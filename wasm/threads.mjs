@@ -25,7 +25,7 @@ check(await sublime.formatFor("Photo.HEIC") === "heic" && await sublime.formatFo
 
 const pages = read("tests/fixtures/pages/text-styles.pages");
 const docx = await sublime.convert(pages, "pages", "docx");
-check(docx.status === "converted-with-loss" && docx.bytes[0] === 0x50 && docx.bytes[1] === 0x4b && docx.bytes.length > 2000, `pages -> docx: ${docx.status} ${docx.message}`);
+check(docx.status === "converted" && docx.losses.length === 0 && docx.message.includes("carry over") && docx.bytes[0] === 0x50 && docx.bytes[1] === 0x4b && docx.bytes.length > 2000, `pages -> docx: ${docx.status} ${docx.message}`);
 check(!(docx.bytes.buffer instanceof SharedArrayBuffer), "the result is the caller's own bytes, not the shared memory");
 check(utf8((await sublime.convert(pages, "pages", "markdown")).bytes).startsWith("# Text Styles"), "pages -> markdown starts with the title");
 const events = await sublime.convert(pages, "pages", "markdown-json");
@@ -42,6 +42,14 @@ check(again.status.startsWith("converted") && utf8(again.bytes.slice(4, 12)) ===
 const back = await sublime.convert(again.bytes, "heic", "png");
 check(back.status.startsWith("converted") && back.bytes[1] === 0x50, `heic -> png of our own file: ${back.status} ${back.message}`);
 check(await sublime.peakThreads() > 1, `the conversions ran on threads: ${await sublime.peakThreads()} at once`);
+
+// The status is this file's: 8-bit PPM to PNG may lose something of other
+// files and loses nothing of this one, as the command line's exit 0 says.
+const tiny = new Uint8Array(15 + 64 * 48 * 3).map((_, index) => (index * 37) & 255);
+tiny.set(new TextEncoder().encode("P6\n64 48\n255\n"));
+const tinyPng = await sublime.convert(tiny, "ppm", "png");
+check(tinyPng.status === "converted" && tinyPng.losses.length === 0, `8-bit ppm -> png loses nothing: ${tinyPng.status} ${tinyPng.message}`);
+check((await sublime.convert(tiny, "ppm", "jpeg")).status === "converted-with-loss", "ppm -> jpeg is with loss for every file");
 
 // Options, statuses, parts.
 const csv = new TextEncoder().encode("a,b\n1,2\n");
