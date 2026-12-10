@@ -52,6 +52,11 @@ pub fn read_webp_rows(
     decode(&bytes, sink)
 }
 
+/// `read_webp_rows` for a file already in memory: nothing is copied.
+pub fn read_webp_bytes_rows(bytes: &[u8], sink: &mut dyn RowSink) -> Result<WebpNotes, RowsError> {
+    decode(bytes, sink)
+}
+
 /// One chunk: its type and payload.
 struct Chunk<'a> {
     kind: [u8; 4],

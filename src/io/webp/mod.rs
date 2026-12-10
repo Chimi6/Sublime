@@ -8,7 +8,7 @@ pub mod reader;
 mod tables;
 pub mod writer;
 
-pub use reader::{WebpNotes, read_webp, read_webp_from, read_webp_rows};
+pub use reader::{WebpNotes, read_webp, read_webp_bytes_rows, read_webp_from, read_webp_rows};
 pub use writer::{Effort, WebpRows, write_webp, write_webp_with};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

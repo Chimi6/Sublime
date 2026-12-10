@@ -22,8 +22,17 @@
 // Without one, those characters are set as `?` and the result says so:
 // `uncovered` (how many, which scripts, a sample) and a line in `losses`.
 //
-// The module keeps its output in its own memory until the next call, so
-// `result.bytes` is a copy the caller owns.
+// Pixels already in hand (a canvas's ImageData) go straight to an image
+// writer, with no file format between:
+//
+//   const img = ctx.getImageData(0, 0, w, h);
+//   const out = sublime.encodeRGBA(img.width, img.height, img.data, "png", { effort: "fast" });
+//
+// Copies. The input is written into the module's memory once and read
+// there in place. The module keeps its output in its own memory until the
+// next call, so `result.bytes` is a copy the caller owns (and can
+// transfer); with `{ copy: false }` it is a view of that memory instead,
+// valid until the next call on this instance.
 //
 // A conversion that traps (the engine's stack or memory ran out) leaves the
 // module's state broken, so the instance is dropped and a fresh one made
@@ -65,31 +74,45 @@ export class Sublime {
   /**
    * Converts `input` (Uint8Array) from one format id to another. `options`
    * takes the command line's flags without their dashes:
-   * `{ quality: 60, effort: "fast", sheet: "Data", page: 2, delimiter: ";" }`.
+   * `{ quality: 60, effort: "fast", sheet: "Data", page: 2, delimiter: ";" }`,
+   * and for images `{ width: 640, height: 480, fit: "cover" }`,
+   * `{ scale: 0.5 }`, or for an icon `{ sizes: [16, 32, 48] }`; with any of
+   * these an image converts to its own format too ("png" to "png").
    * One the conversion does not use comes back in `warnings`, with what
    * the converters warned of in this file. `losses` is what this file
    * actually lost (`message` has it too, after what the path may lose).
    * `uncovered` is null, or for a PDF written without a font for some of
    * its text `{ characters, scripts: [{ script, characters }], sample }`:
    * what `addFont` would fix.
+   *
+   * `input` is a Uint8Array, any other typed array or DataView, or an
+   * ArrayBuffer. It is copied into the module's memory once and read
+   * there; the array passed in is not kept.
+   *
+   * `result.bytes` is a copy the caller owns. One option is not the
+   * command line's: `copy: false` makes `result.bytes` a view of the
+   * module's memory instead, saving that copy. The view is valid until the
+   * next call on this instance, which frees or moves what it shows; use it
+   * at once (`new Blob([result.bytes])`, a write, an upload) and do not
+   * post it to another thread, which would clone the module's whole memory.
    */
   convert(input, from, to, options = {}) {
     if (!this.exports) {
       return Sublime.#crashed("Sublime is reloading after a failed conversion; await ready() and retry");
     }
+    const { copy = true, ...flags } = options;
+    const source = Sublime.#bytes(input, "the input");
     const fromBytes = new TextEncoder().encode(from);
     const toBytes = new TextEncoder().encode(to);
-    const optionBytes = new TextEncoder().encode(
-      Object.entries(options).map(([key, value]) => `${key}=${value}`).join("\n"),
-    );
+    const optionBytes = Sublime.#options(flags);
     const fromPtr = this.#place(fromBytes);
     const toPtr = this.#place(toBytes);
-    const inputPtr = this.#place(input);
+    const inputPtr = this.#place(source);
     const optionsPtr = this.#place(optionBytes);
     let code;
     try {
       code = this.exports.convert_with(
-        fromPtr, fromBytes.length, toPtr, toBytes.length, inputPtr, input.length, optionsPtr, optionBytes.length,
+        fromPtr, fromBytes.length, toPtr, toBytes.length, inputPtr, source.length, optionsPtr, optionBytes.length,
       );
     } catch (error) {
       // A trap: the instance's memory and stack are not to be trusted, so
@@ -98,11 +121,94 @@ export class Sublime {
       return Sublime.#crashed(`the conversion crashed (${error.message}); Sublime was reloaded`);
     }
     this.exports.dealloc(optionsPtr, optionBytes.length);
-    this.exports.dealloc(inputPtr, input.length);
+    this.exports.dealloc(inputPtr, source.length);
     this.exports.dealloc(toPtr, toBytes.length);
     this.exports.dealloc(fromPtr, fromBytes.length);
+    return this.#result(code, copy);
+  }
+
+  /**
+   * Writes pixels already in hand as an image, with no file format in
+   * between: `sublime.encodeRGBA(img.width, img.height, img.data, "png")`
+   * for a canvas's `ImageData`. `to` is any image format that is written
+   * ("png", "jpeg", "webp", "heic", "tiff", "bmp", "qoi", "pdf", ...);
+   * `options` are `convert`'s (`{ quality: 85 }`, `{ effort: "fast" }`,
+   * `copy: false`), and so is the result.
+   *
+   * The pixel format is `ImageData`'s: RGBA, four bytes a pixel, eight
+   * bits a channel, alpha not premultiplied, rows from the top down with
+   * no padding, so `pixels` is `width * height * 4` bytes (anything else
+   * is `failed`). `pixels` is a Uint8ClampedArray, a Uint8Array, any other
+   * typed array or DataView, or an ArrayBuffer; none is copied in
+   * JavaScript. It is copied into the module's memory once, and each row
+   * goes to the image writer from there: there is no second copy of the
+   * image and nothing to parse. The array passed in is not kept.
+   *
+   * Pixels that are opaque throughout (every alpha 255, as a canvas
+   * without transparency gives) are written without an alpha channel: the
+   * same picture, smaller and sooner. JPEG and the other formats without
+   * alpha flatten transparent pixels onto white.
+   */
+  encodeRGBA(width, height, pixels, to, options = {}) {
+    return this.#encode(width, height, 4, pixels, to, options);
+  }
+
+  /** `encodeRGBA` for pixels without alpha: RGB, three bytes a pixel, `width * height * 3` bytes. */
+  encodeRGB(width, height, pixels, to, options = {}) {
+    return this.#encode(width, height, 3, pixels, to, options);
+  }
+
+  #encode(width, height, channels, pixels, to, options) {
+    if (!this.exports) {
+      return Sublime.#crashed("Sublime is reloading after a failed conversion; await ready() and retry");
+    }
+    const { copy = true, ...flags } = options;
+    const source = Sublime.#bytes(pixels, "the pixels");
+    const toBytes = new TextEncoder().encode(to);
+    const optionBytes = Sublime.#options(flags);
+    const toPtr = this.#place(toBytes);
+    const pixelsPtr = this.#place(source);
+    const optionsPtr = this.#place(optionBytes);
+    let code;
+    try {
+      code = this.exports.encode_pixels(
+        width, height, channels, pixelsPtr, source.length, toPtr, toBytes.length, optionsPtr, optionBytes.length,
+      );
+    } catch (error) {
+      this.#restart();
+      return Sublime.#crashed(`the conversion crashed (${error.message}); Sublime was reloaded`);
+    }
+    this.exports.dealloc(optionsPtr, optionBytes.length);
+    this.exports.dealloc(pixelsPtr, source.length);
+    this.exports.dealloc(toPtr, toBytes.length);
+    return this.#result(code, copy);
+  }
+
+  /** The bytes of whatever holds them, as a view: nothing is copied. */
+  static #bytes(data, what) {
+    if (data instanceof Uint8Array) {
+      return data;
+    }
+    if (ArrayBuffer.isView(data)) {
+      return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    }
+    if (data instanceof ArrayBuffer || (typeof SharedArrayBuffer !== "undefined" && data instanceof SharedArrayBuffer)) {
+      return new Uint8Array(data);
+    }
+    throw new TypeError(`${what} must be a typed array, a DataView, or an ArrayBuffer`);
+  }
+
+  /** Options as the module takes them: `key=value` lines. */
+  static #options(flags) {
+    return new TextEncoder().encode(
+      Object.entries(flags).map(([key, value]) => `${key}=${value}`).join("\n"),
+    );
+  }
+
+  /** What a conversion left in the module, as `convert` returns it. */
+  #result(code, copy) {
     const status = STATUS[code] ?? "failed";
-    const bytes = status === "converted" || status === "converted-with-loss" ? this.#output() : new Uint8Array(0);
+    const bytes = status === "converted" || status === "converted-with-loss" ? this.#output(copy) : new Uint8Array(0);
     // More than one part: `bytes` is a ZIP holding a file per part.
     const parts = status === "converted" || status === "converted-with-loss" ? this.exports.output_parts() : 0;
     const warningText = new TextDecoder().decode(
@@ -151,6 +257,7 @@ export class Sublime {
     if (!this.exports) {
       throw new Error("Sublime is reloading after a failed conversion; await ready() and retry");
     }
+    bytes = Sublime.#bytes(bytes, "the font");
     // The module takes the buffer over, whether it keeps the font or not.
     const ptr = this.#place(bytes);
     let code;
@@ -218,7 +325,8 @@ export class Sublime {
   /**
    * Every format: `[{id, name, extensions, category, read_options,
    * write_options}]`. Each option is `{ name, flag, type, description }`
-   * with `min`/`max` (type "integer"), `values` (type "choice"), and
+   * with `min`/`max` (type "integer"), `min` it must be above (type
+   * "number"), `values` (type "choice"), and
    * `default` where there is one; `name` is the key `convert` takes.
    */
   formats() {
@@ -250,10 +358,11 @@ export class Sublime {
     return ptr;
   }
 
-  #output() {
+  #output(copy) {
     const ptr = this.exports.output_ptr() >>> 0;
     const len = this.exports.output_len() >>> 0;
-    return new Uint8Array(this.exports.memory.buffer, ptr, len).slice();
+    const view = new Uint8Array(this.exports.memory.buffer, ptr, len);
+    return copy ? view.slice() : view;
   }
 
   #message() {
