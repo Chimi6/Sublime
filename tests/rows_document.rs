@@ -88,12 +88,18 @@ fn pipes_and_tabs_survive_both_ways() {
     );
 }
 
+/// A document with no table has nothing for rows to hold: a failure, not
+/// an empty file. An empty document is all there in an empty file.
 #[test]
-fn a_document_without_a_table_gives_empty_rows() {
+fn a_document_without_a_table_fails_and_an_empty_one_gives_empty_rows() {
     assert_eq!(
-        convert(&MARKDOWN_TO_CSV, b"# Just a heading\n\ntext\n").unwrap(),
-        ""
+        convert(&MARKDOWN_TO_CSV, b"# Just a heading\n\ntext\n")
+            .unwrap_err()
+            .to_string(),
+        "the document has no table to convert"
     );
+    assert_eq!(convert(&MARKDOWN_TO_CSV, b"").unwrap(), "");
+    assert_eq!(convert(&MARKDOWN_TO_TSV, b" \n\n").unwrap(), "");
 }
 
 #[test]

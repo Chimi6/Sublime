@@ -282,6 +282,74 @@ mod tests {
         }
     }
 
+    /// PDF holds writing or pictures, and no path takes it in as one and
+    /// out as the other: an image never reaches a document or data format
+    /// (there would be no text or table in the page it was set on) nor
+    /// the other way round (no page of text holds an image to take out),
+    /// while every format still reaches PDF, and PDF every image and
+    /// document format. It reaches no data format: its reader finds no
+    /// tables (`Converter::drops_tables`), so there is nothing to carry.
+    #[test]
+    fn no_path_crosses_pictures_and_writing_through_pdf() {
+        use crate::format::Category;
+        use crate::format::formats::PDF;
+        use crate::planner::{PlanOptions, plan};
+        let formats = all_formats();
+        let options = PlanOptions::default();
+        let is_picture = |format: &Format| format.category == Category::Image;
+        let is_game = |format: &Format| format.category == Category::Game;
+        for from in &formats {
+            for to in &formats {
+                if from == to || is_game(from) || is_game(to) {
+                    continue;
+                }
+                let planned = plan(all_converters(), from, to, &options);
+                let either_is_pdf = *from == &PDF || *to == &PDF;
+                // Nothing reads a cursor back out, PDF included.
+                let writable = to.id != "cur";
+                let tables_from_pdf = *from == &PDF && to.category == Category::Data;
+                let expected = writable
+                    && !tables_from_pdf
+                    && (either_is_pdf || is_picture(from) == is_picture(to));
+                assert_eq!(planned.is_ok(), expected, "{} -> {}", from.id, to.id);
+                let Ok(planned) = planned else {
+                    continue;
+                };
+                let reads_pdf = planned.hops.iter().any(|hop| hop.from == &PDF);
+                let ends_in_data = to.category == Category::Data;
+                assert!(!(reads_pdf && ends_in_data), "{} -> {}", from.id, to.id);
+                for pair in planned.hops.windows(2) {
+                    let through_pdf = pair[0].to == &PDF;
+                    let crosses = is_picture(pair[0].from) != is_picture(pair[1].to);
+                    assert!(!(through_pdf && crosses), "{} -> {}", from.id, to.id);
+                }
+            }
+        }
+        for via in [Some(&PDF), None] {
+            let options = PlanOptions { strict: false, via };
+            let formats = [&crate::format::formats::PNG, &crate::format::formats::CSV];
+            for (from, to) in [(formats[0], formats[1]), (formats[1], formats[0])] {
+                let converters = converters_for(from, to, via);
+                assert!(plan(converters, from, to, &options).is_err());
+            }
+        }
+        // Naming the document between does not give the tables back.
+        for via in [
+            &crate::format::formats::MARKDOWN,
+            &crate::format::formats::DOCX,
+        ] {
+            let options = PlanOptions {
+                strict: false,
+                via: Some(via),
+            };
+            let to = &crate::format::formats::CSV;
+            let converters = converters_for(&PDF, to, Some(via));
+            assert!(plan(converters, &PDF, to, &options).is_err());
+            let converters = converters_for(via, to, None);
+            assert!(plan(converters, via, to, &PlanOptions::default()).is_ok());
+        }
+    }
+
     #[test]
     fn every_format_is_an_end_of_some_converter() {
         let formats = all_formats();

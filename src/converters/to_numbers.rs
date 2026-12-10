@@ -141,7 +141,11 @@ impl Converter for ToNumbers {
                 let mut found = DocumentTables::new();
                 parse_into(&text, Options::default(), &mut found);
                 if found.tables.is_empty() {
-                    context.warning("the document has no table; the sheet has one empty table");
+                    crate::converters::rows_document::without_table(
+                        &text,
+                        "the sheet has one empty table",
+                        context,
+                    )?;
                 }
                 vec![NumbersSheet {
                     name: "Sheet 1".to_string(),

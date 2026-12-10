@@ -8,6 +8,7 @@ pub static CSV: Format = Format {
     extensions: &["csv"],
     magic: None,
     category: Category::Data,
+    also_pictures: false,
     read_options: &[Setting::Delimiter],
     write_options: &[Setting::Delimiter],
 };
@@ -18,6 +19,7 @@ pub static TSV: Format = Format {
     extensions: &["tsv", "tab"],
     magic: None,
     category: Category::Data,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };
@@ -28,6 +30,7 @@ pub static JSONL: Format = Format {
     extensions: &["jsonl", "ndjson"],
     magic: None,
     category: Category::Data,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };
@@ -38,6 +41,7 @@ pub static XLSX: Format = Format {
     extensions: &["xlsx"],
     magic: None,
     category: Category::Data,
+    also_pictures: false,
     read_options: &[Setting::Sheet],
     write_options: &[Setting::Sheet, Setting::Effort],
 };
@@ -48,6 +52,7 @@ pub static PNG: Format = Format {
     extensions: &["png"],
     magic: Some(&[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n']),
     category: Category::Image,
+    also_pictures: false,
     read_options: &[],
     write_options: &[Setting::Effort],
 };
@@ -58,6 +63,7 @@ pub static JPEG: Format = Format {
     extensions: &["jpg", "jpeg", "jpe"],
     magic: Some(&[0xFF, 0xD8, 0xFF]),
     category: Category::Image,
+    also_pictures: false,
     read_options: &[],
     write_options: &[Setting::Quality { default: 85 }],
 };
@@ -68,6 +74,7 @@ pub static WEBP: Format = Format {
     extensions: &["webp"],
     magic: Some(b"RIFF????WEBP"),
     category: Category::Image,
+    also_pictures: false,
     read_options: &[],
     write_options: &[Setting::Effort],
 };
@@ -79,6 +86,7 @@ pub static HEIC: Format = Format {
     // An iPhone's brand; files branded otherwise are known by extension.
     magic: Some(b"????ftypheic"),
     category: Category::Image,
+    also_pictures: false,
     read_options: &[],
     write_options: &[Setting::Quality { default: 50 }, Setting::Effort],
 };
@@ -89,6 +97,7 @@ pub static PBM: Format = Format {
     extensions: &["pbm"],
     magic: Some(b"P4"),
     category: Category::Image,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };
@@ -99,6 +108,7 @@ pub static PGM: Format = Format {
     extensions: &["pgm"],
     magic: Some(b"P5"),
     category: Category::Image,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };
@@ -109,6 +119,7 @@ pub static PPM: Format = Format {
     extensions: &["ppm", "pnm"],
     magic: Some(b"P6"),
     category: Category::Image,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };
@@ -119,6 +130,7 @@ pub static PAM: Format = Format {
     extensions: &["pam"],
     magic: Some(b"P7"),
     category: Category::Image,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };
@@ -130,6 +142,7 @@ pub static TGA: Format = Format {
     // No signature at the start; a TGA 2.0 file ends in one.
     magic: None,
     category: Category::Image,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };
@@ -140,6 +153,7 @@ pub static ICO: Format = Format {
     extensions: &["ico"],
     magic: Some(b"\0\0\x01\0"),
     category: Category::Image,
+    also_pictures: false,
     read_options: &[],
     write_options: &[Setting::Effort],
 };
@@ -150,6 +164,7 @@ pub static CUR: Format = Format {
     extensions: &["cur"],
     magic: Some(b"\0\0\x02\0"),
     category: Category::Image,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };
@@ -161,6 +176,7 @@ pub static TIFF: Format = Format {
     // Little-endian; a big-endian file ("MM\0*") is known by extension.
     magic: Some(b"II*\0"),
     category: Category::Image,
+    also_pictures: false,
     read_options: &[],
     write_options: &[Setting::Effort],
 };
@@ -171,6 +187,7 @@ pub static PDF: Format = Format {
     extensions: &["pdf"],
     magic: Some(b"%PDF-"),
     category: Category::Document,
+    also_pictures: true,
     read_options: &[Setting::Page],
     write_options: &[Setting::Font, Setting::Effort],
 };
@@ -181,6 +198,7 @@ pub static QOI: Format = Format {
     extensions: &["qoi"],
     magic: Some(b"qoif"),
     category: Category::Image,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };
@@ -191,6 +209,7 @@ pub static BMP: Format = Format {
     extensions: &["bmp", "dib"],
     magic: Some(b"BM"),
     category: Category::Image,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };
@@ -201,6 +220,7 @@ pub static JSON: Format = Format {
     extensions: &["json"],
     magic: None,
     category: Category::Data,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };
@@ -211,6 +231,7 @@ pub static TOML: Format = Format {
     extensions: &["toml"],
     magic: None,
     category: Category::Data,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };
@@ -221,6 +242,7 @@ pub static YAML: Format = Format {
     extensions: &["yaml", "yml"],
     magic: None,
     category: Category::Data,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };
@@ -231,6 +253,7 @@ pub static XML: Format = Format {
     extensions: &["xml"],
     magic: None,
     category: Category::Data,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };
@@ -241,6 +264,7 @@ pub static MARKDOWN: Format = Format {
     extensions: &["md", "markdown"],
     magic: None,
     category: Category::Document,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };
@@ -251,6 +275,7 @@ pub static HTML: Format = Format {
     extensions: &["html", "htm"],
     magic: None,
     category: Category::Document,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };
@@ -261,6 +286,7 @@ pub static TEXT: Format = Format {
     extensions: &["txt"],
     magic: None,
     category: Category::Document,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };
@@ -271,6 +297,7 @@ pub static DOCX: Format = Format {
     extensions: &["docx"],
     magic: None,
     category: Category::Document,
+    also_pictures: false,
     read_options: &[],
     write_options: &[Setting::Effort],
 };
@@ -286,6 +313,7 @@ pub static ODT: Format = Format {
         b"PK\x03\x04??????????????????????????mimetypeapplication/vnd.oasis.opendocument.text",
     ),
     category: Category::Document,
+    also_pictures: false,
     read_options: &[],
     write_options: &[Setting::Effort],
 };
@@ -298,6 +326,7 @@ pub static ODS: Format = Format {
         b"PK\x03\x04??????????????????????????mimetypeapplication/vnd.oasis.opendocument.spreadsheet",
     ),
     category: Category::Data,
+    also_pictures: false,
     read_options: &[Setting::Sheet],
     write_options: &[Setting::Sheet, Setting::Effort],
 };
@@ -308,6 +337,7 @@ pub static EPUB: Format = Format {
     extensions: &["epub"],
     magic: Some(b"PK\x03\x04??????????????????????????mimetypeapplication/epub+zip"),
     category: Category::Document,
+    also_pictures: false,
     read_options: &[],
     write_options: &[Setting::Effort],
 };
@@ -318,6 +348,7 @@ pub static RTF: Format = Format {
     extensions: &["rtf"],
     magic: Some(b"{\\rtf"),
     category: Category::Document,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };
@@ -328,6 +359,7 @@ pub static PAGES: Format = Format {
     extensions: &["pages"],
     magic: None,
     category: Category::Document,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };
@@ -338,6 +370,7 @@ pub static NUMBERS: Format = Format {
     extensions: &["numbers"],
     magic: None,
     category: Category::Data,
+    also_pictures: false,
     read_options: &[Setting::Sheet],
     write_options: &[],
 };
@@ -350,6 +383,7 @@ pub static PAGES_JSON: Format = Format {
     extensions: &[],
     magic: None,
     category: Category::Document,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };
@@ -362,6 +396,7 @@ pub static MARKDOWN_JSON: Format = Format {
     extensions: &[],
     magic: None,
     category: Category::Document,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };
@@ -374,6 +409,7 @@ pub static Z64: Format = Format {
     extensions: &["z64"],
     magic: Some(b"\x80\x37\x12\x40"),
     category: Category::Game,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };
@@ -385,6 +421,7 @@ pub static V64: Format = Format {
     extensions: &["v64"],
     magic: Some(b"\x37\x80\x40\x12"),
     category: Category::Game,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };
@@ -397,6 +434,7 @@ pub static N64: Format = Format {
     extensions: &["n64"],
     magic: Some(b"\x40\x12\x37\x80"),
     category: Category::Game,
+    also_pictures: false,
     read_options: &[],
     write_options: &[],
 };

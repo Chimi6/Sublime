@@ -113,9 +113,6 @@ impl Converter for NumbersTo {
                 crate::converters::rows_document::tables_to_markdown(&csv, output, context)
             }
             Target::Xlsx => {
-                if tables.is_empty() {
-                    context.warning("the document has no table; the workbook has one empty sheet");
-                }
                 let first = tables.first().map_or("Sheet1", |table| table.name.as_str());
                 let mut writer = crate::io::xlsx::XlsxWriter::new(
                     &mut *output,
@@ -319,7 +316,7 @@ pub(crate) fn pick_tables(
         }
     }
     if tables.is_empty() {
-        context.warning("the document has no table");
+        return Err(crate::converters::rows_document::no_table());
     }
     let Some(selector) = context.options.sheet.as_deref() else {
         return Ok(tables.into_iter().map(|(_, table)| table).collect());

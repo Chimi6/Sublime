@@ -73,6 +73,19 @@ The planner prefers lossless edges (cost 1) over conditional (10) over lossy
 (100). Ties break on fewer hops, then tier (native, library, external), then
 name.
 
+A format whose file can be nothing but pictures on pages as well as what its
+category says (`also_pictures`: PDF) is two places to the planner: a hop
+between it and an image format takes it as pictures, any other hop as
+writing, and a path enters and leaves it the same way. So an image never
+reaches a document or table format through PDF, nor the other way round:
+the page an image is set on holds no text, and a page of text no image.
+
+A converter whose reader finds no tables says so (`Converter::drops_tables`:
+PDF's). A hop from a document format into a data format carries the
+document's tables and nothing else, so the planner never puts one after
+such a converter, however many document formats lie between. Take the
+declaration away when the reader learns tables and the paths come back.
+
 ## Tiers
 
 - `Native`: our parser and writer.
