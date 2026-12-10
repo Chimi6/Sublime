@@ -32,11 +32,10 @@ pub struct Params {
     pub orders_tried: usize,
     /// The finest Rice partitioning tried.
     pub max_partition_order: u32,
-    /// Whether every stereo pairing is coded and compared (the two
-    /// channels a cheap estimate does not expect in the pairing with one
-    /// fit each, and again thoroughly if they turn out to be in it);
-    /// otherwise the pairing is the estimate's and only its two channels
-    /// are coded.
+    /// Whether every stereo pairing is compared by its coded size (all
+    /// four channels coded with one fit, then the two of the cheapest
+    /// pairing thoroughly); otherwise the pairing is picked from a cheap
+    /// estimate and only its two channels are coded.
     pub full_stereo: bool,
 }
 
@@ -719,41 +718,38 @@ impl FrameEncoder {
             side[0]
                 .samples
                 .extend(pairs().map(|(left, right)| left - right));
-            // The pairing a cheap estimate expects: with every pairing
-            // to be compared, its two channels are chosen for thoroughly
-            // and the other two with one fit, enough to rank the
-            // pairings; a channel that then makes the cheapest pairing
-            // without having been chosen for thoroughly is, before the
-            // pairings are compared again.
-            let estimated = self.estimate_assignment();
             let in_pairing = |pairing: u32, plane: usize| match pairing {
                 8 => plane == 0 || plane == 3,
                 9 => plane == 3 || plane == 1,
                 10 => plane == 2 || plane == 3,
                 _ => plane < 2,
             };
-            let mut thorough = [false; 4];
-            for (plane, done) in thorough.iter_mut().enumerate() {
-                let expected = in_pairing(estimated, plane);
-                if expected || self.params.full_stereo {
-                    let extra = u32::from(plane == 3);
-                    self.choose(plane, self.bits + extra, expected);
-                    *done = expected;
-                }
-            }
-            assignment = estimated;
             if self.params.full_stereo {
-                assignment = self.cheapest_pairing();
-                let mut again = false;
-                for (plane, done) in thorough.iter().enumerate() {
-                    if in_pairing(assignment, plane) && !done {
-                        let extra = u32::from(plane == 3);
-                        self.choose(plane, self.bits + extra, true);
-                        again = true;
+                // Every pairing is compared by what its channels cost
+                // coded: all four with one fit, on an equal footing.
+                // (Coding all four thoroughly instead finds a pairing a
+                // little cheaper still on some music, a tenth of a
+                // percent at most on the recordings tried, for half
+                // again the time.)
+                for plane in 0..4 {
+                    let extra = u32::from(plane == 3);
+                    self.choose(plane, self.bits + extra, false);
+                }
+                let mut best = (u64::MAX, assignment);
+                for pairing in self.pairing_costs() {
+                    if pairing.0 < best.0 {
+                        best = pairing;
                     }
                 }
-                if again {
-                    assignment = self.cheapest_pairing();
+                assignment = best.1;
+            } else {
+                assignment = self.estimate_assignment();
+            }
+            // The channels that will be written are coded thoroughly.
+            for plane in 0..4 {
+                if in_pairing(assignment, plane) {
+                    let extra = u32::from(plane == 3);
+                    self.choose(plane, self.bits + extra, true);
                 }
             }
         } else {
@@ -788,22 +784,16 @@ impl FrameEncoder {
         output.extend_from_slice(&self.writer.bytes);
     }
 
-    /// The pairing whose two chosen subframes are fewest bits.
-    fn cheapest_pairing(&self) -> u32 {
+    /// What each stereo pairing's two chosen subframes cost, and the
+    /// pairing's code in a frame header.
+    fn pairing_costs(&self) -> [(u64, u32); 4] {
         let cost = |plane: usize| self.planes[plane].choice.bits;
-        let pairings = [
+        [
             (cost(0) + cost(1), 1),
             (cost(0) + cost(3), 8),
             (cost(3) + cost(1), 9),
             (cost(2) + cost(3), 10),
-        ];
-        let mut best = pairings[0];
-        for pairing in &pairings[1..] {
-            if pairing.0 < best.0 {
-                best = *pairing;
-            }
-        }
-        best.1
+        ]
     }
 
     /// Picks a stereo pairing from the second-order fixed predictor's

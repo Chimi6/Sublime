@@ -78,9 +78,13 @@ One table says what each effort tries (`Params::new` in `encode.rs`):
   of the finest partitions, merged upward), then the order chosen is
   counted exactly and each parameter moved to a neighbour where that is
   fewer bits.
-- Stereo: at max, left, right, mid and side are all coded and the
-  cheapest pairing kept; otherwise the pairing is picked from each
-  channel's second-order residual and only its two channels are coded.
+- Stereo: a pairing (left and right, left and side, side and right, or
+  mid and side) is picked from each channel's second-order
+  residual, in fast and balanced, and its two channels are coded. Max
+  codes all four channels with one fit each, compares the four pairings
+  by their coded size, and codes the two channels of the cheapest
+  thoroughly: every pairing is compared on an equal footing, and the
+  nine fits are spent only on the two channels that are written.
 - Constant blocks and wasted bits are found first.
 - Frames are encoded on every core by a pool of threads and written in
   order, with at most three blocks in flight a thread; the MD5 is taken
