@@ -153,6 +153,36 @@ check(viaOption.status === "failed" && viaOption.message.includes("addFont"), `t
 sublime.clearFonts();
 check(sublime.fonts().length === 0 && textOf(sublime.convert(mixed, "markdown", "pdf").bytes) === "Héllo ?????? ???", "clearFonts drops them");
 
+// Resizing: the same option names as the command line's flags.
+const width = formats.find(f => f.id === "png").write_options.find(option => option.name === "width");
+check(width && width.type === "integer" && width.min === 1 && width.max > 1000, `png width option: ${JSON.stringify(width)}`);
+const fit = formats.find(f => f.id === "jpeg").write_options.find(option => option.name === "fit");
+check(fit && fit.type === "choice" && fit.values.join(",") === "contain,cover,fill,inside" && fit.default === "contain", `jpeg fit option: ${JSON.stringify(fit)}`);
+const scale = formats.find(f => f.id === "webp").write_options.find(option => option.name === "scale");
+check(scale && scale.type === "number" && scale.min === 0, `webp scale option: ${JSON.stringify(scale)}`);
+check(optionNames("ico", "write_options").split(",").includes("sizes") && !optionNames("png", "write_options").split(",").includes("sizes"), "only ico takes sizes");
+const source = new Uint8Array(readFileSync("tests/fixtures/png/basn2c08.png"));
+const thumb = sublime.convert(source, "png", "jpeg", { width: 64 });
+const jpegSize = bytes => {
+  for (let at = 2; at + 9 < bytes.length;) {
+    if (bytes[at + 1] >= 0xc0 && bytes[at + 1] <= 0xc2) return [bytes[at + 7] << 8 | bytes[at + 8], bytes[at + 5] << 8 | bytes[at + 6]];
+    at += 2 + (bytes[at + 2] << 8 | bytes[at + 3]);
+  }
+  return null;
+};
+check(thumb.status === "converted-with-loss" && String(jpegSize(thumb.bytes)) === "64,64", `png -> jpeg at width 64: ${thumb.status} ${jpegSize(thumb.bytes)} ${thumb.message}`);
+check(thumb.losses.some(loss => String(loss.description ?? loss).includes("resized from 32x32 to 64x64")), `the resize is reported: ${JSON.stringify(thumb.losses)}`);
+const own = sublime.convert(source, "png", "png", { width: 16, height: 8, fit: "cover" });
+check(own.status === "converted-with-loss" && own.bytes[19] === 16 && own.bytes[23] === 8, `png -> png covering 16x8: ${own.status} ${own.message}`);
+const icon = sublime.convert(source, "png", "ico", { sizes: [16, 24] });
+check(icon.status.startsWith("converted") && icon.bytes[4] === 2 && icon.bytes[6] === 16 && icon.bytes[22] === 24, `png -> ico of sizes 16 and 24: ${icon.status} ${icon.message}`);
+const clash = sublime.convert(source, "png", "jpeg", { width: 64, scale: 0.5 });
+check(clash.status === "failed" && clash.message.includes("scale"), `width and scale together are refused: ${clash.message}`);
+const zero = sublime.convert(source, "png", "jpeg", { width: 0 });
+check(zero.status === "failed", `a width of 0 is refused: ${zero.message}`);
+const notImage = sublime.convert(new TextEncoder().encode("a,b\n1,2\n"), "csv", "json", { width: 10 });
+check(notImage.warnings.some(warning => warning.includes("width has no effect")), `width on csv -> json is warned of: ${JSON.stringify(notImage.warnings)}`);
+
 console.log(`sublime.wasm: ${readFileSync(wasmPath).length} bytes; pages -> docx on text-styles.pages in ${elapsed.toFixed(1)} ms`);
 // Pixels in hand (a canvas's ImageData: a Uint8ClampedArray of RGBA) go
 // straight to an image writer, with no file format between.
@@ -212,8 +242,15 @@ check(sameBytes(sublime.convert(pamFile, "pam", "jpeg", { quality: 90 }).bytes, 
 const short = sublime.encodeRGBA(side, side + 1, rgbaPixels, "png");
 check(short.status === "failed" && short.message.includes("width times height") && short.bytes.length === 0, `encodeRGBA with too few pixels: ${short.status} ${short.message}`);
 check(sublime.encodeRGBA(side, side, rgbaPixels, "nope").status === "unknown-format", "encodeRGBA to an unknown format");
-const notImage = sublime.encodeRGBA(side, side, rgbaPixels, "csv");
-check(notImage.status === "no-path" && notImage.message.includes("as csv"), `encodeRGBA to a format that is no image: ${notImage.status} ${notImage.message}`);
+const notAnImage = sublime.encodeRGBA(side, side, rgbaPixels, "csv");
+check(notAnImage.status === "no-path" && notAnImage.message.includes("as csv"), `encodeRGBA to a format that is no image: ${notAnImage.status} ${notAnImage.message}`);
+// The resize options apply to pixels in hand as they do to a file.
+const smaller = sublime.encodeRGBA(side, side, rgbaPixels, "png", { width: 24 });
+const smallerWidth = new DataView(smaller.bytes.buffer, smaller.bytes.byteOffset).getUint32(16);
+const smallerHeight = new DataView(smaller.bytes.buffer, smaller.bytes.byteOffset).getUint32(20);
+check(smaller.status === "converted-with-loss" && smallerWidth === 24 && smallerHeight === 24, `encodeRGBA at width 24: ${smaller.status} ${smallerWidth}x${smallerHeight} ${smaller.message}`);
+check(smaller.losses.some(loss => String(loss.description ?? loss).includes("resized from 48x48 to 24x24")), `encodeRGBA reports the resize: ${JSON.stringify(smaller.losses)}`);
+check(sublime.encodeRGBA(side, side, rgbaPixels, "png", { width: 24, scale: 0.5 }).status === "failed", "encodeRGBA refuses width and scale together");
 const idle = sublime.encodeRGBA(side, side, rgbaPixels, "png", { quality: 50 });
 check(idle.status === "converted" && idle.warnings.join() === "quality has no effect on pixels -> png", `encodeRGBA warns of an option the writer ignores: ${JSON.stringify(idle.warnings)}`);
 check(sublime.encodeRGBA(side, side, rgbaPixels, "png", { effort: "turbo" }).status === "failed", "encodeRGBA refuses a bad option value");

@@ -135,8 +135,7 @@ pub fn run(args: &ConvertArgs, renderer: &mut dyn Sink) -> Result<ExitCode, CliE
                 input.display()
             )));
         }
-        let converters = registry::converters_for(from, to, plan_options.via);
-        let plan = planner::plan(converters, from, to, &plan_options)?;
+        let plan = registry::plan(from, to, &plan_options, args.resize.is_set())?;
         jobs.push(Job {
             input,
             output,

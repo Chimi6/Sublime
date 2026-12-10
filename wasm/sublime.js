@@ -74,7 +74,10 @@ export class Sublime {
   /**
    * Converts `input` (Uint8Array) from one format id to another. `options`
    * takes the command line's flags without their dashes:
-   * `{ quality: 60, effort: "fast", sheet: "Data", page: 2, delimiter: ";" }`.
+   * `{ quality: 60, effort: "fast", sheet: "Data", page: 2, delimiter: ";" }`,
+   * and for images `{ width: 640, height: 480, fit: "cover" }`,
+   * `{ scale: 0.5 }`, or for an icon `{ sizes: [16, 32, 48] }`; with any of
+   * these an image converts to its own format too ("png" to "png").
    * One the conversion does not use comes back in `warnings`, with what
    * the converters warned of in this file. `losses` is what this file
    * actually lost (`message` has it too, after what the path may lose).
@@ -322,7 +325,8 @@ export class Sublime {
   /**
    * Every format: `[{id, name, extensions, category, read_options,
    * write_options}]`. Each option is `{ name, flag, type, description }`
-   * with `min`/`max` (type "integer"), `values` (type "choice"), and
+   * with `min`/`max` (type "integer"), `min` it must be above (type
+   * "number"), `values` (type "choice"), and
    * `default` where there is one; `name` is the key `convert` takes.
    */
   formats() {

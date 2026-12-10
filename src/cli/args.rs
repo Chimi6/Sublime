@@ -8,6 +8,7 @@ sublime: universal efficient file conversion
 
 USAGE
   sublime convert <input> [output] [--to <format>] [--from <format>] [--strict] [--via <format>] [--sheet <name|number>] [--page <n>] [--font <file.ttf>] [--quality <1-100>] [--effort <level>] [--delimiter <char>]
+                  [--width <px>] [--height <px>] [--fit <mode>] [--scale <factor>] [--sizes <list>]
   sublime convert <inputs...> [out-dir/] --to <format> [--out-dir <dir>] [-r] [--jobs <n>] [--dry-run]
   sublime convert <images...> <output.pdf>
   sublime check <from> <to> [--strict]
@@ -36,6 +37,15 @@ FLAGS
   --effort <level>    fast, balanced (the default), or max: how much work a writer spends on smaller output at the same fidelity.
                       A flag the conversion does not use is warned about, and refused under --strict;
                       'sublime formats' lists the options each format honours, 'sublime check' a path's.
+  --width <px>        Images: resize to this width; alone, the height keeps the aspect ratio.
+  --height <px>       Images: resize to this height; alone, the width keeps the aspect ratio.
+  --fit <mode>        Images, with --width and --height: contain (the default; inside the box,
+                      aspect kept), cover (fills the box, centre cropped), fill (stretched to it),
+                      or inside (as contain, never enlarged).
+  --scale <factor>    Images: resize by a factor (0.5 halves each side); not with --width or --height.
+  --sizes <list>      ICO: the icon sizes to write (16,32,48); the standard sizes that fit when absent.
+                      A resized image is reported as a loss. With any of these an image converts
+                      to its own format too (photo.jpg to thumb.jpg).
   --delimiter <char>  CSV: the delimiter read and written (; | or tab). Read CSV finds its own (a semicolon export reads as one) when absent; written CSV uses commas.
   --out-dir <dir>     Batch: write outputs into this directory (created if needed), keeping each input's name with the new extension. A trailing positional ending in / does the same. Without it, outputs go beside their inputs.
   -r, --recursive     Batch: descend into directories given as inputs, mirroring their structure under --out-dir.
@@ -113,6 +123,9 @@ pub struct ConvertArgs {
     pub page: Option<u32>,
     /// A font file to set written PDFs' body text in.
     pub font: Option<String>,
+    /// The size images are resized to, and an icon's sizes.
+    /// Boxed: most conversions give none, and the arguments stay small.
+    pub resize: Box<crate::image::size::ResizeOptions>,
     pub via: Option<String>,
     /// The inputs are images merged into `output`, a page each (the last
     /// of three or more positionals names a PDF).
@@ -163,9 +176,14 @@ pub enum ArgsError {
     UnknownCommand(String),
     UnknownFlag(String),
     MissingValue(String),
-    InvalidValue { flag: String, value: String },
+    InvalidValue {
+        flag: String,
+        value: String,
+    },
     MissingPositional(&'static str),
     TooManyPositionals(String),
+    /// Flags that cannot be given together.
+    Conflict(&'static str),
 }
 
 impl fmt::Display for ArgsError {
@@ -185,6 +203,10 @@ impl fmt::Display for ArgsError {
                     "--effort" => "fast, balanced, or max",
                     "--jobs" => "a number from 1",
                     "--delimiter" => "one character (such as ; or |) or tab",
+                    "--width" | "--height" => "a whole number of pixels from 1 to 1048576",
+                    "--fit" => "contain, cover, fill, or inside",
+                    "--scale" => "a number above 0, such as 0.5",
+                    "--sizes" => "sizes from 1 to 256 between commas, such as 16,32,48",
                     _ => "another value",
                 };
                 write!(
@@ -198,6 +220,7 @@ impl fmt::Display for ArgsError {
             ArgsError::TooManyPositionals(extra) => {
                 write!(formatter, "unexpected argument '{extra}'")
             }
+            ArgsError::Conflict(message) => formatter.write_str(message),
         }
     }
 }
@@ -310,6 +333,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
     let mut delimiter: Option<u8> = None;
     let mut page: Option<u32> = None;
     let mut font: Option<String> = None;
+    let mut resize = crate::image::size::ResizeOptions::default();
     let mut out_dir: Option<String> = None;
     let mut jobs: Option<usize> = None;
     let mut recursive = false;
@@ -374,6 +398,14 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
                     }
                 });
             }
+            "--width" | "--height" | "--fit" | "--scale" | "--sizes" => {
+                let flag = arg;
+                let value = take_value(&mut iterator, &flag)?;
+                let parsed = parse_resize(&flag, &value, &mut resize);
+                if parsed.is_none() {
+                    return Err(ArgsError::InvalidValue { flag, value });
+                }
+            }
             "--out-dir" => out_dir = Some(take_value(&mut iterator, "--out-dir")?),
             "--jobs" => {
                 let value = take_value(&mut iterator, "--jobs")?;
@@ -394,6 +426,9 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
             other if is_flag(other) => return Err(ArgsError::UnknownFlag(other.to_string())),
             _ => positionals.push(arg),
         }
+    }
+    if let Some(conflict) = resize.conflict() {
+        return Err(ArgsError::Conflict(conflict));
     }
     if positionals.is_empty() {
         return Err(ArgsError::MissingPositional("input"));
@@ -442,7 +477,27 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
         delimiter,
         page,
         font,
+        resize: Box::new(resize),
     })
+}
+
+/// Sets the resize option `flag` from `value`; `None` when the value is
+/// not one the flag takes. Out of line: it runs once a flag.
+#[inline(never)]
+fn parse_resize(
+    flag: &str,
+    value: &str,
+    resize: &mut crate::image::size::ResizeOptions,
+) -> Option<()> {
+    use crate::image::size;
+    match flag {
+        "--width" => resize.width = Some(size::parse_side(value)?),
+        "--height" => resize.height = Some(size::parse_side(value)?),
+        "--fit" => resize.fit = Some(size::Fit::parse(value)?),
+        "--scale" => resize.scale = Some(size::parse_scale(value)?),
+        _ => resize.sizes = Some(size::parse_sizes(value)?),
+    }
+    Some(())
 }
 
 fn parse_check(rest: Vec<String>) -> Result<CheckArgs, ArgsError> {

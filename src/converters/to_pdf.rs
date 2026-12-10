@@ -104,6 +104,13 @@ pub static RTF_TO_PDF: ToPdf = ToPdf {
 };
 
 impl Converter for ToPdf {
+    /// A document's pages are set, not resized: no `--width` and the rest.
+    fn options(&self, from: &'static Format, to: &'static Format) -> Vec<crate::format::Setting> {
+        let mut options = from.read_options.to_vec();
+        options.extend(to.write_options.iter().filter(|option| !option.resizes()));
+        options
+    }
+
     fn convert(
         &self,
         mut input: Input<'_>,

@@ -13,6 +13,7 @@ use crate::event::Context;
 use crate::format::Format;
 use crate::format::formats;
 use crate::image::checked::Checked;
+use crate::image::resample::Resized;
 use crate::image::{ColorType, Image};
 use crate::io::bmp::{BmpError, BmpRows, BmpRowsError, read_bmp_rows, read_bmp_rows_seekable};
 use crate::io::heif::{HeifNotes, HeifRowsError, read_heif_rows, read_heif_rows_from};
@@ -68,12 +69,14 @@ impl Converter for ImagePair {
         output: &mut dyn Write,
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
+        // A resized JPEG is decoded and coded again: it cannot be copied.
+        let resizes = context.options.resize.resizes();
         // Every pair streams: the reader hands rows to the writer and no
         // image is held beyond what a format itself needs (a bottom-up
         // BMP's pixel data, a WebP's bitstream, an interlaced PNG).
-        match (self.read, self.write) {
+        match (self.read, self.write, resizes) {
             // A PDF page whose image is a plain JPEG gives its bytes.
-            (ImageFormat::Pdf, ImageFormat::Jpeg) => {
+            (ImageFormat::Pdf, ImageFormat::Jpeg, _) => {
                 let mut pdf = Vec::new();
                 input.read_to_end(&mut pdf)?;
                 let embedded = page_jpeg(&pdf, context.options.page).map_err(|failure| {
@@ -82,7 +85,7 @@ impl Converter for ImagePair {
                         message: failure.0,
                     }
                 })?;
-                if let Some(jpeg) = embedded {
+                if let Some(jpeg) = embedded.filter(|_| !resizes) {
                     output.write_all(&jpeg)?;
                     return Ok(());
                 }
@@ -90,11 +93,11 @@ impl Converter for ImagePair {
                 let mut again = Input::Stream(&mut bytes);
                 let (read, name) = (self.read, self.name);
                 write_rows(self.write, output, context, &mut |sink, context| {
-                    read_rows(read, &mut again, sink, name, context)
+                    read_resized(read, &mut again, sink, name, context)
                 })
             }
-            // A JPEG goes onto a PDF page as it is.
-            (ImageFormat::Jpeg, ImageFormat::Pdf) => {
+            // A JPEG goes onto a PDF page as it is, unless it is resized.
+            (ImageFormat::Jpeg, ImageFormat::Pdf, false) => {
                 let effort = context.options.effort.unwrap_or_default();
                 let mut document = PdfDocument::new(output)?.with_effort(effort);
                 let mut jpeg = Vec::new();
@@ -111,7 +114,7 @@ impl Converter for ImagePair {
             _ => {
                 let (read, name) = (self.read, self.name);
                 write_rows(self.write, output, context, &mut |sink, context| {
-                    read_rows(read, &mut input, sink, name, context)
+                    read_resized(read, &mut input, sink, name, context)
                 })
             }
         }
@@ -161,7 +164,9 @@ fn write_rows(
             feed(&mut rows, context)
         }
         ImageFormat::Ico => {
-            let mut rows = IcoRows::new(output).with_effort(effort);
+            let mut rows = IcoRows::new(output)
+                .with_effort(effort)
+                .with_sizes(context.options.resize.sizes.clone());
             feed(&mut rows, context)
         }
         ImageFormat::Tiff => {
@@ -234,7 +239,33 @@ pub fn encode_pixels(
         ColorType::GrayAlpha => is_opaque::<2>(pixels),
         ColorType::Gray | ColorType::Rgb => false,
     };
-    write_rows(write, output, context, &mut |sink, _| {
+    write_rows(write, output, context, &mut |sink, context| {
+        // Resized on the way, as a file's pixels are, when the options ask.
+        let options = context.options;
+        if !options.resize.resizes() {
+            return feed_pixels(sink, pixels, width, height, color, opaque);
+        }
+        let mut resized = Resized::new(sink, &options.resize);
+        feed_pixels(&mut resized, pixels, width, height, color, opaque)?;
+        if let Some(note) = resized.note() {
+            context.loss("pixels", Location::default(), note.to_string());
+        }
+        Ok(())
+    })
+}
+
+/// Hands the rows of pixels in hand to `sink`, without their alpha when
+/// it is 255 throughout.
+fn feed_pixels(
+    sink: &mut dyn RowSink,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    color: ColorType,
+    opaque: bool,
+) -> Result<(), ConvertError> {
+    let stride = width as usize * color.channels();
+    {
         if !opaque {
             sink.start(width, height, color)?;
             for row in pixels.chunks_exact(stride) {
@@ -258,7 +289,7 @@ pub fn encode_pixels(
             sink.row(&without)?;
         }
         Ok(())
-    })
+    }
 }
 
 /// Whether every pixel's alpha (the last of its `N` channels) is 255.
@@ -319,6 +350,27 @@ pub fn read_image(
     context: &mut Context<'_>,
 ) -> Result<(), ConvertError> {
     read_rows(format, input, sink, name, context)
+}
+
+/// Reads `format` into `sink` as `read_rows` does, resized on the way
+/// when the options ask for it, and reports the resize as a loss.
+fn read_resized(
+    format: ImageFormat,
+    input: &mut Input<'_>,
+    sink: &mut dyn RowSink,
+    name: &'static str,
+    context: &mut Context<'_>,
+) -> Result<(), ConvertError> {
+    let options = context.options;
+    if !options.resize.resizes() {
+        return read_rows(format, input, sink, name, context);
+    }
+    let mut resized = Resized::new(sink, &options.resize);
+    read_rows(format, input, &mut resized, name, context)?;
+    if let Some(note) = resized.note() {
+        context.loss(name, Location::default(), note.to_string());
+    }
+    Ok(())
 }
 
 /// Reads `format` from the input into `sink`, reporting what the reader
@@ -705,7 +757,7 @@ static CODECS: [Codec; 15] = [
             "the largest image is read and the icon's other sizes are dropped",
         )),
         write: Some(Fidelity::Conditional(
-            "the image is the icon's largest size (scaled down to 256 pixels if larger), with the standard smaller sizes added, scaled by area averaging",
+            "the image is the icon's largest size (scaled down to 256 pixels if larger), with the standard smaller sizes added (or the sizes --sizes names), scaled by area averaging",
         )),
     },
     Codec {
@@ -793,6 +845,38 @@ pub fn pairs() -> &'static [ImagePair] {
         }
         pairs
     })
+}
+
+/// The pair that reads and writes `format` itself, for an image resized
+/// into its own format (`photo.jpg` to `thumb.jpg`); `None` for a format
+/// with no reader or no writer, and for PDF, whose pages are not images.
+/// These are not in the registry: with nothing resized there is nothing
+/// to convert.
+pub fn same_format(format: &'static Format) -> Option<&'static Entry> {
+    static SAME: OnceLock<Vec<Entry>> = OnceLock::new();
+    let entries = SAME.get_or_init(|| {
+        let mut entries = Vec::new();
+        for codec in &CODECS {
+            let (Some(read), Some(write)) = (&codec.read, &codec.write) else {
+                continue;
+            };
+            if codec.kind == ImageFormat::Pdf {
+                continue;
+            }
+            let id = codec.format.id;
+            let pair: &'static ImagePair = Box::leak(Box::new(ImagePair {
+                name: Box::leak(format!("{id}-to-{id}").into_boxed_str()),
+                from: codec.format,
+                to: codec.format,
+                read: codec.kind,
+                write: codec.kind,
+                fidelity: combine(read, write),
+            }));
+            entries.push(pair.entry());
+        }
+        entries
+    });
+    entries.iter().find(|entry| entry.from.id == format.id)
 }
 
 /// Every codec's format with what its reader and its writer lose
