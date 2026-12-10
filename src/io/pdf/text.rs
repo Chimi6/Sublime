@@ -45,6 +45,8 @@ pub struct TextNotes {
     pub pages: usize,
     /// Pages whose content drew no text (scans, drawings).
     pub pages_without_text: usize,
+    /// Pages with no content at all: nothing was there to read.
+    pub blank_pages: usize,
     /// Glyphs set along a slant or vertically, read in drawing order.
     pub rotated_glyphs: usize,
 }
@@ -296,6 +298,9 @@ pub fn for_each_page(
     for index in chosen {
         let page = &pages[index];
         let content = page_content(&document, &page.dictionary);
+        if content.iter().all(u8::is_ascii_whitespace) {
+            notes.blank_pages += 1;
+        }
         let text = Interpreter::new(&document, &mut fonts).run(&content, page.resources.as_ref());
         notes.rotated_glyphs += text.glyphs.iter().filter(|glyph| !glyph.upright).count();
         let page_blocks = blocks(&text);

@@ -3,12 +3,12 @@
 # a clean refusal) or "ok" (exit 0 or 2). Never a signal or a hang.
 # Read by tests/hostile.rs (the binary) and wasm/hostile.mjs (the module).
 1a-c1-startxref_past.pdf txt ok
-1a-c1-entry_past.pdf txt ok
+1a-c1-entry_past.pdf txt error
 1a-c2-length_selfref.pdf txt ok
 1a-c2-length_mutual.pdf txt ok
 1a-c2-fuzz_stackoverflow_png.pdf png ok
-1a-c3-objstm_self.pdf txt ok
-1a-c4-objstm_hugeN.pdf txt ok
+1a-c3-objstm_self.pdf txt error
+1a-c4-objstm_hugeN.pdf txt error
 1a-c5-xref_W_neg.pdf txt ok
 1a-c5-xref_W_huge.pdf txt ok
 1a-c6-f_pred_wrap0.pdf txt ok

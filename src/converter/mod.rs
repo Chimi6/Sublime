@@ -302,6 +302,11 @@ pub struct ConvertOptions {
     /// text in (PDF); the standard fonts, with the machine's fonts for
     /// other scripts, when absent.
     pub font: Option<std::sync::Arc<Vec<u8>>>,
+    /// Fonts the caller supplies for the characters the standard fonts
+    /// lack (PDF), searched in this order before the machine's own: how a
+    /// host with no installed fonts (the WebAssembly module) sets other
+    /// scripts. Each is parsed once and shared, not copied.
+    pub fonts: Vec<std::sync::Arc<crate::io::font::Font>>,
     /// The delimiter of comma-separated text (CSV) read and written: a
     /// semicolon or pipe; read input's own (from its first records) and a
     /// comma when absent.
@@ -329,7 +334,8 @@ pub fn no_part_started() -> io::Error {
 }
 
 /// One edge in the format graph as the planner reads it: plain data, so
-/// planning a conversion runs none of the converters' code. Each converter
+/// planning a conversion runs none of the conversion (of the converter it
+/// asks only its constants, `Converter::drops_tables`). Each converter
 /// builds its own at compile time (`entry`), and `src/registry.rs` lists
 /// them.
 #[derive(Clone, Copy)]
@@ -374,6 +380,16 @@ pub trait Converter: Sync {
     /// stays the two converters'; only how it is walked differs.
     fn joined_with(&self, _next: &'static Entry) -> Option<&'static dyn Converter> {
         None
+    }
+
+    /// Whether the document this converter writes never holds a table,
+    /// whatever the input holds: its reader does not find them (PDF's).
+    /// The planner reads this as it reads an entry, and never follows such
+    /// a converter, however many document formats later, with one that
+    /// carries only a document's tables into a data format: there would be
+    /// nothing for it to carry. A constant; it runs none of the conversion.
+    fn drops_tables(&self) -> bool {
+        false
     }
 
     /// Whether `convert_parts` writes each part of a many-part input (every

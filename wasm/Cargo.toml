@@ -14,6 +14,11 @@ crate-type = ["cdylib"]
 [dependencies]
 sublime = { path = ".." }
 
+# Its own workspace root: the parent manifest excludes this crate, and without
+# this table cargo goes on looking upward, so a checkout nested inside another
+# (a git worktree under the main checkout) would be claimed by that one.
+[workspace]
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
