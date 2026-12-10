@@ -273,11 +273,11 @@ and fast like them (`-fast` is the fast build, with the same fallback):
 
 | Bundle | Formats | Small: bytes, gzip, brotli | Fast: bytes, gzip, brotli |
 |---|---|---|---|
-| `sublime.wasm` | every one | 3,113,983, 1,328,778, 1,052,247 | 5,000,153, 1,839,469, 1,390,279 |
-| `sublime-images.wasm` | PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 444,275, 191,149, 161,379 | 650,125, 248,762, 202,416 |
-| `sublime-images-heic.wasm` | the same and HEIC | 753,006, 316,028, 260,853 | 1,197,300, 438,336, 344,972 |
-| `sublime-data.wasm` | CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, Excel, OpenDocument spreadsheet | 551,458, 242,089, 201,796 | 855,641, 330,127, 258,392 |
-| `sublime-documents.wasm` | Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,584,409, 1,120,661, 894,172 | 4,041,488, 1,514,410, 1,153,856 |
+| `sublime.wasm` | every one | 3,138,197, 1,338,559, 1,059,826 | 5,033,398, 1,853,107, 1,399,250 |
+| `sublime-images.wasm` | PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 512,948, 227,395, 192,859 | 707,947, 280,346, 229,023 |
+| `sublime-images-heic.wasm` | the same and HEIC | 821,242, 352,168, 291,438 | 1,254,862, 469,690, 371,600 |
+| `sublime-data.wasm` | CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, Excel, OpenDocument spreadsheet | 557,015, 244,328, 203,625 | 863,480, 334,177, 260,928 |
+| `sublime-documents.wasm` | Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,608,968, 1,130,272, 902,247 | 4,073,953, 1,527,956, 1,163,844 |
 
 A bundle converts between its own formats exactly as the full module
 does, byte for byte, and loads the same way:
@@ -301,10 +301,10 @@ reported, as an unreadable picture is.
 
 Why these four: the document formats are most of the module (Pages, PDF,
 Word, OpenDocument, RTF and their shared model), so `sublime-documents.wasm`
-is still five sixths of the full one, while images and data come to a
-sixth or a seventh of it. HEIC is a bundle of its own because its decoder
-and encoder (HEVC) are as large as all the other image formats together.
-Other sets are a build away (the families are Cargo features, listed in
+is still five sixths of the full one, while images and data come to
+about a sixth of it. HEIC is a bundle of its own because its decoder
+and encoder (HEVC) are nearly as large as all the other image formats
+together. Other sets are a build away (the families are Cargo features, listed in
 `DOCS/CONTRIBUTING.md`):
 
 ```
@@ -313,8 +313,8 @@ CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$(pwd)/=" cargo build --release \
 ```
 
 which is images with PDF (an image into a PDF page, a scan's image out):
-444,275, 191,160, 161,560 | 650,123, 248,757, 202,199_PDF. `scripts/check-bundles.sh` builds the four, tests each
-with `wasm/bundle.mjs` (what it lists and refuses, a sample conversion of
+656,415 bytes, 237,960 with brotli. `scripts/check-bundles.sh` builds the
+four, tests each with `wasm/bundle.mjs` (what it lists and refuses, a sample conversion of
 each family, the hostile inputs it reads, the small and fast builds
 agreeing), and holds each to `wasm/size-budget-<bundle>` and
 `wasm/size-budget-<bundle>-fast`; `scripts/check-wasm.sh` runs it.

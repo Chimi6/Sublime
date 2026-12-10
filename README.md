@@ -41,8 +41,8 @@ Numbers), `images` (PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO, TIFF),
 `heic`, and `game` (N64 ROMs). A conversion is in the build when both its
 formats' families are; `sublime formats` lists what the build converts
 and names what it leaves out, and a format left out is refused as "not in
-this build". On Linux the full binary is 5.7 MB; `images,data` is 1.5 MB,
-`images` 1.2 MB, `data,spreadsheets` 1.4 MB, and `documents,pdf,iwork`
+this build". On Linux the full binary is 5.8 MB; `images,data` is 1.6 MB,
+`images` 1.3 MB, `data,spreadsheets` 1.4 MB, and `documents,pdf,iwork`
 4.6 MB. `DOCS/CONTRIBUTING.md` lists every format's family.
 
 ## Binary or browser
@@ -65,7 +65,7 @@ publishes `sublime-<version>-wasm.zip` with `sublime.wasm`, a small
 the same zip is the same converter built for speed (about twice as fast
 on images, 60% larger, for browsers from 2021 on and Safari 16.4). Four
 bundles beside them carry some formats only, for a page that needs no
-more: `sublime-images.wasm` (161 KB with brotli, against 1.05 MB for the
+more: `sublime-images.wasm` (193 KB with brotli, against 1.06 MB for the
 whole), `sublime-images-heic.wasm`, `sublime-data.wasm` and
 `sublime-documents.wasm`. See `wasm/README.md`.
 
