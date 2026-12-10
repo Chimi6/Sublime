@@ -7,8 +7,8 @@
 
 use super::bits::BitWriter;
 use super::crc::{crc8, crc16};
-use super::lpc::{self, MAX_ORDER, Predictors, Quantized, Window};
-use super::rice::{RicePlan, RiceSearch, fold};
+use super::lpc::{self, Covariance, MAX_ORDER, Predictors, Quantized, Window};
+use super::rice::{RicePlan, RiceSearch, fold, rough_bits};
 use crate::format::Effort;
 
 /// What an encoder tries.
@@ -22,8 +22,13 @@ pub struct Params {
     /// The windows a predictor is fitted under: each costs one more
     /// analysis of the block.
     pub windows: Vec<Window>,
-    /// How many of a window's orders are coded to be compared: the one
-    /// expected best, then its neighbours.
+    /// Further fits made from the windows' at no cost: the
+    /// autocorrelation under the first window of a pair less that under
+    /// the second, which is nearly that of the block with the second
+    /// window's part cut out.
+    pub differences: Vec<(usize, usize)>,
+    /// How many predictors are run and coded to be compared, of those
+    /// the fits offer: the ones expected cheapest.
     pub orders_tried: usize,
     /// The finest Rice partitioning tried.
     pub max_partition_order: u32,
@@ -52,31 +57,22 @@ impl Params {
                 taper: 0.5,
             },
         ];
+        let third = 1.0 / 3.0;
         let thirds = [
             Window::Partial {
                 start: 0.0,
-                end: 1.0 / 3.0,
+                end: third,
                 taper: 0.5,
-            },
-            Window::Punchout {
-                start: 0.0,
-                end: 1.0 / 3.0,
-                taper: 0.1,
-            },
-            Window::Punchout {
-                start: 1.0 / 3.0,
-                end: 2.0 / 3.0,
-                taper: 0.1,
             },
             Window::Partial {
-                start: 2.0 / 3.0,
-                end: 1.0,
+                start: third,
+                end: 2.0 * third,
                 taper: 0.5,
             },
-            Window::Punchout {
-                start: 2.0 / 3.0,
+            Window::Partial {
+                start: 2.0 * third,
                 end: 1.0,
-                taper: 0.1,
+                taper: 0.5,
             },
         ];
         match effort {
@@ -84,27 +80,40 @@ impl Params {
                 block_size: if high_rate { 4608 } else { 2304 },
                 max_order: 0,
                 windows: Vec::new(),
+                differences: Vec::new(),
                 orders_tried: 1,
                 max_partition_order: 4,
                 full_stereo: false,
             },
             Effort::Balanced => Params {
                 block_size: if high_rate { 8192 } else { 4096 },
-                max_order: if high_rate { 16 } else { 12 },
+                max_order: 12,
                 windows: vec![tukey],
+                differences: Vec::new(),
                 orders_tried: 1,
                 max_partition_order: 6,
                 full_stereo: false,
             },
             Effort::Max => {
+                // The whole block, each half, each third, and the block
+                // with each third cut out: nine fits, of which the two
+                // expected cheapest are run.
                 let mut windows = vec![tukey];
                 windows.extend(halves);
                 windows.extend(thirds);
+                for part in 0..3 {
+                    windows.push(Window::Punchout {
+                        start: f64::from(part) * third,
+                        end: f64::from(part + 1) * third,
+                        taper: 0.1,
+                    });
+                }
                 Params {
                     block_size: if high_rate { 8192 } else { 4096 },
-                    max_order: if high_rate { 32 } else { 12 },
+                    max_order: 12,
                     windows,
-                    orders_tried: 3,
+                    differences: Vec::new(),
+                    orders_tried: 2,
                     max_partition_order: 8,
                     full_stereo: true,
                 }
@@ -168,6 +177,13 @@ pub struct FrameEncoder {
     planes: Vec<Plane>,
     weights: Vec<Weights>,
     windowed: Vec<f64>,
+    /// Each window's autocorrelation of the plane being chosen for.
+    lags: Vec<[f64; MAX_ORDER + 1]>,
+    /// The cheapest rough cost of a candidate for that plane.
+    screen: u64,
+    /// Each fit's best order and its expected cost, cheapest first.
+    ranked: Vec<(f64, usize, usize)>,
+    covariance: Covariance,
     predictors: Predictors,
     residual: Vec<i32>,
     trial_folded: Vec<u32>,
@@ -267,6 +283,10 @@ impl FrameEncoder {
             planes,
             weights: Vec::new(),
             windowed: Vec::new(),
+            lags: Vec::new(),
+            screen: u64::MAX,
+            ranked: Vec::new(),
+            covariance: Covariance::new(),
             predictors: Predictors::new(),
             residual: Vec::new(),
             trial_folded: Vec::new(),
@@ -300,10 +320,23 @@ impl FrameEncoder {
     }
 
     /// Codes `self.residual[order..]` and keeps the result as `plane`'s
-    /// choice when it is the cheapest so far.
-    fn consider(&mut self, plane: usize, kind: Kind, order: usize, header_bits: u64) {
+    /// choice when it is the cheapest so far; true when it was kept. A
+    /// candidate whose residual is, by its sum alone, clearly larger than
+    /// the best seen for the plane is dropped before the search for its
+    /// partitions, which is most of a candidate's cost.
+    fn consider(&mut self, plane: usize, kind: Kind, order: usize, header_bits: u64) -> bool {
         let block_size = self.planes[plane].samples.len();
         fold(&self.residual[order..block_size], &mut self.trial_folded);
+        let sum: u64 = self
+            .trial_folded
+            .iter()
+            .map(|value| u64::from(*value))
+            .sum();
+        let rough = header_bits + rough_bits(sum, self.trial_folded.len() as u64);
+        if rough > self.screen.saturating_add(self.screen / 64) {
+            return false;
+        }
+        self.screen = self.screen.min(rough);
         self.search.plan(
             &self.trial_folded,
             block_size,
@@ -313,12 +346,14 @@ impl FrameEncoder {
         );
         let bits = header_bits + self.trial_plan.bits;
         let choice = &mut self.planes[plane].choice;
-        if bits < choice.bits {
-            choice.bits = bits;
-            choice.kind = kind;
-            std::mem::swap(&mut choice.plan, &mut self.trial_plan);
-            std::mem::swap(&mut choice.folded, &mut self.trial_folded);
+        if bits >= choice.bits {
+            return false;
         }
+        choice.bits = bits;
+        choice.kind = kind;
+        std::mem::swap(&mut choice.plan, &mut self.trial_plan);
+        std::mem::swap(&mut choice.folded, &mut self.trial_folded);
+        true
     }
 
     /// Finds the cheapest coding of plane `plane`, whose samples are
@@ -356,7 +391,11 @@ impl FrameEncoder {
         if block_size <= 4 {
             return;
         }
-        // The fixed predictor whose residual is smallest.
+        self.screen = u64::MAX;
+        self.choose_linear(plane, bits, head);
+        // The fixed predictor whose residual is smallest: tried last, so
+        // that where a linear predictor is clearly better (most music)
+        // it costs one pass and no search.
         let sums = fixed_sums(&self.planes[plane].samples);
         let mut order = 0;
         for candidate in 1..5 {
@@ -368,53 +407,116 @@ impl FrameEncoder {
             let header = head + order as u64 * u64::from(bits);
             self.consider(plane, Kind::Fixed(order), order, header);
         }
+    }
+
+    /// Tries linear predictors for plane `plane`: under each window the
+    /// order expected to be cheapest, then the orders around the best of
+    /// those.
+    fn choose_linear(&mut self, plane: usize, bits: u32, head: u64) {
+        let block_size = self.planes[plane].samples.len();
         let max_order = self.params.max_order.min(block_size - 1).min(MAX_ORDER);
         if max_order == 0 || block_size < 32 {
             return;
         }
         let weights = self.weights_for(block_size);
+        self.lags.clear();
         for window in 0..self.params.windows.len() {
+            // Only the part of the block the window covers is weighted
+            // and summed: a window over a third costs a third.
+            let (start, end) = self.params.windows[window].span(block_size);
+            let table = &self.weights[weights].tables[window][start..end];
+            let samples = &self.planes[plane].samples[start..end];
             self.windowed.clear();
-            let table = &self.weights[weights].tables[window];
-            let samples = &self.planes[plane].samples;
             self.windowed.extend(
                 samples
                     .iter()
                     .zip(table)
                     .map(|(sample, weight)| f64::from(*sample) * weight),
             );
-            self.windowed.resize(block_size + 40, 0.0);
             let mut lags = [0.0f64; MAX_ORDER + 1];
-            lpc::autocorrelate(&self.windowed, block_size, max_order, &mut lags);
+            lpc::autocorrelate(&self.windowed, end - start, max_order, &mut lags);
+            self.lags.push(lags);
+        }
+        for index in 0..self.params.differences.len() {
+            let (whole, part) = self.params.differences[index];
+            let mut lags = self.lags[whole];
+            for (lag, less) in lags.iter_mut().zip(&self.lags[part]) {
+                *lag -= less;
+            }
+            self.lags.push(lags);
+        }
+        let overhead = f64::from(bits + precision_for(bits, block_size, max_order));
+        if self.lags.len() == 1 {
+            // One fit: its own error says which order to code.
+            let lags = self.lags[0];
+            if lags[0] <= 0.0 {
+                return;
+            }
+            self.predictors.solve(&lags, max_order);
+            if self.predictors.orders > 0 {
+                let (expected, _) = self.predictors.best_order(block_size, overhead);
+                self.try_linear(plane, bits, head, expected);
+            }
+            return;
+        }
+        // Several fits: each fit's error is measured under its own
+        // window, so they cannot be compared with one another. What can
+        // is the energy each predictor leaves over the whole block, which
+        // the block's covariance gives exactly for a few hundred
+        // multiplications a predictor, without running it. Every order
+        // of every fit is ranked by that, and only the best few are
+        // run and coded.
+        let samples = &self.planes[plane].samples;
+        self.windowed.clear();
+        self.windowed
+            .extend(samples.iter().map(|sample| f64::from(*sample)));
+        self.covariance.measure(&self.windowed, max_order);
+        self.ranked.clear();
+        for fit in 0..self.lags.len() {
+            let lags = self.lags[fit];
             if lags[0] <= 0.0 {
                 continue;
             }
             self.predictors.solve(&lags, max_order);
-            if self.predictors.orders == 0 {
-                continue;
-            }
-            let overhead = f64::from(bits + precision_for(bits, block_size, max_order));
-            let (expected, _) = self.predictors.best_order(block_size, overhead);
-            // The expected best, then the orders around it.
-            let offsets: [isize; 5] = [0, 1, -1, 2, -2];
-            for offset in offsets.iter().take(self.params.orders_tried) {
-                let order = expected as isize + offset;
-                if order < 1 || order as usize > self.predictors.orders {
-                    continue;
+            let mut best = (f64::MAX, 0);
+            let orders = self.predictors.orders;
+            // Every other order, and the longest.
+            for order in 1..=orders {
+                let real = &self.predictors.coefficients[order - 1][..order];
+                let cost = self.covariance.expected_bits(real) + order as f64 * overhead;
+                if cost < best.0 {
+                    best = (cost, order);
                 }
-                self.try_linear(plane, bits, head, order as usize);
+            }
+            if best.1 > 0 {
+                self.ranked.push((best.0, fit, best.1));
+            }
+        }
+        for rank in 0..self.ranked.len().min(self.params.orders_tried) {
+            let mut cheapest = rank;
+            for later in rank + 1..self.ranked.len() {
+                if self.ranked[later].0 < self.ranked[cheapest].0 {
+                    cheapest = later;
+                }
+            }
+            self.ranked.swap(rank, cheapest);
+            let (_, fit, order) = self.ranked[rank];
+            let lags = self.lags[fit];
+            self.predictors.solve(&lags, max_order);
+            if order <= self.predictors.orders {
+                self.try_linear(plane, bits, head, order);
             }
         }
     }
 
     /// Quantises the predictor of `order`, codes its residual, and
-    /// keeps it when it is the cheapest so far.
-    fn try_linear(&mut self, plane: usize, bits: u32, head: u64, order: usize) {
+    /// keeps it when it is the cheapest so far; true when it was kept.
+    fn try_linear(&mut self, plane: usize, bits: u32, head: u64, order: usize) -> bool {
         let block_size = self.planes[plane].samples.len();
         let precision = precision_for(bits, block_size, order);
         let real = &self.predictors.coefficients[order - 1][..order];
         let Some(predictor) = lpc::quantize(real, precision) else {
-            return;
+            return false;
         };
         let samples = &self.planes[plane].samples;
         // Every sum of products, and the prediction taken from the
@@ -426,11 +528,11 @@ impl FrameEncoder {
         if narrow {
             lpc::residual_narrow(samples, &predictor, &mut self.residual);
         } else if !lpc::residual_wide(samples, &predictor, &mut self.residual) {
-            return;
+            return false;
         }
         let header =
             head + order as u64 * u64::from(bits) + 4 + 5 + order as u64 * u64::from(precision);
-        self.consider(plane, Kind::Linear(predictor), order, header);
+        self.consider(plane, Kind::Linear(predictor), order, header)
     }
 
     /// Writes plane `plane`'s chosen subframe.

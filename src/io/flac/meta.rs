@@ -221,13 +221,20 @@ pub fn write_picture(picture: &Picture) -> Vec<u8> {
     } else {
         &picture.mime
     };
+    // The block states the image's size; a tag that did not is measured.
+    let stated = picture.width != 0 || picture.height != 0;
+    let (width, height, depth) = if stated {
+        (picture.width, picture.height, picture.depth)
+    } else {
+        crate::audio::metadata::image_size(&picture.data).unwrap_or((0, 0, 0))
+    };
     let mut body = Vec::with_capacity(picture.data.len() + 64);
     body.extend_from_slice(&u32::from(picture.kind).to_be_bytes());
     body.extend_from_slice(&(mime.len() as u32).to_be_bytes());
     body.extend_from_slice(mime.as_bytes());
     body.extend_from_slice(&(picture.description.len() as u32).to_be_bytes());
     body.extend_from_slice(picture.description.as_bytes());
-    for field in [picture.width, picture.height, picture.depth, picture.colors] {
+    for field in [width, height, depth, picture.colors] {
         body.extend_from_slice(&field.to_be_bytes());
     }
     body.extend_from_slice(&(picture.data.len() as u32).to_be_bytes());

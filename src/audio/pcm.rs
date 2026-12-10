@@ -94,9 +94,22 @@ pub fn unpack(bytes: &[u8], packing: Packing, samples: &mut Vec<i32>) -> bool {
     dropped != 0
 }
 
+/// Grows `bytes` by `count` pieces of `SIZE` bytes and returns them to
+/// be filled: one allocation, and a loop the compiler can turn into
+/// vector code, where pushing a byte at a time is neither.
+fn pieces<const SIZE: usize>(
+    bytes: &mut Vec<u8>,
+    count: usize,
+) -> std::slice::ChunksExactMut<'_, u8> {
+    let start = bytes.len();
+    bytes.resize(start + count * SIZE, 0);
+    bytes[start..].chunks_exact_mut(SIZE)
+}
+
 /// Writes `samples` onto the end of `bytes` in the container's layout.
 pub fn pack(samples: &[i32], packing: Packing, bytes: &mut Vec<u8>) {
     let shift = packing.padding;
+    let count = samples.len();
     match (packing.bytes, packing.endian) {
         (1, _) if packing.offset_binary => {
             bytes.extend(samples.iter().map(|sample| ((sample << shift) + 128) as u8));
@@ -105,44 +118,36 @@ pub fn pack(samples: &[i32], packing: Packing, bytes: &mut Vec<u8>) {
             bytes.extend(samples.iter().map(|sample| (sample << shift) as u8));
         }
         (2, Endian::Little) => {
-            bytes.extend(
-                samples
-                    .iter()
-                    .flat_map(|sample| ((sample << shift) as i16).to_le_bytes()),
-            );
+            for (piece, sample) in pieces::<2>(bytes, count).zip(samples) {
+                piece.copy_from_slice(&((sample << shift) as i16).to_le_bytes());
+            }
         }
         (2, Endian::Big) => {
-            bytes.extend(
-                samples
-                    .iter()
-                    .flat_map(|sample| ((sample << shift) as i16).to_be_bytes()),
-            );
+            for (piece, sample) in pieces::<2>(bytes, count).zip(samples) {
+                piece.copy_from_slice(&((sample << shift) as i16).to_be_bytes());
+            }
         }
         (3, Endian::Little) => {
-            bytes.extend(samples.iter().flat_map(|sample| {
+            for (piece, sample) in pieces::<3>(bytes, count).zip(samples) {
                 let [low, middle, high, _] = (sample << shift).to_le_bytes();
-                [low, middle, high]
-            }));
+                piece.copy_from_slice(&[low, middle, high]);
+            }
         }
         (3, Endian::Big) => {
-            bytes.extend(samples.iter().flat_map(|sample| {
+            for (piece, sample) in pieces::<3>(bytes, count).zip(samples) {
                 let [low, middle, high, _] = (sample << shift).to_le_bytes();
-                [high, middle, low]
-            }));
+                piece.copy_from_slice(&[high, middle, low]);
+            }
         }
         (_, Endian::Little) => {
-            bytes.extend(
-                samples
-                    .iter()
-                    .flat_map(|sample| (sample << shift).to_le_bytes()),
-            );
+            for (piece, sample) in pieces::<4>(bytes, count).zip(samples) {
+                piece.copy_from_slice(&(sample << shift).to_le_bytes());
+            }
         }
         (_, Endian::Big) => {
-            bytes.extend(
-                samples
-                    .iter()
-                    .flat_map(|sample| (sample << shift).to_be_bytes()),
-            );
+            for (piece, sample) in pieces::<4>(bytes, count).zip(samples) {
+                piece.copy_from_slice(&(sample << shift).to_be_bytes());
+            }
         }
     }
 }
@@ -174,16 +179,34 @@ pub fn unpack_f64(bytes: &[u8], endian: Endian, samples: &mut Vec<f64>) {
 }
 
 pub fn pack_f32(samples: &[f32], endian: Endian, bytes: &mut Vec<u8>) {
+    let target = pieces::<4>(bytes, samples.len());
     match endian {
-        Endian::Little => bytes.extend(samples.iter().flat_map(|sample| sample.to_le_bytes())),
-        Endian::Big => bytes.extend(samples.iter().flat_map(|sample| sample.to_be_bytes())),
+        Endian::Little => {
+            for (piece, sample) in target.zip(samples) {
+                piece.copy_from_slice(&sample.to_le_bytes());
+            }
+        }
+        Endian::Big => {
+            for (piece, sample) in target.zip(samples) {
+                piece.copy_from_slice(&sample.to_be_bytes());
+            }
+        }
     }
 }
 
 pub fn pack_f64(samples: &[f64], endian: Endian, bytes: &mut Vec<u8>) {
+    let target = pieces::<8>(bytes, samples.len());
     match endian {
-        Endian::Little => bytes.extend(samples.iter().flat_map(|sample| sample.to_le_bytes())),
-        Endian::Big => bytes.extend(samples.iter().flat_map(|sample| sample.to_be_bytes())),
+        Endian::Little => {
+            for (piece, sample) in target.zip(samples) {
+                piece.copy_from_slice(&sample.to_le_bytes());
+            }
+        }
+        Endian::Big => {
+            for (piece, sample) in target.zip(samples) {
+                piece.copy_from_slice(&sample.to_be_bytes());
+            }
+        }
     }
 }
 

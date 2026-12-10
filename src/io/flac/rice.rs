@@ -95,6 +95,13 @@ fn estimate(sum: u64, count: u64) -> (u32, u64) {
     best
 }
 
+/// About the bits `count` folded residuals summing to `sum` take as one
+/// partition: a quick measure of a predictor before its partitions are
+/// searched.
+pub fn rough_bits(sum: u64, count: u64) -> u64 {
+    estimate(sum, count).1
+}
+
 /// Scratch the search keeps between subframes.
 #[derive(Default)]
 pub struct RiceSearch {

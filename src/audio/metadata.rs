@@ -92,6 +92,64 @@ pub struct Picture {
 
 impl Picture {
     pub const FRONT_COVER: u8 = 3;
+
+    /// Fills in the width, height and depth a tag left unstated (ID3
+    /// states none) from the image's own header, when it is a PNG or a
+    /// JPEG: what a FLAC picture block states, so a picture that crosses
+    /// from one to the other arrives whole.
+    pub fn measure(&mut self) {
+        if self.width != 0 || self.height != 0 {
+            return;
+        }
+        if let Some((width, height, depth)) = image_size(&self.data) {
+            self.width = width;
+            self.height = height;
+            self.depth = depth;
+        }
+    }
+}
+
+/// The width, height and bits a pixel of a PNG or JPEG, read from its
+/// header.
+pub fn image_size(data: &[u8]) -> Option<(u32, u32, u32)> {
+    let be32 = |at: usize| {
+        let field = data.get(at..at + 4)?;
+        Some(u32::from_be_bytes([field[0], field[1], field[2], field[3]]))
+    };
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") && data.get(12..16) == Some(b"IHDR") {
+        let bit_depth = u32::from(*data.get(24)?);
+        let channels = match data.get(25)? {
+            0 | 3 => 1,
+            4 => 2,
+            2 => 3,
+            _ => 4,
+        };
+        return Some((be32(16)?, be32(20)?, bit_depth * channels));
+    }
+    if !data.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    // A JPEG's size is in its frame header, after the segments before it.
+    let mut at = 2;
+    loop {
+        let marker = *data.get(at + 1)?;
+        if *data.get(at)? != 0xFF {
+            return None;
+        }
+        let length = usize::from(u16::from_be_bytes([*data.get(at + 2)?, *data.get(at + 3)?]));
+        let is_frame = matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
+        if is_frame {
+            let precision = u32::from(*data.get(at + 4)?);
+            let height = u32::from(u16::from_be_bytes([*data.get(at + 5)?, *data.get(at + 6)?]));
+            let width = u32::from(u16::from_be_bytes([*data.get(at + 7)?, *data.get(at + 8)?]));
+            let components = u32::from(*data.get(at + 9)?);
+            return Some((width, height, precision * components));
+        }
+        if length < 2 {
+            return None;
+        }
+        at += 2 + length;
+    }
 }
 
 /// Everything a file carries beside its samples.
@@ -252,6 +310,38 @@ mod tests {
         assert_eq!(loose_text(b"caf\xC3\xA9\0junk"), "café");
         assert_eq!(loose_text(b"caf\xE9  "), "café");
         assert_eq!(loose_text(b""), "");
+    }
+
+    #[test]
+    fn pictures_are_measured_from_their_headers() {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend_from_slice(&[0, 0, 2, 88, 0, 0, 1, 244, 8, 6, 0, 0, 0]);
+        let mut picture = Picture {
+            data: png,
+            ..Picture::default()
+        };
+        picture.measure();
+        assert_eq!(
+            (picture.width, picture.height, picture.depth),
+            (600, 500, 32)
+        );
+        let jpeg = [
+            0xFF, 0xD8, 0xFF, 0xE0, 0, 4, 1, 2, 0xFF, 0xC2, 0, 17, 8, 0, 100, 0, 200, 3, 0, 0,
+        ];
+        assert_eq!(image_size(&jpeg), Some((200, 100, 24)));
+        for length in 0..jpeg.len() - 1 {
+            assert_eq!(image_size(&jpeg[..length.min(10)]), None);
+        }
+        assert_eq!(image_size(b"GIF89a"), None);
+        // What a tag states is left alone.
+        let mut stated = Picture {
+            width: 1,
+            height: 1,
+            data: jpeg.to_vec(),
+            ..Picture::default()
+        };
+        stated.measure();
+        assert_eq!(stated.width, 1);
     }
 
     #[test]

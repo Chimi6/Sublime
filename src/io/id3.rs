@@ -317,13 +317,15 @@ fn read_picture(body: &[u8], old: bool) -> Option<Picture> {
     } else {
         sniff_mime(data).to_string()
     };
-    Some(Picture {
+    let mut picture = Picture {
         kind: *kind,
         mime,
         description,
         data: data.to_vec(),
         ..Picture::default()
-    })
+    };
+    picture.measure();
+    Some(picture)
 }
 
 /// Reads the tag at the start of `bytes` into tags and pictures. What is

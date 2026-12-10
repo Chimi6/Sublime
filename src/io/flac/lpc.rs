@@ -7,8 +7,8 @@
 /// The longest predictor FLAC can describe.
 pub const MAX_ORDER: usize = 32;
 
-/// The lags an autocorrelation computes in one pass: the longest
-/// predictor and lag zero, rounded up so the inner loop is whole vectors.
+/// The zeros tests pad a block with.
+#[cfg(test)]
 const LAGS: usize = 36;
 
 /// A window a block is weighted by before its autocorrelation: what
@@ -44,6 +44,15 @@ fn taper_down(weights: &mut [f64]) {
 }
 
 impl Window {
+    /// The samples of a block of `length` the window is not zero over.
+    pub fn span(&self, length: usize) -> (usize, usize) {
+        let at = |fraction: f64| ((fraction * length as f64) as usize).min(length);
+        match *self {
+            Window::Partial { start, end, .. } => (at(start), at(end).max(at(start))),
+            _ => (0, length),
+        }
+    }
+
     /// The window's weights for a block of `length` samples.
     pub fn weights(&self, length: usize) -> Vec<f64> {
         let mut weights = vec![1.0; length];
@@ -78,42 +87,43 @@ impl Window {
     }
 }
 
-/// The autocorrelation of `windowed` at lags 0 to `max_lag`, into
-/// `lags`. `windowed` must end with at least `LAGS` zeros of padding
-/// beyond `length`, so every sample's inner loop is the same fixed
-/// length with no test: one multiply-add per lag, in vector lanes.
+/// The autocorrelation of `windowed[..length]` at lags 0 to `max_lag`,
+/// into `lags`: for each lag the product of the block with itself moved
+/// along by the lag, summed in eight running sums so the additions do
+/// not wait on one another.
 pub fn autocorrelate(
     windowed: &[f64],
     length: usize,
     max_lag: usize,
     lags: &mut [f64; MAX_ORDER + 1],
 ) {
-    debug_assert!(windowed.len() >= length + LAGS);
-    if max_lag < 12 {
-        accumulate::<12>(windowed, length, lags);
-    } else if max_lag < 16 {
-        accumulate::<16>(windowed, length, lags);
-    } else {
-        accumulate::<LAGS>(windowed, length, lags);
+    let block = &windowed[..length];
+    for (lag, slot) in lags.iter_mut().enumerate().take(max_lag + 1) {
+        *slot = if lag < length {
+            dot(&block[..length - lag], &block[lag..])
+        } else {
+            0.0
+        };
     }
 }
 
-fn accumulate<const COUNT: usize>(
-    windowed: &[f64],
-    length: usize,
-    lags: &mut [f64; MAX_ORDER + 1],
-) {
-    let mut sums = [0.0f64; COUNT];
-    for (index, sample) in windowed[..length].iter().enumerate() {
-        let Some(ahead): Option<&[f64; COUNT]> = windowed[index..].first_chunk::<COUNT>() else {
-            break;
-        };
-        for lag in 0..COUNT {
-            sums[lag] += sample * ahead[lag];
+fn dot(left: &[f64], right: &[f64]) -> f64 {
+    let mut sums = [0.0f64; 8];
+    let mut left_chunks = left.chunks_exact(8);
+    let mut right_chunks = right.chunks_exact(8);
+    for (left, right) in (&mut left_chunks).zip(&mut right_chunks) {
+        for lane in 0..8 {
+            sums[lane] += left[lane] * right[lane];
         }
     }
-    let kept = COUNT.min(MAX_ORDER + 1);
-    lags[..kept].copy_from_slice(&sums[..kept]);
+    let mut total = 0.0;
+    for (left, right) in left_chunks.remainder().iter().zip(right_chunks.remainder()) {
+        total += left * right;
+    }
+    for sum in sums {
+        total += sum;
+    }
+    total
 }
 
 /// Predictor coefficients for every order up to a maximum, and the
@@ -163,6 +173,11 @@ impl Predictors {
                 working[half] += working[half] * reflection;
             }
             error *= 1.0 - reflection * reflection;
+            // An autocorrelation that is a difference of two may not be
+            // one any signal has: the recursion ends where it breaks.
+            if error < 0.0 || !error.is_finite() {
+                break;
+            }
             for tap in 0..=order {
                 self.coefficients[order][tap] = -working[tap];
             }
@@ -199,6 +214,126 @@ impl Default for Predictors {
     fn default() -> Predictors {
         Predictors::new()
     }
+}
+
+/// The stretches a block is cut into when a predictor's cost is
+/// estimated: the residual is coded with a parameter of its own for each
+/// part of the block, so what a predictor costs follows the energy it
+/// leaves in each stretch, not in the block as a whole.
+const STRETCHES: usize = 8;
+
+/// The products of a block with itself at every pair of lags up to
+/// `max_order`, summed over each stretch of the samples a predictor of
+/// that order predicts: what gives, exactly, the energy any predictor of
+/// up to that order leaves in each stretch without running it, and from
+/// that the bits its residual is expected to take.
+pub struct Covariance {
+    /// For each stretch, `sums[row * (MAX_ORDER + 1) + column]`.
+    sums: Vec<f64>,
+    order: usize,
+    stretches: usize,
+    /// Samples in a stretch (the last takes what is left over).
+    stretch: usize,
+    predicted: usize,
+}
+
+const WIDTH: usize = MAX_ORDER + 1;
+const TABLE: usize = WIDTH * WIDTH;
+
+impl Covariance {
+    pub fn new() -> Covariance {
+        Covariance {
+            sums: vec![0.0; TABLE * STRETCHES],
+            order: 0,
+            stretches: 1,
+            stretch: 0,
+            predicted: 0,
+        }
+    }
+
+    /// Fills the tables for `samples`. A table's first row is one
+    /// product sum a lag; each further entry is its upper-left neighbour
+    /// with one product added at the start and one taken off the end.
+    pub fn measure(&mut self, samples: &[f64], max_order: usize) {
+        let length = samples.len();
+        self.order = max_order;
+        self.predicted = length - max_order;
+        self.stretches = (self.predicted / 64).clamp(1, STRETCHES);
+        self.stretch = self.predicted / self.stretches;
+        for stretch in 0..self.stretches {
+            let start = max_order + stretch * self.stretch;
+            let end = if stretch + 1 == self.stretches {
+                length
+            } else {
+                start + self.stretch
+            };
+            let sums = &mut self.sums[stretch * TABLE..(stretch + 1) * TABLE];
+            let body = &samples[start..end];
+            for (lag, sum) in sums.iter_mut().enumerate().take(max_order + 1) {
+                *sum = dot(body, &samples[start - lag..end - lag]);
+            }
+            for row in 1..=max_order {
+                for column in row..=max_order {
+                    let before = sums[(row - 1) * WIDTH + column - 1];
+                    let gained = samples[start - row] * samples[start - column];
+                    let lost = samples[end - row] * samples[end - column];
+                    sums[row * WIDTH + column] = before + gained - lost;
+                }
+            }
+            for row in 1..=max_order {
+                for column in 0..row {
+                    sums[row * WIDTH + column] = sums[column * WIDTH + row];
+                }
+            }
+        }
+    }
+
+    /// The bits the residual of the predictor `real` (most recent sample
+    /// first, of at most the measured order) is expected to take: for
+    /// each stretch, half the logarithm of the energy left a sample.
+    pub fn expected_bits(&self, real: &[f64]) -> f64 {
+        // The filter is 1, -a1, -a2, ...: the energy it leaves is the
+        // sum of filter[i] * filter[j] * sums[i][j].
+        let mut filter = [0.0f64; MAX_ORDER + 1];
+        filter[0] = 1.0;
+        for (slot, value) in filter[1..].iter_mut().zip(real) {
+            *slot = -value;
+        }
+        let filter = &filter[..=real.len().min(self.order)];
+        // The logarithms are taken of the product of the stretches'
+        // energies at once; scaled so the product stays a number.
+        let scale = 0.5 / self.stretch.max(1) as f64;
+        let mut product = 1.0f64;
+        for stretch in 0..self.stretches {
+            let table = &self.sums[stretch * TABLE..];
+            let mut energy = 0.0;
+            for (row, left) in filter.iter().enumerate() {
+                let sums = &table[row * WIDTH..];
+                let mut sum = 0.0;
+                for (right, entry) in filter.iter().zip(sums) {
+                    sum += right * entry;
+                }
+                energy += left * sum;
+            }
+            // A stretch cannot cost less than nothing.
+            product *= (energy * scale).max(1.0);
+        }
+        0.5 * product.log2() * self.stretch as f64
+    }
+}
+
+impl Default for Covariance {
+    fn default() -> Covariance {
+        Covariance::new()
+    }
+}
+
+/// The bits a block of `samples` samples is expected to take under a
+/// predictor of `order` that leaves `energy`, each warm-up sample and
+/// coefficient costing `overhead` bits.
+pub fn expected_cost(energy: f64, samples: usize, order: usize, overhead: f64) -> f64 {
+    let scale = 0.5 / samples as f64;
+    expected_bits(energy, scale) * (samples - order) as f64 + order as f64 * overhead
 }
 
 /// The bits a residual sample is expected to take when the predictor
@@ -413,7 +548,8 @@ mod tests {
                 let expected: f64 = (lag..samples.len())
                     .map(|index| samples[index] * samples[index - lag])
                     .sum();
-                assert_eq!(lags[lag], expected, "lag {lag} of {max_lag}");
+                let error = (lags[lag] - expected).abs();
+                assert!(error <= expected.abs() * 1e-12, "lag {lag} of {max_lag}");
             }
         }
     }

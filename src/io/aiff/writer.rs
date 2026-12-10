@@ -125,7 +125,9 @@ impl AudioSink for AiffWriter<'_> {
         if spec.channels > i16::MAX as u16 {
             return Err(cannot_hold("AIFF holds at most 32767 channels"));
         }
-        if spec.layout.is_specified() && spec.channels > 2 {
+        // A layout that is the one the channel count implies says
+        // nothing a reader of the AIFF will not assume.
+        if spec.layout.differs_from_implied(spec.channels) {
             self.notes.lose(
                 "AIFF does not store which speaker each channel feeds: the channels keep their order and the layout is dropped",
             );

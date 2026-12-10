@@ -158,6 +158,59 @@ impl<'a> BitReader<'a> {
         (quotient << parameter) | remainder
     }
 
+    /// A partition of Rice-coded residuals with parameter `parameter`
+    /// (at most 30), unfolded into `values`. Returns every folded value
+    /// or-ed together, for the caller to see whether one was too large.
+    /// The decoder's hot loop: the reader's state is held in locals for
+    /// its length, and the window is topped up only when it runs low.
+    pub fn read_rice_partition(&mut self, parameter: u32, values: &mut [i32]) -> u64 {
+        let bytes = self.bytes;
+        let mut position = self.position;
+        let mut window = self.window;
+        let mut count = self.count;
+        let mut excess = 0u64;
+        for value in values.iter_mut() {
+            if count < 32
+                && let Some(next) = bytes.get(position..position + 8)
+            {
+                let word = u64::from_be_bytes([
+                    next[0], next[1], next[2], next[3], next[4], next[5], next[6], next[7],
+                ]);
+                window |= word >> count;
+                let taken = (63 - count) >> 3;
+                position += taken as usize;
+                count += taken * 8;
+            }
+            let zeros = window.leading_zeros();
+            let needed = zeros + 1 + parameter;
+            let folded = if needed <= count {
+                // Quotient, stop bit and remainder all lie in the window.
+                let after_stop = window << zeros << 1;
+                let remainder = (after_stop >> 1) >> (63 - parameter);
+                window = after_stop << parameter;
+                count -= needed;
+                (u64::from(zeros) << parameter) | remainder
+            } else {
+                // A long quotient, or the end of the bytes: the careful
+                // path, through the reader itself.
+                self.position = position;
+                self.window = window;
+                self.count = count;
+                let folded = self.read_rice(parameter);
+                position = self.position;
+                window = self.window;
+                count = self.count;
+                folded
+            };
+            excess |= folded;
+            *value = ((folded >> 1) as i32) ^ -((folded & 1) as i32);
+        }
+        self.position = position;
+        self.window = window;
+        self.count = count;
+        excess
+    }
+
     /// Drops the bits left in the current byte.
     pub fn align(&mut self) {
         let extra = self.count % 8;

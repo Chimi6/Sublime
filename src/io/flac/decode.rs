@@ -318,12 +318,7 @@ fn read_residuals(
             }
         } else {
             let parameter = parameter as u32;
-            let mut excess = 0u64;
-            for value in values.iter_mut() {
-                let folded = reader.read_rice(parameter);
-                excess |= folded;
-                *value = ((folded >> 1) as i32) ^ -((folded & 1) as i32);
-            }
+            let excess = reader.read_rice_partition(parameter, values);
             if excess >> 32 != 0 {
                 if reader.overrun() {
                     return Err(FrameError::Incomplete);
@@ -337,6 +332,24 @@ fn read_residuals(
         start = end;
     }
     Ok(())
+}
+
+/// Adds a frame of two channels to `interleaved`, each pair of samples
+/// made into a left and a right by `pair`: one growth of the buffer and
+/// a loop over fixed pairs, which the compiler turns into vector code.
+#[inline(always)]
+fn weave(
+    first: &[i32],
+    second: &[i32],
+    interleaved: &mut Vec<i32>,
+    pair: impl Fn(i32, i32) -> [i32; 2],
+) {
+    let start = interleaved.len();
+    interleaved.resize(start + first.len() * 2, 0);
+    let slots = interleaved[start..].chunks_exact_mut(2);
+    for ((slot, first), second) in slots.zip(first).zip(second) {
+        slot.copy_from_slice(&pair(*first, *second));
+    }
 }
 
 /// What kind of samples a subframe left behind.
@@ -556,8 +569,7 @@ impl Decoder {
         if assignment < 8 {
             let count = self.channels.len();
             if let [left, right] = self.channels.as_slice() {
-                let pairs = left.iter().zip(right);
-                interleaved.extend(pairs.flat_map(|(left, right)| [*left, *right]));
+                weave(left, right, interleaved, |left, right| [left, right]);
                 return;
             }
             if let [only] = self.channels.as_slice() {
@@ -589,9 +601,9 @@ impl Decoder {
         };
         match assignment {
             8 if exact => {
-                let pairs = first.iter().zip(second);
-                interleaved
-                    .extend(pairs.flat_map(|(left, side)| [*left, left.wrapping_sub(*side)]));
+                weave(first, second, interleaved, |left, side| {
+                    [left, left.wrapping_sub(side)]
+                });
             }
             8 => {
                 for (index, left) in first.iter().enumerate() {
@@ -600,9 +612,9 @@ impl Decoder {
                 }
             }
             9 if exact => {
-                let pairs = first.iter().zip(second);
-                interleaved
-                    .extend(pairs.flat_map(|(side, right)| [side.wrapping_add(*right), *right]));
+                weave(first, second, interleaved, |side, right| {
+                    [side.wrapping_add(right), right]
+                });
             }
             9 => {
                 for (index, right) in second.iter().enumerate() {
@@ -611,14 +623,13 @@ impl Decoder {
                 }
             }
             _ if exact => {
-                let pairs = first.iter().zip(second);
-                interleaved.extend(pairs.flat_map(|(mid, side)| {
+                weave(first, second, interleaved, |mid, side| {
                     let doubled = (mid << 1) | (side & 1);
                     [
-                        doubled.wrapping_add(*side) >> 1,
-                        doubled.wrapping_sub(*side) >> 1,
+                        doubled.wrapping_add(side) >> 1,
+                        doubled.wrapping_sub(side) >> 1,
                     ]
-                }));
+                });
             }
             _ => {
                 for (index, mid) in first.iter().enumerate() {
@@ -630,5 +641,145 @@ impl Decoder {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::flac::bits::BitWriter;
+
+    /// A frame: `header`, its checksum, the body `body` writes, and the
+    /// frame's checksum.
+    fn frame(header: &[u8], body: impl Fn(&mut BitWriter)) -> Vec<u8> {
+        let mut writer = BitWriter::default();
+        for byte in header {
+            writer.write(u32::from(*byte), 8);
+        }
+        writer.write(u32::from(crc8(header)), 8);
+        body(&mut writer);
+        writer.align();
+        let checksum = crc16(&writer.bytes);
+        writer.bytes.extend_from_slice(&checksum.to_be_bytes());
+        writer.bytes
+    }
+
+    fn mono(bits: u8) -> StreamInfo {
+        StreamInfo {
+            sample_rate: 44100,
+            channels: 1,
+            bits,
+            ..StreamInfo::default()
+        }
+    }
+
+    /// What no encoder at hand writes: a fixed predictor with a wasted
+    /// bit, an escaped partition of raw residuals beside a Rice one.
+    #[test]
+    fn escaped_partitions_and_wasted_bits_decode() {
+        // 16 samples of 8 bits at 44.1 kHz, one channel, frame 0.
+        let header = [0xFF, 0xF8, 0x69, 0x02, 0x00, 15];
+        let raw = [1i64, -2, 3, -4, 0, 2, -1];
+        let coded = [0u32, 1, 2, 5, 0, 3, 4, 1];
+        let bytes = frame(&header, |writer| {
+            // A fixed predictor of order 1, one wasted bit.
+            writer.write((9 << 1) | 1, 8);
+            writer.write_unary(0);
+            writer.write_signed(5, 7);
+            // 4-bit parameters, two partitions.
+            writer.write(0, 2);
+            writer.write(1, 4);
+            writer.write(15, 4);
+            writer.write(3, 5);
+            for value in raw {
+                writer.write_signed(value, 3);
+            }
+            writer.write(1, 4);
+            for value in coded {
+                writer.write_rice(value, 1);
+            }
+        });
+        let mut decoder = Decoder::new(&mono(8));
+        let mut samples = Vec::new();
+        let decoded = decoder.decode(&bytes, &mut samples).expect("decodes");
+        assert_eq!(decoded.bytes, bytes.len());
+        let mut expected = vec![5i32];
+        let unfolded = coded.map(|value| ((value >> 1) as i32) ^ -((value & 1) as i32));
+        for residual in raw.iter().map(|value| *value as i32).chain(unfolded) {
+            let last = expected[expected.len() - 1];
+            expected.push(last + residual);
+        }
+        let expected: Vec<i32> = expected.iter().map(|sample| sample << 1).collect();
+        assert_eq!(samples, expected);
+        // Cut anywhere, the frame is incomplete, never wrong.
+        for length in 0..bytes.len() {
+            let mut partial = Vec::new();
+            let result = decoder.decode(&bytes[..length], &mut partial);
+            assert_eq!(result, Err(FrameError::Incomplete), "{length}");
+            assert!(partial.is_empty());
+        }
+        let mut damaged = bytes.clone();
+        damaged[8] ^= 1;
+        assert!(matches!(
+            decoder.decode(&damaged, &mut samples),
+            Err(FrameError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn constant_and_verbatim_subframes_decode() {
+        let header = [0xFF, 0xF8, 0x69, 0x08, 0x00, 3];
+        let bytes = frame(&header, |writer| {
+            writer.write(1 << 1, 8);
+            for value in [-32768i64, 32767, 0, -1] {
+                writer.write_signed(value, 16);
+            }
+        });
+        let mut decoder = Decoder::new(&mono(16));
+        let mut samples = Vec::new();
+        decoder.decode(&bytes, &mut samples).expect("decodes");
+        assert_eq!(samples, [-32768, 32767, 0, -1]);
+        let bytes = frame(&header, |writer| {
+            writer.write(0, 8);
+            writer.write_signed(-1234, 16);
+        });
+        samples.clear();
+        decoder.decode(&bytes, &mut samples).expect("decodes");
+        assert_eq!(samples, [-1234; 4]);
+    }
+
+    /// A variable-block-size frame is numbered by its first sample, and
+    /// states its rate and size at the end of its header.
+    #[test]
+    fn headers_of_variable_block_streams_parse() {
+        // Sample number 5000 as UTF-8 codes it; 1000 samples; 12345 Hz.
+        let mut header = vec![0xFF, 0xF9, 0x7D, 0x08, 0xE1, 0x8E, 0x88];
+        header.extend_from_slice(&999u16.to_be_bytes());
+        header.extend_from_slice(&12345u16.to_be_bytes());
+        header.push(crc8(&header));
+        let parsed = parse_header(&header).expect("parses");
+        assert!(parsed.variable);
+        assert_eq!(parsed.number, 5000);
+        assert_eq!(parsed.block_size, 1000);
+        assert_eq!(parsed.sample_rate, Some(12345));
+        assert_eq!(parsed.bits, Some(16));
+        assert_eq!(parsed.length, header.len());
+        for length in 0..header.len() {
+            assert_eq!(parse_header(&header[..length]), Err(FrameError::Incomplete));
+        }
+        for reserved in [[0xFF, 0xF8, 0x09, 0x08, 0], [0xFF, 0xF8, 0x6F, 0x08, 0]] {
+            assert!(matches!(
+                parse_header(&reserved),
+                Err(FrameError::Malformed(_))
+            ));
+        }
+        assert!(matches!(
+            parse_header(&[0xFF, 0xF8, 0x69, 0x06, 0]),
+            Err(FrameError::Malformed(_))
+        ));
+        assert!(matches!(
+            parse_header(&[0x00, 0xF8, 0x69, 0x08, 0]),
+            Err(FrameError::Malformed(_))
+        ));
     }
 }
