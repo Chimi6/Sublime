@@ -302,6 +302,11 @@ pub struct ConvertOptions {
     /// text in (PDF); the standard fonts, with the machine's fonts for
     /// other scripts, when absent.
     pub font: Option<std::sync::Arc<Vec<u8>>>,
+    /// Fonts the caller supplies for the characters the standard fonts
+    /// lack (PDF), searched in this order before the machine's own: how a
+    /// host with no installed fonts (the WebAssembly module) sets other
+    /// scripts. Each is parsed once and shared, not copied.
+    pub fonts: Vec<std::sync::Arc<crate::io::font::Font>>,
     /// The delimiter of comma-separated text (CSV) read and written: a
     /// semicolon or pipe; read input's own (from its first records) and a
     /// comma when absent.

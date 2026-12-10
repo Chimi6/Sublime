@@ -25,6 +25,7 @@ fn convert_with(
         base: None,
         page: None,
         font: None,
+        fonts: Vec::new(),
     };
     let mut sink = NullSink;
     let mut context = Context::new(&mut sink, &options);

@@ -13,6 +13,18 @@ const formats = sublime.formats();
 check(formats.some(f => f.id === "pages"), "formats lists pages");
 check(sublime.paths().some(p => p.from === "pages" && p.to === "docx"), "paths lists pages -> docx");
 
+// formats() carries each format's options as data a page builds controls from.
+const optionNames = (id, key) => formats.find(f => f.id === id)[key].map(option => option.name).join(",");
+check(formats.every(f => Array.isArray(f.read_options) && Array.isArray(f.write_options)), "every format lists its options");
+const quality = formats.find(f => f.id === "jpeg").write_options.find(option => option.name === "quality");
+check(quality && quality.flag === "--quality" && quality.type === "integer" && quality.min === 1 && quality.max === 100 && quality.default > 0 && quality.description.length > 10, `jpeg quality option: ${JSON.stringify(quality)}`);
+const effort = formats.find(f => f.id === "png").write_options.find(option => option.name === "effort");
+check(effort && effort.type === "choice" && effort.values.join(",") === "fast,balanced,max" && effort.default === "balanced", `png effort option: ${JSON.stringify(effort)}`);
+check(optionNames("pdf", "read_options") === "page", `pdf read options: ${optionNames("pdf", "read_options")}`);
+// --font names a file; the module takes fonts through addFont instead.
+check(!optionNames("pdf", "write_options").split(",").includes("font"), `pdf write options leave font out: ${optionNames("pdf", "write_options")}`);
+check(optionNames("csv", "read_options") === "delimiter" && optionNames("xlsx", "read_options") === "sheet", "csv and xlsx read options");
+
 const pages = new Uint8Array(readFileSync("tests/fixtures/pages/text-styles.pages"));
 const started = performance.now();
 const docx = sublime.convert(pages, "pages", "docx");
@@ -94,6 +106,51 @@ const zipped = new TextDecoder().decode(split.bytes);
 check(split.parts === 2 && split.bytes[0] === 0x50 && split.bytes[1] === 0x4b && zipped.includes("A.csv") && zipped.includes("B.csv"), `markdown -> csv with two tables is a ZIP: ${split.status} ${split.message}`);
 const sheets = sublime.convert(tables, "markdown", "json");
 check(new TextDecoder().decode(sheets.bytes) === '{"A":[{"x":"1"}],"B":[{"y":"2"}]}', "markdown -> json keeps both tables");
+
+// PDF and fonts. Nothing is installed in the module, so text outside the
+// standard fonts is `?` and reported until the host adds a font for it.
+const mixed = new TextEncoder().encode("# Héllo Привет 日本語\n");
+const textOf = (pdf) => new TextDecoder().decode(sublime.convert(pdf, "pdf", "text").bytes).trim();
+check(sublime.fonts().length === 0, "no fonts to begin with");
+const bare = sublime.convert(mixed, "markdown", "pdf");
+check(bare.status === "converted-with-loss" && textOf(bare.bytes) === "Héllo ?????? ???", `markdown -> pdf without fonts: ${bare.status} ${textOf(bare.bytes)}`);
+check(bare.losses.length === 1 && bare.losses[0] === "9 characters no supplied font covers set as ?: Cyrillic 6, Han 3 (Привет日本語)", `missing fonts are reported: ${JSON.stringify(bare.losses)}`);
+check(bare.message.includes("addFont") && bare.message.includes(bare.losses[0]) && !bare.message.includes("this machine"), `the message says where fonts come from: ${bare.message}`);
+check(JSON.stringify(bare.uncovered) === '{"characters":9,"scripts":[{"script":"Cyrillic","characters":6},{"script":"Han","characters":3}],"sample":"Привет日本語"}', `the result names the scripts to fetch: ${JSON.stringify(bare.uncovered)}`);
+check(sublime.convert(csv, "csv", "json").uncovered === null && sublime.convert(csv, "csv", "json").losses.length === 0, "nothing uncovered outside PDF");
+const needed = sublime.uncovered("# Héllo Привет 日本語\n");
+check(needed.characters === 9 && JSON.stringify(needed.scripts) === '[{"script":"Cyrillic","characters":6},{"script":"Han","characters":3}]' && needed.sample === "Привет日本語", `uncovered names the scripts: ${JSON.stringify(needed)}`);
+check(sublime.uncovered("Plain café – “fine”").characters === 0, "WinAnsi text needs no font");
+
+// Fonts added after conversions have run: TrueType for Cyrillic, then a
+// CID-keyed CFF font for Japanese (tests/fixtures/fonts/README.md).
+const droid = new Uint8Array(readFileSync("tests/fixtures/fonts/DroidSans.ttf"));
+const noto = new Uint8Array(readFileSync("tests/fixtures/fonts/NotoSansCJKjp-Subset.otf"));
+const added = sublime.addFont(droid);
+check(added.family === "Droid Sans" && added.outlines === "truetype" && added.bytes === droid.length && added.face === 0, `addFont describes the font: ${JSON.stringify(added)}`);
+const half = sublime.convert(mixed, "markdown", "pdf");
+check(textOf(half.bytes) === "Héllo Привет ???" && half.losses[0].includes("3 characters") && half.uncovered.scripts.length === 1 && half.uncovered.scripts[0].script === "Han", `one font covers its script only: ${textOf(half.bytes)} ${JSON.stringify(half.losses)}`);
+check(JSON.stringify(sublime.uncovered("Привет 日本語").scripts) === '[{"script":"Han","characters":3}]', "uncovered follows the fonts held");
+check(sublime.addFont(noto).outlines === "cff", "a CID-keyed CFF font is accepted");
+sublime.addFont(droid);
+check(sublime.fonts().map(font => font.family).join("|") === "Droid Sans|Noto Sans CJK JP", `fonts lists them once each, in order: ${JSON.stringify(sublime.fonts())}`);
+const full = sublime.convert(mixed, "markdown", "pdf");
+check(textOf(full.bytes) === "Héllo Привет 日本語" && full.losses.length === 0 && full.uncovered === null, `markdown -> pdf with fonts: ${textOf(full.bytes)} ${JSON.stringify(full.losses)}`);
+check(full.bytes.length < droid.length / 4, `the fonts are subset: ${full.bytes.length} bytes`);
+check(sublime.uncovered("Привет 日本語").characters === 0, "nothing uncovered with both fonts");
+// Other document formats reach PDF through the same fonts.
+const html = sublime.convert(new TextEncoder().encode("<p>Привет, <b>日本語</b></p>"), "html", "pdf");
+check(textOf(html.bytes) === "Привет, 日本語" && html.losses.length === 0, `html -> pdf with fonts: ${textOf(html.bytes)}`);
+// What cannot be embedded is refused when added, with the reason.
+const refused = (bytes) => { try { sublime.addFont(bytes); return ""; } catch (error) { return error.message; } };
+check(refused(new TextEncoder().encode("not a font at all")).includes("not a TrueType or OpenType font"), `junk is refused: ${refused(new TextEncoder().encode("not a font at all"))}`);
+check(refused(new TextEncoder().encode("wOF2 and so on")).includes("WOFF"), "WOFF is refused by name");
+check(refused(droid.slice(0, 4000)).length > 0 && refused(new Uint8Array(0)).length > 0, "a cut-off font and an empty one are refused");
+check(sublime.fonts().length === 2, "a refused font is not held");
+const viaOption = sublime.convert(mixed, "markdown", "pdf", { font: "x.ttf" });
+check(viaOption.status === "failed" && viaOption.message.includes("addFont"), `the font option points to addFont: ${viaOption.message}`);
+sublime.clearFonts();
+check(sublime.fonts().length === 0 && textOf(sublime.convert(mixed, "markdown", "pdf").bytes) === "Héllo ?????? ???", "clearFonts drops them");
 
 console.log(`sublime.wasm: ${readFileSync(wasmPath).length} bytes; pages -> docx on text-styles.pages in ${elapsed.toFixed(1)} ms`);
 if (failures.length) {

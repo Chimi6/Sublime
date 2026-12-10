@@ -30,6 +30,11 @@ printpdf = { version = "0.8", default-features = false }
 pdf-extract = "0.9"
 n64romconvert = "=1.1.0"
 
+# Its own workspace root: the parent manifest excludes this crate, and without
+# this table cargo goes on looking upward, so a checkout nested inside another
+# (a git worktree under the main checkout) would be claimed by that one.
+[workspace]
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
