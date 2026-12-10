@@ -2,6 +2,10 @@
 //! Markdown table and comes back as the same rows (line breaks in cells
 //! aside), a document's first table comes out as rows, pipes survive both
 //! ways, and a workbook reaches HTML through the command line.
+#![cfg(any(
+    all(feature = "data", feature = "spreadsheets", feature = "documents"),
+    not(feature = "trimmed")
+))]
 
 use std::fs;
 use std::path::PathBuf;

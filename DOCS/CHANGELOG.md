@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- Format families as Cargo features, so a build can leave formats out: `cargo build --release --features images,data`. The families are `data` (CSV, TSV, JSON, JSON Lines, YAML, TOML, XML), `spreadsheets` (Excel, OpenDocument spreadsheet), `documents` (Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB), `pdf`, `iwork` (Pages, Numbers), `images` (PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO, TIFF), `heic` and `game`; a build that names none has every one, as before. A conversion is in a build when both its formats' families are. `sublime formats` lists what the build converts and ends with what it leaves out, and naming a format left out, by extension or by `--to`/`--from`, fails with "'heic' (HEIC image) is not in this build: it comes with the heic family, and this build has the images family". The Linux binary is 1.2 MB with `images`, 1.4 MB with `data,spreadsheets`, 1.5 MB with `images,data`, against 5.7 MB. The full build is unchanged: the same code, function for function (`DOCS/STATE.md` has how that was checked).
+
 ## [1.1.4] - 2026-12-10
 
 ### Added

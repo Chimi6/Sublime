@@ -2,6 +2,10 @@
 //! of the Pages fixtures must project to the same text as the Pages
 //! documents themselves, and our Word output must read back to the same
 //! Markdown the Pages document gives directly.
+#![cfg(any(
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 
 use std::path::PathBuf;
 

@@ -5,6 +5,7 @@
 //! without ToUnicode (as the Mac writes Hiragino), glyphs set one by one
 //! down columns, a ToUnicode map that gives radicals for ideographs, and
 //! placeholder glyphs whose text is in `/ActualText`.
+#![cfg(any(all(feature = "documents", feature = "pdf"), not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;

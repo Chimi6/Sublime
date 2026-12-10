@@ -4,6 +4,10 @@
 //! loses no word; the file's structure opens in our reader; links become
 //! URI annotations; characters outside WinAnsi are counted as losses;
 //! every document format reaches PDF.
+#![cfg(any(
+    all(feature = "documents", feature = "pdf", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 
 use std::fs;
 use std::path::PathBuf;

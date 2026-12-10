@@ -66,6 +66,20 @@ fn convert(input: &Path, extension: &str, output_directory: &Path) -> i32 {
     }
 }
 
+/// Whether this build converts a file named `name` into `extension`: a
+/// build of some format families only runs the cases of those it has.
+fn in_build(name: &str, extension: &str) -> bool {
+    let known = sublime::registry::all_formats();
+    let from = sublime::format::find_by_extension(Path::new(name), &known);
+    let to = sublime::format::find_by_extension(Path::new(&format!("x.{extension}")), &known);
+    let (Ok(from), Ok(to)) = (from, to) else {
+        return false;
+    };
+    let converters = sublime::registry::converters_for(from, to, None);
+    let options = sublime::planner::PlanOptions::default();
+    sublime::planner::plan(converters, from, to, &options).is_ok()
+}
+
 #[test]
 fn audit_inputs_end_cleanly() {
     let manifest = std::fs::read_to_string(hostile("cases.txt")).expect("cases.txt");
@@ -80,6 +94,9 @@ fn audit_inputs_end_cleanly() {
         let [name, extension, expect] = fields[..] else {
             panic!("bad line in cases.txt: {line}");
         };
+        if !in_build(name, extension) {
+            continue;
+        }
         let code = convert(&hostile(name), extension, &output);
         let ended = if code == 1 { "error" } else { "ok" };
         if ended != expect {
@@ -144,6 +161,9 @@ fn generated_inputs_end_cleanly() {
     let directory = scratch("hostile-generated");
     let mut failures = Vec::new();
     for (name, text, extension, expect) in cases {
+        if !in_build(name, extension) {
+            continue;
+        }
         let input = directory.join(name);
         std::fs::write(&input, text).expect("input written");
         let code = convert(&input, extension, &directory);

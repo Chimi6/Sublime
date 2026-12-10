@@ -2,6 +2,7 @@
 //! tests/fixtures/japanese-input (from `make.py` there) converts, and its
 //! Japanese reads as written. Text, HTML, and RTF go to text; CSV to CSV
 //! (as UTF-8); XML to JSON.
+#![cfg(any(all(feature = "data", feature = "documents"), not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;

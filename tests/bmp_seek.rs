@@ -2,6 +2,7 @@
 //! at a time) gives exactly the rows a stream read gives, across block
 //! boundaries and a partial last block, and a file cut short fails both
 //! ways.
+#![cfg(any(feature = "images", not(feature = "trimmed")))]
 
 use std::io::Cursor;
 

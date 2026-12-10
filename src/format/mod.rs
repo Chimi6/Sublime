@@ -194,12 +194,20 @@ impl fmt::Display for FormatError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             FormatError::UnknownId(id) => {
+                #[cfg(feature = "trimmed")]
+                if let Some(format) = crate::families::not_in_build(id, false) {
+                    return formatter.write_str(&crate::families::not_in_build_message(format));
+                }
                 write!(
                     formatter,
                     "unknown format '{id}'; run `sublime formats` to list known formats"
                 )
             }
             FormatError::UnknownExtension(extension) => {
+                #[cfg(feature = "trimmed")]
+                if let Some(format) = crate::families::not_in_build(extension, true) {
+                    return formatter.write_str(&crate::families::not_in_build_message(format));
+                }
                 write!(
                     formatter,
                     "no known format uses the extension '.{extension}'; use --from or --to"

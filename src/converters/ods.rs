@@ -12,12 +12,28 @@ use std::io::Write;
 use crate::converter::{
     ConvertError, Converter, Entry, Fidelity, Input, Location, MemoryParts, Parts, Tier,
 };
+#[cfg_attr(
+    not(any(feature = "iwork", not(feature = "trimmed"))),
+    allow(unused_imports)
+)]
 use crate::converters::numbers::{ExcelCodes, excel_cell, pick_tables, read_all};
+#[cfg_attr(
+    not(any(feature = "iwork", not(feature = "trimmed"))),
+    allow(unused_imports)
+)]
 use crate::converters::pages_to_json::package_error;
 use crate::event::Context;
 use crate::format::{Format, Setting, formats};
+#[cfg_attr(
+    not(any(feature = "documents", not(feature = "trimmed"))),
+    allow(unused_imports)
+)]
 use crate::io::csv::{CsvReader, CsvWriter, DocumentTables, Record};
 use crate::io::ods::{Need, OdsCell, OdsError, OdsWriter, Sheet, Spreadsheet, Value};
+#[cfg_attr(
+    not(any(feature = "iwork", not(feature = "trimmed"))),
+    allow(unused_imports)
+)]
 use crate::io::pages::{
     NumbersRows, NumbersSheet, NumbersTable, Package, Scope, WorkbookReader, write_numbers_to,
 };
@@ -178,6 +194,11 @@ impl Converter for OdsTo {
                 }
                 Ok(())
             }
+            #[cfg(not(any(feature = "iwork", not(feature = "trimmed"))))]
+            Target::Numbers => Err(ConvertError::Unsupported(
+                "Numbers is not in this build".to_string(),
+            )),
+            #[cfg(any(feature = "iwork", not(feature = "trimmed")))]
             Target::Numbers => {
                 let mut sheets = Vec::new();
                 let names = book.read(
@@ -307,6 +328,7 @@ fn xlsx_cell<'a>(book: &'a Spreadsheet<'_>, cell: &OdsCell<'a>) -> (XlsxCell<'a>
 
 /// A sheet as a Numbers table: each cell's value as text (Numbers types
 /// it), the Numbers format of its Excel code, and its merges.
+#[cfg(any(feature = "iwork", not(feature = "trimmed")))]
 fn numbers_table(book: &Spreadsheet<'_>, sheet: &Sheet) -> Result<NumbersTable, ConvertError> {
     let mut table = NumbersTable {
         name: "Table 1".to_string(),
@@ -540,6 +562,13 @@ impl Converter for ToOds {
                 }
                 writer.finish()?;
             }
+            #[cfg(not(any(feature = "documents", not(feature = "trimmed"))))]
+            Source::Document => {
+                return Err(ConvertError::Unsupported(
+                    "Markdown is not in this build".to_string(),
+                ));
+            }
+            #[cfg(any(feature = "documents", not(feature = "trimmed")))]
             Source::Document => {
                 let text = crate::converters::input::read_text_document(&mut input)?;
                 let mut found = DocumentTables::new();
@@ -570,6 +599,13 @@ impl Converter for ToOds {
                 }
                 writer.finish()?;
             }
+            #[cfg(not(any(feature = "iwork", not(feature = "trimmed"))))]
+            Source::Numbers => {
+                return Err(ConvertError::Unsupported(
+                    "Numbers is not in this build".to_string(),
+                ));
+            }
+            #[cfg(any(feature = "iwork", not(feature = "trimmed")))]
             Source::Numbers => {
                 let bytes = read_all(&mut input)?;
                 let package =

@@ -2,6 +2,7 @@
 //! PDF, a page each in the order given. A JPEG goes in as it is; every
 //! other image is read into its page as rows. The PDF is written to a
 //! `.part` file and renamed into place when every page is in.
+#![cfg(any(all(feature = "images", feature = "pdf"), not(feature = "trimmed")))]
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Read};

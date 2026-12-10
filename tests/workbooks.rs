@@ -3,6 +3,10 @@
 //! travel together into formats that hold several (JSON as an object of
 //! sheets, a document as a table per sheet, a workbook as a sheet per
 //! table).
+#![cfg(any(
+    all(feature = "data", feature = "spreadsheets"),
+    not(feature = "trimmed")
+))]
 
 use std::path::PathBuf;
 

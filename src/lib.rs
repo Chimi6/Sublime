@@ -8,9 +8,14 @@ pub mod converter;
 pub mod converters;
 pub mod document;
 pub mod event;
+pub mod families;
 pub mod format;
+#[cfg_attr(feature = "trimmed", allow(dead_code, unused_imports))]
 pub mod image;
-#[cfg(feature = "dev-tools")]
+#[cfg(all(
+    feature = "dev-tools",
+    any(feature = "iwork", not(feature = "trimmed"))
+))]
 pub mod inspect;
 pub mod io;
 pub mod limits;

@@ -118,6 +118,14 @@ impl fmt::Display for PlanError {
                 )
             }
             PlanError::NoPath { from, to, pruned } => {
+                #[cfg(feature = "trimmed")]
+                if pruned.is_empty() {
+                    return write!(
+                        formatter,
+                        "no conversion path from '{from}' to '{to}' in this build, which has {}",
+                        crate::families::this_build()
+                    );
+                }
                 if pruned.is_empty() {
                     write!(formatter, "no conversion path from '{from}' to '{to}'")
                 } else {

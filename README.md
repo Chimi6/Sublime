@@ -27,6 +27,24 @@ build from source with `cargo install --path .` (Rust 1.85 or newer).
 | `x86_64-pc-windows-msvc` | Windows |
 | `wasm` | any browser (see below) |
 
+### A smaller binary
+
+The formats come in families, and a build can have some of them only:
+
+    cargo build --release --no-default-features --features images,data
+
+Name the families you want; naming none (a plain `cargo build`) builds
+every one. They are `data` (CSV, TSV, JSON, JSON Lines, YAML, TOML, XML),
+`spreadsheets` (Excel, OpenDocument spreadsheet), `documents` (Markdown,
+HTML, text, Word, OpenDocument text, RTF, EPUB), `pdf`, `iwork` (Pages,
+Numbers), `images` (PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO, TIFF),
+`heic`, and `game` (N64 ROMs). A conversion is in the build when both its
+formats' families are; `sublime formats` lists what the build converts
+and names what it leaves out, and a format left out is refused as "not in
+this build". On Linux the full binary is 5.7 MB; `images,data` is 1.5 MB,
+`images` 1.2 MB, `data,spreadsheets` 1.4 MB, and `documents,pdf,iwork`
+4.6 MB. `DOCS/CONTRIBUTING.md` lists every format's family.
+
 ## Binary or browser
 
 | | `sublime` binary | `sublime.wasm` |

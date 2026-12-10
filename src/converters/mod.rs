@@ -2,48 +2,180 @@
 //! in `src/registry.rs`.
 
 pub mod errors;
+#[cfg(any(
+    feature = "data",
+    feature = "spreadsheets",
+    feature = "documents",
+    all(feature = "pdf", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod input;
 
+#[cfg(any(
+    feature = "data",
+    feature = "spreadsheets",
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod csv_to_json;
+#[cfg(any(
+    all(feature = "data", feature = "spreadsheets"),
+    not(feature = "trimmed")
+))]
 pub mod csv_to_xlsx;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub mod docx_to_html;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub mod docx_to_markdown;
+#[cfg(any(
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod docx_to_pages;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub mod docx_to_text;
+#[cfg(any(
+    feature = "documents",
+    all(feature = "pdf", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod epub;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub mod html_to_docx;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub mod html_to_markdown;
+#[cfg(any(
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod html_to_pages;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub mod html_to_text;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
 pub mod hub;
+#[cfg_attr(feature = "trimmed", allow(dead_code, unused_imports))]
+#[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod image;
+#[cfg(any(
+    feature = "data",
+    feature = "spreadsheets",
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod json_to_csv;
+#[cfg(any(feature = "iwork", not(feature = "trimmed")))]
 pub mod json_to_pages;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub mod markdown_json_to_markdown;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub mod markdown_to_docx;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub mod markdown_to_html;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub mod markdown_to_json;
+#[cfg(any(
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod markdown_to_pages;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub mod markdown_to_text;
+#[cfg(any(feature = "game", not(feature = "trimmed")))]
 pub mod n64;
+#[cfg(any(
+    feature = "spreadsheets",
+    all(feature = "data", feature = "iwork"),
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod numbers;
+#[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
 pub mod ods;
+#[cfg(any(
+    feature = "documents",
+    all(feature = "pdf", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod odt;
+#[cfg(any(
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod pages_to_docx;
+#[cfg(any(
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod pages_to_html;
+#[cfg(any(
+    feature = "spreadsheets",
+    feature = "documents",
+    feature = "iwork",
+    not(feature = "trimmed")
+))]
 pub mod pages_to_json;
+#[cfg(any(
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod pages_to_markdown;
+#[cfg(any(
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod pages_to_text;
+#[cfg(any(
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod pages_to_xlsx;
+#[cfg(any(all(feature = "documents", feature = "pdf"), not(feature = "trimmed")))]
 pub mod pdf_to_document;
+#[cfg(any(all(feature = "documents", feature = "pdf"), not(feature = "trimmed")))]
 pub mod pdf_to_text;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
 pub mod rows;
+#[cfg(any(
+    feature = "data",
+    feature = "spreadsheets",
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod rows_document;
+#[cfg(any(
+    feature = "documents",
+    all(feature = "pdf", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod rtf;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub mod text_to_docx;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub mod text_to_html;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub mod text_to_markdown;
+#[cfg(any(
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod text_to_pages;
+#[cfg(any(
+    all(feature = "data", feature = "iwork"),
+    all(feature = "spreadsheets", feature = "iwork"),
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod to_numbers;
+#[cfg(any(
+    all(feature = "documents", feature = "pdf"),
+    all(feature = "pdf", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod to_pdf;
+#[cfg(any(
+    feature = "data",
+    feature = "spreadsheets",
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod xlsx_to_csv;

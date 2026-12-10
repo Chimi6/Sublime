@@ -1,6 +1,7 @@
 //! The JPEG reader against files Pillow (libjpeg-turbo) wrote in every
 //! baseline shape we read: every image decodes to the pixels Pillow
 //! decodes (`.pix` beside it), and every corrupt image is refused.
+#![cfg(any(feature = "images", not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;

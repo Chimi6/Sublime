@@ -12,6 +12,27 @@ publish = false
 # Intentionally empty. See DOCS/DEPENDENCIES.md before adding anything.
 
 [features]
+# Format families. A build that names none has every one; a build that
+# names some has those only:
+#
+#     cargo build --release --features images,data
+#
+# Naming none is the default rather than a `default` list of all eight
+# because cargo hashes the features a build enables into every symbol,
+# which moves the code and changes the bytes: so, the full build stays the
+# very binary and modules it was before the families existed.
+# `--no-default-features` is accepted and changes nothing. A family turns
+# `trimmed` on, the switch the code reads; it is not for naming by hand.
+# DOCS/CONTRIBUTING.md lists the formats of each family.
+data = ["trimmed"]
+spreadsheets = ["trimmed"]
+documents = ["trimmed"]
+pdf = ["trimmed"]
+iwork = ["trimmed"]
+images = ["trimmed"]
+heic = ["images"]
+game = ["trimmed"]
+trimmed = []
 # `sublime inspect`: dumps an iWork package's object graph. Development only.
 dev-tools = []
 
