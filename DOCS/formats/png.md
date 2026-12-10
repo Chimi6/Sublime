@@ -84,7 +84,19 @@ deflates each part three ways (the longest search, the default, greedy
 matching), keeping the smallest: 6% smaller on a smooth wallpaper and
 10% on a screenshot of text, no change on a noise photograph, in 3 to 8
 times the time; never larger but by a few bytes on images of a few
-pixels. fast is the same as balanced (deflate's default is near the fast end already: a shorter search saved under a tenth of the time for 1 to 4% more bytes).
+pixels.
+
+`--effort fast` keeps balanced's filters and deflates with the quick
+level (`Level::Quick` in `src/io/deflate/compress.rs`): greedy matching
+against the one earlier position that shares a hash of four bytes, a
+step between searches that grows where nothing repeats, a match under
+eight bytes taken only when its literals would cost more (priced by how
+often each byte comes in the next 32 KiB), and the same blocks and
+Huffman codes as every level. For a picture shown or used at once: a
+4000 by 3000 photograph's rows deflate in a third of balanced's time for
+1.6% more bytes, a screenshot's and a graphic's in half to two thirds of
+the time for 3 and 9% more (`DOCS/benchmarks/wasm.md` has the table
+against zlib's levels 1 and 6). The pixels are the same.
 
 ## Known deviations
 

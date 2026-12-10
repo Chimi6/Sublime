@@ -125,13 +125,17 @@ impl FilteredZlib {
 
     /// Sets how hard the rows are filtered and deflated: max tries
     /// filters on every row (balanced and fast every fourth) and takes
-    /// deflate's longest search.
+    /// deflate's longest search; fast takes its quick level, a third of
+    /// balanced's time on a photograph for 2% more bytes.
     pub(crate) fn with_effort(mut self, effort: crate::format::Effort) -> FilteredZlib {
         self.trial_every = match effort {
             crate::format::Effort::Max => 1,
             crate::format::Effort::Fast | crate::format::Effort::Balanced => 4,
         };
-        self.level = Level::for_effort(Level::Default, effort);
+        self.level = match effort {
+            crate::format::Effort::Fast => Level::Quick,
+            _ => Level::for_effort(Level::Default, effort),
+        };
         self
     }
 

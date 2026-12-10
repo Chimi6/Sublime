@@ -37,6 +37,28 @@ same("apple-photo", png, "png", "heic", { effort: "fast" });
 same("apple-photo", png, "png", "heic", { quality: 80 });
 same("apple-photo", png, "png", "tiff");
 same("apple-photo", png, "png", "pdf");
+same("apple-photo", png, "png", "webp");
+same("apple-photo", jpeg, "jpeg", "png", { effort: "fast" });
+// Pixels in hand, through each module's encodeRGBA.
+const pam = same("apple-photo", png, "png", "pam");
+const header = new TextDecoder().decode(pam.subarray(0, 100));
+const [width, height, depth] = ["WIDTH", "HEIGHT", "DEPTH"].map((key) => Number(header.match(new RegExp(`${key} (\\d+)`))[1]));
+const samples = pam.subarray(pam.length - width * height * depth);
+const rgba = new Uint8ClampedArray(width * height * 4).fill(255);
+for (let pixel = 0; pixel < width * height; pixel++) {
+  rgba.set(samples.subarray(pixel * depth, pixel * depth + 3), pixel * 4);
+}
+for (const [to, options] of [["png", {}], ["png", { effort: "fast" }], ["jpeg", { quality: 85 }], ["webp", { effort: "fast" }]]) {
+  const one = small.encodeRGBA(width, height, rgba, to, options);
+  const other = fast.encodeRGBA(width, height, rgba, to, options);
+  const equal = one.status === other.status && one.bytes.length === other.bytes.length
+    && one.bytes.every((byte, index) => byte === other.bytes[index]);
+  if (!one.status.startsWith("converted")) {
+    failures.push(`encodeRGBA -> ${to}: ${one.status} ${one.message}`);
+  } else if (!equal) {
+    failures.push(`encodeRGBA -> ${to} ${JSON.stringify(options)}: the two modules differ`);
+  }
+}
 const pages = read("pages/text-styles.pages");
 same("text-styles", pages, "pages", "docx");
 same("text-styles", pages, "pages", "markdown");
