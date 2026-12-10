@@ -127,8 +127,8 @@ impl Converter for PdfToDocument {
                 notes
             }
         };
+        report_text_notes(&notes, page, context)?;
         output.flush()?;
-        report_text_notes(&notes, context);
         Ok(())
     }
 }

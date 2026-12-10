@@ -119,6 +119,12 @@ pub struct Format {
     pub extensions: &'static [&'static str],
     pub magic: Option<&'static [u8]>,
     pub category: Category,
+    /// Whether a file of this format can also be nothing but pictures on
+    /// pages, whatever its category says (PDF: a scan, or an image set on
+    /// a page). The planner keeps the two apart: a path never takes such a
+    /// format in as pictures and out as writing, or the other way round
+    /// (`planner::Holding`).
+    pub also_pictures: bool,
     /// The options that mean something when this format is read.
     pub read_options: &'static [Setting],
     /// The options that mean something when this format is written.
@@ -290,6 +296,7 @@ mod tests {
         extensions: &["pngish", "pgi"],
         magic: Some(&[0x89, b'P', b'N', b'G']),
         category: Category::Image,
+        also_pictures: false,
         read_options: &[],
         write_options: &[],
     };
@@ -389,6 +396,7 @@ mod tests {
             extensions: &[],
             magic: None,
             category: Category::Document,
+            also_pictures: false,
             read_options: &[],
             write_options: &[],
         };

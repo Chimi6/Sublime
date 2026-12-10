@@ -6,6 +6,11 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- Images and documents are no longer joined through PDF. `sublime check png csv` used to plan `png-to-pdf -> pdf-to-markdown -> markdown-to-csv`, and converting wrote an empty file and exited 0; `csv -> png` planned `csv-to-markdown -> markdown-to-pdf -> pdf-to-png`, which always failed with "page 1 holds no image". An image set on a PDF page holds no text or table, and a page set from text holds no image to take out, so the planner now treats a PDF of pictures and a PDF of writing as two places: 540 paths that could not produce anything are gone (image to document or data, and document or data to image; 1,162 paths before, 622 now), `check` and `convert` exit 3 with "no conversion path" for them, also under `--via pdf`, and the WebAssembly module's `paths()` no longer lists them. Every converter and every other path is unchanged: an image still goes into a PDF and comes back out of a scan, and documents and tables still go to PDF and PDF to documents.
+- A conversion that carries over nothing of its input fails instead of writing an empty result. A document without a table going to CSV, TSV, JSON, JSON Lines, Excel, OpenDocument or Numbers (and on to TOML, YAML or XML) ends with "the document has no table to convert" and exit 1, where it wrote an empty file, an empty sheet or `[]` with a warning; so does a Numbers document without a table. A PDF none of whose pages has text (a scan, an image set on a page) going to a document or text ends with "the PDF has no text to convert" and exit 1, where it wrote an empty document. No file is left behind, and the WebAssembly module answers `failed` with the message where it answered `converted-with-loss` with 0 bytes. An input that is itself empty (an empty document, a PDF of blank pages) still converts to the empty output it is, with the warning it had.
+
 ## [1.1.3] - 2026-12-09
 
 ### Changed

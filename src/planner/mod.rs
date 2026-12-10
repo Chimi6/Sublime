@@ -10,7 +10,7 @@ use std::fmt;
 
 use crate::converter::{Entry, FidelityKind};
 use crate::event::Hop;
-use crate::format::Format;
+use crate::format::{Category, Format};
 
 pub use execute::{execute, execute_in_memory, execute_parts};
 
@@ -145,17 +145,129 @@ pub fn plan(
     }
     let via = match options.via {
         Some(via) => via,
-        None => return search(converters, from, to, options.strict),
+        None => return search(converters, from, to, options.strict, Ends::ANY),
     };
     let via_is_endpoint = via == from || via == to;
     if via_is_endpoint {
-        return search(converters, from, to, options.strict);
+        return search(converters, from, to, options.strict, Ends::ANY);
     }
-    let first_leg = search(converters, from, via, options.strict)?;
-    let second_leg = search(converters, via, to, options.strict)?;
-    let mut hops = first_leg.hops;
-    hops.extend(second_leg.hops);
-    Ok(Plan { hops })
+    let failure = match through(converters, from, via, to, options.strict) {
+        Ok(plan) => return Ok(plan),
+        Err(failure) => failure,
+    };
+    if !via.also_pictures {
+        return Err(failure);
+    }
+    // Each leg may exist on its own (an image into PDF, PDF into text)
+    // while the two do not join: the failure is the whole path's.
+    let mut pruned = Vec::new();
+    if options.strict
+        && let Ok(plan) = through(converters, from, via, to, false)
+    {
+        for hop in plan.hops {
+            if !hop.fidelity.is_lossless() {
+                pruned.push(hop.name);
+            }
+        }
+    }
+    Err(PlanError::NoPath {
+        from: from.id,
+        to: to.id,
+        pruned,
+    })
+}
+
+/// What a hop takes a format as: what its category says it holds, or, for
+/// a format that can also be nothing but pictures on pages
+/// (`Format::also_pictures`, PDF), pictures.
+///
+/// A hop between such a format and an image format reads or writes
+/// pictures (an image set on a page, a page's embedded image); any other
+/// hop reads or writes what the category says (text, tables). The two are
+/// separate places in the graph, so no path enters one and leaves by the
+/// other: an image set on a page never yields text, and pages set from
+/// text never yield an embedded image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holding {
+    Own,
+    Pictures,
+}
+
+impl Holding {
+    /// What a hop between `format` and `other` takes `format` as.
+    fn of(format: &Format, other: &Format) -> Holding {
+        if format.also_pictures && other.category == Category::Image {
+            Holding::Pictures
+        } else {
+            Holding::Own
+        }
+    }
+
+    /// Everything a hop can take `format` as.
+    fn all(format: &Format) -> &'static [Holding] {
+        if format.also_pictures {
+            &[Holding::Own, Holding::Pictures]
+        } else {
+            &[Holding::Own]
+        }
+    }
+}
+
+/// What a search's first hop must take its input as and its last hop its
+/// output: anything, except on the two sides of a waypoint, which must
+/// agree.
+#[derive(Debug, Clone, Copy)]
+struct Ends {
+    start: Option<Holding>,
+    end: Option<Holding>,
+}
+
+impl Ends {
+    const ANY: Ends = Ends {
+        start: None,
+        end: None,
+    };
+}
+
+/// The path from `from` to `to` by way of `via`: the best path into it and
+/// the best out of it that take it as the same thing.
+fn through(
+    converters: &'static [Entry],
+    from: &'static Format,
+    via: &'static Format,
+    to: &'static Format,
+    strict: bool,
+) -> Result<Plan, PlanError> {
+    let mut failure: Option<PlanError> = None;
+    for held in Holding::all(via) {
+        let into = Ends {
+            start: None,
+            end: Some(*held),
+        };
+        let out_of = Ends {
+            start: Some(*held),
+            end: None,
+        };
+        let first_leg = search(converters, from, via, strict, into);
+        let second_leg = search(converters, via, to, strict, out_of);
+        match (first_leg, second_leg) {
+            (Ok(first_leg), Ok(second_leg)) => {
+                let mut hops = first_leg.hops;
+                hops.extend(second_leg.hops);
+                return Ok(Plan { hops });
+            }
+            (Err(error), _) | (Ok(_), Err(error)) => {
+                if failure.is_none() {
+                    failure = Some(error);
+                }
+            }
+        }
+    }
+    Err(failure.unwrap_or(PlanError::NoPath {
+        from: from.id,
+        to: to.id,
+        pruned: Vec::new(),
+    }))
 }
 
 fn search(
@@ -163,8 +275,9 @@ fn search(
     from: &'static Format,
     to: &'static Format,
     strict: bool,
+    ends: Ends,
 ) -> Result<Plan, PlanError> {
-    let unrestricted = dijkstra(converters, from, to, false);
+    let unrestricted = dijkstra(converters, from, to, false, ends);
     if !strict {
         return match unrestricted {
             Some(plan) => Ok(plan),
@@ -175,7 +288,7 @@ fn search(
             }),
         };
     }
-    let restricted = dijkstra(converters, from, to, true);
+    let restricted = dijkstra(converters, from, to, true, ends);
     if let Some(plan) = restricted {
         return Ok(plan);
     }
@@ -207,41 +320,58 @@ impl PathCost {
     }
 }
 
-/// Readable Dijkstra over a graph of at most a few hundred formats.
+/// A place in the graph: a format, and what the hops there take it as.
+type Node = (&'static str, Holding);
+
+/// Readable Dijkstra over a graph of at most a few hundred formats. A
+/// format that can also be nothing but pictures is two places (`Holding`).
 fn dijkstra(
     converters: &'static [Entry],
     from: &'static Format,
     to: &'static Format,
     lossless_only: bool,
+    ends: Ends,
 ) -> Option<Plan> {
-    let mut node_ids: Vec<&'static str> = Vec::new();
-    push_node(&mut node_ids, from.id);
-    push_node(&mut node_ids, to.id);
+    let mut nodes: Vec<Node> = Vec::new();
+    for held in Holding::all(from) {
+        push_node(&mut nodes, (from.id, *held));
+    }
+    for held in Holding::all(to) {
+        push_node(&mut nodes, (to.id, *held));
+    }
     let mut edges: Vec<&'static Entry> = Vec::new();
     for converter in converters {
         let allowed = !lossless_only || converter.fidelity.is_lossless();
         if !allowed {
             continue;
         }
-        push_node(&mut node_ids, converter.from.id);
-        push_node(&mut node_ids, converter.to.id);
+        push_node(&mut nodes, edge_source(converter));
+        push_node(&mut nodes, edge_target(converter));
         edges.push(converter);
     }
 
-    let node_count = node_ids.len();
-    let source = index_of(&node_ids, from.id);
-    let target = index_of(&node_ids, to.id);
+    let node_count = nodes.len();
     let mut best: Vec<Option<PathCost>> = vec![None; node_count];
     let mut incoming_edge: Vec<Option<usize>> = vec![None; node_count];
     let mut visited: Vec<bool> = vec![false; node_count];
-    best[source] = Some(PathCost {
-        cost: 0,
-        hops: 0,
-        tier: 0,
-    });
+    for held in Holding::all(from) {
+        let allowed = ends.start.is_none_or(|start| start == *held);
+        if allowed {
+            let source = index_of(&nodes, (from.id, *held))?;
+            best[source] = Some(PathCost {
+                cost: 0,
+                hops: 0,
+                tier: 0,
+            });
+        }
+    }
 
+    let mut target: Option<usize> = None;
     while let Some(current) = pick_next(&best, &visited) {
-        if current == target {
+        let (current_id, current_held) = nodes[current];
+        let is_target = current_id == to.id && ends.end.is_none_or(|end| end == current_held);
+        if is_target {
+            target = Some(current);
             break;
         }
         visited[current] = true;
@@ -250,11 +380,10 @@ fn dijkstra(
             None => break,
         };
         for (edge_index, converter) in edges.iter().enumerate() {
-            let edge_source = index_of(&node_ids, converter.from.id);
-            if edge_source != current {
+            if edge_source(converter) != nodes[current] {
                 continue;
             }
-            let neighbor = index_of(&node_ids, converter.to.id);
+            let neighbor = index_of(&nodes, edge_target(converter))?;
             let candidate = PathCost {
                 cost: current_cost.cost + converter.fidelity.cost(),
                 hops: current_cost.hops + 1,
@@ -274,33 +403,37 @@ fn dijkstra(
         }
     }
 
-    best[target]?;
+    // A start has no incoming edge: every edge costs something.
     let mut hops: Vec<&'static Entry> = Vec::new();
-    let mut cursor = target;
-    while cursor != source {
-        let edge_index = incoming_edge[cursor]?;
+    let mut cursor = target?;
+    while let Some(edge_index) = incoming_edge[cursor] {
         let converter = edges[edge_index];
         hops.push(converter);
-        cursor = index_of(&node_ids, converter.from.id);
+        cursor = index_of(&nodes, edge_source(converter))?;
     }
     hops.reverse();
     Some(Plan { hops })
 }
 
-fn push_node(node_ids: &mut Vec<&'static str>, id: &'static str) {
-    let already_present = node_ids.contains(&id);
+/// Where a converter's hop starts: its input format, as the hop reads it.
+fn edge_source(converter: &Entry) -> Node {
+    (converter.from.id, Holding::of(converter.from, converter.to))
+}
+
+/// Where a converter's hop ends: its output format, as the hop writes it.
+fn edge_target(converter: &Entry) -> Node {
+    (converter.to.id, Holding::of(converter.to, converter.from))
+}
+
+fn push_node(nodes: &mut Vec<Node>, node: Node) {
+    let already_present = nodes.contains(&node);
     if !already_present {
-        node_ids.push(id);
+        nodes.push(node);
     }
 }
 
-fn index_of(node_ids: &[&'static str], id: &str) -> usize {
-    for (index, existing) in node_ids.iter().enumerate() {
-        if *existing == id {
-            return index;
-        }
-    }
-    0
+fn index_of(nodes: &[Node], node: Node) -> Option<usize> {
+    nodes.iter().position(|existing| *existing == node)
 }
 
 fn pick_next(best: &[Option<PathCost>], visited: &[bool]) -> Option<usize> {
@@ -351,7 +484,6 @@ mod tests {
     use super::*;
     use crate::converter::{ConvertError, Converter, Fidelity, Input, Tier};
     use crate::event::Context;
-    use crate::format::Category;
     use std::io::Write;
 
     static A: Format = Format {
@@ -360,6 +492,7 @@ mod tests {
         extensions: &["a"],
         magic: None,
         category: Category::Data,
+        also_pictures: false,
         read_options: &[],
         write_options: &[],
     };
@@ -369,6 +502,7 @@ mod tests {
         extensions: &["b"],
         magic: None,
         category: Category::Data,
+        also_pictures: false,
         read_options: &[],
         write_options: &[],
     };
@@ -378,6 +512,7 @@ mod tests {
         extensions: &["c"],
         magic: None,
         category: Category::Data,
+        also_pictures: false,
         read_options: &[],
         write_options: &[],
     };
@@ -387,6 +522,7 @@ mod tests {
         extensions: &["d"],
         magic: None,
         category: Category::Data,
+        also_pictures: false,
         read_options: &[],
         write_options: &[],
     };
@@ -470,6 +606,179 @@ mod tests {
         fidelity: Fidelity::Lossless,
         tier: Tier::External,
     };
+
+    /// A picture format, and a format of pages that holds writing or
+    /// nothing but pictures, as PDF does.
+    static PICTURE: Format = Format {
+        id: "picture",
+        display_name: "Picture",
+        extensions: &["picture"],
+        magic: None,
+        category: Category::Image,
+        also_pictures: false,
+        read_options: &[],
+        write_options: &[],
+    };
+    static OTHER_PICTURE: Format = Format {
+        id: "other-picture",
+        display_name: "Other picture",
+        extensions: &["other"],
+        magic: None,
+        category: Category::Image,
+        also_pictures: false,
+        read_options: &[],
+        write_options: &[],
+    };
+    static PAGES: Format = Format {
+        id: "pages",
+        display_name: "Pages",
+        extensions: &["pages"],
+        magic: None,
+        category: Category::Document,
+        also_pictures: true,
+        read_options: &[],
+        write_options: &[],
+    };
+
+    const fn fake(name: &'static str, from: &'static Format, to: &'static Format) -> Fake {
+        Fake {
+            name,
+            from,
+            to,
+            fidelity: Fidelity::Lossless,
+            tier: Tier::Native,
+        }
+    }
+
+    static PICTURE_PAGES: Fake = fake("picture-pages", &PICTURE, &PAGES);
+    static PAGES_PICTURE: Fake = fake("pages-picture", &PAGES, &PICTURE);
+    static OTHER_PICTURE_PICTURE: Fake = fake("other-picture", &OTHER_PICTURE, &PICTURE);
+    static PAGES_OTHER_PICTURE: Fake = fake("pages-other", &PAGES, &OTHER_PICTURE);
+    static A_PAGES: Fake = fake("a-pages", &A, &PAGES);
+    static PAGES_A: Fake = fake("pages-a", &PAGES, &A);
+    static PAGES_B: Fake = fake("pages-b", &PAGES, &B);
+    static PICTURE_A: Fake = fake("picture-a", &PICTURE, &A);
+
+    /// Every converter into and out of the pages format.
+    fn paged() -> &'static [Entry] {
+        graph(&[
+            &PICTURE_PAGES,
+            &PAGES_PICTURE,
+            &OTHER_PICTURE_PICTURE,
+            &PAGES_OTHER_PICTURE,
+            &A_PAGES,
+            &PAGES_A,
+            &PAGES_B,
+        ])
+    }
+
+    fn planned(
+        converters: &'static [Entry],
+        from: &'static Format,
+        to: &'static Format,
+    ) -> Result<Vec<&'static str>, PlanError> {
+        plan(converters, from, to, &PlanOptions::default()).map(|plan| names(&plan))
+    }
+
+    fn no_path(from: &'static str, to: &'static str) -> PlanError {
+        PlanError::NoPath {
+            from,
+            to,
+            pruned: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn pictures_set_on_pages_are_never_read_as_writing() {
+        let converters = paged();
+        assert_eq!(
+            planned(converters, &PICTURE, &A),
+            Err(no_path("picture", "a"))
+        );
+        assert_eq!(
+            planned(converters, &PICTURE, &B),
+            Err(no_path("picture", "b"))
+        );
+        assert_eq!(
+            planned(converters, &OTHER_PICTURE, &A),
+            Err(no_path("other-picture", "a"))
+        );
+    }
+
+    #[test]
+    fn pages_set_from_writing_are_never_read_as_pictures() {
+        let converters = paged();
+        assert_eq!(
+            planned(converters, &A, &PICTURE),
+            Err(no_path("a", "picture"))
+        );
+        assert_eq!(
+            planned(converters, &A, &OTHER_PICTURE),
+            Err(no_path("a", "other-picture"))
+        );
+    }
+
+    #[test]
+    fn every_hop_into_and_out_of_pages_stays() {
+        let converters = paged();
+        assert_eq!(
+            planned(converters, &PICTURE, &PAGES),
+            Ok(vec!["picture-pages"])
+        );
+        assert_eq!(
+            planned(converters, &PAGES, &PICTURE),
+            Ok(vec!["pages-picture"])
+        );
+        assert_eq!(planned(converters, &A, &PAGES), Ok(vec!["a-pages"]));
+        assert_eq!(planned(converters, &PAGES, &A), Ok(vec!["pages-a"]));
+        // And the paths that start at pages or end there, whichever way
+        // the pages are taken.
+        assert_eq!(
+            planned(converters, &OTHER_PICTURE, &PAGES),
+            Ok(vec!["other-picture", "picture-pages"])
+        );
+        assert_eq!(planned(converters, &PAGES, &B), Ok(vec!["pages-b"]));
+    }
+
+    #[test]
+    fn a_path_goes_through_pages_taken_one_way() {
+        let converters = paged();
+        // Writing in, writing out.
+        assert_eq!(planned(converters, &A, &B), Ok(vec!["a-pages", "pages-b"]));
+        // Pictures in, pictures out.
+        assert_eq!(
+            planned(converters, &PICTURE, &OTHER_PICTURE),
+            Ok(vec!["picture-pages", "pages-other"])
+        );
+    }
+
+    #[test]
+    fn a_converter_that_reads_pictures_into_writing_joins_the_two() {
+        // What crosses is declared by a converter between the two kinds
+        // (a reader of the text in a picture), never by the pages.
+        let converters = graph(&[&PICTURE_PAGES, &PAGES_A, &PICTURE_A, &A_B]);
+        assert_eq!(
+            planned(converters, &PICTURE, &B),
+            Ok(vec!["picture-a", "a-b"])
+        );
+    }
+
+    #[test]
+    fn via_pages_joins_only_legs_that_take_them_the_same_way() {
+        let converters = paged();
+        let via = PlanOptions {
+            strict: false,
+            via: Some(&PAGES),
+        };
+        let crossing = plan(converters, &PICTURE, &A, &via).unwrap_err();
+        assert_eq!(crossing, no_path("picture", "a"));
+        let crossing_back = plan(converters, &A, &PICTURE, &via).unwrap_err();
+        assert_eq!(crossing_back, no_path("a", "picture"));
+        let writing = plan(converters, &A, &B, &via).unwrap();
+        assert_eq!(names(&writing), vec!["a-pages", "pages-b"]);
+        let pictures = plan(converters, &PICTURE, &OTHER_PICTURE, &via).unwrap();
+        assert_eq!(names(&pictures), vec!["picture-pages", "pages-other"]);
+    }
 
     fn names(plan: &Plan) -> Vec<&'static str> {
         plan.hops.iter().map(|hop| hop.name).collect()

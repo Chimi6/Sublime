@@ -549,8 +549,11 @@ impl Converter for ToOds {
                     &mut found,
                 );
                 if found.tables.is_empty() {
-                    context
-                        .warning("the document has no table; the spreadsheet has one empty sheet");
+                    crate::converters::rows_document::without_table(
+                        &text,
+                        "the spreadsheet has one empty sheet",
+                        context,
+                    )?;
                 }
                 let first = found
                     .tables

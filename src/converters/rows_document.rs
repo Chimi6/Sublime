@@ -90,6 +90,28 @@ impl RowsToMarkdown {
     }
 }
 
+/// The failure of a document without a table going to a format that holds
+/// only tables: everything in it would be dropped, and an empty file,
+/// sheet or array would pass for a conversion.
+pub(crate) fn no_table() -> ConvertError {
+    ConvertError::Unsupported("the document has no table to convert".to_string())
+}
+
+/// What a document (`text`, as Markdown) without a table comes to: a
+/// failure when it holds anything, since none of it is carried; when it
+/// is empty, the empty output `emptied` describes, which is all of it.
+pub(crate) fn without_table(
+    text: &str,
+    emptied: &str,
+    context: &mut Context<'_>,
+) -> Result<(), ConvertError> {
+    if text.trim().is_empty() {
+        context.warning(format!("the document has no table; {emptied}"));
+        return Ok(());
+    }
+    Err(no_table())
+}
+
 /// Markdown -> rows: the document's first table.
 pub struct MarkdownToRows {
     pub name: &'static str,
@@ -124,7 +146,7 @@ impl Converter for MarkdownToRows {
         let found = rows.found_table();
         rows.finish()?;
         if !found {
-            context.warning("the document has no table; the output is empty");
+            without_table(&text, "the output is empty", context)?;
         }
         Ok(())
     }
@@ -150,7 +172,7 @@ impl Converter for MarkdownToRows {
         parse_into(&text, Options::default(), &mut tables);
         let found = tables.finish()?;
         if found == 0 {
-            context.warning("the document has no table; the output is empty");
+            without_table(&text, "the output is empty", context)?;
             parts.part("")?;
         }
         Ok(())
@@ -218,7 +240,7 @@ impl Converter for MarkdownToXlsx {
         let mut tables = DocumentTables::new();
         parse_into(&text, Options::default(), &mut tables);
         if tables.tables.is_empty() {
-            context.warning("the document has no table; the workbook has one empty sheet");
+            without_table(&text, "the workbook has one empty sheet", context)?;
         }
         let first = tables
             .tables
@@ -341,7 +363,7 @@ impl Converter for MarkdownTablesToJson {
         let mut collected = DocumentTables::new();
         parse_into(&text, Options::default(), &mut collected);
         if collected.tables.is_empty() {
-            context.warning("the document has no table; the output is an empty array");
+            without_table(&text, "the output is an empty array", context)?;
             output.write_all(b"[]")?;
             return Ok(());
         }
