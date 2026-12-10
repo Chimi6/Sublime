@@ -56,14 +56,16 @@ pub fn execute_in_memory(
     };
     let mut buffer = Vec::new();
     let mut is_first = true;
+    let early_options = context.options.before_last_hop();
+    let mut early = Context::new(&mut *context.sink, &early_options);
     for converter in first_hops {
         let mut next = Vec::new();
         if is_first {
-            run_hop(converter, Input::Stream(&mut input), &mut next, context)?;
+            run_hop(converter, Input::Stream(&mut input), &mut next, &mut early)?;
             is_first = false;
         } else {
             let mut source: &[u8] = &buffer;
-            run_hop(converter, Input::Stream(&mut source), &mut next, context)?;
+            run_hop(converter, Input::Stream(&mut source), &mut next, &mut early)?;
         }
         buffer = next;
     }
@@ -112,7 +114,9 @@ pub fn execute_parts(
         hops: before.to_vec(),
     };
     let mut prepared = Vec::new();
-    execute(&head, input, &mut prepared, context)?;
+    let head_options = context.options.before_last_hop();
+    let mut head_context = Context::new(&mut *context.sink, &head_options);
+    execute(&head, input, &mut prepared, &mut head_context)?;
     let mut source: &[u8] = &prepared;
     split_and_finish(splitter, after, Input::Stream(&mut source), parts, context)
 }
@@ -130,7 +134,9 @@ fn split_and_finish(
         return run_hop_parts(splitter, input, parts, context);
     }
     let mut split = MemoryParts::default();
-    run_hop_parts(splitter, input, &mut split, context)?;
+    let split_options = context.options.before_last_hop();
+    let mut split_context = Context::new(&mut *context.sink, &split_options);
+    run_hop_parts(splitter, input, &mut split, &mut split_context)?;
     let tail = Plan {
         hops: after.to_vec(),
     };

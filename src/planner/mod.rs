@@ -38,11 +38,16 @@ impl Plan {
         self.hops[last_index].to
     }
 
-    /// The options some hop honours (`Converter::options`).
+    /// The options some hop honours (`Converter::options`). An image is
+    /// resized only by the last hop, the one that writes it.
     pub fn options(&self) -> Vec<crate::format::Setting> {
         let mut options: Vec<crate::format::Setting> = Vec::new();
-        for hop in &self.hops {
+        let last = self.hops.len().saturating_sub(1);
+        for (index, hop) in self.hops.iter().enumerate() {
             for option in hop.converter.options(hop.from, hop.to) {
+                if option.resizes() && index != last {
+                    continue;
+                }
                 if !options.contains(&option) {
                     options.push(option);
                 }

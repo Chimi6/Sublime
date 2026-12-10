@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- Images can be resized as they are written: `--width` and `--height` (alone, the other side keeps the aspect ratio), `--fit contain|cover|fill|inside` with both (`contain` by default; `cover` crops the centre, `inside` never enlarges), `--scale 0.5`, and for icons `--sizes 16,32,48` in place of the standard sizes. Every image writer takes them (PNG, JPEG, WebP, HEIC, TIFF, BMP, TGA, QOI, the Netpbm formats, ICO), a PDF page made from an image takes its resized size, and a picture read out of a PDF is resized too; with any of them an image converts to its own format (`sublime convert photo.jpg thumb.jpg --width 1024`). The module's `convert` takes the same names (`{ width: 64 }`) and `formats()` lists them. A resize is reported as a loss (`resized from 6000x4000 to 1024x683`, and what `cover` cropped). Shrinking averages each pixel's area and enlarging uses Lanczos-3, colour premultiplied by alpha, 16-bit samples kept 16-bit, a few rows held whatever the image's height: a 6000 by 4000 PNG goes to a quarter in 6.4 MB, about five times as fast as ImageMagick and 2.6 times the image crate on one core (`DOCS/RESIZING.md`, `DOCS/benchmarks/resize.md`). Out-of-range values, `--scale` with a side, and a target past the size limits are refused; without these options every conversion writes the same bytes as before.
+
 ## [1.1.4] - 2026-12-10
 
 ### Added

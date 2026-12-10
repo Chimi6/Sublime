@@ -17,7 +17,9 @@
 //! - `convert_with(from, from_len, to, to_len, input, input_len,
 //!   options, options_len)` is `convert` with options: lines of
 //!   `key=value`, the command line's flags without their dashes (`quality`,
-//!   `effort`, `sheet`, `page`, `delimiter`). An option the conversion does
+//!   `effort`, `sheet`, `page`, `delimiter`, and for images `width`,
+//!   `height`, `fit`, `scale`, `sizes`). With a resize, an image converts
+//!   to its own format too. An option the conversion does
 //!   not use comes back as a warning, read through `warnings_ptr()` and
 //!   `warnings_len()` (one a line), as the command line warns of it.
 //!   What the converters reported of this file comes back the same way:
@@ -49,6 +51,7 @@ use sublime::event::{Context, Event, Sink};
 use sublime::io::font::Font;
 use sublime::io::pdf::compose::Uncovered;
 use sublime::format::{Effort, Setting, find_by_id};
+use sublime::image::size;
 use sublime::planner::{self, PlanError, PlanOptions};
 use sublime::registry;
 
@@ -277,6 +280,38 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 options.delimiter = Some(delimiter);
                 given.push(Setting::Delimiter);
             }
+            "width" | "height" | "fit" | "scale" | "sizes" => {
+                let resize = &mut options.resize;
+                let parsed = match key {
+                    "width" => size::parse_side(value).map(|width| {
+                        resize.width = Some(width);
+                        Setting::Width
+                    }),
+                    "height" => size::parse_side(value).map(|height| {
+                        resize.height = Some(height);
+                        Setting::Height
+                    }),
+                    "fit" => size::Fit::parse(value).map(|fit| {
+                        resize.fit = Some(fit);
+                        Setting::Fit
+                    }),
+                    "scale" => size::parse_scale(value).map(|scale| {
+                        resize.scale = Some(scale);
+                        Setting::Scale
+                    }),
+                    _ => size::parse_sizes(value).map(|sizes| {
+                        resize.sizes = Some(sizes);
+                        Setting::Sizes
+                    }),
+                };
+                let expected = match key {
+                    "width" | "height" => "a whole number of pixels from 1 to 1048576",
+                    "fit" => "contain, cover, fill, or inside",
+                    "scale" => "a number above 0, such as 0.5",
+                    _ => "sizes from 1 to 256 between commas, such as 16,32,48",
+                };
+                given.push(parsed.ok_or_else(|| invalid(expected))?);
+            }
             "font" => {
                 return Err(
                     "font is not an option here: the module reads no files; add fonts with addFont (add_font)"
@@ -285,6 +320,10 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
             }
             other => return Err(format!("unknown option '{other}'")),
         }
+    }
+    if let Some(conflict) = options.resize.conflict() {
+        // The command line's words, without the dashes.
+        return Err(conflict.replace("--", ""));
     }
     Ok((options, given))
 }
@@ -318,8 +357,14 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
         strict: false,
         via: None,
     };
-    let converters = registry::converters_for(from, to, None);
-    let plan = match planner::plan(converters, from, to, &plan_options) {
+    let (mut options, given) = match parse_options(options_text) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            set_message(&message);
+            return FAILED;
+        }
+    };
+    let plan = match registry::plan(from, to, &plan_options, options.resize.is_set()) {
         Ok(plan) => plan,
         Err(error @ PlanError::NoPath { .. }) => {
             set_message(&error.to_string());
@@ -327,13 +372,6 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
         }
         Err(error) => {
             set_message(&error.to_string());
-            return FAILED;
-        }
-    };
-    let (mut options, given) = match parse_options(options_text) {
-        Ok(parsed) => parsed,
-        Err(message) => {
-            set_message(&message);
             return FAILED;
         }
     };
@@ -588,7 +626,8 @@ pub extern "C" fn message_len() -> usize {
 
 /// An option as JSON, for a host to build its controls from: `name` (the
 /// key `convert_with` takes), `flag` (the command line's), `type`
-/// (`integer` with `min` and `max`, `choice` with `values`, or `text`),
+/// (`integer` with `min` and `max`, `number` with `min`, which it must be
+/// above, `choice` with `values`, or `text`),
 /// `default` where there is one, and `description`.
 fn option_json(json: &mut String, option: &Setting) {
     json.push_str("{\"name\":");
@@ -613,7 +652,24 @@ fn option_json(json: &mut String, option: &Setting) {
             json_string(json, Effort::default().name());
         }
         Setting::Page => json.push_str(",\"type\":\"integer\",\"min\":1"),
-        Setting::Sheet | Setting::Delimiter | Setting::Font => json.push_str(",\"type\":\"text\""),
+        Setting::Width | Setting::Height => {
+            json.push_str(&format!(",\"type\":\"integer\",\"min\":1,\"max\":{}", sublime::limits::SIDE));
+        }
+        Setting::Fit => {
+            json.push_str(",\"type\":\"choice\",\"values\":[");
+            for (index, fit) in size::Fit::ALL.iter().enumerate() {
+                if index > 0 {
+                    json.push(',');
+                }
+                json_string(json, fit.name());
+            }
+            json.push_str("],\"default\":");
+            json_string(json, size::Fit::default().name());
+        }
+        Setting::Scale => json.push_str(",\"type\":\"number\",\"min\":0"),
+        Setting::Sheet | Setting::Delimiter | Setting::Font | Setting::Sizes => {
+            json.push_str(",\"type\":\"text\"")
+        }
     }
     json.push_str(",\"description\":");
     json_string(json, option.description());

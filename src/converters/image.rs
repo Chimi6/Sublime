@@ -13,6 +13,7 @@ use crate::event::Context;
 use crate::format::Format;
 use crate::format::formats;
 use crate::image::checked::Checked;
+use crate::image::resample::Resized;
 use crate::io::bmp::{BmpError, BmpRows, BmpRowsError, read_bmp_rows, read_bmp_rows_seekable};
 use crate::io::heif::{HeifNotes, HeifRowsError, read_heif_rows, read_heif_rows_from};
 use crate::io::ico::{IcoNotes, IcoRows, read_ico_rows};
@@ -69,17 +70,19 @@ impl Converter for ImagePair {
     ) -> Result<(), ConvertError> {
         let quality = context.options.quality.unwrap_or(DEFAULT_QUALITY);
         let effort = context.options.effort.unwrap_or_default();
+        // A resized JPEG is decoded and coded again: it cannot be copied.
+        let resizes = context.options.resize.resizes();
         // Every pair streams: the reader hands rows to the writer and no
         // image is held beyond what a format itself needs (a bottom-up
         // BMP's pixel data, a WebP's bitstream, an interlaced PNG).
         match self.write {
             ImageFormat::Png => {
                 let mut rows = PngRows::new(output).with_effort(effort);
-                read_rows(self.read, &mut input, &mut rows, self.name, context)
+                read_resized(self.read, &mut input, &mut rows, self.name, context)
             }
             ImageFormat::Bmp => {
                 let mut rows = BmpRows::new(output);
-                read_rows(self.read, &mut input, &mut rows, self.name, context)
+                read_resized(self.read, &mut input, &mut rows, self.name, context)
             }
             // A PDF page whose image is a plain JPEG gives its bytes.
             ImageFormat::Jpeg if self.read == ImageFormat::Pdf => {
@@ -91,46 +94,48 @@ impl Converter for ImagePair {
                         message: failure.0,
                     }
                 })?;
-                if let Some(jpeg) = embedded {
+                if let Some(jpeg) = embedded.filter(|_| !resizes) {
                     output.write_all(&jpeg)?;
                     return Ok(());
                 }
                 let mut rows = JpegRows::new(output, quality);
                 let mut bytes = &pdf[..];
                 let mut again = Input::Stream(&mut bytes);
-                read_rows(self.read, &mut again, &mut rows, self.name, context)
+                read_resized(self.read, &mut again, &mut rows, self.name, context)
             }
             ImageFormat::Jpeg => {
                 let mut rows = JpegRows::new(output, quality);
-                read_rows(self.read, &mut input, &mut rows, self.name, context)
+                read_resized(self.read, &mut input, &mut rows, self.name, context)
             }
             ImageFormat::Webp => {
                 let mut rows = WebpRows::new(output).with_effort(effort);
-                read_rows(self.read, &mut input, &mut rows, self.name, context)
+                read_resized(self.read, &mut input, &mut rows, self.name, context)
             }
             ImageFormat::Qoi => {
                 let mut rows = QoiRows::new(output);
-                read_rows(self.read, &mut input, &mut rows, self.name, context)
+                read_resized(self.read, &mut input, &mut rows, self.name, context)
             }
             ImageFormat::Netpbm(kind) => {
                 let mut rows = NetpbmRows::new(output, kind);
-                read_rows(self.read, &mut input, &mut rows, self.name, context)
+                read_resized(self.read, &mut input, &mut rows, self.name, context)
             }
             ImageFormat::Tga => {
                 let mut rows = TgaRows::new(output);
-                read_rows(self.read, &mut input, &mut rows, self.name, context)
+                read_resized(self.read, &mut input, &mut rows, self.name, context)
             }
             ImageFormat::Ico => {
-                let mut rows = IcoRows::new(output).with_effort(effort);
-                read_rows(self.read, &mut input, &mut rows, self.name, context)
+                let mut rows = IcoRows::new(output)
+                    .with_effort(effort)
+                    .with_sizes(context.options.resize.sizes.clone());
+                read_resized(self.read, &mut input, &mut rows, self.name, context)
             }
             ImageFormat::Tiff => {
                 let mut rows = TiffRows::new(output).with_effort(effort);
-                read_rows(self.read, &mut input, &mut rows, self.name, context)
+                read_resized(self.read, &mut input, &mut rows, self.name, context)
             }
             ImageFormat::Pdf => {
                 let mut document = PdfDocument::new(output)?.with_effort(effort);
-                if self.read == ImageFormat::Jpeg {
+                if self.read == ImageFormat::Jpeg && !resizes {
                     let mut jpeg = Vec::new();
                     input.read_to_end(&mut jpeg)?;
                     document
@@ -141,7 +146,7 @@ impl Converter for ImagePair {
                         })?;
                 } else {
                     let mut page = document.image_page();
-                    read_rows(self.read, &mut input, &mut page, self.name, context)?;
+                    read_resized(self.read, &mut input, &mut page, self.name, context)?;
                 }
                 document.finish()?;
                 Ok(())
@@ -153,7 +158,7 @@ impl Converter for ImagePair {
                     .unwrap_or(crate::io::heif::write::DEFAULT_QUALITY);
                 let mut rows = crate::io::heif::write::HeicRows::new(output, quality)
                     .with_effort(context.options.effort.unwrap_or_default());
-                read_rows(self.read, &mut input, &mut rows, self.name, context)
+                read_resized(self.read, &mut input, &mut rows, self.name, context)
             }
         }
     }
@@ -197,6 +202,27 @@ pub fn read_image(
     context: &mut Context<'_>,
 ) -> Result<(), ConvertError> {
     read_rows(format, input, sink, name, context)
+}
+
+/// Reads `format` into `sink` as `read_rows` does, resized on the way
+/// when the options ask for it, and reports the resize as a loss.
+fn read_resized(
+    format: ImageFormat,
+    input: &mut Input<'_>,
+    sink: &mut dyn RowSink,
+    name: &'static str,
+    context: &mut Context<'_>,
+) -> Result<(), ConvertError> {
+    let options = context.options;
+    if !options.resize.resizes() {
+        return read_rows(format, input, sink, name, context);
+    }
+    let mut resized = Resized::new(sink, &options.resize);
+    read_rows(format, input, &mut resized, name, context)?;
+    if let Some(note) = resized.note() {
+        context.loss(name, Location::default(), note.to_string());
+    }
+    Ok(())
 }
 
 /// Reads `format` from the input into `sink`, reporting what the reader
@@ -574,7 +600,7 @@ static CODECS: [Codec; 15] = [
             "the largest image is read and the icon's other sizes are dropped",
         )),
         write: Some(Fidelity::Conditional(
-            "the image is the icon's largest size (scaled down to 256 pixels if larger), with the standard smaller sizes added, scaled by area averaging",
+            "the image is the icon's largest size (scaled down to 256 pixels if larger), with the standard smaller sizes added (or the sizes --sizes names), scaled by area averaging",
         )),
     },
     Codec {
@@ -662,6 +688,38 @@ pub fn pairs() -> &'static [ImagePair] {
         }
         pairs
     })
+}
+
+/// The pair that reads and writes `format` itself, for an image resized
+/// into its own format (`photo.jpg` to `thumb.jpg`); `None` for a format
+/// with no reader or no writer, and for PDF, whose pages are not images.
+/// These are not in the registry: with nothing resized there is nothing
+/// to convert.
+pub fn same_format(format: &'static Format) -> Option<&'static Entry> {
+    static SAME: OnceLock<Vec<Entry>> = OnceLock::new();
+    let entries = SAME.get_or_init(|| {
+        let mut entries = Vec::new();
+        for codec in &CODECS {
+            let (Some(read), Some(write)) = (&codec.read, &codec.write) else {
+                continue;
+            };
+            if codec.kind == ImageFormat::Pdf {
+                continue;
+            }
+            let id = codec.format.id;
+            let pair: &'static ImagePair = Box::leak(Box::new(ImagePair {
+                name: Box::leak(format!("{id}-to-{id}").into_boxed_str()),
+                from: codec.format,
+                to: codec.format,
+                read: codec.kind,
+                write: codec.kind,
+                fidelity: combine(read, write),
+            }));
+            entries.push(pair.entry());
+        }
+        entries
+    });
+    entries.iter().find(|entry| entry.from.id == format.id)
 }
 
 /// Every codec's format with what its reader and its writer lose

@@ -52,12 +52,7 @@ pub fn run(
         strict: args.strict,
         via,
     };
-    let plan = planner::plan(
-        registry::converters_for(from, to, plan_options.via),
-        from,
-        to,
-        &plan_options,
-    )?;
+    let plan = registry::plan(from, to, &plan_options, args.resize.is_set())?;
 
     super::check_unused_options(
         args,

@@ -314,6 +314,20 @@ pub struct ConvertOptions {
     /// The folder the input is in, when it is a file: where a document's
     /// images given by path (Markdown, HTML) are found.
     pub base: Option<std::path::PathBuf>,
+    /// The size an image written is resized to, and an icon's sizes;
+    /// nothing when empty.
+    pub resize: crate::image::size::ResizeOptions,
+}
+
+impl ConvertOptions {
+    /// These options for a hop before a plan's last: an image is resized
+    /// once, by the hop that writes the format asked for.
+    pub fn before_last_hop(&self) -> ConvertOptions {
+        ConvertOptions {
+            resize: crate::image::size::ResizeOptions::default(),
+            ..self.clone()
+        }
+    }
 }
 
 /// Where a converter that splits its input (a workbook's sheets, a
