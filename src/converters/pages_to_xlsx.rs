@@ -331,7 +331,11 @@ fn tables_to_workbook(
     let writer = match (book.writer, book.output) {
         (Some(writer), _) => writer,
         (None, Some(output)) => {
-            context.warning("the document has no table; the workbook has one empty sheet");
+            crate::converters::rows_document::without_table(
+                &markdown,
+                "the workbook has one empty sheet",
+                context,
+            )?;
             XlsxWriter::new(output, "Sheet1", book.effort)?
         }
         (None, None) => return Ok(true),
@@ -426,9 +430,19 @@ mod tests {
         let fixtures = fixtures("pages");
         assert!(fixtures.len() > 20);
         let mut tables = 0;
+        let mut without_tables = 0;
         for path in fixtures {
             let pages = std::fs::read(&path).unwrap();
-            let expected = long_way(&pages).unwrap();
+            let expected = match long_way(&pages) {
+                Ok(expected) => expected,
+                // A document without a table fails both ways, the same.
+                Err(failure) => {
+                    assert_eq!(failure, "the document has no table to convert");
+                    assert_eq!(run(&PAGES_TO_XLSX, &pages), Err(failure));
+                    without_tables += 1;
+                    continue;
+                }
+            };
             let (workbook, tiles, markdown) = short_way(&pages);
             assert!(workbook == expected, "{}", path.display());
             // And through the converter, from a stream and from a source
@@ -446,6 +460,7 @@ mod tests {
             tables += tiles + markdown;
         }
         assert!(tables >= 4, "the fixtures hold tables: {tables}");
+        assert!(without_tables > 0, "some fixtures hold no table");
     }
 
     /// Markdown of tables of `width` columns, one for every `rows` rows of
@@ -674,9 +689,23 @@ mod tests {
     #[test]
     fn a_document_without_tables_and_a_broken_package_end_as_the_long_way_does() {
         let pages = run(&MarkdownToPages, b"# Only text\n\nNo table here.\n").unwrap();
-        let expected = long_way(&pages).unwrap();
-        assert!(short_way(&pages).0 == expected);
-        assert_eq!(short_way(&pages).1 + short_way(&pages).2, 0);
+        let expected = long_way(&pages);
+        assert_eq!(
+            expected,
+            Err("the document has no table to convert".to_string())
+        );
+        assert_eq!(run(&PAGES_TO_XLSX, &pages), expected);
+        let mut source = Cursor::new(pages.as_slice());
+        let mut output = Vec::new();
+        let options = ConvertOptions::default();
+        let mut sink = NullSink;
+        let mut context = Context::new(&mut sink, &options);
+        let seeking =
+            PAGES_TO_XLSX.convert(Input::Rewindable(&mut source), &mut output, &mut context);
+        assert_eq!(
+            seeking.map_err(|error| error.to_string()),
+            expected.map(|_| ())
+        );
         // What cannot be read apart is left to the long way, error and all.
         for broken in [&pages[..pages.len() / 2], &b"not a package"[..], &[]] {
             let expected = long_way(broken);

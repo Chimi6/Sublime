@@ -225,20 +225,64 @@ The page must be served over HTTP(S), not opened from disk, because
 browsers refuse to fetch a module from `file://`. Any static host works;
 no server code is involved.
 
+## The fast module
+
+The zip holds two builds of the same converter. `sublime.wasm` is built
+for size (3.1 MB, 1.3 MB gzipped) and runs wherever WebAssembly does.
+`sublime-fast.wasm` is built for speed, with 128-bit SIMD (5.0 MB, 1.8 MB
+gzipped): it takes half to two thirds of the time on images (a quarter
+for lossless WebP, about half for HEIC encoding) and as little as a third
+on large workbooks and documents, and writes the same bytes. In Firefox
+it is level with the browser's own canvas encoders on PNG to JPEG and
+JPEG to PNG. It needs Chrome or Edge 91, Firefox 89, Safari 16.4, or
+node 16.4; an older engine refuses to compile it, so fall back:
+
+```js
+import { Sublime } from "./sublime.js";
+let sublime;
+try {
+  sublime = await Sublime.load(new URL("./sublime-fast.wasm", import.meta.url));
+} catch {
+  sublime = await Sublime.load(new URL("./sublime.wasm", import.meta.url));
+}
+```
+
+To skip the wasted download on an engine without SIMD, test first:
+
+```js
+const simd = WebAssembly.validate(new Uint8Array([
+  0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0,
+  10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11,
+]));
+const sublime = await Sublime.load(simd ? "./sublime-fast.wasm" : "./sublime.wasm");
+```
+
+A page that converts documents only and counts every byte can ship the
+small module alone. Fonts added with `addFont` belong to one instance:
+add them to whichever module you loaded. Neither module has threads: a
+12-megapixel photograph takes about 20 seconds into HEIC with the fast
+module (16 with `effort: "fast"`), 45 with the small one, and under 2 on
+the command line. Run conversions in a Worker. `DOCS/benchmarks/wasm.md`
+has the measurements.
+
 ## Build it
 
 ```
 rustup target add wasm32-unknown-unknown
 cargo build --release --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml
+RUSTFLAGS="-C target-feature=+simd128" cargo build --profile fast \
+  --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml
 node wasm/smoke.mjs
 ```
 
-The module lands at
-`wasm/target/wasm32-unknown-unknown/release/sublime_wasm.wasm`; the
-smoke test loads it, converts fixtures, and prints its size. Every
-release publishes `sublime-<version>-wasm.zip` with the module, the
-JavaScript, this page, and the licenses, built from the same commit as
-the binaries.
+The small module lands at
+`wasm/target/wasm32-unknown-unknown/release/sublime_wasm.wasm` and the
+fast one at `wasm/target/wasm32-unknown-unknown/fast/sublime_wasm.wasm`;
+`scripts/check-wasm.sh` builds both, runs the smoke and hostile tests on
+each, checks that they write the same bytes, and holds each to its size
+budget. Every release publishes `sublime-<version>-wasm.zip` with both
+modules, the JavaScript, this page, and the licenses, built from the same
+commit as the binaries.
 
 ## How it works
 

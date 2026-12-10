@@ -257,6 +257,7 @@ mod tests {
         extensions: &["a"],
         magic: None,
         category: Category::Data,
+        also_pictures: false,
         read_options: &[],
         write_options: &[],
     };
@@ -266,6 +267,7 @@ mod tests {
         extensions: &["b"],
         magic: None,
         category: Category::Data,
+        also_pictures: false,
         read_options: &[],
         write_options: &[],
     };
@@ -275,6 +277,7 @@ mod tests {
         extensions: &["c"],
         magic: None,
         category: Category::Data,
+        also_pictures: false,
         read_options: &[],
         write_options: &[],
     };
@@ -284,6 +287,7 @@ mod tests {
         extensions: &["d"],
         magic: None,
         category: Category::Data,
+        also_pictures: false,
         read_options: &[],
         write_options: &[],
     };

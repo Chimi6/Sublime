@@ -43,7 +43,10 @@ See `DOCS/` for project state, changelog, supported formats, and contributing.
 The same converter ships as a WebAssembly module: every format and path,
 running on the visitor's machine with nothing uploaded. Each release
 publishes `sublime-<version>-wasm.zip` with `sublime.wasm`, a small
-`sublime.js` that loads it, and a working page. See `wasm/README.md`.
+`sublime.js` that loads it, and a working page; `sublime-fast.wasm` in
+the same zip is the same converter built for speed (about twice as fast
+on images, 60% larger, for browsers from 2021 on and Safari 16.4). See
+`wasm/README.md`.
 
     import { Sublime } from "./sublime.js";
     const sublime = await Sublime.load("./sublime.wasm");
