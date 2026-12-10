@@ -23,6 +23,7 @@ pub(crate) fn convert_options(
         base,
         page: args.page,
         font: font_option(args.font.as_deref())?,
+        fonts: Vec::new(),
     })
 }
 

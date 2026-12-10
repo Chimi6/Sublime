@@ -10,6 +10,7 @@
 //! and coverage only.
 
 pub mod cff;
+pub mod script;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod system;
 
@@ -250,7 +251,36 @@ pub struct Font {
     pub family: String,
 }
 
+impl std::fmt::Debug for Font {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Font({:?})", self.family)
+    }
+}
+
 impl Font {
+    /// The font file's bytes, shared with whoever gave them.
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Whether the face can be set and embedded, tried now rather than
+    /// when a document's last page is written: its outlines are a kind
+    /// that is subset, and a subset holding the missing glyph comes out.
+    pub fn check_embeddable(&self) -> Result<(), FontError> {
+        let only_missing_glyph = BTreeSet::from([0u16]);
+        if self.has_glyf() {
+            self.subset(&only_missing_glyph).map(|_| ())
+        } else if self.has_cid_cff() {
+            self.cff_subset(&only_missing_glyph).map(|_| ())
+        } else if self.table(b"CFF ").is_some() {
+            Err(fail(
+                "the font has name-keyed CFF outlines; TrueType and CID-keyed CFF fonts (every CJK font) are embedded so far",
+            ))
+        } else {
+            Err(fail("the font has no TrueType or CFF outlines"))
+        }
+    }
+
     pub fn parse(data: Arc<Vec<u8>>, face: u32) -> Result<Font, FontError> {
         let (_, tables) = table_directory(&data, face)?;
         let table = |tag: &[u8; 4]| -> Result<&[u8], FontError> {

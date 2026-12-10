@@ -32,6 +32,16 @@ pub enum Event {
         location: Location,
         description: String,
     },
+    /// Characters a written document had no font for, each set as `?`:
+    /// how many, each script's share (most first), and the first few of
+    /// them. It accompanies the `LossDetected` that says the same in
+    /// words, for a caller that acts on it (a page fetching a font).
+    UncoveredCharacters {
+        converter: &'static str,
+        characters: usize,
+        scripts: Vec<(&'static str, usize)>,
+        sample: String,
+    },
     Progress {
         converter: &'static str,
         bytes_read: u64,
