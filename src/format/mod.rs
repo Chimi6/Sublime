@@ -82,6 +82,16 @@ pub enum Setting {
     Font,
     /// `--delimiter`: the field delimiter read and written.
     Delimiter,
+    /// `--width`: the width an image is resized to.
+    Width,
+    /// `--height`: the height an image is resized to.
+    Height,
+    /// `--fit`: how an image meets a box of both `--width` and `--height`.
+    Fit,
+    /// `--scale`: the factor an image is resized by.
+    Scale,
+    /// `--sizes`: the sizes an icon holds.
+    Sizes,
 }
 
 impl Setting {
@@ -93,6 +103,11 @@ impl Setting {
             Setting::Page => "--page",
             Setting::Font => "--font",
             Setting::Delimiter => "--delimiter",
+            Setting::Width => "--width",
+            Setting::Height => "--height",
+            Setting::Fit => "--fit",
+            Setting::Scale => "--scale",
+            Setting::Sizes => "--sizes",
         }
     }
 
@@ -121,6 +136,21 @@ impl Setting {
             Setting::Delimiter => {
                 "The character between fields: one character, or tab. Read input's own is detected and a comma is written when absent."
             }
+            Setting::Width => {
+                "The width to resize to, in pixels; with no height, the height keeps the aspect ratio."
+            }
+            Setting::Height => {
+                "The height to resize to, in pixels; with no width, the width keeps the aspect ratio."
+            }
+            Setting::Fit => {
+                "How the image meets both a width and a height: contain (inside, aspect kept), cover (fills, centre cropped), fill (stretched), or inside (as contain, never enlarged)."
+            }
+            Setting::Scale => {
+                "A factor to resize by (0.5 is half the size); not with width or height."
+            }
+            Setting::Sizes => {
+                "The icon sizes to write, from 1 to 256 between commas (16,32,48); the standard sizes that fit the image when absent."
+            }
         }
     }
 
@@ -129,8 +159,14 @@ impl Setting {
         match self {
             Setting::Quality { default } => format!("--quality (default {default})"),
             Setting::Effort => "--effort (default balanced)".to_string(),
+            Setting::Fit => "--fit (default contain)".to_string(),
             other => other.flag().to_string(),
         }
+    }
+
+    /// Whether the option resizes an image (`RESIZE` and `--sizes`).
+    pub fn resizes(&self) -> bool {
+        RESIZE.contains(self) || *self == Setting::Sizes
     }
 
     /// Whether `self` is the same option as `other`, whatever its default.
@@ -138,6 +174,15 @@ impl Setting {
         std::mem::discriminant(self) == std::mem::discriminant(other)
     }
 }
+
+/// The options that resize an image written: every raster writer's (and
+/// PDF's, for a page made from an image).
+pub const RESIZE: [Setting; 4] = [
+    Setting::Width,
+    Setting::Height,
+    Setting::Fit,
+    Setting::Scale,
+];
 
 /// A file format. Declared once as a `static`, referenced by pointer.
 #[derive(Debug)]

@@ -30,6 +30,7 @@ fn convert_with(
         page: None,
         font: None,
         fonts: Vec::new(),
+        resize: Default::default(),
     };
     let mut sink = NullSink;
     let mut context = Context::new(&mut sink, &options);

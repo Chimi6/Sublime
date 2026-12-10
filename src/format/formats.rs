@@ -54,7 +54,13 @@ pub static PNG: Format = Format {
     category: Category::Image,
     also_pictures: false,
     read_options: &[],
-    write_options: &[Setting::Effort],
+    write_options: &[
+        Setting::Effort,
+        Setting::Width,
+        Setting::Height,
+        Setting::Fit,
+        Setting::Scale,
+    ],
 };
 
 pub static JPEG: Format = Format {
@@ -65,7 +71,13 @@ pub static JPEG: Format = Format {
     category: Category::Image,
     also_pictures: false,
     read_options: &[],
-    write_options: &[Setting::Quality { default: 85 }],
+    write_options: &[
+        Setting::Quality { default: 85 },
+        Setting::Width,
+        Setting::Height,
+        Setting::Fit,
+        Setting::Scale,
+    ],
 };
 
 pub static WEBP: Format = Format {
@@ -76,7 +88,13 @@ pub static WEBP: Format = Format {
     category: Category::Image,
     also_pictures: false,
     read_options: &[],
-    write_options: &[Setting::Effort],
+    write_options: &[
+        Setting::Effort,
+        Setting::Width,
+        Setting::Height,
+        Setting::Fit,
+        Setting::Scale,
+    ],
 };
 
 pub static HEIC: Format = Format {
@@ -88,7 +106,14 @@ pub static HEIC: Format = Format {
     category: Category::Image,
     also_pictures: false,
     read_options: &[],
-    write_options: &[Setting::Quality { default: 50 }, Setting::Effort],
+    write_options: &[
+        Setting::Quality { default: 50 },
+        Setting::Effort,
+        Setting::Width,
+        Setting::Height,
+        Setting::Fit,
+        Setting::Scale,
+    ],
 };
 
 pub static PBM: Format = Format {
@@ -99,7 +124,12 @@ pub static PBM: Format = Format {
     category: Category::Image,
     also_pictures: false,
     read_options: &[],
-    write_options: &[],
+    write_options: &[
+        Setting::Width,
+        Setting::Height,
+        Setting::Fit,
+        Setting::Scale,
+    ],
 };
 
 pub static PGM: Format = Format {
@@ -110,7 +140,12 @@ pub static PGM: Format = Format {
     category: Category::Image,
     also_pictures: false,
     read_options: &[],
-    write_options: &[],
+    write_options: &[
+        Setting::Width,
+        Setting::Height,
+        Setting::Fit,
+        Setting::Scale,
+    ],
 };
 
 pub static PPM: Format = Format {
@@ -121,7 +156,12 @@ pub static PPM: Format = Format {
     category: Category::Image,
     also_pictures: false,
     read_options: &[],
-    write_options: &[],
+    write_options: &[
+        Setting::Width,
+        Setting::Height,
+        Setting::Fit,
+        Setting::Scale,
+    ],
 };
 
 pub static PAM: Format = Format {
@@ -132,7 +172,12 @@ pub static PAM: Format = Format {
     category: Category::Image,
     also_pictures: false,
     read_options: &[],
-    write_options: &[],
+    write_options: &[
+        Setting::Width,
+        Setting::Height,
+        Setting::Fit,
+        Setting::Scale,
+    ],
 };
 
 pub static TGA: Format = Format {
@@ -144,7 +189,12 @@ pub static TGA: Format = Format {
     category: Category::Image,
     also_pictures: false,
     read_options: &[],
-    write_options: &[],
+    write_options: &[
+        Setting::Width,
+        Setting::Height,
+        Setting::Fit,
+        Setting::Scale,
+    ],
 };
 
 pub static ICO: Format = Format {
@@ -155,7 +205,14 @@ pub static ICO: Format = Format {
     category: Category::Image,
     also_pictures: false,
     read_options: &[],
-    write_options: &[Setting::Effort],
+    write_options: &[
+        Setting::Effort,
+        Setting::Width,
+        Setting::Height,
+        Setting::Fit,
+        Setting::Scale,
+        Setting::Sizes,
+    ],
 };
 
 pub static CUR: Format = Format {
@@ -178,7 +235,13 @@ pub static TIFF: Format = Format {
     category: Category::Image,
     also_pictures: false,
     read_options: &[],
-    write_options: &[Setting::Effort],
+    write_options: &[
+        Setting::Effort,
+        Setting::Width,
+        Setting::Height,
+        Setting::Fit,
+        Setting::Scale,
+    ],
 };
 
 pub static PDF: Format = Format {
@@ -189,7 +252,14 @@ pub static PDF: Format = Format {
     category: Category::Document,
     also_pictures: true,
     read_options: &[Setting::Page],
-    write_options: &[Setting::Font, Setting::Effort],
+    write_options: &[
+        Setting::Font,
+        Setting::Effort,
+        Setting::Width,
+        Setting::Height,
+        Setting::Fit,
+        Setting::Scale,
+    ],
 };
 
 pub static QOI: Format = Format {
@@ -200,7 +270,12 @@ pub static QOI: Format = Format {
     category: Category::Image,
     also_pictures: false,
     read_options: &[],
-    write_options: &[],
+    write_options: &[
+        Setting::Width,
+        Setting::Height,
+        Setting::Fit,
+        Setting::Scale,
+    ],
 };
 
 pub static BMP: Format = Format {
@@ -211,7 +286,12 @@ pub static BMP: Format = Format {
     category: Category::Image,
     also_pictures: false,
     read_options: &[],
-    write_options: &[],
+    write_options: &[
+        Setting::Width,
+        Setting::Height,
+        Setting::Fit,
+        Setting::Scale,
+    ],
 };
 
 pub static JSON: Format = Format {

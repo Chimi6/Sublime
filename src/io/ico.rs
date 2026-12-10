@@ -274,11 +274,31 @@ fn plan(width: u32, height: u32) -> Vec<(u32, u32)> {
     sizes
 }
 
+/// The entries an icon of a `width` by `height` source holds when the
+/// sizes are named: the source fitted into each square, aspect kept;
+/// smallest first.
+fn plan_named(width: u32, height: u32, named: &[u32]) -> Vec<(u32, u32)> {
+    let longer = u64::from(width.max(height));
+    let fit = |side: u32, size: u32| {
+        let scaled = (2 * u64::from(side) * u64::from(size) + longer) / (2 * longer);
+        scaled.clamp(1, 256) as u32
+    };
+    let mut sizes: Vec<(u32, u32)> = named
+        .iter()
+        .map(|size| (fit(width, *size), fit(height, *size)))
+        .collect();
+    crate::order::sort_by_key(&mut sizes, |(w, h)| (u64::from(*w) * u64::from(*h), *w));
+    sizes.dedup();
+    sizes
+}
+
 /// The icon's largest entry as it is built from the source rows: the
-/// source itself, or a downscale of it.
+/// source itself, a downscale of it, or the source held to be enlarged
+/// at the end (an entry named larger than the source).
 enum Largest {
     Source(Image),
     Scaled(Downscale, Image),
+    Enlarged(Image),
 }
 
 /// Writes an icon from rows as a `RowSink`. The largest entry is built
@@ -291,6 +311,8 @@ pub struct IcoRows<'a> {
     largest: Option<Largest>,
     rows_left: u32,
     effort: crate::format::Effort,
+    /// The sizes named (`--sizes`); the standard ones that fit when absent.
+    named: Option<Vec<u32>>,
 }
 
 impl<'a> IcoRows<'a> {
@@ -301,7 +323,15 @@ impl<'a> IcoRows<'a> {
             largest: None,
             rows_left: 0,
             effort: crate::format::Effort::default(),
+            named: None,
         }
+    }
+
+    /// Names the sizes the icon holds, each a square from 1 to 256 the
+    /// image is fitted into; the standard sizes that fit it when `None`.
+    pub fn with_sizes(mut self, sizes: Option<Vec<u32>>) -> IcoRows<'a> {
+        self.named = sizes.filter(|sizes| !sizes.is_empty());
+        self
     }
 
     /// Sets how hard each entry's PNG is compressed.
@@ -313,6 +343,12 @@ impl<'a> IcoRows<'a> {
     fn finish(&mut self) -> io::Result<()> {
         let largest = match self.largest.take() {
             Some(Largest::Source(image) | Largest::Scaled(_, image)) => image,
+            Some(Largest::Enlarged(source)) => {
+                let Some((width, height)) = self.sizes.last().copied() else {
+                    return Ok(());
+                };
+                crate::image::resample::resample_image(&source, width, height)?
+            }
             None => return Ok(()),
         };
         let mut encoded = Vec::with_capacity(self.sizes.len());
@@ -361,11 +397,24 @@ fn scaled(image: &Image, width: u32, height: u32) -> Image {
 impl RowSink for IcoRows<'_> {
     fn start(&mut self, width: u32, height: u32, color: ColorType) -> io::Result<()> {
         self.rows_left = height;
-        self.sizes = plan(width, height);
-        let (largest_width, largest_height) = self.sizes[self.sizes.len() - 1];
-        let mut image = Image::new(largest_width, largest_height, color);
+        self.sizes = match &self.named {
+            Some(named) => plan_named(width, height, named),
+            None => plan(width, height),
+        };
+        let Some((largest_width, largest_height)) = self.sizes.last().copied() else {
+            return Err(io::Error::other("an icon of no sizes"));
+        };
+        let enlarged = largest_width > width || largest_height > height;
+        let (held_width, held_height) = if enlarged {
+            (width, height)
+        } else {
+            (largest_width, largest_height)
+        };
+        let mut image = Image::new(held_width, held_height, color);
         image.pixels.clear();
-        self.largest = Some(if (largest_width, largest_height) == (width, height) {
+        self.largest = Some(if enlarged {
+            Largest::Enlarged(image)
+        } else if (largest_width, largest_height) == (width, height) {
             Largest::Source(image)
         } else {
             let scale = Downscale::new(width, height, largest_width, largest_height, color);
@@ -376,7 +425,9 @@ impl RowSink for IcoRows<'_> {
 
     fn row(&mut self, pixels: &[u8]) -> io::Result<()> {
         match &mut self.largest {
-            Some(Largest::Source(image)) => image.pixels.extend_from_slice(pixels),
+            Some(Largest::Source(image) | Largest::Enlarged(image)) => {
+                image.pixels.extend_from_slice(pixels)
+            }
             Some(Largest::Scaled(scale, image)) => {
                 for done in scale.row(pixels) {
                     image.pixels.extend(done);

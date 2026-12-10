@@ -585,6 +585,27 @@ pub fn converters_for(
     CONVERTERS
 }
 
+/// The plan from `from` to `to`: the planner's over `converters_for`, or,
+/// when an image is resized into its own format (`resizing`), the one
+/// image pair that reads and writes it.
+pub fn plan(
+    from: &'static Format,
+    to: &'static Format,
+    options: &crate::planner::PlanOptions,
+    resizing: bool,
+) -> Result<crate::planner::Plan, crate::planner::PlanError> {
+    #[cfg(not(any(feature = "pdf", feature = "images", not(feature = "trimmed"))))]
+    let _ = resizing;
+    #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
+    if from == to
+        && resizing
+        && let Some(entry) = image::same_format(from)
+    {
+        return Ok(crate::planner::Plan { hops: vec![entry] });
+    }
+    crate::planner::plan(converters_for(from, to, options.via), from, to, options)
+}
+
 /// Every format referenced by a registered converter, unique, sorted by id.
 pub fn all_formats() -> Vec<&'static Format> {
     let mut formats: Vec<&'static Format> = Vec::new();

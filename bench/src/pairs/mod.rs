@@ -28,6 +28,7 @@ pub mod jpeg_png;
 pub mod png_bmp;
 pub mod ppm_png;
 pub mod qoi_png;
+pub mod resize;
 pub mod webp_png;
 pub mod text_markdown;
 pub mod tga_png;
@@ -79,6 +80,7 @@ pub const NAMES: &[&str] = &[
     "epub-docx",
     "yaml-json",
     "z64-v64",
+    "resize",
 ];
 
 pub fn run(pair: &str, mode: &str, args: &[String]) -> Result<(), String> {
@@ -121,6 +123,7 @@ pub fn run(pair: &str, mode: &str, args: &[String]) -> Result<(), String> {
         "pdf-text" => pdf_text::run(mode, args),
         "yaml-json" => yaml_json::run(mode, args),
         "z64-v64" => z64_v64::run(mode, args),
+        "resize" => resize::run(mode, args),
         other => Err(format!(
             "unknown pair '{other}'; known: {}",
             NAMES.join(", ")

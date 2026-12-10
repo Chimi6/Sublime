@@ -32,7 +32,11 @@ The API (`sublime.js`):
   `{ status, bytes, message, parts, warnings, losses, uncovered, crashed }`. `options` is optional and
   takes the command line's flags without their dashes, with the same
   meanings: `{ quality: 60, effort: "fast", sheet: "Data", page: 2,
-  delimiter: ";" }` (`formats()` says which formats honour which).
+  delimiter: ";" }`, and for images `{ width: 640, height: 480, fit:
+  "cover" }`, `{ scale: 0.5 }`, or for an icon `{ sizes: [16, 32, 48] }`
+  (`formats()` says which formats honour which). With a resize, an image
+  also converts to its own format (`convert(png, "png", "png", { width:
+  64 })`), and the resize is reported in `losses`.
   An option the conversion does not use comes back in `warnings`, along
   with anything the converters warned of in this file (an image not
   found, raw HTML dropped); a value out of range fails the conversion.
@@ -80,15 +84,20 @@ Each entry of a format's `read_options` and `write_options`:
 
 - `name`: the key `convert`'s `options` takes. `flag`: the same option
   on the command line.
-- `type`: `integer` (with `min`, and `max` when there is one), `choice`
-  (with `values`, the strings allowed), or `text`.
+- `type`: `integer` (with `min`, and `max` when there is one), `number`
+  (`scale`: with `min`, which the value must be above), `choice` (with
+  `values`, the strings allowed), or `text` (`sizes` is sizes between
+  commas; an array of numbers is joined so).
 - `default`: what is used when the option is absent, where that is one
   fixed value (`quality` differs by format; `effort` is `balanced`).
   Absent otherwise: `sheet` and `page` then read the first or every
   part, and `delimiter` is detected when read and a comma when written.
 - `description`: one line for a label or tooltip.
 
-The options are `quality`, `effort`, `sheet`, `page`, and `delimiter`.
+The options are `quality`, `effort`, `sheet`, `page`, and `delimiter`,
+and the resize options every image writer takes: `width`, `height`,
+`fit` (`contain`, `cover`, `fill`, `inside`), `scale`, and for ICO
+`sizes` (see `DOCS/RESIZING.md`).
 For a conversion, offer the source format's `read_options` and the
 target's `write_options`; one that the path chosen does not use comes
 back in `warnings`. Two of the command line's flags are not here because

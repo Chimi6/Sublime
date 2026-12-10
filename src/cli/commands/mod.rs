@@ -24,6 +24,7 @@ pub(crate) fn convert_options(
         page: args.page,
         font: font_option(args.font.as_deref())?,
         fonts: Vec::new(),
+        resize: (*args.resize).clone(),
     })
 }
 
@@ -48,6 +49,19 @@ fn given_settings(args: &crate::cli::args::ConvertArgs) -> Vec<crate::format::Se
     }
     if args.delimiter.is_some() {
         given.push(Setting::Delimiter);
+    }
+    let resize = &args.resize;
+    let resizing = [
+        (resize.width.is_some(), Setting::Width),
+        (resize.height.is_some(), Setting::Height),
+        (resize.fit.is_some(), Setting::Fit),
+        (resize.scale.is_some(), Setting::Scale),
+        (resize.sizes.is_some(), Setting::Sizes),
+    ];
+    for (is_given, setting) in resizing {
+        if is_given {
+            given.push(setting);
+        }
     }
     given
 }

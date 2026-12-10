@@ -163,6 +163,7 @@ fn a_document_is_a_sheet_per_table() {
     assert_eq!(parts(&MARKDOWN_TO_CSV, DOCUMENT.as_bytes(), None), sheets);
 }
 
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 #[test]
 fn tables_travel_between_documents_and_json() {
     let json =
@@ -182,6 +183,7 @@ fn tables_travel_between_documents_and_json() {
     );
 }
 
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 #[test]
 fn a_workbook_is_a_document_with_a_table_per_sheet() {
     let markdown =
