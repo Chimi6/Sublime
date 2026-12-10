@@ -6,8 +6,13 @@
 pub mod bits;
 pub mod crc;
 pub mod decode;
+pub mod encode;
+pub mod lpc;
 pub mod md5;
 pub mod meta;
 mod reader;
+pub mod rice;
+mod writer;
 
 pub use reader::read_flac;
+pub use writer::FlacWriter;

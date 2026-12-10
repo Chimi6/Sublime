@@ -394,14 +394,22 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
         .collect();
     let mut sink = Report::default();
     let mut context = Context::new(&mut sink, &options);
-    let mut source: &[u8] = input;
+    // The input is all in memory, so a reader may move about in it (an
+    // audio reader finds the tags stored after the samples first).
+    let mut source = std::io::Cursor::new(input);
     let mut parts = sublime::converter::MemoryParts::default();
     let outcome = planner::execute_parts(
         &plan,
-        sublime::converter::Input::Stream(&mut source),
+        sublime::converter::Input::Rewindable(&mut source),
         &mut parts,
         &mut context,
     );
+    // What the last converter asked to have written over its output (a
+    // FLAC stream's signature): the output is a buffer, so it is.
+    let amendments = std::mem::take(&mut context.amendments);
+    if let [(_, bytes)] = parts.parts.as_mut_slice() {
+        sublime::event::amend_bytes(bytes, &amendments);
+    }
     unused.append(&mut sink.warnings);
     WARNINGS.with(|warnings| *warnings.borrow_mut() = unused.join("\n").into_bytes());
     if let Err(error) = outcome {

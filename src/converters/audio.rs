@@ -18,7 +18,7 @@ use crate::event::Context;
 use crate::format::Format;
 use crate::format::formats;
 use crate::io::aiff::{AiffWriter, read_aiff};
-use crate::io::flac::read_flac;
+use crate::io::flac::{FlacWriter, read_flac};
 use crate::io::wav::{WavWriter, read_wav};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -74,9 +74,21 @@ impl Converter for AudioPair {
                 let mut writer = AiffWriter::new(output);
                 self.read_into(input, &mut writer, context)
             }
-            AudioFormat::Flac => Err(ConvertError::Unsupported(
-                "FLAC is not written yet".to_string(),
-            )),
+            AudioFormat::Flac => {
+                let effort = context.options.effort.unwrap_or_default();
+                let mut writer = FlacWriter::new(output, effort);
+                self.read_into(input, &mut writer, context)?;
+                // The stream's signature and sizes, known only now, go
+                // over the description the file started with.
+                if let Some((offset, bytes)) = writer.amendment() {
+                    context.amend(
+                        offset,
+                        bytes,
+                        "the FLAC stream's MD5 signature (and its length, if the input did not state one)",
+                    );
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -206,7 +218,9 @@ static CODECS: [Codec; 3] = [
         read: Some(Fidelity::Conditional(
             "samples are decoded bit for bit and checked against the stream's MD5 signature; tags and pictures are kept; cue sheets, seek tables and application blocks are dropped",
         )),
-        write: None,
+        write: Some(Fidelity::Conditional(
+            "integer samples are kept bit for bit; float samples become integers (32-bit float to 24 bits, 64-bit to 32), clipped at full scale; more than 8 channels or a rate past 1,048,575 Hz does not fit",
+        )),
     },
 ];
 
