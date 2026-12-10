@@ -15,6 +15,11 @@ const FIDELITY_NOTE: &str = "fonts, layout, images, and drawings are dropped; re
 pub struct PdfToText;
 
 impl Converter for PdfToText {
+    /// The PDF reader does not find tables: their cells come out as text.
+    fn drops_tables(&self) -> bool {
+        true
+    }
+
     fn convert(
         &self,
         mut input: Input<'_>,

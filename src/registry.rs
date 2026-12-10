@@ -286,7 +286,9 @@ mod tests {
     /// out as the other: an image never reaches a document or data format
     /// (there would be no text or table in the page it was set on) nor
     /// the other way round (no page of text holds an image to take out),
-    /// while every format still reaches PDF and PDF every format.
+    /// while every format still reaches PDF, and PDF every image and
+    /// document format. It reaches no data format: its reader finds no
+    /// tables (`Converter::drops_tables`), so there is nothing to carry.
     #[test]
     fn no_path_crosses_pictures_and_writing_through_pdf() {
         use crate::format::Category;
@@ -305,11 +307,17 @@ mod tests {
                 let either_is_pdf = *from == &PDF || *to == &PDF;
                 // Nothing reads a cursor back out, PDF included.
                 let writable = to.id != "cur";
-                let expected = writable && (either_is_pdf || is_picture(from) == is_picture(to));
+                let tables_from_pdf = *from == &PDF && to.category == Category::Data;
+                let expected = writable
+                    && !tables_from_pdf
+                    && (either_is_pdf || is_picture(from) == is_picture(to));
                 assert_eq!(planned.is_ok(), expected, "{} -> {}", from.id, to.id);
                 let Ok(planned) = planned else {
                     continue;
                 };
+                let reads_pdf = planned.hops.iter().any(|hop| hop.from == &PDF);
+                let ends_in_data = to.category == Category::Data;
+                assert!(!(reads_pdf && ends_in_data), "{} -> {}", from.id, to.id);
                 for pair in planned.hops.windows(2) {
                     let through_pdf = pair[0].to == &PDF;
                     let crosses = is_picture(pair[0].from) != is_picture(pair[1].to);
@@ -324,6 +332,21 @@ mod tests {
                 let converters = converters_for(from, to, via);
                 assert!(plan(converters, from, to, &options).is_err());
             }
+        }
+        // Naming the document between does not give the tables back.
+        for via in [
+            &crate::format::formats::MARKDOWN,
+            &crate::format::formats::DOCX,
+        ] {
+            let options = PlanOptions {
+                strict: false,
+                via: Some(via),
+            };
+            let to = &crate::format::formats::CSV;
+            let converters = converters_for(&PDF, to, Some(via));
+            assert!(plan(converters, &PDF, to, &options).is_err());
+            let converters = converters_for(via, to, None);
+            assert!(plan(converters, via, to, &PlanOptions::default()).is_ok());
         }
     }
 

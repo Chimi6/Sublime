@@ -80,6 +80,12 @@ writing, and a path enters and leaves it the same way. So an image never
 reaches a document or table format through PDF, nor the other way round:
 the page an image is set on holds no text, and a page of text no image.
 
+A converter whose reader finds no tables says so (`Converter::drops_tables`:
+PDF's). A hop from a document format into a data format carries the
+document's tables and nothing else, so the planner never puts one after
+such a converter, however many document formats lie between. Take the
+declaration away when the reader learns tables and the paths come back.
+
 ## Tiers
 
 - `Native`: our parser and writer.

@@ -155,11 +155,14 @@ pub fn plan(
         Ok(plan) => return Ok(plan),
         Err(failure) => failure,
     };
-    if !via.also_pictures {
+    let legs_exist = search(converters, from, via, options.strict, Ends::ANY).is_ok()
+        && search(converters, via, to, options.strict, Ends::ANY).is_ok();
+    if !via.also_pictures && !legs_exist {
         return Err(failure);
     }
-    // Each leg may exist on its own (an image into PDF, PDF into text)
-    // while the two do not join: the failure is the whole path's.
+    // Each leg may exist on its own (an image into PDF, PDF into text;
+    // PDF into Markdown, Markdown into CSV) while the two do not join:
+    // the failure is the whole path's.
     let mut pruned = Vec::new();
     if options.strict
         && let Ok(plan) = through(converters, from, via, to, false)
@@ -213,19 +216,31 @@ impl Holding {
     }
 }
 
+/// Whether a hop carries a document's tables and nothing else: one from
+/// a document format into a data format (Markdown into CSV, a workbook,
+/// JSON rows). After a converter that writes documents without tables
+/// (`Converter::drops_tables`) it has nothing to carry, so no path puts
+/// one after the other, however many document formats lie between.
+fn needs_table(converter: &Entry) -> bool {
+    converter.from.category == Category::Document && converter.to.category == Category::Data
+}
+
 /// What a search's first hop must take its input as and its last hop its
 /// output: anything, except on the two sides of a waypoint, which must
-/// agree.
+/// agree. And whether what the search starts from has already lost its
+/// tables (the leg before a waypoint dropped them).
 #[derive(Debug, Clone, Copy)]
 struct Ends {
     start: Option<Holding>,
     end: Option<Holding>,
+    without_tables: bool,
 }
 
 impl Ends {
     const ANY: Ends = Ends {
         start: None,
         end: None,
+        without_tables: false,
     };
 }
 
@@ -243,12 +258,17 @@ fn through(
         let into = Ends {
             start: None,
             end: Some(*held),
+            without_tables: false,
         };
+        let first_leg = search(converters, from, via, strict, into);
+        let without_tables = first_leg
+            .as_ref()
+            .is_ok_and(|leg| leg.hops.iter().any(|hop| hop.converter.drops_tables()));
         let out_of = Ends {
             start: Some(*held),
             end: None,
+            without_tables,
         };
-        let first_leg = search(converters, from, via, strict, into);
         let second_leg = search(converters, via, to, strict, out_of);
         match (first_leg, second_leg) {
             (Ok(first_leg), Ok(second_leg)) => {
@@ -320,11 +340,14 @@ impl PathCost {
     }
 }
 
-/// A place in the graph: a format, and what the hops there take it as.
-type Node = (&'static str, Holding);
+/// A place in the graph: a format, what the hops there take it as, and
+/// whether what arrives there has lost its tables on the way.
+type Node = (&'static str, Holding, bool);
 
 /// Readable Dijkstra over a graph of at most a few hundred formats. A
-/// format that can also be nothing but pictures is two places (`Holding`).
+/// format that can also be nothing but pictures is two places (`Holding`),
+/// and a format reached with and without its tables is two more, found as
+/// the search reaches them.
 fn dijkstra(
     converters: &'static [Entry],
     from: &'static Format,
@@ -332,43 +355,35 @@ fn dijkstra(
     lossless_only: bool,
     ends: Ends,
 ) -> Option<Plan> {
-    let mut nodes: Vec<Node> = Vec::new();
-    for held in Holding::all(from) {
-        push_node(&mut nodes, (from.id, *held));
-    }
-    for held in Holding::all(to) {
-        push_node(&mut nodes, (to.id, *held));
-    }
     let mut edges: Vec<&'static Entry> = Vec::new();
     for converter in converters {
         let allowed = !lossless_only || converter.fidelity.is_lossless();
-        if !allowed {
-            continue;
+        if allowed {
+            edges.push(converter);
         }
-        push_node(&mut nodes, edge_source(converter));
-        push_node(&mut nodes, edge_target(converter));
-        edges.push(converter);
     }
 
-    let node_count = nodes.len();
-    let mut best: Vec<Option<PathCost>> = vec![None; node_count];
-    let mut incoming_edge: Vec<Option<usize>> = vec![None; node_count];
-    let mut visited: Vec<bool> = vec![false; node_count];
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut best: Vec<Option<PathCost>> = Vec::new();
+    let mut incoming: Vec<Option<(usize, usize)>> = Vec::new();
+    let mut visited: Vec<bool> = Vec::new();
     for held in Holding::all(from) {
         let allowed = ends.start.is_none_or(|start| start == *held);
         if allowed {
-            let source = index_of(&nodes, (from.id, *held))?;
-            best[source] = Some(PathCost {
+            nodes.push((from.id, *held, ends.without_tables));
+            best.push(Some(PathCost {
                 cost: 0,
                 hops: 0,
                 tier: 0,
-            });
+            }));
+            incoming.push(None);
+            visited.push(false);
         }
     }
 
     let mut target: Option<usize> = None;
     while let Some(current) = pick_next(&best, &visited) {
-        let (current_id, current_held) = nodes[current];
+        let (current_id, current_held, without_tables) = nodes[current];
         let is_target = current_id == to.id && ends.end.is_none_or(|end| end == current_held);
         if is_target {
             target = Some(current);
@@ -380,10 +395,28 @@ fn dijkstra(
             None => break,
         };
         for (edge_index, converter) in edges.iter().enumerate() {
-            if edge_source(converter) != nodes[current] {
+            if edge_source(converter) != (current_id, current_held) {
                 continue;
             }
-            let neighbor = index_of(&nodes, edge_target(converter))?;
+            if without_tables && needs_table(converter) {
+                continue;
+            }
+            let (neighbor_id, neighbor_held) = edge_target(converter);
+            let neighbor_node = (
+                neighbor_id,
+                neighbor_held,
+                without_tables || converter.converter.drops_tables(),
+            );
+            let neighbor = match nodes.iter().position(|node| *node == neighbor_node) {
+                Some(index) => index,
+                None => {
+                    nodes.push(neighbor_node);
+                    best.push(None);
+                    incoming.push(None);
+                    visited.push(false);
+                    nodes.len() - 1
+                }
+            };
             let candidate = PathCost {
                 cost: current_cost.cost + converter.fidelity.cost(),
                 hops: current_cost.hops + 1,
@@ -392,13 +425,14 @@ fn dijkstra(
             let is_better = match best[neighbor] {
                 None => true,
                 Some(existing) => {
-                    let existing_name = incoming_name(&edges, incoming_edge[neighbor]);
+                    let existing_edge = incoming[neighbor].map(|(edge, _)| edge);
+                    let existing_name = incoming_name(&edges, existing_edge);
                     beats(candidate, existing, converter.name, existing_name)
                 }
             };
             if is_better {
                 best[neighbor] = Some(candidate);
-                incoming_edge[neighbor] = Some(edge_index);
+                incoming[neighbor] = Some((edge_index, current));
             }
         }
     }
@@ -406,34 +440,22 @@ fn dijkstra(
     // A start has no incoming edge: every edge costs something.
     let mut hops: Vec<&'static Entry> = Vec::new();
     let mut cursor = target?;
-    while let Some(edge_index) = incoming_edge[cursor] {
-        let converter = edges[edge_index];
-        hops.push(converter);
-        cursor = index_of(&nodes, edge_source(converter))?;
+    while let Some((edge_index, previous)) = incoming[cursor] {
+        hops.push(edges[edge_index]);
+        cursor = previous;
     }
     hops.reverse();
     Some(Plan { hops })
 }
 
 /// Where a converter's hop starts: its input format, as the hop reads it.
-fn edge_source(converter: &Entry) -> Node {
+fn edge_source(converter: &Entry) -> (&'static str, Holding) {
     (converter.from.id, Holding::of(converter.from, converter.to))
 }
 
 /// Where a converter's hop ends: its output format, as the hop writes it.
-fn edge_target(converter: &Entry) -> Node {
+fn edge_target(converter: &Entry) -> (&'static str, Holding) {
     (converter.to.id, Holding::of(converter.to, converter.from))
-}
-
-fn push_node(nodes: &mut Vec<Node>, node: Node) {
-    let already_present = nodes.contains(&node);
-    if !already_present {
-        nodes.push(node);
-    }
-}
-
-fn index_of(nodes: &[Node], node: Node) -> Option<usize> {
-    nodes.iter().position(|existing| *existing == node)
 }
 
 fn pick_next(best: &[Option<PathCost>], visited: &[bool]) -> Option<usize> {
@@ -778,6 +800,145 @@ mod tests {
         assert_eq!(names(&writing), vec!["a-pages", "pages-b"]);
         let pictures = plan(converters, &PICTURE, &OTHER_PICTURE, &via).unwrap();
         assert_eq!(names(&pictures), vec!["picture-pages", "pages-other"]);
+    }
+
+    static DOCUMENT: Format = Format {
+        id: "document",
+        display_name: "Document",
+        extensions: &["document"],
+        magic: None,
+        category: Category::Document,
+        also_pictures: false,
+        read_options: &[],
+        write_options: &[],
+    };
+    static OTHER_DOCUMENT: Format = Format {
+        id: "other-document",
+        display_name: "Other document",
+        extensions: &["other-document"],
+        magic: None,
+        category: Category::Document,
+        also_pictures: false,
+        read_options: &[],
+        write_options: &[],
+    };
+
+    /// A converter whose reader finds no tables, as PDF's does.
+    struct WithoutTables {
+        name: &'static str,
+        from: &'static Format,
+        to: &'static Format,
+    }
+
+    impl Converter for WithoutTables {
+        fn convert(
+            &self,
+            _input: Input<'_>,
+            _output: &mut dyn Write,
+            _context: &mut Context<'_>,
+        ) -> Result<(), ConvertError> {
+            Err(ConvertError::Unsupported("fake".to_string()))
+        }
+
+        fn drops_tables(&self) -> bool {
+            true
+        }
+    }
+
+    impl WithoutTables {
+        fn entry(&'static self) -> Entry {
+            Entry {
+                name: self.name,
+                from: self.from,
+                to: self.to,
+                fidelity: Fidelity::Lossless,
+                tier: Tier::Native,
+                converter: self,
+            }
+        }
+    }
+
+    static PAGES_DOCUMENT: WithoutTables = WithoutTables {
+        name: "pages-document",
+        from: &PAGES,
+        to: &DOCUMENT,
+    };
+    static PAGES_DOCUMENT_WITH_TABLES: Fake = fake("pages-document-tables", &PAGES, &DOCUMENT);
+    static DOCUMENT_OTHER: Fake = fake("document-other", &DOCUMENT, &OTHER_DOCUMENT);
+    static OTHER_DOCUMENT_A: Fake = fake("other-a", &OTHER_DOCUMENT, &A);
+    static DOCUMENT_A: Fake = fake("document-a", &DOCUMENT, &A);
+    static OTHER_DOCUMENT_PAGES: Fake = fake("other-pages", &OTHER_DOCUMENT, &PAGES);
+
+    /// Pages read without their tables, documents, and the converters
+    /// that carry a document's tables into the data format `a`.
+    fn tabled(reader: Entry) -> &'static [Entry] {
+        let mut entries = vec![reader];
+        for fake in [
+            &DOCUMENT_OTHER,
+            &OTHER_DOCUMENT_A,
+            &DOCUMENT_A,
+            &OTHER_DOCUMENT_PAGES,
+            &A_B,
+        ] {
+            entries.push(fake.entry());
+        }
+        Box::leak(entries.into_boxed_slice())
+    }
+
+    #[test]
+    fn a_reader_that_finds_no_tables_never_feeds_a_converter_of_tables() {
+        let converters = tabled(PAGES_DOCUMENT.entry());
+        // Not at once, not a document later, and not on to other data.
+        assert_eq!(planned(converters, &PAGES, &A), Err(no_path("pages", "a")));
+        assert_eq!(planned(converters, &PAGES, &B), Err(no_path("pages", "b")));
+        // The documents are reached as before.
+        assert_eq!(
+            planned(converters, &PAGES, &DOCUMENT),
+            Ok(vec!["pages-document"])
+        );
+        assert_eq!(
+            planned(converters, &PAGES, &OTHER_DOCUMENT),
+            Ok(vec!["pages-document", "document-other"])
+        );
+        // A document that was never read from pages keeps its tables.
+        assert_eq!(planned(converters, &DOCUMENT, &A), Ok(vec!["document-a"]));
+        assert_eq!(
+            planned(converters, &OTHER_DOCUMENT, &B),
+            Ok(vec!["other-a", "a-b"])
+        );
+    }
+
+    #[test]
+    fn a_reader_that_finds_tables_brings_the_paths_back() {
+        let converters = tabled(PAGES_DOCUMENT_WITH_TABLES.entry());
+        assert_eq!(
+            planned(converters, &PAGES, &A),
+            Ok(vec!["pages-document-tables", "document-a"])
+        );
+        assert_eq!(
+            planned(converters, &PAGES, &B),
+            Ok(vec!["pages-document-tables", "document-a", "a-b"])
+        );
+    }
+
+    #[test]
+    fn via_does_not_give_the_tables_back() {
+        let converters = tabled(PAGES_DOCUMENT.entry());
+        for via in [&DOCUMENT, &OTHER_DOCUMENT] {
+            let options = PlanOptions {
+                strict: false,
+                via: Some(via),
+            };
+            let error = plan(converters, &PAGES, &A, &options).unwrap_err();
+            assert_eq!(error, no_path("pages", "a"));
+        }
+        // Through pages and out again, the tables are still gone.
+        let options = PlanOptions {
+            strict: false,
+            via: Some(&OTHER_DOCUMENT),
+        };
+        let kept = plan(converters, &DOCUMENT, &A, &options).unwrap();
+        assert_eq!(names(&kept), vec!["document-other", "other-a"]);
     }
 
     fn names(plan: &Plan) -> Vec<&'static str> {
