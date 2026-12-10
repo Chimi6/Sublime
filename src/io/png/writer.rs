@@ -41,12 +41,12 @@ const MOST_PARTS: usize = 8;
 /// How many parts are gathered and deflated together, a thread each:
 /// one (each part as it fills, nothing held) where there are no threads.
 fn parts_at_once() -> usize {
-    if cfg!(target_family = "wasm") {
+    if crate::threads::NONE {
         return 1;
     }
-    std::thread::available_parallelism()
-        .map_or(1, |count| count.get())
-        .min(MOST_PARTS)
+    // The machine's threads, or in the threaded WebAssembly module the
+    // host's: the parts are the same bytes however many there are.
+    crate::threads::count!().min(MOST_PARTS)
 }
 
 /// Rows filtered as PNG does (the filter chosen by trial every fourth
@@ -125,13 +125,17 @@ impl FilteredZlib {
 
     /// Sets how hard the rows are filtered and deflated: max tries
     /// filters on every row (balanced and fast every fourth) and takes
-    /// deflate's longest search.
+    /// deflate's longest search; fast takes its quick level, a third of
+    /// balanced's time on a photograph for 2% more bytes.
     pub(crate) fn with_effort(mut self, effort: crate::format::Effort) -> FilteredZlib {
         self.trial_every = match effort {
             crate::format::Effort::Max => 1,
             crate::format::Effort::Fast | crate::format::Effort::Balanced => 4,
         };
-        self.level = Level::for_effort(Level::Default, effort);
+        self.level = match effort {
+            crate::format::Effort::Fast => Level::Quick,
+            _ => Level::for_effort(Level::Default, effort),
+        };
         self
     }
 

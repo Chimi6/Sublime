@@ -1,0 +1,679 @@
+// Sublime with threads: `sublime-threads.wasm` and the workers it runs on.
+// The same converter as `sublime.js` drives, with the image readers and
+// writers on several threads, as on the command line; the same bytes come
+// out. No bundler and no dependencies; an ES module for a page, a worker,
+// or node. Its other half is `sublime-threads-worker.js`, beside it.
+//
+//   import { SublimeThreads } from "./sublime-threads.js";
+//   const sublime = await SublimeThreads.load(new URL("./sublime-threads.wasm", import.meta.url));
+//   const result = await sublime.convert(bytes, "png", "jpeg", { quality: 85 });
+//
+// The API is `Sublime`'s with every method asynchronous: the conversion
+// runs in a worker (it waits for its threads, and a page's main thread may
+// not wait), so each call is a message there and back. Pixels in hand go
+// the same way:
+//
+//   const img = ctx.getImageData(0, 0, w, h);
+//   const out = await sublime.encodeRGBA(img.width, img.height, img.data, "png", { effort: "fast" });
+//
+// One difference: `result.bytes` is always a copy. `copy: false` is
+// accepted and changes nothing (see `convert`).
+//
+// Threads need shared memory, which a browser gives only to a page that is
+// cross-origin isolated: served with
+//
+//   Cross-Origin-Opener-Policy: same-origin
+//   Cross-Origin-Embedder-Policy: require-corp      (or credentialless)
+//
+// Without them (`crossOriginIsolated` false, or no `SharedArrayBuffer`),
+// `load` falls back: it loads `sublime-fast.wasm`, or failing that
+// `sublime.wasm`, from beside the threaded module and runs it in one
+// worker behind the same API. `sublime.threaded` says which happened and
+// `sublime.module` which file is running.
+//
+// Workers. `threads` is how many threads convert at once:
+// `navigator.hardwareConcurrency`, at most 8 unless `options.threads` says
+// otherwise (1 to 32). `load` starts `2 * threads + 3` workers and resolves
+// when all are ready: one holds the conversion, and the pool is
+// `2 * threads + 2`, each asleep until the module starts a thread (a
+// reader and a writer run at once, and each may use every thread, so twice
+// the count can be busy). They are started beforehand because a thread
+// that is busy converting cannot wait for a browser to start a worker.
+// Should a conversion still find the whole pool busy, the page starts one
+// more worker for it (the thread waits some tens of milliseconds, once;
+// the worker stays), up to `2 * pool + 16` in all; with the default pool
+// that has not been seen to happen. With the fallback there is one worker.
+//
+// A conversion that traps, on any thread, cannot be continued: every worker
+// is ended, the memory dropped, and both are made again from the compiled
+// module. That call returns `status: "failed"` with `crashed: true`; later
+// calls wait for the new workers and then run. Fonts are gone with the
+// memory: add them again.
+
+const MODULE_NAMES = ["sublime-threads.wasm", "sublime-fast.wasm", "sublime.wasm"];
+
+/** Threads by default at most; `options.threads` may ask for more. */
+export const DEFAULT_MOST_THREADS = 8;
+/** Threads at most, whatever is asked. */
+export const MOST_THREADS = 32;
+
+const PAGE = 65536;
+/** The words of the control block before the pool's slots, and per slot. */
+const SLOTS = 8;
+const SLOT_WORDS = 4;
+
+const inNode = typeof process === "object" && Boolean(process.versions && process.versions.node)
+  && typeof window === "undefined" && typeof importScripts !== "function";
+
+export class SublimeThreads {
+  /**
+   * `source` is a URL, a Response, an ArrayBuffer, or a Uint8Array of
+   * `sublime-threads.wasm`. `options`:
+   *
+   * - `threads`: how many threads convert at once. Default
+   *   `navigator.hardwareConcurrency`, at most 8; 1 to 32 when given.
+   * - `pool`: how many pool workers to start. Default `2 * threads + 2`.
+   * - `worker`: the URL of `sublime-threads-worker.js`. Default: beside
+   *   this file. It must be of the page's origin.
+   * - `fallback`: what to load where threads cannot run, in order: URLs,
+   *   Responses, or bytes of `sublime-fast.wasm` and `sublime.wasm`.
+   *   Default: those two names beside `source` when it is a URL. `false`
+   *   (or nothing to fall back to) makes `load` reject instead.
+   * - `maximumMemory`: the most bytes the shared memory may grow to.
+   *   Default 4 GiB, halved until the engine grants the reservation.
+   */
+  static async load(source, options = {}) {
+    const sublime = new SublimeThreads();
+    await sublime.#load(source, options);
+    return sublime;
+  }
+
+  /** Whether threads can run here: shared memory, on an isolated page. */
+  static supported() {
+    if (typeof SharedArrayBuffer === "undefined" || typeof Atomics === "undefined") {
+      return false;
+    }
+    if (typeof crossOriginIsolated !== "undefined" && !crossOriginIsolated) {
+      return false;
+    }
+    try {
+      return new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }).buffer instanceof SharedArrayBuffer;
+    } catch {
+      return false;
+    }
+  }
+
+  /** True with the threaded module; false after the fallback. */
+  threaded = false;
+  /** How many threads convert at once (1 without threads). */
+  threads = 1;
+  /** How many workers were started: the conversion's and the pool. */
+  workers = 0;
+  /** The file running: "sublime-threads.wasm", or the fallback's name ("" when it was given as bytes). */
+  module = "";
+
+  #compiled = null;
+  #limits = null;
+  #maximumMemory = 0;
+  #workerUrl = null;
+  #Worker = null;
+  #memory = null;
+  #pool = [];
+  #converter = null;
+  #starting = null;
+  #queue = Promise.resolve();
+  #pending = null;
+  #nextId = 0;
+  #closed = false;
+  #generation = 0;
+  #poolSize = 0;
+  #grow = null;
+  #started = false;
+
+  async #load(source, options) {
+    this.#workerUrl = options.worker ?? new URL("./sublime-threads-worker.js", import.meta.url);
+    if (inNode) {
+      // The name is put together here so that a bundler does not go looking for it.
+      this.#Worker = (await import(["node", "worker_threads"].join(":"))).Worker;
+    }
+    this.#maximumMemory = options.maximumMemory ?? 4 * 1024 * 1024 * 1024;
+    if (SublimeThreads.supported()) {
+      const bytes = await read(source);
+      this.#compiled = await WebAssembly.compile(bytes);
+      this.#limits = memoryLimits(new Uint8Array(bytes));
+      this.threaded = true;
+      this.threads = threadCount(options.threads);
+      this.#poolSize = Math.max(1, Math.floor(Number(options.pool ?? 2 * this.threads + 2)));
+      this.module = nameOf(source, MODULE_NAMES[0]);
+    } else {
+      await this.#fallBack(source, options.fallback);
+    }
+    this.#starting = this.#start();
+    await this.#starting;
+  }
+
+  /** Without threads: the first of the unthreaded modules that compiles. */
+  async #fallBack(source, fallback) {
+    const why = "threads need SharedArrayBuffer, which a browser gives only to a cross-origin isolated page "
+      + "(Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp)";
+    let candidates = fallback;
+    if (candidates === undefined) {
+      const located = typeof source === "string" || source instanceof URL;
+      const base = located ? new URL(source, typeof location === "undefined" ? undefined : location.href) : null;
+      candidates = base ? MODULE_NAMES.slice(1).map((name) => new URL(name, base)) : [];
+    }
+    if (!candidates || !candidates.length) {
+      throw new Error(`Sublime's threaded module cannot run here and there is no fallback: ${why}`);
+    }
+    let last = null;
+    for (const candidate of candidates) {
+      try {
+        // The fast module does not compile without SIMD; the small one does.
+        this.#compiled = await WebAssembly.compile(await read(candidate));
+        this.module = nameOf(candidate, "");
+        return;
+      } catch (error) {
+        last = error;
+      }
+    }
+    throw new Error(`Sublime's threaded module cannot run here (${why}) and no fallback loaded: ${last.message}`);
+  }
+
+  /** The memory, the conversion worker, and the pool; resolves when all are ready. */
+  async #start() {
+    this.#generation += 1;
+    this.#started = false;
+    const workers = [];
+    const ready = [];
+    const first = { role: "converter", module: this.#compiled };
+    if (this.threaded) {
+      // A reader and a writer run at once and each may start `threads`
+      // threads (the PNG reader one more), so twice that many can be busy.
+      // Slots for as many again and more, should a conversion ever want them.
+      const slots = 2 * this.#poolSize + 16;
+      this.#memory = sharedMemory(this.#limits, this.#maximumMemory);
+      const controlBuffer = new SharedArrayBuffer(4 * (SLOTS + SLOT_WORDS * slots));
+      Object.assign(first, { memory: this.#memory, controlBuffer, slots, threads: this.threads });
+      this.#grow = () => {
+        const slot = workers.length;
+        if (slot >= slots) {
+          return null;
+        }
+        const worker = this.#worker();
+        workers.push(worker);
+        worker.post({ role: "pool", module: this.#compiled, memory: this.#memory, controlBuffer, slots, slot });
+        this.workers = workers.length + 1;
+        return worker;
+      };
+      for (let slot = 0; slot < this.#poolSize; slot += 1) {
+        ready.push(this.#grow().ready);
+      }
+    }
+    const converter = this.#worker();
+    ready.push(converter.ready);
+    converter.post(first);
+    this.#pool = workers;
+    this.#converter = converter;
+    this.workers = workers.length + 1;
+    try {
+      await Promise.all(ready);
+    } catch (error) {
+      this.#end();
+      throw error;
+    }
+    // In node, workers asleep do not keep the process alive; a call in
+    // flight does (`#alone`).
+    for (const worker of [...workers, converter]) {
+      worker.hold(false);
+    }
+    this.#started = true;
+  }
+
+  /** One worker, in a browser or node, with its first "ready" as a promise. */
+  #worker() {
+    let settle;
+    const ready = new Promise((resolve, reject) => {
+      settle = { resolve, reject };
+    });
+    const generation = this.#generation;
+    const receive = (message) => {
+      if (generation !== this.#generation) {
+        // A worker of a memory already dropped.
+        return;
+      }
+      if (message.kind === "ready") {
+        settle.resolve();
+      } else if (message.kind === "starved") {
+        // Every pool worker is busy and a thread waits for one: one more,
+        // while there are slots. It wakes the waiting thread when it is up.
+        const worker = this.#grow?.();
+        worker?.ready.then(() => worker.hold(false), () => {});
+      } else if (message.kind === "crashed") {
+        settle.reject(new Error(message.message));
+        this.#crashed(message.message);
+      } else if (this.#pending && this.#pending.id === message.id) {
+        const pending = this.#pending;
+        this.#pending = null;
+        pending.resolve(message);
+      }
+    };
+    const failed = (error) => {
+      if (generation !== this.#generation) {
+        return;
+      }
+      // A script that did not load gives no message: say what to look at.
+      const message = error && error.message ? error.message
+        : `a worker failed (${this.#workerUrl}): the script must be of the page's origin and, on a cross-origin `
+          + "isolated page, served with the page's Cross-Origin-Embedder-Policy header";
+      settle.reject(new Error(message));
+      this.#crashed(message);
+    };
+    let worker;
+    if (this.#Worker) {
+      worker = new this.#Worker(this.#workerUrl);
+      worker.on("message", receive);
+      worker.on("error", failed);
+    } else {
+      worker = new Worker(this.#workerUrl);
+      worker.onmessage = (event) => receive(event.data);
+      worker.onerror = (event) => {
+        event.preventDefault?.();
+        failed(event);
+      };
+    }
+    return {
+      ready,
+      post: (message, transfer = []) => worker.postMessage(message, transfer),
+      end: () => worker.terminate(),
+      hold: (on) => worker[on ? "ref" : "unref"]?.(),
+    };
+  }
+
+  /** A trap somewhere: nothing of this memory or these workers is used again. */
+  #crashed(message) {
+    if (!this.#started) {
+      // While starting: `#start` fails, and is not tried again.
+      return;
+    }
+    this.#end();
+    const pending = this.#pending;
+    this.#pending = null;
+    if (!this.#closed) {
+      this.#starting = this.#start();
+      // A failure to start again is met by the next call, not left unhandled.
+      this.#starting.catch(() => {});
+    }
+    pending?.reject(new Crash(message));
+  }
+
+  #end() {
+    this.#started = false;
+    for (const worker of this.#pool) {
+      worker.end();
+    }
+    this.#converter?.end();
+    this.#pool = [];
+    this.#grow = null;
+    this.#converter = null;
+    this.#memory = null;
+  }
+
+  /** Runs `steps` when every earlier caller's have finished: one conversion at a time. */
+  #alone(steps) {
+    const run = async () => {
+      if (this.#closed) {
+        throw new Error("this Sublime was closed");
+      }
+      await this.#starting;
+      const converter = this.#converter;
+      converter.hold(true);
+      try {
+        return await steps();
+      } finally {
+        converter.hold(false);
+      }
+    };
+    const result = this.#queue.then(run, run);
+    this.#queue = result.catch(() => {});
+    return result;
+  }
+
+  /** One message to the conversion worker and its answer. Inside `#alone` only. */
+  #send(kind, fields = {}) {
+    const id = (this.#nextId += 1);
+    return new Promise((resolve, reject) => {
+      this.#pending = { id, resolve, reject };
+      this.#converter.post({ kind, id, ...fields });
+    });
+  }
+
+  /** One call that is one message. */
+  #call(kind, fields = {}) {
+    return this.#alone(() => this.#send(kind, fields));
+  }
+
+  /** Resolves once the module can convert: after `load`, and again after a crash. */
+  async ready() {
+    await this.#starting;
+  }
+
+  /**
+   * Converts `input` from one format id to another; what `Sublime.convert`
+   * returns, as a promise:
+   * `{ status, bytes, message, parts, warnings, losses, uncovered, crashed }`.
+   * `options` are the same (`{ quality: 60, effort: "fast", width: 640, ... }`).
+   * `input` is a Uint8Array, any other typed array or DataView, or an
+   * ArrayBuffer; it is not changed or kept.
+   *
+   * `result.bytes` is always a copy the caller owns. `copy: false`, which
+   * `Sublime` takes to return a view of the module's memory, is accepted
+   * and has no effect here: that memory is shared with the workers, a
+   * view of shared memory is refused by `Blob`, `fetch` and transfers in
+   * browsers, and the bytes under it are the workers' to write over at
+   * the next call, which this page's thread does not wait for. With the fallback the result comes from a worker by
+   * message, already a copy.
+   */
+  async convert(input, from, to, options = {}) {
+    return this.#converted("convert", bytesOf(input, "the input"), { from, to }, options);
+  }
+
+  /**
+   * Writes pixels already in hand as an image, with no file format in
+   * between; `Sublime.encodeRGBA`, as a promise:
+   * `await sublime.encodeRGBA(img.width, img.height, img.data, "png")` for
+   * a canvas's `ImageData`. The pixels are RGBA, four bytes a pixel, eight
+   * bits a channel, alpha not premultiplied, rows from the top down with no
+   * padding: `width * height * 4` bytes (anything else is `failed`), in a
+   * Uint8ClampedArray, a Uint8Array, any other typed array or DataView, or
+   * an ArrayBuffer. `to` is any image format that is written; `options`
+   * and the result are `convert`'s, `copy: false` likewise without effect.
+   * The pixels are written into the shared memory once, straight from the
+   * array given (with the fallback they go to the worker by message).
+   */
+  async encodeRGBA(width, height, pixels, to, options = {}) {
+    return this.#converted("encode", bytesOf(pixels, "the pixels"), { width, height, channels: 4, to }, options);
+  }
+
+  /** `encodeRGBA` for pixels without alpha: RGB, three bytes a pixel, `width * height * 3` bytes. */
+  async encodeRGB(width, height, pixels, to, options = {}) {
+    return this.#converted("encode", bytesOf(pixels, "the pixels"), { width, height, channels: 3, to }, options);
+  }
+
+  /** `convert` and the pixel encoders: bytes in, a result out. */
+  async #converted(kind, input, fields, options) {
+    // `copy` is `Sublime`'s; the result here is always a copy (see `convert`).
+    const { copy: _copy, ...flags } = options;
+    const optionText = Object.entries(flags).map(([key, value]) => `${key}=${value}`).join("\n");
+    const run = async () => {
+      let result;
+      if (this.threaded) {
+        // Straight into the shared memory, and the result straight out of
+        // it: one copy each way and none through a message.
+        const { pointer } = await this.#send("alloc", { length: input.length });
+        new Uint8Array(this.#memory.buffer, pointer, input.length).set(input);
+        result = await this.#send(kind, {
+          ...fields, inputPointer: pointer, inputLength: input.length, options: optionText,
+        });
+        if (result.outputLength !== undefined) {
+          result.bytes = new Uint8Array(this.#memory.buffer, result.outputPointer, result.outputLength).slice();
+        }
+      } else {
+        // A message clones the whole buffer under a view: send the view's
+        // own bytes when it is a part of a larger buffer, or of a shared one.
+        const whole = input.byteLength === input.buffer.byteLength && input.buffer instanceof ArrayBuffer;
+        result = await this.#send(kind, { ...fields, input: whole ? input : input.slice(), options: optionText });
+      }
+      return result;
+    };
+    let result;
+    try {
+      result = await this.#alone(run);
+    } catch (error) {
+      if (!(error instanceof Crash)) {
+        throw error;
+      }
+      return {
+        status: "failed",
+        bytes: new Uint8Array(0),
+        message: `the conversion crashed (${error.message}); Sublime was reloaded`,
+        parts: 0,
+        warnings: [],
+        losses: [],
+        uncovered: null,
+        crashed: true,
+      };
+    }
+    const { losses, uncovered } = result.report ? JSON.parse(result.report) : { losses: [], uncovered: null };
+    return {
+      status: result.status,
+      bytes: result.bytes,
+      message: result.message,
+      parts: result.parts,
+      warnings: result.warnings ? result.warnings.split("\n") : [],
+      losses,
+      uncovered,
+      crashed: false,
+    };
+  }
+
+  /**
+   * Gives the module a font for the characters the standard PDF fonts
+   * lack; `Sublime.addFont`, as a promise. Resolves to
+   * `{ family, outlines, glyphs, bytes, face }`; rejects with why a font
+   * was refused.
+   */
+  async addFont(bytes, { face = 0 } = {}) {
+    let result;
+    try {
+      result = await this.#call("addFont", { bytes: bytesOf(bytes, "the font"), face });
+    } catch (error) {
+      if (error instanceof Crash) {
+        throw new Error(`adding the font crashed (${error.message}); Sublime was reloaded and holds no fonts`);
+      }
+      throw error;
+    }
+    if (result.code !== 0) {
+      throw new Error(`the font was not added: ${result.message}`);
+    }
+    return JSON.parse(result.message);
+  }
+
+  /** The fonts held, in the order they are searched. */
+  async fonts() {
+    return JSON.parse((await this.#call("fonts")).message);
+  }
+
+  /** Drops every font. */
+  async clearFonts() {
+    await this.#call("clearFonts");
+  }
+
+  /** Which characters of `text` (a string, or UTF-8 bytes) a PDF would show as `?` with the fonts held now. */
+  async uncovered(text) {
+    const bytes = typeof text === "string" ? new TextEncoder().encode(text) : text;
+    return JSON.parse((await this.#call("uncovered", { bytes })).message);
+  }
+
+  /** Every format: `[{id, name, extensions, category, read_options, write_options}]`. */
+  async formats() {
+    return JSON.parse((await this.#call("formats")).message);
+  }
+
+  /** Every conversion path: `[{from, to, fidelity}]`. */
+  async paths() {
+    return JSON.parse((await this.#call("paths")).message);
+  }
+
+  /** The format id for a file name, by extension, or null. */
+  async formatFor(fileName) {
+    const extension = fileName.toLowerCase().split(".").pop();
+    for (const format of await this.formats()) {
+      if (format.extensions.includes(extension)) {
+        return format.id;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * The bytes of the shared memory now: what the module has grown it to,
+   * which only ever rises until a crash or `close()` drops it. 0 with the
+   * fallback, whose memory is the worker's own.
+   */
+  get memoryBytes() {
+    return this.#memory ? this.#memory.buffer.byteLength : 0;
+  }
+
+  /** The most pool workers busy at once since the workers started (0 without threads). */
+  async peakThreads() {
+    return (await this.#call("peak")).peak;
+  }
+
+  /**
+   * For tests of a page's handling of `crashed`: makes the module trap, on
+   * one of its threads (`"thread"`, threaded only) or in the conversion
+   * worker (`"converter"`), and resolves to the crash's message once the
+   * workers have been ended. The next call waits for the new ones.
+   */
+  async crash(where = "converter") {
+    try {
+      await this.#call("crash", { where });
+    } catch (error) {
+      if (error instanceof Crash) {
+        return error.message;
+      }
+      throw error;
+    }
+    throw new Error("the module did not trap");
+  }
+
+  /** Ends every worker and drops the memory. Calls after it reject. */
+  close() {
+    this.#closed = true;
+    this.#end();
+    const pending = this.#pending;
+    this.#pending = null;
+    pending?.reject(new Error("this Sublime was closed"));
+  }
+}
+
+/** The bytes of whatever holds them, as a view: nothing is copied. */
+function bytesOf(data, what) {
+  if (data instanceof Uint8Array) {
+    return data;
+  }
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  if (data instanceof ArrayBuffer || (typeof SharedArrayBuffer !== "undefined" && data instanceof SharedArrayBuffer)) {
+    return new Uint8Array(data);
+  }
+  throw new TypeError(`${what} must be a typed array, a DataView, or an ArrayBuffer`);
+}
+
+/** A trap in the module, as the calls see it. */
+class Crash extends Error {}
+
+/** How many threads convert at once: what was asked, or the machine's, capped. */
+function threadCount(asked) {
+  if (asked !== undefined) {
+    const count = Math.floor(Number(asked));
+    if (!(count >= 1)) {
+      throw new Error(`threads must be a number from 1 to ${MOST_THREADS}`);
+    }
+    return Math.min(count, MOST_THREADS);
+  }
+  const machine = typeof navigator !== "undefined" && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
+  return Math.max(1, Math.min(machine, DEFAULT_MOST_THREADS));
+}
+
+/** The module's bytes from a URL, a Response, or bytes. */
+async function read(source) {
+  if (source instanceof Uint8Array || source instanceof ArrayBuffer) {
+    return source;
+  }
+  const response = typeof Response !== "undefined" && source instanceof Response ? source : await fetch(source);
+  if (!response.ok) {
+    throw new Error(`could not load Sublime: ${response.status} ${response.statusText}`);
+  }
+  return response.arrayBuffer();
+}
+
+/** The file name a source was loaded from, or `otherwise` for bytes. */
+function nameOf(source, otherwise) {
+  const located = typeof source === "string" || source instanceof URL ? String(source)
+    : typeof Response !== "undefined" && source instanceof Response ? source.url : "";
+  const name = located.split(/[?#]/)[0].split("/").pop();
+  return name || otherwise;
+}
+
+/**
+ * The pages the module's imported memory starts at and may grow to, read
+ * from its import section: a memory given to it must start at least as
+ * large and stop no later.
+ */
+function memoryLimits(bytes) {
+  let at = 8;
+  const number = () => {
+    let value = 0;
+    let shift = 0;
+    let byte;
+    do {
+      byte = bytes[at];
+      at += 1;
+      value += (byte & 0x7f) * 2 ** shift;
+      shift += 7;
+    } while (byte & 0x80);
+    return value;
+  };
+  const limits = () => {
+    const flags = number();
+    const initial = number();
+    return { initial, maximum: flags & 1 ? number() : 65536 };
+  };
+  while (at < bytes.length) {
+    const section = bytes[at];
+    at += 1;
+    const size = number();
+    const end = at + size;
+    if (section === 2) {
+      for (let left = number(); left > 0; left -= 1) {
+        // Two names, the module's and the field's.
+        const moduleName = number();
+        at += moduleName;
+        const fieldName = number();
+        at += fieldName;
+        const kind = bytes[at];
+        at += 1;
+        if (kind === 0) {
+          number();
+        } else if (kind === 1) {
+          at += 1;
+          limits();
+        } else if (kind === 2) {
+          return limits();
+        } else {
+          at += 2;
+        }
+      }
+    }
+    at = end;
+  }
+  throw new Error("this is not Sublime's threaded module: it imports no memory");
+}
+
+/** A shared memory the module accepts, as large a reservation as the engine grants. */
+function sharedMemory(limits, maximumBytes) {
+  let maximum = Math.min(limits.maximum, Math.max(limits.initial, Math.floor(maximumBytes / PAGE)));
+  for (;;) {
+    try {
+      return new WebAssembly.Memory({ initial: limits.initial, maximum, shared: true });
+    } catch (error) {
+      // An address space too small for the reservation (a 32-bit browser, a phone).
+      if (maximum <= limits.initial || maximum <= 4096) {
+        throw error;
+      }
+      maximum = Math.max(limits.initial, Math.floor(maximum / 2));
+    }
+  }
+}

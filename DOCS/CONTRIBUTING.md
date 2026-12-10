@@ -13,13 +13,19 @@
 - One action per line. Prefer a named intermediate variable over a nested call.
 - Descriptive names. No single-letter names outside tiny closures.
 - No `unsafe` (forbidden in `Cargo.toml`). No `unwrap()` or `expect()` outside tests.
-  The one exception is `wasm/src/lib.rs`, the WebAssembly boundary, where
-  the host's pointers become slices; each block carries its safety note.
+  The one exception is `wasm/src/lib.rs`: the WebAssembly boundary, where
+  the host's pointers become slices, and at its end the threaded module's
+  allocator; each block carries its safety note.
 - `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`
   must pass before every commit. A change that touches the library also
-  runs `scripts/check-wasm.sh` (the two modules build, their smoke tests
-  pass, they convert to the same bytes, and they fit `wasm/size-budget`
-  and `wasm/size-budget-fast`).
+  runs `scripts/check-wasm.sh` (the three modules build, their smoke
+  tests pass, they convert to the same bytes, and they fit
+  `wasm/size-budget`, `wasm/size-budget-fast` and
+  `wasm/size-budget-threads`; it needs the targets
+  `wasm32-unknown-unknown` and `wasm32-wasip1-threads`). A reader or
+  writer that starts threads asks `crate::threads` whether it may and how
+  many (`AVAILABLE`, `count!()`), never the standard library directly:
+  the threaded module's count comes from its host.
 
 ## Where format knowledge lives
 

@@ -9,7 +9,7 @@
 //! - `alloc(len)` returns a place to write `len` bytes; `dealloc(ptr, len)`
 //!   gives it back.
 //! - `convert(from, from_len, to, to_len, input, input_len)` converts and
-//!   returns a status: 0 converted losslessly, 2 converted with loss (the
+//!   returns a status: 0 converted with nothing of this file lost, 2 converted with loss (the
 //!   message says what), 1 a conversion error, 3 no path between the
 //!   formats, 4 an unknown format id. The result is read through
 //!   `output_ptr()` and `output_len()`, the message through `message_ptr()`
@@ -27,6 +27,17 @@
 //!   `report_len()` the JSON `{"losses":[...],"uncovered":...}`: each loss
 //!   (the message carries them too), and the characters a written PDF had
 //!   no font for, shaped as `uncovered` returns them, or `null`.
+//!   The input is read where the host wrote it: no reader is handed a
+//!   copy, and one that wants the file whole borrows it.
+//! - `encode_pixels(width, height, channels, pixels, pixels_len, to,
+//!   to_len, options, options_len)` writes pixels the host already holds
+//!   (a canvas's `ImageData`) as an image, with no container to parse:
+//!   `height` rows of `width` pixels, `channels` bytes each (1 gray, 2
+//!   gray and alpha, 3 RGB, 4 RGBA), eight bits a channel, top row first,
+//!   no padding, alpha not premultiplied. Statuses, options, and the
+//!   result are `convert_with`'s (the resize options too). Each row goes
+//!   to the writer from the host's buffer; pixels opaque throughout are
+//!   written without alpha.
 //! - `add_font(ptr, len, face)` gives the module a font file for the
 //!   scripts the standard PDF fonts lack: nothing is installed here, so
 //!   the host supplies what the command line finds on the machine. The
@@ -46,12 +57,14 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use sublime::converter::ConvertOptions;
+use sublime::converter::{ConvertOptions, Fidelity};
+use sublime::converters::image;
 use sublime::event::{Context, Event, Sink};
+use sublime::format::{Effort, Setting, find_by_id};
+use sublime::image::ColorType;
+use sublime::image::size;
 use sublime::io::font::Font;
 use sublime::io::pdf::compose::Uncovered;
-use sublime::format::{Effort, Setting, find_by_id};
-use sublime::image::size;
 use sublime::planner::{self, PlanError, PlanOptions};
 use sublime::registry;
 
@@ -241,7 +254,8 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
         let (key, value) = line
             .split_once('=')
             .ok_or_else(|| format!("'{line}' is not key=value"))?;
-        let invalid = |expected: &str| format!("'{value}' is not a valid {key}; expected {expected}");
+        let invalid =
+            |expected: &str| format!("'{value}' is not a valid {key}; expected {expected}");
         match key {
             "quality" => {
                 let quality = value
@@ -253,7 +267,8 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 given.push(Setting::Quality { default: 0 });
             }
             "effort" => {
-                options.effort = Some(Effort::parse(value).ok_or_else(|| invalid("fast, balanced, or max"))?);
+                options.effort =
+                    Some(Effort::parse(value).ok_or_else(|| invalid("fast, balanced, or max"))?);
                 given.push(Setting::Effort);
             }
             "sheet" => {
@@ -272,7 +287,10 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
             "delimiter" => {
                 let delimiter = match value {
                     "tab" => b'\t',
-                    one if one.len() == 1 && one.is_ascii() && !matches!(one, "\"" | "\n" | "\r") => {
+                    one if one.len() == 1
+                        && one.is_ascii()
+                        && !matches!(one, "\"" | "\n" | "\r") =>
+                    {
                         one.as_bytes()[0]
                     }
                     _ => return Err(invalid("one character or tab")),
@@ -328,12 +346,161 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
     Ok((options, given))
 }
 
-fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
+/// Empties what the last call left for the host to read. The output's
+/// memory is given back, not kept: the next result is sized by its own
+/// writer.
+fn reset() {
     set_message("");
     WARNINGS.with(|warnings| warnings.borrow_mut().clear());
     REPORT.with(|report| report.borrow_mut().clear());
-    OUTPUT.with(|output| output.borrow_mut().clear());
+    OUTPUT.with(|output| *output.borrow_mut() = Vec::new());
     PARTS.with(|parts| parts.set(0));
+}
+
+/// Writes pixels the host holds as an image (see the module notes).
+///
+/// # Safety
+///
+/// The three pointer and length pairs must describe regions the host
+/// wrote into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn encode_pixels(
+    width: u32,
+    height: u32,
+    channels: u32,
+    pixels_ptr: *const u8,
+    pixels_len: usize,
+    to_ptr: *const u8,
+    to_len: usize,
+    options_ptr: *const u8,
+    options_len: usize,
+) -> u32 {
+    // SAFETY: the caller upholds the contract above.
+    let (pixels, to, options) = unsafe {
+        (
+            std::slice::from_raw_parts(pixels_ptr, pixels_len),
+            std::slice::from_raw_parts(to_ptr, to_len),
+            std::slice::from_raw_parts(options_ptr, options_len),
+        )
+    };
+    encode(width, height, channels, pixels, to, options)
+}
+
+fn encode(
+    width: u32,
+    height: u32,
+    channels: u32,
+    pixels: &[u8],
+    to: &[u8],
+    options_text: &[u8],
+) -> u32 {
+    reset();
+    let known = registry::all_formats();
+    let Ok(to) = std::str::from_utf8(to) else {
+        set_message("format ids must be UTF-8");
+        return UNKNOWN_FORMAT;
+    };
+    let to = match find_by_id(to, &known) {
+        Ok(format) => format,
+        Err(error) => {
+            set_message(&error.to_string());
+            return UNKNOWN_FORMAT;
+        }
+    };
+    let Some((writer, fidelity)) = image::writer_for(to.id) else {
+        set_message(&format!(
+            "pixels cannot be written as {}: it is not an image format that is written",
+            to.id
+        ));
+        return NO_PATH;
+    };
+    let color = match channels {
+        1 => ColorType::Gray,
+        2 => ColorType::GrayAlpha,
+        3 => ColorType::Rgb,
+        4 => ColorType::Rgba,
+        _ => {
+            set_message("channels must be 1 (gray), 2 (gray and alpha), 3 (RGB), or 4 (RGBA)");
+            return FAILED;
+        }
+    };
+    let (options, given) = match parse_options(options_text) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            set_message(&message);
+            return FAILED;
+        }
+    };
+    let mut unused: Vec<String> = given
+        .iter()
+        .filter(|setting| !to.write_options.iter().any(|other| other.same(setting)))
+        .map(|setting| {
+            format!(
+                "{} has no effect on pixels -> {}",
+                setting.flag().trim_start_matches('-'),
+                to.id
+            )
+        })
+        .collect();
+    let mut sink = Report::default();
+    let mut context = Context::new(&mut sink, &options);
+    let mut result = Vec::new();
+    let outcome = image::encode_pixels(
+        pixels,
+        width,
+        height,
+        color,
+        writer,
+        &mut result,
+        &mut context,
+    );
+    unused.append(&mut sink.warnings);
+    WARNINGS.with(|warnings| *warnings.borrow_mut() = unused.join("\n").into_bytes());
+    if let Err(error) = outcome {
+        set_message(&error.to_string());
+        return FAILED;
+    }
+    REPORT.with(|report| *report.borrow_mut() = sink.json().into_bytes());
+    PARTS.with(|cell| cell.set(1));
+    OUTPUT.with(|output| *output.borrow_mut() = result);
+    let declared = match fidelity {
+        Fidelity::Lossless => "",
+        Fidelity::Conditional(text) | Fidelity::Lossy(text) => text,
+    };
+    let always = matches!(fidelity, Fidelity::Lossy(_));
+    finish_message(declared.to_string(), &sink.losses, always)
+}
+
+/// Sets the message of a conversion that came out, what it may lose (as
+/// declared) and then what was reported lost, and returns its status.
+///
+/// The status follows this file: with loss when a converter reported one,
+/// or when the path is declared lossy (`always`: it loses something of
+/// every file, a JPEG's re-encoding, a document's layout). A path that is
+/// lossless for some files and not others, and lost nothing of this one,
+/// is `CONVERTED`, as the command line exits 0; its message still says
+/// what the path may lose.
+fn finish_message(mut message: String, losses: &[String], always: bool) -> u32 {
+    if !losses.is_empty() {
+        if !message.is_empty() {
+            message.push_str(". ");
+        }
+        message.push_str("In this file: ");
+        message.push_str(&losses.join("; "));
+    }
+    if !message.is_empty() {
+        set_message(&message);
+    }
+    if losses.is_empty() && !always {
+        CONVERTED
+    } else {
+        CONVERTED_WITH_LOSS
+    }
+}
+
+fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
+    reset();
     let known = registry::all_formats();
     let (Ok(from), Ok(to)) = (std::str::from_utf8(from), std::str::from_utf8(to)) else {
         set_message("format ids must be UTF-8");
@@ -394,8 +561,9 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
         .collect();
     let mut sink = Report::default();
     let mut context = Context::new(&mut sink, &options);
-    // The input is all in memory, so a reader may move about in it (an
-    // audio reader finds the tags stored after the samples first).
+    // The host's bytes as a file in memory: a reader that goes back over
+    // its input, or wants it whole, borrows them; as a stream each such
+    // reader took a copy of the file first.
     let mut source = std::io::Cursor::new(input);
     let mut parts = sublime::converter::MemoryParts::default();
     let outcome = planner::execute_parts(
@@ -439,20 +607,8 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
     OUTPUT.with(|output| *output.borrow_mut() = result);
     // The message: what the path may lose (as declared), then what the
     // converters reported losing from this file.
-    let mut message = plan.loss_descriptions().join("; ");
-    if !sink.losses.is_empty() {
-        if !message.is_empty() {
-            message.push_str(". ");
-        }
-        message.push_str("In this file: ");
-        message.push_str(&sink.losses.join("; "));
-    }
-    if message.is_empty() {
-        CONVERTED
-    } else {
-        set_message(&message);
-        CONVERTED_WITH_LOSS
-    }
+    let always = plan.worst_fidelity() == sublime::converter::FidelityKind::Lossy;
+    finish_message(plan.loss_descriptions().join("; "), &sink.losses, always)
 }
 
 /// Adds a font file (TrueType or OpenType; `face` picks one of a
@@ -650,7 +806,10 @@ fn option_json(json: &mut String, option: &Setting) {
         }
         Setting::Effort => {
             json.push_str(",\"type\":\"choice\",\"values\":[");
-            for (index, effort) in [Effort::Fast, Effort::Balanced, Effort::Max].iter().enumerate() {
+            for (index, effort) in [Effort::Fast, Effort::Balanced, Effort::Max]
+                .iter()
+                .enumerate()
+            {
                 if index > 0 {
                     json.push(',');
                 }
@@ -661,7 +820,10 @@ fn option_json(json: &mut String, option: &Setting) {
         }
         Setting::Page => json.push_str(",\"type\":\"integer\",\"min\":1"),
         Setting::Width | Setting::Height => {
-            json.push_str(&format!(",\"type\":\"integer\",\"min\":1,\"max\":{}", sublime::limits::SIDE));
+            json.push_str(&format!(
+                ",\"type\":\"integer\",\"min\":1,\"max\":{}",
+                sublime::limits::SIDE
+            ));
         }
         Setting::Fit => {
             json.push_str(",\"type\":\"choice\",\"values\":[");
@@ -709,7 +871,10 @@ pub extern "C" fn formats() -> usize {
             json_string(&mut json, extension);
         }
         json.push_str("],\"category\":");
-        json_string(&mut json, &format!("{:?}", format.category).to_ascii_lowercase());
+        json_string(
+            &mut json,
+            &format!("{:?}", format.category).to_ascii_lowercase(),
+        );
         for (key, options) in [
             ("read_options", format.read_options),
             ("write_options", format.write_options),
@@ -791,4 +956,251 @@ fn json_string(out: &mut String, text: &str) {
         }
     }
     out.push('"');
+}
+
+/// The threaded module only (`sublime-threads.wasm`): how many threads the
+/// host can run at once, which is as many as the writers then start. One
+/// until it is called; `sublime-threads.js` calls it once after loading.
+#[cfg(feature = "threads")]
+#[unsafe(no_mangle)]
+pub extern "C" fn set_threads(threads: usize) {
+    sublime::threads::set_count(threads);
+}
+
+#[cfg(feature = "threads")]
+#[global_allocator]
+static ALLOCATOR: allocator::Cached = allocator::Cached;
+
+/// The threaded module's allocator: small blocks kept in free lists that
+/// threads do not share, in front of the C library's allocator.
+///
+/// The C library the threaded target links (`wasm32-wasip1-threads`) has
+/// one heap behind one lock that spins. The HEVC encoder allocates about
+/// fifteen million small blocks for a 12-megapixel picture, from every
+/// thread at once, and on that lock its threads spent their time waiting:
+/// sixteen threads took longer than four. The command line never met this,
+/// since a desktop C library keeps a cache per thread.
+///
+/// So this does the same, with what the module has. Blocks of up to 32 KiB
+/// go by size class into one of `SHARDS` sets of free lists; a thread uses
+/// the set it was dealt when it first allocated, in turn, so threads alive
+/// together have a set each (there are more sets than threads the host
+/// runs). A freed block goes on its class's list in the freeing thread's
+/// set and the next request of that class takes it from there; only an
+/// empty list or a full one reaches the C library and its lock. Each set
+/// has a lock of its own, which is free unless two threads were dealt the
+/// same set, so nothing depends on a thread ending tidily: no destructor
+/// runs, and a set outlives the threads that used it and serves the next.
+///
+/// What it holds back: at most `KEPT_BYTES` of each class in each set that
+/// was ever that busy, returned to no one until the module is dropped.
+///
+/// The rest of this file's `unsafe`: an allocator is nothing else. Each
+/// block is documented where it stands.
+#[cfg(feature = "threads")]
+mod allocator {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::{Cell, UnsafeCell};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// Sets of free lists: twice the most threads the host runs at once.
+    const SHARDS: usize = 64;
+    /// The smallest block, which also holds the link of a free one.
+    const SMALLEST: usize = 16;
+    /// The largest block kept; larger ones go to the C library as they are.
+    const LARGEST: usize = 32 << 10;
+    /// Size classes: 16, 24, 32, 48, 64, 96, ... 32768 (each power of two and
+    /// the step halfway to the next).
+    const CLASSES: usize = 23;
+    /// A block's alignment at most, to be kept: the C library's own.
+    const ALIGNMENT: usize = 8;
+    /// The bytes of one class a set keeps at most, and the fewest blocks.
+    const KEPT_BYTES: usize = 64 << 10;
+    const KEPT_LEAST: usize = 4;
+
+    /// The allocator installed above, in the threaded module only.
+    pub struct Cached;
+
+    /// One set of free lists: the first free block of each class, and how many.
+    struct Shard {
+        locked: AtomicBool,
+        lists: UnsafeCell<[(*mut u8, usize); CLASSES]>,
+    }
+
+    // SAFETY: `lists` is read and written only between `lock` and `unlock`,
+    // which let one thread in at a time.
+    unsafe impl Sync for Shard {}
+
+    static SHARD_SETS: [Shard; SHARDS] = [const {
+        Shard {
+            locked: AtomicBool::new(false),
+            lists: UnsafeCell::new([(std::ptr::null_mut(), 0); CLASSES]),
+        }
+    }; SHARDS];
+
+    /// The next set to deal to a thread.
+    static DEALT: AtomicUsize = AtomicUsize::new(0);
+
+    thread_local! {
+        /// This thread's set, or `usize::MAX` before its first allocation. A
+        /// plain number: nothing to construct lazily and nothing to drop, so
+        /// reading it never allocates.
+        static MINE: Cell<usize> = const { Cell::new(usize::MAX) };
+    }
+
+    /// The set this thread uses.
+    fn shard() -> &'static Shard {
+        let index = MINE.with(|mine| {
+            if mine.get() == usize::MAX {
+                mine.set(DEALT.fetch_add(1, Ordering::Relaxed) % SHARDS);
+            }
+            mine.get()
+        });
+        &SHARD_SETS[index]
+    }
+
+    impl Shard {
+        fn lock(&self) {
+            while self
+                .locked
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                std::hint::spin_loop();
+            }
+        }
+
+        fn unlock(&self) {
+            self.locked.store(false, Ordering::Release);
+        }
+    }
+
+    /// The class of a block of `size` bytes and that class's size, or `None`
+    /// for a block this does not keep (too large, or aligned past `ALIGNMENT`).
+    fn class_of(layout: Layout) -> Option<(usize, usize)> {
+        if layout.size() > LARGEST || layout.align() > ALIGNMENT {
+            return None;
+        }
+        let size = layout.size().max(SMALLEST);
+        // The power of two at or above `size`, and the step below it.
+        let bits = (usize::BITS - (size - 1).leading_zeros()) as usize;
+        let half = 3 << (bits - 2);
+        if size <= half {
+            Some((2 * (bits - 4) - 1, half))
+        } else {
+            Some((2 * (bits - 4), 1 << bits))
+        }
+    }
+
+    /// How a block of a class is asked of the C library and given back to it.
+    fn class_layout(size: usize) -> Layout {
+        // SAFETY: `size` is a class size (16 to 32768) and the alignment a
+        // power of two below it, so the layout is valid.
+        unsafe { Layout::from_size_align_unchecked(size, ALIGNMENT) }
+    }
+
+    // SAFETY: every block handed out is either the C library's own for the
+    // layout asked (`System`), or one it gave for the class's layout, which is
+    // at least as large and as aligned as any layout of that class. A block
+    // is on a free list only between its `dealloc` and the `alloc` that takes
+    // it off, under the set's lock, so no block is handed out twice.
+    unsafe impl GlobalAlloc for Cached {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let Some((class, size)) = class_of(layout) else {
+                // SAFETY: the caller's layout, passed on as it is.
+                return unsafe { System.alloc(layout) };
+            };
+            let shard = shard();
+            shard.lock();
+            // SAFETY: the set is locked, so this is the only reference to its
+            // lists; a block on a list is free and holds the next one's address
+            // in its first bytes, written by `dealloc` below.
+            let block = unsafe {
+                let list = &mut (*shard.lists.get())[class];
+                let block = list.0;
+                if !block.is_null() {
+                    list.0 = block.cast::<*mut u8>().read();
+                    list.1 -= 1;
+                }
+                block
+            };
+            shard.unlock();
+            if !block.is_null() {
+                return block;
+            }
+            // SAFETY: a valid layout of the class's size.
+            unsafe { System.alloc(class_layout(size)) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            if class_of(layout).is_none() {
+                // SAFETY: the caller's layout; the C library knows which of
+                // its pages are new and need no clearing.
+                return unsafe { System.alloc_zeroed(layout) };
+            }
+            // SAFETY: a block of at least `layout.size()` bytes, cleared.
+            unsafe {
+                let block = self.alloc(layout);
+                if !block.is_null() {
+                    block.write_bytes(0, layout.size());
+                }
+                block
+            }
+        }
+
+        unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+            let Some((class, size)) = class_of(layout) else {
+                // SAFETY: `alloc` took this layout's block from `System` as it is.
+                return unsafe { System.dealloc(block, layout) };
+            };
+            let kept = (KEPT_BYTES / size).max(KEPT_LEAST);
+            let shard = shard();
+            shard.lock();
+            // SAFETY: the set is locked; the block is the caller's to give up,
+            // at least 16 bytes and aligned for an address, so the link fits.
+            let full = unsafe {
+                let list = &mut (*shard.lists.get())[class];
+                let full = list.1 >= kept;
+                if !full {
+                    block.cast::<*mut u8>().write(list.0);
+                    list.0 = block;
+                    list.1 += 1;
+                }
+                full
+            };
+            shard.unlock();
+            if full {
+                // SAFETY: every block of a class came from `System` with the
+                // class's layout (`alloc` above, or `realloc`'s call to it).
+                unsafe { System.dealloc(block, class_layout(size)) };
+            }
+        }
+
+        unsafe fn realloc(&self, block: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            // SAFETY: the caller promises `new_size` makes a valid layout.
+            let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+            match (class_of(layout), class_of(new_layout)) {
+                // Too large to keep, before and after: the C library's block,
+                // grown or shrunk by the C library.
+                (None, None) => {
+                    // SAFETY: the block is `System`'s for `layout`.
+                    unsafe { System.realloc(block, layout, new_size) }
+                }
+                // The class's block already holds the new size.
+                (Some((old, _)), Some((new, _))) if old == new => block,
+                _ => {
+                    // SAFETY: a new block by the rules above, the bytes both
+                    // hold copied, and the old one given up by its own layout.
+                    unsafe {
+                        let moved = self.alloc(new_layout);
+                        if !moved.is_null() {
+                            std::ptr::copy_nonoverlapping(block, moved, layout.size().min(new_size));
+                            self.dealloc(block, layout);
+                        }
+                        moved
+                    }
+                }
+            }
+        }
+    }
 }

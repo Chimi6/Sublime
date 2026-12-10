@@ -1,7 +1,8 @@
 //! Writing a FLAC file: the metadata blocks, then the stream cut into
 //! blocks and each block encoded as a frame. Frames do not depend on one
-//! another, so they are encoded on every core the machine gives (one
-//! thread where there are no threads: WebAssembly) and written in order;
+//! another, so they are encoded on as many threads as `crate::threads`
+//! allows (one in a WebAssembly module other than the threaded one) and
+//! written in order, the same bytes however many threads there are;
 //! what is in flight is bounded, so a stream of any length is written in
 //! the memory of a few blocks a core.
 //!
@@ -68,7 +69,7 @@ impl Sizes {
 
 enum Engine {
     Inline(Box<FrameEncoder>, Vec<u8>),
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(any(not(target_family = "wasm"), feature = "wasm-threads"))]
     Pool(Box<pool::Pool>),
 }
 
@@ -111,7 +112,7 @@ impl Stream {
                 self.sizes.count(bytes.len());
                 output.write_all(bytes)
             }
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(any(not(target_family = "wasm"), feature = "wasm-threads"))]
             Engine::Pool(pool) => pool.submit(samples, number, output, &mut self.sizes),
         }
     }
@@ -255,7 +256,7 @@ impl AudioSink for FlacWriter<'_> {
         }
         match &mut stream.engine {
             Engine::Inline(..) => {}
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(any(not(target_family = "wasm"), feature = "wasm-threads"))]
             Engine::Pool(pool) => pool.finish(self.output, &mut stream.sizes)?,
         }
         // Unset (all zero) where the signature could not be taken.
@@ -276,12 +277,9 @@ impl AudioSink for FlacWriter<'_> {
 
 impl Engine {
     fn start(params: Params, channels: usize, bits: u32, sample_rate: u32) -> Engine {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(any(not(target_family = "wasm"), feature = "wasm-threads"))]
         {
-            let threads = std::thread::available_parallelism()
-                .map(|count| count.get())
-                .unwrap_or(1)
-                .min(pool::MAX_THREADS);
+            let threads = crate::threads::count!().min(pool::MAX_THREADS);
             if threads > 1 {
                 return Engine::Pool(Box::new(pool::Pool::new(
                     threads,
@@ -297,7 +295,7 @@ impl Engine {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(any(not(target_family = "wasm"), feature = "wasm-threads"))]
 mod pool {
     //! Frames encoded on worker threads. The writer hands each block to
     //! whichever worker is free and writes the frames as they come back,

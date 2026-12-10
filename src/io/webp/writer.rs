@@ -606,7 +606,7 @@ fn run_all(tasks: Vec<Task>) {
 /// How many threads an image of `pixels` is worth, of those there are
 /// (one in the browser).
 fn threads_for(pixels: usize) -> usize {
-    let available = std::thread::available_parallelism().map_or(1, |count| count.get());
+    let available = crate::threads::count!();
     available.min(pixels / PART_PIXELS).max(1)
 }
 

@@ -1,8 +1,9 @@
 //! The MD5 signature of a stream's samples, taken as they pass. Hashing
 //! is a third of a fast encode or decode and depends on nothing else, so
 //! where there is a second core it runs on a thread of its own, fed the
-//! samples in order through a bounded queue; elsewhere (one core,
-//! WebAssembly) it runs in line.
+//! samples in order through a bounded queue; elsewhere (one core, a
+//! WebAssembly module without threads: `crate::threads`) it runs in
+//! line.
 
 use super::md5::Md5;
 use crate::audio::pcm::{self, Endian, Packing};
@@ -38,19 +39,16 @@ impl Hasher {
 
 pub struct Signer {
     inline: Option<Hasher>,
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(any(not(target_family = "wasm"), feature = "wasm-threads"))]
     thread: Option<thread::Remote>,
 }
 
 impl Signer {
     /// A signer for samples of `bits` bits.
     pub fn new(bits: u8) -> Signer {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(any(not(target_family = "wasm"), feature = "wasm-threads"))]
         {
-            let cores = std::thread::available_parallelism()
-                .map(|count| count.get())
-                .unwrap_or(1);
-            if cores > 1
+            if crate::threads::several!()
                 && let Some(remote) = thread::Remote::start(bits)
             {
                 return Signer {
@@ -61,7 +59,7 @@ impl Signer {
         }
         Signer {
             inline: Some(Hasher::new(bits)),
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(any(not(target_family = "wasm"), feature = "wasm-threads"))]
             thread: None,
         }
     }
@@ -72,7 +70,7 @@ impl Signer {
             hasher.update(samples);
             return;
         }
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(any(not(target_family = "wasm"), feature = "wasm-threads"))]
         if let Some(remote) = &mut self.thread {
             remote.send(samples);
         }
@@ -84,7 +82,7 @@ impl Signer {
         if let Some(hasher) = self.inline.take() {
             return Some(hasher.md5.finish());
         }
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(any(not(target_family = "wasm"), feature = "wasm-threads"))]
         if let Some(remote) = self.thread.take() {
             return remote.finish();
         }
@@ -92,7 +90,7 @@ impl Signer {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(any(not(target_family = "wasm"), feature = "wasm-threads"))]
 mod thread {
     use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
     use std::thread::JoinHandle;
