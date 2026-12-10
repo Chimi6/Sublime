@@ -1,6 +1,6 @@
 # The WebAssembly module's speed
 
-**Latest** (2026-12-10, on 1.1.3: the fast module converts a 4000 by 3000 photograph in half to two thirds of the small module's time, a quarter for lossless WebP: PNG to JPEG 270 ms against 543, JPEG to PNG 689 against 1,262, PNG to HEIC 22.7 s against 46.5; it is 4,961,006 bytes, 1,826,862 gzipped, against 3,093,385 and 1,318,919)
+**Latest** (2026-12-10, branch `perf/wasm-quick-wins`, the fast module in Firefox 162 against canvas on a 4000 by 3000 image: WebP to JPEG 237 ms against 277; with `effort: "fast"` JPEG to PNG 228 against 500, WebP to PNG 430 against 574, a canvas's pixels to PNG through `encodeRGBA` 318 against 348; JPEG from pixels 136 against 50, not beaten; the modules are 3,130,231 and 5,040,089 bytes)
 
 ## Purpose
 
@@ -161,6 +161,142 @@ The same image into HEIC, `effort: "fast"`, in node, three runs each
 effort's early exits rarely fire: it saves 8 to 11% here and 26 to 28%
 on the photograph.
 
+### 2026-12-10, pixels, fast PNG, and WebP decoding (branch `perf/wasm-quick-wins`)
+
+The fast module of 1.1.4 against this branch's, in node as above (one
+core, `taskset -c 12`, three rounds alternated, three runs each after a
+warm-up; median, fastest in parentheses). The machine was busier than in
+the block above (load average 9 to 11 throughout), so figures are high by
+a tenth or more; the two columns saw the same conditions. Two 4000 by
+3000 images: the Kodak mosaic ("photo"), and LimeKit's synthetic image
+("synthetic": sine gradients, an XOR pattern, noise on every pixel).
+`pam` rows are `convert` of the pixels as a PAM file (what a page did
+before `encodeRGBA`); RGBA is opaque.
+
+| | 1.1.4 photo | branch photo | 1.1.4 synthetic | branch synthetic |
+|---|---|---|---|---|
+| jpeg -> png | 611 (580) | 636 (604) | 519 (494) | 515 (484) |
+| jpeg -> png, `effort: "fast"` | 614 (607) | 314 (309) | 519 (497) | 241 (237) |
+| png -> jpeg | 217 (203) | 250 (219) | 168 (161) | 170 (162) |
+| webp (lossless) -> ppm | 309 (297) | 198 (190) | 292 (273) | 173 (167) |
+| webp (lossless) -> jpeg | 384 (378) | 331 (285) | 384 (369) | 273 (264) |
+| webp (lossless) -> png | 802 (773) | 677 (661) | 770 (733) | 657 (648) |
+| webp (lossless) -> png, fast | 794 (776) | 332 (311) | 769 (728) | 485 (415) |
+| webp (lossy, libwebp q85) -> ppm | 321 (315) | 298 (281) | 375 (355) | 316 (307) |
+| pam (RGB) -> jpeg | 113 (108) | 111 (106) | 112 (109) | 112 (107) |
+| `encodeRGB` -> jpeg | | 108 (107) | | 109 (105) |
+| pam (RGBA) -> jpeg | 127 (126) | 130 (125) | 131 (125) | 135 (127) |
+| `encodeRGBA` -> jpeg | | 116 (114) | | 120 (112) |
+| pam (RGB) -> png | 546 (515) | 512 (499) | 496 (469) | 470 (453) |
+| pam (RGBA) -> png | 1,017 (990) | 1,011 (993) | 754 (734) | 727 (696) |
+| `encodeRGBA` -> png | | 521 (513) | | 488 (460) |
+| pam (RGBA) -> png, fast | 1,015 (1,006) | 295 (284) | 750 (718) | 322 (309) |
+| `encodeRGBA` -> png, fast | | 155 (146) | | 274 (263) |
+
+Sizes: the photo's PNG is 21,429,770 bytes at the default effort and
+21,772,659 at fast (RGB), 23,063,997 and 24,907,468 as RGBA; the
+synthetic image's 13,218,752 and 15,979,845 (RGB), 14,100,933 and
+19,878,328 (RGBA). Balanced output is byte for byte 1.1.4's.
+
+**Why pixels into PNG took twice JPEG to PNG.** Not the container: a PAM
+header and a copy of each row are under 5 ms of 48 MB (`pam (RGB) ->
+jpeg` against `encodeRGB`: 3 ms). The pixels came as RGBA with every
+alpha 255. That is a third more samples, and every fourth filtered byte a
+zero: the default level's matcher leaves its path for noise and walks
+chains for matches that pay nothing (its search was 516 ms of the 904
+against 205 of 462 for the same picture as RGB). `encodeRGBA` tests the
+alphas (a vector fold) and writes opaque pixels as RGB. The page's
+own share was building the PAM (14 to 17 ms for RGBA; 30 ms for the
+JavaScript loop that flattened to RGB for JPEG).
+
+**Copies of a 48 MB image**, each measured alone: into the module's
+memory 2.7 ms; a PAM's header and row copies inside the module 0 to 5 ms;
+the result copied out, 6 to 16 ms for 48 MB and 2 ms or less for a PNG or
+JPEG (`copy: false` leaves it out). Through 1.1.4 a WebP or HEIC was
+also copied whole before decoding (2 ms for 15 MB), and a two-pass
+reader's input likewise; the input is now a file in memory that readers
+borrow.
+
+**The fast deflate level** against zlib-ng 2.3.3 (Python's `zlib`), on
+the filtered rows of four images as the writer makes them, natively on
+one core (`taskset -c 14`, fastest of three, load average 9; ours in the
+writer's 256 KiB parts, zlib as one stream). Bytes are of the raw rows.
+
+| Rows | fast (`Level::Quick`) | balanced | zlib level 1 | zlib level 6 |
+|---|---|---|---|---|
+| Photo, RGB, 36.0 MB | 60.47%, 132 ms | 59.54%, 439 ms | 59.47%, 309 ms | 57.46%, 662 ms |
+| Photo, RGBA, 48.0 MB | 51.87%, 302 ms | 48.12%, 756 ms | 49.67%, 362 ms | 46.88%, 1,210 ms |
+| Screenshot (an editor, 2560 by 1440), 11.1 MB | 3.63%, 4.5 ms | 3.52%, 8.8 ms | 3.60%, 5.9 ms | 3.44%, 16.8 ms |
+| Graphic (flat shapes, type, gradients, 3000 by 2000), 18.0 MB | 0.67%, 3.9 ms | 0.61%, 6.4 ms | 0.66%, 4.1 ms | 0.59%, 14.9 ms |
+| Synthetic, RGB, 36.0 MB | 44.47%, 213 ms | 36.84%, 396 ms | 41.00%, 214 ms | 34.52%, 411 ms |
+
+Fast is level 1's ratio to within 1 to 2% on real images at 1.05 to 2.3
+times its speed, and 8% behind it on the synthetic one at the same speed.
+The screenshot and the graphic are drawn for this (Pillow, real source
+text and system fonts), not captured.
+
+**Against Firefox 162's canvas**, LimeKit's page as above (their image;
+unpinned, load average 5 to 16; the fastest of seven conversions, since
+medians moved by half under that load), with pairs added to a copy of
+it: `effort: "fast"`, and `encodeRGBA` of `getImageData` in place of a
+PAM. Canvas, the 1.1.4 fast module, this branch's; bytes in MB.
+
+| | canvas | 1.1.4 fast | branch | branch over canvas |
+|---|---|---|---|---|
+| jpeg -> png | 491 to 500 (22.9) | 464 | 482 to 494 (22.7) | 0.98 |
+| jpeg -> png, fast | | 479 | 228 to 242 (24.6) | 0.46 |
+| png -> jpeg | 168 to 179 | 157 | 162 to 166 | 0.93 |
+| webp -> jpeg | 273 to 280 | 333 | 237 to 241 | 0.86 |
+| webp -> png | 567 to 595 (18.6) | 689 | 603 to 647 (13.2) | 1.01 to 1.14 |
+| webp -> png, fast | | 710 | 430 (16.0) | 0.75 |
+| pixels (PAM) -> jpeg | 50 to 54 | 155 | 152 | 3.0 |
+| pixels (`encodeRGBA`) -> jpeg | | | 136 | 2.5 to 2.7 |
+| pixels (PAM) -> png | 348 to 353 (18.6) | 779 | 755 (14.1) | 2.2 |
+| pixels (PAM) -> png, fast | | 755 | 382 to 385 (19.9) | 1.02 to 1.09 |
+| pixels (`encodeRGBA`) -> png | | | 489 (13.2) | 1.4 |
+| pixels (`encodeRGBA`) -> png, fast | | | 313 to 318 (16.0) | 0.91 |
+
+Beaten clearly: WebP to JPEG (14% sooner), and with the fast effort JPEG
+to PNG (less than half the time, 7% more bytes than canvas) and WebP to
+PNG (a quarter sooner, 14% fewer bytes). A tie: a canvas's pixels to PNG
+with `encodeRGBA` and the fast effort (9% sooner, 14% fewer bytes; about
+45 ms of the module's side, by the difference to node, is
+`getImageData`, which canvas's encoder does not pay). Not beaten: JPEG from pixels, by 2.5 times, and PNG at the
+default effort from pixels or WebP, where canvas deflates at about
+zlib's level 1 (its PNG is 40% larger than ours).
+
+**The JPEG encoder alone** against canvas's 50 ms: `encodeRGB` of 12
+megapixels at quality 85 is 105 to 109 ms in node, 115 with the copy in
+and the profiler on, of which: quantizing and Huffman-coding the blocks
+(`encode_block`) 57 ms, half, at 200 ns a block; RGB to luma 15; chroma
+from 2 by 2 sums 13; the forward DCT 13; gathering blocks 7; byte
+stuffing 4; the copy in 4. With the DCT and the color conversion free it
+would still be 74 ms: the entropy coder is the stage to attack first.
+
+**Lossless WebP decoding**, 309 to 198 ms on the photo: of the 265 ms
+before (quieter, profiled), reading prefix codes was 104 as a function
+called four times a pixel, the pixel loop 80, the transforms 79. Now the
+pixel loop with the reads inside it is 111 to 131 and the gradient
+predictor 45, which is the dependency from each pixel to the next (three
+forms of it, a channel at a time, as lanes of one word, as arrays, all
+ran the same). Half the pixels of both encoders' streams are color-cache
+hits and the rest literals, in no order a branch predictor learns. The
+lossy decoder's time is the boolean decoder (a third), the loop filter
+(a quarter), and the conversion to RGB; only the first was touched.
+
+Natively (the command line, performance cores, fastest of seven,
+alternated with 1.1.4's binary, load average 4 to 6): WebP (lossless) to
+PPM 244 to 142 ms, libwebp's lossless photo to PNG 311 to 246, PPM to
+PNG at fast 96 to 42; every other line within 3 ms of 1.1.4 (lossy WebP
+to PNG 238 and 241, PPM to PNG 97 and 96, at max 255 and 254, JPEG to PNG
+170 and 173, PNG to JPEG 52 and 51, PNG to WebP 102 and 91). `bench/run.sh
+webp-png` passes every line.
+
+The modules: 3,130,231 bytes (1.1.4: 3,113,980) and 5,040,089 (5,000,154).
+
+commit: this one (on d86cec6)
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(TM) i7-13700K
+
 ## Where the time goes
 
 The distance from the small module to the command line on every core,
@@ -201,7 +337,8 @@ as a product of four factors, each a ratio of two rows above:
 the fast module's 689, and writing the PNG (deflate, at the default
 effort) the rest. The same holds natively (80 of 530 on one core), where
 eight parts deflate at once and the whole takes 180. `effort: "fast"`
-is the lever a page has today.
+is the lever a page has (from the release after 1.1.4: until then fast
+wrote what balanced does).
 
 **HEIC encoding** is the mode search of the encoder, the same work as on
 the command line, on one thread: 17.4 seconds natively on one core, 22.7

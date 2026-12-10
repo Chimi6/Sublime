@@ -321,10 +321,12 @@ gzipped): it takes half to two thirds of the time on images (a quarter
 for lossless WebP, about half for HEIC encoding) and as little as a third
 on large workbooks and documents, and writes the same bytes. In Firefox
 it is level with the browser's own canvas encoders on PNG to JPEG and
-JPEG to PNG at the default effort, and with `effort: "fast"` it writes a
-PNG from a canvas's pixels, a JPEG, or a WebP in about two thirds of
-canvas's time and fewer bytes (`DOCS/benchmarks/wasm.md`; canvas's JPEG
-encoder remains two to three times faster than either module's). It needs Chrome or Edge 91, Firefox 89, Safari 16.4, or
+JPEG to PNG at the default effort and 14% ahead from WebP to JPEG; with
+`effort: "fast"` it writes a PNG from a JPEG in under half of canvas's
+time and from a WebP in three quarters, and from a canvas's pixels
+(`encodeRGBA`) the two are level, the module's PNG 14% smaller. Canvas's
+JPEG encoder is 2.5 times faster than the module's from pixels
+(`DOCS/benchmarks/wasm.md`). It needs Chrome or Edge 91, Firefox 89, Safari 16.4, or
 node 16.4; an older engine refuses to compile it, so fall back:
 
 ```js
