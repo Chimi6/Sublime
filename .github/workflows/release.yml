@@ -114,6 +114,7 @@ jobs:
           name="sublime-${version}-wasm"
           mkdir -p "dist/${name}"
           cp wasm/target/wasm32-unknown-unknown/release/sublime_wasm.wasm "dist/${name}/sublime.wasm"
+          cp wasm/target/wasm32-unknown-unknown/fast/sublime_wasm.wasm "dist/${name}/sublime-fast.wasm"
           cp wasm/sublime.js wasm/index.html wasm/README.md "dist/${name}/"
           cp LICENSE LICENSING.md NOTICE "dist/${name}/"
           cd dist

@@ -17,8 +17,9 @@
   the host's pointers become slices; each block carries its safety note.
 - `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`
   must pass before every commit. A change that touches the library also
-  runs `scripts/check-wasm.sh` (the module builds, its smoke test passes,
-  and it fits `wasm/size-budget`).
+  runs `scripts/check-wasm.sh` (the two modules build, their smoke tests
+  pass, they convert to the same bytes, and they fit `wasm/size-budget`
+  and `wasm/size-budget-fast`).
 
 ## Where format knowledge lives
 

@@ -4,7 +4,8 @@
 import { readFileSync } from "node:fs";
 import { Sublime } from "./sublime.js";
 
-const wasmPath = new URL("./target/wasm32-unknown-unknown/release/sublime_wasm.wasm", import.meta.url);
+// The module to test: the release build, or the path given (the fast build).
+const wasmPath = process.argv[2] ?? new URL("./target/wasm32-unknown-unknown/release/sublime_wasm.wasm", import.meta.url);
 const sublime = await Sublime.load(readFileSync(wasmPath));
 const failures = [];
 const check = (condition, what) => { if (!condition) failures.push(what); };
