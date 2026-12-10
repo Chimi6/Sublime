@@ -376,7 +376,7 @@ has the measurements.
 
 ## The threaded module
 
-A third build, `sublime-threads.wasm` (4.7 MB, 1.8 MB gzipped): the fast
+A third build, `sublime-threads.wasm` (4.8 MB, 1.9 MB gzipped): the fast
 module's code with the threads the command line has. The image readers
 and writers split their work across cores (PNG's deflate, JPEG's bands,
 lossless WebP's parts, HEIC's tiles and rows both ways) and write the
