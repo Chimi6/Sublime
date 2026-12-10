@@ -50,6 +50,9 @@ node wasm/hostile.mjs "$fast_module"
 # has a test of its own for what smoke.mjs and hostile.mjs cover, and for
 # its pool, its crashes and its fallback to the other two.
 node wasm/threads.mjs "$threads_module" "$fast_module" "$module"
+# The crash of a thread that had not seen the memory grow: 200 first
+# conversions on new instances, several at once (about 25 s on four cores).
+node wasm/threads-stress.mjs "$threads_module"
 # agree.mjs also holds the kernels the threaded module shares with the fast
 # one to the small module's scalar loops, at every width a kernel steps over.
 node wasm/agree.mjs "$module" "$fast_module" "$threads_module"
