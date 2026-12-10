@@ -123,6 +123,33 @@ await same("large", largeJpeg, "jpeg", "webp");
 await same("large", largeHeic, "heic", "png", { effort: "fast" });
 await same("large", largeHeic, "heic", "jpeg");
 
+// The fast and the threaded module's JPEG codec runs hand-written vector
+// kernels where the small one runs scalar loops (`src/simd`): a kernel takes a row in steps of
+// eight or sixteen samples and leaves the rest to the loop, so every width
+// around those steps goes through both, as noise, at a quality that halves
+// the chroma (85) and one that does not (95), and back.
+const noiseOf = (width, height) => {
+  const head = new TextEncoder().encode(`P6\n${width} ${height}\n255\n`);
+  const image = new Uint8Array(head.length + width * height * 3);
+  image.set(head);
+  let seed = width * 7919 + height;
+  for (let index = head.length; index < image.length; index++) {
+    seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+    image[index] = seed >>> 16;
+  }
+  return image;
+};
+for (let width = 1; width <= 70; width++) {
+  for (const height of [1, 2, 19]) {
+    const image = noiseOf(width, height);
+    for (const quality of [85, 95]) {
+      const name = `noise ${width}x${height} quality ${quality}`;
+      const written = await same(name, image, "ppm", "jpeg", { quality });
+      await same(name, written, "jpeg", "ppm");
+    }
+  }
+}
+
 for (const [, module] of others) {
   module.close?.();
 }
