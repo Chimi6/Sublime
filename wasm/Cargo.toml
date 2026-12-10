@@ -20,3 +20,11 @@ codegen-units = 1
 panic = "abort"
 strip = true
 opt-level = "z"
+
+# The fast module (`sublime-fast.wasm`): the same code optimised for speed
+# and, by the flag scripts/check-wasm.sh passes (`-C target-feature=+simd128`),
+# built with 128-bit SIMD. About 1.9 MB larger; DOCS/benchmarks/wasm.md has
+# what it buys.
+[profile.fast]
+inherits = "release"
+opt-level = 3

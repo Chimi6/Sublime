@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# Builds the WebAssembly module, runs its smoke and hostile-input tests
-# under node, and fails when the module is larger than the byte count in
-# wasm/size-budget.
+# Builds the two WebAssembly modules, runs the smoke and hostile-input tests
+# on each under node, checks that they convert to the same bytes, and fails
+# when either is larger than its byte count: the small module (`sublime.wasm`,
+# optimised for size, runs on any engine) against wasm/size-budget, the fast
+# one (`sublime-fast.wasm`, optimised for speed with 128-bit SIMD) against
+# wasm/size-budget-fast.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # The library is a path dependency outside the wasm crate, so its files reach
@@ -17,13 +20,29 @@ if [ -n "${RUSTFLAGS:-}" ]; then
 fi
 CARGO_ENCODED_RUSTFLAGS="$flags" \
   cargo build --release --quiet --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml
+# The fast module: the `fast` profile of wasm/Cargo.toml (opt-level 3) and
+# SIMD, which a profile cannot ask for, so the flag is given here.
+CARGO_ENCODED_RUSTFLAGS="${flags}${separator}-Ctarget-feature=+simd128" \
+  cargo build --profile fast --quiet --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml
 module="wasm/target/wasm32-unknown-unknown/release/sublime_wasm.wasm"
+fast_module="wasm/target/wasm32-unknown-unknown/fast/sublime_wasm.wasm"
 node wasm/smoke.mjs
 node wasm/hostile.mjs
-actual="$(wc -c < "$module" | tr -d ' ')"
-budget="$(tr -d '[:space:]' < wasm/size-budget)"
-echo "wasm module: ${actual} bytes (budget ${budget})"
-if [ "$actual" -gt "$budget" ]; then
-  echo "wasm module exceeds size budget" >&2
-  exit 1
-fi
+node wasm/smoke.mjs "$fast_module"
+node wasm/hostile.mjs "$fast_module"
+node wasm/agree.mjs "$module" "$fast_module"
+failed=0
+fits() {
+  local name=$1 path=$2 budget_file=$3
+  local actual budget
+  actual="$(wc -c < "$path" | tr -d ' ')"
+  budget="$(tr -d '[:space:]' < "$budget_file")"
+  echo "${name}: ${actual} bytes (budget ${budget}, ${budget_file})"
+  if [ "$actual" -gt "$budget" ]; then
+    echo "${name} exceeds its size budget" >&2
+    failed=1
+  fi
+}
+fits "wasm module" "$module" wasm/size-budget
+fits "fast wasm module" "$fast_module" wasm/size-budget-fast
+exit "$failed"
