@@ -63,16 +63,28 @@ await same("apple-photo", jpeg, "jpeg", "png", { effort: "fast" });
   for (let pixel = 0; pixel < width * height; pixel++) {
     rgba.set(samples.subarray(pixel * depth, pixel * depth + 3), pixel * 4);
   }
-  const [, fast] = others[0];
-  for (const [to, options] of [["png", {}], ["png", { effort: "fast" }], ["jpeg", { quality: 85 }], ["webp", { effort: "fast" }]]) {
-    const one = small.encodeRGBA(width, height, rgba, to, options);
-    const other = fast.encodeRGBA(width, height, rgba, to, options);
-    const equal = one.status === other.status && one.bytes.length === other.bytes.length
-      && one.bytes.every((byte, index) => byte === other.bytes[index]);
+  const rgb = new Uint8Array(width * height * 3);
+  for (let pixel = 0; pixel < width * height; pixel++) {
+    rgb.set(samples.subarray(pixel * depth, pixel * depth + 3), pixel * 3);
+  }
+  const cases = [
+    ["encodeRGBA", rgba, "png", {}], ["encodeRGBA", rgba, "png", { effort: "fast" }],
+    ["encodeRGBA", rgba, "jpeg", { quality: 85 }], ["encodeRGBA", rgba, "webp", { effort: "fast" }],
+    ["encodeRGBA", rgba, "heic", { effort: "fast" }], ["encodeRGBA", rgba, "png", { width: 64 }],
+    ["encodeRGB", rgb, "png", {}], ["encodeRGB", rgb, "jpeg", { quality: 85 }],
+  ];
+  for (const [method, pixels, to, options] of cases) {
+    const one = small[method](width, height, pixels, to, options);
     if (!one.status.startsWith("converted")) {
-      failures.push(`encodeRGBA -> ${to}: ${one.status} ${one.message}`);
-    } else if (!equal) {
-      failures.push(`encodeRGBA -> ${to} ${JSON.stringify(options)}: the two modules differ`);
+      failures.push(`${method} -> ${to}: ${one.status} ${one.message}`);
+    }
+    for (const [title, module] of others) {
+      const other = await module[method](width, height, pixels, to, options);
+      const equal = one.status === other.status && one.bytes.length === other.bytes.length
+        && one.bytes.every((byte, index) => byte === other.bytes[index]);
+      if (!equal) {
+        failures.push(`${method} -> ${to} ${JSON.stringify(options)}: ${title} differs (${one.status}, ${one.bytes.length} bytes; ${other.status}, ${other.bytes.length} bytes ${other.message})`);
+      }
     }
   }
 }

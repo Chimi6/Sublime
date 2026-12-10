@@ -507,16 +507,94 @@ fallback is one worker. `sublime.close()` ends them all.
   a 32-bit browser, the loader halves it until it is granted).
 - `await sublime.convert(bytes, from, to, options)`: the same result
   object. Calls made together run one after another, in order. The input
-  is written straight into the shared memory and the result read straight
-  out of it, one copy each way; `result.bytes` is an ordinary
-  `Uint8Array` you own.
+  (a `Uint8Array`, any other typed array or `DataView`, or an
+  `ArrayBuffer`) is written straight into the shared memory and the
+  result read straight out of it, one copy each way; `result.bytes` is an
+  ordinary `Uint8Array` you own.
+- `await sublime.encodeRGBA(width, height, pixels, to, options)` and
+  `encodeRGB`: pixels in hand written as an image, as on `Sublime` (see
+  Pixels from a canvas above): the same pixel format, the same holders
+  (`ImageData.data`'s `Uint8ClampedArray`, a `Uint8Array`, any typed
+  array, a `DataView`, an `ArrayBuffer`), the same options, resizing
+  included, and the same bytes out. The pixels go from the array you
+  pass into the shared memory in one copy, with no PAM built in between.
+  What does not hold a buffer rejects with a `TypeError`.
+- **`copy: false` has no effect here**: it is accepted, so the same
+  options object serves both loaders, and `result.bytes` is a copy all
+  the same. On `Sublime` it returns a view of the module's memory. This
+  module's memory is a `SharedArrayBuffer` that its workers write to,
+  and a view of one is of little use to a page: `Blob`, `fetch` bodies
+  and transfers refuse views of shared memory, and the bytes under it
+  change at the next call without this thread being told. The copy costs what it does there, about 6 ms for 48 MB. With
+  the fallback the result reaches the page from a worker by message, so
+  it is a copy too.
 - `await sublime.formats()`, `paths()`, `formatFor(fileName)`,
   `addFont(bytes, { face })`, `fonts()`, `clearFonts()`,
   `uncovered(text)`: as on `Sublime`. `addFont` rejects where `Sublime`'s
   throws.
-- `await sublime.ready()`, `sublime.close()`, and
+- `await sublime.ready()`, `sublime.close()`,
   `await sublime.peakThreads()` (the most pool workers busy at once so
-  far, to size a pool by).
+  far, to size a pool by), and `sublime.memoryBytes` (the shared memory's
+  size now; see Memory below).
+
+**Memory, and smaller machines.** One memory serves every thread, and
+three things about it differ from the other modules.
+
+- *The reservation.* A shared memory must state its maximum when it is
+  made, and the engine reserves that much address space at once (address
+  space, not RAM: nothing is committed until the module uses it). The
+  loader asks for 4 GiB, as far as the other modules can grow. Where the
+  engine refuses (a 32-bit browser, a phone, a tab already holding
+  several large memories) it halves the request, 2 GiB, 1 GiB, 512 MiB,
+  256 MiB, and `load` rejects only if 256 MiB is refused too.
+  `maximumMemory` (bytes) starts lower: the first request is that, and a
+  conversion can never take more.
+- *Growth.* The memory starts at under 2 MiB and grows as conversions
+  need it, by the module's own allocator; it never shrinks, as no
+  WebAssembly memory does, so the tab keeps the high-water mark of its
+  largest conversion until `close()`, or a crash, drops the memory and
+  the workers together. During a call it holds the input, the output and
+  the working buffers; afterwards the last output stays until the next
+  call. Measured after one conversion of a 12-megapixel photograph on 8
+  threads (`sublime.memoryBytes`, node): PNG to JPEG 48 MiB, JPEG to PNG
+  88, 48 MB of RGBA pixels to PNG 120, HEIC to PNG 96, PNG to HEIC 82;
+  on 2 threads 39 to 105. Each running thread adds its 2 MiB stack and
+  its buffers, which is the difference. A conversion that reaches the
+  maximum fails, usually as a crash (`crashed: true`), and the memory is
+  then made again, empty.
+- *Workers.* `2 * threads + 3`, all started by `load` and kept:
+
+  | `threads` | 1 | 2 | 3 | 4 | 6 | 8 | 16 |
+  |---|---|---|---|---|---|---|---|
+  | workers | 5 | 7 | 9 | 11 | 15 | 19 | 35 |
+
+  Each is an instance of the module on the shared memory, so they share
+  the compiled code and the heap; what a worker costs beyond that is the
+  browser's own (its JavaScript context and thread), which was not
+  measured.
+
+On a phone or a machine with few cores, ask for less than the default.
+`hardwareConcurrency` counts a phone's efficiency cores, which add
+little, and a page that takes every core leaves none for its own
+interface. A starting point, not measured on phones:
+
+```js
+const cores = navigator.hardwareConcurrency || 4;
+const small = cores <= 4 || /Mobi|Android|iPhone|iPad/.test(navigator.userAgent);
+const sublime = await SublimeThreads.load(url, small
+  ? { threads: Math.max(2, Math.min(4, cores >> 1)), maximumMemory: 2 ** 30 }
+  : {});
+```
+
+That is 2 threads on 7 workers for a 4-core machine and 4 on 11 for an
+8-core phone, with a 1 GiB ceiling, eight times what the 12-megapixel
+conversions above use. Two threads take these conversions to between a
+third and two thirds of the fast module's time, and four to between a
+quarter and 60% (HEIC encoding to a half and to 28%). `threads: 1` is the fast module with
+the conversion off the main thread and 5 workers; without isolation the
+fallback does the same on one. To give the memory back between uses,
+`close()` and `load` again: the compiled module is the cost, the
+download is cached.
 
 **After a crash.** A trap on any thread cannot be recovered from in
 place: the other threads would wait for ever on the one that died. The

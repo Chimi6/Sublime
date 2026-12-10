@@ -10,7 +10,14 @@
 //
 // The API is `Sublime`'s with every method asynchronous: the conversion
 // runs in a worker (it waits for its threads, and a page's main thread may
-// not wait), so each call is a message there and back.
+// not wait), so each call is a message there and back. Pixels in hand go
+// the same way:
+//
+//   const img = ctx.getImageData(0, 0, w, h);
+//   const out = await sublime.encodeRGBA(img.width, img.height, img.data, "png", { effort: "fast" });
+//
+// One difference: `result.bytes` is always a copy. `copy: false` is
+// accepted and changes nothing (see `convert`).
 //
 // Threads need shared memory, which a browser gives only to a page that is
 // cross-origin isolated: served with
@@ -351,14 +358,52 @@ export class SublimeThreads {
   }
 
   /**
-   * Converts `input` (Uint8Array) from one format id to another; what
-   * `Sublime.convert` returns, as a promise:
+   * Converts `input` from one format id to another; what `Sublime.convert`
+   * returns, as a promise:
    * `{ status, bytes, message, parts, warnings, losses, uncovered, crashed }`.
-   * `options` are the same (`{ quality: 60, effort: "fast", ... }`).
-   * `input` is not changed or kept.
+   * `options` are the same (`{ quality: 60, effort: "fast", width: 640, ... }`).
+   * `input` is a Uint8Array, any other typed array or DataView, or an
+   * ArrayBuffer; it is not changed or kept.
+   *
+   * `result.bytes` is always a copy the caller owns. `copy: false`, which
+   * `Sublime` takes to return a view of the module's memory, is accepted
+   * and has no effect here: that memory is shared with the workers, a
+   * view of shared memory is refused by `Blob`, `fetch` and transfers in
+   * browsers, and the bytes under it are the workers' to write over at
+   * the next call, which this page's thread does not wait for. With the fallback the result comes from a worker by
+   * message, already a copy.
    */
   async convert(input, from, to, options = {}) {
-    const optionText = Object.entries(options).map(([key, value]) => `${key}=${value}`).join("\n");
+    return this.#converted("convert", bytesOf(input, "the input"), { from, to }, options);
+  }
+
+  /**
+   * Writes pixels already in hand as an image, with no file format in
+   * between; `Sublime.encodeRGBA`, as a promise:
+   * `await sublime.encodeRGBA(img.width, img.height, img.data, "png")` for
+   * a canvas's `ImageData`. The pixels are RGBA, four bytes a pixel, eight
+   * bits a channel, alpha not premultiplied, rows from the top down with no
+   * padding: `width * height * 4` bytes (anything else is `failed`), in a
+   * Uint8ClampedArray, a Uint8Array, any other typed array or DataView, or
+   * an ArrayBuffer. `to` is any image format that is written; `options`
+   * and the result are `convert`'s, `copy: false` likewise without effect.
+   * The pixels are written into the shared memory once, straight from the
+   * array given (with the fallback they go to the worker by message).
+   */
+  async encodeRGBA(width, height, pixels, to, options = {}) {
+    return this.#converted("encode", bytesOf(pixels, "the pixels"), { width, height, channels: 4, to }, options);
+  }
+
+  /** `encodeRGBA` for pixels without alpha: RGB, three bytes a pixel, `width * height * 3` bytes. */
+  async encodeRGB(width, height, pixels, to, options = {}) {
+    return this.#converted("encode", bytesOf(pixels, "the pixels"), { width, height, channels: 3, to }, options);
+  }
+
+  /** `convert` and the pixel encoders: bytes in, a result out. */
+  async #converted(kind, input, fields, options) {
+    // `copy` is `Sublime`'s; the result here is always a copy (see `convert`).
+    const { copy: _copy, ...flags } = options;
+    const optionText = Object.entries(flags).map(([key, value]) => `${key}=${value}`).join("\n");
     const run = async () => {
       let result;
       if (this.threaded) {
@@ -366,14 +411,17 @@ export class SublimeThreads {
         // it: one copy each way and none through a message.
         const { pointer } = await this.#send("alloc", { length: input.length });
         new Uint8Array(this.#memory.buffer, pointer, input.length).set(input);
-        result = await this.#send("convert", {
-          inputPointer: pointer, inputLength: input.length, from, to, options: optionText,
+        result = await this.#send(kind, {
+          ...fields, inputPointer: pointer, inputLength: input.length, options: optionText,
         });
         if (result.outputLength !== undefined) {
           result.bytes = new Uint8Array(this.#memory.buffer, result.outputPointer, result.outputLength).slice();
         }
       } else {
-        result = await this.#send("convert", { input, from, to, options: optionText });
+        // A message clones the whole buffer under a view: send the view's
+        // own bytes when it is a part of a larger buffer, or of a shared one.
+        const whole = input.byteLength === input.buffer.byteLength && input.buffer instanceof ArrayBuffer;
+        result = await this.#send(kind, { ...fields, input: whole ? input : input.slice(), options: optionText });
       }
       return result;
     };
@@ -417,7 +465,7 @@ export class SublimeThreads {
   async addFont(bytes, { face = 0 } = {}) {
     let result;
     try {
-      result = await this.#call("addFont", { bytes, face });
+      result = await this.#call("addFont", { bytes: bytesOf(bytes, "the font"), face });
     } catch (error) {
       if (error instanceof Crash) {
         throw new Error(`adding the font crashed (${error.message}); Sublime was reloaded and holds no fonts`);
@@ -467,6 +515,15 @@ export class SublimeThreads {
     return null;
   }
 
+  /**
+   * The bytes of the shared memory now: what the module has grown it to,
+   * which only ever rises until a crash or `close()` drops it. 0 with the
+   * fallback, whose memory is the worker's own.
+   */
+  get memoryBytes() {
+    return this.#memory ? this.#memory.buffer.byteLength : 0;
+  }
+
   /** The most pool workers busy at once since the workers started (0 without threads). */
   async peakThreads() {
     return (await this.#call("peak")).peak;
@@ -498,6 +555,20 @@ export class SublimeThreads {
     this.#pending = null;
     pending?.reject(new Error("this Sublime was closed"));
   }
+}
+
+/** The bytes of whatever holds them, as a view: nothing is copied. */
+function bytesOf(data, what) {
+  if (data instanceof Uint8Array) {
+    return data;
+  }
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  if (data instanceof ArrayBuffer || (typeof SharedArrayBuffer !== "undefined" && data instanceof SharedArrayBuffer)) {
+    return new Uint8Array(data);
+  }
+  throw new TypeError(`${what} must be a typed array, a DataView, or an ArrayBuffer`);
 }
 
 /** A trap in the module, as the calls see it. */

@@ -43,6 +43,43 @@ const back = await sublime.convert(again.bytes, "heic", "png");
 check(back.status.startsWith("converted") && back.bytes[1] === 0x50, `heic -> png of our own file: ${back.status} ${back.message}`);
 check(await sublime.peakThreads() > 1, `the conversions ran on threads: ${await sublime.peakThreads()} at once`);
 
+// Pixels in hand: encodeRGBA and encodeRGB, from each kind of holder.
+const [wide, high] = [96, 64];
+const rgba = new Uint8ClampedArray(wide * high * 4);
+for (let pixel = 0; pixel < wide * high; pixel += 1) {
+  rgba.set([pixel % wide * 2, Math.floor(pixel / wide) * 3, (pixel * 7) & 255, 255], pixel * 4);
+}
+const rgb = new Uint8Array(wide * high * 3);
+for (let pixel = 0; pixel < wide * high; pixel += 1) {
+  rgb.set(rgba.subarray(pixel * 4, pixel * 4 + 3), pixel * 3);
+}
+const sameBytes = (one, other) => one.length === other.length && one.every((byte, index) => byte === other[index]);
+const drawn = await sublime.encodeRGBA(wide, high, rgba, "png");
+check(drawn.status === "converted" && drawn.bytes[1] === 0x50 && drawn.bytes[19] === wide && drawn.bytes[23] === high && drawn.crashed === false, `encodeRGBA -> png: ${drawn.status} ${drawn.message}`);
+const back4 = await sublime.convert(drawn.bytes, "png", "pam");
+check(sameBytes(back4.bytes.subarray(back4.bytes.length - rgb.length), rgb), "encodeRGBA -> png holds the pixels given (opaque, so written without alpha)");
+check(sameBytes((await sublime.encodeRGB(wide, high, rgb, "png")).bytes, drawn.bytes), "encodeRGB of the same pixels writes the same PNG");
+check(sameBytes((await sublime.encodeRGBA(wide, high, rgba.buffer, "png")).bytes, drawn.bytes), "encodeRGBA takes an ArrayBuffer");
+check(sameBytes((await sublime.encodeRGBA(wide, high, new DataView(rgba.buffer), "png")).bytes, drawn.bytes), "encodeRGBA takes a DataView");
+check(sameBytes((await sublime.encodeRGBA(wide, high, new Uint32Array(rgba.buffer), "png")).bytes, drawn.bytes), "encodeRGBA takes any typed array");
+const padded = new Uint8Array(rgba.length + 10);
+padded.set(rgba, 5);
+check(sameBytes((await sublime.encodeRGBA(wide, high, padded.subarray(5, 5 + rgba.length), "png")).bytes, drawn.bytes), "encodeRGBA takes a part of a larger buffer");
+const photo = await sublime.encodeRGBA(wide, high, rgba, "jpeg", { quality: 80 });
+check(photo.status === "converted-with-loss" && photo.bytes[0] === 0xff && photo.bytes[1] === 0xd8 && photo.message.includes("lossy"), `encodeRGBA -> jpeg: ${photo.status} ${photo.message}`);
+const resized = await sublime.encodeRGBA(wide, high, rgba, "png", { width: 24 });
+check(resized.status.startsWith("converted") && resized.bytes[19] === 24 && resized.bytes[23] === 16, `encodeRGBA at width 24: ${resized.status} ${resized.message}`);
+const short = await sublime.encodeRGBA(wide, high, rgba.subarray(4), "png");
+check(short.status === "failed" && short.bytes.length === 0, `pixels of the wrong length fail: ${short.status} ${short.message}`);
+check((await sublime.encodeRGBA(wide, high, rgba, "csv")).status === "no-path", "pixels into a format that is not an image: no-path");
+check(await sublime.encodeRGBA(wide, high, "pixels", "png").then(() => false, (error) => error instanceof TypeError), "encodeRGBA rejects what holds no bytes");
+// `copy: false` is Sublime's; here the result is a copy all the same.
+const kept = await sublime.encodeRGBA(wide, high, rgba, "png", { copy: false });
+const keptToo = await sublime.convert(drawn.bytes, "png", "pam", { copy: false });
+check(kept.status === "converted" && sameBytes(kept.bytes, drawn.bytes) && kept.warnings.length === 0 && !(kept.bytes.buffer instanceof SharedArrayBuffer) && kept.bytes.byteLength === kept.bytes.buffer.byteLength, "copy: false still gives encodeRGBA's caller a copy");
+check(keptToo.status.startsWith("converted") && sameBytes(keptToo.bytes, back4.bytes) && !(keptToo.bytes.buffer instanceof SharedArrayBuffer), "copy: false still gives convert's caller a copy");
+check((await sublime.convert(drawn.bytes.buffer, "png", "pam")).bytes.length === back4.bytes.length, "convert takes an ArrayBuffer");
+
 // The status is this file's: 8-bit PPM to PNG may lose something of other
 // files and loses nothing of this one, as the command line's exit 0 says.
 const tiny = new Uint8Array(15 + 64 * 48 * 3).map((_, index) => (index * 37) & 255);
@@ -145,6 +182,8 @@ check(await narrow.formats().then(() => false, () => true), "a closed Sublime re
 sublime.close();
 
 // --- The fallback: no shared memory (a page that is not cross-origin isolated) ---
+// (`sublime2`: a threaded one kept for comparison, loaded while threads are still to be had.)
+const sublime2 = await SublimeThreads.load(read(threadedPath), { threads: 2 });
 globalThis.crossOriginIsolated = false;
 check(!SublimeThreads.supported(), "threads are not supported without isolation");
 for (const [path, name] of [[fastPath, "sublime-fast.wasm"], [smallPath, "sublime.wasm"]]) {
@@ -154,6 +193,9 @@ for (const [path, name] of [[fastPath, "sublime-fast.wasm"], [smallPath, "sublim
   const same = await single.convert(heic, "heic", "jpeg");
   check(same.status.startsWith("converted") && same.bytes.length === jpeg.bytes.length && same.bytes.every((byte, index) => byte === jpeg.bytes[index]), `${name} as the fallback converts heic -> jpeg to the same bytes`);
   check((await single.formats()).length === formats.length, `${name} as the fallback lists the formats`);
+  const viaMessage = await single.encodeRGBA(wide, high, padded.subarray(5, 5 + rgba.length), "png", { copy: false });
+  check(viaMessage.status === "converted" && sameBytes(viaMessage.bytes, drawn.bytes), `${name} as the fallback encodes pixels to the same PNG`);
+  check(sameBytes((await single.encodeRGB(wide, high, rgb, "jpeg", { quality: 80 })).bytes, (await sublime2.encodeRGB(wide, high, rgb, "jpeg", { quality: 80 })).bytes), `${name} as the fallback encodes RGB to the same JPEG`);
   const trapped = await single.crash("converter");
   check(trapped.length > 0 && (await single.convert(csv, "csv", "json")).status === "converted", `${name} as the fallback recovers from a trap`);
   single.close();
@@ -161,6 +203,7 @@ for (const [path, name] of [[fastPath, "sublime-fast.wasm"], [smallPath, "sublim
 const none = await SublimeThreads.load(read(threadedPath), { fallback: false }).then(() => "", (error) => error.message);
 check(none.includes("Cross-Origin-Embedder-Policy"), `without a fallback, load says which headers are missing: ${none}`);
 delete globalThis.crossOriginIsolated;
+sublime2.close();
 
 if (failures.length) {
   console.error("threads test failed:\n  " + failures.join("\n  "));

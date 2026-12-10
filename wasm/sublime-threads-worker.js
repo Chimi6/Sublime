@@ -249,9 +249,33 @@
       new Uint8Array(buffer(), pointer, bytes.length).set(bytes);
       return pointer;
     };
+    // What a conversion left in the module, for the page.
+    const result = (code) => {
+      const status = STATUS[code] ?? "failed";
+      const converted = status === "converted" || status === "converted-with-loss";
+      const answer = {
+        status,
+        parts: converted ? exports.output_parts() : 0,
+        message: message(),
+        warnings: text(exports.warnings_ptr(), exports.warnings_len()),
+        report: text(exports.report_ptr(), exports.report_len()),
+      };
+      if (!converted) {
+        answer.bytes = new Uint8Array(0);
+      } else if (shared) {
+        // The page reads the result out of the shared memory: one copy.
+        answer.outputPointer = exports.output_ptr() >>> 0;
+        answer.outputLength = exports.output_len() >>> 0;
+      } else {
+        answer.bytes = copy(exports.output_ptr(), exports.output_len());
+      }
+      return answer;
+    };
     const calls = {
       // Room for the page to write an input into the shared memory itself.
       alloc: ({ length }) => ({ pointer: exports.alloc(length) >>> 0 }),
+      // `input` is the bytes themselves (the unthreaded modules, by
+      // message), or `inputPointer` says where the page wrote them.
       convert: ({ input, inputPointer, inputLength, from, to, options }) => {
         const fromBytes = new TextEncoder().encode(from);
         const toBytes = new TextEncoder().encode(to);
@@ -268,25 +292,23 @@
         exports.dealloc(pointer, length);
         exports.dealloc(toPointer, toBytes.length);
         exports.dealloc(fromPointer, fromBytes.length);
-        const status = STATUS[code] ?? "failed";
-        const converted = status === "converted" || status === "converted-with-loss";
-        const result = {
-          status,
-          parts: converted ? exports.output_parts() : 0,
-          message: message(),
-          warnings: text(exports.warnings_ptr(), exports.warnings_len()),
-          report: text(exports.report_ptr(), exports.report_len()),
-        };
-        if (!converted) {
-          result.bytes = new Uint8Array(0);
-        } else if (shared) {
-          // The page reads the result out of the shared memory: one copy.
-          result.outputPointer = exports.output_ptr() >>> 0;
-          result.outputLength = exports.output_len() >>> 0;
-        } else {
-          result.bytes = copy(exports.output_ptr(), exports.output_len());
-        }
-        return result;
+        return result(code);
+      },
+      // Pixels in hand (encodeRGBA, encodeRGB), given as `convert`'s input is.
+      encode: ({ input, inputPointer, inputLength, width, height, channels, to, options }) => {
+        const toBytes = new TextEncoder().encode(to);
+        const optionBytes = new TextEncoder().encode(options);
+        const toPointer = place(toBytes);
+        const optionsPointer = place(optionBytes);
+        const length = input ? input.length : inputLength;
+        const pointer = input ? place(input) : inputPointer;
+        const code = exports.encode_pixels(
+          width, height, channels, pointer, length, toPointer, toBytes.length, optionsPointer, optionBytes.length,
+        );
+        exports.dealloc(optionsPointer, optionBytes.length);
+        exports.dealloc(pointer, length);
+        exports.dealloc(toPointer, toBytes.length);
+        return result(code);
       },
       addFont: ({ bytes, face }) => {
         // The module takes the buffer over, whether it keeps the font or not.
@@ -340,16 +362,16 @@
         exports.set_threads(threads);
       }
       listen((call) => {
-        let result;
+        let answer;
         try {
-          result = calls[call.kind](call);
+          answer = calls[call.kind](call);
         } catch (error) {
           post({ kind: "crashed", id: call.id, message: reason(error) });
           return;
         }
-        result.kind = "done";
-        result.id = call.id;
-        post(result, result.bytes && result.bytes.length ? [result.bytes.buffer] : []);
+        answer.kind = "done";
+        answer.id = call.id;
+        post(answer, answer.bytes && answer.bytes.length ? [answer.bytes.buffer] : []);
       });
       post({ kind: "ready" });
     }, (error) => post({ kind: "crashed", message: `the module could not start: ${reason(error)}` }));
