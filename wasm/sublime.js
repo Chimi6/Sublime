@@ -8,6 +8,19 @@
 //   // result.status: "converted" | "converted-with-loss" | "failed" | "no-path" | "unknown-format"
 //   // result.bytes: Uint8Array, result.message: string
 //   // result.parts: files in the result; more than one means bytes is a ZIP of them
+//   // result.losses: what this file lost, result.warnings: what else was odd
+//   // result.uncovered: the characters a written PDF had no font for, or null
+//
+// Fonts for PDF. A written PDF is set in the standard Helvetica and
+// Courier, which hold Western European text only. For any other script the
+// command line searches the machine's fonts; a browser has none the module
+// can read, so the page supplies them, at any time:
+//
+//   sublime.addFont(new Uint8Array(await (await fetch("NotoSans-Regular.ttf")).arrayBuffer()));
+//   sublime.uncovered("Привет 日本語");  // which scripts still lack a font
+//
+// Without one, those characters are set as `?` and the result says so:
+// `uncovered` (how many, which scripts, a sample) and a line in `losses`.
 //
 // The module keeps its output in its own memory until the next call, so
 // `result.bytes` is a copy the caller owns.
@@ -15,7 +28,8 @@
 // A conversion that traps (the engine's stack or memory ran out) leaves the
 // module's state broken, so the instance is dropped and a fresh one made
 // from the compiled module; that call returns `status: "failed"` with
-// `crashed: true`, and later calls work as before.
+// `crashed: true`, and later calls work as before. The fresh instance holds
+// no fonts: add them again (`fonts()` is empty until then).
 
 const STATUS = ["converted", "failed", "converted-with-loss", "no-path", "unknown-format"];
 
@@ -52,7 +66,12 @@ export class Sublime {
    * Converts `input` (Uint8Array) from one format id to another. `options`
    * takes the command line's flags without their dashes:
    * `{ quality: 60, effort: "fast", sheet: "Data", page: 2, delimiter: ";" }`.
-   * One the conversion does not use comes back in `warnings`.
+   * One the conversion does not use comes back in `warnings`, with what
+   * the converters warned of in this file. `losses` is what this file
+   * actually lost (`message` has it too, after what the path may lose).
+   * `uncovered` is null, or for a PDF written without a font for some of
+   * its text `{ characters, scripts: [{ script, characters }], sample }`:
+   * what `addFont` would fix.
    */
   convert(input, from, to, options = {}) {
     if (!this.exports) {
@@ -90,11 +109,92 @@ export class Sublime {
       new Uint8Array(this.exports.memory.buffer, this.exports.warnings_ptr() >>> 0, this.exports.warnings_len() >>> 0),
     );
     const warnings = warningText ? warningText.split("\n") : [];
-    return { status, bytes, message: this.#message(), parts, warnings, crashed: false };
+    const reportText = new TextDecoder().decode(
+      new Uint8Array(this.exports.memory.buffer, this.exports.report_ptr() >>> 0, this.exports.report_len() >>> 0),
+    );
+    const { losses, uncovered } = reportText ? JSON.parse(reportText) : { losses: [], uncovered: null };
+    return { status, bytes, message: this.#message(), parts, warnings, losses, uncovered, crashed: false };
   }
 
   static #crashed(message) {
-    return { status: "failed", bytes: new Uint8Array(0), message, parts: 0, warnings: [], crashed: true };
+    return {
+      status: "failed", bytes: new Uint8Array(0), message, parts: 0, warnings: [], losses: [], uncovered: null, crashed: true,
+    };
+  }
+
+  /**
+   * Gives the module a font (Uint8Array of a `.ttf`, `.otf`, or `.ttc`
+   * file) for the characters the standard PDF fonts lack. Call it whenever:
+   * at load, or later when a document turns out to need it; every
+   * conversion after it uses the font.
+   *
+   * Several fonts: a character is set in the first font added that has
+   * it, so add the fonts for running text first and broad fallbacks (a
+   * CJK font, symbols) last; to prefer Japanese shapes for Han characters,
+   * add the Japanese font before a Chinese one.
+   *
+   * Accepted: TrueType outlines (`.ttf`, or `.otf` with `glyf`) and
+   * CID-keyed CFF (`.otf`; every CJK font), alone or in a collection
+   * (`.ttc`/`.otc`, `face` picks which, from 0). Refused here, with the
+   * reason, rather than during a conversion: name-keyed CFF `.otf`, WOFF
+   * and WOFF2, and anything damaged. Only the glyphs a document uses are
+   * embedded in it.
+   *
+   * The bytes are copied into the module's memory once and held there
+   * until `clearFonts()`; conversions share them. The array passed in is
+   * not kept, so it can be dropped. The same file added twice is held once.
+   *
+   * Returns `{ family, outlines, glyphs, bytes, face }` (`outlines` is
+   * "truetype" or "cff"); throws an Error saying why a font was refused.
+   */
+  addFont(bytes, { face = 0 } = {}) {
+    if (!this.exports) {
+      throw new Error("Sublime is reloading after a failed conversion; await ready() and retry");
+    }
+    // The module takes the buffer over, whether it keeps the font or not.
+    const ptr = this.#place(bytes);
+    let code;
+    try {
+      code = this.exports.add_font(ptr, bytes.length, face);
+    } catch (error) {
+      this.#restart();
+      throw new Error(`adding the font crashed (${error.message}); Sublime was reloaded and holds no fonts`);
+    }
+    if (code !== 0) {
+      throw new Error(`the font was not added: ${this.#message()}`);
+    }
+    return JSON.parse(this.#message());
+  }
+
+  /** The fonts held, in the order they are searched: `[{family, outlines, glyphs, bytes, face}]`. */
+  fonts() {
+    this.exports.fonts();
+    return JSON.parse(this.#message());
+  }
+
+  /** Drops every font. (To remove one, clear and add the others again.)
+   * Their memory is reused by later fonts and conversions; a WebAssembly
+   * memory never shrinks, so the page's footprint does not fall. */
+  clearFonts() {
+    this.exports.clear_fonts();
+  }
+
+  /**
+   * Which characters of `text` (a string, or UTF-8 bytes) a PDF would show
+   * as `?` with the fonts held now: `{ characters, scripts: [{ script,
+   * characters }], sample }`, most frequent script first; `characters` is
+   * 0 when nothing is missing. Scripts are named by Unicode block
+   * ("Cyrillic", "Greek", "Arabic", "Hebrew", "Han", "Kana", "Hangul",
+   * "Devanagari", "Thai", "Symbols", "Emoji", ...). It reads text, so it
+   * answers before converting for a text format's source; for any
+   * document, a conversion's `result.uncovered` says the same afterwards.
+   */
+  uncovered(text) {
+    const bytes = typeof text === "string" ? new TextEncoder().encode(text) : text;
+    const ptr = this.#place(bytes);
+    this.exports.uncovered(ptr, bytes.length);
+    this.exports.dealloc(ptr, bytes.length);
+    return JSON.parse(this.#message());
   }
 
   /** A fresh instance from the compiled module: at once where the engine

@@ -77,14 +77,82 @@ impl Default for PageSetup {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ComposeNotes {
     pub pages: usize,
-    /// Characters outside WinAnsi, set as `?`.
-    pub unset_characters: usize,
+    /// Characters no font covers, set as `?`.
+    pub unset: Uncovered,
     /// Images shown by their alt text: not found, or not readable.
     pub images: usize,
     /// Images set on the page.
     pub images_placed: usize,
     /// Raw HTML, dropped.
     pub html: usize,
+}
+
+/// Characters no font covers: how many, in which scripts, and the first
+/// few of them, so a report can say what font the document wanted.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Uncovered {
+    pub count: usize,
+    /// Each script met and its characters, in the order first met.
+    pub scripts: Vec<(&'static str, usize)>,
+    /// The first distinct characters, up to `SAMPLE_CHARACTERS`.
+    pub sample: String,
+}
+
+/// How many distinct characters an `Uncovered` keeps to show.
+const SAMPLE_CHARACTERS: usize = 12;
+
+impl Uncovered {
+    fn add(&mut self, char: char) {
+        self.count += 1;
+        let name = crate::io::font::script::script(char);
+        match self.scripts.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, count)) => *count += 1,
+            None => self.scripts.push((name, 1)),
+        }
+        if self.sample.chars().count() < SAMPLE_CHARACTERS && !self.sample.contains(char) {
+            self.sample.push(char);
+        }
+    }
+
+    /// The characters of `text` that would be set as `?` with `fonts`
+    /// supplied and no others to search: those outside WinAnsi (what the
+    /// standard fonts hold) that none of `fonts` has. White space and
+    /// control characters are not counted. A caller that fetches fonts on
+    /// demand asks this first to learn which scripts it needs.
+    pub fn of(text: &str, fonts: &[Arc<Font>]) -> Uncovered {
+        let mut uncovered = Uncovered::default();
+        let mut known: HashMap<char, bool> = HashMap::new();
+        for char in text.chars() {
+            if char.is_whitespace() || char.is_control() {
+                continue;
+            }
+            let covered = *known.entry(char).or_insert_with(|| {
+                win_ansi_byte(char).is_some() || fonts.iter().any(|font| font.glyph(char).is_some())
+            });
+            if !covered {
+                uncovered.add(char);
+            }
+        }
+        uncovered
+    }
+
+    /// The scripts with the most characters first (ties as first met).
+    pub fn ranked(&self) -> Vec<(&'static str, usize)> {
+        let mut scripts = self.scripts.clone();
+        scripts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        scripts
+    }
+
+    /// The scripts and their counts, largest first, and the sample:
+    /// `Cyrillic 6, Han 2, Kana 1 (Привет日本語)`.
+    pub fn describe(&self) -> String {
+        let listed: Vec<String> = self
+            .ranked()
+            .iter()
+            .map(|(name, count)| format!("{name} {count}"))
+            .collect();
+        format!("{} ({})", listed.join(", "), self.sample)
+    }
 }
 
 const BODY: f64 = 11.0;
@@ -131,8 +199,9 @@ enum Face {
 }
 
 /// The fonts text is set in beyond the base-14: a font the caller chose
-/// for all body text, and fonts found on this machine for the characters
-/// the standard fonts lack.
+/// for all body text, then, for the characters the standard fonts lack,
+/// fonts the caller supplied (the first that has the character, in the
+/// order given) and fonts found on this machine.
 pub struct Faces {
     forced: Option<usize>,
     fonts: Vec<Arc<Font>>,
@@ -163,6 +232,16 @@ impl Faces {
             system: system.then(SystemFonts::default),
             cache: HashMap::new(),
         }
+    }
+
+    /// Adds fonts the caller supplies for the characters the standard
+    /// fonts lack: searched in the order given, before the machine's.
+    pub fn with_fonts(mut self, fonts: &[Arc<Font>]) -> Faces {
+        for font in fonts {
+            self.fonts.push(font.clone());
+            self.embedded.push(None);
+        }
+        self
     }
 
     /// Only the base-14 fonts: characters outside WinAnsi are `?`.
@@ -608,8 +687,7 @@ impl<'w, 'a> Composer<'w, 'a> {
             Face::Standard | Face::Missing => {
                 let font = style.font();
                 self.use_font(font);
-                let (bytes, missing) = win_ansi(text);
-                self.notes.unset_characters += missing;
+                let bytes = win_ansi(text, &mut self.notes.unset);
                 (font.resource().to_string(), literal(&bytes))
             }
         };
@@ -1179,21 +1257,20 @@ fn win_ansi_reverse() -> &'static [(u16, u8)] {
     })
 }
 
-/// `text` as WinAnsi bytes, and how many characters WinAnsi lacks (each
-/// set as `?`).
-fn win_ansi(text: &str) -> (Vec<u8>, usize) {
+/// `text` as WinAnsi bytes; each character WinAnsi lacks is set as `?`
+/// and noted in `uncovered`.
+fn win_ansi(text: &str, uncovered: &mut Uncovered) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(text.len());
-    let mut missing = 0;
     for char in text.chars() {
         match win_ansi_byte(char) {
             Some(byte) => bytes.push(byte),
             None => {
                 bytes.push(b'?');
-                missing += 1;
+                uncovered.add(char);
             }
         }
     }
-    (bytes, missing)
+    bytes
 }
 
 /// Characters a Japanese line may not start with (gyōtō kinsoku): closing
@@ -1420,8 +1497,20 @@ mod tests {
 
     #[test]
     fn win_ansi_maps_and_counts_the_rest() {
-        let (bytes, missing) = win_ansi("a€“é—✓");
-        assert_eq!(bytes, [b'a', 0x80, 0x93, 0xe9, 0x97, b'?']);
-        assert_eq!(missing, 1);
+        let mut uncovered = Uncovered::default();
+        let bytes = win_ansi("a€“é—✓Привет", &mut uncovered);
+        assert_eq!(&bytes[..6], [b'a', 0x80, 0x93, 0xe9, 0x97, b'?']);
+        assert_eq!(uncovered.count, 7);
+        assert_eq!(uncovered.scripts, [("Symbols", 1), ("Cyrillic", 6)]);
+        assert_eq!(uncovered.describe(), "Cyrillic 6, Symbols 1 (✓Привет)");
+    }
+
+    #[test]
+    fn uncovered_text_is_what_no_supplied_font_has() {
+        let none = Uncovered::of("Héllo – “ok”\n\tПривет 日本語 Привет", &[]);
+        assert_eq!(none.count, 15);
+        assert_eq!(none.scripts, [("Cyrillic", 12), ("Han", 3)]);
+        assert_eq!(none.sample, "Привет日本語");
+        assert_eq!(Uncovered::of("plain café", &[]), Uncovered::default());
     }
 }

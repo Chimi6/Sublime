@@ -20,6 +20,20 @@
 //!   `effort`, `sheet`, `page`, `delimiter`). An option the conversion does
 //!   not use comes back as a warning, read through `warnings_ptr()` and
 //!   `warnings_len()` (one a line), as the command line warns of it.
+//!   What the converters reported of this file comes back the same way:
+//!   their warnings after those, and through `report_ptr()` and
+//!   `report_len()` the JSON `{"losses":[...],"uncovered":...}`: each loss
+//!   (the message carries them too), and the characters a written PDF had
+//!   no font for, shaped as `uncovered` returns them, or `null`.
+//! - `add_font(ptr, len, face)` gives the module a font file for the
+//!   scripts the standard PDF fonts lack: nothing is installed here, so
+//!   the host supplies what the command line finds on the machine. The
+//!   buffer (from `alloc(len)`) becomes the module's: it is kept, not
+//!   copied, and the host does not `dealloc` it. Returns 0 and the font
+//!   as JSON in the message buffer, or 1 and why it was refused.
+//!   `fonts()` lists them, `clear_fonts()` drops them, and
+//!   `uncovered(text, len)` says which characters of a text no font
+//!   here covers, by script, so a host fetches a font only when needed.
 //! - `formats()` and `paths()` write JSON into the message buffer and
 //!   return its length.
 //!
@@ -28,9 +42,12 @@
 //! buffer the host was given. Everything past them is safe library code.
 
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use sublime::converter::ConvertOptions;
-use sublime::event::{Context, NullSink};
+use sublime::event::{Context, Event, Sink};
+use sublime::io::font::Font;
+use sublime::io::pdf::compose::Uncovered;
 use sublime::format::{Effort, Setting, find_by_id};
 use sublime::planner::{self, PlanError, PlanOptions};
 use sublime::registry;
@@ -41,6 +58,86 @@ thread_local! {
     static PARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MESSAGE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static WARNINGS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static REPORT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// The fonts the host added, in the order they are searched. Each
+    /// holds the bytes the host wrote, once, for as long as it is listed.
+    static FONTS: RefCell<Vec<AddedFont>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A font the host added: the parsed face and which face of its file.
+struct AddedFont {
+    font: Arc<Font>,
+    face: u32,
+}
+
+/// The most fonts held at once: a guard against a page adding one per
+/// conversion without end, far above what covering every script takes.
+const MAX_FONTS: usize = 64;
+
+/// Keeps what the converters say of this file: losses, warnings, and the
+/// characters a written PDF had no font for (as JSON).
+#[derive(Default)]
+struct Report {
+    losses: Vec<String>,
+    warnings: Vec<String>,
+    uncovered: Option<String>,
+}
+
+impl Sink for Report {
+    fn emit(&mut self, event: &Event) {
+        match event {
+            Event::LossDetected { description, .. } => self.losses.push(one_line(description)),
+            Event::Warning { message } => self.warnings.push(one_line(message)),
+            Event::UncoveredCharacters {
+                characters,
+                scripts,
+                sample,
+                ..
+            } => self.uncovered = Some(uncovered_json(*characters, scripts, sample)),
+            _ => {}
+        }
+    }
+}
+
+impl Report {
+    /// `{"losses":[...],"uncovered":{...}}`, `uncovered` null when every
+    /// character had a font.
+    fn json(&self) -> String {
+        let mut json = String::from("{\"losses\":[");
+        for (index, loss) in self.losses.iter().enumerate() {
+            if index > 0 {
+                json.push(',');
+            }
+            json_string(&mut json, loss);
+        }
+        json.push_str("],\"uncovered\":");
+        json.push_str(self.uncovered.as_deref().unwrap_or("null"));
+        json.push('}');
+        json
+    }
+}
+
+/// `text` without line breaks, since the warnings buffer holds one a line.
+fn one_line(text: &str) -> String {
+    text.replace(['\n', '\r'], " ")
+}
+
+/// Characters without a font as JSON:
+/// `{"characters","scripts":[{"script","characters"}],"sample"}`.
+fn uncovered_json(characters: usize, scripts: &[(&'static str, usize)], sample: &str) -> String {
+    let mut json = format!("{{\"characters\":{characters},\"scripts\":[");
+    for (index, (script, count)) in scripts.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        json.push_str("{\"script\":");
+        json_string(&mut json, script);
+        json.push_str(&format!(",\"characters\":{count}}}"));
+    }
+    json.push_str("],\"sample\":");
+    json_string(&mut json, sample);
+    json.push('}');
+    json
 }
 
 /// Statuses `convert` returns.
@@ -180,6 +277,12 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 options.delimiter = Some(delimiter);
                 given.push(Setting::Delimiter);
             }
+            "font" => {
+                return Err(
+                    "font is not an option here: the module reads no files; add fonts with addFont (add_font)"
+                        .to_string(),
+                );
+            }
             other => return Err(format!("unknown option '{other}'")),
         }
     }
@@ -189,6 +292,7 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
 fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
     set_message("");
     WARNINGS.with(|warnings| warnings.borrow_mut().clear());
+    REPORT.with(|report| report.borrow_mut().clear());
     OUTPUT.with(|output| output.borrow_mut().clear());
     PARTS.with(|parts| parts.set(0));
     let known = registry::all_formats();
@@ -226,7 +330,7 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
             return FAILED;
         }
     };
-    let (options, given) = match parse_options(options_text) {
+    let (mut options, given) = match parse_options(options_text) {
         Ok(parsed) => parsed,
         Err(message) => {
             set_message(&message);
@@ -234,7 +338,11 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
         }
     };
     let honoured = plan.options();
-    let unused: Vec<String> = given
+    options.fonts = FONTS.with(|fonts| {
+        let fonts = fonts.borrow();
+        fonts.iter().map(|added| added.font.clone()).collect()
+    });
+    let mut unused: Vec<String> = given
         .iter()
         .filter(|setting| !honoured.iter().any(|other| other.same(setting)))
         .map(|setting| {
@@ -246,8 +354,7 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
             )
         })
         .collect();
-    WARNINGS.with(|warnings| *warnings.borrow_mut() = unused.join("\n").into_bytes());
-    let mut sink = NullSink;
+    let mut sink = Report::default();
     let mut context = Context::new(&mut sink, &options);
     let mut source: &[u8] = input;
     let mut parts = sublime::converter::MemoryParts::default();
@@ -257,10 +364,13 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
         &mut parts,
         &mut context,
     );
+    unused.append(&mut sink.warnings);
+    WARNINGS.with(|warnings| *warnings.borrow_mut() = unused.join("\n").into_bytes());
     if let Err(error) = outcome {
         set_message(&error.to_string());
         return FAILED;
     }
+    REPORT.with(|report| *report.borrow_mut() = sink.json().into_bytes());
     // Several parts (a workbook's sheets as CSVs) come back as one ZIP.
     let count = parts.parts.len().max(1);
     PARTS.with(|cell| cell.set(count));
@@ -281,13 +391,152 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
             .unwrap_or_default()
     };
     OUTPUT.with(|output| *output.borrow_mut() = result);
-    let notes = plan.loss_descriptions();
-    if notes.is_empty() {
+    // The message: what the path may lose (as declared), then what the
+    // converters reported losing from this file.
+    let mut message = plan.loss_descriptions().join("; ");
+    if !sink.losses.is_empty() {
+        if !message.is_empty() {
+            message.push_str(". ");
+        }
+        message.push_str("In this file: ");
+        message.push_str(&sink.losses.join("; "));
+    }
+    if message.is_empty() {
         CONVERTED
     } else {
-        set_message(&notes.join("; "));
+        set_message(&message);
         CONVERTED_WITH_LOSS
     }
+}
+
+/// Adds a font file (TrueType or OpenType; `face` picks one of a
+/// collection's) for the characters the standard PDF fonts lack. See the
+/// module notes: 0 and the font as JSON in the message buffer, or 1 and
+/// the reason.
+///
+/// # Safety
+///
+/// `ptr` must have come from `alloc(len)` with `len` bytes written, and
+/// the host must not use or release it afterwards: the module owns it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn add_font(ptr: *mut u8, len: usize, face: u32) -> u32 {
+    if ptr.is_null() {
+        set_message("no font was given");
+        return FAILED;
+    }
+    // SAFETY: `alloc` forgot a vector of capacity `len.max(1)` at `ptr`,
+    // the host wrote `len` bytes into it, and by the contract above it is
+    // rebuilt (and so freed, or kept as the font's bytes) only here.
+    let data = unsafe { Vec::from_raw_parts(ptr, len, len.max(1)) };
+    match register_font(data, face) {
+        Ok(json) => {
+            set_message(&json);
+            CONVERTED
+        }
+        Err(reason) => {
+            set_message(&reason);
+            FAILED
+        }
+    }
+}
+
+/// Checks a font and lists it: its description as JSON, or why not.
+fn register_font(data: Vec<u8>, face: u32) -> Result<String, String> {
+    if data.starts_with(b"wOFF") || data.starts_with(b"wOF2") {
+        return Err(
+            "the font is WOFF, a compressed wrapper; give the TrueType or OpenType file (.ttf, .otf, .ttc)"
+                .to_string(),
+        );
+    }
+    let font = Font::parse(Arc::new(data), face).map_err(|error| error.to_string())?;
+    font.check_embeddable().map_err(|error| error.to_string())?;
+    FONTS.with(|fonts| {
+        let mut fonts = fonts.borrow_mut();
+        // The same file again is the font already held, not a second copy.
+        let held = fonts
+            .iter()
+            .find(|added| added.face == face && added.font.data() == font.data());
+        if let Some(held) = held {
+            return Ok(font_json(held));
+        }
+        if fonts.len() >= MAX_FONTS {
+            return Err(format!(
+                "{MAX_FONTS} fonts are held already; clear them before adding more"
+            ));
+        }
+        let added = AddedFont {
+            font: Arc::new(font),
+            face,
+        };
+        let json = font_json(&added);
+        fonts.push(added);
+        Ok(json)
+    })
+}
+
+/// `{"family","outlines","glyphs","bytes","face"}`: `outlines` is
+/// `truetype` or `cff`, `bytes` what the font holds of the module's memory.
+fn font_json(added: &AddedFont) -> String {
+    let mut json = String::from("{\"family\":");
+    json_string(&mut json, &added.font.family);
+    json.push_str(",\"outlines\":");
+    json_string(
+        &mut json,
+        if added.font.has_glyf() {
+            "truetype"
+        } else {
+            "cff"
+        },
+    );
+    json.push_str(&format!(
+        ",\"glyphs\":{},\"bytes\":{},\"face\":{}}}",
+        added.font.glyph_count,
+        added.font.data().len(),
+        added.face
+    ));
+    json
+}
+
+/// The fonts held, in the order they are searched, as JSON in the message
+/// buffer: `[{"family","outlines","glyphs","bytes","face"}]`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fonts() -> usize {
+    let json = FONTS.with(|fonts| {
+        let listed: Vec<String> = fonts.borrow().iter().map(font_json).collect();
+        format!("[{}]", listed.join(","))
+    });
+    set_message(&json);
+    json.len()
+}
+
+/// Drops every font held; their memory is free for the next ones.
+#[unsafe(no_mangle)]
+pub extern "C" fn clear_fonts() {
+    FONTS.with(|fonts| fonts.borrow_mut().clear());
+}
+
+/// Which characters of a UTF-8 text would be set as `?` in a PDF with the
+/// fonts held now, as JSON in the message buffer:
+/// `{"characters","scripts":[{"script","characters"}],"sample"}`, the
+/// scripts with the most characters first.
+///
+/// # Safety
+///
+/// `ptr` and `len` must describe a region the host wrote into memory
+/// from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn uncovered(ptr: *const u8, len: usize) -> usize {
+    // SAFETY: the caller upholds the contract above.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let text = String::from_utf8_lossy(bytes);
+    let held: Vec<Arc<Font>> = FONTS.with(|fonts| {
+        let fonts = fonts.borrow();
+        fonts.iter().map(|added| added.font.clone()).collect()
+    });
+    let found = Uncovered::of(&text, &held);
+    let json = uncovered_json(found.count, &found.ranked(), &found.sample);
+    set_message(&json);
+    json.len()
 }
 
 /// How many files the last result holds: 1, or more when the input's parts
@@ -315,6 +564,16 @@ pub extern "C" fn warnings_ptr() -> *const u8 {
 #[unsafe(no_mangle)]
 pub extern "C" fn warnings_len() -> usize {
     WARNINGS.with(|warnings| warnings.borrow().len())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn report_ptr() -> *const u8 {
+    REPORT.with(|report| report.borrow().as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn report_len() -> usize {
+    REPORT.with(|report| report.borrow().len())
 }
 
 #[unsafe(no_mangle)]

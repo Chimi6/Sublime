@@ -6,8 +6,16 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- The WebAssembly module takes fonts from the page: `sublime.addFont(bytes)` (the export `add_font`). A written PDF is set in Helvetica and Courier, which hold Western European text only; the command line finds a font on the machine for anything else, and the module, which can read none, set every such character as `?`. A page now adds TrueType (`.ttf`) or CID-keyed CFF (`.otf`, every CJK font) files, alone or in a collection (`{ face }`), at any time, and they are used as installed fonts are: per character, the first font added that has it, subset and embedded. A font that cannot be embedded (name-keyed CFF, WOFF, a damaged file) is refused when added, with the reason. The bytes are held once in the module's memory, not copied per conversion. `sublime.fonts()` lists them, `sublime.clearFonts()` drops them, and `sublime.uncovered(text)` says which scripts a text needs that no font held covers, so a page fetches a font only when a document wants one. No font is bundled. `wasm/README.md` has the whole account.
+- The module's `convert` result says what the file lost, not only what the path may lose: `losses` (each loss the converters reported), `uncovered` (the characters a PDF had no font for: how many, each script's share, a sample; `null` otherwise), and the converters' own warnings in `warnings`. `message` ends with the losses, after `In this file:`. Until now the module dropped all of it.
+- `--log-format json` has one more event, `uncovered_characters` (`converter`, `characters`, `scripts` as `[{script, characters}]`, `sample`), beside the loss that says the same in words.
+
 ### Fixed
 
+- PDFs written by the WebAssembly module no longer turn Cyrillic, Greek, Japanese, and every other character outside WinAnsi into `?` without a word: with fonts added (above) they are set, and without, the result reports it. The module's fidelity text said "with fonts installed on this machine", which is false in a browser; it now says the fonts are the ones the host supplied.
+- A PDF's characters that no font covers are reported with what they were, on the command line and in the module alike: `9 characters no installed font covers set as ?: Cyrillic 6, Han 3 (Привет日本語)` where it said `9 characters no available font covers set as ?`.
 - The WebAssembly module and the benchmarks build from a checkout that sits inside another one (a git worktree under the main checkout): `wasm/Cargo.toml` and `bench/Cargo.toml` each name themselves a workspace root, where cargo used to climb to the outer checkout's manifest and refuse ("current package believes it's in a workspace when it's not"). The built module is byte for byte the same.
 
 ## [1.1.3] - 2026-12-09
