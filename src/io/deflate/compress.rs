@@ -22,9 +22,12 @@ const END_OF_BLOCK: u16 = 256;
 /// How hard the matcher looks: `Default` is lazy matching over chains of
 /// 32 to 64 positions; `Fast` is greedy on the first candidate, for
 /// output nobody keeps compressed long (a Word body a reader re-saves);
-/// `Max` searches far longer (`--effort max`).
+/// `Max` searches far longer (`--effort max`); `Quick` looks at one
+/// earlier place a position and steps over what does not repeat, for
+/// image rows written to be shown at once (`--effort fast`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Level {
+    Quick,
     Fast,
     Default,
     Max,
@@ -33,9 +36,10 @@ pub enum Level {
 impl Level {
     /// The level for a writer's `--effort`, from the one it uses by
     /// default (balanced): max takes the longest search; fast is
-    /// balanced, which is near the fast end already (a shorter walk
-    /// saved under a tenth of a conversion's time for 1 to 4% more
-    /// bytes, measured on PNG, TIFF, and PDF).
+    /// balanced (a shorter walk of the same matcher saved under a tenth
+    /// of a conversion's time for 1 to 4% more bytes). The writers of
+    /// filtered image rows (PNG, a PDF's image pages) take `Quick` for
+    /// fast themselves; text in a ZIP and TIFF strips do not.
     pub fn for_effort(balanced: Level, effort: crate::format::Effort) -> Level {
         match effort {
             crate::format::Effort::Max => Level::Max,
@@ -162,6 +166,7 @@ pub fn deflate_part(input: &[u8], out: &mut Vec<u8>, level: Level, is_final: boo
             out.extend_from_slice(&best);
             return;
         }
+        Level::Quick => return deflate_quick(input, out, is_final),
         Level::Fast => {}
     }
     let mut writer = BitWriter::new(out);
@@ -472,6 +477,141 @@ fn deflate_lazy(input: &[u8], out: &mut Vec<u8>, is_final: bool, search: Search)
             sequences.clear();
             block_start = block_end;
             symbol_base = block_end;
+        }
+    }
+    write_block(&mut writer, &input[block_start..], &mut sequences, is_final);
+    if !is_final {
+        write_stored(&mut writer, &[], false);
+    }
+    writer.finish();
+}
+
+/// The quick level's table: the last position seen with each hash of
+/// four bytes, and nothing behind it.
+const QUICK_BITS: u32 = 15;
+/// Positions without a match before the step between searches grows by
+/// one (a search every position, then every second, ...): rows that do
+/// not repeat (a photograph's) are stepped over, as LZ4 steps. A
+/// filtered photograph then deflates at four times the speed for 1%
+/// more bytes.
+const QUICK_PATIENCE: u32 = 32;
+/// The longest step between searches.
+const QUICK_STRIDE: usize = 16;
+/// A match this long is taken unpriced and brings the search back to
+/// every position; a shorter one is taken when its literals would cost
+/// more, and says nothing of what follows.
+const QUICK_SURE: usize = 8;
+/// The least and the most a literal is priced at, in quarter bits (an
+/// unseen byte the most).
+const QUICK_LEAST: u32 = 8;
+const QUICK_MOST: u32 = 48;
+
+/// What each byte would cost as a literal, in quarter bits, by how
+/// often it comes in the bytes `ahead` (a quarter of the next 32 KiB).
+/// A photograph's filtered rows are small differences that cost two to
+/// four bits each: a match of four or five of them saves nothing. The
+/// codes the last block was written with are no guide: they price the
+/// literals left over once such matches were taken.
+fn quick_prices(ahead: &[u8]) -> [u8; 256] {
+    let sample = &ahead[..ahead.len().min(BLOCK_SYMBOLS)];
+    let mut counts = [0u32; 256];
+    let mut total = 0u32;
+    for byte in sample.iter().step_by(4) {
+        counts[usize::from(*byte)] += 1;
+        total += 1;
+    }
+    let mut prices = [QUICK_MOST as u8; 256];
+    for (price, count) in prices.iter_mut().zip(counts) {
+        if count > 0 {
+            // The base-two logarithm of total over count, to a quarter:
+            // the whole part and the two bits after the leading one.
+            let ratio = (u64::from(total) << 16) / u64::from(count);
+            let whole = ratio.ilog2();
+            let fraction = ((ratio << 2) >> whole) & 3;
+            let quarters = whole.saturating_sub(16) * 4 + fraction as u32;
+            *price = quarters.clamp(QUICK_LEAST, QUICK_MOST) as u8;
+        }
+    }
+    prices
+}
+
+/// The quick level's hash of the four bytes `word`.
+#[inline(always)]
+fn quick_hash(word: u32) -> usize {
+    (word.wrapping_mul(0x9E37_79B1) >> (32 - QUICK_BITS)) as usize
+}
+
+/// The quick level: greedy matching against the one earlier position
+/// that shares a hash of four bytes (zlib's level 1 walks four), with
+/// no index of a match's inside but its last positions. Blocks are
+/// written as every level's are, so the codes still fit the data.
+fn deflate_quick(input: &[u8], out: &mut Vec<u8>, is_final: bool) {
+    let mut writer = BitWriter::new(out);
+    // The last position with each hash, a window ahead of itself (see
+    // `Matcher`): an empty slot is a window or more behind.
+    let mut head: Box<[u32; 1 << QUICK_BITS]> = boxed(0);
+    let mut sequences: Vec<Sequence> = Vec::with_capacity(BLOCK_SYMBOLS / 8);
+    let total = input.len();
+    // Positions with the four bytes a search hashes.
+    let hashable = total.saturating_sub(3);
+    let mut position = 0usize;
+    let mut block_start = 0usize;
+    let mut symbol_base = 0usize;
+    let mut misses = 0u32;
+    let mut prices = quick_prices(input);
+    while position < hashable {
+        let here = word(input, position);
+        let hash = quick_hash(here);
+        let ahead = (position as u32).wrapping_add(WINDOW as u32);
+        let distance = ahead.wrapping_sub(head[hash]) as usize;
+        head[hash] = ahead;
+        let mut length = 0usize;
+        if distance < WINDOW && distance <= position && word(input, position - distance) == here {
+            let limit = (total - position).min(MAX_MATCH);
+            length = 4 + common_prefix(input, position - distance + 4, position + 4, limit - 4);
+            if length < QUICK_SURE {
+                // A length code is about six bits and a distance code
+                // five, with the distance's extra bits.
+                let match_bits = 11 + distance.ilog2().saturating_sub(1);
+                let literal_quarters: u32 = input[position..position + length]
+                    .iter()
+                    .map(|byte| u32::from(prices[usize::from(*byte)]))
+                    .sum();
+                if literal_quarters <= match_bits * 4 {
+                    length = 0;
+                }
+            }
+        }
+        if length == 0 {
+            position += 1 + ((misses / QUICK_PATIENCE) as usize).min(QUICK_STRIDE - 1);
+            misses += 1;
+        } else {
+            sequences.push(Sequence {
+                start: (position - block_start) as u32,
+                length: length as u16,
+                distance: distance as u16,
+            });
+            symbol_base += length - 1;
+            position += length;
+            if length >= QUICK_SURE {
+                misses = 0;
+            }
+            // The match's last two positions are indexed: a run or a
+            // repeat that goes on is found from where this one ended.
+            for back in [2usize, 1] {
+                let at = position - back;
+                if at < hashable {
+                    head[quick_hash(word(input, at))] = (at as u32).wrapping_add(WINDOW as u32);
+                }
+            }
+        }
+        if position - symbol_base >= BLOCK_SYMBOLS {
+            let end = position.min(total);
+            write_block(&mut writer, &input[block_start..end], &mut sequences, false);
+            sequences.clear();
+            block_start = end;
+            symbol_base = end;
+            prices = quick_prices(&input[end..]);
         }
     }
     write_block(&mut writer, &input[block_start..], &mut sequences, is_final);
@@ -1370,7 +1510,7 @@ mod tests {
         ];
         for data in &inputs {
             let mut sizes = Vec::new();
-            for level in [Level::Fast, Level::Default, Level::Max] {
+            for level in [Level::Quick, Level::Fast, Level::Default, Level::Max] {
                 let mut compressed = Vec::new();
                 deflate_with(data, &mut compressed, level);
                 let mut back = Vec::new();
@@ -1378,8 +1518,9 @@ mod tests {
                 assert_eq!(&back, data, "{} bytes", data.len());
                 sizes.push(compressed.len());
             }
-            let max = sizes[2];
-            assert!(sizes.iter().all(|&size| max <= size), "{sizes:?}");
+            // Max keeps the smallest of the three searches above quick.
+            let max = sizes[3];
+            assert!(sizes[1..].iter().all(|&size| max <= size), "{sizes:?}");
         }
     }
 

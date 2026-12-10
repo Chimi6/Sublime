@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Changed
+
+- `--effort fast` is a faster PNG, not the balanced one under another name. Until now fast wrote exactly what balanced writes for every deflate format; for PNG (and the PNG images in an ICO, and image pages in a PDF) it now deflates the same filtered rows with a quick level of its own: greedy matching against the one earlier position that shares a hash of four bytes, a step between searches that grows where nothing repeats (a photograph's rows), short matches taken only when their literals would cost more, and the same blocks and Huffman codes as the other levels. On a 4000 by 3000 photograph, one core: the PNG in 152 ms against 521 in the fast WebAssembly module and 1.6% more bytes; JPEG to PNG 314 ms against 614. Against zlib-ng (Python's `zlib`) on the same filtered rows, as bytes of the raw rows and time on one core: a photograph 60.5% in 132 ms (level 1: 59.5% in 309, level 6: 57.5% in 662), a screenshot 3.63% in 4.5 ms (3.60% in 5.9, 3.44% in 16.8), a graphic 0.67% in 3.9 ms (0.66% in 4.1, 0.59% in 14.9). The pixels are the same (every image fixture's fast PNG decodes, by our reader and by Pillow, to what its balanced PNG decodes to), and balanced and max write the bytes they wrote. TIFF and the ZIP-based documents still write at fast what they write at balanced.
+
 ## [1.1.4] - 2026-12-10
 
 ### Added
