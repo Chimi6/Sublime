@@ -6,6 +6,8 @@ section under a version heading.
 
 ## [Unreleased]
 
+## [1.1.4] - 2026-12-10
+
 ### Added
 
 - A second WebAssembly module, `sublime-fast.wasm`, in every release's `sublime-<version>-wasm.zip` beside `sublime.wasm`: the same converter built for speed (opt-level 3 and 128-bit SIMD) where `sublime.wasm` stays built for size. It is loaded the same way (`Sublime.load("./sublime-fast.wasm")`) and writes the same bytes. On a 4000 by 3000 photograph in node it takes half to two thirds of the small module's time, and a quarter for lossless WebP: PNG to JPEG in 270 ms where the small module takes 543, JPEG to PNG in 689 where it takes 1,262, HEIC to PNG in 993 where it takes 1,827, JPEG to lossless WebP in 353 where it takes 1,315, PNG to HEIC in 22.7 s where it takes 46.5; a 41 MB workbook goes to CSV in 2.2 s where it takes 7.6. In Firefox it is level with the browser's own canvas encoders on PNG to JPEG and JPEG to PNG, where the small module takes one and a half times as long. It is 4,961,006 bytes (1,826,862 gzipped) against 3,093,385 (1,318,919), under its own budget (`wasm/size-budget-fast`), and needs an engine with WebAssembly SIMD (Chrome and Edge 91, Firefox 89, Safari 16.4, node 16.4); a page that must run on older ones loads `sublime.wasm` when the fast module does not compile. Neither module has threads, which is most of what still separates them from the command line on large images; `DOCS/benchmarks/wasm.md` has the measurements and what threads would take.
