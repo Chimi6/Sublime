@@ -1023,15 +1023,12 @@ pub(crate) fn quantize_scalar(
 /// A coefficient's size category and the bits that encode it.
 #[inline]
 fn magnitude(value: i32) -> (u32, u32) {
-    if value == 0 {
-        return (0, 0);
-    }
+    // No branch on the sign, which is a coin toss per coefficient: a
+    // negative value is coded as one less, in its low `size` bits, and a
+    // positive one is already those bits.
     let size = 32 - value.unsigned_abs().leading_zeros();
-    let bits = if value < 0 {
-        (value - 1) as u32 & ((1 << size) - 1)
-    } else {
-        value as u32
-    };
+    let mask = ((1u64 << size) - 1) as u32;
+    let bits = value.wrapping_add(value >> 31) as u32 & mask;
     (size, bits)
 }
 

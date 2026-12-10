@@ -1,6 +1,6 @@
 # The WebAssembly module's speed
 
-**Latest** (2026-12-10, on 1.1.4 with seven hand-written vector kernels in the fast module's JPEG codec: PNG to JPEG 217 ms to 181, PAM to JPEG 100 to 68, JPEG decoded alone 95 to 70, JPEG to PNG 557 to 525; in Firefox PNG to JPEG 150 to 120 where canvas takes 155; the fast module is 5,007,834 bytes, 7,681 more)
+**Latest** (2026-12-10, on 1.1.4 with seven hand-written vector kernels in the fast module's JPEG codec and no branch on a coefficient's sign in the writer: PNG to JPEG 209 ms to 167, PAM to JPEG 100 to 57, JPEG decoded alone 99 to 72, JPEG to PNG 562 to 539; in Firefox PNG to JPEG 150 to 105 where canvas takes 153 to 166; the kernels add 7,681 bytes to the fast module)
 
 **Before that** (2026-12-10, on 1.1.3: the fast module converts a 4000 by 3000 photograph in half to two thirds of the small module's time, a quarter for lossless WebP: PNG to JPEG 270 ms against 543, JPEG to PNG 689 against 1,262, PNG to HEIC 22.7 s against 46.5; it is 4,961,006 bytes, 1,826,862 gzipped, against 3,093,385 and 1,318,919)
 
@@ -148,6 +148,32 @@ the quality 95 row runs through.
 JPEG to PNG moves least because 76% of it is deflate. Native on one
 core, from the table above for scale: PPM to JPEG 80, JPEG to PPM 80.
 
+**The sign of a coefficient.** With the kernels in, `encode_block` was
+still 36 ms of PAM to JPEG's 68, and 8 of that the quantizer: the rest
+is entropy coding, which no vector helps. The steer came from a profile
+of the encoder by another branch (57 of 115 ms in `encode_block`). The
+bit writer already gathers 64 bits and writes four bytes at a time, and
+run and size are one table lookup; what was left was `magnitude`, which
+branched on whether a coefficient is negative, a coin toss the
+processor loses half the time, once per nonzero coefficient. Without
+the branch (a negative value is coded as one less, in its low bits; an
+arithmetic shift supplies the one), a third sitting, load average 11
+falling to 4, the kernels' module of the rebased branch between the two:
+
+| | 1.1.4 fast | With kernels | And no branch | |
+|---|---|---|---|---|
+| png -> jpeg | 209 (202; 48) | 176 (167; 48) | 167 (155; 48) | -19.9% |
+| jpeg -> png | 562 (550; 48) | 539 (524; 48) | 539 (524; 48) | -4.1% |
+| pam -> jpeg | 100 (97; 48) | 67 (64; 48) | 57 (53; 48) | -43.3% |
+| jpeg -> pam | 99 (95; 48) | 72 (68; 48) | 72 (68; 48) | -26.9% |
+| pam -> jpeg, quality 95 | 171 (167; 48) | 134 (130; 48) | 111 (106; 48) | -35.2% |
+
+It is scalar code, so the small module and the command line have it
+too, and it writes the same bytes. Tried beside it and left out:
+keeping the bytes short of a 32-bit word in the bit buffer rather than
+pushing them one at a time (0.4% and 1.3% over the branchless form, 64
+and 48 runs).
+
 LimeKit's page in headless Firefox 162 (their image and method, as in
 the block above; the released 1.1.4 fast module and this one served in
 turn, two loads each, the page's medians of five; load average 7 to
@@ -158,13 +184,17 @@ turn, two loads each, the page's medians of five; load average 7 to
 | Canvas (four loads) | 154 to 159 | 464 to 488 | 268 to 282 | 50 to 60 |
 | 1.1.4 fast | 150, 152 | 458, 464 | 325, 329 | 149, 162 |
 | With kernels | 120, 119 | 429, 420 | 299, 292 | 125, 115 |
+| And no branch on the sign (a second pair of loads: canvas 153 to 166, 465 to 470, 265 to 277, 48 to 52; 1.1.4 fast 150 and 151, 453 and 451, 331 and 323, 164 and 147) | 105, 105 | 424, 434 | 280, 288 | 103, 100 |
 
 Writing PNG is not touched: WebP to PNG read 668 and 684 before, 715
 and 670 after, and pixels to PNG 732 and 738 before, 786 after and
-1,538 in a load that was disturbed.
+1,538 in a load that was disturbed (724 and 727 in the second pair,
+against 771 and 724).
 
 Sizes: the fast module 5,007,834 bytes (5,000,153 in 1.1.4; budget
-5,050,000), 1,843,254 gzipped (1,839,464). The small module, which has
+5,050,000), 1,843,254 gzipped (1,839,464); on the main branch this was
+rebased onto, which has since gained resizing, 5,041,003, which is 8,997 under
+the budget. The small module, which has
 no kernels, 3,114,138 (3,113,967). The command line's binary has none
 either, but it is not the same bytes: 5,720,800 against 5,754,392 built
 the same way from 1.1.4, 33,592 fewer, from the scalar loops being
