@@ -1,0 +1,97 @@
+# The media hub (`src/media`)
+
+Containers (Matroska and WebM, Ogg, MPEG-TS, and ISO BMFF when it lands)
+do not convert through samples: they move coded packets from one wrapper
+to another without decoding. `src/media` is the model they share, as
+`src/audio` is for PCM and `src/image` for pixels.
+
+Written on `feat/ebml-ogg-ts` while ISO BMFF was being written on
+`feat/isobmff` from the same description; the two are to be reconciled
+when the branches meet. What is here was kept small for that.
+
+## Model
+
+- `Header`: `tracks`, `metadata` (the audio hub's `Metadata`: tags by
+  `TagKey`, pictures), `chapters` (start, end, title, language),
+  `attachments` (name, MIME type, description, bytes), `duration`
+  (nanoseconds, when the source states one).
+- `Track`: `id` (the number in the source), `kind` (video, audio,
+  subtitle, other), `codec`, `private` (the codec configuration),
+  `timescale` (ticks a second of its packets' times), `language`, `name`,
+  `video` (coded size, display size, the four H.273 colour code points),
+  `audio` (sample rate, channels, bit depth), `default_duration`,
+  `codec_delay`, `seek_preroll` (nanoseconds, as Matroska stores them),
+  `default`, `forced`.
+- `Packet<'a>`: `track` (index into `Header::tracks`), `pts`, `dts`
+  (only where the source has one), `duration`, `keyframe`, `discard_end`
+  (ticks of decoded sound to drop from the end: the last packet of an
+  Opus or Vorbis stream cut inside a packet), `data` (borrowed: a demuxer
+  reuses one buffer).
+- `MediaSink`: `start(&Header)`, `packet(&Packet)`, `finish()`, `done()`
+  (the sink wants no more: a demuxer stops reading), `notes(&mut Notes)`.
+  A muxer is a sink; a demuxer is a function from a `Source` to a sink,
+  as the audio readers are. Errors are the audio hub's (`MediaError` is
+  `AudioError`).
+
+Packet times are presentation times. A track whose decoder discards
+output at the start (Opus pre-skip) has `codec_delay` set and its first
+packet at minus that: Ogg writes `granule = pts + duration + pre-skip`,
+Matroska writes `block time = pts + CodecDelay`, MP4 would write an edit
+list.
+
+## Codecs
+
+`media::Codec` is an enum with an `Other(String)` case; `codec.rs` holds
+the one table, both ways:
+
+| Codec | Matroska CodecID | MP4 sample entry | `private` |
+|---|---|---|---|
+| VP8 | `V_VP8` | `vp08` | none |
+| VP9 | `V_VP9` | `vp09` | none (Matroska), `vpcC` payload when a source has one |
+| AV1 | `V_AV1` | `av01` | `av1C` payload |
+| H.264 | `V_MPEG4/ISO/AVC` | `avc1` (`avc3` read) | `avcC` payload; packets are length-prefixed NAL units |
+| HEVC | `V_MPEGH/ISO/HEVC` | `hvc1` (`hev1` read) | `hvcC` payload; packets are length-prefixed NAL units |
+| MPEG-2 video | `V_MPEG2` | none | sequence header |
+| MPEG-4 Visual | `V_MPEG4/ISO/ASP` | `mp4v` | |
+| Theora | `V_THEORA` | none | three headers, Xiph-laced |
+| Opus | `A_OPUS` | `Opus` | `OpusHead` (as in Ogg; `dOps` differs in byte order and is the MP4 side's to convert) |
+| Vorbis | `A_VORBIS` | none | three headers, Xiph-laced (`media::xiph`) |
+| FLAC | `A_FLAC` | `fLaC` | `fLaC` and the metadata blocks (`dfLa` holds the blocks without the marker) |
+| AAC | `A_AAC` | `mp4a` | AudioSpecificConfig; packets are raw (no ADTS header) |
+| MP3 | `A_MPEG/L3` | `.mp3` | none |
+| MPEG audio layer II | `A_MPEG/L2` | none | none |
+| AC-3 | `A_AC3` | `ac-3` | none |
+| E-AC-3 | `A_EAC3` | `ec-3` | none |
+| ALAC | `A_ALAC` | `alac` | magic cookie |
+| SubRip | `S_TEXT/UTF8` | none | |
+| WebVTT | `S_TEXT/WEBVTT` | `wvtt` | |
+| ASS | `S_TEXT/ASS` | none | script header |
+
+Any other Matroska CodecID is `Other("A_DTS")` and is written back as
+it was; any other fourcc is `Other("MP4/dtsc")`.
+
+## The filter
+
+`media::filter::Filter` sits between every demuxer and muxer and carries
+out the options (`MediaOptions` in `ConvertOptions::media`):
+
+- `--track audio|video|<n>` keeps the audio tracks, the video tracks, or
+  the nth track; `--no-audio` drops the audio tracks. A track the target
+  cannot hold is dropped and reported as a loss; when none is left the
+  conversion fails.
+- `--strip-metadata` drops tags, pictures, image attachments, track
+  names, chapter titles, and the fields of a Vorbis comment header
+  carried in a track's configuration.
+- `--start` and `--end` (seconds, or `h:mm:ss.fff`). Nothing is decoded,
+  so the cut starts at the last video key frame at or before `--start`
+  (the output may begin up to one group of pictures early) and sound
+  starts with the first packet at or after that key frame. Without video
+  the sound starts at the first packet at or after `--start`. Opus is
+  cut to the sample: packets from 80 ms before the cut are kept and the
+  pre-skip is set to discard them. `--end` drops every packet presented
+  at or after it; an Opus or Vorbis packet that straddles it is kept
+  with `discard_end`. Times are moved so the output starts at zero, and
+  chapters move with them.
+
+The filter holds the packets since the last key frame until the cut is
+known: one group of pictures of memory, refused past 512 MiB.

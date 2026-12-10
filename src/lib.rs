@@ -15,6 +15,7 @@ pub mod image;
 pub mod inspect;
 pub mod io;
 pub mod limits;
+pub mod media;
 pub mod order;
 pub mod planner;
 pub mod registry;
