@@ -995,6 +995,19 @@ static ALLOCATOR: allocator::Cached = allocator::Cached;
 /// What it holds back: at most `KEPT_BYTES` of each class in each set that
 /// was ever that busy, returned to no one until the module is dropped.
 ///
+/// It also keeps each thread's idea of the memory's size current
+/// (`seen`). One thread grows the shared memory, and in V8 another goes on
+/// believing the old size until it next enters a function: `memory.size`
+/// says so, and `memory.fill` and `memory.copy`, which check their bounds
+/// against that size, trap on the new pages ("memory access out of
+/// bounds") though the pages are there and an ordinary store reaches them.
+/// A thread that waited in the C library's allocator while another grew
+/// the memory comes out with a block in the new pages and no function
+/// entered since, and the caller's first act is to fill or copy into it.
+/// `memory.grow(0)` brings the thread up to date, so every block leaves
+/// here through `seen`, which asks for that when the block ends past what
+/// the thread believes. `DOCS/benchmarks/wasm.md` has the measurements.
+///
 /// The rest of this file's `unsafe`: an allocator is nothing else. Each
 /// block is documented where it stands.
 #[cfg(feature = "threads")]
@@ -1017,6 +1030,20 @@ mod allocator {
     /// The bytes of one class a set keeps at most, and the fewest blocks.
     const KEPT_BYTES: usize = 64 << 10;
     const KEPT_LEAST: usize = 4;
+
+    /// `block`, of `size` bytes, for a caller whose thread knows the memory
+    /// reaches its end: the last step of every allocation (see the module's
+    /// notes). The size is one load; the growth by nothing, which brings
+    /// this thread's view up to date, happens only after another thread has
+    /// grown the memory, a few times in a conversion.
+    #[inline]
+    fn seen(block: *mut u8, size: usize) -> *mut u8 {
+        let end = (block as usize).wrapping_add(size);
+        if end > core::arch::wasm32::memory_size::<0>() << 16 {
+            core::arch::wasm32::memory_grow::<0>(0);
+        }
+        block
+    }
 
     /// The allocator installed above, in the threaded module only.
     pub struct Cached;
@@ -1108,7 +1135,7 @@ mod allocator {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             let Some((class, size)) = class_of(layout) else {
                 // SAFETY: the caller's layout, passed on as it is.
-                return unsafe { System.alloc(layout) };
+                return seen(unsafe { System.alloc(layout) }, layout.size());
             };
             let shard = shard();
             shard.lock();
@@ -1126,17 +1153,19 @@ mod allocator {
             };
             shard.unlock();
             if !block.is_null() {
-                return block;
+                // Another thread may have freed it into this set, from pages
+                // this one has not seen.
+                return seen(block, size);
             }
             // SAFETY: a valid layout of the class's size.
-            unsafe { System.alloc(class_layout(size)) }
+            seen(unsafe { System.alloc(class_layout(size)) }, size)
         }
 
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
             if class_of(layout).is_none() {
                 // SAFETY: the caller's layout; the C library knows which of
                 // its pages are new and need no clearing.
-                return unsafe { System.alloc_zeroed(layout) };
+                return seen(unsafe { System.alloc_zeroed(layout) }, layout.size());
             }
             // SAFETY: a block of at least `layout.size()` bytes, cleared.
             unsafe {
@@ -1184,10 +1213,10 @@ mod allocator {
                 // grown or shrunk by the C library.
                 (None, None) => {
                     // SAFETY: the block is `System`'s for `layout`.
-                    unsafe { System.realloc(block, layout, new_size) }
+                    seen(unsafe { System.realloc(block, layout, new_size) }, new_size)
                 }
                 // The class's block already holds the new size.
-                (Some((old, _)), Some((new, _))) if old == new => block,
+                (Some((old, _)), Some((new, _))) if old == new => seen(block, new_size),
                 _ => {
                     // SAFETY: a new block by the rules above, the bytes both
                     // hold copied, and the old one given up by its own layout.

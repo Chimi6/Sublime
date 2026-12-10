@@ -550,7 +550,9 @@ three things about it differ from the other modules.
   `maximumMemory` (bytes) starts lower: the first request is that, and a
   conversion can never take more.
 - *Growth.* The memory starts at under 2 MiB and grows as conversions
-  need it, by the module's own allocator; it never shrinks, as no
+  need it, by the module's own allocator (which also sees to it that a
+  thread knows of a growth another thread made before it uses the new
+  pages: V8 tells it late, and the bulk memory instructions would trap); it never shrinks, as no
   WebAssembly memory does, so the tab keeps the high-water mark of its
   largest conversion until `close()`, or a crash, drops the memory and
   the workers together. During a call it holds the input, the output and

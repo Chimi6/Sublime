@@ -1095,11 +1095,21 @@ fn descale(value: i32, n: i32) -> i32 {
 /// workspace at two extra bits of precision, then rows to samples. A
 /// block with no AC energy is one flat value, which is what the full
 /// transform would compute for every sample.
-fn idct(input: &[i32; 64], out: &mut [u8; 64]) {
+pub(crate) fn idct(input: &[i32; 64], out: &mut [u8; 64]) {
     if input[1..].iter().all(|coefficient| *coefficient == 0) {
         out.fill(limit((input[0] + 4) >> 3));
         return;
     }
+    if crate::simd::idct(input, out) {
+        return;
+    }
+    idct_passes(input, out);
+}
+
+/// The two passes of `idct`, a sample at a time: the reference for the
+/// vector kernel, and all of it where there is none.
+#[inline(always)]
+pub(crate) fn idct_passes(input: &[i32; 64], out: &mut [u8; 64]) {
     let mut workspace = [0i32; 64];
     for column in 0..8 {
         let c = |row: usize| input[row * 8 + column];
@@ -1313,7 +1323,16 @@ fn h2v1_fancy(input: &[u8], output: &mut [u8]) {
 /// libjpeg's `h2v2_fancy_upsample` for one output row: a 3:1 blend of
 /// this input row and its nearer neighbor vertically, then the same
 /// blend horizontally, with the rounding libjpeg uses.
-fn h2v2_fancy(this: &[u8], other: &[u8], output: &mut [u8]) {
+pub(crate) fn h2v2_fancy(this: &[u8], other: &[u8], output: &mut [u8]) {
+    let done = crate::simd::h2v2_fancy(this, other, output);
+    h2v2_fancy_from(this, other, output, done);
+}
+
+/// `h2v2_fancy` with columns 1 to `done` written already (`done` at most
+/// the width less two): from none, the reference for the vector kernel,
+/// and all of it where there is none.
+#[inline(always)]
+pub(crate) fn h2v2_fancy_from(this: &[u8], other: &[u8], output: &mut [u8], done: usize) {
     let width = this.len();
     let column_sum = |x: usize| i32::from(this[x]) * 3 + i32::from(other[x]);
     if width == 1 {
@@ -1322,14 +1341,13 @@ fn h2v2_fancy(this: &[u8], other: &[u8], output: &mut [u8]) {
         output[1] = ((sum * 4 + 7) >> 4) as u8;
         return;
     }
-    let mut this_sum = column_sum(0);
-    let mut next_sum = column_sum(1);
-    output[0] = ((this_sum * 4 + 8) >> 4) as u8;
-    output[1] = ((this_sum * 3 + next_sum + 7) >> 4) as u8;
-    let mut last_sum = this_sum;
-    this_sum = next_sum;
-    for column in 2..width {
-        next_sum = column_sum(column);
+    let first_sum = column_sum(0);
+    output[0] = ((first_sum * 4 + 8) >> 4) as u8;
+    output[1] = ((first_sum * 3 + column_sum(1) + 7) >> 4) as u8;
+    let mut last_sum = column_sum(done);
+    let mut this_sum = column_sum(done + 1);
+    for column in done + 2..width {
+        let next_sum = column_sum(column);
         output[(column - 1) * 2] = ((this_sum * 3 + last_sum + 8) >> 4) as u8;
         output[(column - 1) * 2 + 1] = ((this_sum * 3 + next_sum + 7) >> 4) as u8;
         last_sum = this_sum;
@@ -1340,9 +1358,19 @@ fn h2v2_fancy(this: &[u8], other: &[u8], output: &mut [u8]) {
 }
 
 /// libjpeg's fixed-point YCbCr to RGB (`jdcolor.c`).
-fn ycbcr_to_rgb(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) {
+pub(crate) fn ycbcr_to_rgb(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) {
+    let done = crate::simd::ycbcr_to_rgb(y, cb, cr, out);
+    ycbcr_to_rgb_from(y, cb, cr, out, done);
+}
+
+/// `ycbcr_to_rgb` from pixel `done` on, a pixel at a time: from the
+/// first, the reference for the vector kernel, and all of it where
+/// there is none.
+#[inline(always)]
+pub(crate) fn ycbcr_to_rgb_from(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8], done: usize) {
     const ONE_HALF: i32 = 1 << 15;
-    for (((y, cb), cr), pixel) in y.iter().zip(cb).zip(cr).zip(out.chunks_exact_mut(3)) {
+    let planes = y[done..].iter().zip(&cb[done..]).zip(&cr[done..]);
+    for (((y, cb), cr), pixel) in planes.zip(out[done * 3..].chunks_exact_mut(3)) {
         let y = i32::from(*y);
         let cb = i32::from(*cb) - 128;
         let cr = i32::from(*cr) - 128;

@@ -13,9 +13,31 @@
 - One action per line. Prefer a named intermediate variable over a nested call.
 - Descriptive names. No single-letter names outside tiny closures.
 - No `unsafe` (forbidden in `Cargo.toml`). No `unwrap()` or `expect()` outside tests.
-  The one exception is `wasm/src/lib.rs`: the WebAssembly boundary, where
-  the host's pointers become slices, and at its end the threaded module's
-  allocator; each block carries its safety note.
+  The one exception is the `wasm/` crate: `wasm/src/lib.rs`, the
+  WebAssembly boundary, where the host's pointers become slices, and at
+  its end the threaded module's allocator, each block with its safety
+  note; and the export attributes of `wasm/examples/simd_check.rs`.
+- Vector kernels (`src/simd/`, compiled only into the fast and the
+  threaded WebAssembly modules: `wasm32` with `simd128`) are not an
+  exception, and
+  `unsafe_code` stays `forbid`: WebAssembly's vector intrinsics are safe
+  functions where the feature is on, and a kernel reads and writes
+  through arrays and slices like any other code (sixteen bytes taken as
+  an integer compile to one `v128.load`). The rules for one:
+  - It replaces the start of a scalar loop that stays where it was, in
+    the codec. That loop is the reference: the only code on every other
+    target, and what finishes a row the kernel leaves short.
+  - It writes exactly the bytes the loop writes, for every input, not
+    only the valid ones. `src/simd/check.rs` runs each kernel beside its
+    loop on pseudo-random input of every length; `cargo test` runs that
+    natively (where it can only check itself) and `scripts/check-wasm.sh`
+    runs it inside node on the kernels themselves, and holds the three
+    modules to the same bytes at every image width (`wasm/agree.mjs`).
+    A new kernel goes in both.
+  - It is kept only for a measured gain of 5% or more on a whole
+    conversion, recorded with the rejected ones in
+    `DOCS/benchmarks/wasm.md`. No relaxed-SIMD instructions: Firefox
+    does not have them on.
 - `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`
   must pass before every commit. A change that touches the library also
   runs `scripts/check-wasm.sh` (the three modules build, their smoke

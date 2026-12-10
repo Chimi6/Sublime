@@ -20,6 +20,12 @@ sublime = { path = ".." }
 # host (`sublime-threads.js`) runs on a pool of workers.
 threads = ["sublime/wasm-threads"]
 
+# The vector kernels' check (`sublime::simd::check`) as a module of its own,
+# built as the fast module is and run under node by scripts/check-wasm.sh.
+[[example]]
+name = "simd_check"
+crate-type = ["cdylib"]
+
 # Its own workspace root: the parent manifest excludes this crate, and without
 # this table cargo goes on looking upward, so a checkout nested inside another
 # (a git worktree under the main checkout) would be claimed by that one.
