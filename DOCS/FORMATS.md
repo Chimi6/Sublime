@@ -225,6 +225,21 @@ graph LR
 | **tiff** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |  | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
 | **webp** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |  | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · |
 
+### audio
+
+```mermaid
+graph LR
+  wav --- aiff
+  flac --- wav
+  flac --- aiff
+```
+
+| from \ to | aiff | flac | wav |
+|---|:-:|:-:|:-:|
+| **aiff** | · |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **flac** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **wav** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |  | · |
+
 ### game
 
 ```mermaid
@@ -310,6 +325,14 @@ Two flags tune what a writer makes, each with one meaning everywhere. `--quality
 | tga | Truevision TGA image | tga, icb, vda, vst | - | `--width`, `--height`, `--fit (default contain)`, `--scale` | png-to-tga, bmp-to-tga, jpeg-to-tga, webp-to-tga, qoi-to-tga, pbm-to-tga, pgm-to-tga, ppm-to-tga, pam-to-tga, tiff-to-tga, ico-to-tga, pdf-to-tga, heic-to-tga, cur-to-tga | tga-to-png, tga-to-bmp, tga-to-jpeg, tga-to-webp, tga-to-qoi, tga-to-pbm, tga-to-pgm, tga-to-ppm, tga-to-pam, tga-to-tiff, tga-to-ico, tga-to-pdf, tga-to-heic |
 | tiff | TIFF image | tif, tiff | - | `--effort (default balanced)`, `--width`, `--height`, `--fit (default contain)`, `--scale` | png-to-tiff, bmp-to-tiff, jpeg-to-tiff, webp-to-tiff, qoi-to-tiff, pbm-to-tiff, pgm-to-tiff, ppm-to-tiff, pam-to-tiff, tga-to-tiff, ico-to-tiff, pdf-to-tiff, heic-to-tiff, cur-to-tiff | tiff-to-png, tiff-to-bmp, tiff-to-jpeg, tiff-to-webp, tiff-to-qoi, tiff-to-pbm, tiff-to-pgm, tiff-to-ppm, tiff-to-pam, tiff-to-tga, tiff-to-ico, tiff-to-pdf, tiff-to-heic |
 | webp | WebP image | webp | - | `--effort (default balanced)`, `--width`, `--height`, `--fit (default contain)`, `--scale` | png-to-webp, bmp-to-webp, jpeg-to-webp, qoi-to-webp, pbm-to-webp, pgm-to-webp, ppm-to-webp, pam-to-webp, tga-to-webp, tiff-to-webp, ico-to-webp, pdf-to-webp, heic-to-webp, cur-to-webp | webp-to-png, webp-to-bmp, webp-to-jpeg, webp-to-qoi, webp-to-pbm, webp-to-pgm, webp-to-ppm, webp-to-pam, webp-to-tga, webp-to-tiff, webp-to-ico, webp-to-pdf, webp-to-heic |
+
+### audio formats
+
+| Id | Name | Extensions | Options read | Options written | Produced by | Consumed by |
+|---|---|---|---|---|---|---|
+| aiff | AIFF audio | aiff, aif, aifc | - | - | wav-to-aiff, flac-to-aiff | aiff-to-wav |
+| flac | FLAC audio | flac | - | `--effort (default balanced)` | - | flac-to-wav, flac-to-aiff |
+| wav | WAV audio | wav, wave, rf64, bw64 | - | - | aiff-to-wav, flac-to-wav | wav-to-aiff |
 
 ### game formats
 
