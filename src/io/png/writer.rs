@@ -41,12 +41,12 @@ const MOST_PARTS: usize = 8;
 /// How many parts are gathered and deflated together, a thread each:
 /// one (each part as it fills, nothing held) where there are no threads.
 fn parts_at_once() -> usize {
-    if cfg!(target_family = "wasm") {
+    if crate::threads::NONE {
         return 1;
     }
-    std::thread::available_parallelism()
-        .map_or(1, |count| count.get())
-        .min(MOST_PARTS)
+    // The machine's threads, or in the threaded WebAssembly module the
+    // host's: the parts are the same bytes however many there are.
+    crate::threads::count!().min(MOST_PARTS)
 }
 
 /// Rows filtered as PNG does (the filter chosen by trial every fourth

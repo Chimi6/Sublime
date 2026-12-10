@@ -1,49 +1,96 @@
-// The two builds of the module are one converter: whatever the small module
-// writes, the fast one (opt-level 3, SIMD) must write byte for byte. Runs a
-// conversion through every image codec and a few documents in both and
-// compares the results. Run from the repository root:
-//   node wasm/agree.mjs <sublime.wasm> <sublime-fast.wasm>
+// The builds of the module are one converter: whatever the small module
+// writes, the fast one (opt-level 3, SIMD) and the threaded one (the fast
+// one's code on several threads) must write byte for byte. Runs a
+// conversion through every image codec and a few documents in each and
+// compares the results; the threaded module at several thread counts,
+// since how many threads there are must not show in the file. Run from the
+// repository root:
+//   node wasm/agree.mjs <sublime.wasm> <sublime-fast.wasm> [<sublime-threads.wasm>]
 import { readFileSync } from "node:fs";
 import { Sublime } from "./sublime.js";
+import { SublimeThreads } from "./sublime-threads.js";
 
-const [smallPath, fastPath] = process.argv.slice(2);
+const [smallPath, fastPath, threadedPath] = process.argv.slice(2);
 const small = await Sublime.load(readFileSync(smallPath));
-const fast = await Sublime.load(readFileSync(fastPath));
+// The others, each with a name for the report. Awaiting a result that is
+// not a promise is harmless, so one loop serves both loaders.
+const others = [["the fast module", await Sublime.load(readFileSync(fastPath))]];
+// Two threads, a count that divides nothing evenly, and the default cap.
+for (const threads of threadedPath ? [2, 5, 8] : []) {
+  const threaded = await SublimeThreads.load(readFileSync(threadedPath), { threads });
+  others.push([`the threaded module on ${threads} threads`, threaded]);
+}
 const failures = [];
 
-const same = (name, bytes, from, to, options = {}) => {
+const same = async (name, bytes, from, to, options = {}) => {
   const one = small.convert(bytes, from, to, options);
-  const other = fast.convert(bytes, from, to, options);
-  const equal = one.status === other.status
-    && one.bytes.length === other.bytes.length
-    && one.bytes.every((byte, index) => byte === other.bytes[index]);
   if (!one.status.startsWith("converted")) {
     failures.push(`${name} ${from} -> ${to}: ${one.status} ${one.message}`);
-  } else if (!equal) {
-    failures.push(`${name} ${from} -> ${to}: the two modules differ (${one.bytes.length} and ${other.bytes.length} bytes)`);
+  }
+  for (const [title, module] of others) {
+    const other = await module.convert(bytes, from, to, options);
+    const equal = one.status === other.status
+      && one.bytes.length === other.bytes.length
+      && one.bytes.every((byte, index) => byte === other.bytes[index]);
+    if (!equal) {
+      failures.push(`${name} ${from} -> ${to}: ${title} differs (${one.status}, ${one.bytes.length} bytes; ${other.status}, ${other.bytes.length} bytes ${other.message})`);
+    }
   }
   return one.bytes;
 };
 
 const read = (path) => new Uint8Array(readFileSync(`tests/fixtures/${path}`));
 const heic = read("heic/apple-photo.heic");
-const png = same("apple-photo", heic, "heic", "png");
-const jpeg = same("apple-photo", png, "png", "jpeg");
-same("apple-photo", heic, "heic", "jpeg");
-same("apple-photo", jpeg, "jpeg", "png");
-same("apple-photo", jpeg, "jpeg", "webp");
-same("apple-photo", png, "png", "webp", { effort: "fast" });
-same("apple-photo", png, "png", "heic", { effort: "fast" });
-same("apple-photo", png, "png", "heic", { quality: 80 });
-same("apple-photo", png, "png", "tiff");
-same("apple-photo", png, "png", "pdf");
+const png = await same("apple-photo", heic, "heic", "png");
+const jpeg = await same("apple-photo", png, "png", "jpeg");
+await same("apple-photo", heic, "heic", "jpeg");
+await same("apple-photo", jpeg, "jpeg", "png");
+await same("apple-photo", jpeg, "jpeg", "webp");
+await same("apple-photo", png, "png", "webp", { effort: "fast" });
+await same("apple-photo", png, "png", "heic", { effort: "fast" });
+await same("apple-photo", png, "png", "heic", { quality: 80 });
+await same("apple-photo", png, "png", "tiff");
+await same("apple-photo", png, "png", "pdf");
 const pages = read("pages/text-styles.pages");
-same("text-styles", pages, "pages", "docx");
-same("text-styles", pages, "pages", "markdown");
-same("lists", read("pages/reference/lists.docx"), "docx", "epub");
+await same("text-styles", pages, "pages", "docx");
+await same("text-styles", pages, "pages", "markdown");
+await same("lists", read("pages/reference/lists.docx"), "docx", "epub");
 
+// A picture large enough that every threaded reader and writer splits its
+// work (the fixtures are too small for some): 1280 by 960, gradients and a
+// pattern under noise, made here so that no megabytes are committed.
+const [width, height] = [1280, 960];
+const head = new TextEncoder().encode(`P6\n${width} ${height}\n255\n`);
+const ppm = new Uint8Array(head.length + width * height * 3);
+ppm.set(head);
+let seed = 1;
+let at = head.length;
+for (let y = 0; y < height; y += 1) {
+  for (let x = 0; x < width; x += 1) {
+    seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+    const noise = seed >>> 28;
+    ppm[at] = (128 + 100 * Math.sin(x / 97) + noise) & 255;
+    ppm[at + 1] = (128 + 90 * Math.cos(y / 61) + noise) & 255;
+    ppm[at + 2] = (((x ^ y) >> 3) + noise) & 255;
+    at += 3;
+  }
+}
+const largePng = await same("large", ppm, "ppm", "png");
+const largeJpeg = await same("large", ppm, "ppm", "jpeg", { quality: 85 });
+await same("large", ppm, "ppm", "webp", { effort: "fast" });
+const largeHeic = await same("large", ppm, "ppm", "heic", { effort: "fast" });
+await same("large", largePng, "png", "jpeg");
+await same("large", largePng, "png", "ppm");
+await same("large", largeJpeg, "jpeg", "png", { effort: "fast" });
+await same("large", largeJpeg, "jpeg", "webp");
+await same("large", largeHeic, "heic", "png", { effort: "fast" });
+await same("large", largeHeic, "heic", "jpeg");
+
+for (const [, module] of others) {
+  module.close?.();
+}
 if (failures.length) {
   console.error("the modules disagree:\n  " + failures.join("\n  "));
   process.exit(1);
 }
-console.log("the two modules agree");
+console.log(`the ${others.length > 1 ? "three" : "two"} modules agree`);

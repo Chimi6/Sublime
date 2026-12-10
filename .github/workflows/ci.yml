@@ -63,7 +63,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown,wasm32-wasip1-threads
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -72,6 +72,7 @@ jobs:
             wasm -> wasm/target
       - run: ./scripts/check-versions.sh
       - run: cargo clippy --release --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml -- -D warnings
+      - run: cargo clippy --release --features threads --target wasm32-wasip1-threads --manifest-path wasm/Cargo.toml -- -D warnings
       - run: ./scripts/check-wasm.sh
 
   deps-gate:

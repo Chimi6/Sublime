@@ -629,9 +629,9 @@ impl<'a> JpegRows<'a> {
             bits.pad();
             band.out = bits.out;
         };
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |count| count.get())
-            .min(taken.len());
+        // A band is coded alone, so the bytes do not depend on how many
+        // threads there are (one in WebAssembly without the host's).
+        let threads = crate::threads::count!().min(taken.len());
         if threads <= 1 {
             taken.iter_mut().for_each(encode);
         } else {

@@ -256,6 +256,215 @@ module (16 with `effort: "fast"`), 45 with the small one, and under 2 on
 the command line. Run conversions in a Worker. `DOCS/benchmarks/wasm.md`
 has the measurements.
 
+## The threaded module
+
+A third build, `sublime-threads.wasm` (4.7 MB, 1.8 MB gzipped): the fast
+module's code with the threads the command line has. The image readers
+and writers split their work across cores (PNG's deflate, JPEG's bands,
+lossless WebP's parts, HEIC's tiles and rows both ways) and write the
+same bytes as the other two modules, whatever the number of threads. On
+a 4000 by 3000 photograph in Firefox, with 8 threads, against the
+browser's own canvas encoders and the fast module:
+
+| | canvas | `sublime-fast.wasm` | `sublime-threads.wasm` |
+|---|---|---|---|
+| PNG to JPEG, quality 85 | 221 ms | 198 ms | 102 ms |
+| JPEG to PNG | 451 ms | 558 ms | 194 ms |
+| JPEG to WebP | 888 ms (lossy) | 244 ms (lossless) | 134 ms (lossless) |
+| Pixels on a canvas to PNG | 425 ms | 963 ms | 274 ms |
+| Pixels on a canvas to JPEG | 49 ms | 148 ms | 102 ms |
+| HEIC to JPEG | cannot | 455 ms | 97 ms |
+| HEIC to PNG | cannot | 880 ms | 162 ms |
+| PNG to HEIC | cannot | 21.3 s | 4.1 s |
+
+It is 1.6 to 2.3 times as fast as canvas where both can do the work, with
+one exception: pixels already on a canvas reach JPEG faster through the
+canvas (49 ms; reading them back with `getImageData` alone takes about
+as long, before Sublime has started), so leave that one to the browser.
+Chrome 158 gives the same picture. With 4 threads the lead over canvas
+narrows to 1.5 times on the first two rows and canvas pixels to PNG is
+level. Documents and data gain nothing: their converters run on one
+thread everywhere. Every release's zip carries the module and its two
+JavaScript files; `DOCS/benchmarks/wasm.md` has the measurements.
+
+It has its own loader, two files beside the module, because threads make
+every call asynchronous:
+
+```js
+import { SublimeThreads } from "./sublime-threads.js";
+const sublime = await SublimeThreads.load(new URL("./sublime-threads.wasm", import.meta.url));
+const bytes = new Uint8Array(await file.arrayBuffer());
+const result = await sublime.convert(bytes, "png", "jpeg", { quality: 85 });
+if (result.status === "converted" || result.status === "converted-with-loss") {
+  download(result.bytes, "photo.jpg");
+}
+```
+
+Ship `sublime-threads.wasm`, `sublime-threads.js`,
+`sublime-threads-worker.js`, and, for the fallback below,
+`sublime-fast.wasm` and `sublime.wasm`, all in one folder of the page's
+own origin. The loader finds its worker script beside itself
+(`import.meta.url`); a page that bundles `sublime-threads.js` into
+another file passes the script's address as `options.worker`.
+
+**What the page must send.** Threads share one memory, and a browser
+gives a page shared memory (`SharedArrayBuffer`) only when it is
+cross-origin isolated. The document and `sublime-threads-worker.js`
+must both be served with:
+
+```
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+(`credentialless` in place of `require-corp` also isolates, in Chrome and
+Firefox.) Under `require-corp` every resource the page embeds from
+another origin must allow it (`Cross-Origin-Resource-Policy` or CORS), so
+a page that loads nothing cross-origin needs the two headers and nothing
+else; one with third-party scripts, images or frames must check each.
+The worker script needs the embedder header because a browser refuses to
+start a worker whose policy is weaker than its page's (Firefox and
+Chrome both do; the loader's error then names the script and the
+header); sending both headers for the whole folder is the simple way. A
+host that cannot set headers (GitHub Pages) cannot use threads. If the
+page has a Content-Security-Policy, `worker-src` must allow the folder
+(`'self'`) and `script-src` WebAssembly (`'wasm-unsafe-eval'`), as for
+the other modules. `self.crossOriginIsolated` says whether it worked.
+It was tested in Firefox 162, Chrome 158 and node 26. By their
+release notes it needs Chrome or Edge 92, Firefox 89, Safari 16.4
+(shared memory and 128-bit SIMD together), or node 16.4; Safari has not
+been tried.
+
+**The fallback.** Where threads cannot run (`crossOriginIsolated` is
+false, or there is no `SharedArrayBuffer`), `load` does not fail: it
+loads `sublime-fast.wasm` from beside the URL it was given, or
+`sublime.wasm` if the engine refuses that one (no SIMD), and runs it in
+one worker behind the same asynchronous API. The threaded module is not
+downloaded in that case. So one code path serves every visitor:
+
+```js
+const sublime = await SublimeThreads.load("/sublime/sublime-threads.wasm");
+sublime.threaded; // true: threads. false: the fallback, one thread.
+sublime.module;   // "sublime-threads.wasm", "sublime-fast.wasm" or "sublime.wasm"
+sublime.threads;  // threads converting at once (1 in the fallback)
+sublime.workers;  // workers started
+```
+
+`options.fallback` names other sources (URLs, Responses or bytes, tried
+in order; it is needed when the module is given as bytes, which have no
+folder), and `fallback: false` makes `load` reject instead, with an
+error that names the two headers. `SublimeThreads.supported()` answers
+beforehand without loading anything.
+
+**Workers, and how many.** `threads` is how many threads convert at
+once: `navigator.hardwareConcurrency`, capped at 8 (4 where the engine
+does not say). `{ threads: n }` overrides it, from 1 to 32. Past 8 only
+HEIC encoding still gains (a 12-megapixel photograph at `effort: "fast"`
+in node: 4.5 s on 4 threads, 2.6 on 8, 1.9 on 16), and every thread is
+two workers held for the life of the page, which is why the cap is
+there. `load` starts `2 * threads + 3` workers, all of them before it
+resolves: one holds the conversion (a conversion waits for its threads,
+and a page's main thread may not wait), and `2 * threads + 2` are the
+pool, asleep until the module starts a thread. Twice the thread count,
+because a reader and a writer run at once and each may use every thread
+(HEIC to JPEG at 8 threads has 16 busy). So the default on a machine
+with 8 or more cores is 19 workers, on 4 cores 11; `{ pool: n }` sets
+the pool's size apart from `threads`. They are started up front because
+a thread that is busy converting cannot wait for the browser to start a
+worker. Nothing is started on demand in normal use; if a conversion ever
+finds the whole pool busy, the page starts one more worker for it (the
+thread waits some tens of milliseconds, once, and the worker stays), up
+to `2 * pool + 16`. Starting the default 19 takes about 40 to 90 ms. The
+fallback is one worker. `sublime.close()` ends them all.
+
+**The API** is `Sublime`'s (above), every method returning a promise:
+
+- `SublimeThreads.load(source, options)`: `source` is a URL, a
+  `Response`, or the bytes of `sublime-threads.wasm`. `options`:
+  `threads`, `pool`, `fallback` (above); `worker`, the URL of
+  `sublime-threads-worker.js` when it is not beside `sublime-threads.js`
+  (same origin); `maximumMemory`, the most bytes the shared memory may
+  grow to (4 GiB by default; a shared memory reserves its maximum as
+  address space when it is made, and where the engine refuses, a phone or
+  a 32-bit browser, the loader halves it until it is granted).
+- `await sublime.convert(bytes, from, to, options)`: the same result
+  object. Calls made together run one after another, in order. The input
+  is written straight into the shared memory and the result read straight
+  out of it, one copy each way; `result.bytes` is an ordinary
+  `Uint8Array` you own.
+- `await sublime.formats()`, `paths()`, `formatFor(fileName)`,
+  `addFont(bytes, { face })`, `fonts()`, `clearFonts()`,
+  `uncovered(text)`: as on `Sublime`. `addFont` rejects where `Sublime`'s
+  throws.
+- `await sublime.ready()`, `sublime.close()`, and
+  `await sublime.peakThreads()` (the most pool workers busy at once so
+  far, to size a pool by).
+
+**After a crash.** A trap on any thread cannot be recovered from in
+place: the other threads would wait for ever on the one that died. The
+loader ends every worker, drops the memory, and makes both again from the
+compiled module (about as long as the first start, without the download).
+The call in flight resolves with `status: "failed"` and `crashed: true`,
+its message carrying the engine's error and, for a panic, the panic's own
+text; calls made afterwards wait for the new workers by themselves (no
+`ready()` needed). As with `Sublime`, the new memory holds no fonts.
+`await sublime.crash("thread")` (or `"converter"`) forces a real trap,
+for testing a page's handling.
+
+**Build it.** The target is `wasm32-wasip1-threads`: on stable Rust it is
+the one WebAssembly target whose standard library has `std::thread`.
+
+```
+rustup target add wasm32-wasip1-threads
+RUSTFLAGS="-C target-feature=+simd128 -C link-arg=--max-memory=4294967296" cargo build \
+  --profile fast --features threads --target wasm32-wasip1-threads --manifest-path wasm/Cargo.toml
+```
+
+It lands at `wasm/target/wasm32-wasip1-threads/fast/sublime_wasm.wasm`.
+`scripts/check-wasm.sh` builds it with the other two, runs
+`wasm/threads.mjs` (the smoke and hostile-input checks through the
+loader, a trap on a thread and in the conversion worker, a pool that is
+too small, and the fallback to each other module) and `wasm/agree.mjs`
+(the same bytes as the other two, at 2, 5 and 8 threads), and holds it
+to `wasm/size-budget-threads`.
+
+**How it works.** The module imports its memory, shared, and is
+instantiated once per worker on that one memory; each instance is a
+thread. When the library calls `std::thread::scope`, the standard
+library asks the host for a thread through one import, `wasi`
+`thread-spawn`; the loader's answer is to wake a sleeping pool worker
+(`Atomics.notify` on a word of a small shared control block), which
+calls the module's `wasi_thread_start` export. No message passes and no
+event loop turns, so it works while every thread involved is busy. The
+thread count the library's writers split by is given by the loader
+(`set_threads`), since a module cannot ask the machine. The module's
+other imports are the thirteen `wasi_snapshot_preview1` functions the
+Rust standard library and its C library link against, answered in
+`sublime-threads-worker.js` without reaching a file, the network or the
+page:
+
+- `clock_time_get`: the clock, for the standard library's timed waits.
+- `random_get`: `crypto.getRandomValues`, the seed of hash maps.
+- `environ_sizes_get`, `environ_get`: one variable,
+  `RUST_MIN_STACK=2097152`, so each thread has the 2 MiB stack it has on
+  the command line.
+- `fd_write`: standard output and error, kept in a buffer; a panic's
+  message reaches the page through it (in `result.message`).
+- `fd_fdstat_get`: says the three standard streams are character devices.
+- `fd_prestat_get`, `fd_prestat_dir_name`: say that the module was given
+  no directory, so no path can be opened.
+- `path_open`, `fd_read`, `fd_close`: never reached for that reason; they
+  fail.
+- `sched_yield`: returns.
+- `proc_exit`: throws, which ends the call as a crash.
+
+The crate also brings this module an allocator (the `allocator` module
+at the end of `src/lib.rs`, the rest of the crate's `unsafe`): the
+target's C library has one heap behind one lock, and the HEIC encoder,
+which allocates fifteen million small blocks for a 12-megapixel picture,
+spent its threads waiting on it (16 threads were slower than 4). Small
+blocks are now kept in free lists that threads do not share.
+
 ## Build it
 
 ```

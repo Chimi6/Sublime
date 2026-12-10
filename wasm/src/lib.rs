@@ -728,3 +728,250 @@ fn json_string(out: &mut String, text: &str) {
     }
     out.push('"');
 }
+
+/// The threaded module only (`sublime-threads.wasm`): how many threads the
+/// host can run at once, which is as many as the writers then start. One
+/// until it is called; `sublime-threads.js` calls it once after loading.
+#[cfg(feature = "threads")]
+#[unsafe(no_mangle)]
+pub extern "C" fn set_threads(threads: usize) {
+    sublime::threads::set_count(threads);
+}
+
+#[cfg(feature = "threads")]
+#[global_allocator]
+static ALLOCATOR: allocator::Cached = allocator::Cached;
+
+/// The threaded module's allocator: small blocks kept in free lists that
+/// threads do not share, in front of the C library's allocator.
+///
+/// The C library the threaded target links (`wasm32-wasip1-threads`) has
+/// one heap behind one lock that spins. The HEVC encoder allocates about
+/// fifteen million small blocks for a 12-megapixel picture, from every
+/// thread at once, and on that lock its threads spent their time waiting:
+/// sixteen threads took longer than four. The command line never met this,
+/// since a desktop C library keeps a cache per thread.
+///
+/// So this does the same, with what the module has. Blocks of up to 32 KiB
+/// go by size class into one of `SHARDS` sets of free lists; a thread uses
+/// the set it was dealt when it first allocated, in turn, so threads alive
+/// together have a set each (there are more sets than threads the host
+/// runs). A freed block goes on its class's list in the freeing thread's
+/// set and the next request of that class takes it from there; only an
+/// empty list or a full one reaches the C library and its lock. Each set
+/// has a lock of its own, which is free unless two threads were dealt the
+/// same set, so nothing depends on a thread ending tidily: no destructor
+/// runs, and a set outlives the threads that used it and serves the next.
+///
+/// What it holds back: at most `KEPT_BYTES` of each class in each set that
+/// was ever that busy, returned to no one until the module is dropped.
+///
+/// The rest of this file's `unsafe`: an allocator is nothing else. Each
+/// block is documented where it stands.
+#[cfg(feature = "threads")]
+mod allocator {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::{Cell, UnsafeCell};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// Sets of free lists: twice the most threads the host runs at once.
+    const SHARDS: usize = 64;
+    /// The smallest block, which also holds the link of a free one.
+    const SMALLEST: usize = 16;
+    /// The largest block kept; larger ones go to the C library as they are.
+    const LARGEST: usize = 32 << 10;
+    /// Size classes: 16, 24, 32, 48, 64, 96, ... 32768 (each power of two and
+    /// the step halfway to the next).
+    const CLASSES: usize = 23;
+    /// A block's alignment at most, to be kept: the C library's own.
+    const ALIGNMENT: usize = 8;
+    /// The bytes of one class a set keeps at most, and the fewest blocks.
+    const KEPT_BYTES: usize = 64 << 10;
+    const KEPT_LEAST: usize = 4;
+
+    /// The allocator installed above, in the threaded module only.
+    pub struct Cached;
+
+    /// One set of free lists: the first free block of each class, and how many.
+    struct Shard {
+        locked: AtomicBool,
+        lists: UnsafeCell<[(*mut u8, usize); CLASSES]>,
+    }
+
+    // SAFETY: `lists` is read and written only between `lock` and `unlock`,
+    // which let one thread in at a time.
+    unsafe impl Sync for Shard {}
+
+    static SHARD_SETS: [Shard; SHARDS] = [const {
+        Shard {
+            locked: AtomicBool::new(false),
+            lists: UnsafeCell::new([(std::ptr::null_mut(), 0); CLASSES]),
+        }
+    }; SHARDS];
+
+    /// The next set to deal to a thread.
+    static DEALT: AtomicUsize = AtomicUsize::new(0);
+
+    thread_local! {
+        /// This thread's set, or `usize::MAX` before its first allocation. A
+        /// plain number: nothing to construct lazily and nothing to drop, so
+        /// reading it never allocates.
+        static MINE: Cell<usize> = const { Cell::new(usize::MAX) };
+    }
+
+    /// The set this thread uses.
+    fn shard() -> &'static Shard {
+        let index = MINE.with(|mine| {
+            if mine.get() == usize::MAX {
+                mine.set(DEALT.fetch_add(1, Ordering::Relaxed) % SHARDS);
+            }
+            mine.get()
+        });
+        &SHARD_SETS[index]
+    }
+
+    impl Shard {
+        fn lock(&self) {
+            while self
+                .locked
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                std::hint::spin_loop();
+            }
+        }
+
+        fn unlock(&self) {
+            self.locked.store(false, Ordering::Release);
+        }
+    }
+
+    /// The class of a block of `size` bytes and that class's size, or `None`
+    /// for a block this does not keep (too large, or aligned past `ALIGNMENT`).
+    fn class_of(layout: Layout) -> Option<(usize, usize)> {
+        if layout.size() > LARGEST || layout.align() > ALIGNMENT {
+            return None;
+        }
+        let size = layout.size().max(SMALLEST);
+        // The power of two at or above `size`, and the step below it.
+        let bits = (usize::BITS - (size - 1).leading_zeros()) as usize;
+        let half = 3 << (bits - 2);
+        if size <= half {
+            Some((2 * (bits - 4) - 1, half))
+        } else {
+            Some((2 * (bits - 4), 1 << bits))
+        }
+    }
+
+    /// How a block of a class is asked of the C library and given back to it.
+    fn class_layout(size: usize) -> Layout {
+        // SAFETY: `size` is a class size (16 to 32768) and the alignment a
+        // power of two below it, so the layout is valid.
+        unsafe { Layout::from_size_align_unchecked(size, ALIGNMENT) }
+    }
+
+    // SAFETY: every block handed out is either the C library's own for the
+    // layout asked (`System`), or one it gave for the class's layout, which is
+    // at least as large and as aligned as any layout of that class. A block
+    // is on a free list only between its `dealloc` and the `alloc` that takes
+    // it off, under the set's lock, so no block is handed out twice.
+    unsafe impl GlobalAlloc for Cached {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let Some((class, size)) = class_of(layout) else {
+                // SAFETY: the caller's layout, passed on as it is.
+                return unsafe { System.alloc(layout) };
+            };
+            let shard = shard();
+            shard.lock();
+            // SAFETY: the set is locked, so this is the only reference to its
+            // lists; a block on a list is free and holds the next one's address
+            // in its first bytes, written by `dealloc` below.
+            let block = unsafe {
+                let list = &mut (*shard.lists.get())[class];
+                let block = list.0;
+                if !block.is_null() {
+                    list.0 = block.cast::<*mut u8>().read();
+                    list.1 -= 1;
+                }
+                block
+            };
+            shard.unlock();
+            if !block.is_null() {
+                return block;
+            }
+            // SAFETY: a valid layout of the class's size.
+            unsafe { System.alloc(class_layout(size)) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            if class_of(layout).is_none() {
+                // SAFETY: the caller's layout; the C library knows which of
+                // its pages are new and need no clearing.
+                return unsafe { System.alloc_zeroed(layout) };
+            }
+            // SAFETY: a block of at least `layout.size()` bytes, cleared.
+            unsafe {
+                let block = self.alloc(layout);
+                if !block.is_null() {
+                    block.write_bytes(0, layout.size());
+                }
+                block
+            }
+        }
+
+        unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+            let Some((class, size)) = class_of(layout) else {
+                // SAFETY: `alloc` took this layout's block from `System` as it is.
+                return unsafe { System.dealloc(block, layout) };
+            };
+            let kept = (KEPT_BYTES / size).max(KEPT_LEAST);
+            let shard = shard();
+            shard.lock();
+            // SAFETY: the set is locked; the block is the caller's to give up,
+            // at least 16 bytes and aligned for an address, so the link fits.
+            let full = unsafe {
+                let list = &mut (*shard.lists.get())[class];
+                let full = list.1 >= kept;
+                if !full {
+                    block.cast::<*mut u8>().write(list.0);
+                    list.0 = block;
+                    list.1 += 1;
+                }
+                full
+            };
+            shard.unlock();
+            if full {
+                // SAFETY: every block of a class came from `System` with the
+                // class's layout (`alloc` above, or `realloc`'s call to it).
+                unsafe { System.dealloc(block, class_layout(size)) };
+            }
+        }
+
+        unsafe fn realloc(&self, block: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            // SAFETY: the caller promises `new_size` makes a valid layout.
+            let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+            match (class_of(layout), class_of(new_layout)) {
+                // Too large to keep, before and after: the C library's block,
+                // grown or shrunk by the C library.
+                (None, None) => {
+                    // SAFETY: the block is `System`'s for `layout`.
+                    unsafe { System.realloc(block, layout, new_size) }
+                }
+                // The class's block already holds the new size.
+                (Some((old, _)), Some((new, _))) if old == new => block,
+                _ => {
+                    // SAFETY: a new block by the rules above, the bytes both
+                    // hold copied, and the old one given up by its own layout.
+                    unsafe {
+                        let moved = self.alloc(new_layout);
+                        if !moved.is_null() {
+                            std::ptr::copy_nonoverlapping(block, moved, layout.size().min(new_size));
+                            self.dealloc(block, layout);
+                        }
+                        moved
+                    }
+                }
+            }
+        }
+    }
+}

@@ -6,6 +6,19 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- A third WebAssembly module, `sublime-threads.wasm`, in every release's `sublime-<version>-wasm.zip` with its loader (`sublime-threads.js` and `sublime-threads-worker.js`): the fast module's code with threads, so the image readers and writers use several cores in the browser as they do on the command line, and write the same bytes. On a 4000 by 3000 photograph in Firefox with 8 threads it takes under half the time of the browser's own canvas encoders (PNG to JPEG 102 ms against canvas at 221 and the fast module at 198; JPEG to PNG 194 against 451 and 558; canvas pixels to PNG 274 against 425 and 963), reads a HEIC into JPEG in 97 ms where the fast module takes 455, and writes one in 4.1 s where it takes 21.3; Chrome is alike. One conversion stays faster on canvas: pixels already on a canvas into JPEG (49 ms against 102). Documents and data are not faster. `DOCS/benchmarks/wasm.md` has the measurements and `wasm/README.md` the full account. In short:
+  - **API.** `Sublime`'s, with every method a promise: `const sublime = await SublimeThreads.load(url, { threads, pool, fallback, worker, maximumMemory })`, then `await sublime.convert(bytes, from, to, options)` (the same result object), `formats()`, `paths()`, `formatFor(name)`, `addFont(bytes, { face })`, `fonts()`, `clearFonts()`, `uncovered(text)`, `ready()`, and `close()`. `sublime.threaded`, `threads`, `workers` and `module` say what was loaded.
+  - **Headers.** Threads need shared memory, which a browser gives only to a cross-origin isolated page: `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` on the document and on `sublime-threads-worker.js` (a browser refuses a worker script without the second).
+  - **Workers.** `threads` is `navigator.hardwareConcurrency` capped at 8, or `options.threads` (1 to 32). `load` starts `2 * threads + 3` workers before it resolves (19 by default on 8 cores or more, 11 on 4): one runs the conversion, off the main thread, and `2 * threads + 2` are the pool the module's threads run on. None is started later in normal use; a conversion that ever found the pool busy would get one more.
+  - **Fallback.** Where `crossOriginIsolated` is false or `SharedArrayBuffer` is missing, `load` loads `sublime-fast.wasm` from beside the threaded module, or `sublime.wasm` on an engine without SIMD, and runs it in one worker behind the same API (`sublime.threaded` is false); the threaded module is not downloaded. `fallback: false` makes it reject instead, with an error naming the headers.
+  - **Crashes.** A trap on any thread ends that call with `crashed: true` (a panic's own message included), and the workers and memory are made again for the next call; fonts must be added again, as before.
+
+### Changed
+
+- Building the WebAssembly modules (`scripts/check-wasm.sh`) needs a second target, `wasm32-wasip1-threads` (`rustup target add wasm32-wasip1-threads`), for the threaded module, which has a size budget of its own (`wasm/size-budget-threads`, 4,760,000 bytes; the module is 4,695,739, 1,832,296 gzipped). `sublime.wasm` and `sublime-fast.wasm` are byte for byte what they were.
+
 ## [1.1.4] - 2026-12-10
 
 ### Added
