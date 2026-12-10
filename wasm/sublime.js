@@ -215,7 +215,12 @@ export class Sublime {
     }
   }
 
-  /** Every format: `[{id, name, extensions, category}]`. */
+  /**
+   * Every format: `[{id, name, extensions, category, read_options,
+   * write_options}]`. Each option is `{ name, flag, type, description }`
+   * with `min`/`max` (type "integer"), `values` (type "choice"), and
+   * `default` where there is one; `name` is the key `convert` takes.
+   */
   formats() {
     this.exports.formats();
     return JSON.parse(this.#message());

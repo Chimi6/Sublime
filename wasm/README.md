@@ -32,7 +32,7 @@ The API (`sublime.js`):
   `{ status, bytes, message, parts, warnings, losses, uncovered, crashed }`. `options` is optional and
   takes the command line's flags without their dashes, with the same
   meanings: `{ quality: 60, effort: "fast", sheet: "Data", page: 2,
-  delimiter: ";" }` (`DOCS/FORMATS.md` lists which formats honour which).
+  delimiter: ";" }` (`formats()` says which formats honour which).
   An option the conversion does not use comes back in `warnings`, along
   with anything the converters warned of in this file (an image not
   found, raw HTML dropped); a value out of range fails the conversion.
@@ -56,7 +56,9 @@ The API (`sublime.js`):
   trap should not happen; `wasm/hostile.mjs` runs the hostile-input
   corpus through the module to keep it so.
 - `sublime.formats()`: `[{ id, name, extensions, category, read_options,
-  write_options }]`, the options as their flags (`--quality`).
+  write_options }]`. The two arrays hold the options that mean something
+  when the format is read or written, as data to build controls from
+  (see Options below).
 - `sublime.addFont(bytes, { face })`, `sublime.fonts()`,
   `sublime.clearFonts()`, `sublime.uncovered(text)`: fonts for written
   PDFs (see Fonts below).
@@ -65,6 +67,34 @@ The API (`sublime.js`):
 
 Format ids are the ones `sublime formats` prints (`pages`, `docx`,
 `markdown`, `html`, `text`, `csv`, `json`, ...).
+
+## Options
+
+Each entry of a format's `read_options` and `write_options`:
+
+```json
+{ "name": "quality", "flag": "--quality", "type": "integer",
+  "min": 1, "max": 100, "default": 85,
+  "description": "How much of the picture a lossy writer keeps: 1 (smallest) to 100 (best)." }
+```
+
+- `name`: the key `convert`'s `options` takes. `flag`: the same option
+  on the command line.
+- `type`: `integer` (with `min`, and `max` when there is one), `choice`
+  (with `values`, the strings allowed), or `text`.
+- `default`: what is used when the option is absent, where that is one
+  fixed value (`quality` differs by format; `effort` is `balanced`).
+  Absent otherwise: `sheet` and `page` then read the first or every
+  part, and `delimiter` is detected when read and a comma when written.
+- `description`: one line for a label or tooltip.
+
+The options are `quality`, `effort`, `sheet`, `page`, and `delimiter`.
+For a conversion, offer the source format's `read_options` and the
+target's `write_options`; one that the path chosen does not use comes
+back in `warnings`. Two of the command line's flags are not here because
+they mean nothing in the module: `--jobs` (the module has one thread)
+and `--font` (it names a file; the module takes fonts through `addFont`,
+and `font` as an option fails with a message saying so).
 
 ## Fonts
 

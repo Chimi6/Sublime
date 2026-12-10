@@ -586,8 +586,46 @@ pub extern "C" fn message_len() -> usize {
     MESSAGE.with(|message| message.borrow().len())
 }
 
-/// Every format as JSON: `[{"id","name","extensions":[...],"category"}]`,
-/// written into the message buffer.
+/// An option as JSON, for a host to build its controls from: `name` (the
+/// key `convert_with` takes), `flag` (the command line's), `type`
+/// (`integer` with `min` and `max`, `choice` with `values`, or `text`),
+/// `default` where there is one, and `description`.
+fn option_json(json: &mut String, option: &Setting) {
+    json.push_str("{\"name\":");
+    json_string(json, option.name());
+    json.push_str(",\"flag\":");
+    json_string(json, option.flag());
+    match option {
+        Setting::Quality { default } => {
+            json.push_str(&format!(
+                ",\"type\":\"integer\",\"min\":1,\"max\":100,\"default\":{default}"
+            ));
+        }
+        Setting::Effort => {
+            json.push_str(",\"type\":\"choice\",\"values\":[");
+            for (index, effort) in [Effort::Fast, Effort::Balanced, Effort::Max].iter().enumerate() {
+                if index > 0 {
+                    json.push(',');
+                }
+                json_string(json, effort.name());
+            }
+            json.push_str("],\"default\":");
+            json_string(json, Effort::default().name());
+        }
+        Setting::Page => json.push_str(",\"type\":\"integer\",\"min\":1"),
+        Setting::Sheet | Setting::Delimiter | Setting::Font => json.push_str(",\"type\":\"text\""),
+    }
+    json.push_str(",\"description\":");
+    json_string(json, option.description());
+    json.push('}');
+}
+
+/// Every format as JSON:
+/// `[{"id","name","extensions":[...],"category","read_options":[...],"write_options":[...]}]`,
+/// written into the message buffer. The options are those that mean
+/// something when the format is read or written (`option_json`), less
+/// the command line's `--font`, which names a file: here fonts are added
+/// with `add_font`.
 #[unsafe(no_mangle)]
 pub extern "C" fn formats() -> usize {
     let mut json = String::from("[");
@@ -608,6 +646,20 @@ pub extern "C" fn formats() -> usize {
         }
         json.push_str("],\"category\":");
         json_string(&mut json, &format!("{:?}", format.category).to_ascii_lowercase());
+        for (key, options) in [
+            ("read_options", format.read_options),
+            ("write_options", format.write_options),
+        ] {
+            json.push_str(&format!(",\"{key}\":["));
+            let offered = options.iter().filter(|option| **option != Setting::Font);
+            for (position, option) in offered.enumerate() {
+                if position > 0 {
+                    json.push(',');
+                }
+                option_json(&mut json, option);
+            }
+            json.push(']');
+        }
         json.push('}');
     }
     json.push(']');

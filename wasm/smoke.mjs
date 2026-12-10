@@ -13,6 +13,18 @@ const formats = sublime.formats();
 check(formats.some(f => f.id === "pages"), "formats lists pages");
 check(sublime.paths().some(p => p.from === "pages" && p.to === "docx"), "paths lists pages -> docx");
 
+// formats() carries each format's options as data a page builds controls from.
+const optionNames = (id, key) => formats.find(f => f.id === id)[key].map(option => option.name).join(",");
+check(formats.every(f => Array.isArray(f.read_options) && Array.isArray(f.write_options)), "every format lists its options");
+const quality = formats.find(f => f.id === "jpeg").write_options.find(option => option.name === "quality");
+check(quality && quality.flag === "--quality" && quality.type === "integer" && quality.min === 1 && quality.max === 100 && quality.default > 0 && quality.description.length > 10, `jpeg quality option: ${JSON.stringify(quality)}`);
+const effort = formats.find(f => f.id === "png").write_options.find(option => option.name === "effort");
+check(effort && effort.type === "choice" && effort.values.join(",") === "fast,balanced,max" && effort.default === "balanced", `png effort option: ${JSON.stringify(effort)}`);
+check(optionNames("pdf", "read_options") === "page", `pdf read options: ${optionNames("pdf", "read_options")}`);
+// --font names a file; the module takes fonts through addFont instead.
+check(!optionNames("pdf", "write_options").split(",").includes("font"), `pdf write options leave font out: ${optionNames("pdf", "write_options")}`);
+check(optionNames("csv", "read_options") === "delimiter" && optionNames("xlsx", "read_options") === "sheet", "csv and xlsx read options");
+
 const pages = new Uint8Array(readFileSync("tests/fixtures/pages/text-styles.pages"));
 const started = performance.now();
 const docx = sublime.convert(pages, "pages", "docx");

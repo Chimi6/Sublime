@@ -96,6 +96,34 @@ impl Setting {
         }
     }
 
+    /// The option's name without the dashes: its key where options are
+    /// given as data (the WebAssembly module's `convert`).
+    pub fn name(&self) -> &'static str {
+        self.flag().trim_start_matches('-')
+    }
+
+    /// What the option does, in a line.
+    pub fn description(&self) -> &'static str {
+        match self {
+            Setting::Quality { .. } => {
+                "How much of the picture a lossy writer keeps: 1 (smallest) to 100 (best)."
+            }
+            Setting::Effort => {
+                "How much work goes into a smaller file: fast, balanced, or max. The content is the same."
+            }
+            Setting::Sheet => {
+                "The worksheet to read, by name or number from 1, or the name of the one written."
+            }
+            Setting::Page => "The page to read from a paged document, from 1.",
+            Setting::Font => {
+                "A font file to set the body text in (the standard fonts when absent)."
+            }
+            Setting::Delimiter => {
+                "The character between fields: one character, or tab. Read input's own is detected and a comma is written when absent."
+            }
+        }
+    }
+
     /// The flag with its default, as the docs list it.
     pub fn label(&self) -> String {
         match self {
