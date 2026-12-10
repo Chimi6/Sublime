@@ -43,7 +43,9 @@ The API (`sublime.js`):
   `losses` is that second part as an array, empty when nothing was
   reported lost. `uncovered` is `null`, or for a PDF written without a
   font for some of its text, what was missing (see Fonts below).
-  `bytes` is a `Uint8Array` you own. `parts` is how
+  `bytes` is a `Uint8Array` you own (see Copies below for
+  `copy: false`). The input is a `Uint8Array`, any other typed array or
+  `DataView`, or an `ArrayBuffer`. `parts` is how
   many files the result holds: a workbook's sheets (or a document's
   tables) into a one-table format such as CSV give one file per part,
   returned together as a ZIP (`parts` above 1), named as the command line
@@ -55,6 +57,10 @@ The API (`sublime.js`):
   The readers refuse nesting past 256 levels and sizes past 2 GiB, so a
   trap should not happen; `wasm/hostile.mjs` runs the hostile-input
   corpus through the module to keep it so.
+- `sublime.encodeRGBA(width, height, pixels, to, options)` and
+  `sublime.encodeRGB(...)`: pixels you already hold (a canvas's
+  `ImageData`) written as an image, with no file to parse; the result is
+  `convert`'s (see Pixels from a canvas below).
 - `sublime.formats()`: `[{ id, name, extensions, category, read_options,
   write_options }]`. The two arrays hold the options that mean something
   when the format is read or written, as data to build controls from
@@ -91,10 +97,100 @@ Each entry of a format's `read_options` and `write_options`:
 The options are `quality`, `effort`, `sheet`, `page`, and `delimiter`.
 For a conversion, offer the source format's `read_options` and the
 target's `write_options`; one that the path chosen does not use comes
-back in `warnings`. Two of the command line's flags are not here because
+back in `warnings`.
+
+`effort` trades time for size and never changes the content. For PNG
+(and the PNG images inside an ICO, and image pages in a PDF) `fast` is a
+different compressor from `balanced`, made for results shown or used at
+once: on a 4000 by 3000 photograph it writes the PNG in about a third of
+the time for 2% more bytes; on a screenshot and a graphic it is 3 and 9%
+larger than `balanced` in half to two thirds of the time
+(`DOCS/benchmarks/wasm.md` has the table, beside zlib's levels 1 and 6).
+The pixels are the same.
+`max` takes several times `balanced`'s time for a few percent fewer
+bytes. For lossless WebP and HEIC `fast` and `max` are steps of their own
+too; for TIFF and the ZIP-based documents `fast` writes what `balanced`
+does. Two of the command line's flags are not here because
 they mean nothing in the module: `--jobs` (the module has one thread)
 and `--font` (it names a file; the module takes fonts through `addFont`,
 and `font` as an option fails with a message saying so).
+
+## Pixels from a canvas
+
+A page that already holds pixels (a canvas it drew on, a video frame, a
+page a PDF library rendered) does not need to wrap them in a file first:
+
+```js
+const img = ctx.getImageData(0, 0, w, h);
+const out = sublime.encodeRGBA(img.width, img.height, img.data, "png", { effort: "fast" });
+// out.status, out.bytes, out.message, out.warnings: as convert returns them
+```
+
+- **The pixel format** is `ImageData`'s: RGBA, four bytes a pixel, eight
+  bits a channel, alpha not premultiplied, rows from the top down with no
+  padding between them, so `pixels` holds exactly `width * height * 4`
+  bytes (`encodeRGB`: RGB, three bytes a pixel, `width * height * 3`).
+  Any other length is `status: "failed"` with a message, not a guess.
+- **What `pixels` may be.** A `Uint8ClampedArray` (what `ImageData.data`
+  is), a `Uint8Array`, any other typed array or `DataView` over the same
+  bytes, or an `ArrayBuffer`. A view is read from its own offset and
+  length. Anything else throws a `TypeError`.
+- **`to`** is any image format Sublime writes: `png`, `jpeg`, `webp`
+  (lossless), `heic`, `tiff`, `bmp`, `qoi`, `tga`, `ico`, `pdf`, `pam`,
+  `ppm`, `pgm`, `pbm`. `options` are the target's `write_options`
+  (`quality` for JPEG and HEIC, `effort` for PNG, WebP, HEIC and others);
+  one the writer ignores comes back in `warnings`.
+- **Opaque pixels lose their alpha channel, not their content.** When
+  every alpha is 255 (a canvas with nothing transparent on it), the image
+  is written as RGB: the same picture in three quarters of the samples,
+  which is most of why a PNG from `encodeRGBA` takes half to two thirds
+  of the time of the same pixels sent as an RGBA file. With any
+  transparency the alpha is kept where the format has it (PNG, WebP,
+  TIFF, ...) and flattened onto white where it does not (JPEG, PPM).
+- **The status** is `convert`'s: `converted` for a lossless format,
+  `converted-with-loss` for JPEG and HEIC, with the same message a file
+  converted into them carries.
+
+### Copies
+
+How many times the bytes are copied, for a 48 MB image (4000 by 3000
+RGBA), with what each costs in node on one core:
+
+- **In, once.** `convert` and `encodeRGBA` write the bytes you pass into
+  the module's memory in one `set` (about 3 ms for 48 MB), from whatever
+  view or buffer you gave; nothing is copied in JavaScript first, and the
+  array you passed is not kept. That copy cannot be avoided for
+  `ImageData`, which the browser allocates itself.
+- **Inside, none of the image.** `encodeRGBA` hands each row to the
+  image writer from where your bytes lie. `convert` reads its input in
+  place too: the module gives the readers a file in memory, so a reader
+  that wants the whole file (WebP, HEIC, the two-pass readers) borrows it
+  where, through 1.1.4, it first took a copy of its own.
+- **Out, once, or not at all.** The module keeps its result in its own
+  memory until the next call. `result.bytes` is by default a copy you
+  own (48 MB: about 6 ms; a 3 MB JPEG: nothing measurable), which is the
+  one to post to another thread: transfer `result.bytes.buffer`. With
+  `{ copy: false }` among the options, `result.bytes` is instead a view
+  of the module's memory:
+
+  ```js
+  const out = sublime.encodeRGBA(w, h, img.data, "png", { copy: false });
+  const blob = new Blob([out.bytes]); // use it before the next call
+  ```
+
+  The view is valid until the next call on this instance (any call:
+  the next conversion frees what it shows, and one that grows the
+  module's memory detaches it). Use it at once: make a `Blob` of it,
+  write it, upload it. Do not `postMessage` it: a WebAssembly memory
+  cannot be transferred, and cloning a view of it clones the module's
+  whole memory; for another thread the default copy is the one to send.
+
+A page that used to build a PAM file around `ImageData` to hand to
+`convert` was paying for that itself: allocating and filling 48 MB takes
+14 to 17 ms in JavaScript, and flattening to RGB in a JavaScript loop
+(for JPEG) about 30 ms. Inside the module the PAM header and its row
+copies cost under 5 ms; the rest of the difference to `encodeRGBA` is
+the alpha channel.
 
 ## Fonts
 
@@ -225,7 +321,10 @@ gzipped): it takes half to two thirds of the time on images (a quarter
 for lossless WebP, about half for HEIC encoding) and as little as a third
 on large workbooks and documents, and writes the same bytes. In Firefox
 it is level with the browser's own canvas encoders on PNG to JPEG and
-JPEG to PNG. It needs Chrome or Edge 91, Firefox 89, Safari 16.4, or
+JPEG to PNG at the default effort, and with `effort: "fast"` it writes a
+PNG from a canvas's pixels, a JPEG, or a WebP in about two thirds of
+canvas's time and fewer bytes (`DOCS/benchmarks/wasm.md`; canvas's JPEG
+encoder remains two to three times faster than either module's). It needs Chrome or Edge 91, Firefox 89, Safari 16.4, or
 node 16.4; an older engine refuses to compile it, so fall back:
 
 ```js
@@ -279,7 +378,8 @@ commit as the binaries.
 
 The crate (`src/lib.rs`) exports a few C-ABI functions over the module's
 linear memory: `alloc`/`dealloc` for the host's buffers, `convert` and
-`convert_with` (the same with options as `key=value` lines), readers
+`convert_with` (the same with options as `key=value` lines),
+`encode_pixels` (pixels in, an image out), readers
 for the output, message, warning, and loss buffers, and `add_font`,
 `fonts`, `clear_fonts`, and `uncovered` for the fonts (`add_font` takes
 over the buffer it is given, which is how a font is held once). It calls the library's

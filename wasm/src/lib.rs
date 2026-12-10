@@ -25,6 +25,16 @@
 //!   `report_len()` the JSON `{"losses":[...],"uncovered":...}`: each loss
 //!   (the message carries them too), and the characters a written PDF had
 //!   no font for, shaped as `uncovered` returns them, or `null`.
+//!   The input is read where the host wrote it: no reader is handed a
+//!   copy, and one that wants the file whole borrows it.
+//! - `encode_pixels(width, height, channels, pixels, pixels_len, to,
+//!   to_len, options, options_len)` writes pixels the host already holds
+//!   (a canvas's `ImageData`) as an image, with no container to parse:
+//!   `height` rows of `width` pixels, `channels` bytes each (1 gray, 2
+//!   gray and alpha, 3 RGB, 4 RGBA), eight bits a channel, top row first,
+//!   no padding, alpha not premultiplied. Statuses, options, and the
+//!   result are `convert_with`'s. Each row goes to the writer from the
+//!   host's buffer; pixels opaque throughout are written without alpha.
 //! - `add_font(ptr, len, face)` gives the module a font file for the
 //!   scripts the standard PDF fonts lack: nothing is installed here, so
 //!   the host supplies what the command line finds on the machine. The
@@ -44,11 +54,13 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use sublime::converter::ConvertOptions;
+use sublime::converter::{ConvertOptions, Fidelity};
+use sublime::converters::image;
 use sublime::event::{Context, Event, Sink};
+use sublime::format::{Effort, Setting, find_by_id};
+use sublime::image::ColorType;
 use sublime::io::font::Font;
 use sublime::io::pdf::compose::Uncovered;
-use sublime::format::{Effort, Setting, find_by_id};
 use sublime::planner::{self, PlanError, PlanOptions};
 use sublime::registry;
 
@@ -238,7 +250,8 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
         let (key, value) = line
             .split_once('=')
             .ok_or_else(|| format!("'{line}' is not key=value"))?;
-        let invalid = |expected: &str| format!("'{value}' is not a valid {key}; expected {expected}");
+        let invalid =
+            |expected: &str| format!("'{value}' is not a valid {key}; expected {expected}");
         match key {
             "quality" => {
                 let quality = value
@@ -250,7 +263,8 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 given.push(Setting::Quality { default: 0 });
             }
             "effort" => {
-                options.effort = Some(Effort::parse(value).ok_or_else(|| invalid("fast, balanced, or max"))?);
+                options.effort =
+                    Some(Effort::parse(value).ok_or_else(|| invalid("fast, balanced, or max"))?);
                 given.push(Setting::Effort);
             }
             "sheet" => {
@@ -269,7 +283,10 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
             "delimiter" => {
                 let delimiter = match value {
                     "tab" => b'\t',
-                    one if one.len() == 1 && one.is_ascii() && !matches!(one, "\"" | "\n" | "\r") => {
+                    one if one.len() == 1
+                        && one.is_ascii()
+                        && !matches!(one, "\"" | "\n" | "\r") =>
+                    {
                         one.as_bytes()[0]
                     }
                     _ => return Err(invalid("one character or tab")),
@@ -289,12 +306,151 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
     Ok((options, given))
 }
 
-fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
+/// Empties what the last call left for the host to read. The output's
+/// memory is given back, not kept: the next result is sized by its own
+/// writer.
+fn reset() {
     set_message("");
     WARNINGS.with(|warnings| warnings.borrow_mut().clear());
     REPORT.with(|report| report.borrow_mut().clear());
-    OUTPUT.with(|output| output.borrow_mut().clear());
+    OUTPUT.with(|output| *output.borrow_mut() = Vec::new());
     PARTS.with(|parts| parts.set(0));
+}
+
+/// Writes pixels the host holds as an image (see the module notes).
+///
+/// # Safety
+///
+/// The three pointer and length pairs must describe regions the host
+/// wrote into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn encode_pixels(
+    width: u32,
+    height: u32,
+    channels: u32,
+    pixels_ptr: *const u8,
+    pixels_len: usize,
+    to_ptr: *const u8,
+    to_len: usize,
+    options_ptr: *const u8,
+    options_len: usize,
+) -> u32 {
+    // SAFETY: the caller upholds the contract above.
+    let (pixels, to, options) = unsafe {
+        (
+            std::slice::from_raw_parts(pixels_ptr, pixels_len),
+            std::slice::from_raw_parts(to_ptr, to_len),
+            std::slice::from_raw_parts(options_ptr, options_len),
+        )
+    };
+    encode(width, height, channels, pixels, to, options)
+}
+
+fn encode(
+    width: u32,
+    height: u32,
+    channels: u32,
+    pixels: &[u8],
+    to: &[u8],
+    options_text: &[u8],
+) -> u32 {
+    reset();
+    let known = registry::all_formats();
+    let Ok(to) = std::str::from_utf8(to) else {
+        set_message("format ids must be UTF-8");
+        return UNKNOWN_FORMAT;
+    };
+    let to = match find_by_id(to, &known) {
+        Ok(format) => format,
+        Err(error) => {
+            set_message(&error.to_string());
+            return UNKNOWN_FORMAT;
+        }
+    };
+    let Some((writer, fidelity)) = image::writer_for(to.id) else {
+        set_message(&format!(
+            "pixels cannot be written as {}: it is not an image format that is written",
+            to.id
+        ));
+        return NO_PATH;
+    };
+    let color = match channels {
+        1 => ColorType::Gray,
+        2 => ColorType::GrayAlpha,
+        3 => ColorType::Rgb,
+        4 => ColorType::Rgba,
+        _ => {
+            set_message("channels must be 1 (gray), 2 (gray and alpha), 3 (RGB), or 4 (RGBA)");
+            return FAILED;
+        }
+    };
+    let (options, given) = match parse_options(options_text) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            set_message(&message);
+            return FAILED;
+        }
+    };
+    let mut unused: Vec<String> = given
+        .iter()
+        .filter(|setting| !to.write_options.iter().any(|other| other.same(setting)))
+        .map(|setting| {
+            format!(
+                "{} has no effect on pixels -> {}",
+                setting.flag().trim_start_matches('-'),
+                to.id
+            )
+        })
+        .collect();
+    let mut sink = Report::default();
+    let mut context = Context::new(&mut sink, &options);
+    let mut result = Vec::new();
+    let outcome = image::encode_pixels(
+        pixels,
+        width,
+        height,
+        color,
+        writer,
+        &mut result,
+        &mut context,
+    );
+    unused.append(&mut sink.warnings);
+    WARNINGS.with(|warnings| *warnings.borrow_mut() = unused.join("\n").into_bytes());
+    if let Err(error) = outcome {
+        set_message(&error.to_string());
+        return FAILED;
+    }
+    REPORT.with(|report| *report.borrow_mut() = sink.json().into_bytes());
+    PARTS.with(|cell| cell.set(1));
+    OUTPUT.with(|output| *output.borrow_mut() = result);
+    let declared = match fidelity {
+        Fidelity::Lossless => "",
+        Fidelity::Conditional(text) | Fidelity::Lossy(text) => text,
+    };
+    finish_message(declared.to_string(), &sink.losses)
+}
+
+/// Sets the message of a conversion that came out, what it may lose (as
+/// declared) and then what was reported lost, and returns its status.
+fn finish_message(mut message: String, losses: &[String]) -> u32 {
+    if !losses.is_empty() {
+        if !message.is_empty() {
+            message.push_str(". ");
+        }
+        message.push_str("In this file: ");
+        message.push_str(&losses.join("; "));
+    }
+    if message.is_empty() {
+        CONVERTED
+    } else {
+        set_message(&message);
+        CONVERTED_WITH_LOSS
+    }
+}
+
+fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
+    reset();
     let known = registry::all_formats();
     let (Ok(from), Ok(to)) = (std::str::from_utf8(from), std::str::from_utf8(to)) else {
         set_message("format ids must be UTF-8");
@@ -356,11 +512,14 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
         .collect();
     let mut sink = Report::default();
     let mut context = Context::new(&mut sink, &options);
-    let mut source: &[u8] = input;
+    // The host's bytes as a file in memory: a reader that goes back over
+    // its input, or wants it whole, borrows them; as a stream each such
+    // reader took a copy of the file first.
+    let mut source = std::io::Cursor::new(input);
     let mut parts = sublime::converter::MemoryParts::default();
     let outcome = planner::execute_parts(
         &plan,
-        sublime::converter::Input::Stream(&mut source),
+        sublime::converter::Input::Rewindable(&mut source),
         &mut parts,
         &mut context,
     );
@@ -393,20 +552,7 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
     OUTPUT.with(|output| *output.borrow_mut() = result);
     // The message: what the path may lose (as declared), then what the
     // converters reported losing from this file.
-    let mut message = plan.loss_descriptions().join("; ");
-    if !sink.losses.is_empty() {
-        if !message.is_empty() {
-            message.push_str(". ");
-        }
-        message.push_str("In this file: ");
-        message.push_str(&sink.losses.join("; "));
-    }
-    if message.is_empty() {
-        CONVERTED
-    } else {
-        set_message(&message);
-        CONVERTED_WITH_LOSS
-    }
+    finish_message(plan.loss_descriptions().join("; "), &sink.losses)
 }
 
 /// Adds a font file (TrueType or OpenType; `face` picks one of a
@@ -603,7 +749,10 @@ fn option_json(json: &mut String, option: &Setting) {
         }
         Setting::Effort => {
             json.push_str(",\"type\":\"choice\",\"values\":[");
-            for (index, effort) in [Effort::Fast, Effort::Balanced, Effort::Max].iter().enumerate() {
+            for (index, effort) in [Effort::Fast, Effort::Balanced, Effort::Max]
+                .iter()
+                .enumerate()
+            {
                 if index > 0 {
                     json.push(',');
                 }
@@ -645,7 +794,10 @@ pub extern "C" fn formats() -> usize {
             json_string(&mut json, extension);
         }
         json.push_str("],\"category\":");
-        json_string(&mut json, &format!("{:?}", format.category).to_ascii_lowercase());
+        json_string(
+            &mut json,
+            &format!("{:?}", format.category).to_ascii_lowercase(),
+        );
         for (key, options) in [
             ("read_options", format.read_options),
             ("write_options", format.write_options),

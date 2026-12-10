@@ -13,6 +13,7 @@ use crate::event::Context;
 use crate::format::Format;
 use crate::format::formats;
 use crate::image::checked::Checked;
+use crate::image::{ColorType, Image};
 use crate::io::bmp::{BmpError, BmpRows, BmpRowsError, read_bmp_rows, read_bmp_rows_seekable};
 use crate::io::heif::{HeifNotes, HeifRowsError, read_heif_rows, read_heif_rows_from};
 use crate::io::ico::{IcoNotes, IcoRows, read_ico_rows};
@@ -23,7 +24,7 @@ use crate::io::png::{PngError, PngNotes, PngRows, RowSink, RowsError, read_png_r
 use crate::io::qoi::{QoiRows, read_qoi_rows};
 use crate::io::tga::{TgaRows, read_tga_rows};
 use crate::io::tiff::{TiffNotes, TiffRows, read_tiff_rows};
-use crate::io::webp::{WebpNotes, WebpRows, read_webp_rows};
+use crate::io::webp::{WebpNotes, WebpRows, read_webp_bytes_rows, read_webp_rows};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ImageFormat {
@@ -67,22 +68,12 @@ impl Converter for ImagePair {
         output: &mut dyn Write,
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
-        let quality = context.options.quality.unwrap_or(DEFAULT_QUALITY);
-        let effort = context.options.effort.unwrap_or_default();
         // Every pair streams: the reader hands rows to the writer and no
         // image is held beyond what a format itself needs (a bottom-up
         // BMP's pixel data, a WebP's bitstream, an interlaced PNG).
-        match self.write {
-            ImageFormat::Png => {
-                let mut rows = PngRows::new(output).with_effort(effort);
-                read_rows(self.read, &mut input, &mut rows, self.name, context)
-            }
-            ImageFormat::Bmp => {
-                let mut rows = BmpRows::new(output);
-                read_rows(self.read, &mut input, &mut rows, self.name, context)
-            }
+        match (self.read, self.write) {
             // A PDF page whose image is a plain JPEG gives its bytes.
-            ImageFormat::Jpeg if self.read == ImageFormat::Pdf => {
+            (ImageFormat::Pdf, ImageFormat::Jpeg) => {
                 let mut pdf = Vec::new();
                 input.read_to_end(&mut pdf)?;
                 let embedded = page_jpeg(&pdf, context.options.page).map_err(|failure| {
@@ -95,67 +86,198 @@ impl Converter for ImagePair {
                     output.write_all(&jpeg)?;
                     return Ok(());
                 }
-                let mut rows = JpegRows::new(output, quality);
                 let mut bytes = &pdf[..];
                 let mut again = Input::Stream(&mut bytes);
-                read_rows(self.read, &mut again, &mut rows, self.name, context)
+                let (read, name) = (self.read, self.name);
+                write_rows(self.write, output, context, &mut |sink, context| {
+                    read_rows(read, &mut again, sink, name, context)
+                })
             }
-            ImageFormat::Jpeg => {
-                let mut rows = JpegRows::new(output, quality);
-                read_rows(self.read, &mut input, &mut rows, self.name, context)
-            }
-            ImageFormat::Webp => {
-                let mut rows = WebpRows::new(output).with_effort(effort);
-                read_rows(self.read, &mut input, &mut rows, self.name, context)
-            }
-            ImageFormat::Qoi => {
-                let mut rows = QoiRows::new(output);
-                read_rows(self.read, &mut input, &mut rows, self.name, context)
-            }
-            ImageFormat::Netpbm(kind) => {
-                let mut rows = NetpbmRows::new(output, kind);
-                read_rows(self.read, &mut input, &mut rows, self.name, context)
-            }
-            ImageFormat::Tga => {
-                let mut rows = TgaRows::new(output);
-                read_rows(self.read, &mut input, &mut rows, self.name, context)
-            }
-            ImageFormat::Ico => {
-                let mut rows = IcoRows::new(output).with_effort(effort);
-                read_rows(self.read, &mut input, &mut rows, self.name, context)
-            }
-            ImageFormat::Tiff => {
-                let mut rows = TiffRows::new(output).with_effort(effort);
-                read_rows(self.read, &mut input, &mut rows, self.name, context)
-            }
-            ImageFormat::Pdf => {
+            // A JPEG goes onto a PDF page as it is.
+            (ImageFormat::Jpeg, ImageFormat::Pdf) => {
+                let effort = context.options.effort.unwrap_or_default();
                 let mut document = PdfDocument::new(output)?.with_effort(effort);
-                if self.read == ImageFormat::Jpeg {
-                    let mut jpeg = Vec::new();
-                    input.read_to_end(&mut jpeg)?;
-                    document
-                        .jpeg_page(&jpeg)
-                        .map_err(|failure| ConvertError::Malformed {
-                            location: Location::default(),
-                            message: failure.0,
-                        })?;
-                } else {
-                    let mut page = document.image_page();
-                    read_rows(self.read, &mut input, &mut page, self.name, context)?;
-                }
+                let mut jpeg = Vec::new();
+                input.read_to_end(&mut jpeg)?;
+                document
+                    .jpeg_page(&jpeg)
+                    .map_err(|failure| ConvertError::Malformed {
+                        location: Location::default(),
+                        message: failure.0,
+                    })?;
                 document.finish()?;
                 Ok(())
             }
-            ImageFormat::Heic => {
-                let quality = context
-                    .options
-                    .quality
-                    .unwrap_or(crate::io::heif::write::DEFAULT_QUALITY);
-                let mut rows = crate::io::heif::write::HeicRows::new(output, quality)
-                    .with_effort(context.options.effort.unwrap_or_default());
-                read_rows(self.read, &mut input, &mut rows, self.name, context)
+            _ => {
+                let (read, name) = (self.read, self.name);
+                write_rows(self.write, output, context, &mut |sink, context| {
+                    read_rows(read, &mut input, sink, name, context)
+                })
             }
         }
+    }
+}
+
+/// What fills a writer's sink with an image: a reader, or pixels in hand.
+type Feed<'a> = dyn FnMut(&mut dyn RowSink, &mut Context<'_>) -> Result<(), ConvertError> + 'a;
+
+/// Makes the writer of `write` over `output`, with the options'
+/// quality and effort, and has `feed` fill it.
+fn write_rows(
+    write: ImageFormat,
+    output: &mut dyn Write,
+    context: &mut Context<'_>,
+    feed: &mut Feed<'_>,
+) -> Result<(), ConvertError> {
+    let quality = context.options.quality.unwrap_or(DEFAULT_QUALITY);
+    let effort = context.options.effort.unwrap_or_default();
+    match write {
+        ImageFormat::Png => {
+            let mut rows = PngRows::new(output).with_effort(effort);
+            feed(&mut rows, context)
+        }
+        ImageFormat::Bmp => {
+            let mut rows = BmpRows::new(output);
+            feed(&mut rows, context)
+        }
+        ImageFormat::Jpeg => {
+            let mut rows = JpegRows::new(output, quality);
+            feed(&mut rows, context)
+        }
+        ImageFormat::Webp => {
+            let mut rows = WebpRows::new(output).with_effort(effort);
+            feed(&mut rows, context)
+        }
+        ImageFormat::Qoi => {
+            let mut rows = QoiRows::new(output);
+            feed(&mut rows, context)
+        }
+        ImageFormat::Netpbm(kind) => {
+            let mut rows = NetpbmRows::new(output, kind);
+            feed(&mut rows, context)
+        }
+        ImageFormat::Tga => {
+            let mut rows = TgaRows::new(output);
+            feed(&mut rows, context)
+        }
+        ImageFormat::Ico => {
+            let mut rows = IcoRows::new(output).with_effort(effort);
+            feed(&mut rows, context)
+        }
+        ImageFormat::Tiff => {
+            let mut rows = TiffRows::new(output).with_effort(effort);
+            feed(&mut rows, context)
+        }
+        ImageFormat::Pdf => {
+            let mut document = PdfDocument::new(output)?.with_effort(effort);
+            let mut page = document.image_page();
+            feed(&mut page, context)?;
+            document.finish()?;
+            Ok(())
+        }
+        ImageFormat::Heic => {
+            let quality = context
+                .options
+                .quality
+                .unwrap_or(crate::io::heif::write::DEFAULT_QUALITY);
+            let mut rows =
+                crate::io::heif::write::HeicRows::new(output, quality).with_effort(effort);
+            feed(&mut rows, context)
+        }
+    }
+}
+
+/// The writer for an image format, by id, with what it loses, when
+/// there is one.
+pub fn writer_for(format_id: &str) -> Option<(ImageFormat, &'static Fidelity)> {
+    CODECS
+        .iter()
+        .filter(|codec| codec.format.id == format_id)
+        .find_map(|codec| Some((codec.kind, codec.write.as_ref()?)))
+}
+
+/// Writes pixels in hand as an image in the format `write`: `height`
+/// rows of `width` pixels of `color`, eight bits a channel, top row
+/// first, nothing between rows, alpha not premultiplied (what a
+/// browser's `ImageData` holds, for `Rgba`). No container is parsed and
+/// no copy of the image is made: each row goes to the writer from where
+/// it lies. Pixels whose alpha is 255 throughout are written without an
+/// alpha channel (the same picture, in three quarters of the samples).
+pub fn encode_pixels(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    color: ColorType,
+    write: ImageFormat,
+    output: &mut dyn Write,
+    context: &mut Context<'_>,
+) -> Result<(), ConvertError> {
+    let channels = color.channels();
+    let wrong = |message: &str| ConvertError::Malformed {
+        location: Location::default(),
+        message: message.to_string(),
+    };
+    if width == 0 || height == 0 {
+        return Err(wrong("the image has no pixels"));
+    }
+    if !Image::dimensions_fit(width, height, channels) {
+        return Err(wrong("the image is too large"));
+    }
+    let stride = width as usize * channels;
+    if stride.checked_mul(height as usize) != Some(pixels.len()) {
+        return Err(wrong(
+            "the pixels are not width times height times the channels long",
+        ));
+    }
+    let opaque = match color {
+        ColorType::Rgba => is_opaque::<4>(pixels),
+        ColorType::GrayAlpha => is_opaque::<2>(pixels),
+        ColorType::Gray | ColorType::Rgb => false,
+    };
+    write_rows(write, output, context, &mut |sink, _| {
+        if !opaque {
+            sink.start(width, height, color)?;
+            for row in pixels.chunks_exact(stride) {
+                sink.row(row)?;
+            }
+            return Ok(());
+        }
+        let plain = if color == ColorType::Rgba {
+            ColorType::Rgb
+        } else {
+            ColorType::Gray
+        };
+        sink.start(width, height, plain)?;
+        let mut without = vec![0u8; width as usize * plain.channels()];
+        for row in pixels.chunks_exact(stride) {
+            if color == ColorType::Rgba {
+                drop_alpha::<4, 3>(row, &mut without);
+            } else {
+                drop_alpha::<2, 1>(row, &mut without);
+            }
+            sink.row(&without)?;
+        }
+        Ok(())
+    })
+}
+
+/// Whether every pixel's alpha (the last of its `N` channels) is 255.
+/// The alphas of a piece are folded together and tested once, so the
+/// fold is vector code and a picture with transparency is told at its
+/// first such piece.
+fn is_opaque<const N: usize>(pixels: &[u8]) -> bool {
+    pixels.chunks(N * 4096).all(|piece| {
+        let folded = piece
+            .chunks_exact(N)
+            .fold(255u8, |all, pixel| all & pixel[N - 1]);
+        folded == 255
+    })
+}
+
+/// A row of `FROM`-channel pixels without their last channel.
+fn drop_alpha<const FROM: usize, const TO: usize>(row: &[u8], without: &mut [u8]) {
+    for (target, pixel) in without.chunks_exact_mut(TO).zip(row.chunks_exact(FROM)) {
+        target.copy_from_slice(&pixel[..TO]);
     }
 }
 
@@ -251,7 +373,16 @@ fn read_unguarded(
             report_jpeg_notes(notes, context);
         }
         ImageFormat::Webp => {
-            let notes = read_webp_rows(input, sink).map_err(rows_error)?;
+            // A file in memory is decoded where it lies.
+            let held = match input {
+                Input::Rewindable(file) => file.in_memory(),
+                Input::Stream(_) => None,
+            };
+            let read = match held {
+                Some(bytes) => read_webp_bytes_rows(bytes, sink),
+                None => read_webp_rows(input, sink),
+            };
+            let notes = read.map_err(rows_error)?;
             report_webp_notes(notes, context);
         }
         ImageFormat::Qoi => read_qoi_rows(input, sink).map_err(rows_error)?,
@@ -767,5 +898,139 @@ mod tests {
             .filter(|codec| codec.read.is_some() && codec.write.is_some())
             .count();
         assert_eq!(pairs().len(), readers * writers - both);
+    }
+
+    /// A test image: a gradient with noise, `channels` bytes a pixel,
+    /// the alpha (when there is one) as `alpha` says.
+    fn pixels(
+        width: usize,
+        height: usize,
+        channels: usize,
+        alpha: impl Fn(usize) -> u8,
+    ) -> Vec<u8> {
+        let mut state = 5u32;
+        let mut out = Vec::with_capacity(width * height * channels);
+        for index in 0..width * height {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let noise = (state >> 29) as u8;
+            for channel in 0..channels {
+                let last = channel + 1 == channels;
+                if last && channels % 2 == 0 {
+                    out.push(alpha(index));
+                } else {
+                    out.push(((index / 3 + channel * 40) as u8).wrapping_add(noise));
+                }
+            }
+        }
+        out
+    }
+
+    fn encoded(
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        color: ColorType,
+        to: &str,
+        effort: crate::format::Effort,
+    ) -> Result<Vec<u8>, ConvertError> {
+        let options = crate::converter::ConvertOptions {
+            effort: Some(effort),
+            ..Default::default()
+        };
+        let mut events = crate::event::NullSink;
+        let mut context = Context::new(&mut events, &options);
+        let (writer, _) = writer_for(to).unwrap();
+        let mut out = Vec::new();
+        encode_pixels(pixels, width, height, color, writer, &mut out, &mut context)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn pixels_in_hand_are_written_as_they_are() {
+        use crate::format::Effort;
+        // RGB, and RGBA with real transparency, come back pixel for pixel
+        // at every effort (fast is the quick deflate level).
+        for effort in [Effort::Fast, Effort::Balanced, Effort::Max] {
+            let rgb = pixels(123, 77, 3, |_| 255);
+            let png = encoded(&rgb, 123, 77, ColorType::Rgb, "png", effort).unwrap();
+            let (image, _) = crate::io::png::read_png(&png).unwrap();
+            assert_eq!(
+                (image.width, image.height, image.color),
+                (123, 77, ColorType::Rgb)
+            );
+            assert_eq!(image.pixels, rgb);
+            let rgba = pixels(123, 77, 4, |index| (index % 251) as u8);
+            let png = encoded(&rgba, 123, 77, ColorType::Rgba, "png", effort).unwrap();
+            let (image, _) = crate::io::png::read_png(&png).unwrap();
+            assert_eq!(image.color, ColorType::Rgba);
+            assert_eq!(image.pixels, rgba);
+        }
+    }
+
+    #[test]
+    fn opaque_pixels_are_written_without_alpha() {
+        use crate::format::Effort;
+        let rgba = pixels(200, 50, 4, |_| 255);
+        let rgb: Vec<u8> = rgba
+            .chunks_exact(4)
+            .flat_map(|pixel| pixel[..3].to_vec())
+            .collect();
+        // The same bytes as the RGB pixels give, in every format.
+        for to in ["png", "jpeg", "webp", "bmp", "pam"] {
+            let from_rgba = encoded(&rgba, 200, 50, ColorType::Rgba, to, Effort::Balanced).unwrap();
+            let from_rgb = encoded(&rgb, 200, 50, ColorType::Rgb, to, Effort::Balanced).unwrap();
+            assert_eq!(from_rgba, from_rgb, "{to}");
+        }
+        // One pixel that is not opaque keeps the channel, wherever it is.
+        let mut last = rgba.clone();
+        *last.last_mut().unwrap() = 254;
+        let png = encoded(&last, 200, 50, ColorType::Rgba, "png", Effort::Balanced).unwrap();
+        let (image, _) = crate::io::png::read_png(&png).unwrap();
+        assert_eq!(image.color, ColorType::Rgba);
+        assert_eq!(image.pixels, last);
+        // Gray with alpha likewise.
+        let gray = pixels(64, 64, 2, |_| 255);
+        let png = encoded(&gray, 64, 64, ColorType::GrayAlpha, "png", Effort::Balanced).unwrap();
+        let (image, _) = crate::io::png::read_png(&png).unwrap();
+        assert_eq!(image.color, ColorType::Gray);
+    }
+
+    #[test]
+    fn pixels_of_the_wrong_length_are_refused() {
+        use crate::format::Effort;
+        let rgba = pixels(10, 10, 4, |_| 255);
+        for (width, height) in [(10, 9), (11, 10), (0, 10), (10, 0), (u32::MAX, u32::MAX)] {
+            let result = encoded(
+                &rgba,
+                width,
+                height,
+                ColorType::Rgba,
+                "png",
+                Effort::Balanced,
+            );
+            assert!(result.is_err(), "{width} by {height}");
+        }
+        assert!(writer_for("cur").is_none());
+        assert!(writer_for("csv").is_none());
+    }
+
+    #[test]
+    fn the_quick_level_of_a_picture_reads_back_and_is_no_larger_than_raw() {
+        use crate::format::Effort;
+        // Flat color, a ramp, and noise: what the quick deflate level
+        // meets in runs, in repeats, and in rows it steps over.
+        let flat = vec![200u8; 300 * 200 * 3];
+        let ramp: Vec<u8> = (0..300 * 200 * 3)
+            .map(|index| (index / 900) as u8)
+            .collect();
+        let noise = pixels(300, 200, 3, |_| 255);
+        for image in [&flat, &ramp, &noise] {
+            let fast = encoded(image, 300, 200, ColorType::Rgb, "png", Effort::Fast).unwrap();
+            let (back, _) = crate::io::png::read_png(&fast).unwrap();
+            assert_eq!(&back.pixels, image);
+            assert!(fast.len() < image.len() + 1024);
+        }
+        let fast = encoded(&flat, 300, 200, ColorType::Rgb, "png", Effort::Fast).unwrap();
+        assert!(fast.len() < 2048, "{} bytes", fast.len());
     }
 }

@@ -6,8 +6,21 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- `sublime.encodeRGBA(width, height, pixels, to, options)` in the WebAssembly module (and `encodeRGB`; the export is `encode_pixels`): pixels a page already holds, written as an image with no file format in between. Straight from a canvas:
+
+  ```js
+  const img = ctx.getImageData(0, 0, w, h);
+  const out = sublime.encodeRGBA(img.width, img.height, img.data, "png", { effort: "fast" });
+  ```
+
+  The pixel format is `ImageData`'s: RGBA, eight bits a channel, alpha not premultiplied, rows from the top down, no padding, `width * height * 4` bytes. `pixels` may be a `Uint8ClampedArray` (what `ImageData.data` is), a `Uint8Array`, any other typed array or `DataView`, or an `ArrayBuffer`; none is copied in JavaScript. One copy is made, into the module's memory (3 ms for 48 MB), and each row goes to the image writer from there: no container is built or parsed and the image is not copied again. The result is `convert`'s. `to` is any image format that is written (PNG, JPEG, lossless WebP, HEIC, TIFF, BMP, QOI, PDF, ...). Pixels that are opaque throughout are written without an alpha channel, which is most of the gain for PNG: a 4000 by 3000 canvas into PNG takes 488 ms where the same pixels as an RGBA PAM file through `convert` took 754, and 274 with `effort: "fast"` (Firefox's canvas: about 330, and 17% more bytes than the fast PNG); into JPEG 120 ms where the PAM took 131, which is the encoder's own time (canvas: 49).
+- `copy: false` among the options of `convert` and `encodeRGBA` returns `result.bytes` as a view of the module's memory in place of a copy (6 ms for 48 MB; nothing measurable for a JPEG): valid until the next call on that instance, for a result used at once (`new Blob([result.bytes])`). The default is still a copy the caller owns and can transfer. `convert` and `addFont` take any typed array, `DataView`, or `ArrayBuffer`, as `encodeRGBA` does.
+
 ### Changed
 
+- The WebAssembly module reads its input where the page wrote it. It handed every converter a stream, so a reader that wants its file whole (WebP, HEIC) or goes over it twice (JSON to CSV, the delimiter of a CSV, a bottom-up BMP, Pages to XLSX) first took a copy of the whole input; it now hands them the file in memory, as the command line hands them a file, and those readers borrow it. The bytes written are the same (7,346 conversions of 495 fixtures compared against 1.1.4's module).
 - `--effort fast` is a faster PNG, not the balanced one under another name. Until now fast wrote exactly what balanced writes for every deflate format; for PNG (and the PNG images in an ICO, and image pages in a PDF) it now deflates the same filtered rows with a quick level of its own: greedy matching against the one earlier position that shares a hash of four bytes, a step between searches that grows where nothing repeats (a photograph's rows), short matches taken only when their literals would cost more, and the same blocks and Huffman codes as the other levels. On a 4000 by 3000 photograph, one core: the PNG in 152 ms against 521 in the fast WebAssembly module and 1.6% more bytes; JPEG to PNG 314 ms against 614. Against zlib-ng (Python's `zlib`) on the same filtered rows, as bytes of the raw rows and time on one core: a photograph 60.5% in 132 ms (level 1: 59.5% in 309, level 6: 57.5% in 662), a screenshot 3.63% in 4.5 ms (3.60% in 5.9, 3.44% in 16.8), a graphic 0.67% in 3.9 ms (0.66% in 4.1, 0.59% in 14.9). The pixels are the same (every image fixture's fast PNG decodes, by our reader and by Pillow, to what its balanced PNG decodes to), and balanced and max write the bytes they wrote. TIFF and the ZIP-based documents still write at fast what they write at balanced.
 
 ## [1.1.4] - 2026-12-10
