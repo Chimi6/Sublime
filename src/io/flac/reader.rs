@@ -4,10 +4,9 @@
 //! stream's signature at the end.
 
 use super::decode::{Decoder, FrameError, MAX_HEADER_BYTES};
-use super::md5::Md5;
 use super::meta::{self, StreamInfo};
+use super::sign::Signer;
 use crate::audio::metadata::MAX_BYTES;
-use crate::audio::pcm::{self, Endian, Packing};
 use crate::audio::{AudioError, AudioSink, Block, Layout, Metadata, Notes, SampleFormat};
 use crate::audio::{Source, Spec};
 
@@ -174,15 +173,8 @@ pub fn read_flac(source: &mut Source<'_>, sink: &mut dyn AudioSink) -> Result<No
     let mut decoder = Decoder::new(&info);
     let mut window = Window::new();
     let mut samples: Vec<i32> = Vec::new();
-    let mut packed: Vec<u8> = Vec::new();
-    let mut md5 = Md5::default();
-    let packing = Packing {
-        bytes: usize::from(info.bits).div_ceil(8),
-        endian: Endian::Little,
-        offset_binary: false,
-        padding: 0,
-    };
-    let signed = info.md5 != [0u8; 16];
+    // A stream with no signature (all zero) has nothing to check.
+    let mut signer = (info.md5 != [0u8; 16]).then(|| Signer::new(info.bits));
     let mut left = spec.frames;
     let mut frame_index = 0u64;
     loop {
@@ -211,7 +203,7 @@ pub fn read_flac(source: &mut Source<'_>, sink: &mut dyn AudioSink) -> Result<No
                     let stray = held.len() < MAX_HEADER_BYTES || held[0] != 0xFF;
                     if stray && left.is_none() {
                         notes.warn("stray bytes after the last frame are dropped");
-                        return finish(sink, md5, signed, &info, notes);
+                        return finish(sink, signer, &info, notes);
                     }
                     return Err(AudioError::malformed("the file ends inside a FLAC frame"));
                 }
@@ -222,7 +214,7 @@ pub fn read_flac(source: &mut Source<'_>, sink: &mut dyn AudioSink) -> Result<No
                     let no_sync = window.held()[0] != 0xFF;
                     if no_sync && left.is_none() && frame_index > 0 {
                         notes.warn("stray bytes after the last frame are dropped");
-                        return finish(sink, md5, signed, &info, notes);
+                        return finish(sink, signer, &info, notes);
                     }
                     return Err(AudioError::malformed(format!(
                         "{message} (frame {frame_index})"
@@ -242,27 +234,25 @@ pub fn read_flac(source: &mut Source<'_>, sink: &mut dyn AudioSink) -> Result<No
                 *left -= frames;
             }
         }
-        if signed {
-            packed.clear();
-            pcm::pack(&samples, packing, &mut packed);
-            md5.update(&packed);
+        if let Some(signer) = &mut signer {
+            signer.update(&samples);
         }
         sink.block(Block::Int(&samples))?;
     }
     if left.is_some_and(|left| left > 0) {
         return Err(AudioError::malformed("the file ends before its audio does"));
     }
-    finish(sink, md5, signed, &info, notes)
+    finish(sink, signer, &info, notes)
 }
 
 fn finish(
     sink: &mut dyn AudioSink,
-    md5: Md5,
-    signed: bool,
+    signer: Option<Signer>,
     info: &StreamInfo,
     mut notes: Notes,
 ) -> Result<Notes, AudioError> {
-    if signed && md5.finish() != info.md5 {
+    let signature = signer.and_then(|mut signer| signer.finish());
+    if signature.is_some_and(|signature| signature != info.md5) {
         notes.lose(
             "the decoded audio does not match the FLAC's MD5 signature: the file is damaged or was written wrongly",
         );

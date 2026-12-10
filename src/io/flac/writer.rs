@@ -14,9 +14,8 @@
 use std::io::{self, Write};
 
 use super::encode::{FrameEncoder, Params};
-use super::md5::Md5;
 use super::meta::{self, MAX_BLOCK_BYTES, StreamInfo};
-use crate::audio::pcm::{self, Endian, Packing};
+use super::sign::Signer;
 use crate::audio::{AudioSink, Block, Metadata, Notes, SampleFormat, Spec, cannot_hold};
 use crate::format::Effort;
 
@@ -43,9 +42,7 @@ struct Stream {
     block_samples: usize,
     /// Samples waiting for a full block.
     pending: Vec<i32>,
-    md5: Md5,
-    packed: Vec<u8>,
-    packing: Packing,
+    signer: Signer,
     frames: u64,
     next_number: u64,
     engine: Engine,
@@ -120,9 +117,7 @@ impl Stream {
     }
 
     fn take(&mut self, samples: &[i32], output: &mut dyn Write) -> io::Result<()> {
-        self.packed.clear();
-        pcm::pack(samples, self.packing, &mut self.packed);
-        self.md5.update(&self.packed);
+        self.signer.update(samples);
         self.frames += (samples.len() / usize::from(self.spec.channels)) as u64;
         let mut rest = samples;
         if !self.pending.is_empty() {
@@ -231,14 +226,7 @@ impl AudioSink for FlacWriter<'_> {
             info,
             block_samples,
             pending: Vec::with_capacity(block_samples),
-            md5: Md5::default(),
-            packed: Vec::new(),
-            packing: Packing {
-                bytes: usize::from(bits).div_ceil(8),
-                endian: Endian::Little,
-                offset_binary: false,
-                padding: 0,
-            },
+            signer: Signer::new(bits),
             frames: 0,
             next_number: 0,
             engine,
@@ -270,7 +258,8 @@ impl AudioSink for FlacWriter<'_> {
             #[cfg(not(target_family = "wasm"))]
             Engine::Pool(pool) => pool.finish(self.output, &mut stream.sizes)?,
         }
-        stream.info.md5 = std::mem::take(&mut stream.md5).finish();
+        // Unset (all zero) where the signature could not be taken.
+        stream.info.md5 = stream.signer.finish().unwrap_or_default();
         stream.info.min_frame_size = stream.sizes.smallest;
         stream.info.max_frame_size = stream.sizes.largest;
         if stream.frames <= MAX_TOTAL_SAMPLES {

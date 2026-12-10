@@ -222,17 +222,41 @@ fn precision_for(bits: u32, block_size: usize, order: usize) -> u32 {
 }
 
 /// The sums of the absolute residuals the fixed predictors of orders 0
-/// to 4 leave over `samples[4..]`.
-fn fixed_sums(samples: &[i32]) -> [u64; 5] {
+/// to 4 leave over `samples[4..]`. Samples of at most 27 bits leave
+/// residuals that fit 32, so the arithmetic is 32-bit and in vector
+/// lanes; wider samples take the 64-bit path.
+fn fixed_sums(samples: &[i32], bits: u32) -> [u64; 5] {
     let mut sums = [0u64; 5];
-    for window in samples.windows(5) {
-        let [fourth, third, second, first, current] = [
-            i64::from(window[0]),
-            i64::from(window[1]),
-            i64::from(window[2]),
-            i64::from(window[3]),
-            i64::from(window[4]),
-        ];
+    if samples.len() < 5 {
+        return sums;
+    }
+    let length = samples.len();
+    let current = &samples[4..];
+    let first = &samples[3..length - 1];
+    let second = &samples[2..length - 2];
+    let third = &samples[1..length - 3];
+    let fourth = &samples[..length - 4];
+    let together = current.iter().zip(first).zip(second).zip(third).zip(fourth);
+    if bits <= 27 {
+        for ((((current, first), second), third), fourth) in together {
+            let one = current - first;
+            let before_one = first - second;
+            let two = one - before_one;
+            let before_two = before_one - (second - third);
+            let three = two - before_two;
+            let before_three = before_two - ((second - third) - (third - fourth));
+            let four = three - before_three;
+            sums[0] += u64::from(current.unsigned_abs());
+            sums[1] += u64::from(one.unsigned_abs());
+            sums[2] += u64::from(two.unsigned_abs());
+            sums[3] += u64::from(three.unsigned_abs());
+            sums[4] += u64::from(four.unsigned_abs());
+        }
+        return sums;
+    }
+    for ((((current, first), second), third), fourth) in together {
+        let [current, first, second, third, fourth] =
+            [*current, *first, *second, *third, *fourth].map(i64::from);
         let one = current - first;
         let two = one - (first - second);
         let three = two - (first - 2 * second + third);
@@ -247,8 +271,48 @@ fn fixed_sums(samples: &[i32]) -> [u64; 5] {
 }
 
 /// The residual of a fixed predictor of `order`, into `residual[order..]`.
-/// False when a residual does not fit 32 bits.
-fn fixed_residual(samples: &[i32], order: usize, residual: &mut [i32]) -> bool {
+/// False when a residual does not fit 32 bits (never for samples of at
+/// most 27 bits, which take the 32-bit path).
+fn fixed_residual(samples: &[i32], order: usize, bits: u32, residual: &mut [i32]) -> bool {
+    if bits <= 27 {
+        let length = samples.len();
+        let target = &mut residual[order..length];
+        let back = |steps: usize| &samples[order - steps..length - steps];
+        match order {
+            0 => target.copy_from_slice(samples),
+            1 => {
+                for ((slot, current), first) in target.iter_mut().zip(back(0)).zip(back(1)) {
+                    *slot = current - first;
+                }
+            }
+            2 => {
+                let history = back(0).iter().zip(back(1)).zip(back(2));
+                for (slot, ((current, first), second)) in target.iter_mut().zip(history) {
+                    *slot = current - 2 * first + second;
+                }
+            }
+            3 => {
+                let history = back(0).iter().zip(back(1)).zip(back(2)).zip(back(3));
+                for (slot, (((current, first), second), third)) in target.iter_mut().zip(history) {
+                    *slot = current - 3 * (first - second) - third;
+                }
+            }
+            _ => {
+                let history = back(0)
+                    .iter()
+                    .zip(back(1))
+                    .zip(back(2))
+                    .zip(back(3))
+                    .zip(back(4));
+                for (slot, ((((current, first), second), third), fourth)) in
+                    target.iter_mut().zip(history)
+                {
+                    *slot = current - 4 * (first + third) + 6 * second + fourth;
+                }
+            }
+        }
+        return true;
+    }
     let mut fits = true;
     for index in order..samples.len() {
         let at = |back: usize| i64::from(samples[index - back]);
@@ -396,14 +460,14 @@ impl FrameEncoder {
         // The fixed predictor whose residual is smallest: tried last, so
         // that where a linear predictor is clearly better (most music)
         // it costs one pass and no search.
-        let sums = fixed_sums(&self.planes[plane].samples);
+        let sums = fixed_sums(&self.planes[plane].samples, bits);
         let mut order = 0;
         for candidate in 1..5 {
             if sums[candidate] < sums[order] {
                 order = candidate;
             }
         }
-        if fixed_residual(&self.planes[plane].samples, order, &mut self.residual) {
+        if fixed_residual(&self.planes[plane].samples, order, bits, &mut self.residual) {
             let header = head + order as u64 * u64::from(bits);
             self.consider(plane, Kind::Fixed(order), order, header);
         }
@@ -597,9 +661,8 @@ impl FrameEncoder {
         let block_size = interleaved.len() / channels;
         for (channel, plane) in self.planes[..channels].iter_mut().enumerate() {
             plane.samples.clear();
-            plane
-                .samples
-                .extend(interleaved.iter().skip(channel).step_by(channels));
+            let frames = interleaved.chunks_exact(channels);
+            plane.samples.extend(frames.map(|frame| frame[channel]));
         }
         let stereo = self.planes.len() == channels + 2;
         let mut assignment = (channels - 1) as u32;
@@ -608,11 +671,18 @@ impl FrameEncoder {
             let (mid, side) = derived.split_at_mut(1);
             mid[0].samples.clear();
             side[0].samples.clear();
-            for (left, right) in pair[0].samples.iter().zip(&pair[1].samples) {
-                let sum = i64::from(*left) + i64::from(*right);
-                mid[0].samples.push((sum >> 1) as i32);
-                side[0].samples.push(left - right);
+            let pairs = || pair[0].samples.iter().zip(&pair[1].samples);
+            if self.bits <= 30 {
+                let means = pairs().map(|(left, right)| (left + right) >> 1);
+                mid[0].samples.extend(means);
+            } else {
+                let means = pairs()
+                    .map(|(left, right)| ((i64::from(*left) + i64::from(*right)) >> 1) as i32);
+                mid[0].samples.extend(means);
             }
+            side[0]
+                .samples
+                .extend(pairs().map(|(left, right)| left - right));
             let picked = if self.params.full_stereo {
                 None
             } else {
@@ -689,9 +759,23 @@ impl FrameEncoder {
         for (plane, cost) in cost.iter_mut().enumerate() {
             let samples = &self.planes[plane].samples;
             let mut sum = 0u64;
-            for window in samples.windows(3) {
-                let value = i64::from(window[2]) - 2 * i64::from(window[1]) + i64::from(window[0]);
-                sum += value.unsigned_abs();
+            if samples.len() >= 3 && self.bits <= 28 {
+                // 32-bit arithmetic is exact, and goes in vector lanes.
+                let length = samples.len();
+                let history = samples[2..]
+                    .iter()
+                    .zip(&samples[1..length - 1])
+                    .zip(&samples[..length - 2]);
+                for ((current, first), second) in history {
+                    let value = current - 2 * first + second;
+                    sum += u64::from(value.unsigned_abs());
+                }
+            } else {
+                for window in samples.windows(3) {
+                    let value =
+                        i64::from(window[2]) - 2 * i64::from(window[1]) + i64::from(window[0]);
+                    sum += value.unsigned_abs();
+                }
             }
             *cost = sum;
         }
