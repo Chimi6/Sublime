@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- The WebAssembly module and the benchmarks build from a checkout that sits inside another one (a git worktree under the main checkout): `wasm/Cargo.toml` and `bench/Cargo.toml` each name themselves a workspace root, where cargo used to climb to the outer checkout's manifest and refuse ("current package believes it's in a workspace when it's not"). The built module is byte for byte the same.
+
 ## [1.1.3] - 2026-12-09
 
 ### Changed
