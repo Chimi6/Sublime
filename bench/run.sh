@@ -301,7 +301,7 @@ cpus="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
 brand="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || awk -F: '/model name/{print $2; exit}' /proc/cpuinfo 2>/dev/null | sed 's/^ *//')"
 echo
 if [ "$pair" != binary ]; then
-  echo "pinning: $(pin_note) (bench_pin=${bench_pin:-core}); runs a command: ${bench_runs:-3, or 9 when it takes under 0.1 s}"
+  echo "pinning: $(pin_note) (bench_pin=${bench_pin:-core}); runs a command: ${bench_runs_note:-${bench_runs:-3, or 9 when it takes under 0.1 s}}"
 fi
 echo "commit: $(git rev-parse --short HEAD)"
 echo "machine: $(uname -srm), ${cpus} cpus${brand:+, ${brand}}"

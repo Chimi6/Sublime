@@ -32,9 +32,11 @@ pub struct Params {
     pub orders_tried: usize,
     /// The finest Rice partitioning tried.
     pub max_partition_order: u32,
-    /// Whether every stereo pairing is coded and compared; otherwise
-    /// the pairing is picked from a cheap estimate and only its two
-    /// channels are coded.
+    /// Whether every stereo pairing is coded and compared (the two
+    /// channels a cheap estimate does not expect in the pairing with one
+    /// fit each, and again thoroughly if they turn out to be in it);
+    /// otherwise the pairing is the estimate's and only its two channels
+    /// are coded.
     pub full_stereo: bool,
 }
 
@@ -114,7 +116,7 @@ impl Params {
                     windows,
                     differences: Vec::new(),
                     orders_tried: 2,
-                    max_partition_order: 8,
+                    max_partition_order: 6,
                     full_stereo: true,
                 }
             }
@@ -157,6 +159,8 @@ impl Choice {
 /// One channel's samples as the encoder works on them, and its choice.
 struct Plane {
     samples: Vec<i32>,
+    /// The wasted bits `samples` have been shifted down by.
+    shifted: u32,
     choice: Choice,
 }
 
@@ -336,6 +340,7 @@ impl FrameEncoder {
         let planes = (0..channels + if stereo { 2 } else { 0 })
             .map(|_| Plane {
                 samples: Vec::new(),
+                shifted: 0,
                 choice: Choice::new(),
             })
             .collect();
@@ -422,9 +427,24 @@ impl FrameEncoder {
 
     /// Finds the cheapest coding of plane `plane`, whose samples are
     /// `bits` wide.
-    fn choose(&mut self, plane: usize, bits: u32) {
+    ///
+    /// `thorough` tries everything the effort allows; otherwise one fit
+    /// of the linear predictor is tried, which is enough to tell
+    /// whether the plane belongs in the frame's stereo pairing. A plane
+    /// may be chosen for again, thoroughly.
+    fn choose(&mut self, plane: usize, bits: u32, thorough: bool) {
         let block_size = self.planes[plane].samples.len();
-        let Plane { samples, choice } = &mut self.planes[plane];
+        let Plane {
+            samples,
+            shifted,
+            choice,
+        } = &mut self.planes[plane];
+        if *shifted > 0 {
+            for sample in samples.iter_mut() {
+                *sample <<= *shifted;
+            }
+            *shifted = 0;
+        }
         let first = samples[0];
         let mut union = 0i32;
         let mut varies = false;
@@ -446,6 +466,7 @@ impl FrameEncoder {
             }
             bits -= wasted;
             choice.wasted = wasted;
+            *shifted = wasted;
         }
         let head = 8 + u64::from(wasted);
         choice.kind = Kind::Verbatim;
@@ -456,7 +477,7 @@ impl FrameEncoder {
             return;
         }
         self.screen = u64::MAX;
-        self.choose_linear(plane, bits, head);
+        self.choose_linear(plane, bits, head, thorough);
         // The fixed predictor whose residual is smallest: tried last, so
         // that where a linear predictor is clearly better (most music)
         // it costs one pass and no search.
@@ -476,7 +497,7 @@ impl FrameEncoder {
     /// Tries linear predictors for plane `plane`: under each window the
     /// order expected to be cheapest, then the orders around the best of
     /// those.
-    fn choose_linear(&mut self, plane: usize, bits: u32, head: u64) {
+    fn choose_linear(&mut self, plane: usize, bits: u32, head: u64, thorough: bool) {
         let block_size = self.planes[plane].samples.len();
         let max_order = self.params.max_order.min(block_size - 1).min(MAX_ORDER);
         if max_order == 0 || block_size < 32 {
@@ -484,7 +505,12 @@ impl FrameEncoder {
         }
         let weights = self.weights_for(block_size);
         self.lags.clear();
-        for window in 0..self.params.windows.len() {
+        let fits = if thorough {
+            self.params.windows.len()
+        } else {
+            self.params.windows.len().min(1)
+        };
+        for window in 0..fits {
             // Only the part of the block the window covers is weighted
             // and summed: a window over a third costs a third.
             let (start, end) = self.params.windows[window].span(block_size);
@@ -501,7 +527,12 @@ impl FrameEncoder {
             lpc::autocorrelate(&self.windowed, end - start, max_order, &mut lags);
             self.lags.push(lags);
         }
-        for index in 0..self.params.differences.len() {
+        let differences = if thorough {
+            self.params.differences.len()
+        } else {
+            0
+        };
+        for index in 0..differences {
             let (whole, part) = self.params.differences[index];
             let mut lags = self.lags[whole];
             for (lag, less) in lags.iter_mut().zip(&self.lags[part]) {
@@ -601,7 +632,9 @@ impl FrameEncoder {
 
     /// Writes plane `plane`'s chosen subframe.
     fn write_subframe(&mut self, plane: usize, bits: u32) {
-        let Plane { samples, choice } = &self.planes[plane];
+        let Plane {
+            samples, choice, ..
+        } = &self.planes[plane];
         let writer = &mut self.writer;
         let bits = bits - choice.wasted;
         let (code, order) = match &choice.kind {
@@ -659,6 +692,9 @@ impl FrameEncoder {
     pub fn encode(&mut self, interleaved: &[i32], number: u64, output: &mut Vec<u8>) {
         let channels = self.channels;
         let block_size = interleaved.len() / channels;
+        for plane in &mut self.planes {
+            plane.shifted = 0;
+        }
         for (channel, plane) in self.planes[..channels].iter_mut().enumerate() {
             plane.samples.clear();
             let frames = interleaved.chunks_exact(channels);
@@ -683,46 +719,46 @@ impl FrameEncoder {
             side[0]
                 .samples
                 .extend(pairs().map(|(left, right)| left - right));
-            let picked = if self.params.full_stereo {
-                None
-            } else {
-                Some(self.estimate_assignment())
+            // The pairing a cheap estimate expects: with every pairing
+            // to be compared, its two channels are chosen for thoroughly
+            // and the other two with one fit, enough to rank the
+            // pairings; a channel that then makes the cheapest pairing
+            // without having been chosen for thoroughly is, before the
+            // pairings are compared again.
+            let estimated = self.estimate_assignment();
+            let in_pairing = |pairing: u32, plane: usize| match pairing {
+                8 => plane == 0 || plane == 3,
+                9 => plane == 3 || plane == 1,
+                10 => plane == 2 || plane == 3,
+                _ => plane < 2,
             };
-            let wanted = |plane: usize| match picked {
-                None => true,
-                Some(8) => plane == 0 || plane == 3,
-                Some(9) => plane == 3 || plane == 1,
-                Some(10) => plane == 2 || plane == 3,
-                Some(_) => plane < 2,
-            };
-            for plane in 0..4 {
-                if wanted(plane) {
+            let mut thorough = [false; 4];
+            for (plane, done) in thorough.iter_mut().enumerate() {
+                let expected = in_pairing(estimated, plane);
+                if expected || self.params.full_stereo {
                     let extra = u32::from(plane == 3);
-                    self.choose(plane, self.bits + extra);
+                    self.choose(plane, self.bits + extra, expected);
+                    *done = expected;
                 }
             }
-            assignment = match picked {
-                Some(picked) => picked,
-                None => {
-                    let cost = |plane: usize| self.planes[plane].choice.bits;
-                    let pairings = [
-                        (cost(0) + cost(1), 1),
-                        (cost(0) + cost(3), 8),
-                        (cost(3) + cost(1), 9),
-                        (cost(2) + cost(3), 10),
-                    ];
-                    let mut best = pairings[0];
-                    for pairing in &pairings[1..] {
-                        if pairing.0 < best.0 {
-                            best = *pairing;
-                        }
+            assignment = estimated;
+            if self.params.full_stereo {
+                assignment = self.cheapest_pairing();
+                let mut again = false;
+                for (plane, done) in thorough.iter().enumerate() {
+                    if in_pairing(assignment, plane) && !done {
+                        let extra = u32::from(plane == 3);
+                        self.choose(plane, self.bits + extra, true);
+                        again = true;
                     }
-                    best.1
                 }
-            };
+                if again {
+                    assignment = self.cheapest_pairing();
+                }
+            }
         } else {
             for plane in 0..channels {
-                self.choose(plane, self.bits);
+                self.choose(plane, self.bits, true);
             }
         }
         self.writer.clear();
@@ -750,6 +786,24 @@ impl FrameEncoder {
         let checksum = crc16(&self.writer.bytes);
         self.writer.bytes.extend_from_slice(&checksum.to_be_bytes());
         output.extend_from_slice(&self.writer.bytes);
+    }
+
+    /// The pairing whose two chosen subframes are fewest bits.
+    fn cheapest_pairing(&self) -> u32 {
+        let cost = |plane: usize| self.planes[plane].choice.bits;
+        let pairings = [
+            (cost(0) + cost(1), 1),
+            (cost(0) + cost(3), 8),
+            (cost(3) + cost(1), 9),
+            (cost(2) + cost(3), 10),
+        ];
+        let mut best = pairings[0];
+        for pairing in &pairings[1..] {
+            if pairing.0 < best.0 {
+                best = *pairing;
+            }
+        }
+        best.1
     }
 
     /// Picks a stereo pairing from the second-order fixed predictor's

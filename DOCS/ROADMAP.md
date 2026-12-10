@@ -236,10 +236,10 @@ below are what ffmpeg covers until our own code replaces it.
 
 | Format | Extensions | Status | Tier | Effort | Directions and notes |
 |---|---|---|---|---|---|
-| WAV | wav | [ ] | S | S | RIFF keystone; PCM, float, extensible. The hub's file form. |
-| AIFF, AIFF-C | aiff, aif, aifc | [ ] | A | S | Apple's WAV. |
+| WAV | wav | [x] | S | S | RIFF keystone; PCM, float, extensible, RF64. The hub's file form. Both ways. |
+| AIFF, AIFF-C | aiff, aif, aifc | [x] | A | S | Apple's WAV. Both ways; compressed AIFF-C is not read. |
 | AU, VOC, CAF | au, voc, caf | [ ] | C | S | Simple containers. |
-| FLAC | flac | [ ] | A | M | Decoder is well documented; encoder (LPC, Rice) is M more. Lossless both ways. |
+| FLAC | flac | [x] | A | M | Our own decoder and encoder, lossless both ways (`DOCS/benchmarks/wav-flac.md`). Ogg FLAC is not read. |
 | MP3 | mp3 | [ ] | A | L | Decoder (layer III) is a classic L project; encoder is XL and patent-free now but still XL: External for encode. |
 | Ogg Vorbis | ogg, oga | [ ] | B | L | Decoder feasible; encoder XL. |
 | Opus | opus | [ ] | C | XL | External. |

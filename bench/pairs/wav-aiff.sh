@@ -10,6 +10,8 @@
 
 table_header="| Target | Ours | sox | ffmpeg | Rust crates | Result |"
 table_sep="|---|---|---|---|---|---|"
+# What the line under the table says of the runs (`alternated`).
+bench_runs_note="five alternated rounds"
 
 # shellcheck source=/dev/null
 source bench/pairs/audio-corpus.bash

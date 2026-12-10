@@ -41,38 +41,56 @@ impl Default for Md5 {
     }
 }
 
+/// One step. The value mixed from the other three words is the last
+/// to be ready (it waits on the step before), so it is added last: the
+/// rest of the sum is done while it is still being made.
 #[inline(always)]
 fn step(mixed: u32, a: u32, b: u32, word: u32, sine: u32, shift: u32) -> u32 {
-    a.wrapping_add(mixed)
-        .wrapping_add(word)
+    a.wrapping_add(word)
         .wrapping_add(sine)
+        .wrapping_add(mixed)
         .rotate_left(shift)
         .wrapping_add(b)
 }
 
+/// Each round is its own loop of sixteen steps with its own mixing
+/// function and word order, so the compiler unrolls it with every
+/// index, constant and rotation known.
 fn compress(state: &mut [u32; 4], block: &[u8; 64]) {
     let mut words = [0u32; 16];
     for (word, bytes) in words.iter_mut().zip(block.chunks_exact(4)) {
         *word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     }
     let [mut a, mut b, mut c, mut d] = *state;
-    for (round, shifts) in SHIFTS.iter().enumerate() {
-        for quarter in 0..4 {
-            for (position, shift) in shifts.iter().enumerate() {
-                let index = round * 16 + quarter * 4 + position;
-                let (mixed, word) = match round {
-                    0 => (d ^ (b & (c ^ d)), index),
-                    1 => (c ^ (d & (b ^ c)), (5 * index + 1) % 16),
-                    2 => (b ^ c ^ d, (3 * index + 5) % 16),
-                    _ => (c ^ (b | !d), (7 * index) % 16),
-                };
-                let next = step(mixed, a, b, words[word], SINES[index], *shift);
-                a = d;
-                d = c;
-                c = b;
-                b = next;
-            }
-        }
+    for index in 0..16 {
+        let mixed = d ^ (b & (c ^ d));
+        let next = step(
+            mixed,
+            a,
+            b,
+            words[index],
+            SINES[index],
+            SHIFTS[0][index % 4],
+        );
+        (a, d, c, b) = (d, c, b, next);
+    }
+    for index in 0..16 {
+        let mixed = c ^ (d & (b ^ c));
+        let word = words[(5 * index + 1) % 16];
+        let next = step(mixed, a, b, word, SINES[16 + index], SHIFTS[1][index % 4]);
+        (a, d, c, b) = (d, c, b, next);
+    }
+    for index in 0..16 {
+        let mixed = b ^ c ^ d;
+        let word = words[(3 * index + 5) % 16];
+        let next = step(mixed, a, b, word, SINES[32 + index], SHIFTS[2][index % 4]);
+        (a, d, c, b) = (d, c, b, next);
+    }
+    for index in 0..16 {
+        let mixed = c ^ (b | !d);
+        let word = words[(7 * index) % 16];
+        let next = step(mixed, a, b, word, SINES[48 + index], SHIFTS[3][index % 4]);
+        (a, d, c, b) = (d, c, b, next);
     }
     state[0] = state[0].wrapping_add(a);
     state[1] = state[1].wrapping_add(b);

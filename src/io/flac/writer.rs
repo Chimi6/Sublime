@@ -321,6 +321,8 @@ mod pool {
     struct Job {
         number: u64,
         samples: Vec<i32>,
+        /// A buffer for the frame, from one written earlier.
+        bytes: Vec<u8>,
     }
 
     struct Done {
@@ -420,7 +422,8 @@ mod pool {
                     let Ok(job) = job else {
                         return;
                     };
-                    let mut bytes = Vec::new();
+                    let mut bytes = job.bytes;
+                    bytes.clear();
                     encoder.encode(&job.samples, job.number, &mut bytes);
                     let done = Done {
                         number: job.number,
@@ -486,6 +489,7 @@ mod pool {
             let job = Job {
                 number,
                 samples: owned,
+                bytes: self.spare_bytes.pop().unwrap_or_default(),
             };
             let Some(jobs) = &self.jobs else {
                 return Err(lost_worker());

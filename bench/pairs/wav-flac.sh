@@ -14,6 +14,8 @@
 
 table_header="| Target | Ours | flac | ffmpeg | Rust crates | Result |"
 table_sep="|---|---|---|---|---|---|"
+# What the line under the table says of the runs (`alternated`).
+bench_runs_note="three alternated rounds (each row names its cores: the fastest one, or the performance cores)"
 
 # shellcheck source=/dev/null
 source bench/pairs/audio-corpus.bash
