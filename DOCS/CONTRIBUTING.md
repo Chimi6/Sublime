@@ -13,11 +13,13 @@
 - One action per line. Prefer a named intermediate variable over a nested call.
 - Descriptive names. No single-letter names outside tiny closures.
 - No `unsafe` (forbidden in `Cargo.toml`). No `unwrap()` or `expect()` outside tests.
-  The one exception is the `wasm/` crate's boundary: `wasm/src/lib.rs`,
-  where the host's pointers become slices and each block carries its
-  safety note, and the export attributes of `wasm/examples/simd_check.rs`.
-- Vector kernels (`src/simd/`, compiled only into the fast WebAssembly
-  module: `wasm32` with `simd128`) are not an exception, and
+  The one exception is the `wasm/` crate: `wasm/src/lib.rs`, the
+  WebAssembly boundary, where the host's pointers become slices, and at
+  its end the threaded module's allocator, each block with its safety
+  note; and the export attributes of `wasm/examples/simd_check.rs`.
+- Vector kernels (`src/simd/`, compiled only into the fast and the
+  threaded WebAssembly modules: `wasm32` with `simd128`) are not an
+  exception, and
   `unsafe_code` stays `forbid`: WebAssembly's vector intrinsics are safe
   functions where the feature is on, and a kernel reads and writes
   through arrays and slices like any other code (sixteen bytes taken as
@@ -29,7 +31,7 @@
     only the valid ones. `src/simd/check.rs` runs each kernel beside its
     loop on pseudo-random input of every length; `cargo test` runs that
     natively (where it can only check itself) and `scripts/check-wasm.sh`
-    runs it inside node on the kernels themselves, and holds the two
+    runs it inside node on the kernels themselves, and holds the three
     modules to the same bytes at every image width (`wasm/agree.mjs`).
     A new kernel goes in both.
   - It is kept only for a measured gain of 5% or more on a whole
@@ -38,9 +40,14 @@
     does not have them on.
 - `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`
   must pass before every commit. A change that touches the library also
-  runs `scripts/check-wasm.sh` (the two modules build, their smoke tests
-  pass, they convert to the same bytes, and they fit `wasm/size-budget`
-  and `wasm/size-budget-fast`).
+  runs `scripts/check-wasm.sh` (the three modules build, their smoke
+  tests pass, they convert to the same bytes, and they fit
+  `wasm/size-budget`, `wasm/size-budget-fast` and
+  `wasm/size-budget-threads`; it needs the targets
+  `wasm32-unknown-unknown` and `wasm32-wasip1-threads`). A reader or
+  writer that starts threads asks `crate::threads` whether it may and how
+  many (`AVAILABLE`, `count!()`), never the standard library directly:
+  the threaded module's count comes from its host.
 
 ## Where format knowledge lives
 

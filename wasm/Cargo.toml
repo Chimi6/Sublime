@@ -14,6 +14,12 @@ crate-type = ["cdylib"]
 [dependencies]
 sublime = { path = ".." }
 
+[features]
+# The threaded module (`sublime-threads.wasm`), built for
+# wasm32-wasip1-threads: the library's writers start threads, which the
+# host (`sublime-threads.js`) runs on a pool of workers.
+threads = ["sublime/wasm-threads"]
+
 # The vector kernels' check (`sublime::simd::check`) as a module of its own,
 # built as the fast module is and run under node by scripts/check-wasm.sh.
 [[example]]

@@ -1,6 +1,10 @@
 # The WebAssembly module's speed
 
-**Latest** (2026-12-10, on 1.1.4 with seven hand-written vector kernels in the fast module's JPEG codec and no branch on a coefficient's sign in the writer: PNG to JPEG 209 ms to 167, PAM to JPEG 100 to 57, JPEG decoded alone 99 to 72, JPEG to PNG 562 to 539; in Firefox PNG to JPEG 150 to 105 where canvas takes 153 to 166; the kernels add 7,681 bytes to the fast module)
+**Latest** (2026-12-10, on 1.1.4: the threaded module on 8 threads converts a 4000 by 3000 photograph in Firefox in under half the time of the browser's own canvas encoders, PNG to JPEG 102 ms against 221 and JPEG to PNG 194 against 451, and writes a HEIC in 4.1 s where the fast module takes 21.3 and the small one 34.9; pixels already on a canvas still reach JPEG faster through the canvas, 49 ms against 102; it is 4,695,739 bytes, 1,832,296 gzipped)
+
+**The fast module since** (2026-12-10, branch `perf/wasm-quick-wins`, the fast module in Firefox 162 against canvas on a 4000 by 3000 image: WebP to JPEG 237 ms against 277; with `effort: "fast"` JPEG to PNG 228 against 500, WebP to PNG 430 against 574, a canvas's pixels to PNG through `encodeRGBA` 318 against 348; JPEG from pixels 136 against 50, not beaten; the modules are 3,130,231 and 5,040,089 bytes)
+
+**The fast module's JPEG codec since** (2026-12-10, branch `perf/wasm-simd`, on 1.1.4 with seven hand-written vector kernels in the fast module's JPEG codec and no branch on a coefficient's sign in the writer: PNG to JPEG 209 ms to 167, PAM to JPEG 100 to 57, JPEG decoded alone 99 to 72, JPEG to PNG 562 to 539; in Firefox PNG to JPEG 150 to 105 where canvas takes 153 to 166; the kernels add 7,681 bytes to the fast module)
 
 **Before that** (2026-12-10, on 1.1.3: the fast module converts a 4000 by 3000 photograph in half to two thirds of the small module's time, a quarter for lossless WebP: PNG to JPEG 270 ms against 543, JPEG to PNG 689 against 1,262, PNG to HEIC 22.7 s against 46.5; it is 4,961,006 bytes, 1,826,862 gzipped, against 3,093,385 and 1,318,919)
 
@@ -17,8 +21,9 @@ suspected: the module is built for size (`opt-level = "z"`), without
 SIMD, and it has no threads.
 
 This is not a pair document: there is no reference tool and no pass
-line. The module's size lines are in `binary.md`; the two budgets are
-`wasm/size-budget` and `wasm/size-budget-fast`.
+line. The module's size lines are in `binary.md`; the three budgets are
+`wasm/size-budget`, `wasm/size-budget-fast` and
+`wasm/size-budget-threads`.
 
 ## Method
 
@@ -68,7 +73,10 @@ and `gzip -9 -c | wc -c`.
 `bench.mjs`, `rounds.sh`, `native.sh`, `table.mjs`); not committed. They
 amount to: build the module with `CARGO_PROFILE_RELEASE_OPT_LEVEL` and
 `CARGO_ENCODED_RUSTFLAGS`, then time `Sublime.load` and `convert` from
-`wasm/sublime.js` in node.
+`wasm/sublime.js` in node. The 1.1.4 block's were in `temp/wasm-threads/`
+(`bench.mjs`, `rounds.sh`, and `page/` with the browser page and the
+server that sends the isolation headers and starts Firefox or Chrome),
+not committed either.
 
 ## Results
 
@@ -247,6 +255,280 @@ The same image into HEIC, `effort: "fast"`, in node, three runs each
 effort's early exits rarely fire: it saves 8 to 11% here and 26 to 28%
 on the photograph.
 
+### 2026-12-10, pixels, fast PNG, and WebP decoding (branch `perf/wasm-quick-wins`)
+
+The fast module of 1.1.4 against this branch's, in node as above (one
+core, `taskset -c 12`, three rounds alternated, three runs each after a
+warm-up; median, fastest in parentheses). The machine was busier than in
+the block above (load average 9 to 11 throughout), so figures are high by
+a tenth or more; the two columns saw the same conditions. Two 4000 by
+3000 images: the Kodak mosaic ("photo"), and LimeKit's synthetic image
+("synthetic": sine gradients, an XOR pattern, noise on every pixel).
+`pam` rows are `convert` of the pixels as a PAM file (what a page did
+before `encodeRGBA`); RGBA is opaque.
+
+| | 1.1.4 photo | branch photo | 1.1.4 synthetic | branch synthetic |
+|---|---|---|---|---|
+| jpeg -> png | 611 (580) | 636 (604) | 519 (494) | 515 (484) |
+| jpeg -> png, `effort: "fast"` | 614 (607) | 314 (309) | 519 (497) | 241 (237) |
+| png -> jpeg | 217 (203) | 250 (219) | 168 (161) | 170 (162) |
+| webp (lossless) -> ppm | 309 (297) | 198 (190) | 292 (273) | 173 (167) |
+| webp (lossless) -> jpeg | 384 (378) | 331 (285) | 384 (369) | 273 (264) |
+| webp (lossless) -> png | 802 (773) | 677 (661) | 770 (733) | 657 (648) |
+| webp (lossless) -> png, fast | 794 (776) | 332 (311) | 769 (728) | 485 (415) |
+| webp (lossy, libwebp q85) -> ppm | 321 (315) | 298 (281) | 375 (355) | 316 (307) |
+| pam (RGB) -> jpeg | 113 (108) | 111 (106) | 112 (109) | 112 (107) |
+| `encodeRGB` -> jpeg | | 108 (107) | | 109 (105) |
+| pam (RGBA) -> jpeg | 127 (126) | 130 (125) | 131 (125) | 135 (127) |
+| `encodeRGBA` -> jpeg | | 116 (114) | | 120 (112) |
+| pam (RGB) -> png | 546 (515) | 512 (499) | 496 (469) | 470 (453) |
+| pam (RGBA) -> png | 1,017 (990) | 1,011 (993) | 754 (734) | 727 (696) |
+| `encodeRGBA` -> png | | 521 (513) | | 488 (460) |
+| pam (RGBA) -> png, fast | 1,015 (1,006) | 295 (284) | 750 (718) | 322 (309) |
+| `encodeRGBA` -> png, fast | | 155 (146) | | 274 (263) |
+
+Sizes: the photo's PNG is 21,429,770 bytes at the default effort and
+21,772,659 at fast (RGB), 23,063,997 and 24,907,468 as RGBA; the
+synthetic image's 13,218,752 and 15,979,845 (RGB), 14,100,933 and
+19,878,328 (RGBA). Balanced output is byte for byte 1.1.4's.
+
+**Why pixels into PNG took twice JPEG to PNG.** Not the container: a PAM
+header and a copy of each row are under 5 ms of 48 MB (`pam (RGB) ->
+jpeg` against `encodeRGB`: 3 ms). The pixels came as RGBA with every
+alpha 255. That is a third more samples, and every fourth filtered byte a
+zero: the default level's matcher leaves its path for noise and walks
+chains for matches that pay nothing (its search was 516 ms of the 904
+against 205 of 462 for the same picture as RGB). `encodeRGBA` tests the
+alphas (a vector fold) and writes opaque pixels as RGB. The page's
+own share was building the PAM (14 to 17 ms for RGBA; 30 ms for the
+JavaScript loop that flattened to RGB for JPEG).
+
+**Copies of a 48 MB image**, each measured alone: into the module's
+memory 2.7 ms; a PAM's header and row copies inside the module 0 to 5 ms;
+the result copied out, 6 to 16 ms for 48 MB and 2 ms or less for a PNG or
+JPEG (`copy: false` leaves it out). Through 1.1.4 a WebP or HEIC was
+also copied whole before decoding (2 ms for 15 MB), and a two-pass
+reader's input likewise; the input is now a file in memory that readers
+borrow.
+
+**The fast deflate level** against zlib-ng 2.3.3 (Python's `zlib`), on
+the filtered rows of four images as the writer makes them, natively on
+one core (`taskset -c 14`, fastest of three, load average 9; ours in the
+writer's 256 KiB parts, zlib as one stream). Bytes are of the raw rows.
+
+| Rows | fast (`Level::Quick`) | balanced | zlib level 1 | zlib level 6 |
+|---|---|---|---|---|
+| Photo, RGB, 36.0 MB | 60.47%, 132 ms | 59.54%, 439 ms | 59.47%, 309 ms | 57.46%, 662 ms |
+| Photo, RGBA, 48.0 MB | 51.87%, 302 ms | 48.12%, 756 ms | 49.67%, 362 ms | 46.88%, 1,210 ms |
+| Screenshot (an editor, 2560 by 1440), 11.1 MB | 3.63%, 4.5 ms | 3.52%, 8.8 ms | 3.60%, 5.9 ms | 3.44%, 16.8 ms |
+| Graphic (flat shapes, type, gradients, 3000 by 2000), 18.0 MB | 0.67%, 3.9 ms | 0.61%, 6.4 ms | 0.66%, 4.1 ms | 0.59%, 14.9 ms |
+| Synthetic, RGB, 36.0 MB | 44.47%, 213 ms | 36.84%, 396 ms | 41.00%, 214 ms | 34.52%, 411 ms |
+
+Fast is level 1's ratio to within 1 to 2% on real images at 1.05 to 2.3
+times its speed, and 8% behind it on the synthetic one at the same speed.
+The screenshot and the graphic are drawn for this (Pillow, real source
+text and system fonts), not captured.
+
+**Against Firefox 162's canvas**, LimeKit's page as above (their image;
+unpinned, load average 5 to 16; the fastest of seven conversions, since
+medians moved by half under that load), with pairs added to a copy of
+it: `effort: "fast"`, and `encodeRGBA` of `getImageData` in place of a
+PAM. Canvas, the 1.1.4 fast module, this branch's; bytes in MB.
+
+| | canvas | 1.1.4 fast | branch | branch over canvas |
+|---|---|---|---|---|
+| jpeg -> png | 491 to 500 (22.9) | 464 | 482 to 494 (22.7) | 0.98 |
+| jpeg -> png, fast | | 479 | 228 to 242 (24.6) | 0.46 |
+| png -> jpeg | 168 to 179 | 157 | 162 to 166 | 0.93 |
+| webp -> jpeg | 273 to 280 | 333 | 237 to 241 | 0.86 |
+| webp -> png | 567 to 595 (18.6) | 689 | 603 to 647 (13.2) | 1.01 to 1.14 |
+| webp -> png, fast | | 710 | 430 (16.0) | 0.75 |
+| pixels (PAM) -> jpeg | 50 to 54 | 155 | 152 | 3.0 |
+| pixels (`encodeRGBA`) -> jpeg | | | 136 | 2.5 to 2.7 |
+| pixels (PAM) -> png | 348 to 353 (18.6) | 779 | 755 (14.1) | 2.2 |
+| pixels (PAM) -> png, fast | | 755 | 382 to 385 (19.9) | 1.02 to 1.09 |
+| pixels (`encodeRGBA`) -> png | | | 489 (13.2) | 1.4 |
+| pixels (`encodeRGBA`) -> png, fast | | | 313 to 318 (16.0) | 0.91 |
+
+Beaten clearly: WebP to JPEG (14% sooner), and with the fast effort JPEG
+to PNG (less than half the time, 7% more bytes than canvas) and WebP to
+PNG (a quarter sooner, 14% fewer bytes). A tie: a canvas's pixels to PNG
+with `encodeRGBA` and the fast effort (9% sooner, 14% fewer bytes; about
+45 ms of the module's side, by the difference to node, is
+`getImageData`, which canvas's encoder does not pay). Not beaten: JPEG from pixels, by 2.5 times, and PNG at the
+default effort from pixels or WebP, where canvas deflates at about
+zlib's level 1 (its PNG is 40% larger than ours).
+
+**The JPEG encoder alone** against canvas's 50 ms: `encodeRGB` of 12
+megapixels at quality 85 is 105 to 109 ms in node, 115 with the copy in
+and the profiler on, of which: quantizing and Huffman-coding the blocks
+(`encode_block`) 57 ms, half, at 200 ns a block; RGB to luma 15; chroma
+from 2 by 2 sums 13; the forward DCT 13; gathering blocks 7; byte
+stuffing 4; the copy in 4. With the DCT and the color conversion free it
+would still be 74 ms: the entropy coder is the stage to attack first.
+
+**Lossless WebP decoding**, 309 to 198 ms on the photo: of the 265 ms
+before (quieter, profiled), reading prefix codes was 104 as a function
+called four times a pixel, the pixel loop 80, the transforms 79. Now the
+pixel loop with the reads inside it is 111 to 131 and the gradient
+predictor 45, which is the dependency from each pixel to the next (three
+forms of it, a channel at a time, as lanes of one word, as arrays, all
+ran the same). Half the pixels of both encoders' streams are color-cache
+hits and the rest literals, in no order a branch predictor learns. The
+lossy decoder's time is the boolean decoder (a third), the loop filter
+(a quarter), and the conversion to RGB; only the first was touched.
+
+Natively (the command line, performance cores, fastest of seven,
+alternated with 1.1.4's binary, load average 4 to 6): WebP (lossless) to
+PPM 244 to 142 ms, libwebp's lossless photo to PNG 311 to 246, PPM to
+PNG at fast 96 to 42; every other line within 3 ms of 1.1.4 (lossy WebP
+to PNG 238 and 241, PPM to PNG 97 and 96, at max 255 and 254, JPEG to PNG
+170 and 173, PNG to JPEG 52 and 51, PNG to WebP 102 and 91). `bench/run.sh
+webp-png` passes every line.
+
+The modules: 3,130,231 bytes (1.1.4: 3,113,980) and 5,040,089 (5,000,154).
+
+commit: af7e1c2 and 07b40da (on d86cec6)
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(TM) i7-13700K
+
+### 2026-12-10, 1.1.4, the threaded module
+
+The three modules of this commit, `scripts/check-wasm.sh`'s builds:
+`sublime.wasm` 3,113,975 bytes (1,328,815 gzipped), `sublime-fast.wasm`
+5,000,153 (1,839,471), `sublime-threads.wasm` 4,695,739 (1,832,296).
+The first two are byte for byte what they were before this commit.
+
+**In node**, the photograph of the Method above. Each build in a fresh
+node 26.14 process, one after another in each of four rounds, every pair
+twice (HEIC encoding once), so eight runs a cell and four for HEIC
+encoding; the first run of a pair in a process is in the median. Nothing
+pinned: the threaded module cannot be, so the other two were not either,
+which is why their figures are a little under the 1.1.3 table's. The
+machine was in use (load average 4.2 to 8.1). Milliseconds, median
+(fastest). `threads` is `SublimeThreads.load`'s option; 8 is its default
+on this machine. `pam` is the photograph as a PAM (RGBA into PNG, RGB
+into JPEG: what a page builds from a canvas's pixels). The time is
+`convert` as the page sees it, the copy into and out of the module and
+the messages to the worker included.
+
+| Build | png -> jpeg | jpeg -> png | jpeg -> webp (lossless) | pam -> png | pam -> jpeg | heic -> jpeg | heic -> png | png -> heic | png -> heic, `effort: "fast"` |
+|---|---|---|---|---|---|---|---|---|---|
+| `sublime.wasm` | 451 (437) | 1,079 (1,059) | 1,147 (1,028) | 1,552 (1,520) | 162 (158) | 717 (687) | 1,583 (1,552) | 38,883 (38,136) | 33,784 (32,841) |
+| `sublime-fast.wasm` | 212 (201) | 564 (556) | 290 (262) | 911 (900) | 98 (97) | 436 (425) | 858 (848) | 18,760 (18,504) | 16,131 (15,959) |
+| threaded, 2 threads | 139 (125) | 356 (343) | 247 (181) | 494 (482) | 70 (66) | 216 (194) | 305 (299) | 9,766 (9,499) | 8,314 (8,178) |
+| threaded, 4 threads | 123 (109) | 250 (229) | 216 (148) | 285 (262) | 55 (51) | 124 (104) | 218 (203) | 5,184 (5,090) | 4,529 (4,385) |
+| threaded, 8 threads | 114 (106) | 220 (202) | 216 (131) | 216 (205) | 48 (45) | 84 (63) | 160 (155) | 3,164 (2,826) | 2,624 (2,544) |
+| threaded, 16 threads | 111 (100) | 214 (186) | 218 (121) | 214 (205) | 42 (40) | 69 (58) | 162 (150) | 2,230 (2,124) | 1,947 (1,902) |
+| Native, all cores (1.1.3, above; `pam` there from PPM) | 90 | 180 | 120 | 140 | 40 | 60 | 180 | 1,790 | |
+
+Lossless WebP's median is its first run in each process (216 against 131
+for the second, on every thread count): the writer's code is compiled
+when first run, on each thread. JPEG to lossless WebP with `effort:
+"fast"`: 912, 214, and 160, 132, 124, 112 on 2, 4, 8, 16 threads. Every
+conversion gave the same bytes from all six builds in every run
+(compared by SHA-256). With one thread asked for, the threaded module
+takes what the fast one does (202, 554, 257, 902, 104, 427, 852 ms and
+15.9 s in the order above, HEIC at the fast effort; one process, the
+fastest of three). Loading it, 19 workers started and ready, took 52 to
+57 ms (35 workers for 16 threads: 69 to 77) where the fast module's one
+instance takes about 10.
+
+Against the fast module, 8 threads are worth 1.9 times on PNG to JPEG,
+2.6 on JPEG to PNG, 4.2 on pixels to PNG, 5.2 and 5.4 on HEIC to JPEG
+and to PNG, and 5.9 on HEIC encoding (8.4 with 16). PNG to JPEG gains
+least because reading the PNG is one inflating thread, about 100 ms,
+whatever the writer does; pixels to JPEG stops at 2, since the JPEG
+writer's work before its bands (the pixels' conversion) is on one
+thread, as on the command line.
+
+**In Firefox 162 and Chrome 158, against canvas.** A page of our own
+(not LimeKit's: theirs serves no isolation headers and calls the module
+synchronously, so it cannot load the threaded module; ours is modelled
+on it and served with `Cross-Origin-Opener-Policy: same-origin` and
+`Cross-Origin-Embedder-Policy: require-corp`). Headless, on the same
+machine, not pinned, load average 4.4 to 8.8. The same photograph. Each
+conversion is done four ways one after another in each of five rounds
+after one warm-up: canvas (`createImageBitmap`, `drawImage`,
+`OffscreenCanvas.convertToBlob`), `sublime.wasm` and `sublime-fast.wasm`
+on the page's main thread as LimeKit's page calls them, and
+`sublime-threads.wasm` through its loader (8 threads, 19 workers).
+"Pixels" start from a canvas already drawn: canvas encodes it; Sublime is
+given a PAM the page builds from `getImageData`, and reading the pixels
+and building the PAM are in its time, as on LimeKit's page. HEIC
+encoding ran once per load. The page was loaded three times in Firefox
+and twice in Chrome; each figure is the median of the loads' medians
+(the mean of the two, for Chrome). A load's own median is within 16% of
+it, or the range is given.
+
+| Firefox 162 | canvas | `sublime.wasm` | `sublime-fast.wasm` | `sublime-threads.wasm` | threads against canvas |
+|---|---|---|---|---|---|
+| png -> jpeg (quality 85) | 221 | 385 | 198 | 102 | 2.2 times as fast |
+| jpeg -> png | 451 | 1,052 | 558 | 194 | 2.3 |
+| jpeg -> webp | 888 (lossy, 2.2 MB) | 1,053 | 244 | 134 (lossless, 12.2 MB) | |
+| jpeg -> webp, `effort: "fast"` | | 916 | 204 | 122 | |
+| pixels -> png | 425 | 1,584 | 963 | 274 | 1.6 |
+| pixels -> jpeg | 49 | 194 | 148 | 102 | half as fast |
+| heic -> jpeg | cannot | 657 | 455 | 97 (83 to 101) | |
+| heic -> png | cannot | 1,538 | 880 | 162 (156 to 198) | |
+| png -> heic | cannot | 34,906 | 21,290 | 4,089 (3,893 to 5,058) | |
+| png -> heic, `effort: "fast"` | cannot | 30,204 | 17,664 | 3,422 (3,080 to 3,731) | |
+
+| Chrome 158 | canvas | `sublime.wasm` | `sublime-fast.wasm` | `sublime-threads.wasm` | threads against canvas |
+|---|---|---|---|---|---|
+| png -> jpeg (quality 85) | 193 | 442 | 202 | 109 | 1.8 times as fast |
+| jpeg -> png | 402 | 1,085 | 572 | 204 | 2.0 |
+| jpeg -> webp | 970 (lossy) | 1,064 | 279 | 146 (lossless) | |
+| pixels -> png | 397 | 1,636 | 987 | 271 | 1.5 |
+| pixels -> jpeg | 64 | 213 | 148 | 97 | two thirds as fast |
+| heic -> jpeg | cannot | 732 | 437 | 89 | |
+| heic -> png | cannot | 1,589 | 855 | 152 | |
+| png -> heic | cannot | 38,379 | 18,793 | 3,139 | |
+| png -> heic, `effort: "fast"` | cannot | 34,536 | 16,333 | 2,814 | |
+
+Pixels to JPEG is the one conversion canvas keeps. Measured apart in
+Firefox, on a busier machine where the whole took 133 ms:
+`getImageData` 51 ms, building the RGB PAM in JavaScript 37, which
+leaves about 45 for the conversion (48 in node). Canvas encodes pixels
+it already holds in 49: reading them back costs as much as that, before
+Sublime has started. An entry that takes RGBA as it comes would save the
+second part, not the first.
+
+From a lossless WebP of the photograph (12.2 MB; two more Firefox
+loads, load average 9, medians of each): to JPEG canvas 261 and 271, the
+small module 432 and 434, the fast one 303 and 310, the threaded one 256
+and 260; to PNG 660 and 603, 1,316 and 1,272, 744 and 714, 363 and 343.
+Reading a lossless WebP is one thread's work, about 200 ms of it, so
+into JPEG the threaded module is level with canvas and into PNG 1.8
+times as fast. LimeKit's own harness, run unchanged on the fast module
+for reference (`npm run bench:sublime -- --dir`, their image, the module
+on the main thread, no isolation): JPEG to PNG 547 against canvas at
+691, PNG to JPEG 168 against 200, WebP to JPEG 535 against 383, WebP to
+PNG 719 against 631, pixels to JPEG 159 against 51, pixels to PNG 810
+against 375.
+
+Other thread counts, one Firefox load each (load average 9 to 10, so 10
+to 15% high): with 4 threads (11 workers) PNG to JPEG 166 against
+canvas at 246, JPEG to PNG 309 against 469, pixels to PNG 440 (fastest
+343) against 415, HEIC to JPEG 178, to PNG 284, PNG to HEIC at the fast
+effort 5.9 s; with 16 threads (35 workers) 103, 224, 299, 96, 203 ms and
+2.3 s. LimeKit's own image (their generator; one Firefox load, 8
+threads, load average 9.5): PNG to JPEG 79 against canvas at 163 and
+the fast module at 156, JPEG to PNG 256 against 518 and 470, pixels to
+PNG 227 against 357, pixels to JPEG 98 against 50, HEIC to JPEG 71 and
+to PNG 195 (fast module 369 and 907), PNG to HEIC 4.7 s against 28.9.
+`SublimeThreads.load` (the module fetched from the same machine,
+compiled, 19 workers ready) took 42 to 93 ms in Firefox and 35 to 57 in
+Chrome.
+
+Also observed there: with the two headers on the document only, both
+browsers refuse to start `sublime-threads-worker.js` (a worker's script
+must carry the embedder policy too) and `load` rejects, naming the
+script and the header; with no headers at all the loader falls back to
+`sublime-fast.wasm` in one worker (`threaded` false) and converts.
+
+commit: this one (on d86cec6)
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(TM) i7-13700K
+
 ## Where the time goes
 
 The distance from the small module to the command line on every core,
@@ -279,8 +561,9 @@ as a product of four factors, each a ratio of two rows above:
   machine code on one core: bounds-checked memory, a 32-bit address
   space, and V8's compiler in place of LLVM's backend. Nothing in the
   build removes it.
-- **Threads** are the rest, and for the two cases that prompted this the
-  largest part: 9.7 times for HEIC encoding (the wavefront rows of
+- **Threads** are the rest (the threaded module, built since, gets back
+  1.9 to 5.9 of it on 8 threads: the 1.1.4 results above), and for the
+  two cases that prompted this the largest part: 9.7 times for HEIC encoding (the wavefront rows of
   `io/hevc/encode`), 2.9 for JPEG to PNG. On this machine, 16 fast
   threads and 8 slow; a visitor's laptop has fewer.
 
@@ -288,7 +571,8 @@ as a product of four factors, each a ratio of two rows above:
 the fast module's 689, and writing the PNG (deflate, at the default
 effort) the rest. The same holds natively (80 of 530 on one core), where
 eight parts deflate at once and the whole takes 180. `effort: "fast"`
-is the lever a page has today.
+is the lever a page has (from the release after 1.1.4: until then fast
+wrote what balanced does).
 
 **HEIC encoding** is the mode search of the encoder, the same work as on
 the command line, on one thread: 17.4 seconds natively on one core, 22.7
@@ -297,8 +581,8 @@ and no further; `effort: "fast"` takes it to 16.3 on this photograph.
 
 ## What was built
 
-`scripts/check-wasm.sh` now builds two modules and every release zip
-carries both:
+`scripts/check-wasm.sh` builds three modules and every release zip
+carries them (the third since 1.1.4; see Threads below):
 
 - `sublime.wasm`: as before (`opt-level = "z"`, no SIMD), 3,093,385
   bytes against `wasm/size-budget`. Runs on any engine with WebAssembly.
@@ -310,8 +594,20 @@ carries both:
   (March 2023), node 16.4. An engine without it refuses to compile the
   module, so a page falls back to `sublime.wasm`.
 
-Both are tested the same way (`wasm/smoke.mjs`, `wasm/hostile.mjs`), and
-`wasm/agree.mjs` holds them to the same bytes on a conversion through
+- `sublime-threads.wasm`: the `fast` profile and SIMD again, for
+  `wasm32-wasip1-threads` with the crate's `threads` feature, its memory
+  shared and allowed to 4 GiB (`-C link-arg=--max-memory=4294967296`):
+  4,695,739 bytes against `wasm/size-budget-threads` (4,760,000),
+  1,832,296 gzipped. It needs a cross-origin isolated page and its own
+  loader, `wasm/sublime-threads.js` with `wasm/sublime-threads-worker.js`,
+  which falls back to the other two without isolation. Tested by
+  `wasm/threads.mjs` (the smoke and hostile-input checks through the
+  loader, crashes, the fallback).
+
+The first two are tested the same way (`wasm/smoke.mjs`,
+`wasm/hostile.mjs`), and
+`wasm/agree.mjs` holds all three to the same bytes (the threaded one at
+2, 5 and 8 threads) on a conversion through
 each image codec and a few documents: the fast module is a build of the
 same code, with no floating-point shortcuts. `wasm/sublime.js` needed no
 change; `Sublime.load` takes either file.
@@ -463,62 +759,96 @@ the loop is all there is in the small module and on the command line.
 
 ## Threads
 
-Out of scope here; what it would take, with no dependency added:
+Built on 1.1.4 as a third module; the results are above. What it took,
+with no dependency added, and what was found on the way.
 
-1. **A target with threads.** `wasm32-unknown-unknown` has no
-   `std::thread` (`spawn` returns an error; `cfg!(target_family =
-   "wasm")` in the PNG, JPEG, WebP, HEIC and HEVC code is there for
-   that). `wasm32-wasip1-threads` (tier 2, a `rustup target add`) has
-   it: the standard library's threads over one import, `wasi
-   thread-spawn`, with shared memory, atomics, and a stack and
-   thread-local block per thread set up by the bundled libc. The
-   library's `std::thread::scope` calls would then run as they are; the
-   `cfg!` gates become "does this build have threads". The other
-   route, `-C target-feature=+atomics` on `wasm32-unknown-unknown` with
-   the standard library rebuilt (`-Z build-std`), needs nightly and
-   leaves `std::thread::spawn` unimplemented, so every writer would need
-   its own pool over raw imports, in `unsafe`.
-2. **The host's half, in `sublime.js`.** `thread-spawn` is ours to
-   implement: a pool of workers made before the first conversion (a
-   thread blocked in a conversion cannot count on starting one: browsers
-   start a worker from the creating thread's event loop), each instantiating the same compiled module on the
-   same shared `WebAssembly.Memory` and waiting with `Atomics.wait`
-   for a start request. The handful of WASI imports the standard library
-   pulls in (clock, random, `fd_write` for a panic message, exit) need
-   stubs. The conversion must itself run in a worker, since the main
-   thread may not block. A trap now means discarding the memory and the
-   whole pool. Views of a shared memory cannot be handed to
-   `TextDecoder` or a `Blob` without a copy.
-3. **The site's half.** `SharedArrayBuffer` exists only on a
-   cross-origin isolated page: `Cross-Origin-Opener-Policy: same-origin`
-   and `Cross-Origin-Embedder-Policy: require-corp` (or
-   `credentialless`) on the document, and every embedded resource
-   served to allow it. A host that cannot set headers (GitHub Pages)
-   cannot use it, and third-party embeds on the page may stop working.
-   Safari has it from 15.2.
-4. **A third module.** The threaded build cannot be instantiated
-   without shared memory, so it ships beside the other two, and the
-   page picks by `crossOriginIsolated`.
+1. **The target.** `wasm32-wasip1-threads` (tier 2, a `rustup target
+   add` on stable 1.100.1) has the standard library's threads: `spawn`
+   goes through the bundled C library's `pthread_create` to one import,
+   `wasi` `thread-spawn`, with a shared imported memory, atomics, and a
+   stack and thread-local block per thread. The library's
+   `std::thread::scope` calls run as they are. The other route was
+   checked and is closed on stable: a `cdylib` for
+   `wasm32-unknown-unknown` built with `-C target-feature=+atomics` links
+   the standard library as shipped, and `std::thread::Builder::spawn`
+   returns an error there (observed); rebuilding the standard library
+   for it (`-Z build-std`) needs nightly and was not tried.
+   Two things the target does not give: `available_parallelism` (the
+   host tells the module, `set_threads`), and a way to tell this target
+   from `wasm32-wasip1` in a stable `cfg` (`target_feature = "atomics"`
+   is not set on stable), hence the library's `wasm-threads` feature.
+2. **The gates.** `src/threads.rs` holds the question every threaded
+   reader and writer asks: `AVAILABLE` (not WebAssembly, or the threaded
+   build) and `count!()`. The count is a macro that expands to the
+   standard library's call exactly as each site had it, because the
+   other two modules had to stay the bytes they were (they did:
+   `sha256` unchanged). As a function it gave the same answers and a
+   small module 3,576 bytes smaller, since LLVM then removed the
+   threaded branches it cannot prove dead today; that is a change to
+   those two modules' bytes for another day.
+3. **The host's half** (`wasm/sublime-threads.js` on the page,
+   `wasm/sublime-threads-worker.js` in each worker). A pool of workers
+   made before the first conversion, each an instance of the compiled
+   module on the shared memory, asleep in `Atomics.wait` on a word of a
+   control block; `thread-spawn` claims one with a compare-and-swap and
+   wakes it. The conversion runs in a worker of its own. Thirteen
+   `wasi_snapshot_preview1` imports are answered with stubs (listed in
+   `wasm/README.md`); `fd_write` keeps what is written, so a panic's
+   message reaches the page. A trap anywhere ends every worker and the
+   memory, and both are made again.
+4. **A pool cannot be waited for.** The first design had `thread-spawn`
+   wait, when every worker was busy, for one to finish. None did: a
+   spawn waited twenty seconds for threads whose work takes
+   milliseconds. The likely cause, not confirmed in the C library's
+   source: musl, which it derives from, holds its thread-list lock
+   across a spawn and takes it again when a thread ends. So the pool is
+   sized for the most that are alive at once, which was twice the thread
+   count plus one (17 busy at 8 threads, 9 at 4, 33 at 16, first reached
+   by HEIC to JPEG, where the decoder's threads and the writer's are
+   alive together); `2n + 2` are started, and a spawn that still finds
+   none asks the page for one more worker and waits for that one.
+5. **The allocator was the bottleneck of HEIC encoding.** With the C
+   library's allocator the encoder (the photograph, `effort: "fast"`,
+   in node) took 16.0 s on one thread, 5.3 s on 4, 5.7 s on 8, 7.8 s on
+   16 and 11.8 s on 24, with processor time rising from 22 s on 4
+   threads to over two minutes on 16: it allocates 15 million small
+   blocks for this picture, and the C library has one heap behind one
+   spinning lock. The module now has an allocator in front of it (the
+   end of `wasm/src/lib.rs`): size classes up to 32 KiB in 64 sets of
+   free lists, a set per thread in turn. The same runs: 15.9, 4.5, 2.6
+   and 1.9 s on 1, 4, 8 and 16 threads. The other conversions allocate a few thousand to a hundred
+   thousand blocks and did not change.
 
-A few weeks of work, most of it in the loader and in testing three
-engines, for what the last row but one of the factor table shows: 2 to
-10 times on 24 threads, less on a laptop's 4 to 8, and nothing for a
-site that cannot set the two headers.
+What it costs a site: the two headers (`Cross-Origin-Opener-Policy:
+same-origin`, `Cross-Origin-Embedder-Policy: require-corp`) on the page
+and on the worker script, and with them every cross-origin embed
+answering to `require-corp`; a third module to host; `2n + 3` workers
+held while the page lives. A site that cannot set headers gets the
+fallback (the fast or small module in one worker, the same API).
 
-A way to most of the HEIC gain without shared memory: a HEIC may be a
-grid of tiles coded independently (an iPhone's are 512 by 512), and
-tiles need nothing from each other. A page could run one plain module
-per worker, give each a band of the image, and have one of them
+Still open: a way to most of the HEIC gain without shared memory. A HEIC
+may be a grid of tiles coded independently (an iPhone's are 512 by 512),
+and tiles need nothing from each other. A page could run one plain
+module per worker, give each a band of the image, and have one of them
 assemble the grid; the library would need an entry that codes one tile
 and one that writes the container around given tiles. The output would
 differ from the single-image file the command line writes.
 
 ## Not measured
 
-- Chrome and Safari, and Firefox beyond the three conversions of
-  LimeKit's page. The tables are V8 under node 26; Safari
-  (JavaScriptCore) compiles the same module with another compiler and
-  will give other ratios.
+- Safari. The 1.1.3 tables are V8 under node 26 and the 1.1.4 ones add
+  Firefox and Chrome; Safari (JavaScriptCore) compiles the same modules
+  with another compiler and will give other ratios, and the threaded
+  loader has not been run in it at all (it uses nothing Safari 16.4
+  lacks on paper: shared memory, `Atomics.wait` in workers, a compiled
+  module posted to a worker).
+- The threaded module on a machine with few cores, or a phone: the pool
+  is `2n + 2` workers, and what they cost in memory there was not
+  measured. On this machine's 24 threads, 4 threads of the module are
+  what a 4-core machine would ask for, not what it would deliver.
+- The threaded module's peak memory, and what its allocator holds back.
+- Its start with a cold cache over a network: the 35 to 93 ms above is
+  from the same machine.
 - An engine without SIMD refusing the fast module: asserted from the
   specification, not observed (node 26 cannot turn SIMD off).
 - An idle machine. The first, quieter figures are in Method.

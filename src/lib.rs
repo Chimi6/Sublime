@@ -18,4 +18,5 @@ pub mod order;
 pub mod planner;
 pub mod registry;
 pub mod simd;
+pub mod threads;
 pub mod value;

@@ -30,7 +30,17 @@ const pages = new Uint8Array(readFileSync("tests/fixtures/pages/text-styles.page
 const started = performance.now();
 const docx = sublime.convert(pages, "pages", "docx");
 const elapsed = performance.now() - started;
-check(docx.status === "converted-with-loss", `pages -> docx status ${docx.status}: ${docx.message}`);
+// The status is this file's: the path may lose something of some documents
+// (its message says what) and lost nothing of this one.
+check(docx.status === "converted" && docx.losses.length === 0 && docx.message.includes("carry over"), `pages -> docx status ${docx.status}: ${docx.message}`);
+// So with a picture: 8-bit PPM to PNG is lossless for this file though the
+// path is not for every file (wider samples), and the command line exits 0;
+// into JPEG, which loses something of every picture, it is with loss.
+const tiny = new Uint8Array(15 + 64 * 48 * 3).map((_, index) => (index * 37) & 255);
+tiny.set(new TextEncoder().encode("P6\n64 48\n255\n"));
+const tinyPng = sublime.convert(tiny, "ppm", "png");
+check(tinyPng.status === "converted" && tinyPng.losses.length === 0 && tinyPng.bytes[1] === 0x50, `8-bit ppm -> png loses nothing: ${tinyPng.status} ${tinyPng.message}`);
+check(sublime.convert(tiny, "ppm", "jpeg").status === "converted-with-loss", "ppm -> jpeg is with loss for every file");
 check(docx.bytes[0] === 0x50 && docx.bytes[1] === 0x4b, "docx output is a ZIP");
 check(docx.bytes.length > 2000, "docx output has content");
 
@@ -184,6 +194,91 @@ const notImage = sublime.convert(new TextEncoder().encode("a,b\n1,2\n"), "csv", 
 check(notImage.warnings.some(warning => warning.includes("width has no effect")), `width on csv -> json is warned of: ${JSON.stringify(notImage.warnings)}`);
 
 console.log(`sublime.wasm: ${readFileSync(wasmPath).length} bytes; pages -> docx on text-styles.pages in ${elapsed.toFixed(1)} ms`);
+// Pixels in hand (a canvas's ImageData: a Uint8ClampedArray of RGBA) go
+// straight to an image writer, with no file format between.
+const side = 48;
+const rgbaPixels = new Uint8ClampedArray(side * side * 4);
+for (let index = 0; index < side * side; index++) {
+  rgbaPixels.set([index % 251, (index * 7) % 256, (index >> 3) % 256, 255], index * 4);
+}
+const rgbPixels = new Uint8Array(side * side * 3);
+for (let index = 0; index < side * side; index++) {
+  rgbPixels.set(rgbaPixels.subarray(index * 4, index * 4 + 3), index * 3);
+}
+const sameBytes = (one, other) => one.length === other.length && one.every((byte, index) => byte === other[index]);
+// The pixels a written image decodes to, with how many channels: its PAM, less the header.
+const pixelsOf = (image, from) => {
+  const pam = sublime.convert(image, from, "pam").bytes;
+  const header = new TextDecoder().decode(pam.subarray(0, 100));
+  const depth = Number(header.match(/DEPTH (\d)/)[1]);
+  return { depth, pixels: pam.subarray(pam.length - side * side * depth) };
+};
+for (const effortLevel of ["fast", "balanced", "max"]) {
+  const direct = sublime.encodeRGBA(side, side, rgbaPixels, "png", { effort: effortLevel });
+  check(direct.status === "converted" && direct.bytes[0] === 0x89 && direct.parts === 1 && !direct.crashed, `encodeRGBA -> png (${effortLevel}): ${direct.status} ${direct.message}`);
+  // Opaque pixels are written without alpha, and read back as they were.
+  const decoded = pixelsOf(direct.bytes, "png");
+  check(decoded.depth === 3 && sameBytes(decoded.pixels, rgbPixels), `encodeRGBA -> png (${effortLevel}) reads back as the pixels given`);
+}
+const fromClamped = sublime.encodeRGBA(side, side, rgbaPixels, "png");
+const asUint8 = new Uint8Array(rgbaPixels.buffer);
+check(sameBytes(sublime.encodeRGBA(side, side, asUint8, "png").bytes, fromClamped.bytes), "encodeRGBA takes a Uint8Array");
+check(sameBytes(sublime.encodeRGBA(side, side, rgbaPixels.buffer, "png").bytes, fromClamped.bytes), "encodeRGBA takes an ArrayBuffer");
+check(sameBytes(sublime.encodeRGBA(side, side, new DataView(rgbaPixels.buffer), "png").bytes, fromClamped.bytes), "encodeRGBA takes a DataView");
+check(sameBytes(sublime.encodeRGBA(side, side, new Uint32Array(rgbaPixels.buffer), "png").bytes, fromClamped.bytes), "encodeRGBA takes any typed array");
+// A view into a larger buffer is read from its own offset.
+const padded = new Uint8Array(rgbaPixels.length + 10);
+padded.set(rgbaPixels, 7);
+check(sameBytes(sublime.encodeRGBA(side, side, new Uint8ClampedArray(padded.buffer, 7, rgbaPixels.length), "png").bytes, fromClamped.bytes), "encodeRGBA reads a view from its offset");
+check(sameBytes(sublime.encodeRGB(side, side, rgbPixels, "png").bytes, fromClamped.bytes), "encodeRGB of the same pixels writes the same PNG");
+// Transparency is kept where the format holds it, and flattened onto white in JPEG.
+const translucent = rgbaPixels.slice();
+translucent[3] = 0;
+translucent[7] = 128;
+const withAlpha = pixelsOf(sublime.encodeRGBA(side, side, translucent, "png", { effort: "fast" }).bytes, "png");
+check(withAlpha.depth === 4 && sameBytes(withAlpha.pixels, translucent), "encodeRGBA keeps transparency in a PNG");
+const losslessWebp = pixelsOf(sublime.encodeRGBA(side, side, translucent, "webp").bytes, "webp");
+check(losslessWebp.depth === 4 && sameBytes(losslessWebp.pixels, translucent), "encodeRGBA -> webp is lossless");
+const photo = sublime.encodeRGBA(side, side, translucent, "jpeg", { quality: 90 });
+check(photo.status === "converted-with-loss" && photo.bytes[0] === 0xff && photo.bytes[1] === 0xd8 && photo.message.includes("lossy"), `encodeRGBA -> jpeg: ${photo.status} ${photo.message}`);
+check(pixelsOf(photo.bytes, "jpeg").pixels[0] > 240, "encodeRGBA -> jpeg flattens transparency onto white");
+// The same pixels as a PAM file are the same JPEG: nothing but the container differs.
+const pamHeader = new TextEncoder().encode(`P7\nWIDTH ${side}\nHEIGHT ${side}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n`);
+const pamFile = new Uint8Array(pamHeader.length + translucent.length);
+pamFile.set(pamHeader);
+pamFile.set(translucent, pamHeader.length);
+check(sameBytes(sublime.convert(pamFile, "pam", "jpeg", { quality: 90 }).bytes, photo.bytes), "encodeRGBA -> jpeg is the JPEG of the same pixels as a file");
+// What is wrong is said, not thrown.
+const short = sublime.encodeRGBA(side, side + 1, rgbaPixels, "png");
+check(short.status === "failed" && short.message.includes("width times height") && short.bytes.length === 0, `encodeRGBA with too few pixels: ${short.status} ${short.message}`);
+check(sublime.encodeRGBA(side, side, rgbaPixels, "nope").status === "unknown-format", "encodeRGBA to an unknown format");
+const notAnImage = sublime.encodeRGBA(side, side, rgbaPixels, "csv");
+check(notAnImage.status === "no-path" && notAnImage.message.includes("as csv"), `encodeRGBA to a format that is no image: ${notAnImage.status} ${notAnImage.message}`);
+// The resize options apply to pixels in hand as they do to a file.
+const smaller = sublime.encodeRGBA(side, side, rgbaPixels, "png", { width: 24 });
+const smallerWidth = new DataView(smaller.bytes.buffer, smaller.bytes.byteOffset).getUint32(16);
+const smallerHeight = new DataView(smaller.bytes.buffer, smaller.bytes.byteOffset).getUint32(20);
+check(smaller.status === "converted-with-loss" && smallerWidth === 24 && smallerHeight === 24, `encodeRGBA at width 24: ${smaller.status} ${smallerWidth}x${smallerHeight} ${smaller.message}`);
+check(smaller.losses.some(loss => String(loss.description ?? loss).includes("resized from 48x48 to 24x24")), `encodeRGBA reports the resize: ${JSON.stringify(smaller.losses)}`);
+check(sublime.encodeRGBA(side, side, rgbaPixels, "png", { width: 24, scale: 0.5 }).status === "failed", "encodeRGBA refuses width and scale together");
+const idle = sublime.encodeRGBA(side, side, rgbaPixels, "png", { quality: 50 });
+check(idle.status === "converted" && idle.warnings.join() === "quality has no effect on pixels -> png", `encodeRGBA warns of an option the writer ignores: ${JSON.stringify(idle.warnings)}`);
+check(sublime.encodeRGBA(side, side, rgbaPixels, "png", { effort: "turbo" }).status === "failed", "encodeRGBA refuses a bad option value");
+let refusedType = "";
+try { sublime.encodeRGBA(side, side, "pixels", "png"); } catch (error) { refusedType = error.constructor.name; }
+check(refusedType === "TypeError", `encodeRGBA of something that holds no bytes throws a TypeError: ${refusedType}`);
+// copy: false gives a view of the module's memory holding the same bytes.
+const viewed = sublime.encodeRGBA(side, side, rgbaPixels, "png", { copy: false });
+check(viewed.bytes.buffer === sublime.exports.memory.buffer && sameBytes(viewed.bytes, fromClamped.bytes), "copy: false returns the result where it lies");
+check(fromClamped.bytes.buffer !== sublime.exports.memory.buffer, "by default the result is the caller's own copy");
+const viewedConvert = sublime.convert(csv, "csv", "json", { copy: false });
+check(viewedConvert.bytes.buffer === sublime.exports.memory.buffer && new TextDecoder().decode(viewedConvert.bytes) === new TextDecoder().decode(json.bytes), "convert takes copy: false too");
+// convert takes whatever holds the bytes, as encodeRGBA does.
+check(sublime.convert(csv.buffer.slice(csv.byteOffset, csv.byteOffset + csv.byteLength), "csv", "json").status === "converted", "convert takes an ArrayBuffer");
+// effort: fast is a faster PNG of the same pixels (the smoke fixture's photograph).
+const quickPng = sublime.convert(heic, "heic", "png", { effort: "fast" });
+check(quickPng.status.startsWith("converted") && sameBytes(sublime.convert(quickPng.bytes, "png", "pam").bytes, sublime.convert(png.bytes, "png", "pam").bytes), "png at effort fast holds the same pixels");
+
 if (failures.length) {
   console.error("smoke test failed:\n  " + failures.join("\n  "));
   process.exit(1);

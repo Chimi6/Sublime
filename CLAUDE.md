@@ -16,7 +16,7 @@ dependencies: every parser, codec and writer is our own.
   table of every converter. `src/planner/`: path finding and execution.
 - `src/limits.rs`: nesting, size and budget guards. Every reader of
   untrusted input uses them.
-- `src/simd/`: hand-written vector kernels for the fast WebAssembly module
+- `src/simd/`: hand-written vector kernels for the fast and threaded WebAssembly modules
   (`wasm32` with `simd128` only), each beside the scalar loop it must
   match to the byte; `check.rs` holds them to it. Safe code, like the rest.
 - `src/cli/`: the only code that prints.
