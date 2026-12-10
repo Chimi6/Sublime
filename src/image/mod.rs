@@ -2,7 +2,9 @@
 //! writes from. Eight bits per channel, rows top to bottom, no padding.
 
 pub mod checked;
+pub mod resample;
 pub mod resize;
+pub mod size;
 
 /// The channels a pixel has.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]

@@ -36,7 +36,7 @@ pub(super) fn run_chain(
         for &converter in &plan.hops[..hop_count - 1] {
             let (pipe_writer, pipe_reader) = pipe();
             let source = std::mem::replace(&mut next_source, HopSource::Pipe(pipe_reader));
-            let thread_options = options.clone();
+            let thread_options = options.before_last_hop();
             let handle = std::thread::Builder::new()
                 .stack_size(crate::limits::STACK)
                 .spawn_scoped(scope, move || {
