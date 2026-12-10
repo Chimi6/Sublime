@@ -442,7 +442,7 @@ const THREAD_FROM: usize = 2 << 20;
 const WAITING: usize = 2;
 /// No threads in a WebAssembly module: every use of the inflating thread
 /// is behind this, so none of it is built there.
-const THREADS: bool = !cfg!(target_family = "wasm");
+const THREADS: bool = crate::threads::AVAILABLE;
 
 /// The image data path: zlib header, the inflater, rows, the trailer.
 /// A large image's inflater runs on a thread of its own, fed the pieces
@@ -569,9 +569,9 @@ impl Decoder {
         let inflated = header
             .row_bytes(header.width)
             .saturating_mul(header.height as usize);
-        let threads = !cfg!(target_family = "wasm")
-            && inflated >= THREAD_FROM
-            && std::thread::available_parallelism().is_ok_and(|count| count.get() > 1);
+        // A thread to inflate on, where there is more than one to be had.
+        let threads =
+            crate::threads::AVAILABLE && inflated >= THREAD_FROM && crate::threads::several!();
         #[cfg(test)]
         let threads = tests::THREADS.get().unwrap_or(threads);
         let mut decoder = Decoder {

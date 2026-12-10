@@ -188,7 +188,7 @@ fn crop_in_place<T: Copy>(
 fn decode_image_item(meta: &Meta<'_>, file: &Source<'_>, id: u32) -> Result<Planes, HeifError> {
     // One picture's wavefront rows decode on every thread; a grid's tiles
     // do instead, each on one.
-    let threads = std::thread::available_parallelism().map_or(1, |count| count.get());
+    let threads = crate::threads::count!();
     decode_item_in(meta, file, id, &mut hevc::Workspace::default(), threads)
 }
 
@@ -428,9 +428,9 @@ pub(super) fn decode_tiles(
 ) -> Result<(), HeifRowsError> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Condvar, Mutex};
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |count| count.get())
-        .min(tiles.len());
+    // As many workers as there are threads to be had (the host's count
+    // in the threaded WebAssembly module), and no more than tiles.
+    let threads = crate::threads::count!().min(tiles.len());
     if threads <= 1 {
         let mut workspace = hevc::Workspace::default();
         for (index, &tile) in tiles.iter().enumerate() {
@@ -962,8 +962,8 @@ fn read_meta_rows(
     }
     // One picture streams by CTB rows on its wavefront threads (none in
     // WebAssembly, where the code is left out).
-    let threads = std::thread::available_parallelism().map_or(1, |count| count.get());
-    let threaded = cfg!(not(target_family = "wasm")) && threads > 1;
+    let threads = crate::threads::count!();
+    let threaded = crate::threads::AVAILABLE && threads > 1;
     if &item.kind == b"hvc1" && alpha_item(meta).is_none() && threaded && by_bands {
         let streamed = stream::stream_picture(
             meta,

@@ -30,7 +30,17 @@ const pages = new Uint8Array(readFileSync("tests/fixtures/pages/text-styles.page
 const started = performance.now();
 const docx = sublime.convert(pages, "pages", "docx");
 const elapsed = performance.now() - started;
-check(docx.status === "converted-with-loss", `pages -> docx status ${docx.status}: ${docx.message}`);
+// The status is this file's: the path may lose something of some documents
+// (its message says what) and lost nothing of this one.
+check(docx.status === "converted" && docx.losses.length === 0 && docx.message.includes("carry over"), `pages -> docx status ${docx.status}: ${docx.message}`);
+// So with a picture: 8-bit PPM to PNG is lossless for this file though the
+// path is not for every file (wider samples), and the command line exits 0;
+// into JPEG, which loses something of every picture, it is with loss.
+const tiny = new Uint8Array(15 + 64 * 48 * 3).map((_, index) => (index * 37) & 255);
+tiny.set(new TextEncoder().encode("P6\n64 48\n255\n"));
+const tinyPng = sublime.convert(tiny, "ppm", "png");
+check(tinyPng.status === "converted" && tinyPng.losses.length === 0 && tinyPng.bytes[1] === 0x50, `8-bit ppm -> png loses nothing: ${tinyPng.status} ${tinyPng.message}`);
+check(sublime.convert(tiny, "ppm", "jpeg").status === "converted-with-loss", "ppm -> jpeg is with loss for every file");
 check(docx.bytes[0] === 0x50 && docx.bytes[1] === 0x4b, "docx output is a ZIP");
 check(docx.bytes.length > 2000, "docx output has content");
 

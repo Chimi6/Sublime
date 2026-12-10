@@ -14,6 +14,12 @@ crate-type = ["cdylib"]
 [dependencies]
 sublime = { path = ".." }
 
+[features]
+# The threaded module (`sublime-threads.wasm`), built for
+# wasm32-wasip1-threads: the library's writers start threads, which the
+# host (`sublime-threads.js`) runs on a pool of workers.
+threads = ["sublime/wasm-threads"]
+
 # Its own workspace root: the parent manifest excludes this crate, and without
 # this table cargo goes on looking upward, so a checkout nested inside another
 # (a git worktree under the main checkout) would be claimed by that one.
