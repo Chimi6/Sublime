@@ -399,6 +399,18 @@ export class SublimeThreads {
     return this.#converted("encode", bytesOf(pixels, "the pixels"), { width, height, channels: 3, to }, options);
   }
 
+  /**
+   * The shared memory's buffer, long enough to hold `end`. A worker grows
+   * the memory and this thread's `memory.buffer` can still be the shorter
+   * one of before; growing by nothing brings it up to date.
+   */
+  #reaching(end) {
+    if (end > this.#memory.buffer.byteLength) {
+      this.#memory.grow(0);
+    }
+    return this.#memory.buffer;
+  }
+
   /** `convert` and the pixel encoders: bytes in, a result out. */
   async #converted(kind, input, fields, options) {
     // `copy` is `Sublime`'s; the result here is always a copy (see `convert`).
@@ -410,12 +422,13 @@ export class SublimeThreads {
         // Straight into the shared memory, and the result straight out of
         // it: one copy each way and none through a message.
         const { pointer } = await this.#send("alloc", { length: input.length });
-        new Uint8Array(this.#memory.buffer, pointer, input.length).set(input);
+        new Uint8Array(this.#reaching(pointer + input.length), pointer, input.length).set(input);
         result = await this.#send(kind, {
           ...fields, inputPointer: pointer, inputLength: input.length, options: optionText,
         });
         if (result.outputLength !== undefined) {
-          result.bytes = new Uint8Array(this.#memory.buffer, result.outputPointer, result.outputLength).slice();
+          const end = result.outputPointer + result.outputLength;
+          result.bytes = new Uint8Array(this.#reaching(end), result.outputPointer, result.outputLength).slice();
         }
       } else {
         // A message clones the whole buffer under a view: send the view's

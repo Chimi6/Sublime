@@ -604,6 +604,59 @@ with no dependency added, and what was found on the way.
    and 1.9 s on 1, 4, 8 and 16 threads. The other conversions allocate a few thousand to a hundred
    thousand blocks and did not change.
 
+6. **A thread that has not heard the memory grew.** Found after the
+   release: `agree.mjs` failed once in CI, "memory access out of bounds"
+   on the first conversion of a new instance (HEIC to PNG, 2 threads).
+   In node 26 (V8 14.6) on this machine, a new instance for every
+   conversion, 16 such loops at once: 8 to 19 crashes in 2,400 on 2
+   threads (four runs), 68 on 3, 114 on 5, 70 in 1,200 on 8, 22 in 480
+   on 16; HEIC to JPEG 14 in 2,400, PNG to HEIC 10 in 640; one loop
+   alone, 1 in 400. The branch that failed in CI (`perf/wasm-simd`) and
+   `main` are alike (11 and 14 in 2,400; 115 and 114 on 5 threads). On
+   one instance used again and again: none in 2,400, since its memory
+   stops growing. The command line, 300 runs and 60 of a debug build:
+   one output, no failure.
+
+   With names kept in the module, every trap is at a `memory.fill` or
+   `memory.copy` (the bytes at the five offsets seen are `fc 0b 00` four
+   times and `fc 0a 00 00` once), the first touch of a block just
+   allocated: the HEVC decoder's buffers, a hash table's control bytes,
+   a vector moved by `realloc`. The cause is V8's, and a module of a few
+   instructions shows it (one thread grows a shared memory by a page
+   while another waits, then touches the new page; 300 rounds each):
+
+   | The waiting thread | then | failed |
+   |---|---|---|
+   | spins in a loop on an atomic load | `memory.fill` in the new page | 186 traps |
+   | spins | `memory.size` | 201 stale |
+   | spins | an ordinary store | 0 |
+   | spins | `memory.grow(0)`, then the fill | 0 |
+   | spins | calls a function that fills | 0 |
+   | sleeps in `memory.atomic.wait32` | the fill | 0 |
+
+   A thread takes in another's growth when it next enters a function (or
+   wakes from a wait), not at a loop's turn, and until then its
+   `memory.size` and the bounds of its bulk instructions are the old
+   ones, though the pages are there. The C library's allocator lock is
+   such a loop: a thread spins for it while the holder grows the memory,
+   takes the lock, is given a block in the new pages, and returns to a
+   caller that fills it, with no function entered on the way. A probe in
+   the module's allocator found a block ending past the thread's
+   `memory.size` 53 times in 2,400 conversions, each within the real
+   size, each cured by `memory.grow(0)`, and that build did not crash.
+
+   The fix is that probe as the allocator's last step (`seen`, at the
+   end of `wasm/src/lib.rs`): 0 crashes in the 17,920 conversions of the
+   runs above, which had 308. The loader guards its own views of the
+   memory the same way (`reaching`), and a pool worker grows the memory
+   by nothing before it runs a thread: with the memory grown while the
+   workers were still starting, a worker's `memory.buffer` was the old
+   one 6 times in 3,200 (a `RangeError` in an import), and never after.
+   `wasm/threads-stress.mjs` (200 first conversions, 8 instances at
+   once, 5 threads) failed in each of 34 runs before the fix, on 24
+   threads and pinned to 4 and to 2 cores, and takes 6 s (23 s on 4
+   cores) now that it passes. What is not covered is in `DOCS/STATE.md`.
+
 What it costs a site: the two headers (`Cross-Origin-Opener-Policy:
 same-origin`, `Cross-Origin-Embedder-Policy: require-corp`) on the page
 and on the worker script, and with them every cross-origin embed
