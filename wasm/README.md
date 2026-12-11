@@ -542,7 +542,7 @@ M4A, 3GP, Matroska, WebM, Ogg, Opus files and MPEG-TS:
 // Matroska to MP4: streams copied, the file never in the module's memory.
 const out = await sublime.remux(file, "mkv", "mp4", { dropUnsupported: true });
 if (out.status.startsWith("converted")) {
-  download(out.blob, "film.mp4");
+  download(out.blob, "film.mp4"); // in Firefox, a large file: blob: false and writeTo (below)
   // out.losses: the subtitle track, chapters and attachments, when it had any
   // (without dropUnsupported a file with subtitles is refused: see Errors)
 }
@@ -684,8 +684,21 @@ The result has the same fields, used a little differently:
   line: lower, and more of the file is slices of the source (every slice
   is a `Blob` to the browser: a two-hour film has 216,000 pictures);
   higher, and more of it is copied (`out.ranges` and `out.rangeBytes`
-  say how it fell). `out.pieces` is empty: the pieces went into the blob
-  as they were made.
+  say how it fell). Frames that lie end to end in the source and in the
+  new file (the frames of a laced block, a run that falls across two
+  reads) are one slice. `out.pieces` is empty: the pieces went into the
+  blob as they were made.
+
+  **In Firefox, write a large result with `blob: false` and `writeTo`,
+  not `download(out.blob)`.** A video's frames are separated by headers
+  in the source, so its blob is thousands of slices (a gigabyte of
+  Matroska into MP4: one a frame of 4 KB and more), and Firefox copies a
+  `Blob` of that many slices of a file whole into its parent process
+  when it is given a URL (`URL.createObjectURL`, which `download` and a
+  `<video>` use): a gigabyte more of memory for a gigabyte's file. A blob
+  of a few slices costs it nothing, and Chrome and Safari neither. Write
+  the file to the origin's storage as below and hand that `File` on, or
+  set `sliceBytes` higher to copy more of the file into the blob instead.
 - **`{ size, read }`, or `options.blob: false`: nothing is made yet.**
   The first pass only measures: `out.size`, `status`, `losses` and
   `warnings` are known, `out.blob` is null. `await out.writeTo(write,

@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- `remux` read through from a `Blob` joins ranges of the source that go on one from the other into one slice, across the rounds the source is read in too (`wasm/sublime-media.js`, `assembler`; the planned copy within MP4 likewise). In 1.4.0 each round's pieces became a `Blob` of their own and a run that fell across two reads was two slices; a stand-in module that hands over 250 ranges, 200 of them one run, now makes 51 slices where 1.4.0 made 250 (`wasm/media.mjs`). `out.ranges` counts the slices the blob holds, and the module's count (`Recorder::copies`) no longer counts a run again after its pieces were taken. A video's frames are separated by headers in the source, so most copies of one stay a slice a frame (two minutes of 1080p Matroska into MP4 or Matroska: 3,600 slices before and after): `wasm/README.md` now says to write a large result in Firefox with `blob: false` and `writeTo`, not `download(out.blob)`, since Firefox copies a `Blob` of thousands of a file's slices whole into its parent process when it is given a URL (LimeKit measured a gigabyte more for a gigabyte of Matroska in 7,800 slices).
+
 ## [1.4.0] - 2026-12-11
 
 ### Added

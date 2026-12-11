@@ -9,6 +9,7 @@
 // what the module writes).
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { Sublime } from "./sublime.js";
+import { remux as remuxWith } from "./sublime-media.js";
 import { SublimeThreads } from "./sublime-threads.js";
 
 const [modulePath, mode] = process.argv.slice(2);
@@ -110,6 +111,60 @@ check(whole.status === "converted-with-loss" && new TextDecoder().decode(whole.b
 const through = await sublime.remux(new Blob([container("h264-aac-srt.mkv")]), "mkv", "mp4", { dropUnsupported: true });
 check(through.status === whole.status && through.message === whole.message && through.blob !== null && through.pieces.length === 0, `a Matroska file is copied by reading it through: ${through.status} ${through.message}`);
 check(through.blob && same(new Uint8Array(await through.blob.arrayBuffer()), whole.bytes), "mkv -> mp4 read through is convert's bytes");
+// A run of the source handed over in many rounds (a pass reads four
+// megabytes a round) is one slice of it in the blob: Firefox copies a
+// Blob of thousands of a file's slices whole when it is given a URL.
+// A module stand-in hands over the rounds a long laced source makes.
+{
+  const sourceBytes = Uint8Array.from({ length: 300_000 }, (_, index) => (index * 7) % 251);
+  const rounds = [];
+  // 200 rounds of 1000 bytes each, end to end; then 50 rounds with a
+  // header made here before each range, which no slice can stand for.
+  for (let index = 0; index < 200; index += 1) {
+    rounds.push({ rows: [`copy ${index * 1000} 1000`], bytes: [] });
+  }
+  for (let index = 0; index < 50; index += 1) {
+    rounds.push({ rows: ["bytes 2", `copy ${200_000 + index * 1000} 1000`], bytes: [0xa3, index] });
+  }
+  const expected = [];
+  for (const round of rounds) {
+    let at = 0;
+    for (const row of round.rows) {
+      const [kind, first, second] = row.split(" ");
+      if (kind === "bytes") {
+        expected.push(...round.bytes.slice(at, at + Number(first)));
+        at += Number(first);
+      } else {
+        expected.push(...sourceBytes.subarray(Number(first), Number(first) + Number(second)));
+      }
+    }
+  }
+  let round = 0;
+  const standIn = {
+    asynchronous: false,
+    planBegin: () => {},
+    planEnd: () => {},
+    planFeed: () => ({ code: 0, message: "" }),
+    planRun: () => ({ code: 3, message: "", aux: "", bytes: new Uint8Array(0), warnings: "", report: "" }),
+    planStream: () => {
+      if (round === rounds.length) {
+        return { code: 0, message: "", aux: `size ${expected.length}\nread ${sourceBytes.length} ${sourceBytes.length}\nranges 51 250000`, bytes: new Uint8Array(0), warnings: "", report: "" };
+      }
+      const { rows, bytes } = rounds[round];
+      round += 1;
+      return { code: 5, message: "", aux: [...rows, "need 0 0"].join("\n"), bytes: Uint8Array.from(bytes), warnings: "", report: "" };
+    },
+  };
+  const source = new Blob([sourceBytes]);
+  let slicesMade = 0;
+  source.slice = (...range) => {
+    slicesMade += 1;
+    return Blob.prototype.slice.apply(source, range);
+  };
+  const joined = await remuxWith(standIn, source, "mkv", "mp4", {});
+  check(joined.status === "converted" && same(new Uint8Array(await joined.blob.arrayBuffer()), Uint8Array.from(expected)), `a copy handed over in 250 rounds is its bytes: ${joined.status}`);
+  check(joined.ranges === 51 && slicesMade === 51, `250 ranges, 200 of them one run, are 51 slices of the source: ${joined.ranges} reported, ${slicesMade} made`);
+}
 // Out of MP4 there is an index, and the copy into Matroska is not one
 // planned from it: that one converts whole.
 const unplanned = await sublime.remux(new Blob([clip]), "mp4", "mkv");
