@@ -647,6 +647,10 @@ struct FragmentSample {
 struct WriterTrack {
     out: TrackOut,
     first: Option<(i64, i64)>,
+    /// Ticks of the track's media before what is presented first, beside
+    /// any reordering: a decoder's priming (Opus pre-skip), stated by a
+    /// demuxer whose container says so (`set_priming`).
+    priming: i64,
     /// The decode time of the packet taken last.
     last: Option<i64>,
     last_delta: u32,
@@ -752,6 +756,7 @@ impl Mp4Writer {
                     look,
                 },
                 first: None,
+                priming: 0,
                 last: None,
                 last_delta: 0,
                 fragment: Vec::new(),
@@ -774,6 +779,15 @@ impl Mp4Writer {
             timescale: timescale.max(1),
             own_timeline: false,
         })
+    }
+
+    /// Says that the first `ticks` of a track's media are not to be
+    /// presented (an encoder's priming samples): the edit list a muxer
+    /// on its own timeline makes for the track starts after them.
+    pub fn set_priming(&mut self, track: usize, ticks: i64) {
+        if let Some(found) = self.tracks.get_mut(track) {
+            found.priming = ticks.max(0);
+        }
     }
 
     /// A track's timescale and codec.
@@ -1046,7 +1060,7 @@ impl Mp4Writer {
             };
             let own_timeline = self.own_timeline;
             for found in &mut self.tracks {
-                let offset = found.first.map_or(0, |(dts, pts)| pts - dts);
+                let offset = found.first.map_or(0, |(dts, pts)| pts - dts) + found.priming;
                 if offset != 0 && own_timeline {
                     found.out.track.edits = vec![Edit {
                         duration: 0,
@@ -1149,7 +1163,7 @@ impl Mp4Writer {
             };
             let scale = found.out.track.timescale;
             let late = dts - rescale(origin, origin_scale, scale);
-            let offset = pts - dts;
+            let offset = pts - dts + found.priming;
             if (late <= 0 && offset == 0) || !own_timeline {
                 continue;
             }

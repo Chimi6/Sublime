@@ -11,6 +11,7 @@
 //! `fLaC` and its metadata blocks). A packet's times count in its track's
 //! `timescale` (ticks a second).
 
+pub mod bridge;
 pub mod buffer;
 pub mod codec;
 pub mod filter;
