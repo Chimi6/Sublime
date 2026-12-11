@@ -2,6 +2,7 @@
 //! here (a header and three megabytes of pseudo-random words, more than
 //! the converter's buffer), and each order is written by index, apart
 //! from the converter's own code.
+#![cfg(any(feature = "game", not(feature = "trimmed")))]
 
 use std::fs;
 use std::io::Write;

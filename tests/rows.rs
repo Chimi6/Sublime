@@ -3,6 +3,7 @@
 //! byte for byte; every JSON Lines fixture reads to the JSON beside it and
 //! back; the row converters give JSON Lines the same rows as JSON; every
 //! invalid JSON Lines file is refused at its line.
+#![cfg(any(feature = "data", not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;

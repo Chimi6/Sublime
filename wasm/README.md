@@ -374,6 +374,128 @@ module (16 with `effort: "fast"`), 45 with the small one, and under 2 on
 the command line. Run conversions in a Worker. `DOCS/benchmarks/wasm.md`
 has the measurements.
 
+## Bundles
+
+A page that converts one kind of file can load a module with only those
+formats. The zip holds five bundles beside the full modules, each small
+and fast like them, and threaded where threads pay (the image and audio
+writers run on threads; the data and document converters barely do).
+A bundle's files are `sublime-<bundle>.wasm`, `sublime-<bundle>-fast.wasm`
+and `sublime-<bundle>-threads.wasm`:
+
+| Bundle | Families (formats) | Small: bytes, gzip, brotli | Fast | Threaded |
+|---|---|---|---|---|
+| `sublime` | every one | 3,282,045, 1,398,157, 1,106,337 | 5,289,677, 1,941,981, 1,465,467 | 5,032,000, 1,956,417, 1,483,063 |
+| `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 529,787, 233,430, 197,587 | 759,172, 296,287, 239,262 | 754,236, 308,383, 250,675 |
+| `sublime-images-heic` | images and heic: the same and HEIC | 837,634, 358,310, 296,041 | 1,306,160, 485,673, 382,224 | 1,392,895, 541,486, 422,177 |
+| `sublime-audio` | audio: WAV, AIFF, FLAC | 320,930, 151,453, 131,657 | 439,282, 182,191, 152,103 | 529,401, 224,042, 183,646 |
+| `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, Excel, OpenDocument spreadsheet | 561,810, 246,418, 204,942 | 870,729, 332,313, 261,876 | none |
+| `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,626,147, 1,135,783, 907,110 | 4,125,463, 1,540,501, 1,174,303 | none |
+
+A bundle converts between its own formats exactly as the full module
+does, byte for byte, and loads the same way:
+
+```js
+const sublime = await Sublime.load(new URL("./sublime-images.wasm", import.meta.url));
+```
+
+A threaded bundle loads with `sublime-threads.js` as the full threaded
+module does (see The threaded module), and where threads cannot run it
+falls back to the same bundle, not to the full module:
+`sublime-images-heic-threads.wasm` to `sublime-images-heic-fast.wasm`,
+then `sublime-images-heic.wasm`, beside it. `fallbackNames(fileName)`,
+exported by the loader, gives that list; `options.fallback` replaces it:
+
+```js
+import { SublimeThreads } from "./sublime-threads.js";
+const sublime = await SublimeThreads.load(new URL("./sublime-images-heic-threads.wasm", import.meta.url));
+// or name the fallback yourself:
+//   SublimeThreads.load(url, { fallback: [new URL("./sublime-images-heic.wasm", import.meta.url)] })
+```
+
+What it leaves out it says so of. `formats()` and `paths()` list only
+what the bundle converts (so `formatFor("photo.heic")` is `null` in
+`sublime-images.wasm`), and `convert` with a format it leaves out comes
+back `unknown-format` with a message naming the bundle's families:
+`'heic' (HEIC image) is not in this build: it comes with the heic family,
+and this build has the images family`. `encodeRGBA` and `encodeRGB` in a
+bundle without images (`audio`, `data`) come back the same way for any
+image format. A bundle without PDF (`images`, `images-heic`, `audio`,
+`data`) has no fonts to take: `addFont` throws "fonts are for writing
+PDF, which is not in this build" and `uncovered(text)` finds nothing. In
+`sublime-documents.wasm`, pictures a document holds are set in a PDF as in
+the full module, except HEIC pictures (it has no HEIC decoder), which are
+shown by their alt text and reported, as an unreadable picture is.
+
+### Picking one: `bundles.json`
+
+The zip carries `bundles.json`, every module in it with what it converts,
+for a page that picks the smallest module covering a conversion:
+
+```json
+{
+  "version": "1.2.0",
+  "bundles": [
+    {
+      "file": "sublime-images-heic-threads.wasm",
+      "families": ["heic", "images"],
+      "variant": "threads",
+      "loader": "sublime-threads.js",
+      "formats": ["bmp", "cur", "heic", "ico", "jpeg", "pam", "pbm", "pgm", "png", "ppm", "qoi", "tga", "tiff", "webp"],
+      "bytes": 1392895,
+      "brotli": 422177
+    }
+  ]
+}
+```
+
+- `version`: the release's.
+- `bundles`: the full modules (`sublime`, families all nine) and each
+  bundle, one entry per file.
+- `file`: the file's name in the zip. `families`: the Cargo features
+  it was built with (`DOCS/CONTRIBUTING.md` lists their formats).
+- `variant`: `small` (built for size, runs anywhere), `fast` (128-bit
+  SIMD), or `threads` (SIMD and threads; needs a cross-origin isolated
+  page). `loader`: the script that loads it.
+- `formats`: the format ids it converts, as its `formats()` lists them.
+  A conversion from one to another of them is in the file when it is in
+  the full module.
+- `bytes`: its size; `brotli`: compressed at quality 11, what a server
+  sending brotli sends.
+
+To pick: keep the entries of the variant the page can run whose
+`formats` hold both ends of the conversion, and take the smallest
+`brotli`:
+
+```js
+const { bundles } = await (await fetch("./bundles.json")).json();
+const pick = (from, to, variant) => bundles
+  .filter((b) => b.variant === variant && b.formats.includes(from) && b.formats.includes(to))
+  .sort((a, b) => a.brotli - b.brotli)[0];
+pick("heic", "jpeg", "threads").file; // "sublime-images-heic-threads.wasm"
+```
+
+Why these: the document formats are most of the module (Pages, PDF, Word,
+OpenDocument, RTF and their shared model), so `sublime-documents.wasm`
+is still four fifths of the full one, while images, data and audio come
+to a sixth or a tenth of it. HEIC is a bundle of its own because its
+decoder and encoder (HEVC) are nearly as large as all the other image
+formats together. Other sets are a build away (the families are Cargo
+features, listed in `DOCS/CONTRIBUTING.md`), images with PDF for one:
+
+```
+CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$(pwd)/=" cargo build --release \
+  --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml --features images,pdf
+```
+
+`scripts/check-bundles.sh` builds them all, tests each with
+`wasm/bundle.mjs` (what it lists and refuses, a sample conversion of
+each family, the hostile inputs it reads, its fast build writing the
+same bytes, and its threaded build, through the threaded loader,
+writing what the small one and the full threaded module write), holds
+each to `wasm/size-budget-<bundle>`, `-fast` and `-threads`, and writes
+`bundles.json` (`wasm/manifest.mjs`); `scripts/check-wasm.sh` runs it.
+
 ## The threaded module
 
 A third build, `sublime-threads.wasm` (4.8 MB, 1.9 MB gzipped): the fast
@@ -550,7 +672,9 @@ three things about it differ from the other modules.
   `maximumMemory` (bytes) starts lower: the first request is that, and a
   conversion can never take more.
 - *Growth.* The memory starts at under 2 MiB and grows as conversions
-  need it, by the module's own allocator; it never shrinks, as no
+  need it, by the module's own allocator (which also sees to it that a
+  thread knows of a growth another thread made before it uses the new
+  pages: V8 tells it late, and the bulk memory instructions would trap); it never shrinks, as no
   WebAssembly memory does, so the tab keeps the high-water mark of its
   largest conversion until `close()`, or a crash, drops the memory and
   the workers together. During a call it holds the input, the output and

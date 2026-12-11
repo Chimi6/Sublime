@@ -7,8 +7,10 @@
 //! The check is the process's peak resident memory, which Linux keeps in
 //! `/proc/self/status`; this file holds one test so nothing else runs in
 //! the process while it is measured.
-
-#![cfg(target_os = "linux")]
+#![cfg(all(
+    target_os = "linux",
+    any(all(feature = "data", feature = "documents"), not(feature = "trimmed"))
+))]
 
 use sublime::converter::{ConvertOptions, Converter, Input, MemoryParts};
 use sublime::converters::rows_document::MARKDOWN_TO_CSV;

@@ -1,6 +1,10 @@
 //! Pages -> Word against Apple's own exports: for each fixture the
 //! paragraph texts and paragraph style names of our `.docx` must match
 //! the reference `.docx` Pages exported from the same document.
+#![cfg(any(
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 
 use std::borrow::Cow;
 use std::path::PathBuf;

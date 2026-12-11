@@ -3,15 +3,27 @@
 //! travel together into formats that hold several (JSON as an object of
 //! sheets, a document as a table per sheet, a workbook as a sheet per
 //! table).
+#![cfg(any(
+    all(feature = "data", feature = "spreadsheets"),
+    not(feature = "trimmed")
+))]
 
 use std::path::PathBuf;
 
 use sublime::converter::{ConvertOptions, Converter, Input, MemoryParts, part_file_stem};
 use sublime::converters::csv_to_json::CSV_TO_JSON;
 use sublime::converters::json_to_csv::{JSON_TO_CSV, JSON_TO_XLSX};
+#[cfg_attr(
+    not(any(feature = "documents", not(feature = "trimmed"))),
+    allow(unused_imports)
+)]
 use sublime::converters::rows_document::{
     JSON_TO_MARKDOWN, MARKDOWN_TABLES_TO_JSON, MARKDOWN_TO_CSV, MARKDOWN_TO_XLSX,
 };
+#[cfg_attr(
+    not(any(feature = "documents", not(feature = "trimmed"))),
+    allow(unused_imports)
+)]
 use sublime::converters::xlsx_to_csv::{XLSX_TO_CSV, XLSX_TO_JSON, XLSX_TO_MARKDOWN};
 use sublime::event::{Context, NullSink};
 use sublime::planner::{self, PlanOptions};
@@ -159,6 +171,7 @@ fn a_document_is_a_sheet_per_table() {
     assert_eq!(parts(&MARKDOWN_TO_CSV, DOCUMENT.as_bytes(), None), sheets);
 }
 
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 #[test]
 fn tables_travel_between_documents_and_json() {
     let json =
@@ -178,6 +191,7 @@ fn tables_travel_between_documents_and_json() {
     );
 }
 
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 #[test]
 fn a_workbook_is_a_document_with_a_table_per_sheet() {
     let markdown =

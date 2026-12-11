@@ -2,6 +2,7 @@
 //! algorithm: every image decodes to the pixels Pillow decodes (`.pix`
 //! beside it), our writer produces the same bytes from those pixels,
 //! and every corrupt file is refused.
+#![cfg(any(feature = "images", not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;
