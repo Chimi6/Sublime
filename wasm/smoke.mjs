@@ -305,6 +305,90 @@ check(sublime.convert(csv.buffer.slice(csv.byteOffset, csv.byteOffset + csv.byte
 const quickPng = sublime.convert(heic, "heic", "png", { effort: "fast" });
 check(quickPng.status.startsWith("converted") && sameBytes(sublime.convert(quickPng.bytes, "png", "pam").bytes, sublime.convert(png.bytes, "png", "pam").bytes), "png at effort fast holds the same pixels");
 
+// Media containers: streams copied between WebM, Matroska and Ogg.
+const media = (name) => new Uint8Array(readFileSync(`tests/fixtures/media/${name}`));
+const startsWith = (bytes, text) => new TextDecoder("latin1").decode(bytes.slice(0, text.length)) === text;
+const webm = media("vp8-opus.webm");
+const asMkv = sublime.convert(webm, "webm", "mkv");
+check(asMkv.status === "converted" && startsWith(asMkv.bytes, "\x1a\x45\xdf\xa3"), `webm -> mkv: ${asMkv.status} ${asMkv.message}`);
+const asOpus = sublime.convert(webm, "webm", "opus", { track: "audio" });
+check(asOpus.status === "converted" && startsWith(asOpus.bytes, "OggS"), `webm -> opus with track: audio: ${asOpus.status} ${asOpus.message}`);
+const dropped = sublime.convert(webm, "webm", "opus");
+check(dropped.status === "converted-with-loss" && dropped.losses.some(loss => String(loss.description ?? loss).includes("VP8")), `webm -> opus says the video is dropped: ${dropped.status} ${JSON.stringify(dropped.losses)}`);
+const opusBack = sublime.convert(asOpus.bytes, "opus", "webm");
+check(opusBack.status === "converted", `opus -> webm: ${opusBack.status} ${opusBack.message}`);
+const cuesId = [0x1c, 0x53, 0xbb, 0x6b];
+const count = (bytes, pattern) => {
+  let found = 0;
+  for (let at = 0; at + pattern.length <= bytes.length; at += 1) {
+    if (pattern.every((byte, offset) => bytes[at + offset] === byte)) found += 1;
+  }
+  return found;
+};
+const live = media("live-vp8-opus.webm");
+const indexed = sublime.convert(live, "webm", "webm");
+check(indexed.status === "converted" && count(live, cuesId) === 0 && count(indexed.bytes, cuesId) === 2, `a recording gets its index: ${indexed.status} ${indexed.message}`);
+const clip = sublime.convert(webm, "webm", "webm", { start: "0:01", end: 1.5, noAudio: true, stripMetadata: true });
+check(clip.status === "converted" && clip.bytes.length < webm.length / 2 && count(clip.bytes, [...new TextEncoder().encode("A title")]) === 0, `a cut, muted, stripped webm: ${clip.status} ${clip.message} ${clip.bytes.length}`);
+check(sublime.convert(webm, "webm", "webm", { start: 2, end: 1 }).status === "failed", "end before start is refused");
+check(sublime.convert(webm, "webm", "webm", { track: "sound" }).status === "failed", "a bad track is refused");
+const oggFlac = sublime.convert(new Uint8Array(readFileSync("tests/fixtures/media/cover.flac")), "flac", "ogg");
+check(oggFlac.status === "converted" && startsWith(oggFlac.bytes, "OggS"), `flac -> ogg: ${oggFlac.status} ${oggFlac.message}`);
+const transport = sublime.convert(new Uint8Array(readFileSync("tests/fixtures/ts/h264-aac.ts")), "ts", "mkv");
+check(transport.status === "converted", `ts -> mkv: ${transport.status} ${transport.message}`);
+const webmFormat = sublime.formats().find(format => format.id === "webm");
+check(["track", "no-audio", "strip-metadata", "start", "end"].every(name => webmFormat.read_options.some(option => option.name === name)), "formats() lists the media options");
+
+// The push muxer: encoded chunks in, a WebM out, whole or in pieces.
+const opusHead = new Uint8Array([...new TextEncoder().encode("OpusHead"), 1, 2, 0x38, 1, 0x80, 0xbb, 0, 0, 0, 0, 0]);
+const pushChunks = (muxer) => {
+  // Video runs a second ahead of the audio, as encoders do; the first
+  // video chunk brings the stream's configuration.
+  for (let frame = 0; frame < 60; frame += 1) {
+    const chunk = { type: frame % 30 === 0 ? "key" : "delta", timestamp: frame * 33333, duration: 33333, data: new Uint8Array(200).fill(frame) };
+    muxer.addChunk(0, chunk, frame === 0 ? { decoderConfig: { codec: "vp09.00.10.08", codedWidth: 320, codedHeight: 240 } } : undefined);
+    if (frame >= 30) {
+      for (let packet = 0; packet < 2; packet += 1) {
+        const time = ((frame - 30) * 2 + packet) * 20000;
+        // What an EncodedAudioChunk offers: copyTo and byteLength.
+        const bytes = new Uint8Array([0xf8, 1, 2, 3]);
+        muxer.addAudioChunk({ type: "key", timestamp: time, duration: 20000, byteLength: bytes.length, copyTo: (target) => target.set(bytes) },
+          time === 0 ? { decoderConfig: { codec: "opus", sampleRate: 48000, numberOfChannels: 2, description: opusHead } } : undefined);
+      }
+    }
+  }
+};
+const whole = sublime.createMuxer("webm", { tracks: [{ codec: "vp9" }, { codec: "opus", sampleRate: 48000, numberOfChannels: 2 }] });
+check(whole.video === 0 && whole.audio === 1, "the muxer finds its video and audio tracks");
+pushChunks(whole);
+const finished = whole.finish();
+check(finished.bytes.length === finished.size && finished.patches.length === 0 && count(finished.bytes, cuesId) === 2, `the muxer returns the whole file: ${finished.size}`);
+const pieces = [];
+const streamed = sublime.createMuxer("webm", { tracks: [{ codec: "vp9" }, { codec: "opus", sampleRate: 48000, numberOfChannels: 2 }], onData: (bytes, position) => pieces.push({ bytes, position }) });
+pushChunks(streamed);
+const tail = streamed.finish();
+const assembled = new Uint8Array(tail.size);
+let expectedPosition = 0;
+let inOrder = true;
+for (const { bytes, position } of pieces) {
+  inOrder &&= position === expectedPosition;
+  assembled.set(bytes, position);
+  expectedPosition += bytes.length;
+}
+check(inOrder && expectedPosition === tail.size && tail.bytes === null && pieces.length >= 3, `the muxer hands out the file in order: ${pieces.length} pieces, ${expectedPosition} of ${tail.size}`);
+const unpatched = sublime.convert(assembled, "webm", "mkv");
+check(unpatched.status === "converted", `the file reads before its patches: ${unpatched.status} ${unpatched.message}`);
+for (const { position, data } of tail.patches) assembled.set(data, position);
+check(tail.patches.length === 3 && sameBytes(assembled, finished.bytes), "the pieces and the patches make the whole file");
+const reread = sublime.convert(finished.bytes, "webm", "opus", { track: "audio" });
+check(reread.status === "converted" && reread.bytes.length > 400, `the muxed file's audio comes back out: ${reread.status} ${reread.message}`);
+let refusedMuxer = "";
+try { sublime.createMuxer("webm", { tracks: [{ codec: "avc1.64001f", codedWidth: 16, codedHeight: 16, description: new Uint8Array(8) }] }).finish(); } catch (error) { refusedMuxer = error.message; }
+check(refusedMuxer.includes("WebM does not hold"), `H.264 into WebM is refused: ${refusedMuxer}`);
+let refusedLate = "";
+try { whole.addChunk(0, { type: "key", timestamp: 0, data: new Uint8Array(1) }); } catch (error) { refusedLate = error.message; }
+check(refusedLate.includes("finished"), `a chunk after finish is refused: ${refusedLate}`);
+
 if (failures.length) {
   console.error("smoke test failed:\n  " + failures.join("\n  "));
   process.exit(1);

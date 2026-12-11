@@ -337,6 +337,32 @@
         exports.paths();
         return { message: message() };
       },
+      // A muxer pushed into (`createMuxer`): each answer carries what it
+      // wrote and where that goes in the file.
+      muxerOpen: ({ format, tracks }) => {
+        const formatBytes = new TextEncoder().encode(format);
+        const trackBytes = new TextEncoder().encode(tracks);
+        const formatPointer = place(formatBytes);
+        const tracksPointer = place(trackBytes);
+        const muxer = exports.muxer_open(formatPointer, formatBytes.length, tracksPointer, trackBytes.length);
+        exports.dealloc(tracksPointer, trackBytes.length);
+        exports.dealloc(formatPointer, formatBytes.length);
+        return { muxer, message: message(), bytes: copy(exports.output_ptr(), exports.output_len()), position: exports.output_position() };
+      },
+      muxerAdd: ({ muxer, track, key, timestamp, duration, data }) => {
+        const pointer = place(data);
+        const code = exports.muxer_add(muxer, track, key ? 1 : 0, timestamp, duration, pointer, data.length);
+        exports.dealloc(pointer, data.length);
+        return { code, message: message(), bytes: copy(exports.output_ptr(), exports.output_len()), position: exports.output_position() };
+      },
+      muxerFinish: ({ muxer }) => {
+        const code = exports.muxer_finish(muxer);
+        return { code, message: message(), bytes: copy(exports.output_ptr(), exports.output_len()), position: exports.output_position() };
+      },
+      muxerDrop: ({ muxer }) => {
+        exports.muxer_drop(muxer);
+        return {};
+      },
       // For the tests: a real trap, on a thread (which this call then waits
       // for, as a conversion waits for its threads) or here.
       crash: ({ where }) => {

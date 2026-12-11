@@ -49,6 +49,21 @@
 //!   here covers, by script, so a host fetches a font only when needed.
 //! - `formats()` and `paths()` write JSON into the message buffer and
 //!   return its length.
+//! - A muxer the host pushes encoded chunks into (WebCodecs output into
+//!   WebM or Matroska), in constant memory. `muxer_open(format,
+//!   format_len, tracks, tracks_len)` takes `webm` or `mkv` and a line a
+//!   track, its fields between tabs (`codec`, `width`, `height`,
+//!   `sampleRate`, `channels`, the configuration's `description` in hex),
+//!   and returns the muxer's number, or 0 with the reason in the message.
+//!   `muxer_add(muxer, track, key, timestamp, duration, data, data_len)`
+//!   adds a chunk (`track` from 0, times in microseconds as floats, a
+//!   negative duration for none); `muxer_finish(muxer)` ends the file and
+//!   leaves in the message the JSON `{"size":..,"patches":[{"position":..,
+//!   "data":"hex"}]}`: what to write over the start of the file where the
+//!   host can. After each of the three, what was written since the last
+//!   call is the output (`output_ptr()`, `output_len()`), to be placed at
+//!   `output_position()` in the file. Each returns 0, or 1 with the reason
+//!   in the message. `muxer_drop(muxer)` abandons one.
 //!
 //! This is the one place in Sublime with `unsafe`: the lines that turn the
 //! host's pointers and lengths into slices, and the one that reclaims a
@@ -64,7 +79,9 @@ use sublime::format::{Effort, Setting, find_by_id};
 use sublime::image::ColorType;
 use sublime::image::size;
 use sublime::io::font::Font;
+use sublime::io::matroska::push::{PushMuxer, TrackConfig, track_of};
 use sublime::io::pdf::compose::Uncovered;
+use sublime::media::filter::{TrackChoice, parse_time};
 use sublime::planner::{self, PlanError, PlanOptions};
 use sublime::registry;
 
@@ -75,6 +92,10 @@ thread_local! {
     static MESSAGE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static WARNINGS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static REPORT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// The muxers the host has open, by their number less one.
+    static MUXERS: RefCell<Vec<Option<PushMuxer>>> = const { RefCell::new(Vec::new()) };
+    /// Where in a muxer's file the output of the last call starts.
+    static OUTPUT_POSITION: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
     /// The fonts the host added, in the order they are searched. Each
     /// holds the bytes the host wrote, once, for as long as it is listed.
     static FONTS: RefCell<Vec<AddedFont>> = const { RefCell::new(Vec::new()) };
@@ -330,6 +351,42 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 };
                 given.push(parsed.ok_or_else(|| invalid(expected))?);
             }
+            "track" => {
+                let choice = TrackChoice::parse(value)
+                    .ok_or_else(|| invalid("audio, video, or a track number from 1"))?;
+                options.media.track = Some(choice);
+                given.push(Setting::Track);
+            }
+            "no-audio" | "strip-metadata" => {
+                let on = match value {
+                    "true" | "1" => true,
+                    "false" | "0" => false,
+                    _ => return Err(invalid("true or false")),
+                };
+                if key == "no-audio" {
+                    options.media.no_audio = on;
+                } else {
+                    options.media.strip_metadata = on;
+                }
+                if on {
+                    given.push(if key == "no-audio" {
+                        Setting::NoAudio
+                    } else {
+                        Setting::StripMetadata
+                    });
+                }
+            }
+            "start" | "end" => {
+                let time = parse_time(value)
+                    .ok_or_else(|| invalid("a time in seconds (12.5) or as h:mm:ss.fff"))?;
+                if key == "start" {
+                    options.media.start = Some(time);
+                    given.push(Setting::Start);
+                } else {
+                    options.media.end = Some(time);
+                    given.push(Setting::End);
+                }
+            }
             "font" => {
                 return Err(
                     "font is not an option here: the module reads no files; add fonts with addFont (add_font)"
@@ -341,6 +398,9 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
     }
     if let Some(conflict) = options.resize.conflict() {
         // The command line's words, without the dashes.
+        return Err(conflict.replace("--", ""));
+    }
+    if let Some(conflict) = options.media.conflict() {
         return Err(conflict.replace("--", ""));
     }
     Ok((options, given))
@@ -531,7 +591,12 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
             return FAILED;
         }
     };
-    let plan = match registry::plan(from, to, &plan_options, options.resize.is_set()) {
+    let plan = match registry::plan(
+        from,
+        to,
+        &plan_options,
+        options.resize.is_set() || options.media.is_set(),
+    ) {
         Ok(plan) => plan,
         Err(error @ PlanError::NoPath { .. }) => {
             set_message(&error.to_string());
@@ -840,6 +905,11 @@ fn option_json(json: &mut String, option: &Setting) {
         Setting::Sheet | Setting::Delimiter | Setting::Font | Setting::Sizes => {
             json.push_str(",\"type\":\"text\"")
         }
+        // `audio`, `video`, or a number; a time in seconds or h:mm:ss.
+        Setting::Track | Setting::Start | Setting::End => json.push_str(",\"type\":\"text\""),
+        Setting::NoAudio | Setting::StripMetadata => {
+            json.push_str(",\"type\":\"boolean\",\"default\":false")
+        }
     }
     json.push_str(",\"description\":");
     json_string(json, option.description());
@@ -931,6 +1001,209 @@ pub extern "C" fn paths() -> usize {
     json.push(']');
     set_message(&json);
     json.len()
+}
+
+/// A track line of `muxer_open`: fields between tabs.
+fn track_config(line: &str) -> Result<TrackConfig, String> {
+    let fields: Vec<&str> = line.split('\t').collect();
+    let [codec, width, height, sample_rate, channels, description] = fields.as_slice() else {
+        return Err("a track is six fields between tabs".to_string());
+    };
+    let number = |text: &str, what: &str| -> Result<u32, String> {
+        if text.is_empty() {
+            return Ok(0);
+        }
+        text.parse::<u32>()
+            .map_err(|_| format!("'{text}' is not a valid {what}"))
+    };
+    if description.len() % 2 != 0 || description.len() > 32 << 20 {
+        return Err("a track's description is not hex".to_string());
+    }
+    let mut bytes = Vec::with_capacity(description.len() / 2);
+    for pair in description.as_bytes().chunks(2) {
+        let text = std::str::from_utf8(pair).map_err(|_| "a track's description is not hex")?;
+        let byte = u8::from_str_radix(text, 16).map_err(|_| "a track's description is not hex")?;
+        bytes.push(byte);
+    }
+    Ok(TrackConfig {
+        codec: codec.to_string(),
+        width: number(width, "width")?,
+        height: number(height, "height")?,
+        sample_rate: number(sample_rate, "sample rate")?,
+        channels: number(channels, "channel count")?.min(u32::from(u16::MAX)) as u16,
+        description: bytes,
+    })
+}
+
+fn open_muxer(format: &[u8], tracks: &[u8]) -> Result<u32, String> {
+    let webm = match format {
+        b"webm" => true,
+        b"mkv" => false,
+        _ => return Err("a muxer writes webm or mkv".to_string()),
+    };
+    let text = std::str::from_utf8(tracks).map_err(|_| "tracks must be UTF-8".to_string())?;
+    let mut described = Vec::new();
+    for (index, line) in text.lines().filter(|line| !line.is_empty()).enumerate() {
+        let config = track_config(line)?;
+        described.push(track_of(&config, index as u32 + 1)?);
+    }
+    let muxer = PushMuxer::new(webm, described).map_err(|error| error.to_string())?;
+    MUXERS.with(|muxers| {
+        let mut muxers = muxers.borrow_mut();
+        let free = muxers.iter().position(Option::is_none);
+        let slot = match free {
+            Some(slot) => slot,
+            None => {
+                if muxers.len() >= 64 {
+                    return Err("too many muxers are open".to_string());
+                }
+                muxers.push(None);
+                muxers.len() - 1
+            }
+        };
+        muxers[slot] = Some(muxer);
+        Ok(slot as u32 + 1)
+    })
+}
+
+/// Runs `work` on muxer `id` and leaves what it wrote as the output.
+fn with_muxer(id: u32, work: impl FnOnce(&mut PushMuxer) -> Result<(), String>) -> u32 {
+    set_message("");
+    let result = MUXERS.with(|muxers| {
+        let mut muxers = muxers.borrow_mut();
+        let slot = (id as usize).checked_sub(1);
+        let Some(muxer) = slot
+            .and_then(|slot| muxers.get_mut(slot))
+            .and_then(Option::as_mut)
+        else {
+            return Err(format!("there is no muxer {id}"));
+        };
+        let result = work(muxer);
+        let (position, bytes) = muxer.take();
+        OUTPUT_POSITION.with(|at| at.set(position as f64));
+        OUTPUT.with(|output| *output.borrow_mut() = bytes);
+        result
+    });
+    match result {
+        Ok(()) => CONVERTED,
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+/// Opens a muxer (see the module notes); its number, or 0.
+///
+/// # Safety
+///
+/// The two pointer and length pairs must describe regions the host
+/// wrote into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn muxer_open(
+    format_ptr: *const u8,
+    format_len: usize,
+    tracks_ptr: *const u8,
+    tracks_len: usize,
+) -> u32 {
+    // SAFETY: the host wrote both regions and keeps them for the call.
+    let (format, tracks) = unsafe {
+        (
+            std::slice::from_raw_parts(format_ptr, format_len),
+            std::slice::from_raw_parts(tracks_ptr, tracks_len),
+        )
+    };
+    set_message("");
+    match open_muxer(format, tracks) {
+        Ok(id) => {
+            // The file's header is written when the muxer opens.
+            with_muxer(id, |_| Ok(()));
+            id
+        }
+        Err(message) => {
+            set_message(&message);
+            0
+        }
+    }
+}
+
+/// Adds a chunk to a muxer (see the module notes).
+///
+/// # Safety
+///
+/// `data_ptr` and `data_len` must describe a region the host wrote into
+/// memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn muxer_add(
+    id: u32,
+    track: u32,
+    key: u32,
+    timestamp: f64,
+    duration: f64,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> u32 {
+    // SAFETY: the host wrote the region and keeps it for the call.
+    let data = unsafe { std::slice::from_raw_parts(data_ptr, data_len) };
+    with_muxer(id, |muxer| {
+        if !timestamp.is_finite() || timestamp.abs() > 9.0e15 {
+            return Err("a chunk's timestamp is not a time".to_string());
+        }
+        let duration = (0.0..9.0e15).contains(&duration).then_some(duration as u64);
+        muxer
+            .add(track as usize, timestamp as i64, duration, key != 0, data)
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// Ends a muxer's file (see the module notes) and closes the muxer.
+#[unsafe(no_mangle)]
+pub extern "C" fn muxer_finish(id: u32) -> u32 {
+    let mut patches = Vec::new();
+    let status = with_muxer(id, |muxer| {
+        patches = muxer.finish().map_err(|error| error.to_string())?;
+        Ok(())
+    });
+    if status != CONVERTED {
+        return status;
+    }
+    let size =
+        OUTPUT_POSITION.with(|at| at.get()) + OUTPUT.with(|output| output.borrow().len()) as f64;
+    let mut json = format!("{{\"size\":{size},\"patches\":[");
+    for (index, (position, bytes)) in patches.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        json.push_str(&format!("{{\"position\":{position},\"data\":\""));
+        for byte in bytes {
+            json.push_str(&format!("{byte:02x}"));
+        }
+        json.push_str("\"}");
+    }
+    json.push_str("]}");
+    set_message(&json);
+    muxer_drop(id);
+    status
+}
+
+/// Abandons a muxer: its number may be given to the next one opened.
+#[unsafe(no_mangle)]
+pub extern "C" fn muxer_drop(id: u32) {
+    MUXERS.with(|muxers| {
+        let mut muxers = muxers.borrow_mut();
+        if let Some(slot) = (id as usize)
+            .checked_sub(1)
+            .and_then(|slot| muxers.get_mut(slot))
+        {
+            *slot = None;
+        }
+    });
+}
+
+/// Where in a muxer's file the output of the last muxer call starts.
+#[unsafe(no_mangle)]
+pub extern "C" fn output_position() -> f64 {
+    OUTPUT_POSITION.with(|at| at.get())
 }
 
 fn set_message(text: &str) {
@@ -1194,7 +1467,11 @@ mod allocator {
                     unsafe {
                         let moved = self.alloc(new_layout);
                         if !moved.is_null() {
-                            std::ptr::copy_nonoverlapping(block, moved, layout.size().min(new_size));
+                            std::ptr::copy_nonoverlapping(
+                                block,
+                                moved,
+                                layout.size().min(new_size),
+                            );
                             self.dealloc(block, layout);
                         }
                         moved

@@ -403,7 +403,9 @@ export class SublimeThreads {
   async #converted(kind, input, fields, options) {
     // `copy` is `Sublime`'s; the result here is always a copy (see `convert`).
     const { copy: _copy, ...flags } = options;
-    const optionText = Object.entries(flags).map(([key, value]) => `${key}=${value}`).join("\n");
+    // `noAudio` is the command line's `--no-audio`.
+    const name = (key) => key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
+    const optionText = Object.entries(flags).map(([key, value]) => `${name(key)}=${value}`).join("\n");
     const run = async () => {
       let result;
       if (this.threaded) {
@@ -492,6 +494,29 @@ export class SublimeThreads {
   async uncovered(text) {
     const bytes = typeof text === "string" ? new TextEncoder().encode(text) : text;
     return JSON.parse((await this.#call("uncovered", { bytes })).message);
+  }
+
+  /**
+   * A muxer to push encoded chunks into (WebCodecs output into `"webm"` or `"mkv"`): `Sublime.createMuxer`'s, with
+   * the module in the worker, so `addChunk`, `finish` and `close` return promises; chunks are written in the order
+   * they were added. The `Muxer` class is `sublime.js`'s, loaded from beside this file when first asked for.
+   */
+  async createMuxer(format, options = {}) {
+    const { Muxer } = await import("./sublime.js");
+    const answer = (message, extra) => ({
+      message: message.message,
+      bytes: message.bytes ?? new Uint8Array(0),
+      position: message.position,
+      ...extra,
+    });
+    return new Muxer({
+      open: (tracks) => this.#call("muxerOpen", { format, tracks }).then((message) => answer(message, { id: message.muxer })),
+      add: (muxer, track, key, timestamp, duration, data) => this
+        .#call("muxerAdd", { muxer, track, key, timestamp, duration, data })
+        .then((message) => answer(message, { code: message.code })),
+      finish: (muxer) => this.#call("muxerFinish", { muxer }).then((message) => answer(message, { code: message.code })),
+      drop: (muxer) => this.#call("muxerDrop", { muxer }),
+    }, options);
   }
 
   /** Every format: `[{id, name, extensions, category, read_options, write_options}]`. */
