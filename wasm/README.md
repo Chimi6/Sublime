@@ -524,8 +524,10 @@ if (out.error?.code === "stream-unsupported") {
   `holdableIn`, the ids of the containers written here that hold the
   stream as it is, empty when none does.
 
-Nothing is written of a refused copy. On the command line the same
-refusal is exit code 1 with the message, and with `--log-format json` an
+Nothing is written of a refused copy. The message names the options
+as a page passes them (`noVideo`, `noAudio`, `dropUnsupported`). On the
+command line the same refusal, naming its flags (`--no-video`), is exit
+code 1 with the message, and with `--log-format json` an
 event beside the error: `{"event":"streams_unsupported","converter":
 "mkv-to-webm","code":"stream-unsupported","target":"webm","streams":
 [{"index":0,"kind":"video","codec":"h264","holdable_in":["mkv","mp4",

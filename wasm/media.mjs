@@ -504,7 +504,10 @@ check(await rejects(async () => {
       { index: 2, kind: "subtitle", codec: "text", holdableIn: ["mkv"] },
     ],
   }), `the refusal lists every stream: ${JSON.stringify(refused.error)}`);
-  check(refused.message === "webm cannot hold track 1 (video, h264; mkv, mp4 and mov can) or track 2 (audio, aac; mkv, mp4, mov and m4a can) or track 3 (subtitle, text; mkv can). Streams are copied, never re-encoded: convert to a container that holds them, leave the tracks out (no-video, no-audio), or pass drop-unsupported to drop what webm cannot hold (each reported as a loss)", `the message names the options: ${refused.message}`);
+  check(refused.message === "webm cannot hold track 1 (video, h264; mkv, mp4 and mov can) or track 2 (audio, aac; mkv, mp4, mov and m4a can) or track 3 (subtitle, text; mkv can). Streams are copied, never re-encoded: convert to a container that holds them, leave the tracks out (noVideo, noAudio), or pass dropUnsupported to drop what webm cannot hold (each reported as a loss)", `the message names the options as a page passes them: ${refused.message}`);
+  // A copy read through says the same, in the same words.
+  const refusedThrough = await sublime.remux(new Blob([matroska]), "mkv", "webm");
+  check(refusedThrough.status === "failed" && refusedThrough.message === refused.message && JSON.stringify(refusedThrough.error) === JSON.stringify(refused.error), `remux read through refuses in a page's words: ${refusedThrough.message}`);
   // The streams are the ones probe lists, by index.
   const probed = await sublime.probe(new Blob([matroska]));
   check(refused.error.streams.every((stream) => probed.tracks[stream.index].kind === stream.kind && probed.tracks[stream.index].codec === stream.codec), "a refused stream's index, kind and codec are probe's");

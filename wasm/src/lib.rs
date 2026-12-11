@@ -125,8 +125,10 @@ struct Report {
     losses: Vec<String>,
     warnings: Vec<String>,
     uncovered: Option<String>,
-    /// Why a stream copy was refused, as JSON (`refusal_json`).
-    error: Option<String>,
+    /// Why a stream copy was refused: as JSON in the report
+    /// (`refusal_json`), in a page's words as the message
+    /// (`refusal_message`).
+    error: Option<copy_options::StreamsUnsupported>,
 }
 
 impl Sink for Report {
@@ -141,7 +143,7 @@ impl Sink for Report {
                 ..
             } => self.uncovered = Some(uncovered_json(*characters, scripts, sample)),
             Event::StreamsUnsupported { refusal, .. } => {
-                self.error = Some(refusal_json(refusal));
+                self.error = Some(refusal.clone());
             }
             _ => {}
         }
@@ -163,10 +165,24 @@ impl Report {
         json.push_str("],\"uncovered\":");
         json.push_str(self.uncovered.as_deref().unwrap_or("null"));
         json.push_str(",\"error\":");
-        json.push_str(self.error.as_deref().unwrap_or("null"));
+        match &self.error {
+            Some(refusal) => json.push_str(&refusal_json(refusal)),
+            None => json.push_str("null"),
+        }
         json.push('}');
         json
     }
+}
+
+/// A refused stream copy for a person, naming the options a page passes
+/// (`noAudio`, `dropUnsupported`), not the command line's flags.
+fn refusal_message(refusal: &copy_options::StreamsUnsupported) -> String {
+    use copy_options::Remedy;
+    refusal.message(|remedy| match remedy {
+        Remedy::NoVideo => "noVideo",
+        Remedy::NoAudio => "noAudio",
+        Remedy::DropUnsupported => "dropUnsupported",
+    })
 }
 
 /// A refused stream copy as JSON:
@@ -883,10 +899,9 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
     WARNINGS.with(|warnings| *warnings.borrow_mut() = unused.join("\n").into_bytes());
     REPORT.with(|report| *report.borrow_mut() = sink.json().into_bytes());
     if let Err(error) = outcome {
-        // A refusal names the command line's flags: here they are
-        // options, without the dashes.
-        match sink.error {
-            Some(_) => set_message(&error.to_string().replace("--", "")),
+        // A refusal names the options in a page's words.
+        match &sink.error {
+            Some(refusal) => set_message(&refusal_message(refusal)),
             None => set_message(&error.to_string()),
         }
         return FAILED;
@@ -1247,13 +1262,13 @@ fn plan_copy(from: &[u8], to: &[u8], options_text: &[u8]) -> u32 {
         Ok(planned) => planned,
         Err(sublime::converters::container::NotPlanned::Refused(refusal)) => {
             // As `convert_with` reports it: the refusal in the report,
-            // its words (the flags without their dashes) as the message.
+            // and in a page's words as the message.
+            set_message(&refusal_message(&refusal));
             let report = Report {
-                error: Some(refusal_json(&refusal)),
+                error: Some(refusal),
                 ..Report::default()
             };
             REPORT.with(|buffer| *buffer.borrow_mut() = report.json().into_bytes());
-            set_message(&refusal.to_string().replace("--", ""));
             return FAILED;
         }
         Err(error) => {
@@ -1446,16 +1461,15 @@ fn stream_copy(from: &[u8], to: &[u8], options_text: &[u8], keep: bool, least: u
             WARNINGS.with(|buffer| *buffer.borrow_mut() = warnings.join("\n").into_bytes());
             // As `convert_with` reports a failure: what was lost before
             // it and, for a copy refused for streams the target cannot
-            // hold, the refusal, its words (the flags without their
-            // dashes) as the message.
+            // hold, the refusal, and in a page's words as the message.
             let report = Report {
                 losses: failed.losses.iter().map(|loss| one_line(loss)).collect(),
-                error: failed.refusal.as_deref().map(refusal_json),
+                error: failed.refusal.as_deref().cloned(),
                 ..Report::default()
             };
             REPORT.with(|buffer| *buffer.borrow_mut() = report.json().into_bytes());
-            match failed.refusal {
-                Some(_) => set_message(&failed.error.to_string().replace("--", "")),
+            match failed.refusal.as_deref() {
+                Some(refusal) => set_message(&refusal_message(refusal)),
                 None => set_message(&failed.error.to_string()),
             }
             return FAILED;

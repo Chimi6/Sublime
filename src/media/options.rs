@@ -88,6 +88,27 @@ impl StreamsUnsupported {
     pub const CODE: &'static str = "stream-unsupported";
 }
 
+/// An option a refusal points to as a way out. Each front end names it
+/// in its own words: the command line by its flag (`Remedy::flag`), the
+/// browser module by the option a page passes (`noAudio`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remedy {
+    NoVideo,
+    NoAudio,
+    DropUnsupported,
+}
+
+impl Remedy {
+    /// The command line's flag.
+    pub fn flag(self) -> &'static str {
+        match self {
+            Remedy::NoVideo => "--no-video",
+            Remedy::NoAudio => "--no-audio",
+            Remedy::DropUnsupported => "--drop-unsupported",
+        }
+    }
+}
+
 /// `mkv, mp4 and mov`.
 fn listed(ids: &[&'static str]) -> String {
     match ids {
@@ -98,7 +119,27 @@ fn listed(ids: &[&'static str]) -> String {
 }
 
 impl std::fmt::Display for StreamsUnsupported {
+    /// The refusal in the command line's words: its flags.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message(Remedy::flag))
+    }
+}
+
+impl StreamsUnsupported {
+    /// The refusal for a person, each option it points to named by
+    /// `name`: a front end's words for it.
+    pub fn message(&self, name: impl Fn(Remedy) -> &'static str) -> String {
+        let mut text = String::new();
+        // Writing to a String does not fail.
+        let _ = self.write_message(&mut text, &name);
+        text
+    }
+
+    fn write_message(
+        &self,
+        formatter: &mut dyn std::fmt::Write,
+        name: &dyn Fn(Remedy) -> &'static str,
+    ) -> std::fmt::Result {
         write!(formatter, "{} cannot hold ", self.target)?;
         for (place, stream) in self.streams.iter().enumerate() {
             if place > 0 {
@@ -122,9 +163,9 @@ impl std::fmt::Display for StreamsUnsupported {
             _ => ("them", "the tracks"),
         };
         let mut flags: Vec<&str> = Vec::new();
-        for (kind, flag) in [("video", "--no-video"), ("audio", "--no-audio")] {
+        for (kind, remedy) in [("video", Remedy::NoVideo), ("audio", Remedy::NoAudio)] {
             if self.streams.iter().any(|stream| stream.kind == kind) {
-                flags.push(flag);
+                flags.push(name(remedy));
             }
         }
         write!(
@@ -136,7 +177,8 @@ impl std::fmt::Display for StreamsUnsupported {
         }
         write!(
             formatter,
-            "or pass --drop-unsupported to drop what {} cannot hold (each reported as a loss)",
+            "or pass {} to drop what {} cannot hold (each reported as a loss)",
+            name(Remedy::DropUnsupported),
             self.target
         )
     }
@@ -265,5 +307,14 @@ mod tests {
             two.to_string(),
             "mp4 cannot hold track 2 (audio, vorbis; mkv, webm and ogg can) or track 3 (subtitle, text; mkv can) or track 4 (audio, mkv:A_MPEG/L2; no container written here can). Streams are copied, never re-encoded: convert to a container that holds them, leave the tracks out (--no-audio), or pass --drop-unsupported to drop what mp4 cannot hold (each reported as a loss)"
         );
+        // Another front end's names for the options.
+        let named = two.message(|remedy| match remedy {
+            Remedy::NoVideo => "noVideo",
+            Remedy::NoAudio => "noAudio",
+            Remedy::DropUnsupported => "dropUnsupported",
+        });
+        assert!(named.ends_with(
+            "leave the tracks out (noAudio), or pass dropUnsupported to drop what mp4 cannot hold (each reported as a loss)"
+        ));
     }
 }
