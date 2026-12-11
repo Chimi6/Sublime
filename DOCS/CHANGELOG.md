@@ -6,6 +6,8 @@ section under a version heading.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-10
+
 ### Added
 
 - Browser bundles: `sublime-<version>-wasm.zip` carries five modules with some formats only beside the full ones, each small and fast, and the image and audio ones threaded too (`sublime-<bundle>[-fast|-threads].wasm`). With brotli, small: `sublime-images.wasm` (PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO, TIFF) is 197,587 bytes against 1,106,337 for `sublime.wasm`, `sublime-images-heic.wasm` 296,041, `sublime-audio.wasm` (WAV, AIFF, FLAC) 131,657, `sublime-data.wasm` (the data formats, Excel and OpenDocument spreadsheets) 204,942, `sublime-documents.wasm` (documents, PDF, Pages, Numbers) 907,110; `sublime-images-heic-threads.wasm` is 422,177 against 1,483,063 for `sublime-threads.wasm`. A bundle converts its formats as the full module does, byte for byte; `formats()` and `paths()` list only those, a format it leaves out comes back `unknown-format` with "not in this build" (`encodeRGBA` too, in a bundle without images), and one without PDF refuses `addFont`. A threaded bundle loads with `sublime-threads.js` and falls back to the same bundle's fast and then small file (`fallbackNames`; `options.fallback` overrides). `bundles.json` in the zip lists every module with its families, formats, variant, loader, size and brotli size, for a page to pick the smallest that covers a conversion. `wasm/README.md` (Bundles) has the table and the format.
