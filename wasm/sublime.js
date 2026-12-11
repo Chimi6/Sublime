@@ -480,12 +480,16 @@ export class Sublime {
     throw new TypeError(`${what} must be a typed array, a DataView, or an ArrayBuffer`);
   }
 
-  /** Options as the module takes them: `key=value` lines. */
+  /**
+   * Options as the module takes them: `key=value` lines. A name goes as
+   * it was given: the module reads `noAudio` and `"no-audio"` as the
+   * command line's `--no-audio`, here and at every other entry point
+   * (`remux`, `createMuxer`, the encoders), so there is one place that
+   * knows the names.
+   */
   static #options(flags) {
-    // `noAudio` is the command line's `--no-audio`.
-    const name = (key) => key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
     return new TextEncoder().encode(
-      Object.entries(flags).map(([key, value]) => `${name(key)}=${value}`).join("\n"),
+      Object.entries(flags).map(([key, value]) => `${key}=${value}`).join("\n"),
     );
   }
 

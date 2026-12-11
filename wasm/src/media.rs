@@ -604,7 +604,13 @@ pub fn mux_open(text: &str) -> Result<usize, String> {
     let mut metadata = Metadata::default();
     for line in lines(text) {
         let (key, value) = line?;
-        match key {
+        // A tag's name is the caller's own: it is not an option's.
+        if let Some(tag) = key.strip_prefix("tag.") {
+            metadata.add(TagKey::from_name(tag), value);
+            continue;
+        }
+        let name = crate::option_name(key);
+        match name.as_str() {
             "format" => {
                 target = match value {
                     "mp4" => Target::Iso(Brand::Mp4),
@@ -622,10 +628,7 @@ pub fn mux_open(text: &str) -> Result<usize, String> {
             "layout" => layout = value,
             "reserve" => reserve = number(key, value)?,
             "fragment" => fragment = number::<u32>(key, value)?.max(1),
-            tag if tag.starts_with("tag.") => {
-                metadata.add(TagKey::from_name(&tag[4..]), value);
-            }
-            other => return Err(format!("unknown muxer option '{other}'")),
+            _ => return Err(format!("unknown muxer option '{key}'")),
         }
     }
     let layout = match layout {
@@ -685,9 +688,9 @@ fn with_muxer<T>(
 }
 
 /// Adds a track from a decoder config's fields as lines (`codec=`,
-/// `width=`, `height=`, `rotation=`, `sampleRate=`, `channels=`,
-/// `timescale=`, `language=`, `name=`) and its `description`; the
-/// track's number.
+/// `width=`, `height=`, `rotation=`, `sampleRate=` or `sample-rate=`,
+/// `channels=`, `timescale=`, `language=`, `name=`) and its
+/// `description`; the track's number.
 pub fn mux_track(handle: usize, text: &str, description: &[u8]) -> Result<usize, String> {
     with_muxer(handle, |muxer| {
         if muxer.writer.is_some() || muxer.pusher.is_some() || !muxer.waiting.is_empty() {
@@ -702,19 +705,20 @@ pub fn mux_track(handle: usize, text: &str, description: &[u8]) -> Result<usize,
         let mut name = None;
         for line in lines(text) {
             let (key, value) = line?;
-            match key {
+            let option = crate::option_name(key);
+            match option.as_str() {
                 "codec" => config.codec = value,
                 "width" => config.width = number(key, value)?,
                 "height" => config.height = number(key, value)?,
                 "rotation" => config.rotation = number(key, value)?,
-                "sampleRate" => config.sample_rate = number(key, value)?,
+                "sample-rate" => config.sample_rate = number(key, value)?,
                 "channels" => config.channels = number(key, value)?,
                 "timescale" => {
                     timescale = Some(number::<u32>(key, value)?).filter(|scale| *scale > 0)
                 }
                 "language" => language = Some(value),
                 "name" => name = Some(value),
-                other => return Err(format!("unknown track option '{other}'")),
+                _ => return Err(format!("unknown track option '{key}'")),
             }
         }
         let mut track = webcodecs::track(&config, timescale).map_err(|error| error.to_string())?;

@@ -359,6 +359,66 @@ check(await rejects(async () => {
   check((await sublime.convert(clip, "mp4", "mov")).status === "converted", "a closed muxer leaves the module working");
 }
 
+// --- an option's name, either way it is written, at every entry point ---
+// `noAudio` and `"no-audio"` are one option: the module takes both.
+{
+  const spellings = [
+    ["mp4", [{ noAudio: true }, { "no-audio": true }]],
+    ["mp4", [{ stripMetadata: true, rotate: 90 }, { "strip-metadata": true, rotate: 90 }]],
+    ["m4a", [{ audioTrack: 1 }, { "audio-track": 1 }]],
+  ];
+  for (const [to, [camel, kebab]] of spellings) {
+    const what = `${JSON.stringify(camel)} and ${JSON.stringify(kebab)}`;
+    const source = fixture("two-audio.mp4");
+    const [convertedCamel, convertedKebab] = [await sublime.convert(source, "mp4", to, camel), await sublime.convert(source, "mp4", to, kebab)];
+    check(convertedCamel.status.startsWith("converted") && convertedCamel.status === convertedKebab.status && same(convertedCamel.bytes, convertedKebab.bytes), `convert takes ${what}: ${convertedCamel.status} ${convertedCamel.message}; ${convertedKebab.status} ${convertedKebab.message}`);
+    const [plannedCamel, plannedKebab] = [await sublime.remux(new Blob([source]), "mp4", to, camel), await sublime.remux(new Blob([source]), "mp4", to, kebab)];
+    check(plannedCamel.status === convertedCamel.status && plannedKebab.status === convertedCamel.status, `remux takes ${what}: ${plannedCamel.status} ${plannedCamel.message}; ${plannedKebab.status} ${plannedKebab.message}`);
+    if (plannedCamel.blob && plannedKebab.blob) {
+      check(same(new Uint8Array(await plannedCamel.blob.arrayBuffer()), convertedCamel.bytes) && same(new Uint8Array(await plannedKebab.blob.arrayBuffer()), convertedCamel.bytes), `remux with ${what} writes what convert writes`);
+    }
+    check(JSON.stringify(plannedCamel.warnings) === JSON.stringify(plannedKebab.warnings) && JSON.stringify(plannedCamel.losses) === JSON.stringify(convertedKebab.losses), `${what}: the same warnings and losses`);
+  }
+  const unknown = await sublime.remux(new Blob([clip]), "mp4", "mp4", { noSuchThing: true });
+  check(unknown.status === "failed" && unknown.message === "unknown option 'noSuchThing'", `an unknown option is named as it was given: ${unknown.message}`);
+  // The muxer's own options and a track's.
+  const muxed = [];
+  for (const [options, extra] of [
+    [{ layout: "fragmented", fragmentDuration: 0.4, expectedDuration: 1 }, { language: "fra", timescale: 22050 }],
+    [{ layout: "fragmented", "fragment-duration": 0.4, "expected-duration": 1 }, { language: "fra", timescale: 22050 }],
+  ]) {
+    const mux = sublime.createMuxer("mp4", options);
+    const sound = mux.addTrack(audioConfig, extra);
+    for (const packet of h264.filter((packet) => packet.stream === 1)) {
+      mux.addChunk(sound, encoded(packet));
+    }
+    muxed.push((await mux.finish()).bytes);
+  }
+  const pieces = (bytes) => Buffer.from(bytes).toString("latin1").split("moof").length - 1;
+  check(same(muxed[0], muxed[1]) && pieces(muxed[0]) >= 2, `createMuxer takes fragmentDuration and "fragment-duration": ${muxed[0].length} and ${muxed[1].length} bytes, ${pieces(muxed[0])} pieces`);
+  const spelled = [];
+  for (const options of [{ faststart: true, reserve: 2048 }, { "faststart": true, "reserve": 2048 }, { layout: "faststart", reserve: 2048 }]) {
+    const mux = sublime.createMuxer("m4a", { ...options, onData() {} });
+    spelled.push(mux);
+    mux.close();
+  }
+  check(spelled.length === 3, "createMuxer takes its layout by either option");
+  // encodeRGBA and encodeAudio.
+  const dots = new Uint8ClampedArray(16 * 16 * 4).map((_, index) => (index * 7) & 255);
+  const [fitCamel, fitKebab] = [await sublime.encodeRGBA(16, 16, dots, "png", { width: 8, height: 4, fit: "fill" }), await sublime.encodeRGBA(16, 16, dots, "png", { "width": 8, "height": 4, "fit": "fill" })];
+  check(fitCamel.status.startsWith("converted") && same(fitCamel.bytes, fitKebab.bytes), `encodeRGBA takes its options: ${fitCamel.status} ${fitCamel.message}`);
+  const beeps = Int16Array.from({ length: 4410 }, (_, index) => Math.round(8000 * Math.sin(index / 11)));
+  const wrongCamel = await sublime.encodeAudio(beeps, { sampleRate: 44100, channels: 1 }, "flac", { noAudio: true });
+  const wrongKebab = await sublime.encodeAudio(beeps, { sampleRate: 44100, channels: 1 }, "flac", { "no-audio": true });
+  if (wrongCamel.status !== "unknown-format") {
+    check(wrongCamel.status === "converted" && same(wrongCamel.bytes, wrongKebab.bytes) && wrongCamel.warnings.join() === wrongKebab.warnings.join() && wrongCamel.warnings.some((warning) => warning.startsWith("no-audio has no effect")), `encodeAudio takes either spelling and warns of what it does not use: ${wrongCamel.status} ${JSON.stringify(wrongCamel.warnings)} ${JSON.stringify(wrongKebab.warnings)}`);
+  }
+  const pixelsCamel = await sublime.encodeRGBA(16, 16, dots, "png", { stripMetadata: true });
+  if (pixelsCamel.status !== "unknown-format") {
+    check(pixelsCamel.status === "converted" && pixelsCamel.warnings.some((warning) => warning.startsWith("strip-metadata has no effect")), `encodeRGBA takes a name in camel case: ${pixelsCamel.status} ${pixelsCamel.message} ${JSON.stringify(pixelsCamel.warnings)}`);
+  }
+}
+
 if (threaded) {
   sublime.close();
 }

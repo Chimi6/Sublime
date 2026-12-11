@@ -9,6 +9,7 @@ section under a version heading.
 ### Fixed
 
 - `SublimeThreads.encodeAudio` works. In 1.3.0 every call failed with "calls[call.kind] is not a function", with threads and with the fallback: the loader sent how the samples lie (`kind`: 0, 1 or 2) in the message field that names the call. The field is `form` now, and a call's name can no longer be replaced by one of its fields. `wasm/threads.mjs` encodes MP3 and FLAC from each form of samples through the threaded loader and each fallback; `wasm/agree.mjs` holds the three modules' `encodeAudio` to the same bytes (MP3 by quality and by bitrate, FLAC, WAV); `wasm/bundle.mjs` runs it on each threaded bundle.
+- An option's name is taken in camel case or with dashes at every call of the module, not by `convert` alone: `remux(file, "mp4", "mp4", { noAudio: true })` answered "unknown option 'noAudio'" in 1.3.0, and `{ stripMetadata: true }` likewise, while `convert` took both. The loaders no longer rename anything: the module reads a name either way (`option_name` in `wasm/src/lib.rs`), for `convert`, `remux`, `encodeRGBA`, `encodeRGB`, `encodeAudio`, `createMuxer` and its tracks, so one place knows the names. `createMuxer`'s own options, listed in camel case, are taken with dashes too (`"expected-duration"`, `"fragment-duration"`). An unknown option is named as it was given.
 
 ## [1.3.0] - 2026-12-11
 

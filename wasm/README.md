@@ -110,7 +110,13 @@ Each entry of a format's `read_options` and `write_options`:
 ```
 
 - `name`: the key `convert`'s `options` takes. `flag`: the same option
-  on the command line.
+  on the command line. A name may be written as it is listed
+  (`"no-audio"`, `"strip-metadata"`) or in camel case (`noAudio`,
+  `stripMetadata`): the module reads both as one option, at every call
+  that takes options (`convert`, `remux`, `encodeRGBA`, `encodeRGB`,
+  `encodeAudio`, and `createMuxer` with its tracks, whose own options
+  are listed in camel case: `expectedDuration` or
+  `"expected-duration"`). `probe` takes none.
 - `type`: `integer` (with `min`, and `max` when there is one), `number`
   (`scale`: with `min`, which the value must be above), `choice` (with
   `values`, the strings allowed), or `text` (`sizes` is sizes between

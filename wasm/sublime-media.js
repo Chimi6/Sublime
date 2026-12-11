@@ -30,6 +30,17 @@ function lines(fields) {
     .join("\n");
 }
 
+/**
+ * Options this file reads itself, each under the name it reads it by:
+ * `"expected-duration"` is `expectedDuration`. (What goes to the module
+ * goes as it was given: the module takes either spelling of a name.)
+ */
+function named(options) {
+  return Object.fromEntries(Object.entries(options).map(([key, value]) => [
+    key.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase()), value,
+  ]));
+}
+
 /** `next` of a value, now or when it arrives: the unthreaded module answers at once, the threaded one by message. */
 function chain(value, next) {
   return value instanceof Promise ? value.then(next) : next(value);
@@ -63,7 +74,7 @@ export class Muxer {
     const {
       layout, faststart, fragmented, reserve, expectedDuration, fragmentDuration, tags = {}, onData,
       video, audio, tracks = [],
-    } = options;
+    } = named(options);
     this.#backend = backend;
     this.#asynchronous = Boolean(backend.asynchronous);
     this.#batchLimit = this.#asynchronous ? 256 : 1;
@@ -155,6 +166,7 @@ export class Muxer {
     if (this.#started) {
       throw new Error("tracks are added before the first chunk is written");
     }
+    extra = named(extra);
     const description = config.description ? view(config.description, "the description").slice() : new Uint8Array(0);
     const text = lines({
       codec: config.codec,

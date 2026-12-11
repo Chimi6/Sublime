@@ -469,9 +469,9 @@ export class SublimeThreads {
   async #converted(kind, input, fields, options) {
     // `copy` is `Sublime`'s; the result here is always a copy (see `convert`).
     const { copy: _copy, ...flags } = options;
-    // `noAudio` is the command line's `--no-audio`.
-    const name = (key) => key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
-    const optionText = Object.entries(flags).map(([key, value]) => `${name(key)}=${value}`).join("\n");
+    // A name goes as it was given: the module reads `noAudio` and
+    // `"no-audio"` as the command line's `--no-audio` (see `Sublime`).
+    const optionText = Object.entries(flags).map(([key, value]) => `${key}=${value}`).join("\n");
     const run = async () => {
       let result;
       if (this.threaded) {

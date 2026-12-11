@@ -267,6 +267,25 @@ pub unsafe extern "C" fn convert_with(
     run(from, to, input, options)
 }
 
+/// An option's name as the module knows it, from either way a page may
+/// write it: `no-audio`, the command line's flag without its dashes, or
+/// `noAudio`, the same in camel case. Every entry point that takes
+/// options (`convert_with`, `encode_pixels`, `encode_audio`, `file_plan`,
+/// `mux_open`, `mux_track`) reads their names through this, so a name
+/// one of them takes, all of them take.
+pub(crate) fn option_name(given: &str) -> String {
+    let mut name = String::with_capacity(given.len() + 2);
+    for letter in given.chars() {
+        if letter.is_ascii_uppercase() {
+            name.push('-');
+            name.push(letter.to_ascii_lowercase());
+        } else {
+            name.push(letter);
+        }
+    }
+    name
+}
+
 /// The options text (`key=value` lines) as conversion options and the
 /// settings given, or what is wrong with it.
 fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> {
@@ -274,9 +293,11 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
     let mut options = ConvertOptions::default();
     let mut given = Vec::new();
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let (key, value) = line
+        let (given_name, value) = line
             .split_once('=')
             .ok_or_else(|| format!("'{line}' is not key=value"))?;
+        let name = option_name(given_name);
+        let key = name.as_str();
         let invalid =
             |expected: &str| format!("'{value}' is not a valid {key}; expected {expected}");
         match key {
@@ -416,7 +437,7 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                         .to_string(),
                 );
             }
-            other => return Err(format!("unknown option '{other}'")),
+            _ => return Err(format!("unknown option '{given_name}'")),
         }
     }
     if let Some(conflict) = options.resize.conflict() {
