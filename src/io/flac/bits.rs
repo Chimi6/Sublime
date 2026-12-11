@@ -261,6 +261,15 @@ fn put(
 }
 
 impl BitWriter {
+    /// A writer with room for `bytes` bytes before its buffer grows.
+    pub fn with_room(bytes: usize) -> BitWriter {
+        BitWriter {
+            bytes: Vec::with_capacity(bytes),
+            pending: 0,
+            count: 0,
+        }
+    }
+
     pub fn clear(&mut self) {
         self.bytes.clear();
         self.pending = 0;

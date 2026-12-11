@@ -10,6 +10,7 @@ use super::crc::{crc8, crc16};
 use super::lpc::{self, Covariance, MAX_ORDER, Predictors, Quantized, Window};
 use super::rice::{self, RicePlan, RiceSearch, fold, rough_bits};
 use crate::format::Effort;
+use std::sync::{Arc, Mutex};
 
 /// What an encoder tries.
 #[derive(Debug, Clone, PartialEq)]
@@ -169,6 +170,44 @@ struct Weights {
     tables: Vec<Vec<f64>>,
 }
 
+/// The window tables of a stream's block lengths, made once and shared
+/// by every encoder of the stream: with nine windows they are most of
+/// what an encoder holds, and each thread has an encoder.
+#[derive(Clone, Default)]
+pub struct WindowCache {
+    made: Arc<Mutex<Vec<Arc<Weights>>>>,
+}
+
+impl WindowCache {
+    /// The most block lengths kept: a stream's own and its last, shorter
+    /// block, with room to spare.
+    const KEPT: usize = 4;
+
+    fn get(&self, length: usize, windows: &[Window]) -> Arc<Weights> {
+        let make = || {
+            let tables = windows
+                .iter()
+                .map(|window| window.weights(length))
+                .collect();
+            Arc::new(Weights { length, tables })
+        };
+        // A lock another thread died holding: the tables are made here
+        // and not shared.
+        let Ok(mut made) = self.made.lock() else {
+            return make();
+        };
+        if let Some(found) = made.iter().find(|weights| weights.length == length) {
+            return Arc::clone(found);
+        }
+        let weights = make();
+        if made.len() >= WindowCache::KEPT {
+            made.remove(1);
+        }
+        made.push(Arc::clone(&weights));
+        weights
+    }
+}
+
 /// Encodes the frames of one stream; holds every buffer a frame needs,
 /// so a thread keeps one and allocates nothing per frame.
 pub struct FrameEncoder {
@@ -178,7 +217,8 @@ pub struct FrameEncoder {
     sample_rate: u32,
     /// The stream's channels, then (for stereo) mid and side.
     planes: Vec<Plane>,
-    weights: Vec<Weights>,
+    weights: Vec<Arc<Weights>>,
+    cache: WindowCache,
     windowed: Vec<f64>,
     /// Each window's autocorrelation of the plane being chosen for.
     lags: Vec<[f64; MAX_ORDER + 1]>,
@@ -348,17 +388,34 @@ fn fixed_residual(samples: &[i32], order: usize, bits: u32, residual: &mut [i32]
     fits
 }
 
+/// The most bytes a frame of `block` samples takes: its header, every
+/// channel verbatim (a side channel has one bit more), its checksum.
+pub fn frame_room(block: usize, channels: usize, bits: u32) -> usize {
+    let subframe = (block * (bits as usize + 1)).div_ceil(8) + 8;
+    16 + channels * subframe + 2
+}
+
 impl FrameEncoder {
     pub fn new(params: Params, channels: usize, bits: u32, sample_rate: u32) -> FrameEncoder {
         // A 32-bit stream's side channel would need 33 bits.
         let stereo = channels == 2 && bits < 32;
+        // Every buffer is given its full size here, once: nothing grows
+        // while frames are encoded, so nothing is copied to a larger
+        // place and the memory an encoder holds is what it uses. (A
+        // buffer no frame needs is never touched, and costs nothing.)
+        let block = params.block_size;
         let planes = (0..channels + if stereo { 2 } else { 0 })
             .map(|_| Plane {
-                samples: Vec::new(),
+                samples: Vec::with_capacity(block),
                 shifted: 0,
-                choice: Choice::new(),
+                choice: Choice {
+                    folded: Vec::with_capacity(block),
+                    ..Choice::new()
+                },
             })
             .collect();
+        let windowed = if params.max_order > 0 { block } else { 0 };
+        let room = frame_room(block, channels, bits);
         FrameEncoder {
             params,
             channels,
@@ -366,17 +423,18 @@ impl FrameEncoder {
             sample_rate,
             planes,
             weights: Vec::new(),
-            windowed: Vec::new(),
+            cache: WindowCache::default(),
+            windowed: Vec::with_capacity(windowed),
             lags: Vec::new(),
             screen: u64::MAX,
             ranked: Vec::new(),
             covariance: Covariance::new(),
             predictors: Predictors::new(),
-            residual: Vec::new(),
-            trial_folded: Vec::new(),
+            residual: Vec::with_capacity(block),
+            trial_folded: Vec::with_capacity(block),
             trial_plan: RicePlan::new(),
             search: RiceSearch::default(),
-            writer: BitWriter::default(),
+            writer: BitWriter::with_room(room),
         }
     }
 
@@ -384,22 +442,24 @@ impl FrameEncoder {
         self.params.block_size
     }
 
+    /// Takes its window tables from `cache`, shared with the stream's
+    /// other encoders.
+    pub fn sharing(mut self, cache: &WindowCache) -> FrameEncoder {
+        self.cache = cache.clone();
+        self
+    }
+
     /// The index of the window tables for blocks of `length` samples.
     fn weights_for(&mut self, length: usize) -> usize {
         if let Some(index) = self.weights.iter().position(|set| set.length == length) {
             return index;
         }
-        let tables = self
-            .params
-            .windows
-            .iter()
-            .map(|window| window.weights(length))
-            .collect();
+        let weights = self.cache.get(length, &self.params.windows);
         // The stream's block length and its last, shorter block.
         if self.weights.len() >= 2 {
             self.weights.remove(1);
         }
-        self.weights.push(Weights { length, tables });
+        self.weights.push(weights);
         self.weights.len() - 1
     }
 

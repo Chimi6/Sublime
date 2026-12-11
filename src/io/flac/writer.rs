@@ -113,12 +113,18 @@ impl Stream {
                 output.write_all(bytes)
             }
             #[cfg(any(not(target_family = "wasm"), feature = "wasm-threads"))]
-            Engine::Pool(pool) => pool.submit(samples, number, output, &mut self.sizes),
+            Engine::Pool(pool) => {
+                pool.submit(samples, number, output, &mut self.sizes, &mut self.signer)
+            }
         }
     }
 
     fn take(&mut self, samples: &[i32], output: &mut dyn Write) -> io::Result<()> {
-        self.signer.update(samples);
+        // With a pool the workers pack each block for the signature and
+        // it is taken as the frames are written.
+        if matches!(self.engine, Engine::Inline(..)) {
+            self.signer.update(samples);
+        }
         self.frames += (samples.len() / usize::from(self.spec.channels)) as u64;
         let mut rest = samples;
         if !self.pending.is_empty() {
@@ -257,7 +263,9 @@ impl AudioSink for FlacWriter<'_> {
         match &mut stream.engine {
             Engine::Inline(..) => {}
             #[cfg(any(not(target_family = "wasm"), feature = "wasm-threads"))]
-            Engine::Pool(pool) => pool.finish(self.output, &mut stream.sizes)?,
+            Engine::Pool(pool) => {
+                pool.finish(self.output, &mut stream.sizes, &mut stream.signer)?
+            }
         }
         // Unset (all zero) where the signature could not be taken.
         stream.info.md5 = stream.signer.finish().unwrap_or_default();
@@ -308,12 +316,17 @@ mod pool {
     use std::thread::JoinHandle;
 
     use super::Sizes;
-    use crate::io::flac::encode::{FrameEncoder, Params};
+    use crate::audio::pcm::{self, Packing};
+    use crate::io::flac::encode::{FrameEncoder, Params, WindowCache, frame_room};
+    use crate::io::flac::sign::{self, Signer};
 
     pub const MAX_THREADS: usize = 32;
 
-    /// Blocks in flight for each worker: enough that none waits for the
-    /// writer, few enough that memory stays a few blocks a core.
+    /// Blocks handed out and not yet written, for each worker: enough
+    /// that none waits for the writer, few enough that memory stays a
+    /// few blocks a core. A frame that is encoded but waits its turn
+    /// counts: when one worker falls behind, the others are not given
+    /// block after block to pile up behind its frame.
     const IN_FLIGHT: usize = 3;
 
     struct Job {
@@ -321,12 +334,15 @@ mod pool {
         samples: Vec<i32>,
         /// A buffer for the frame, from one written earlier.
         bytes: Vec<u8>,
+        /// A buffer for the samples as the signature takes them.
+        packed: Vec<u8>,
     }
 
     struct Done {
         number: u64,
         bytes: Vec<u8>,
         samples: Vec<i32>,
+        packed: Vec<u8>,
     }
 
     /// What a worker is made from, kept until the first block so a
@@ -341,6 +357,8 @@ mod pool {
     pub struct Pool {
         threads: usize,
         recipe: Recipe,
+        windows: WindowCache,
+        packing: Packing,
         jobs: Option<Sender<Job>>,
         shared: Arc<Mutex<Receiver<Job>>>,
         done_sender: Sender<Done>,
@@ -348,10 +366,12 @@ mod pool {
         workers: Vec<JoinHandle<()>>,
         in_flight: usize,
         next_written: u64,
-        /// Frames that came back before their turn.
-        early: BTreeMap<u64, Vec<u8>>,
+        /// Frames that came back before their turn, each with its
+        /// samples packed for the signature.
+        early: BTreeMap<u64, (Vec<u8>, Vec<u8>)>,
         spare_samples: Vec<Vec<i32>>,
         spare_bytes: Vec<Vec<u8>>,
+        spare_packed: Vec<Vec<u8>>,
         /// The encoder used when no thread could be started.
         fallback: Option<Box<FrameEncoder>>,
     }
@@ -378,6 +398,8 @@ mod pool {
                     bits,
                     sample_rate,
                 },
+                windows: WindowCache::default(),
+                packing: sign::packing(bits as u8),
                 jobs: Some(jobs),
                 shared: Arc::new(Mutex::new(receiver)),
                 done_sender,
@@ -388,6 +410,7 @@ mod pool {
                 early: BTreeMap::new(),
                 spare_samples: Vec::new(),
                 spare_bytes: Vec::new(),
+                spare_packed: Vec::new(),
                 fallback: None,
             }
         }
@@ -400,6 +423,7 @@ mod pool {
                 recipe.bits,
                 recipe.sample_rate,
             )
+            .sharing(&self.windows)
         }
 
         /// Starts one more worker while there are fewer than there are
@@ -411,6 +435,7 @@ mod pool {
             let shared = Arc::clone(&self.shared);
             let results = self.done_sender.clone();
             let mut encoder = self.encoder();
+            let packing = self.packing;
             let spawned = std::thread::Builder::new().spawn(move || {
                 loop {
                     let job = match shared.lock() {
@@ -423,10 +448,16 @@ mod pool {
                     let mut bytes = job.bytes;
                     bytes.clear();
                     encoder.encode(&job.samples, job.number, &mut bytes);
+                    // The signature's thread only hashes: the bytes it
+                    // hashes are made here.
+                    let mut packed = job.packed;
+                    packed.clear();
+                    pcm::pack(&job.samples, packing, &mut packed);
                     let done = Done {
                         number: job.number,
                         bytes,
                         samples: job.samples,
+                        packed,
                     };
                     if results.send(done).is_err() {
                         return;
@@ -439,17 +470,29 @@ mod pool {
         }
 
         /// Takes one finished frame and writes every frame whose turn
-        /// has come.
-        fn collect(&mut self, output: &mut dyn Write, sizes: &mut Sizes) -> io::Result<()> {
+        /// has come, its samples going to the signature in the same
+        /// order.
+        fn collect(
+            &mut self,
+            output: &mut dyn Write,
+            sizes: &mut Sizes,
+            signer: &mut Signer,
+        ) -> io::Result<()> {
             let done = self.done.recv().map_err(|_| lost_worker())?;
             self.in_flight -= 1;
             self.spare_samples.push(done.samples);
-            self.early.insert(done.number, done.bytes);
-            while let Some(bytes) = self.early.remove(&self.next_written) {
+            self.early.insert(done.number, (done.bytes, done.packed));
+            while let Some((bytes, packed)) = self.early.remove(&self.next_written) {
                 sizes.count(bytes.len());
                 output.write_all(&bytes)?;
                 self.next_written += 1;
                 self.spare_bytes.push(bytes);
+                // What comes back is a buffer the signature is done
+                // with, or none yet.
+                let spare = signer.update_packed(packed);
+                if spare.capacity() > 0 {
+                    self.spare_packed.push(spare);
+                }
             }
             Ok(())
         }
@@ -460,6 +503,7 @@ mod pool {
             number: u64,
             output: &mut dyn Write,
             sizes: &mut Sizes,
+            signer: &mut Signer,
         ) -> io::Result<()> {
             self.grow();
             if self.workers.is_empty() {
@@ -476,18 +520,32 @@ mod pool {
                 output.write_all(&bytes)?;
                 self.next_written += 1;
                 self.spare_bytes.push(bytes);
+                signer.update(samples);
                 return Ok(());
             }
-            while self.in_flight >= self.workers.len() * IN_FLIGHT {
-                self.collect(output, sizes)?;
+            while (number - self.next_written) as usize >= self.workers.len() * IN_FLIGHT {
+                self.collect(output, sizes, signer)?;
             }
             let mut owned = self.spare_samples.pop().unwrap_or_default();
             owned.clear();
             owned.extend_from_slice(samples);
+            // A new buffer is made here at its full size, so a worker
+            // never grows one.
+            let recipe = &self.recipe;
+            let room = frame_room(recipe.params.block_size, recipe.channels, recipe.bits);
+            let bytes = match self.spare_bytes.pop() {
+                Some(bytes) => bytes,
+                None => Vec::with_capacity(room),
+            };
+            let packed = match self.spare_packed.pop() {
+                Some(packed) => packed,
+                None => Vec::with_capacity(samples.len() * self.packing.bytes),
+            };
             let job = Job {
                 number,
                 samples: owned,
-                bytes: self.spare_bytes.pop().unwrap_or_default(),
+                bytes,
+                packed,
             };
             let Some(jobs) = &self.jobs else {
                 return Err(lost_worker());
@@ -499,9 +557,14 @@ mod pool {
 
         /// Waits for every frame in flight, writes them, and stops the
         /// workers.
-        pub fn finish(&mut self, output: &mut dyn Write, sizes: &mut Sizes) -> io::Result<()> {
+        pub fn finish(
+            &mut self,
+            output: &mut dyn Write,
+            sizes: &mut Sizes,
+            signer: &mut Signer,
+        ) -> io::Result<()> {
             while self.in_flight > 0 {
-                self.collect(output, sizes)?;
+                self.collect(output, sizes, signer)?;
             }
             self.jobs = None;
             for worker in self.workers.drain(..) {
