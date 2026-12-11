@@ -1180,6 +1180,9 @@ fn the_shared_options_mean_the_same_across_the_families() {
     };
     assert_eq!(media.tracks[0].video.map(|video| video.rotation), Some(90));
     assert!(media.metadata.is_empty(), "the tags were removed");
+    // Matroska's default flag is not whether a track plays: every
+    // track written is enabled.
+    assert!(media.tracks.iter().all(|track| track.enabled));
     // A cut into MP4 from another family is refused, and says how.
     let cut = CopyOptions {
         start: Some(500_000),

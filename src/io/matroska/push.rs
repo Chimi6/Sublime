@@ -3,17 +3,18 @@
 //! what is held is one cluster and a short queue that puts the tracks'
 //! chunks in order of time, whatever the length of the recording.
 //!
-//! Tracks are described the way WebCodecs describes them (a codec
-//! string, a size or a rate and channel count, and the `description`
-//! bytes of a decoder configuration); chunk times are microseconds.
+//! Tracks are the shared model's (`media::Track`, as
+//! `media::webcodecs::track` makes them from a WebCodecs decoder
+//! configuration: a codec string, a size or a rate and channel count,
+//! and the `description` bytes); chunk times are microseconds.
 
 use std::collections::VecDeque;
 use std::io;
 
 use super::MatroskaMuxer;
-use crate::media::stream::{
-    Audio, Codec, Header, Kind, Packet, Track, Video, cannot_hold, rescale,
-};
+use crate::audio::Metadata;
+use crate::media::stream::bridge;
+use crate::media::stream::{Codec, Header, Packet, Track, cannot_hold, rescale};
 
 /// Chunk times are microseconds, as WebCodecs counts them.
 const TIMESCALE: u32 = 1_000_000;
@@ -24,131 +25,68 @@ const TIMESCALE: u32 = 1_000_000;
 const QUEUE_SPAN: i64 = 2_000_000;
 const QUEUE_BYTES: usize = 8 << 20;
 
-/// A track as a WebCodecs decoder configuration describes it.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct TrackConfig {
-    /// `VideoDecoderConfig.codec` or `AudioDecoderConfig.codec`: `vp8`,
-    /// `vp09.00.10.08`, `av01.0.04M.08`, `avc1.64001f`, `hvc1...`,
-    /// `opus`, `vorbis`, `flac`, `mp4a.40.2`, `mp3`.
-    pub codec: String,
-    /// `codedWidth` and `codedHeight`, for video.
-    pub width: u32,
-    pub height: u32,
-    /// `sampleRate` and `numberOfChannels`, for audio.
-    pub sample_rate: u32,
-    pub channels: u16,
-    /// `description`: the codec's configuration, where it has one.
-    pub description: Vec<u8>,
-    /// The start of the track's first key chunk, when the host has it:
-    /// an AV1 track given no description takes its configuration from
-    /// the sequence header there.
-    pub first_chunk: Vec<u8>,
-}
-
-/// The track a configuration describes, with its times in microseconds.
-pub fn track_of(config: &TrackConfig, number: u32) -> Result<Track, String> {
-    let name = config.codec.to_ascii_lowercase();
-    let family = name.split('.').next().unwrap_or("");
-    let (kind, codec) = match family {
-        "vp8" => (Kind::Video, Codec::Vp8),
-        "vp9" | "vp09" => (Kind::Video, Codec::Vp9),
-        "av1" | "av01" => (Kind::Video, Codec::Av1),
-        "avc1" | "avc3" | "h264" => (Kind::Video, Codec::H264),
-        "hvc1" | "hev1" | "hevc" => (Kind::Video, Codec::Hevc),
-        "opus" => (Kind::Audio, Codec::Opus),
-        "vorbis" => (Kind::Audio, Codec::Vorbis),
-        "flac" => (Kind::Audio, Codec::Flac),
-        "mp4a" | "aac" => (Kind::Audio, Codec::Aac),
-        "mp3" => (Kind::Audio, Codec::Mp3),
-        _ => {
-            return Err(format!(
-                "the codec `{}` is not one this muxer knows",
-                config.codec
-            ));
-        }
+/// The track this muxer writes for a track of the shared model, as
+/// `media::webcodecs::track` makes one from a WebCodecs decoder
+/// configuration: the same codec, size or rate, and configuration, with
+/// its times in microseconds. Refused: a codec Matroska has no name
+/// for, one WebM does not hold (`webm`), and a track without the
+/// configuration its codec cannot be written without.
+pub fn track_from(shared: &crate::media::Track, number: u32, webm: bool) -> Result<Track, String> {
+    let mut losses = Vec::new();
+    let Some((mut track, _)) = bridge::stream_track(shared, TIMESCALE, &mut losses) else {
+        return Err(format!(
+            "a {} track is not one this muxer writes",
+            shared.codec.name()
+        ));
     };
-    let mut track = Track::new(number, kind, codec, TIMESCALE);
-    track.private = config.description.clone();
+    track.id = number;
+    track.timescale = TIMESCALE;
+    if !super::holds(&track, webm) {
+        let held = if webm {
+            "WebM does not hold it (it holds VP8, VP9, AV1, Opus and Vorbis)"
+        } else {
+            "Matroska has no name for it"
+        };
+        return Err(format!("{}: {held}", track.describe()));
+    }
     let needs = |what: &str| {
         format!(
             "a {} track needs its decoder configuration's `description` ({what})",
-            config.codec
+            track.codec.name()
         )
     };
-    match kind {
-        Kind::Video => {
-            if config.width == 0 || config.height == 0 {
-                return Err(format!(
-                    "a {} track needs its codedWidth and codedHeight",
-                    config.codec
-                ));
+    match track.codec {
+        Codec::Opus => {
+            let (channels, rate) = shared
+                .audio
+                .map_or((2, 48_000), |audio| (audio.channels, audio.sample_rate));
+            if !track.private.starts_with(b"OpusHead") || track.private.len() < 19 {
+                track.private = opus_head(channels, rate);
             }
-            track.video = Some(Video {
-                width: config.width,
-                height: config.height,
-                ..Video::default()
-            });
-            match track.codec {
-                Codec::Av1 if track.private.is_empty() => {
-                    // Without a sequence header to read, the track is
-                    // written with no configuration, as some encoders'
-                    // own recorders do.
-                    if let Some(record) = super::av1::configuration(&config.first_chunk) {
-                        track.private = record;
-                    }
-                }
-                Codec::H264 if track.private.is_empty() => {
-                    return Err(needs(
-                        "an avcC record: encode with avc: { format: \"avc\" }",
-                    ));
-                }
-                Codec::Hevc if track.private.is_empty() => {
-                    return Err(needs(
-                        "an hvcC record: encode with hevc: { format: \"hevc\" }",
-                    ));
-                }
-                _ => {}
+            let pre_skip = u16::from_le_bytes([track.private[10], track.private[11]]);
+            track.codec_delay = rescale(i64::from(pre_skip), 1_000_000_000, 48_000) as u64;
+            track.seek_preroll = 80_000_000;
+            // Matroska states the rate Opus decodes at.
+            if let Some(audio) = &mut track.audio {
+                audio.sample_rate = 48_000.0;
             }
         }
-        _ => {
-            if config.sample_rate == 0 || config.channels == 0 {
-                return Err(format!(
-                    "a {} track needs its sampleRate and numberOfChannels",
-                    config.codec
-                ));
-            }
-            track.audio = Some(Audio {
-                sample_rate: f64::from(config.sample_rate),
-                channels: config.channels,
-                bit_depth: 0,
-            });
-            match track.codec {
-                Codec::Opus => {
-                    if !track.private.starts_with(b"OpusHead") || track.private.len() < 19 {
-                        track.private = opus_head(config.channels, config.sample_rate);
-                    }
-                    let pre_skip = u16::from_le_bytes([track.private[10], track.private[11]]);
-                    track.codec_delay = rescale(i64::from(pre_skip), 1_000_000_000, 48_000) as u64;
-                    track.seek_preroll = 80_000_000;
-                    // Matroska states the rate Opus decodes at.
-                    if let Some(audio) = &mut track.audio {
-                        audio.sample_rate = 48_000.0;
-                    }
-                }
-                Codec::Vorbis if track.private.is_empty() => {
-                    return Err(needs("the three Vorbis headers, Xiph-laced"));
-                }
-                Codec::Flac if !track.private.starts_with(b"fLaC") => {
-                    return Err(needs("`fLaC` and the stream description block"));
-                }
-                Codec::Aac if track.private.is_empty() => {
-                    return Err(needs(
-                        "an AudioSpecificConfig: encode with aac: { format: \"aac\" }",
-                    ));
-                }
-                _ => {}
-            }
+        Codec::Vorbis if track.private.is_empty() => {
+            return Err(needs("the three Vorbis headers, Xiph-laced"));
         }
+        Codec::Flac if !track.private.starts_with(b"fLaC") => {
+            return Err(needs("`fLaC` and the stream description block"));
+        }
+        Codec::H264 | Codec::Hevc | Codec::Aac if track.private.is_empty() => {
+            return Err(needs("the codec's configuration record"));
+        }
+        _ => {}
+    }
+    // What a lossy codec decodes to is its decoder's affair.
+    if let Some(audio) = &mut track.audio
+        && track.codec != Codec::Flac
+    {
+        audio.bit_depth = 0;
     }
     Ok(track)
 }
@@ -192,14 +130,16 @@ pub struct PushMuxer {
 }
 
 impl PushMuxer {
-    /// Starts a file of `tracks`: the header is written at once.
-    pub fn new(webm: bool, tracks: Vec<Track>) -> io::Result<PushMuxer> {
+    /// Starts a file of `tracks` with `metadata` for its tags: the
+    /// header is written at once.
+    pub fn new(webm: bool, tracks: Vec<Track>, metadata: Metadata) -> io::Result<PushMuxer> {
         let shifts = tracks
             .iter()
             .map(|track| -rescale(track.codec_delay as i64, 1_000_000, 1_000_000_000))
             .collect();
         let header = Header {
             tracks,
+            metadata,
             ..Header::default()
         };
         let mut muxer = MatroskaMuxer::new(webm);
@@ -321,20 +261,29 @@ mod tests {
     use crate::io::matroska::read_matroska;
     use crate::media::stream::Collect;
 
-    fn configs() -> Vec<TrackConfig> {
+    use crate::media::webcodecs::{self, DecoderConfig};
+
+    /// The track a decoder configuration describes, as the module
+    /// makes it.
+    fn track_of(config: &DecoderConfig<'_>, number: u32, webm: bool) -> Result<Track, String> {
+        let shared = webcodecs::track(config, None).map_err(|error| error.to_string())?;
+        track_from(&shared, number, webm)
+    }
+
+    fn configs() -> Vec<DecoderConfig<'static>> {
         vec![
-            TrackConfig {
-                codec: "vp09.00.10.08".to_string(),
+            DecoderConfig {
+                codec: "vp09.00.10.08",
                 width: 320,
                 height: 240,
-                ..TrackConfig::default()
+                ..DecoderConfig::default()
             },
-            TrackConfig {
-                codec: "opus".to_string(),
+            DecoderConfig {
+                codec: "opus",
                 sample_rate: 48_000,
                 channels: 2,
-                description: b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0".to_vec(),
-                ..TrackConfig::default()
+                description: b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0",
+                ..DecoderConfig::default()
             },
         ]
     }
@@ -344,9 +293,12 @@ mod tests {
         let tracks: Vec<Track> = configs()
             .iter()
             .enumerate()
-            .map(|(index, config)| track_of(config, index as u32 + 1).unwrap())
+            .map(|(index, config)| track_of(config, index as u32 + 1, true).unwrap())
             .collect();
-        let mut muxer = PushMuxer::new(true, tracks).unwrap();
+        // The codec string's profile, level and depth are written as
+        // WebM's list of VP9 features.
+        assert_eq!(tracks[0].private, [1, 1, 0, 2, 1, 10, 3, 1, 8, 4, 1, 1]);
+        let mut muxer = PushMuxer::new(true, tracks, Metadata::default()).unwrap();
         let mut file = Vec::new();
         // A second of video arrives before any audio, as encoders do.
         for frame in 0..90i64 {
@@ -428,27 +380,80 @@ mod tests {
 
     #[test]
     fn configurations_say_what_they_lack() {
-        let mut config = TrackConfig {
-            codec: "avc1.64001f".to_string(),
+        let mut config = DecoderConfig {
+            codec: "avc1.64001f",
             width: 640,
             height: 480,
-            ..TrackConfig::default()
+            ..DecoderConfig::default()
         };
-        assert!(track_of(&config, 1).unwrap_err().contains("avcC"));
-        config.description = vec![1, 100, 0, 31];
-        let track = track_of(&config, 1).unwrap();
+        assert!(
+            track_of(&config, 1, false)
+                .unwrap_err()
+                .contains("description")
+        );
+        config.description = &[1, 100, 0, 31];
+        let refused = track_of(&config, 1, true).unwrap_err();
+        assert!(refused.contains("WebM does not hold"), "{refused}");
+        let track = track_of(&config, 1, false).unwrap();
         assert_eq!(track.codec, Codec::H264);
-        assert!(PushMuxer::new(true, vec![track.clone()]).is_err());
-        assert!(PushMuxer::new(false, vec![track]).is_ok());
-        let opus = TrackConfig {
-            codec: "opus".to_string(),
+        assert!(PushMuxer::new(true, vec![track.clone()], Metadata::default()).is_err());
+        assert!(PushMuxer::new(false, vec![track], Metadata::default()).is_ok());
+        let opus = DecoderConfig {
+            codec: "opus",
             sample_rate: 48_000,
             channels: 1,
-            ..TrackConfig::default()
+            ..DecoderConfig::default()
         };
-        let track = track_of(&opus, 1).unwrap();
+        let track = track_of(&opus, 1, true).unwrap();
         assert_eq!(&track.private[..8], b"OpusHead");
         assert_eq!(track.codec_delay, 0);
-        assert!(track_of(&TrackConfig::default(), 1).is_err());
+        assert_eq!(track.timescale, 1_000_000);
+        assert!(track_of(&DecoderConfig::default(), 1, true).is_err());
+        let flac = DecoderConfig {
+            codec: "flac",
+            sample_rate: 44_100,
+            channels: 2,
+            description: b"fLaC\x80\0\0\x22",
+            ..DecoderConfig::default()
+        };
+        assert!(
+            track_of(&flac, 1, true)
+                .unwrap_err()
+                .contains("WebM does not hold")
+        );
+        assert!(track_of(&flac, 1, false).is_ok());
+    }
+
+    #[test]
+    fn an_av1_record_is_made_from_the_first_key_frame() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/containers/av1-opus.webm"
+        );
+        let bytes = std::fs::read(path).unwrap();
+        let mut cursor = std::io::Cursor::new(&bytes);
+        let mut source = Source::seekable(&mut cursor);
+        let mut collect = Collect::default();
+        read_matroska(&mut source, &mut collect).unwrap();
+        let track = &collect.header.tracks[0];
+        assert_eq!(track.codec, Codec::Av1);
+        let first = collect
+            .packets
+            .iter()
+            .find(|packet| packet.track == 0)
+            .unwrap();
+        let made = crate::media::configs::av1_record(&first.data).expect("a sequence header");
+        // ffmpeg's record states the same profile, level and format, and
+        // holds a sequence header of the same length (the encoder's own
+        // copy for the container, which differs from the one in the
+        // stream in three tool flags); ours holds the stream's.
+        assert_eq!(&made[..6], &track.private[..6]);
+        assert_eq!(made.len(), track.private.len());
+        assert!(
+            first
+                .data
+                .windows(made.len() - 4)
+                .any(|window| window == &made[4..])
+        );
     }
 }

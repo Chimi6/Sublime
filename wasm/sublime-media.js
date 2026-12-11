@@ -36,8 +36,9 @@ function chain(value, next) {
 }
 
 /**
- * A push muxer: encoded chunks in, an MP4, MOV or M4A file out, a piece at
- * a time. Made by `sublime.createMuxer(format, options)`; see there.
+ * A push muxer: encoded chunks in, an MP4, MOV, M4A, WebM or Matroska file
+ * out, a piece at a time. Made by `sublime.createMuxer(format, options)`;
+ * see there.
  */
 export class Muxer {
   #backend;
@@ -82,7 +83,10 @@ export class Muxer {
       fragment: fragmentDuration ? Math.round(fragmentDuration * 1000) : undefined,
       ...Object.fromEntries(Object.entries(tags).map(([name, value]) => [`tag.${name}`, value])),
     });
-    this.#takesSizes = how !== "fragmented";
+    // WebM and Matroska put a header before every chunk inside a
+    // cluster: the module takes the bytes and hands back the clusters.
+    const clustered = format === "webm" || format === "mkv";
+    this.#takesSizes = how !== "fragmented" && !clustered;
     this.#step(() => chain(backend.muxOpen(text), (opened) => {
       if (opened.handle < 0) {
         throw new Error(`the muxer was not made: ${opened.message}`);
@@ -357,7 +361,9 @@ export class Muxer {
    * Ends the file. What is left is written (to `onData`, each call with
    * the position its bytes belong at: the last calls go back over the
    * file's start, to state the media's length and, with `faststart`, to
-   * put the index in the room left for it). Returns
+   * put the index in the room left for it; for WebM and Matroska, to
+   * state the file's size, where its seek index is and its duration: a
+   * file left without them still plays, and seeks less well). Returns
    * `{ size, warnings, bytes }`: `bytes` is the whole file when the muxer
    * was made without `onData`, otherwise null. A promise with the
    * threaded loader.
@@ -555,6 +561,9 @@ export async function remux(backend, source, from, to, options = {}) {
 }
 
 const MIME = { mp4: "video/mp4", mov: "video/quicktime", m4a: "audio/mp4" };
+// `remux` plans a copy from a file's index, which MP4, MOV, M4A and 3GP
+// have and Matroska, WebM, Ogg and MPEG-TS do not: those are read front to
+// back, by `convert`, with the file in the module's memory.
 
 /** The media calls on a module's exports: what both loaders' backends are made of. */
 export function exportsBackend(getExports) {

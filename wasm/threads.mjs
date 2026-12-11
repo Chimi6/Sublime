@@ -47,12 +47,12 @@ const audioOnly = await sublime.convert(webm, "webm", "opus", { noVideo: true })
 check(audioOnly.status === "converted" && utf8(audioOnly.bytes.slice(0, 4)) === "OggS", `webm -> opus: ${audioOnly.status} ${audioOnly.message}`);
 const muted = await sublime.convert(webm, "webm", "mkv", { noAudio: true, stripMetadata: true, end: "0:01" });
 check(muted.status === "converted" && muted.bytes.length < webm.length, `webm -> mkv, muted and cut: ${muted.status} ${muted.message}`);
-const muxer = await sublime.createMuxer("webm", { tracks: [{ codec: "vp8", codedWidth: 64, codedHeight: 48 }, { codec: "opus", sampleRate: 48000, numberOfChannels: 1 }] });
+const muxer = sublime.createMuxer("webm", { tracks: [{ codec: "vp8", codedWidth: 64, codedHeight: 48 }, { codec: "opus", sampleRate: 48000, numberOfChannels: 1 }] });
 const adding = [];
 for (let frame = 0; frame < 50; frame += 1) {
-  adding.push(muxer.addChunk(0, { type: frame % 25 === 0 ? "key" : "delta", timestamp: frame * 40000, duration: 40000, data: new Uint8Array(300).fill(frame) }));
-  adding.push(muxer.addChunk(1, { type: "key", timestamp: frame * 40000, duration: 20000, data: new Uint8Array([0xf8, 9, 9]) }));
-  adding.push(muxer.addChunk(1, { type: "key", timestamp: frame * 40000 + 20000, duration: 20000, data: new Uint8Array([0xf8, 7, 7]) }));
+  adding.push(muxer.addChunk(0, new Uint8Array(300).fill(frame), { type: frame % 25 === 0 ? "key" : "delta", timestamp: frame * 40000, duration: 40000 }));
+  adding.push(muxer.addChunk(1, new Uint8Array([0xf8, 9, 9]), { type: "key", timestamp: frame * 40000, duration: 20000 }));
+  adding.push(muxer.addChunk(1, new Uint8Array([0xf8, 7, 7]), { type: "key", timestamp: frame * 40000 + 20000, duration: 20000 }));
 }
 const muxed = await muxer.finish();
 await Promise.all(adding);
@@ -60,7 +60,7 @@ check(muxed.bytes.length === muxed.size && muxed.size > 15000, `the muxer in the
 const remuxed = await sublime.convert(muxed.bytes, "webm", "opus", { noVideo: true });
 check(remuxed.status === "converted" && remuxed.bytes.length > 300, `the muxed file reads back: ${remuxed.status} ${remuxed.message}`);
 const refusedTrack = await sublime.createMuxer("webm", { tracks: [{ codec: "flac", sampleRate: 44100, numberOfChannels: 2 }] })
-  .then((bad) => bad.finish()).then(() => "", (error) => error.message);
+  .finish().then(() => "", (error) => error.message);
 check(refusedTrack.includes("description"), `a track that lacks its configuration is refused: ${refusedTrack}`);
 const back = await sublime.convert(again.bytes, "heic", "png");
 check(back.status.startsWith("converted") && back.bytes[1] === 0x50, `heic -> png of our own file: ${back.status} ${back.message}`);

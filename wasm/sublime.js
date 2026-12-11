@@ -35,9 +35,6 @@
 //   sublime.convert(mkv, "mkv", "webm", { noAudio: true, stripMetadata: true, start: "0:30", end: 75.5 });
 //   sublime.convert(recording, "webm", "webm");  // a MediaRecorder file gets its index and length
 //
-// WebCodecs output goes into WebM (or Matroska) as it is encoded, in
-// constant memory; see `createMuxer` and `Muxer` below.
-//
 // Copies. The input is written into the module's memory once and read
 // there in place. The module keeps its output in its own memory until the
 // next call, so `result.bytes` is a copy the caller owns (and can
@@ -53,9 +50,10 @@
 //   // out.blob: the new file; out.losses, out.warnings as convert's
 //
 // And a push muxer takes the chunks of WebCodecs encoders as they are
-// emitted and writes a real MP4, MOV or M4A a piece at a time:
+// emitted and writes a real MP4, MOV, M4A, WebM or Matroska file a piece
+// at a time:
 //
-//   const mux = sublime.createMuxer("mp4", { video: true, audio: true, onData: (bytes, position) => ... });
+//   const mux = sublime.createMuxer("webm", { video: true, audio: true, onData: (bytes, position) => ... });
 //   new VideoEncoder({ output: (chunk, meta) => mux.addVideoChunk(chunk, meta), error });
 //   new AudioEncoder({ output: (chunk, meta) => mux.addAudioChunk(chunk, meta), error });
 //   ... mux.finish();
@@ -285,8 +283,10 @@ export class Sublime {
   /**
    * A push muxer: give it encoded chunks as they are made and it writes
    * an MP4, MOV or M4A file, a piece at a time, holding only the file's
-   * index (4 to 16 bytes a chunk). Made for WebCodecs: a `VideoEncoder`'s
-   * and an `AudioEncoder`'s output callbacks pass straight through.
+   * index (4 to 16 bytes a chunk), or a WebM or Matroska file, holding
+   * one cluster and a short queue that puts the tracks' chunks in order.
+   * Made for WebCodecs: a `VideoEncoder`'s and an `AudioEncoder`'s output
+   * callbacks pass straight through.
    *
    *   const mux = sublime.createMuxer("mp4", {
    *     video: true, audio: true,
@@ -298,7 +298,10 @@ export class Sublime {
    *   await video.flush(); await audio.flush();
    *   const { size } = mux.finish();
    *
-   * `format` is "mp4", "mov" or "m4a". `options`:
+   * `format` is "mp4", "mov", "m4a", "webm" or "mkv". WebM holds VP8,
+   * VP9, AV1, Opus and Vorbis, and a track of anything else is refused
+   * when it is added; WebM and Matroska have one layout (leave `layout`
+   * out) and take no `rotation`. `options`:
    *
    * - `video`, `audio`: `true` to say such a track is coming (the muxer
    *   then holds the first chunks until every track said to come has
@@ -334,11 +337,6 @@ export class Sublime {
   createMuxer(format, options = {}) {
     if (!this.exports) {
       throw new Error("Sublime is reloading after a failed conversion; await ready() and retry");
-    }
-    // WebM and Matroska still have their own muxer, with its own
-    // options, until the two are one.
-    if (format === "webm" || format === "mkv") {
-      return this.#createMatroskaMuxer(format, options);
     }
     return new Muxer(this.#media(), format, options);
   }
@@ -522,49 +520,6 @@ export class Sublime {
     return null;
   }
 
-  /**
-   * A muxer to push encoded chunks into: WebCodecs output into `"webm"` (VP8, VP9, AV1, Opus, Vorbis) or
-   * `"mkv"` (those and H.264, HEVC, AAC, FLAC, MP3), written as the chunks arrive. See `Muxer`.
-   *
-   *   const muxer = sublime.createMuxer("webm", {
-   *     tracks: [{ codec: "vp09.00.10.08", codedWidth: 1280, codedHeight: 720 }, { codec: "opus", sampleRate: 48000, numberOfChannels: 2 }],
-   *     onData: (bytes, position) => writable.write({ type: "write", position, data: bytes }),
-   *   });
-   *   new VideoEncoder({ output: (chunk, metadata) => muxer.addChunk(0, chunk, metadata), error });
-   *   new AudioEncoder({ output: (chunk, metadata) => muxer.addChunk(1, chunk, metadata), error });
-   *   const { patches } = muxer.finish();
-   *   for (const { position, data } of patches) await writable.write({ type: "write", position, data });
-   */
-  #createMatroskaMuxer(format, options = {}) {
-    const text = (value) => new TextEncoder().encode(value);
-    const written = (extra) => ({
-      message: this.#message(),
-      bytes: this.#output(true),
-      position: this.exports.output_position(),
-      ...extra,
-    });
-    return new MatroskaMuxer({
-      open: (lines) => {
-        const formatBytes = text(format);
-        const trackBytes = text(lines);
-        const formatPointer = this.#place(formatBytes);
-        const tracksPointer = this.#place(trackBytes);
-        const id = this.exports.muxer_open(formatPointer, formatBytes.length, tracksPointer, trackBytes.length);
-        this.exports.dealloc(tracksPointer, trackBytes.length);
-        this.exports.dealloc(formatPointer, formatBytes.length);
-        return written({ id });
-      },
-      add: (id, track, key, timestamp, duration, data) => {
-        const pointer = this.#place(data);
-        const code = this.exports.muxer_add(id, track, key ? 1 : 0, timestamp, duration, pointer, data.length);
-        this.exports.dealloc(pointer, data.length);
-        return written({ code });
-      },
-      finish: (id) => written({ code: this.exports.muxer_finish(id) }),
-      drop: (id) => this.exports.muxer_drop(id),
-    }, options);
-  }
-
   #place(bytes) {
     // Addresses are unsigned; past 2 GiB the i32 the export returns is not.
     const ptr = this.exports.alloc(bytes.length) >>> 0;
@@ -583,247 +538,5 @@ export class Sublime {
     const ptr = this.exports.message_ptr() >>> 0;
     const len = this.exports.message_len() >>> 0;
     return new TextDecoder().decode(new Uint8Array(this.exports.memory.buffer, ptr, len));
-  }
-}
-
-/** `next(value)`, now or when `value` settles: one body for the module in this thread and the one in a worker. */
-const after = (value, next) => (value instanceof Promise ? value.then(next) : next(value));
-
-const hex = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-const unhex = (text) => Uint8Array.from(text.match(/../g) ?? [], (pair) => parseInt(pair, 16));
-
-/** The bytes of a BufferSource, or null. */
-function bytesOrNull(data) {
-  if (!data) {
-    return null;
-  }
-  if (ArrayBuffer.isView(data)) {
-    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  }
-  return new Uint8Array(data);
-}
-
-/** Chunks wait for every track's first chunk (and its decoder configuration) no longer than this many bytes. */
-const MOST_WAITING_BYTES = 32 << 20;
-
-/**
- * A WebM or Matroska file being written from encoded chunks. Made by `createMuxer(format, { tracks, onData })`.
- *
- * - `tracks`: one WebCodecs decoder configuration a track, in the order `addChunk` numbers them:
- *   `{ codec, codedWidth, codedHeight, description? }` for video (`VideoDecoderConfig`),
- *   `{ codec, sampleRate, numberOfChannels, description? }` for audio (`AudioDecoderConfig`). `description` goes
- *   into the file as the codec's configuration (`av1C`, `avcC`, `hvcC`, `OpusHead`, the Vorbis headers, `fLaC`
- *   and its stream description, an AudioSpecificConfig). An encoder states it with its first chunk
- *   (`metadata.decoderConfig`): pass the metadata to `addChunk` and it is taken from there, so `tracks` need
- *   only say what is known up front.
- * - `onData(bytes, position)`: called with each piece of the file as it is written, in order (`position` is
- *   where it starts). Without it the pieces are kept and `finish()` returns the whole file.
- *
- * `addChunk(track, chunk, metadata)` takes an `EncodedVideoChunk` or `EncodedAudioChunk` (or `{ type, timestamp,
- * duration, data }` with times in microseconds). Nothing is written until every track has had its first chunk,
- * since that is when its configuration is known; from then on memory is one cluster (a few megabytes) and a
- * short queue that puts the tracks' chunks in order of time. `finish()` returns `{ size, patches, bytes }`:
- * `patches` (`[{ position, data }]`) are three fields at the start of the file known only now (its size, where
- * its seek index is, its duration); write them where the output can be rewound, or leave them, and the file
- * still plays. With the module in a worker (`SublimeThreads`) every method returns a promise.
- */
-export class MatroskaMuxer {
-  #backend;
-  #tracks;
-  #onData;
-  #id = 0;
-  /** The header has been asked for: chunks go to the module from here on. */
-  #opened = false;
-  /** The last call into the module, when it answers later (a worker): the next waits for it. */
-  #tail = undefined;
-  #waiting = [];
-  #waitingBytes = 0;
-  #pieces = [];
-  #finished = false;
-
-  constructor(backend, { tracks = [], onData = null } = {}) {
-    if (!tracks.length) {
-      throw new TypeError("a muxer needs tracks: one decoder configuration each");
-    }
-    this.#backend = backend;
-    this.#onData = onData;
-    this.#tracks = tracks.map((track) => ({
-      codec: track.codec ?? "",
-      width: track.codedWidth ?? track.width ?? 0,
-      height: track.codedHeight ?? track.height ?? 0,
-      sampleRate: track.sampleRate ?? 0,
-      channels: track.numberOfChannels ?? 0,
-      description: bytesOrNull(track.description),
-      seen: false,
-    }));
-  }
-
-  /** The index of the first video track, for `addChunk`. */
-  get video() {
-    return this.#tracks.findIndex((track) => track.width > 0 || /^(vp|av0|avc|hvc|hev)/.test(track.codec));
-  }
-
-  /** The index of the first audio track, for `addChunk`. */
-  get audio() {
-    return this.#tracks.findIndex((track) => track.sampleRate > 0);
-  }
-
-  #emit(written) {
-    if (written.bytes.length === 0) {
-      return;
-    }
-    if (this.#onData) {
-      this.#onData(written.bytes, written.position);
-    } else {
-      this.#pieces.push(written.bytes);
-    }
-  }
-
-  /** Runs `step` after every step before it. */
-  #run(step) {
-    const result = after(this.#tail, step);
-    this.#tail = result instanceof Promise ? result.catch(() => {}) : undefined;
-    return result;
-  }
-
-  #open() {
-    // An AV1 encoder gives no description: the module makes the track's
-    // from the sequence header that starts its first key chunk.
-    const first = (index, track) => {
-      if (track.description?.length || !/^av0?1/.test(track.codec)) {
-        return "";
-      }
-      const chunk = this.#waiting.find((waiting) => waiting.track === index && waiting.key);
-      return chunk ? hex(chunk.data.subarray(0, 1024)) : "";
-    };
-    const lines = this.#tracks.map((track, index) => [
-      track.codec, track.width, track.height, track.sampleRate, track.channels, hex(track.description ?? []),
-      first(index, track),
-    ].join("\t")).join("\n");
-    return after(this.#backend.open(lines), (opened) => {
-      if (!opened.id) {
-        throw new Error(`the muxer could not start: ${opened.message}`);
-      }
-      this.#id = opened.id;
-      this.#emit(opened);
-      const waiting = this.#waiting;
-      this.#waiting = [];
-      this.#waitingBytes = 0;
-      let last;
-      for (const chunk of waiting) {
-        last = after(last, () => this.#add(chunk));
-      }
-      return last;
-    });
-  }
-
-  #add({ track, key, timestamp, duration, data }) {
-    return after(this.#backend.add(this.#id, track, key, timestamp, duration, data), (added) => {
-      if (added.code !== 0) {
-        throw new Error(`the chunk was not written: ${added.message}`);
-      }
-      this.#emit(added);
-    });
-  }
-
-  /** Adds one encoded chunk to track `track` (its index in `tracks`). */
-  addChunk(track, chunk, metadata = undefined) {
-    const described = this.#tracks[track];
-    if (!described || this.#finished) {
-      throw new Error(this.#finished ? "the muxer is finished" : `the muxer has no track ${track}`);
-    }
-    let data;
-    if (typeof chunk.copyTo === "function") {
-      data = new Uint8Array(chunk.byteLength);
-      chunk.copyTo(data);
-    } else {
-      data = bytesOrNull(chunk.data);
-      if (!data) {
-        throw new TypeError("a chunk is an EncodedVideoChunk, an EncodedAudioChunk, or { type, timestamp, duration, data }");
-      }
-    }
-    const entry = {
-      track,
-      key: chunk.type !== "delta",
-      timestamp: chunk.timestamp,
-      duration: chunk.duration ?? -1,
-      data,
-    };
-    if (this.#opened) {
-      return this.#run(() => this.#add(entry));
-    }
-    // The file's header waits for what the encoders say of their streams.
-    const config = metadata?.decoderConfig;
-    if (config) {
-      described.codec = config.codec ?? described.codec;
-      described.width = config.codedWidth ?? described.width;
-      described.height = config.codedHeight ?? described.height;
-      described.sampleRate = config.sampleRate ?? described.sampleRate;
-      described.channels = config.numberOfChannels ?? described.channels;
-      described.description = bytesOrNull(config.description)?.slice() ?? described.description;
-    }
-    described.seen = true;
-    this.#waiting.push(entry);
-    this.#waitingBytes += data.length;
-    if (this.#tracks.every((each) => each.seen) || this.#waitingBytes > MOST_WAITING_BYTES) {
-      this.#opened = true;
-      return this.#run(() => this.#open());
-    }
-    return undefined;
-  }
-
-  /** `addChunk` on the first video track. */
-  addVideoChunk(chunk, metadata) {
-    return this.addChunk(this.video, chunk, metadata);
-  }
-
-  /** `addChunk` on the first audio track. */
-  addAudioChunk(chunk, metadata) {
-    return this.addChunk(this.audio, chunk, metadata);
-  }
-
-  /** Ends the file: `{ size, patches: [{ position, data }], bytes }` (`bytes` is the whole file, patched, without `onData`; else null). */
-  finish() {
-    if (this.#finished) {
-      throw new Error("the muxer is finished");
-    }
-    let opening;
-    if (!this.#opened) {
-      this.#opened = true;
-      opening = this.#run(() => this.#open());
-    }
-    this.#finished = true;
-    return after(opening, () => {
-      return after(this.#run(() => this.#backend.finish(this.#id)), (ended) => {
-        if (ended.code !== 0) {
-          throw new Error(`the file was not finished: ${ended.message}`);
-        }
-        this.#emit(ended);
-        const { size, patches: listed } = JSON.parse(ended.message);
-        const patches = listed.map(({ position, data }) => ({ position, data: unhex(data) }));
-        if (this.#onData) {
-          return { size, patches, bytes: null };
-        }
-        const bytes = new Uint8Array(size);
-        let at = 0;
-        for (const piece of this.#pieces) {
-          bytes.set(piece, at);
-          at += piece.length;
-        }
-        this.#pieces = [];
-        for (const { position, data } of patches) {
-          bytes.set(data, position);
-        }
-        return { size, patches: [], bytes };
-      });
-    });
-  }
-
-  /** Abandons the file. */
-  close() {
-    this.#finished = true;
-    this.#pieces = [];
-    this.#waiting = [];
-    return this.#run(() => (this.#id ? this.#backend.drop(this.#id) : undefined));
   }
 }

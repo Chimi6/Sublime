@@ -87,6 +87,31 @@ check((await sublime.probe(new Blob([fixture("aac-tags-cover.m4a")]))).pictures 
 check((await sublime.probe(new Blob([fixture("rotated-270.mp4")]))).tracks[0].rotation === 270, "probe reads the rotation");
 check(await rejects(() => sublime.probe(new Blob([new Uint8Array(64)]))), "probe rejects what is not media");
 check(await rejects(() => sublime.probe(new Blob([clip.slice(0, 900)]))), "probe rejects a file with no index");
+// Matroska, WebM, Ogg and MPEG-TS are read from the front: the tracks and
+// tags their headers state, without the per-track counts an index gives.
+const container = (name) => new Uint8Array(readFileSync(`tests/fixtures/containers/${name}`));
+const matroska = counting(container("h264-aac-srt.mkv"));
+const inMatroska = await sublime.probe(matroska);
+check(inMatroska.brand === "matroska" && inMatroska.tracks.map((track) => track.codec).join(",") === "h264,aac,text" && inMatroska.tracks[0].width === 160 && inMatroska.tracks[0].enabled && inMatroska.tracks[1].channels === 1 && Math.abs(inMatroska.duration - 2) < 0.1, `probe of a Matroska file: ${JSON.stringify(inMatroska)}`);
+check(inMatroska.tracks[0].samples === undefined, "a file without an index has no sample counts");
+const inWebm = await sublime.probe(new Blob([container("vp8-opus.webm")]));
+check(inWebm.tracks.map((track) => track.codec).join(",") === "vp8,opus" && inWebm.tags.TITLE === "A title", `probe of a WebM file: ${JSON.stringify(inWebm)}`);
+const inOpus = await sublime.probe(new Blob([container("tone.opus")]));
+check(inOpus.brand === "ogg" && inOpus.tracks.length === 1 && inOpus.tracks[0].codec === "opus" && inOpus.tracks[0].sampleRate === 48000, `probe of an Opus file: ${JSON.stringify(inOpus)}`);
+const inTransport = await sublime.probe(new Blob([new Uint8Array(readFileSync("tests/fixtures/ts/h264-aac.ts"))]));
+check(inTransport.brand === "mpegts" && inTransport.tracks.map((track) => track.codec).join(",") === "h264,aac" && inTransport.duration === null, `probe of a transport stream: ${JSON.stringify(inTransport)}`);
+check(await rejects(() => sublime.probe(new Blob([container("h264-aac-srt.mkv").slice(0, 40)]))), "probe rejects a Matroska file cut in its header");
+// A planned copy needs an index: these files convert whole instead.
+const unplanned = await sublime.remux(new Blob([container("h264-aac-srt.mkv")]), "mkv", "mp4");
+check(unplanned.status === "no-path" && unplanned.message.includes("convert"), `a Matroska file is not planned: ${unplanned.status} ${unplanned.message}`);
+const whole = await sublime.convert(container("h264-aac-srt.mkv"), "mkv", "mp4");
+check(whole.status === "converted-with-loss" && new TextDecoder().decode(whole.bytes.slice(4, 8)) === "ftyp", `mkv -> mp4, whole: ${whole.status} ${whole.message}`);
+const fromWhole = await sublime.probe(new Blob([whole.bytes]));
+check(fromWhole.tracks.length === 2 && fromWhole.tracks[0].samples === 50 && fromWhole.tracks[1].samples === 95, `the MP4 made from it holds its packets: ${JSON.stringify(fromWhole.tracks)}`);
+const backAgain = await sublime.convert(whole.bytes, "mp4", "webm");
+check(backAgain.status === "failed" || backAgain.status === "no-path" || backAgain.status.startsWith("converted"), "mp4 -> webm ends cleanly");
+const toMatroska = await sublime.convert(clip, "mp4", "mkv");
+check(toMatroska.status.startsWith("converted") && toMatroska.bytes[0] === 0x1a && toMatroska.bytes[1] === 0x45, `mp4 -> mkv: ${toMatroska.status} ${toMatroska.message}`);
 
 // --- remux: planned in the module, copied outside it ---
 const cases = [

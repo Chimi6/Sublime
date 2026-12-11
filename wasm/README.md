@@ -66,8 +66,9 @@ The API (`sublime.js`):
   The readers refuse nesting past 256 levels and sizes past 2 GiB, so a
   trap should not happen; `wasm/hostile.mjs` runs the hostile-input
   corpus through the module to keep it so.
-- `sublime.createMuxer(format, { tracks, onData })`: WebCodecs output
-  into WebM or Matroska as it is encoded ("Muxing WebCodecs output").
+- `sublime.createMuxer(format, options)`: WebCodecs output into MP4,
+  MOV, M4A, WebM or Matroska as it is encoded ("A muxer for WebCodecs");
+  `sublime.remux` and `sublime.probe` for files too large to bring in.
 - `sublime.encodeRGBA(width, height, pixels, to, options)` and
   `sublime.encodeRGB(...)`: pixels you already hold (a canvas's
   `ImageData`) written as an image, with no file to parse; the result is
@@ -222,151 +223,6 @@ A page that used to build a PAM file around `ImageData` to hand to
 copies cost under 5 ms; the rest of the difference to `encodeRGBA` is
 the alpha channel.
 
-## Audio and video containers
-
-Matroska, WebM, Ogg, Opus files, FLAC files and MPEG transport streams
-convert like any other file. Nothing is decoded or re-encoded: packets
-are copied from one container to the other, so a conversion runs at the
-speed of copying memory and a track the target cannot hold is dropped
-and reported in `losses` (WebM holds VP8, VP9, AV1, Opus and Vorbis; an
-Opus file holds one Opus stream).
-
-```js
-// The Opus track of a WebM, as an .opus file.
-sublime.convert(webm, "webm", "opus", { noVideo: true });
-// Matroska to WebM, muted, without tags, from 0:30 to 1:15.5.
-sublime.convert(mkv, "mkv", "webm", { noAudio: true, stripMetadata: true, start: "0:30", end: 75.5 });
-// A MediaRecorder file (no sizes, no index, no duration) made seekable.
-sublime.convert(recording, "webm", "webm");
-// A broadcast or camera stream into Matroska.
-sublime.convert(ts, "ts", "mkv");
-```
-
-| Option | Value | What it does |
-|---|---|---|
-| `noAudio` | `true` | Drops the audio tracks. |
-| `noVideo` | `true` | Drops the video tracks. |
-| `audioTrack` | a number from 1 | Keeps only that audio track. |
-| `stripMetadata` | `true` | Drops tags, cover pictures, track names, chapter titles. |
-| `start`, `end` | seconds (`12.5`) or `"h:mm:ss.fff"` | The span kept, measured on the input. |
-
-A cut copies streams, so video starts at the key frame at or before
-`start` (the result may begin up to one group of pictures early) and
-ends with the last frame before `end`. Opus is cut to the sample. The
-output's times start at zero. `formats()` lists these under each
-container's `read_options`.
-
-`convert` holds the input and the output in the module's memory, as it
-does for every format: a 1.5 GB video needs about 3 GB of it, more than
-`sublime.wasm` and `sublime-fast.wasm` can address comfortably; the
-threaded module's memory grows to 4 GiB. There is no streaming
-`convert` yet (see "What is not here").
-
-### Muxing WebCodecs output
-
-`createMuxer(format, { tracks, onData })` returns a `Muxer` that takes
-encoded chunks as the browser's encoders hand them out and writes a
-WebM (`"webm"`) or Matroska (`"mkv"`) file piece by piece. What it holds
-is one cluster (up to 5 MiB or 5 seconds, ended at each video key frame)
-and a queue of at most two seconds a track that puts chunks in order of
-time, whatever the length of the recording.
-
-```js
-import { Sublime } from "./sublime.js";
-const sublime = await Sublime.load("./sublime.wasm");
-
-const file = await handle.createWritable();           // File System Access; any sink that can seek
-const muxer = sublime.createMuxer("webm", {
-  tracks: [
-    { codec: "vp09.00.10.08", codedWidth: 1280, codedHeight: 720 },   // a VideoDecoderConfig
-    { codec: "opus", sampleRate: 48000, numberOfChannels: 2 },        // an AudioDecoderConfig
-  ],
-  onData: (bytes, position) => file.write({ type: "write", position, data: bytes }),
-});
-
-const video = new VideoEncoder({
-  output: (chunk, metadata) => muxer.addChunk(0, chunk, metadata),   // an EncodedVideoChunk
-  error: console.error,
-});
-video.configure({ codec: "vp09.00.10.08", width: 1280, height: 720, bitrate: 2_000_000 });
-
-const audio = new AudioEncoder({
-  output: (chunk, metadata) => muxer.addChunk(1, chunk, metadata),   // an EncodedAudioChunk
-  error: console.error,
-});
-audio.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 2, bitrate: 128_000 });
-
-// ... video.encode(frame, { keyFrame }), audio.encode(data) ...
-
-await Promise.all([video.flush(), audio.flush()]);
-const { size, patches } = muxer.finish();
-for (const { position, data } of patches) {
-  await file.write({ type: "write", position, data });
-}
-await file.close();
-```
-
-- **`tracks`** are WebCodecs decoder configurations, in the order
-  `addChunk` numbers them from 0: `{ codec, codedWidth, codedHeight,
-  description? }` for video, `{ codec, sampleRate, numberOfChannels,
-  description? }` for audio. Codec strings are WebCodecs': `vp8`,
-  `vp09...`, `av01...`, `opus`, `vorbis` for WebM, and also `avc1...`,
-  `hvc1...`, `mp4a...`, `flac`, `mp3` for Matroska. `description` is
-  stored as the track's codec configuration (Matroska's CodecPrivate):
-  the `av1C` or `avcC` or `hvcC` record, `OpusHead`, the Xiph-laced
-  Vorbis headers, `fLaC` with its stream description, an
-  AudioSpecificConfig. VP8, VP9 and Opus need none (an Opus track
-  without one gets an `OpusHead` with no pre-skip), and neither does
-  AV1: browsers' AV1 encoders give no description, and the `av1C` is
-  made from the sequence header in the track's first key chunk; H.264, HEVC, AAC,
-  Vorbis and FLAC are refused without theirs. Encode H.264 with
-  `avc: { format: "avc" }` (the default), not `annexb`.
-- **`addChunk(track, chunk, metadata)`** takes an `EncodedVideoChunk` or
-  `EncodedAudioChunk` as it is (`type`, `timestamp` and `duration` in
-  microseconds, `byteLength`, `copyTo`), or a plain `{ type, timestamp,
-  duration, data }`. Pass the encoder's `metadata` along: its
-  `decoderConfig` (sent with the first chunk) carries the `description`
-  and the exact codec string, and is taken from there. `addVideoChunk`
-  and `addAudioChunk` are `addChunk` on the first track of each kind.
-- **When writing starts.** The file's header describes every track, so
-  nothing is written until each track has had its first chunk (or 32 MiB
-  of chunks are waiting, whichever is first); chunks before that are
-  kept. A track that never gets a chunk holds the file back until
-  `finish()`.
-- **`onData(bytes, position)`** gets each piece in order: the header,
-  then a cluster at a time, then the index. `bytes` is yours (a copy).
-  Without `onData` the pieces are kept and `finish()` returns the whole
-  file as `bytes`, already patched.
-- **`finish()`** writes the last cluster and the Cues (the seek index),
-  and returns `{ size, patches, bytes }`. `patches` are three fields
-  near the start of the file that are only known now: the segment's
-  size, where the Cues are, the duration. Write each `data` at its
-  `position` when the output can seek (a `FileSystemWritableFileStream`,
-  an OPFS access handle, a buffer). If it cannot (a network upload, a
-  `MediaSource`), skip them: the file is then what a live recording is,
-  playable from the start, with no duration shown and slower seeking;
-  `convert(file, "webm", "webm")` repairs such a file later.
-- **`close()`** abandons a muxer without finishing it.
-- **Times.** Chunks are written at their `timestamp`, rounded to the
-  millisecond WebM counts in. Audio and video encoders run at different
-  paces; the queue lets a track run two seconds (or 8 MiB) ahead of the
-  others before its chunks are written anyway. An Opus encoder's first
-  chunks hold its pre-skip: the track is given a CodecDelay from its
-  `OpusHead`, so players drop it and sound stays in step with picture.
-- **Errors** are thrown (`Error`): an unknown codec, a codec the format
-  does not hold, a missing `description`, a chunk after `finish()`.
-
-With `SublimeThreads` the module is in a worker: `await
-sublime.createMuxer(...)`, and `addChunk`, `finish` and `close` return
-promises (chunks are written in the order they were added; there is no
-need to await each one). `createMuxer` there loads `sublime.js` from
-beside `sublime-threads.js` for the `Muxer` class.
-
-What is not here: no fragmented or live "cluster
-per chunk" mode for `MediaSource`; no MP4 (a `createMuxer("mp4", ...)`
-of the same shape is planned with the ISO BMFF work); no demuxer that
-hands chunks back to WebCodecs decoders; and `convert` does not stream.
-
 ## Fonts
 
 A written PDF is set in the standard Helvetica and Courier, which every
@@ -489,37 +345,74 @@ no server code is involved.
 
 ## Video and audio files
 
-MP4, MOV, M4A and 3GP are converted without decoding: the tracks'
-samples are copied and a new index is written around them, so the
-conversions here are the ones that need no codec. `formats()` lists the
-four (3GP is read only) and `convert` takes them like any other format:
+MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus files, FLAC files and MPEG
+transport streams are converted without decoding: the tracks' packets
+are copied and a new container is written around them, so the
+conversions here are the ones that need no codec, and they run at the
+speed of copying memory. `formats()` lists the containers (3GP and
+MPEG-TS are read only) and `convert` takes them like any other format:
 
 ```js
-sublime.convert(bytes, "mov", "mp4");                         // change the container
-sublime.convert(bytes, "mp4", "m4a");                         // the audio alone
-sublime.convert(bytes, "mp4", "mp4", { "no-audio": true });    // mute
-sublime.convert(bytes, "mp4", "mp4", { "strip-metadata": true }); // no GPS, device, dates, tags
+sublime.convert(bytes, "mov", "mp4");                          // change the container
+sublime.convert(bytes, "mkv", "mp4");                          // Matroska into MP4, streams copied
+sublime.convert(bytes, "webm", "mp4");                         // a recording into MP4 (VP8, VP9, AV1, Opus)
+sublime.convert(bytes, "ts", "mp4");                           // a broadcast or camera stream
+sublime.convert(bytes, "mp4", "mkv");                          // and back
+sublime.convert(bytes, "mp4", "m4a");                          // the audio alone
+sublime.convert(bytes, "webm", "opus", { noVideo: true });     // the Opus track, as an .opus file
+sublime.convert(bytes, "mp4", "mp4", { noAudio: true });       // mute
+sublime.convert(bytes, "mp4", "mp4", { stripMetadata: true }); // no GPS, device, dates, tags
 sublime.convert(bytes, "mp4", "mp4", { rotate: 90 });          // turn the picture (metadata only)
-sublime.convert(bytes, "mp4", "mp4", { start: 12.5, end: "1:30" }); // cut, from the key frame before
+sublime.convert(bytes, "mkv", "webm", { start: 12.5, end: "1:30" }); // cut, from the key frame before
 sublime.convert(bytes, "mov", "mp4", { layout: "fragmented" }); // for Media Source Extensions
+sublime.convert(recording, "webm", "webm");                    // a MediaRecorder file gets its index and length
 ```
 
-The options (`formats()` describes each, as for any format):
+A track the target cannot hold is dropped and reported in `losses`: WebM
+holds VP8, VP9, AV1, Opus and Vorbis; an Opus file one Opus stream; MP4
+has no place for Vorbis, Theora or MPEG-2 video. Subtitle tracks,
+chapters and attached files do not cross between MP4 and the others yet
+(a loss each).
 
-| Option | Type | Does |
-|---|---|---|
-| `no-audio` | boolean | leaves the audio tracks out |
-| `no-video` | boolean | leaves the video tracks out (writing `m4a` does it by itself) |
-| `audio-track` | integer, from 1 | keeps only that audio track |
-| `strip-metadata` | boolean | leaves out tags, cover art, creation dates, names, timed-metadata tracks |
-| `rotate` | `90`, `180`, `270` | turns the picture clockwise, on top of any turn it has; no frame is touched |
-| `start`, `end` | time: seconds, or `"[h:]m:s"` | the stretch kept; the picture starts at the key frame at or before `start`, and a warning says where |
-| `layout` | `faststart`, `end`, `fragmented` | where the index goes: first (the default, so the file plays as it downloads), last, or in pieces |
+The options are one set for every container (`formats()` describes
+each, as for any format; a name may be written `noAudio` or
+`"no-audio"`):
 
-A file converts into its own format, with any of these or none. A track
-left out, tags removed and a cut come back in `losses` (the status is
-`converted-with-loss`), as a resize does. `DOCS/formats/mp4.md` has what
-is read and written and what is not.
+| Option | Type | Does | Where |
+|---|---|---|---|
+| `no-audio` | boolean | leaves the audio tracks out | every container that holds video |
+| `no-video` | boolean | leaves the video tracks out (writing `m4a` does it by itself) | the same |
+| `audio-track` | integer, from 1 | keeps only that audio track | all |
+| `strip-metadata` | boolean | leaves out tags, cover art, creation dates, names, chapter titles, timed-metadata tracks | all |
+| `start`, `end` | time: seconds, or `"[h:]m:s"` | the stretch kept; the picture starts at the key frame at or before `start` (up to one group of pictures early), Opus is cut to the sample, and the output's times start at zero | all, but not into MP4, MOV or M4A from another family: convert first, then cut |
+| `rotate` | `90`, `180`, `270` | turns the picture clockwise, on top of any turn it has; no frame is touched | into MP4 and MOV |
+| `layout` | `faststart`, `end`, `fragmented` | where the index goes: first (the default within MP4, MOV, M4A, so the file plays as it downloads), last, or in pieces | into MP4, MOV, M4A; from Matroska, WebM, Ogg or MPEG-TS the index is written last (or in pieces), and converting the result into its own format moves it to the front |
+
+An option a conversion does not use comes back as a warning (`rotate
+has no effect on mkv -> webm`). A file converts into its own format,
+with any of these or none. A track left out, tags removed and a cut
+come back in `losses` (the status is `converted-with-loss`), as a resize
+does. `DOCS/formats/mp4.md`, `matroska.md`, `ogg.md` and `mpegts.md`
+have what is read and written and what is not, and
+`DOCS/formats/media.md` how the containers meet.
+
+`convert` holds the input and the output in the module's memory, as it
+does for every format: a 1.5 GB video needs about 3 GB of it, more than
+`sublime.wasm` and `sublime-fast.wasm` can address comfortably; the
+threaded module's memory grows to 4 GiB. For MP4, MOV, M4A and 3GP
+sources there is `remux`, below, which never brings the file in. For
+Matroska, WebM, Ogg and MPEG-TS sources there is no such way yet:
+
+```js
+// Matroska to MP4: streams copied, the file in the module's memory.
+const bytes = new Uint8Array(await file.arrayBuffer());
+const out = sublime.convert(bytes, "mkv", "mp4");
+if (out.status.startsWith("converted")) {
+  download(new Blob([out.bytes], { type: "video/mp4" }), "film.mp4");
+  // out.losses: the subtitle track, chapters and attachments, when it had any
+}
+// remux(file, "mkv", "mp4") answers status "no-path": see below.
+```
 
 ### Large files: `remux` and `probe`
 
@@ -549,9 +442,19 @@ of memory, on the page's main thread if you like.
 - `source`: a `Blob` (a `File`), or `{ size, read(offset, length) }`
   whose `read` returns a `Uint8Array` or a promise of one (an OPFS
   handle, a `fetch` with a `Range` header, a file in node).
-- `from`, `to`, `options`: as `convert`'s. `layout: "fragmented"` is not
-  planned (its pieces interleave and must be written): `failed`, with a
-  message; use `convert`, or the push muxer.
+- `from`, `to`, `options`: as `convert`'s, between MP4, MOV, M4A and
+  3GP. `layout: "fragmented"` is not planned (its pieces interleave and
+  must be written): `failed`, with a message; use `convert`, or the push
+  muxer.
+- **Not Matroska, WebM, Ogg or MPEG-TS, at either end.** A planned copy
+  is made from a file's index, and those files have none to plan from:
+  they are read front to back, every packet through the demuxer.
+  `remux(file, "mkv", "mp4")` (and `"mp4"` to `"mkv"`) returns
+  `status: "no-path"` with a message that says so; `convert` does the
+  conversion with the file in memory. Reading such a file by slices as
+  it is converted needs the demuxers to stop and resume in the middle
+  of an element when the next slice has not arrived, which they do not
+  do yet.
 - The result: `{ status, message, warnings, losses, crashed, pieces,
   size, blob, writeTo }`. `blob` is null when the source was not a
   `Blob`. `await out.writeTo((bytes, position) => ..., chunkBytes)` reads
@@ -576,9 +479,19 @@ file holds, for a page to show before it offers anything:
 ```
 
 `codec` is one of `h264`, `hevc`, `av1`, `vp9`, `vp8`, `aac`, `opus`,
-`mp3`, `flac`, `alac`, `ac3`, `eac3`, `pcm`, `text`, `webvtt`, or
-`mp4:<type>` for one the module has no name for. It rejects for a file
-that is not MP4, MOV, M4A or 3GP.
+`mp3`, `flac`, `alac`, `ac3`, `eac3`, `vorbis`, `pcm`, `text`, `webvtt`,
+or `mp4:<type>` or `mkv:<CodecID>` for one the module has no name for.
+
+`probe` also reads Matroska, WebM, Ogg (and Opus), FLAC and MPEG-TS
+files, told by their first bytes. Those have no index, so it reads from
+the front as far as the headers go (a quarter of a megabyte at a time;
+for MPEG-TS, until every stream has shown its configuration) and
+answers with what they state: `brand` is `"matroska"`, `"ogg"`,
+`"flac"` or `"mpegts"`; `duration` is the file's when it states one,
+else `null`; and a track has `id`, `kind`, `codec`, `language`,
+`enabled` and its size or rate and channels, but no `duration`,
+`samples` or `keyframes` (those would take reading the whole file).
+It rejects for anything else.
 
 Fragmented sources (a `MediaRecorder` file, a DASH download) are read
 too; each fragment's index is one more small read, so a long one takes a
@@ -630,8 +543,9 @@ layouts that write chunks in arrival order (`end` and `faststart`) a
 chunk's bytes never enter the module at all: the module is told its size
 and times, and `onData` is called with the chunk itself.
 
-`sublime.createMuxer(format, options)`: `format` is `"mp4"`, `"mov"` or
-`"m4a"`.
+`sublime.createMuxer(format, options)`: `format` is `"mp4"`, `"mov"`,
+`"m4a"`, `"webm"` or `"mkv"`. The API is the same for all five; what
+differs for WebM and Matroska is said under "WebM and Matroska" below.
 
 - `video`, `audio`: `true` for a track that will come, taken from the
   `decoderConfig` of that encoder's first output; or a decoder config
@@ -686,7 +600,72 @@ The muxer:
   (`bytes` null with `onData`). `close()` drops the muxer instead.
 - `size`: the bytes written so far.
 
-What each config becomes:
+#### WebM and Matroska
+
+`createMuxer("webm", ...)` and `createMuxer("mkv", ...)` write the file
+as clusters, each chunk behind a few bytes of header, so the chunks'
+bytes do go through the module (as with `fragmented`); what it holds is
+one cluster (up to 5 MiB or 5 seconds, ended at each video key frame)
+and a queue of at most two seconds or 8 MiB a track that puts the
+chunks in order of time, whatever the length of the recording.
+
+```js
+const writable = await handle.createWritable();        // File System Access; any sink that takes a position
+const mux = sublime.createMuxer("webm", {
+  video: true, audio: true,
+  onData: (bytes, position) => writable.write({ type: "write", position, data: bytes }),
+});
+
+const video = new VideoEncoder({
+  output: (chunk, metadata) => mux.addVideoChunk(chunk, metadata),
+  error: console.error,
+});
+video.configure({ codec: "vp09.00.10.08", width: 1280, height: 720, bitrate: 2_000_000 });
+
+const audio = new AudioEncoder({
+  output: (chunk, metadata) => mux.addAudioChunk(chunk, metadata),
+  error: console.error,
+});
+audio.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 2, bitrate: 128_000 });
+
+// ... video.encode(frame, { keyFrame }), audio.encode(data) ...
+
+await Promise.all([video.flush(), audio.flush()]);
+const { size } = mux.finish();
+await writable.close();
+```
+
+- **Codecs.** WebM holds `vp8`, `vp09.*`, `av01.*`, `opus` and `vorbis`;
+  a track of anything else is refused when it is added ("WebM does not
+  hold it"). Matroska also takes `avc1.*`, `hvc1.*`, `mp4a.*`, `flac`
+  and `mp3`. The `description` is stored as the track's CodecPrivate:
+  `avcC`, `hvcC`, `av1C` (made from the first key chunk when the encoder
+  gives none; chunks wait in the module until that key frame comes, 32
+  MiB at most), `OpusHead` (one with no pre-skip is made when there is
+  none), the Xiph-laced Vorbis headers, `fLaC` with its stream
+  description, an AudioSpecificConfig. A VP9 track's profile, level and
+  bit depth are written from its codec string.
+- **Layout.** There is one: leave `layout`, `faststart`, `fragmented`,
+  `reserve` and `fragmentDuration` out (any but `end` is refused).
+  `rotation` has no place in these files and is not written.
+- **`onData` and `finish`.** Pieces come in order: the header, a
+  cluster at a time, then the seek index (Cues). `finish` then calls
+  `onData` three more times with positions near the file's start: the
+  segment's size, where the Cues are, the duration. A sink that cannot
+  go back (a network upload) may ignore calls whose position is below
+  what it has written: the file is then what a live recording is,
+  playable from the start, with no duration shown and slower seeking,
+  and `convert(file, "webm", "webm")` repairs it later.
+- **Times.** Chunks are written at their `timestamp`, rounded to the
+  millisecond WebM counts in; `meta.dts` is not used (Matroska stores
+  when a frame is shown, in the order the frames are decoded: add them
+  in that order). An Opus track is given a CodecDelay from its
+  `OpusHead`, so players drop the pre-skip and sound stays in step with
+  picture.
+- A file made this way converts on like any other:
+  `sublime.convert(bytes, "webm", "mp4")`.
+
+What each config becomes in MP4, MOV and M4A:
 
 | `codec` | Needs | Written as |
 |---|---|---|

@@ -244,7 +244,9 @@ pub fn shared_track(track: &Track, index: usize, presentation: Option<u64>) -> m
         shared.language = track.language.clone();
     }
     shared.name = track.name.clone();
-    shared.enabled = track.default;
+    // Matroska's default flag is a preference among tracks, not whether
+    // a track plays at all: every track read is one to play.
+    shared.enabled = true;
     shared.video = track.video.map(|video| media::Video {
         width: video.width,
         height: video.height,
@@ -338,6 +340,106 @@ pub struct Lane {
     is_opus: bool,
 }
 
+/// The stream model's track for a shared one, and how its packets'
+/// times move (`Lane`, its `output` left at zero); `None` for a track
+/// that does not cross (subtitles, data, a codec neither Matroska nor
+/// Ogg names). `movie_timescale` is what the track's edits are counted
+/// in; what cannot be said on the other side is added to `losses`.
+pub fn stream_track(
+    shared: &media::Track,
+    movie_timescale: u32,
+    losses: &mut Vec<String>,
+) -> Option<(Track, Lane)> {
+    let crosses = matches!(shared.kind, TrackKind::Video | TrackKind::Audio);
+    let codec = stream_codec(&shared.codec).filter(|_| crosses)?;
+    let kind = match shared.kind {
+        TrackKind::Video => Kind::Video,
+        _ => Kind::Audio,
+    };
+    let mut track = Track::new(shared.id, kind, codec, shared.timescale);
+    track.private = match shared.codec {
+        media::Codec::Vp9 => stream_vp9(&shared.config),
+        // Matroska keeps no configuration for these.
+        media::Codec::Ac3 | media::Codec::Eac3 => Vec::new(),
+        _ => shared.config.clone(),
+    };
+    if shared.language != "und" {
+        track.language = shared.language.clone();
+    }
+    track.name = shared.name.clone();
+    track.default = shared.enabled;
+    track.video = shared.video.map(|video| super::Video {
+        width: video.width,
+        height: video.height,
+        ..Default::default()
+    });
+    if shared.video.is_some_and(|video| video.rotation != 0) {
+        losses
+            .push("the picture's rotation is left out: the target has no place for it".to_string());
+    }
+    track.audio = shared.audio.map(|audio| Audio {
+        sample_rate: f64::from(audio.sample_rate),
+        channels: audio.channels,
+        bit_depth: audio.bits,
+    });
+    // The edit list: a gap first, then where in the media the track
+    // starts; anything more is not said in Matroska or Ogg.
+    let mut gap = 0i64;
+    let mut skipped = 0i64;
+    let mut edits = shared.edits.iter();
+    for edit in edits.by_ref() {
+        match edit.media_time {
+            None => {
+                let ticks = edit.duration.min(i64::MAX as u64) as i64;
+                let ticks = media::rescale(ticks, movie_timescale, shared.timescale);
+                gap = gap.saturating_add(ticks);
+            }
+            Some(media_time) => {
+                skipped = media_time.max(0);
+                break;
+            }
+        }
+    }
+    if edits.next().is_some() {
+        losses.push(
+            "an edit list of several pieces is flattened: the track plays from its first piece on"
+                .to_string(),
+        );
+    }
+    let is_opus = track.codec == Codec::Opus;
+    if is_opus {
+        // The pre-skip the header states, unless an edit says where
+        // the sound starts.
+        let stated = track
+            .private
+            .get(10..12)
+            .map(|field| i64::from(u16::from_le_bytes([field[0], field[1]])))
+            .unwrap_or(0);
+        let stated = media::rescale(stated, 48_000, shared.timescale);
+        if skipped == 0 {
+            skipped = stated;
+        }
+        let samples = media::rescale(skipped, shared.timescale, 48_000);
+        let samples = samples.clamp(0, i64::from(u16::MAX)) as u16;
+        if let Some(field) = track.private.get_mut(10..12) {
+            field.copy_from_slice(&samples.to_le_bytes());
+        }
+        track.seek_preroll = 80_000_000;
+    }
+    if kind == Kind::Audio {
+        track.codec_delay = media::rescale(skipped, shared.timescale, 1_000_000_000) as u64;
+    }
+    let lane = Lane {
+        output: 0,
+        shift: skipped.saturating_sub(gap),
+        opus_end: shared
+            .duration
+            .map(|ticks| ticks.min(i64::MAX as u64) as i64),
+        is_opus,
+    };
+    Some((track, lane))
+}
+
 /// The stream model's description of a file the shared model
 /// describes: the header, where each shared track goes (`None`: left
 /// out), and what was left out or lost.
@@ -354,9 +456,7 @@ pub fn stream_header(media: &Media) -> (Header, Vec<Option<Lane>>, Vec<String>) 
     let mut lanes = Vec::with_capacity(media.tracks.len());
     let mut losses = Vec::new();
     for shared in &media.tracks {
-        let crosses = matches!(shared.kind, TrackKind::Video | TrackKind::Audio);
-        let codec = stream_codec(&shared.codec).filter(|_| crosses);
-        let Some(codec) = codec else {
+        let Some((track, mut lane)) = stream_track(shared, media.timescale, &mut losses) else {
             // Text and data tracks are described differently by every
             // family; none crosses yet.
             losses.push(format!(
@@ -367,97 +467,8 @@ pub fn stream_header(media: &Media) -> (Header, Vec<Option<Lane>>, Vec<String>) 
             lanes.push(None);
             continue;
         };
-        let kind = match shared.kind {
-            TrackKind::Video => Kind::Video,
-            _ => Kind::Audio,
-        };
-        let mut track = Track::new(shared.id, kind, codec, shared.timescale);
-        track.private = match shared.codec {
-            media::Codec::Vp9 => stream_vp9(&shared.config),
-            // Matroska keeps no configuration for these.
-            media::Codec::Ac3 | media::Codec::Eac3 => Vec::new(),
-            _ => shared.config.clone(),
-        };
-        if shared.language != "und" {
-            track.language = shared.language.clone();
-        }
-        track.name = shared.name.clone();
-        track.default = shared.enabled;
-        track.video = shared.video.map(|video| super::Video {
-            width: video.width,
-            height: video.height,
-            ..Default::default()
-        });
-        if shared.video.is_some_and(|video| video.rotation != 0) {
-            losses.push(
-                "the picture's rotation is left out: the target has no place for it".to_string(),
-            );
-        }
-        track.audio = shared.audio.map(|audio| Audio {
-            sample_rate: f64::from(audio.sample_rate),
-            channels: audio.channels,
-            bit_depth: audio.bits,
-        });
-        // The edit list: a gap first, then where in the media the track
-        // starts; anything more is not said in Matroska or Ogg.
-        let mut gap = 0i64;
-        let mut skipped = 0i64;
-        let mut edits = shared.edits.iter();
-        let mut flattened = false;
-        for edit in edits.by_ref() {
-            match edit.media_time {
-                None => {
-                    let ticks = edit.duration.min(i64::MAX as u64) as i64;
-                    gap = gap.saturating_add(media::rescale(
-                        ticks,
-                        media.timescale,
-                        shared.timescale,
-                    ));
-                }
-                Some(media_time) => {
-                    skipped = media_time.max(0);
-                    break;
-                }
-            }
-        }
-        flattened |= edits.next().is_some();
-        if flattened {
-            losses.push(
-                "an edit list of several pieces is flattened: the track plays from its first piece on"
-                    .to_string(),
-            );
-        }
-        let is_opus = track.codec == Codec::Opus;
-        if is_opus {
-            // The pre-skip the header states, unless an edit says where
-            // the sound starts.
-            let stated = track
-                .private
-                .get(10..12)
-                .map(|field| i64::from(u16::from_le_bytes([field[0], field[1]])))
-                .unwrap_or(0);
-            let stated = media::rescale(stated, 48_000, shared.timescale);
-            if skipped == 0 {
-                skipped = stated;
-            }
-            let samples = media::rescale(skipped, shared.timescale, 48_000);
-            let samples = samples.clamp(0, i64::from(u16::MAX)) as u16;
-            if let Some(field) = track.private.get_mut(10..12) {
-                field.copy_from_slice(&samples.to_le_bytes());
-            }
-            track.seek_preroll = 80_000_000;
-        }
-        if kind == Kind::Audio {
-            track.codec_delay = media::rescale(skipped, shared.timescale, 1_000_000_000) as u64;
-        }
-        lanes.push(Some(Lane {
-            output: header.tracks.len(),
-            shift: skipped.saturating_sub(gap),
-            opus_end: shared
-                .duration
-                .map(|ticks| ticks.min(i64::MAX as u64) as i64),
-            is_opus,
-        }));
+        lane.output = header.tracks.len();
+        lanes.push(Some(lane));
         header.tracks.push(track);
     }
     (header, lanes, losses)

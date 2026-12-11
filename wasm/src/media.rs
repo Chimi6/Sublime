@@ -11,17 +11,25 @@
 //! The push muxer takes encoded chunks as an encoder emits them and, for
 //! the layouts that write the media in arrival order, only their sizes
 //! and times: the host writes the chunk's bytes itself, straight to
-//! where the file is going, and the module keeps the index.
+//! where the file is going, and the module keeps the index. It writes
+//! MP4, MOV and M4A (`Mp4Writer`) and WebM and Matroska (`PushMuxer`,
+//! which takes the chunks' bytes: they go into clusters with a header
+//! each), from tracks described once, by `media::webcodecs`.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use sublime::audio::{Metadata, TagKey};
 use sublime::converters::container;
+use sublime::converters::media::Container;
 use sublime::io::isobmff::demux;
-use sublime::io::isobmff::mux::{Brand, Finished, Layout, Mp4Writer, PacketTime, WriterOptions};
+use sublime::io::isobmff::mux::{
+    Brand, Finished, Layout, Mp4Writer, PacketTime, Patch, WriterOptions,
+};
 use sublime::io::isobmff::remux::{Notes, Plan};
+use sublime::io::matroska::push::{self, PushMuxer};
 use sublime::limits;
+use sublime::media::Demuxer;
 use sublime::media::options::CopyOptions;
 use sublime::media::webcodecs::{self, DecoderConfig};
 use sublime::media::{Codec, MediaError, Source, Track, configs};
@@ -45,6 +53,75 @@ impl Sparse {
         let from = usize::try_from(offset - start).ok()?;
         let to = from.checked_add(usize::try_from(length).ok()?)?;
         piece.get(from..to)
+    }
+
+    /// The bytes in hand from `offset` on, to the end of the piece
+    /// that holds it.
+    fn from(&self, offset: u64) -> Option<&[u8]> {
+        let (start, piece) = self.pieces.range(..=offset).next_back()?;
+        let from = usize::try_from(offset - start).ok()?;
+        piece.get(from..).filter(|bytes| !bytes.is_empty())
+    }
+}
+
+/// What a front-to-back reader of the file asks for at a time when the
+/// bytes it wants are not in hand; it grows with what has been fed, so
+/// that reading on costs a number of rounds that stays small.
+const STREAM_WINDOW: u64 = 256 << 10;
+
+/// The file begun, read from its start as the stream demuxers
+/// (Matroska, Ogg, FLAC, MPEG-TS) read: a read of bytes not fed yet
+/// fails, and notes what to feed.
+struct Front<'a> {
+    file: &'a mut Sparse,
+    position: u64,
+}
+
+impl std::io::Read for Front<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.position >= self.file.length || buffer.is_empty() {
+            return Ok(0);
+        }
+        let Some(bytes) = self.file.from(self.position) else {
+            let wanted = STREAM_WINDOW.max(self.file.held);
+            let wanted = wanted.min(self.file.length - self.position);
+            self.file.missing.push((self.position, wanted));
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        };
+        let count = bytes.len().min(buffer.len());
+        buffer[..count].copy_from_slice(&bytes[..count]);
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+
+impl sublime::audio::source::Seekable for Front<'_> {
+    fn seek_to(&mut self, position: u64) -> std::io::Result<()> {
+        self.position = position;
+        Ok(())
+    }
+
+    fn length(&self) -> Option<u64> {
+        Some(self.file.length)
+    }
+}
+
+/// The container a file's first bytes show, of those read front to
+/// back; `None` for anything else (the ISO BMFF family, by its index).
+fn stream_container(start: &[u8]) -> Option<(Container, &'static str)> {
+    let synced = |first: usize, step: usize| {
+        start.get(first) == Some(&0x47) && start.get(first + step).is_none_or(|byte| *byte == 0x47)
+    };
+    if start.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        Some((Container::Matroska, "matroska"))
+    } else if start.starts_with(b"OggS") {
+        Some((Container::Ogg, "ogg"))
+    } else if start.starts_with(b"fLaC") {
+        Some((Container::Flac, "flac"))
+    } else if synced(0, 188) || synced(4, 192) {
+        Some((Container::MpegTs, "mpegts"))
+    } else {
+        None
     }
 }
 
@@ -138,7 +215,129 @@ pub fn file_plan(brand: Brand, copy: &CopyOptions) -> Result<Planned, MediaError
 /// What the file begun holds, as JSON (`describe`), or the ranges to
 /// feed first.
 pub fn file_info() -> Result<Result<String, Vec<(u64, u64)>>, MediaError> {
-    with_index(|file| demux::read(file).map(|movie| describe(&movie)))
+    // The file's first bytes say which family it is.
+    let family = FILE.with(|file| {
+        let mut file = file.borrow_mut();
+        let Some(file) = file.as_mut() else {
+            return Err(MediaError::malformed("no file was begun"));
+        };
+        let start = WINDOW.min(file.length);
+        match file.covers(0, start) {
+            Some(bytes) => Ok(Ok(stream_container(bytes))),
+            None => Ok(Err(vec![(0, start)])),
+        }
+    })?;
+    match family {
+        Err(ranges) => Ok(Err(ranges)),
+        Ok(None) => with_index(|file| demux::read(file).map(|movie| describe(&movie))),
+        Ok(Some((container, name))) => stream_info(container, name),
+    }
+}
+
+/// What a Matroska, WebM, Ogg, FLAC or MPEG-TS file holds, from its
+/// start: the description its demuxer settles before the first packet.
+/// The file is read from the front as far as that takes (the headers;
+/// for MPEG-TS, until every stream has shown its configuration), each
+/// round over from the start with more of it fed.
+fn stream_info(
+    container: Container,
+    name: &str,
+) -> Result<Result<String, Vec<(u64, u64)>>, MediaError> {
+    FILE.with(|file| {
+        let mut file = file.borrow_mut();
+        let Some(file) = file.as_mut() else {
+            return Err(MediaError::malformed("no file was begun"));
+        };
+        file.missing.clear();
+        let described = {
+            let mut front = Front {
+                file: &mut *file,
+                position: 0,
+            };
+            let mut source = sublime::audio::Source::seekable(&mut front);
+            sublime::converters::media::pull(container, &mut source)
+                .map(|pulled| describe_media(name, pulled.media()))
+        };
+        match (described, file.missing.pop()) {
+            (Ok(json), _) => Ok(Ok(json)),
+            (Err(_), Some(range)) => Ok(Err(vec![range])),
+            (Err(error), None) => Err(error),
+        }
+    })
+}
+
+/// A file of the stream family as JSON for a page, in the shape of
+/// `describe`: `{"brand","fragmented","duration" (seconds, or null when
+/// the file does not state one),"tracks":[{"id","kind","codec",
+/// "enabled","language", and "width","height","rotation" or
+/// "sampleRate","channels"}],"tags":{...},"pictures":n}`. A track's
+/// own duration and its sample and key frame counts are not here: they
+/// are known only by reading the whole file.
+fn describe_media(brand: &str, media: &sublime::media::Media) -> String {
+    let mut json = String::from("{\"brand\":");
+    json_text(&mut json, brand);
+    json.push_str(",\"fragmented\":false,\"duration\":");
+    match media.duration {
+        Some(ticks) => json.push_str(&format!(
+            "{}",
+            ticks as f64 / f64::from(media.timescale.max(1))
+        )),
+        None => json.push_str("null"),
+    }
+    json.push_str(",\"tracks\":[");
+    for (index, track) in media.tracks.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        json.push_str(&format!("{{\"id\":{},\"kind\":", track.id));
+        json_text(&mut json, track.kind.name());
+        json.push_str(",\"codec\":");
+        json_text(&mut json, track.codec.name());
+        json.push_str(&format!(",\"enabled\":{},\"language\":", track.enabled));
+        json_text(&mut json, &track.language);
+        track_shape(&mut json, track);
+        json.push('}');
+    }
+    json.push_str("],");
+    tags_json(&mut json, &media.metadata);
+    json
+}
+
+/// A track's picture or sound, as `describe` and `describe_media` say
+/// it.
+fn track_shape(json: &mut String, track: &Track) {
+    if let Some(video) = track.video {
+        json.push_str(&format!(
+            ",\"width\":{},\"height\":{},\"rotation\":{}",
+            video.width, video.height, video.rotation
+        ));
+    }
+    if let Some(audio) = track.audio {
+        json.push_str(&format!(
+            ",\"sampleRate\":{},\"channels\":{}",
+            audio.sample_rate, audio.channels
+        ));
+    }
+}
+
+/// `"tags":{...},"pictures":n}`: the end of a description.
+fn tags_json(json: &mut String, metadata: &Metadata) {
+    json.push_str("\"tags\":{");
+    let mut seen: Vec<&str> = Vec::new();
+    for tag in &metadata.tags {
+        let name = tag.key.name();
+        if seen.contains(&name) {
+            continue;
+        }
+        if !seen.is_empty() {
+            json.push(',');
+        }
+        seen.push(name);
+        json_text(json, name);
+        json.push(':');
+        json_text(json, &tag.value);
+    }
+    json.push_str(&format!("}},\"pictures\":{}}}", metadata.pictures.len()));
 }
 
 fn json_text(out: &mut String, text: &str) {
@@ -195,39 +394,11 @@ fn describe(movie: &demux::Movie) -> String {
             track.enabled
         ));
         json_text(&mut json, &track.language);
-        if let Some(video) = track.video {
-            json.push_str(&format!(
-                ",\"width\":{},\"height\":{},\"rotation\":{}",
-                video.width, video.height, video.rotation
-            ));
-        }
-        if let Some(audio) = track.audio {
-            json.push_str(&format!(
-                ",\"sampleRate\":{},\"channels\":{}",
-                audio.sample_rate, audio.channels
-            ));
-        }
+        track_shape(&mut json, track);
         json.push('}');
     }
-    json.push_str("],\"tags\":{");
-    let mut seen: Vec<&str> = Vec::new();
-    for tag in &media.metadata.tags {
-        let name = tag.key.name();
-        if seen.contains(&name) {
-            continue;
-        }
-        if !seen.is_empty() {
-            json.push(',');
-        }
-        seen.push(name);
-        json_text(&mut json, name);
-        json.push(':');
-        json_text(&mut json, &tag.value);
-    }
-    json.push_str(&format!(
-        "}},\"pictures\":{}}}",
-        media.metadata.pictures.len()
-    ));
+    json.push_str("],");
+    tags_json(&mut json, &media.metadata);
     json
 }
 
@@ -269,14 +440,135 @@ fn with_index<T>(
     })
 }
 
+/// What a muxer writes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    /// MP4, MOV or M4A, through `Mp4Writer`.
+    Iso(Brand),
+    /// Matroska, or WebM when `webm`, through `PushMuxer`.
+    Matroska { webm: bool },
+}
+
+/// A chunk held until the file can start.
+struct Waiting {
+    track: usize,
+    timestamp: i64,
+    duration: Option<u64>,
+    key: bool,
+    data: Vec<u8>,
+}
+
 /// A push muxer the host holds by number.
 struct Muxer {
-    brand: Brand,
+    target: Target,
     layout: Layout,
     metadata: Metadata,
     /// The tracks, until the first chunk makes the writer of them.
     tracks: Vec<Track>,
     writer: Option<Mp4Writer>,
+    /// The Matroska or WebM file once it has started: its header names
+    /// every track's configuration, so it starts when each has one.
+    pusher: Option<PushMuxer>,
+    /// Chunks that came before an AV1 track's first key frame, where
+    /// its configuration is read.
+    waiting: Vec<Waiting>,
+    waiting_bytes: usize,
+}
+
+/// The most bytes of chunks held while an AV1 track's first key frame
+/// has not come.
+const MOST_WAITING_BYTES: usize = 32 << 20;
+
+impl Muxer {
+    /// Whether every AV1 track has its configuration.
+    fn described(&self) -> bool {
+        self.tracks
+            .iter()
+            .all(|track| track.codec != Codec::Av1 || !track.config.is_empty())
+    }
+
+    /// Starts the Matroska or WebM file: the header, then the chunks
+    /// that waited for it.
+    fn start_pusher(&mut self, webm: bool) -> Result<(), String> {
+        let mut tracks = Vec::with_capacity(self.tracks.len());
+        for (index, track) in self.tracks.iter().enumerate() {
+            tracks.push(push::track_from(track, index as u32 + 1, webm)?);
+        }
+        let metadata = std::mem::take(&mut self.metadata);
+        let mut pusher =
+            PushMuxer::new(webm, tracks, metadata).map_err(|error| error.to_string())?;
+        self.waiting_bytes = 0;
+        for chunk in std::mem::take(&mut self.waiting) {
+            pusher
+                .add(
+                    chunk.track,
+                    chunk.timestamp,
+                    chunk.duration,
+                    chunk.key,
+                    &chunk.data,
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        self.pusher = Some(pusher);
+        Ok(())
+    }
+
+    /// Takes a chunk of a Matroska or WebM file.
+    fn push_chunk(
+        &mut self,
+        webm: bool,
+        track: usize,
+        data: &[u8],
+        time: &ChunkTime,
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        if track >= self.tracks.len() {
+            return Err(format!("there is no track {track}"));
+        }
+        if !time.timestamp.is_finite() || time.timestamp.abs() > 9.0e15 {
+            return Err("a chunk's timestamp is not a number".to_string());
+        }
+        let timestamp = time.timestamp.round() as i64;
+        let duration = (0.0..9.0e15)
+            .contains(&time.duration)
+            .then_some(time.duration.round() as u64);
+        if self.pusher.is_none() {
+            // AV1 from an encoder brings no record: the first key
+            // frame's sequence header is where it is read.
+            if let Some(found) = self.tracks.get_mut(track)
+                && found.codec == Codec::Av1
+                && found.config.is_empty()
+                && time.key
+                && let Some(record) = configs::av1_record(data)
+            {
+                found.config = record;
+            }
+            if !self.described() {
+                self.waiting_bytes += data.len();
+                if self.waiting_bytes > MOST_WAITING_BYTES {
+                    return Err(
+                        "the AV1 track has no description and its first key frame has not come: nothing can be written yet"
+                            .to_string(),
+                    );
+                }
+                self.waiting.push(Waiting {
+                    track,
+                    timestamp,
+                    duration,
+                    key: time.key,
+                    data: data.to_vec(),
+                });
+                return Ok(());
+            }
+            self.start_pusher(webm)?;
+        }
+        let Some(pusher) = self.pusher.as_mut() else {
+            return Err("the muxer could not start".to_string());
+        };
+        let added = pusher.add(track, timestamp, duration, time.key, data);
+        out.extend_from_slice(&pusher.take().1);
+        added.map_err(|error| error.to_string())
+    }
 }
 
 /// The room left for the index by `layout=reserve` when the host names
@@ -300,10 +592,12 @@ fn number<T: std::str::FromStr>(key: &str, value: &str) -> Result<T, String> {
         .map_err(|_| format!("'{value}' is not a valid {key}"))
 }
 
-/// Opens a muxer from `format=`, `layout=`, `reserve=`, `fragment=` and
-/// `tag.NAME=` lines; its number.
+/// Opens a muxer from `format=` (`mp4`, `mov`, `m4a`, `webm`, `mkv`),
+/// `layout=`, `reserve=`, `fragment=` and `tag.NAME=` lines; its
+/// number. WebM and Matroska have one layout (`end`: clusters as they
+/// fill, the seek index last).
 pub fn mux_open(text: &str) -> Result<usize, String> {
-    let mut brand = Brand::Mp4;
+    let mut target = Target::Iso(Brand::Mp4);
     let mut layout = "end";
     let mut reserve = DEFAULT_RESERVE;
     let mut fragment = 2000u32;
@@ -312,11 +606,17 @@ pub fn mux_open(text: &str) -> Result<usize, String> {
         let (key, value) = line?;
         match key {
             "format" => {
-                brand = match value {
-                    "mp4" => Brand::Mp4,
-                    "mov" => Brand::Mov,
-                    "m4a" => Brand::M4a,
-                    _ => return Err(format!("a muxer writes mp4, mov or m4a, not '{value}'")),
+                target = match value {
+                    "mp4" => Target::Iso(Brand::Mp4),
+                    "mov" => Target::Iso(Brand::Mov),
+                    "m4a" => Target::Iso(Brand::M4a),
+                    "webm" => Target::Matroska { webm: true },
+                    "mkv" => Target::Matroska { webm: false },
+                    _ => {
+                        return Err(format!(
+                            "a muxer writes mp4, mov, m4a, webm or mkv, not '{value}'"
+                        ));
+                    }
                 };
             }
             "layout" => layout = value,
@@ -338,12 +638,21 @@ pub fn mux_open(text: &str) -> Result<usize, String> {
             ));
         }
     };
+    if matches!(target, Target::Matroska { .. }) && layout != Layout::End {
+        return Err(
+            "a WebM or Matroska file has one layout: leave out faststart and fragmented"
+                .to_string(),
+        );
+    }
     let muxer = Muxer {
-        brand,
+        target,
         layout,
         metadata,
         tracks: Vec::new(),
         writer: None,
+        pusher: None,
+        waiting: Vec::new(),
+        waiting_bytes: 0,
     };
     MUXERS.with(|muxers| {
         let mut muxers = muxers.borrow_mut();
@@ -381,7 +690,7 @@ fn with_muxer<T>(
 /// track's number.
 pub fn mux_track(handle: usize, text: &str, description: &[u8]) -> Result<usize, String> {
     with_muxer(handle, |muxer| {
-        if muxer.writer.is_some() {
+        if muxer.writer.is_some() || muxer.pusher.is_some() || !muxer.waiting.is_empty() {
             return Err("tracks are added before the first chunk".to_string());
         }
         let mut config = DecoderConfig {
@@ -418,6 +727,12 @@ pub fn mux_track(handle: usize, text: &str, description: &[u8]) -> Result<usize,
         if muxer.tracks.len() >= 32 {
             return Err("a muxer holds at most 32 tracks".to_string());
         }
+        if let Target::Matroska { webm } = muxer.target {
+            // What the container cannot hold is refused here, before
+            // anything is written. An AV1 track's record may come with
+            // its first key frame.
+            push::track_from(&track, muxer.tracks.len() as u32 + 1, webm)?;
+        }
         muxer.tracks.push(track);
         Ok(muxer.tracks.len() - 1)
     })
@@ -444,9 +759,21 @@ pub fn mux_chunk(
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
     with_muxer(handle, |muxer| {
+        let brand = match muxer.target {
+            Target::Iso(brand) => brand,
+            Target::Matroska { webm } => {
+                let Some(data) = data else {
+                    return Err(
+                        "a WebM or Matroska muxer takes each chunk's bytes, not its size"
+                            .to_string(),
+                    );
+                };
+                return muxer.push_chunk(webm, track, data, time, out);
+            }
+        };
         if muxer.writer.is_none() {
             let options = WriterOptions {
-                brand: muxer.brand,
+                brand,
                 layout: muxer.layout,
                 metadata: std::mem::take(&mut muxer.metadata),
             };
@@ -507,7 +834,9 @@ pub fn mux_chunk(
 /// the bytes and give only sizes) or gathers them into pieces.
 pub fn mux_takes_sizes(handle: usize) -> Result<bool, String> {
     with_muxer(handle, |muxer| {
-        Ok(!matches!(muxer.layout, Layout::Fragmented(_)))
+        let gathers = matches!(muxer.layout, Layout::Fragmented(_))
+            || matches!(muxer.target, Target::Matroska { .. });
+        Ok(!gathers)
     })
 }
 
@@ -519,11 +848,39 @@ pub fn mux_finish(handle: usize, out: &mut Vec<u8>) -> Result<Finished, String> 
     let Some(mut muxer) = muxer else {
         return Err("this muxer is finished or was never opened".to_string());
     };
+    let brand = match muxer.target {
+        Target::Iso(brand) => brand,
+        Target::Matroska { webm } => {
+            if muxer.pusher.is_none() {
+                // No chunk started the file, or an AV1 track's key
+                // frame never came: what there is is written, that
+                // track without a record.
+                muxer.start_pusher(webm)?;
+            }
+            let Some(mut pusher) = muxer.pusher.take() else {
+                return Err("the muxer could not start".to_string());
+            };
+            let amendments = pusher.finish().map_err(|error| error.to_string())?;
+            out.extend_from_slice(&pusher.take().1);
+            let patches = amendments
+                .into_iter()
+                .map(|(offset, bytes)| Patch {
+                    offset,
+                    bytes,
+                    what: "the file's size, its seek index's place and its duration",
+                })
+                .collect();
+            return Ok(Finished {
+                patches,
+                warnings: Vec::new(),
+            });
+        }
+    };
     let mut writer = match muxer.writer.take() {
         Some(writer) => writer,
         None => {
             let options = WriterOptions {
-                brand: muxer.brand,
+                brand,
                 layout: muxer.layout,
                 metadata: muxer.metadata,
             };

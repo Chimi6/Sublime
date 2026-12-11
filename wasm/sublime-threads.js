@@ -510,16 +510,11 @@ export class SublimeThreads {
    * promises: chunks are taken in the order of the calls whether or not
    * each is awaited, their times go to the worker a few hundred at a
    * time, and a failure rejects the call that met it, every later one,
-   * and `finish`. With `layout: "fragmented"` the chunks' bytes go to
-   * the worker too; otherwise they are written from here and never
-   * leave the page's thread.
+   * and `finish`. With `layout: "fragmented"`, and for WebM and
+   * Matroska, the chunks' bytes go to the worker too; otherwise they
+   * are written from here and never leave the page's thread.
    */
   createMuxer(format, options = {}) {
-    // WebM and Matroska still have their own muxer, with its own
-    // options, until the two are one: a promise of it.
-    if (format === "webm" || format === "mkv") {
-      return this.#createMatroskaMuxer(format, options);
-    }
     return new Muxer(this.#media(), format, options);
   }
 
@@ -588,29 +583,6 @@ export class SublimeThreads {
   async uncovered(text) {
     const bytes = typeof text === "string" ? new TextEncoder().encode(text) : text;
     return JSON.parse((await this.#call("uncovered", { bytes })).message);
-  }
-
-  /**
-   * A muxer to push encoded chunks into (WebCodecs output into `"webm"` or `"mkv"`): `Sublime.createMuxer`'s, with
-   * the module in the worker, so `addChunk`, `finish` and `close` return promises; chunks are written in the order
-   * they were added. The `Muxer` class is `sublime.js`'s, loaded from beside this file when first asked for.
-   */
-  async #createMatroskaMuxer(format, options = {}) {
-    const { MatroskaMuxer } = await import("./sublime.js");
-    const answer = (message, extra) => ({
-      message: message.message,
-      bytes: message.bytes ?? new Uint8Array(0),
-      position: message.position,
-      ...extra,
-    });
-    return new MatroskaMuxer({
-      open: (tracks) => this.#call("muxerOpen", { format, tracks }).then((message) => answer(message, { id: message.muxer })),
-      add: (muxer, track, key, timestamp, duration, data) => this
-        .#call("muxerAdd", { muxer, track, key, timestamp, duration, data })
-        .then((message) => answer(message, { code: message.code })),
-      finish: (muxer) => this.#call("muxerFinish", { muxer }).then((message) => answer(message, { code: message.code })),
-      drop: (muxer) => this.#call("muxerDrop", { muxer }),
-    }, options);
   }
 
   /** Every format: `[{id, name, extensions, category, read_options, write_options}]`. */
