@@ -6,6 +6,8 @@ section under a version heading.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-11
+
 ### Added
 
 - MP3 and the containers are in one build (main's MP3 and FLAC speed work merged into the containers' branch). MP3 belongs to the `audio` family: a build with `media` alone has no MP3 and says so ("'mp3' (MP3 audio) is not in this build: it comes with the audio family, and this build has the media family"), and the `sublime-audio` browser bundles, built with both, read and write it beside the containers. With both families a path between MP3 and a container goes through FLAC, as WAV's does: `mp3 -> ogg`, `mkv`, `mp4`, `mov` and `m4a` decode the MP3 and store FLAC, and `ogg`, `mkv`, `mp4`, `mov` and `m4a -> mp3` work when the track is FLAC and otherwise fail saying what the file holds. A container's MP3 track is not yet copied out to an `.mp3` file or an `.mp3` file copied in as it is.
