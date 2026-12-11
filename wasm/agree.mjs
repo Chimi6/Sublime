@@ -1,8 +1,8 @@
 // The builds of the module are one converter: whatever the small module
 // writes, the fast one (opt-level 3, SIMD) and the threaded one (the fast
 // one's code on several threads) must write byte for byte. Runs a
-// conversion through every image codec, a few documents and the audio
-// codecs in each and compares the results; the threaded module at several thread counts,
+// conversion through every image codec, a few documents, the audio
+// codecs and the media containers in each and compares the results; the threaded module at several thread counts,
 // since how many threads there are must not show in the file. Run from the
 // repository root:
 //   node wasm/agree.mjs <sublime.wasm> <sublime-fast.wasm> [<sublime-threads.wasm>]
@@ -157,6 +157,14 @@ for (const effort of ["fast", "balanced", "max"]) {
 }
 const tonesAiff = await same("tones", wav, "wav", "aiff");
 await same("tones", tonesAiff, "aiff", "flac");
+
+// Media containers: a copy and its index, written the same by each.
+const clip = read("mp4/h264-aac.mp4");
+const mov = await same("h264-aac", clip, "mp4", "mov");
+await same("h264-aac", mov, "mov", "mp4", { layout: "fragmented" });
+await same("h264-aac", clip, "mp4", "m4a", { "strip-metadata": true });
+await same("h264-aac", clip, "mp4", "mp4", { rotate: 90, start: 0.5, layout: "end" });
+await same("h264-pcm", read("mp4/h264-pcm.mov"), "mov", "mp4");
 
 for (const [, module] of others) {
   module.close?.();

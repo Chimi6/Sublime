@@ -1,0 +1,654 @@
+// Media for Sublime in the browser: the push muxer and the planned stream
+// copy, shared by `sublime.js` and `sublime-threads.js` (which hand this
+// file a `backend`: the module's media exports, called directly or through
+// the conversion worker). Neither ever holds the media: a muxer keeps a
+// file's index and passes the chunks on, and a copy is planned from the
+// source's index and carried out with `Blob` slices.
+
+const STATUS = ["converted", "failed", "converted-with-loss", "no-path", "unknown-format"];
+const NEED = 5;
+
+/** The bytes of whatever holds them, as a view. */
+function view(data, what) {
+  if (data instanceof Uint8Array) {
+    return data;
+  }
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  if (data instanceof ArrayBuffer || (typeof SharedArrayBuffer !== "undefined" && data instanceof SharedArrayBuffer)) {
+    return new Uint8Array(data);
+  }
+  throw new TypeError(`${what} must be a typed array, a DataView, or an ArrayBuffer`);
+}
+
+/** `key=value` lines from an object, skipping what is not set. */
+function lines(fields) {
+  return Object.entries(fields)
+    .filter(([, value]) => value !== undefined && value !== null && value !== false)
+    .map(([key, value]) => `${key}=${value === true ? "true" : String(value).replace(/[\r\n]+/g, " ")}`)
+    .join("\n");
+}
+
+/** `next` of a value, now or when it arrives: the unthreaded module answers at once, the threaded one by message. */
+function chain(value, next) {
+  return value instanceof Promise ? value.then(next) : next(value);
+}
+
+/**
+ * A push muxer: encoded chunks in, an MP4, MOV or M4A file out, a piece at
+ * a time. Made by `sublime.createMuxer(format, options)`; see there.
+ */
+export class Muxer {
+  #backend;
+  #handle = null;
+  #takesSizes = true;
+  #onData;
+  #held = [];
+  #position = 0;
+  #tracks = [];
+  #awaited = { video: false, audio: false };
+  #named = { video: null, audio: null };
+  #queued = [];
+  #started = false;
+  #finished = false;
+  #batch = [];
+  #batchLimit;
+  #work = Promise.resolve();
+  #failure = null;
+  #asynchronous;
+
+  constructor(backend, format, options = {}) {
+    const {
+      layout, faststart, fragmented, reserve, expectedDuration, fragmentDuration, tags = {}, onData,
+      video, audio, tracks = [],
+    } = options;
+    this.#backend = backend;
+    this.#asynchronous = Boolean(backend.asynchronous);
+    this.#batchLimit = this.#asynchronous ? 256 : 1;
+    this.#onData = onData ?? null;
+    let how = layout ?? (fragmented ? "fragmented" : faststart ? "faststart" : "end");
+    if (how === "faststart") {
+      how = "reserve";
+    }
+    // Room for the index: about two kilobytes a second covers video at 60
+    // frames a second with its sound; four megabytes when no length is given.
+    const room = reserve ?? (expectedDuration ? 65536 + Math.ceil(expectedDuration) * 2048 : undefined);
+    const text = lines({
+      format,
+      layout: how,
+      reserve: how === "reserve" ? room : undefined,
+      fragment: fragmentDuration ? Math.round(fragmentDuration * 1000) : undefined,
+      ...Object.fromEntries(Object.entries(tags).map(([name, value]) => [`tag.${name}`, value])),
+    });
+    this.#takesSizes = how !== "fragmented";
+    this.#step(() => chain(backend.muxOpen(text), (opened) => {
+      if (opened.handle < 0) {
+        throw new Error(`the muxer was not made: ${opened.message}`);
+      }
+      this.#handle = opened.handle;
+    }));
+    for (const [kind, given] of [["video", video], ["audio", audio]]) {
+      if (given && typeof given === "object") {
+        this.#named[kind] = this.addTrack(given);
+      } else if (given) {
+        this.#awaited[kind] = true;
+      }
+    }
+    for (const config of tracks) {
+      this.addTrack(config);
+    }
+  }
+
+  /**
+   * Runs `work`: at once on the unthreaded module (and what it throws is
+   * thrown here), after everything before it on the threaded one (a
+   * promise). A failure stays: every later call fails with it.
+   */
+  #step(work) {
+    if (!this.#asynchronous) {
+      if (this.#failure) {
+        throw this.#failure;
+      }
+      try {
+        return work();
+      } catch (error) {
+        this.#failure = error;
+        throw error;
+      }
+    }
+    const run = async () => {
+      if (this.#failure) {
+        throw this.#failure;
+      }
+      try {
+        return await work();
+      } catch (error) {
+        this.#failure = error;
+        throw error;
+      }
+    };
+    const result = this.#work.then(run, run);
+    this.#work = result.catch(() => {});
+    // A caller that does not await a step still hears of its failure
+    // from `finish`; the step's own rejection is not left unhandled.
+    result.catch(() => {});
+    return result;
+  }
+
+  /**
+   * Adds a track from a decoder config as WebCodecs emits it (the
+   * `decoderConfig` of an encoder's output metadata): `codec`,
+   * `description`, and `codedWidth`/`codedHeight` for video or
+   * `sampleRate`/`numberOfChannels` for audio. `extra` may give
+   * `timescale` (ticks a second for the track's times), `language`
+   * (`"eng"`), `name`, and for video `rotation` (0, 90, 180, 270: degrees
+   * clockwise a player turns the picture). Returns the track's number, for
+   * `addChunk`. Every track is added before the first chunk is written.
+   */
+  addTrack(config, extra = {}) {
+    if (this.#started) {
+      throw new Error("tracks are added before the first chunk is written");
+    }
+    const description = config.description ? view(config.description, "the description").slice() : new Uint8Array(0);
+    const text = lines({
+      codec: config.codec,
+      width: config.codedWidth ?? config.width,
+      height: config.codedHeight ?? config.height,
+      rotation: extra.rotation ?? config.rotation,
+      sampleRate: config.sampleRate,
+      channels: config.numberOfChannels,
+      timescale: extra.timescale,
+      language: extra.language,
+      name: extra.name,
+    });
+    const number = this.#tracks.length;
+    // AV1 without a description: the module reads the configuration from
+    // the first key chunk's bytes.
+    const needsBytes = /^av01/i.test(config.codec ?? "") && description.length === 0;
+    this.#tracks.push({ needsBytes });
+    this.#step(() => chain(this.#backend.muxTrack(this.#handle, text, description), (answer) => {
+      if (answer.track < 0) {
+        throw new Error(`the track was not added: ${answer.message}`);
+      }
+    }));
+    return number;
+  }
+
+  /**
+   * Adds a chunk of track `track`: an `EncodedVideoChunk` or
+   * `EncodedAudioChunk` as an encoder's output callback receives it, or
+   * its bytes (a typed array or ArrayBuffer) with `meta`
+   * `{ timestamp, duration, type }` in the chunk's own terms: microseconds,
+   * and `"key"` or `"delta"` (`key: true` is taken too). `meta.dts` is the
+   * decode time when frames are reordered (B-frames); without it a chunk
+   * is decoded when it is shown, and chunks must come in that order.
+   * A chunk's duration may be left out: the next chunk's time gives it.
+   *
+   * With the threaded loader this returns a promise; it need not be
+   * awaited (calls are taken in order), and a failure also rejects `finish`.
+   */
+  addChunk(track, chunk, meta = {}) {
+    if (this.#finished) {
+      throw new Error("the muxer is finished");
+    }
+    if (this.#queued.length > 0 || this.#awaited.video || this.#awaited.audio) {
+      // Still waiting for a track's first chunk: held, in order.
+      this.#queued.push({ track, chunk: this.#detach(chunk, meta) });
+      return this.#asynchronous ? this.#work : undefined;
+    }
+    return this.#take(track, this.#detach(chunk, meta));
+  }
+
+  /** A chunk as its bytes and times: nothing of the encoder's is kept. */
+  #detach(chunk, meta) {
+    let data;
+    if (typeof chunk.copyTo === "function") {
+      data = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(data);
+    } else {
+      // A copy: the caller may use its buffer again before this is written.
+      data = view(chunk, "the chunk").slice();
+    }
+    const type = meta.type ?? chunk.type ?? (meta.key ? "key" : "delta");
+    return {
+      data,
+      timestamp: meta.timestamp ?? chunk.timestamp,
+      decode: meta.dts ?? NaN,
+      duration: meta.duration ?? chunk.duration ?? NaN,
+      key: type === "key" ? 1 : 0,
+    };
+  }
+
+  /**
+   * `addChunk` for a `VideoEncoder`'s output callback, which is called
+   * with `(chunk, metadata)`: the track is made from
+   * `metadata.decoderConfig` when the first chunk brings it. Say so when
+   * making the muxer (`{ video: true }`), so that it waits for the track
+   * before writing anything.
+   */
+  addVideoChunk(chunk, metadata = {}) {
+    return this.#addOf("video", chunk, metadata);
+  }
+
+  /** `addVideoChunk` for an `AudioEncoder`'s output callback (`{ audio: true }`). */
+  addAudioChunk(chunk, metadata = {}) {
+    return this.#addOf("audio", chunk, metadata);
+  }
+
+  #addOf(kind, chunk, metadata) {
+    if (this.#named[kind] === null) {
+      const config = metadata.decoderConfig;
+      if (!config) {
+        throw new Error(`the first ${kind} chunk must come with its metadata (decoderConfig), or give the muxer the config when making it`);
+      }
+      if (!this.#awaited[kind]) {
+        throw new Error(`make the muxer with { ${kind}: true } so that it waits for the ${kind} track`);
+      }
+      // The tracks in the order video then audio, whichever came first.
+      this.#named[kind] = { pending: config };
+      this.#awaited[kind] = false;
+      this.#queued.push({ kind, chunk: this.#detach(chunk, {}) });
+      if (!this.#awaited.video && !this.#awaited.audio) {
+        for (const each of ["video", "audio"]) {
+          if (this.#named[each] && this.#named[each].pending) {
+            this.#named[each] = this.addTrack(this.#named[each].pending, { rotation: metadata.rotation });
+          }
+        }
+        return this.#release();
+      }
+      return this.#asynchronous ? this.#work : undefined;
+    }
+    if (typeof this.#named[kind] !== "number") {
+      this.#queued.push({ kind, chunk: this.#detach(chunk, {}) });
+      return this.#asynchronous ? this.#work : undefined;
+    }
+    return this.addChunk(this.#named[kind], chunk);
+  }
+
+  /** Writes the chunks held while a track was awaited, by time. */
+  #release() {
+    const queued = this.#queued;
+    this.#queued = [];
+    for (const entry of queued) {
+      if (entry.kind) {
+        entry.track = this.#named[entry.kind];
+      }
+    }
+    // Stable: each track's chunks keep their order.
+    queued.sort((left, right) => left.chunk.timestamp - right.chunk.timestamp);
+    let last;
+    for (const entry of queued) {
+      last = this.#take(entry.track, entry.chunk);
+    }
+    return last;
+  }
+
+  #take(track, chunk) {
+    this.#started = true;
+    const state = this.#tracks[track];
+    if (!state) {
+      throw new Error(`there is no track ${track}`);
+    }
+    // The module needs the bytes when it gathers pieces, and once for a
+    // track whose configuration is in its first key chunk.
+    const withBytes = !this.#takesSizes || (state.needsBytes && chunk.key === 1);
+    if (withBytes) {
+      state.needsBytes = false;
+    }
+    this.#batch.push({ track, chunk, withBytes });
+    if (this.#batch.length >= this.#batchLimit) {
+      return this.#send();
+    }
+    return this.#asynchronous ? this.#work : undefined;
+  }
+
+  /** Hands the gathered chunks' times to the module and writes what there is to write. */
+  #send() {
+    const batch = this.#batch;
+    this.#batch = [];
+    if (batch.length === 0) {
+      return this.#asynchronous ? this.#work : undefined;
+    }
+    const chunks = batch.map(({ track, chunk, withBytes }) => ({
+      track,
+      data: withBytes ? chunk.data : null,
+      size: chunk.data.length,
+      timestamp: chunk.timestamp,
+      decode: chunk.decode,
+      duration: chunk.duration,
+      key: chunk.key,
+    }));
+    return this.#step(() => chain(this.#backend.muxChunks(this.#handle, chunks), (answer) => {
+      // What the module wrote for a chunk (the file's start, a finished
+      // piece) goes first, then the chunk itself when the module took
+      // only its size.
+      for (let index = 0; index < answer.outputs.length; index += 1) {
+        this.#write(answer.outputs[index]);
+        if (!batch[index].withBytes && (answer.code === 0 || index + 1 < answer.outputs.length)) {
+          this.#write(batch[index].chunk.data);
+        }
+      }
+      if (answer.code !== 0) {
+        throw new Error(`the chunk was not added: ${answer.message}`);
+      }
+    }));
+  }
+
+  #write(bytes) {
+    if (bytes.length === 0) {
+      return;
+    }
+    if (this.#onData) {
+      this.#onData(bytes, this.#position);
+    } else {
+      this.#held.push(bytes);
+    }
+    this.#position += bytes.length;
+  }
+
+  /** Bytes written so far. */
+  get size() {
+    return this.#position;
+  }
+
+  /**
+   * Ends the file. What is left is written (to `onData`, each call with
+   * the position its bytes belong at: the last calls go back over the
+   * file's start, to state the media's length and, with `faststart`, to
+   * put the index in the room left for it). Returns
+   * `{ size, warnings, bytes }`: `bytes` is the whole file when the muxer
+   * was made without `onData`, otherwise null. A promise with the
+   * threaded loader.
+   */
+  finish() {
+    if (this.#finished) {
+      throw new Error("the muxer is finished");
+    }
+    if (this.#queued.length > 0 || this.#awaited.video || this.#awaited.audio) {
+      // A track that never came: write what did.
+      for (const kind of ["video", "audio"]) {
+        this.#awaited[kind] = false;
+        if (this.#named[kind] && this.#named[kind].pending) {
+          this.#named[kind] = this.addTrack(this.#named[kind].pending);
+        }
+      }
+      this.#release();
+    }
+    this.#finished = true;
+    this.#send();
+    return this.#step(() => {
+      const handle = this.#handle;
+      this.#handle = null;
+      return chain(this.#backend.muxFinish(handle), (answer) => {
+        if (answer.code !== 0) {
+          throw new Error(`the file was not finished: ${answer.message}`);
+        }
+        const rows = answer.aux.split("\n").map((row) => row.split(" "));
+        let at = 0;
+        const patches = [];
+        for (const [kind, first, second] of rows) {
+          if (kind === "tail") {
+            this.#write(answer.bytes.subarray(at, at + Number(first)));
+            at += Number(first);
+          } else if (kind === "patch") {
+            patches.push({ offset: Number(first), bytes: answer.bytes.subarray(at, at + Number(second)) });
+            at += Number(second);
+          }
+        }
+        let bytes = null;
+        if (this.#onData) {
+          for (const patch of patches) {
+            this.#onData(patch.bytes, patch.offset);
+          }
+        } else {
+          bytes = new Uint8Array(this.#position);
+          let offset = 0;
+          for (const piece of this.#held) {
+            bytes.set(piece, offset);
+            offset += piece.length;
+          }
+          this.#held = [];
+          for (const patch of patches) {
+            bytes.set(patch.bytes, patch.offset);
+          }
+        }
+        return { size: this.#position, warnings: answer.warnings ? answer.warnings.split("\n") : [], bytes };
+      });
+    });
+  }
+
+  /** Drops the muxer without finishing its file. */
+  close() {
+    this.#finished = true;
+    this.#batch = [];
+    this.#queued = [];
+    const handle = this.#handle;
+    this.#handle = null;
+    if (handle !== null) {
+      this.#backend.muxClose(handle);
+    }
+  }
+}
+
+/** A reader of `source`: a `Blob`, or `{ size, read(offset, length) }`. */
+function reader(source) {
+  const isBlob = typeof Blob !== "undefined" && source instanceof Blob;
+  return isBlob
+    ? async (offset, length) => new Uint8Array(await source.slice(offset, offset + length).arrayBuffer())
+    : async (offset, length) => view(await source.read(offset, length), "what read returns");
+}
+
+/** Runs `ask` until it stops asking for ranges of the source, feeding each. */
+async function gather(backend, source, ask) {
+  const read = reader(source);
+  await backend.planBegin(source.size);
+  try {
+    // The module asks for the file's index a range at a time; a file
+    // with its index in one place takes three or four rounds.
+    for (let round = 0; ; round += 1) {
+      const answer = await ask();
+      if (answer.code !== NEED) {
+        return answer;
+      }
+      if (round > 4_000_000) {
+        throw new Error("the file's index could not be gathered");
+      }
+      for (const row of answer.aux.split("\n")) {
+        const [offset, length] = row.split(" ").map(Number);
+        const bytes = await read(offset, length);
+        if (bytes.length !== length) {
+          throw new Error(`the source gave ${bytes.length} bytes at ${offset}, not the ${length} asked for`);
+        }
+        const fed = await backend.planFeed(offset, bytes);
+        if (fed.code !== 0) {
+          throw new Error(fed.message);
+        }
+      }
+    }
+  } finally {
+    await backend.planEnd();
+  }
+}
+
+/** What a media file holds; see `Sublime.probe`. Throws when it is not one. */
+export async function probe(backend, source) {
+  const answer = await gather(backend, source, () => backend.planInfo());
+  if (answer.code !== 0) {
+    throw new Error(answer.message);
+  }
+  return JSON.parse(answer.message);
+}
+
+/**
+ * A stream copy of a file that stays where it is; see `Sublime.remux`.
+ * `source` is a `Blob` (a `File`), or `{ size, read(offset, length) }`
+ * whose `read` returns the bytes or a promise of them.
+ */
+export async function remux(backend, source, from, to, options = {}) {
+  const isBlob = typeof Blob !== "undefined" && source instanceof Blob;
+  const read = reader(source);
+  const optionText = lines(options);
+  const answer = await gather(backend, source, () => backend.planRun(from, to, optionText));
+  const status = STATUS[answer.code] ?? "failed";
+  const converted = status === "converted" || status === "converted-with-loss";
+  const { losses } = answer.report ? JSON.parse(answer.report) : { losses: [] };
+  const pieces = [];
+  let size = 0;
+  if (converted) {
+    let at = 0;
+    for (const row of answer.aux.split("\n")) {
+      const [kind, first, second] = row.split(" ");
+      if (kind === "bytes") {
+        pieces.push(answer.bytes.subarray(at, at + Number(first)));
+        at += Number(first);
+        size += Number(first);
+      } else if (kind === "copy") {
+        pieces.push({ offset: Number(first), length: Number(second) });
+        size += Number(second);
+      }
+    }
+  }
+  const result = {
+    status,
+    message: answer.message,
+    warnings: answer.warnings ? answer.warnings.split("\n") : [],
+    losses,
+    crashed: false,
+    pieces,
+    size,
+    blob: null,
+    /**
+     * Writes the file through `write(bytes, position)`, which may return
+     * a promise: the source is read `chunkBytes` at a time (4 MiB), so
+     * nothing larger is ever held.
+     */
+    async writeTo(write, chunkBytes = 4 << 20) {
+      let position = 0;
+      for (const piece of pieces) {
+        if (piece instanceof Uint8Array) {
+          await write(piece, position);
+          position += piece.length;
+          continue;
+        }
+        for (let done = 0; done < piece.length; ) {
+          const take = Math.min(chunkBytes, piece.length - done);
+          const bytes = await read(piece.offset + done, take);
+          await write(bytes, position);
+          position += take;
+          done += take;
+        }
+      }
+      return position;
+    },
+  };
+  if (converted && isBlob) {
+    // Slices of the source are references: the browser copies nothing
+    // until the blob is read, and then from disk to wherever it goes.
+    const parts = pieces.map((piece) => (
+      piece instanceof Uint8Array ? piece : source.slice(piece.offset, piece.offset + piece.length)
+    ));
+    result.blob = new Blob(parts, { type: MIME[to] ?? "" });
+  }
+  return result;
+}
+
+const MIME = { mp4: "video/mp4", mov: "video/quicktime", m4a: "audio/mp4" };
+
+/** The media calls on a module's exports: what both loaders' backends are made of. */
+export function exportsBackend(getExports) {
+  const text = (pointer, length) => new TextDecoder().decode(
+    new Uint8Array(getExports().memory.buffer, pointer >>> 0, length >>> 0),
+  );
+  const copy = (pointer, length) => new Uint8Array(getExports().memory.buffer, pointer >>> 0, length >>> 0).slice();
+  const place = (bytes) => {
+    const exports = getExports();
+    const pointer = exports.alloc(bytes.length) >>> 0;
+    new Uint8Array(exports.memory.buffer, pointer, bytes.length).set(bytes);
+    return pointer;
+  };
+  const message = () => text(getExports().message_ptr(), getExports().message_len());
+  const encode = (string) => new TextEncoder().encode(string);
+  return {
+    asynchronous: false,
+    planBegin: (length) => getExports().file_begin(length),
+    planEnd: () => getExports().file_end(),
+    planFeed: (offset, bytes) => {
+      // The module takes the buffer over.
+      const code = getExports().file_feed(offset, place(bytes), bytes.length);
+      return { code, message: code ? message() : "" };
+    },
+    planInfo: () => {
+      const exports = getExports();
+      const code = exports.file_info();
+      return { code, message: message(), aux: text(exports.aux_ptr(), exports.aux_len()) };
+    },
+    planRun: (from, to, optionText) => {
+      const exports = getExports();
+      const parts = [encode(from), encode(to), encode(optionText)];
+      const pointers = parts.map(place);
+      const code = exports.file_plan(
+        pointers[0], parts[0].length, pointers[1], parts[1].length, pointers[2], parts[2].length,
+      );
+      parts.forEach((part, index) => exports.dealloc(pointers[index], part.length));
+      return {
+        code,
+        message: message(),
+        aux: text(exports.aux_ptr(), exports.aux_len()),
+        bytes: code === NEED ? new Uint8Array(0) : copy(exports.output_ptr(), exports.output_len()),
+        warnings: text(exports.warnings_ptr(), exports.warnings_len()),
+        report: text(exports.report_ptr(), exports.report_len()),
+      };
+    },
+    muxOpen: (optionText) => {
+      const exports = getExports();
+      const bytes = encode(optionText);
+      const pointer = place(bytes);
+      const handle = exports.mux_open(pointer, bytes.length);
+      exports.dealloc(pointer, bytes.length);
+      return { handle, message: handle < 0 ? message() : "" };
+    },
+    muxTrack: (handle, optionText, description) => {
+      const exports = getExports();
+      const bytes = encode(optionText);
+      const pointer = place(bytes);
+      const descriptionPointer = place(description);
+      const track = exports.mux_track(handle, pointer, bytes.length, descriptionPointer, description.length);
+      exports.dealloc(descriptionPointer, description.length);
+      exports.dealloc(pointer, bytes.length);
+      return { track, message: track < 0 ? message() : "" };
+    },
+    muxChunks: (handle, chunks) => {
+      const exports = getExports();
+      const outputs = [];
+      for (const chunk of chunks) {
+        const pointer = chunk.data ? place(chunk.data) : 0;
+        const length = chunk.data ? chunk.data.length : 0;
+        const code = exports.mux_chunk(
+          handle, chunk.track, pointer, length, chunk.size, chunk.timestamp, chunk.decode, chunk.duration, chunk.key,
+        );
+        if (chunk.data) {
+          exports.dealloc(pointer, length);
+        }
+        const produced = exports.output_len() >>> 0;
+        outputs.push(produced ? copy(exports.output_ptr(), produced) : new Uint8Array(0));
+        if (code !== 0) {
+          return { code, message: message(), outputs };
+        }
+      }
+      return { code: 0, message: "", outputs };
+    },
+    muxFinish: (handle) => {
+      const exports = getExports();
+      const code = exports.mux_finish(handle);
+      return {
+        code,
+        message: code ? message() : "",
+        aux: text(exports.aux_ptr(), exports.aux_len()),
+        bytes: copy(exports.output_ptr(), exports.output_len()),
+        warnings: text(exports.warnings_ptr(), exports.warnings_len()),
+      };
+    },
+    muxClose: (handle) => getExports().mux_close(handle),
+  };
+}
