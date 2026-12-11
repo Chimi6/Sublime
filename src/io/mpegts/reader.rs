@@ -12,7 +12,7 @@ use super::video::{self, Standard};
 use super::{Config, Frame, Output, TIMESCALE, mpeg2, pes};
 use crate::audio::Source;
 use crate::media::stream::{Header, Kind, MAX_PACKET_BYTES, MAX_TRACKS};
-use crate::media::stream::{MediaError, MediaSink, Notes, Packet, Track};
+use crate::media::stream::{MediaError, MediaSink, Notes, Packet, Steps, Track};
 
 /// The most programs of an association table whose maps are watched for.
 const MAX_PROGRAMS: usize = 64;
@@ -829,20 +829,69 @@ fn as_packet<'a>(track: usize, frame: &Frame, origin: i64, data: &'a [u8]) -> Pa
 /// audio streams, as packets timed in 90 kHz ticks from the earliest
 /// stream's start.
 pub fn read_mpegts(source: &mut Source<'_>, sink: &mut dyn MediaSink) -> Result<Notes, MediaError> {
-    let mut notes = Notes::default();
-    let mut reader = PacketReader::open(source)?;
-    let mut demuxer = Demuxer::new();
-    let mut stopped = false;
-    while let Some(packet) = reader.next(source, &mut notes)? {
-        demuxer.packet(&packet, sink, &mut notes)?;
-        if demuxer.started && sink.done() {
-            stopped = true;
-            break;
+    let mut reader = MpegTsReader::new(source);
+    crate::media::stream::run(&mut reader, sink)
+}
+
+/// A transport stream being read, a transport packet a step.
+pub struct MpegTsReader<'s, 'a> {
+    source: &'s mut Source<'a>,
+    /// Made by the first step, which finds the packets' size.
+    packets: Option<PacketReader>,
+    demuxer: Demuxer,
+    notes: Notes,
+    /// The sink wanted no more: nothing held is flushed at the end.
+    stopped: bool,
+}
+
+impl<'s, 'a> MpegTsReader<'s, 'a> {
+    pub fn new(source: &'s mut Source<'a>) -> MpegTsReader<'s, 'a> {
+        MpegTsReader {
+            source,
+            packets: None,
+            demuxer: Demuxer::new(),
+            notes: Notes::default(),
+            stopped: false,
         }
     }
-    if !stopped {
-        demuxer.end(sink, &mut notes)?;
+}
+
+impl Steps for MpegTsReader<'_, '_> {
+    /// One transport packet, and whatever access units it completes.
+    fn step(&mut self, sink: &mut dyn MediaSink) -> Result<bool, MediaError> {
+        if self.stopped {
+            return Ok(false);
+        }
+        let packets = match &mut self.packets {
+            Some(packets) => packets,
+            None => self.packets.insert(PacketReader::open(self.source)?),
+        };
+        let Some(packet) = packets.next(self.source, &mut self.notes)? else {
+            return Ok(false);
+        };
+        self.demuxer.packet(&packet, sink, &mut self.notes)?;
+        if self.demuxer.started && sink.done() {
+            self.stopped = true;
+            return Ok(false);
+        }
+        Ok(true)
     }
-    sink.finish()?;
-    Ok(notes)
+
+    fn end(&mut self, sink: &mut dyn MediaSink) -> Result<(), MediaError> {
+        if self.packets.is_none() {
+            // Nothing was read: a file that is not a transport stream
+            // says so here.
+            self.packets = Some(PacketReader::open(self.source)?);
+        }
+        let stopped = self.stopped || (self.demuxer.started && sink.done());
+        if !stopped {
+            self.demuxer.end(sink, &mut self.notes)?;
+        }
+        sink.finish()?;
+        Ok(())
+    }
+
+    fn take_notes(&mut self) -> Notes {
+        mem::take(&mut self.notes)
+    }
 }

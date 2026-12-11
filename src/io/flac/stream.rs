@@ -12,7 +12,7 @@ use super::meta::{self, StreamInfo};
 use crate::audio::Source;
 use crate::media::stream::buffer::Buffered;
 use crate::media::stream::{
-    Audio, Codec, Header, Kind, MediaError, MediaSink, Notes, Packet, Track, cannot_hold,
+    Audio, Codec, Header, Kind, MediaError, MediaSink, Notes, Packet, Steps, Track, cannot_hold,
 };
 
 /// The most bytes one frame may take: the largest block (65,535
@@ -24,88 +24,137 @@ pub fn read_flac_packets(
     source: &mut Source<'_>,
     sink: &mut dyn MediaSink,
 ) -> Result<Notes, MediaError> {
-    let mut notes = Notes::default();
-    let mut marker = [0u8; 4];
-    let got = source.fill(&mut marker)?;
-    if got == 4 && &marker[..3] == b"ID3" {
-        let mut rest = [0u8; 6];
-        source.read_exact(&mut rest)?;
-        let size = rest[2..]
-            .iter()
-            .fold(0u64, |size, byte| (size << 7) | u64::from(byte & 0x7F));
-        source.skip(size)?;
-        notes.warn("an ID3 tag before the FLAC stream is dropped");
-        source.read_exact(&mut marker)?;
-    }
-    if got < 4 || &marker != b"fLaC" {
-        return Err(MediaError::malformed("not a FLAC file"));
-    }
-    let (info, metadata, _) = super::reader::read_blocks(source, &mut notes)?;
-    if info.sample_rate == 0 {
-        return Err(MediaError::malformed(
-            "the FLAC states a sample rate of zero",
-        ));
-    }
-    let mut track = Track::new(1, Kind::Audio, Codec::Flac, info.sample_rate);
-    track.audio = Some(Audio {
-        sample_rate: f64::from(info.sample_rate),
-        channels: u16::from(info.channels),
-        bit_depth: u16::from(info.bits),
-    });
-    track.private = crate::io::ogg::flac_private(&info.to_bytes());
-    let duration = (info.total_samples > 0).then(|| {
-        (u128::from(info.total_samples) * 1_000_000_000 / u128::from(info.sample_rate)) as u64
-    });
-    let header = Header {
-        tracks: vec![track],
-        metadata,
-        duration,
-        ..Header::default()
-    };
-    sink.start(&header)?;
+    let mut reader = FlacPacketReader::new(source);
+    crate::media::stream::run(&mut reader, sink)
+}
 
-    let mut input = Buffered::new(source);
-    // The bytes from the start of the frame being measured.
-    let mut window: Vec<u8> = Vec::new();
-    // How far the window has been searched, and the checksum of the
-    // window up to two bytes before that.
-    let mut searched = 0usize;
-    let mut summed = 0usize;
-    let mut crc = 0u16;
-    let mut position = 0i64;
-    let mut ended = false;
-    while !sink.done() {
+/// Where a `FlacPacketReader` is in its file.
+enum Stage<'s, 'a> {
+    /// Before the marker and the metadata blocks.
+    Head(&'s mut Source<'a>),
+    /// Among the frames.
+    Frames(Buffered<'s, 'a>),
+    /// Past the last frame it will hand out.
+    Over,
+}
+
+/// A FLAC file being read as packets: its description on the first
+/// step, then a frame a step.
+pub struct FlacPacketReader<'s, 'a> {
+    stage: Stage<'s, 'a>,
+    notes: Notes,
+    /// The bytes from the start of the frame being measured.
+    window: Vec<u8>,
+    /// How far the window has been searched, and the checksum of the
+    /// window up to two bytes before that.
+    searched: usize,
+    summed: usize,
+    crc: u16,
+    position: i64,
+    ended: bool,
+}
+
+impl<'s, 'a> FlacPacketReader<'s, 'a> {
+    pub fn new(source: &'s mut Source<'a>) -> FlacPacketReader<'s, 'a> {
+        FlacPacketReader {
+            stage: Stage::Head(source),
+            notes: Notes::default(),
+            window: Vec::new(),
+            searched: 0,
+            summed: 0,
+            crc: 0,
+            position: 0,
+            ended: false,
+        }
+    }
+
+    /// Reads the marker and the metadata blocks and starts the sink.
+    fn head(
+        &mut self,
+        source: &'s mut Source<'a>,
+        sink: &mut dyn MediaSink,
+    ) -> Result<(), MediaError> {
+        let mut marker = [0u8; 4];
+        let got = source.fill(&mut marker)?;
+        if got == 4 && &marker[..3] == b"ID3" {
+            let mut rest = [0u8; 6];
+            source.read_exact(&mut rest)?;
+            let size = rest[2..]
+                .iter()
+                .fold(0u64, |size, byte| (size << 7) | u64::from(byte & 0x7F));
+            source.skip(size)?;
+            self.notes
+                .warn("an ID3 tag before the FLAC stream is dropped");
+            source.read_exact(&mut marker)?;
+        }
+        if got < 4 || &marker != b"fLaC" {
+            return Err(MediaError::malformed("not a FLAC file"));
+        }
+        let (info, metadata, _) = super::reader::read_blocks(source, &mut self.notes)?;
+        if info.sample_rate == 0 {
+            return Err(MediaError::malformed(
+                "the FLAC states a sample rate of zero",
+            ));
+        }
+        let mut track = Track::new(1, Kind::Audio, Codec::Flac, info.sample_rate);
+        track.audio = Some(Audio {
+            sample_rate: f64::from(info.sample_rate),
+            channels: u16::from(info.channels),
+            bit_depth: u16::from(info.bits),
+        });
+        track.private = crate::io::ogg::flac_private(&info.to_bytes());
+        let duration = (info.total_samples > 0).then(|| {
+            (u128::from(info.total_samples) * 1_000_000_000 / u128::from(info.sample_rate)) as u64
+        });
+        let header = Header {
+            tracks: vec![track],
+            metadata,
+            duration,
+            ..Header::default()
+        };
+        sink.start(&header)?;
+        self.stage = Stage::Frames(Buffered::new(source));
+        Ok(())
+    }
+
+    /// Finds the frame at the window's start and hands it to the sink;
+    /// `false` when it was the last.
+    fn frame(
+        &mut self,
+        input: &mut Buffered<'s, 'a>,
+        sink: &mut dyn MediaSink,
+    ) -> Result<bool, MediaError> {
         // Find the end of the frame at the window's start.
         let mut frame_end = None;
         loop {
             // A header needs its bytes ahead of where it is looked for.
-            while !ended && window.len() < searched + MAX_HEADER_BYTES + 2 {
+            while !self.ended && self.window.len() < self.searched + MAX_HEADER_BYTES + 2 {
                 let more = input.peek(1 << 16)?;
                 if more.is_empty() {
-                    ended = true;
+                    self.ended = true;
                     break;
                 }
                 let count = more.len();
-                window.extend_from_slice(more);
+                self.window.extend_from_slice(more);
                 input.consume(count);
             }
-            if window.len() > MAX_FRAME_BYTES {
+            if self.window.len() > MAX_FRAME_BYTES {
                 return Err(MediaError::malformed(
                     "a FLAC frame does not end: the stream is damaged",
                 ));
             }
             // A frame is at least its header and its checksum.
-            searched = searched.max(7);
-            let limit = if ended {
-                window.len()
+            self.searched = self.searched.max(7);
+            let limit = if self.ended {
+                self.window.len()
             } else {
-                window.len().saturating_sub(MAX_HEADER_BYTES)
+                self.window.len().saturating_sub(MAX_HEADER_BYTES)
             };
             let mut found = None;
             // The frame after this one continues its numbering: with
             // the checksum, that leaves no room for audio that happens
             // to look like a header.
-            let Ok(current) = parse_header(&window) else {
+            let Ok(current) = parse_header(&self.window) else {
                 break;
             };
             let next_number = if current.variable {
@@ -113,7 +162,9 @@ pub fn read_flac_packets(
             } else {
                 current.number + 1
             };
-            while searched < limit {
+            let window = &self.window;
+            while self.searched < limit {
+                let searched = self.searched;
                 let candidate = window[searched] == 0xFF
                     && window
                         .get(searched + 1)
@@ -122,77 +173,110 @@ pub fn read_flac_packets(
                     && parse_header(&window[searched..])
                         .is_ok_and(|next| next.number == next_number);
                 if follows {
-                    crc = crc16_update(crc, &window[summed..searched - 2]);
-                    summed = searched - 2;
+                    self.crc = crc16_update(self.crc, &window[self.summed..searched - 2]);
+                    self.summed = searched - 2;
                     let stored = u16::from_be_bytes([window[searched - 2], window[searched - 1]]);
-                    if stored == crc {
+                    if stored == self.crc {
                         found = Some(searched);
                         break;
                     }
                 }
-                searched += 1;
+                self.searched += 1;
             }
             if found.is_some() {
                 frame_end = found;
                 break;
             }
-            if ended {
+            if self.ended {
                 break;
             }
         }
-        let end = frame_end.unwrap_or(window.len());
+        let end = frame_end.unwrap_or(self.window.len());
         if end == 0 {
-            break;
+            return Ok(false);
         }
-        let frame = &window[..end];
+        let frame = &self.window[..end];
         match parse_header(frame) {
             Ok(frame_header) => {
                 if frame_end.is_none() {
                     // The last frame: its checksum is the file's last
                     // two bytes, unless a tag follows the audio.
-                    let body_end = end.saturating_sub(2).max(summed);
-                    let sum = crc16_update(crc, &frame[summed..body_end]);
+                    let body_end = end.saturating_sub(2).max(self.summed);
+                    let sum = crc16_update(self.crc, &frame[self.summed..body_end]);
                     let stored = frame.get(body_end..end);
                     if stored != Some(&sum.to_be_bytes()[..]) {
-                        notes.warn(
+                        self.notes.warn(
                             "the FLAC's last frame is damaged or followed by other data: it is dropped",
                         );
-                        break;
+                        return Ok(false);
                     }
                 }
                 let samples = frame_header.block_size as u64;
                 sink.packet(&Packet {
                     track: 0,
-                    pts: position,
+                    pts: self.position,
                     dts: None,
                     duration: Some(samples),
                     keyframe: true,
                     discard_end: 0,
                     data: frame,
                 })?;
-                position += samples as i64;
+                self.position += samples as i64;
             }
-            Err(FrameError::Incomplete) => break,
+            Err(FrameError::Incomplete) => return Ok(false),
             Err(FrameError::Malformed(_)) => {
-                if position == 0 {
+                if self.position == 0 {
                     return Err(MediaError::malformed(
                         "the FLAC's audio does not start with a frame",
                     ));
                 }
-                notes.warn("the FLAC's audio is damaged: what follows the damage is dropped");
-                break;
+                self.notes
+                    .warn("the FLAC's audio is damaged: what follows the damage is dropped");
+                return Ok(false);
             }
         }
         if frame_end.is_none() {
-            break;
+            return Ok(false);
         }
-        window.drain(..end);
-        searched = 0;
-        summed = 0;
-        crc = 0;
+        self.window.drain(..end);
+        self.searched = 0;
+        self.summed = 0;
+        self.crc = 0;
+        Ok(true)
     }
-    sink.finish()?;
-    Ok(notes)
+}
+
+impl Steps for FlacPacketReader<'_, '_> {
+    /// The description first, then a frame.
+    fn step(&mut self, sink: &mut dyn MediaSink) -> Result<bool, MediaError> {
+        match std::mem::replace(&mut self.stage, Stage::Over) {
+            Stage::Head(source) => {
+                self.head(source, sink)?;
+                Ok(true)
+            }
+            Stage::Frames(mut input) => {
+                let more = self.frame(&mut input, sink)?;
+                if more {
+                    self.stage = Stage::Frames(input);
+                }
+                Ok(more)
+            }
+            Stage::Over => Ok(false),
+        }
+    }
+
+    fn end(&mut self, sink: &mut dyn MediaSink) -> Result<(), MediaError> {
+        if let Stage::Head(source) = std::mem::replace(&mut self.stage, Stage::Over) {
+            self.head(source, sink)?;
+        }
+        self.stage = Stage::Over;
+        sink.finish()?;
+        Ok(())
+    }
+
+    fn take_notes(&mut self) -> Notes {
+        std::mem::take(&mut self.notes)
+    }
 }
 
 /// A `MediaSink` writing one FLAC track as a FLAC file.

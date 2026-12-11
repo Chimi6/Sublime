@@ -12,8 +12,8 @@ use crate::io::flac::meta::{
 use crate::limits::{OGG_PACKET, OGG_STREAMS};
 use crate::media::stream::buffer::Buffered;
 use crate::media::stream::{
-    Audio, Codec, Header, Kind, MediaError, MediaSink, Metadata, Notes, Packet, Tag, TagKey, Track,
-    Video, rescale, xiph,
+    Audio, Codec, Header, Kind, MediaError, MediaSink, Metadata, Notes, Packet, Steps, Tag, TagKey,
+    Track, Video, rescale, xiph,
 };
 
 /// The most bytes passed over looking for a page after damage.
@@ -73,21 +73,12 @@ struct Completed {
 
 /// Reads an Ogg file from `source` into `sink`.
 pub fn read_ogg(source: &mut Source<'_>, sink: &mut dyn MediaSink) -> Result<Notes, MediaError> {
-    let mut reader = Reader {
-        input: Buffered::new(source),
-        notes: Notes::default(),
-        streams: Vec::new(),
-        header: Header::default(),
-        started: false,
-        stopped: false,
-        page: Vec::new(),
-        completed: Vec::new(),
-    };
-    reader.run(sink)?;
-    Ok(reader.notes)
+    let mut reader = OggReader::new(source);
+    crate::media::stream::run(&mut reader, sink)
 }
 
-struct Reader<'s, 'a> {
+/// An Ogg file being read, a page a step.
+pub struct OggReader<'s, 'a> {
     input: Buffered<'s, 'a>,
     notes: Notes,
     streams: Vec<Stream>,
@@ -99,7 +90,48 @@ struct Reader<'s, 'a> {
     completed: Vec<Completed>,
 }
 
-impl Reader<'_, '_> {
+impl<'s, 'a> OggReader<'s, 'a> {
+    pub fn new(source: &'s mut Source<'a>) -> OggReader<'s, 'a> {
+        OggReader {
+            input: Buffered::new(source),
+            notes: Notes::default(),
+            streams: Vec::new(),
+            header: Header::default(),
+            started: false,
+            stopped: false,
+            page: Vec::new(),
+            completed: Vec::new(),
+        }
+    }
+}
+
+impl Steps for OggReader<'_, '_> {
+    /// One page, and the packets it completes.
+    fn step(&mut self, sink: &mut dyn MediaSink) -> Result<bool, MediaError> {
+        if self.stopped {
+            return Ok(false);
+        }
+        let Some(header) = self.next_page()? else {
+            return Ok(false);
+        };
+        self.take_page(&header, sink)?;
+        Ok(true)
+    }
+
+    fn end(&mut self, sink: &mut dyn MediaSink) -> Result<(), MediaError> {
+        if !self.started {
+            self.begin(sink)?;
+        }
+        sink.finish()?;
+        Ok(())
+    }
+
+    fn take_notes(&mut self) -> Notes {
+        std::mem::take(&mut self.notes)
+    }
+}
+
+impl OggReader<'_, '_> {
     /// Reads the next page whose checksum holds into `self.page`.
     fn next_page(&mut self) -> Result<Option<PageHeader>, MediaError> {
         let mut passed = 0u64;
@@ -152,20 +184,6 @@ impl Reader<'_, '_> {
                 ));
             }
         }
-    }
-
-    fn run(&mut self, sink: &mut dyn MediaSink) -> Result<(), MediaError> {
-        while !sink.done() && !self.stopped {
-            let Some(header) = self.next_page()? else {
-                break;
-            };
-            self.take_page(&header, sink)?;
-        }
-        if !self.started {
-            self.begin(sink)?;
-        }
-        sink.finish()?;
-        Ok(())
     }
 
     fn take_page(

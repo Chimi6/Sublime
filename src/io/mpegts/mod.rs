@@ -25,7 +25,7 @@ mod reader;
 mod tests;
 mod video;
 
-pub use reader::read_mpegts;
+pub use reader::{MpegTsReader, read_mpegts};
 
 use crate::media::stream::{Audio, Codec, Video};
 

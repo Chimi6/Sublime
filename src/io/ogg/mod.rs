@@ -9,5 +9,5 @@ mod reader;
 mod writer;
 
 pub(crate) use reader::flac_private;
-pub use reader::read_ogg;
+pub use reader::{OggReader, read_ogg};
 pub use writer::{OggWriter, holds};

@@ -14,8 +14,8 @@ use crate::limits::{Depth, EBML_HELD};
 use crate::media::stream::buffer::Buffered;
 use crate::media::stream::{
     Attachment, Audio, Chapter, Codec, Colour, Header, Kind, MAX_ENTRIES, MAX_PACKET_BYTES,
-    MAX_PRIVATE_BYTES, MAX_TRACKS, MediaError, MediaSink, Notes, Packet, Tag, TagKey, Track, Video,
-    rescale, xiph,
+    MAX_PRIVATE_BYTES, MAX_TRACKS, MediaError, MediaSink, Notes, Packet, Steps, Tag, TagKey, Track,
+    Video, rescale, xiph,
 };
 
 /// The most bytes passed over looking for a cluster after damage.
@@ -74,28 +74,12 @@ pub fn read_matroska(
     source: &mut Source<'_>,
     sink: &mut dyn MediaSink,
 ) -> Result<Notes, MediaError> {
-    let mut reader = Reader {
-        input: Buffered::new(source),
-        notes: Notes::default(),
-        scale: super::TIMESTAMP_SCALE,
-        duration: None,
-        title: None,
-        header: Header::default(),
-        tracks: Vec::new(),
-        segment_start: None,
-        seeks: Vec::new(),
-        parsed: Vec::new(),
-        started: false,
-        cluster_time: 0,
-        block: Vec::new(),
-        scratch: Vec::new(),
-        laces: Vec::new(),
-    };
-    reader.run(sink)?;
-    Ok(reader.notes)
+    let mut reader = MatroskaReader::new(source);
+    crate::media::stream::run(&mut reader, sink)
 }
 
-struct Reader<'s, 'a> {
+/// A Matroska or WebM file being read, an element a step.
+pub struct MatroskaReader<'s, 'a> {
     input: Buffered<'s, 'a>,
     notes: Notes,
     /// Nanoseconds a tick.
@@ -118,6 +102,138 @@ struct Reader<'s, 'a> {
     laces: Vec<usize>,
 }
 
+impl<'s, 'a> MatroskaReader<'s, 'a> {
+    pub fn new(source: &'s mut Source<'a>) -> MatroskaReader<'s, 'a> {
+        MatroskaReader {
+            input: Buffered::new(source),
+            notes: Notes::default(),
+            scale: super::TIMESTAMP_SCALE,
+            duration: None,
+            title: None,
+            header: Header::default(),
+            tracks: Vec::new(),
+            segment_start: None,
+            seeks: Vec::new(),
+            parsed: Vec::new(),
+            started: false,
+            cluster_time: 0,
+            block: Vec::new(),
+            scratch: Vec::new(),
+            laces: Vec::new(),
+        }
+    }
+}
+
+impl Steps for MatroskaReader<'_, '_> {
+    /// One element: a header, a held master element, or a block and its
+    /// frames.
+    fn step(&mut self, sink: &mut dyn MediaSink) -> Result<bool, MediaError> {
+        let Some((id, size, position)) = self.next_header()? else {
+            return Ok(false);
+        };
+        match id {
+            ids::EBML => {
+                let body = self.hold(size, EBML_HELD)?;
+                self.document_type(&body);
+                // A second header starts another file appended to
+                // the first: its segment is read as more of the same.
+                if self.segment_start.is_none() {
+                    self.segment_start = Some(0);
+                }
+            }
+            ids::SEGMENT => {
+                if !self.started {
+                    self.segment_start = Some(self.input.position());
+                }
+            }
+            ids::CLUSTER => {
+                if self.segment_start.is_none() {
+                    return Err(MediaError::malformed(
+                        "not a Matroska or WebM file: a cluster comes before the EBML header",
+                    ));
+                }
+                if !self.started {
+                    self.begin(sink)?;
+                }
+                self.cluster_time = 0;
+            }
+            ids::TIMESTAMP if size <= 8 => {
+                let body = self.hold(size, 8)?;
+                self.cluster_time = ebml::uint(&body);
+            }
+            ids::SIMPLE_BLOCK | ids::BLOCK_GROUP => {
+                if size == UNKNOWN || size > MAX_PACKET_BYTES {
+                    return Err(MediaError::malformed(
+                        "a block declares a size too large to hold",
+                    ));
+                }
+                let mut block = std::mem::take(&mut self.block);
+                let read = self.input.read_into(&mut block, size as usize)?;
+                if (read as u64) < size {
+                    self.notes
+                        .warn("the file ends inside a block: it is cut short");
+                    self.block = block;
+                    return Ok(false);
+                }
+                let result = if id == ids::SIMPLE_BLOCK {
+                    let notes = BlockNotes {
+                        keyframe: None,
+                        duration: None,
+                        discard: 0,
+                    };
+                    self.frames(&block, &notes, sink)
+                } else {
+                    self.group(&block, sink)
+                };
+                self.block = block;
+                result?;
+            }
+            ids::INFO | ids::TRACKS | ids::TAGS | ids::CHAPTERS | ids::SEEK_HEAD => {
+                if self.parsed.contains(&position) {
+                    self.pass(size)?;
+                    return Ok(true);
+                }
+                if self.started && id != ids::SEEK_HEAD {
+                    self.late(id);
+                    self.pass(size)?;
+                    return Ok(true);
+                }
+                let body = self.hold(size, EBML_HELD)?;
+                self.level_one(id, &body, position)?;
+            }
+            ids::ATTACHMENTS => {
+                if self.parsed.contains(&position) {
+                    self.pass(size)?;
+                    return Ok(true);
+                }
+                if self.started {
+                    self.late(id);
+                    self.pass(size)?;
+                    return Ok(true);
+                }
+                let body = self.hold(size, MAX_ATTACHMENT_BYTES)?;
+                self.level_one(id, &body, position)?;
+            }
+            // The index of key frames, positions, checksums, padding
+            // and anything newer than this reader.
+            _ => self.pass(size)?,
+        }
+        Ok(true)
+    }
+
+    fn end(&mut self, sink: &mut dyn MediaSink) -> Result<(), MediaError> {
+        if !self.started {
+            self.begin(sink)?;
+        }
+        sink.finish()?;
+        Ok(())
+    }
+
+    fn take_notes(&mut self) -> Notes {
+        std::mem::take(&mut self.notes)
+    }
+}
+
 /// What a block says of its frames beside the bytes.
 struct BlockNotes {
     /// From a SimpleBlock's flag or a BlockGroup's lack of references;
@@ -129,7 +245,7 @@ struct BlockNotes {
     discard: i64,
 }
 
-impl Reader<'_, '_> {
+impl MatroskaReader<'_, '_> {
     /// The next element's id, size and where its header starts; `None`
     /// at the end of the file.
     fn next_header(&mut self) -> Result<Option<(u32, u64, u64)>, MediaError> {
@@ -230,106 +346,6 @@ impl Reader<'_, '_> {
             ));
         }
         self.input.skip(size)?;
-        Ok(())
-    }
-
-    fn run(&mut self, sink: &mut dyn MediaSink) -> Result<(), MediaError> {
-        while !sink.done() {
-            let Some((id, size, position)) = self.next_header()? else {
-                break;
-            };
-            match id {
-                ids::EBML => {
-                    let body = self.hold(size, EBML_HELD)?;
-                    self.document_type(&body);
-                    // A second header starts another file appended to
-                    // the first: its segment is read as more of the same.
-                    if self.segment_start.is_none() {
-                        self.segment_start = Some(0);
-                    }
-                }
-                ids::SEGMENT => {
-                    if !self.started {
-                        self.segment_start = Some(self.input.position());
-                    }
-                }
-                ids::CLUSTER => {
-                    if self.segment_start.is_none() {
-                        return Err(MediaError::malformed(
-                            "not a Matroska or WebM file: a cluster comes before the EBML header",
-                        ));
-                    }
-                    if !self.started {
-                        self.begin(sink)?;
-                    }
-                    self.cluster_time = 0;
-                }
-                ids::TIMESTAMP if size <= 8 => {
-                    let body = self.hold(size, 8)?;
-                    self.cluster_time = ebml::uint(&body);
-                }
-                ids::SIMPLE_BLOCK | ids::BLOCK_GROUP => {
-                    if size == UNKNOWN || size > MAX_PACKET_BYTES {
-                        return Err(MediaError::malformed(
-                            "a block declares a size too large to hold",
-                        ));
-                    }
-                    let mut block = std::mem::take(&mut self.block);
-                    let read = self.input.read_into(&mut block, size as usize)?;
-                    if (read as u64) < size {
-                        self.notes
-                            .warn("the file ends inside a block: it is cut short");
-                        self.block = block;
-                        break;
-                    }
-                    let result = if id == ids::SIMPLE_BLOCK {
-                        let notes = BlockNotes {
-                            keyframe: None,
-                            duration: None,
-                            discard: 0,
-                        };
-                        self.frames(&block, &notes, sink)
-                    } else {
-                        self.group(&block, sink)
-                    };
-                    self.block = block;
-                    result?;
-                }
-                ids::INFO | ids::TRACKS | ids::TAGS | ids::CHAPTERS | ids::SEEK_HEAD => {
-                    if self.parsed.contains(&position) {
-                        self.pass(size)?;
-                        continue;
-                    }
-                    if self.started && id != ids::SEEK_HEAD {
-                        self.late(id);
-                        self.pass(size)?;
-                        continue;
-                    }
-                    let body = self.hold(size, EBML_HELD)?;
-                    self.level_one(id, &body, position)?;
-                }
-                ids::ATTACHMENTS => {
-                    if self.parsed.contains(&position) {
-                        self.pass(size)?;
-                        continue;
-                    }
-                    if self.started {
-                        self.late(id);
-                        self.pass(size)?;
-                        continue;
-                    }
-                    let body = self.hold(size, MAX_ATTACHMENT_BYTES)?;
-                    self.level_one(id, &body, position)?;
-                }
-                // The index of key frames, positions, checksums, padding
-                // and anything newer than this reader.
-                _ => self.pass(size)?,
-            }
-        }
-        if !self.started {
-            self.begin(sink)?;
-        }
-        sink.finish()?;
         Ok(())
     }
 

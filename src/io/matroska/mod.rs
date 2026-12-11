@@ -8,7 +8,7 @@ pub mod push;
 mod reader;
 mod writer;
 
-pub use reader::read_matroska;
+pub use reader::{MatroskaReader, read_matroska};
 pub use writer::{MatroskaMuxer, MatroskaWriter, holds};
 
 /// Element ids, as the specification names them.

@@ -255,6 +255,33 @@ pub trait MediaSink {
     fn notes(&mut self, _notes: &mut Notes) {}
 }
 
+/// A demuxer that reads its input a unit at a time (an element, a page,
+/// a frame, a transport packet), so that whoever drives it can stop
+/// between units and come back: the push entry points run it to the end
+/// (`run`), and `bridge::Pull` runs it until it has a packet to hand
+/// out.
+pub trait Steps {
+    /// Reads the next unit and hands `sink` whatever it completes: the
+    /// header, when this unit settles it, and no packet, one, or
+    /// several. `false` when the input has nothing more.
+    fn step(&mut self, sink: &mut dyn MediaSink) -> Result<bool, MediaError>;
+
+    /// After the last step: starts the sink if no step did, flushes
+    /// what was held, and finishes the sink.
+    fn end(&mut self, sink: &mut dyn MediaSink) -> Result<(), MediaError>;
+
+    /// What was tolerated and what was lost so far.
+    fn take_notes(&mut self) -> Notes;
+}
+
+/// Runs `demuxer` into `sink` until the input ends or the sink wants no
+/// more.
+pub fn run(demuxer: &mut dyn Steps, sink: &mut dyn MediaSink) -> Result<Notes, MediaError> {
+    while !sink.done() && demuxer.step(sink)? {}
+    demuxer.end(sink)?;
+    Ok(demuxer.take_notes())
+}
+
 /// An error a sink raises for a stream its container cannot hold.
 pub use crate::audio::cannot_hold;
 
