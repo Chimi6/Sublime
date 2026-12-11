@@ -487,7 +487,10 @@ export class Muxer {
   }
 }
 
-/** A reader of `source`: a `Blob`, or `{ size, read(offset, length) }`. */
+/**
+ * A reader of `source`: a `Blob`, or `{ size, read(offset, length) }`.
+ * Each read of a `Blob` is a new buffer, for a caller that keeps it.
+ */
 function reader(source) {
   const isBlob = typeof Blob !== "undefined" && source instanceof Blob;
   return isBlob
@@ -495,9 +498,67 @@ function reader(source) {
     : async (offset, length) => view(await source.read(offset, length), "what read returns");
 }
 
+/**
+ * A reader of `source` whose reads of a `Blob` all go into one buffer:
+ * what it returns is good until the next read, for a caller that copies
+ * it at once (into the module). A copy read through reads a file four
+ * megabytes at a time, and a new buffer for each is a gigabyte of
+ * garbage for a gigabyte's file (Firefox let 450 MB of it build up). The
+ * bytes come through a reader that fills a buffer given it (BYOB), which
+ * hands the same memory back; where a `Blob`'s stream has none (an
+ * older engine), each read is a new buffer, as with `reader`.
+ */
+function reusingReader(source) {
+  const isBlob = typeof Blob !== "undefined" && source instanceof Blob;
+  if (!isBlob) {
+    return reader(source);
+  }
+  let buffer = null;
+  let byob = typeof source.stream === "function";
+  return async (offset, length) => {
+    const slice = source.slice(offset, offset + length);
+    let stream = null;
+    if (byob) {
+      try {
+        stream = slice.stream().getReader({ mode: "byob" });
+      } catch {
+        byob = false;
+      }
+    }
+    if (!stream) {
+      return new Uint8Array(await slice.arrayBuffer());
+    }
+    if (!buffer || buffer.byteLength < length) {
+      buffer = new ArrayBuffer(length);
+    }
+    let filled = 0;
+    try {
+      while (filled < length) {
+        // The buffer is handed to the stream and comes back in `value`:
+        // the same memory, a new `ArrayBuffer` object over it.
+        const { value, done } = await stream.read(new Uint8Array(buffer, filled, length - filled));
+        if (value) {
+          buffer = value.buffer;
+          filled += value.byteLength;
+        }
+        if (done) {
+          break;
+        }
+      }
+    } catch (error) {
+      // The buffer may be the stream's now: the next read makes another.
+      buffer = null;
+      throw error;
+    } finally {
+      stream.releaseLock();
+    }
+    return new Uint8Array(buffer, 0, filled);
+  };
+}
+
 /** Runs `ask` until it stops asking for ranges of the source, feeding each. */
 async function gather(backend, source, ask) {
-  const read = reader(source);
+  const read = reusingReader(source);
   await backend.planBegin(source.size);
   try {
     // The module asks for the file's index a range at a time; a file
@@ -691,7 +752,8 @@ function patched(parts, patches) {
  */
 async function remuxThrough(backend, source, from, to, optionText, least, wantsBlob, turn) {
   const isBlob = wantsBlob && typeof Blob !== "undefined" && source instanceof Blob;
-  const read = reader(source);
+  // Every read is fed to the module, or copied, before the next.
+  const read = reusingReader(source);
   // With a `Blob` the new file is put together as it is made: the bytes
   // made in a round are copied into a `Blob` and let go, and runs of the
   // source are slices of it (`assembler`). Without one the first pass

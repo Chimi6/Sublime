@@ -723,8 +723,10 @@ The result has the same fields, used a little differently:
   of it the module held at once.
 
 Reading is the cost: the copy takes the time it takes the browser to
-read the file once (twice with `writeTo` and no `Blob`), and the module
-keeps up with any disk: under node, a 946 MB Matroska file is measured
+read the file once (twice with `writeTo` and no `Blob`), into one buffer
+used again for every read where the `Blob`'s stream has a reader that
+fills a buffer given it (BYOB; node's has, and an engine without one
+makes a buffer a read), and the module keeps up with any disk: under node, a 946 MB Matroska file is measured
 in 0.36 s and written to MP4 in 0.7 to 0.9 s more, in 26 MB of the
 module's memory; `convert` cannot hold that file at all.
 
