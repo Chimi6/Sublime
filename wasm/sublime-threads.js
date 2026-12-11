@@ -242,17 +242,27 @@ export class SublimeThreads {
         this.workers = workers.length + 1;
         return worker;
       };
-      for (let slot = 0; slot < this.#poolSize; slot += 1) {
-        ready.push(this.#grow().ready);
-      }
     }
     const converter = this.#worker();
-    ready.push(converter.ready);
     converter.post(first);
     this.#pool = workers;
     this.#converter = converter;
-    this.workers = workers.length + 1;
+    this.workers = 1;
     try {
+      // The conversion worker's instance must be the module's first on
+      // this memory: the first instance to start is the one that writes
+      // the data into the memory, and the only one whose thread-local
+      // storage is the copy written with it (a pool worker's is made for
+      // each thread it runs). Were a pool worker to start first, the
+      // conversion worker's thread-locals would lie at address zero and
+      // start as zeros whatever they were declared as. So the pool
+      // starts once the conversion worker is ready.
+      await converter.ready;
+      if (this.threaded) {
+        for (let slot = 0; slot < this.#poolSize; slot += 1) {
+          ready.push(this.#grow().ready);
+        }
+      }
       await Promise.all(ready);
     } catch (error) {
       this.#end();

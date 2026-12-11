@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- The threaded loader starts the conversion worker before the pool (`wasm/sublime-threads.js`). The workers used to start together, and the module's first instance on the shared memory, the one that writes the data into it and the only one whose thread-local storage is the copy written with it, was whichever started first: usually a pool worker. The conversion worker's thread-locals then lay at address zero and began as zeros whatever they were declared as. Nothing showed it, because every thread-local the module had reads the same zeroed as declared (empty buffers, an empty list); the first one that does not (the copy `remux` reads through, below) crashed five starts in six. Starting costs one instantiation's wait more.
+
 ## [1.3.0] - 2026-12-11
 
 ### Added
