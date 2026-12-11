@@ -382,6 +382,11 @@ for (const { position, data } of tail.patches) assembled.set(data, position);
 check(tail.patches.length === 3 && sameBytes(assembled, finished.bytes), "the pieces and the patches make the whole file");
 const reread = sublime.convert(finished.bytes, "webm", "opus", { track: "audio" });
 check(reread.status === "converted" && reread.bytes.length > 400, `the muxed file's audio comes back out: ${reread.status} ${reread.message}`);
+// An AV1 encoder gives no description: the track's av1C is made from
+// the sequence header in its first key chunk.
+const av1 = sublime.createMuxer("webm", { tracks: [{ codec: "av01.0.00M.08", codedWidth: 160, codedHeight: 120 }] });
+av1.addChunk(0, { type: "key", timestamp: 0, duration: 40000, data: new Uint8Array([0x12, 0x00, 0x0a, 0x0a, 0, 0, 0, 3, 180, 255, 113, 43, 228, 1, 0x32, 0x01, 0x80]) });
+check(count(av1.finish().bytes, [0x81, 0x00, 0x0c, 0x00, 0x0a, 0x0a, 0, 0, 0, 3, 180]) === 1, "an AV1 track gets its av1C from the stream");
 let refusedMuxer = "";
 try { sublime.createMuxer("webm", { tracks: [{ codec: "avc1.64001f", codedWidth: 16, codedHeight: 16, description: new Uint8Array(8) }] }).finish(); } catch (error) { refusedMuxer = error.message; }
 check(refusedMuxer.includes("WebM does not hold"), `H.264 into WebM is refused: ${refusedMuxer}`);

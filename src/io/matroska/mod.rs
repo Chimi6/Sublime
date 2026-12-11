@@ -3,6 +3,7 @@
 //! a short list of codecs. The reader hands packets to a `MediaSink`; the
 //! writer is one.
 
+pub mod av1;
 pub mod push;
 mod reader;
 mod writer;

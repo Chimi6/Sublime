@@ -109,7 +109,10 @@ times in microseconds, and writes into a buffer the host drains
 track and are written in order of time once every track has one waiting,
 or a track is two seconds or 8 MiB ahead. `finish` writes the last
 cluster and the Cues and returns the amendments as positions and bytes.
-An Opus track's chunks are stamped from zero by the encoder and include
+An AV1 track given no `description` (browsers' encoders give none)
+gets its `av1C` from the sequence header that starts its first key chunk
+(`av1.rs`; the same four bytes ffmpeg writes for the same stream, by test). An
+Opus track's chunks are stamped from zero by the encoder and include
 its pre-skip: the track gets CodecDelay from its `OpusHead` and blocks
 are written at the chunk's time. `wasm/README.md` has the host's side.
 
@@ -119,7 +122,6 @@ are written at the chunk's time. `wasm/README.md` has the host's side.
 - Block additions, ContentEncodings other than the two above, track
   operations, 3D and projection metadata, mastering metadata (only the
   four H.273 colour code points travel), editions and nested chapters.
-- An `av1C` is not made from the stream when a source gives none.
 - EBML Void space is not reserved for tags edited in place; CRC-32
   elements are neither checked nor written.
 - Segment linking, several Segments (a second is read as more of the

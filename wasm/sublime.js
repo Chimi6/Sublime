@@ -528,8 +528,18 @@ export class Muxer {
   }
 
   #open() {
-    const lines = this.#tracks.map((track) => [
+    // An AV1 encoder gives no description: the module makes the track's
+    // from the sequence header that starts its first key chunk.
+    const first = (index, track) => {
+      if (track.description?.length || !/^av0?1/.test(track.codec)) {
+        return "";
+      }
+      const chunk = this.#waiting.find((waiting) => waiting.track === index && waiting.key);
+      return chunk ? hex(chunk.data.subarray(0, 1024)) : "";
+    };
+    const lines = this.#tracks.map((track, index) => [
       track.codec, track.width, track.height, track.sampleRate, track.channels, hex(track.description ?? []),
+      first(index, track),
     ].join("\t")).join("\n");
     return after(this.#backend.open(lines), (opened) => {
       if (!opened.id) {

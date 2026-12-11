@@ -304,7 +304,9 @@ await file.close();
   the `av1C` or `avcC` or `hvcC` record, `OpusHead`, the Xiph-laced
   Vorbis headers, `fLaC` with its stream description, an
   AudioSpecificConfig. VP8, VP9 and Opus need none (an Opus track
-  without one gets an `OpusHead` with no pre-skip); H.264, HEVC, AAC,
+  without one gets an `OpusHead` with no pre-skip), and neither does
+  AV1: browsers' AV1 encoders give no description, and the `av1C` is
+  made from the sequence header in the track's first key chunk; H.264, HEVC, AAC,
   Vorbis and FLAC are refused without theirs. Encode H.264 with
   `avc: { format: "avc" }` (the default), not `annexb`.
 - **`addChunk(track, chunk, metadata)`** takes an `EncodedVideoChunk` or
@@ -348,9 +350,7 @@ promises (chunks are written in the order they were added; there is no
 need to await each one). `createMuxer` there loads `sublime.js` from
 beside `sublime-threads.js` for the `Muxer` class.
 
-What is not here: an `av1C` is not made for an AV1 track whose encoder
-gave no `description` (the track is written without one, which players
-accept and stricter tools warn about); no fragmented or live "cluster
+What is not here: no fragmented or live "cluster
 per chunk" mode for `MediaSource`; no MP4 (a `createMuxer("mp4", ...)`
 of the same shape is planned with the ISO BMFF work); no demuxer that
 hands chunks back to WebCodecs decoders; and `convert` does not stream.

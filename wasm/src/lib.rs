@@ -53,7 +53,8 @@
 //!   WebM or Matroska), in constant memory. `muxer_open(format,
 //!   format_len, tracks, tracks_len)` takes `webm` or `mkv` and a line a
 //!   track, its fields between tabs (`codec`, `width`, `height`,
-//!   `sampleRate`, `channels`, the configuration's `description` in hex),
+//!   `sampleRate`, `channels`, the configuration's `description` in hex,
+//!   the first bytes of its first key chunk in hex or nothing),
 //!   and returns the muxer's number, or 0 with the reason in the message.
 //!   `muxer_add(muxer, track, key, timestamp, duration, data, data_len)`
 //!   adds a chunk (`track` from 0, times in microseconds as floats, a
@@ -1006,8 +1007,9 @@ pub extern "C" fn paths() -> usize {
 /// A track line of `muxer_open`: fields between tabs.
 fn track_config(line: &str) -> Result<TrackConfig, String> {
     let fields: Vec<&str> = line.split('\t').collect();
-    let [codec, width, height, sample_rate, channels, description] = fields.as_slice() else {
-        return Err("a track is six fields between tabs".to_string());
+    let [codec, width, height, sample_rate, channels, description, first] = fields.as_slice()
+    else {
+        return Err("a track is seven fields between tabs".to_string());
     };
     let number = |text: &str, what: &str| -> Result<u32, String> {
         if text.is_empty() {
@@ -1016,22 +1018,26 @@ fn track_config(line: &str) -> Result<TrackConfig, String> {
         text.parse::<u32>()
             .map_err(|_| format!("'{text}' is not a valid {what}"))
     };
-    if description.len() % 2 != 0 || description.len() > 32 << 20 {
-        return Err("a track's description is not hex".to_string());
-    }
-    let mut bytes = Vec::with_capacity(description.len() / 2);
-    for pair in description.as_bytes().chunks(2) {
-        let text = std::str::from_utf8(pair).map_err(|_| "a track's description is not hex")?;
-        let byte = u8::from_str_radix(text, 16).map_err(|_| "a track's description is not hex")?;
-        bytes.push(byte);
-    }
+    let unhex = |hex: &str| -> Result<Vec<u8>, String> {
+        let bad = || "a track's description is not hex".to_string();
+        if hex.len() % 2 != 0 || hex.len() > 32 << 20 {
+            return Err(bad());
+        }
+        let mut bytes = Vec::with_capacity(hex.len() / 2);
+        for pair in hex.as_bytes().chunks(2) {
+            let text = std::str::from_utf8(pair).map_err(|_| bad())?;
+            bytes.push(u8::from_str_radix(text, 16).map_err(|_| bad())?);
+        }
+        Ok(bytes)
+    };
     Ok(TrackConfig {
         codec: codec.to_string(),
         width: number(width, "width")?,
         height: number(height, "height")?,
         sample_rate: number(sample_rate, "sample rate")?,
         channels: number(channels, "channel count")?.min(u32::from(u16::MAX)) as u16,
-        description: bytes,
+        description: unhex(description)?,
+        first_chunk: unhex(first)?,
     })
 }
 

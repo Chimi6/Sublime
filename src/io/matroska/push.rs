@@ -37,6 +37,10 @@ pub struct TrackConfig {
     pub channels: u16,
     /// `description`: the codec's configuration, where it has one.
     pub description: Vec<u8>,
+    /// The start of the track's first key chunk, when the host has it:
+    /// an AV1 track given no description takes its configuration from
+    /// the sequence header there.
+    pub first_chunk: Vec<u8>,
 }
 
 /// The track a configuration describes, with its times in microseconds.
@@ -83,6 +87,14 @@ pub fn track_of(config: &TrackConfig, number: u32) -> Result<Track, String> {
                 ..Video::default()
             });
             match track.codec {
+                Codec::Av1 if track.private.is_empty() => {
+                    // Without a sequence header to read, the track is
+                    // written with no configuration, as some encoders'
+                    // own recorders do.
+                    if let Some(record) = super::av1::configuration(&config.first_chunk) {
+                        track.private = record;
+                    }
+                }
                 Codec::H264 if track.private.is_empty() => {
                     return Err(needs(
                         "an avcC record: encode with avc: { format: \"avc\" }",
