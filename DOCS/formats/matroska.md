@@ -82,6 +82,17 @@ buffer that is reused.
   and ffmpeg compute (`BPS`, `DURATION`, `NUMBER_OF_FRAMES`, ...), which
   any change to the streams makes wrong. Tags aimed at chapters and
   attachments are dropped and reported. Nested SimpleTags are flattened.
+  Some tags describe the file and not what it holds: ffmpeg, writing a
+  Matroska file from an MP4, records the MP4's `MAJOR_BRAND`,
+  `MINOR_VERSION` and `COMPATIBLE_BRANDS` and its own name (`ENCODER`)
+  as tags of the file, and each MP4 track's `HANDLER_NAME` and
+  `VENDOR_ID` as tags of the track. They are read and, into Matroska or
+  WebM, written back as they are; into any other family of container
+  (MP4, MOV, M4A, Ogg, Opus, FLAC) they stay behind (`media::carried`),
+  without a loss, since they would say of the new file what was true of
+  the old. A track's `ENCODER` names the codec's encoder and does cross
+  (into an Ogg stream's comments); into MP4, which has no place for a
+  track's tags, it is reported lost by name.
 - **Chapters** are flattened to a list (start, end, first display
   string); editions, nested atoms' structure and flags are not kept.
 - **Damage.** Bytes that are not an element are passed over to the next

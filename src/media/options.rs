@@ -45,6 +45,101 @@ pub struct CopyOptions {
     pub start: Option<u64>,
     pub end: Option<u64>,
     pub layout: Option<Layout>,
+    /// Drop a stream the target container cannot hold, with a loss for
+    /// each, where the copy would otherwise be refused
+    /// (`StreamsUnsupported`).
+    pub drop_unsupported: bool,
+}
+
+/// A stream of the source that the target container cannot hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsupportedStream {
+    /// The stream's place among the source's tracks, from 0: its index
+    /// in what `probe` lists.
+    pub index: usize,
+    /// `video`, `audio` or `subtitle`.
+    pub kind: &'static str,
+    /// The codec as `probe` names it (`h264`, `vorbis`).
+    pub codec: String,
+    /// The ids of the containers written here that hold the stream as it
+    /// is (`mkv`, `mp4`, `mov`); empty when none does.
+    pub holdable_in: Vec<&'static str>,
+}
+
+/// Why a stream copy was refused: the target container cannot hold
+/// these streams of the source, and dropping one was not asked for.
+/// A copy never re-encodes, so the choices are another container,
+/// leaving the stream out (`--no-video`, `--no-audio`), or
+/// `--drop-unsupported`. The error a converter returns carries this as
+/// its message (`Display`); the event beside it
+/// (`Event::StreamsUnsupported`) carries it whole, for a caller that
+/// acts on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamsUnsupported {
+    /// The id of the format that was to be written (`webm`).
+    pub target: &'static str,
+    /// Every stream the target cannot hold, in the source's order.
+    pub streams: Vec<UnsupportedStream>,
+}
+
+impl StreamsUnsupported {
+    /// The code a caller matches on, in the module's result and the
+    /// command line's JSON log.
+    pub const CODE: &'static str = "stream-unsupported";
+}
+
+/// `mkv, mp4 and mov`.
+fn listed(ids: &[&'static str]) -> String {
+    match ids {
+        [] => String::new(),
+        [only] => (*only).to_string(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+impl std::fmt::Display for StreamsUnsupported {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} cannot hold ", self.target)?;
+        for (place, stream) in self.streams.iter().enumerate() {
+            if place > 0 {
+                formatter.write_str(" or ")?;
+            }
+            let holders = if stream.holdable_in.is_empty() {
+                "no container written here can".to_string()
+            } else {
+                format!("{} can", listed(&stream.holdable_in))
+            };
+            write!(
+                formatter,
+                "track {} ({}, {}; {holders})",
+                stream.index + 1,
+                stream.kind,
+                stream.codec
+            )?;
+        }
+        let (it, the_track) = match self.streams.len() {
+            1 => ("it", "the track"),
+            _ => ("them", "the tracks"),
+        };
+        let mut flags: Vec<&str> = Vec::new();
+        for (kind, flag) in [("video", "--no-video"), ("audio", "--no-audio")] {
+            if self.streams.iter().any(|stream| stream.kind == kind) {
+                flags.push(flag);
+            }
+        }
+        write!(
+            formatter,
+            ". Streams are copied, never re-encoded: convert to a container that holds {it}, "
+        )?;
+        if !flags.is_empty() {
+            write!(formatter, "leave {the_track} out ({}), ", flags.join(", "))?;
+        }
+        write!(
+            formatter,
+            "or pass --drop-unsupported to drop what {} cannot hold (each reported as a loss)",
+            self.target
+        )
+    }
 }
 
 impl CopyOptions {
@@ -126,5 +221,49 @@ mod tests {
         assert_eq!(parse_rotate("270"), Some(270));
         assert_eq!(parse_rotate("45"), None);
         assert!(!CopyOptions::default().is_set());
+    }
+
+    #[test]
+    fn a_refusal_names_each_stream_and_what_holds_it() {
+        let one = StreamsUnsupported {
+            target: "webm",
+            streams: vec![UnsupportedStream {
+                index: 0,
+                kind: "video",
+                codec: "h264".to_string(),
+                holdable_in: vec!["mkv", "mp4", "mov"],
+            }],
+        };
+        assert_eq!(
+            one.to_string(),
+            "webm cannot hold track 1 (video, h264; mkv, mp4 and mov can). Streams are copied, never re-encoded: convert to a container that holds it, leave the track out (--no-video), or pass --drop-unsupported to drop what webm cannot hold (each reported as a loss)"
+        );
+        let two = StreamsUnsupported {
+            target: "mp4",
+            streams: vec![
+                UnsupportedStream {
+                    index: 1,
+                    kind: "audio",
+                    codec: "vorbis".to_string(),
+                    holdable_in: vec!["mkv", "webm", "ogg"],
+                },
+                UnsupportedStream {
+                    index: 2,
+                    kind: "subtitle",
+                    codec: "text".to_string(),
+                    holdable_in: vec!["mkv"],
+                },
+                UnsupportedStream {
+                    index: 3,
+                    kind: "audio",
+                    codec: "mkv:A_MPEG/L2".to_string(),
+                    holdable_in: Vec::new(),
+                },
+            ],
+        };
+        assert_eq!(
+            two.to_string(),
+            "mp4 cannot hold track 2 (audio, vorbis; mkv, webm and ogg can) or track 3 (subtitle, text; mkv can) or track 4 (audio, mkv:A_MPEG/L2; no container written here can). Streams are copied, never re-encoded: convert to a container that holds them, leave the tracks out (--no-audio), or pass --drop-unsupported to drop what mp4 cannot hold (each reported as a loss)"
+        );
     }
 }

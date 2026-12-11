@@ -86,6 +86,7 @@ pub(crate) fn copy_settings(
         (copy.start.is_some(), Setting::Start),
         (copy.end.is_some(), Setting::End),
         (copy.layout.is_some(), Setting::Layout),
+        (copy.drop_unsupported, Setting::DropUnsupported),
     ];
     given
         .into_iter()

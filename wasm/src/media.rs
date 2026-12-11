@@ -205,11 +205,28 @@ pub enum Planned {
 }
 
 /// Plans the copy of the file begun into `brand`.
-pub fn file_plan(brand: Brand, copy: &CopyOptions) -> Result<Planned, MediaError> {
-    with_index(|file| container::plan(file, brand, copy)).map(|outcome| match outcome {
-        Ok((plan, notes)) => Planned::Done(plan, notes),
-        Err(ranges) => Planned::Need(ranges),
-    })
+pub fn file_plan(brand: Brand, copy: &CopyOptions) -> Result<Planned, container::NotPlanned> {
+    use container::NotPlanned;
+    // A copy refused for streams the target cannot hold comes back as
+    // the refusal itself, for the host to act on.
+    let mut refused = None;
+    let outcome = with_index(|file| match container::plan(file, brand, copy) {
+        Ok(planned) => Ok(planned),
+        Err(NotPlanned::Error(error)) => Err(error),
+        Err(NotPlanned::Refused(refusal)) => {
+            let message = refusal.to_string();
+            refused = Some(refusal);
+            Err(MediaError::unsupported(message))
+        }
+    });
+    if let Some(refusal) = refused {
+        return Err(NotPlanned::Refused(refusal));
+    }
+    match outcome {
+        Ok(Ok((plan, notes))) => Ok(Planned::Done(plan, notes)),
+        Ok(Err(ranges)) => Ok(Planned::Need(ranges)),
+        Err(error) => Err(NotPlanned::Error(error)),
+    }
 }
 
 /// What the file begun holds, as JSON (`describe`), or the ranges to
@@ -593,7 +610,9 @@ fn number<T: std::str::FromStr>(key: &str, value: &str) -> Result<T, String> {
 }
 
 /// Opens a muxer from `format=` (`mp4`, `mov`, `m4a`, `webm`, `mkv`),
-/// `layout=`, `reserve=`, `fragment=` and `tag.NAME=` lines; its
+/// `layout=` (`end`, `reserve`, `front`: the index handed back at the
+/// end to be put in before the media, for a host that still holds the
+/// file; `fragmented`), `reserve=`, `fragment=` and `tag.NAME=` lines; its
 /// number. WebM and Matroska have one layout (`end`: clusters as they
 /// fill, the seek index last).
 pub fn mux_open(text: &str) -> Result<usize, String> {
@@ -604,7 +623,13 @@ pub fn mux_open(text: &str) -> Result<usize, String> {
     let mut metadata = Metadata::default();
     for line in lines(text) {
         let (key, value) = line?;
-        match key {
+        // A tag's name is the caller's own: it is not an option's.
+        if let Some(tag) = key.strip_prefix("tag.") {
+            metadata.add(TagKey::from_name(tag), value);
+            continue;
+        }
+        let name = crate::option_name(key);
+        match name.as_str() {
             "format" => {
                 target = match value {
                     "mp4" => Target::Iso(Brand::Mp4),
@@ -622,19 +647,17 @@ pub fn mux_open(text: &str) -> Result<usize, String> {
             "layout" => layout = value,
             "reserve" => reserve = number(key, value)?,
             "fragment" => fragment = number::<u32>(key, value)?.max(1),
-            tag if tag.starts_with("tag.") => {
-                metadata.add(TagKey::from_name(&tag[4..]), value);
-            }
-            other => return Err(format!("unknown muxer option '{other}'")),
+            _ => return Err(format!("unknown muxer option '{key}'")),
         }
     }
     let layout = match layout {
         "end" => Layout::End,
         "reserve" => Layout::Reserve(reserve),
+        "front" => Layout::Front,
         "fragmented" => Layout::Fragmented(fragment),
         other => {
             return Err(format!(
-                "a layout is end, reserve or fragmented, not '{other}'"
+                "a layout is end, reserve, front or fragmented, not '{other}'"
             ));
         }
     };
@@ -685,9 +708,9 @@ fn with_muxer<T>(
 }
 
 /// Adds a track from a decoder config's fields as lines (`codec=`,
-/// `width=`, `height=`, `rotation=`, `sampleRate=`, `channels=`,
-/// `timescale=`, `language=`, `name=`) and its `description`; the
-/// track's number.
+/// `width=`, `height=`, `rotation=`, `sampleRate=` or `sample-rate=`,
+/// `channels=`, `timescale=`, `language=`, `name=`) and its
+/// `description`; the track's number.
 pub fn mux_track(handle: usize, text: &str, description: &[u8]) -> Result<usize, String> {
     with_muxer(handle, |muxer| {
         if muxer.writer.is_some() || muxer.pusher.is_some() || !muxer.waiting.is_empty() {
@@ -702,19 +725,20 @@ pub fn mux_track(handle: usize, text: &str, description: &[u8]) -> Result<usize,
         let mut name = None;
         for line in lines(text) {
             let (key, value) = line?;
-            match key {
+            let option = crate::option_name(key);
+            match option.as_str() {
                 "codec" => config.codec = value,
                 "width" => config.width = number(key, value)?,
                 "height" => config.height = number(key, value)?,
                 "rotation" => config.rotation = number(key, value)?,
-                "sampleRate" => config.sample_rate = number(key, value)?,
+                "sample-rate" => config.sample_rate = number(key, value)?,
                 "channels" => config.channels = number(key, value)?,
                 "timescale" => {
                     timescale = Some(number::<u32>(key, value)?).filter(|scale| *scale > 0)
                 }
                 "language" => language = Some(value),
                 "name" => name = Some(value),
-                other => return Err(format!("unknown track option '{other}'")),
+                _ => return Err(format!("unknown track option '{key}'")),
             }
         }
         let mut track = webcodecs::track(&config, timescale).map_err(|error| error.to_string())?;
@@ -872,7 +896,7 @@ pub fn mux_finish(handle: usize, out: &mut Vec<u8>) -> Result<Finished, String> 
                 .collect();
             return Ok(Finished {
                 patches,
-                warnings: Vec::new(),
+                ..Finished::default()
             });
         }
     };

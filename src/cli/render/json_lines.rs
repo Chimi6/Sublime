@@ -135,6 +135,36 @@ fn write_event(writer: &mut JsonWriter<&mut Vec<u8>>, event: &Event) -> std::io:
             writer.key("bytes_read")?;
             writer.raw(&bytes_read.to_string())?;
         }
+        Event::StreamsUnsupported { converter, refusal } => {
+            writer.string("streams_unsupported")?;
+            writer.key("converter")?;
+            writer.string(converter)?;
+            writer.key("code")?;
+            writer.string(crate::media::options::StreamsUnsupported::CODE)?;
+            writer.key("target")?;
+            writer.string(refusal.target)?;
+            writer.key("streams")?;
+            writer.begin_array()?;
+            for stream in &refusal.streams {
+                writer.begin_object()?;
+                writer.key("index")?;
+                writer.unsigned(stream.index as u64)?;
+                writer.key("kind")?;
+                writer.string(stream.kind)?;
+                writer.key("codec")?;
+                writer.string(&stream.codec)?;
+                writer.key("holdable_in")?;
+                writer.begin_array()?;
+                for id in &stream.holdable_in {
+                    writer.string(id)?;
+                }
+                writer.end_array()?;
+                writer.end_object()?;
+            }
+            writer.end_array()?;
+            writer.key("message")?;
+            writer.string(&refusal.to_string())?;
+        }
         Event::Warning { message } => {
             writer.string("warning")?;
             writer.key("message")?;

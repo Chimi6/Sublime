@@ -552,6 +552,7 @@ const COPY_READ: &[Setting] = &[
     Setting::AudioTrack,
     Setting::Start,
     Setting::End,
+    Setting::DropUnsupported,
 ];
 
 /// What a stream copy into Matroska, WebM or Ogg honours when it writes:
@@ -597,7 +598,12 @@ pub static M4A: Format = Format {
     magic: None,
     category: Category::Audio,
     also_pictures: false,
-    read_options: &[Setting::AudioTrack, Setting::Start, Setting::End],
+    read_options: &[
+        Setting::AudioTrack,
+        Setting::Start,
+        Setting::End,
+        Setting::DropUnsupported,
+    ],
     write_options: &[Setting::StripMetadata, Setting::Layout],
 };
 
@@ -686,7 +692,12 @@ pub static OPUS: Format = Format {
     magic: None,
     category: Category::Audio,
     also_pictures: false,
-    read_options: &[Setting::AudioTrack, Setting::Start, Setting::End],
+    read_options: &[
+        Setting::AudioTrack,
+        Setting::Start,
+        Setting::End,
+        Setting::DropUnsupported,
+    ],
     write_options: STREAM_WRITE,
 };
 

@@ -10,7 +10,7 @@ USAGE
   sublime convert <input> [output] [--to <format>] [--from <format>] [--strict] [--via <format>] [--sheet <name|number>] [--page <n>] [--font <file.ttf>] [--quality <1-100>] [--bitrate <kbps>] [--effort <level>] [--delimiter <char>]
                   [--width <px>] [--height <px>] [--fit <mode>] [--scale <factor>] [--sizes <list>]
                   [--no-audio] [--strip-metadata] [--start <time>] [--end <time>]
-                  [--track <audio|video|n>] [--no-audio] [--no-video] [--audio-track <n>] [--strip-metadata] [--rotate <degrees>]
+                  [--track <audio|video|n>] [--no-audio] [--no-video] [--audio-track <n>] [--drop-unsupported] [--strip-metadata] [--rotate <degrees>]
                   [--start <time>] [--end <time>] [--layout <where>]
   sublime convert <inputs...> [out-dir/] --to <format> [--out-dir <dir>] [-r] [--jobs <n>] [--dry-run]
   sublime convert <images...> <output.pdf>
@@ -51,7 +51,9 @@ FLAGS
                       A resized image is reported as a loss. With any of these an image converts
                       to its own format too (photo.jpg to thumb.jpg).
   --no-audio          Video (MP4, MOV, MKV, WebM, Ogg, MPEG-TS): leave the audio out (mute). Tracks are
-                      copied, never re-encoded; a track the target cannot hold is dropped and reported.
+                      copied, never re-encoded; a copy with a track the target cannot hold is refused.
+  --drop-unsupported  Video and audio: drop each track the target cannot hold (H.264 into WebM, Vorbis or
+                      subtitles into MP4) and report it as a loss, instead of refusing the copy.
   --no-video          Video: leave the picture out and keep the audio (writing .m4a does this by itself).
   --audio-track <n>   Video and audio: keep only the nth audio track (from 1).
   --strip-metadata    Video and audio: leave out tags, cover art, dates, track names and timed metadata
@@ -449,6 +451,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
             "--no-audio" => copy.no_audio = true,
             "--no-video" => copy.no_video = true,
             "--strip-metadata" => copy.strip_metadata = true,
+            "--drop-unsupported" => copy.drop_unsupported = true,
             "--audio-track" | "--rotate" | "--start" | "--end" | "--layout" => {
                 let flag = arg;
                 let value = take_value(&mut iterator, &flag)?;

@@ -66,6 +66,7 @@ pub fn stream_error(error: media::MediaError) -> MediaError {
     match error {
         media::MediaError::Malformed(message) => MediaError::Malformed(message),
         media::MediaError::Unsupported(message) => MediaError::Unsupported(message),
+        unheld @ media::MediaError::Unheld(_) => MediaError::Unsupported(unheld.to_string()),
         media::MediaError::Io(error) => MediaError::Io(error),
     }
 }
@@ -291,8 +292,20 @@ pub fn shared_media(header: &Header) -> (Media, Vec<String>) {
     if !header.attachments.is_empty() {
         losses.push("attached files are left out: the target has no place for them".to_string());
     }
-    if header.tracks.iter().any(|track| !track.tags.is_empty()) {
-        losses.push("tags of single tracks are left out".to_string());
+    // Tags that only restate the track entry of an older file are no
+    // loss; the others are named.
+    let mut of_tracks: Vec<&str> = Vec::new();
+    for tag in header.tracks.iter().flat_map(|track| &track.tags) {
+        let name = tag.key.name();
+        if media::carried::track_tag_crosses(&tag.key) && !of_tracks.contains(&name) {
+            of_tracks.push(name);
+        }
+    }
+    if !of_tracks.is_empty() {
+        losses.push(format!(
+            "tags of single tracks are left out: {}",
+            of_tracks.join(", ")
+        ));
     }
     let shaped = header
         .tracks
@@ -459,10 +472,9 @@ pub fn stream_header(media: &Media) -> (Header, Vec<Option<Lane>>, Vec<String>) 
         let Some((track, mut lane)) = stream_track(shared, media.timescale, &mut losses) else {
             // Text and data tracks are described differently by every
             // family; none crosses yet.
-            losses.push(format!(
-                "the {} track ({}) was left out",
+            losses.push(media::said::left_out(
                 shared.kind.name(),
-                shared.codec.name()
+                shared.codec.name(),
             ));
             lanes.push(None);
             continue;

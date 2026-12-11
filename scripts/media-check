@@ -59,7 +59,9 @@ for file in "${files[@]}"; do
       [ -z "$wanted" ] && continue
       checked=$((checked + 1))
       what="$name -> $to ($layout)"
-      "$sublime" convert -q "$file" "$out" --layout "$layout" 2> "$work/err"
+      # A subtitle track does not cross between MP4 and QuickTime: dropped,
+      # so that the pictures and the sound are what is compared.
+      "$sublime" convert -q "$file" "$out" --layout "$layout" --drop-unsupported 2> "$work/err"
       code=$?
       # 2 is a conversion that left something out (the picture, for M4A).
       if [ "$code" != 0 ] && [ "$code" != 2 ]; then

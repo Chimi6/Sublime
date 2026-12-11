@@ -91,8 +91,13 @@ by `MediaOptions::from_copy`: the same fields, times in nanoseconds):
 
 - `--no-audio` drops the audio tracks, `--no-video` the video tracks,
   and `--audio-track <n>` keeps only the nth audio track (from 1; a
-  number the file does not have is an error). A track the target cannot
-  hold is dropped and reported as a loss; when none is left the
+  number the file does not have is an error). A video, audio or
+  subtitle track that is asked for and that the target cannot hold
+  refuses the copy (`Filter::take_refused`: every such track, for the
+  converter to make a `StreamsUnsupported` of), unless
+  `--drop-unsupported` asks for it to be dropped with a loss; a target
+  that is sound alone leaves pictures and text out by its nature, and
+  data tracks are left out, each with a loss. When no track is left the
   conversion fails.
 - `--rotate` and `--layout` are not honoured: Matroska and Ogg have no
   turn to state and one place for the index, so these pairs do not

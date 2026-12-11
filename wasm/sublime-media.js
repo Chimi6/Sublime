@@ -30,6 +30,17 @@ function lines(fields) {
     .join("\n");
 }
 
+/**
+ * Options this file reads itself, each under the name it reads it by:
+ * `"expected-duration"` is `expectedDuration`. (What goes to the module
+ * goes as it was given: the module takes either spelling of a name.)
+ */
+function named(options) {
+  return Object.fromEntries(Object.entries(options).map(([key, value]) => [
+    key.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase()), value,
+  ]));
+}
+
 /** `next` of a value, now or when it arrives: the unthreaded module answers at once, the threaded one by message. */
 function chain(value, next) {
   return value instanceof Promise ? value.then(next) : next(value);
@@ -63,14 +74,18 @@ export class Muxer {
     const {
       layout, faststart, fragmented, reserve, expectedDuration, fragmentDuration, tags = {}, onData,
       video, audio, tracks = [],
-    } = options;
+    } = named(options);
     this.#backend = backend;
     this.#asynchronous = Boolean(backend.asynchronous);
     this.#batchLimit = this.#asynchronous ? 256 : 1;
     this.#onData = onData ?? null;
     let how = layout ?? (fragmented ? "fragmented" : faststart ? "faststart" : "end");
     if (how === "faststart") {
-      how = "reserve";
+      // Room for the index has to be left before the media when the
+      // file is written as it grows. A muxer that gathers the file
+      // itself (no `onData`) leaves none: at `finish` it puts the
+      // index, then as long as it is, in before the media.
+      how = this.#onData ? "reserve" : "front";
     }
     // Room for the index: three kilobytes a second covers video at 60
     // frames a second taking turns with its sound, chunk by chunk; four
@@ -155,6 +170,7 @@ export class Muxer {
     if (this.#started) {
       throw new Error("tracks are added before the first chunk is written");
     }
+    extra = named(extra);
     const description = config.description ? view(config.description, "the description").slice() : new Uint8Array(0);
     const text = lines({
       codec: config.codec,
@@ -361,7 +377,9 @@ export class Muxer {
    * Ends the file. What is left is written (to `onData`, each call with
    * the position its bytes belong at: the last calls go back over the
    * file's start, to state the media's length and, with `faststart`, to
-   * put the index in the room left for it; for WebM and Matroska, to
+   * put the index in the room left for it (a muxer made without
+   * `onData` left none: it puts the index in before the media here, and
+   * the file is no longer than its media and its index); for WebM and Matroska, to
    * state the file's size, where its seek index is and its duration: a
    * file left without them still plays, and seeks less well). Returns
    * `{ size, warnings, bytes }`: `bytes` is the whole file when the muxer
@@ -394,12 +412,18 @@ export class Muxer {
         const rows = answer.aux.split("\n").map((row) => row.split(" "));
         let at = 0;
         const patches = [];
+        // The index of a file gathered here with `faststart`: it goes in
+        // before the media, which moves on by its length.
+        let inserted = null;
         for (const [kind, first, second] of rows) {
           if (kind === "tail") {
             this.#write(answer.bytes.subarray(at, at + Number(first)));
             at += Number(first);
           } else if (kind === "patch") {
             patches.push({ offset: Number(first), bytes: answer.bytes.subarray(at, at + Number(second)) });
+            at += Number(second);
+          } else if (kind === "insert") {
+            inserted = { offset: Number(first), bytes: answer.bytes.subarray(at, at + Number(second)) };
             at += Number(second);
           }
         }
@@ -409,15 +433,29 @@ export class Muxer {
             this.#onData(patch.bytes, patch.offset);
           }
         } else {
-          bytes = new Uint8Array(this.#position);
+          const moved = inserted ? inserted.bytes.length : 0;
+          const moves = (offset) => (inserted && offset >= inserted.offset ? moved : 0);
+          bytes = new Uint8Array(this.#position + moved);
           let offset = 0;
           for (const piece of this.#held) {
-            bytes.set(piece, offset);
+            if (inserted && offset < inserted.offset && offset + piece.length > inserted.offset) {
+              // The index falls inside this piece: its two parts.
+              const before = inserted.offset - offset;
+              bytes.set(piece.subarray(0, before), offset);
+              bytes.set(piece.subarray(before), inserted.offset + moved);
+            } else {
+              bytes.set(piece, offset + moves(offset));
+            }
             offset += piece.length;
           }
           this.#held = [];
           for (const patch of patches) {
-            bytes.set(patch.bytes, patch.offset);
+            // A patch is placed in the file as it was written.
+            bytes.set(patch.bytes, patch.offset + moves(patch.offset));
+          }
+          if (inserted) {
+            bytes.set(inserted.bytes, inserted.offset);
+            this.#position += moved;
           }
         }
         return { size: this.#position, warnings: answer.warnings ? answer.warnings.split("\n") : [], bytes };
@@ -499,7 +537,7 @@ export async function remux(backend, source, from, to, options = {}) {
   const answer = await gather(backend, source, () => backend.planRun(from, to, optionText));
   const status = STATUS[answer.code] ?? "failed";
   const converted = status === "converted" || status === "converted-with-loss";
-  const { losses } = answer.report ? JSON.parse(answer.report) : { losses: [] };
+  const { losses, error = null } = answer.report ? JSON.parse(answer.report) : { losses: [] };
   const pieces = [];
   let size = 0;
   if (converted) {
@@ -521,6 +559,7 @@ export async function remux(backend, source, from, to, options = {}) {
     message: answer.message,
     warnings: answer.warnings ? answer.warnings.split("\n") : [],
     losses,
+    error,
     crashed: false,
     pieces,
     size,
