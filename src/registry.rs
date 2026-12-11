@@ -581,19 +581,18 @@ pub fn converters_for(
             let pictures =
                 format.id != crate::format::formats::PDF.id && image::is_image_format(format);
             #[cfg(not(any(feature = "pdf", feature = "images", not(feature = "trimmed"))))]
-            let pictures = false;
+            let pictures = {
+                let _ = format;
+                false
+            };
             #[cfg(any(feature = "audio", not(feature = "trimmed")))]
-            let sound = audio::is_audio_format(format);
+            {
+                pictures || audio::is_audio_format(format)
+            }
             #[cfg(not(any(feature = "audio", not(feature = "trimmed"))))]
-            let sound = false;
-            #[cfg(not(any(
-                feature = "pdf",
-                feature = "images",
-                feature = "audio",
-                not(feature = "trimmed")
-            )))]
-            let _ = format;
-            pictures || sound
+            {
+                pictures
+            }
         });
     if touches_images {
         all_converters()
