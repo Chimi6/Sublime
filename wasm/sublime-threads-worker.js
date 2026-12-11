@@ -409,6 +409,22 @@
           report: text(exports.report_ptr(), exports.report_len()),
         };
       },
+      planStream: ({ from, to, options, keep, least }) => {
+        const parts = [from, to, options].map((part) => new TextEncoder().encode(part));
+        const pointers = parts.map(place);
+        const code = exports.file_stream(
+          pointers[0], parts[0].length, pointers[1], parts[1].length, pointers[2], parts[2].length, keep, least,
+        );
+        parts.forEach((part, index) => exports.dealloc(pointers[index], part.length));
+        return {
+          code,
+          message: message(),
+          aux: text(exports.aux_ptr(), exports.aux_len()),
+          bytes: copy(exports.output_ptr(), exports.output_len()),
+          warnings: text(exports.warnings_ptr(), exports.warnings_len()),
+          report: text(exports.report_ptr(), exports.report_len()),
+        };
+      },
       muxOpen: ({ options }) => {
         const bytes = new TextEncoder().encode(options);
         const pointer = place(bytes);

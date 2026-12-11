@@ -147,7 +147,7 @@ if (has("audio")) {
 // The containers come with media: a copy of each kind, and the media
 // calls, which each build of the bundle must have and no other bundle may.
 const MEDIA_EXPORTS = [
-  "file_begin", "file_feed", "file_end", "file_plan", "file_info", "aux_ptr", "aux_len",
+  "file_begin", "file_feed", "file_end", "file_plan", "file_stream", "file_info", "aux_ptr", "aux_len",
   "mux_open", "mux_track", "mux_takes_sizes", "mux_chunk", "mux_finish", "mux_close",
 ];
 const exported = (path) => WebAssembly.Module.exports(new WebAssembly.Module(readFileSync(path))).map((entry) => entry.name);
@@ -181,6 +181,19 @@ const media = async (module, what) => {
   if (planned.blob) {
     check(same(new Uint8Array(await planned.blob.arrayBuffer()), whole.bytes), `${what}: remux writes what convert does`);
   }
+  // A file without an index, read through: as a Blob of pieces, and from
+  // behind `read` by a second pass.
+  const recording = read("containers/vp8-opus.webm");
+  const wholeRecording = await module.convert(recording, "webm", "mp4");
+  const through = await module.remux(new Blob([recording]), "webm", "mp4", { sliceBytes: 1 });
+  check(through.status === wholeRecording.status && through.blob !== null, `${what}: remux of a WebM file: ${through.status} ${through.message}`);
+  if (through.blob) {
+    check(same(new Uint8Array(await through.blob.arrayBuffer()), wholeRecording.bytes), `${what}: remux of a WebM file writes what convert does`);
+  }
+  const behind = await module.remux({ size: recording.length, read: (offset, length) => recording.subarray(offset, offset + length) }, "webm", "mp4");
+  const pieces = [];
+  await behind.writeTo((bytes) => pieces.push(bytes.slice()));
+  check(same(new Uint8Array(await new Blob(pieces).arrayBuffer()), wholeRecording.bytes), `${what}: remux of a WebM file behind read writes what convert does`);
   // The audio track's packets as an encoder would emit them, into an M4A:
   // the sizes and times are the fixture's own.
   const rows = decode(read("mp4/h264-aac.packets.txt")).trim().split("\n");

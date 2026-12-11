@@ -101,11 +101,17 @@ check(inOpus.brand === "ogg" && inOpus.tracks.length === 1 && inOpus.tracks[0].c
 const inTransport = await sublime.probe(new Blob([new Uint8Array(readFileSync("tests/fixtures/ts/h264-aac.ts"))]));
 check(inTransport.brand === "mpegts" && inTransport.tracks.map((track) => track.codec).join(",") === "h264,aac" && inTransport.duration === null, `probe of a transport stream: ${JSON.stringify(inTransport)}`);
 check(await rejects(() => sublime.probe(new Blob([container("h264-aac-srt.mkv").slice(0, 40)]))), "probe rejects a Matroska file cut in its header");
-// A planned copy needs an index: these files convert whole instead.
-const unplanned = await sublime.remux(new Blob([container("h264-aac-srt.mkv")]), "mkv", "mp4");
-check(unplanned.status === "no-path" && unplanned.message.includes("convert"), `a Matroska file is not planned: ${unplanned.status} ${unplanned.message}`);
+// A file without an index is copied by reading it through, and comes
+// out as convert writes it (wasm/remux.mjs holds every pair to that).
 const whole = await sublime.convert(container("h264-aac-srt.mkv"), "mkv", "mp4");
 check(whole.status === "converted-with-loss" && new TextDecoder().decode(whole.bytes.slice(4, 8)) === "ftyp", `mkv -> mp4, whole: ${whole.status} ${whole.message}`);
+const through = await sublime.remux(new Blob([container("h264-aac-srt.mkv")]), "mkv", "mp4");
+check(through.status === whole.status && through.message === whole.message && through.blob !== null && through.pieces.length === 0, `a Matroska file is copied by reading it through: ${through.status} ${through.message}`);
+check(through.blob && same(new Uint8Array(await through.blob.arrayBuffer()), whole.bytes), "mkv -> mp4 read through is convert's bytes");
+// Out of MP4 there is an index, and the copy into Matroska is not one
+// planned from it: that one converts whole.
+const unplanned = await sublime.remux(new Blob([clip]), "mp4", "mkv");
+check(unplanned.status === "no-path" && unplanned.message.includes("convert"), `mp4 -> mkv is not planned: ${unplanned.status} ${unplanned.message}`);
 const fromWhole = await sublime.probe(new Blob([whole.bytes]));
 check(fromWhole.tracks.length === 2 && fromWhole.tracks[0].samples === 50 && fromWhole.tracks[1].samples === 95, `the MP4 made from it holds its packets: ${JSON.stringify(fromWhole.tracks)}`);
 const backAgain = await sublime.convert(whole.bytes, "mp4", "webm");

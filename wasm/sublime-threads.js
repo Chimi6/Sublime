@@ -536,8 +536,10 @@ export class SublimeThreads {
   /**
    * Copies a media file between containers without decoding or holding
    * it; `Sublime.remux`, with the same arguments and result. The rounds
-   * that gather the file's index run one conversion-queue turn each, so
-   * other calls may come between them, but not another `remux`.
+   * that gather the file's index, or that read a file without one
+   * through (Matroska, WebM, Ogg, MPEG-TS: a round a slice of four
+   * megabytes), run one conversion-queue turn each, so other calls may
+   * come between them, but not another `remux`.
    */
   async remux(source, from, to, options = {}) {
     if (!this.#mediaCode) {
@@ -546,9 +548,16 @@ export class SublimeThreads {
       };
     }
     const { remux } = this.#mediaCode;
+    // A copy read through a second time (`writeTo` without a `Blob`)
+    // takes its turn like a first.
+    const later = (work) => {
+      const turn = this.#remuxing.then(work);
+      this.#remuxing = turn.catch(() => {});
+      return turn;
+    };
     const turn = this.#remuxing.then(async () => {
       try {
-        return await remux(this.#media(), source, from, to, options);
+        return await remux(this.#media(), source, from, to, options, later);
       } catch (error) {
         if (!(error instanceof Crash)) {
           throw error;
@@ -610,6 +619,7 @@ export class SublimeThreads {
       planFeed: (offset, bytes) => call("planFeed", { offset, bytes }),
       planInfo: () => call("planInfo"),
       planRun: (from, to, options) => call("planRun", { from, to, options }),
+      planStream: (from, to, options, keep, least) => call("planStream", { from, to, options, keep, least }),
       muxOpen: (options) => call("muxOpen", { options }),
       muxTrack: (handle, options, description) => call("muxTrack", { handle, options, description }),
       muxChunks: async (handle, chunks) => {

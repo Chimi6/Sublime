@@ -3,10 +3,21 @@
 // file a `backend`: the module's media exports, called directly or through
 // the conversion worker). Neither ever holds the media: a muxer keeps a
 // file's index and passes the chunks on, and a copy is planned from the
-// source's index and carried out with `Blob` slices.
+// source's index and carried out with `Blob` slices, or, for a container
+// without an index (Matroska, WebM, Ogg, MPEG-TS), made by reading the
+// source through a few megabytes at a time.
 
 const STATUS = ["converted", "failed", "converted-with-loss", "no-path", "unknown-format"];
+const NO_PATH = 3;
 const NEED = 5;
+
+// The least bytes of a frame that a copy read through takes as a slice of
+// the source instead of copying it (`sliceBytes`). Every slice is a `Blob`
+// of its own to the browser, and every byte not in one is copied into the
+// new file's `Blob`: at 4 KB the pictures of a film are slices (36,000 of
+// them, 98% of a gigabyte at 6.5 Mb/s; 74,000 and half of one at 1 Mb/s)
+// and its sound goes through the module, a few megabytes at a time.
+const SLICE_LEAST = 4 << 10;
 
 /** The bytes of whatever holds them, as a view. */
 function view(data, what) {
@@ -478,6 +489,211 @@ async function gather(backend, source, ask) {
   }
 }
 
+/**
+ * Runs the copy of `from` into `to` that reads the source through
+ * (`file_stream` in the module): asks for a round, hands `take` the pieces
+ * it made (each a Uint8Array or `{ offset, length }` of the source, in the
+ * new file's order), feeds the slice of the source it wants, and so on to
+ * the end. `keep`: whether pieces are made at all; `least`: the least
+ * bytes of a frame that comes as a range. Resolves to the last answer,
+ * the patches (`{ offset, bytes }`, written over the new file in order),
+ * the new file's size, how much of the source was read and the most the
+ * module held of it at once, and how many pieces were ranges.
+ */
+async function through(backend, read, length, from, to, optionText, keep, least, take) {
+  await backend.planBegin(length);
+  try {
+    for (let round = 0; ; round += 1) {
+      const answer = await backend.planStream(from, to, optionText, keep, least);
+      const pieces = [];
+      const patches = [];
+      let need = null;
+      let size = 0;
+      let fed = 0;
+      let held = 0;
+      let ranges = 0;
+      let rangeBytes = 0;
+      let at = 0;
+      for (const row of answer.aux ? answer.aux.split("\n") : []) {
+        const [kind, first, second] = row.split(" ");
+        if (kind === "bytes") {
+          pieces.push(answer.bytes.subarray(at, at + Number(first)));
+          at += Number(first);
+        } else if (kind === "copy") {
+          pieces.push({ offset: Number(first), length: Number(second) });
+        } else if (kind === "need") {
+          need = { offset: Number(first), length: Number(second) };
+        } else if (kind === "patch") {
+          patches.push({ offset: Number(first), bytes: answer.bytes.subarray(at, at + Number(second)) });
+          at += Number(second);
+        } else if (kind === "size") {
+          size = Number(first);
+        } else if (kind === "read") {
+          fed = Number(first);
+          held = Number(second);
+        } else if (kind === "ranges") {
+          ranges = Number(first);
+          rangeBytes = Number(second);
+        }
+      }
+      if (pieces.length > 0) {
+        await take(pieces);
+      }
+      if (answer.code !== NEED) {
+        return { answer, patches, size, read: fed, held, ranges, rangeBytes };
+      }
+      if (round > 64_000_000) {
+        throw new Error("the copy did not come to an end");
+      }
+      if (need && need.length > 0) {
+        const bytes = await read(need.offset, need.length);
+        if (bytes.length !== need.length) {
+          throw new Error(`the source gave ${bytes.length} bytes at ${need.offset}, not the ${need.length} asked for`);
+        }
+        const fedAnswer = await backend.planFeed(need.offset, bytes);
+        if (fedAnswer.code !== 0) {
+          throw new Error(fedAnswer.message);
+        }
+      }
+    }
+  } finally {
+    await backend.planEnd();
+  }
+}
+
+/** `patches` written over `parts`, an array of Blobs end to end, each patch where it lies. */
+function patched(parts, patches) {
+  for (const patch of patches) {
+    let start = 0;
+    let offset = patch.offset;
+    let bytes = patch.bytes;
+    const total = parts.reduce((sum, part) => sum + part.size, 0);
+    if (offset + bytes.length > total) {
+      // Not within the file: left out, as a conversion leaves it.
+      continue;
+    }
+    for (let index = 0; index < parts.length && bytes.length > 0; index += 1) {
+      const part = parts[index];
+      const end = start + part.size;
+      if (offset < end) {
+        const inside = offset - start;
+        const count = Math.min(bytes.length, part.size - inside);
+        parts[index] = new Blob([part.slice(0, inside), bytes.subarray(0, count), part.slice(inside + count)]);
+        bytes = bytes.subarray(count);
+        offset += count;
+      }
+      start = end;
+    }
+  }
+  return parts;
+}
+
+/**
+ * The copy out of Matroska, WebM, Ogg or MPEG-TS, which have no index to
+ * plan one from: the source is read through once, a few megabytes at a
+ * time, by the demuxer and muxer a conversion runs, and the new file comes
+ * out in pieces. See `Sublime.remux` for what the result holds.
+ */
+async function remuxThrough(backend, source, from, to, optionText, least, wantsBlob, turn) {
+  const isBlob = wantsBlob && typeof Blob !== "undefined" && source instanceof Blob;
+  const read = reader(source);
+  // With a `Blob` the new file is put together as it is made: each
+  // round's pieces become one `Blob` (the bytes made are copied into it
+  // and let go; a range is a slice of the source). Without one the first
+  // pass only measures, and `writeTo` makes the file.
+  const parts = [];
+  const take = (pieces) => {
+    parts.push(new Blob(pieces.map((piece) => (
+      piece instanceof Uint8Array ? piece : source.slice(piece.offset, piece.offset + piece.length)
+    ))));
+  };
+  const first = await through(
+    backend, read, source.size, from, to, optionText, isBlob ? 1 : 0, isBlob ? least : 0, isBlob ? take : () => {},
+  );
+  const { answer, patches, size } = first;
+  const status = STATUS[answer.code] ?? "failed";
+  const converted = status === "converted" || status === "converted-with-loss";
+  const { losses } = answer.report ? JSON.parse(answer.report) : { losses: [] };
+  // The patches outlive the answer whose bytes they are views of.
+  const kept = patches.map((patch) => ({ offset: patch.offset, bytes: patch.bytes.slice() }));
+  const blob = converted && isBlob ? new Blob(patched(parts, kept), { type: MIME[to] ?? "" }) : null;
+  return {
+    status,
+    message: answer.message,
+    warnings: answer.warnings ? answer.warnings.split("\n") : [],
+    losses,
+    crashed: false,
+    pieces: [],
+    size: converted ? size : 0,
+    blob,
+    /** Bytes of the source read to make the copy, and the most of it the module held at once. */
+    read: first.read,
+    held: first.held,
+    /** How many pieces of `blob` are slices of the source, and the bytes they stand for. */
+    ranges: isBlob ? first.ranges : 0,
+    rangeBytes: isBlob ? first.rangeBytes : 0,
+    /**
+     * Writes the file through `write(bytes, position)`, which may return
+     * a promise, in order and `chunkBytes` at most at a time. From a
+     * `Blob` source the file is already made (`blob`) and is read back;
+     * otherwise the source is read through a second time and the file
+     * written as it is made, so nothing larger than a few megabytes is
+     * ever held.
+     */
+    async writeTo(write, chunkBytes = 4 << 20) {
+      if (!converted) {
+        return 0;
+      }
+      if (blob) {
+        for (let position = 0; position < size; ) {
+          const count = Math.min(chunkBytes, size - position);
+          await write(new Uint8Array(await blob.slice(position, position + count).arrayBuffer()), position);
+          position += count;
+        }
+        return size;
+      }
+      return turn(async () => {
+        let position = 0;
+        const hand = async (bytes) => {
+          // What the first pass learned goes over the start as it passes.
+          for (const patch of kept) {
+            const begin = Math.max(patch.offset, position);
+            const end = Math.min(patch.offset + patch.bytes.length, position + bytes.length);
+            if (begin < end && patch.offset + patch.bytes.length <= size) {
+              bytes.set(patch.bytes.subarray(begin - patch.offset, end - patch.offset), begin - position);
+            }
+          }
+          for (let done = 0; done < bytes.length; done += chunkBytes) {
+            await write(bytes.subarray(done, Math.min(bytes.length, done + chunkBytes)), position + done);
+          }
+          position += bytes.length;
+        };
+        const second = await through(backend, read, source.size, from, to, optionText, 1, 0, async (pieces) => {
+          for (const piece of pieces) {
+            if (piece instanceof Uint8Array) {
+              await hand(piece);
+              continue;
+            }
+            for (let done = 0; done < piece.length; ) {
+              const count = Math.min(chunkBytes, piece.length - done);
+              await hand((await read(piece.offset + done, count)).slice());
+              done += count;
+            }
+          }
+        });
+        if (second.answer.code !== answer.code || position !== size) {
+          throw new Error(
+            second.answer.code === answer.code
+              ? `the source changed while it was copied: ${position} bytes were written of ${size}`
+              : `the source changed while it was copied: ${second.answer.message}`,
+          );
+        }
+        return position;
+      });
+    },
+  };
+}
+
 /** What a media file holds; see `Sublime.probe`. Throws when it is not one. */
 export async function probe(backend, source) {
   const answer = await gather(backend, source, () => backend.planInfo());
@@ -492,11 +708,20 @@ export async function probe(backend, source) {
  * `source` is a `Blob` (a `File`), or `{ size, read(offset, length) }`
  * whose `read` returns the bytes or a promise of them.
  */
-export async function remux(backend, source, from, to, options = {}) {
+export async function remux(backend, source, from, to, options = {}, turn = (work) => work()) {
   const isBlob = typeof Blob !== "undefined" && source instanceof Blob;
   const read = reader(source);
-  const optionText = lines(options);
+  // `sliceBytes` and `blob` are this file's own, for a copy read through:
+  // see `SLICE_LEAST`, and `blob: false` leaves the new file to `writeTo`.
+  const { sliceBytes, "slice-bytes": sliceBytesDashed, blob: wantsBlob, ...copyOptions } = options;
+  const least = Math.max(0, Math.min(0xFFFFFFFF, Math.floor(Number(sliceBytes ?? sliceBytesDashed ?? SLICE_LEAST)) || 0));
+  const optionText = lines(copyOptions);
   const answer = await gather(backend, source, () => backend.planRun(from, to, optionText));
+  if (answer.code === NO_PATH) {
+    // No index to plan the copy from: read through, if the pair is one
+    // of those (the answer says when it is not).
+    return remuxThrough(backend, source, from, to, optionText, least, wantsBlob !== false, turn);
+  }
   const status = STATUS[answer.code] ?? "failed";
   const converted = status === "converted" || status === "converted-with-loss";
   const { losses } = answer.report ? JSON.parse(answer.report) : { losses: [] };
@@ -560,10 +785,16 @@ export async function remux(backend, source, from, to, options = {}) {
   return result;
 }
 
-const MIME = { mp4: "video/mp4", mov: "video/quicktime", m4a: "audio/mp4" };
-// `remux` plans a copy from a file's index, which MP4, MOV, M4A and 3GP
-// have and Matroska, WebM, Ogg and MPEG-TS do not: those are read front to
-// back, by `convert`, with the file in the module's memory.
+const MIME = {
+  mp4: "video/mp4",
+  mov: "video/quicktime",
+  m4a: "audio/mp4",
+  webm: "video/webm",
+  mkv: "video/x-matroska",
+  ogg: "audio/ogg",
+  opus: "audio/ogg",
+  flac: "audio/flac",
+};
 
 /** The media calls on a module's exports: what both loaders' backends are made of. */
 export function exportsBackend(getExports) {
@@ -606,6 +837,23 @@ export function exportsBackend(getExports) {
         message: message(),
         aux: text(exports.aux_ptr(), exports.aux_len()),
         bytes: code === NEED ? new Uint8Array(0) : copy(exports.output_ptr(), exports.output_len()),
+        warnings: text(exports.warnings_ptr(), exports.warnings_len()),
+        report: text(exports.report_ptr(), exports.report_len()),
+      };
+    },
+    planStream: (from, to, optionText, keep, least) => {
+      const exports = getExports();
+      const parts = [encode(from), encode(to), encode(optionText)];
+      const pointers = parts.map(place);
+      const code = exports.file_stream(
+        pointers[0], parts[0].length, pointers[1], parts[1].length, pointers[2], parts[2].length, keep, least,
+      );
+      parts.forEach((part, index) => exports.dealloc(pointers[index], part.length));
+      return {
+        code,
+        message: message(),
+        aux: text(exports.aux_ptr(), exports.aux_len()),
+        bytes: copy(exports.output_ptr(), exports.output_len()),
         warnings: text(exports.warnings_ptr(), exports.warnings_len()),
         report: text(exports.report_ptr(), exports.report_len()),
       };

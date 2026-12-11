@@ -1219,6 +1219,204 @@ fn plan_copy(from: &[u8], to: &[u8], options_text: &[u8]) -> u32 {
 }
 
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Copies the file begun out of a container that has no index to plan a
+/// copy from (Matroska, WebM, Ogg, MPEG-TS) into any container its
+/// pairs write, by reading it through: the host calls this again and
+/// again, and each answer says what to do before the next call. The
+/// arguments are `convert_with`'s formats and options, read by the
+/// first call only; `keep` (0 or 1) says whether the new file's pieces
+/// are handed over or the pass only measures it (its size, what it
+/// says, what to write over its start), and `least` is the least bytes
+/// of a frame handed over as a range of the source rather than as
+/// bytes (0: none is).
+///
+/// 5: not done. The aux buffer holds, a line each and in order, the
+/// pieces of the new file made by this call (`bytes length`: the next
+/// `length` bytes of the output buffer; `copy offset length`: a range
+/// of the source), then `need offset length` when that range of the
+/// source is to be fed (`file_feed`) before the next call. Any other
+/// status is `convert_with`'s, with its message, warnings and losses,
+/// and ends the copy: for a converted file the aux buffer holds the
+/// last pieces, then `patch offset length` lines (the next `length`
+/// bytes of the output buffer are written over the new file at
+/// `offset`), then `size length`, the new file's, `read bytes peak`
+/// (what was fed of the source, and the most held at once) and
+/// `ranges count bytes` (how many of the pieces were ranges of the
+/// source, and the bytes they stand for). The bytes are the ones
+/// `convert_with` writes for the same file and options.
+///
+/// # Safety
+///
+/// As `convert_with`, for the three pointer and length pairs.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn file_stream(
+    from_ptr: *const u8,
+    from_len: usize,
+    to_ptr: *const u8,
+    to_len: usize,
+    options_ptr: *const u8,
+    options_len: usize,
+    keep: u32,
+    least: u32,
+) -> u32 {
+    // SAFETY: the caller upholds the contract above.
+    let (from, to, options) = unsafe {
+        (
+            std::slice::from_raw_parts(from_ptr, from_len),
+            std::slice::from_raw_parts(to_ptr, to_len),
+            std::slice::from_raw_parts(options_ptr, options_len),
+        )
+    };
+    stream_copy(from, to, options, keep != 0, least as usize)
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+thread_local! {
+    /// What the first call of a copy read through settled for its last:
+    /// the warnings of options that do nothing, what the path is
+    /// declared to lose, and whether it always loses.
+    static STREAMED: RefCell<(Vec<String>, String, bool)> =
+        const { RefCell::new((Vec::new(), String::new(), false)) };
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Starts the copy `file_stream` runs: `Ok` once it is running, or the
+/// status that ends it, the message set.
+fn stream_start(
+    from: &[u8],
+    to: &[u8],
+    options_text: &[u8],
+    keep: bool,
+    least: usize,
+) -> Result<(), u32> {
+    let known = registry::all_formats();
+    let found = |id: &[u8]| {
+        std::str::from_utf8(id)
+            .map_err(|_| "format ids must be UTF-8".to_string())
+            .and_then(|id| find_by_id(id, &known).map_err(|error| error.to_string()))
+    };
+    let (from, to) = match (found(from), found(to)) {
+        (Ok(from), Ok(to)) => (from, to),
+        (Err(message), _) | (_, Err(message)) => {
+            set_message(&message);
+            return Err(UNKNOWN_FORMAT);
+        }
+    };
+    let (options, given) = match parse_options(options_text) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            set_message(&message);
+            return Err(FAILED);
+        }
+    };
+    let optioned = options.resize.is_set() || options.copy.is_set();
+    let plan = match registry::plan(from, to, &PlanOptions::default(), optioned) {
+        Ok(plan) => plan,
+        Err(error @ PlanError::NoPath { .. }) => {
+            set_message(&error.to_string());
+            return Err(NO_PATH);
+        }
+        Err(error) => {
+            set_message(&error.to_string());
+            return Err(FAILED);
+        }
+    };
+    let running = plan.hops.len() == 1 && media::stream_open(from, to, &options.copy, keep, least);
+    if !running {
+        set_message(&format!(
+            "a copy of {} into {} is not made without holding the file: remux copies between mp4, mov, m4a and 3gp by their index, and out of mkv, webm, ogg, opus and ts by reading them through; convert this file whole",
+            from.id, to.id
+        ));
+        return Err(NO_PATH);
+    }
+    let honoured = plan.options();
+    let unused: Vec<String> = given
+        .iter()
+        .filter(|setting| !honoured.iter().any(|other| other.same(setting)))
+        .map(|setting| {
+            format!(
+                "{} has no effect on {} -> {}",
+                setting.flag().trim_start_matches('-'),
+                from.id,
+                to.id
+            )
+        })
+        .collect();
+    let always = plan.worst_fidelity() == sublime::converter::FidelityKind::Lossy;
+    let declared = plan.loss_descriptions().join("; ");
+    STREAMED.with(|streamed| *streamed.borrow_mut() = (unused, declared, always));
+    Ok(())
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+fn stream_copy(from: &[u8], to: &[u8], options_text: &[u8], keep: bool, least: usize) -> u32 {
+    reset();
+    if !media::stream_running()
+        && let Err(status) = stream_start(from, to, options_text, keep, least)
+    {
+        return status;
+    }
+    let round = match media::stream_advance() {
+        Ok(round) => round,
+        Err(failed) => {
+            let (mut warnings, _, _) = STREAMED.with(|streamed| streamed.take());
+            warnings.extend(failed.warnings.iter().map(|warning| one_line(warning)));
+            WARNINGS.with(|buffer| *buffer.borrow_mut() = warnings.join("\n").into_bytes());
+            set_message(&failed.error.to_string());
+            return FAILED;
+        }
+    };
+    let mut lines = Vec::with_capacity(round.pieces.len() + 4);
+    for piece in &round.pieces {
+        match piece {
+            sublime::media::stream::slices::Piece::Bytes(length) => {
+                lines.push(format!("bytes {length}"));
+            }
+            sublime::media::stream::slices::Piece::Copy { offset, length } => {
+                lines.push(format!("copy {offset} {length}"));
+            }
+        }
+    }
+    let mut output = round.bytes;
+    if let Some((offset, length)) = round.need {
+        lines.push(format!("need {offset} {length}"));
+    }
+    let Some(media::Done {
+        outcome,
+        read,
+        held,
+        ranges,
+        range_bytes,
+    }) = round.done
+    else {
+        AUX.with(|aux| *aux.borrow_mut() = lines.join("\n").into_bytes());
+        OUTPUT.with(|buffer| *buffer.borrow_mut() = output);
+        return NEED;
+    };
+    for (offset, bytes) in &outcome.amendments {
+        lines.push(format!("patch {offset} {}", bytes.len()));
+        output.extend_from_slice(bytes);
+    }
+    lines.push(format!("size {}", outcome.size));
+    lines.push(format!("read {read} {held}"));
+    lines.push(format!("ranges {ranges} {range_bytes}"));
+    AUX.with(|aux| *aux.borrow_mut() = lines.join("\n").into_bytes());
+    OUTPUT.with(|buffer| *buffer.borrow_mut() = output);
+    PARTS.with(|cell| cell.set(1));
+    let (mut warnings, declared, always) = STREAMED.with(|streamed| streamed.take());
+    warnings.extend(outcome.warnings.iter().map(|warning| one_line(warning)));
+    WARNINGS.with(|buffer| *buffer.borrow_mut() = warnings.join("\n").into_bytes());
+    let report = Report {
+        losses: outcome.losses.iter().map(|loss| one_line(loss)).collect(),
+        warnings: Vec::new(),
+        uncovered: None,
+    };
+    REPORT.with(|buffer| *buffer.borrow_mut() = report.json().into_bytes());
+    finish_message(declared, &report.losses, always)
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
 /// Describes the file begun (`file_begin`, `file_feed`): 0 and JSON in
 /// the message buffer (`media.rs`'s `describe`: brand, duration, tracks
 /// with codec, size, rotation, sample rate, sample and key frame counts,

@@ -1,0 +1,389 @@
+// `remux` out of the containers that have no index (Matroska, WebM, Ogg,
+// MPEG-TS) under node: the file stays outside the module, is read through
+// a slice at a time, and what comes out is held to `convert` of the same
+// file with the same options, byte for byte, with its status, message,
+// warnings and losses. Run from the repository root after
+// scripts/check-wasm.sh has built the modules:
+//   node wasm/remux.mjs <sublime.wasm>            (the plain loader)
+//   node wasm/remux.mjs <sublime-threads.wasm> threads
+// With SUBLIME_REMUX_LARGE=<dir> the files of that directory (mkv, webm,
+// ogg, opus, ts; any size, a gigabyte and more) are copied too, each into
+// MP4 or Matroska and into its own container, through `writeTo` and as a
+// `Blob`: the two must agree (by SHA-256, the files are never held), the
+// module's memory and the process's must stay far under the file's size,
+// and the source must be read once a pass. `scripts/remux-large.sh` makes
+// such files with ffmpeg and compares the result with the command line's.
+import { createHash } from "node:crypto";
+import { closeSync, openAsBlob, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { Sublime } from "./sublime.js";
+import { SublimeThreads } from "./sublime-threads.js";
+
+const [modulePath, mode] = process.argv.slice(2);
+const threaded = mode === "threads";
+const module = new Uint8Array(readFileSync(modulePath));
+const sublime = threaded ? await SublimeThreads.load(module, { threads: 2 }) : await Sublime.load(module);
+const failures = [];
+const check = (condition, what) => {
+  if (!condition && failures.length < 40) {
+    failures.push(what);
+  }
+};
+const same = (left, right) => left.length === right.length && Buffer.compare(left, right) === 0;
+const formatOf = (name) => ({
+  mkv: "mkv", mka: "mkv", webm: "webm", ogg: "ogg", oga: "ogg", ogv: "ogg", opus: "opus", ts: "ts", m2ts: "ts",
+})[name.split(".").pop()];
+/** A source that counts what is read of it. */
+const counting = (bytes) => {
+  const source = {
+    size: bytes.length,
+    reads: 0,
+    readBytes: 0,
+    most: 0,
+    read(offset, length) {
+      source.reads += 1;
+      source.readBytes += length;
+      source.most = Math.max(source.most, length);
+      return bytes.subarray(offset, offset + length);
+    },
+  };
+  return source;
+};
+/** Everything `writeTo` writes, in order, as one array. */
+const written = async (result, chunkBytes) => {
+  const pieces = [];
+  let expected = 0;
+  let ordered = true;
+  const total = await result.writeTo((bytes, position) => {
+    ordered &&= position === expected;
+    expected += bytes.length;
+    pieces.push(bytes.slice());
+  }, chunkBytes);
+  const all = new Uint8Array(expected);
+  let at = 0;
+  for (const piece of pieces) {
+    all.set(piece, at);
+    at += piece.length;
+  }
+  return { all, ordered: ordered && total === expected };
+};
+
+const TARGETS = ["mkv", "webm", "ogg", "opus", "flac", "mp4", "mov", "m4a"];
+const OPTIONS = [
+  {},
+  { "no-audio": true },
+  { "no-video": true, "strip-metadata": true },
+  { "audio-track": 2 },
+  { start: 0.2, end: 0.9 },
+  { layout: "fragmented", rotate: 90 },
+  { layout: "faststart" },
+];
+const fixtures = [];
+for (const directory of ["tests/fixtures/containers", "tests/fixtures/ts"]) {
+  for (const name of readdirSync(directory).sort()) {
+    if (formatOf(name)) {
+      fixtures.push({ name, from: formatOf(name), bytes: new Uint8Array(readFileSync(`${directory}/${name}`)) });
+    }
+  }
+}
+
+/** Holds one copy to the conversion: `how` says which way it was asked for. */
+const hold = async (what, bytes, from, to, options, expected) => {
+  // The file behind `read`: measured, then written by a second pass.
+  const source = counting(bytes);
+  const measured = await sublime.remux(source, from, to, options);
+  const said = (result) => JSON.stringify([result.status, result.message, result.warnings, result.losses]);
+  check(said(measured) === said(expected), `${what}: remux says ${said(measured)}, convert ${said(expected)}`);
+  check(measured.blob === null && measured.pieces.length === 0, `${what}: a copy read through has no pieces to hand out`);
+  const converted = expected.status.startsWith("converted");
+  if (!converted) {
+    check(measured.size === 0 && (await measured.writeTo(() => {})) === 0, `${what}: nothing is written of a copy that failed`);
+    return false;
+  }
+  check(measured.size === expected.bytes.length, `${what}: the size measured is ${measured.size}, convert's ${expected.bytes.length}`);
+  check(measured.read <= bytes.length, `${what}: the first pass read ${measured.read} bytes of ${bytes.length}`);
+  const firstPass = source.readBytes;
+  const { all, ordered } = await written(measured, 1000);
+  check(ordered, `${what}: writeTo writes in order`);
+  check(same(all, expected.bytes), `${what}: writeTo wrote ${all.length} bytes that are not convert's ${expected.bytes.length}`);
+  check(source.readBytes <= 2 * firstPass, `${what}: the second pass read more than the first`);
+  // The file as a Blob: the copy is a Blob of pieces, every frame that
+  // can be a slice of the source being one.
+  for (const sliceBytes of [1, undefined]) {
+    const blobbed = await sublime.remux(new Blob([bytes]), from, to, { ...options, sliceBytes });
+    check(said(blobbed) === said(expected), `${what} (blob): remux says ${said(blobbed)}`);
+    check(blobbed.blob !== null && blobbed.blob.size === expected.bytes.length && blobbed.size === expected.bytes.length, `${what} (blob): the blob's size`);
+    if (blobbed.blob) {
+      check(same(new Uint8Array(await blobbed.blob.arrayBuffer()), expected.bytes), `${what} (blob, slices from ${sliceBytes ?? "the default"}): the blob is not convert's bytes`);
+    }
+    if (sliceBytes === 1) {
+      const again = await written(blobbed, 4096);
+      check(again.ordered && same(again.all, expected.bytes), `${what} (blob): writeTo reads the blob back`);
+      check(blobbed.rangeBytes <= blobbed.size && (blobbed.ranges > 0) === (blobbed.rangeBytes > 0), `${what} (blob): ${blobbed.ranges} slices of ${blobbed.rangeBytes} bytes`);
+    }
+  }
+  // A Blob whose copy is left to `writeTo`: no Blob is made of it.
+  const left = await sublime.remux(new Blob([bytes]), from, to, { ...options, blob: false });
+  check(left.blob === null && left.size === expected.bytes.length && left.ranges === 0, `${what} (blob: false): measured, not made`);
+  const streamed = await written(left, 3000);
+  check(streamed.ordered && same(streamed.all, expected.bytes), `${what} (blob: false): writeTo's bytes`);
+  return true;
+};
+
+// --- every fixture, into every container, with every option ---
+let copies = 0;
+let refusals = 0;
+for (const { name, from, bytes } of fixtures) {
+  for (const to of TARGETS) {
+    for (const options of OPTIONS) {
+      const expected = await sublime.convert(bytes, from, to, options);
+      const what = `${name} -> ${to} ${JSON.stringify(options)}`;
+      if (expected.status === "no-path") {
+        const refused = await sublime.remux(counting(bytes), from, to, options);
+        check(refused.status === "no-path" && refused.size === 0, `${what}: convert has no path and remux says ${refused.status}`);
+        continue;
+      }
+      if (await hold(what, bytes, from, to, options, expected)) {
+        copies += 1;
+      } else {
+        refusals += 1;
+      }
+    }
+  }
+}
+check(copies > 600, `${copies} copies were held to convert`);
+check(refusals > 50, `${refusals} refusals were held to convert`);
+
+// --- what is not copied this way says so ---
+{
+  const clip = new Uint8Array(readFileSync("tests/fixtures/mp4/h264-aac.mp4"));
+  const out = await sublime.remux(new Blob([clip]), "mp4", "mkv");
+  check(out.status === "no-path" && out.message.includes("convert") && out.blob === null, `mp4 -> mkv is not planned: ${out.status} ${out.message}`);
+  const flac = new Uint8Array(readFileSync("tests/fixtures/containers/cover.flac"));
+  const fromFlac = await sublime.remux(new Blob([flac]), "flac", "ogg");
+  check(fromFlac.status === "no-path", `flac -> ogg is not read through: ${fromFlac.status}`);
+  const picture = await sublime.remux(new Blob([clip]), "mkv", "png");
+  check(picture.status === "no-path", `a copy into a picture has no path: ${picture.status}`);
+  const unknown = await sublime.remux(new Blob([clip]), "mkv", "nothing");
+  check(unknown.status === "unknown-format", `an unknown format: ${unknown.status}`);
+  const badOption = await sublime.remux(new Blob([clip]), "mkv", "mp4", { rotate: 45 });
+  check(badOption.status === "failed", `a turn of 45 degrees is refused: ${badOption.status}`);
+  const unused = await sublime.remux(new Blob([fixtures[0].bytes]), fixtures[0].from, "mkv", { quality: 5 });
+  check(unused.warnings.some((warning) => warning.includes("has no effect")), `an option that does nothing is warned of: ${JSON.stringify(unused.warnings)}`);
+}
+
+// --- hostile and damaged files end as they end whole ---
+let hostile = 0;
+for (const directory of ["tests/fixtures/hostile", "tests/fixtures/ts/hostile"]) {
+  for (const name of readdirSync(directory).sort()) {
+    const from = formatOf(name);
+    if (!from) {
+      continue;
+    }
+    const bytes = new Uint8Array(readFileSync(`${directory}/${name}`));
+    for (const to of ["mkv", "mp4"]) {
+      const expected = await sublime.convert(bytes, from, to);
+      if (expected.status === "no-path" || expected.crashed) {
+        continue;
+      }
+      const source = counting(bytes);
+      const out = await sublime.remux(source, from, to);
+      check(!out.crashed && out.status === expected.status && out.message === expected.message, `${name} -> ${to}: remux ${out.status} (${out.message}), convert ${expected.status} (${expected.message})`);
+      // However it ends, it ends: no more is read than a few times the file.
+      check(source.readBytes <= 4 * bytes.length + (8 << 20), `${name} -> ${to}: ${source.readBytes} bytes were read of a file of ${bytes.length}`);
+      if (out.status.startsWith("converted")) {
+        const { all } = await written(out);
+        check(same(all, expected.bytes), `${name} -> ${to}: the bytes`);
+      }
+      hostile += 1;
+    }
+  }
+}
+check(hostile > 60, `${hostile} hostile files were copied`);
+for (const { name, from, bytes } of fixtures) {
+  const to = from === "ogg" || from === "opus" ? "mkv" : "mp4";
+  for (const length of [1, 40, Math.floor(bytes.length / 3), bytes.length - 7]) {
+    const cut = bytes.slice(0, length);
+    const expected = await sublime.convert(cut, from, to);
+    const out = await sublime.remux(new Blob([cut]), from, to);
+    check(out.status === expected.status && out.message === expected.message, `${name} cut to ${length} -> ${to}: remux ${out.status} (${out.message}), convert ${expected.status} (${expected.message})`);
+    if (out.blob) {
+      check(same(new Uint8Array(await out.blob.arrayBuffer()), expected.bytes), `${name} cut to ${length} -> ${to}: the bytes`);
+    }
+  }
+}
+
+// --- a file of several slices: read once, a slice at a time ---
+// Each fixture end to end with itself until it is three slices long (a
+// second header is more of the same file, a second Ogg stream a chained
+// link): whatever convert makes of that, remux makes the same, and reads
+// the file once a pass in slices of four megabytes.
+const SLICE = 4 << 20;
+const memory = () => (threaded ? 0 : sublime.exports.memory.buffer.byteLength);
+for (const [name, to, options] of [
+  ["vp8-opus.webm", "mp4", {}],
+  ["h264-aac-srt.mkv", "mkv", { start: 1, end: 400 }],
+  ["hevc-flac.mkv", "mov", {}],
+  ["tone-vorbis.ogg", "mkv", {}],
+  ["opusenc.opus", "m4a", {}],
+  ["h264-aac.ts", "mp4", {}],
+  ["h264-bframes-mp3.ts", "mkv", { "no-audio": true }],
+]) {
+  const { from, bytes: once } = fixtures.find((fixture) => fixture.name === name);
+  const repeats = Math.ceil((3 * SLICE + 100_000) / once.length);
+  const long = new Uint8Array(once.length * repeats);
+  for (let index = 0; index < repeats; index += 1) {
+    long.set(once, index * once.length);
+  }
+  const what = `${name} ${repeats} times over -> ${to}`;
+  const expected = await sublime.convert(long, from, to, options);
+  const before = memory();
+  const source = counting(long);
+  const out = await sublime.remux(source, from, to, options);
+  check(out.status === expected.status && out.message === expected.message, `${what}: remux ${out.status} (${out.message}), convert ${expected.status} (${expected.message})`);
+  if (!out.status.startsWith("converted")) {
+    continue;
+  }
+  check(source.readBytes <= long.length && source.readBytes === out.read, `${what}: ${source.readBytes} bytes read of ${long.length}, the module says ${out.read}`);
+  check(source.most <= SLICE && source.reads >= 3, `${what}: read in ${source.reads} reads of at most ${source.most} bytes`);
+  check(out.held <= 2 * SLICE + (1 << 20), `${what}: the module held ${out.held} bytes of the source at once`);
+  const { all, ordered } = await written(out);
+  check(ordered && same(all, expected.bytes), `${what}: writeTo's bytes`);
+  check(source.readBytes <= 2 * long.length, `${what}: two passes read ${source.readBytes} bytes of ${long.length}`);
+  // The module's memory grew by the slices in hand and what a round
+  // makes, not by the file (convert, before, held it twice over).
+  check(memory() <= before + (1 << 20), `${what}: the module's memory grew from ${before} to ${memory()}`);
+  const blobbed = await sublime.remux(new Blob([long]), from, to, options);
+  check(blobbed.blob && same(new Uint8Array(await blobbed.blob.arrayBuffer()), expected.bytes), `${what}: the blob's bytes`);
+  // What the file holds is told from its start.
+  const probed = counting(long);
+  const described = await sublime.probe(probed);
+  check(described.tracks.length > 0 && probed.readBytes < long.length / 3, `${what}: probe read ${probed.readBytes} bytes of ${long.length}`);
+}
+
+// --- two copies at once take turns ---
+{
+  const first = fixtures.find((fixture) => fixture.name === "vp8-opus.webm");
+  const second = fixtures.find((fixture) => fixture.name === "h264-aac.ts");
+  const [one, two, described] = await Promise.all([
+    sublime.remux(new Blob([first.bytes]), "webm", "mp4"),
+    sublime.remux(counting(second.bytes), "ts", "mkv"),
+    sublime.probe(new Blob([first.bytes])),
+  ]);
+  const wanted = [await sublime.convert(first.bytes, "webm", "mp4"), await sublime.convert(second.bytes, "ts", "mkv")];
+  check(same(new Uint8Array(await one.blob.arrayBuffer()), wanted[0].bytes), "two copies at once: the first's bytes");
+  // Both written at once, each by its own second pass.
+  const [alone, other] = await Promise.all([written(two), written(two, 512)]);
+  check(same(alone.all, wanted[1].bytes) && same(other.all, wanted[1].bytes), "two copies at once: the second's bytes, written twice");
+  check(described.tracks.length === 2, "a probe between two copies");
+}
+
+// --- large files, when a directory of them is given ---
+const large = process.env.SUBLIME_REMUX_LARGE;
+if (large) {
+  const megabytes = (bytes) => `${(bytes / (1 << 20)).toFixed(1)} MB`;
+  /** A file on disk as `remux` takes one: read where it lies. */
+  const onDisk = (path) => {
+    const descriptor = openSync(path, "r");
+    const source = {
+      size: statSync(path).size,
+      readBytes: 0,
+      read(offset, length) {
+        const bytes = new Uint8Array(length);
+        let done = 0;
+        while (done < length) {
+          const count = readSync(descriptor, bytes, done, length - done, offset + done);
+          if (count === 0) {
+            break;
+          }
+          done += count;
+        }
+        source.readBytes += done;
+        return bytes.subarray(0, done);
+      },
+      close: () => closeSync(descriptor),
+    };
+    return source;
+  };
+  for (const name of readdirSync(large).sort()) {
+    const from = formatOf(name);
+    if (!from) {
+      continue;
+    }
+    const path = `${large}/${name}`;
+    const targets = { mkv: ["mp4", "webm", "mkv"], webm: ["mp4", "mkv"], ogg: ["m4a", "mkv", "ogg"], opus: ["m4a", "mkv"], ts: ["mp4", "mkv"] }[from];
+    for (const to of targets) {
+      const what = `${name} -> ${to}`;
+      const source = onDisk(path);
+      globalThis.gc?.();
+      const residentBefore = process.memoryUsage().rss;
+      const moduleBefore = memory();
+      let resident = residentBefore;
+      const started = performance.now();
+      const out = await sublime.remux(source, from, to);
+      const scanned = performance.now();
+      if (!out.status.startsWith("converted")) {
+        console.log(`${what}: ${out.status} (${out.message})`);
+        source.close();
+        continue;
+      }
+      const hash = createHash("sha256");
+      const total = await out.writeTo((bytes) => {
+        hash.update(bytes);
+        resident = Math.max(resident, process.memoryUsage().rss);
+      });
+      const wrote = performance.now();
+      const digest = hash.digest("hex");
+      check(total === out.size, `${what}: ${total} bytes written of ${out.size}`);
+      check(source.readBytes <= 2 * source.size, `${what}: ${source.readBytes} bytes read of ${source.size}`);
+      check(out.held <= 2 * SLICE + (1 << 20) || out.held < source.size / 8, `${what}: the module held ${out.held} bytes of the source`);
+      // The process and the module grew by an index, not by the file.
+      const grew = resident - residentBefore;
+      const moduleGrew = memory() - moduleBefore;
+      if (source.size > 256 << 20) {
+        check(grew < source.size / 4 && grew < 400 << 20, `${what}: the process grew by ${megabytes(grew)} for a file of ${megabytes(source.size)}`);
+        check(moduleGrew < source.size / 8, `${what}: the module's memory grew by ${megabytes(moduleGrew)}`);
+      }
+      source.close();
+      // The same file as a Blob that lies on disk: a Blob of pieces.
+      const blobStarted = performance.now();
+      const blobbed = await sublime.remux(await openAsBlob(path), from, to);
+      const blobMade = performance.now();
+      const blobHash = createHash("sha256");
+      let blobTotal = 0;
+      if (blobbed.blob) {
+        for await (const chunk of blobbed.blob.stream()) {
+          blobHash.update(chunk);
+          blobTotal += chunk.length;
+        }
+      }
+      check(blobTotal === out.size && blobHash.digest("hex") === digest, `${what}: the blob (${blobTotal} bytes) is not what writeTo wrote (${out.size})`);
+      console.log(JSON.stringify({
+        file: name,
+        to,
+        loader: threaded ? "threads" : "plain",
+        megabytes: Number((source.size / (1 << 20)).toFixed(1)),
+        output: out.size,
+        sha256: digest,
+        scanMs: Math.round(scanned - started),
+        writeMs: Math.round(wrote - scanned),
+        blobMs: Math.round(blobMade - blobStarted),
+        readBytes: source.readBytes,
+        heldBytes: out.held,
+        moduleGrew,
+        moduleMemory: memory(),
+        processGrew: grew,
+        warnings: out.warnings.length,
+        losses: out.losses.length,
+      }));
+    }
+  }
+}
+
+if (threaded) {
+  sublime.close();
+}
+if (failures.length > 0) {
+  console.error(failures.join("\n"));
+  process.exit(1);
+}
+console.log(`remux by slices (${threaded ? "threaded loader" : "plain loader"}): ok, ${copies} copies, ${refusals} refusals, ${hostile} hostile`);
