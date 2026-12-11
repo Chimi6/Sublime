@@ -593,7 +593,9 @@ fn number<T: std::str::FromStr>(key: &str, value: &str) -> Result<T, String> {
 }
 
 /// Opens a muxer from `format=` (`mp4`, `mov`, `m4a`, `webm`, `mkv`),
-/// `layout=`, `reserve=`, `fragment=` and `tag.NAME=` lines; its
+/// `layout=` (`end`, `reserve`, `front`: the index handed back at the
+/// end to be put in before the media, for a host that still holds the
+/// file; `fragmented`), `reserve=`, `fragment=` and `tag.NAME=` lines; its
 /// number. WebM and Matroska have one layout (`end`: clusters as they
 /// fill, the seek index last).
 pub fn mux_open(text: &str) -> Result<usize, String> {
@@ -634,10 +636,11 @@ pub fn mux_open(text: &str) -> Result<usize, String> {
     let layout = match layout {
         "end" => Layout::End,
         "reserve" => Layout::Reserve(reserve),
+        "front" => Layout::Front,
         "fragmented" => Layout::Fragmented(fragment),
         other => {
             return Err(format!(
-                "a layout is end, reserve or fragmented, not '{other}'"
+                "a layout is end, reserve, front or fragmented, not '{other}'"
             ));
         }
     };
@@ -876,7 +879,7 @@ pub fn mux_finish(handle: usize, out: &mut Vec<u8>) -> Result<Finished, String> 
                 .collect();
             return Ok(Finished {
                 patches,
-                warnings: Vec::new(),
+                ..Finished::default()
             });
         }
     };

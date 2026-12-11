@@ -1414,7 +1414,9 @@ pub unsafe extern "C" fn mux_chunk(
 /// write at the file's end and then the bytes of each patch; the aux
 /// buffer says which is which, a line each: `tail length`, then
 /// `patch offset length` for bytes to write over the file from `offset`
-/// (the media's length, and with `reserve` the index). Warnings are read
+/// (the media's length, and with `reserve` the index), then with
+/// `layout=front` `insert offset length` for the index, to be put in at
+/// `offset` once the patches are written, moving what follows. Warnings are read
 /// as `convert_with`'s. The muxer is gone afterwards. Returns 0, or 1
 /// and why not.
 #[unsafe(no_mangle)]
@@ -1432,6 +1434,10 @@ pub extern "C" fn mux_finish(handle: u32) -> u32 {
     for patch in &finished.patches {
         lines.push(format!("patch {} {}", patch.offset, patch.bytes.len()));
         output.extend_from_slice(&patch.bytes);
+    }
+    if let Some(insert) = &finished.insert {
+        lines.push(format!("insert {} {}", insert.offset, insert.bytes.len()));
+        output.extend_from_slice(&insert.bytes);
     }
     AUX.with(|aux| *aux.borrow_mut() = lines.join("\n").into_bytes());
     OUTPUT.with(|buffer| *buffer.borrow_mut() = output);

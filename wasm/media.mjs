@@ -219,6 +219,7 @@ const soundSeconds = h264.filter((packet) => packet.stream === 1).reduce((sum, p
 const videoConfig = { codec: "avc1.64000a", codedWidth: 64, codedHeight: 64, description: boxPayload(clip, "avcC") };
 // No description: the module makes AAC-LC's from the rate and channels.
 const audioConfig = { codec: "mp4a.40.2", sampleRate: 22050, numberOfChannels: 1 };
+const muxedLengths = {};
 for (const how of ["end", "faststart", "fragmented"]) {
   for (const sink of ["memory", "onData"]) {
     const what = `muxer (${how}, ${sink})`;
@@ -267,8 +268,15 @@ for (const how of ["end", "faststart", "fragmented"]) {
     check(again.status === "converted", `${what}: the file converts on: ${again.status} ${again.message}`);
     const indexFirst = Buffer.from(file).indexOf("moov") < Buffer.from(file).indexOf("mdat");
     check(indexFirst === (how !== "end"), `${what}: the index is ${indexFirst ? "first" : "last"}`);
+    muxedLengths[`${how} ${sink}`] = file.length;
+    // Gathered here, a fast-start file has its index in exactly the
+    // bytes it takes; written out as it grows, in the room left for it.
+    const room = Buffer.from(file).indexOf("free") >= 0 && Buffer.from(file).indexOf("free") < Buffer.from(file).indexOf("mdat");
+    check(room === (how === "faststart" && sink === "onData"), `${what}: ${room ? "room is left" : "no room is left"} before the media`);
   }
 }
+check(muxedLengths["faststart memory"] === muxedLengths["end memory"], `a fast-start file gathered by the muxer is as long as one with its index last: ${JSON.stringify(muxedLengths)}`);
+check(muxedLengths["faststart onData"] > (4 << 20), `a fast-start file written out as it grows keeps the room reserved: ${muxedLengths["faststart onData"]} bytes`);
 
 // An encoder's callbacks passed straight through: AV1 and Opus, neither
 // with a description, the audio's first chunk arriving first.
@@ -311,15 +319,73 @@ for (const format of ["m4a", "mov"]) {
   check(info.tracks.length === 1 && info.tracks[0].samples === 23 && info.brand === (format === "m4a" ? "M4A" : "qt"), `muxer (${format}): ${JSON.stringify(info)}`);
 }
 
-// A reserve too small: the index goes last, and finish says so.
+// A reserve too small, in a file written out as it grows: the index goes
+// last, and finish says so.
 {
-  const mux = sublime.createMuxer("mp4", { tracks: [videoConfig], layout: "faststart", reserve: 16 });
+  const file = new Uint8Array(1 << 16);
+  let length = 0;
+  const onData = (bytes, position) => {
+    file.set(bytes, position);
+    length = Math.max(length, position + bytes.length);
+  };
+  const mux = sublime.createMuxer("mp4", { tracks: [videoConfig], layout: "faststart", reserve: 16, onData });
   for (const packet of h264.filter((packet) => packet.stream === 0)) {
     mux.addChunk(0, packet.data, { timestamp: packet.timestamp, dts: packet.decode, key: packet.key === 1 });
   }
   const finished = await mux.finish();
   check(finished.warnings.length === 1 && finished.warnings[0].includes("reserved"), `a small reserve is warned of: ${JSON.stringify(finished.warnings)}`);
-  check((await sublime.probe(new Blob([finished.bytes]))).tracks[0].samples === 12, "and the file is whole");
+  check((await sublime.probe(new Blob([file.subarray(0, length)]))).tracks[0].samples === 12, "and the file is whole");
+}
+
+// Fast start with no `onData`: the muxer holds the file, so the index
+// goes in before the media in exactly its own length. (1.3.0 left the
+// whole reserve in the file: 4 MiB around 56 KB of Opus.)
+{
+  const opus = av1.filter((packet) => packet.stream === 1);
+  const media = opus.reduce((sum, packet) => sum + packet.data.length, 0);
+  const build = async (format, options, withVideo) => {
+    const mux = sublime.createMuxer(format, { audio: true, video: withVideo, ...options });
+    let seenVideo = false;
+    let seenAudio = false;
+    for (const packet of withVideo ? av1 : opus) {
+      if (packet.stream === 0) {
+        mux.addVideoChunk(encoded(packet), seenVideo ? {} : { decoderConfig: { codec: "av01.0.00M.08", codedWidth: 64, codedHeight: 64 } });
+        seenVideo = true;
+      } else {
+        mux.addAudioChunk(encoded(packet), seenAudio ? {} : { decoderConfig: { codec: "opus", sampleRate: 48000, numberOfChannels: 1 } });
+        seenAudio = true;
+      }
+    }
+    return mux.finish();
+  };
+  for (const [format, withVideo, options] of [
+    ["m4a", false, { layout: "faststart" }],
+    ["m4a", false, { faststart: true }],
+    ["m4a", false, { layout: "faststart", reserve: 16 }],
+    ["m4a", false, { layout: "faststart", expectedDuration: 3600 }],
+    ["mp4", true, { layout: "faststart" }],
+    ["mov", true, { layout: "faststart" }],
+  ]) {
+    const what = `a fast-start ${format} gathered by the muxer ${JSON.stringify(options)}`;
+    const finished = await build(format, options, withVideo);
+    const last = await build(format, { layout: "end" }, withVideo);
+    const file = finished.bytes;
+    dump(`mux-compact-${withVideo ? "av1-" : ""}opus-${Object.keys(options).join("-")}.${format}`, file);
+    const chunks = withVideo ? av1.reduce((sum, packet) => sum + packet.data.length, 0) : media;
+    check(file.length === last.bytes.length && finished.size === file.length && file.length < chunks + 4096, `${what}: ${file.length} bytes for ${chunks} of media (${last.bytes.length} with the index last)`);
+    check(finished.warnings.length === 0, `${what}: ${JSON.stringify(finished.warnings)}`);
+    const text = Buffer.from(file);
+    check(text.indexOf("moov") > 0 && text.indexOf("moov") < text.indexOf("mdat") && text.indexOf("free") < 0, `${what}: the index is first and no room is left`);
+    const info = await sublime.probe(new Blob([file]));
+    const sound = info.tracks[info.tracks.length - 1];
+    check(info.tracks.length === (withVideo ? 2 : 1) && sound.codec === "opus" && sound.samples === 51 && (!withVideo || info.tracks[0].samples === 12), `${what}: ${JSON.stringify(info.tracks)}`);
+    // Every chunk is where the index says: the file converts on to the
+    // packets it was given.
+    const again = await sublime.convert(file, format, "mkv");
+    const before = await sublime.convert(last.bytes, format, "mkv");
+    check(again.status.startsWith("converted") && same(again.bytes, before.bytes), `${what}: holds the packets of the file with its index last: ${again.status} ${again.message}`);
+    check(holds(file, opus.map((packet) => packet.data)), `${what}: the chunks are in the file in order`);
+  }
 }
 
 // What is refused.

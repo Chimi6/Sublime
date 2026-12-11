@@ -3,12 +3,16 @@
 //! they arrive (from an encoder, or another container's demuxer) and
 //! holds only that index, never the media.
 //!
-//! Three layouts. `End` writes the media first and the index after it:
+//! Four layouts. `End` writes the media first and the index after it:
 //! one pass, and the file is whole only at the end (the media's length is
 //! written back over its header: a patch). `Reserve` leaves room for the
 //! index before the media and puts it there at the end (a patch again),
 //! so the file starts playing before it has all arrived ("fast start");
-//! an index that outgrows the room goes at the end instead. `Fragmented`
+//! an index that outgrows the room goes at the end instead. `Front` is
+//! for a caller that holds the whole file until it is finished: the
+//! media is written as for `End`, and the index is handed back to be
+//! put in before it, so the file starts fast with no room left over.
+//! `Fragmented`
 //! writes a short index first and then the media in self-contained
 //! pieces, each with its own index: nothing is ever written back, so it
 //! suits a pipe, and a file cut short plays to the cut.
@@ -596,6 +600,10 @@ pub enum Layout {
     End,
     /// Before the media, in this many bytes left free for it.
     Reserve(u64),
+    /// Before the media, in exactly the bytes it takes: `finish` hands
+    /// it back to be inserted (`Finished::insert`), which a caller can
+    /// do that still holds everything written.
+    Front,
     /// A short one first, then one with each piece of about this many
     /// milliseconds.
     Fragmented(u32),
@@ -634,6 +642,10 @@ pub struct Patch {
 #[derive(Debug, Default)]
 pub struct Finished {
     pub patches: Vec<Patch>,
+    /// With `Layout::Front`: the index, to be put in at `offset` of the
+    /// file as it was written (after the patches), moving what follows.
+    /// Its chunk offsets already count its own length.
+    pub insert: Option<Patch>,
     pub warnings: Vec<String>,
 }
 
@@ -879,7 +891,7 @@ impl Mp4Writer {
                     left -= piece as u64;
                 }
             }
-            Layout::End => {}
+            Layout::End | Layout::Front => {}
         }
         // The media's box, its 64-bit length to be written back.
         self.mdat_at = self.position;
@@ -1187,6 +1199,25 @@ impl Mp4Writer {
             bytes: media_length.to_be_bytes().to_vec(),
             what: "the length of the media (without it the file does not play)",
         });
+        if self.options.layout == Layout::Front {
+            // The index goes in before the media, so every chunk lies
+            // its length further on: sized first (the size depends on
+            // the width of the offsets alone), then written.
+            let movie = self.movie(false);
+            let narrow = build_moov(&movie, 0, false).len() as u64;
+            let wide = self.position.saturating_add(narrow) > u64::from(u32::MAX);
+            let length = if wide {
+                build_moov(&movie, 0, true).len() as u64
+            } else {
+                narrow
+            };
+            finished.insert = Some(Patch {
+                offset: self.mdat_at,
+                bytes: build_moov(&movie, length, wide),
+                what: "the index, before the media",
+            });
+            return Ok(finished);
+        }
         let wide = self.position > u64::from(u32::MAX);
         let moov = build_moov(&self.movie(false), 0, wide);
         if let Layout::Reserve(room) = self.options.layout {

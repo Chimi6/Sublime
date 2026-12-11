@@ -631,19 +631,28 @@ differs for WebM and Matroska is said under "WebM and Matroska" below.
   `addChunk(number, chunk)` then names the track by its place in it.
 - `layout`: `"end"` (default) writes the media as it comes and the index
   after it: one pass, and the file is whole only at `finish`.
-  `"faststart"` leaves room for the index at the start and writes it
-  there at `finish`, so the file plays while it downloads. `"fragmented"`
+  `"faststart"` puts the index before the media, so the file plays
+  while it downloads: with `onData` it leaves room for the index at the
+  start and writes it there at `finish`; without `onData`, where the
+  muxer holds the file until `finish`, it puts the index in before the
+  media then, in exactly the bytes it takes, and no room is left in the
+  file. `"fragmented"`
   writes a short index and then pieces, each with its own: nothing is
   ever written back, a recording cut short plays to the cut, and it is
   what Media Source Extensions take. (`faststart: true` and
   `fragmented: true` are accepted for the same.)
 - `reserve` (bytes) or `expectedDuration` (seconds): the room `faststart`
-  leaves. 4 MiB when neither is given, about three quarters of an hour
+  leaves in a file written through `onData` (without `onData` there is
+  none to leave, and neither means anything). 4 MiB when neither is
+  given, about three quarters of an hour
   of video at 30 frames a second with its audio; `expectedDuration`
   reserves 64 KiB and 3 KiB a second, enough at 60 frames a second.
   An index that outgrows the room is written at the end instead and
   `finish` says so in `warnings`: the file is whole, but not fast-start.
-  To make any file fast-start afterwards, `remux` it into its own format.
+  What is left of the room stays in the file as padding (a `free` box):
+  a short recording written with the default is 4 MiB longer than its
+  media. To have such a file without it, `remux` it into its own format,
+  which also makes any file fast-start afterwards.
 - `fragmentDuration` (seconds, default 2): the length of a fragmented
   file's pieces; each starts at a video key frame, so encode one at least
   that often.

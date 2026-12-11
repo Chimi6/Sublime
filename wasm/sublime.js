@@ -424,17 +424,22 @@ export class Sublime {
    * - `tracks`: decoder configs for any number of tracks, as `addTrack`
    *   takes them; `addChunk(number, chunk)` then names the track.
    * - `layout`: `"end"` (the default: media first, index last; one pass),
-   *   `"faststart"` (room is left for the index at the start and it is
-   *   written there at the end, so the file plays while it downloads),
+   *   `"faststart"` (the index before the media, so the file plays
+   *   while it downloads: with `onData`, room is left for it at the
+   *   start and it is written there at the end; without, the muxer
+   *   holds the file and puts the index in at `finish` in exactly the
+   *   bytes it takes),
    *   or `"fragmented"` (pieces with an index each: nothing is ever
    *   written back, a file cut short still plays, and it is what Media
    *   Source Extensions take). `faststart: true` and `fragmented: true`
    *   say the same.
    * - `reserve` (bytes) or `expectedDuration` (seconds): the room
-   *   `faststart` leaves; 4 MiB when neither is given (about three
-   *   quarters of an hour of video at 30 frames a second with audio).
-   *   An index that outgrows it is written at the end instead, with a
-   *   warning from `finish`.
+   *   `faststart` leaves with `onData`; 4 MiB when neither is given
+   *   (about three quarters of an hour of video at 30 frames a second
+   *   with audio). An index that outgrows it is written at the end
+   *   instead, with a warning from `finish`; what it does not fill
+   *   stays in the file as padding. Without `onData` no room is left
+   *   and neither option means anything.
    * - `fragmentDuration` (seconds, default 2): a fragmented file's piece.
    * - `tags`: `{ title: "...", artist: "..." }`.
    * - `onData(bytes, position)`: called with each piece of the file and
