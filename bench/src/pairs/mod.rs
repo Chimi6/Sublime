@@ -33,6 +33,7 @@ pub mod qoi_png;
 pub mod resize;
 pub mod wav_aiff;
 pub mod wav_flac;
+pub mod wav_mp3;
 pub mod webp_png;
 pub mod text_markdown;
 pub mod tga_png;
@@ -75,6 +76,7 @@ pub const NAMES: &[&str] = &[
     "wav-aiff",
     "wav-flac",
     "mp4-remux",
+    "wav-mp3",
     "ppm-png",
     "tga-png",
     "ico-png",
@@ -126,6 +128,7 @@ pub fn run(pair: &str, mode: &str, args: &[String]) -> Result<(), String> {
         "wav-aiff" => wav_aiff::run(mode, args),
         "mp4-remux" => mp4_remux::run(mode, args),
         "wav-flac" => wav_flac::run(mode, args),
+        "wav-mp3" => wav_mp3::run(mode, args),
         "ppm-png" => ppm_png::run(mode, args),
         "tga-png" => tga_png::run(mode, args),
         "ico-png" => ico_png::run(mode, args),

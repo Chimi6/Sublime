@@ -331,6 +331,22 @@
         exports.dealloc(toPointer, toBytes.length);
         return result(code);
       },
+      // Samples in hand (encodeAudio), given as `convert`'s input is.
+      encodeAudio: ({ input, inputPointer, inputLength, sampleRate, channels, kind, to, options }) => {
+        const toBytes = new TextEncoder().encode(to);
+        const optionBytes = new TextEncoder().encode(options);
+        const toPointer = place(toBytes);
+        const optionsPointer = place(optionBytes);
+        const length = input ? input.length : inputLength;
+        const pointer = input ? place(input) : inputPointer;
+        const code = exports.encode_audio(
+          sampleRate, channels, kind, pointer, length, toPointer, toBytes.length, optionsPointer, optionBytes.length,
+        );
+        exports.dealloc(optionsPointer, optionBytes.length);
+        exports.dealloc(pointer, length);
+        exports.dealloc(toPointer, toBytes.length);
+        return result(code);
+      },
       addFont: ({ bytes, face }) => {
         // The module takes the buffer over, whether it keeps the font or not.
         const code = exports.add_font(place(bytes), bytes.length, face);

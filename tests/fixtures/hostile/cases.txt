@@ -128,6 +128,15 @@ audio-flac-signature-wrong.flac wav ok
 audio-flac-no-description.flac wav error
 audio-flac-three-bits.flac wav error
 audio-flac-reserved-subframe.flac wav error
+audio-mp3-no-frames.mp3 wav error
+audio-mp3-id3-256mib.mp3 wav error
+audio-mp3-side-info-lies.mp3 wav ok
+audio-mp3-starts-mid-stream.mp3 wav ok
+audio-mp3-cut-short.mp3 wav ok
+audio-mp3-layer-two.mp3 wav error
+audio-mp3-free-format-alone.mp3 wav error
+audio-mp3-description-lies.mp3 wav ok
+audio-mp3-one-header.mp3 wav error
 # Containers (scripts/gen-container-hostile.py): EBML sizes and nesting that lie,
 # lacing past its block, seek indexes astray, Ogg pages and headers that are
 # not what they say.

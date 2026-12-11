@@ -74,6 +74,8 @@ pub enum Setting {
     Quality { default: u8 },
     /// `--effort`: the work a writer spends on size (`Effort`).
     Effort,
+    /// `--bitrate`: the constant bitrate a lossy audio writer keeps to.
+    Bitrate,
     /// `--sheet`: the worksheet read, or the name of the one written.
     Sheet,
     /// `--page`: the page read.
@@ -115,6 +117,7 @@ impl Setting {
         match self {
             Setting::Quality { .. } => "--quality",
             Setting::Effort => "--effort",
+            Setting::Bitrate => "--bitrate",
             Setting::Sheet => "--sheet",
             Setting::Page => "--page",
             Setting::Font => "--font",
@@ -145,10 +148,13 @@ impl Setting {
     pub fn description(&self) -> &'static str {
         match self {
             Setting::Quality { .. } => {
-                "How much of the picture a lossy writer keeps: 1 (smallest) to 100 (best)."
+                "How much of the picture or the sound a lossy writer keeps: 1 (smallest) to 100 (best)."
             }
             Setting::Effort => {
                 "How much work goes into a smaller file: fast, balanced, or max. The content is the same."
+            }
+            Setting::Bitrate => {
+                "A constant bitrate in kilobits a second (MP3: 128, 192, 320 and the format's others), in place of a quality."
             }
             Setting::Sheet => {
                 "The worksheet to read, by name or number from 1, or the name of the one written."

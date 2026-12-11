@@ -73,6 +73,10 @@ The API (`sublime.js`):
   `sublime.encodeRGB(...)`: pixels you already hold (a canvas's
   `ImageData`) written as an image, with no file to parse; the result is
   `convert`'s (see Pixels from a canvas below).
+- `sublime.encodeAudio(pcm, spec, to, options)`: samples you already
+  hold (a decoded `AudioBuffer`) written as an audio file, with no WAV
+  made first; the result is `convert`'s (see Samples from an AudioBuffer
+  below).
 - `sublime.formats()`: `[{ id, name, extensions, category, read_options,
   write_options }]`. The two arrays hold the options that mean something
   when the format is read or written, as data to build controls from
@@ -225,6 +229,68 @@ A page that used to build a PAM file around `ImageData` to hand to
 (for JPEG) about 30 ms. Inside the module the PAM header and its row
 copies cost under 5 ms; the rest of the difference to `encodeRGBA` is
 the alpha channel.
+
+## MP3 and samples from an AudioBuffer
+
+A browser decodes audio (`decodeAudioData`) and has no MP3 encoder; the
+module has one, in all three builds, with the same bytes from each.
+
+```js
+// A file the page was given:
+const mp3 = sublime.convert(wavBytes, "wav", "mp3", { quality: 80 });
+// Samples the page already decoded, with no WAV made first:
+const buffer = await audioContext.decodeAudioData(arrayBuffer);
+const out = sublime.encodeAudio(buffer, null, "mp3", { quality: 80 });
+new Blob([out.bytes], { type: "audio/mpeg" });
+```
+
+- **Options.** `quality` is 1 to 100 as everywhere in Sublime (100 is
+  best), and sets a variable bitrate: the level LAME calls `-V n` is
+  `(100 - quality) / 10`, so 100 is `-V0` (about 240 kbps on the music measured), 80
+  (the default) is `-V2` (about 175), 50 is `-V5` (about 115), 10 is
+  `-V9`. `bitrate` asks for a constant rate instead, in kilobits a
+  second: 32 to 320 at 32, 44.1 and 48 kHz, 8 to 160 at the lower rates;
+  one the format does not have is `failed` with the list. `effort` is
+  `fast`, `balanced` or `max`: how hard the encoder looks for the fewest
+  bits at the same noise. The status is `converted-with-loss`: MP3 always
+  loses something, and the message says what.
+  The whole scale:
+
+  | `--quality` | LAME's level | About, on music (kbps) | Cutoff (kHz) |
+  |---|---|---|---|
+  | 100 | `-V0` | 240 | 19.5 |
+  | 90 | `-V1` | 205 | 19.0 |
+  | 80 (the default) | `-V2` | 175 | 18.5 |
+  | 70 | `-V3` | 155 | 18.0 |
+  | 60 | `-V4` | 135 | 17.5 |
+  | 50 | `-V5` | 115 | 16.5 |
+  | 40 | `-V6` | 95 | 15.5 |
+  | 30 | `-V7` | 75 | 14.5 |
+  | 20 | `-V8` | 60 | 12.5 |
+  | 10 | `-V9` | 40 | 10.5 |
+
+- **`pcm` and `spec`.** An `AudioBuffer` (`spec` may be `null`: its own
+  rate and channels are used); an array of `Float32Array`s, one a
+  channel, with `{ sampleRate }`; one `Float32Array` of interleaved
+  frames with `{ sampleRate, channels }` (`planar: true` if it holds a
+  channel after another); or one `Int16Array` of interleaved frames.
+  Floats have full scale at 1.0. `Sublime.samplesOf(pcm, spec)` gives
+  the form the module takes, for a page that sends samples to a worker.
+- **What MP3 holds.** One or two channels at 8, 11.025, 12, 16, 22.05,
+  24, 32, 44.1 or 48 kHz. Nothing is resampled or mixed down yet: an
+  `AudioContext` at 96 kHz, or 5.1, is `failed` with a message that says
+  so. Make the context (or an `OfflineAudioContext`) at 44.1 or 48 kHz.
+- **Length.** The file starts with a description frame (LAME's) that
+  says how many samples the encoder added before and after the audio,
+  so a browser, ffmpeg or our own reader plays exactly the samples that
+  went in: `mp3 -> wav` gives a WAV as long as the one encoded.
+- **Other targets.** `encodeAudio(pcm, spec, "flac")`, `"wav"` and
+  `"aiff"` work the same way; an image format is `no-path`.
+- **Speed.** Under node on a desktop, a song of 4 min 41 s at the default
+  quality: 3.8 s in the fast module (about 75 times real time), 5.2 s in
+  the small one, 1.1 s in the threaded module with eight threads, which
+  analyses frames on every worker and writes the same bytes. Decoding it
+  back takes 0.5 s (1.3 s in the small module). `DOCS/benchmarks/wav-mp3.md`.
 
 ## Fonts
 
@@ -777,7 +843,7 @@ and `sublime-<bundle>-threads.wasm`:
 | `sublime` | every one | 3,577,423, 1,532,084, 1,212,835 | 5,842,805, 2,145,985, 1,614,159 | 5,527,378, 2,153,566, 1,627,502 |
 | `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 536,067, 236,184, 199,912 | 768,380, 300,173, 242,585 | 762,717, 311,938, 253,651 |
 | `sublime-images-heic` | images and heic: the same and HEIC | 842,822, 360,867, 298,041 | 1,311,261, 488,620, 384,829 | 1,397,277, 543,979, 424,666 |
-| `sublime-audio` | audio and media: WAV, AIFF, FLAC, and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 646,446, 297,522, 250,607 | 1,035,421, 399,769, 317,623 | 1,064,461, 433,097, 344,462 |
+| `sublime-audio` | audio and media: WAV, AIFF, FLAC, MP3, and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 646,446, 297,522, 250,607 | 1,035,421, 399,769, 317,623 | 1,064,461, 433,097, 344,462 |
 | `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (no audio codec) | 530,085, 250,138, 212,870 | 852,744, 333,859, 266,877 | 804,668, 335,898, 270,844 |
 | `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, Excel, OpenDocument spreadsheet | 566,841, 248,762, 207,275 | 879,648, 336,500, 264,837 | none |
 | `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,632,242, 1,138,902, 909,219 | 4,133,655, 1,544,509, 1,176,468 | none |
@@ -1039,6 +1105,9 @@ fallback is one worker. `sublime.close()` ends them all.
   `ArrayBuffer`) is written straight into the shared memory and the
   result read straight out of it, one copy each way; `result.bytes` is an
   ordinary `Uint8Array` you own.
+- `await sublime.encodeAudio(pcm, spec, to, options)`: samples in hand
+  written as an audio file, as on `Sublime` (see MP3 and samples from an
+  AudioBuffer above); frames are analysed on the pool's threads.
 - `await sublime.encodeRGBA(width, height, pixels, to, options)` and
   `encodeRGB`: pixels in hand written as an image, as on `Sublime` (see
   Pixels from a canvas above): the same pixel format, the same holders

@@ -45,22 +45,68 @@ impl Default for RicePlan {
 }
 
 /// Folds signed residuals to unsigned: 0, -1, 1, -2 become 0, 1, 2, 3.
-pub fn fold(residual: &[i32], folded: &mut Vec<u32>) {
+/// Returns every folded value or-ed together: a bound on the largest.
+pub fn fold(residual: &[i32], folded: &mut Vec<u32>) -> u32 {
     folded.clear();
     folded.extend(
         residual
             .iter()
             .map(|value| ((value << 1) ^ (value >> 31)) as u32),
     );
+    folded.iter().fold(0, |union, value| union | value)
+}
+
+/// The values a 32-bit sum takes of values under `bound` (their union)
+/// without passing 32 bits, at most 2^12: sums are taken in runs of
+/// that many, in vector lanes, and the runs added in 64 bits.
+fn run_length(bound: u32) -> usize {
+    1usize << bound.leading_zeros().min(12)
+}
+
+/// The sum of `values`, each at most `bound`'s bits.
+pub fn sum(values: &[u32], bound: u32) -> u64 {
+    let mut total = 0u64;
+    for run in values.chunks(run_length(bound)) {
+        let part: u32 = run.iter().sum();
+        total += u64::from(part);
+    }
+    total
 }
 
 /// The exact bits of `values` coded with parameter `parameter`.
+#[cfg(test)]
 fn exact_bits(values: &[u32], parameter: u32) -> u64 {
     let quotients: u64 = values
         .iter()
         .map(|value| u64::from(value >> parameter))
         .sum();
     quotients + values.len() as u64 * u64::from(parameter + 1)
+}
+
+/// The exact bits of `values` (each at most `bound`'s bits) coded with
+/// the parameters below `parameter`, `parameter` itself and the one
+/// above: the three quotient sums from one pass.
+fn exact_bits_around(values: &[u32], parameter: u32, bound: u32) -> [u64; 3] {
+    let lower = parameter.saturating_sub(1);
+    let higher = (parameter + 1).min(31);
+    let mut quotients = [0u64; 3];
+    for run in values.chunks(run_length(bound)) {
+        let mut part = [0u32; 3];
+        for value in run {
+            part[0] += value >> lower;
+            part[1] += value >> parameter;
+            part[2] += value >> higher;
+        }
+        for (sum, part) in quotients.iter_mut().zip(part) {
+            *sum += u64::from(part);
+        }
+    }
+    let count = values.len() as u64;
+    [
+        quotients[0] + count * u64::from(lower + 1),
+        quotients[1] + count * u64::from(parameter + 1),
+        quotients[2] + count * u64::from(higher + 1),
+    ]
 }
 
 /// The parameter expected to code `count` values summing to `sum` in the
@@ -117,6 +163,7 @@ impl RiceSearch {
     pub fn plan(
         &mut self,
         folded: &[u32],
+        bound: u32,
         block_size: usize,
         order: usize,
         max_partition_order: u32,
@@ -132,11 +179,7 @@ impl RiceSearch {
         let mut start = 0;
         for partition in 0..1usize << finest {
             let end = ((partition + 1) * size - order).min(folded.len());
-            let sum: u64 = folded[start..end]
-                .iter()
-                .map(|value| u64::from(*value))
-                .sum();
-            self.sums.push(sum);
+            self.sums.push(sum(&folded[start..end], bound));
             start = end;
         }
         let mut best_bits = u64::MAX;
@@ -169,31 +212,32 @@ impl RiceSearch {
                 self.sums[pair] = self.sums[2 * pair] + self.sums[2 * pair + 1];
             }
         }
-        self.polish(folded, block_size, order, plan);
+        self.polish(folded, bound, block_size, order, plan);
     }
 
     /// Counts the plan exactly, moving each partition's parameter to a
     /// neighbour where that is fewer bits.
-    fn polish(&mut self, folded: &[u32], block_size: usize, order: usize, plan: &mut RicePlan) {
+    fn polish(
+        &mut self,
+        folded: &[u32],
+        bound: u32,
+        block_size: usize,
+        order: usize,
+        plan: &mut RicePlan,
+    ) {
         let size = block_size >> plan.partition_order;
         let mut start = 0;
         let mut coded = 0u64;
         for (partition, parameter) in plan.parameters.iter_mut().enumerate() {
             let end = ((partition + 1) * size - order).min(folded.len());
-            let values = &folded[start..end];
             let guess = u32::from(*parameter);
-            let mut best = (guess, exact_bits(values, guess));
-            if guess > 0 {
-                let lower = exact_bits(values, guess - 1);
-                if lower < best.1 {
-                    best = (guess - 1, lower);
-                }
+            let [lower, same, higher] = exact_bits_around(&folded[start..end], guess, bound);
+            let mut best = (guess, same);
+            if guess > 0 && lower < best.1 {
+                best = (guess - 1, lower);
             }
-            if guess < MAX_PARAMETER {
-                let higher = exact_bits(values, guess + 1);
-                if higher < best.1 {
-                    best = (guess + 1, higher);
-                }
+            if guess < MAX_PARAMETER && higher < best.1 {
+                best = (guess + 1, higher);
             }
             *parameter = best.0 as u8;
             coded += best.1;
@@ -250,7 +294,7 @@ mod tests {
         }
         let mut search = RiceSearch::default();
         let mut plan = RicePlan::new();
-        search.plan(&folded, block_size, order, 8, &mut plan);
+        search.plan(&folded, u32::MAX, block_size, order, 8, &mut plan);
         assert_eq!(plan.parameters.len(), 1 << plan.partition_order);
         let optimum = (0..=8)
             .map(|partition_order| brute(&folded, block_size, order, partition_order))
@@ -280,17 +324,17 @@ mod tests {
         let mut search = RiceSearch::default();
         let mut plan = RicePlan::new();
         let folded = vec![3u32; 1000 - 4];
-        search.plan(&folded, 1000, 4, 8, &mut plan);
+        search.plan(&folded, 3, 1000, 4, 8, &mut plan);
         assert!(plan.partition_order <= 3);
         let folded = vec![3u32; 64 - 32];
-        search.plan(&folded, 64, 32, 8, &mut plan);
+        search.plan(&folded, 3, 64, 32, 8, &mut plan);
         assert_eq!(plan.partition_order, 0);
         assert_eq!(plan.parameters.len(), 1);
         let empty: Vec<u32> = Vec::new();
-        search.plan(&empty, 1, 1, 8, &mut plan);
+        search.plan(&empty, 0, 1, 1, 8, &mut plan);
         assert_eq!(plan.bits, 10);
         let large = vec![u32::MAX - 1; 16];
-        search.plan(&large, 16, 0, 0, &mut plan);
+        search.plan(&large, u32::MAX - 1, 16, 0, 0, &mut plan);
         assert!(plan.is_wide());
         assert_eq!(plan.bits, 6 + 5 + 16 * 34);
     }

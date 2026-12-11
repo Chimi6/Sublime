@@ -219,6 +219,80 @@ export class Sublime {
     return this.#encode(width, height, 3, pixels, to, options);
   }
 
+  /**
+   * Writes samples already in hand as an audio file, with no WAV made
+   * first: `sublime.encodeAudio(audioBuffer, null, "mp3", { quality: 80 })`
+   * for a decoded `AudioBuffer`. `to` is any audio format that is written
+   * ("mp3", "flac", "wav", "aiff"); `options` are `convert`'s (for MP3
+   * `{ quality }` from 1 to 100, 80 by default, or `{ bitrate: 192 }` for a
+   * constant rate, and `{ effort }`), and so is the result.
+   *
+   * `pcm` is an `AudioBuffer` (its own rate and channels are used), or an
+   * array of Float32Arrays, one a channel (`getChannelData`'s), or one
+   * Float32Array or Int16Array of interleaved frames; for the last three
+   * `spec` is `{ sampleRate, channels }`, and `{ planar: true }` says a
+   * single Float32Array holds a channel after another. Floats have full
+   * scale at 1. The samples are copied into the module's memory once.
+   */
+  encodeAudio(pcm, spec, to, options = {}) {
+    if (!this.exports) {
+      return Sublime.#crashed("Sublime is reloading after a failed conversion; await ready() and retry");
+    }
+    const { copy = true, ...flags } = options;
+    const audio = Sublime.samplesOf(pcm, spec);
+    const toBytes = new TextEncoder().encode(to);
+    const optionBytes = Sublime.#options(flags);
+    const toPtr = this.#place(toBytes);
+    const samplesPtr = this.#place(audio.bytes);
+    const optionsPtr = this.#place(optionBytes);
+    let code;
+    try {
+      code = this.exports.encode_audio(
+        audio.sampleRate, audio.channels, audio.kind, samplesPtr, audio.bytes.length,
+        toPtr, toBytes.length, optionsPtr, optionBytes.length,
+      );
+    } catch (error) {
+      this.#restart();
+      return Sublime.#crashed(`the conversion crashed (${error.message}); Sublime was reloaded`);
+    }
+    this.exports.dealloc(optionsPtr, optionBytes.length);
+    this.exports.dealloc(samplesPtr, audio.bytes.length);
+    this.exports.dealloc(toPtr, toBytes.length);
+    return this.#result(code, copy);
+  }
+
+  /**
+   * Samples in any of `encodeAudio`'s forms as the module takes them:
+   * `{ bytes, kind, sampleRate, channels }`, `kind` 0 for 16-bit frames,
+   * 1 for float frames, 2 for floats a channel after another.
+   */
+  static samplesOf(pcm, spec) {
+    const view = (array) => new Uint8Array(array.buffer, array.byteOffset, array.byteLength);
+    let planes = null;
+    let { sampleRate, channels, planar = false } = spec ?? {};
+    if (pcm && typeof pcm.getChannelData === "function") {
+      sampleRate ??= pcm.sampleRate;
+      planes = Array.from({ length: pcm.numberOfChannels }, (_, channel) => pcm.getChannelData(channel));
+    } else if (Array.isArray(pcm)) {
+      planes = pcm;
+    }
+    if (planes) {
+      if (planes.length === 0 || planes.some((plane) => !(plane instanceof Float32Array) || plane.length !== planes[0].length)) {
+        throw new TypeError("the channels must be Float32Arrays of one length");
+      }
+      const joined = new Float32Array(planes.length * planes[0].length);
+      planes.forEach((plane, channel) => joined.set(plane, channel * plane.length));
+      return { bytes: view(joined), kind: 2, sampleRate, channels: planes.length };
+    }
+    if (pcm instanceof Float32Array) {
+      return { bytes: view(pcm), kind: planar ? 2 : 1, sampleRate, channels: channels ?? 1 };
+    }
+    if (pcm instanceof Int16Array) {
+      return { bytes: view(pcm), kind: 0, sampleRate, channels: channels ?? 1 };
+    }
+    throw new TypeError("the samples must be an AudioBuffer, Float32Arrays, a Float32Array or an Int16Array");
+  }
+
   #encode(width, height, channels, pixels, to, options) {
     if (!this.exports) {
       return Sublime.#crashed("Sublime is reloading after a failed conversion; await ready() and retry");

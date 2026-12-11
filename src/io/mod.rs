@@ -60,6 +60,8 @@ pub mod lzw;
 pub mod markdown;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod matroska;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub mod mp3;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod mpegts;
 #[cfg(any(feature = "game", not(feature = "trimmed")))]

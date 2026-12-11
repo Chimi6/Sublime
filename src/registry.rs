@@ -874,6 +874,7 @@ mod tests {
                 "markdown-json",
                 "mkv",
                 "mov",
+                "mp3",
                 "mp4",
                 "n64",
                 "numbers",

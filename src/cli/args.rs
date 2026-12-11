@@ -7,7 +7,7 @@ pub const HELP: &str = "\
 sublime: universal efficient file conversion
 
 USAGE
-  sublime convert <input> [output] [--to <format>] [--from <format>] [--strict] [--via <format>] [--sheet <name|number>] [--page <n>] [--font <file.ttf>] [--quality <1-100>] [--effort <level>] [--delimiter <char>]
+  sublime convert <input> [output] [--to <format>] [--from <format>] [--strict] [--via <format>] [--sheet <name|number>] [--page <n>] [--font <file.ttf>] [--quality <1-100>] [--bitrate <kbps>] [--effort <level>] [--delimiter <char>]
                   [--width <px>] [--height <px>] [--fit <mode>] [--scale <factor>] [--sizes <list>]
                   [--no-audio] [--strip-metadata] [--start <time>] [--end <time>]
                   [--track <audio|video|n>] [--no-audio] [--no-video] [--audio-track <n>] [--strip-metadata] [--rotate <degrees>]
@@ -37,6 +37,7 @@ FLAGS
   --font <file.ttf>   The font to set a written PDF's text in (the standard fonts,
                       with this machine's fonts for other scripts, when absent).
   --quality <1-100>   The fidelity a lossy format keeps when written; each format's own default when absent.
+  --bitrate <kbps>    Audio: a constant bitrate in kilobits a second (MP3: 128, 192, 320 and others) in place of a quality.
   --effort <level>    fast, balanced (the default), or max: how much work a writer spends on smaller output at the same fidelity.
                       A flag the conversion does not use is warned about, and refused under --strict;
                       'sublime formats' lists the options each format honours, 'sublime check' a path's.
@@ -133,6 +134,8 @@ pub struct ConvertArgs {
     pub strict: bool,
     pub sheet: Option<String>,
     pub quality: Option<u8>,
+    /// A constant bitrate for lossy audio, in kilobits a second.
+    pub bitrate: Option<u32>,
     pub effort: Option<crate::format::Effort>,
     /// The delimiter of CSV read and written.
     pub delimiter: Option<u8>,
@@ -218,6 +221,7 @@ impl fmt::Display for ArgsError {
                     "--log-format" => "human or json",
                     "--page" => "a page number from 1",
                     "--quality" => "a number from 1 to 100",
+                    "--bitrate" => "kilobits a second, such as 128 or 320",
                     "--effort" => "fast, balanced, or max",
                     "--jobs" => "a number from 1",
                     "--delimiter" => "one character (such as ; or |) or tab",
@@ -351,6 +355,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
     let mut via: Option<String> = None;
     let mut sheet: Option<String> = None;
     let mut quality: Option<u8> = None;
+    let mut bitrate: Option<u32> = None;
     let mut effort: Option<crate::format::Effort> = None;
     let mut delimiter: Option<u8> = None;
     let mut page: Option<u32> = None;
@@ -389,6 +394,18 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
                     _ => {
                         return Err(ArgsError::InvalidValue {
                             flag: "--quality".to_string(),
+                            value,
+                        });
+                    }
+                });
+            }
+            "--bitrate" => {
+                let value = take_value(&mut iterator, "--bitrate")?;
+                bitrate = Some(match value.parse::<u32>() {
+                    Ok(number) if (1..=1000).contains(&number) => number,
+                    _ => {
+                        return Err(ArgsError::InvalidValue {
+                            flag: "--bitrate".to_string(),
                             value,
                         });
                     }
@@ -510,6 +527,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
         via,
         sheet,
         quality,
+        bitrate,
         effort,
         delimiter,
         page,

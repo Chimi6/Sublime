@@ -1,0 +1,221 @@
+# MP3
+
+MPEG audio Layer III: ISO/IEC 11172-3 (MPEG-1: 32, 44.1 and 48 kHz),
+13818-3 (MPEG-2: half those rates) and the unofficial "2.5" (a quarter).
+A stream is frames, each four bytes of header, side information, and
+main data that may begin in the frames before it (the bit reservoir). A
+frame holds two granules (one below MPEG-1) of 576 lines a channel:
+scalefactors, then the lines in Huffman codes. A file may wrap the
+stream in tags: ID3v2 before it, APEv2 and ID3v1 after it. Sublime reads
+and writes it with its own decoder and encoder (`src/io/mp3`).
+
+## Status
+
+- `mp3` to `wav`, `aiff` and `flac`: shipped, a frame at a time.
+- `wav`, `aiff` and `flac` to `mp3`: shipped, with `--quality` (variable
+  bitrate), `--bitrate` (constant) and `--effort`. Measured against LAME:
+  `DOCS/benchmarks/wav-mp3.md` (decoding: `mp3-wav.md`).
+
+Oracles for the decoder (`tests/mp3_suite.rs`):
+
+- The Layer III conformance streams of ISO/IEC 11172-4 and 13818-4
+  (`tests/fixtures/mp3/conformance`, as minimp3 ships them with the
+  reference decoder's output): every sample within one 16-bit step of
+  the reference and the root mean square difference under the
+  standard's limit for a fully accurate decoder (2^-15 / sqrt(12) of
+  full scale; ours is 0.01 to 0.11 of a step against 0.29 allowed, the
+  references being rounded to 16 bits themselves). They cover every
+  block type and mixed blocks, every Huffman table, scalefactor sharing,
+  free format, every channel mode of MPEG-1 (mid/side and intensity
+  stereo among them) changing from frame to frame, and MPEG-2.
+- Files LAME wrote (`tests/fixtures/mp3/lame`,
+  `scripts/gen-mp3-fixtures.sh`) at every sample rate of the three
+  standards, constant and variable bitrate, free format, with a
+  checksum: the same number of samples as `lame --decode` gives (what
+  the encoder added around the audio is cut away) and the same samples
+  but for rounding.
+- A stream read once decodes as a file does; tags are read from ID3v2,
+  APEv2 and ID3v1; cut anywhere or with bytes changed, nothing panics.
+
+Oracles for the encoder (`tests/mp3_write.rs`, `wasm/smoke.mjs`,
+`wasm/agree.mjs`): what it writes at every kind of setting is read back
+by our decoder, by `lame --decode` and by ffmpeg (where installed) as
+exactly as many samples as went in; tags and pictures cross; the three
+WebAssembly modules, one of them threaded, write the same bytes. The
+sound itself is judged by the benchmark, not by a test.
+
+## Quality and bitrate
+
+`--quality` is Sublime's own scale, 1 to 100 with 100 the best, as for
+every lossy format. For MP3 it sets a variable bitrate at the level LAME
+calls `-V n`, where `n = (100 - quality) / 10` (any quality between two
+rows lies between their levels):
+
+| `--quality` | LAME's level | About, on music (kbps) | Cutoff (kHz) |
+|---|---|---|---|
+| 100 | `-V0` | 240 | 19.5 |
+| 90 | `-V1` | 205 | 19.0 |
+| 80 (the default) | `-V2` | 175 | 18.5 |
+| 70 | `-V3` | 155 | 18.0 |
+| 60 | `-V4` | 135 | 17.5 |
+| 50 | `-V5` | 115 | 16.5 |
+| 40 | `-V6` | 95 | 15.5 |
+| 30 | `-V7` | 75 | 14.5 |
+| 20 | `-V8` | 60 | 12.5 |
+| 10 | `-V9` | 40 | 10.5 |
+
+The bitrates are what the levels came to over the benchmark's thirteen
+recordings at 100, 80 and 50 (where LAME's `-V0`, `-V2` and `-V5` came
+to the same within 1%; LAME's own documentation says 245, 190 and 130
+for typical music) and on shorter excerpts at 30 and 10; the rows
+between are read off the line. Quiet or simple material takes less,
+dense material more.
+`--bitrate` asks for a constant rate instead and the quality is then
+not used: 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256 or
+320 kbps at 32, 44.1 and 48 kHz; 8, 16, 24, 32, 40, 48, 56, 64, 80, 96,
+112, 128, 144 or 160 at the lower rates.
+
+## The description frame and gapless playback
+
+An MP3 stream cannot say where its audio starts and ends: the encoder's
+filters put 528 samples of their own before the first sample, a decoder's
+another 529, and the last frame is filled out with silence. The fix
+everyone reads is LAME's: a first, silent frame holding `Xing` (or `Info`
+at a constant rate) with the frame and byte counts and a seek table, and
+after them LAME's 36-byte extension, whose fields include the encoder's
+delay and the padding at the end. A decoder that reads them cuts both
+and plays exactly the samples that were encoded. This is the LAME info
+frame's format, and ours is laid out as LAME's is.
+
+The extension begins with nine bytes naming the encoder. ffmpeg (and so
+Chrome and Firefox, which decode MP3 with it) honours the delay and
+padding only when that name starts with `LAME`, `Lavf` or `Lavc`; with
+any other name the file plays with silence at its start and runs long.
+So ours reads `LAMESubl1`: `LAME` is the marker those decoders look for,
+and `Subl` (with a revision digit) says that Sublime, not LAME, wrote
+the file. A tool that prints the field shows it whole.
+
+## The decoder
+
+`header.rs` reads the frame header and the description frame
+(`Xing`/`Info` with LAME's extension, or `VBRI`); `decode.rs` one frame:
+side information, the reservoir, scalefactors (MPEG-1's and MPEG-2's
+schemes), Huffman decoding (`huffman.rs` builds two-level lookup tables
+once from the codes in `codes.rs`, which the encoder writes with),
+requantisation, mid/side and intensity stereo, reordering of short
+blocks, alias reduction, the inverse transform with its four windows,
+and the synthesis filter (`filter.rs`: the 32-point cosine transform by
+halving, then the 512-tap window). Single precision throughout.
+
+`reader.rs` finds the frames: a frame is one when another of its stream
+follows it, when it follows one, or when the file or a tag ends it, so
+junk and tags between frames are passed over (with a warning for what is
+neither). A file is scanned once for its frame count before decoding, so
+the output's length is stated up front and a WAV is written as it is
+decoded; a stream read once is not, and its length is found at the end.
+
+Gapless: when the first frame is LAME's description, the samples the
+encoder put before the audio (its delay, plus the 529 the decoder's
+filters hold back) and after it are cut, and the output has exactly the
+samples that were encoded. Without it nothing is cut.
+
+A frame whose side information is damaged, or whose data begins in
+frames that were never seen (a file cut from the middle of a stream),
+decodes to silence, with a warning; a failed checksum is warned of and
+the frame decoded as it is.
+
+`codes.rs` (the Huffman codes and the synthesis window, tables of the
+standard) is generated: `scripts/gen-mp3-tables.py`.
+
+## The encoder
+
+Three steps (`encoder.rs`):
+
+1. **The front**, in order: the analysis filter (32 subbands), a look
+   for attacks (the energy above 1.4 kHz in stretches of 4 ms: ten times
+   what came before is an attack), and each granule's block type, decided
+   one granule late: an attack makes its granule short (three transforms
+   of a third the length, so the noise cannot spread back before the
+   attack), the long block before it a start block, the one after a stop
+   block. Both channels take the same type.
+2. **Analysis**, a frame at a time and each frame on its own
+   (`analyse`): the lapped transform (576 lines a granule), the
+   psychoacoustic model (`psycho.rs`), the choice between left/right
+   and mid/side for the frame (whichever the model reckons cheaper;
+   mid/side's noise limits are tied to what the quieter of left and
+   right allows), and quantisation of every granule so that each band's
+   noise is just what the model allows (`quantize.rs`).
+3. **The back**, in order: the bit reservoir. At a variable rate each
+   frame takes the smallest bitrate that holds what its granules need,
+   less what the frames before left over. At a constant rate each frame
+   is rationed: one that needs more than frames usually do gets more,
+   from the reservoir; the global gain of each granule is moved until it
+   fits (finer too, when bits are to spare). Then side information and
+   Huffman codes.
+
+The psychoacoustic model is our own, from the textbook parts: a 1024
+point transform under each granule (256 for a short block's three), the
+energy in partitions a third of a Bark wide, each partition a masker
+whose energy is lowered by the ratio a masker of its kind needs (6 dB
+for noise, 18 dB for a tone, up to 25 for a low tone; how tonal a
+partition is comes from how peaked the spectrum is around it, and
+everything under 400 Hz is taken as tonal), Schroeder's spreading
+function, a limit on how fast the threshold may rise from one granule
+to the next, and the threshold in quiet. A level (LAME's `-V` scale,
+from `--quality`) adds to every ratio, lowers the threshold in quiet at
+the best levels, and sets the cutoff (19.5 kHz at level 0, 18.5 at 2,
+16.5 at 5). The numbers were set against LAME on real music with the
+benchmark's score, except the tone ratios, which the score does not
+see and which follow the standard's model.
+
+Quantisation: for each band the coarsest step whose noise is within
+what is allowed, from a closed form (the noise of a uniform quantiser on
+the 3/4 power) corrected by measuring; then the global gain,
+scalefactors, scale and preflag that give every band a step no coarser,
+choosing the combination that wastes the fewest bits; then the Huffman
+tables, and (above `--effort fast`) a search of every division of the
+big values into three regions. `--effort fast` skips that search and
+most of the measuring; `max` is `balanced` for now.
+
+Threads: step 2 runs on as many threads as `crate::threads` allows, a
+batch of frames at a time; steps 1 and 3 are in order on the calling
+thread. Nothing in step 2 depends on another frame, so the bytes are the
+same on one thread and on many (checked natively and between the three
+WebAssembly modules).
+
+The file: an ID3v2.3 tag when there are tags or pictures (`io::id3`),
+then the description frame (`Xing` at a variable rate, `Info` at a
+constant one: frame and byte counts, a seek table of 100 points, and
+LAME's extension with the encoder's delay of 528 samples and the padding
+at the end), then the frames. The description is written first with the
+counts absent and amended at the end when the output can be rewound; a
+pipe keeps the first form, with which a decoder cuts the start and not
+the end. The extension's name field reads `LAMESubl1`: ffmpeg (and so
+browsers) and others only believe the delays when the name starts with
+`LAME`, `Lavf` or `Lavc`; the rest of the field says whose it is.
+
+## Not done
+
+- Layer I and Layer II are refused, by name.
+- MPEG-2's intensity stereo is read by code written from the standard
+  that no stream at hand exercises (no encoder we have writes it);
+  MPEG-1's is covered by the conformance streams. The encoder writes
+  neither.
+- The decoder's output is 16-bit, rounded, clipped at full scale
+  (clipped samples are counted in a warning). No dither, no float output.
+- A stream that changes between mono and stereo is given the channels of
+  its first frame throughout; frames of another sample rate or standard
+  than the first are passed over as what is not audio.
+- ID3v1 and APE tags are read only from a file, not from a stream read
+  once; Lyrics3 is passed over.
+- The encoder: no resampling and no mixing down (the hub has neither),
+  so 96 kHz or 5.1 input is refused, and a low bitrate keeps the input's
+  sample rate where LAME would halve it; no average bitrate mode; no
+  mixed blocks, no intensity stereo, no scalefactor sharing between
+  granules (`scfsi`), no free format; `--effort max` does no more than
+  `balanced`; ReplayGain fields are left empty; tags are ID3v2.3 only
+  (no ID3v1 at the end).
+- Against LAME on the benchmark's score we are level at `-V5`, behind
+  at `-V2`, `-V0` and at constant rates, and we have run no listening
+  test: see `DOCS/benchmarks/wav-mp3.md` for the numbers and for what
+  the score cannot tell.

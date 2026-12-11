@@ -67,7 +67,9 @@ impl<'a> BitReader<'a> {
         } else {
             self.window &= !0u64 << (64 - self.count);
         }
-        while self.count <= 56 && self.position < self.bytes.len() {
+        // At most 63 bits are held, here as after a whole word: a
+        // shift by every bit held is then always a shift.
+        while self.count < 56 && self.position < self.bytes.len() {
             self.window |= u64::from(self.bytes[self.position]) << (56 - self.count);
             self.position += 1;
             self.count += 8;
@@ -169,6 +171,7 @@ impl<'a> BitReader<'a> {
         let mut window = self.window;
         let mut count = self.count;
         let mut excess = 0u64;
+        let stop = parameter + 1;
         for value in values.iter_mut() {
             if count < 32
                 && let Some(next) = bytes.get(position..position + 8)
@@ -182,14 +185,16 @@ impl<'a> BitReader<'a> {
                 count += taken * 8;
             }
             let zeros = window.leading_zeros();
-            let needed = zeros + 1 + parameter;
+            let needed = zeros + stop;
             let folded = if needed <= count {
-                // Quotient, stop bit and remainder all lie in the window.
-                let after_stop = window << zeros << 1;
-                let remainder = (after_stop >> 1) >> (63 - parameter);
-                window = after_stop << parameter;
+                // Quotient, stop bit and remainder all lie in the window
+                // (which holds 63 bits at most, so `needed` is a
+                // shift): its top `needed` bits are the stop bit and
+                // the remainder.
+                let tail = window >> (needed.wrapping_neg() & 63);
+                window <<= needed;
                 count -= needed;
-                (u64::from(zeros) << parameter) | remainder
+                tail.wrapping_add(u64::from(zeros).wrapping_sub(1) << parameter)
             } else {
                 // A long quotient, or the end of the bytes: the careful
                 // path, through the reader itself.
@@ -228,7 +233,43 @@ pub struct BitWriter {
     count: u32,
 }
 
+/// Adds a code of `length` bits (at most 56, whose bits above its
+/// lowest 32 are zero) under the `held` bits (fewer than 8) at the top
+/// of `word`, stores the word at `buffer[at..]` and moves `at` past its
+/// whole bytes. False, with nothing changed, when the buffer has no
+/// room for the word.
+#[inline(always)]
+fn put(
+    buffer: &mut [u8],
+    at: &mut usize,
+    word: &mut u64,
+    held: &mut u32,
+    code: u64,
+    length: u32,
+) -> bool {
+    let Some(slot) = buffer.get_mut(*at..*at + 8) else {
+        return false;
+    };
+    *held += length;
+    *word |= code << (64 - *held);
+    slot.copy_from_slice(&word.to_be_bytes());
+    let whole = *held >> 3;
+    *at += whole as usize;
+    *word <<= whole * 8;
+    *held &= 7;
+    true
+}
+
 impl BitWriter {
+    /// A writer with room for `bytes` bytes before its buffer grows.
+    pub fn with_room(bytes: usize) -> BitWriter {
+        BitWriter {
+            bytes: Vec::with_capacity(bytes),
+            pending: 0,
+            count: 0,
+        }
+    }
+
     pub fn clear(&mut self) {
         self.bytes.clear();
         self.pending = 0;
@@ -287,6 +328,141 @@ impl BitWriter {
         }
     }
 
+    /// Writes a residual's partitions: before each its parameter in
+    /// `parameter_bits` bits, then its folded values as Rice codes, the
+    /// same bits `write_rice` writes for each. Partition `index` holds
+    /// the values up to `(index + 1) * size - order`. `expected` is
+    /// about the bits to come, to size the buffer once.
+    ///
+    /// The encoder's hot loop. The bits gather at the top of a word
+    /// that is stored whole after every pair of codes, and how far the
+    /// output moves is counted, not branched on; the quotients are
+    /// taken a run at a time beforehand, in vector lanes.
+    pub fn write_partitions(
+        &mut self,
+        folded: &[u32],
+        parameters: &[u8],
+        parameter_bits: u32,
+        size: usize,
+        order: usize,
+        expected: u64,
+    ) {
+        /// Values whose quotients are taken at once.
+        const RUN: usize = 256;
+        /// The longest code that fits the word with the bits of a
+        /// byte not yet whole.
+        const LONGEST: u32 = 56;
+        let room = (expected / 8) as usize + 16;
+        let (mut at, mut word, mut held) = self.open(room);
+        let mut quotients = [0u32; RUN];
+        let mut start = 0;
+        for (partition, parameter) in parameters.iter().enumerate() {
+            let end = ((partition + 1) * size)
+                .saturating_sub(order)
+                .clamp(start, folded.len());
+            let parameter = u32::from(*parameter).min(31);
+            let buffer = self.bytes.as_mut_slice();
+            if !put(
+                buffer,
+                &mut at,
+                &mut word,
+                &mut held,
+                u64::from(parameter),
+                parameter_bits,
+            ) {
+                self.close(at, word, held);
+                self.write(parameter, parameter_bits);
+                (at, word, held) = self.open(room);
+            }
+            let stop = 1u32 << parameter;
+            let mask = stop - 1;
+            let stop_bits = parameter + 1;
+            // A quotient this long at most leaves a pair of codes
+            // within the longest; none does past parameter 27.
+            let limit = (LONGEST / 2).checked_sub(stop_bits);
+            for values in folded[start..end].chunks(RUN) {
+                let quotients = &mut quotients[..values.len()];
+                for (quotient, value) in quotients.iter_mut().zip(values) {
+                    *quotient = value >> parameter;
+                }
+                let mut done = 0;
+                loop {
+                    let buffer = self.bytes.as_mut_slice();
+                    if let Some(limit) = limit {
+                        let pairs = values[done..].chunks_exact(2);
+                        let quotient_pairs = quotients[done..].chunks_exact(2);
+                        for (pair, quotient) in pairs.zip(quotient_pairs) {
+                            if quotient[0] > limit || quotient[1] > limit {
+                                break;
+                            }
+                            let second_bits = quotient[1] + stop_bits;
+                            let first = u64::from(stop | (pair[0] & mask));
+                            let second = u64::from(stop | (pair[1] & mask));
+                            let code = (first << second_bits) | second;
+                            let length = quotient[0] + stop_bits + second_bits;
+                            if !put(buffer, &mut at, &mut word, &mut held, code, length) {
+                                break;
+                            }
+                            done += 2;
+                        }
+                    }
+                    let Some(value) = values.get(done) else {
+                        break;
+                    };
+                    // The odd one out, a long quotient, or a full
+                    // buffer: one code alone, or through the writer
+                    // itself, which grows the buffer.
+                    let quotient = quotients[done];
+                    let code = u64::from(stop | (value & mask));
+                    let alone = quotient <= LONGEST - stop_bits
+                        && put(
+                            buffer,
+                            &mut at,
+                            &mut word,
+                            &mut held,
+                            code,
+                            quotient + stop_bits,
+                        );
+                    if !alone {
+                        self.close(at, word, held);
+                        self.write_rice(*value, parameter);
+                        (at, word, held) = self.open(room);
+                    }
+                    done += 1;
+                }
+            }
+            start = end;
+        }
+        self.close(at, word, held);
+    }
+
+    /// Starts a run: makes `room` bytes of space after what is written
+    /// and gives where the next byte goes, the bits of a byte not yet
+    /// whole at the top of a word, and how many they are.
+    fn open(&mut self, room: usize) -> (usize, u64, u32) {
+        while self.count >= 8 {
+            self.count -= 8;
+            self.bytes.push((self.pending >> self.count) as u8);
+        }
+        let at = self.bytes.len();
+        self.bytes.resize(at + room, 0);
+        let held = self.count;
+        let word = if held == 0 {
+            0
+        } else {
+            self.pending << (64 - held)
+        };
+        (at, word, held)
+    }
+
+    /// Ends a run: the writer is as if every bit had gone through
+    /// `write`.
+    fn close(&mut self, at: usize, word: u64, held: u32) {
+        self.bytes.truncate(at);
+        self.pending = if held == 0 { 0 } else { word >> (64 - held) };
+        self.count = held;
+    }
+
     /// Whether the next bit starts a byte.
     pub fn is_aligned(&self) -> bool {
         self.count % 8 == 0
@@ -307,6 +483,53 @@ impl BitWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The partitions are written as one `write` a parameter and one
+    /// `write_rice` a value write them, whatever was pending before
+    /// and however long the codes.
+    #[test]
+    fn partitions_are_the_codes_one_at_a_time() {
+        let mut state = 99u32;
+        let mut values = Vec::new();
+        for index in 0..4096u32 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let wide = if index % 97 == 0 { 26 } else { 9 };
+            values.push((state >> 4) % (1 << wide));
+        }
+        for (index, value) in [0, 1 << 22, 1, (1 << 22) - 1, 0].into_iter().enumerate() {
+            values[1000 + index] = value;
+        }
+        for parameter in [0u8, 1, 4, 7, 14, 15, 27, 28, 30] {
+            for lead in [0u32, 1, 7, 8, 13, 31] {
+                for (order, partitions, expected) in [(0usize, 1usize, 0u64), (3, 8, 1 << 20)] {
+                    let folded = &values[..values.len() - order];
+                    let size = values.len() / partitions;
+                    let parameters: Vec<u8> = (0..partitions)
+                        .map(|index| if index % 2 == 0 { parameter } else { 9 })
+                        .collect();
+                    let mut plain = BitWriter::default();
+                    let mut run = BitWriter::default();
+                    plain.write(0x5A5A_5A5A, lead);
+                    run.write(0x5A5A_5A5A, lead);
+                    let mut start = 0;
+                    for (index, parameter) in parameters.iter().enumerate() {
+                        let end = (index + 1) * size - order;
+                        plain.write(u32::from(*parameter), 5);
+                        for value in &folded[start..end] {
+                            plain.write_rice(*value, u32::from(*parameter));
+                        }
+                        start = end;
+                    }
+                    run.write_partitions(folded, &parameters, 5, size, order, expected);
+                    plain.write(0b101, 3);
+                    run.write(0b101, 3);
+                    plain.align();
+                    run.align();
+                    assert!(plain.bytes == run.bytes, "{parameter} {lead} {order}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn what_is_written_is_read_back() {

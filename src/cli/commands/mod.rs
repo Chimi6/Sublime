@@ -18,6 +18,7 @@ pub(crate) fn convert_options(
         strict: args.strict,
         sheet: args.sheet.clone(),
         quality: args.quality,
+        bitrate: args.bitrate,
         effort: args.effort,
         delimiter: args.delimiter,
         base,
@@ -38,6 +39,9 @@ fn given_settings(args: &crate::cli::args::ConvertArgs) -> Vec<crate::format::Se
     }
     if args.effort.is_some() {
         given.push(Setting::Effort);
+    }
+    if args.bitrate.is_some() {
+        given.push(Setting::Bitrate);
     }
     if args.sheet.is_some() {
         given.push(Setting::Sheet);

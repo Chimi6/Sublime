@@ -240,7 +240,7 @@ below are what ffmpeg covers until our own code replaces it.
 | AIFF, AIFF-C | aiff, aif, aifc | [x] | A | S | Apple's WAV. Both ways; compressed AIFF-C is not read. |
 | AU, VOC, CAF | au, voc, caf | [ ] | C | S | Simple containers. |
 | FLAC | flac | [x] | A | M | Our own decoder and encoder, lossless both ways (`DOCS/benchmarks/wav-flac.md`). Ogg FLAC holds the same frames and converts to and from a FLAC file without decoding. |
-| MP3 | mp3 | [ ] | A | L | Decoder (layer III) is a classic L project; encoder is XL and patent-free now but still XL: External for encode. |
+| MP3 | mp3 | [x] | A | L | Our own Layer III decoder and encoder (MPEG-1, 2 and 2.5), both ways with WAV, AIFF and FLAC; variable bitrate by quality, constant by bitrate (`DOCS/benchmarks/wav-mp3.md`: level with LAME at `-V5` on our score, behind it above). Layer I and II are not read; no resampling. |
 | Ogg Vorbis | ogg, oga | [~] | B | L | The container is read and written and its streams (Vorbis, Opus, FLAC) copied to and from Matroska, WebM and FLAC files (`DOCS/formats/ogg.md`). Decoder feasible; encoder XL. |
 | Opus | opus | [~] | C | XL | Opus files are read, written and cut to the sample without decoding; the codec itself is External. |
 | AAC, M4A, ALAC | aac, m4a | [~] | C | XL | M4A is read and written as a container (`DOCS/formats/mp4.md`): its tracks are copied, tagged, cut, and taken out of a video, whatever their codec. Decoding is not there: ALAC decode is M and documented; AAC is External. |

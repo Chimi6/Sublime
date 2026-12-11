@@ -437,6 +437,21 @@ export class SublimeThreads {
   }
 
   /**
+   * Writes samples already in hand as an audio file, with no WAV made
+   * first; `Sublime.encodeAudio`, as a promise:
+   * `await sublime.encodeAudio(audioBuffer, null, "mp3", { quality: 80 })`.
+   * `pcm` is an `AudioBuffer`, an array of Float32Arrays (one a channel),
+   * or one Float32Array or Int16Array of interleaved frames with
+   * `spec = { sampleRate, channels }` (`planar: true` for a Float32Array
+   * holding a channel after another). `to`, `options` and the result are
+   * `convert`'s.
+   */
+  async encodeAudio(pcm, spec, to, options = {}) {
+    const { bytes, kind, sampleRate, channels } = samplesOf(pcm, spec);
+    return this.#converted("encodeAudio", bytes, { sampleRate, channels, kind, to }, options);
+  }
+
+  /**
    * The shared memory's buffer, long enough to hold `end`. A worker grows
    * the memory and this thread's `memory.buffer` can still be the shorter
    * one of before; growing by nothing brings it up to date.
@@ -717,6 +732,38 @@ function bytesOf(data, what) {
     return new Uint8Array(data);
   }
   throw new TypeError(`${what} must be a typed array, a DataView, or an ArrayBuffer`);
+}
+
+/**
+ * Samples in any of `encodeAudio`'s forms as the module takes them
+ * (`Sublime.samplesOf`): `kind` 0 for 16-bit frames, 1 for float frames,
+ * 2 for floats a channel after another.
+ */
+function samplesOf(pcm, spec) {
+  const view = (array) => new Uint8Array(array.buffer, array.byteOffset, array.byteLength);
+  let planes = null;
+  let { sampleRate, channels, planar = false } = spec ?? {};
+  if (pcm && typeof pcm.getChannelData === "function") {
+    sampleRate ??= pcm.sampleRate;
+    planes = Array.from({ length: pcm.numberOfChannels }, (_, channel) => pcm.getChannelData(channel));
+  } else if (Array.isArray(pcm)) {
+    planes = pcm;
+  }
+  if (planes) {
+    if (planes.length === 0 || planes.some((plane) => !(plane instanceof Float32Array) || plane.length !== planes[0].length)) {
+      throw new TypeError("the channels must be Float32Arrays of one length");
+    }
+    const joined = new Float32Array(planes.length * planes[0].length);
+    planes.forEach((plane, channel) => joined.set(plane, channel * plane.length));
+    return { bytes: view(joined), kind: 2, sampleRate, channels: planes.length };
+  }
+  if (pcm instanceof Float32Array) {
+    return { bytes: view(pcm), kind: planar ? 2 : 1, sampleRate, channels: channels ?? 1 };
+  }
+  if (pcm instanceof Int16Array) {
+    return { bytes: view(pcm), kind: 0, sampleRate, channels: channels ?? 1 };
+  }
+  throw new TypeError("the samples must be an AudioBuffer, Float32Arrays, a Float32Array or an Int16Array");
 }
 
 /** A trap in the module, as the calls see it. */

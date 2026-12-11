@@ -23,9 +23,10 @@ const fn crc8_table() -> [u8; 256] {
 }
 
 /// `TABLES[0]` is the table for one byte; `TABLES[n]` carries a byte's
-/// effect across `n` more bytes, so eight bytes go in one step.
-const fn crc16_tables() -> [[u16; 256]; 8] {
-    let mut tables = [[0u16; 256]; 8];
+/// effect across `n` more bytes, so sixteen bytes go in one step: only
+/// the first two of them wait on the step before.
+const fn crc16_tables() -> [[u16; 256]; 16] {
+    let mut tables = [[0u16; 256]; 16];
     let mut index = 0;
     while index < 256 {
         let mut value = (index as u16) << 8;
@@ -42,7 +43,7 @@ const fn crc16_tables() -> [[u16; 256]; 8] {
         index += 1;
     }
     let mut level = 1;
-    while level < 8 {
+    while level < 16 {
         let mut index = 0;
         while index < 256 {
             let previous = tables[level - 1][index];
@@ -55,7 +56,7 @@ const fn crc16_tables() -> [[u16; 256]; 8] {
 }
 
 static CRC8: [u8; 256] = crc8_table();
-static CRC16: [[u16; 256]; 8] = crc16_tables();
+static CRC16: [[u16; 256]; 16] = crc16_tables();
 
 pub fn crc8(bytes: &[u8]) -> u8 {
     let mut crc = 0u8;
@@ -67,18 +68,28 @@ pub fn crc8(bytes: &[u8]) -> u8 {
 
 /// The CRC-16 of `bytes`, continuing from `crc`.
 pub fn crc16_update(mut crc: u16, bytes: &[u8]) -> u16 {
-    let mut chunks = bytes.chunks_exact(8);
+    let mut chunks = bytes.chunks_exact(16);
     for chunk in &mut chunks {
-        let first = usize::from((crc >> 8) as u8 ^ chunk[0]);
-        let second = usize::from(crc as u8 ^ chunk[1]);
-        crc = CRC16[7][first]
-            ^ CRC16[6][second]
-            ^ CRC16[5][usize::from(chunk[2])]
-            ^ CRC16[4][usize::from(chunk[3])]
-            ^ CRC16[3][usize::from(chunk[4])]
-            ^ CRC16[2][usize::from(chunk[5])]
-            ^ CRC16[1][usize::from(chunk[6])]
-            ^ CRC16[0][usize::from(chunk[7])];
+        let Ok(chunk): Result<&[u8; 16], _> = chunk.try_into() else {
+            break;
+        };
+        let at = |table: usize, byte: u8| CRC16[table][usize::from(byte)];
+        crc = at(15, (crc >> 8) as u8 ^ chunk[0])
+            ^ at(14, crc as u8 ^ chunk[1])
+            ^ at(13, chunk[2])
+            ^ at(12, chunk[3])
+            ^ at(11, chunk[4])
+            ^ at(10, chunk[5])
+            ^ at(9, chunk[6])
+            ^ at(8, chunk[7])
+            ^ at(7, chunk[8])
+            ^ at(6, chunk[9])
+            ^ at(5, chunk[10])
+            ^ at(4, chunk[11])
+            ^ at(3, chunk[12])
+            ^ at(2, chunk[13])
+            ^ at(1, chunk[14])
+            ^ at(0, chunk[15]);
     }
     for byte in chunks.remainder() {
         crc = (crc << 8) ^ CRC16[0][usize::from((crc >> 8) as u8 ^ byte)];
@@ -117,11 +128,11 @@ mod tests {
     }
 
     #[test]
-    fn eight_bytes_at_a_time_matches_one_bit_at_a_time() {
+    fn sixteen_bytes_at_a_time_matches_one_bit_at_a_time() {
         let bytes: Vec<u8> = (0..1000u32)
             .map(|index| ((index * 7919) >> 3) as u8)
             .collect();
-        for length in [0, 1, 7, 8, 9, 15, 16, 17, 255, 1000] {
+        for length in [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 255, 1000] {
             assert_eq!(crc16(&bytes[..length]), slow_crc16(&bytes[..length]));
         }
         let split = crc16_update(crc16(&bytes[..333]), &bytes[333..]);
