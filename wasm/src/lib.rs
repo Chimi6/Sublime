@@ -29,6 +29,13 @@
 //!   no font for, shaped as `uncovered` returns them, or `null`.
 //!   The input is read where the host wrote it: no reader is handed a
 //!   copy, and one that wants the file whole borrows it.
+//! - `encode_audio(sample_rate, channels, kind, samples, samples_len, to,
+//!   to_len, options, options_len)` writes samples the host already
+//!   holds (a decoded `AudioBuffer`) as an audio file, with no WAV made
+//!   first: little-endian 16-bit integers a frame after another (`kind`
+//!   0), 32-bit floats a frame after another (1), or 32-bit floats a
+//!   channel after another (2). Statuses, options, and the result are
+//!   `convert_with`'s.
 //! - `encode_pixels(width, height, channels, pixels, pixels_len, to,
 //!   to_len, options, options_len)` writes pixels the host already holds
 //!   (a canvas's `ImageData`) as an image, with no container to parse:
@@ -284,6 +291,15 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 options.page = Some(page);
                 given.push(Setting::Page);
             }
+            "bitrate" => {
+                let bitrate = value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|bitrate| (1..=1000).contains(bitrate))
+                    .ok_or_else(|| invalid("kilobits a second, such as 128 or 320"))?;
+                options.bitrate = Some(bitrate);
+                given.push(Setting::Bitrate);
+            }
             "delimiter" => {
                 let delimiter = match value {
                     "tab" => b'\t',
@@ -385,6 +401,140 @@ pub unsafe extern "C" fn encode_pixels(
         )
     };
     encode(width, height, channels, pixels, to, options)
+}
+
+/// Writes samples the host holds as an audio file (see the module
+/// notes).
+///
+/// # Safety
+///
+/// The three pointer and length pairs must describe regions the host
+/// wrote into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn encode_audio(
+    sample_rate: u32,
+    channels: u32,
+    kind: u32,
+    samples_ptr: *const u8,
+    samples_len: usize,
+    to_ptr: *const u8,
+    to_len: usize,
+    options_ptr: *const u8,
+    options_len: usize,
+) -> u32 {
+    // SAFETY: the caller upholds the contract above.
+    let (samples, to, options) = unsafe {
+        (
+            std::slice::from_raw_parts(samples_ptr, samples_len),
+            std::slice::from_raw_parts(to_ptr, to_len),
+            std::slice::from_raw_parts(options_ptr, options_len),
+        )
+    };
+    encode_samples(sample_rate, channels, kind, samples, to, options)
+}
+
+fn encode_samples(
+    sample_rate: u32,
+    channels: u32,
+    kind: u32,
+    bytes: &[u8],
+    to: &[u8],
+    options_text: &[u8],
+) -> u32 {
+    use sublime::converters::audio::{self, Samples};
+    reset();
+    let known = registry::all_formats();
+    let Ok(to) = std::str::from_utf8(to) else {
+        set_message("format ids must be UTF-8");
+        return UNKNOWN_FORMAT;
+    };
+    let to = match find_by_id(to, &known) {
+        Ok(format) => format,
+        Err(error) => {
+            set_message(&error.to_string());
+            return UNKNOWN_FORMAT;
+        }
+    };
+    if !audio::is_audio_format(to) {
+        set_message(&format!(
+            "samples cannot be written as {}: it is not an audio format",
+            to.id
+        ));
+        return NO_PATH;
+    }
+    let (options, given) = match parse_options(options_text) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            set_message(&message);
+            return FAILED;
+        }
+    };
+    // The host's bytes are little-endian and may lie at any address:
+    // they are read into samples, not reinterpreted.
+    let ints: Vec<i16>;
+    let floats: Vec<f32>;
+    let samples = match kind {
+        0 => {
+            let pairs = bytes.chunks_exact(2);
+            ints = pairs.map(|pair| i16::from_le_bytes([pair[0], pair[1]])).collect();
+            Samples::Int16(&ints)
+        }
+        1 | 2 => {
+            let quads = bytes.chunks_exact(4);
+            floats = quads
+                .map(|quad| f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]))
+                .collect();
+            if kind == 1 {
+                Samples::Float32(&floats)
+            } else {
+                Samples::Planar32(&floats)
+            }
+        }
+        _ => {
+            set_message("the sample kind must be 0 (16-bit, interleaved), 1 (float, interleaved), or 2 (float, a channel after another)");
+            return FAILED;
+        }
+    };
+    let Ok(channels) = u16::try_from(channels) else {
+        set_message("too many channels");
+        return FAILED;
+    };
+    let mut unused: Vec<String> = given
+        .iter()
+        .filter(|setting| !to.write_options.iter().any(|other| other.same(setting)))
+        .map(|setting| {
+            format!(
+                "{} has no effect on samples -> {}",
+                setting.flag().trim_start_matches('-'),
+                to.id
+            )
+        })
+        .collect();
+    let mut sink = Report::default();
+    let mut context = Context::new(&mut sink, &options);
+    let mut result = Vec::new();
+    let outcome = audio::encode_samples(to, sample_rate, channels, &samples, &mut result, &mut context);
+    let amendments = std::mem::take(&mut context.amendments);
+    sublime::event::amend_bytes(&mut result, &amendments);
+    unused.append(&mut sink.warnings);
+    WARNINGS.with(|warnings| *warnings.borrow_mut() = unused.join("\n").into_bytes());
+    let fidelity = match outcome {
+        Ok(fidelity) => fidelity,
+        Err(error) => {
+            set_message(&error.to_string());
+            return FAILED;
+        }
+    };
+    REPORT.with(|report| *report.borrow_mut() = sink.json().into_bytes());
+    PARTS.with(|cell| cell.set(1));
+    OUTPUT.with(|output| *output.borrow_mut() = result);
+    let declared = match fidelity {
+        Fidelity::Lossless => "",
+        Fidelity::Conditional(text) | Fidelity::Lossy(text) => text,
+    };
+    let always = matches!(fidelity, Fidelity::Lossy(_));
+    finish_message(declared.to_string(), &sink.losses, always)
 }
 
 fn encode(
@@ -837,6 +987,7 @@ fn option_json(json: &mut String, option: &Setting) {
             json_string(json, size::Fit::default().name());
         }
         Setting::Scale => json.push_str(",\"type\":\"number\",\"min\":0"),
+        Setting::Bitrate => json.push_str(",\"type\":\"integer\",\"min\":8,\"max\":320"),
         Setting::Sheet | Setting::Delimiter | Setting::Font | Setting::Sizes => {
             json.push_str(",\"type\":\"text\"")
         }

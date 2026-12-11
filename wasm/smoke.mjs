@@ -218,6 +218,34 @@ check(clean(tagged) && new TextDecoder().decode(tagged.bytes).includes("TITLE=A 
 const float = sublime.convert(new Uint8Array(readFileSync("tests/fixtures/wav/float32-stereo.wav")), "wav", "flac");
 check(float.status === "converted-with-loss" && float.losses.length === 1 && float.losses[0].includes("32-bit float samples converted to 24-bit integer"), `float -> flac reports its loss: ${float.status} ${JSON.stringify(float.losses)}`);
 check(formats.find(f => f.id === "flac").write_options.map(option => option.name).join(",") === "effort", "flac write options");
+// MP3: written at a quality or a constant bitrate and read back as long as
+// what went in, to the sample; samples in hand (an AudioBuffer's channels,
+// interleaved floats or 16-bit integers) give the bytes their WAV gives.
+check(formats.find(f => f.id === "mp3").write_options.map(option => option.name).join(",") === "quality,bitrate,effort", "mp3 write options");
+const mp3 = sublime.convert(wave, "wav", "mp3", { quality: 80 });
+check(mp3.status === "converted-with-loss" && mp3.losses.length === 0 && mp3.bytes[0] === 0xFF, `wav -> mp3: ${mp3.status} ${mp3.message}`);
+check(mp3.bytes.length < wave.length / 4, `wav -> mp3 is smaller: ${mp3.bytes.length} of ${wave.length}`);
+const fromMp3 = sublime.convert(mp3.bytes, "mp3", "wav");
+check(fromMp3.status.startsWith("converted") && fromMp3.bytes.length === wave.length, `mp3 -> wav is as long as the WAV: ${fromMp3.bytes.length} of ${wave.length}`);
+const constant = sublime.convert(wave, "wav", "mp3", { bitrate: 128 });
+check(constant.status === "converted-with-loss" && constant.bytes.length !== mp3.bytes.length, `wav -> mp3 at 128 kbps: ${constant.status} ${constant.message}`);
+check(sublime.convert(wave, "wav", "mp3", { bitrate: 100 }).status === "failed", "a bitrate MP3 does not have is refused");
+// pcm16-stereo.wav: a 44-byte header, then interleaved 16-bit frames at 44.1 kHz.
+const waveData = wave.slice(wave.length - (wave.length - 44 - ((wave.length - 44) % 4)));
+const frames16 = new Int16Array(waveData.buffer, 0, waveData.length >> 1);
+const sameAs = (result, what) => check(result.status === "converted-with-loss" && result.bytes.length === mp3.bytes.length, `encodeAudio (${what}): ${result.status} ${result.bytes?.length} of ${mp3.bytes.length} ${result.message}`);
+sameAs(sublime.encodeAudio(frames16, { sampleRate: 44100, channels: 2 }, "mp3", { quality: 80 }), "16-bit frames");
+const interleaved = Float32Array.from(frames16, sample => sample / 32768);
+sameAs(sublime.encodeAudio(interleaved, { sampleRate: 44100, channels: 2 }, "mp3", { quality: 80 }), "float frames");
+const left = interleaved.filter((_, index) => index % 2 === 0);
+const right = interleaved.filter((_, index) => index % 2 === 1);
+sameAs(sublime.encodeAudio([left, right], { sampleRate: 44100 }, "mp3", { quality: 80 }), "a channel each");
+const audioBuffer = { sampleRate: 44100, numberOfChannels: 2, getChannelData: channel => [left, right][channel] };
+sameAs(sublime.encodeAudio(audioBuffer, null, "mp3", { quality: 80 }), "an AudioBuffer");
+const pcmFlac = sublime.encodeAudio(frames16, { sampleRate: 44100, channels: 2 }, "flac");
+check(pcmFlac.status === "converted" && new TextDecoder().decode(pcmFlac.bytes.slice(0, 4)) === "fLaC", `encodeAudio -> flac: ${pcmFlac.status} ${pcmFlac.message}`);
+check(sublime.encodeAudio(frames16, { sampleRate: 44100, channels: 2 }, "png").status === "no-path", "encodeAudio refuses an image format");
+check(sublime.encodeAudio(frames16, { sampleRate: 96000, channels: 2 }, "mp3").status === "failed", "encodeAudio refuses a rate MP3 does not have");
 
 console.log(`sublime.wasm: ${readFileSync(wasmPath).length} bytes; pages -> docx on text-styles.pages in ${elapsed.toFixed(1)} ms`);
 // Pixels in hand (a canvas's ImageData: a Uint8ClampedArray of RGBA) go
