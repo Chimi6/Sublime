@@ -454,7 +454,7 @@ and `sublime-<bundle>-threads.wasm`:
 | `sublime` | every one | 3,282,045, 1,398,157, 1,106,337 | 5,289,677, 1,941,981, 1,465,467 | 5,032,000, 1,956,417, 1,483,063 |
 | `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 529,787, 233,430, 197,587 | 759,172, 296,287, 239,262 | 754,236, 308,383, 250,675 |
 | `sublime-images-heic` | images and heic: the same and HEIC | 837,634, 358,310, 296,041 | 1,306,160, 485,673, 382,224 | 1,392,895, 541,486, 422,177 |
-| `sublime-audio` | audio: WAV, AIFF, FLAC | 320,930, 151,453, 131,657 | 439,282, 182,191, 152,103 | 529,401, 224,042, 183,646 |
+| `sublime-audio` | audio: WAV, AIFF, FLAC, MP3 | 427,174, 200,138, 172,783 | 634,777, 253,206, 206,388 | 725,421, 299,407, 242,562 |
 | `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, Excel, OpenDocument spreadsheet | 561,810, 246,418, 204,942 | 870,729, 332,313, 261,876 | none |
 | `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,626,147, 1,135,783, 907,110 | 4,125,463, 1,540,501, 1,174,303 | none |
 
