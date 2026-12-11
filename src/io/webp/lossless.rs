@@ -12,7 +12,10 @@ fn fail<T>(message: &str) -> Result<T, WebpError> {
 
 // ------------------------------------------------------------- bit reader
 
-/// Least-significant-bit-first reader.
+/// Least-significant-bit-first reader. Past the end of its bytes it
+/// reads zeros and counts them as taken (`position` runs on), so the
+/// pixel loop reads without asking at every code and asks once a run
+/// (`overrun`) whether it read more than there was.
 pub(crate) struct BitReader<'a> {
     bytes: &'a [u8],
     position: usize,
@@ -30,25 +33,51 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    #[inline]
-    fn refill(&mut self) {
-        if self.count <= 56 && self.position + 8 <= self.bytes.len() {
-            let word = &self.bytes[self.position..self.position + 8];
-            let word = u64::from_le_bytes([
-                word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
-            ]);
-            let taken = (63 - self.count) / 8;
-            let mask = (1u64 << (taken * 8)) - 1;
-            self.buffer |= (word & mask) << self.count;
-            self.position += taken as usize;
-            self.count += taken * 8;
-            return;
+    /// Brings the buffer to 56 bits or more: eight bytes laid over it at
+    /// once (the bits above `count` are the same bytes' and are laid
+    /// again by the next fill), a byte at a time in the last eight.
+    #[inline(always)]
+    fn fill(&mut self) {
+        let word = self
+            .bytes
+            .get(self.position..)
+            .and_then(|rest| rest.first_chunk::<8>());
+        match word {
+            Some(word) => {
+                self.buffer |= u64::from_le_bytes(*word) << self.count;
+                let taken = (63 - self.count) >> 3;
+                self.position += taken as usize;
+                self.count += taken * 8;
+            }
+            None => self.fill_at_end(),
         }
-        while self.count <= 56 && self.position < self.bytes.len() {
-            self.buffer |= u64::from(self.bytes[self.position]) << self.count;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill_at_end(&mut self) {
+        while self.count <= 56 {
+            let byte = self.bytes.get(self.position).copied().unwrap_or(0);
+            self.buffer |= u64::from(byte) << self.count;
             self.position += 1;
             self.count += 8;
         }
+    }
+
+    /// The next `n` bits (32 at most), which the buffer must hold.
+    #[inline(always)]
+    fn take(&mut self, n: u32) -> u32 {
+        let value = (self.buffer & ((1u64 << n) - 1)) as u32;
+        self.buffer >>= n;
+        self.count -= n;
+        value
+    }
+
+    /// Whether more bits were taken than the input holds.
+    #[inline(always)]
+    fn overrun(&self) -> bool {
+        let taken = (self.position as u64) * 8 - u64::from(self.count);
+        taken > (self.bytes.len() as u64) * 8
     }
 
     #[inline]
@@ -57,31 +86,40 @@ impl<'a> BitReader<'a> {
             return Ok(0);
         }
         if self.count < n {
-            self.refill();
-            if self.count < n {
-                return fail("lossless data cut short");
-            }
+            self.fill();
         }
-        let value = (self.buffer & ((1u64 << n) - 1)) as u32;
-        self.buffer >>= n;
-        self.count -= n;
+        let value = self.take(n);
+        if self.overrun() {
+            return fail("lossless data cut short");
+        }
         Ok(value)
     }
 }
 
 // ------------------------------------------------------------ prefix codes
 
+/// The most bits a code's first table is indexed by: eight for the
+/// alphabets of 256 symbols and fewer, eleven for green's, which holds
+/// the lengths and the color cache's slots as well (1,304 symbols with a
+/// cache of 1,024: the slots' codes are ten bits and more, and half a
+/// photograph's pixels are slots, each a second lookup behind eight).
 const PRIMARY_BITS: u32 = 8;
-const PRIMARY_SIZE: usize = 1 << PRIMARY_BITS;
+const WIDE_PRIMARY_BITS: u32 = 11;
 const POINTER: u32 = 1 << 31;
 
 /// A canonical prefix code as a two-level lookup table indexed by the
-/// next input bits. An entry is `symbol << 4 | length`; a pointer entry
-/// holds its second-level table's offset and width. A code with one
-/// symbol reads no bits.
+/// next input bits: the first level's entries, then the second levels'.
+/// An entry is `symbol << 4 | length`; a pointer entry holds its
+/// second-level table's offset and width. A code with one symbol reads
+/// no bits: its table is that symbol with no length.
 struct Prefix {
     table: Vec<u32>,
-    single: Option<u16>,
+    /// The bits the first level is indexed by, and their mask.
+    bits: u32,
+    mask: usize,
+    /// The code's one symbol, when it has one: a reader that knows it
+    /// does not wait on a lookup that takes no bits.
+    only: Option<u32>,
 }
 
 impl Prefix {
@@ -99,8 +137,10 @@ impl Prefix {
         }
         if used == 1 {
             return Ok(Prefix {
-                table: Vec::new(),
-                single: Some(only as u16),
+                table: vec![(only as u32) << 4],
+                bits: 0,
+                mask: 0,
+                only: Some(only as u32),
             });
         }
         let mut counts = [0u32; 16];
@@ -138,16 +178,25 @@ impl Prefix {
             }
             reversed[symbol] = value;
         }
-        let mut table = vec![0u32; PRIMARY_SIZE];
-        let mut sub_bits = vec![0u32; PRIMARY_SIZE];
+        // The first level takes the longest code whole when it can.
+        let longest = lengths.iter().copied().max().map_or(1, u32::from);
+        let most = if lengths.len() > 256 {
+            WIDE_PRIMARY_BITS
+        } else {
+            PRIMARY_BITS
+        };
+        let bits = longest.min(most);
+        let size = 1usize << bits;
+        let mut table = vec![0u32; size];
+        let mut sub_bits = vec![0u32; size];
         for (symbol, length) in lengths.iter().enumerate() {
             let length = u32::from(*length);
-            if length > PRIMARY_BITS {
-                let prefix = (reversed[symbol] as usize) & (PRIMARY_SIZE - 1);
-                sub_bits[prefix] = sub_bits[prefix].max(length - PRIMARY_BITS);
+            if length > bits {
+                let prefix = (reversed[symbol] as usize) & (size - 1);
+                sub_bits[prefix] = sub_bits[prefix].max(length - bits);
             }
         }
-        for prefix in 0..PRIMARY_SIZE {
+        for prefix in 0..size {
             if sub_bits[prefix] > 0 {
                 let start = table.len() as u32;
                 table.resize(table.len() + (1usize << sub_bits[prefix]), 0);
@@ -161,51 +210,47 @@ impl Prefix {
             }
             let code = reversed[symbol] as usize;
             let entry = ((symbol as u32) << 4) | length;
-            if length <= PRIMARY_BITS {
+            if length <= bits {
                 let mut index = code;
-                while index < PRIMARY_SIZE {
+                while index < size {
                     table[index] = entry;
                     index += 1 << length;
                 }
             } else {
-                let pointer = table[code & (PRIMARY_SIZE - 1)];
+                let pointer = table[code & (size - 1)];
                 let start = ((pointer & !POINTER) >> 4) as usize;
                 let width = pointer & 15;
-                let mut index = code >> PRIMARY_BITS;
+                let mut index = code >> bits;
                 while index < (1 << width) {
                     table[start + index] = entry;
-                    index += 1 << (length - PRIMARY_BITS);
+                    index += 1 << (length - bits);
                 }
             }
         }
         Ok(Prefix {
             table,
-            single: None,
+            bits,
+            mask: size - 1,
+            only: None,
         })
     }
 
-    #[inline]
-    fn read(&self, reader: &mut BitReader<'_>) -> Result<u16, WebpError> {
-        if let Some(symbol) = self.single {
-            return Ok(symbol);
-        }
-        if reader.count < 15 {
-            reader.refill();
-        }
-        let mut entry = self.table[(reader.buffer as usize) & (PRIMARY_SIZE - 1)];
+    /// The next symbol. The buffer must hold fifteen bits (a `fill`
+    /// gives 56). The code is complete, so every entry is a symbol's.
+    #[inline(always)]
+    fn read(&self, reader: &mut BitReader<'_>) -> u32 {
+        let first = (reader.buffer as usize) & self.mask;
+        let mut entry = self.table.get(first).copied().unwrap_or(0);
         if entry & POINTER != 0 {
             let start = ((entry & !POINTER) >> 4) as usize;
             let width = entry & 15;
-            let index = ((reader.buffer >> PRIMARY_BITS) as usize) & ((1 << width) - 1);
-            entry = self.table[start + index];
+            let index = ((reader.buffer >> self.bits) as usize) & ((1 << width) - 1);
+            entry = self.table.get(start + index).copied().unwrap_or(0);
         }
         let length = entry & 15;
-        if length == 0 || length > reader.count {
-            return fail("bad prefix code in lossless data");
-        }
         reader.buffer >>= length;
         reader.count -= length;
-        Ok((entry >> 4) as u16)
+        entry >> 4
     }
 }
 
@@ -255,7 +300,11 @@ fn read_prefix(reader: &mut BitReader<'_>, alphabet: usize) -> Result<Prefix, We
             break;
         }
         max_symbol -= 1;
-        let code = length_code.read(reader)?;
+        reader.fill();
+        let code = length_code.read(reader);
+        if reader.overrun() {
+            return fail("lossless data cut short");
+        }
         if code < 16 {
             lengths[symbol] = code as u8;
             symbol += 1;
@@ -415,15 +464,16 @@ const DISTANCE_MAP: [(i8, i8); 120] = [
     (8, 7),
 ];
 
-/// An LZ77 length or distance from its prefix symbol and extra bits.
-#[inline]
-fn prefix_value(reader: &mut BitReader<'_>, symbol: u32) -> Result<usize, WebpError> {
+/// An LZ77 length or distance from its prefix symbol and extra bits
+/// (eighteen at most, which the buffer must hold).
+#[inline(always)]
+fn prefix_value(reader: &mut BitReader<'_>, symbol: u32) -> usize {
     if symbol < 4 {
-        return Ok(symbol as usize + 1);
+        return symbol as usize + 1;
     }
-    let extra = (symbol - 2) >> 1;
+    let extra = ((symbol - 2) >> 1).min(18);
     let offset = (2 + (symbol & 1)) << extra;
-    Ok((offset + reader.bits(extra)?) as usize + 1)
+    (offset + reader.take(extra)) as usize + 1
 }
 
 #[inline]
@@ -482,85 +532,108 @@ fn decode_image(
     }
     let total = width * height;
     let mut pixels = vec![0u32; total];
-    let mut cache = vec![0u32; cache_size];
-    let mut cached_up_to = 0usize;
-    let tile_mask = if tile_bits == 0 {
-        usize::MAX
-    } else {
-        (1 << tile_bits) - 1
-    };
-    let group_at = |x: usize, y: usize| -> usize {
-        if meta.is_empty() {
-            0
-        } else {
-            meta[(y >> tile_bits) * tiles_wide + (x >> tile_bits)] as usize
-        }
-    };
+    // The cache holds the pixels before `cached`. A literal goes in as
+    // it is written when the cache is up to date (a store; without a
+    // cache the stores go to two slots nothing reads); the pixels of a
+    // back-reference wait until a slot is next looked up, which in a
+    // flat image is seldom or never.
+    let slot_bits = cache_bits.max(1);
+    let mut cache = vec![0u32; 1 << slot_bits];
+    let mut cached = 0usize;
     let mut at = 0usize;
-    let (mut x, mut y) = (0usize, 0usize);
-    let mut group = &groups[0];
     while at < total {
-        if x & tile_mask == 0 {
-            group = &groups[group_at(x, y)];
+        if reader.overrun() {
+            return fail("lossless data cut short");
         }
-        let code = u32::from(group.green.read(reader)?);
-        if code < 256 {
-            let red = u32::from(group.red.read(reader)?);
-            let blue = u32::from(group.blue.read(reader)?);
-            let alpha = u32::from(group.alpha.read(reader)?);
-            pixels[at] = (alpha << 24) | (red << 16) | (code << 8) | blue;
-            at += 1;
-            x += 1;
-            if x == width {
-                x = 0;
-                y += 1;
-            }
-        } else if code < 256 + 24 {
-            let length = prefix_value(reader, code - 256)?;
-            let distance_symbol = u32::from(group.distance.read(reader)?);
-            let distance_code = prefix_value(reader, distance_symbol)?;
-            let distance = if distance_code > 120 {
-                distance_code - 120
-            } else {
-                let (dx, dy) = DISTANCE_MAP[distance_code - 1];
-                let value = i64::from(dx) + i64::from(dy) * width as i64;
-                value.max(1) as usize
-            };
-            if distance > at || at + length > total {
-                return fail("back-reference outside the image");
-            }
-            for index in at..at + length {
-                pixels[index] = pixels[index - distance];
-            }
-            at += length;
-            x += length;
-            while x >= width {
-                x -= width;
-                y += 1;
-            }
-            if at < total {
-                group = &groups[group_at(x, y)];
-            }
+        // The pixels from here to the end of the tile on this row are
+        // coded with one group of codes (all of them, with no tiles):
+        // the loop over them asks nothing about where it is.
+        let (group, run_end) = if meta.is_empty() {
+            (&groups[0], total)
         } else {
-            let index = (code - 280) as usize;
-            if index >= cache_size {
-                return fail("color cache index out of range");
-            }
-            // The cache holds every pixel before this one; it is brought
-            // up to date only when looked up.
-            while cached_up_to < at {
-                let argb = pixels[cached_up_to];
-                cache[cache_index(argb, cache_bits)] = argb;
-                cached_up_to += 1;
-            }
-            pixels[at] = cache[index];
-            at += 1;
-            x += 1;
-            if x == width {
-                x = 0;
-                y += 1;
+            let (x, y) = (at % width, at / width);
+            let index = meta[(y >> tile_bits) * tiles_wide + (x >> tile_bits)] as usize;
+            let tile_end = (((x >> tile_bits) + 1) << tile_bits).min(width);
+            (&groups[index], at + (tile_end - x))
+        };
+        while at < run_end {
+            // A fill leaves 56 bits: three codes of fifteen, or a code
+            // and a length's or a distance's extra bits.
+            reader.fill();
+            let code = group.green.read(reader);
+            if code < 256 {
+                // Each code read waits for the one before it; a channel
+                // with one value (alpha in an opaque image, red and
+                // blue in a gray one) is not read at all.
+                let red = match group.red.only {
+                    Some(red) => red,
+                    None => group.red.read(reader),
+                };
+                let blue = match group.blue.only {
+                    Some(blue) => blue,
+                    None => group.blue.read(reader),
+                };
+                let alpha = match group.alpha.only {
+                    Some(alpha) => alpha,
+                    None => {
+                        reader.fill();
+                        group.alpha.read(reader)
+                    }
+                };
+                let argb = (alpha << 24) | (red << 16) | (code << 8) | blue;
+                pixels[at] = argb;
+                if cached == at {
+                    cache[cache_index(argb, slot_bits)] = argb;
+                    cached = at + 1;
+                }
+                at += 1;
+            } else if code < 256 + 24 {
+                let length = prefix_value(reader, code - 256);
+                reader.fill();
+                let distance_symbol = group.distance.read(reader);
+                let distance_code = prefix_value(reader, distance_symbol);
+                let distance = if distance_code > 120 {
+                    distance_code - 120
+                } else {
+                    let (dx, dy) = DISTANCE_MAP[distance_code - 1];
+                    let value = i64::from(dx) + i64::from(dy) * width as i64;
+                    value.max(1) as usize
+                };
+                if distance > at || length > total - at {
+                    return fail("back-reference outside the image");
+                }
+                if distance >= length {
+                    pixels.copy_within(at - distance..at - distance + length, at);
+                } else if distance == 1 {
+                    let value = pixels[at - 1];
+                    pixels[at..at + length].fill(value);
+                } else {
+                    for index in at..at + length {
+                        pixels[index] = pixels[index - distance];
+                    }
+                }
+                at += length;
+            } else {
+                let index = (code - 280) as usize;
+                if index >= cache_size {
+                    return fail("color cache index out of range");
+                }
+                for argb in &pixels[cached..at] {
+                    cache[cache_index(*argb, slot_bits)] = *argb;
+                }
+                // The pixel goes back in like any other: a slot never
+                // written holds a transparent black that belongs in
+                // slot zero.
+                let argb = cache[index];
+                pixels[at] = argb;
+                cache[cache_index(argb, slot_bits)] = argb;
+                cached = at + 1;
+                at += 1;
             }
         }
+    }
+    if reader.overrun() {
+        return fail("lossless data cut short");
     }
     Ok(pixels)
 }
@@ -597,24 +670,14 @@ fn channel(value: u32, shift: u32) -> i32 {
 }
 
 #[inline]
-fn clamp_add_subtract_full(a: u32, b: u32, c: u32) -> u32 {
-    let mut out = 0u32;
-    for shift in [24, 16, 8, 0] {
-        let value = (channel(a, shift) + channel(b, shift) - channel(c, shift)).clamp(0, 255);
-        out |= (value as u32) << shift;
-    }
-    out
-}
-
-#[inline]
 fn clamp_add_subtract_half(a: u32, b: u32) -> u32 {
-    let mut out = 0u32;
-    for shift in [24, 16, 8, 0] {
-        let x = channel(a, shift);
-        let value = (x + (x - channel(b, shift)) / 2).clamp(0, 255);
-        out |= (value as u32) << shift;
+    let (a, b) = (a.to_le_bytes(), b.to_le_bytes());
+    let mut out = [0u8; 4];
+    for (index, value) in out.iter_mut().enumerate() {
+        let x = i32::from(a[index]);
+        *value = (x + (x - i32::from(b[index])) / 2).clamp(0, 255) as u8;
     }
-    out
+    u32::from_le_bytes(out)
 }
 
 #[inline]
@@ -635,24 +698,183 @@ fn add_pixels(a: u32, b: u32) -> u32 {
     (alpha_green & 0xff00_ff00) | (red_blue & 0x00ff_00ff)
 }
 
-#[inline]
-fn predict(mode: u32, left: u32, top: u32, top_left: u32, top_right: u32) -> u32 {
+/// Undoes prediction over `row[from..to]` under a predictor that does
+/// not look left: each pixel from the row above alone, so the span is
+/// one loop over four slices that the compiler turns into vector code.
+/// The row's last pixel has nothing above and to its right; the row's
+/// first pixel stands in (the format's rule).
+#[inline(always)]
+fn unpredict_from_above(
+    row: &mut [u32],
+    top: &[u32],
+    from: usize,
+    to: usize,
+    predict: impl Fn(u32, u32, u32) -> u32,
+) {
+    let last = row.len() - 1;
+    let inner = to.min(last);
+    if from < inner {
+        let spans = row[from..inner]
+            .iter_mut()
+            .zip(&top[from..inner])
+            .zip(&top[from - 1..inner - 1])
+            .zip(&top[from + 1..inner + 1]);
+        for (((pixel, above), above_left), above_right) in spans {
+            *pixel = add_pixels(*pixel, predict(*above, *above_left, *above_right));
+        }
+    }
+    if to > last {
+        let predicted = predict(top[last], top[last - 1], row[0]);
+        row[last] = add_pixels(row[last], predicted);
+    }
+}
+
+/// Undoes prediction over `row[from..to]` under a predictor that looks
+/// left: each pixel waits for the one before it, which is carried in
+/// hand.
+#[inline(always)]
+fn unpredict_from_left(
+    row: &mut [u32],
+    top: &[u32],
+    from: usize,
+    to: usize,
+    predict: impl Fn(u32, u32, u32, u32) -> u32,
+) {
+    let last = row.len() - 1;
+    let inner = to.min(last);
+    let mut left = row[from - 1];
+    if from < inner {
+        let spans = row[from..inner]
+            .iter_mut()
+            .zip(&top[from..inner])
+            .zip(&top[from - 1..inner - 1])
+            .zip(&top[from + 1..inner + 1]);
+        for (((pixel, above), above_left), above_right) in spans {
+            left = add_pixels(*pixel, predict(left, *above, *above_left, *above_right));
+            *pixel = left;
+        }
+    }
+    if to > last {
+        let predicted = predict(left, top[last], top[last - 1], row[0]);
+        row[last] = add_pixels(row[last], predicted);
+    }
+}
+
+/// Undoes prediction over `row[from..to]` under the gradient predictor
+/// (left plus above less above-left, each channel held to a byte): the
+/// one a photograph's tiles mostly choose, and the one predictor with a
+/// loop of its own. Every pixel waits for the one before; what does
+/// not (the slope above) is worked out beside that path, and the pixel
+/// to the left is carried as its four channels, not packed and taken
+/// apart again.
+fn unpredict_gradient(row: &mut [u32], top: &[u32], from: usize, to: usize) {
+    let mut left = row[from - 1].to_le_bytes().map(i16::from);
+    let spans = row[from..to]
+        .iter_mut()
+        .zip(&top[from..to])
+        .zip(&top[from - 1..to - 1]);
+    for ((pixel, above), above_left) in spans {
+        let residual = pixel.to_le_bytes();
+        let above = above.to_le_bytes();
+        let above_left = above_left.to_le_bytes();
+        let mut out = [0u8; 4];
+        for channel in 0..4 {
+            let slope = i16::from(above[channel]) - i16::from(above_left[channel]);
+            let predicted = (left[channel] + slope).clamp(0, 255) as u8;
+            out[channel] = predicted.wrapping_add(residual[channel]);
+            left[channel] = i16::from(out[channel]);
+        }
+        *pixel = u32::from_le_bytes(out);
+    }
+}
+
+/// Undoes prediction over `row[from..to]` (one tile's pixels on the
+/// row, `from` past the row's first) under the tile's predictor. The
+/// predictor is chosen once a span, not once a pixel.
+fn unpredict_span(mode: u32, row: &mut [u32], top: &[u32], from: usize, to: usize) {
     match mode {
-        0 => 0xff00_0000,
-        1 => left,
-        2 => top,
-        3 => top_right,
-        4 => top_left,
-        5 => average(average(left, top_right), top),
-        6 => average(left, top_left),
-        7 => average(left, top),
-        8 => average(top_left, top),
-        9 => average(top, top_right),
-        10 => average(average(left, top_left), average(top, top_right)),
-        11 => select(top, left, top_left),
-        12 => clamp_add_subtract_full(left, top, top_left),
-        13 => clamp_add_subtract_half(average(left, top), top_left),
+        1 => unpredict_from_left(row, top, from, to, |left, _, _, _| left),
+        2 => unpredict_from_above(row, top, from, to, |above, _, _| above),
+        5 => unpredict_from_left(row, top, from, to, |left, above, _, above_right| {
+            average(average(left, above_right), above)
+        }),
+        7 => unpredict_from_left(row, top, from, to, |left, above, _, _| average(left, above)),
+        11 => unpredict_from_left(row, top, from, to, |left, above, above_left, _| {
+            select(above, left, above_left)
+        }),
+        12 => unpredict_gradient(row, top, from, to),
+        13 => unpredict_from_left(row, top, from, to, |left, above, above_left, _| {
+            clamp_add_subtract_half(average(left, above), above_left)
+        }),
+        // The predictors encoders seldom choose share a loop.
+        _ => unpredict_from_left(
+            row,
+            top,
+            from,
+            to,
+            |left, above, above_left, above_right| {
+                predict_seldom(mode, left, above, above_left, above_right)
+            },
+        ),
+    }
+}
+
+/// The predictors without a loop of their own.
+#[inline(never)]
+fn predict_seldom(mode: u32, left: u32, above: u32, above_left: u32, above_right: u32) -> u32 {
+    match mode {
+        3 => above_right,
+        4 => above_left,
+        6 => average(left, above_left),
+        8 => average(above_left, above),
+        9 => average(above, above_right),
+        10 => average(average(left, above_left), average(above, above_right)),
+        // Black: mode 0 and the two the format leaves unused.
         _ => 0xff00_0000,
+    }
+}
+
+/// Undoes prediction on row `y`, given the row above as prediction
+/// left it (unused for the first row).
+fn unpredict_row(
+    row: &mut [u32],
+    top: &[u32],
+    y: usize,
+    bits: u32,
+    data: &[u32],
+    tiles_wide: usize,
+) {
+    let width = row.len();
+    if width == 0 {
+        return;
+    }
+    if y == 0 {
+        // Top-left is predicted from black, the rest of the top row from the left.
+        let mut left = 0xff00_0000;
+        for pixel in row.iter_mut() {
+            left = add_pixels(*pixel, left);
+            *pixel = left;
+        }
+        return;
+    }
+    // The left column from the pixel above.
+    row[0] = add_pixels(row[0], top[0]);
+    // The row's tiles and their predictors; neighbors under the same
+    // one are undone as one span (an image may have a tile every four
+    // pixels and one predictor throughout).
+    let tile_row = (y >> bits) * tiles_wide;
+    let tiles = &data[tile_row..tile_row + div_round_up(width, bits)];
+    let mode_of = |tile: usize| (tiles[tile] >> 8) & 15;
+    let mut x = 1usize;
+    while x < width {
+        let mode = mode_of(x >> bits);
+        let mut next = (x >> bits) + 1;
+        while next < tiles.len() && mode_of(next) == mode {
+            next += 1;
+        }
+        let end = (next << bits).min(width);
+        unpredict_span(mode, row, top, x, end);
+        x = end;
     }
 }
 
@@ -667,32 +889,41 @@ fn inverse_predictor(
     if width == 0 || height == 0 {
         return;
     }
-    // Top-left is predicted from black, the rest of the top row from the left.
-    pixels[0] = add_pixels(pixels[0], 0xff00_0000);
-    for x in 1..width {
-        pixels[x] = add_pixels(pixels[x], pixels[x - 1]);
-    }
+    unpredict_row(&mut pixels[..width], &[], 0, bits, data, tiles_wide);
     for y in 1..height {
-        let row = y * width;
-        // The left column from the pixel above.
-        pixels[row] = add_pixels(pixels[row], pixels[row - width]);
-        let tile_row = (y >> bits) * tiles_wide;
-        for x in 1..width {
-            let mode = (data[tile_row + (x >> bits)] >> 8) & 15;
-            let at = row + x;
-            let left = pixels[at - 1];
-            let top = pixels[at - width];
-            let top_left = pixels[at - width - 1];
-            // The rightmost pixel's top-right is the first pixel of its own row.
-            let top_right = pixels[at - width + 1];
-            pixels[at] = add_pixels(pixels[at], predict(mode, left, top, top_left, top_right));
-        }
+        let (before, rest) = pixels.split_at_mut(y * width);
+        let top = &before[(y - 1) * width..];
+        unpredict_row(&mut rest[..width], top, y, bits, data, tiles_wide);
     }
 }
 
 #[inline]
 fn color_delta(multiplier: u8, value: u8) -> i32 {
     (i32::from(multiplier as i8) * i32::from(value as i8)) >> 5
+}
+
+/// Undoes the cross-color transform on row `y`. A tile's three
+/// multipliers are read once for its pixels on the row.
+fn uncross_row(row: &mut [u32], y: usize, bits: u32, data: &[u32], tiles_wide: usize) {
+    let tile_row = (y >> bits) * tiles_wide;
+    for (tile, span) in row.chunks_mut(1 << bits).enumerate() {
+        let element = data[tile_row + tile];
+        let green_to_red = element as u8;
+        let green_to_blue = (element >> 8) as u8;
+        let red_to_blue = (element >> 16) as u8;
+        for pixel in span {
+            let argb = *pixel;
+            let green = (argb >> 8) as u8;
+            let mut red = ((argb >> 16) & 0xff) as i32;
+            let mut blue = (argb & 0xff) as i32;
+            red += color_delta(green_to_red, green);
+            red &= 0xff;
+            blue += color_delta(green_to_blue, green);
+            blue += color_delta(red_to_blue, red as u8);
+            blue &= 0xff;
+            *pixel = (argb & 0xff00_ff00) | ((red as u32) << 16) | blue as u32;
+        }
+    }
 }
 
 fn inverse_cross_color(
@@ -703,23 +934,48 @@ fn inverse_cross_color(
     data: &[u32],
     tiles_wide: usize,
 ) {
-    for y in 0..height {
-        let tile_row = (y >> bits) * tiles_wide;
-        for x in 0..width {
-            let element = data[tile_row + (x >> bits)];
-            let green_to_red = element as u8;
-            let green_to_blue = (element >> 8) as u8;
-            let red_to_blue = (element >> 16) as u8;
-            let argb = pixels[y * width + x];
-            let green = (argb >> 8) as u8;
-            let mut red = ((argb >> 16) & 0xff) as i32;
-            let mut blue = (argb & 0xff) as i32;
-            red += color_delta(green_to_red, green);
-            red &= 0xff;
-            blue += color_delta(green_to_blue, green);
-            blue += color_delta(red_to_blue, red as u8);
-            blue &= 0xff;
-            pixels[y * width + x] = (argb & 0xff00_ff00) | ((red as u32) << 16) | blue as u32;
+    if width == 0 {
+        return;
+    }
+    for (y, row) in pixels.chunks_exact_mut(width).take(height).enumerate() {
+        uncross_row(row, y, bits, data, tiles_wide);
+    }
+}
+
+/// Adds green back to red and blue.
+fn add_green(pixels: &mut [u32]) {
+    for argb in pixels.iter_mut() {
+        let green = (*argb >> 8) & 0xff;
+        let red_blue = (*argb & 0x00ff_00ff).wrapping_add((green << 16) | green);
+        *argb = (*argb & 0xff00_ff00) | (red_blue & 0x00ff_00ff);
+    }
+}
+
+/// Undoes the transforms of an image without a palette a row at a
+/// time, every transform on a row while the row is at hand (one after
+/// another over the whole image, each pass read and wrote all of it).
+/// Prediction reads the row above as prediction left it, before the
+/// transforms after it: that row is kept apart.
+fn undo_by_rows(pixels: &mut [u32], width: usize, transforms: &[Transform]) {
+    if width == 0 {
+        return;
+    }
+    let mut above = vec![0u32; width];
+    for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
+        for transform in transforms.iter().rev() {
+            match transform {
+                Transform::Predictor { bits, data, width } => {
+                    let tiles_wide = div_round_up(*width, *bits);
+                    unpredict_row(row, &above, y, *bits, data, tiles_wide);
+                    above.copy_from_slice(row);
+                }
+                Transform::CrossColor { bits, data, width } => {
+                    let tiles_wide = div_round_up(*width, *bits);
+                    uncross_row(row, y, *bits, data, tiles_wide);
+                }
+                Transform::SubtractGreen => add_green(row),
+                Transform::ColorIndexing { .. } => {}
+            }
         }
     }
 }
@@ -824,6 +1080,13 @@ fn decode_packed(
     }
     let mut pixels = decode_image(reader, coded_width, height, true)?;
     let mut kept = None;
+    let indexed = transforms
+        .iter()
+        .any(|transform| matches!(transform, Transform::ColorIndexing { .. }));
+    if !indexed {
+        undo_by_rows(&mut pixels, width, &transforms);
+        return Ok((pixels, kept));
+    }
     for (order, transform) in transforms.iter().enumerate().rev() {
         match transform {
             Transform::Predictor { bits, data, width } => {
@@ -834,13 +1097,7 @@ fn decode_packed(
                 let tiles_wide = div_round_up(*width, *bits);
                 inverse_cross_color(&mut pixels, *width, height, *bits, data, tiles_wide);
             }
-            Transform::SubtractGreen => {
-                for argb in pixels.iter_mut() {
-                    let green = (*argb >> 8) & 0xff;
-                    let red_blue = (*argb & 0x00ff_00ff).wrapping_add((green << 16) | green);
-                    *argb = (*argb & 0xff00_ff00) | (red_blue & 0x00ff_00ff);
-                }
-            }
+            Transform::SubtractGreen => add_green(&mut pixels),
             Transform::ColorIndexing {
                 table,
                 width_bits,

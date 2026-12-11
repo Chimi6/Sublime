@@ -95,7 +95,7 @@ impl Codes {
 /// `ceil(2^32 / (8 q))` per quantizer: with coefficients under 2^15 in
 /// magnitude the product's error stays under one part in 2^17, below
 /// 1/2040, so the shifted product is the exact rounded quotient.
-fn reciprocals(quant: &[u16; 64]) -> [u32; 64] {
+pub(crate) fn reciprocals(quant: &[u16; 64]) -> [u32; 64] {
     let mut table = [0u32; 64];
     for (slot, q) in table.iter_mut().zip(quant) {
         let divisor = u64::from(*q) << 3;
@@ -431,9 +431,7 @@ impl<'a> JpegRows<'a> {
                     target[2] = flatten(cell[2], cell[3]);
                 }
             }
-            for (y, pixel) in luma[..width].iter_mut().zip(rgb.chunks_exact(3)) {
-                *y = luma_of(pixel[0], pixel[1], pixel[2]);
-            }
+            luma_row(rgb, &mut luma[..width]);
             // Pad the right edge by replication, as libjpeg does.
             let last = luma[width - 1];
             for value in &mut luma[width..] {
@@ -532,23 +530,7 @@ impl<'a> JpegRows<'a> {
         let (blue_plane, red_plane) = self.band[1..].split_at_mut(1);
         let blue = &mut blue_plane[0][row * half..(row + 1) * half];
         let red = &mut red_plane[0][row * half..(row + 1) * half];
-        for (((blue, red), a), b) in blue
-            .iter_mut()
-            .zip(red.iter_mut())
-            .zip(upper.chunks_exact(6))
-            .zip(lower.chunks_exact(6))
-        {
-            // Each chroma sample from the sum of a 2x2 block's RGB: the
-            // conversion is linear, so this is the average of the four
-            // pixels' chroma, rounded once (and held to a byte).
-            let red_sum = i32::from(a[0]) + i32::from(a[3]) + i32::from(b[0]) + i32::from(b[3]);
-            let green = i32::from(a[1]) + i32::from(a[4]) + i32::from(b[1]) + i32::from(b[4]);
-            let blue_sum = i32::from(a[2]) + i32::from(a[5]) + i32::from(b[2]) + i32::from(b[5]);
-            let cb = (-11_059 * red_sum - 21_709 * green + 32_768 * blue_sum + (1 << 17)) >> 18;
-            let cr = (32_768 * red_sum - 27_439 * green - 5_329 * blue_sum + (1 << 17)) >> 18;
-            *blue = (cb + 128).clamp(0, 255) as u8;
-            *red = (cr + 128).clamp(0, 255) as u8;
-        }
+        chroma_pair(upper, lower, blue, red);
     }
 
     /// Encodes the band in hand: written at once, or with restart
@@ -629,9 +611,9 @@ impl<'a> JpegRows<'a> {
             bits.pad();
             band.out = bits.out;
         };
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |count| count.get())
-            .min(taken.len());
+        // A band is coded alone, so the bytes do not depend on how many
+        // threads there are (one in WebAssembly without the host's).
+        let threads = crate::threads::count!().min(taken.len());
         if threads <= 1 {
             taken.iter_mut().for_each(encode);
         } else {
@@ -698,15 +680,9 @@ fn encode_band(
         for by in 0..luma_blocks {
             for bx in 0..luma_blocks {
                 let x0 = mcu_x * mcu + bx * 8;
-                let y0 = by * 8;
-                for row in 0..8 {
-                    let start = (y0 + row) * encoder.padded_width + x0;
-                    let source = &band[0][start..start + 8];
-                    for (sample, byte) in samples[row * 8..row * 8 + 8].iter_mut().zip(source) {
-                        *sample = i32::from(*byte) - 128;
-                    }
-                }
-                fdct(&samples, &mut coefficients);
+                let start = by * 8 * encoder.padded_width + x0;
+                let stride = encoder.padded_width;
+                transform(&band[0], start, stride, &mut samples, &mut coefficients);
                 let codes = (&encoder.codes[0], &encoder.codes[1]);
                 encode_block(
                     bits,
@@ -720,46 +696,117 @@ fn encode_band(
         }
         if !encoder.is_gray() {
             let x0 = mcu_x * mcu;
-            let mut chroma = [[0i32; 64]; 2];
-            if encoder.halved {
-                let half = encoder.padded_width / 2;
-                for (component, samples) in chroma.iter_mut().enumerate() {
-                    let plane = &band[component + 1];
-                    for row in 0..8 {
-                        let start = row * half + x0 / 2;
-                        for (sample, byte) in samples[row * 8..row * 8 + 8]
-                            .iter_mut()
-                            .zip(&plane[start..start + 8])
-                        {
-                            *sample = i32::from(*byte) - 128;
-                        }
-                    }
-                }
+            let (start, stride) = if encoder.halved {
+                (x0 / 2, encoder.padded_width / 2)
             } else {
-                for (component, samples) in chroma.iter_mut().enumerate() {
-                    let plane = &band[component + 1];
-                    for row in 0..8 {
-                        let start = row * encoder.padded_width + x0;
-                        let source = &plane[start..start + 8];
-                        for (sample, byte) in samples[row * 8..row * 8 + 8].iter_mut().zip(source) {
-                            *sample = i32::from(*byte) - 128;
-                        }
-                    }
-                }
-            }
-            for (index, samples) in chroma.iter().enumerate() {
-                fdct(samples, &mut coefficients);
+                (x0, encoder.padded_width)
+            };
+            for component in 0..2 {
+                let plane = &band[component + 1];
+                transform(plane, start, stride, &mut samples, &mut coefficients);
                 let codes = (&encoder.codes[2], &encoder.codes[3]);
                 encode_block(
                     bits,
                     &coefficients,
                     &encoder.chroma_quant,
                     &encoder.chroma_reciprocal,
-                    &mut predictions[index + 1],
+                    &mut predictions[component + 1],
                     codes,
                 );
             }
         }
+    }
+}
+
+/// The block of `plane` whose first sample is at `start`, its rows
+/// `stride` apart: centred on zero into `samples` and transformed into
+/// `coefficients`.
+#[inline(always)]
+pub(crate) fn transform(
+    plane: &[u8],
+    start: usize,
+    stride: usize,
+    samples: &mut [i32; 64],
+    coefficients: &mut [i32; 64],
+) {
+    if crate::simd::fdct_samples(plane, start, stride, coefficients) {
+        return;
+    }
+    transform_scalar(plane, start, stride, samples, coefficients);
+}
+
+/// `transform` a sample at a time: the reference, and all of it where
+/// there is no vector kernel.
+#[inline(always)]
+pub(crate) fn transform_scalar(
+    plane: &[u8],
+    start: usize,
+    stride: usize,
+    samples: &mut [i32; 64],
+    coefficients: &mut [i32; 64],
+) {
+    for row in 0..8 {
+        let begin = start + row * stride;
+        let source = &plane[begin..begin + 8];
+        for (sample, byte) in samples[row * 8..row * 8 + 8].iter_mut().zip(source) {
+            *sample = i32::from(*byte) - 128;
+        }
+    }
+    fdct(samples, coefficients);
+}
+
+/// The luma of a row of RGB pixels, one for each place in `luma`.
+#[inline(always)]
+pub(crate) fn luma_row(rgb: &[u8], luma: &mut [u8]) {
+    let done = crate::simd::luma_row(rgb, luma);
+    luma_row_from(rgb, luma, done);
+}
+
+/// `luma_row` from pixel `done` on, a pixel at a time: from the first,
+/// the reference for the vector kernel, and all of it where there is
+/// none.
+#[inline(always)]
+pub(crate) fn luma_row_from(rgb: &[u8], luma: &mut [u8], done: usize) {
+    for (y, pixel) in luma[done..].iter_mut().zip(rgb[done * 3..].chunks_exact(3)) {
+        *y = luma_of(pixel[0], pixel[1], pixel[2]);
+    }
+}
+
+/// A row of Cb and one of Cr, halved each way, from two rows of RGB
+/// pixels.
+#[inline(always)]
+pub(crate) fn chroma_pair(upper: &[u8], lower: &[u8], blue: &mut [u8], red: &mut [u8]) {
+    let done = crate::simd::chroma_pair(upper, lower, blue, red);
+    chroma_pair_from(upper, lower, blue, red, done);
+}
+
+/// `chroma_pair` from sample `done` on, a sample at a time: from the
+/// first, the reference for the vector kernel, and all of it where
+/// there is none.
+#[inline(always)]
+pub(crate) fn chroma_pair_from(
+    upper: &[u8],
+    lower: &[u8],
+    blue: &mut [u8],
+    red: &mut [u8],
+    done: usize,
+) {
+    for (((blue, red), a), b) in blue[done..]
+        .iter_mut()
+        .zip(red[done..].iter_mut())
+        .zip(upper[done * 6..].chunks_exact(6))
+        .zip(lower[done * 6..].chunks_exact(6))
+    {
+        // Each chroma sample from the sum of a 2x2 block's RGB: the
+        // conversion is linear, so this is the average of the four
+        // pixels' chroma, rounded once (and held to a byte).
+        let red_sum = i32::from(a[0]) + i32::from(a[3]) + i32::from(b[0]) + i32::from(b[3]);
+        let green = i32::from(a[1]) + i32::from(a[4]) + i32::from(b[1]) + i32::from(b[4]);
+        let blue_sum = i32::from(a[2]) + i32::from(a[5]) + i32::from(b[2]) + i32::from(b[5]);
+        let cb = (-11_059 * red_sum - 21_709 * green + 32_768 * blue_sum + (1 << 17)) >> 18;
+        let cr = (32_768 * red_sum - 27_439 * green - 5_329 * blue_sum + (1 << 17)) >> 18;
+        *blue = (cb + 128).clamp(0, 255) as u8;
+        *red = (cr + 128).clamp(0, 255) as u8;
     }
 }
 
@@ -891,13 +938,15 @@ fn encode_block(
     // FDCT output is scaled by eight, and the division is a multiply by
     // the reciprocal. The coding loop below gathers in zigzag order.
     let mut quantized = [0i32; 64];
-    for k in 0..64 {
-        let half = u32::from(quant[k]) << 2;
-        let value = coefficients[k];
-        let magnitude = (u64::from(value.unsigned_abs() + half) * u64::from(reciprocal[k])) >> 32;
-        let signed = magnitude as i32;
-        quantized[k] = if value < 0 { -signed } else { signed };
-    }
+    let mut zigzag = [0i32; 64];
+    // Where a kernel quantizes, the coefficients stay in natural order
+    // and it returns the mask; the coding loop then looks each one up.
+    let kernel = crate::simd::quantize(coefficients, quant, reciprocal, &mut quantized);
+    let natural = kernel.is_some();
+    let mut nonzero = match kernel {
+        Some(mask) => mask & !1,
+        None => quantize_scalar(coefficients, quant, reciprocal, &mut quantized, &mut zigzag),
+    };
     let diff = quantized[0] - *prediction;
     *prediction = quantized[0];
     let (size, value_bits) = magnitude(diff);
@@ -907,17 +956,6 @@ fn encode_block(
         (u32::from(code) << size) | value_bits,
         u32::from(length) + size,
     );
-    // The AC coefficients in zigzag order, and a mask with bit k set when
-    // coefficient k is nonzero: the coding loop jumps from one nonzero
-    // coefficient to the next by counting zeros in the mask (libjpeg-
-    // turbo's approach) instead of testing all 63.
-    let mut zigzag = [0i32; 64];
-    let mut nonzero: u64 = 0;
-    for (k, position) in ZIGZAG_TO_NATURAL.iter().enumerate().skip(1) {
-        let value = quantized[*position];
-        zigzag[k] = value;
-        nonzero |= u64::from(value != 0) << k;
-    }
     let mut last = 0u32;
     while nonzero != 0 {
         let k = nonzero.trailing_zeros();
@@ -929,7 +967,12 @@ fn encode_block(
             bits.put(u32::from(code), u32::from(length));
             run -= 16;
         }
-        let (size, value_bits) = magnitude(zigzag[k as usize]);
+        let coefficient = if natural {
+            quantized[ZIGZAG_TO_NATURAL[k as usize]]
+        } else {
+            zigzag[k as usize]
+        };
+        let (size, value_bits) = magnitude(coefficient);
         let (length, code) = ac_codes.table[((run << 4) | size) as usize];
         bits.put(
             (u32::from(code) << size) | value_bits,
@@ -942,18 +985,50 @@ fn encode_block(
     }
 }
 
+/// Quantizes a block in natural order and gathers it in zigzag order;
+/// returns the mask with bit `k` set when AC coefficient `k` of the
+/// zigzag order is not zero. The reference for the vector kernel, and
+/// all of it where there is none.
+#[inline(always)]
+pub(crate) fn quantize_scalar(
+    coefficients: &[i32; 64],
+    quant: &[u16; 64],
+    reciprocal: &[u32; 64],
+    quantized: &mut [i32; 64],
+    zigzag: &mut [i32; 64],
+) -> u64 {
+    // Quantize in natural order (a loop the compiler vectorizes); the
+    // FDCT output is scaled by eight, and the division is a multiply by
+    // the reciprocal. The coding loop gathers in zigzag order.
+    for k in 0..64 {
+        let half = u32::from(quant[k]) << 2;
+        let value = coefficients[k];
+        let magnitude = (u64::from(value.unsigned_abs() + half) * u64::from(reciprocal[k])) >> 32;
+        let signed = magnitude as i32;
+        quantized[k] = if value < 0 { -signed } else { signed };
+    }
+    // The AC coefficients in zigzag order, and a mask with bit k set when
+    // coefficient k is nonzero: the coding loop jumps from one nonzero
+    // coefficient to the next by counting zeros in the mask (libjpeg-
+    // turbo's approach) instead of testing all 63.
+    let mut nonzero: u64 = 0;
+    for (k, position) in ZIGZAG_TO_NATURAL.iter().enumerate().skip(1) {
+        let value = quantized[*position];
+        zigzag[k] = value;
+        nonzero |= u64::from(value != 0) << k;
+    }
+    nonzero
+}
+
 /// A coefficient's size category and the bits that encode it.
 #[inline]
 fn magnitude(value: i32) -> (u32, u32) {
-    if value == 0 {
-        return (0, 0);
-    }
+    // No branch on the sign, which is a coin toss per coefficient: a
+    // negative value is coded as one less, in its low `size` bits, and a
+    // positive one is already those bits.
     let size = 32 - value.unsigned_abs().leading_zeros();
-    let bits = if value < 0 {
-        (value - 1) as u32 & ((1 << size) - 1)
-    } else {
-        value as u32
-    };
+    let mask = ((1u64 << size) - 1) as u32;
+    let bits = value.wrapping_add(value >> 31) as u32 & mask;
     (size, bits)
 }
 

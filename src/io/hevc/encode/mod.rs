@@ -494,12 +494,12 @@ fn encode_with(settings: &Settings, planes: [Vec<u16>; 3], keep: bool) -> Encode
         changed: (std::sync::Mutex::new(0), std::sync::Condvar::new()),
     };
     // The calling thread is one of the workers; WebAssembly has no others.
-    let threads = if cfg!(target_family = "wasm") {
+    let threads = if crate::threads::NONE {
         1
     } else {
-        std::thread::available_parallelism()
-            .map_or(1, |count| count.get())
-            .min(high)
+        // A row a thread at most; in the threaded WebAssembly module,
+        // as many as the host said it runs.
+        crate::threads::count!().min(high)
     };
     std::thread::scope(|scope| {
         for _ in 1..threads {

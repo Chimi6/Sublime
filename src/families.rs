@@ -20,7 +20,7 @@ pub struct Family {
 }
 
 /// Every family of the full product, in the order `Cargo.toml` lists them.
-pub static FAMILIES: [Family; 8] = [
+pub static FAMILIES: [Family; 9] = [
     Family {
         name: "data",
         formats: &[
@@ -86,6 +86,11 @@ pub static FAMILIES: [Family; 8] = [
         name: "heic",
         formats: &[&formats::HEIC],
         present: cfg!(any(feature = "heic", not(feature = "trimmed"))),
+    },
+    Family {
+        name: "audio",
+        formats: &[&formats::WAV, &formats::AIFF, &formats::FLAC],
+        present: cfg!(any(feature = "audio", not(feature = "trimmed"))),
     },
     Family {
         name: "game",

@@ -1,5 +1,7 @@
 //! Our own format readers and writers. Zero dependencies.
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub mod aiff;
 pub mod base64;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod bmp;
@@ -21,6 +23,8 @@ pub mod docx;
     not(feature = "trimmed")
 ))]
 pub mod epub;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub mod flac;
 #[cfg(any(feature = "pdf", not(feature = "trimmed")))]
 pub mod font;
 #[cfg(any(feature = "heic", not(feature = "trimmed")))]
@@ -35,6 +39,8 @@ pub mod hevc;
 pub mod html;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod ico;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub mod id3;
 #[cfg(any(
     feature = "spreadsheets",
     feature = "documents",
@@ -115,6 +121,8 @@ pub mod tga;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod tiff;
 pub mod toml;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub mod wav;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod webp;
 #[cfg(any(

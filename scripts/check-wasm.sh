@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Builds the two WebAssembly modules, runs the smoke and hostile-input tests
-# on each under node, checks that they convert to the same bytes, and fails
-# when either is larger than its byte count: the small module (`sublime.wasm`,
-# optimised for size, runs on any engine) against wasm/size-budget, the fast
-# one (`sublime-fast.wasm`, optimised for speed with 128-bit SIMD) against
-# wasm/size-budget-fast.
+# Builds the three WebAssembly modules, runs the smoke and hostile-input
+# tests on each under node, checks that they convert to the same bytes and
+# that the vector kernels of the fast and the threaded one write what their
+# scalar loops write, and fails when any is larger than its byte count: the
+# small module (`sublime.wasm`, optimised for size, runs on any engine)
+# against wasm/size-budget, the fast one (`sublime-fast.wasm`, optimised for
+# speed with 128-bit SIMD) against wasm/size-budget-fast, and the threaded
+# one (`sublime-threads.wasm`, the fast one's code with threads) against
+# wasm/size-budget-threads. Needs the targets wasm32-unknown-unknown and
+# wasm32-wasip1-threads (`rustup target add`).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # The library is a path dependency outside the wasm crate, so its files reach
@@ -24,13 +28,35 @@ CARGO_ENCODED_RUSTFLAGS="$flags" \
 # SIMD, which a profile cannot ask for, so the flag is given here.
 CARGO_ENCODED_RUSTFLAGS="${flags}${separator}-Ctarget-feature=+simd128" \
   cargo build --profile fast --quiet --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml
+# The fast module's vector kernels beside their scalar references
+# (wasm/examples/simd_check.rs), built the same way.
+CARGO_ENCODED_RUSTFLAGS="${flags}${separator}-Ctarget-feature=+simd128" \
+  cargo build --profile fast --quiet --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml --example simd_check
+# The threaded module: the fast module's profile and SIMD for the target
+# whose standard library has threads, with the crate's `threads` feature
+# (the library's writers start threads; the crate brings an allocator that
+# threads do not queue for). Its memory is shared and imported, and a shared
+# memory states how far it may grow: 4 GiB, as far as the other two can.
+CARGO_ENCODED_RUSTFLAGS="${flags}${separator}-Ctarget-feature=+simd128${separator}-Clink-arg=--max-memory=4294967296" \
+  cargo build --profile fast --quiet --features threads --target wasm32-wasip1-threads --manifest-path wasm/Cargo.toml
 module="wasm/target/wasm32-unknown-unknown/release/sublime_wasm.wasm"
 fast_module="wasm/target/wasm32-unknown-unknown/fast/sublime_wasm.wasm"
+threads_module="wasm/target/wasm32-wasip1-threads/fast/sublime_wasm.wasm"
 node wasm/smoke.mjs
 node wasm/hostile.mjs
 node wasm/smoke.mjs "$fast_module"
 node wasm/hostile.mjs "$fast_module"
-node wasm/agree.mjs "$module" "$fast_module"
+# The threaded module runs on workers behind an asynchronous loader, so it
+# has a test of its own for what smoke.mjs and hostile.mjs cover, and for
+# its pool, its crashes and its fallback to the other two.
+node wasm/threads.mjs "$threads_module" "$fast_module" "$module"
+# The crash of a thread that had not seen the memory grow: 200 first
+# conversions on new instances, several at once (about 25 s on four cores).
+node wasm/threads-stress.mjs "$threads_module"
+# agree.mjs also holds the kernels the threaded module shares with the fast
+# one to the small module's scalar loops, at every width a kernel steps over.
+node wasm/agree.mjs "$module" "$fast_module" "$threads_module"
+node wasm/simd-check.mjs wasm/target/wasm32-unknown-unknown/fast/examples/simd_check.wasm
 failed=0
 fits() {
   local name=$1 path=$2 budget_file=$3
@@ -45,6 +71,7 @@ fits() {
 }
 fits "wasm module" "$module" wasm/size-budget
 fits "fast wasm module" "$fast_module" wasm/size-budget-fast
+fits "threaded wasm module" "$threads_module" wasm/size-budget-threads
 # The browser bundles: the module with some format families only.
 scripts/check-bundles.sh || failed=1
 exit "$failed"

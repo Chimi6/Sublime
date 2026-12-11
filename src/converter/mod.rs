@@ -131,6 +131,12 @@ pub trait RewindableRead: Read + Send {
     fn length(&self) -> Option<u64> {
         None
     }
+    /// The whole source, when it is held in memory (the WebAssembly
+    /// module's input): a reader that wants the file whole borrows it
+    /// where reading it to the end would copy it.
+    fn in_memory(&self) -> Option<&[u8]> {
+        None
+    }
 }
 
 impl RewindableRead for File {
@@ -163,6 +169,10 @@ impl<T: AsRef<[u8]> + Send> RewindableRead for Cursor<T> {
 
     fn length(&self) -> Option<u64> {
         Some(self.get_ref().as_ref().len() as u64)
+    }
+
+    fn in_memory(&self) -> Option<&[u8]> {
+        Some(self.get_ref().as_ref())
     }
 }
 
@@ -232,6 +242,13 @@ impl RewindableRead for Rewound<'_> {
         match self {
             Rewound::Borrowed(reader) => reader.length(),
             Rewound::Buffered(cursor) => cursor.length(),
+        }
+    }
+
+    fn in_memory(&self) -> Option<&[u8]> {
+        match self {
+            Rewound::Borrowed(reader) => reader.in_memory(),
+            Rewound::Buffered(cursor) => cursor.in_memory(),
         }
     }
 }

@@ -41,13 +41,19 @@ The API (`sublime.js`):
   with anything the converters warned of in this file (an image not
   found, raw HTML dropped); a value out of range fails the conversion.
   `status` is `converted`, `converted-with-loss`, `failed` (the message
-  is the error), `no-path`, or `unknown-format`. With
-  `converted-with-loss` the message says what the path may lose, for any
-  file, and then, after `In this file:`, what this one did lose;
-  `losses` is that second part as an array, empty when nothing was
+  is the error), `no-path`, or `unknown-format`. It is
+  `converted-with-loss` when this file lost something (`losses` is not
+  empty) or the path loses something of every file (into JPEG, HEIC, a
+  document into Markdown); a path that only may lose something and lost
+  nothing of this file, an 8-bit PPM into PNG, is `converted`, as the
+  command line exits 0. Either way the message says what the path may
+  lose, for any file, and then, after `In this file:`, what this one did
+  lose; `losses` is that second part as an array, empty when nothing was
   reported lost. `uncovered` is `null`, or for a PDF written without a
   font for some of its text, what was missing (see Fonts below).
-  `bytes` is a `Uint8Array` you own. `parts` is how
+  `bytes` is a `Uint8Array` you own (see Copies below for
+  `copy: false`). The input is a `Uint8Array`, any other typed array or
+  `DataView`, or an `ArrayBuffer`. `parts` is how
   many files the result holds: a workbook's sheets (or a document's
   tables) into a one-table format such as CSV give one file per part,
   returned together as a ZIP (`parts` above 1), named as the command line
@@ -59,6 +65,10 @@ The API (`sublime.js`):
   The readers refuse nesting past 256 levels and sizes past 2 GiB, so a
   trap should not happen; `wasm/hostile.mjs` runs the hostile-input
   corpus through the module to keep it so.
+- `sublime.encodeRGBA(width, height, pixels, to, options)` and
+  `sublime.encodeRGB(...)`: pixels you already hold (a canvas's
+  `ImageData`) written as an image, with no file to parse; the result is
+  `convert`'s (see Pixels from a canvas below).
 - `sublime.formats()`: `[{ id, name, extensions, category, read_options,
   write_options }]`. The two arrays hold the options that mean something
   when the format is read or written, as data to build controls from
@@ -100,10 +110,104 @@ and the resize options every image writer takes: `width`, `height`,
 `sizes` (see `DOCS/RESIZING.md`).
 For a conversion, offer the source format's `read_options` and the
 target's `write_options`; one that the path chosen does not use comes
-back in `warnings`. Two of the command line's flags are not here because
+back in `warnings`.
+
+`effort` trades time for size and never changes the content. For PNG
+(and the PNG images inside an ICO, and image pages in a PDF) `fast` is a
+different compressor from `balanced`, made for results shown or used at
+once: on a 4000 by 3000 photograph it writes the PNG in about a third of
+the time for 2% more bytes; on a screenshot and a graphic it is 3 and 9%
+larger than `balanced` in half to two thirds of the time
+(`DOCS/benchmarks/wasm.md` has the table, beside zlib's levels 1 and 6).
+The pixels are the same.
+`max` takes several times `balanced`'s time for a few percent fewer
+bytes. For lossless WebP and HEIC `fast` and `max` are steps of their own
+too; for TIFF and the ZIP-based documents `fast` writes what `balanced`
+does. Two of the command line's flags are not here because
 they mean nothing in the module: `--jobs` (the module has one thread)
 and `--font` (it names a file; the module takes fonts through `addFont`,
 and `font` as an option fails with a message saying so).
+
+## Pixels from a canvas
+
+A page that already holds pixels (a canvas it drew on, a video frame, a
+page a PDF library rendered) does not need to wrap them in a file first:
+
+```js
+const img = ctx.getImageData(0, 0, w, h);
+const out = sublime.encodeRGBA(img.width, img.height, img.data, "png", { effort: "fast" });
+// out.status, out.bytes, out.message, out.warnings: as convert returns them
+```
+
+- **The pixel format** is `ImageData`'s: RGBA, four bytes a pixel, eight
+  bits a channel, alpha not premultiplied, rows from the top down with no
+  padding between them, so `pixels` holds exactly `width * height * 4`
+  bytes (`encodeRGB`: RGB, three bytes a pixel, `width * height * 3`).
+  Any other length is `status: "failed"` with a message, not a guess.
+- **What `pixels` may be.** A `Uint8ClampedArray` (what `ImageData.data`
+  is), a `Uint8Array`, any other typed array or `DataView` over the same
+  bytes, or an `ArrayBuffer`. A view is read from its own offset and
+  length. Anything else throws a `TypeError`.
+- **`to`** is any image format Sublime writes: `png`, `jpeg`, `webp`
+  (lossless), `heic`, `tiff`, `bmp`, `qoi`, `tga`, `ico`, `pdf`, `pam`,
+  `ppm`, `pgm`, `pbm`. `options` are the target's `write_options`
+  (`quality` for JPEG and HEIC, `effort` for PNG, WebP, HEIC and others,
+  and the resize options `width`, `height`, `fit`, `scale`, and for ICO
+  `sizes`, which resize the pixels on their way to the writer as they do
+  a file's: `encodeRGBA(w, h, img.data, "jpeg", { width: 320 })` is a
+  thumbnail, and the resize is reported in `losses`);
+  one the writer ignores comes back in `warnings`.
+- **Opaque pixels lose their alpha channel, not their content.** When
+  every alpha is 255 (a canvas with nothing transparent on it), the image
+  is written as RGB: the same picture in three quarters of the samples,
+  which is most of why a PNG from `encodeRGBA` takes half to two thirds
+  of the time of the same pixels sent as an RGBA file. With any
+  transparency the alpha is kept where the format has it (PNG, WebP,
+  TIFF, ...) and flattened onto white where it does not (JPEG, PPM).
+- **The status** is `convert`'s: `converted` for a lossless format,
+  `converted-with-loss` for JPEG and HEIC, with the same message a file
+  converted into them carries.
+
+### Copies
+
+How many times the bytes are copied, for a 48 MB image (4000 by 3000
+RGBA), with what each costs in node on one core:
+
+- **In, once.** `convert` and `encodeRGBA` write the bytes you pass into
+  the module's memory in one `set` (about 3 ms for 48 MB), from whatever
+  view or buffer you gave; nothing is copied in JavaScript first, and the
+  array you passed is not kept. That copy cannot be avoided for
+  `ImageData`, which the browser allocates itself.
+- **Inside, none of the image.** `encodeRGBA` hands each row to the
+  image writer from where your bytes lie. `convert` reads its input in
+  place too: the module gives the readers a file in memory, so a reader
+  that wants the whole file (WebP, HEIC, the two-pass readers) borrows it
+  where, through 1.1.4, it first took a copy of its own.
+- **Out, once, or not at all.** The module keeps its result in its own
+  memory until the next call. `result.bytes` is by default a copy you
+  own (48 MB: about 6 ms; a 3 MB JPEG: nothing measurable), which is the
+  one to post to another thread: transfer `result.bytes.buffer`. With
+  `{ copy: false }` among the options, `result.bytes` is instead a view
+  of the module's memory:
+
+  ```js
+  const out = sublime.encodeRGBA(w, h, img.data, "png", { copy: false });
+  const blob = new Blob([out.bytes]); // use it before the next call
+  ```
+
+  The view is valid until the next call on this instance (any call:
+  the next conversion frees what it shows, and one that grows the
+  module's memory detaches it). Use it at once: make a `Blob` of it,
+  write it, upload it. Do not `postMessage` it: a WebAssembly memory
+  cannot be transferred, and cloning a view of it clones the module's
+  whole memory; for another thread the default copy is the one to send.
+
+A page that used to build a PAM file around `ImageData` to hand to
+`convert` was paying for that itself: allocating and filling 48 MB takes
+14 to 17 ms in JavaScript, and flattening to RGB in a JavaScript loop
+(for JPEG) about 30 ms. Inside the module the PAM header and its row
+copies cost under 5 ms; the rest of the difference to `encodeRGBA` is
+the alpha channel.
 
 ## Fonts
 
@@ -234,7 +338,12 @@ gzipped): it takes half to two thirds of the time on images (a quarter
 for lossless WebP, about half for HEIC encoding) and as little as a third
 on large workbooks and documents, and writes the same bytes. In Firefox
 it is level with the browser's own canvas encoders on PNG to JPEG and
-JPEG to PNG. It needs Chrome or Edge 91, Firefox 89, Safari 16.4, or
+JPEG to PNG at the default effort and 14% ahead from WebP to JPEG; with
+`effort: "fast"` it writes a PNG from a JPEG in under half of canvas's
+time and from a WebP in three quarters, and from a canvas's pixels
+(`encodeRGBA`) the two are level, the module's PNG 14% smaller. Canvas's
+JPEG encoder is 2.5 times faster than the module's from pixels
+(`DOCS/benchmarks/wasm.md`). It needs Chrome or Edge 91, Firefox 89, Safari 16.4, or
 node 16.4; an older engine refuses to compile it, so fall back:
 
 ```js
@@ -319,6 +428,295 @@ each family, the hostile inputs it reads, the small and fast builds
 agreeing), and holds each to `wasm/size-budget-<bundle>` and
 `wasm/size-budget-<bundle>-fast`; `scripts/check-wasm.sh` runs it.
 
+## The threaded module
+
+A third build, `sublime-threads.wasm` (4.8 MB, 1.9 MB gzipped): the fast
+module's code with the threads the command line has. The image readers
+and writers split their work across cores (PNG's deflate, JPEG's bands,
+lossless WebP's parts, HEIC's tiles and rows both ways) and write the
+same bytes as the other two modules, whatever the number of threads. On
+a 4000 by 3000 photograph in Firefox, with 8 threads, against the
+browser's own canvas encoders and the fast module:
+
+| | canvas | `sublime-fast.wasm` | `sublime-threads.wasm` |
+|---|---|---|---|
+| PNG to JPEG, quality 85 | 221 ms | 198 ms | 102 ms |
+| JPEG to PNG | 451 ms | 558 ms | 194 ms |
+| JPEG to WebP | 888 ms (lossy) | 244 ms (lossless) | 134 ms (lossless) |
+| Pixels on a canvas to PNG | 425 ms | 963 ms | 274 ms |
+| Pixels on a canvas to JPEG | 49 ms | 148 ms | 102 ms |
+| HEIC to JPEG | cannot | 455 ms | 97 ms |
+| HEIC to PNG | cannot | 880 ms | 162 ms |
+| PNG to HEIC | cannot | 21.3 s | 4.1 s |
+
+It is 1.6 to 2.3 times as fast as canvas where both can do the work, with
+one exception: pixels already on a canvas reach JPEG faster through the
+canvas (49 ms; reading them back with `getImageData` alone takes about
+as long, before Sublime has started), so leave that one to the browser.
+Chrome 158 gives the same picture. With 4 threads the lead over canvas
+narrows to 1.5 times on the first two rows and canvas pixels to PNG is
+level. Documents and data gain nothing: their converters run on one
+thread everywhere. Every release's zip carries the module and its two
+JavaScript files; `DOCS/benchmarks/wasm.md` has the measurements.
+
+It has its own loader, two files beside the module, because threads make
+every call asynchronous:
+
+```js
+import { SublimeThreads } from "./sublime-threads.js";
+const sublime = await SublimeThreads.load(new URL("./sublime-threads.wasm", import.meta.url));
+const bytes = new Uint8Array(await file.arrayBuffer());
+const result = await sublime.convert(bytes, "png", "jpeg", { quality: 85 });
+if (result.status === "converted" || result.status === "converted-with-loss") {
+  download(result.bytes, "photo.jpg");
+}
+```
+
+Ship `sublime-threads.wasm`, `sublime-threads.js`,
+`sublime-threads-worker.js`, and, for the fallback below,
+`sublime-fast.wasm` and `sublime.wasm`, all in one folder of the page's
+own origin. The loader finds its worker script beside itself
+(`import.meta.url`); a page that bundles `sublime-threads.js` into
+another file passes the script's address as `options.worker`.
+
+**What the page must send.** Threads share one memory, and a browser
+gives a page shared memory (`SharedArrayBuffer`) only when it is
+cross-origin isolated. The document and `sublime-threads-worker.js`
+must both be served with:
+
+```
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+(`credentialless` in place of `require-corp` also isolates, in Chrome and
+Firefox.) Under `require-corp` every resource the page embeds from
+another origin must allow it (`Cross-Origin-Resource-Policy` or CORS), so
+a page that loads nothing cross-origin needs the two headers and nothing
+else; one with third-party scripts, images or frames must check each.
+The worker script needs the embedder header because a browser refuses to
+start a worker whose policy is weaker than its page's (Firefox and
+Chrome both do; the loader's error then names the script and the
+header); sending both headers for the whole folder is the simple way. A
+host that cannot set headers (GitHub Pages) cannot use threads. If the
+page has a Content-Security-Policy, `worker-src` must allow the folder
+(`'self'`) and `script-src` WebAssembly (`'wasm-unsafe-eval'`), as for
+the other modules. `self.crossOriginIsolated` says whether it worked.
+It was tested in Firefox 162, Chrome 158 and node 26. By their
+release notes it needs Chrome or Edge 92, Firefox 89, Safari 16.4
+(shared memory and 128-bit SIMD together), or node 16.4; Safari has not
+been tried.
+
+**The fallback.** Where threads cannot run (`crossOriginIsolated` is
+false, or there is no `SharedArrayBuffer`), `load` does not fail: it
+loads `sublime-fast.wasm` from beside the URL it was given, or
+`sublime.wasm` if the engine refuses that one (no SIMD), and runs it in
+one worker behind the same asynchronous API. The threaded module is not
+downloaded in that case. So one code path serves every visitor:
+
+```js
+const sublime = await SublimeThreads.load("/sublime/sublime-threads.wasm");
+sublime.threaded; // true: threads. false: the fallback, one thread.
+sublime.module;   // "sublime-threads.wasm", "sublime-fast.wasm" or "sublime.wasm"
+sublime.threads;  // threads converting at once (1 in the fallback)
+sublime.workers;  // workers started
+```
+
+`options.fallback` names other sources (URLs, Responses or bytes, tried
+in order; it is needed when the module is given as bytes, which have no
+folder), and `fallback: false` makes `load` reject instead, with an
+error that names the two headers. `SublimeThreads.supported()` answers
+beforehand without loading anything.
+
+**Workers, and how many.** `threads` is how many threads convert at
+once: `navigator.hardwareConcurrency`, capped at 8 (4 where the engine
+does not say). `{ threads: n }` overrides it, from 1 to 32. Past 8 only
+HEIC encoding still gains (a 12-megapixel photograph at `effort: "fast"`
+in node: 4.5 s on 4 threads, 2.6 on 8, 1.9 on 16), and every thread is
+two workers held for the life of the page, which is why the cap is
+there. `load` starts `2 * threads + 3` workers, all of them before it
+resolves: one holds the conversion (a conversion waits for its threads,
+and a page's main thread may not wait), and `2 * threads + 2` are the
+pool, asleep until the module starts a thread. Twice the thread count,
+because a reader and a writer run at once and each may use every thread
+(HEIC to JPEG at 8 threads has 16 busy). So the default on a machine
+with 8 or more cores is 19 workers, on 4 cores 11; `{ pool: n }` sets
+the pool's size apart from `threads`. They are started up front because
+a thread that is busy converting cannot wait for the browser to start a
+worker. Nothing is started on demand in normal use; if a conversion ever
+finds the whole pool busy, the page starts one more worker for it (the
+thread waits some tens of milliseconds, once, and the worker stays), up
+to `2 * pool + 16`. Starting the default 19 takes about 40 to 90 ms. The
+fallback is one worker. `sublime.close()` ends them all.
+
+**The API** is `Sublime`'s (above), every method returning a promise:
+
+- `SublimeThreads.load(source, options)`: `source` is a URL, a
+  `Response`, or the bytes of `sublime-threads.wasm`. `options`:
+  `threads`, `pool`, `fallback` (above); `worker`, the URL of
+  `sublime-threads-worker.js` when it is not beside `sublime-threads.js`
+  (same origin); `maximumMemory`, the most bytes the shared memory may
+  grow to (4 GiB by default; a shared memory reserves its maximum as
+  address space when it is made, and where the engine refuses, a phone or
+  a 32-bit browser, the loader halves it until it is granted).
+- `await sublime.convert(bytes, from, to, options)`: the same result
+  object. Calls made together run one after another, in order. The input
+  (a `Uint8Array`, any other typed array or `DataView`, or an
+  `ArrayBuffer`) is written straight into the shared memory and the
+  result read straight out of it, one copy each way; `result.bytes` is an
+  ordinary `Uint8Array` you own.
+- `await sublime.encodeRGBA(width, height, pixels, to, options)` and
+  `encodeRGB`: pixels in hand written as an image, as on `Sublime` (see
+  Pixels from a canvas above): the same pixel format, the same holders
+  (`ImageData.data`'s `Uint8ClampedArray`, a `Uint8Array`, any typed
+  array, a `DataView`, an `ArrayBuffer`), the same options, resizing
+  included, and the same bytes out. The pixels go from the array you
+  pass into the shared memory in one copy, with no PAM built in between.
+  What does not hold a buffer rejects with a `TypeError`.
+- **`copy: false` has no effect here**: it is accepted, so the same
+  options object serves both loaders, and `result.bytes` is a copy all
+  the same. On `Sublime` it returns a view of the module's memory. This
+  module's memory is a `SharedArrayBuffer` that its workers write to,
+  and a view of one is of little use to a page: `Blob`, `fetch` bodies
+  and transfers refuse views of shared memory, and the bytes under it
+  change at the next call without this thread being told. The copy costs what it does there, about 6 ms for 48 MB. With
+  the fallback the result reaches the page from a worker by message, so
+  it is a copy too.
+- `await sublime.formats()`, `paths()`, `formatFor(fileName)`,
+  `addFont(bytes, { face })`, `fonts()`, `clearFonts()`,
+  `uncovered(text)`: as on `Sublime`. `addFont` rejects where `Sublime`'s
+  throws.
+- `await sublime.ready()`, `sublime.close()`,
+  `await sublime.peakThreads()` (the most pool workers busy at once so
+  far, to size a pool by), and `sublime.memoryBytes` (the shared memory's
+  size now; see Memory below).
+
+**Memory, and smaller machines.** One memory serves every thread, and
+three things about it differ from the other modules.
+
+- *The reservation.* A shared memory must state its maximum when it is
+  made, and the engine reserves that much address space at once (address
+  space, not RAM: nothing is committed until the module uses it). The
+  loader asks for 4 GiB, as far as the other modules can grow. Where the
+  engine refuses (a 32-bit browser, a phone, a tab already holding
+  several large memories) it halves the request, 2 GiB, 1 GiB, 512 MiB,
+  256 MiB, and `load` rejects only if 256 MiB is refused too.
+  `maximumMemory` (bytes) starts lower: the first request is that, and a
+  conversion can never take more.
+- *Growth.* The memory starts at under 2 MiB and grows as conversions
+  need it, by the module's own allocator (which also sees to it that a
+  thread knows of a growth another thread made before it uses the new
+  pages: V8 tells it late, and the bulk memory instructions would trap); it never shrinks, as no
+  WebAssembly memory does, so the tab keeps the high-water mark of its
+  largest conversion until `close()`, or a crash, drops the memory and
+  the workers together. During a call it holds the input, the output and
+  the working buffers; afterwards the last output stays until the next
+  call. Measured after one conversion of a 12-megapixel photograph on 8
+  threads (`sublime.memoryBytes`, node): PNG to JPEG 48 MiB, JPEG to PNG
+  88, 48 MB of RGBA pixels to PNG 120, HEIC to PNG 96, PNG to HEIC 82;
+  on 2 threads 39 to 105. Each running thread adds its 2 MiB stack and
+  its buffers, which is the difference. A conversion that reaches the
+  maximum fails, usually as a crash (`crashed: true`), and the memory is
+  then made again, empty.
+- *Workers.* `2 * threads + 3`, all started by `load` and kept:
+
+  | `threads` | 1 | 2 | 3 | 4 | 6 | 8 | 16 |
+  |---|---|---|---|---|---|---|---|
+  | workers | 5 | 7 | 9 | 11 | 15 | 19 | 35 |
+
+  Each is an instance of the module on the shared memory, so they share
+  the compiled code and the heap; what a worker costs beyond that is the
+  browser's own (its JavaScript context and thread), which was not
+  measured.
+
+On a phone or a machine with few cores, ask for less than the default.
+`hardwareConcurrency` counts a phone's efficiency cores, which add
+little, and a page that takes every core leaves none for its own
+interface. A starting point, not measured on phones:
+
+```js
+const cores = navigator.hardwareConcurrency || 4;
+const small = cores <= 4 || /Mobi|Android|iPhone|iPad/.test(navigator.userAgent);
+const sublime = await SublimeThreads.load(url, small
+  ? { threads: Math.max(2, Math.min(4, cores >> 1)), maximumMemory: 2 ** 30 }
+  : {});
+```
+
+That is 2 threads on 7 workers for a 4-core machine and 4 on 11 for an
+8-core phone, with a 1 GiB ceiling, eight times what the 12-megapixel
+conversions above use. Two threads take these conversions to between a
+third and two thirds of the fast module's time, and four to between a
+quarter and 60% (HEIC encoding to a half and to 28%). `threads: 1` is the fast module with
+the conversion off the main thread and 5 workers; without isolation the
+fallback does the same on one. To give the memory back between uses,
+`close()` and `load` again: the compiled module is the cost, the
+download is cached.
+
+**After a crash.** A trap on any thread cannot be recovered from in
+place: the other threads would wait for ever on the one that died. The
+loader ends every worker, drops the memory, and makes both again from the
+compiled module (about as long as the first start, without the download).
+The call in flight resolves with `status: "failed"` and `crashed: true`,
+its message carrying the engine's error and, for a panic, the panic's own
+text; calls made afterwards wait for the new workers by themselves (no
+`ready()` needed). As with `Sublime`, the new memory holds no fonts.
+`await sublime.crash("thread")` (or `"converter"`) forces a real trap,
+for testing a page's handling.
+
+**Build it.** The target is `wasm32-wasip1-threads`: on stable Rust it is
+the one WebAssembly target whose standard library has `std::thread`.
+
+```
+rustup target add wasm32-wasip1-threads
+RUSTFLAGS="-C target-feature=+simd128 -C link-arg=--max-memory=4294967296" cargo build \
+  --profile fast --features threads --target wasm32-wasip1-threads --manifest-path wasm/Cargo.toml
+```
+
+It lands at `wasm/target/wasm32-wasip1-threads/fast/sublime_wasm.wasm`.
+`scripts/check-wasm.sh` builds it with the other two, runs
+`wasm/threads.mjs` (the smoke and hostile-input checks through the
+loader, a trap on a thread and in the conversion worker, a pool that is
+too small, and the fallback to each other module) and `wasm/agree.mjs`
+(the same bytes as the other two, at 2, 5 and 8 threads), and holds it
+to `wasm/size-budget-threads`.
+
+**How it works.** The module imports its memory, shared, and is
+instantiated once per worker on that one memory; each instance is a
+thread. When the library calls `std::thread::scope`, the standard
+library asks the host for a thread through one import, `wasi`
+`thread-spawn`; the loader's answer is to wake a sleeping pool worker
+(`Atomics.notify` on a word of a small shared control block), which
+calls the module's `wasi_thread_start` export. No message passes and no
+event loop turns, so it works while every thread involved is busy. The
+thread count the library's writers split by is given by the loader
+(`set_threads`), since a module cannot ask the machine. The module's
+other imports are the thirteen `wasi_snapshot_preview1` functions the
+Rust standard library and its C library link against, answered in
+`sublime-threads-worker.js` without reaching a file, the network or the
+page:
+
+- `clock_time_get`: the clock, for the standard library's timed waits.
+- `random_get`: `crypto.getRandomValues`, the seed of hash maps.
+- `environ_sizes_get`, `environ_get`: one variable,
+  `RUST_MIN_STACK=2097152`, so each thread has the 2 MiB stack it has on
+  the command line.
+- `fd_write`: standard output and error, kept in a buffer; a panic's
+  message reaches the page through it (in `result.message`).
+- `fd_fdstat_get`: says the three standard streams are character devices.
+- `fd_prestat_get`, `fd_prestat_dir_name`: say that the module was given
+  no directory, so no path can be opened.
+- `path_open`, `fd_read`, `fd_close`: never reached for that reason; they
+  fail.
+- `sched_yield`: returns.
+- `proc_exit`: throws, which ends the call as a crash.
+
+The crate also brings this module an allocator (the `allocator` module
+at the end of `src/lib.rs`, the rest of the crate's `unsafe`): the
+target's C library has one heap behind one lock, and the HEIC encoder,
+which allocates fifteen million small blocks for a 12-megapixel picture,
+spent its threads waiting on it (16 threads were slower than 4). Small
+blocks are now kept in free lists that threads do not share.
+
 ## Build it
 
 ```
@@ -342,7 +740,8 @@ commit as the binaries.
 
 The crate (`src/lib.rs`) exports a few C-ABI functions over the module's
 linear memory: `alloc`/`dealloc` for the host's buffers, `convert` and
-`convert_with` (the same with options as `key=value` lines), readers
+`convert_with` (the same with options as `key=value` lines),
+`encode_pixels` (pixels in, an image out), readers
 for the output, message, warning, and loss buffers, and `add_font`,
 `fonts`, `clear_fonts`, and `uncovered` for the fonts (`add_font` takes
 over the buffer it is given, which is how a font is held once). It calls the library's

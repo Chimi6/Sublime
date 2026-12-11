@@ -105,7 +105,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown,wasm32-wasip1-threads
       - name: build and smoke test
         run: ./scripts/check-wasm.sh
       - name: package
@@ -115,8 +115,9 @@ jobs:
           mkdir -p "dist/${name}"
           cp wasm/target/wasm32-unknown-unknown/release/sublime_wasm.wasm "dist/${name}/sublime.wasm"
           cp wasm/target/wasm32-unknown-unknown/fast/sublime_wasm.wasm "dist/${name}/sublime-fast.wasm"
+          cp wasm/target/wasm32-wasip1-threads/fast/sublime_wasm.wasm "dist/${name}/sublime-threads.wasm"
           cp wasm/target/bundles/*.wasm "dist/${name}/"
-          cp wasm/sublime.js wasm/index.html wasm/README.md "dist/${name}/"
+          cp wasm/sublime.js wasm/sublime-threads.js wasm/sublime-threads-worker.js wasm/index.html wasm/README.md "dist/${name}/"
           cp LICENSE LICENSING.md NOTICE "dist/${name}/"
           cd dist
           zip -r "${name}.zip" "${name}" > /dev/null

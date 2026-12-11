@@ -43,6 +43,8 @@ impl<'a> BoolDecoder<'a> {
         decoder
     }
 
+    #[cold]
+    #[inline(never)]
     fn load(&mut self) {
         if self.position + 8 <= self.data.len() {
             let bytes = &self.data[self.position..self.position + 8];
@@ -65,8 +67,15 @@ impl<'a> BoolDecoder<'a> {
         }
     }
 
-    #[inline]
     fn bit(&mut self, probability: u8) -> bool {
+        self.token(probability)
+    }
+
+    /// `bit`, written into its caller: for the coefficient tokens, which
+    /// are most of the bits of an image (as a call each, a third of a
+    /// photograph's decode was the calls).
+    #[inline(always)]
+    fn token(&mut self, probability: u8) -> bool {
         if self.bits < 0 {
             self.load();
         }
@@ -387,10 +396,10 @@ fn read_coefficients(
     let mut n = first;
     let mut p = at(n, context);
     while n < 16 {
-        if !tokens.bit(probs[p]) {
+        if !tokens.token(probs[p]) {
             return n;
         }
-        while !tokens.bit(probs[p + 1]) {
+        while !tokens.token(probs[p + 1]) {
             n += 1;
             if n == 16 {
                 return 16;
@@ -398,14 +407,14 @@ fn read_coefficients(
             p = at(n, 0);
         }
         let value;
-        if !tokens.bit(probs[p + 2]) {
+        if !tokens.token(probs[p + 2]) {
             value = 1;
             p = at(n + 1, 1);
         } else {
             value = large_value(tokens, &probs[p..p + 11]);
             p = at(n + 1, 2);
         }
-        let signed = if tokens.bit(128) { -value } else { value };
+        let signed = if tokens.token(128) { -value } else { value };
         let factor = if n > 0 { quant[1] } else { quant[0] };
         out[ZIGZAG[n]] = (signed * factor) as i16;
         n += 1;
@@ -414,23 +423,23 @@ fn read_coefficients(
 }
 
 fn large_value(tokens: &mut BoolDecoder<'_>, p: &[u8]) -> i32 {
-    if !tokens.bit(p[3]) {
-        if !tokens.bit(p[4]) {
+    if !tokens.token(p[3]) {
+        if !tokens.token(p[4]) {
             2
         } else {
-            3 + i32::from(tokens.bit(p[5]))
+            3 + i32::from(tokens.token(p[5]))
         }
-    } else if !tokens.bit(p[6]) {
-        if !tokens.bit(p[7]) {
-            5 + i32::from(tokens.bit(159))
+    } else if !tokens.token(p[6]) {
+        if !tokens.token(p[7]) {
+            5 + i32::from(tokens.token(159))
         } else {
-            let mut value = 7 + 2 * i32::from(tokens.bit(165));
-            value += i32::from(tokens.bit(145));
+            let mut value = 7 + 2 * i32::from(tokens.token(165));
+            value += i32::from(tokens.token(145));
             value
         }
     } else {
-        let bit1 = usize::from(tokens.bit(p[8]));
-        let bit0 = usize::from(tokens.bit(p[9 + bit1]));
+        let bit1 = usize::from(tokens.token(p[8]));
+        let bit0 = usize::from(tokens.token(p[9 + bit1]));
         let category = 2 * bit1 + bit0;
         let table: &[u8] = match category {
             0 => &CAT3,
@@ -440,7 +449,7 @@ fn large_value(tokens: &mut BoolDecoder<'_>, p: &[u8]) -> i32 {
         };
         let mut value = 0i32;
         for probability in table {
-            value = value + value + i32::from(tokens.bit(*probability));
+            value = value + value + i32::from(tokens.token(*probability));
         }
         value + 3 + (8 << category)
     }

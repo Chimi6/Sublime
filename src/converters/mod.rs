@@ -11,6 +11,8 @@ pub mod errors;
 ))]
 pub mod input;
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub mod audio;
 #[cfg(any(
     feature = "data",
     feature = "spreadsheets",
@@ -179,3 +181,10 @@ pub mod to_pdf;
     not(feature = "trimmed")
 ))]
 pub mod xlsx_to_csv;
+
+// Without the images and pdf families, what stands in for the image
+// converter: the writer lookup the WebAssembly module makes, which finds
+// none, so pixels are refused as not in this build.
+#[cfg(not(any(feature = "pdf", feature = "images", not(feature = "trimmed"))))]
+#[path = "absent/image.rs"]
+pub mod image;

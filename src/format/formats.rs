@@ -518,3 +518,39 @@ pub static N64: Format = Format {
     read_options: &[],
     write_options: &[],
 };
+
+/// RIFF/WAVE. A file past 4 GiB starts `RF64` or `BW64` instead and is
+/// told by its extension.
+pub static WAV: Format = Format {
+    id: "wav",
+    display_name: "WAV audio",
+    extensions: &["wav", "wave", "rf64", "bw64"],
+    magic: Some(b"RIFF????WAVE"),
+    category: Category::Audio,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[],
+};
+
+/// AIFF and AIFF-C (`FORM....AIFF`, `FORM....AIFC`).
+pub static AIFF: Format = Format {
+    id: "aiff",
+    display_name: "AIFF audio",
+    extensions: &["aiff", "aif", "aifc"],
+    magic: Some(b"FORM????AIF"),
+    category: Category::Audio,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[],
+};
+
+pub static FLAC: Format = Format {
+    id: "flac",
+    display_name: "FLAC audio",
+    extensions: &["flac"],
+    magic: Some(b"fLaC"),
+    category: Category::Audio,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[Setting::Effort],
+};

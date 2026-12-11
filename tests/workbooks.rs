@@ -13,9 +13,17 @@ use std::path::PathBuf;
 use sublime::converter::{ConvertOptions, Converter, Input, MemoryParts, part_file_stem};
 use sublime::converters::csv_to_json::CSV_TO_JSON;
 use sublime::converters::json_to_csv::{JSON_TO_CSV, JSON_TO_XLSX};
+#[cfg_attr(
+    not(any(feature = "documents", not(feature = "trimmed"))),
+    allow(unused_imports)
+)]
 use sublime::converters::rows_document::{
     JSON_TO_MARKDOWN, MARKDOWN_TABLES_TO_JSON, MARKDOWN_TO_CSV, MARKDOWN_TO_XLSX,
 };
+#[cfg_attr(
+    not(any(feature = "documents", not(feature = "trimmed"))),
+    allow(unused_imports)
+)]
 use sublime::converters::xlsx_to_csv::{XLSX_TO_CSV, XLSX_TO_JSON, XLSX_TO_MARKDOWN};
 use sublime::event::{Context, NullSink};
 use sublime::planner::{self, PlanOptions};

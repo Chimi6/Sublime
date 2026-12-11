@@ -31,10 +31,14 @@ pdf = ["trimmed"]
 iwork = ["trimmed"]
 images = ["trimmed"]
 heic = ["images"]
+audio = ["trimmed"]
 game = ["trimmed"]
 trimmed = []
 # `sublime inspect`: dumps an iWork package's object graph. Development only.
 dev-tools = []
+# The threaded WebAssembly module (`wasm/`, built for wasm32-wasip1-threads):
+# the image writers start threads there, as many as the host says it has.
+wasm-threads = []
 
 [dev-dependencies]
 

@@ -4,6 +4,8 @@
 use std::sync::OnceLock;
 
 use crate::converter::Entry;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+use crate::converters::audio;
 #[cfg(any(feature = "data", not(feature = "trimmed")))]
 use crate::converters::csv_to_json;
 #[cfg(any(
@@ -536,12 +538,21 @@ pub fn all_converters() -> &'static [Entry] {
     static ALL: OnceLock<Vec<Entry>> = OnceLock::new();
     ALL.get_or_init(|| {
         #[cfg_attr(
-            not(any(feature = "pdf", feature = "images", not(feature = "trimmed"))),
+            not(any(
+                feature = "pdf",
+                feature = "images",
+                feature = "audio",
+                not(feature = "trimmed")
+            )),
             allow(unused_mut)
         )]
         let mut all: Vec<Entry> = CONVERTERS.to_vec();
         #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
         for pair in image::pairs() {
+            all.push(pair.entry());
+        }
+        #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+        for pair in audio::pairs() {
             all.push(pair.entry());
         }
         all
@@ -554,8 +565,9 @@ pub fn all_converters() -> &'static [Entry] {
 /// are not images never takes a pair (it would leave PDF and come back):
 /// building the pairs, about 400 KB of a conversion's memory, is left to
 /// conversions with an image at one end. PDF is a document at the other
-/// end of such a path, so it does not count as one here.
-#[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
+/// end of such a path, so it does not count as one here. The audio pairs
+/// are generated the same way and join only audio formats, so they come
+/// with an audio format at an end.
 pub fn converters_for(
     from: &'static Format,
     to: &'static Format,
@@ -565,24 +577,29 @@ pub fn converters_for(
         .into_iter()
         .flatten()
         .any(|format| {
-            format.id != crate::format::formats::PDF.id && image::is_image_format(format)
+            #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
+            let pictures =
+                format.id != crate::format::formats::PDF.id && image::is_image_format(format);
+            #[cfg(not(any(feature = "pdf", feature = "images", not(feature = "trimmed"))))]
+            let pictures = false;
+            #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+            let sound = audio::is_audio_format(format);
+            #[cfg(not(any(feature = "audio", not(feature = "trimmed"))))]
+            let sound = false;
+            #[cfg(not(any(
+                feature = "pdf",
+                feature = "images",
+                feature = "audio",
+                not(feature = "trimmed")
+            )))]
+            let _ = format;
+            pictures || sound
         });
     if touches_images {
         all_converters()
     } else {
         CONVERTERS
     }
-}
-
-/// The converters a conversion can use, in a build without the image
-/// pairs: every one listed.
-#[cfg(not(any(feature = "pdf", feature = "images", not(feature = "trimmed"))))]
-pub fn converters_for(
-    _from: &'static Format,
-    _to: &'static Format,
-    _via: Option<&'static Format>,
-) -> &'static [Entry] {
-    CONVERTERS
 }
 
 /// The plan from `from` to `to`: the planner's over `converters_for`, or,
@@ -617,6 +634,10 @@ pub fn all_formats() -> Vec<&'static Format> {
     // rather than the pairs, which are not built for this.
     #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
     for (format, _, _) in image::codecs() {
+        push_unique(&mut formats, format);
+    }
+    #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+    for format in audio::codecs() {
         push_unique(&mut formats, format);
     }
     formats.sort_by(|left, right| left.id.cmp(right.id));
@@ -676,7 +697,8 @@ mod tests {
         let formats = all_formats();
         let options = PlanOptions::default();
         let is_picture = |format: &Format| format.category == Category::Image;
-        let is_game = |format: &Format| format.category == Category::Game;
+        // Games and audio are islands: no path joins them to the rest.
+        let is_game = |format: &Format| matches!(format.category, Category::Game | Category::Audio);
         for from in &formats {
             for to in &formats {
                 if from == to || is_game(from) || is_game(to) {
@@ -786,11 +808,13 @@ mod tests {
         assert_eq!(
             ids,
             vec![
+                "aiff",
                 "bmp",
                 "csv",
                 "cur",
                 "docx",
                 "epub",
+                "flac",
                 "heic",
                 "html",
                 "ico",
@@ -819,6 +843,7 @@ mod tests {
                 "toml",
                 "tsv",
                 "v64",
+                "wav",
                 "webp",
                 "xlsx",
                 "xml",

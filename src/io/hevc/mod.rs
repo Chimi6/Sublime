@@ -52,7 +52,7 @@ const PPS: u8 = 34;
 /// Decodes the first picture of a sequence of NAL units (each without a
 /// start code or length prefix).
 pub fn decode_picture<'a>(nals: impl IntoIterator<Item = &'a [u8]>) -> Result<Picture, HevcError> {
-    let threads = std::thread::available_parallelism().map_or(1, |count| count.get());
+    let threads = crate::threads::count!();
     decode_picture_in(nals, &mut Workspace::default(), threads)
 }
 
