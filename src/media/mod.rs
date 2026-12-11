@@ -334,6 +334,10 @@ pub enum MediaError {
     /// refusal a caller reads from it
     /// (`options::StreamsUnsupported`).
     Unheld(Vec<(usize, Track)>),
+    /// These tracks, which the target container cannot hold, were
+    /// dropped as asked (`--drop-unsupported`), and no track was left
+    /// to write; each with its place among the source's tracks.
+    NothingLeft(Vec<(usize, Track)>),
     Io(io::Error),
 }
 
@@ -358,6 +362,11 @@ impl fmt::Display for MediaError {
             MediaError::Unheld(tracks) => write!(
                 formatter,
                 "the target container cannot hold {} of the file's tracks",
+                tracks.len()
+            ),
+            MediaError::NothingLeft(tracks) => write!(
+                formatter,
+                "nothing is left to write: {} of the file's tracks were dropped and no other is kept",
                 tracks.len()
             ),
             MediaError::Io(error) => write!(formatter, "{error}"),

@@ -525,6 +525,20 @@ check(await rejects(async () => {
     const held = made.bytes.length ? await sublime.probe(new Blob([made.bytes])) : { tracks: [] };
     check(held.tracks.length === 1 && held.tracks[0].codec === "vp9", `webm -> mp4 ${JSON.stringify(options)} holds the video: ${JSON.stringify(held.tracks)}`);
   }
+  // Dropping what the target cannot hold may leave nothing: a failure
+  // with its own code and the streams dropped, from convert and remux.
+  for (const [bytes, from, to, options, dropped] of [
+    [vorbis, "webm", "m4a", { dropUnsupported: true }, [1]],
+    [vorbis, "webm", "mp4", { dropUnsupported: true, noVideo: true }, [1]],
+    [matroska, "mkv", "webm", { dropUnsupported: true }, [0, 1, 2]],
+    [fixture("subtitle.mp4"), "mp4", "mov", { dropUnsupported: true, noVideo: true, noAudio: true }, [2]],
+  ]) {
+    const what = `${from} -> ${to} ${JSON.stringify(options)}`;
+    const empty = await sublime.convert(bytes, from, to, options);
+    check(empty.status === "failed" && empty.error?.code === "no-streams" && empty.error.target === to && JSON.stringify(empty.error.streams.map((stream) => stream.index)) === JSON.stringify(dropped) && empty.message.startsWith(`nothing is left to write: ${to} cannot hold`) && empty.message.includes("dropped as dropUnsupported asks"), `${what} leaves nothing: ${empty.status} ${JSON.stringify(empty.error)} ${empty.message}`);
+    const copied = await sublime.remux(new Blob([bytes]), from, to, options);
+    check(copied.status === "failed" && copied.message === empty.message && JSON.stringify(copied.error) === JSON.stringify(empty.error) && copied.blob === null, `remux ${what} leaves nothing as convert does: ${copied.status} ${JSON.stringify(copied.error)}`);
+  }
   // Any other failure has no such error, and a conversion that worked has none.
   check((await sublime.convert(matroska.slice(0, 40), "mkv", "mp4")).error === null, "a damaged file fails without a refusal");
   check((await sublime.convert(clip, "mp4", "mov")).error === null && (await sublime.convert(clip, "mp4", "mkv", { dropUnsupported: true })).status === "converted", "a file the target holds all of converts, asked to drop or not");

@@ -1251,6 +1251,39 @@ fn a_movie_from_a_pipe_is_read_and_written_to_one() {
     );
 }
 
+/// A copy that drops what the target cannot hold, as asked, and has
+/// nothing left to write fails saying so, with the dropped streams in
+/// the JSON log under their own code.
+#[test]
+fn a_copy_that_drops_every_stream_fails_with_the_dropped_streams() {
+    let input = fixture("containers/vp9-vorbis.webm");
+    let output = temp_path("nothing-left.m4a");
+    let _ = std::fs::remove_file(&output);
+    let failed = run(&[
+        "--log-format",
+        "json",
+        "convert",
+        input.to_str().unwrap(),
+        output.to_str().unwrap(),
+        "--drop-unsupported",
+    ]);
+    assert_eq!(code(&failed), 1, "{}", stderr(&failed));
+    let log = stderr(&failed);
+    let event = log
+        .lines()
+        .find(|line| line.contains("\"event\":\"streams_unsupported\""))
+        .unwrap_or_else(|| panic!("no streams_unsupported event: {log}"));
+    for field in [
+        "\"code\":\"no-streams\"",
+        "\"target\":\"m4a\"",
+        "\"streams\":[{\"index\":1,\"kind\":\"audio\",\"codec\":\"vorbis\",\"holdable_in\":[\"mkv\",\"webm\",\"ogg\"]}]",
+        "\"message\":\"nothing is left to write: m4a cannot hold track 2 (audio, vorbis; mkv, webm and ogg can), dropped as --drop-unsupported asks",
+    ] {
+        assert!(event.contains(field), "{field}: {event}");
+    }
+    assert!(!output.exists(), "nothing is written");
+}
+
 /// A copy into a container that cannot hold one of the file's streams
 /// is refused (exit 1, nothing written), in words and, in the JSON log,
 /// as an event a program reads; `--drop-unsupported` and `--no-audio`

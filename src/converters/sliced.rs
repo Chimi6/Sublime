@@ -518,7 +518,11 @@ impl Sliced {
                     // hold, before any other word of the failure.
                     let unheld = passing.filter.take_refused();
                     if !unheld.is_empty() {
-                        let refusal = pairs::stream_refusal(passing.target, &unheld);
+                        let refusal = pairs::stream_refusal(
+                            passing.target,
+                            &unheld,
+                            passing.filter.left_nothing(),
+                        );
                         return Err(Failed::refused(refusal));
                     }
                     return Err(fail(error.into()));
@@ -527,7 +531,8 @@ impl Sliced {
         }
         let unheld = passing.filter.take_refused();
         if !unheld.is_empty() {
-            let refusal = pairs::stream_refusal(passing.target, &unheld);
+            let refusal =
+                pairs::stream_refusal(passing.target, &unheld, passing.filter.left_nothing());
             return Err(Failed::refused(refusal));
         }
         let mut notes = passing.reader.take_notes();

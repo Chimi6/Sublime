@@ -245,7 +245,11 @@ pub fn refusal(
             holdable_in: holdable_in(track, iso_source),
         })
         .collect();
-    StreamsUnsupported { target, streams }
+    StreamsUnsupported {
+        target,
+        streams,
+        nothing_left: false,
+    }
 }
 
 /// The error of a copy that was refused for streams the target cannot
@@ -265,7 +269,9 @@ pub fn refuse(
 /// given, and the tracks).
 enum Stopped {
     Error(MediaError),
-    Unheld(Vec<(usize, Track)>),
+    /// The tracks, and whether they were dropped as asked with nothing
+    /// left to write (`Filter::left_nothing`).
+    Unheld(Vec<(usize, Track)>, bool),
 }
 
 impl From<MediaError> for Stopped {
@@ -275,16 +281,23 @@ impl From<MediaError> for Stopped {
 }
 
 /// The refusal of a copy into `target` for `tracks` of the stream
-/// model.
+/// model; with `nothing_left`, the tracks were dropped as asked and
+/// nothing was left to write (`Filter::left_nothing`).
 pub(crate) fn stream_refusal(
     target: &'static str,
     tracks: &[(usize, Track)],
+    nothing_left: bool,
 ) -> StreamsUnsupported {
     let shared: Vec<(usize, media::Track)> = tracks
         .iter()
         .map(|(index, track)| (*index, bridge::shared_track(track, *index, None)))
         .collect();
-    refusal(target, &shared, None)
+    let refusal = refusal(target, &shared, None);
+    if nothing_left {
+        refusal.left_nothing()
+    } else {
+        refusal
+    }
 }
 
 /// Moves the packets of a file of `read` from `source` into a file of
@@ -301,8 +314,8 @@ pub fn remux(
 ) -> Result<Remuxed, MediaError> {
     remux_or_stop(read, write, source, output, options).map_err(|stopped| match stopped {
         Stopped::Error(error) => error,
-        Stopped::Unheld(tracks) => {
-            MediaError::unsupported(stream_refusal(id_of(write), &tracks).to_string())
+        Stopped::Unheld(tracks, nothing_left) => {
+            MediaError::unsupported(stream_refusal(id_of(write), &tracks, nothing_left).to_string())
         }
     })
 }
@@ -359,7 +372,7 @@ fn write_through(
         let fed = feed(&mut filter);
         let unheld = filter.take_refused();
         if !unheld.is_empty() {
-            return Err(Stopped::Unheld(unheld));
+            return Err(Stopped::Unheld(unheld, filter.left_nothing()));
         }
         let mut notes = fed?;
         filter.notes(&mut notes);
@@ -699,9 +712,11 @@ impl Converter for FromIso {
         let remuxed = match remuxed {
             Ok(remuxed) => remuxed,
             Err(Stopped::Error(error)) => return Err(error.into()),
-            // Not reached: `unheld` asked the filter the same question.
-            Err(Stopped::Unheld(tracks)) => {
-                let refusal = stream_refusal(self.to.id, &tracks);
+            // A refusal is not reached here (`unheld` asked the filter
+            // the same question); tracks dropped as asked that left
+            // nothing to write are.
+            Err(Stopped::Unheld(tracks, nothing_left)) => {
+                let refusal = stream_refusal(self.to.id, &tracks, nothing_left);
                 return Err(refuse(context, self.name, refusal));
             }
         };
@@ -834,8 +849,8 @@ impl Converter for MediaPair {
         let remuxed = match remuxed {
             Ok(remuxed) => remuxed,
             Err(Stopped::Error(error)) => return Err(error.into()),
-            Err(Stopped::Unheld(tracks)) => {
-                let refusal = stream_refusal(self.to.id, &tracks);
+            Err(Stopped::Unheld(tracks, nothing_left)) => {
+                let refusal = stream_refusal(self.to.id, &tracks, nothing_left);
                 return Err(refuse(context, self.name, refusal));
             }
         };

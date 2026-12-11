@@ -201,7 +201,12 @@ ids of the containers written here that hold it. The command line exits
 (`"event":"streams_unsupported"`, `"code":"stream-unsupported"`); the
 module's result has it as `error` (`wasm/README.md`, Errors).
 `--drop-unsupported` turns the refusal into a loss a track ("track 2
-(audio, vorbis) was dropped: mp4 does not hold it").
+(audio, vorbis) was dropped: mp4 does not hold it"). When that drops
+everything there was to write, the copy fails with the same event and
+the dropped tracks, flagged `nothing_left` (code `no-streams`, "nothing
+is left to write: m4a cannot hold track 2 (...), dropped as
+--drop-unsupported asks, ..."), from the filter, `start_writer` and
+the MP4 family's `remux::prepare` (`MediaError::NothingLeft`) alike.
 
 Two things are left out without being asked, with a loss each, because
 the target is what it is: video and subtitle tracks from a target that

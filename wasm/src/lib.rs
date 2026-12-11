@@ -30,8 +30,9 @@
 //!   and, when a stream copy was refused because the target container
 //!   cannot hold some of the file's streams (status 1), which:
 //!   `{"code":"stream-unsupported","target","streams":[{"index","kind",
-//!   "codec","holdableIn":[...]}]}`, `null` otherwise. `file_plan`
-//!   reports the same.
+//!   "codec","holdableIn":[...]}]}` (`"code":"no-streams"` with the
+//!   streams dropped, when dropping them left nothing to write), `null`
+//!   otherwise. `file_plan` reports the same.
 //!   The input is read where the host wrote it: no reader is handed a
 //!   copy, and one that wants the file whole borrows it.
 //! - `encode_audio(sample_rate, channels, kind, samples, samples_len, to,
@@ -186,10 +187,11 @@ fn refusal_message(refusal: &copy_options::StreamsUnsupported) -> String {
 }
 
 /// A refused stream copy as JSON:
-/// `{"code":"stream-unsupported","target","streams":[{"index","kind","codec","holdableIn":[...]}]}`.
+/// `{"code":"stream-unsupported","target","streams":[{"index","kind","codec","holdableIn":[...]}]}`,
+/// or `"code":"no-streams"` for streams dropped that left nothing.
 fn refusal_json(refusal: &copy_options::StreamsUnsupported) -> String {
     let mut json = String::from("{\"code\":");
-    json_string(&mut json, copy_options::StreamsUnsupported::CODE);
+    json_string(&mut json, refusal.code());
     json.push_str(",\"target\":");
     json_string(&mut json, refusal.target);
     json.push_str(",\"streams\":[");

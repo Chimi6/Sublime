@@ -249,6 +249,12 @@ fn every_fixture_survives_every_container() {
                 Err(MediaError::Io(error)) if error.kind() == std::io::ErrorKind::Unsupported => {
                     continue;
                 }
+                // Dropped, every track there was to write.
+                Err(MediaError::Unsupported(message))
+                    if message.starts_with("nothing is left to write") =>
+                {
+                    continue;
+                }
                 Err(error) => panic!("{file} to {to:?}: {error}"),
             };
             conversions += 1;

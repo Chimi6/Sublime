@@ -512,8 +512,11 @@ if (out.error?.code === "stream-unsupported") {
 }
 ```
 
-- `code`: `"stream-unsupported"`, the one code there is. It is stable:
-  match on it, not on the message.
+- `code`: `"stream-unsupported"`, or `"no-streams"` when
+  `dropUnsupported` dropped what the target cannot hold and that left
+  nothing to write (`webm` with VP9 and Vorbis into `m4a`; `streams` are
+  then the streams dropped). Codes are stable: match on them, not on the
+  message.
 - `target`: the id of the format that was to be written.
 - `streams`: **every** stream the target cannot hold that the options
   had not left out, in the file's order. For each: `index`, its place
