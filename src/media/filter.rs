@@ -268,7 +268,10 @@ impl<'a> Filter<'a> {
             if let Some(duration) = packet.duration
                 && clips
             {
-                let over = packet.pts.saturating_add(duration as i64) - end_ticks;
+                let over = packet
+                    .pts
+                    .saturating_add(duration as i64)
+                    .saturating_sub(end_ticks);
                 if over > 0 {
                     discard_end = discard_end.max(over as u64).min(duration);
                 }
@@ -277,8 +280,8 @@ impl<'a> Filter<'a> {
         let shift = track.from_nanoseconds(self.cut);
         let moved = Packet {
             track: output,
-            pts: packet.pts - shift,
-            dts: packet.dts.map(|dts| dts - shift),
+            pts: packet.pts.saturating_sub(shift),
+            dts: packet.dts.map(|dts| dts.saturating_sub(shift)),
             duration: packet.duration,
             keyframe: packet.keyframe,
             discard_end,

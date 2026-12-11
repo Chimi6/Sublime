@@ -238,11 +238,11 @@ graph LR
 
 | from \ to | aiff | flac | ogg | opus | wav |
 |---|:-:|:-:|:-:|:-:|:-:|
-| **aiff** | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 3 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
-| **flac** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **aiff** | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **flac** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
 | **ogg** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 |
-| **opus** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 3 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 3 |
-| **wav** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 3 | · |
+| **opus** |  |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · |  |
+| **wav** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 |  | · |
 
 ### video
 
@@ -255,7 +255,7 @@ graph LR
 | from \ to | mkv | ts | webm |
 |---|:-:|:-:|:-:|
 | **mkv** | · |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
-| **ts** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 |
+| **ts** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · |  |
 | **webm** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |  | · |
 
 ### game

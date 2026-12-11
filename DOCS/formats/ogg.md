@@ -17,9 +17,11 @@ of one Opus stream; `.ogg`, `.oga` and `.ogv` are `ogg`.
   that holds Opus: shipped.
 - Theora is read (identified, timed, carried into Matroska) and not
   written.
-- Nothing is decoded: `opus` to `wav` has no path that works yet (the
-  planner finds one through FLAC, and it fails saying the file holds
-  Opus). Ogg FLAC to WAV works through `flac`.
+- Nothing is decoded: `opus` to `wav` has no path (the planner never
+  puts two stream copies in a row, so it does not offer one through
+  Matroska and FLAC that could copy nothing). Ogg FLAC to WAV works
+  through `flac`; Ogg Vorbis to WAV plans the same way and fails saying
+  the file holds Vorbis.
 - Benchmarks: `DOCS/benchmarks/ogg-remux.md`.
 
 Oracles (`tests/media_suite.rs`): fixtures from ffmpeg, opusenc and

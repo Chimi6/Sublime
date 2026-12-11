@@ -572,7 +572,12 @@ impl Reader<'_, '_> {
                 .streams
                 .iter()
                 .filter(|other| other.output == Some(output))
-                .map(|other| other.offset + other.position - other.pre_skip)
+                .map(|other| {
+                    other
+                        .offset
+                        .saturating_add(other.position)
+                        .saturating_sub(other.pre_skip)
+                })
                 .max()
                 .unwrap_or(0);
             if !metadata.is_empty() {
@@ -702,28 +707,31 @@ impl Reader<'_, '_> {
             if let Some(granule) = granule
                 && !ends
             {
-                stream.position = granule - total;
+                stream.position = granule.saturating_sub(total);
             }
         }
         // A last page that ends before its packets do trims them.
         let mut trim = 0i64;
         if let Some(granule) = granule {
-            let after = stream.position + total;
+            let after = stream.position.saturating_add(total);
             if ends && after > granule {
-                trim = after - granule;
+                trim = after.saturating_sub(granule);
             } else if !ends && after != granule {
                 self.notes.warn(
                     "page positions do not follow from the packets: times are taken from the pages",
                 );
-                stream.position = granule - total;
+                stream.position = granule.saturating_sub(total);
             }
         }
         let count = packets.len();
         for (number, packet) in packets.iter().enumerate() {
             let data = bytes_of(packet, page, carried);
             let samples = i64::from(packet.samples);
-            let pts = stream.offset + stream.position - stream.pre_skip;
-            stream.position += samples;
+            let pts = stream
+                .offset
+                .saturating_add(stream.position)
+                .saturating_sub(stream.pre_skip);
+            stream.position = stream.position.saturating_add(samples);
             let discard = if number + 1 == count {
                 trim.min(samples).max(0) as u64
             } else {

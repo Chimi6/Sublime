@@ -345,9 +345,14 @@ impl PathCost {
     }
 }
 
-/// A place in the graph: a format, what the hops there take it as, and
-/// whether what arrives there has lost its tables on the way.
-type Node = (&'static str, Holding, bool);
+/// A place in the graph: a format, what the hops there take it as,
+/// whether what arrives there has lost its tables on the way, and whether
+/// the hop that arrives there copied streams between containers
+/// (`Converter::copies_streams`). Two such hops never follow one another:
+/// the second can hold nothing the first's two containers do not already
+/// share, so where there is no pair from the first's input to the second's
+/// output the two in a row would copy nothing.
+type Node = (&'static str, Holding, bool, bool);
 
 /// Readable Dijkstra over a graph of at most a few hundred formats. A
 /// format that can also be nothing but pictures is two places (`Holding`),
@@ -375,7 +380,7 @@ fn dijkstra(
     for held in Holding::all(from) {
         let allowed = ends.start.is_none_or(|start| start == *held);
         if allowed {
-            nodes.push((from.id, *held, ends.without_tables));
+            nodes.push((from.id, *held, ends.without_tables, false));
             best.push(Some(PathCost {
                 cost: 0,
                 hops: 0,
@@ -388,7 +393,7 @@ fn dijkstra(
 
     let mut target: Option<usize> = None;
     while let Some(current) = pick_next(&best, &visited) {
-        let (current_id, current_held, without_tables) = nodes[current];
+        let (current_id, current_held, without_tables, copied) = nodes[current];
         let is_target = current_id == to.id && ends.end.is_none_or(|end| end == current_held);
         if is_target {
             target = Some(current);
@@ -406,11 +411,16 @@ fn dijkstra(
             if without_tables && needs_table(converter) {
                 continue;
             }
+            let copies = converter.converter.copies_streams();
+            if copied && copies {
+                continue;
+            }
             let (neighbor_id, neighbor_held) = edge_target(converter);
             let neighbor_node = (
                 neighbor_id,
                 neighbor_held,
                 without_tables || converter.converter.drops_tables(),
+                copies,
             );
             let neighbor = match nodes.iter().position(|node| *node == neighbor_node) {
                 Some(index) => index,

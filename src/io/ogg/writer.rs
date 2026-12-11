@@ -274,20 +274,23 @@ impl MediaSink for OggWriter<'_> {
                 stream.page_start = position;
             }
         }
-        let page_full = stream.position - stream.page_start >= i64::from(stream.rate)
+        let page_full = stream.position.saturating_sub(stream.page_start) >= i64::from(stream.rate)
             || stream.pages.held_bytes() >= PAGE_BYTES
             || stream.pages.free_segments() < packet.data.len() / 255 + 1;
         if page_full && !stream.pages.is_empty() {
             stream.pages.flush(self.output, false)?;
             stream.page_start = stream.position;
         }
-        stream.position += i64::from(samples);
+        stream.position = stream.position.saturating_add(i64::from(samples));
         let discard = rescale(
             packet.discard_end.min(i64::MAX as u64) as i64,
             u64::from(stream.rate),
             u64::from(stream.timescale),
         );
-        let granule = (stream.position - discard.clamp(0, i64::from(samples))).max(0) as u64;
+        let kept = stream
+            .position
+            .saturating_sub(discard.clamp(0, i64::from(samples)));
+        let granule = kept.max(0) as u64;
         stream.pages.packet(self.output, packet.data, granule)
     }
 

@@ -234,6 +234,10 @@ impl Converter for MediaPair {
         Ok(())
     }
 
+    fn copies_streams(&self) -> bool {
+        true
+    }
+
     /// The options are the filter's, whatever the two containers.
     fn options(&self, _from: &'static Format, _to: &'static Format) -> Vec<Setting> {
         MEDIA.to_vec()
@@ -348,6 +352,18 @@ mod tests {
         for absent in ["ts-to-webm", "flac-to-webm", "opus-to-flac", "mkv-to-ts"] {
             assert!(!names.contains(&absent), "{absent}");
         }
+        // Two stream copies in a row could carry nothing the direct pair
+        // does not: no such path is planned.
+        let options = crate::planner::PlanOptions::default();
+        let plans = |from: &'static Format, to: &'static Format| {
+            crate::registry::plan(from, to, &options, false).is_ok()
+        };
+        assert!(!plans(&formats::OPUS, &formats::WAV));
+        assert!(!plans(&formats::MPEGTS, &formats::WEBM));
+        assert!(!plans(&formats::WAV, &formats::OPUS));
+        assert!(plans(&formats::WAV, &formats::OGG));
+        assert!(plans(&formats::OGG, &formats::WAV));
+        assert!(plans(&formats::MKV, &formats::WAV));
         assert!(same_format(&formats::WEBM, false).is_some());
         assert!(same_format(&formats::FLAC, false).is_none());
         assert!(same_format(&formats::FLAC, true).is_some());

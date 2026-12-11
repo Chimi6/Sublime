@@ -405,7 +405,7 @@ mod tests {
             block_times.push(time + delay);
         }
         // The queue lets a track run at most two seconds ahead.
-        let mut latest = i64::MIN;
+        let mut latest = 0i64;
         for time in block_times {
             assert!(time >= latest - 2_100_000_000, "{time} after {latest}");
             latest = latest.max(time);

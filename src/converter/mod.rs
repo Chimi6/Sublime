@@ -436,6 +436,17 @@ pub trait Converter: Sync {
         false
     }
 
+    /// Whether this converter moves coded streams from one container to
+    /// another without decoding them (the container pairs). The planner
+    /// never puts two such converters in a row: what the second could
+    /// carry on is only what all three containers hold, and the pair from
+    /// the first's input straight to the second's output exists exactly
+    /// when there is such a codec. A constant; it runs none of the
+    /// conversion.
+    fn copies_streams(&self) -> bool {
+        false
+    }
+
     /// Whether `convert_parts` writes each part of a many-part input (every
     /// sheet, table, or page) as its own output, where `convert` writes
     /// only the first.
