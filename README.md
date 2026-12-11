@@ -65,7 +65,7 @@ publishes `sublime-<version>-wasm.zip` with `sublime.wasm`, a small
 the same zip is the same converter built for speed (about twice as fast
 on images, 60% larger, for browsers from 2021 on and Safari 16.4). Six
 bundles beside them carry some formats only, for a page that needs no
-more: `sublime-images.wasm` (200 KB with brotli, against 1.21 MB for the
+more: `sublime-images.wasm` (200 KB with brotli, against 1.26 MB for the
 whole), `sublime-images-heic.wasm`, `sublime-audio.wasm` (audio files and
 the containers), `sublime-media.wasm` (the video and audio containers
 alone, for a page that remuxes, cuts or muxes video),

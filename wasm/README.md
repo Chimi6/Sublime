@@ -840,13 +840,13 @@ and `sublime-<bundle>-threads.wasm`:
 
 | Bundle | Families (formats) | Small: bytes, gzip, brotli | Fast | Threaded |
 |---|---|---|---|---|
-| `sublime` | every one | 3,577,423, 1,532,084, 1,212,835 | 5,842,805, 2,145,985, 1,614,159 | 5,527,378, 2,153,566, 1,627,502 |
-| `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 536,067, 236,184, 199,912 | 768,380, 300,173, 242,585 | 762,717, 311,938, 253,651 |
-| `sublime-images-heic` | images and heic: the same and HEIC | 842,822, 360,867, 298,041 | 1,311,261, 488,620, 384,829 | 1,397,277, 543,979, 424,666 |
-| `sublime-audio` | audio and media: WAV, AIFF, FLAC, MP3, and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 646,446, 297,522, 250,607 | 1,035,421, 399,769, 317,623 | 1,064,461, 433,097, 344,462 |
-| `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (no audio codec) | 530,085, 250,138, 212,870 | 852,744, 333,859, 266,877 | 804,668, 335,898, 270,844 |
-| `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, Excel, OpenDocument spreadsheet | 566,841, 248,762, 207,275 | 879,648, 336,500, 264,837 | none |
-| `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,632,242, 1,138,902, 909,219 | 4,133,655, 1,544,509, 1,176,468 | none |
+| `sublime` | every one | 3,695,287, 1,587,983, 1,257,416 | 6,045,007, 2,222,868, 1,673,327 | 5,731,348, 2,232,978, 1,688,539 |
+| `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 537,110, 236,554, 199,941 | 770,800, 300,806, 242,966 | 764,801, 312,496, 254,299 |
+| `sublime-images-heic` | images and heic: the same and HEIC | 843,865, 361,246, 298,099 | 1,313,673, 489,162, 385,380 | 1,399,345, 544,582, 424,781 |
+| `sublime-audio` | audio and media: WAV, AIFF, FLAC, MP3, and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 768,535, 355,125, 298,404 | 1,244,316, 479,616, 378,699 | 1,277,753, 519,373, 411,544 |
+| `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (no audio codec) | 535,377, 254,462, 217,131 | 858,875, 338,367, 271,254 | 810,417, 340,584, 275,081 |
+| `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, Excel, OpenDocument spreadsheet | 568,033, 249,053, 207,179 | 882,086, 336,944, 265,428 | none |
+| `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,633,275, 1,139,365, 909,351 | 4,136,100, 1,545,043, 1,177,339 | none |
 
 A bundle converts between its own formats exactly as the full module
 does, byte for byte, and loads the same way:
@@ -888,8 +888,8 @@ that works on video: it changes a file's container, takes its sound out,
 mutes it, strips its tags, turns it and cuts it (`convert` and `remux`),
 describes it (`probe`) and writes WebCodecs output (`createMuxer`), all
 by copying streams, and it has no audio codec: a FLAC file's frames are
-copied into and out of Ogg, Matroska and MP4, and `wav` and `aiff` are
-not in that build (`wav -> flac` comes back `unknown-format`, "it comes
+copied into and out of Ogg, Matroska and MP4, and `wav`, `aiff` and
+`mp3` are not in that build (`wav -> flac` comes back `unknown-format`, "it comes
 with the audio family"). The other bundles have none of the media
 calls and their pages need not ship `sublime-media.js`: the loaders do
 not ask for it, `createMuxer` and `probe` throw "video and audio
@@ -914,8 +914,8 @@ for a page that picks the smallest module covering a conversion:
       "variant": "threads",
       "loader": "sublime-threads.js",
       "formats": ["bmp", "cur", "heic", "ico", "jpeg", "pam", "pbm", "pgm", "png", "ppm", "qoi", "tga", "tiff", "webp"],
-      "bytes": 1397277,
-      "brotli": 424666
+      "bytes": 1399345,
+      "brotli": 424781
     }
   ]
 }
