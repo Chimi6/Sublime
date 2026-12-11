@@ -459,10 +459,9 @@ pub fn stream_header(media: &Media) -> (Header, Vec<Option<Lane>>, Vec<String>) 
         let Some((track, mut lane)) = stream_track(shared, media.timescale, &mut losses) else {
             // Text and data tracks are described differently by every
             // family; none crosses yet.
-            losses.push(format!(
-                "the {} track ({}) was left out",
+            losses.push(media::said::left_out(
                 shared.kind.name(),
-                shared.codec.name()
+                shared.codec.name(),
             ));
             lanes.push(None);
             continue;

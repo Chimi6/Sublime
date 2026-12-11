@@ -10,7 +10,7 @@
 
 use std::io::Write;
 
-use crate::media::{Codec, Edit, MediaError, Source, TrackKind, earlier, rescale};
+use crate::media::{Codec, Edit, MediaError, Source, TrackKind, earlier, rescale, said};
 
 use super::demux::{Flavor, Movie, Sample, TrackTable, matrix_rotation, rotation_matrix};
 use super::mux::{
@@ -175,9 +175,7 @@ pub fn prepare(mut movie: Movie, options: &Options) -> Result<Prepared, MediaErr
         let keep = match table.track.kind {
             TrackKind::Video => {
                 if options.brand == Brand::M4a || !options.keep_video {
-                    notes
-                        .losses
-                        .push(format!("the video track ({name}) was left out"));
+                    notes.losses.push(said::left_out("video", &name));
                     false
                 } else {
                     true
@@ -189,14 +187,10 @@ pub fn prepare(mut movie: Movie, options: &Options) -> Result<Prepared, MediaErr
                     .audio_track
                     .is_none_or(|wanted| wanted == audio_number);
                 if !options.keep_audio {
-                    notes
-                        .losses
-                        .push(format!("the audio track ({name}) was left out"));
+                    notes.losses.push(said::left_out("audio", &name));
                     false
                 } else if !chosen {
-                    notes
-                        .losses
-                        .push(format!("audio track {audio_number} ({name}) was left out"));
+                    notes.losses.push(said::audio_left_out(audio_number, &name));
                     false
                 } else {
                     audio_found = true;
@@ -284,9 +278,7 @@ pub fn prepare(mut movie: Movie, options: &Options) -> Result<Prepared, MediaErr
     if options.strip {
         let had = movie.udta.is_some() || movie.meta.is_some() || !movie.loose.is_empty();
         if had {
-            notes
-                .losses
-                .push("tags and other metadata were removed".to_string());
+            notes.losses.push(said::TAGS_REMOVED.to_string());
         }
         movie.creation = 0;
         movie.modification = 0;
@@ -398,10 +390,8 @@ fn trim(movie: &mut Movie, options: &Options, notes: &mut Notes) -> Result<(), M
         if let Some(key) = key {
             start = key.max(0.0);
         }
-        if asked_start - start > 1e-6 {
-            notes.warnings.push(format!(
-                "the cut starts at {start:.3} s, the key frame before {asked_start:.3} s: nothing is re-encoded, so it cannot start between key frames"
-            ));
+        if let Some(moved) = said::cut_moved(start, asked_start) {
+            notes.warnings.push(moved);
         }
     }
     let mut cut = Vec::new();
@@ -542,14 +532,9 @@ fn trim(movie: &mut Movie, options: &Options, notes: &mut Notes) -> Result<(), M
         ));
     }
     movie.tracks = cut;
-    let shown_end = if end.is_finite() {
-        format!("{end:.3} s")
-    } else {
-        "the end".to_string()
-    };
-    notes.losses.push(format!(
-        "cut to the stretch from {start:.3} s to {shown_end}"
-    ));
+    notes
+        .losses
+        .push(said::cut(start, Some(end).filter(|end| end.is_finite())));
     Ok(())
 }
 

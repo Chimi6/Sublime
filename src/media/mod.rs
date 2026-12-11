@@ -12,6 +12,7 @@
 
 pub mod configs;
 pub mod options;
+pub mod said;
 pub mod stream;
 pub mod webcodecs;
 

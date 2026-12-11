@@ -425,6 +425,22 @@ check(await rejects(async () => {
   check((await sublime.convert(clip, "mp4", "mov")).status === "converted", "a closed muxer leaves the module working");
 }
 
+// --- what a copy left out, removed or cut is said in the same words by every container ---
+{
+  const webm = container("vp8-opus.webm");
+  for (const [bytes, format, codec] of [[clip, "mp4", "aac"], [webm, "webm", "opus"]]) {
+    const muted = await sublime.convert(bytes, format, format, { noAudio: true });
+    check(muted.status === "converted-with-loss" && muted.losses.includes(`the audio track (${codec}) was left out`), `${format} -> ${format}, muted: ${muted.status} ${JSON.stringify(muted.losses)}`);
+    const stripped = await sublime.convert(format === "mp4" ? fixture("gps.mp4") : bytes, format, "mkv", { stripMetadata: true });
+    check(stripped.status === "converted-with-loss" && stripped.losses.includes("tags and other metadata were removed"), `${format} -> mkv, stripped: ${stripped.status} ${JSON.stringify(stripped.losses)}`);
+  }
+  for (const [bytes, format, start, end, key] of [[clip, "mp4", 0.7, 0.9, "0.500"], [webm, "webm", 1.5, 1.9, "1.000"]]) {
+    const cut = await sublime.convert(bytes, format, format, { start, end });
+    check(cut.status === "converted-with-loss" && cut.losses.includes(`cut to the stretch from ${key} s to ${end.toFixed(3)} s`), `${format} cut: ${cut.status} ${JSON.stringify(cut.losses)}`);
+    check(cut.warnings.some((warning) => warning.startsWith(`the cut starts at ${key} s, the key frame before ${start.toFixed(3)} s`)), `${format} cut says where it starts: ${JSON.stringify(cut.warnings)}`);
+  }
+}
+
 // --- an option's name, either way it is written, at every entry point ---
 // `noAudio` and `"no-audio"` are one option: the module takes both.
 {

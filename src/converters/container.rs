@@ -17,7 +17,7 @@ use crate::io::isobmff::demux;
 use crate::io::isobmff::mux::Brand;
 use crate::io::isobmff::remux::{self, Notes, Options, Plan};
 use crate::media::options::{CopyOptions, Layout};
-use crate::media::{FileSource, MediaError, Source};
+use crate::media::{FileSource, MediaError, Source, said};
 
 /// The length of a fragmented file's pieces, in milliseconds.
 const FRAGMENT_MILLIS: u32 = 2000;
@@ -132,11 +132,7 @@ pub fn write_from(
             TrackKind::Subtitle | TrackKind::Other => false,
         };
         if !keep {
-            let said = format!(
-                "the {} track ({}) was left out",
-                track.kind.name(),
-                track.codec.name()
-            );
+            let said = said::left_out(track.kind.name(), track.codec.name());
             context.loss(name, Location::default(), said);
             places.push(None);
             continue;
@@ -157,11 +153,7 @@ pub fn write_from(
     let mut metadata = media.metadata.clone();
     if copy.strip_metadata {
         if !metadata.is_empty() {
-            context.loss(
-                name,
-                Location::default(),
-                "tags and other metadata were removed",
-            );
+            context.loss(name, Location::default(), said::TAGS_REMOVED);
         }
         metadata = Default::default();
     }

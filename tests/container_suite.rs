@@ -1418,3 +1418,130 @@ fn hostile_and_damaged_files_cross_without_panicking() {
         }
     }
 }
+
+/// What a copy left out, removed or cut is said in the same words
+/// whatever the two containers: a page (or a script) that reads the
+/// losses of an MP4 copy reads the same of a WebM one.
+#[test]
+fn every_family_says_what_a_copy_left_out_in_the_same_words() {
+    let webm = fixture("vp8-opus.webm");
+    let mp4 = mp4_fixture("h264-aac.mp4");
+    let ogv = fixture("theora-vorbis.ogv");
+    let muted = || CopyOptions {
+        no_audio: true,
+        ..CopyOptions::default()
+    };
+    let silent = || CopyOptions {
+        no_video: true,
+        ..CopyOptions::default()
+    };
+    let has = |said: &[String], wanted: &str| said.iter().any(|line| line == wanted);
+    // Every family at one end or both: MP4's own pairs, Matroska's own,
+    // and the two crossings.
+    for (bytes, from, to, video, audio) in [
+        (&mp4, "mp4", "mp4", "h264", "aac"),
+        (&mp4, "mp4", "mov", "h264", "aac"),
+        (&mp4, "mp4", "mkv", "h264", "aac"),
+        (&webm, "webm", "webm", "vp8", "opus"),
+        (&webm, "webm", "mkv", "vp8", "opus"),
+        (&webm, "webm", "mp4", "vp8", "opus"),
+        (&ogv, "ogg", "mkv", "mkv:V_THEORA", "vorbis"),
+    ] {
+        let what = format!("{from} to {to}");
+        let (_, losses, _) = cross(bytes, from, to, muted()).expect(&what);
+        let wanted = format!("the audio track ({audio}) was left out");
+        assert!(has(&losses, &wanted), "{what}, muted: {losses:?}");
+        let (_, losses, _) = cross(bytes, from, to, silent()).expect(&what);
+        let wanted = format!("the video track ({video}) was left out");
+        assert!(has(&losses, &wanted), "{what}, no video: {losses:?}");
+    }
+    // A plain copy of the same files loses none of that.
+    for (bytes, from, to) in [(&webm, "webm", "webm"), (&mp4, "mp4", "mkv")] {
+        let (_, losses, _) = cross(bytes, from, to, CopyOptions::default()).expect("plain");
+        assert!(
+            !losses.iter().any(|loss| loss.contains("left out")),
+            "{from} to {to}: {losses:?}"
+        );
+    }
+    // One audio track of two.
+    let two = mp4_fixture("two-audio.mp4");
+    let second = || CopyOptions {
+        audio_track: Some(2),
+        ..CopyOptions::default()
+    };
+    for to in ["mp4", "mkv"] {
+        let (_, losses, _) = cross(&two, "mp4", to, second()).expect("the second track");
+        let said = losses
+            .iter()
+            .any(|loss| loss.starts_with("audio track 1 (") && loss.ends_with(") was left out"));
+        assert!(said, "mp4 to {to}: {losses:?}");
+    }
+    // Tags removed.
+    let stripped = || CopyOptions {
+        strip_metadata: true,
+        ..CopyOptions::default()
+    };
+    let tagged = mp4_fixture("gps.mp4");
+    for (bytes, from, to) in [
+        (&tagged, "mp4", "mp4"),
+        (&tagged, "mp4", "mkv"),
+        (&webm, "webm", "webm"),
+        (&webm, "webm", "mkv"),
+        (&webm, "webm", "mp4"),
+        (&fixture("opusenc.opus"), "opus", "ogg"),
+        (&fixture("cover.flac"), "flac", "flac"),
+    ] {
+        let (_, losses, _) = cross(bytes, from, to, stripped()).expect("stripped");
+        assert!(
+            has(&losses, "tags and other metadata were removed"),
+            "{from} to {to}: {losses:?}"
+        );
+    }
+    // A cut, and the key frame it moved back to: vp8-opus.webm has key
+    // frames a second apart, h264-aac.mp4 at 0 and 0.5 s.
+    for (bytes, from, to, start, end, key) in [
+        (&webm, "webm", "webm", 1_300_000, 1_800_000, "1.000"),
+        (&webm, "webm", "mkv", 1_300_000, 1_800_000, "1.000"),
+        (&mp4, "mp4", "mp4", 700_000, 900_000, "0.500"),
+        (&mp4, "mp4", "mkv", 700_000, 900_000, "0.500"),
+    ] {
+        let what = format!("{from} to {to}");
+        let cut = CopyOptions {
+            start: Some(start),
+            end: Some(end),
+            ..CopyOptions::default()
+        };
+        let (_, losses, warnings) = cross(bytes, from, to, cut).expect(&what);
+        let seconds = |micros: u64| format!("{:.3}", micros as f64 / 1e6);
+        let stretch = format!("cut to the stretch from {key} s to {} s", seconds(end));
+        assert!(has(&losses, &stretch), "{what}: {losses:?}");
+        let moved = format!(
+            "the cut starts at {key} s, the key frame before {} s: nothing is re-encoded, so it cannot start between key frames",
+            seconds(start)
+        );
+        assert!(has(&warnings, &moved), "{what}: {warnings:?}");
+    }
+    // Sound alone is cut where it was asked: a loss, and no warning.
+    let opus = fixture("tone.opus");
+    let cut = CopyOptions {
+        start: Some(250_000),
+        ..CopyOptions::default()
+    };
+    let (_, losses, warnings) = cross(&opus, "opus", "opus", cut).expect("an Opus cut");
+    assert!(
+        has(&losses, "cut to the stretch from 0.250 s to the end"),
+        "{losses:?}"
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    // An end alone.
+    let cut = CopyOptions {
+        end: Some(1_500_000),
+        ..CopyOptions::default()
+    };
+    let (_, losses, warnings) = cross(&webm, "webm", "webm", cut).expect("an end");
+    assert!(
+        has(&losses, "cut to the stretch from 0.000 s to 1.500 s"),
+        "{losses:?}"
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+}

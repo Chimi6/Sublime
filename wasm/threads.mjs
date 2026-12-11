@@ -58,7 +58,7 @@ const muxed = await muxer.finish();
 await Promise.all(adding);
 check(muxed.bytes.length === muxed.size && muxed.size > 15000, `the muxer in the worker returns the file: ${muxed.size}`);
 const remuxed = await sublime.convert(muxed.bytes, "webm", "opus", { noVideo: true });
-check(remuxed.status === "converted" && remuxed.bytes.length > 300, `the muxed file reads back: ${remuxed.status} ${remuxed.message}`);
+check(remuxed.status === "converted-with-loss" && remuxed.losses.join() === "the video track (vp8) was left out" && remuxed.bytes.length > 300, `the muxed file reads back: ${remuxed.status} ${remuxed.message}`);
 const refusedTrack = await sublime.createMuxer("webm", { tracks: [{ codec: "flac", sampleRate: 44100, numberOfChannels: 2 }] })
   .finish().then(() => "", (error) => error.message);
 check(refusedTrack.includes("description"), `a track that lacks its configuration is refused: ${refusedTrack}`);

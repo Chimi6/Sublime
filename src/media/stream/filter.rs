@@ -8,9 +8,11 @@
 
 use std::io;
 
+use super::bridge::shared_codec;
 use super::xiph;
 use super::{Codec, Header, Kind, MAX_PACKET_BYTES, MediaSink, Notes, Packet, Track, rescale};
 use crate::media::options::CopyOptions;
+use crate::media::said;
 
 /// What the filter is asked for: the stream-copy options
 /// (`media::options::CopyOptions`) that mean something to a copy of
@@ -157,10 +159,26 @@ impl<'a> Filter<'a> {
         }
     }
 
+    /// Says what the cut keeps, and where it starts when that is not
+    /// where it was asked to: at a key frame of the picture.
+    fn say_cut(&mut self) {
+        let seconds = |nanoseconds: u64| nanoseconds as f64 / 1e9;
+        let start = seconds(self.cut.max(0) as u64);
+        self.notes
+            .lose(said::cut(start, self.options.end.map(seconds)));
+        let asked = seconds(self.options.start.unwrap_or(0));
+        if self.reference.is_some()
+            && let Some(moved) = said::cut_moved(start, asked)
+        {
+            self.notes.warn(moved);
+        }
+    }
+
     /// The output's zero is settled: adjusts the header for it and hands
     /// it on.
     fn begin(&mut self, source_tracks: &[(usize, i64)]) -> io::Result<()> {
         let cut = self.cut;
+        self.say_cut();
         // An Opus track kept from before the cut discards what it
         // decodes before it: its pre-skip grows by that much.
         for (source, first_pts) in source_tracks {
@@ -410,6 +428,14 @@ impl MediaSink for Filter<'_> {
                 audio_number += 1;
             }
             if !self.chosen(track, audio_number) {
+                let codec = shared_codec(&track.codec);
+                let left_out = match track.kind {
+                    Kind::Audio if !self.options.no_audio => {
+                        said::audio_left_out(audio_number, codec.name())
+                    }
+                    kind => said::left_out(kind.name(), codec.name()),
+                };
+                self.notes.lose(left_out);
                 self.map.push(None);
                 continue;
             }
@@ -476,6 +502,22 @@ impl MediaSink for Filter<'_> {
             duration: header.duration,
         };
         if self.options.strip_metadata {
+            let had = !output.metadata.is_empty()
+                || output
+                    .attachments
+                    .iter()
+                    .any(|attachment| attachment.mime.starts_with("image/"))
+                || output
+                    .chapters
+                    .iter()
+                    .any(|chapter| !chapter.title.is_empty())
+                || output
+                    .tracks
+                    .iter()
+                    .any(|track| !track.name.is_empty() || !track.tags.is_empty());
+            if had {
+                self.notes.lose(said::TAGS_REMOVED);
+            }
             output.metadata = Default::default();
             output
                 .attachments
@@ -501,6 +543,7 @@ impl MediaSink for Filter<'_> {
             }
             self.cut = 0;
             self.header.duration = None;
+            self.say_cut();
         }
         self.inner.start(&self.header)
     }
