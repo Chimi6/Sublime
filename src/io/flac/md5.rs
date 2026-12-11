@@ -41,57 +41,93 @@ impl Default for Md5 {
     }
 }
 
-/// One step. The value mixed from the other three words is the last
-/// to be ready (it waits on the step before), so it is added last: the
-/// rest of the sum is done while it is still being made.
-#[inline(always)]
-fn step(mixed: u32, a: u32, b: u32, word: u32, sine: u32, shift: u32) -> u32 {
-    a.wrapping_add(word)
-        .wrapping_add(sine)
-        .wrapping_add(mixed)
-        .rotate_left(shift)
-        .wrapping_add(b)
+/// The word a step takes, by its round.
+const fn word_of(step: usize) -> usize {
+    match step / 16 {
+        0 => step,
+        1 => (5 * step + 1) % 16,
+        2 => (3 * step + 5) % 16,
+        _ => (7 * step) % 16,
+    }
 }
 
-/// Each round is its own loop of sixteen steps with its own mixing
-/// function and word order, so the compiler unrolls it with every
-/// index, constant and rotation known.
+/// The steps are written out, sixteen a round, each round with its own
+/// mixing function, so every index, constant and rotation is known.
+///
+/// What bounds the speed is the path from one step's result to the
+/// next's: the mixing, a sum, the rotation, a sum. The value mixed from
+/// the other three words is the last to be ready (it waits on the step
+/// before), so everything else is summed first, and that sum passed
+/// through `black_box` so that it stays one number: left to itself the
+/// compiler reorders the additions and puts the constant, or the mixed
+/// value, where it adds one or two operations to that path.
 fn compress(state: &mut [u32; 4], block: &[u8; 64]) {
     let mut words = [0u32; 16];
     for (word, bytes) in words.iter_mut().zip(block.chunks_exact(4)) {
         *word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     }
     let [mut a, mut b, mut c, mut d] = *state;
-    for index in 0..16 {
-        let mixed = d ^ (b & (c ^ d));
-        let next = step(
-            mixed,
-            a,
-            b,
-            words[index],
-            SINES[index],
-            SHIFTS[0][index % 4],
-        );
-        (a, d, c, b) = (d, c, b, next);
+    // One step: `$a` becomes the new word; `$late` is what joins the
+    // sum after the barrier, the mixed value last.
+    macro_rules! step {
+        ($a:ident, $b:ident, $step:expr, $($late:expr),+) => {
+            let ready = $a
+                .wrapping_add(words[word_of($step)])
+                .wrapping_add(SINES[$step]);
+            $a = std::hint::black_box(ready)
+                $(.wrapping_add($late))+
+                .rotate_left(SHIFTS[$step / 16][$step % 4])
+                .wrapping_add($b);
+        };
     }
-    for index in 0..16 {
-        let mixed = c ^ (d & (b ^ c));
-        let word = words[(5 * index + 1) % 16];
-        let next = step(mixed, a, b, word, SINES[16 + index], SHIFTS[1][index % 4]);
-        (a, d, c, b) = (d, c, b, next);
+    // Four steps, the four words taking turns.
+    macro_rules! four {
+        ($mix:ident, $step:expr) => {
+            $mix!(a, b, c, d, $step);
+            $mix!(d, a, b, c, $step + 1);
+            $mix!(c, d, a, b, $step + 2);
+            $mix!(b, c, d, a, $step + 3);
+        };
     }
-    for index in 0..16 {
-        let mixed = b ^ c ^ d;
-        let word = words[(3 * index + 5) % 16];
-        let next = step(mixed, a, b, word, SINES[32 + index], SHIFTS[2][index % 4]);
-        (a, d, c, b) = (d, c, b, next);
+    macro_rules! first {
+        ($a:ident, $b:ident, $c:ident, $d:ident, $step:expr) => {
+            step!($a, $b, $step, $d ^ ($b & ($c ^ $d)))
+        };
     }
-    for index in 0..16 {
-        let mixed = c ^ (b | !d);
-        let word = words[(7 * index) % 16];
-        let next = step(mixed, a, b, word, SINES[48 + index], SHIFTS[3][index % 4]);
-        (a, d, c, b) = (d, c, b, next);
+    // Either `b` or `c` in each bit, by `d`: the two halves share no
+    // bit, so they add, and the half without `b` (the word made last)
+    // joins the sum before it.
+    macro_rules! second {
+        ($a:ident, $b:ident, $c:ident, $d:ident, $step:expr) => {
+            step!($a, $b, $step, !$d & $c, $d & $b)
+        };
     }
+    macro_rules! third {
+        ($a:ident, $b:ident, $c:ident, $d:ident, $step:expr) => {
+            step!($a, $b, $step, $b ^ ($c ^ $d))
+        };
+    }
+    macro_rules! fourth {
+        ($a:ident, $b:ident, $c:ident, $d:ident, $step:expr) => {
+            step!($a, $b, $step, $c ^ ($b | !$d))
+        };
+    }
+    four!(first, 0);
+    four!(first, 4);
+    four!(first, 8);
+    four!(first, 12);
+    four!(second, 16);
+    four!(second, 20);
+    four!(second, 24);
+    four!(second, 28);
+    four!(third, 32);
+    four!(third, 36);
+    four!(third, 40);
+    four!(third, 44);
+    four!(fourth, 48);
+    four!(fourth, 52);
+    four!(fourth, 56);
+    four!(fourth, 60);
     state[0] = state[0].wrapping_add(a);
     state[1] = state[1].wrapping_add(b);
     state[2] = state[2].wrapping_add(c);

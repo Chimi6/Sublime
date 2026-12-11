@@ -46,6 +46,13 @@ variable block sizes) are built by hand in `decode.rs`'s tests.
   frame larger than it; a frame cut by the window's end is decoded
   again once more has been read. Memory is the window (256 KiB) and one
   block.
+- Speed: a Rice code costs one count of leading zeros and one shift of
+  the bit window; a predictor is undone in 32-bit arithmetic where the
+  stream's sums fit it (the reference decoder's rule), and for the
+  shorter predictors every term of a sample's sum but the newest
+  sample's is made a turn early; the MD5's additions are ordered so a
+  step waits on four operations; the frame CRC goes sixteen bytes a
+  step.
 
 ## The encoder
 
@@ -56,9 +63,9 @@ One table says what each effort tries (`Params::new` in `encode.rs`):
 | block (up to 48 kHz / above) | 2304 / 4608 | 4096 / 8192 | 4096 / 8192 |
 | predictors | fixed | fixed, linear to order 12 | fixed, linear to order 12 |
 | fits of the linear predictor | none | 1 (Tukey window) | 9 (whole, halves, thirds, the block less each third) |
-| predictors run and coded | 1 | 2 (linear, fixed) | 3 (two linear, fixed) |
+| predictors run and coded | 1 | 2 (linear, fixed) | 4 (three linear, fixed) |
 | Rice partition order, up to | 4 | 6 | 6 |
-| stereo | pairing estimated | pairing estimated | every pairing compared |
+| stereo | pairing estimated | pairing estimated; the two cheapest coded and compared when close | every pairing compared |
 
 - A linear predictor is fitted by windowing the block, its
   autocorrelation, and the Levinson-Durbin recursion, which gives
@@ -80,16 +87,28 @@ One table says what each effort tries (`Params::new` in `encode.rs`):
   fewer bits.
 - Stereo: a pairing (left and right, left and side, side and right, or
   mid and side) is picked from each channel's second-order
-  residual, in fast and balanced, and its two channels are coded. Max
-  codes all four channels with one fit each, compares the four pairings
-  by their coded size, and codes the two channels of the cheapest
-  thoroughly: every pairing is compared on an equal footing, and the
-  nine fits are spent only on the two channels that are written.
+  residual, in fast and balanced, and its two channels are coded. The
+  estimate is made from the left and the right alone (the side's
+  residual is the difference of theirs, the mid's half their sum), so
+  the mid and the side are only made when a pairing takes them. In
+  balanced, when the two cheapest pairings are within a sixteenth of
+  each other by that estimate, the channels of both are coded and the
+  sizes compared. Max codes all four channels with one fit each,
+  compares the four pairings by their coded size, and codes the two
+  channels of the cheapest thoroughly: every pairing is compared on an
+  equal footing, and the nine fits are spent only on the two channels
+  that are written.
 - Constant blocks and wasted bits are found first.
+- The residual is written two Rice codes a store, into a word whose
+  whole bytes move to the output without a branch
+  (`BitWriter::write_partitions`); the sums the choices are made by are
+  taken in 32-bit vector lanes, in runs short enough not to overflow.
 - Frames are encoded on every core by a pool of threads and written in
-  order, with at most three blocks in flight a thread; the MD5 is taken
-  on a thread of its own. One thread where there are none
-  (WebAssembly).
+  order, with at most three blocks handed out and not yet written a
+  thread; the window tables are shared by the threads; the MD5 is taken
+  on a thread of its own, of bytes the workers packed. One thread where
+  there are none (WebAssembly). The bytes are the same however many
+  threads there are.
 - The streams are subset streams with a fixed block size, the
   signature, the tags as Vorbis comments (vendor `Sublime`), the
   pictures as PICTURE blocks (a picture whose tag did not state its
@@ -106,7 +125,10 @@ One table says what each effort tries (`Params::new` in `encode.rs`):
 - No seek table and no padding are written (a player seeks by
   bisection; a tagger must rewrite the file to grow the tags).
 - Variable block sizes are decoded and never written; neither are
-  escaped partitions.
+  escaped partitions. Written, by coding every block whole, as halves
+  and as quarters and keeping the smallest, they made max 0.14% smaller
+  for three times the time (`DOCS/STATE.md` has what else was measured
+  at max and not kept).
 - A 32-bit stereo stream is coded without mid and side (its side
   channel would need 33 bits).
 - Float input becomes integers (32-bit float to 24 bits, 64-bit to 32),

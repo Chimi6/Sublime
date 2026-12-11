@@ -232,8 +232,86 @@ fn restore_lpc<const ORDER: usize>(samples: &mut [i32], oldest_first: &[i64], sh
     }
 }
 
-/// `restore_lpc` for any order: the orders past the twelve a subset
-/// stream uses.
+/// `restore_lpc` for the shorter predictors. Each sample waits on the
+/// one before it, so what bounds the loop is the path from one sample
+/// to the next: here that is one product, one sum, the shift and the
+/// residual, because the rest of a sample's sum (every term but the
+/// newest sample's) is made a turn early, while the sample before is.
+/// Past eight coefficients the multiplications themselves take longer
+/// than that path and the plain loop is as fast.
+fn restore_lpc_early<const ORDER: usize>(samples: &mut [i32], oldest_first: &[i64], shift: u32) {
+    let Ok(coefficients): Result<[i64; ORDER], _> = oldest_first.try_into() else {
+        return;
+    };
+    if samples.len() <= ORDER || ORDER == 0 {
+        return;
+    }
+    let last = ORDER - 1;
+    let older_of = |history: &[i32]| {
+        let mut older = 0i64;
+        for tap in 0..last {
+            older += coefficients[tap] * i64::from(history[tap]);
+        }
+        older
+    };
+    let mut newest = samples[last];
+    let mut older = older_of(&samples[..last]);
+    for index in ORDER..samples.len() {
+        let sum = older + coefficients[last] * i64::from(newest);
+        older = older_of(&samples[index + 1 - ORDER..index]);
+        newest = samples[index].wrapping_add((sum >> shift) as i32);
+        samples[index] = newest;
+    }
+}
+
+/// `restore_lpc` in 32-bit arithmetic, for a stream whose sums fit it
+/// (`fits_narrow`): the sums are then the same numbers, and wrapping
+/// arithmetic leaves them so.
+fn restore_narrow<const ORDER: usize>(samples: &mut [i32], oldest_first: &[i64], shift: u32) {
+    let mut coefficients = [0i32; ORDER];
+    for (slot, coefficient) in coefficients.iter_mut().zip(oldest_first) {
+        *slot = *coefficient as i32;
+    }
+    for index in ORDER..samples.len() {
+        let mut sum = 0i32;
+        let history = &samples[index - ORDER..index];
+        for tap in 0..ORDER {
+            sum = sum.wrapping_add(coefficients[tap].wrapping_mul(history[tap]));
+        }
+        samples[index] = samples[index].wrapping_add(sum >> shift);
+    }
+}
+
+/// `restore_lpc_early` in 32-bit arithmetic.
+fn restore_narrow_early<const ORDER: usize>(samples: &mut [i32], oldest_first: &[i64], shift: u32) {
+    let mut coefficients = [0i32; ORDER];
+    for (slot, coefficient) in coefficients.iter_mut().zip(oldest_first) {
+        *slot = *coefficient as i32;
+    }
+    if samples.len() <= ORDER || ORDER == 0 {
+        return;
+    }
+    let last = ORDER - 1;
+    let older_of = |history: &[i32]| {
+        let mut older = 0i32;
+        for tap in 0..last {
+            older = older.wrapping_add(coefficients[tap].wrapping_mul(history[tap]));
+        }
+        older
+    };
+    let mut newest = samples[last];
+    let mut older = older_of(&samples[..last]);
+    for index in ORDER..samples.len() {
+        let sum = older.wrapping_add(coefficients[last].wrapping_mul(newest));
+        older = older_of(&samples[index + 1 - ORDER..index]);
+        newest = samples[index].wrapping_add(sum >> shift);
+        samples[index] = newest;
+    }
+}
+
+/// `restore_lpc` for any order: the orders past sixteen (a subset
+/// stream stops at twelve up to 48 kHz, and few encoders go further
+/// above it).
 fn restore_lpc_long(samples: &mut [i32], oldest_first: &[i64], shift: u32) {
     let order = oldest_first.len();
     for index in order..samples.len() {
@@ -247,20 +325,49 @@ fn restore_lpc_long(samples: &mut [i32], oldest_first: &[i64], shift: u32) {
     }
 }
 
-fn restore_lpc_any(samples: &mut [i32], oldest_first: &[i64], shift: u32) {
+/// Whether every sum of a predictor of `order` coefficients of
+/// `precision` bits over samples of `bits` bits fits 32 bits: the rule
+/// the reference decoder picks its 32-bit loop by.
+fn fits_narrow(bits: u32, precision: u32, order: usize) -> bool {
+    order > 0 && bits + precision + order.ilog2() <= 32
+}
+
+fn restore_lpc_any(samples: &mut [i32], oldest_first: &[i64], shift: u32, narrow: bool) {
+    if narrow {
+        match oldest_first.len() {
+            1 => restore_narrow_early::<1>(samples, oldest_first, shift),
+            2 => restore_narrow_early::<2>(samples, oldest_first, shift),
+            3 => restore_narrow_early::<3>(samples, oldest_first, shift),
+            4 => restore_narrow_early::<4>(samples, oldest_first, shift),
+            5 => restore_narrow_early::<5>(samples, oldest_first, shift),
+            6 => restore_narrow_early::<6>(samples, oldest_first, shift),
+            7 => restore_narrow_early::<7>(samples, oldest_first, shift),
+            8 => restore_narrow_early::<8>(samples, oldest_first, shift),
+            9 => restore_narrow_early::<9>(samples, oldest_first, shift),
+            10 => restore_narrow_early::<10>(samples, oldest_first, shift),
+            11 => restore_narrow_early::<11>(samples, oldest_first, shift),
+            12 => restore_narrow::<12>(samples, oldest_first, shift),
+            _ => restore_lpc_long(samples, oldest_first, shift),
+        }
+        return;
+    }
     match oldest_first.len() {
-        1 => restore_lpc::<1>(samples, oldest_first, shift),
-        2 => restore_lpc::<2>(samples, oldest_first, shift),
-        3 => restore_lpc::<3>(samples, oldest_first, shift),
-        4 => restore_lpc::<4>(samples, oldest_first, shift),
-        5 => restore_lpc::<5>(samples, oldest_first, shift),
-        6 => restore_lpc::<6>(samples, oldest_first, shift),
-        7 => restore_lpc::<7>(samples, oldest_first, shift),
-        8 => restore_lpc::<8>(samples, oldest_first, shift),
+        1 => restore_lpc_early::<1>(samples, oldest_first, shift),
+        2 => restore_lpc_early::<2>(samples, oldest_first, shift),
+        3 => restore_lpc_early::<3>(samples, oldest_first, shift),
+        4 => restore_lpc_early::<4>(samples, oldest_first, shift),
+        5 => restore_lpc_early::<5>(samples, oldest_first, shift),
+        6 => restore_lpc_early::<6>(samples, oldest_first, shift),
+        7 => restore_lpc_early::<7>(samples, oldest_first, shift),
+        8 => restore_lpc_early::<8>(samples, oldest_first, shift),
         9 => restore_lpc::<9>(samples, oldest_first, shift),
         10 => restore_lpc::<10>(samples, oldest_first, shift),
         11 => restore_lpc::<11>(samples, oldest_first, shift),
         12 => restore_lpc::<12>(samples, oldest_first, shift),
+        13 => restore_lpc::<13>(samples, oldest_first, shift),
+        14 => restore_lpc::<14>(samples, oldest_first, shift),
+        15 => restore_lpc::<15>(samples, oldest_first, shift),
+        16 => restore_lpc::<16>(samples, oldest_first, shift),
         _ => restore_lpc_long(samples, oldest_first, shift),
     }
 }
@@ -455,6 +562,7 @@ impl Decoder {
                 }
                 self.coefficients.clear();
                 let mut shift = 0u32;
+                let mut narrow = false;
                 if kind >= 32 {
                     let precision = reader.read(4) as u32 + 1;
                     if precision == 16 {
@@ -468,6 +576,7 @@ impl Decoder {
                         return malformed("a FLAC predictor shifts the wrong way");
                     }
                     shift = signed_shift as u32;
+                    narrow = fits_narrow(bits, precision, order);
                     for _ in 0..order {
                         self.coefficients.push(reader.read_signed(precision));
                     }
@@ -480,7 +589,7 @@ impl Decoder {
                 if is_wide {
                     restore_wide(&mut self.wide, samples, &self.coefficients, shift);
                 } else if kind >= 32 {
-                    restore_lpc_any(samples, &self.coefficients, shift);
+                    restore_lpc_any(samples, &self.coefficients, shift, narrow);
                 } else {
                     restore_fixed(samples, order);
                 }
