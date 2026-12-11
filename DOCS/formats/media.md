@@ -4,9 +4,11 @@
 for samples and `src/image` for pixels: **tracks and packets**. A demuxer
 describes what a file holds and hands out its packets; a muxer takes the
 same description and the same packets. Nothing in it decodes. This page
-is the contract between container modules (ISO BMFF in `src/io/isobmff`,
-and Matroska/WebM, Ogg and MPEG-TS to come): read it before writing a
-demuxer or a muxer, and change it here first when the model has to grow.
+is the contract between container modules (ISO BMFF in `src/io/isobmff`;
+Matroska and WebM, Ogg, FLAC as packets and MPEG-TS through the
+streaming half, `media::stream`, described at the end): read it before
+writing a demuxer or a muxer, and change it here first when the model
+has to grow.
 
 ## Why packets, and why these fields
 
@@ -212,7 +214,153 @@ string, AAC-LC's from the rate and channel count.
    and asks for the one patch a file written in one pass needs
    (`Context::amend`). It refuses a cut, which needs an index before the
    first packet; a demuxer that has one can cut before it hands packets
-   over.
+   over. An audio track whose edit list skips media at its start (a
+   Matroska `CodecDelay`) has that said again in the file written
+   (`Mp4Writer::set_priming`); a video track's edit is made from its
+   packets' times.
 4. Fixtures written by another tool, with the packet hashes that tool
    reads (`scripts/gen-media-fixtures.sh`, `tests/media_suite.rs`), and a
    check against ffmpeg (`scripts/media-check`).
+
+## The streaming half: `media::stream`
+
+`src/media/stream` is a second, older set of types inside `src/media`,
+and the Matroska, WebM, Ogg, FLAC-packet and MPEG-TS code is written
+against it, not against the types above. It is here because those
+containers were written on another branch at the same time as ISO BMFF,
+and it stays for what it does that the pull model above does not:
+
+- **Single-pass input.** Its demuxers read a file once, front to back,
+  from an `audio::Source` that may be a pipe: `sublime convert - out.mkv`
+  works, and so does a `MediaRecorder` file whose Segment and Clusters
+  state no size and that has no index at all.
+- **Constant memory without an index.** Nothing is known ahead of the
+  packets, so nothing is held for them: a demuxer hands each packet to
+  a sink as it meets it (`MediaSink`: `start(&Header)`, `packet`,
+  `finish`, `done`, `notes`), borrowed from one buffer that is reused. A
+  gigabyte moves in about 10 MB.
+- **A filter that cuts without an index** (`stream::filter::Filter`):
+  the options of `CopyOptions` carried out on packets as they pass, the
+  cut found by holding one group of pictures.
+
+Its types, in short (`DOCS/formats/streaming.md` has them in full, with
+the filter's rules): `Header` (tracks, the audio hub's `Metadata`,
+chapters, attachments, a duration in nanoseconds), `Track` (kind,
+`Codec`, `private`, `timescale`, language, name, picture or sound,
+`default_duration`, `codec_delay` and `seek_preroll` in nanoseconds,
+`default`, `forced`, tags of its own), `Packet<'a>` (track, `pts`, an
+optional `dts`, an optional `duration`, `keyframe`, `discard_end`,
+borrowed `data`). Packet times are presentation times; a track with a
+codec delay has its first packet before zero.
+
+### How the two meet: `stream::bridge`
+
+| | Shared model (above) | Streaming half |
+|---|---|---|
+| A file's shape | `Media` | `Header` |
+| A track | `Track` (`config`, `edits`, `native`) | `Track` (`private`, `codec_delay`) |
+| A packet | `Packet` (owned or a range; `dts` and `duration` always) | `Packet<'a>` (borrowed; `dts` and `duration` optional) |
+| Reading | `Demuxer::next_packet` (pull, by decode time) | `Steps::step` into a `MediaSink` (push, in file order) |
+| Options | `CopyOptions` | `filter::MediaOptions`, made from `CopyOptions` |
+
+- **Descriptions** convert both ways (`shared_media`, `stream_header`,
+  `stream_track`). Codecs map one to one where both name them (VP8, VP9,
+  AV1, H.264, HEVC, Opus, Vorbis, FLAC, AAC, MP3, AC-3, E-AC-3, ALAC,
+  SubRip as `Text`, WebVTT); the rest go by `mkv:<CodecID>`. `config` is
+  `private` unchanged for every codec but VP9, whose Matroska
+  CodecPrivate is a list of features (profile, level, bit depth, chroma)
+  and becomes the eight-byte record and back. A codec delay becomes one
+  edit whose `media_time` is the delay, with every time moved on by it;
+  on the way back a leading gap becomes a time offset, the first
+  `media_time` a `CodecDelay` for audio (for Opus the pre-skip of its
+  `OpusHead`, rewritten to match) and a shift for video, and an edit
+  list of more pieces is flattened and reported. Chapters, attachments,
+  tags of single tracks, display size and colour have no place in
+  `Media`; rotation, subtitle and data tracks and whatever only `native`
+  held have none in `Header`: each is reported as a loss by the pair
+  that crosses.
+- **`Pull`** makes a stream demuxer a `Demuxer`. Each reader
+  (`MatroskaReader`, `OggReader`, `FlacPacketReader`, `MpegTsReader`)
+  implements `Steps`: one element, page, frame or transport packet a
+  step. `Pull` steps it into per-track queues until a packet can go
+  out, and gives the rules above their due:
+  - *By decode time across tracks*: the earliest of the tracks' next
+    packets (`media::earlier`, ties by arrival), once every track has
+    one in hand. Tracks are interleaved in the file, so that is a few
+    packets away; when a track has none for longer (sparse subtitles, a
+    stream that ended), the look-ahead stops at 1024 packets or 64 MiB
+    and the earliest in hand goes out. Beyond that bound the order
+    across tracks is the file's; within a track it is always exact.
+  - *A monotonic `dts`*: the source's where it has one (MPEG-TS; a PES
+    packet without one is decoded when it is shown). For Matroska video
+    that may be reordered (H.264, HEVC, MPEG-2 and what the model has no
+    name for; VP8, VP9 and AV1 are stored in presentation order) it is
+    the presentation times in ascending order, a fixed number of frames
+    late: the depth is measured on the track's first 64 packets (how far
+    a packet comes before its turn to be shown, the last 16 left out as
+    not yet certain), and the first packets' decode times step back from
+    the first presentation time by a frame each. A frame reordered
+    further than those 64 showed is decoded when it is shown. The whole
+    track is then moved on by depth times a frame, and an edit skips
+    that much, so the first picture is shown at zero: the way an MP4
+    file states reordering, and what `write_from` expects.
+  - *A real `duration`*: the packet's own (counted from the packet for
+    Opus, Vorbis and FLAC; the track's default; the block's), less what
+    is discarded at the end; otherwise the gap to the track's next
+    decode time, for which one packet a track is held back, and the
+    default duration or the last gap for the last.
+  - *Timescales*: a track counted in a rate keeps it (Ogg, FLAC,
+    MPEG-TS). Matroska counts in nanoseconds rounded to its millisecond:
+    sound is given its sample rate (48 kHz for Opus) and put back on its
+    sample grid while the stated times stay within two milliseconds of
+    it, so the MP4 written has exact sample durations; pictures are
+    given 90 kHz and keep their rounded times.
+  - *AV1*: a track without its `av1C` gets one from its first key frame
+    (`configs::av1_record`), waited for when the demuxer is opened.
+  Memory is the look-ahead and the 64-packet window, not the file.
+- **`drain`** moves any `Demuxer` into a `MediaSink` (reading ranges
+  from the `Source`), which in the converters is the filter and behind
+  it a stream muxer: MP4 into Matroska, WebM, Ogg, Opus and FLAC.
+
+`src/converters/media.rs` holds the pairs of this half, and the ones
+that cross: `IntoIso` (`Pull` into `container::write_from`, with the
+tracks MP4 cannot describe dropped first) and `FromIso` (`Mp4Demuxer`
+drained into the filter). The browser's push muxer for WebM and
+Matroska takes its tracks from `media::webcodecs` and converts them
+with `stream_track`.
+
+### What still uses the stream types, and what folding them away takes
+
+Still on `media::stream`: `src/io/ebml` (no model types), all of
+`src/io/matroska` (reader, writer, `push.rs`), `src/io/ogg`,
+`src/io/flac/stream.rs`, `src/io/mpegts`, `media/stream/filter.rs`, and
+`src/converters/media.rs`. Nothing in `src/io/isobmff` or
+`src/converters/container.rs` knows them.
+
+This is debt: two `Track`s, two `Packet`s, two `Codec` enums and two
+ways to read inside one hub, with a bridge that has to be right in both
+directions. Folding the stream types away would take, in order of cost:
+
+1. One `Codec` (the shared enum with the stream's extra names: MPEG-2
+   and MPEG-4 video, Theora, MP2, ASS), and the Matroska CodecID table
+   moved beside it. Mechanical.
+2. The muxers (`MatroskaWriter`, `OggWriter`, `FlacStreamWriter`) taking
+   `Vec<media::Track>` and `PacketSink`, with `codec_delay` read from
+   `edits`. Chapters and attachments need a place in `Media` first, or
+   Matroska-to-Matroska loses them.
+3. The filter over `media::Packet`, or its cut moved behind `Demuxer`
+   (a demuxer adapter that cuts), which would also give `write_from`
+   the cut it refuses today.
+4. The demuxers handing out `media::Packet` directly. This is the hard
+   one: `Demuxer` is a pull over a random-access `Source`, and these
+   demuxers are pushes over a stream. Either `Demuxer` grows a
+   streaming form (no `Source`, packets with their bytes), which is
+   what `Pull` already is from the outside, and the readers lose their
+   borrowed-packet fast path into a sink; or the push trait is kept as
+   a second, documented way to read. Until then a remux within this
+   half (`mkv` to `webm`) does not go through `Pull`: it would cost a
+   copy a packet and the look-ahead for nothing.
+5. `sublime.remux` in the browser for these containers needs demuxers
+   that can stop mid-element when the next slice of the file has not
+   arrived, and own their source: neither is true of a reader that
+   borrows an `audio::Source`.

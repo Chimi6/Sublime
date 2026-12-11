@@ -4,8 +4,11 @@ EBML elements (RFC 8794) holding tracks of coded packets in clusters
 (RFC 9559). WebM is the same syntax with the DocType `webm` and a short
 list of codecs (VP8, VP9, AV1, Opus, Vorbis). `src/io/ebml` reads and
 builds elements; `src/io/matroska` knows what they mean: `reader.rs`
-demuxes into the media hub (`DOCS/formats/streaming.md`), `writer.rs` muxes
-out of it, `push.rs` is the muxer a host pushes encoder output into.
+demuxes into the streaming half of the media hub (`media::stream`,
+`DOCS/formats/streaming.md`; `DOCS/formats/media.md` says how it meets
+the shared model), `writer.rs` muxes out of it, `push.rs` is the muxer
+a host pushes encoder output into (the browser's `createMuxer("webm")`
+and `("mkv")`, its tracks from `media::webcodecs`).
 
 ## Status
 
@@ -16,6 +19,19 @@ out of it, `push.rs` is the muxer a host pushes encoder output into.
   copied bit for bit.
 - From `ogg`, `opus`, `flac` and `ts` into `mkv` (and `webm` where the
   codec allows): shipped.
+- `mkv` and `webm` into `mp4`, `mov` and `m4a`, and `mp4`, `mov`, `m4a`
+  into `mkv` and `webm` (`3gp` into `mkv`): shipped, through
+  `stream::bridge` (`DOCS/formats/media.md`). Into MP4 the reader is
+  pulled as a `media::Demuxer`: video decode times are worked out from
+  the order of the frames (Matroska stores only when a frame is shown),
+  sound is put back on its sample grid, a `CodecDelay` becomes an edit,
+  and a VP9 track's feature list becomes its `vpcC`. Vorbis and subtitle
+  tracks, chapters and attachments do not go into MP4 (reported); a cut
+  into MP4 is refused. Checked against ffmpeg by hand: every Matroska
+  and WebM fixture converted to MP4 decodes without a message and its
+  streams hash as the source's (`ffmpeg -c copy -f streamhash`), and a
+  1.04 GB H.264 and AAC file converts in 0.33 to 0.53 s and 10 MB
+  (`ffmpeg -c copy`: 0.67 to 0.95 s, 74 MB).
 - Benchmarks against ffmpeg, mkvmerge and the Rust crates:
   `DOCS/benchmarks/mkv-remux.md`.
 

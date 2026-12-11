@@ -4,7 +4,10 @@ Logical streams of packets laced into checksummed pages (RFC 3533).
 `src/io/ogg`: `page.rs` (the header, the checksum, a page builder),
 `codecs.rs` (which codec a stream announces; how many samples a packet
 decodes to), `reader.rs` and `writer.rs` to and from the media hub
-(`DOCS/formats/streaming.md`). `.opus` is its own format id for an Ogg file
+(its streaming half: `DOCS/formats/streaming.md`, and `DOCS/formats/media.md`
+for how that meets MP4: `ogg`, `opus` and `flac` convert into `mp4`,
+`mov` and `m4a`, and those into `ogg`, `opus` and `flac`, where the
+codec is Opus or FLAC). `.opus` is its own format id for an Ogg file
 of one Opus stream; `.ogg`, `.oga` and `.ogv` are `ogg`.
 
 ## Status

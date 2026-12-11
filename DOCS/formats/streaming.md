@@ -1,13 +1,17 @@
 # The streaming media hub (`src/media/stream`)
 
-Containers (Matroska and WebM, Ogg, MPEG-TS, and ISO BMFF when it lands)
-do not convert through samples: they move coded packets from one wrapper
-to another without decoding. `src/media/stream` is the model they share, as
-`src/audio` is for PCM and `src/image` for pixels.
+Matroska and WebM, Ogg, FLAC as packets and MPEG-TS do not convert
+through samples: they move coded packets from one wrapper to another
+without decoding. `src/media/stream` is the model those four are written
+against: a push model, read in one pass, in the memory of a few packets.
 
-Written on `feat/ebml-ogg-ts` while ISO BMFF was being written on
-`feat/isobmff` from the same description; the two are to be reconciled
-when the branches meet. What is here was kept small for that.
+It is the second of two models inside `src/media`. The first, and the
+one every container converts through, is in `DOCS/formats/media.md`
+(`Media`, `Track`, `Packet`, the pull trait `Demuxer`): read that first.
+Its last section says why this half exists, how the two meet
+(`stream::bridge`), and what folding this one away would take. This
+page is the detail of this half: its types, its codec table, and the
+rules of its filter.
 
 ## Model
 
@@ -30,24 +34,32 @@ when the branches meet. What is here was kept small for that.
 - `MediaSink`: `start(&Header)`, `packet(&Packet)`, `finish()`, `done()`
   (the sink wants no more: a demuxer stops reading), `notes(&mut Notes)`.
   A muxer is a sink; a demuxer is a function from a `Source` to a sink,
-  as the audio readers are. Errors are the audio hub's (`MediaError` is
-  `AudioError`).
+  as the audio readers are (`read_matroska`, `read_ogg`,
+  `read_flac_packets`, `read_mpegts`). Errors are the audio hub's
+  (`MediaError` is `AudioError`).
+- `Steps`: the same demuxers a unit at a time (`MatroskaReader`,
+  `OggReader`, `FlacPacketReader`, `MpegTsReader`): `step(sink)` reads
+  one element, page, frame or transport packet and says whether input
+  remains; `end(sink)` flushes and finishes. The functions above are
+  `stream::run` over them; `bridge::Pull` steps them to hand packets out
+  one at a time as a `media::Demuxer`.
 
 Packet times are presentation times. A track whose decoder discards
 output at the start (Opus pre-skip) has `codec_delay` set and its first
 packet at minus that: Ogg writes `granule = pts + duration + pre-skip`,
-Matroska writes `block time = pts + CodecDelay`, MP4 would write an edit
-list.
+Matroska writes `block time = pts + CodecDelay`, and into MP4 the bridge
+moves the times on by the delay and the file gets an edit that skips it.
 
 ## Codecs
 
-`media::Codec` is an enum with an `Other(String)` case; `codec.rs` holds
-the one table, both ways:
+`media::stream::Codec` is an enum with an `Other(String)` case;
+`codec.rs` holds the one table, both ways (`bridge::shared_codec` and
+`stream_codec` map it to and from `media::Codec`):
 
 | Codec | Matroska CodecID | MP4 sample entry | `private` |
 |---|---|---|---|
 | VP8 | `V_VP8` | `vp08` | none |
-| VP9 | `V_VP9` | `vp09` | none (Matroska), `vpcC` payload when a source has one |
+| VP9 | `V_VP9` | `vp09` | none, or Matroska's list of features (profile, level, bit depth, chroma); the bridge converts it to and from the shared model's eight-byte record |
 | AV1 | `V_AV1` | `av01` | `av1C` payload |
 | H.264 | `V_MPEG4/ISO/AVC` | `avc1` (`avc3` read) | `avcC` payload; packets are length-prefixed NAL units |
 | HEVC | `V_MPEGH/ISO/HEVC` | `hvc1` (`hev1` read) | `hvcC` payload; packets are length-prefixed NAL units |
@@ -101,3 +113,11 @@ by `MediaOptions::from_copy`: the same fields, times in nanoseconds):
 
 The filter holds the packets since the last key frame until the cut is
 known: one group of pictures of memory, refused past 512 MiB.
+
+The same filter serves a source of the other model: `bridge::drain`
+feeds it from any `media::Demuxer`, so `mp4 -> mkv --start 1:00` is cut
+by these rules. Into MP4, MOV or M4A from this half there is no filter
+in the way (`container::write_from` chooses the tracks and removes the
+tags itself) and so no cut: it is refused, and the way is to convert,
+then cut the MP4.
+
