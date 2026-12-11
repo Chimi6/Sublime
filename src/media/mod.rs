@@ -11,13 +11,14 @@
 //! `fLaC` and its metadata blocks). A packet's times count in its track's
 //! `timescale` (ticks a second).
 
+pub mod buffer;
 pub mod codec;
 pub mod filter;
 pub mod xiph;
 
 use std::io;
 
-pub use crate::audio::{AudioError as MediaError, Metadata, Notes};
+pub use crate::audio::{AudioError as MediaError, Metadata, Notes, Tag, TagKey};
 pub use codec::Codec;
 
 /// The most tracks a file may declare: Matroska numbers them to 127 in
@@ -120,6 +121,9 @@ pub struct Track {
     /// Whether a player picks this track when nothing else decides.
     pub default: bool,
     pub forced: bool,
+    /// Tags of this track alone (Matroska tags aimed at a track, the
+    /// comments of a second Ogg stream).
+    pub tags: Vec<Tag>,
 }
 
 impl Track {
@@ -139,6 +143,7 @@ impl Track {
             seek_preroll: 0,
             default: true,
             forced: false,
+            tags: Vec::new(),
         }
     }
 

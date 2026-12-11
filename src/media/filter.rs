@@ -53,6 +53,19 @@ impl MediaOptions {
         *self != MediaOptions::default()
     }
 
+    /// Why the options cannot all be honoured, when they cannot.
+    pub fn conflict(&self) -> Option<&'static str> {
+        if let (Some(start), Some(end)) = (self.start, self.end)
+            && end <= start
+        {
+            return Some("--end must be later than --start");
+        }
+        if self.no_audio && self.track == Some(TrackChoice::Audio) {
+            return Some("--no-audio and --track audio leave nothing");
+        }
+        None
+    }
+
     fn trims(&self) -> bool {
         self.start.is_some() || self.end.is_some()
     }
@@ -121,6 +134,8 @@ pub struct Filter<'a> {
     accepts: &'a dyn Fn(&Track) -> bool,
     /// What the target is, for the message about a track it cannot hold.
     target: &'static str,
+    /// The most tracks the target holds.
+    most: usize,
     /// For each source track, its index in the output, when kept.
     map: Vec<Option<usize>>,
     /// The output's header, held back until the cut is known.
@@ -136,6 +151,8 @@ pub struct Filter<'a> {
     cut: i64,
     /// Per source track: nothing more is kept.
     ended: Vec<bool>,
+    /// Nanoseconds: the latest end of any packet seen before the cut.
+    latest: i64,
     notes: Notes,
 }
 
@@ -145,12 +162,14 @@ impl<'a> Filter<'a> {
         options: MediaOptions,
         accepts: &'a dyn Fn(&Track) -> bool,
         target: &'static str,
+        most: usize,
     ) -> Filter<'a> {
         Filter {
             inner,
             options,
             accepts,
             target,
+            most,
             map: Vec::new(),
             header: Header::default(),
             reference: None,
@@ -160,6 +179,7 @@ impl<'a> Filter<'a> {
             holds_keyframe: false,
             cut: 0,
             ended: Vec::new(),
+            latest: i64::MIN,
             notes: Notes::default(),
         }
     }
@@ -353,6 +373,10 @@ impl<'a> Filter<'a> {
             return Ok(());
         };
         let time = track.to_nanoseconds(packet.pts);
+        let ends = packet
+            .pts
+            .saturating_add(packet.duration.unwrap_or(0) as i64);
+        self.latest = self.latest.max(track.to_nanoseconds(ends));
         let Some(reference) = self.reference else {
             // Sound alone: the cut is the time asked for.
             if !self.starts_within(packet.track, packet.pts, packet.duration, start) {
@@ -427,6 +451,15 @@ impl MediaSink for Filter<'_> {
                 self.map.push(None);
                 continue;
             }
+            if tracks.len() >= self.most {
+                self.notes.lose(format!(
+                    "{} is dropped: {} holds no more tracks",
+                    track.describe(),
+                    self.target
+                ));
+                self.map.push(None);
+                continue;
+            }
             self.map.push(Some(tracks.len()));
             tracks.push(track.clone());
         }
@@ -434,8 +467,15 @@ impl MediaSink for Filter<'_> {
             let reason = if header.tracks.is_empty() {
                 "the file has no tracks".to_string()
             } else {
+                let mut codecs: Vec<&str> = Vec::new();
+                for track in &header.tracks {
+                    if !codecs.contains(&track.codec.name()) {
+                        codecs.push(track.codec.name());
+                    }
+                }
                 format!(
-                    "none of the file's tracks is both asked for and something {} holds",
+                    "nothing is left to write: of the file's tracks ({}), none is both asked for and something {} holds; streams are copied, not decoded",
+                    codecs.join(", "),
                     self.target
                 )
             };
@@ -466,6 +506,7 @@ impl MediaSink for Filter<'_> {
             }
             for track in &mut output.tracks {
                 track.name.clear();
+                track.tags.clear();
                 if track.codec == Codec::Vorbis
                     && let Some(scrubbed) = xiph::vorbis_without_comments(&track.private)
                 {
@@ -494,7 +535,8 @@ impl MediaSink for Filter<'_> {
 
     fn finish(&mut self) -> io::Result<()> {
         if matches!(self.phase, Phase::Seeking) {
-            if self.holds_keyframe {
+            let start = self.options.start.unwrap_or(0).min(i64::MAX as u64) as i64;
+            if self.holds_keyframe && self.latest > start {
                 // The start lies in the file's last group of pictures.
                 let reference = self.reference;
                 let cut = self
@@ -522,6 +564,7 @@ impl MediaSink for Filter<'_> {
             return true;
         }
         matches!(self.phase, Phase::Passing)
+            && !self.map.is_empty()
             && self
                 .map
                 .iter()
@@ -554,7 +597,7 @@ mod tests {
     fn run(options: MediaOptions) -> Collect {
         let mut collect = Collect::default();
         let accepts = |_: &Track| true;
-        let mut filter = Filter::new(&mut collect, options, &accepts, "the test");
+        let mut filter = Filter::new(&mut collect, options, &accepts, "the test", 8);
         filter.start(&header()).unwrap();
         // Video at 0, 100, ... with a key frame every 500 ms; audio
         // every 50 ms.

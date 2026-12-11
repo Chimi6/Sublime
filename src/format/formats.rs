@@ -554,3 +554,65 @@ pub static FLAC: Format = Format {
     read_options: &[],
     write_options: &[Setting::Effort],
 };
+
+/// Matroska: video (`.mkv`), audio alone (`.mka`), subtitles alone
+/// (`.mks`). WebM starts with the same bytes and is told by its
+/// extension; read by its content, it is read the same way.
+pub static MKV: Format = Format {
+    id: "mkv",
+    display_name: "Matroska video",
+    extensions: &["mkv", "mka", "mks", "mk3d"],
+    magic: Some(&[0x1A, 0x45, 0xDF, 0xA3]),
+    category: Category::Video,
+    also_pictures: false,
+    read_options: &super::MEDIA,
+    write_options: &[],
+};
+
+pub static WEBM: Format = Format {
+    id: "webm",
+    display_name: "WebM video",
+    extensions: &["webm", "weba"],
+    magic: None,
+    category: Category::Video,
+    also_pictures: false,
+    read_options: &super::MEDIA,
+    write_options: &[],
+};
+
+/// Ogg holding Vorbis, Opus, FLAC or Theora. An Opus file is Ogg too
+/// and is told by its extension.
+pub static OGG: Format = Format {
+    id: "ogg",
+    display_name: "Ogg audio",
+    extensions: &["ogg", "oga", "ogv", "ogx"],
+    magic: Some(b"OggS"),
+    category: Category::Audio,
+    also_pictures: false,
+    read_options: &super::MEDIA,
+    write_options: &[],
+};
+
+pub static OPUS: Format = Format {
+    id: "opus",
+    display_name: "Opus audio",
+    extensions: &["opus"],
+    magic: None,
+    category: Category::Audio,
+    also_pictures: false,
+    read_options: &super::MEDIA,
+    write_options: &[],
+};
+
+/// An MPEG transport stream: broadcasts, camcorders (`.m2ts`, `.mts`),
+/// HLS segments.
+pub static MPEGTS: Format = Format {
+    id: "ts",
+    display_name: "MPEG transport stream",
+    extensions: &["ts", "m2ts", "mts"],
+    magic: None,
+    category: Category::Video,
+    also_pictures: false,
+    read_options: &super::MEDIA,
+    write_options: &[],
+};

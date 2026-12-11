@@ -25,6 +25,7 @@ pub(crate) fn convert_options(
         font: font_option(args.font.as_deref())?,
         fonts: Vec::new(),
         resize: (*args.resize).clone(),
+        media: *args.media,
     })
 }
 
@@ -59,6 +60,19 @@ fn given_settings(args: &crate::cli::args::ConvertArgs) -> Vec<crate::format::Se
         (resize.sizes.is_some(), Setting::Sizes),
     ];
     for (is_given, setting) in resizing {
+        if is_given {
+            given.push(setting);
+        }
+    }
+    let media = &args.media;
+    let filtering = [
+        (media.track.is_some(), Setting::Track),
+        (media.no_audio, Setting::NoAudio),
+        (media.strip_metadata, Setting::StripMetadata),
+        (media.start.is_some(), Setting::Start),
+        (media.end.is_some(), Setting::End),
+    ];
+    for (is_given, setting) in filtering {
         if is_given {
             given.push(setting);
         }

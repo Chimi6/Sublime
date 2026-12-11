@@ -92,6 +92,16 @@ pub enum Setting {
     Scale,
     /// `--sizes`: the sizes an icon holds.
     Sizes,
+    /// `--track`: the tracks of a media file that are kept.
+    Track,
+    /// `--no-audio`: a media file's audio tracks are dropped.
+    NoAudio,
+    /// `--strip-metadata`: a media file's tags are dropped.
+    StripMetadata,
+    /// `--start`: where the kept span of a media file begins.
+    Start,
+    /// `--end`: where the kept span of a media file ends.
+    End,
 }
 
 impl Setting {
@@ -108,6 +118,11 @@ impl Setting {
             Setting::Fit => "--fit",
             Setting::Scale => "--scale",
             Setting::Sizes => "--sizes",
+            Setting::Track => "--track",
+            Setting::NoAudio => "--no-audio",
+            Setting::StripMetadata => "--strip-metadata",
+            Setting::Start => "--start",
+            Setting::End => "--end",
         }
     }
 
@@ -151,6 +166,19 @@ impl Setting {
             Setting::Sizes => {
                 "The icon sizes to write, from 1 to 256 between commas (16,32,48); the standard sizes that fit the image when absent."
             }
+            Setting::Track => {
+                "The tracks to keep: audio, video, or one track by its number from 1; every track the target holds when absent."
+            }
+            Setting::NoAudio => "Drop the audio tracks.",
+            Setting::StripMetadata => {
+                "Drop tags, cover pictures, track names and chapter titles; the streams are untouched."
+            }
+            Setting::Start => {
+                "Where the output begins, in seconds or h:mm:ss.fff. Streams are copied, so video begins at the key frame at or before it."
+            }
+            Setting::End => {
+                "Where the output ends, in seconds or h:mm:ss.fff from the start of the input."
+            }
         }
     }
 
@@ -174,6 +202,16 @@ impl Setting {
         std::mem::discriminant(self) == std::mem::discriminant(other)
     }
 }
+
+/// The options of a conversion between media containers: what the
+/// filter between a demuxer and a muxer carries out.
+pub const MEDIA: [Setting; 5] = [
+    Setting::Track,
+    Setting::NoAudio,
+    Setting::StripMetadata,
+    Setting::Start,
+    Setting::End,
+];
 
 /// The options that resize an image written: every raster writer's (and
 /// PDF's, for a page made from an image).

@@ -35,6 +35,25 @@ pub const SIDE: u32 = 1 << 20;
 /// autocompletion, so a ragged table cannot grow quadratically.
 pub const FILLER_CELLS: u64 = 0x80000;
 
+/// How deep EBML master elements may nest in what a Matroska reader
+/// holds whole. The specification's recursive elements (nested
+/// SimpleTags, chapter atoms) stay under ten levels in real files.
+pub const EBML_NESTING: u32 = 32;
+
+/// The most bytes of one EBML master element a Matroska reader holds
+/// whole (track descriptions, tags, chapters, the seek index): they are
+/// kilobytes in real files. Attachments have their own, larger cap
+/// (`audio::metadata::MAX_BYTES`).
+pub const EBML_HELD: u64 = 64 << 20;
+
+/// The most Ogg logical streams open at once (a multiplexed file holds
+/// a handful), and the most links of a chained file.
+pub const OGG_STREAMS: usize = 64;
+
+/// The most bytes of one Ogg packet a reader reassembles from pages:
+/// packets are frames, and headers with cover art stay well under this.
+pub const OGG_PACKET: u64 = 256 << 20;
+
 /// Why a guard refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LimitError {

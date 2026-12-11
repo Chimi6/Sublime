@@ -13,6 +13,7 @@ pub mod meta;
 mod reader;
 pub mod rice;
 pub mod sign;
+pub mod stream;
 mod writer;
 
 pub use reader::read_flac;

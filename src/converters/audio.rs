@@ -38,7 +38,7 @@ pub struct AudioPair {
 }
 
 /// A converter's file input as the hub's seekable source.
-struct File<'a>(&'a mut dyn RewindableRead);
+pub(crate) struct File<'a>(pub(crate) &'a mut dyn RewindableRead);
 
 impl Read for File<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {

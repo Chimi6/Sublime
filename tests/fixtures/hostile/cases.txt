@@ -128,3 +128,45 @@ audio-flac-signature-wrong.flac wav ok
 audio-flac-no-description.flac wav error
 audio-flac-three-bits.flac wav error
 audio-flac-reserved-subframe.flac wav error
+# Containers (scripts/gen-media-hostile.py): EBML sizes and nesting that lie,
+# lacing past its block, seek indexes astray, Ogg pages and headers that are
+# not what they say.
+media-ebml-plain.mkv webm ok
+media-ebml-tracks-size-lie.mkv webm error
+media-ebml-tracks-unknown-size.mkv webm error
+media-ebml-no-tracks.mkv webm error
+media-ebml-200-tracks.mkv webm error
+media-ebml-block-size-lie.mkv webm ok
+media-ebml-lace-xiph-overrun.mkv webm ok
+media-ebml-lace-ebml-negative.mkv webm ok
+media-ebml-lace-fixed-uneven.mkv webm ok
+media-ebml-block-empty.mkv webm ok
+media-ebml-tags-deep.mkv webm ok
+media-ebml-chapters-deep.mkv mkv ok
+media-ebml-seek-astray.mkv webm ok
+media-ebml-times-at-the-edge.mkv mkv ok
+media-ebml-times-at-the-edge-ogg.mkv opus ok
+media-ebml-damage-between-clusters.mkv webm ok
+media-ebml-cut-in-header.mkv webm ok
+media-ebml-zlib-bomb.mkv mkv ok
+media-ebml-encrypted.mkv mkv error
+media-ebml-opus-head-short.mkv opus error
+media-ebml-vorbis-private-lie.mkv ogg error
+media-ebml-not-ebml.mkv webm error
+media-ebml-empty.webm mkv error
+media-ogg-plain.opus webm ok
+media-ogg-head-short.opus mkv error
+media-ogg-65-streams.ogg mkv error
+media-ogg-continues-nothing.opus mkv ok
+media-ogg-tags-lie.opus mkv ok
+media-ogg-granules-wild.opus opus ok
+media-ogg-flac-headers-lie.oga flac error
+media-ogg-flac-zero-rate.oga mkv error
+media-ogg-vorbis-setup-junk.ogg mkv error
+media-ogg-checksums-wrong.opus mkv error
+media-ogg-cut-in-setup.ogg mkv error
+media-ogg-pages-out-of-order.ogg mkv ok
+media-ogg-theora-zero-rate.ogv mkv error
+media-flac-frame-without-end.flac ogg error
+media-flac-no-frames.flac mka ok
+media-flac-not-frames.flac oga error

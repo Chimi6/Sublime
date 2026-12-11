@@ -9,6 +9,7 @@ sublime: universal efficient file conversion
 USAGE
   sublime convert <input> [output] [--to <format>] [--from <format>] [--strict] [--via <format>] [--sheet <name|number>] [--page <n>] [--font <file.ttf>] [--quality <1-100>] [--effort <level>] [--delimiter <char>]
                   [--width <px>] [--height <px>] [--fit <mode>] [--scale <factor>] [--sizes <list>]
+                  [--track <audio|video|n>] [--no-audio] [--strip-metadata] [--start <time>] [--end <time>]
   sublime convert <inputs...> [out-dir/] --to <format> [--out-dir <dir>] [-r] [--jobs <n>] [--dry-run]
   sublime convert <images...> <output.pdf>
   sublime check <from> <to> [--strict]
@@ -46,6 +47,15 @@ FLAGS
   --sizes <list>      ICO: the icon sizes to write (16,32,48); the standard sizes that fit when absent.
                       A resized image is reported as a loss. With any of these an image converts
                       to its own format too (photo.jpg to thumb.jpg).
+  --track <which>     Media (MKV, WebM, Ogg, Opus, MPEG-TS): keep the audio tracks (audio), the video
+                      tracks (video), or one track by its number from 1. Streams are copied, never
+                      re-encoded; a track the target container cannot hold is dropped and reported.
+  --no-audio          Media: drop the audio tracks.
+  --strip-metadata    Media: drop tags, cover pictures, track names and chapter titles.
+  --start <time>      Media: where the output begins, in seconds (12.5) or h:mm:ss.fff. Video begins
+                      at the key frame at or before it; Opus is cut to the sample.
+  --end <time>        Media: where the output ends, from the start of the input. With any of these
+                      a media file converts to its own format too (talk.webm to clip.webm).
   --delimiter <char>  CSV: the delimiter read and written (; | or tab). Read CSV finds its own (a semicolon export reads as one) when absent; written CSV uses commas.
   --out-dir <dir>     Batch: write outputs into this directory (created if needed), keeping each input's name with the new extension. A trailing positional ending in / does the same. Without it, outputs go beside their inputs.
   -r, --recursive     Batch: descend into directories given as inputs, mirroring their structure under --out-dir.
@@ -126,6 +136,9 @@ pub struct ConvertArgs {
     /// The size images are resized to, and an icon's sizes.
     /// Boxed: most conversions give none, and the arguments stay small.
     pub resize: Box<crate::image::size::ResizeOptions>,
+    /// What a conversion between media containers keeps; boxed as
+    /// `resize` is.
+    pub media: Box<crate::media::filter::MediaOptions>,
     pub via: Option<String>,
     /// The inputs are images merged into `output`, a page each (the last
     /// of three or more positionals names a PDF).
@@ -207,6 +220,8 @@ impl fmt::Display for ArgsError {
                     "--fit" => "contain, cover, fill, or inside",
                     "--scale" => "a number above 0, such as 0.5",
                     "--sizes" => "sizes from 1 to 256 between commas, such as 16,32,48",
+                    "--track" => "audio, video, or a track number from 1",
+                    "--start" | "--end" => "a time in seconds (12.5) or as h:mm:ss.fff",
                     _ => "another value",
                 };
                 write!(
@@ -334,6 +349,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
     let mut page: Option<u32> = None;
     let mut font: Option<String> = None;
     let mut resize = crate::image::size::ResizeOptions::default();
+    let mut media = crate::media::filter::MediaOptions::default();
     let mut out_dir: Option<String> = None;
     let mut jobs: Option<usize> = None;
     let mut recursive = false;
@@ -406,6 +422,31 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
                     return Err(ArgsError::InvalidValue { flag, value });
                 }
             }
+            "--track" => {
+                let value = take_value(&mut iterator, "--track")?;
+                let choice = crate::media::filter::TrackChoice::parse(&value);
+                if choice.is_none() {
+                    return Err(ArgsError::InvalidValue {
+                        flag: "--track".to_string(),
+                        value,
+                    });
+                }
+                media.track = choice;
+            }
+            "--no-audio" => media.no_audio = true,
+            "--strip-metadata" => media.strip_metadata = true,
+            "--start" | "--end" => {
+                let flag = arg;
+                let value = take_value(&mut iterator, &flag)?;
+                let Some(time) = crate::media::filter::parse_time(&value) else {
+                    return Err(ArgsError::InvalidValue { flag, value });
+                };
+                if flag == "--start" {
+                    media.start = Some(time);
+                } else {
+                    media.end = Some(time);
+                }
+            }
             "--out-dir" => out_dir = Some(take_value(&mut iterator, "--out-dir")?),
             "--jobs" => {
                 let value = take_value(&mut iterator, "--jobs")?;
@@ -428,6 +469,9 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
         }
     }
     if let Some(conflict) = resize.conflict() {
+        return Err(ArgsError::Conflict(conflict));
+    }
+    if let Some(conflict) = media.conflict() {
         return Err(ArgsError::Conflict(conflict));
     }
     if positionals.is_empty() {
@@ -478,6 +522,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
         page,
         font,
         resize: Box::new(resize),
+        media: Box::new(media),
     })
 }
 

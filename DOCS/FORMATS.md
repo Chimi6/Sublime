@@ -232,13 +232,31 @@ graph LR
   wav --- aiff
   wav --- flac
   aiff --- flac
+  ogg --- opus
+  ogg --- flac
 ```
 
-| from \ to | aiff | flac | wav |
+| from \ to | aiff | flac | ogg | opus | wav |
+|---|:-:|:-:|:-:|:-:|:-:|
+| **aiff** | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 3 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **flac** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **ogg** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 |
+| **opus** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 3 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 3 |
+| **wav** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 3 | · |
+
+### video
+
+```mermaid
+graph LR
+  mkv --- webm
+  ts --- mkv
+```
+
+| from \ to | mkv | ts | webm |
 |---|:-:|:-:|:-:|
-| **aiff** | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
-| **flac** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
-| **wav** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · |
+| **mkv** | · |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **ts** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 |
+| **webm** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |  | · |
 
 ### game
 
@@ -268,11 +286,14 @@ graph LR
   csv --- document{{document}}
   tsv --- document{{document}}
   pdf --- image{{image}}
+  ogg --- video{{video}}
+  opus --- video{{video}}
+  flac --- video{{video}}
 ```
 
 ## Options
 
-Two flags tune what a writer makes, each with one meaning everywhere. `--quality` (1 to 100) is the fidelity a lossy format keeps, with each format's own default. `--effort` (`fast`, `balanced`, or `max`; `balanced` when absent) is how much work a writer spends on smaller output at the same fidelity. Every image writer also takes `--width`, `--height`, `--fit` and `--scale` to resize the picture, and ICO `--sizes` for the sizes an icon holds; [RESIZING.md](RESIZING.md) says how. The other options pick what is read or name what is written. The tables below give the options each format honours when read and when written; a flag the conversion does not use is warned about, and refused under `--strict`. `sublime check <from> <to>` lists a path's.
+Two flags tune what a writer makes, each with one meaning everywhere. `--quality` (1 to 100) is the fidelity a lossy format keeps, with each format's own default. `--effort` (`fast`, `balanced`, or `max`; `balanced` when absent) is how much work a writer spends on smaller output at the same fidelity. Every image writer also takes `--width`, `--height`, `--fit` and `--scale` to resize the picture, and ICO `--sizes` for the sizes an icon holds; [RESIZING.md](RESIZING.md) says how. Media containers take `--track`, `--no-audio`, `--strip-metadata`, `--start` and `--end`: streams are copied, never re-encoded, and [formats/media.md](formats/media.md) says where a cut can fall. The other options pick what is read or name what is written. The tables below give the options each format honours when read and when written; a flag the conversion does not use is warned about, and refused under `--strict`. `sublime check <from> <to>` lists a path's.
 
 ## Formats
 
@@ -331,8 +352,18 @@ Two flags tune what a writer makes, each with one meaning everywhere. `--quality
 | Id | Name | Extensions | Options read | Options written | Produced by | Consumed by |
 |---|---|---|---|---|---|---|
 | aiff | AIFF audio | aiff, aif, aifc | - | - | wav-to-aiff, flac-to-aiff | aiff-to-wav, aiff-to-flac |
-| flac | FLAC audio | flac | - | `--effort (default balanced)` | wav-to-flac, aiff-to-flac | flac-to-wav, flac-to-aiff |
+| flac | FLAC audio | flac | - | `--effort (default balanced)` | wav-to-flac, aiff-to-flac, mkv-to-flac, ogg-to-flac | flac-to-wav, flac-to-aiff, flac-to-mkv, flac-to-ogg |
+| ogg | Ogg audio | ogg, oga, ogv, ogx | `--track`, `--no-audio`, `--strip-metadata`, `--start`, `--end` | - | mkv-to-ogg, webm-to-ogg, opus-to-ogg, flac-to-ogg | ogg-to-mkv, ogg-to-webm, ogg-to-opus, ogg-to-flac |
+| opus | Opus audio | opus | `--track`, `--no-audio`, `--strip-metadata`, `--start`, `--end` | - | mkv-to-opus, webm-to-opus, ogg-to-opus | opus-to-mkv, opus-to-webm, opus-to-ogg |
 | wav | WAV audio | wav, wave, rf64, bw64 | - | - | aiff-to-wav, flac-to-wav | wav-to-aiff, wav-to-flac |
+
+### video formats
+
+| Id | Name | Extensions | Options read | Options written | Produced by | Consumed by |
+|---|---|---|---|---|---|---|
+| mkv | Matroska video | mkv, mka, mks, mk3d | `--track`, `--no-audio`, `--strip-metadata`, `--start`, `--end` | - | webm-to-mkv, ogg-to-mkv, opus-to-mkv, flac-to-mkv, ts-to-mkv | mkv-to-webm, mkv-to-ogg, mkv-to-opus, mkv-to-flac |
+| ts | MPEG transport stream | ts, m2ts, mts | `--track`, `--no-audio`, `--strip-metadata`, `--start`, `--end` | - | - | ts-to-mkv |
+| webm | WebM video | webm, weba | `--track`, `--no-audio`, `--strip-metadata`, `--start`, `--end` | - | mkv-to-webm, ogg-to-webm, opus-to-webm | webm-to-mkv, webm-to-ogg, webm-to-opus |
 
 ### game formats
 

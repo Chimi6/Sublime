@@ -334,6 +334,9 @@ pub struct ConvertOptions {
     /// The size an image written is resized to, and an icon's sizes;
     /// nothing when empty.
     pub resize: crate::image::size::ResizeOptions,
+    /// What a conversion between media containers keeps: which tracks,
+    /// whether tags, which span of time; everything when empty.
+    pub media: crate::media::filter::MediaOptions,
 }
 
 impl ConvertOptions {
@@ -342,6 +345,16 @@ impl ConvertOptions {
     pub fn before_last_hop(&self) -> ConvertOptions {
         ConvertOptions {
             resize: crate::image::size::ResizeOptions::default(),
+            ..self.clone()
+        }
+    }
+
+    /// These options for a hop after a container pair has run: tracks
+    /// are chosen, tags stripped and the span cut once, by the first
+    /// hop that moves packets.
+    pub fn after_media_hop(&self) -> ConvertOptions {
+        ConvertOptions {
+            media: crate::media::filter::MediaOptions::default(),
             ..self.clone()
         }
     }

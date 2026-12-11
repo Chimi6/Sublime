@@ -68,7 +68,7 @@ impl Window {
 
 /// Reads the metadata blocks after the `fLaC` marker. Returns the stream
 /// description, the tags and pictures, and the speaker mask if any.
-fn read_blocks(
+pub(super) fn read_blocks(
     source: &mut Source<'_>,
     notes: &mut Notes,
 ) -> Result<(StreamInfo, Metadata, Option<Layout>), AudioError> {

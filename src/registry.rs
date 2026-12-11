@@ -26,6 +26,7 @@ use crate::converters::markdown_to_html::MarkdownToHtml;
 use crate::converters::markdown_to_json::MarkdownToJson;
 use crate::converters::markdown_to_pages::MarkdownToPages;
 use crate::converters::markdown_to_text::MarkdownToText;
+use crate::converters::media;
 use crate::converters::n64;
 use crate::converters::numbers;
 use crate::converters::ods;
@@ -204,6 +205,9 @@ pub fn all_converters() -> &'static [Entry] {
         for pair in audio::pairs() {
             all.push(pair.entry());
         }
+        for pair in media::pairs() {
+            all.push(pair.entry());
+        }
         all
     })
 }
@@ -228,7 +232,7 @@ pub fn converters_for(
         .any(|format| {
             let pictures =
                 format.id != crate::format::formats::PDF.id && image::is_image_format(format);
-            pictures || audio::is_audio_format(format)
+            pictures || audio::is_audio_format(format) || media::is_media_format(format)
         });
     if touches_images {
         all_converters()
@@ -238,8 +242,9 @@ pub fn converters_for(
 }
 
 /// The plan from `from` to `to`: the planner's over `converters_for`, or,
-/// when an image is resized into its own format (`resizing`), the one
-/// image pair that reads and writes it.
+/// when an image is resized or a media file filtered into its own format
+/// (`resizing`: an option that changes the content was given), the one
+/// pair that reads and writes it.
 pub fn plan(
     from: &'static Format,
     to: &'static Format,
@@ -249,6 +254,14 @@ pub fn plan(
     if from == to
         && resizing
         && let Some(entry) = image::same_format(from)
+    {
+        return Ok(crate::planner::Plan { hops: vec![entry] });
+    }
+    // A container is rewritten into itself: with an option to cut, mute
+    // or strip it, and without one to give a recording its index and
+    // its length.
+    if from == to
+        && let Some(entry) = media::same_format(from, resizing)
     {
         return Ok(crate::planner::Plan { hops: vec![entry] });
     }
@@ -268,6 +281,9 @@ pub fn all_formats() -> Vec<&'static Format> {
         push_unique(&mut formats, format);
     }
     for format in audio::codecs() {
+        push_unique(&mut formats, format);
+    }
+    for format in media::containers() {
         push_unique(&mut formats, format);
     }
     formats.sort_by(|left, right| left.id.cmp(right.id));
@@ -326,8 +342,14 @@ mod tests {
         let formats = all_formats();
         let options = PlanOptions::default();
         let is_picture = |format: &Format| format.category == Category::Image;
-        // Games and audio are islands: no path joins them to the rest.
-        let is_game = |format: &Format| matches!(format.category, Category::Game | Category::Audio);
+        // Games, audio and video are islands: no path joins them to
+        // the rest.
+        let is_game = |format: &Format| {
+            matches!(
+                format.category,
+                Category::Game | Category::Audio | Category::Video
+            )
+        };
         for from in &formats {
             for to in &formats {
                 if from == to || is_game(from) || is_game(to) {
@@ -451,10 +473,13 @@ mod tests {
                 "jsonl",
                 "markdown",
                 "markdown-json",
+                "mkv",
                 "n64",
                 "numbers",
                 "ods",
                 "odt",
+                "ogg",
+                "opus",
                 "pages",
                 "pages-json",
                 "pam",
@@ -469,9 +494,11 @@ mod tests {
                 "tga",
                 "tiff",
                 "toml",
+                "ts",
                 "tsv",
                 "v64",
                 "wav",
+                "webm",
                 "webp",
                 "xlsx",
                 "xml",
