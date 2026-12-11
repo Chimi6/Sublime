@@ -8,6 +8,6 @@ export const FAMILIES = {
   iwork: ["pages", "pages-json", "numbers"],
   images: ["png", "jpeg", "webp", "bmp", "tga", "qoi", "pbm", "pgm", "ppm", "pam", "ico", "cur", "tiff"],
   heic: ["heic"],
-  audio: ["wav", "aiff", "flac"],
+  audio: ["wav", "aiff", "flac", "mp3"],
   game: ["z64", "v64", "n64"],
 };

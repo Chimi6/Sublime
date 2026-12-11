@@ -132,6 +132,28 @@ case("audio-flac-no-description.flac", flac + block(4, comments, last=True) + fr
 case("audio-flac-three-bits.flac", flac + block(0, streaminfo(bits=3), last=True) + frames, "wav", "error")
 case("audio-flac-reserved-subframe.flac", flac + info_last + frame_header(size_code=12, assignment=1, bits_code=4) + bytes([0x04]) + bytes(64), "wav", "error")
 
+# MP3 (the fixtures are scripts/gen-mp3-fixtures.sh's).
+mp3 = Path("tests/fixtures/mp3/lame/cbr-128-44-joint.mp3").read_bytes()
+frame_bytes = 417
+# Whole frames from the first header on; each is 417 or 418 bytes.
+starts = [at for at in range(len(mp3) - 4) if mp3[at:at + 2] == b"\xff\xfb" and mp3[at + 2] & 0xF0 == 0x90]
+case("audio-mp3-no-frames.mp3", b"ID3\x03\0\0\0\0\0\0" + bytes(range(1, 255)) * 8, "wav", "error")
+case("audio-mp3-id3-256mib.mp3", b"ID3\x04\0\0\x7f\x7f\x7f\x7f" + mp3[:2000], "wav", "error")
+lying = bytearray(mp3)
+for at in starts[1:]:
+    lying[at + 4:at + 36] = b"\xff" * 32
+case("audio-mp3-side-info-lies.mp3", bytes(lying), "wav", "ok")
+case("audio-mp3-starts-mid-stream.mp3", mp3[starts[4]:], "wav", "ok")
+case("audio-mp3-cut-short.mp3", mp3[:starts[6] + 100], "wav", "ok")
+case("audio-mp3-layer-two.mp3", (b"\xff\xfd\x90\x00" + bytes(413)) * 4, "wav", "error")
+case("audio-mp3-free-format-alone.mp3", b"\xff\xfb\x00\x64" + bytes(300), "wav", "error")
+described = bytearray(mp3[:starts[3]])
+info = described.find(b"Info")
+described[info + 8:info + 12] = b"\xff\xff\xff\xff"
+described[info + 141:info + 144] = b"\xff\xff\xff"
+case("audio-mp3-description-lies.mp3", bytes(described), "wav", "ok")
+case("audio-mp3-one-header.mp3", b"\xff\xfb\x90\x64", "wav", "error")
+
 print("# Hostile audio inputs (scripts/gen-audio-hostile.py): sizes the file does")
 print("# not back, shapes no stream has, damage, and declarations that lie.")
 for line in cases:

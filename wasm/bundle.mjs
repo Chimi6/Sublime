@@ -64,6 +64,15 @@ if (has("images")) {
   check(drawn.status === "unknown-format" && drawn.message.includes("is not in this build"), `encodeRGBA without images: ${drawn.status} ${drawn.message}`);
 }
 
+// Samples in hand: the same, by the audio family.
+const tone = Int16Array.from({ length: 4410 }, (_, index) => Math.round(8000 * Math.sin(index / 11)));
+const sung = small.encodeAudio(tone, { sampleRate: 44100, channels: 1 }, "mp3");
+if (has("audio")) {
+  check(sung.status.startsWith("converted") && sung.bytes[0] === 0xFF, `encodeAudio -> mp3: ${sung.status} ${sung.message}`);
+} else {
+  check(sung.status === "unknown-format" && sung.message.includes("is not in this build"), `encodeAudio without audio: ${sung.status} ${sung.message}`);
+}
+
 // A sample of each family, kept to run again on the other builds.
 const cases = [];
 const convert = (name, bytes, from, to, options = {}) => {
@@ -115,6 +124,9 @@ if (has("audio")) {
     check(same(convert("pcm16-stereo", flac, "flac", "wav"), wave), `flac -> wav (${effort}) gives the WAV back`);
   }
   convert("pcm16-stereo", wave, "wav", "aiff");
+  const mp3 = convert("pcm16-stereo", wave, "wav", "mp3", { quality: 80 });
+  check(mp3[0] === 0xFF || decode(mp3.slice(0, 3)) === "ID3", "wav -> mp3 is an MP3");
+  check(convert("pcm16-stereo", mp3, "mp3", "wav").length === wave.length, "mp3 -> wav is as long as the WAV");
 }
 if (has("data")) {
   const json = convert("rows", encode("a,b\n1,2\n"), "csv", "json");

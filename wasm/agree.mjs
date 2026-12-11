@@ -157,6 +157,17 @@ for (const effort of ["fast", "balanced", "max"]) {
 }
 const tonesAiff = await same("tones", wav, "wav", "aiff");
 await same("tones", tonesAiff, "aiff", "flac");
+// MP3: frames are analysed on as many threads as the module has and written
+// in order, each leaning on the bits the ones before left over; the file
+// must be the same from every module, at every rate and effort, and decode
+// to the same samples.
+for (const options of [{}, { quality: 50, effort: "fast" }, { bitrate: 128 }, { quality: 100, effort: "max" }]) {
+  const mp3 = await same("tones", wav, "wav", "mp3", options);
+  const decoded = await same("tones", mp3, "mp3", "wav");
+  if (decoded.length !== wav.length) {
+    failures.push(`tones wav -> mp3 ${JSON.stringify(options)} -> wav is ${decoded.length} bytes of ${wav.length}`);
+  }
+}
 
 // The fast and the threaded module's JPEG codec runs hand-written vector
 // kernels where the small one runs scalar loops (`src/simd`): a kernel takes a row in steps of

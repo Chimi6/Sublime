@@ -54,6 +54,8 @@ pub mod json;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod lzw;
 pub mod markdown;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub mod mp3;
 #[cfg(any(feature = "game", not(feature = "trimmed")))]
 pub mod n64;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]

@@ -182,6 +182,13 @@ pub mod to_pdf;
 ))]
 pub mod xlsx_to_csv;
 
+// Without the audio family, what stands in for the audio converter: what
+// the WebAssembly module asks before it writes samples, which finds no
+// audio format, so samples are refused as not in this build.
+#[cfg(not(any(feature = "audio", not(feature = "trimmed"))))]
+#[path = "absent/audio.rs"]
+pub mod audio;
+
 // Without the images and pdf families, what stands in for the image
 // converter: the writer lookup the WebAssembly module makes, which finds
 // none, so pixels are refused as not in this build.

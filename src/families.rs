@@ -89,7 +89,7 @@ pub static FAMILIES: [Family; 9] = [
     },
     Family {
         name: "audio",
-        formats: &[&formats::WAV, &formats::AIFF, &formats::FLAC],
+        formats: &[&formats::WAV, &formats::AIFF, &formats::FLAC, &formats::MP3],
         present: cfg!(any(feature = "audio", not(feature = "trimmed"))),
     },
     Family {

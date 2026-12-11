@@ -544,6 +544,23 @@ pub static AIFF: Format = Format {
     write_options: &[],
 };
 
+/// MPEG audio Layer III. A file starts with a frame or with an ID3 tag,
+/// neither a signature to tell it by: its extension says what it is.
+pub static MP3: Format = Format {
+    id: "mp3",
+    display_name: "MP3 audio",
+    extensions: &["mp3"],
+    magic: None,
+    category: Category::Audio,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[
+        Setting::Quality { default: 80 },
+        Setting::Bitrate,
+        Setting::Effort,
+    ],
+};
+
 pub static FLAC: Format = Format {
     id: "flac",
     display_name: "FLAC audio",
