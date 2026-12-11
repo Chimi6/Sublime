@@ -98,3 +98,33 @@
 7b-c3-wasm32_ppm_w_wraps_to_2.ppm png error
 7b-c3-wasm32_pgm16_w2e31.pgm bmp error
 7b-c3-wasm32_bmp_bitfields_w2e27.bmp png error
+# Hostile audio inputs (scripts/gen-audio-hostile.py): sizes the file does
+# not back, shapes no stream has, damage, and declarations that lie.
+audio-wav-no-channels.wav flac error
+audio-wav-no-rate.wav aiff error
+audio-wav-65535-channels.wav flac error
+audio-wav-255-channels.wav flac error
+audio-wav-data-4gib.wav aiff ok
+audio-wav-list-2gib.wav flac error
+audio-wav-id3-lies.wav flac ok
+audio-wav-rf64-exabytes.wav aiff ok
+audio-wav-compressed.wav flac error
+audio-wav-two-formats.wav flac error
+audio-wav-no-data.wav flac error
+audio-aiff-frames-lie.aiff wav ok
+audio-aiff-no-channels.aiff flac error
+audio-aiff-rate-infinite.aiff wav error
+audio-aiff-rate-zero.aiff wav error
+audio-aiff-bits-999.aiff wav error
+audio-aiff-sound-offset-lies.aiff flac ok
+audio-aiff-id3-4gib.aiff flac error
+audio-flac-frame-never-comes.flac wav error
+audio-flac-megabyte-of-zeros.flac wav error
+audio-flac-block-16mib.flac wav error
+audio-flac-picture-lies.flac wav ok
+audio-flac-4e9-tags.flac wav ok
+audio-flac-frame-damaged.flac wav error
+audio-flac-signature-wrong.flac wav ok
+audio-flac-no-description.flac wav error
+audio-flac-three-bits.flac wav error
+audio-flac-reserved-subframe.flac wav error

@@ -193,6 +193,32 @@ check(zero.status === "failed", `a width of 0 is refused: ${zero.message}`);
 const notImage = sublime.convert(new TextEncoder().encode("a,b\n1,2\n"), "csv", "json", { width: 10 });
 check(notImage.warnings.some(warning => warning.includes("width has no effect")), `width on csv -> json is warned of: ${JSON.stringify(notImage.warnings)}`);
 
+// Audio: a WAV into FLAC and back is the same bytes; the module's output is a
+// buffer, so the FLAC carries its signature (the stream description is amended
+// once the stream is whole); tags stored after the samples are found, since
+// the input is all in memory; float audio into FLAC is reported as a loss.
+const wave = new Uint8Array(readFileSync("tests/fixtures/wav/pcm16-stereo.wav"));
+// (A status of "converted-with-loss" is the path's declared fidelity; what was lost is in `losses`.)
+const clean = result => result.status.startsWith("converted") && result.losses.length === 0;
+const expectedSamples = readFileSync("tests/fixtures/wav/expected.txt", "utf8").split("\n").find(line => line.startsWith("pcm16-stereo.wav ")).split(" ")[5];
+for (const effort of ["fast", "balanced", "max"]) {
+  const flac = sublime.convert(wave, "wav", "flac", { effort });
+  const hex = Array.from(flac.bytes.slice(26, 42), byte => byte.toString(16).padStart(2, "0")).join("");
+  check(clean(flac) && new TextDecoder().decode(flac.bytes.slice(0, 4)) === "fLaC", `wav -> flac (${effort}): ${flac.status} ${flac.message}`);
+  check(hex === expectedSamples, `wav -> flac (${effort}) is signed: ${hex}`);
+  check(flac.bytes.length < wave.length, `wav -> flac (${effort}) is smaller: ${flac.bytes.length} of ${wave.length}`);
+  const back = sublime.convert(flac.bytes, "flac", "wav");
+  check(clean(back) && back.bytes.length === wave.length && back.bytes.every((byte, index) => byte === wave[index]), `flac -> wav (${effort}) gives the WAV back: ${back.status} ${back.message}`);
+}
+const aiff = sublime.convert(wave, "wav", "aiff");
+const fromAiff = sublime.convert(aiff.bytes, "aiff", "wav");
+check(clean(aiff) && clean(fromAiff) && fromAiff.bytes.every((byte, index) => byte === wave[index]), `wav -> aiff -> wav: ${aiff.status} ${fromAiff.status}`);
+const tagged = sublime.convert(new Uint8Array(readFileSync("tests/fixtures/wav/tags-after-data.wav")), "wav", "flac");
+check(clean(tagged) && new TextDecoder().decode(tagged.bytes).includes("TITLE=A Title"), `tags after the samples reach the FLAC: ${tagged.status} ${JSON.stringify(tagged.losses)}`);
+const float = sublime.convert(new Uint8Array(readFileSync("tests/fixtures/wav/float32-stereo.wav")), "wav", "flac");
+check(float.status === "converted-with-loss" && float.losses.length === 1 && float.losses[0].includes("32-bit float samples converted to 24-bit integer"), `float -> flac reports its loss: ${float.status} ${JSON.stringify(float.losses)}`);
+check(formats.find(f => f.id === "flac").write_options.map(option => option.name).join(",") === "effort", "flac write options");
+
 console.log(`sublime.wasm: ${readFileSync(wasmPath).length} bytes; pages -> docx on text-styles.pages in ${elapsed.toFixed(1)} ms`);
 // Pixels in hand (a canvas's ImageData: a Uint8ClampedArray of RGBA) go
 // straight to an image writer, with no file format between.

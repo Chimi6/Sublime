@@ -1,5 +1,6 @@
 //! Our own format readers and writers. Zero dependencies.
 
+pub mod aiff;
 pub mod base64;
 pub mod bmp;
 pub mod cjk;
@@ -8,11 +9,13 @@ pub mod deflate;
 pub mod digits;
 pub mod docx;
 pub mod epub;
+pub mod flac;
 pub mod font;
 pub mod heif;
 pub mod hevc;
 pub mod html;
 pub mod ico;
+pub mod id3;
 pub mod iwa;
 pub mod jpeg;
 pub mod json;
@@ -35,6 +38,7 @@ pub mod text;
 pub mod tga;
 pub mod tiff;
 pub mod toml;
+pub mod wav;
 pub mod webp;
 pub mod xlsx;
 pub mod xml;

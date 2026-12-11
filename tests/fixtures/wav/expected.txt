@@ -1,0 +1,21 @@
+# Made by scripts/gen-audio-fixtures.sh: file, channels, bits (f32, f64
+# for floats), sample rate, frames, MD5 of the samples (signed
+# little-endian, whole bytes a sample; floats as IEEE little-endian).
+pcm16-stereo.wav 2 16 44100 5292 a1cc77f728294db6c833ac11a835e667
+pcm16-mono.wav 1 16 22050 2646 8c04d4c515b51d45e57bfbd688fa19bc
+pcm8-mono.wav 1 8 22050 2646 6d0c5956ab8b772b8e5c907760a2b803
+pcm8-stereo-odd.wav 2 8 44100 1001 4527887721f01fd48f2d2ecf65801f17
+pcm24-stereo.wav 2 24 48000 4800 3ebb50966b98660779fc8efea0250c0e
+pcm32-stereo.wav 2 32 48000 4800 13a17f3e297f53a89f32d001ce689d38
+float32-stereo.wav 2 f32 48000 4800 7136f8ff13333d9a120f2567d843f1af
+float64-stereo.wav 2 f64 48000 4800 85d9761f11442f1398a3b7735c5caa5b
+extensible-5.1.wav 6 16 48000 2400 e5c4bb347c42240595564c1b433748ea
+extensible-5.1-side-24.wav 6 24 48000 2400 3515d71ba0d7c96eb6ca291413e81950
+rf64.wav 2 16 44100 5292 a1cc77f728294db6c833ac11a835e667
+streamed-unknown-length.wav 2 16 44100 5292 a1cc77f728294db6c833ac11a835e667
+tags-info.wav 2 16 44100 5292 a1cc77f728294db6c833ac11a835e667
+bext.wav 2 16 44100 5292 a1cc77f728294db6c833ac11a835e667
+tags-after-data.wav 2 16 44100 5292 a1cc77f728294db6c833ac11a835e667
+extensible-20-in-24.wav 2 20 48000 4800 5a731b25212e8fc7e8ffa8eeee76d49e
+extensible-12-in-16.wav 1 12 22050 2646 c252c3cbfa1c155e0e165d2336a5275c
+tags-id3.wav 2 16 44100 5292 a1cc77f728294db6c833ac11a835e667

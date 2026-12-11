@@ -4,6 +4,7 @@
 pub mod errors;
 pub mod input;
 
+pub mod audio;
 pub mod csv_to_json;
 pub mod csv_to_xlsx;
 pub mod docx_to_html;

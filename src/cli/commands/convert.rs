@@ -220,6 +220,7 @@ fn convert_to_stdout(
         rest: io::sink(),
     };
     planner::execute_parts(plan, input, &mut parts, context)?;
+    context.abandon_amendments();
     let names = parts.names;
     if names.len() > 1
         && let Some(last) = plan.hops.last()

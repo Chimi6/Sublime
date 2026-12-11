@@ -19,6 +19,7 @@ enum HopSource<'a> {
 struct HopOutcome {
     result: Result<(), ConvertError>,
     sink: CollectingSink,
+    amendments: Vec<crate::event::Amendment>,
 }
 
 pub(super) fn run_chain(
@@ -30,7 +31,7 @@ pub(super) fn run_chain(
     let hop_count = plan.hops.len();
     let options = context.options.clone();
 
-    let outcomes: Vec<HopOutcome> = std::thread::scope(|scope| {
+    let mut outcomes: Vec<HopOutcome> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(hop_count - 1);
         let mut next_source = HopSource::Original(input);
         for &converter in &plan.hops[..hop_count - 1] {
@@ -57,6 +58,7 @@ pub(super) fn run_chain(
                         "a converter thread panicked".to_string(),
                     )),
                     sink: CollectingSink::new(),
+                    amendments: Vec::new(),
                 },
             };
             collected.push(outcome);
@@ -69,6 +71,10 @@ pub(super) fn run_chain(
         for event in outcome.sink.events() {
             context.sink.emit(event);
         }
+    }
+    // Only the last hop writes the output an amendment can reach.
+    if let Some(last) = outcomes.last_mut() {
+        context.amendments.append(&mut last.amendments);
     }
     select_error(outcomes)
 }
@@ -98,17 +104,22 @@ fn run_hop_collecting(
     options: &ConvertOptions,
 ) -> HopOutcome {
     let mut sink = CollectingSink::new();
-    let result = {
+    let (result, amendments) = {
         let mut context = Context::new(&mut sink, options);
-        match source {
+        let result = match source {
             HopSource::Original(input) => run_hop(converter, input, output, &mut context),
             HopSource::Pipe(mut reader) => {
                 let input = Input::Stream(&mut reader);
                 run_hop(converter, input, output, &mut context)
             }
-        }
+        };
+        (result, context.amendments)
     };
-    HopOutcome { result, sink }
+    HopOutcome {
+        result,
+        sink,
+        amendments,
+    }
 }
 
 fn select_error(outcomes: Vec<HopOutcome>) -> Result<(), ConvertError> {

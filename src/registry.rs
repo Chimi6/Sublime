@@ -4,6 +4,7 @@
 use std::sync::OnceLock;
 
 use crate::converter::Entry;
+use crate::converters::audio;
 use crate::converters::csv_to_json;
 use crate::converters::csv_to_xlsx;
 use crate::converters::docx_to_html::DocxToHtml;
@@ -200,6 +201,9 @@ pub fn all_converters() -> &'static [Entry] {
         for pair in image::pairs() {
             all.push(pair.entry());
         }
+        for pair in audio::pairs() {
+            all.push(pair.entry());
+        }
         all
     })
 }
@@ -210,7 +214,9 @@ pub fn all_converters() -> &'static [Entry] {
 /// are not images never takes a pair (it would leave PDF and come back):
 /// building the pairs, about 400 KB of a conversion's memory, is left to
 /// conversions with an image at one end. PDF is a document at the other
-/// end of such a path, so it does not count as one here.
+/// end of such a path, so it does not count as one here. The audio pairs
+/// are generated the same way and join only audio formats, so they come
+/// with an audio format at an end.
 pub fn converters_for(
     from: &'static Format,
     to: &'static Format,
@@ -220,7 +226,9 @@ pub fn converters_for(
         .into_iter()
         .flatten()
         .any(|format| {
-            format.id != crate::format::formats::PDF.id && image::is_image_format(format)
+            let pictures =
+                format.id != crate::format::formats::PDF.id && image::is_image_format(format);
+            pictures || audio::is_audio_format(format)
         });
     if touches_images {
         all_converters()
@@ -257,6 +265,9 @@ pub fn all_formats() -> Vec<&'static Format> {
     // The image pairs join every codec's format, read from the codec table
     // rather than the pairs, which are not built for this.
     for (format, _, _) in image::codecs() {
+        push_unique(&mut formats, format);
+    }
+    for format in audio::codecs() {
         push_unique(&mut formats, format);
     }
     formats.sort_by(|left, right| left.id.cmp(right.id));
@@ -315,7 +326,8 @@ mod tests {
         let formats = all_formats();
         let options = PlanOptions::default();
         let is_picture = |format: &Format| format.category == Category::Image;
-        let is_game = |format: &Format| format.category == Category::Game;
+        // Games and audio are islands: no path joins them to the rest.
+        let is_game = |format: &Format| matches!(format.category, Category::Game | Category::Audio);
         for from in &formats {
             for to in &formats {
                 if from == to || is_game(from) || is_game(to) {
@@ -424,11 +436,13 @@ mod tests {
         assert_eq!(
             ids,
             vec![
+                "aiff",
                 "bmp",
                 "csv",
                 "cur",
                 "docx",
                 "epub",
+                "flac",
                 "heic",
                 "html",
                 "ico",
@@ -457,6 +471,7 @@ mod tests {
                 "toml",
                 "tsv",
                 "v64",
+                "wav",
                 "webp",
                 "xlsx",
                 "xml",

@@ -155,15 +155,71 @@ impl Sink for MultiSink<'_> {
     }
 }
 
+/// Bytes to write over what a converter has already written, once it
+/// is done: a field at the start of a file that is only known at its
+/// end (a FLAC stream's signature and length). A converter writes the
+/// field as "not known", which its format allows, and asks for the
+/// amendment; whoever owns the output applies it when the output can be
+/// rewound (a file, a buffer) and says so when it cannot (a pipe).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Amendment {
+    /// Bytes from the start of the converter's output.
+    pub offset: u64,
+    pub bytes: Vec<u8>,
+    /// What the bytes are, for the warning when they cannot be written.
+    pub what: &'static str,
+}
+
+/// Writes `amendments` over `bytes`, an output held in memory. One that
+/// does not lie within the output is ignored.
+pub fn amend_bytes(bytes: &mut [u8], amendments: &[Amendment]) {
+    for amendment in amendments {
+        let target = usize::try_from(amendment.offset)
+            .ok()
+            .and_then(|start| bytes.get_mut(start..))
+            .and_then(|rest| rest.get_mut(..amendment.bytes.len()));
+        if let Some(target) = target {
+            target.copy_from_slice(&amendment.bytes);
+        }
+    }
+}
+
 /// What a converter receives besides its input and output.
 pub struct Context<'a> {
     pub sink: &'a mut dyn Sink,
     pub options: &'a ConvertOptions,
+    /// What the plan's last converter asked to have written over its
+    /// output; see `Amendment`.
+    pub amendments: Vec<Amendment>,
 }
 
 impl<'a> Context<'a> {
     pub fn new(sink: &'a mut dyn Sink, options: &'a ConvertOptions) -> Self {
-        Context { sink, options }
+        Context {
+            sink,
+            options,
+            amendments: Vec::new(),
+        }
+    }
+
+    /// Asks for `bytes` to be written at `offset` of this converter's
+    /// output once it has finished.
+    pub fn amend(&mut self, offset: u64, bytes: Vec<u8>, what: &'static str) {
+        self.amendments.push(Amendment {
+            offset,
+            bytes,
+            what,
+        });
+    }
+
+    /// Warns that the output cannot be rewound, for each amendment left.
+    pub fn abandon_amendments(&mut self) {
+        for amendment in std::mem::take(&mut self.amendments) {
+            self.warning(format!(
+                "the output cannot be rewound, so {} is left unset",
+                amendment.what
+            ));
+        }
     }
 
     pub fn emit(&mut self, event: Event) {

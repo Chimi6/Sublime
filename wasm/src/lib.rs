@@ -572,6 +572,12 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
         &mut parts,
         &mut context,
     );
+    // What the last converter asked to have written over its output (a
+    // FLAC stream's signature): the output is a buffer, so it is.
+    let amendments = std::mem::take(&mut context.amendments);
+    if let [(_, bytes)] = parts.parts.as_mut_slice() {
+        sublime::event::amend_bytes(bytes, &amendments);
+    }
     unused.append(&mut sink.warnings);
     WARNINGS.with(|warnings| *warnings.borrow_mut() = unused.join("\n").into_bytes());
     if let Err(error) = outcome {

@@ -359,7 +359,13 @@ pub fn write_via_part(
     let mut parts = FileParts::new(output);
     let executed = planner::execute_parts(plan, input, &mut parts, context);
     match executed {
-        Ok(()) => parts.finish(context),
+        Ok(()) => {
+            if let Err(error) = parts.amend(context) {
+                parts.discard();
+                return Err(error);
+            }
+            parts.finish(context)
+        }
         Err(error) => {
             parts.discard();
             Err(CliError::Convert(error))
@@ -403,6 +409,34 @@ impl FileParts {
             })?;
         }
         Ok(())
+    }
+
+    /// Writes what the last converter asked to have written over its
+    /// output (`Amendment`), when the output is one file.
+    fn amend(&mut self, context: &mut Context<'_>) -> Result<(), CliError> {
+        if context.amendments.is_empty() {
+            return Ok(());
+        }
+        let [(_, temporary)] = self.written.as_slice() else {
+            context.abandon_amendments();
+            return Ok(());
+        };
+        let temporary = temporary.clone();
+        self.close_current()?;
+        let amendments = std::mem::take(&mut context.amendments);
+        let amended = (|| {
+            use std::io::{Seek, SeekFrom};
+            let mut file = fs::OpenOptions::new().write(true).open(&temporary)?;
+            for amendment in &amendments {
+                file.seek(SeekFrom::Start(amendment.offset))?;
+                file.write_all(&amendment.bytes)?;
+            }
+            Ok(())
+        })();
+        amended.map_err(|error| CliError::Io {
+            action: format!("writing '{}'", self.output.display()),
+            error,
+        })
     }
 
     fn discard(&mut self) {

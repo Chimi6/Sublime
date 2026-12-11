@@ -1,8 +1,8 @@
 // The builds of the module are one converter: whatever the small module
 // writes, the fast one (opt-level 3, SIMD) and the threaded one (the fast
 // one's code on several threads) must write byte for byte. Runs a
-// conversion through every image codec and a few documents in each and
-// compares the results; the threaded module at several thread counts,
+// conversion through every image codec, a few documents and the audio
+// codecs in each and compares the results; the threaded module at several thread counts,
 // since how many threads there are must not show in the file. Run from the
 // repository root:
 //   node wasm/agree.mjs <sublime.wasm> <sublime-fast.wasm> [<sublime-threads.wasm>]
@@ -122,6 +122,41 @@ await same("large", largeJpeg, "jpeg", "png", { effort: "fast" });
 await same("large", largeJpeg, "jpeg", "webp");
 await same("large", largeHeic, "heic", "png", { effort: "fast" });
 await same("large", largeHeic, "heic", "jpeg");
+
+// Audio: the FLAC encoder codes its frames on as many threads as the module
+// has and writes them in order, with the signature of the samples amended
+// into the stream's description at the end, so the file must be the same
+// from every module. Six seconds of stereo (64 frames at the default block):
+// two tones that drift apart and noise.
+const frames = 6 * 44100;
+const wav = new Uint8Array(44 + frames * 4);
+const view = new DataView(wav.buffer);
+wav.set(new TextEncoder().encode("RIFF"), 0);
+view.setUint32(4, 36 + frames * 4, true);
+wav.set(new TextEncoder().encode("WAVEfmt "), 8);
+[16, 1 | (2 << 16), 44100, 44100 * 4, 4 | (16 << 16)].forEach((field, index) => view.setUint32(16 + index * 4, field, true));
+wav.set(new TextEncoder().encode("data"), 36);
+view.setUint32(40, frames * 4, true);
+let audioSeed = 7;
+for (let frame = 0; frame < frames; frame++) {
+  audioSeed = (Math.imul(audioSeed, 1103515245) + 12345) >>> 0;
+  const noise = (audioSeed >>> 16) % 600 - 300;
+  const time = frame / 44100;
+  view.setInt16(44 + frame * 4, 9000 * Math.sin(time * 2764) + 4000 * Math.sin(time * 9111) + noise, true);
+  view.setInt16(46 + frame * 4, 9000 * Math.sin(time * (2764 + time * 40)) + noise / 2, true);
+}
+for (const effort of ["fast", "balanced", "max"]) {
+  const flac = await same("tones", wav, "wav", "flac", { effort });
+  if (flac.subarray(26, 42).every((byte) => byte === 0)) {
+    failures.push(`tones wav -> flac (${effort}): the stream is not signed`);
+  }
+  const back = await same("tones", flac, "flac", "wav");
+  if (back.length !== wav.length || !back.every((byte, index) => byte === wav[index])) {
+    failures.push(`tones wav -> flac (${effort}) -> wav is not the WAV`);
+  }
+}
+const tonesAiff = await same("tones", wav, "wav", "aiff");
+await same("tones", tonesAiff, "aiff", "flac");
 
 // The fast and the threaded module's JPEG codec runs hand-written vector
 // kernels where the small one runs scalar loops (`src/simd`): a kernel takes a row in steps of
