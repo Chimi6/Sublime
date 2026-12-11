@@ -15,6 +15,7 @@ pub mod markdown_docx;
 pub mod markdown_html;
 pub mod markdown_json;
 pub mod markdown_text;
+pub mod mp4_remux;
 pub mod ods_csv;
 pub mod pages_docx;
 pub mod pages_html;
@@ -72,6 +73,7 @@ pub const NAMES: &[&str] = &[
     "qoi-png",
     "wav-aiff",
     "wav-flac",
+    "mp4-remux",
     "ppm-png",
     "tga-png",
     "ico-png",
@@ -119,6 +121,7 @@ pub fn run(pair: &str, mode: &str, args: &[String]) -> Result<(), String> {
         "webp-png" => webp_png::run(mode, args),
         "qoi-png" => qoi_png::run(mode, args),
         "wav-aiff" => wav_aiff::run(mode, args),
+        "mp4-remux" => mp4_remux::run(mode, args),
         "wav-flac" => wav_flac::run(mode, args),
         "ppm-png" => ppm_png::run(mode, args),
         "tga-png" => tga_png::run(mode, args),

@@ -32,6 +32,8 @@ n64romconvert = "=1.1.0"
 hound = "3"
 claxon = "0.4"
 flacenc = "0.4"
+mp4 = "0.14"
+mp4parse = "0.17"
 symphonia = { version = "0.5", default-features = false, features = ["flac", "aiff", "pcm", "wav"] }
 
 # Its own workspace root: the parent manifest excludes this crate, and without

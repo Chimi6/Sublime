@@ -48,7 +48,10 @@ against each other: `csv -> json` at 333 MB/s and `pages -> docx` at
   document), each run pinned as "Pinning" below says. An output is named
   `out-*`, which the harness removes before each run wherever it stands
   in the command: replacing a file is the file system's cost, not the
-  converter's. Nothing is reported per second of CPU or in-process.
+  converter's. A pair whose runs each write gigabytes sets
+  `bench_before_run=sync` (`mp4-remux`): the command is run before each
+  timed run and outside its time, so that no run pays for flushing what
+  the one before it wrote. Nothing is reported per second of CPU or in-process.
 - **Reference cell.** The named reference's number, run in the same session
   on the same input: a peer crate compiled into the bench binary, or an
   external tool (pandoc, lynx) spawned and timed the same way, labelled with
