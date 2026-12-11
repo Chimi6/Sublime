@@ -88,34 +88,26 @@ pub fn plan(
     Ok((plan, prepared.notes))
 }
 
-/// Writes what `demuxer` reads as a file of `brand`, a packet at a time
-/// through the push muxer: the way in for a converter whose source is
-/// another family of container (Matroska, Ogg, MPEG-TS), which has no
-/// index to plan a copy from. `source` is where the packets' ranges are
-/// read. The stream-copy options that choose tracks, remove tags and
-/// turn the picture are honoured; a cut is not (it needs the index
-/// first), and is refused. The index is written last, or in pieces with
-/// `--layout fragmented`: with it last, the media's length is written
-/// back over the file's start (`Context::amend`), which a file allows
-/// and a pipe does not. A file copied into its own format afterwards
-/// has its index first.
-pub fn write_from(
-    demuxer: &mut dyn crate::media::Demuxer,
-    source: &mut dyn Source,
+/// What `write_from` settles before the first packet: the muxer of a
+/// file of `brand` for the tracks of `media` the options keep, and
+/// where each of `media`'s tracks lands in it (`None`: left out).
+/// `lose` is told of each thing left out, as it is decided. A cut is
+/// refused. Apart from `write_from`, this is for a copy that is fed its
+/// source a slice at a time (`converters::sliced`) and so cannot stay
+/// inside one call.
+pub fn start_writer(
+    media: &crate::media::Media,
     brand: Brand,
-    name: &'static str,
-    output: &mut dyn Write,
-    context: &mut Context<'_>,
-) -> Result<(), ConvertError> {
-    use crate::io::isobmff::mux::{Layout as Where, Mp4Writer, PacketTime, WriterOptions};
-    use crate::media::{Data, TrackKind};
-    let copy = context.options.copy.clone();
+    copy: &CopyOptions,
+    lose: &mut dyn FnMut(String),
+) -> Result<(crate::io::isobmff::mux::Mp4Writer, Vec<Option<usize>>), ConvertError> {
+    use crate::io::isobmff::mux::{Layout as Where, Mp4Writer, WriterOptions};
+    use crate::media::TrackKind;
     if copy.start.is_some() || copy.end.is_some() {
         return Err(ConvertError::Unsupported(
             "a cut (--start, --end) is not made while changing between these containers; change the container first, then cut the result".to_string(),
         ));
     }
-    let media = demuxer.media().clone();
     // Which tracks stay, and where each lands in the file written.
     let mut places: Vec<Option<usize>> = Vec::with_capacity(media.tracks.len());
     let mut kept = Vec::new();
@@ -137,7 +129,7 @@ pub fn write_from(
                 track.kind.name(),
                 track.codec.name()
             );
-            context.loss(name, Location::default(), said);
+            lose(said);
             places.push(None);
             continue;
         }
@@ -157,11 +149,7 @@ pub fn write_from(
     let mut metadata = media.metadata.clone();
     if copy.strip_metadata {
         if !metadata.is_empty() {
-            context.loss(
-                name,
-                Location::default(),
-                "tags and other metadata were removed",
-            );
+            lose("tags and other metadata were removed".to_string());
         }
         metadata = Default::default();
     }
@@ -191,6 +179,35 @@ pub fn write_from(
     for (track, ticks) in priming.into_iter().enumerate() {
         writer.set_priming(track, ticks);
     }
+    Ok((writer, places))
+}
+
+/// Writes what `demuxer` reads as a file of `brand`, a packet at a time
+/// through the push muxer: the way in for a converter whose source is
+/// another family of container (Matroska, Ogg, MPEG-TS), which has no
+/// index to plan a copy from. `source` is where the packets' ranges are
+/// read. The stream-copy options that choose tracks, remove tags and
+/// turn the picture are honoured; a cut is not (it needs the index
+/// first), and is refused. The index is written last, or in pieces with
+/// `--layout fragmented`: with it last, the media's length is written
+/// back over the file's start (`Context::amend`), which a file allows
+/// and a pipe does not. A file copied into its own format afterwards
+/// has its index first.
+pub fn write_from(
+    demuxer: &mut dyn crate::media::Demuxer,
+    source: &mut dyn Source,
+    brand: Brand,
+    name: &'static str,
+    output: &mut dyn Write,
+    context: &mut Context<'_>,
+) -> Result<(), ConvertError> {
+    use crate::io::isobmff::mux::PacketTime;
+    use crate::media::Data;
+    let copy = context.options.copy.clone();
+    let media = demuxer.media().clone();
+    let (mut writer, places) = start_writer(&media, brand, &copy, &mut |loss| {
+        context.loss(name, Location::default(), loss);
+    })?;
     let mut buffer = Vec::new();
     while let Some(packet) = demuxer.next_packet()? {
         let Some(track) = places.get(packet.track).copied().flatten() else {

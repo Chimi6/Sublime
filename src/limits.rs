@@ -54,6 +54,12 @@ pub const OGG_STREAMS: usize = 64;
 /// packets are frames, and headers with cover art stay well under this.
 pub const OGG_PACKET: u64 = 256 << 20;
 
+/// The most bytes of a file read a slice at a time that are held at
+/// once (`media::stream::slices::Window`): what one step of a demuxer
+/// may ask for, which is one packet (`MAX_PACKET_BYTES`) or one held
+/// element (`EBML_HELD`), and the slice read ahead behind it.
+pub const SLICE_WINDOW: u64 = 320 << 20;
+
 /// Why a guard refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LimitError {

@@ -132,7 +132,7 @@ pub struct MediaPair {
 }
 
 /// Whether `container`, written here, holds `track`.
-fn holds(container: Container, track: &Track) -> bool {
+pub(crate) fn holds(container: Container, track: &Track) -> bool {
     match container {
         Container::Matroska => crate::io::matroska::holds(track, false),
         Container::WebM => crate::io::matroska::holds(track, true),
@@ -203,6 +203,7 @@ fn write_through(
             let mut filter = Filter::new(&mut writer, options, &accepts, target.name, target.most);
             notes = feed(&mut filter)?;
             filter.notes(&mut notes);
+            drop(filter);
             amendments = writer.amendments();
         }
         Container::Ogg | Container::Opus => {
@@ -216,6 +217,7 @@ fn write_through(
             let mut filter = Filter::new(&mut writer, options, &accepts, target.name, target.most);
             notes = feed(&mut filter)?;
             filter.notes(&mut notes);
+            drop(filter);
             if let Some((offset, bytes)) = writer.amendment() {
                 amendments.push((
                     offset,
@@ -265,31 +267,42 @@ struct Held<'d> {
     places: Vec<Option<usize>>,
 }
 
+/// `media` with only the tracks a file of `brand` can describe, and
+/// for each of its tracks its index among those (`None`: dropped, and
+/// `notes` says so).
+pub(crate) fn described(
+    mut media: Media,
+    brand: Brand,
+    notes: &mut Notes,
+) -> (Media, Vec<Option<usize>>) {
+    let mut places = Vec::with_capacity(media.tracks.len());
+    let mut kept = Vec::new();
+    for track in std::mem::take(&mut media.tracks) {
+        let streams = matches!(
+            track.kind,
+            media::TrackKind::Video | media::TrackKind::Audio
+        );
+        let described =
+            !streams || crate::io::isobmff::entry::write(&track, brand.flavor(), false).is_ok();
+        if !described {
+            notes.lose(format!(
+                "the {} track ({}) is dropped: MP4 and QuickTime files do not hold it",
+                track.kind.name(),
+                track.codec.name()
+            ));
+            places.push(None);
+            continue;
+        }
+        places.push(Some(kept.len()));
+        kept.push(track);
+    }
+    media.tracks = kept;
+    (media, places)
+}
+
 impl<'d> Held<'d> {
     fn new(inner: &'d mut dyn Demuxer, brand: Brand, notes: &mut Notes) -> Held<'d> {
-        let mut media = inner.media().clone();
-        let mut places = Vec::with_capacity(media.tracks.len());
-        let mut kept = Vec::new();
-        for track in std::mem::take(&mut media.tracks) {
-            let streams = matches!(
-                track.kind,
-                media::TrackKind::Video | media::TrackKind::Audio
-            );
-            let described =
-                !streams || crate::io::isobmff::entry::write(&track, brand.flavor(), false).is_ok();
-            if !described {
-                notes.lose(format!(
-                    "the {} track ({}) is dropped: MP4 and QuickTime files do not hold it",
-                    track.kind.name(),
-                    track.codec.name()
-                ));
-                places.push(None);
-                continue;
-            }
-            places.push(Some(kept.len()));
-            kept.push(track);
-        }
-        media.tracks = kept;
+        let (media, places) = described(inner.media().clone(), brand, notes);
         Held {
             inner,
             media,
@@ -698,6 +711,52 @@ pub fn same_format(format: &'static Format, optioned: bool) -> Option<&'static E
         return None;
     }
     entries.iter().find(|entry| entry.from.id == format.id)
+}
+
+/// What one of this module's pairs is made of, for a copy that runs it
+/// a step at a time (`converters::sliced`).
+pub(crate) enum Route {
+    /// Between two of this module's containers: a demuxer, the filter,
+    /// a muxer.
+    Stream {
+        name: &'static str,
+        read: Container,
+        write: Container,
+        /// What the target is called, and the most tracks it holds.
+        target: &'static str,
+        most: usize,
+    },
+    /// Into MP4, MOV or M4A: a demuxer pulled into `Mp4Writer`.
+    Iso {
+        name: &'static str,
+        read: Container,
+        brand: Brand,
+    },
+}
+
+/// The pair that copies `from` into `to`, when this module has it.
+pub(crate) fn route(from: &Format, to: &Format) -> Option<Route> {
+    let stream = every_pair()
+        .iter()
+        .find(|pair| pair.from.id == from.id && pair.to.id == to.id)
+        .map(|pair| Route::Stream {
+            name: pair.name,
+            read: pair.read,
+            write: pair.write.container,
+            target: pair.write.name,
+            most: pair.write.most,
+        });
+    stream.or_else(|| {
+        crossings()
+            .0
+            .iter()
+            .find(|pair| pair.from.id == from.id && pair.to.id == to.id)
+            .map(|pair| Route::Iso {
+                name: pair.name,
+                read: pair.read,
+                brand: pair.brand,
+            })
+    })
 }
 
 /// Every container's format: what the registry lists.

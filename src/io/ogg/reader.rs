@@ -10,7 +10,7 @@ use crate::io::flac::meta::{
     BLOCK_PICTURE, BLOCK_VORBIS_COMMENT, StreamInfo, read_comments, read_picture,
 };
 use crate::limits::{OGG_PACKET, OGG_STREAMS};
-use crate::media::stream::buffer::Buffered;
+use crate::media::stream::buffer::{Buffered, Held};
 use crate::media::stream::{
     Audio, Codec, Header, Kind, MediaError, MediaSink, Metadata, Notes, Packet, Steps, Tag, TagKey,
     Track, Video, rescale, xiph,
@@ -92,8 +92,20 @@ pub struct OggReader<'s, 'a> {
 
 impl<'s, 'a> OggReader<'s, 'a> {
     pub fn new(source: &'s mut Source<'a>) -> OggReader<'s, 'a> {
+        OggReader::over(Held::Lent(source))
+    }
+
+    /// A reader that keeps its source: one stepped as slices of the
+    /// file arrive (`media::stream::slices`). A page is looked at
+    /// whole before any of it is passed, so a step stopped for want of
+    /// bytes is taken again as it is.
+    pub fn owning(source: Source<'a>) -> OggReader<'s, 'a> {
+        OggReader::over(Held::Owned(Box::new(source)))
+    }
+
+    fn over(source: Held<'s, 'a>) -> OggReader<'s, 'a> {
         OggReader {
-            input: Buffered::new(source),
+            input: Buffered::over(source),
             notes: Notes::default(),
             streams: Vec::new(),
             header: Header::default(),
@@ -772,6 +784,9 @@ impl OggReader<'_, '_> {
                 keyframe,
                 discard_end: discard,
                 data,
+                // A packet may lie across pages, their headers between
+                // its parts.
+                origin: None,
             })?;
         }
         Ok(())

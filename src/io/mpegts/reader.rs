@@ -11,6 +11,7 @@ use super::psi::{self, Declared, Sections};
 use super::video::{self, Standard};
 use super::{Config, Frame, Output, TIMESCALE, mpeg2, pes};
 use crate::audio::Source;
+use crate::media::stream::buffer::Held;
 use crate::media::stream::{Header, Kind, MAX_PACKET_BYTES, MAX_TRACKS};
 use crate::media::stream::{MediaError, MediaSink, Notes, Packet, Steps, Track};
 
@@ -822,6 +823,9 @@ fn as_packet<'a>(track: usize, frame: &Frame, origin: i64, data: &'a [u8]) -> Pa
         keyframe: frame.keyframe,
         discard_end: 0,
         data,
+        // An access unit is put together from the payloads of many
+        // transport packets, and video's is rewritten on the way.
+        origin: None,
     }
 }
 
@@ -835,7 +839,7 @@ pub fn read_mpegts(source: &mut Source<'_>, sink: &mut dyn MediaSink) -> Result<
 
 /// A transport stream being read, a transport packet a step.
 pub struct MpegTsReader<'s, 'a> {
-    source: &'s mut Source<'a>,
+    source: Held<'s, 'a>,
     /// Made by the first step, which finds the packets' size.
     packets: Option<PacketReader>,
     demuxer: Demuxer,
@@ -846,6 +850,18 @@ pub struct MpegTsReader<'s, 'a> {
 
 impl<'s, 'a> MpegTsReader<'s, 'a> {
     pub fn new(source: &'s mut Source<'a>) -> MpegTsReader<'s, 'a> {
+        MpegTsReader::over(Held::Lent(source))
+    }
+
+    /// A reader that keeps its source: one stepped as slices of the
+    /// file arrive (`media::stream::slices`). The packets are read
+    /// through one window that is filled whole or not at all, so a
+    /// step stopped for want of bytes is taken again as it is.
+    pub fn owning(source: Source<'a>) -> MpegTsReader<'s, 'a> {
+        MpegTsReader::over(Held::Owned(Box::new(source)))
+    }
+
+    fn over(source: Held<'s, 'a>) -> MpegTsReader<'s, 'a> {
         MpegTsReader {
             source,
             packets: None,
@@ -864,9 +880,9 @@ impl Steps for MpegTsReader<'_, '_> {
         }
         let packets = match &mut self.packets {
             Some(packets) => packets,
-            None => self.packets.insert(PacketReader::open(self.source)?),
+            None => self.packets.insert(PacketReader::open(self.source.get())?),
         };
-        let Some(packet) = packets.next(self.source, &mut self.notes)? else {
+        let Some(packet) = packets.next(self.source.get(), &mut self.notes)? else {
             return Ok(false);
         };
         self.demuxer.packet(&packet, sink, &mut self.notes)?;
@@ -881,7 +897,7 @@ impl Steps for MpegTsReader<'_, '_> {
         if self.packets.is_none() {
             // Nothing was read: a file that is not a transport stream
             // says so here.
-            self.packets = Some(PacketReader::open(self.source)?);
+            self.packets = Some(PacketReader::open(self.source.get())?);
         }
         let stopped = self.stopped || (self.demuxer.started && sink.done());
         if !stopped {

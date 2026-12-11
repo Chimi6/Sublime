@@ -7,7 +7,7 @@ use std::io;
 use crate::audio::Source;
 
 /// The bytes read ahead.
-const CAPACITY: usize = 256 << 10;
+pub const CAPACITY: usize = 256 << 10;
 
 /// The most bytes `read_into` asks its vector for at once, so a size a
 /// file lies about allocates only what the file backs.
@@ -16,8 +16,32 @@ const STEP: usize = 1 << 20;
 /// A skip shorter than this is read through rather than seeked over.
 const SEEK_PAST: u64 = 1 << 16;
 
+/// A demuxer's source: lent for one call (a conversion), or its own (a
+/// demuxer that is stepped as slices of its file arrive, and so
+/// outlives every call).
+pub enum Held<'s, 'a> {
+    Lent(&'s mut Source<'a>),
+    Owned(Box<Source<'a>>),
+}
+
+impl<'a> Held<'_, 'a> {
+    pub fn get(&mut self) -> &mut Source<'a> {
+        match self {
+            Held::Lent(source) => source,
+            Held::Owned(source) => source,
+        }
+    }
+
+    fn shared(&self) -> &Source<'a> {
+        match self {
+            Held::Lent(source) => source,
+            Held::Owned(source) => source,
+        }
+    }
+}
+
 pub struct Buffered<'s, 'a> {
-    source: &'s mut Source<'a>,
+    source: Held<'s, 'a>,
     buffer: Vec<u8>,
     start: usize,
     end: usize,
@@ -25,6 +49,10 @@ pub struct Buffered<'s, 'a> {
 
 impl<'s, 'a> Buffered<'s, 'a> {
     pub fn new(source: &'s mut Source<'a>) -> Buffered<'s, 'a> {
+        Buffered::over(Held::Lent(source))
+    }
+
+    pub fn over(source: Held<'s, 'a>) -> Buffered<'s, 'a> {
         Buffered {
             source,
             buffer: vec![0; CAPACITY],
@@ -35,21 +63,21 @@ impl<'s, 'a> Buffered<'s, 'a> {
 
     /// Bytes from the start of the source to the next byte read.
     pub fn position(&self) -> u64 {
-        self.source.position() - (self.end - self.start) as u64
+        self.source.shared().position() - (self.end - self.start) as u64
     }
 
     pub fn can_seek(&self) -> bool {
-        self.source.can_seek()
+        self.source.shared().can_seek()
     }
 
     pub fn length(&self) -> Option<u64> {
-        self.source.length()
+        self.source.shared().length()
     }
 
     pub fn seek_to(&mut self, position: u64) -> io::Result<()> {
         self.start = 0;
         self.end = 0;
-        self.source.seek_to(position)
+        self.source.get().seek_to(position)
     }
 
     /// The next bytes without passing them: `count` of them (at most the
@@ -60,7 +88,7 @@ impl<'s, 'a> Buffered<'s, 'a> {
             self.buffer.copy_within(self.start..self.end, 0);
             self.end -= self.start;
             self.start = 0;
-            let read = self.source.fill(&mut self.buffer[self.end..])?;
+            let read = self.source.get().fill(&mut self.buffer[self.end..])?;
             self.end += read;
         }
         let available = (self.end - self.start).min(count);
@@ -83,7 +111,7 @@ impl<'s, 'a> Buffered<'s, 'a> {
         }
         let rest = &mut target[held..];
         if rest.len() >= CAPACITY {
-            let read = self.source.fill(rest)?;
+            let read = self.source.get().fill(rest)?;
             return Ok(held + read);
         }
         let more = self.peek(rest.len())?;
@@ -122,14 +150,14 @@ impl<'s, 'a> Buffered<'s, 'a> {
         let beyond = count - held;
         self.start = 0;
         self.end = 0;
-        if beyond >= SEEK_PAST && self.source.can_seek() {
-            let passed = self.source.skip(beyond)?;
+        if beyond >= SEEK_PAST && self.source.shared().can_seek() {
+            let passed = self.source.get().skip(beyond)?;
             return Ok(held + passed);
         }
         let mut left = beyond;
         while left > 0 {
             let want = left.min(CAPACITY as u64) as usize;
-            let read = self.source.fill(&mut self.buffer[..want])?;
+            let read = self.source.get().fill(&mut self.buffer[..want])?;
             left -= read as u64;
             if read < want {
                 break;

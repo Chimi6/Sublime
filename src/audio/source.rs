@@ -29,6 +29,8 @@ impl<T: AsRef<[u8]>> Seekable for io::Cursor<T> {
 enum Reader<'a> {
     Stream(&'a mut dyn Read),
     Seekable(&'a mut dyn Seekable),
+    /// A file the source keeps for itself.
+    Owned(Box<dyn Seekable + 'a>),
 }
 
 /// An audio file being read, and how far into it the reader is.
@@ -54,6 +56,16 @@ impl<'a> Source<'a> {
         }
     }
 
+    /// A source at its start that can be moved about in, and that
+    /// keeps its file: for a reader that outlives the call that made
+    /// it (a file read a slice at a time, as the slices arrive).
+    pub fn owned(reader: Box<dyn Seekable + 'a>) -> Source<'a> {
+        Source {
+            reader: Reader::Owned(reader),
+            position: 0,
+        }
+    }
+
     /// Bytes from the start of the source.
     pub fn position(&self) -> u64 {
         self.position
@@ -64,6 +76,7 @@ impl<'a> Source<'a> {
         match &self.reader {
             Reader::Stream(_) => None,
             Reader::Seekable(reader) => reader.length(),
+            Reader::Owned(reader) => reader.length(),
         }
     }
 
@@ -80,6 +93,11 @@ impl<'a> Source<'a> {
                 self.position = position;
                 Ok(())
             }
+            Reader::Owned(reader) => {
+                reader.seek_to(position)?;
+                self.position = position;
+                Ok(())
+            }
         }
     }
 
@@ -90,6 +108,7 @@ impl<'a> Source<'a> {
             let read = match &mut self.reader {
                 Reader::Stream(reader) => reader.read(&mut buffer[filled..]),
                 Reader::Seekable(reader) => reader.read(&mut buffer[filled..]),
+                Reader::Owned(reader) => reader.read(&mut buffer[filled..]),
             };
             match read {
                 Ok(0) => break,

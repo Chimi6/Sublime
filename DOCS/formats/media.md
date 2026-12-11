@@ -360,7 +360,75 @@ directions. Folding the stream types away would take, in order of cost:
    a second, documented way to read. Until then a remux within this
    half (`mkv` to `webm`) does not go through `Pull`: it would cost a
    copy a packet and the look-ahead for nothing.
-5. `sublime.remux` in the browser for these containers needs demuxers
-   that can stop mid-element when the next slice of the file has not
-   arrived, and own their source: neither is true of a reader that
-   borrows an `audio::Source`.
+
+`sublime.remux` in the browser for these containers was the fifth item
+here and is done without folding anything away: see the next section.
+
+### A copy read in slices: `stream::slices` and `converters::sliced`
+
+A browser cannot hand the module a gigabyte, and these containers have
+no index to plan a copy from as MP4 has (Matroska's Cues are optional
+and a recording has none; Ogg and MPEG-TS have none at all). So the
+file is read through once, by the same demuxer, filter and muxer a
+conversion runs, with two things changed under them
+(`src/media/stream/slices.rs`):
+
+- **The source is a `Window`**: the slices of the file the host has fed
+  and nothing else, behind `audio::Source` (`Front`, a `Seekable`). A
+  read whose bytes are not there fails with `WouldBlock` and notes the
+  range wanted (at least a slice: 4 MiB in the module); a read is given
+  whole or not at all, so a loop that fills a buffer loses nothing.
+  The host feeds the range and the demuxer's step is taken again
+  (`stream::awaits` tells such an error from a real one). Each reader
+  keeps its source for that (`MatroskaReader::owning`,
+  `OggReader::owning`, `MpegTsReader::owning`, over `Source::owned`),
+  and each step can be taken again: an Ogg page and a transport
+  stream's window are looked at whole before anything is passed, and
+  the Matroska reader, which reads an element's header and then its
+  body, goes back to where the step began (every element's bytes are
+  read before anything is made of them; what a step notes twice is
+  noted once). The FLAC file reader is not such a reader. The window
+  drops what the reader has passed, keeping what the step now waiting
+  asked for wherever it lies (a Matroska file's tags at its end, read
+  from the first cluster), so it holds a slice or two; one step may ask
+  for `limits::SLICE_WINDOW` (320 MiB: one packet of the largest size
+  allowed) and no more.
+- **The output is a `Recorder`**: the bytes the muxer makes, and for a
+  frame that is a run of the source only its range (`Piece::Bytes`,
+  `Piece::Copy`), handed over as they are made. A stream packet says
+  where it lies in the file when it lies there whole (`Packet::origin`:
+  a Matroska frame stored plainly, each frame of a laced block its
+  own; never an Ogg packet, which may lie across pages, nor a transport
+  stream's access unit, which is put together and, for video,
+  rewritten). The filter and `Pull` carry it along. A muxer that
+  writes such a frame says so first (`slices::Claim`: the next write is
+  the source at this offset), which is all that changes in it:
+  `MatroskaMuxer::plan` notes the frames of a cluster and announces
+  each as the cluster is written; into MP4, `Pull::ranges` hands the
+  frame out as `Data::Range` without keeping its bytes and the copy
+  counts it (`Mp4Writer::account`) and records the range. A range
+  stands for bytes the same code would have written, so the pieces put
+  together are the conversion's bytes: `tests/sliced_suite.rs` holds
+  every fixture, container and option to that, with every read made to
+  wait once and on files long enough for a wait to fall inside any
+  element, page or packet.
+
+`converters::sliced::Sliced` is the copy: `open(from, to, options,
+length, settings)` for a pair of `converters::media` (out of Matroska,
+WebM, Ogg, Opus or MPEG-TS; `MediaPair` is run as `stream::run` a step
+at a time, `IntoIso` as `Pull` into `Mp4Writer` a packet at a time,
+with `container::start_writer` and `media::described`, which are those
+converters' own first halves), then `advance()` until `Done`: `Need`
+(feed this range), `More` (take the pieces made). `Settings::keep`
+false is a pass that only measures (the size, the losses, what to
+write over the start), for a host that will write the file in a second
+pass; `Settings::least` is the least bytes of a frame planned as a
+range. Memory is the window, the pieces not yet taken (4 MiB), and
+what the muxer keeps for its index, none of which grows with the
+media's bytes. The module's `file_stream` (`wasm/src/media.rs`,
+`wasm/README.md`) is this behind the calls `remux` already made
+(`file_begin`, `file_feed`, `file_end`).
+
+Not done this way: MP4, MOV, M4A and 3GP into these containers
+(`FromIso`: the MP4 demuxer has an index and `drain` reads each packet
+at its range, which would have to wait likewise), and FLAC files.

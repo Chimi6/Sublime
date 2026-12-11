@@ -15,6 +15,7 @@ pub mod bridge;
 pub mod buffer;
 pub mod codec;
 pub mod filter;
+pub mod slices;
 pub mod xiph;
 
 use std::io;
@@ -233,6 +234,13 @@ pub struct Packet<'a> {
     /// packet of an Opus or Vorbis stream cut mid-packet).
     pub discard_end: u64,
     pub data: &'a [u8],
+    /// Where `data` lies in the source file, when the file holds these
+    /// very bytes in one run (a Matroska frame stored plainly): a muxer
+    /// writing a plan of the output (`slices`) names the range instead
+    /// of the bytes. `None` when the packet was put together or
+    /// changed on the way (an Ogg packet across pages, a transport
+    /// stream's access unit, a frame that was compressed).
+    pub origin: Option<u64>,
 }
 
 /// Where packets go as a file is read: `start` once, then `packet` in
@@ -254,6 +262,36 @@ pub trait MediaSink {
     /// Adds what the sink tolerated and what it could not hold to
     /// `notes`; asked once, after `finish`.
     fn notes(&mut self, _notes: &mut Notes) {}
+}
+
+impl<S: MediaSink + ?Sized> MediaSink for &mut S {
+    fn start(&mut self, header: &Header) -> io::Result<()> {
+        (**self).start(header)
+    }
+
+    fn packet(&mut self, packet: &Packet<'_>) -> io::Result<()> {
+        (**self).packet(packet)
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        (**self).finish()
+    }
+
+    fn done(&self) -> bool {
+        (**self).done()
+    }
+
+    fn notes(&mut self, notes: &mut Notes) {
+        (**self).notes(notes);
+    }
+}
+
+/// Whether `error` is a source saying that its next bytes are not here
+/// yet (`slices::Window`: a file read a slice at a time). A demuxer's
+/// step that fails so has passed nothing on and is taken again, from
+/// where it began, once the bytes are in.
+pub fn awaits(error: &MediaError) -> bool {
+    matches!(error, MediaError::Io(error) if error.kind() == io::ErrorKind::WouldBlock)
 }
 
 /// A demuxer that reads its input a unit at a time (an element, a page,
