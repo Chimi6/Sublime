@@ -17,7 +17,7 @@ pub mod csv;
 pub mod deflate;
 pub mod digits;
 pub mod docx;
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod ebml;
 #[cfg(any(
     feature = "documents",
@@ -25,7 +25,7 @@ pub mod ebml;
     not(feature = "trimmed")
 ))]
 pub mod epub;
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "audio", feature = "media", not(feature = "trimmed")))]
 pub mod flac;
 #[cfg(any(feature = "pdf", not(feature = "trimmed")))]
 pub mod font;
@@ -43,7 +43,7 @@ pub mod html;
 pub mod ico;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod id3;
-#[cfg(any(feature = "audio", feature = "heic", not(feature = "trimmed")))]
+#[cfg(any(feature = "media", feature = "heic", not(feature = "trimmed")))]
 pub mod isobmff;
 #[cfg(any(
     feature = "spreadsheets",
@@ -58,9 +58,9 @@ pub mod json;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod lzw;
 pub mod markdown;
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod matroska;
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod mpegts;
 #[cfg(any(feature = "game", not(feature = "trimmed")))]
 pub mod n64;
@@ -74,7 +74,7 @@ pub mod ods;
     not(feature = "trimmed")
 ))]
 pub mod odt;
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod ogg;
 #[cfg(any(
     feature = "pdf",

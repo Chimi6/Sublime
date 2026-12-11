@@ -5,7 +5,7 @@
 //! the streams, each one's packet count, the MD5 of its packets' bytes,
 //! its key frames and every packet's time. Then every fixture goes into
 //! every container that holds one of its codecs and is read back.
-#![cfg(any(feature = "audio", not(feature = "trimmed")))]
+#![cfg(any(feature = "media", not(feature = "trimmed")))]
 
 use std::fs;
 use std::io::Cursor;
@@ -586,17 +586,21 @@ fn a_flac_file_and_ogg_flac_hold_the_same_frames() {
         second.header.tracks[0].private
     );
     // The file decodes: the audio reader checks it against the
-    // signature the stream description still carries.
-    let mut cursor = Cursor::new(&back);
-    let mut source = Source::seekable(&mut cursor);
-    let mut samples = sublime::audio::Collect::default();
-    sublime::converters::audio::read_audio(
-        sublime::converters::audio::AudioFormat::Flac,
-        &mut source,
-        &mut samples,
-    )
-    .expect("the FLAC decodes and its signature holds");
-    assert_eq!(samples.ints.len(), 88_200);
+    // signature the stream description still carries. Where the build
+    // has the FLAC codec, which the media family alone does not.
+    #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+    {
+        let mut cursor = Cursor::new(&back);
+        let mut source = Source::seekable(&mut cursor);
+        let mut samples = sublime::audio::Collect::default();
+        sublime::converters::audio::read_audio(
+            sublime::converters::audio::AudioFormat::Flac,
+            &mut source,
+            &mut samples,
+        )
+        .expect("the FLAC decodes and its signature holds");
+        assert_eq!(samples.ints.len(), 88_200);
+    }
 }
 
 #[test]

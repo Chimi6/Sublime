@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 
 use crate::audio::Source;
 use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Location, Tier};
-use crate::converters::audio::File;
+use crate::converters::source::File;
 use crate::event::Context;
 use crate::format::formats;
 use crate::format::{Format, Setting};
@@ -744,9 +744,14 @@ mod tests {
         assert!(!plans(&formats::OPUS, &formats::WAV));
         assert!(!plans(&formats::MPEGTS, &formats::WEBM));
         assert!(!plans(&formats::WAV, &formats::OPUS));
-        assert!(plans(&formats::WAV, &formats::OGG));
-        assert!(plans(&formats::OGG, &formats::WAV));
-        assert!(plans(&formats::MKV, &formats::WAV));
+        // Through FLAC, which takes its codec: with the audio family.
+        let decodes = cfg!(any(feature = "audio", not(feature = "trimmed")));
+        assert_eq!(plans(&formats::WAV, &formats::OGG), decodes);
+        assert_eq!(plans(&formats::OGG, &formats::WAV), decodes);
+        assert_eq!(plans(&formats::MKV, &formats::WAV), decodes);
+        // A FLAC file's frames are copied with no codec.
+        assert!(plans(&formats::FLAC, &formats::OGG));
+        assert!(plans(&formats::MKV, &formats::FLAC));
         assert!(same_format(&formats::WEBM, false).is_some());
         assert!(same_format(&formats::FLAC, false).is_none());
         assert!(same_format(&formats::FLAC, true).is_some());

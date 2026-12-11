@@ -17,7 +17,7 @@ cd "$(dirname "$0")/.."
 bundles=(
   "images images threads"
   "images-heic heic threads"
-  "audio audio threads"
+  "audio audio,media threads"
   "data data,spreadsheets -"
   "documents documents,pdf,iwork -"
 )

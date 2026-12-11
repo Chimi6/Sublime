@@ -7,6 +7,10 @@
 //! (`src/registry.rs`), and a module when a converter in the build needs
 //! it (`src/io/mod.rs`, `src/converters/mod.rs`). The planner knows
 //! nothing of families: what is not in the registry has no path.
+//!
+//! One format is in two: FLAC is `audio`'s, and `media` carries it
+//! (`Family::carries`). The pairs that decode or encode it come with
+//! `audio`, the ones that copy its frames with `media`.
 
 use crate::format::Format;
 use crate::format::formats;
@@ -16,11 +20,16 @@ pub struct Family {
     /// The Cargo feature that brings it (`images`).
     pub name: &'static str,
     pub formats: &'static [&'static Format],
+    /// Formats of another family this one converts too, without that
+    /// family's code: `media` copies a FLAC file's frames into and out
+    /// of its containers, and has no FLAC codec. Such a format is in a
+    /// build that has either family, with the pairs of the ones it has.
+    pub carries: &'static [&'static Format],
     pub present: bool,
 }
 
 /// Every family of the full product, in the order `Cargo.toml` lists them.
-pub static FAMILIES: [Family; 9] = [
+pub static FAMILIES: [Family; 10] = [
     Family {
         name: "data",
         formats: &[
@@ -32,11 +41,13 @@ pub static FAMILIES: [Family; 9] = [
             &formats::TOML,
             &formats::XML,
         ],
+        carries: &[],
         present: cfg!(any(feature = "data", not(feature = "trimmed"))),
     },
     Family {
         name: "spreadsheets",
         formats: &[&formats::XLSX, &formats::ODS],
+        carries: &[],
         present: cfg!(any(feature = "spreadsheets", not(feature = "trimmed"))),
     },
     Family {
@@ -51,16 +62,19 @@ pub static FAMILIES: [Family; 9] = [
             &formats::RTF,
             &formats::EPUB,
         ],
+        carries: &[],
         present: cfg!(any(feature = "documents", not(feature = "trimmed"))),
     },
     Family {
         name: "pdf",
         formats: &[&formats::PDF],
+        carries: &[],
         present: cfg!(any(feature = "pdf", not(feature = "trimmed"))),
     },
     Family {
         name: "iwork",
         formats: &[&formats::PAGES, &formats::PAGES_JSON, &formats::NUMBERS],
+        carries: &[],
         present: cfg!(any(feature = "iwork", not(feature = "trimmed"))),
     },
     Family {
@@ -80,19 +94,27 @@ pub static FAMILIES: [Family; 9] = [
             &formats::CUR,
             &formats::TIFF,
         ],
+        carries: &[],
         present: cfg!(any(feature = "images", not(feature = "trimmed"))),
     },
     Family {
         name: "heic",
         formats: &[&formats::HEIC],
+        carries: &[],
         present: cfg!(any(feature = "heic", not(feature = "trimmed"))),
     },
     Family {
         name: "audio",
+        formats: &[&formats::WAV, &formats::AIFF, &formats::FLAC],
+        carries: &[],
+        present: cfg!(any(feature = "audio", not(feature = "trimmed"))),
+    },
+    // The containers, copied stream for stream and never decoded. A FLAC
+    // file is `audio`'s, which has its codec; this family carries its
+    // frames as they are to and from Ogg, Matroska and MP4.
+    Family {
+        name: "media",
         formats: &[
-            &formats::WAV,
-            &formats::AIFF,
-            &formats::FLAC,
             &formats::MP4,
             &formats::MOV,
             &formats::M4A,
@@ -103,17 +125,32 @@ pub static FAMILIES: [Family; 9] = [
             &formats::OPUS,
             &formats::MPEGTS,
         ],
-        present: cfg!(any(feature = "audio", not(feature = "trimmed"))),
+        carries: &[&formats::FLAC],
+        present: cfg!(any(feature = "media", not(feature = "trimmed"))),
     },
     Family {
         name: "game",
         formats: &[&formats::Z64, &formats::V64, &formats::N64],
+        carries: &[],
         present: cfg!(any(feature = "game", not(feature = "trimmed"))),
     },
 ];
 
 /// Whether this build leaves any family out.
 pub const TRIMMED: bool = cfg!(feature = "trimmed");
+
+/// Whether a family this build has converts `format`: its own, or one
+/// that carries it.
+pub fn in_a_family_present(format: &Format) -> bool {
+    FAMILIES.iter().any(|family| {
+        family.present
+            && family
+                .formats
+                .iter()
+                .chain(family.carries)
+                .any(|member| member.id == format.id)
+    })
+}
 
 /// The family a format belongs to.
 pub fn family_of(format: &Format) -> Option<&'static Family> {
@@ -177,8 +214,9 @@ pub fn not_in_build_message(format: &Format) -> String {
 mod tests {
     use super::*;
 
-    /// Every format of the full product is in one family, and every
-    /// format the build converts is in a family it has.
+    /// Every format of the full product is in one family, every format a
+    /// family carries is another's, and every format the build converts
+    /// is in a family it has (or one that carries it).
     #[test]
     fn every_format_is_in_one_family() {
         let mut seen: Vec<&str> = Vec::new();
@@ -188,11 +226,17 @@ mod tests {
                 seen.push(format.id);
             }
         }
+        for family in &FAMILIES {
+            for format in family.carries {
+                assert!(seen.contains(&format.id), "{} is in no family", format.id);
+                let own = family.formats.iter().any(|member| member.id == format.id);
+                assert!(!own, "{} is {}'s own", format.id, family.name);
+            }
+        }
         for format in crate::registry::all_formats() {
             assert!(seen.contains(&format.id), "{} is in no family", format.id);
-            let present = family_of(format).is_some_and(|family| family.present);
             assert!(
-                present,
+                in_a_family_present(format),
                 "{} converts in a build without its family",
                 format.id
             );
@@ -221,7 +265,7 @@ mod tests {
         let present = crate::registry::all_formats();
         for family in &FAMILIES {
             for format in family.formats {
-                if !family.present {
+                if !in_a_family_present(format) {
                     assert!(!present.contains(format), "{} is converted", format.id);
                 }
                 let absent = not_in_build(format.id, false).is_some();

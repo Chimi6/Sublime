@@ -53,8 +53,8 @@
 // asynchronous; neither uses threads (they copy and index, and compute
 // nothing), and neither blocks the page. Their code is `sublime-media.js`,
 // which `load` imports for a module that has the video and audio
-// containers (the full modules and the bundles with the audio family):
-// ship it beside this file with those. A bundle without audio never asks
+// containers (the full modules and the bundles with the media family):
+// ship it beside this file with those. A bundle without media never asks
 // for it.
 //
 // A conversion that traps, on any thread, cannot be continued: every worker
@@ -63,7 +63,7 @@
 // calls wait for the new workers and then run. Fonts are gone with the
 // memory: add them again.
 
-const NO_MEDIA = "video and audio containers are not in this build: remux, probe and createMuxer come with the audio family";
+const NO_MEDIA = "video and audio containers are not in this build: remux, probe and createMuxer come with the media family";
 
 const MODULE_NAMES = ["sublime-threads.wasm", "sublime-fast.wasm", "sublime.wasm"];
 
@@ -181,7 +181,7 @@ export class SublimeThreads {
       await this.#fallBack(source, options.fallback);
     }
     // `sublime-media.js`, only for a module with the video and audio
-    // containers: a bundle without the audio family never asks for it.
+    // containers: a bundle without the media family never asks for it.
     if (WebAssembly.Module.exports(this.#compiled).some((entry) => entry.name === "mux_open")) {
       this.#mediaCode = await import("./sublime-media.js");
     }

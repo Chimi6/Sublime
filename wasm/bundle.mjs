@@ -5,16 +5,18 @@
 // Given the bundle's fast build, both must write the same bytes; given its
 // threaded build and the full threaded module, the threaded bundle runs
 // the same cases and the hostile ones through the threaded loader, and all
-// of them must write what the small bundle wrote. A bundle with the audio
-// family has the video and audio containers too: `createMuxer`, `remux`
-// and `probe`, in every build of it. A bundle without it has none of the
-// media calls and never asks for `sublime-media.js`: its loaders are run
-// from a directory without that file. Run from the repository root:
+// of them must write what the small bundle wrote. A bundle with the media
+// family has the video and audio containers: `createMuxer`, `remux` and
+// `probe`, in every build of it, and with media alone no audio codec (a
+// WAV is not in that build, and a FLAC file is copied, never decoded). A
+// bundle without it has none of the media calls and never asks for
+// `sublime-media.js`: its loaders are run from a directory without that
+// file. Run from the repository root:
 //   node wasm/bundle.mjs <families> <module.wasm> [<fast.wasm>|-]
 //     [--threads <bundle-threads.wasm> <sublime-threads.wasm>]
 // with <families> comma separated (`images,heic`).
 import { copyFileSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { FAMILIES } from "./families.mjs";
+import { CARRIES, FAMILIES } from "./families.mjs";
 
 const args = process.argv.slice(2);
 const threadsAt = args.indexOf("--threads");
@@ -27,11 +29,11 @@ for (const family of families) {
   if (!FAMILIES[family]) throw new Error(`no family ${family}`);
 }
 const has = (...needed) => needed.every((family) => families.includes(family));
-// The loaders: these, or for a bundle without audio, copies of them with
+// The loaders: these, or for a bundle without media, copies of them with
 // no `sublime-media.js` beside them, which a page with that bundle would
 // not ship.
 let loaders = new URL("./", import.meta.url);
-if (!has("audio")) {
+if (!has("media")) {
   loaders = new URL("./target/bundles-build/without-media/", import.meta.url);
   rmSync(loaders, { recursive: true, force: true });
   mkdirSync(loaders, { recursive: true });
@@ -51,7 +53,7 @@ const same = (one, other) => one.length === other.length && one.every((byte, ind
 
 // What it lists: formats of the families named only, some of each.
 const listed = small.formats().map((format) => format.id);
-const inFamilies = new Set(families.flatMap((family) => FAMILIES[family]));
+const inFamilies = new Set(families.flatMap((family) => [...FAMILIES[family], ...(CARRIES[family] ?? [])]));
 for (const id of listed) check(inFamilies.has(id), `lists ${id}, of a family left out`);
 for (const family of families) {
   check(FAMILIES[family].some((id) => listed.includes(id)), `lists nothing of ${family}`);
@@ -130,7 +132,7 @@ if (has("audio")) {
   }
   convert("pcm16-stereo", wave, "wav", "aiff");
 }
-// The containers come with audio: a copy of each kind, and the media
+// The containers come with media: a copy of each kind, and the media
 // calls, which each build of the bundle must have and no other bundle may.
 const MEDIA_EXPORTS = [
   "file_begin", "file_feed", "file_end", "file_plan", "file_info", "aux_ptr", "aux_len",
@@ -145,15 +147,15 @@ const refusal = async (run) => {
     return error.message;
   }
 };
-/** `createMuxer`, `remux` and `probe` on a module: all there with audio, all refused without. */
+/** `createMuxer`, `remux` and `probe` on a module: all there with media, all refused without. */
 const media = async (module, what) => {
-  if (!has("audio")) {
+  if (!has("media")) {
     const muxer = await refusal(() => module.createMuxer("mp4", { audio: true }));
-    check(muxer.includes("not in this build"), `${what}: createMuxer without audio: ${muxer}`);
+    check(muxer.includes("not in this build"), `${what}: createMuxer without media: ${muxer}`);
     const probed = await refusal(() => module.probe(new Blob([new Uint8Array(64)])));
-    check(probed.includes("not in this build"), `${what}: probe without audio: ${probed}`);
+    check(probed.includes("not in this build"), `${what}: probe without media: ${probed}`);
     const copied = await module.remux(new Blob([new Uint8Array(64)]), "mp4", "mov");
-    check(copied.status === "unknown-format" && copied.message.includes("not in this build") && copied.blob === null, `${what}: remux without audio: ${copied.status} ${copied.message}`);
+    check(copied.status === "unknown-format" && copied.message.includes("not in this build") && copied.blob === null, `${what}: remux without media: ${copied.status} ${copied.message}`);
     return;
   }
   const clip = read("mp4/h264-aac.mp4");
@@ -195,10 +197,14 @@ for (const [what, path] of [["small", smallPath], ["fast", fastPath], ["threaded
   if (!path) continue;
   const names = exported(path);
   for (const name of MEDIA_EXPORTS) {
-    check(names.includes(name) === has("audio"), `the ${what} build ${has("audio") ? "lacks" : "has"} the media export ${name}`);
+    check(names.includes(name) === has("media"), `the ${what} build ${has("media") ? "lacks" : "has"} the media export ${name}`);
   }
 }
-if (has("audio")) {
+// Which loader file a module asks for follows from these: the loaders
+// import `sublime-media.js` for a module that exports `mux_open`. Without
+// media they were loaded above from a directory that has no such file;
+// with it, `media` below runs that file's `probe`, `remux` and muxer.
+if (has("media")) {
   const clip = read("mp4/h264-aac.mp4");
   const mov = convert("h264-aac", clip, "mp4", "mov");
   check(decode(mov.slice(4, 12)) === "ftypqt  ", "mp4 -> mov is a QuickTime file");
@@ -209,8 +215,38 @@ if (has("audio")) {
   check(decode(fromMatroska.slice(4, 8)) === "ftyp", "mkv -> mp4 is an MP4");
   convert("vp8-opus", read("containers/vp8-opus.webm"), "webm", "mkv");
   convert("tone", read("containers/tone.opus"), "opus", "ogg");
-  convert("tone-flac", read("containers/tone-flac.oga"), "ogg", "flac");
+  // A FLAC file's frames, copied out of Ogg and back in: no codec.
+  const frames = convert("tone-flac", read("containers/tone-flac.oga"), "ogg", "flac");
+  check(decode(frames.slice(0, 4)) === "fLaC", "ogg -> flac is a FLAC file");
+  convert("tone-flac", frames, "flac", "ogg");
+  convert("tone-flac", frames, "flac", "mkv");
   convert("h264-aac", read("ts/h264-aac.ts"), "ts", "mp4");
+  // The sound alone, a mute, the tags gone, a cut: what a video page asks.
+  const webm = read("containers/vp8-opus.webm");
+  const sound = convert("vp8-opus", webm, "webm", "opus", { "no-video": true });
+  check(decode(sound.slice(0, 4)) === "OggS", "webm -> opus is an Ogg file");
+  convert("vp8-opus", webm, "webm", "webm", { "no-audio": true, "strip-metadata": true });
+  convert("h264-aac", clip, "mp4", "mp4", { rotate: 90 });
+  convert("h264-aac", clip, "mp4", "mp4", { start: "0", end: "0.5" });
+}
+if (has("media") && !has("audio")) {
+  // No audio codec: a WAV is not this build's, whatever it is asked to
+  // become, and FLAC is carried but neither decoded nor encoded.
+  const wave = read("wav/pcm16-stereo.wav");
+  check(!listed.includes("wav") && !listed.includes("aiff") && listed.includes("flac"), `media alone lists ${listed}`);
+  for (const [from, to] of [["wav", "flac"], ["flac", "wav"], ["wav", "aiff"], ["wav", "ogg"]]) {
+    const result = small.convert(wave, from, to);
+    check(result.status === "unknown-format" && result.message.includes("is not in this build") && result.message.includes("audio family"), `media alone, ${from} -> ${to}: ${result.status} ${result.message}`);
+  }
+  check(!small.paths().some((path) => path.from === "wav" || path.to === "wav" || path.to === "aiff"), "media alone has no path with a WAV or an AIFF");
+}
+if (has("media", "audio")) {
+  // Both: a WAV reaches a container through the FLAC codec, and a FLAC
+  // track comes back out as samples.
+  const wave = read("wav/pcm16-stereo.wav");
+  const ogg = convert("pcm16-stereo", wave, "wav", "ogg");
+  check(decode(ogg.slice(0, 4)) === "OggS", "wav -> ogg is an Ogg file");
+  check(same(convert("pcm16-stereo", ogg, "ogg", "wav"), wave), "wav -> ogg -> wav gives the WAV back");
 }
 const muxed = await media(small, "small");
 if (fast) {

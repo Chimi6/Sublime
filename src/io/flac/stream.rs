@@ -7,7 +7,7 @@
 use std::io::{self, Write};
 
 use super::crc::crc16_update;
-use super::decode::{FrameError, MAX_HEADER_BYTES, parse_header};
+use super::header::{FrameError, MAX_HEADER_BYTES, parse_header};
 use super::meta::{self, StreamInfo};
 use crate::audio::Source;
 use crate::media::stream::buffer::Buffered;
@@ -90,7 +90,7 @@ impl<'s, 'a> FlacPacketReader<'s, 'a> {
         if got < 4 || &marker != b"fLaC" {
             return Err(MediaError::malformed("not a FLAC file"));
         }
-        let (info, metadata, _) = super::reader::read_blocks(source, &mut self.notes)?;
+        let (info, metadata, _) = meta::read_blocks(source, &mut self.notes)?;
         if info.sample_rate == 0 {
             return Err(MediaError::malformed(
                 "the FLAC states a sample rate of zero",

@@ -88,8 +88,9 @@ The API (`sublime.js`):
   `Blob` of slices, described from their index, and written from
   WebCodecs chunks (see Video and audio files below). These live in
   `sublime-media.js`, which `load` imports for a module that has the
-  containers (the full modules and the audio bundles): put it beside
-  `sublime.js` with those. A bundle without audio never asks for it.
+  containers (the full modules and the bundles with the media family):
+  put it beside `sublime.js` with those. A bundle without media never
+  asks for it.
 
 Format ids are the ones `sublime formats` prints (`pages`, `docx`,
 `markdown`, `html`, `text`, `csv`, `json`, ...).
@@ -774,7 +775,7 @@ and `sublime-<bundle>-threads.wasm`:
 | `sublime` | every one | 3,577,395, 1,532,036, 1,212,776 | 5,842,674, 2,145,903, 1,614,674 | 5,527,231, 2,153,359, 1,625,976 |
 | `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 535,958, 236,166, 199,673 | 768,208, 300,143, 242,688 | 762,545, 311,909, 253,872 |
 | `sublime-images-heic` | images and heic: the same and HEIC | 842,713, 360,827, 298,159 | 1,311,089, 488,576, 384,561 | 1,397,105, 543,924, 424,786 |
-| `sublime-audio` | audio: WAV, AIFF, FLAC, and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 646,329, 297,428, 250,474 | 1,035,253, 399,719, 317,186 | 1,064,309, 433,038, 344,827 |
+| `sublime-audio` | audio and media: WAV, AIFF, FLAC, and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 646,329, 297,428, 250,474 | 1,035,253, 399,719, 317,186 | 1,064,309, 433,038, 344,827 |
 | `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, Excel, OpenDocument spreadsheet | 566,732, 248,752, 206,903 | 879,472, 336,482, 264,933 | none |
 | `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,632,133, 1,138,936, 908,867 | 4,133,482, 1,544,437, 1,176,615 | none |
 
@@ -809,10 +810,11 @@ bundle without images (`audio`, `data`) come back the same way for any
 image format. A bundle without PDF (`images`, `images-heic`, `audio`,
 `data`) has no fonts to take: `addFont` throws "fonts are for writing
 PDF, which is not in this build" and `uncovered(text)` finds nothing.
-The video and audio containers come with audio: `sublime-audio.wasm`,
-its fast and its threaded build have `remux`, `probe` and `createMuxer`
-as the full modules do, and the loaders import `sublime-media.js` for
-them, so it ships beside them. The other bundles have none of the media
+The video and audio containers are the `media` family, which
+`sublime-audio.wasm` is built with beside `audio`: it, its fast and its
+threaded build have `remux`, `probe` and `createMuxer` as the full
+modules do, and the loaders import `sublime-media.js` for them, so it
+ships beside them. The other bundles have none of the media
 calls and their pages need not ship `sublime-media.js`: the loaders do
 not ask for it, `createMuxer` and `probe` throw "video and audio
 containers are not in this build", and `remux` comes back
@@ -844,7 +846,7 @@ for a page that picks the smallest module covering a conversion:
 ```
 
 - `version`: the release's.
-- `bundles`: the full modules (`sublime`, families all nine) and each
+- `bundles`: the full modules (`sublime`, families all ten) and each
   bundle, one entry per file.
 - `file`: the file's name in the zip. `families`: the Cargo features
   it was built with (`DOCS/CONTRIBUTING.md` lists their formats).

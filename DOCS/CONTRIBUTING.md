@@ -97,7 +97,8 @@ fixed.
 
 ## Format families
 
-Every format belongs to one family, a Cargo feature, so that a build can
+Every format belongs to one family (FLAC, which `media` also carries, is
+the one exception: see below), a Cargo feature, so that a build can
 leave families out (`cargo build --release --features images,data`; the
 browser bundles in `wasm/README.md` are such builds). A build that names
 no family has all of them: that is the default, and it is not a `default`
@@ -114,7 +115,8 @@ switch the code reads.
 | `iwork` | Pages, pages-json, Numbers |
 | `images` | PNG, JPEG, WebP, BMP, TGA, QOI, PBM, PGM, PPM, PAM, ICO, CUR, TIFF |
 | `heic` | HEIC (turns `images` on) |
-| `audio` | WAV, AIFF, FLAC, and for now the video and audio containers: MP4, MOV, M4A, 3GP, Matroska (mkv), WebM, Ogg, Opus, MPEG-TS |
+| `audio` | WAV, AIFF, FLAC |
+| `media` | The video and audio containers, copied stream for stream and never decoded: MP4, MOV, M4A, 3GP, Matroska (mkv), WebM, Ogg, Opus, MPEG-TS; and FLAC files as streams (carried: `audio`'s format, no codec) |
 | `game` | z64, v64, n64 |
 
 The rule is one line: a converter is in a build when the families of
@@ -133,15 +135,65 @@ CSV, Excel, Markdown and Numbers sources) gates the arms of the families
 that may be out, each with a twin that says "not in this build", so the
 code of a left-out family is not kept alive by the type. Without PDF,
 `src/io/absent/` stands in for the font and PDF modules: the few items
-code every build has names. Without audio, `src/lib.rs` keeps of
+code every build has names. Without media, `src/lib.rs` keeps of
 `src/media` only `media::options` (the stream-copy options, which the
 conversion options and the command line name in every build). The ISO
 BMFF box reader, `io::isobmff::boxes`, is HEIF's too: `io::isobmff` is
-compiled with `audio` or `heic`, and its other modules (`demux`, `entry`,
-`mux`, `remux`, `tags`) with `audio` only. The WebAssembly crate reads
+compiled with `media` or `heic`, and its other modules (`demux`, `entry`,
+`mux`, `remux`, `tags`) with `media` only. The WebAssembly crate reads
 the same switches (`wasm/Cargo.toml`): its media exports (`file_*`,
-`mux_*`, `aux_*`) are in a module with audio only, and the loaders
+`mux_*`, `aux_*`) are in a module with media only, and the loaders
 import `sublime-media.js` only for a module that has them.
+
+### Audio and media
+
+The containers copy streams and decode nothing, so `media` alone builds
+with no audio codec: no sample hub, no WAV, AIFF or FLAC reader or
+writer. What the two families share is small, and is compiled when
+either is in the build (`any(feature = "audio", feature = "media",
+not(feature = "trimmed"))`):
+
+- `src/audio` itself, and in it `metadata` (tags and pictures, which
+  every container's tags are read into), `source` (`Source`, `Seekable`:
+  where a reader's bytes come from), and in `mod.rs` `Layout`, `Notes`,
+  `AudioError` and `cannot_hold` (`media::stream` re-exports the last
+  three as its own).
+- `io::flac` itself, and in it `header` (a frame's header: the packet
+  reader and Ogg FLAC find and time frames by it), `crc`, `meta` (the
+  stream description, Vorbis comments and picture blocks, which Ogg
+  uses for every codec's tags, and `read_blocks`), and `md5` (nothing
+  in a media-only build calls it but the tests, which take it of
+  packets).
+- `converters::source` (`File`, a converter's input as a `Source`, and
+  `AudioError` as a `ConvertError`).
+
+Audio only (`any(feature = "audio", not(feature = "trimmed"))`), and so
+not in a media-only build: `audio::{samples, checked, fit, pcm}` (`Spec`,
+`Block`, `AudioSink`, `Collect`, the adapters, PCM packing),
+`io::flac::{bits, decode, encode, lpc, rice, sign, reader, writer}`
+(`read_flac`, `FlacWriter`), `io::{wav, aiff, id3}`, `converters::audio`.
+Media only (`any(feature = "media", not(feature = "trimmed"))`), and so
+not in an audio-only build: `src/media` but for `options`,
+`io::{ebml, matroska, ogg, mpegts}`, `io::isobmff::{demux, entry, mux,
+remux, tags}`, `io::flac::stream` (a FLAC file as packets),
+`converters::{media, container}`.
+
+FLAC is in both. The format is `audio`'s in `src/families.rs`, and
+`media` lists it under `Family::carries`: a FLAC file is listed and
+converted in a build with either. Which pairs it has follows the code:
+the codec pairs (`flac` to and from `wav` and `aiff`) come with `audio`,
+and the stream copies (`flac` to and from `ogg`, `mkv`, `mp4`, `mov`,
+`m4a`, and `flac` into itself with a cut or tags removed) with `media`,
+since `io::flac::stream` needs a frame's header and no decoder. So a
+media-only build takes the FLAC out of an Ogg or Matroska file and puts
+one in, and says of `wav` and `aiff` that they are not in this build
+(`wav -> flac`, `flac -> wav` and `wav -> ogg` are refused there).
+Nothing in the library is gated on both families at once: with both,
+the planner joins the two sets of pairs by itself (`wav -> ogg` goes
+through `flac`). Tests are: a test of the container suites that decodes
+(`tests/container_suite.rs`, the FLAC read back as samples) has that part
+under the audio gate inside a file under the media gate, so it runs in
+the full and the `audio,media` builds.
 
 What a build without a family says: its formats are not listed
 (`sublime formats` ends with the ones left out, the module's `formats()`
@@ -151,7 +203,7 @@ build has the images family" (`src/families.rs`), and a missing path
 says "in this build". An integration test that needs families starts
 with the same gate as an inner attribute (`#![cfg(...)]`); `tests/
 families.rs` runs only in builds that leave something out. CI builds and
-tests the bundles' sets (`ci.yml`, job families); `scripts/check-bundles.sh`
+tests the bundles' sets and each of `audio` and `media` alone (`ci.yml`, job families); `scripts/check-bundles.sh`
 builds the browser bundles. Run `cargo clippy --all-targets --features
 <set> -- -D warnings` for a set your change touches.
 

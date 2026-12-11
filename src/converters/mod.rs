@@ -13,7 +13,7 @@ pub mod input;
 
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod audio;
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod container;
 #[cfg(any(
     feature = "data",
@@ -84,7 +84,7 @@ pub mod markdown_to_json;
 pub mod markdown_to_pages;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub mod markdown_to_text;
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod media;
 #[cfg(any(feature = "game", not(feature = "trimmed")))]
 pub mod n64;
@@ -154,6 +154,8 @@ pub mod rows_document;
     not(feature = "trimmed")
 ))]
 pub mod rtf;
+#[cfg(any(feature = "audio", feature = "media", not(feature = "trimmed")))]
+pub mod source;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub mod text_to_docx;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]

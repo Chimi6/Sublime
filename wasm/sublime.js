@@ -60,8 +60,8 @@
 //
 // Both are in `sublime-media.js`, which `load` imports for a module that
 // has the video and audio containers (the full modules and the bundles
-// with the audio family): ship it beside this file with those. A bundle
-// without audio never asks for it, and says of `remux`, `probe` and
+// with the media family): ship it beside this file with those. A bundle
+// without media never asks for it, and says of `remux`, `probe` and
 // `createMuxer` that they are not in this build. wasm/README.md has the
 // whole of it.
 //
@@ -71,12 +71,12 @@
 // `crashed: true`, and later calls work as before. The fresh instance holds
 // no fonts: add them again (`fonts()` is empty until then).
 
-/** Whether a compiled module has the media calls: the audio family's containers. */
+/** Whether a compiled module has the media calls: the media family's containers. */
 function hasMedia(module) {
   return WebAssembly.Module.exports(module).some((entry) => entry.name === "mux_open");
 }
 
-const NO_MEDIA = "video and audio containers are not in this build: remux, probe and createMuxer come with the audio family";
+const NO_MEDIA = "video and audio containers are not in this build: remux, probe and createMuxer come with the media family";
 
 const STATUS = ["converted", "failed", "converted-with-loss", "no-path", "unknown-format"];
 
@@ -311,7 +311,7 @@ export class Sublime {
    * `height`, `rotation` for video and `sampleRate`, `channels` for
    * audio; `tags` by name (`TITLE`, `ARTIST`, `LOCATION`, `MAKE`, ...);
    * `pictures` the count of cover images. Rejects when the file is not
-   * one of these, or the module is a bundle without the audio family.
+   * one of these, or the module is a bundle without the media family.
    */
   async probe(source) {
     const { probe } = this.#code();

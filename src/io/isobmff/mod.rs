@@ -6,13 +6,13 @@
 //! samples.
 
 pub mod boxes;
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod demux;
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod entry;
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod mux;
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod remux;
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod tags;

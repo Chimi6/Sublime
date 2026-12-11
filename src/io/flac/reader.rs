@@ -6,8 +6,7 @@
 use super::decode::{Decoder, FrameError, MAX_HEADER_BYTES};
 use super::meta::{self, StreamInfo};
 use super::sign::Signer;
-use crate::audio::metadata::MAX_BYTES;
-use crate::audio::{AudioError, AudioSink, Block, Layout, Metadata, Notes, SampleFormat};
+use crate::audio::{AudioError, AudioSink, Block, Layout, Notes, SampleFormat};
 use crate::audio::{Source, Spec};
 
 /// The bytes kept ready ahead of the decoder, when the file has them:
@@ -66,79 +65,6 @@ impl Window {
     }
 }
 
-/// Reads the metadata blocks after the `fLaC` marker. Returns the stream
-/// description, the tags and pictures, and the speaker mask if any.
-pub(super) fn read_blocks(
-    source: &mut Source<'_>,
-    notes: &mut Notes,
-) -> Result<(StreamInfo, Metadata, Option<Layout>), AudioError> {
-    let mut info: Option<StreamInfo> = None;
-    let mut metadata = Metadata::default();
-    let mut layout = None;
-    loop {
-        let mut header = [0u8; 4];
-        source.read_exact(&mut header)?;
-        let last = header[0] & 0x80 != 0;
-        let kind = header[0] & 0x7F;
-        let length = u64::from(u32::from_be_bytes([0, header[1], header[2], header[3]]));
-        match (kind, &info) {
-            (meta::BLOCK_STREAMINFO, None) => {
-                let body = source.read_bytes(length, 1 << 16)?;
-                info = Some(StreamInfo::parse(&body)?);
-            }
-            (_, None) => {
-                return Err(AudioError::malformed(
-                    "the FLAC does not start with its stream description",
-                ));
-            }
-            (meta::BLOCK_VORBIS_COMMENT, Some(_)) => {
-                let body = source.read_bytes(length, MAX_BYTES)?;
-                layout = meta::read_comments(&body, &mut metadata, notes).or(layout);
-            }
-            (meta::BLOCK_PICTURE, Some(_)) => {
-                let body = source.read_bytes(length, MAX_BYTES)?;
-                match meta::read_picture(&body) {
-                    Some(picture) => metadata.pictures.push(picture),
-                    None => notes.warn("a damaged FLAC picture block is dropped"),
-                }
-            }
-            (kind, Some(_)) => {
-                match kind {
-                    meta::BLOCK_APPLICATION => {
-                        notes.warn("an application's own FLAC block is dropped (it is not carried)")
-                    }
-                    meta::BLOCK_CUESHEET => {
-                        notes.warn("the FLAC's cue sheet is dropped (it is not carried)")
-                    }
-                    meta::BLOCK_STREAMINFO => {
-                        return Err(AudioError::malformed(
-                            "the FLAC has two stream descriptions",
-                        ));
-                    }
-                    _ => {}
-                }
-                if source.skip(length)? < length {
-                    return Err(AudioError::malformed("the file ends inside a chunk"));
-                }
-            }
-        }
-        if metadata.bytes() > MAX_BYTES {
-            return Err(AudioError::malformed(
-                "the file's tags are too large to hold",
-            ));
-        }
-        if last {
-            break;
-        }
-    }
-    match info {
-        Some(info) => Ok((info, metadata, layout)),
-        None => Err(AudioError::malformed(
-            "the FLAC does not start with its stream description",
-        )),
-    }
-}
-
 /// Reads a FLAC file into `sink`. Returns what was tolerated or dropped;
 /// a signature that does not match the decoded samples is a loss.
 pub fn read_flac(source: &mut Source<'_>, sink: &mut dyn AudioSink) -> Result<Notes, AudioError> {
@@ -160,7 +86,7 @@ pub fn read_flac(source: &mut Source<'_>, sink: &mut dyn AudioSink) -> Result<No
     if got < 4 || &marker != b"fLaC" {
         return Err(AudioError::malformed("not a FLAC file"));
     }
-    let (info, metadata, layout) = read_blocks(source, &mut notes)?;
+    let (info, metadata, layout) = meta::read_blocks(source, &mut notes)?;
     let channels = u16::from(info.channels);
     let spec = Spec {
         channels,

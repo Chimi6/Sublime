@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use crate::converter::Entry;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 use crate::converters::audio;
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
 use crate::converters::container;
 #[cfg(any(feature = "data", not(feature = "trimmed")))]
 use crate::converters::csv_to_json;
@@ -62,7 +62,7 @@ use crate::converters::markdown_to_json::MarkdownToJson;
 use crate::converters::markdown_to_pages::MarkdownToPages;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::markdown_to_text::MarkdownToText;
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
 use crate::converters::media;
 #[cfg(any(feature = "game", not(feature = "trimmed")))]
 use crate::converters::n64;
@@ -546,6 +546,7 @@ pub fn all_converters() -> &'static [Entry] {
                 feature = "pdf",
                 feature = "images",
                 feature = "audio",
+                feature = "media",
                 not(feature = "trimmed")
             )),
             allow(unused_mut)
@@ -559,13 +560,13 @@ pub fn all_converters() -> &'static [Entry] {
         for pair in audio::pairs() {
             all.push(pair.entry());
         }
-        #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+        #[cfg(any(feature = "media", not(feature = "trimmed")))]
         for pair in media::pairs() {
             all.push(pair.entry());
         }
-        #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+        #[cfg(any(feature = "media", not(feature = "trimmed")))]
         all.extend(media::crossing_entries());
-        #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+        #[cfg(any(feature = "media", not(feature = "trimmed")))]
         for pair in container::pairs() {
             all.push(pair.entry());
         }
@@ -581,7 +582,8 @@ pub fn all_converters() -> &'static [Entry] {
 /// conversions with an image at one end. PDF is a document at the other
 /// end of such a path, so it does not count as one here. The audio pairs
 /// are generated the same way and join only audio formats, so they come
-/// with an audio format at an end.
+/// with an audio format at an end, and the container pairs with a
+/// container at one.
 pub fn converters_for(
     from: &'static Format,
     to: &'static Format,
@@ -600,16 +602,14 @@ pub fn converters_for(
                 false
             };
             #[cfg(any(feature = "audio", not(feature = "trimmed")))]
-            {
-                pictures
-                    || audio::is_audio_format(format)
-                    || media::is_media_format(format)
-                    || container::is_container(format)
-            }
+            let sound = audio::is_audio_format(format);
             #[cfg(not(any(feature = "audio", not(feature = "trimmed"))))]
-            {
-                pictures
-            }
+            let sound = false;
+            #[cfg(any(feature = "media", not(feature = "trimmed")))]
+            let held = media::is_media_format(format) || container::is_container(format);
+            #[cfg(not(any(feature = "media", not(feature = "trimmed"))))]
+            let held = false;
+            pictures || sound || held
         });
     if touches_images {
         all_converters()
@@ -631,7 +631,7 @@ pub fn plan(
     #[cfg(not(any(
         feature = "pdf",
         feature = "images",
-        feature = "audio",
+        feature = "media",
         not(feature = "trimmed")
     )))]
     let _ = resizing;
@@ -646,7 +646,7 @@ pub fn plan(
     // still moves an MP4's index to the front and gives a recording its
     // seek index and its length, and the stream-copy options (a cut, a
     // turn, a track left out) need no second format.
-    #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+    #[cfg(any(feature = "media", not(feature = "trimmed")))]
     if from == to
         && let Some(entry) =
             container::same_format(from).or_else(|| media::same_format(from, resizing))
@@ -673,11 +673,11 @@ pub fn all_formats() -> Vec<&'static Format> {
     for format in audio::codecs() {
         push_unique(&mut formats, format);
     }
-    #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+    #[cfg(any(feature = "media", not(feature = "trimmed")))]
     for format in media::containers() {
         push_unique(&mut formats, format);
     }
-    #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+    #[cfg(any(feature = "media", not(feature = "trimmed")))]
     for format in container::formats() {
         push_unique(&mut formats, format);
     }

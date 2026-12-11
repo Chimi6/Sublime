@@ -3,7 +3,7 @@
 //! samples each packet decodes to (Ogg times pages by the samples that
 //! end on them, so packets are timed by counting).
 
-use crate::io::flac::decode::parse_header as flac_frame_header;
+use crate::io::flac::header::parse_header as flac_frame_header;
 
 /// The samples an Opus packet decodes to at 48 kHz, from its first byte
 /// (RFC 6716, section 3.1); zero for a packet that is not one.

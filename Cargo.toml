@@ -17,7 +17,7 @@ publish = false
 #
 #     cargo build --release --features images,data
 #
-# Naming none is the default rather than a `default` list of all eight
+# Naming none is the default rather than a `default` list of them all
 # because cargo hashes the features a build enables into every symbol,
 # which moves the code and changes the bytes: so, the full build stays the
 # very binary and modules it was before the families existed.
@@ -32,6 +32,7 @@ iwork = ["trimmed"]
 images = ["trimmed"]
 heic = ["images"]
 audio = ["trimmed"]
+media = ["trimmed"]
 game = ["trimmed"]
 trimmed = []
 # `sublime inspect`: dumps an iWork package's object graph. Development only.

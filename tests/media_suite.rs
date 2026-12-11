@@ -5,7 +5,7 @@
 //! holds those packets with their times; the stream-copy options do what
 //! they say; the push muxer writes files that read back; and no damaged
 //! file panics.
-#![cfg(any(feature = "audio", not(feature = "trimmed")))]
+#![cfg(any(feature = "media", not(feature = "trimmed")))]
 
 use std::fs;
 use std::io::Cursor;
