@@ -20,7 +20,7 @@ use std::rc::Rc;
 
 use crate::audio::Source;
 use crate::converter::ConvertError;
-use crate::converters::container;
+use crate::converters::container::{self, NotStarted};
 use crate::converters::media::{self as pairs, Container, Route};
 use crate::format::Format;
 use crate::io::flac::stream::FlacStreamWriter;
@@ -28,7 +28,7 @@ use crate::io::isobmff::mux::{Brand, Mp4Writer, PacketTime};
 use crate::io::matroska::{MatroskaMuxer, MatroskaReader};
 use crate::io::mpegts::MpegTsReader;
 use crate::io::ogg::{OggReader, OggWriter};
-use crate::media::options::{CopyOptions, Layout};
+use crate::media::options::{CopyOptions, Layout, StreamsUnsupported};
 use crate::media::stream::bridge::Pull;
 use crate::media::stream::filter::{Filter, MediaOptions};
 use crate::media::stream::slices::{Front, Piece, Recorder, Tape, Window};
@@ -89,6 +89,31 @@ pub struct Outcome {
 pub struct Failed {
     pub error: ConvertError,
     pub warnings: Vec<String>,
+    pub losses: Vec<String>,
+    /// The copy was refused for streams the target cannot hold: the
+    /// refusal a conversion hands its caller as an event, whose words
+    /// are the error's.
+    pub refusal: Option<Box<StreamsUnsupported>>,
+}
+
+impl Failed {
+    fn plain(error: ConvertError) -> Failed {
+        Failed {
+            error,
+            warnings: Vec::new(),
+            losses: Vec::new(),
+            refusal: None,
+        }
+    }
+
+    fn refused(refusal: StreamsUnsupported) -> Failed {
+        Failed {
+            error: ConvertError::Unsupported(refusal.to_string()),
+            warnings: Vec::new(),
+            losses: Vec::new(),
+            refusal: Some(Box::new(refusal)),
+        }
+    }
 }
 
 /// What a muxer wants written over the output's start: each an offset
@@ -219,6 +244,8 @@ struct Passing {
     reader: Stepped,
     filter: Filter<'static>,
     amendments: Amendments,
+    /// The id of the format written, for a refusal.
+    target: &'static str,
     /// The demuxer has no more, or the filter wants no more.
     read_out: bool,
 }
@@ -231,8 +258,6 @@ struct Writing {
     tracks: Vec<Option<usize>>,
     writer: Mp4Writer,
     losses: Vec<String>,
-    /// What MP4 has no description for, said after everything else.
-    dropped: Notes,
 }
 
 /// A copy into MP4, MOV or M4A: `converters::media::IntoIso`, a packet
@@ -240,6 +265,9 @@ struct Writing {
 struct Crossing {
     brand: Brand,
     copy: CopyOptions,
+    /// The source is a Matroska file: the tags that describe the file
+    /// itself stay behind.
+    foreign: bool,
     pull: Pull<'static>,
     /// What is said before anything is read.
     first: Vec<String>,
@@ -306,6 +334,8 @@ impl Sliced {
                 write,
                 target,
                 most,
+                id,
+                sound_only,
             } => {
                 let reader = Stepped {
                     reader: reader(read, source)?,
@@ -339,11 +369,14 @@ impl Sliced {
                     accepts(write),
                     target,
                     most,
-                );
+                )
+                .foreign(pairs::leaves_matroska(read, Some(write)))
+                .target(id, sound_only);
                 let passing = Passing {
                     reader,
                     filter,
                     amendments,
+                    target: id,
                     read_out: false,
                 };
                 (name, Stage::Passing(Box::new(passing)))
@@ -373,6 +406,7 @@ impl Sliced {
                 let crossing = Crossing {
                     brand,
                     copy: copy.clone(),
+                    foreign: pairs::leaves_matroska(read, None),
                     pull,
                     first,
                     writing: None,
@@ -460,10 +494,7 @@ impl Sliced {
     }
 
     fn pass(&mut self, passing: &mut Passing) -> Result<Progress, Failed> {
-        let fail = |error: ConvertError| Failed {
-            error,
-            warnings: Vec::new(),
-        };
+        let fail = Failed::plain;
         loop {
             if self.full() {
                 return Ok(Progress::More);
@@ -480,12 +511,24 @@ impl Sliced {
                 Ok(None) => break,
                 Err(error) => {
                     let waiting = awaits(&error);
-                    return match self.wanted(waiting).map_err(fail)? {
-                        Some(need) => Ok(need),
-                        None => Err(fail(error.into())),
-                    };
+                    if let Some(need) = self.wanted(waiting).map_err(fail)? {
+                        return Ok(need);
+                    }
+                    // The filter's refusal of tracks the target cannot
+                    // hold, before any other word of the failure.
+                    let unheld = passing.filter.take_refused();
+                    if !unheld.is_empty() {
+                        let refusal = pairs::stream_refusal(passing.target, &unheld);
+                        return Err(Failed::refused(refusal));
+                    }
+                    return Err(fail(error.into()));
                 }
             }
+        }
+        let unheld = passing.filter.take_refused();
+        if !unheld.is_empty() {
+            let refusal = pairs::stream_refusal(passing.target, &unheld);
+            return Err(Failed::refused(refusal));
         }
         let mut notes = passing.reader.take_notes();
         passing.filter.notes(&mut notes);
@@ -503,35 +546,39 @@ impl Sliced {
         if crossing.writing.is_none() {
             if let Err(error) = crossing.pull.settle() {
                 let fail = |error: ConvertError| Failed {
-                    error,
                     warnings: crossing.first.clone(),
+                    ..Failed::plain(error)
                 };
                 return match self.wanted(waits(&error)).map_err(fail)? {
                     Some(need) => Ok(need),
                     None => Err(fail(error.into())),
                 };
             }
-            let mut dropped = Notes::default();
-            let media = crossing.pull.media().clone();
-            let (media, kept) = pairs::described(media, crossing.brand, &mut dropped);
+            let mut media = crossing.pull.media().clone();
+            if crossing.foreign {
+                media::carried::keep_what_crosses(&mut media.metadata);
+            }
             let mut losses = Vec::new();
             let started =
                 container::start_writer(&media, crossing.brand, &crossing.copy, &mut |loss| {
                     losses.push(loss)
                 });
-            let (writer, places) = match started {
+            let (writer, tracks) = match started {
                 Ok(started) => started,
-                Err(error) => return Err(Self::crossed_out(crossing, error)),
+                Err(NotStarted::Error(error)) => {
+                    return Err(Self::crossed_out(crossing, losses, error));
+                }
+                Err(NotStarted::Refused(refusal)) => {
+                    let error = ConvertError::Unsupported(refusal.to_string());
+                    let mut failed = Self::crossed_out(crossing, losses, error);
+                    failed.refusal = Some(Box::new(refusal));
+                    return Err(failed);
+                }
             };
-            let tracks = kept
-                .iter()
-                .map(|kept| kept.and_then(|index| places.get(index).copied().flatten()))
-                .collect();
             crossing.writing = Some(Writing {
                 tracks,
                 writer,
                 losses,
-                dropped,
             });
         }
         let mut tape = Tape(self.recorder.clone());
@@ -546,11 +593,11 @@ impl Sliced {
                     let waiting = waits(&error);
                     let wanted = match self.wanted(waiting) {
                         Ok(wanted) => wanted,
-                        Err(error) => return Err(Self::crossed_out(crossing, error)),
+                        Err(error) => return Err(Self::written_out(crossing, error)),
                     };
                     return match wanted {
                         Some(need) => Ok(need),
-                        None => Err(Self::crossed_out(crossing, error.into())),
+                        None => Err(Self::written_out(crossing, error.into())),
                     };
                 }
             };
@@ -576,7 +623,7 @@ impl Sliced {
                     .map(|()| self.recorder.borrow_mut().copy(*offset, *length)),
             };
             if let Err(error) = written {
-                return Err(Self::crossed_out(crossing, error.into()));
+                return Err(Self::written_out(crossing, error.into()));
             }
         }
         let Some(mut writing) = crossing.writing.take() else {
@@ -584,10 +631,11 @@ impl Sliced {
         };
         let finished = match writing.writer.finish(&mut tape) {
             Ok(finished) => finished,
-            Err(error) => return Err(Self::crossed_out(crossing, error.into())),
+            Err(error) => {
+                return Err(Self::crossed_out(crossing, writing.losses, error.into()));
+            }
         };
-        let mut notes = writing.dropped;
-        notes.append(crossing.pull.take_notes());
+        let notes = crossing.pull.take_notes();
         let mut warnings = std::mem::take(&mut crossing.first);
         warnings.extend(finished.warnings);
         warnings.extend(notes.warnings);
@@ -607,11 +655,33 @@ impl Sliced {
         Ok(Progress::Done)
     }
 
-    /// A copy into MP4 that failed once the source was open: what its
-    /// demuxer tolerated is still said, as a conversion says it.
-    fn crossed_out(crossing: &mut Crossing, error: ConvertError) -> Failed {
+    /// A copy into MP4 that failed once the source was open: what was
+    /// left out before it did (`losses`) and what its demuxer tolerated
+    /// and lost are still said, as a conversion says them.
+    fn crossed_out(
+        crossing: &mut Crossing,
+        mut losses: Vec<String>,
+        error: ConvertError,
+    ) -> Failed {
+        let notes = crossing.pull.take_notes();
         let mut warnings = std::mem::take(&mut crossing.first);
-        warnings.extend(crossing.pull.take_notes().warnings);
-        Failed { error, warnings }
+        warnings.extend(notes.warnings);
+        losses.extend(notes.losses);
+        Failed {
+            error,
+            warnings,
+            losses,
+            refusal: None,
+        }
+    }
+
+    /// `crossed_out` for a copy that failed among its packets.
+    fn written_out(crossing: &mut Crossing, error: ConvertError) -> Failed {
+        let losses = crossing
+            .writing
+            .take()
+            .map(|writing| writing.losses)
+            .unwrap_or_default();
+        Self::crossed_out(crossing, losses, error)
     }
 }

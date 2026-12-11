@@ -253,6 +253,17 @@ fn options() -> Vec<(&'static str, CopyOptions)> {
             with(|copy| copy.audio_track = Some(2)),
         ),
         ("no metadata", with(|copy| copy.strip_metadata = true)),
+        (
+            "what the target cannot hold dropped",
+            with(|copy| copy.drop_unsupported = true),
+        ),
+        (
+            "dropped, from 0.3 s",
+            with(|copy| {
+                copy.drop_unsupported = true;
+                copy.start = Some(300_000);
+            }),
+        ),
         ("from 0.4 s", with(|copy| copy.start = Some(400_000))),
         ("to 0.7 s", with(|copy| copy.end = Some(700_000))),
         (
@@ -391,7 +402,12 @@ fn frames_of_a_matroska_file_are_planned_as_ranges_and_the_rest_is_not() {
         path.push(name);
         fs::read(path).expect("a fixture")
     };
-    let nothing = CopyOptions::default();
+    // A subtitle track or a codec the target has no place for is
+    // dropped here, which a copy does only when asked.
+    let nothing = CopyOptions {
+        drop_unsupported: true,
+        ..CopyOptions::default()
+    };
     // Plain frames: all of the media is ranges of the source, into MP4
     // and into Matroska alike. The frames of a laced block lie end to
     // end in the source, and where they do in the output too (MP4)

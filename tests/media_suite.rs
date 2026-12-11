@@ -280,6 +280,10 @@ fn every_fixture_survives_every_container_and_layout() {
                     .any(|track| track.frame.is_some());
                 let copy = CopyOptions {
                     layout: Some(layout),
+                    // A subtitle track does not cross between QuickTime
+                    // and MP4: dropped here, as `kept` expects, so that
+                    // what does cross is checked.
+                    drop_unsupported: true,
                     ..CopyOptions::default()
                 };
                 let result = convert(&bytes, from, to, copy);
@@ -688,6 +692,11 @@ fn push(source_bytes: &[u8], brand: Brand, layout: Layout, account: bool) -> Vec
         let start = patch.offset as usize;
         out[start..start + patch.bytes.len()].copy_from_slice(&patch.bytes);
     }
+    assert_eq!(finished.insert.is_some(), layout == Layout::Front);
+    if let Some(insert) = finished.insert {
+        let at = insert.offset as usize;
+        out.splice(at..at, insert.bytes);
+    }
     out
 }
 
@@ -720,6 +729,8 @@ fn the_push_muxer_writes_files_that_read_back() {
                 (Layout::End, false),
                 (Layout::End, true),
                 (Layout::Reserve(64 * 1024), true),
+                (Layout::Front, false),
+                (Layout::Front, true),
                 (Layout::Fragmented(400), false),
             ] {
                 let what = format!("{name} -> {brand:?} {layout:?}");
@@ -770,6 +781,18 @@ fn the_push_muxer_writes_files_that_read_back() {
                     .position(|window| window == b"mdat")
                     .unwrap();
                 assert_eq!(moov < mdat, layout != Layout::End, "{what}: index place");
+                if layout == Layout::Front {
+                    // The index before the media and not a byte of
+                    // room around it: the file is as long as the one
+                    // with its index last.
+                    let last = push(&bytes, brand, Layout::End, account);
+                    assert_eq!(output.len(), last.len(), "{what}: length");
+                    let free = output.windows(4).position(|window| window == b"free");
+                    assert!(
+                        free.is_none_or(|free| free > mdat),
+                        "{what}: no room is left"
+                    );
+                }
             }
         }
     }

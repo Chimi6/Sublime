@@ -24,9 +24,14 @@
 //!   `warnings_len()` (one a line), as the command line warns of it.
 //!   What the converters reported of this file comes back the same way:
 //!   their warnings after those, and through `report_ptr()` and
-//!   `report_len()` the JSON `{"losses":[...],"uncovered":...}`: each loss
-//!   (the message carries them too), and the characters a written PDF had
-//!   no font for, shaped as `uncovered` returns them, or `null`.
+//!   `report_len()` the JSON `{"losses":[...],"uncovered":...,"error":...}`:
+//!   each loss (the message carries them too), the characters a written
+//!   PDF had no font for, shaped as `uncovered` returns them, or `null`,
+//!   and, when a stream copy was refused because the target container
+//!   cannot hold some of the file's streams (status 1), which:
+//!   `{"code":"stream-unsupported","target","streams":[{"index","kind",
+//!   "codec","holdableIn":[...]}]}`, `null` otherwise. `file_plan`
+//!   reports the same.
 //!   The input is read where the host wrote it: no reader is handed a
 //!   copy, and one that wants the file whole borrows it.
 //! - `encode_audio(sample_rate, channels, kind, samples, samples_len, to,
@@ -120,6 +125,8 @@ struct Report {
     losses: Vec<String>,
     warnings: Vec<String>,
     uncovered: Option<String>,
+    /// Why a stream copy was refused, as JSON (`refusal_json`).
+    error: Option<String>,
 }
 
 impl Sink for Report {
@@ -133,14 +140,18 @@ impl Sink for Report {
                 sample,
                 ..
             } => self.uncovered = Some(uncovered_json(*characters, scripts, sample)),
+            Event::StreamsUnsupported { refusal, .. } => {
+                self.error = Some(refusal_json(refusal));
+            }
             _ => {}
         }
     }
 }
 
 impl Report {
-    /// `{"losses":[...],"uncovered":{...}}`, `uncovered` null when every
-    /// character had a font.
+    /// `{"losses":[...],"uncovered":{...},"error":{...}}`: `uncovered`
+    /// null when every character had a font, `error` null unless the
+    /// conversion was refused for a reason a caller can act on.
     fn json(&self) -> String {
         let mut json = String::from("{\"losses\":[");
         for (index, loss) in self.losses.iter().enumerate() {
@@ -151,9 +162,40 @@ impl Report {
         }
         json.push_str("],\"uncovered\":");
         json.push_str(self.uncovered.as_deref().unwrap_or("null"));
+        json.push_str(",\"error\":");
+        json.push_str(self.error.as_deref().unwrap_or("null"));
         json.push('}');
         json
     }
+}
+
+/// A refused stream copy as JSON:
+/// `{"code":"stream-unsupported","target","streams":[{"index","kind","codec","holdableIn":[...]}]}`.
+fn refusal_json(refusal: &copy_options::StreamsUnsupported) -> String {
+    let mut json = String::from("{\"code\":");
+    json_string(&mut json, copy_options::StreamsUnsupported::CODE);
+    json.push_str(",\"target\":");
+    json_string(&mut json, refusal.target);
+    json.push_str(",\"streams\":[");
+    for (place, stream) in refusal.streams.iter().enumerate() {
+        if place > 0 {
+            json.push(',');
+        }
+        json.push_str(&format!("{{\"index\":{},\"kind\":", stream.index));
+        json_string(&mut json, stream.kind);
+        json.push_str(",\"codec\":");
+        json_string(&mut json, &stream.codec);
+        json.push_str(",\"holdableIn\":[");
+        for (position, id) in stream.holdable_in.iter().enumerate() {
+            if position > 0 {
+                json.push(',');
+            }
+            json_string(&mut json, id);
+        }
+        json.push_str("]}");
+    }
+    json.push_str("]}");
+    json
 }
 
 /// `text` without line breaks, since the warnings buffer holds one a line.
@@ -267,6 +309,25 @@ pub unsafe extern "C" fn convert_with(
     run(from, to, input, options)
 }
 
+/// An option's name as the module knows it, from either way a page may
+/// write it: `no-audio`, the command line's flag without its dashes, or
+/// `noAudio`, the same in camel case. Every entry point that takes
+/// options (`convert_with`, `encode_pixels`, `encode_audio`, `file_plan`,
+/// `mux_open`, `mux_track`) reads their names through this, so a name
+/// one of them takes, all of them take.
+pub(crate) fn option_name(given: &str) -> String {
+    let mut name = String::with_capacity(given.len() + 2);
+    for letter in given.chars() {
+        if letter.is_ascii_uppercase() {
+            name.push('-');
+            name.push(letter.to_ascii_lowercase());
+        } else {
+            name.push(letter);
+        }
+    }
+    name
+}
+
 /// The options text (`key=value` lines) as conversion options and the
 /// settings given, or what is wrong with it.
 fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> {
@@ -274,9 +335,11 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
     let mut options = ConvertOptions::default();
     let mut given = Vec::new();
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let (key, value) = line
+        let (given_name, value) = line
             .split_once('=')
             .ok_or_else(|| format!("'{line}' is not key=value"))?;
+        let name = option_name(given_name);
+        let key = name.as_str();
         let invalid =
             |expected: &str| format!("'{value}' is not a valid {key}; expected {expected}");
         match key {
@@ -362,7 +425,7 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 };
                 given.push(parsed.ok_or_else(|| invalid(expected))?);
             }
-            "no-audio" | "no-video" | "strip-metadata" => {
+            "no-audio" | "no-video" | "strip-metadata" | "drop-unsupported" => {
                 let on = match value {
                     "true" | "1" | "" => true,
                     "false" | "0" => false,
@@ -371,6 +434,9 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 let (flag, setting) = match key {
                     "no-audio" => (&mut options.copy.no_audio, Setting::NoAudio),
                     "no-video" => (&mut options.copy.no_video, Setting::NoVideo),
+                    "drop-unsupported" => {
+                        (&mut options.copy.drop_unsupported, Setting::DropUnsupported)
+                    }
                     _ => (&mut options.copy.strip_metadata, Setting::StripMetadata),
                 };
                 *flag = on;
@@ -416,7 +482,7 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                         .to_string(),
                 );
             }
-            other => return Err(format!("unknown option '{other}'")),
+            _ => return Err(format!("unknown option '{given_name}'")),
         }
     }
     if let Some(conflict) = options.resize.conflict() {
@@ -815,11 +881,16 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
     }
     unused.append(&mut sink.warnings);
     WARNINGS.with(|warnings| *warnings.borrow_mut() = unused.join("\n").into_bytes());
+    REPORT.with(|report| *report.borrow_mut() = sink.json().into_bytes());
     if let Err(error) = outcome {
-        set_message(&error.to_string());
+        // A refusal names the command line's flags: here they are
+        // options, without the dashes.
+        match sink.error {
+            Some(_) => set_message(&error.to_string().replace("--", "")),
+            None => set_message(&error.to_string()),
+        }
         return FAILED;
     }
-    REPORT.with(|report| *report.borrow_mut() = sink.json().into_bytes());
     // Several parts (a workbook's sheets as CSVs) come back as one ZIP.
     let count = parts.parts.len().max(1);
     PARTS.with(|cell| cell.set(count));
@@ -1174,6 +1245,17 @@ fn plan_copy(from: &[u8], to: &[u8], options_text: &[u8]) -> u32 {
         .collect();
     let planned = match media::file_plan(brand, &options.copy) {
         Ok(planned) => planned,
+        Err(sublime::converters::container::NotPlanned::Refused(refusal)) => {
+            // As `convert_with` reports it: the refusal in the report,
+            // its words (the flags without their dashes) as the message.
+            let report = Report {
+                error: Some(refusal_json(&refusal)),
+                ..Report::default()
+            };
+            REPORT.with(|buffer| *buffer.borrow_mut() = report.json().into_bytes());
+            set_message(&refusal.to_string().replace("--", ""));
+            return FAILED;
+        }
         Err(error) => {
             set_message(&error.to_string());
             return FAILED;
@@ -1210,8 +1292,7 @@ fn plan_copy(from: &[u8], to: &[u8], options_text: &[u8]) -> u32 {
     WARNINGS.with(|buffer| *buffer.borrow_mut() = warnings.join("\n").into_bytes());
     let report = Report {
         losses: notes.losses.iter().map(|loss| one_line(loss)).collect(),
-        warnings: Vec::new(),
-        uncovered: None,
+        ..Report::default()
     };
     REPORT.with(|buffer| *buffer.borrow_mut() = report.json().into_bytes());
     let always = plan.worst_fidelity() == sublime::converter::FidelityKind::Lossy;
@@ -1363,7 +1444,20 @@ fn stream_copy(from: &[u8], to: &[u8], options_text: &[u8], keep: bool, least: u
             let (mut warnings, _, _) = STREAMED.with(|streamed| streamed.take());
             warnings.extend(failed.warnings.iter().map(|warning| one_line(warning)));
             WARNINGS.with(|buffer| *buffer.borrow_mut() = warnings.join("\n").into_bytes());
-            set_message(&failed.error.to_string());
+            // As `convert_with` reports a failure: what was lost before
+            // it and, for a copy refused for streams the target cannot
+            // hold, the refusal, its words (the flags without their
+            // dashes) as the message.
+            let report = Report {
+                losses: failed.losses.iter().map(|loss| one_line(loss)).collect(),
+                error: failed.refusal.as_deref().map(refusal_json),
+                ..Report::default()
+            };
+            REPORT.with(|buffer| *buffer.borrow_mut() = report.json().into_bytes());
+            match failed.refusal {
+                Some(_) => set_message(&failed.error.to_string().replace("--", "")),
+                None => set_message(&failed.error.to_string()),
+            }
             return FAILED;
         }
     };
@@ -1409,8 +1503,7 @@ fn stream_copy(from: &[u8], to: &[u8], options_text: &[u8], keep: bool, least: u
     WARNINGS.with(|buffer| *buffer.borrow_mut() = warnings.join("\n").into_bytes());
     let report = Report {
         losses: outcome.losses.iter().map(|loss| one_line(loss)).collect(),
-        warnings: Vec::new(),
-        uncovered: None,
+        ..Report::default()
     };
     REPORT.with(|buffer| *buffer.borrow_mut() = report.json().into_bytes());
     finish_message(declared, &report.losses, always)
@@ -1591,7 +1684,9 @@ pub unsafe extern "C" fn mux_chunk(
 /// write at the file's end and then the bytes of each patch; the aux
 /// buffer says which is which, a line each: `tail length`, then
 /// `patch offset length` for bytes to write over the file from `offset`
-/// (the media's length, and with `reserve` the index). Warnings are read
+/// (the media's length, and with `reserve` the index), then with
+/// `layout=front` `insert offset length` for the index, to be put in at
+/// `offset` once the patches are written, moving what follows. Warnings are read
 /// as `convert_with`'s. The muxer is gone afterwards. Returns 0, or 1
 /// and why not.
 #[unsafe(no_mangle)]
@@ -1609,6 +1704,10 @@ pub extern "C" fn mux_finish(handle: u32) -> u32 {
     for patch in &finished.patches {
         lines.push(format!("patch {} {}", patch.offset, patch.bytes.len()));
         output.extend_from_slice(&patch.bytes);
+    }
+    if let Some(insert) = &finished.insert {
+        lines.push(format!("insert {} {}", insert.offset, insert.bytes.len()));
+        output.extend_from_slice(&insert.bytes);
     }
     AUX.with(|aux| *aux.borrow_mut() = lines.join("\n").into_bytes());
     OUTPUT.with(|buffer| *buffer.borrow_mut() = output);
@@ -1681,7 +1780,7 @@ fn option_json(json: &mut String, option: &Setting) {
         Setting::Sheet | Setting::Delimiter | Setting::Font | Setting::Sizes => {
             json.push_str(",\"type\":\"text\"")
         }
-        Setting::NoAudio | Setting::NoVideo | Setting::StripMetadata => {
+        Setting::NoAudio | Setting::NoVideo | Setting::StripMetadata | Setting::DropUnsupported => {
             json.push_str(",\"type\":\"boolean\",\"default\":false")
         }
         Setting::AudioTrack => json.push_str(",\"type\":\"integer\",\"min\":1"),

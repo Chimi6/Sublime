@@ -44,9 +44,9 @@ check(again.status.startsWith("converted") && utf8(again.bytes.slice(4, 12)) ===
 // added without waiting for one another and are written in order.
 const webm = read("tests/fixtures/containers/vp8-opus.webm");
 const audioOnly = await sublime.convert(webm, "webm", "opus", { noVideo: true });
-check(audioOnly.status === "converted" && utf8(audioOnly.bytes.slice(0, 4)) === "OggS", `webm -> opus: ${audioOnly.status} ${audioOnly.message}`);
+check(audioOnly.status === "converted-with-loss" && audioOnly.losses.join() === "the video track (vp8) was left out" && utf8(audioOnly.bytes.slice(0, 4)) === "OggS", `webm -> opus: ${audioOnly.status} ${audioOnly.message}`);
 const muted = await sublime.convert(webm, "webm", "mkv", { noAudio: true, stripMetadata: true, end: "0:01" });
-check(muted.status === "converted" && muted.bytes.length < webm.length, `webm -> mkv, muted and cut: ${muted.status} ${muted.message}`);
+check(muted.status === "converted-with-loss" && muted.losses.join("; ") === "the audio track (opus) was left out; tags and other metadata were removed; cut to the stretch from 0.000 s to 1.000 s" && muted.bytes.length < webm.length, `webm -> mkv, muted and cut: ${muted.status} ${muted.message}`);
 const muxer = sublime.createMuxer("webm", { tracks: [{ codec: "vp8", codedWidth: 64, codedHeight: 48 }, { codec: "opus", sampleRate: 48000, numberOfChannels: 1 }] });
 const adding = [];
 for (let frame = 0; frame < 50; frame += 1) {
@@ -58,7 +58,7 @@ const muxed = await muxer.finish();
 await Promise.all(adding);
 check(muxed.bytes.length === muxed.size && muxed.size > 15000, `the muxer in the worker returns the file: ${muxed.size}`);
 const remuxed = await sublime.convert(muxed.bytes, "webm", "opus", { noVideo: true });
-check(remuxed.status === "converted" && remuxed.bytes.length > 300, `the muxed file reads back: ${remuxed.status} ${remuxed.message}`);
+check(remuxed.status === "converted-with-loss" && remuxed.losses.join() === "the video track (vp8) was left out" && remuxed.bytes.length > 300, `the muxed file reads back: ${remuxed.status} ${remuxed.message}`);
 const refusedTrack = await sublime.createMuxer("webm", { tracks: [{ codec: "flac", sampleRate: 44100, numberOfChannels: 2 }] })
   .finish().then(() => "", (error) => error.message);
 check(refusedTrack.includes("description"), `a track that lacks its configuration is refused: ${refusedTrack}`);
@@ -102,6 +102,31 @@ const keptToo = await sublime.convert(drawn.bytes, "png", "pam", { copy: false }
 check(kept.status === "converted" && sameBytes(kept.bytes, drawn.bytes) && kept.warnings.length === 0 && !(kept.bytes.buffer instanceof SharedArrayBuffer) && kept.bytes.byteLength === kept.bytes.buffer.byteLength, "copy: false still gives encodeRGBA's caller a copy");
 check(keptToo.status.startsWith("converted") && sameBytes(keptToo.bytes, back4.bytes) && !(keptToo.bytes.buffer instanceof SharedArrayBuffer), "copy: false still gives convert's caller a copy");
 check((await sublime.convert(drawn.bytes.buffer, "png", "pam")).bytes.length === back4.bytes.length, "convert takes an ArrayBuffer");
+
+// Samples in hand: encodeAudio, in each form the samples come in. (The
+// form is a number the loader sends beside the call's name: 1.3.0 sent it
+// under the name's own key, and every call failed.)
+const tone = (frames, hertz) => Float32Array.from({ length: frames }, (_, frame) => 0.4 * Math.sin(2 * Math.PI * hertz * frame / 44100));
+const [toneLeft, toneRight] = [tone(22050, 440), tone(22050, 660)];
+const toneFrames = Float32Array.from({ length: 44100 }, (_, index) => (index % 2 ? toneRight : toneLeft)[index >> 1]);
+const toneFrames16 = Int16Array.from(toneFrames, (sample) => Math.round(sample * 32767));
+const tonePlanar = new Float32Array(44100);
+tonePlanar.set(toneLeft);
+tonePlanar.set(toneRight, 22050);
+const sung = await sublime.encodeAudio([toneLeft, toneRight], { sampleRate: 44100 }, "mp3", { quality: 80 });
+check(sung.status === "converted-with-loss" && sung.crashed === false && sung.bytes[0] === 0xff && sung.bytes.length > 2000, `encodeAudio -> mp3: ${sung.status} ${sung.message}`);
+check(sameBytes((await sublime.encodeAudio(toneFrames, { sampleRate: 44100, channels: 2 }, "mp3", { quality: 80 })).bytes, sung.bytes), "encodeAudio takes float frames");
+check(sameBytes((await sublime.encodeAudio(tonePlanar, { sampleRate: 44100, channels: 2, planar: true }, "mp3", { quality: 80 })).bytes, sung.bytes), "encodeAudio takes a channel after another");
+const toneBuffer = { sampleRate: 44100, numberOfChannels: 2, getChannelData: (channel) => [toneLeft, toneRight][channel] };
+check(sameBytes((await sublime.encodeAudio(toneBuffer, null, "mp3", { quality: 80 })).bytes, sung.bytes), "encodeAudio takes an AudioBuffer");
+const sung16 = await sublime.encodeAudio(toneFrames16, { sampleRate: 44100, channels: 2 }, "mp3", { quality: 80 });
+check(sung16.status === "converted-with-loss" && sung16.bytes.length === sung.bytes.length, `encodeAudio takes 16-bit frames: ${sung16.status} ${sung16.message}`);
+const lossless = await sublime.encodeAudio(toneFrames16, { sampleRate: 44100, channels: 2 }, "flac");
+check(lossless.status === "converted" && utf8(lossless.bytes.subarray(0, 4)) === "fLaC", `encodeAudio -> flac: ${lossless.status} ${lossless.message}`);
+const losslessBack = await sublime.convert(lossless.bytes, "flac", "wav");
+check(losslessBack.status === "converted" && sameBytes(new Uint8Array(toneFrames16.buffer), losslessBack.bytes.subarray(losslessBack.bytes.length - toneFrames16.byteLength)), "encodeAudio -> flac holds the samples given");
+check((await sublime.encodeAudio(toneFrames16, { sampleRate: 96000, channels: 2 }, "mp3")).status === "failed", "encodeAudio refuses a rate MP3 does not have");
+check((await sublime.encodeAudio(toneFrames16, { sampleRate: 44100, channels: 2 }, "png")).status === "no-path", "encodeAudio refuses an image format");
 
 // The status is this file's: 8-bit PPM to PNG may lose something of other
 // files and loses nothing of this one, as the command line's exit 0 says.
@@ -219,6 +244,9 @@ for (const [path, name] of [[fastPath, "sublime-fast.wasm"], [smallPath, "sublim
   const viaMessage = await single.encodeRGBA(wide, high, padded.subarray(5, 5 + rgba.length), "png", { copy: false });
   check(viaMessage.status === "converted" && sameBytes(viaMessage.bytes, drawn.bytes), `${name} as the fallback encodes pixels to the same PNG`);
   check(sameBytes((await single.encodeRGB(wide, high, rgb, "jpeg", { quality: 80 })).bytes, (await sublime2.encodeRGB(wide, high, rgb, "jpeg", { quality: 80 })).bytes), `${name} as the fallback encodes RGB to the same JPEG`);
+  const viaMessageAudio = await single.encodeAudio([toneLeft, toneRight], { sampleRate: 44100 }, "mp3", { quality: 80 });
+  check(viaMessageAudio.status === "converted-with-loss" && sameBytes(viaMessageAudio.bytes, sung.bytes), `${name} as the fallback encodes samples to the same MP3: ${viaMessageAudio.status} ${viaMessageAudio.message}`);
+  check(sameBytes((await single.encodeAudio(toneFrames16, { sampleRate: 44100, channels: 2 }, "flac")).bytes, lossless.bytes), `${name} as the fallback encodes samples to the same FLAC`);
   const trapped = await single.crash("converter");
   check(trapped.length > 0 && (await single.convert(csv, "csv", "json")).status === "converted", `${name} as the fallback recovers from a trap`);
   single.close();

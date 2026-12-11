@@ -110,6 +110,8 @@ pub enum Setting {
     End,
     /// `--layout`: where a written file's index goes.
     Layout,
+    /// `--drop-unsupported`: drop a stream the target cannot hold.
+    DropUnsupported,
 }
 
 impl Setting {
@@ -135,6 +137,7 @@ impl Setting {
             Setting::Start => "--start",
             Setting::End => "--end",
             Setting::Layout => "--layout",
+            Setting::DropUnsupported => "--drop-unsupported",
         }
     }
 
@@ -204,6 +207,9 @@ impl Setting {
             }
             Setting::Layout => {
                 "Where the index goes: faststart (before the media, so the file plays while it downloads), end (after it), or fragmented (in pieces through the file, as streaming wants)."
+            }
+            Setting::DropUnsupported => {
+                "Drop each video, audio or subtitle track the target container cannot hold, reporting it as a loss; without this such a copy is refused."
             }
         }
     }

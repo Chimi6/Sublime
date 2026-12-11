@@ -54,7 +54,7 @@ const formats = await sublime.formats();
 const mp4 = formats.find((format) => format.id === "mp4");
 check(mp4 && mp4.category === "video" && mp4.extensions.includes("mp4"), "formats lists mp4 as video");
 const names = (options) => options.map((option) => option.name).join(",");
-check(mp4 && names(mp4.read_options) === "no-audio,no-video,audio-track,start,end", `mp4 read options: ${mp4 && names(mp4.read_options)}`);
+check(mp4 && names(mp4.read_options) === "no-audio,no-video,audio-track,start,end,drop-unsupported", `mp4 read options: ${mp4 && names(mp4.read_options)}`);
 check(mp4 && names(mp4.write_options) === "strip-metadata,rotate,layout", `mp4 write options: ${mp4 && names(mp4.write_options)}`);
 const layout = mp4 && mp4.write_options.find((option) => option.name === "layout");
 check(layout && layout.type === "choice" && layout.values.join(",") === "faststart,end,fragmented" && layout.default === "faststart", `the layout option: ${JSON.stringify(layout)}`);
@@ -103,9 +103,11 @@ check(inTransport.brand === "mpegts" && inTransport.tracks.map((track) => track.
 check(await rejects(() => sublime.probe(new Blob([container("h264-aac-srt.mkv").slice(0, 40)]))), "probe rejects a Matroska file cut in its header");
 // A file without an index is copied by reading it through, and comes
 // out as convert writes it (wasm/remux.mjs holds every pair to that).
-const whole = await sublime.convert(container("h264-aac-srt.mkv"), "mkv", "mp4");
+// (Its subtitle track is not something MP4 takes from Matroska: dropped
+// here, on request. Without the request the copy is refused: below.)
+const whole = await sublime.convert(container("h264-aac-srt.mkv"), "mkv", "mp4", { dropUnsupported: true });
 check(whole.status === "converted-with-loss" && new TextDecoder().decode(whole.bytes.slice(4, 8)) === "ftyp", `mkv -> mp4, whole: ${whole.status} ${whole.message}`);
-const through = await sublime.remux(new Blob([container("h264-aac-srt.mkv")]), "mkv", "mp4");
+const through = await sublime.remux(new Blob([container("h264-aac-srt.mkv")]), "mkv", "mp4", { dropUnsupported: true });
 check(through.status === whole.status && through.message === whole.message && through.blob !== null && through.pieces.length === 0, `a Matroska file is copied by reading it through: ${through.status} ${through.message}`);
 check(through.blob && same(new Uint8Array(await through.blob.arrayBuffer()), whole.bytes), "mkv -> mp4 read through is convert's bytes");
 // Out of MP4 there is an index, and the copy into Matroska is not one
@@ -225,6 +227,7 @@ const soundSeconds = h264.filter((packet) => packet.stream === 1).reduce((sum, p
 const videoConfig = { codec: "avc1.64000a", codedWidth: 64, codedHeight: 64, description: boxPayload(clip, "avcC") };
 // No description: the module makes AAC-LC's from the rate and channels.
 const audioConfig = { codec: "mp4a.40.2", sampleRate: 22050, numberOfChannels: 1 };
+const muxedLengths = {};
 for (const how of ["end", "faststart", "fragmented"]) {
   for (const sink of ["memory", "onData"]) {
     const what = `muxer (${how}, ${sink})`;
@@ -273,8 +276,15 @@ for (const how of ["end", "faststart", "fragmented"]) {
     check(again.status === "converted", `${what}: the file converts on: ${again.status} ${again.message}`);
     const indexFirst = Buffer.from(file).indexOf("moov") < Buffer.from(file).indexOf("mdat");
     check(indexFirst === (how !== "end"), `${what}: the index is ${indexFirst ? "first" : "last"}`);
+    muxedLengths[`${how} ${sink}`] = file.length;
+    // Gathered here, a fast-start file has its index in exactly the
+    // bytes it takes; written out as it grows, in the room left for it.
+    const room = Buffer.from(file).indexOf("free") >= 0 && Buffer.from(file).indexOf("free") < Buffer.from(file).indexOf("mdat");
+    check(room === (how === "faststart" && sink === "onData"), `${what}: ${room ? "room is left" : "no room is left"} before the media`);
   }
 }
+check(muxedLengths["faststart memory"] === muxedLengths["end memory"], `a fast-start file gathered by the muxer is as long as one with its index last: ${JSON.stringify(muxedLengths)}`);
+check(muxedLengths["faststart onData"] > (4 << 20), `a fast-start file written out as it grows keeps the room reserved: ${muxedLengths["faststart onData"]} bytes`);
 
 // An encoder's callbacks passed straight through: AV1 and Opus, neither
 // with a description, the audio's first chunk arriving first.
@@ -317,15 +327,73 @@ for (const format of ["m4a", "mov"]) {
   check(info.tracks.length === 1 && info.tracks[0].samples === 23 && info.brand === (format === "m4a" ? "M4A" : "qt"), `muxer (${format}): ${JSON.stringify(info)}`);
 }
 
-// A reserve too small: the index goes last, and finish says so.
+// A reserve too small, in a file written out as it grows: the index goes
+// last, and finish says so.
 {
-  const mux = sublime.createMuxer("mp4", { tracks: [videoConfig], layout: "faststart", reserve: 16 });
+  const file = new Uint8Array(1 << 16);
+  let length = 0;
+  const onData = (bytes, position) => {
+    file.set(bytes, position);
+    length = Math.max(length, position + bytes.length);
+  };
+  const mux = sublime.createMuxer("mp4", { tracks: [videoConfig], layout: "faststart", reserve: 16, onData });
   for (const packet of h264.filter((packet) => packet.stream === 0)) {
     mux.addChunk(0, packet.data, { timestamp: packet.timestamp, dts: packet.decode, key: packet.key === 1 });
   }
   const finished = await mux.finish();
   check(finished.warnings.length === 1 && finished.warnings[0].includes("reserved"), `a small reserve is warned of: ${JSON.stringify(finished.warnings)}`);
-  check((await sublime.probe(new Blob([finished.bytes]))).tracks[0].samples === 12, "and the file is whole");
+  check((await sublime.probe(new Blob([file.subarray(0, length)]))).tracks[0].samples === 12, "and the file is whole");
+}
+
+// Fast start with no `onData`: the muxer holds the file, so the index
+// goes in before the media in exactly its own length. (1.3.0 left the
+// whole reserve in the file: 4 MiB around 56 KB of Opus.)
+{
+  const opus = av1.filter((packet) => packet.stream === 1);
+  const media = opus.reduce((sum, packet) => sum + packet.data.length, 0);
+  const build = async (format, options, withVideo) => {
+    const mux = sublime.createMuxer(format, { audio: true, video: withVideo, ...options });
+    let seenVideo = false;
+    let seenAudio = false;
+    for (const packet of withVideo ? av1 : opus) {
+      if (packet.stream === 0) {
+        mux.addVideoChunk(encoded(packet), seenVideo ? {} : { decoderConfig: { codec: "av01.0.00M.08", codedWidth: 64, codedHeight: 64 } });
+        seenVideo = true;
+      } else {
+        mux.addAudioChunk(encoded(packet), seenAudio ? {} : { decoderConfig: { codec: "opus", sampleRate: 48000, numberOfChannels: 1 } });
+        seenAudio = true;
+      }
+    }
+    return mux.finish();
+  };
+  for (const [format, withVideo, options] of [
+    ["m4a", false, { layout: "faststart" }],
+    ["m4a", false, { faststart: true }],
+    ["m4a", false, { layout: "faststart", reserve: 16 }],
+    ["m4a", false, { layout: "faststart", expectedDuration: 3600 }],
+    ["mp4", true, { layout: "faststart" }],
+    ["mov", true, { layout: "faststart" }],
+  ]) {
+    const what = `a fast-start ${format} gathered by the muxer ${JSON.stringify(options)}`;
+    const finished = await build(format, options, withVideo);
+    const last = await build(format, { layout: "end" }, withVideo);
+    const file = finished.bytes;
+    dump(`mux-compact-${withVideo ? "av1-" : ""}opus-${Object.keys(options).join("-")}.${format}`, file);
+    const chunks = withVideo ? av1.reduce((sum, packet) => sum + packet.data.length, 0) : media;
+    check(file.length === last.bytes.length && finished.size === file.length && file.length < chunks + 4096, `${what}: ${file.length} bytes for ${chunks} of media (${last.bytes.length} with the index last)`);
+    check(finished.warnings.length === 0, `${what}: ${JSON.stringify(finished.warnings)}`);
+    const text = Buffer.from(file);
+    check(text.indexOf("moov") > 0 && text.indexOf("moov") < text.indexOf("mdat") && text.indexOf("free") < 0, `${what}: the index is first and no room is left`);
+    const info = await sublime.probe(new Blob([file]));
+    const sound = info.tracks[info.tracks.length - 1];
+    check(info.tracks.length === (withVideo ? 2 : 1) && sound.codec === "opus" && sound.samples === 51 && (!withVideo || info.tracks[0].samples === 12), `${what}: ${JSON.stringify(info.tracks)}`);
+    // Every chunk is where the index says: the file converts on to the
+    // packets it was given.
+    const again = await sublime.convert(file, format, "mkv");
+    const before = await sublime.convert(last.bytes, format, "mkv");
+    check(again.status.startsWith("converted") && same(again.bytes, before.bytes), `${what}: holds the packets of the file with its index last: ${again.status} ${again.message}`);
+    check(holds(file, opus.map((packet) => packet.data)), `${what}: the chunks are in the file in order`);
+  }
 }
 
 // What is refused.
@@ -363,6 +431,154 @@ check(await rejects(async () => {
   const mux = sublime.createMuxer("mp4", { tracks: [audioConfig] });
   mux.close();
   check((await sublime.convert(clip, "mp4", "mov")).status === "converted", "a closed muxer leaves the module working");
+}
+
+// --- a stream the target cannot hold: refused, with an error a page can act on ---
+{
+  const matroska = container("h264-aac-srt.mkv");
+  const vorbis = container("vp9-vorbis.webm");
+  // Every stream WebM cannot hold, not the first alone.
+  const refused = await sublime.convert(matroska, "mkv", "webm");
+  check(refused.status === "failed" && refused.bytes.length === 0 && refused.crashed === false, `mkv (H.264, AAC, SubRip) -> webm is refused: ${refused.status} ${refused.message}`);
+  check(JSON.stringify(refused.error) === JSON.stringify({
+    code: "stream-unsupported",
+    target: "webm",
+    streams: [
+      { index: 0, kind: "video", codec: "h264", holdableIn: ["mkv", "mp4", "mov"] },
+      { index: 1, kind: "audio", codec: "aac", holdableIn: ["mkv", "mp4", "mov", "m4a"] },
+      { index: 2, kind: "subtitle", codec: "text", holdableIn: ["mkv"] },
+    ],
+  }), `the refusal lists every stream: ${JSON.stringify(refused.error)}`);
+  check(refused.message === "webm cannot hold track 1 (video, h264; mkv, mp4 and mov can) or track 2 (audio, aac; mkv, mp4, mov and m4a can) or track 3 (subtitle, text; mkv can). Streams are copied, never re-encoded: convert to a container that holds them, leave the tracks out (no-video, no-audio), or pass drop-unsupported to drop what webm cannot hold (each reported as a loss)", `the message names the options: ${refused.message}`);
+  // The streams are the ones probe lists, by index.
+  const probed = await sublime.probe(new Blob([matroska]));
+  check(refused.error.streams.every((stream) => probed.tracks[stream.index].kind === stream.kind && probed.tracks[stream.index].codec === stream.codec), "a refused stream's index, kind and codec are probe's");
+  // A silent MP4 is not written unasked.
+  const silent = await sublime.convert(vorbis, "webm", "mp4");
+  check(silent.status === "failed" && silent.error && silent.error.code === "stream-unsupported" && silent.error.target === "mp4" && JSON.stringify(silent.error.streams) === JSON.stringify([{ index: 1, kind: "audio", codec: "vorbis", holdableIn: ["mkv", "webm", "ogg"] }]), `webm (VP9, Vorbis) -> mp4 is refused for the sound: ${silent.status} ${JSON.stringify(silent.error)}`);
+  // What a page offers next: drop it, or leave it out.
+  for (const [options, loss] of [
+    [{ dropUnsupported: true }, "track 2 (audio, vorbis) was dropped: mp4 does not hold it"],
+    [{ "drop-unsupported": true }, "track 2 (audio, vorbis) was dropped: mp4 does not hold it"],
+    [{ noAudio: true }, "the audio track (vorbis) was left out"],
+  ]) {
+    const made = await sublime.convert(vorbis, "webm", "mp4", options);
+    check(made.status === "converted-with-loss" && made.error === null && made.losses.includes(loss), `webm -> mp4 ${JSON.stringify(options)}: ${made.status} ${JSON.stringify(made.losses)} ${made.message}`);
+    const held = made.bytes.length ? await sublime.probe(new Blob([made.bytes])) : { tracks: [] };
+    check(held.tracks.length === 1 && held.tracks[0].codec === "vp9", `webm -> mp4 ${JSON.stringify(options)} holds the video: ${JSON.stringify(held.tracks)}`);
+  }
+  // Any other failure has no such error, and a conversion that worked has none.
+  check((await sublime.convert(matroska.slice(0, 40), "mkv", "mp4")).error === null, "a damaged file fails without a refusal");
+  check((await sublime.convert(clip, "mp4", "mov")).error === null && (await sublime.convert(clip, "mp4", "mkv", { dropUnsupported: true })).status === "converted", "a file the target holds all of converts, asked to drop or not");
+  // A target that is sound alone leaves the picture out, as writing m4a does.
+  const sound = await sublime.convert(container("vp8-opus.webm"), "webm", "ogg");
+  check(sound.status === "converted-with-loss" && sound.error === null && sound.losses.join() === "the video track (vp8) was left out", `webm -> ogg leaves the picture out: ${sound.status} ${JSON.stringify(sound.losses)}`);
+  const noSound = await sublime.convert(clip, "mp4", "ogg");
+  check(noSound.status === "failed" && JSON.stringify(noSound.error?.streams) === JSON.stringify([{ index: 1, kind: "audio", codec: "aac", holdableIn: ["mkv", "mp4", "mov", "m4a"] }]), `mp4 (H.264, AAC) -> ogg is refused for the sound alone: ${noSound.status} ${JSON.stringify(noSound.error)}`);
+  // The planned copy says the same as the conversion.
+  const subtitled = fixture("subtitle.mp4");
+  const whole = await sublime.convert(subtitled, "mp4", "mov");
+  const planned = await sublime.remux(new Blob([subtitled]), "mp4", "mov");
+  check(whole.status === "failed" && whole.error?.code === "stream-unsupported" && whole.error.target === "mov" && whole.error.streams.length === 1 && whole.error.streams[0].kind === "subtitle" && whole.error.streams[0].holdableIn.join() === "mp4", `mp4 with subtitles -> mov is refused: ${whole.status} ${JSON.stringify(whole.error)}`);
+  check(planned.status === "failed" && planned.blob === null && planned.pieces.length === 0 && JSON.stringify(planned.error) === JSON.stringify(whole.error) && planned.message === whole.message, `remux refuses as convert does: ${planned.status} ${planned.message} ${JSON.stringify(planned.error)}`);
+  for (const options of [{ dropUnsupported: true }, { "drop-unsupported": true }]) {
+    const dropped = await sublime.remux(new Blob([subtitled]), "mp4", "mov", options);
+    const converted = await sublime.convert(subtitled, "mp4", "mov", options);
+    check(dropped.status === "converted-with-loss" && dropped.error === null && dropped.losses.some((loss) => loss.includes("(subtitle, text) was dropped: mov does not hold it")) && same(new Uint8Array(await dropped.blob.arrayBuffer()), converted.bytes), `remux ${JSON.stringify(options)} drops the subtitles and says so: ${dropped.status} ${JSON.stringify(dropped.losses)}`);
+  }
+  check((await sublime.remux(new Blob([clip]), "mp4", "mov")).error === null, "a planned copy that worked has no error");
+}
+
+// --- what a copy left out, removed or cut is said in the same words by every container ---
+{
+  const webm = container("vp8-opus.webm");
+  for (const [bytes, format, codec] of [[clip, "mp4", "aac"], [webm, "webm", "opus"]]) {
+    const muted = await sublime.convert(bytes, format, format, { noAudio: true });
+    check(muted.status === "converted-with-loss" && muted.losses.includes(`the audio track (${codec}) was left out`), `${format} -> ${format}, muted: ${muted.status} ${JSON.stringify(muted.losses)}`);
+    const stripped = await sublime.convert(format === "mp4" ? fixture("gps.mp4") : bytes, format, "mkv", { stripMetadata: true });
+    check(stripped.status === "converted-with-loss" && stripped.losses.includes("tags and other metadata were removed"), `${format} -> mkv, stripped: ${stripped.status} ${JSON.stringify(stripped.losses)}`);
+  }
+  for (const [bytes, format, start, end, key] of [[clip, "mp4", 0.7, 0.9, "0.500"], [webm, "webm", 1.5, 1.9, "1.000"]]) {
+    const cut = await sublime.convert(bytes, format, format, { start, end });
+    check(cut.status === "converted-with-loss" && cut.losses.includes(`cut to the stretch from ${key} s to ${end.toFixed(3)} s`), `${format} cut: ${cut.status} ${JSON.stringify(cut.losses)}`);
+    check(cut.warnings.some((warning) => warning.startsWith(`the cut starts at ${key} s, the key frame before ${start.toFixed(3)} s`)), `${format} cut says where it starts: ${JSON.stringify(cut.warnings)}`);
+  }
+}
+
+// --- tags that describe the old file stay behind when the family changes ---
+{
+  // What `ffmpeg -i clip.mp4 -c copy clip.mkv` writes: the MP4's brands
+  // and ffmpeg's name as tags.
+  const fromMp4 = container("from-mp4.mkv");
+  const before = await sublime.probe(new Blob([fromMp4]));
+  check(["MAJOR_BRAND", "MINOR_VERSION", "COMPATIBLE_BRANDS", "ENCODER", "TITLE", "COMMENT"].every((name) => name in before.tags), `the Matroska file has the old MP4's brands as tags: ${JSON.stringify(before.tags)}`);
+  for (const to of ["mp4", "mov"]) {
+    const crossed = await sublime.convert(fromMp4, "mkv", to);
+    const after = await sublime.probe(new Blob([crossed.bytes]));
+    check(crossed.status.startsWith("converted") && Object.keys(after.tags).sort().join() === (to === "mp4" ? "COMMENT,TITLE" : "COMMENT,TITLE") && after.tags.TITLE === "A title" && after.tags.COMMENT === "Kept", `mkv -> ${to} carries the tags a person set and no other: ${crossed.status} ${JSON.stringify(after.tags)}`);
+  }
+  const within = await sublime.probe(new Blob([(await sublime.convert(fromMp4, "mkv", "mkv")).bytes]));
+  check(within.tags.MAJOR_BRAND === "isom" && "ENCODER" in within.tags, `mkv -> mkv keeps the file's tags as they are: ${JSON.stringify(within.tags)}`);
+}
+
+// --- an option's name, either way it is written, at every entry point ---
+// `noAudio` and `"no-audio"` are one option: the module takes both.
+{
+  const spellings = [
+    ["mp4", [{ noAudio: true }, { "no-audio": true }]],
+    ["mp4", [{ stripMetadata: true, rotate: 90 }, { "strip-metadata": true, rotate: 90 }]],
+    ["m4a", [{ audioTrack: 1 }, { "audio-track": 1 }]],
+  ];
+  for (const [to, [camel, kebab]] of spellings) {
+    const what = `${JSON.stringify(camel)} and ${JSON.stringify(kebab)}`;
+    const source = fixture("two-audio.mp4");
+    const [convertedCamel, convertedKebab] = [await sublime.convert(source, "mp4", to, camel), await sublime.convert(source, "mp4", to, kebab)];
+    check(convertedCamel.status.startsWith("converted") && convertedCamel.status === convertedKebab.status && same(convertedCamel.bytes, convertedKebab.bytes), `convert takes ${what}: ${convertedCamel.status} ${convertedCamel.message}; ${convertedKebab.status} ${convertedKebab.message}`);
+    const [plannedCamel, plannedKebab] = [await sublime.remux(new Blob([source]), "mp4", to, camel), await sublime.remux(new Blob([source]), "mp4", to, kebab)];
+    check(plannedCamel.status === convertedCamel.status && plannedKebab.status === convertedCamel.status, `remux takes ${what}: ${plannedCamel.status} ${plannedCamel.message}; ${plannedKebab.status} ${plannedKebab.message}`);
+    if (plannedCamel.blob && plannedKebab.blob) {
+      check(same(new Uint8Array(await plannedCamel.blob.arrayBuffer()), convertedCamel.bytes) && same(new Uint8Array(await plannedKebab.blob.arrayBuffer()), convertedCamel.bytes), `remux with ${what} writes what convert writes`);
+    }
+    check(JSON.stringify(plannedCamel.warnings) === JSON.stringify(plannedKebab.warnings) && JSON.stringify(plannedCamel.losses) === JSON.stringify(convertedKebab.losses), `${what}: the same warnings and losses`);
+  }
+  const unknown = await sublime.remux(new Blob([clip]), "mp4", "mp4", { noSuchThing: true });
+  check(unknown.status === "failed" && unknown.message === "unknown option 'noSuchThing'", `an unknown option is named as it was given: ${unknown.message}`);
+  // The muxer's own options and a track's.
+  const muxed = [];
+  for (const [options, extra] of [
+    [{ layout: "fragmented", fragmentDuration: 0.4, expectedDuration: 1 }, { language: "fra", timescale: 22050 }],
+    [{ layout: "fragmented", "fragment-duration": 0.4, "expected-duration": 1 }, { language: "fra", timescale: 22050 }],
+  ]) {
+    const mux = sublime.createMuxer("mp4", options);
+    const sound = mux.addTrack(audioConfig, extra);
+    for (const packet of h264.filter((packet) => packet.stream === 1)) {
+      mux.addChunk(sound, encoded(packet));
+    }
+    muxed.push((await mux.finish()).bytes);
+  }
+  const pieces = (bytes) => Buffer.from(bytes).toString("latin1").split("moof").length - 1;
+  check(same(muxed[0], muxed[1]) && pieces(muxed[0]) >= 2, `createMuxer takes fragmentDuration and "fragment-duration": ${muxed[0].length} and ${muxed[1].length} bytes, ${pieces(muxed[0])} pieces`);
+  const spelled = [];
+  for (const options of [{ faststart: true, reserve: 2048 }, { "faststart": true, "reserve": 2048 }, { layout: "faststart", reserve: 2048 }]) {
+    const mux = sublime.createMuxer("m4a", { ...options, onData() {} });
+    spelled.push(mux);
+    mux.close();
+  }
+  check(spelled.length === 3, "createMuxer takes its layout by either option");
+  // encodeRGBA and encodeAudio.
+  const dots = new Uint8ClampedArray(16 * 16 * 4).map((_, index) => (index * 7) & 255);
+  const [fitCamel, fitKebab] = [await sublime.encodeRGBA(16, 16, dots, "png", { width: 8, height: 4, fit: "fill" }), await sublime.encodeRGBA(16, 16, dots, "png", { "width": 8, "height": 4, "fit": "fill" })];
+  check(fitCamel.status.startsWith("converted") && same(fitCamel.bytes, fitKebab.bytes), `encodeRGBA takes its options: ${fitCamel.status} ${fitCamel.message}`);
+  const beeps = Int16Array.from({ length: 4410 }, (_, index) => Math.round(8000 * Math.sin(index / 11)));
+  const wrongCamel = await sublime.encodeAudio(beeps, { sampleRate: 44100, channels: 1 }, "flac", { noAudio: true });
+  const wrongKebab = await sublime.encodeAudio(beeps, { sampleRate: 44100, channels: 1 }, "flac", { "no-audio": true });
+  if (wrongCamel.status !== "unknown-format") {
+    check(wrongCamel.status === "converted" && same(wrongCamel.bytes, wrongKebab.bytes) && wrongCamel.warnings.join() === wrongKebab.warnings.join() && wrongCamel.warnings.some((warning) => warning.startsWith("no-audio has no effect")), `encodeAudio takes either spelling and warns of what it does not use: ${wrongCamel.status} ${JSON.stringify(wrongCamel.warnings)} ${JSON.stringify(wrongKebab.warnings)}`);
+  }
+  const pixelsCamel = await sublime.encodeRGBA(16, 16, dots, "png", { stripMetadata: true });
+  if (pixelsCamel.status !== "unknown-format") {
+    check(pixelsCamel.status === "converted" && pixelsCamel.warnings.some((warning) => warning.startsWith("strip-metadata has no effect")), `encodeRGBA takes a name in camel case: ${pixelsCamel.status} ${pixelsCamel.message} ${JSON.stringify(pixelsCamel.warnings)}`);
+  }
 }
 
 if (threaded) {

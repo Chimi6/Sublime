@@ -8,9 +8,11 @@
 
 use std::io;
 
+use super::bridge::shared_codec;
 use super::xiph;
 use super::{Codec, Header, Kind, MAX_PACKET_BYTES, MediaSink, Notes, Packet, Track, rescale};
 use crate::media::options::CopyOptions;
+use crate::media::{carried, said};
 
 /// What the filter is asked for: the stream-copy options
 /// (`media::options::CopyOptions`) that mean something to a copy of
@@ -28,6 +30,9 @@ pub struct MediaOptions {
     pub start: Option<u64>,
     /// Nanoseconds from the start of the file where the output ends.
     pub end: Option<u64>,
+    /// Drop a track the target cannot hold, with a loss, where the copy
+    /// would otherwise be refused.
+    pub drop_unsupported: bool,
 }
 
 impl MediaOptions {
@@ -41,6 +46,7 @@ impl MediaOptions {
             strip_metadata: copy.strip_metadata,
             start: copy.start.map(nanoseconds),
             end: copy.end.map(nanoseconds),
+            drop_unsupported: copy.drop_unsupported,
         }
     }
 
@@ -97,6 +103,19 @@ pub struct Filter<'a> {
     target: &'static str,
     /// The most tracks the target holds.
     most: usize,
+    /// The id of the format written (`webm`), for a loss that names it.
+    target_id: &'static str,
+    /// Whether the target is sound alone (an Ogg, Opus or FLAC file as
+    /// written here): pictures and text are left out of it by its
+    /// nature, as writing `.m4a` leaves them out.
+    sound_only: bool,
+    /// The tracks asked for that the target cannot hold, by their place
+    /// in the source: why `start` refused the copy.
+    refused: Vec<(usize, Track)>,
+    /// Whether the source is a Matroska or MP4 file and the target of
+    /// another family: tags that describe the source file stay behind
+    /// (`media::carried`).
+    foreign: bool,
     /// For each source track, its index in the output, when kept.
     map: Vec<Option<usize>>,
     /// The output's header, held back until the cut is known.
@@ -141,6 +160,10 @@ impl<'a> Filter<'a> {
             accepts,
             target,
             most,
+            target_id: target,
+            sound_only: false,
+            refused: Vec::new(),
+            foreign: false,
             map: Vec::new(),
             header: Header::default(),
             reference: None,
@@ -153,6 +176,29 @@ impl<'a> Filter<'a> {
             latest: i64::MIN,
             notes: Notes::default(),
         }
+    }
+
+    /// Says whether the copy takes a Matroska or MP4 file's streams into
+    /// another family of container, where the tags that describe the
+    /// file itself are not carried.
+    pub fn foreign(mut self, foreign: bool) -> Filter<'a> {
+        self.foreign = foreign;
+        self
+    }
+
+    /// Names the format written by its id and says whether it is sound
+    /// alone.
+    pub fn target(mut self, id: &'static str, sound_only: bool) -> Filter<'a> {
+        self.target_id = id;
+        self.sound_only = sound_only;
+        self
+    }
+
+    /// The tracks the copy was refused for: asked for, and not something
+    /// the target holds. Each with its place among the source's tracks.
+    /// Empty when `start` did not refuse, or refused for another reason.
+    pub fn take_refused(&mut self) -> Vec<(usize, Track)> {
+        std::mem::take(&mut self.refused)
     }
 
     /// Whether the options keep `track`, the `audio_number`th audio
@@ -171,10 +217,26 @@ impl<'a> Filter<'a> {
         }
     }
 
+    /// Says what the cut keeps, and where it starts when that is not
+    /// where it was asked to: at a key frame of the picture.
+    fn say_cut(&mut self) {
+        let seconds = |nanoseconds: u64| nanoseconds as f64 / 1e9;
+        let start = seconds(self.cut.max(0) as u64);
+        self.notes
+            .lose(said::cut(start, self.options.end.map(seconds)));
+        let asked = seconds(self.options.start.unwrap_or(0));
+        if self.reference.is_some()
+            && let Some(moved) = said::cut_moved(start, asked)
+        {
+            self.notes.warn(moved);
+        }
+    }
+
     /// The output's zero is settled: adjusts the header for it and hands
     /// it on.
     fn begin(&mut self, source_tracks: &[(usize, i64)]) -> io::Result<()> {
         let cut = self.cut;
+        self.say_cut();
         // An Opus track kept from before the cut discards what it
         // decodes before it: its pre-skip grows by that much.
         for (source, first_pts) in source_tracks {
@@ -422,20 +484,43 @@ impl MediaSink for Filter<'_> {
             return Err(super::cannot_hold(conflict));
         }
         let mut audio_number = 0u32;
-        for track in &header.tracks {
+        for (place, track) in header.tracks.iter().enumerate() {
             if track.kind == Kind::Audio {
                 audio_number += 1;
             }
             if !self.chosen(track, audio_number) {
+                let codec = shared_codec(&track.codec);
+                let left_out = match track.kind {
+                    Kind::Audio if !self.options.no_audio => {
+                        said::audio_left_out(audio_number, codec.name())
+                    }
+                    kind => said::left_out(kind.name(), codec.name()),
+                };
+                self.notes.lose(left_out);
                 self.map.push(None);
                 continue;
             }
             if !(self.accepts)(track) {
-                self.notes.lose(format!(
-                    "{} is dropped: {} does not hold it",
-                    track.describe(),
-                    self.target
-                ));
+                // A whole stream does not vanish unasked: the copy is
+                // refused unless dropping it was asked for. Two things
+                // are left out as a matter of course, each with its
+                // loss: what is not sound, from a target that is sound
+                // alone, and data tracks.
+                let codec = shared_codec(&track.codec);
+                let by_nature = self.sound_only && track.kind != Kind::Audio;
+                if by_nature || track.kind == Kind::Other {
+                    self.notes
+                        .lose(said::left_out(track.kind.name(), codec.name()));
+                } else if self.options.drop_unsupported {
+                    self.notes.lose(said::dropped(
+                        place + 1,
+                        track.kind.name(),
+                        codec.name(),
+                        self.target_id,
+                    ));
+                } else {
+                    self.refused.push((place, track.clone()));
+                }
                 self.map.push(None);
                 continue;
             }
@@ -457,6 +542,15 @@ impl MediaSink for Filter<'_> {
         {
             return Err(super::cannot_hold(format!(
                 "there is no audio track {wanted}: the file has {audio_number}"
+            )));
+        }
+        if !self.refused.is_empty() {
+            // Whoever made the filter says which and what holds them
+            // (`take_refused`).
+            return Err(super::cannot_hold(format!(
+                "{} cannot hold {} of the file's tracks",
+                self.target,
+                self.refused.len()
             )));
         }
         if tracks.is_empty() {
@@ -492,7 +586,31 @@ impl MediaSink for Filter<'_> {
             attachments: header.attachments.clone(),
             duration: header.duration,
         };
+        if self.foreign {
+            carried::keep_what_crosses(&mut output.metadata);
+            for track in &mut output.tracks {
+                track
+                    .tags
+                    .retain(|tag| carried::track_tag_crosses(&tag.key));
+            }
+        }
         if self.options.strip_metadata {
+            let had = !output.metadata.is_empty()
+                || output
+                    .attachments
+                    .iter()
+                    .any(|attachment| attachment.mime.starts_with("image/"))
+                || output
+                    .chapters
+                    .iter()
+                    .any(|chapter| !chapter.title.is_empty())
+                || output
+                    .tracks
+                    .iter()
+                    .any(|track| !track.name.is_empty() || !track.tags.is_empty());
+            if had {
+                self.notes.lose(said::TAGS_REMOVED);
+            }
             output.metadata = Default::default();
             output
                 .attachments
@@ -518,6 +636,7 @@ impl MediaSink for Filter<'_> {
             }
             self.cut = 0;
             self.header.duration = None;
+            self.say_cut();
         }
         self.inner.start(&self.header)
     }

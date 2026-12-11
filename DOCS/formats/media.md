@@ -180,6 +180,45 @@ for every container:
 | `--rotate <90\|180\|270>` | `rotate` | turn the picture, on top of any turn it has (metadata only) |
 | `--start`, `--end` | `start`, `end` | the stretch kept, in microseconds; the start moves back to a key frame |
 | `--layout <faststart\|end\|fragmented>` | `layout` | where the index goes, for containers with the choice |
+| `--drop-unsupported` | `drop_unsupported` | drop each track the target cannot hold, with a loss, where the copy is otherwise refused |
+
+**A stream the target cannot hold.** A copy re-encodes nothing, so a
+track either goes over as it is or does not go. A whole track that did
+not go used to be one more loss line under `converted-with-loss`
+(Matroska with H.264 into WebM gave a WebM of the sound alone; WebM with
+Vorbis into MP4 a silent MP4). Now every pair refuses such a copy before
+it writes anything, for every video, audio and subtitle track that was
+asked for (not left out by `--no-video`, `--no-audio` or
+`--audio-track`) and that the target cannot hold, and says so twice: the
+converter's error is `ConvertError::Unsupported` with the words
+(`StreamsUnsupported`'s `Display`: each track, the containers that hold
+it, and the three ways on), and beside it goes
+`Event::StreamsUnsupported` with the refusal as data: the target's id
+and, for each track, its index among the source's tracks (from 0, as
+`probe` lists them), kind, codec (`probe`'s name) and `holdable_in`, the
+ids of the containers written here that hold it. The command line exits
+1 and, with `--log-format json`, logs the event
+(`"event":"streams_unsupported"`, `"code":"stream-unsupported"`); the
+module's result has it as `error` (`wasm/README.md`, Errors).
+`--drop-unsupported` turns the refusal into a loss a track ("track 2
+(audio, vorbis) was dropped: mp4 does not hold it").
+
+Two things are left out without being asked, with a loss each, because
+the target is what it is: video and subtitle tracks from a target that
+is sound alone (M4A, Opus, FLAC, and Ogg as written here), as writing
+`.m4a` always left them out, and data tracks (timecode, timed metadata),
+which no family describes as another does. One limit stays a loss: a
+target that holds fewer tracks than the file has (an Opus file holds
+one) keeps the first and reports the rest.
+
+Where it is decided: `stream::filter::Filter::start` for every copy into
+Matroska, WebM, Ogg, Opus and FLAC (`converters::media` asks it ahead of
+a copy out of MP4, with the tracks that have no form in the stream
+model); `converters::container::write_from` for every copy into MP4, MOV
+and M4A from another family; `isobmff::remux::prepare` for the copies
+within that family (`MediaError::Unheld`, made into the refusal by
+`converters::container`, which the module's planned copy reports the
+same way). `converters::media::holdable_in` answers what holds a track.
 
 Each is a `format::Setting`, listed in the read or write options of the
 formats that honour it (`formats.rs`), so `sublime formats`, `sublime
@@ -278,7 +317,10 @@ codec delay has its first packet before zero.
   tags of single tracks, display size and colour have no place in
   `Media`; rotation, subtitle and data tracks and whatever only `native`
   held have none in `Header`: each is reported as a loss by the pair
-  that crosses.
+  that crosses. Not a loss, and not carried either way between the two
+  models: the tags that describe the source file itself
+  (`media::carried`: an MP4's brands as ffmpeg records them in Matroska,
+  the name of the program that wrote the file, a track's handler name).
 - **`Pull`** makes a stream demuxer a `Demuxer`. Each reader
   (`MatroskaReader`, `OggReader`, `FlacPacketReader`, `MpegTsReader`)
   implements `Steps`: one element, page, frame or transport packet a
@@ -417,8 +459,10 @@ conversion runs, with two things changed under them
 length, settings)` for a pair of `converters::media` (out of Matroska,
 WebM, Ogg, Opus or MPEG-TS; `MediaPair` is run as `stream::run` a step
 at a time, `IntoIso` as `Pull` into `Mp4Writer` a packet at a time,
-with `container::start_writer` and `media::described`, which are those
-converters' own first halves), then `advance()` until `Done`: `Need`
+with `container::start_writer`, which is `write_from`'s own first half,
+and the filter set up as `write_through` sets it up, so a copy the
+conversion refuses for a stream the target cannot hold is refused here
+with the same `StreamsUnsupported`), then `advance()` until `Done`: `Need`
 (feed this range), `More` (take the pieces made). `Settings::keep`
 false is a pass that only measures (the size, the losses, what to
 write over the start), for a host that will write the file in a second

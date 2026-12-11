@@ -52,6 +52,9 @@ The API (`sublime.js`):
   lose; `losses` is that second part as an array, empty when nothing was
   reported lost. `uncovered` is `null`, or for a PDF written without a
   font for some of its text, what was missing (see Fonts below).
+  `error` is `null`, or for a stream copy refused because the target
+  cannot hold one of the file's streams, which streams and what holds
+  them (see Errors, under Video and audio files).
   `bytes` is a `Uint8Array` you own (see Copies below for
   `copy: false`). The input is a `Uint8Array`, any other typed array or
   `DataView`, or an `ArrayBuffer`. `parts` is how
@@ -110,7 +113,13 @@ Each entry of a format's `read_options` and `write_options`:
 ```
 
 - `name`: the key `convert`'s `options` takes. `flag`: the same option
-  on the command line.
+  on the command line. A name may be written as it is listed
+  (`"no-audio"`, `"strip-metadata"`) or in camel case (`noAudio`,
+  `stripMetadata`): the module reads both as one option, at every call
+  that takes options (`convert`, `remux`, `encodeRGBA`, `encodeRGB`,
+  `encodeAudio`, and `createMuxer` with its tracks, whose own options
+  are listed in camel case: `expectedDuration` or
+  `"expected-duration"`). `probe` takes none.
 - `type`: `integer` (with `min`, and `max` when there is one), `number`
   (`scale`: with `min`, which the value must be above), `choice` (with
   `values`, the strings allowed), or `text` (`sizes` is sizes between
@@ -126,7 +135,8 @@ the resize options every image writer takes: `width`, `height`,
 `fit` (`contain`, `cover`, `fill`, `inside`), `scale`, and for ICO
 `sizes` (see `DOCS/RESIZING.md`), and those of the media containers:
 `no-audio`, `no-video`, `audio-track`, `strip-metadata`, `rotate`,
-`start`, `end` and `layout` (see Video and audio files below). Two more
+`start`, `end`, `layout` and `drop-unsupported` (see Video and audio
+files below). Two more
 types come with them: `boolean`, and `time` (seconds as a number, or
 `[hours:]minutes:seconds` as text).
 For a conversion, offer the source format's `read_options` and the
@@ -437,11 +447,23 @@ sublime.convert(bytes, "mov", "mp4", { layout: "fragmented" }); // for Media Sou
 sublime.convert(recording, "webm", "webm");                    // a MediaRecorder file gets its index and length
 ```
 
-A track the target cannot hold is dropped and reported in `losses`: WebM
-holds VP8, VP9, AV1, Opus and Vorbis; an Opus file one Opus stream; MP4
-has no place for Vorbis, Theora or MPEG-2 video. Subtitle tracks,
-chapters and attached files do not cross between MP4 and the others yet
-(a loss each).
+Not every container holds every codec: WebM holds VP8, VP9, AV1, Opus
+and Vorbis; an Opus file one Opus stream; MP4 has no place for Vorbis,
+Theora or MPEG-2 video; subtitle tracks do not cross between MP4 and the
+others yet. A copy never re-encodes, so a file with a video, audio or
+subtitle stream the target cannot hold is **refused**, before anything
+is written: `status` is `failed` and `error` says which streams and what
+holds each (see Errors below). A whole stream does not vanish unasked: a
+page that only checks `status.startsWith("converted")` never ships a
+video without its picture or its sound. To go ahead anyway, leave the
+stream out (`noVideo`, `noAudio`, `audioTrack`) or pass
+`dropUnsupported: true`, which drops each such stream and reports it in
+`losses` ("track 2 (audio, vorbis) was dropped: mp4 does not hold it").
+Two things are left out without being asked, each with its loss, because
+the target says so by what it is: pictures and subtitles from a file that
+is sound alone (`m4a`, `opus`, `flac`, and `ogg` as written here: "the
+video track (h264) was left out"), and data tracks (timecode, timed
+metadata). Chapters and attached files outside Matroska are a loss each.
 
 The options are one set for every container (`formats()` describes
 each, as for any format; a name may be written `noAudio` or
@@ -452,6 +474,7 @@ each, as for any format; a name may be written `noAudio` or
 | `no-audio` | boolean | leaves the audio tracks out | every container that holds video |
 | `no-video` | boolean | leaves the video tracks out (writing `m4a` does it by itself) | the same |
 | `audio-track` | integer, from 1 | keeps only that audio track | all |
+| `drop-unsupported` | boolean | drops each video, audio or subtitle stream the target cannot hold, with a loss, where the copy is otherwise refused | all |
 | `strip-metadata` | boolean | leaves out tags, cover art, creation dates, names, chapter titles, timed-metadata tracks | all |
 | `start`, `end` | time: seconds, or `"[h:]m:s"` | the stretch kept; the picture starts at the key frame at or before `start` (up to one group of pictures early), Opus is cut to the sample, and the output's times start at zero | all, but not into MP4, MOV or M4A from another family: convert first, then cut |
 | `rotate` | `90`, `180`, `270` | turns the picture clockwise, on top of any turn it has; no frame is touched | into MP4 and MOV |
@@ -465,6 +488,49 @@ does. `DOCS/formats/mp4.md`, `matroska.md`, `ogg.md` and `mpegts.md`
 have what is read and written and what is not, and
 `DOCS/formats/media.md` how the containers meet.
 
+### Errors
+
+A failed conversion has `status: "failed"` and its reason in `message`,
+for a person. One failure also comes as data, in `error`, for the page
+to act on; `error` is `null` otherwise (and after any conversion that
+worked). `convert` and `remux` report it alike, on both loaders:
+
+```js
+const out = sublime.convert(bytes, "mkv", "webm");
+// out.status === "failed"
+// out.message === "webm cannot hold track 1 (video, h264; mkv, mp4 and mov can). Streams are copied, ..."
+// out.error === {
+//   code: "stream-unsupported",
+//   target: "webm",
+//   streams: [{ index: 0, kind: "video", codec: "h264", holdableIn: ["mkv", "mp4", "mov"] }],
+// }
+if (out.error?.code === "stream-unsupported") {
+  // Offer what holds everything, or to go ahead without those streams:
+  const kinds = new Set(out.error.streams.map((stream) => stream.kind));
+  const dropped = sublime.convert(bytes, "mkv", "webm", { dropUnsupported: true });
+  // or { noVideo: kinds.has("video"), noAudio: kinds.has("audio") }; or re-encode.
+}
+```
+
+- `code`: `"stream-unsupported"`, the one code there is. It is stable:
+  match on it, not on the message.
+- `target`: the id of the format that was to be written.
+- `streams`: **every** stream the target cannot hold that the options
+  had not left out, in the file's order. For each: `index`, its place
+  in what `probe` lists (`probe(file).tracks[index]`, from 0; the
+  message counts from 1); `kind`, `"video"`, `"audio"` or `"subtitle"`;
+  `codec`, as `probe` names it (`"h264"`, `"vorbis"`, `"text"`, or
+  `"mkv:V_MPEG2"` and `"mp4:xxxx"` for one without a short name); and
+  `holdableIn`, the ids of the containers written here that hold the
+  stream as it is, empty when none does.
+
+Nothing is written of a refused copy. On the command line the same
+refusal is exit code 1 with the message, and with `--log-format json` an
+event beside the error: `{"event":"streams_unsupported","converter":
+"mkv-to-webm","code":"stream-unsupported","target":"webm","streams":
+[{"index":0,"kind":"video","codec":"h264","holdable_in":["mkv","mp4",
+"mov"]}],"message":"..."}`.
+
 `convert` holds the input and the output in the module's memory, as it
 does for every format: a 1.5 GB video needs about 3 GB of it, more than
 a module can address comfortably (a 946 MB Matroska file does not
@@ -474,10 +540,11 @@ M4A, 3GP, Matroska, WebM, Ogg, Opus files and MPEG-TS:
 
 ```js
 // Matroska to MP4: streams copied, the file never in the module's memory.
-const out = await sublime.remux(file, "mkv", "mp4");
+const out = await sublime.remux(file, "mkv", "mp4", { dropUnsupported: true });
 if (out.status.startsWith("converted")) {
   download(out.blob, "film.mp4");
   // out.losses: the subtitle track, chapters and attachments, when it had any
+  // (without dropUnsupported a file with subtitles is refused: see Errors)
 }
 ```
 
@@ -592,7 +659,10 @@ await sublime.remux(file, "opus", "m4a");                     // Ogg Opus into M
 From `mkv`, `webm`, `ogg`, `opus` and `ts`, into every container
 `convert` takes them to (`mkv`, `webm`, `ogg`, `opus`, `flac`, `mp4`,
 `mov`, `m4a`, as far as the codecs allow), with every option, and with
-`convert`'s refusals: a cut into MP4, MOV or M4A is refused (cut into
+`convert`'s refusals: a file with a stream the target cannot hold is
+refused before anything is made, with the same `out.error`
+(`stream-unsupported`), unless `dropUnsupported` is set; a cut into
+MP4, MOV or M4A is refused (cut into
 `mkv` or `webm`, or copy first and cut the MP4, which `remux` then does
 from its index), and `layout: "faststart"` into them warns that the
 index is written last (`remux` the result from `"mp4"` to `"mp4"` to
@@ -709,19 +779,28 @@ differs for WebM and Matroska is said under "WebM and Matroska" below.
   `addChunk(number, chunk)` then names the track by its place in it.
 - `layout`: `"end"` (default) writes the media as it comes and the index
   after it: one pass, and the file is whole only at `finish`.
-  `"faststart"` leaves room for the index at the start and writes it
-  there at `finish`, so the file plays while it downloads. `"fragmented"`
+  `"faststart"` puts the index before the media, so the file plays
+  while it downloads: with `onData` it leaves room for the index at the
+  start and writes it there at `finish`; without `onData`, where the
+  muxer holds the file until `finish`, it puts the index in before the
+  media then, in exactly the bytes it takes, and no room is left in the
+  file. `"fragmented"`
   writes a short index and then pieces, each with its own: nothing is
   ever written back, a recording cut short plays to the cut, and it is
   what Media Source Extensions take. (`faststart: true` and
   `fragmented: true` are accepted for the same.)
 - `reserve` (bytes) or `expectedDuration` (seconds): the room `faststart`
-  leaves. 4 MiB when neither is given, about three quarters of an hour
+  leaves in a file written through `onData` (without `onData` there is
+  none to leave, and neither means anything). 4 MiB when neither is
+  given, about three quarters of an hour
   of video at 30 frames a second with its audio; `expectedDuration`
   reserves 64 KiB and 3 KiB a second, enough at 60 frames a second.
   An index that outgrows the room is written at the end instead and
   `finish` says so in `warnings`: the file is whole, but not fast-start.
-  To make any file fast-start afterwards, `remux` it into its own format.
+  What is left of the room stays in the file as padding (a `free` box):
+  a short recording written with the default is 4 MiB longer than its
+  media. To have such a file without it, `remux` it into its own format,
+  which also makes any file fast-start afterwards.
 - `fragmentDuration` (seconds, default 2): the length of a fragmented
   file's pieces; each starts at a video key frame, so encode one at least
   that often.

@@ -46,6 +46,15 @@ pub enum Event {
         converter: &'static str,
         bytes_read: u64,
     },
+    /// A stream copy was refused because the target container cannot
+    /// hold some of the source's streams: which, and what holds each.
+    /// It accompanies the error that says the same in words, for a
+    /// caller that acts on it (a page offering to drop the stream or to
+    /// re-encode it).
+    StreamsUnsupported {
+        converter: &'static str,
+        refusal: crate::media::options::StreamsUnsupported,
+    },
     Warning {
         message: String,
     },

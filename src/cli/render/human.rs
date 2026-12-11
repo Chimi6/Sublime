@@ -185,7 +185,8 @@ impl<W: Write> Sink for HumanRenderer<W> {
                 }
             }
             // The loss line beside it says the same in words.
-            Event::UncoveredCharacters { .. } => {}
+            // The error that follows says it in words.
+            Event::UncoveredCharacters { .. } | Event::StreamsUnsupported { .. } => {}
         }
     }
 }

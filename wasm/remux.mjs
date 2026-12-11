@@ -73,6 +73,8 @@ const OPTIONS = [
   { "no-audio": true },
   { "no-video": true, "strip-metadata": true },
   { "audio-track": 2 },
+  { dropUnsupported: true },
+  { "drop-unsupported": true, noAudio: true },
   { start: 0.2, end: 0.9 },
   { layout: "fragmented", rotate: 90 },
   { layout: "faststart" },
@@ -86,15 +88,19 @@ for (const directory of ["tests/fixtures/containers", "tests/fixtures/ts"]) {
   }
 }
 
+let refused = 0;
 /** Holds one copy to the conversion: `how` says which way it was asked for. */
 const hold = async (what, bytes, from, to, options, expected) => {
   // The file behind `read`: measured, then written by a second pass.
   const source = counting(bytes);
   const measured = await sublime.remux(source, from, to, options);
-  const said = (result) => JSON.stringify([result.status, result.message, result.warnings, result.losses]);
+  const said = (result) => JSON.stringify([result.status, result.message, result.warnings, result.losses, result.error ?? null]);
   check(said(measured) === said(expected), `${what}: remux says ${said(measured)}, convert ${said(expected)}`);
   check(measured.blob === null && measured.pieces.length === 0, `${what}: a copy read through has no pieces to hand out`);
   const converted = expected.status.startsWith("converted");
+  if (expected.error && measured.error && measured.error.code === "stream-unsupported") {
+    refused += 1;
+  }
   if (!converted) {
     check(measured.size === 0 && (await measured.writeTo(() => {})) === 0, `${what}: nothing is written of a copy that failed`);
     return false;
@@ -130,6 +136,8 @@ const hold = async (what, bytes, from, to, options, expected) => {
 };
 
 // --- every fixture, into every container, with every option ---
+// (`refused`: the copies refused for a stream the target cannot hold,
+// with the error a caller reads, as convert gives it.)
 let copies = 0;
 let refusals = 0;
 for (const { name, from, bytes } of fixtures) {
@@ -152,6 +160,7 @@ for (const { name, from, bytes } of fixtures) {
 }
 check(copies > 600, `${copies} copies were held to convert`);
 check(refusals > 50, `${refusals} refusals were held to convert`);
+check(refused > 50, `${refused} copies were refused for a stream the target cannot hold`);
 
 // --- what is not copied this way says so ---
 {

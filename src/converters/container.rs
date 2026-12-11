@@ -16,8 +16,8 @@ use crate::format::formats;
 use crate::io::isobmff::demux;
 use crate::io::isobmff::mux::Brand;
 use crate::io::isobmff::remux::{self, Notes, Options, Plan};
-use crate::media::options::{CopyOptions, Layout};
-use crate::media::{FileSource, MediaError, Source};
+use crate::media::options::{CopyOptions, Layout, StreamsUnsupported};
+use crate::media::{FileSource, MediaError, Source, said};
 
 /// The length of a fragmented file's pieces, in milliseconds.
 const FRAGMENT_MILLIS: u32 = 2000;
@@ -38,6 +38,7 @@ impl From<MediaError> for ConvertError {
                 message,
             },
             MediaError::Unsupported(message) => ConvertError::Unsupported(message),
+            unheld @ MediaError::Unheld(_) => ConvertError::Unsupported(unheld.to_string()),
             MediaError::Io(error) => ConvertError::Io(error),
         }
     }
@@ -55,6 +56,7 @@ pub fn remux_options(brand: Brand, copy: &CopyOptions) -> Options {
         rotate: copy.rotate.filter(|turn| *turn != 0),
         start: copy.start.map(seconds),
         end: copy.end.map(seconds),
+        drop_unsupported: copy.drop_unsupported,
     }
 }
 
@@ -68,6 +70,46 @@ pub fn brand_of(format: &Format) -> Option<Brand> {
     }
 }
 
+/// Why a planned copy was not planned: an error, or the refusal of a
+/// copy with streams the target cannot hold.
+#[derive(Debug)]
+pub enum NotPlanned {
+    Error(MediaError),
+    Refused(StreamsUnsupported),
+}
+
+impl From<MediaError> for NotPlanned {
+    fn from(error: MediaError) -> NotPlanned {
+        NotPlanned::Error(error)
+    }
+}
+
+impl std::fmt::Display for NotPlanned {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotPlanned::Error(error) => write!(formatter, "{error}"),
+            NotPlanned::Refused(refusal) => write!(formatter, "{refusal}"),
+        }
+    }
+}
+
+/// `prepare` on `movie`, with a copy refused for tracks `brand` cannot
+/// describe told apart from any other failure.
+fn prepared(
+    movie: demux::Movie,
+    brand: Brand,
+    copy: &CopyOptions,
+) -> Result<remux::Prepared, NotPlanned> {
+    let flavor = movie.flavor;
+    match remux::prepare(movie, &remux_options(brand, copy)) {
+        Ok(prepared) => Ok(prepared),
+        Err(MediaError::Unheld(tracks)) => Err(NotPlanned::Refused(
+            crate::converters::media::refusal(brand.id(), &tracks, Some(flavor)),
+        )),
+        Err(error) => Err(NotPlanned::Error(error)),
+    }
+}
+
 /// The file to write for `source` copied into `brand` with `copy`'s
 /// options, as pieces (bytes made here and ranges of the source), and
 /// what the copy leaves out. For a host that does the copying itself:
@@ -76,60 +118,98 @@ pub fn plan(
     source: &mut dyn Source,
     brand: Brand,
     copy: &CopyOptions,
-) -> Result<(Plan, Notes), MediaError> {
+) -> Result<(Plan, Notes), NotPlanned> {
     if copy.layout == Some(Layout::Fragmented) {
         return Err(MediaError::unsupported(
             "a fragmented file is written through the converter, not planned",
-        ));
+        )
+        .into());
     }
     let movie = demux::read(source)?;
-    let prepared = remux::prepare(movie, &remux_options(brand, copy))?;
+    let prepared = prepared(movie, brand, copy)?;
     let plan = prepared.plan(copy.layout == Some(Layout::End));
     Ok((plan, prepared.notes))
+}
+
+/// Why `start_writer` made no muxer: an error, or the tracks asked for
+/// that the file cannot describe.
+pub enum NotStarted {
+    Error(ConvertError),
+    Refused(crate::media::options::StreamsUnsupported),
+}
+
+impl From<MediaError> for NotStarted {
+    fn from(error: MediaError) -> NotStarted {
+        NotStarted::Error(error.into())
+    }
 }
 
 /// What `write_from` settles before the first packet: the muxer of a
 /// file of `brand` for the tracks of `media` the options keep, and
 /// where each of `media`'s tracks lands in it (`None`: left out).
 /// `lose` is told of each thing left out, as it is decided. A cut is
-/// refused. Apart from `write_from`, this is for a copy that is fed its
-/// source a slice at a time (`converters::sliced`) and so cannot stay
-/// inside one call.
+/// refused, and so is a copy with a track asked for that the file
+/// cannot describe. Apart from `write_from`, this is for a copy that
+/// is fed its source a slice at a time (`converters::sliced`) and so
+/// cannot stay inside one call.
 pub fn start_writer(
     media: &crate::media::Media,
     brand: Brand,
     copy: &CopyOptions,
     lose: &mut dyn FnMut(String),
-) -> Result<(crate::io::isobmff::mux::Mp4Writer, Vec<Option<usize>>), ConvertError> {
+) -> Result<(crate::io::isobmff::mux::Mp4Writer, Vec<Option<usize>>), NotStarted> {
     use crate::io::isobmff::mux::{Layout as Where, Mp4Writer, WriterOptions};
     use crate::media::TrackKind;
     if copy.start.is_some() || copy.end.is_some() {
-        return Err(ConvertError::Unsupported(
+        return Err(NotStarted::Error(ConvertError::Unsupported(
             "a cut (--start, --end) is not made while changing between these containers; change the container first, then cut the result".to_string(),
-        ));
+        )));
     }
-    // Which tracks stay, and where each lands in the file written.
+    // Which tracks stay, and where each lands in the file written. A
+    // video, audio or subtitle track asked for that this file cannot
+    // describe is not dropped unasked: the copy is refused for all of
+    // them at once, before anything is written.
+    let target = brand.id();
     let mut places: Vec<Option<usize>> = Vec::with_capacity(media.tracks.len());
     let mut kept = Vec::new();
+    let mut unheld = Vec::new();
     let mut audio_number = 0u32;
-    for track in &media.tracks {
-        let keep = match track.kind {
+    for (index, track) in media.tracks.iter().enumerate() {
+        let asked = match track.kind {
+            // M4A is sound alone: pictures and text stay out of it.
             TrackKind::Video => brand != Brand::M4a && !copy.no_video,
             TrackKind::Audio => {
                 audio_number += 1;
                 !copy.no_audio && copy.audio_track.is_none_or(|wanted| wanted == audio_number)
             }
-            // Text and data tracks are described differently by every
-            // family; none crosses yet.
-            TrackKind::Subtitle | TrackKind::Other => false,
+            TrackKind::Subtitle => brand != Brand::M4a,
+            // Data tracks are described differently by every family;
+            // none crosses.
+            TrackKind::Other => false,
         };
-        if !keep {
-            let said = format!(
-                "the {} track ({}) was left out",
-                track.kind.name(),
-                track.codec.name()
-            );
+        if !asked {
+            let chosen = track.kind == TrackKind::Audio && !copy.no_audio;
+            let said = if chosen {
+                said::audio_left_out(audio_number, track.codec.name())
+            } else {
+                said::left_out(track.kind.name(), track.codec.name())
+            };
             lose(said);
+            places.push(None);
+            continue;
+        }
+        // Text tracks are described differently by every family; none
+        // crosses yet.
+        let streams = matches!(track.kind, TrackKind::Video | TrackKind::Audio);
+        let described =
+            streams && crate::io::isobmff::entry::write(track, brand.flavor(), false).is_ok();
+        if !described {
+            if copy.drop_unsupported {
+                let said = said::dropped(index + 1, track.kind.name(), track.codec.name(), target);
+                lose(said);
+            } else {
+                unheld.push((index, track.clone()));
+            }
             places.push(None);
             continue;
         }
@@ -141,15 +221,19 @@ pub fn start_writer(
         places.push(Some(kept.len()));
         kept.push(track);
     }
+    if !unheld.is_empty() {
+        let refusal = crate::converters::media::refusal(target, &unheld, None);
+        return Err(NotStarted::Refused(refusal));
+    }
     if kept.is_empty() {
-        return Err(ConvertError::Unsupported(
+        return Err(NotStarted::Error(ConvertError::Unsupported(
             "no track is left to write".to_string(),
-        ));
+        )));
     }
     let mut metadata = media.metadata.clone();
     if copy.strip_metadata {
         if !metadata.is_empty() {
-            lose("tags and other metadata were removed".to_string());
+            lose(said::TAGS_REMOVED.to_string());
         }
         metadata = Default::default();
     }
@@ -205,9 +289,16 @@ pub fn write_from(
     use crate::media::Data;
     let copy = context.options.copy.clone();
     let media = demuxer.media().clone();
-    let (mut writer, places) = start_writer(&media, brand, &copy, &mut |loss| {
+    let started = start_writer(&media, brand, &copy, &mut |loss| {
         context.loss(name, Location::default(), loss);
-    })?;
+    });
+    let (mut writer, places) = match started {
+        Ok(started) => started,
+        Err(NotStarted::Error(error)) => return Err(error),
+        Err(NotStarted::Refused(refusal)) => {
+            return Err(crate::converters::media::refuse(context, name, refusal));
+        }
+    };
     let mut buffer = Vec::new();
     while let Some(packet) = demuxer.next_packet()? {
         let Some(track) = places.get(packet.track).copied().flatten() else {
@@ -269,7 +360,16 @@ impl Converter for ContainerPair {
         };
         let copy = &context.options.copy;
         let movie = demux::read(source)?;
-        let prepared = remux::prepare(movie, &remux_options(self.brand, copy))?;
+        let prepared = match prepared(movie, self.brand, copy) {
+            Ok(prepared) => prepared,
+            Err(NotPlanned::Error(error)) => return Err(error.into()),
+            Err(NotPlanned::Refused(refusal)) => {
+                return Err(crate::converters::media::refuse(
+                    context, self.name, refusal,
+                ));
+            }
+        };
+        let copy = &context.options.copy;
         let notes = if copy.layout == Some(Layout::Fragmented) {
             prepared.write_fragmented(source, FRAGMENT_MILLIS, output)?
         } else {
@@ -316,7 +416,7 @@ fn fidelity(from: &Format, to: &Format) -> Fidelity {
         )
     } else if (from.id == "mov") != (to.id == "mov") {
         format!(
-            "{KEPT}; a codec the other container has no description for is refused; subtitle, timecode and timed-metadata tracks do not cross between QuickTime and MP4, and QuickTime holds neither cover art nor tags without an atom of their own; {UNKNOWN}"
+            "{KEPT}; a file with a codec or a subtitle track the other container has no description for is refused unless the track is left out or --drop-unsupported drops it (a loss); timecode and timed-metadata tracks do not cross between QuickTime and MP4, and QuickTime holds neither cover art nor tags without an atom of their own; {UNKNOWN}"
         )
     } else {
         format!("{KEPT}; {UNKNOWN}")

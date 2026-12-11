@@ -2,8 +2,14 @@
 //! or an MPEG transport stream at one end: one demuxer into the
 //! streaming hub (`media::stream`), one muxer out of it, and the filter
 //! between them. Nothing is decoded: packets are copied, so a pair
-//! exists wherever the two containers share a codec, and a track the
-//! target cannot hold is dropped and reported.
+//! exists wherever the two containers share a codec. A video, audio or
+//! subtitle track the target cannot hold is not dropped unasked: the
+//! copy is refused, naming each such track and the containers that
+//! hold it (`StreamsUnsupported`), unless the track was left out
+//! (`--no-video`, `--no-audio`, `--audio-track`) or dropping was asked
+//! for (`--drop-unsupported`), which reports each as a loss. A target
+//! that is sound alone (Ogg as written here, Opus, FLAC, M4A) leaves
+//! pictures and text out by its nature, with a loss each.
 //!
 //! The pairs that cross into MP4, MOV and M4A (`IntoIso`) and out of
 //! them and 3GP (`FromIso`) go through the shared model: a stream
@@ -18,7 +24,7 @@ use std::sync::OnceLock;
 use crate::audio::Source;
 use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Location, Tier};
 use crate::converters::source::File;
-use crate::event::Context;
+use crate::event::{Context, Event};
 use crate::format::formats;
 use crate::format::{Format, Setting};
 use crate::io::flac::stream::{FlacPacketReader, FlacStreamWriter, read_flac_packets};
@@ -27,7 +33,7 @@ use crate::io::isobmff::mux::Brand;
 use crate::io::matroska::{MatroskaReader, MatroskaWriter, read_matroska};
 use crate::io::mpegts::{MpegTsReader, read_mpegts};
 use crate::io::ogg::{OggReader, OggWriter, read_ogg};
-use crate::media::options::Layout;
+use crate::media::options::{Layout, StreamsUnsupported, UnsupportedStream};
 use crate::media::stream::bridge::{self, Pull};
 use crate::media::stream::filter::{Filter, MediaOptions};
 use crate::media::stream::{Codec, Kind, MediaError, MediaSink, Notes, Steps, Track};
@@ -120,7 +126,7 @@ static CONTAINERS: [Kindred; 6] = [
 ];
 
 const FIDELITY: Fidelity = Fidelity::Conditional(
-    "streams are copied bit for bit, never re-encoded; a track whose codec the target container does not hold is dropped, as are what the target has no place for (attachments and chapters outside Matroska, tags of single chapters) and data added to blocks; times are kept to the target's precision (a millisecond in Matroska and WebM)",
+    "streams are copied bit for bit, never re-encoded; a file with a video, audio or subtitle track the target container does not hold is refused unless the track is left out or --drop-unsupported drops it (a loss), and a target that is sound alone leaves pictures and subtitles out; what the target has no place for is dropped (attachments and chapters outside Matroska, tags of single chapters), as is data added to blocks; times are kept to the target's precision (a millisecond in Matroska and WebM)",
 );
 
 pub struct MediaPair {
@@ -165,8 +171,127 @@ pub struct Remuxed {
     pub amendments: Vec<(u64, Vec<u8>, &'static str)>,
 }
 
+/// Whether a file of `kindred`, as written here, is sound alone: it
+/// leaves pictures and text out by its nature, as M4A does.
+fn sound_only(kindred: &Kindred) -> bool {
+    kindred.writes & (codecs::WEB_VIDEO | codecs::THEORA | codecs::BROADCAST) == 0
+}
+
+/// The ids of the containers written here that hold `track` as it is,
+/// for a refusal to list: Matroska, WebM, Ogg, Opus and FLAC by what
+/// their writers take, MP4, MOV and M4A by whether there is a sample
+/// entry for the codec. `iso_source` is the flavor of the file the
+/// track was read from when that is MP4's family: a track described
+/// there by its own sample entry (a subtitle track, a codec this code
+/// does not name) is held by the files of that flavor and no other.
+pub fn holdable_in(
+    track: &media::Track,
+    iso_source: Option<crate::io::isobmff::demux::Flavor>,
+) -> Vec<&'static str> {
+    use media::TrackKind;
+    let mut ids = Vec::new();
+    let kind = match track.kind {
+        TrackKind::Video => Some(Kind::Video),
+        TrackKind::Audio => Some(Kind::Audio),
+        // A subtitle track read from MP4 has no form in Matroska yet.
+        TrackKind::Subtitle if iso_source.is_none() => Some(Kind::Subtitle),
+        TrackKind::Subtitle | TrackKind::Other => None,
+    };
+    if let (Some(kind), Some(codec)) = (kind, bridge::stream_codec(&track.codec)) {
+        let stand_in = Track::new(track.id, kind, codec, track.timescale);
+        for kindred in &CONTAINERS {
+            if kindred.writes != 0 && holds(kindred.container, &stand_in) {
+                ids.push(kindred.format.id);
+            }
+        }
+    }
+    for (format, _, brand) in iso_formats() {
+        let Some(brand) = brand else {
+            continue;
+        };
+        let same_flavor = iso_source == Some(brand.flavor());
+        // A codec this code does not name is described by its source's
+        // own sample entry, which a file of the other flavor cannot take.
+        let described = || {
+            let named = same_flavor || !matches!(track.codec, media::Codec::Unknown(_));
+            named && crate::io::isobmff::entry::write(track, brand.flavor(), same_flavor).is_ok()
+        };
+        let held = match track.kind {
+            TrackKind::Video => brand != Brand::M4a && described(),
+            TrackKind::Audio => described(),
+            TrackKind::Subtitle => brand != Brand::M4a && same_flavor,
+            TrackKind::Other => false,
+        };
+        if held {
+            ids.push(format.id);
+        }
+    }
+    ids
+}
+
+/// The refusal of a copy into `target` for `tracks` of the shared
+/// model, each with its place among the source's tracks.
+pub fn refusal(
+    target: &'static str,
+    tracks: &[(usize, media::Track)],
+    iso_source: Option<crate::io::isobmff::demux::Flavor>,
+) -> StreamsUnsupported {
+    let streams = tracks
+        .iter()
+        .map(|(index, track)| UnsupportedStream {
+            index: *index,
+            kind: track.kind.name(),
+            codec: track.codec.name().to_string(),
+            holdable_in: holdable_in(track, iso_source),
+        })
+        .collect();
+    StreamsUnsupported { target, streams }
+}
+
+/// The error of a copy that was refused for streams the target cannot
+/// hold, after the event that carries the refusal whole.
+pub fn refuse(
+    context: &mut Context<'_>,
+    converter: &'static str,
+    refusal: StreamsUnsupported,
+) -> ConvertError {
+    let message = refusal.to_string();
+    context.emit(Event::StreamsUnsupported { converter, refusal });
+    ConvertError::Unsupported(message)
+}
+
+/// Why a copy through the filter failed: an error, or the tracks the
+/// target cannot hold (their places among the tracks the filter was
+/// given, and the tracks).
+enum Stopped {
+    Error(MediaError),
+    Unheld(Vec<(usize, Track)>),
+}
+
+impl From<MediaError> for Stopped {
+    fn from(error: MediaError) -> Stopped {
+        Stopped::Error(error)
+    }
+}
+
+/// The refusal of a copy into `target` for `tracks` of the stream
+/// model.
+pub(crate) fn stream_refusal(
+    target: &'static str,
+    tracks: &[(usize, Track)],
+) -> StreamsUnsupported {
+    let shared: Vec<(usize, media::Track)> = tracks
+        .iter()
+        .map(|(index, track)| (*index, bridge::shared_track(track, *index, None)))
+        .collect();
+    refusal(target, &shared, None)
+}
+
 /// Moves the packets of a file of `read` from `source` into a file of
-/// `write` on `output`, through the filter `options` describe.
+/// `write` on `output`, through the filter `options` describe. A copy
+/// refused for a stream `write` cannot hold fails with the refusal's
+/// words; a converter (`MediaPair`) hands the refusal itself to its
+/// caller as an event.
 pub fn remux(
     read: Container,
     write: Container,
@@ -174,50 +299,87 @@ pub fn remux(
     output: &mut dyn Write,
     options: MediaOptions,
 ) -> Result<Remuxed, MediaError> {
-    write_through(write, output, options, &mut |sink| {
+    remux_or_stop(read, write, source, output, options).map_err(|stopped| match stopped {
+        Stopped::Error(error) => error,
+        Stopped::Unheld(tracks) => {
+            MediaError::unsupported(stream_refusal(id_of(write), &tracks).to_string())
+        }
+    })
+}
+
+/// The id of the format a container is written as.
+fn id_of(container: Container) -> &'static str {
+    CONTAINERS
+        .iter()
+        .find(|kindred| kindred.container == container)
+        .map_or("", |kindred| kindred.format.id)
+}
+
+fn remux_or_stop(
+    read: Container,
+    write: Container,
+    source: &mut Source<'_>,
+    output: &mut dyn Write,
+    options: MediaOptions,
+) -> Result<Remuxed, Stopped> {
+    // What a Matroska file says of itself has no place in an Ogg or a
+    // FLAC file's comments.
+    let matroska = |container| matches!(container, Container::Matroska | Container::WebM);
+    let foreign = matroska(read) && !matroska(write);
+    write_through(write, output, options, foreign, &mut |sink| {
         read_media(read, source, sink)
     })
 }
 
 /// Writes a file of `write` on `output` from whatever `feed` pushes
 /// into the sink it is given: the filter `options` describe, and behind
-/// it the container's muxer.
+/// it the container's muxer. `foreign`: the source is a Matroska or MP4
+/// file and `write` another family, so the tags that describe the
+/// source file itself stay behind (`media::carried`).
 fn write_through(
     write: Container,
     output: &mut dyn Write,
     options: MediaOptions,
+    foreign: bool,
     feed: &mut dyn FnMut(&mut dyn MediaSink) -> Result<Notes, MediaError>,
-) -> Result<Remuxed, MediaError> {
+) -> Result<Remuxed, Stopped> {
     let Some(target) = CONTAINERS
         .iter()
         .find(|kindred| kindred.container == write && kindred.writes != 0)
     else {
-        return Err(MediaError::unsupported("MPEG-TS is not written"));
+        return Err(MediaError::unsupported("MPEG-TS is not written").into());
     };
     let accepts = move |track: &Track| holds(write, track);
+    // The filter between `feed` and a muxer; a copy the filter refused
+    // for tracks the target cannot hold stops with those tracks.
+    let mut pass = |writer: &mut dyn MediaSink| -> Result<Notes, Stopped> {
+        let mut filter = Filter::new(writer, options, &accepts, target.name, target.most)
+            .foreign(foreign)
+            .target(target.format.id, sound_only(target));
+        let fed = feed(&mut filter);
+        let unheld = filter.take_refused();
+        if !unheld.is_empty() {
+            return Err(Stopped::Unheld(unheld));
+        }
+        let mut notes = fed?;
+        filter.notes(&mut notes);
+        Ok(notes)
+    };
     let mut amendments = Vec::new();
-    let mut notes;
+    let notes;
     match write {
         Container::Matroska | Container::WebM => {
             let mut writer = MatroskaWriter::new(output, write == Container::WebM);
-            let mut filter = Filter::new(&mut writer, options, &accepts, target.name, target.most);
-            notes = feed(&mut filter)?;
-            filter.notes(&mut notes);
-            drop(filter);
+            notes = pass(&mut writer)?;
             amendments = writer.amendments();
         }
         Container::Ogg | Container::Opus => {
             let mut writer = OggWriter::new(output);
-            let mut filter = Filter::new(&mut writer, options, &accepts, target.name, target.most);
-            notes = feed(&mut filter)?;
-            filter.notes(&mut notes);
+            notes = pass(&mut writer)?;
         }
         Container::Flac | Container::MpegTs => {
             let mut writer = FlacStreamWriter::new(output);
-            let mut filter = Filter::new(&mut writer, options, &accepts, target.name, target.most);
-            notes = feed(&mut filter)?;
-            filter.notes(&mut notes);
-            drop(filter);
+            notes = pass(&mut writer)?;
             if let Some((offset, bytes)) = writer.amendment() {
                 amendments.push((
                     offset,
@@ -228,6 +390,29 @@ fn write_through(
         }
     }
     Ok(Remuxed { notes, amendments })
+}
+
+/// The tracks of `header` that a copy into `write` with `options`
+/// would be refused for, without writing anything: what the filter
+/// itself decides, asked ahead of the copy.
+fn unheld_ahead(
+    write: Container,
+    options: MediaOptions,
+    header: &crate::media::stream::Header,
+) -> Vec<(usize, Track)> {
+    let Some(target) = CONTAINERS
+        .iter()
+        .find(|kindred| kindred.container == write && kindred.writes != 0)
+    else {
+        return Vec::new();
+    };
+    let accepts = move |track: &Track| holds(write, track);
+    let mut nowhere = crate::media::stream::Collect::default();
+    let mut filter = Filter::new(&mut nowhere, options, &accepts, target.name, target.most)
+        .target(target.format.id, sound_only(target));
+    // Refused or not, nothing is kept of this start.
+    let _ = filter.start(header);
+    filter.take_refused()
 }
 
 /// A stepping demuxer of a file of `container` over `source`.
@@ -256,83 +441,39 @@ where
     Pull::open(reader(container, source))
 }
 
-/// The tracks of a demuxer that a file of `brand` can describe, and
-/// only those: `container::write_from` refuses a file with a codec MP4
-/// has no sample entry for, where the pairs of this module drop the
-/// track and say so.
-struct Held<'d> {
+/// A demuxer of a Matroska file without the tags that describe the
+/// file itself (`media::carried`): what goes into another family.
+struct Carried<'d> {
     inner: &'d mut dyn Demuxer,
     media: Media,
-    /// For each of the inner demuxer's tracks, its index here.
-    places: Vec<Option<usize>>,
 }
 
-/// `media` with only the tracks a file of `brand` can describe, and
-/// for each of its tracks its index among those (`None`: dropped, and
-/// `notes` says so).
-pub(crate) fn described(
-    mut media: Media,
-    brand: Brand,
-    notes: &mut Notes,
-) -> (Media, Vec<Option<usize>>) {
-    let mut places = Vec::with_capacity(media.tracks.len());
-    let mut kept = Vec::new();
-    for track in std::mem::take(&mut media.tracks) {
-        let streams = matches!(
-            track.kind,
-            media::TrackKind::Video | media::TrackKind::Audio
-        );
-        let described =
-            !streams || crate::io::isobmff::entry::write(&track, brand.flavor(), false).is_ok();
-        if !described {
-            notes.lose(format!(
-                "the {} track ({}) is dropped: MP4 and QuickTime files do not hold it",
-                track.kind.name(),
-                track.codec.name()
-            ));
-            places.push(None);
-            continue;
+impl<'d> Carried<'d> {
+    fn new(inner: &'d mut dyn Demuxer, foreign: bool) -> Carried<'d> {
+        let mut media = inner.media().clone();
+        if foreign {
+            media::carried::keep_what_crosses(&mut media.metadata);
         }
-        places.push(Some(kept.len()));
-        kept.push(track);
-    }
-    media.tracks = kept;
-    (media, places)
-}
-
-impl<'d> Held<'d> {
-    fn new(inner: &'d mut dyn Demuxer, brand: Brand, notes: &mut Notes) -> Held<'d> {
-        let (media, places) = described(inner.media().clone(), brand, notes);
-        Held {
-            inner,
-            media,
-            places,
-        }
+        Carried { inner, media }
     }
 }
 
-impl Demuxer for Held<'_> {
+impl Demuxer for Carried<'_> {
     fn media(&self) -> &Media {
         &self.media
     }
 
     fn next_packet(&mut self) -> Result<Option<media::Packet>, media::MediaError> {
-        while let Some(mut packet) = self.inner.next_packet()? {
-            if let Some(place) = self.places.get(packet.track).copied().flatten() {
-                packet.track = place;
-                return Ok(Some(packet));
-            }
-        }
-        Ok(None)
+        self.inner.next_packet()
     }
 }
 
 const INTO_ISO: Fidelity = Fidelity::Conditional(
-    "streams are copied bit for bit, never re-encoded, into an MP4, QuickTime or M4A file with its index after the media; a track MP4 has no description for (Vorbis, Theora, MPEG-2 video) and subtitle tracks are dropped, as are chapters and attachments; video decode times are worked out from the order of the frames where the source has none; a cut (--start, --end) is refused",
+    "streams are copied bit for bit, never re-encoded, into an MP4, QuickTime or M4A file with its index after the media; a file with a track MP4 has no description for (Vorbis, Theora, MPEG-2 video) or with a subtitle track is refused unless the track is left out or --drop-unsupported drops it (a loss), and M4A leaves pictures and subtitles out; chapters and attachments are dropped; video decode times are worked out from the order of the frames where the source has none; a cut (--start, --end) is refused",
 );
 
 const FROM_ISO: Fidelity = Fidelity::Conditional(
-    "streams are copied bit for bit, never re-encoded; a track whose codec the target container does not hold is dropped, as are subtitle, timecode and timed-metadata tracks, the picture's rotation and what only the MP4 sample entry stated (colour, pixel aspect); an edit list becomes a start offset and a codec delay; times are kept to the target's precision (a millisecond in Matroska and WebM)",
+    "streams are copied bit for bit, never re-encoded; a file with a video, audio or subtitle track the target container does not hold is refused unless the track is left out or --drop-unsupported drops it (a loss), and a target that is sound alone leaves pictures and subtitles out; timecode and timed-metadata tracks are dropped, as are the picture's rotation and what only the MP4 sample entry stated (colour, pixel aspect); an edit list becomes a start offset and a codec delay; times are kept to the target's precision (a millisecond in Matroska and WebM)",
 );
 
 /// A pair from one of this module's containers into MP4, MOV or M4A.
@@ -357,8 +498,8 @@ impl IntoIso {
             );
         }
         let mut pulled = pull(self.read, source)?;
-        let mut notes = Notes::default();
-        let mut held = Held::new(&mut pulled, self.brand, &mut notes);
+        let foreign = matches!(self.read, Container::Matroska | Container::WebM);
+        let mut held = Carried::new(&mut pulled, foreign);
         // Every packet comes with its bytes: there are no ranges to
         // read.
         let mut nothing: &[u8] = &[];
@@ -370,7 +511,7 @@ impl IntoIso {
             output,
             context,
         );
-        notes.append(pulled.take_notes());
+        let notes = pulled.take_notes();
         for warning in notes.warnings {
             context.warning(warning);
         }
@@ -420,7 +561,12 @@ impl Converter for IntoIso {
     /// removed, the picture turned, and the index in pieces
     /// (`--layout fragmented`) or after the media. Not a cut.
     fn options(&self, _from: &'static Format, _to: &'static Format) -> Vec<Setting> {
-        let mut options = vec![Setting::AudioTrack, Setting::StripMetadata, Setting::Layout];
+        let mut options = vec![
+            Setting::AudioTrack,
+            Setting::StripMetadata,
+            Setting::Layout,
+            Setting::DropUnsupported,
+        ];
         if self.brand != Brand::M4a {
             options.push(Setting::Rotate);
             options.push(Setting::NoAudio);
@@ -440,6 +586,63 @@ pub struct FromIso {
 }
 
 impl FromIso {
+    /// The tracks of an MP4, MOV or M4A file that a copy into this
+    /// pair's container with `options` is refused for, each with its
+    /// place in the file: a subtitle track, which has no form on the
+    /// other side yet, a codec the stream model does not name, and
+    /// whatever the target's writer does not take. None when dropping
+    /// was asked for. A target that is sound alone leaves pictures and
+    /// text out by its nature.
+    fn unheld(&self, media: &Media, options: MediaOptions) -> Vec<(usize, media::Track)> {
+        use media::TrackKind;
+        if options.drop_unsupported {
+            return Vec::new();
+        }
+        let sound_alone = CONTAINERS
+            .iter()
+            .find(|kindred| kindred.container == self.write)
+            .is_some_and(sound_only);
+        let (header, lanes, _) = bridge::stream_header(media);
+        let mut unheld = Vec::new();
+        let mut audio_number = 0u32;
+        for (index, (track, lane)) in media.tracks.iter().zip(&lanes).enumerate() {
+            if track.kind == TrackKind::Audio {
+                audio_number += 1;
+            }
+            if lane.is_some() {
+                continue;
+            }
+            // No form in the stream model: was it asked for?
+            let asked = match track.kind {
+                TrackKind::Video => !sound_alone && !options.no_video,
+                TrackKind::Audio => {
+                    !options.no_audio
+                        && options
+                            .audio_track
+                            .is_none_or(|wanted| wanted == audio_number)
+                }
+                TrackKind::Subtitle => !sound_alone,
+                TrackKind::Other => false,
+            };
+            if asked {
+                unheld.push((index, track.clone()));
+            }
+        }
+        // What the filter would refuse of the tracks that do cross.
+        for (place, _) in unheld_ahead(self.write, options, &header) {
+            let source = lanes
+                .iter()
+                .position(|lane| lane.is_some_and(|lane| lane.output == place));
+            if let Some(index) = source
+                && let Some(track) = media.tracks.get(index)
+            {
+                unheld.push((index, track.clone()));
+            }
+        }
+        unheld.sort_by_key(|(index, _)| *index);
+        unheld
+    }
+
     pub const fn entry(&'static self) -> Entry {
         Entry {
             name: self.name,
@@ -480,9 +683,28 @@ impl Converter for FromIso {
         };
         let options = MediaOptions::from_copy(&context.options.copy);
         let mut demuxer = Mp4Demuxer::open(source)?;
-        let remuxed = write_through(self.write, output, options, &mut |sink| {
+        let unheld = self.unheld(demuxer.media(), options);
+        if !unheld.is_empty() {
+            let flavor = match self.from.id {
+                "mov" => crate::io::isobmff::demux::Flavor::QuickTime,
+                _ => crate::io::isobmff::demux::Flavor::Iso,
+            };
+            let refusal = refusal(self.to.id, &unheld, Some(flavor));
+            return Err(refuse(context, self.name, refusal));
+        }
+        // Out of the MP4 family: what the file says of itself stays.
+        let remuxed = write_through(self.write, output, options, true, &mut |sink| {
             bridge::drain(&mut demuxer, source, sink)
-        })?;
+        });
+        let remuxed = match remuxed {
+            Ok(remuxed) => remuxed,
+            Err(Stopped::Error(error)) => return Err(error.into()),
+            // Not reached: `unheld` asked the filter the same question.
+            Err(Stopped::Unheld(tracks)) => {
+                let refusal = stream_refusal(self.to.id, &tracks);
+                return Err(refuse(context, self.name, refusal));
+            }
+        };
         for warning in remuxed.notes.warnings {
             context.warning(warning);
         }
@@ -507,6 +729,7 @@ impl Converter for FromIso {
             Setting::Start,
             Setting::End,
             Setting::AudioTrack,
+            Setting::DropUnsupported,
         ];
         if from.id != formats::M4A.id {
             options.push(Setting::NoAudio);
@@ -601,13 +824,21 @@ impl Converter for MediaPair {
             Input::Rewindable(reader) => {
                 let mut file = File(reader);
                 let mut source = Source::seekable(&mut file);
-                remux(self.read, write, &mut source, output, options)
+                remux_or_stop(self.read, write, &mut source, output, options)
             }
             Input::Stream(reader) => {
                 let mut source = Source::stream(reader);
-                remux(self.read, write, &mut source, output, options)
+                remux_or_stop(self.read, write, &mut source, output, options)
             }
-        }?;
+        };
+        let remuxed = match remuxed {
+            Ok(remuxed) => remuxed,
+            Err(Stopped::Error(error)) => return Err(error.into()),
+            Err(Stopped::Unheld(tracks)) => {
+                let refusal = stream_refusal(self.to.id, &tracks);
+                return Err(refuse(context, self.name, refusal));
+            }
+        };
         for warning in remuxed.notes.warnings {
             context.warning(warning);
         }
@@ -630,7 +861,12 @@ impl Converter for MediaPair {
     /// beside, and a FLAC file has one track. `--rotate` and `--layout`
     /// are never here: these containers have neither.
     fn options(&self, _from: &'static Format, _to: &'static Format) -> Vec<Setting> {
-        let mut options = vec![Setting::StripMetadata, Setting::Start, Setting::End];
+        let mut options = vec![
+            Setting::StripMetadata,
+            Setting::Start,
+            Setting::End,
+            Setting::DropUnsupported,
+        ];
         let source = CONTAINERS
             .iter()
             .find(|kindred| kindred.container == self.read);
@@ -722,9 +958,12 @@ pub(crate) enum Route {
         name: &'static str,
         read: Container,
         write: Container,
-        /// What the target is called, and the most tracks it holds.
+        /// What the target is called, the most tracks it holds, its
+        /// format's id, and whether it is sound alone.
         target: &'static str,
         most: usize,
+        id: &'static str,
+        sound_only: bool,
     },
     /// Into MP4, MOV or M4A: a demuxer pulled into `Mp4Writer`.
     Iso {
@@ -745,6 +984,8 @@ pub(crate) fn route(from: &Format, to: &Format) -> Option<Route> {
             write: pair.write.container,
             target: pair.write.name,
             most: pair.write.most,
+            id: pair.write.format.id,
+            sound_only: sound_only(pair.write),
         });
     stream.or_else(|| {
         crossings()
@@ -757,6 +998,14 @@ pub(crate) fn route(from: &Format, to: &Format) -> Option<Route> {
                 brand: pair.brand,
             })
     })
+}
+
+/// Whether a copy out of `read` into `write` crosses out of Matroska's
+/// family, so that the tags that describe the source file itself stay
+/// behind (`media::carried`).
+pub(crate) fn leaves_matroska(read: Container, write: Option<Container>) -> bool {
+    let matroska = |container| matches!(container, Container::Matroska | Container::WebM);
+    matroska(read) && !write.is_some_and(matroska)
 }
 
 /// Every container's format: what the registry lists.

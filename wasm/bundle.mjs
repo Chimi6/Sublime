@@ -236,7 +236,10 @@ if (has("media")) {
   convert("h264-aac", clip, "mp4", "m4a", { "strip-metadata": true });
   convert("h264-aac", clip, "mp4", "mp4", { layout: "fragmented" });
   const matroska = read("containers/h264-aac-srt.mkv");
-  const fromMatroska = convert("h264-aac-srt", matroska, "mkv", "mp4");
+  const fromMatroska = convert("h264-aac-srt", matroska, "mkv", "mp4", { "drop-unsupported": true });
+  // Without the option the copy is refused for the subtitle track, as data.
+  const unheld = small.convert(matroska, "mkv", "mp4");
+  check(unheld.status === "failed" && unheld.error?.code === "stream-unsupported" && unheld.error.target === "mp4" && unheld.error.streams.length === 1 && unheld.error.streams[0].kind === "subtitle", `mkv with subtitles -> mp4 is refused: ${unheld.status} ${JSON.stringify(unheld.error)}`);
   check(decode(fromMatroska.slice(4, 8)) === "ftyp", "mkv -> mp4 is an MP4");
   convert("vp8-opus", read("containers/vp8-opus.webm"), "webm", "mkv");
   convert("tone", read("containers/tone.opus"), "opus", "ogg");
@@ -373,6 +376,8 @@ if (threadedPath) {
     const pixels = await threaded.encodeRGBA(wide, high, rgba, "png");
     check(same(pixels.bytes, drawn.bytes), "threaded encodeRGBA writes what the small bundle wrote");
   }
+  const samples = await threaded.encodeAudio(tone, { sampleRate: 44100, channels: 1 }, "mp3");
+  check(samples.status === sung.status && !samples.crashed && same(samples.bytes, sung.bytes), `threaded encodeAudio writes what the small bundle wrote: ${samples.status} ${samples.message}`);
   const other = await media(threaded, "threaded");
   check(!muxed || same(other, muxed), "the threaded build's muxer writes what the small bundle's wrote");
   threaded.close();
