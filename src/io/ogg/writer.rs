@@ -56,13 +56,19 @@ struct Stream {
 
 /// A `MediaSink` writing an Ogg file to `output`.
 pub struct OggWriter<'a> {
-    output: &'a mut dyn Write,
+    output: Box<dyn Write + 'a>,
     streams: Vec<Stream>,
     notes: Notes,
 }
 
 impl<'a> OggWriter<'a> {
     pub fn new(output: &'a mut dyn Write) -> OggWriter<'a> {
+        OggWriter::owning(Box::new(output))
+    }
+
+    /// A writer that keeps its output: one fed a step at a time
+    /// (`media::stream::slices`).
+    pub fn owning(output: Box<dyn Write + 'a>) -> OggWriter<'a> {
         OggWriter {
             output,
             streams: Vec::new(),
@@ -224,8 +230,8 @@ impl MediaSink for OggWriter<'_> {
             if rate == 0 {
                 return Err(damaged());
             }
-            pages.packet(self.output, &first, 0)?;
-            pages.flush(self.output, false)?;
+            pages.packet(&mut self.output, &first, 0)?;
+            pages.flush(&mut self.output, false)?;
             later.push(rest);
             self.streams.push(Stream {
                 pages,
@@ -240,10 +246,10 @@ impl MediaSink for OggWriter<'_> {
         }
         for (stream, packets) in self.streams.iter_mut().zip(later) {
             for packet in packets {
-                stream.pages.packet(self.output, &packet, 0)?;
+                stream.pages.packet(&mut self.output, &packet, 0)?;
             }
             // Data starts on a fresh page.
-            stream.pages.flush(self.output, false)?;
+            stream.pages.flush(&mut self.output, false)?;
         }
         Ok(())
     }
@@ -278,7 +284,7 @@ impl MediaSink for OggWriter<'_> {
             || stream.pages.held_bytes() >= PAGE_BYTES
             || stream.pages.free_segments() < packet.data.len() / 255 + 1;
         if page_full && !stream.pages.is_empty() {
-            stream.pages.flush(self.output, false)?;
+            stream.pages.flush(&mut self.output, false)?;
             stream.page_start = stream.position;
         }
         stream.position = stream.position.saturating_add(i64::from(samples));
@@ -291,12 +297,12 @@ impl MediaSink for OggWriter<'_> {
             .position
             .saturating_sub(discard.clamp(0, i64::from(samples)));
         let granule = kept.max(0) as u64;
-        stream.pages.packet(self.output, packet.data, granule)
+        stream.pages.packet(&mut self.output, packet.data, granule)
     }
 
     fn finish(&mut self) -> io::Result<()> {
         for stream in &mut self.streams {
-            stream.pages.flush(self.output, true)?;
+            stream.pages.flush(&mut self.output, true)?;
         }
         self.output.flush()
     }

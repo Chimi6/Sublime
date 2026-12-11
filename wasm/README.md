@@ -533,21 +533,19 @@ event beside the error: `{"event":"streams_unsupported","converter":
 
 `convert` holds the input and the output in the module's memory, as it
 does for every format: a 1.5 GB video needs about 3 GB of it, more than
-`sublime.wasm` and `sublime-fast.wasm` can address comfortably; the
-threaded module's memory grows to 4 GiB. For MP4, MOV, M4A and 3GP
-sources there is `remux`, below, which never brings the file in. For
-Matroska, WebM, Ogg and MPEG-TS sources there is no such way yet:
+a module can address comfortably (a 946 MB Matroska file does not
+convert: the module runs out of memory at about 4 GB). `remux`, below,
+makes the same file without bringing the source in, out of MP4, MOV,
+M4A, 3GP, Matroska, WebM, Ogg, Opus files and MPEG-TS:
 
 ```js
-// Matroska to MP4: streams copied, the file in the module's memory.
-const bytes = new Uint8Array(await file.arrayBuffer());
-const out = sublime.convert(bytes, "mkv", "mp4", { dropUnsupported: true });
+// Matroska to MP4: streams copied, the file never in the module's memory.
+const out = await sublime.remux(file, "mkv", "mp4", { dropUnsupported: true });
 if (out.status.startsWith("converted")) {
-  download(new Blob([out.bytes], { type: "video/mp4" }), "film.mp4");
+  download(out.blob, "film.mp4");
   // out.losses: the subtitle track, chapters and attachments, when it had any
   // (without dropUnsupported a file with subtitles is refused: see Errors)
 }
-// remux(file, "mkv", "mp4") answers status "no-path": see below.
 ```
 
 ### Large files: `remux` and `probe`
@@ -564,33 +562,34 @@ if (out.status.startsWith("converted")) {
 }
 ```
 
-The module reads only the file's index (some kilobytes to a few
-megabytes, wherever in the file it lies: `remux` asks for the ranges it
-needs with `file.slice`). The result is a plan: `out.pieces`, the new
-file in order, each piece either bytes written here (the new index) or
-`{ offset, length }`, a range of the source. `out.blob` is that plan as a
-`Blob` whose ranges are slices of the source file. Making it copies
-nothing; the browser reads the source only when the blob is downloaded,
-uploaded, or written, and then from disk to its destination. A gigabyte
-is "converted" in the time it takes to read its index, in a few megabytes
-of memory, on the page's main thread if you like.
+What is read of the file depends on what it is. MP4, MOV, M4A and 3GP
+have an index, and a copy out of one into another of them is planned
+from it; Matroska, WebM, Ogg and MPEG-TS have none to plan from (see
+"Files without an index", below) and are read through.
+
+For MP4, MOV, M4A and 3GP the module reads only the file's index (some
+kilobytes to a few megabytes, wherever in the file it lies: `remux` asks
+for the ranges it needs with `file.slice`). The result is a plan:
+`out.pieces`, the new file in order, each piece either bytes written here
+(the new index) or `{ offset, length }`, a range of the source. `out.blob`
+is that plan as a `Blob` whose ranges are slices of the source file.
+Making it copies nothing; the browser reads the source only when the
+blob is downloaded, uploaded, or written, and then from disk to its
+destination. A gigabyte is "converted" in the time it takes to read its
+index, in a few megabytes of memory, on the page's main thread if you
+like.
 
 - `source`: a `Blob` (a `File`), or `{ size, read(offset, length) }`
   whose `read` returns a `Uint8Array` or a promise of one (an OPFS
   handle, a `fetch` with a `Range` header, a file in node).
-- `from`, `to`, `options`: as `convert`'s, between MP4, MOV, M4A and
-  3GP. `layout: "fragmented"` is not planned (its pieces interleave and
+- `from`, `to`, `options`: as `convert`'s. Between MP4, MOV, M4A and
+  3GP, `layout: "fragmented"` is not planned (its pieces interleave and
   must be written): `failed`, with a message; use `convert`, or the push
   muxer.
-- **Not Matroska, WebM, Ogg or MPEG-TS, at either end.** A planned copy
-  is made from a file's index, and those files have none to plan from:
-  they are read front to back, every packet through the demuxer.
-  `remux(file, "mkv", "mp4")` (and `"mp4"` to `"mkv"`) returns
-  `status: "no-path"` with a message that says so; `convert` does the
-  conversion with the file in memory. Reading such a file by slices as
-  it is converted needs the demuxers to stop and resume in the middle
-  of an element when the next slice has not arrived, which they do not
-  do yet.
+- **Not out of MP4, MOV, M4A or 3GP into Matroska, WebM or Ogg, and not
+  out of a FLAC file.** `remux(file, "mp4", "mkv")` returns
+  `status: "no-path"` with a message that says so; `convert` does those
+  with the file in memory.
 - The result: `{ status, message, warnings, losses, crashed, pieces,
   size, blob, writeTo }`. `blob` is null when the source was not a
   `Blob`. `await out.writeTo((bytes, position) => ..., chunkBytes)` reads
@@ -632,6 +631,94 @@ It rejects for anything else.
 Fragmented sources (a `MediaRecorder` file, a DASH download) are read
 too; each fragment's index is one more small read, so a long one takes a
 moment to plan.
+
+#### Files without an index: Matroska, WebM, Ogg, MPEG-TS
+
+A Matroska file's index (its Cues) is optional and a browser's recording
+has none; Ogg and MPEG-TS have none at all. So `remux` reads such a
+file through, once, front to back, four megabytes at a time
+(`file.slice`), with the demuxer and the muxer `convert` runs. The
+module holds two such slices at most and what the new file's index takes
+(an MP4's sample tables, Matroska's cues): 15 to 61 MB in all, by the
+number of packets and not the file's bytes (17 MB for a gigabyte of
+1080p, 55 MB for two hours of 480p;
+`DOCS/benchmarks/mkv-remux-wasm.md`).
+What comes out is **byte for byte what `convert` writes** for the same
+file and options, with its `status`, `message`, `warnings` and `losses`:
+
+```js
+await sublime.remux(file, "mkv", "mp4");                      // Matroska into MP4
+await sublime.remux(file, "webm", "mp4");                     // a recording into MP4
+await sublime.remux(file, "webm", "webm");                    // a recording gets its index and length
+await sublime.remux(file, "mkv", "webm", { start: 12.5, end: "1:30" }); // cut
+await sublime.remux(file, "webm", "opus", { noVideo: true }); // the sound alone
+await sublime.remux(file, "ts", "mp4");                       // a broadcast or camera stream
+await sublime.remux(file, "opus", "m4a");                     // Ogg Opus into M4A
+```
+
+From `mkv`, `webm`, `ogg`, `opus` and `ts`, into every container
+`convert` takes them to (`mkv`, `webm`, `ogg`, `opus`, `flac`, `mp4`,
+`mov`, `m4a`, as far as the codecs allow), with every option, and with
+`convert`'s refusals: a file with a stream the target cannot hold is
+refused before anything is made, with the same `out.error`
+(`stream-unsupported`), unless `dropUnsupported` is set; a cut into
+MP4, MOV or M4A is refused (cut into
+`mkv` or `webm`, or copy first and cut the MP4, which `remux` then does
+from its index), and `layout: "faststart"` into them warns that the
+index is written last (`remux` the result from `"mp4"` to `"mp4"` to
+move it to the front: that copy is planned from the new index and reads
+nothing else).
+
+The result has the same fields, used a little differently:
+
+- **A `Blob` source: `out.blob` is the new file**, put together as the
+  source is read. Frames of a Matroska or WebM source of 4 KB and more
+  are slices of the source (they lie in it whole, laced or not): 98% of a
+  1080p film of a gigabyte, in 36,000 slices. Everything else is bytes
+  the module made and handed over four megabytes at a time, each batch a
+  `Blob` of its own that the browser keeps where it keeps blobs (on disk,
+  when they are many): the index, the block headers, the sound, small
+  pictures, and all of an Ogg or MPEG-TS source, whose packets lie in
+  pieces across pages and transport packets (and a transport stream's
+  video is rewritten on the way). `options.sliceBytes` moves the 4 KB
+  line: lower, and more of the file is slices of the source (every slice
+  is a `Blob` to the browser: a two-hour film has 216,000 pictures);
+  higher, and more of it is copied (`out.ranges` and `out.rangeBytes`
+  say how it fell). `out.pieces` is empty: the pieces went into the blob
+  as they were made.
+- **`{ size, read }`, or `options.blob: false`: nothing is made yet.**
+  The first pass only measures: `out.size`, `status`, `losses` and
+  `warnings` are known, `out.blob` is null. `await out.writeTo(write,
+  chunkBytes)` then reads the source a second time and writes the file
+  as it is made, in order from the first byte to the last, never holding
+  more than a few megabytes. This is the way to write a large file
+  somewhere on a phone:
+
+  ```js
+  const out = await sublime.remux(file, "mkv", "mp4", { blob: false });
+  const handle = await (await navigator.storage.getDirectory()).getFileHandle("film.mp4", { create: true });
+  const writable = await handle.createWritable();
+  await out.writeTo((bytes) => writable.write(bytes));
+  await writable.close();
+  download(await handle.getFile(), "film.mp4");        // a File on disk
+  ```
+
+  With a `Blob` source and no `blob: false`, `writeTo` reads `out.blob`
+  back instead.
+- `out.read` is how many bytes of the source the first pass read (the
+  file's length, or less when a cut ends early) and `out.held` the most
+  of it the module held at once.
+
+Reading is the cost: the copy takes the time it takes the browser to
+read the file once (twice with `writeTo` and no `Blob`), and the module
+keeps up with any disk: under node, a 946 MB Matroska file is measured
+in 0.36 s and written to MP4 in 0.7 to 0.9 s more, in 26 MB of the
+module's memory; `convert` cannot hold that file at all.
+
+`remux` and `probe` on one module take turns: a second call waits for
+the first, and so does a `writeTo` that reads the source again. Calling
+`remux` from inside a `writeTo` callback of the same module would wait
+for itself.
 
 ### A muxer for WebCodecs
 
@@ -919,8 +1006,8 @@ and `sublime-<bundle>-threads.wasm`:
 | `sublime` | every one | 3,695,287, 1,587,983, 1,257,416 | 6,045,007, 2,222,868, 1,673,327 | 5,731,348, 2,232,978, 1,688,539 |
 | `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 537,110, 236,554, 199,941 | 770,800, 300,806, 242,966 | 764,801, 312,496, 254,299 |
 | `sublime-images-heic` | images and heic: the same and HEIC | 843,865, 361,246, 298,099 | 1,313,673, 489,162, 385,380 | 1,399,345, 544,582, 424,781 |
-| `sublime-audio` | audio and media: WAV, AIFF, FLAC, MP3, and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 768,535, 355,125, 298,404 | 1,244,316, 479,616, 378,699 | 1,277,753, 519,373, 411,544 |
-| `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (no audio codec) | 535,377, 254,462, 217,131 | 858,875, 338,367, 271,254 | 810,417, 340,584, 275,081 |
+| `sublime-audio` | audio and media: WAV, AIFF, FLAC, MP3, and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 826,616, 379,187, 317,352 | 1,352,399, 515,742, 404,652 | 1,370,233, 552,286, 433,921 |
+| `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (no audio codec) | 593,502, 279,208, 235,509 | 963,757, 374,135, 297,156 | 899,583, 374,429, 299,591 |
 | `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, Excel, OpenDocument spreadsheet | 568,033, 249,053, 207,179 | 882,086, 336,944, 265,428 | none |
 | `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,633,275, 1,139,365, 909,351 | 4,136,100, 1,545,043, 1,177,339 | none |
 

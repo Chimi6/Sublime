@@ -516,9 +516,11 @@ pub fn drain(
         let Some(lane) = lanes.get(packet.track).copied().flatten() else {
             continue;
         };
+        let mut origin = None;
         let data: &[u8] = match &packet.data {
             Data::Bytes(bytes) => bytes,
             Data::Range { offset, length } => {
+                origin = Some(*offset);
                 if *length > super::MAX_PACKET_BYTES {
                     return Err(MediaError::malformed(
                         "a packet declares a size too large to hold",
@@ -554,6 +556,7 @@ pub fn drain(
             keyframe: packet.keyframe,
             discard_end,
             data,
+            origin,
         })?;
     }
     sink.finish()?;
@@ -568,7 +571,9 @@ struct Waiting {
     dts: Option<i64>,
     duration: Option<u32>,
     keyframe: bool,
-    data: Vec<u8>,
+    /// The packet's bytes, or where they lie in the source when `Pull`
+    /// hands out ranges and the packet has one (`Pull::ranges`).
+    data: Data,
     /// The order of arrival, for ties.
     sequence: u64,
 }
@@ -678,8 +683,10 @@ impl Queue {
         media::rescale(value, self.source_scale, self.timescale)
     }
 
-    /// Takes a packet as the stream demuxer hands it over.
-    fn arrive(&mut self, packet: &Packet<'_>, sequence: u64) {
+    /// Takes a packet as the stream demuxer hands it over. With
+    /// `ranges`, a packet of at least that many bytes that is a run of
+    /// the source is kept as its range.
+    fn arrive(&mut self, packet: &Packet<'_>, sequence: u64, ranges: Option<usize>) {
         if self.wants_key && self.key.is_none() && packet.keyframe {
             self.key = Some(packet.data.to_vec());
         }
@@ -724,7 +731,17 @@ impl Queue {
             dts,
             duration,
             keyframe: packet.keyframe,
-            data: packet.data.to_vec(),
+            data: match (packet.origin, ranges) {
+                (Some(offset), Some(least))
+                    if packet.data.len() >= least && !packet.data.is_empty() =>
+                {
+                    Data::Range {
+                        offset,
+                        length: packet.data.len() as u64,
+                    }
+                }
+                _ => Data::Bytes(packet.data.to_vec()),
+            },
             sequence,
         };
         if let Some(dts) = waiting.dts {
@@ -843,7 +860,7 @@ impl Queue {
             pts: waiting.pts.saturating_add(offset),
             duration: waiting.duration.unwrap_or(0),
             keyframe: waiting.keyframe,
-            data: Data::Bytes(waiting.data),
+            data: waiting.data,
         });
         self.sequences.push_back(waiting.sequence);
     }
@@ -871,8 +888,13 @@ impl Queue {
             .iter()
             .map(|packet| packet.data.length() as usize)
             .sum();
-        let window: usize = self.window.iter().map(|waiting| waiting.data.len()).sum();
-        ready + window + self.held.as_ref().map_or(0, |held| held.data.len())
+        let window: usize = self
+            .window
+            .iter()
+            .map(|waiting| waiting.data.length() as usize)
+            .sum();
+        let held = self.held.as_ref();
+        ready + window + held.map_or(0, |held| held.data.length() as usize)
     }
 }
 
@@ -887,6 +909,8 @@ struct Inbox {
     /// Packets and bytes in the queues.
     packets: usize,
     bytes: usize,
+    /// The least bytes of a packet kept as a range of the source.
+    ranges: Option<usize>,
 }
 
 impl MediaSink for Inbox {
@@ -900,7 +924,7 @@ impl MediaSink for Inbox {
         let Some(queue) = self.queues.get_mut(packet.track) else {
             return Ok(());
         };
-        queue.arrive(packet, self.arrived);
+        queue.arrive(packet, self.arrived, self.ranges);
         self.arrived += 1;
         self.packets += 1;
         self.bytes += packet.data.len();
@@ -933,6 +957,8 @@ pub struct Pull<'r> {
     losses: Vec<String>,
     /// The reader has been run to its end.
     ended: bool,
+    /// The description is settled: packets can be asked for.
+    settled: bool,
 }
 
 impl<'r> Pull<'r> {
@@ -940,21 +966,49 @@ impl<'r> Pull<'r> {
     /// an AV1 track without its configuration record, until its first
     /// key frame has been seen to make one from).
     pub fn open(reader: Box<dyn Steps + 'r>) -> Result<Pull<'r>, media::MediaError> {
-        let mut pull = Pull {
+        let mut pull = Pull::over(reader);
+        pull.settle()?;
+        Ok(pull)
+    }
+
+    /// A demuxer over `reader` with nothing read yet: `settle` before
+    /// anything else is asked of it. For a reader whose source may
+    /// have to wait for its bytes (`stream::slices`): `open` would lose
+    /// the reader with the first wait.
+    pub fn over(reader: Box<dyn Steps + 'r>) -> Pull<'r> {
+        Pull {
             reader,
             inbox: Inbox::default(),
             media: Media::default(),
             losses: Vec::new(),
             ended: false,
-        };
+            settled: false,
+        }
+    }
+
+    /// Hands out a packet of at least `least` bytes that is a run of
+    /// the source file (`Packet::origin`) as `Data::Range`, without
+    /// keeping its bytes: for a consumer that plans a copy. The
+    /// look-ahead counts such a packet's length as if it were held, so
+    /// the order of the packets is the same either way.
+    pub fn ranges(&mut self, least: usize) {
+        self.inbox.ranges = Some(least);
+    }
+
+    /// Steps the reader until the description is known; what `open`
+    /// does. After an error that is a wait for bytes (`stream::awaits`)
+    /// it is called again and goes on from where it was.
+    pub fn settle(&mut self) -> Result<(), media::MediaError> {
+        if self.settled {
+            return Ok(());
+        }
+        let pull = self;
         while pull.inbox.header.is_none() && !pull.ended {
             pull.step()?;
         }
         let Some(header) = pull.inbox.header.clone() else {
             return Err(media::MediaError::malformed("the file describes no tracks"));
         };
-        let (mut described, losses) = shared_media(&header);
-        pull.losses = losses;
         // The description is fixed once handed out, so what the first
         // packets settle is waited for: how far each video track's
         // pictures are reordered, and an AV1 track's first key frame.
@@ -968,6 +1022,8 @@ impl<'r> Pull<'r> {
             }
             pull.step()?;
         }
+        let (mut described, losses) = shared_media(&header);
+        pull.losses = losses;
         for (track, queue) in described.tracks.iter_mut().zip(&mut pull.inbox.queues) {
             if let Some(key) = &queue.key
                 && let Some(record) = media::configs::av1_record(key)
@@ -988,7 +1044,8 @@ impl<'r> Pull<'r> {
             };
         }
         pull.media = described;
-        Ok(pull)
+        pull.settled = true;
+        Ok(())
     }
 
     /// What the reader tolerated and lost, and what the shared model

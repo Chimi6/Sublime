@@ -22,6 +22,8 @@ use std::collections::BTreeMap;
 use sublime::audio::{Metadata, TagKey};
 use sublime::converters::container;
 use sublime::converters::media::Container;
+use sublime::converters::sliced::{Failed, Outcome, Progress, Settings, Sliced};
+use sublime::format::Format;
 use sublime::io::isobmff::demux;
 use sublime::io::isobmff::mux::{
     Brand, Finished, Layout, Mp4Writer, PacketTime, Patch, WriterOptions,
@@ -31,6 +33,7 @@ use sublime::io::matroska::push::{self, PushMuxer};
 use sublime::limits;
 use sublime::media::Demuxer;
 use sublime::media::options::CopyOptions;
+use sublime::media::stream::slices::Piece;
 use sublime::media::webcodecs::{self, DecoderConfig};
 use sublime::media::{Codec, MediaError, Source, Track, configs};
 
@@ -153,6 +156,9 @@ impl Source for Sparse {
 
 thread_local! {
     static FILE: RefCell<Option<Sparse>> = const { RefCell::new(None) };
+    /// The copy of the file begun that is read through a slice at a
+    /// time (`file_stream`), while it runs.
+    static COPY: RefCell<Option<Sliced>> = const { RefCell::new(None) };
     static MUXERS: RefCell<Vec<Option<Muxer>>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -167,15 +173,27 @@ pub fn file_begin(length: u64) {
             missing: Vec::new(),
         });
     });
+    COPY.with(|copy| *copy.borrow_mut() = None);
 }
 
 /// Drops the file.
 pub fn file_end() {
     FILE.with(|file| *file.borrow_mut() = None);
+    COPY.with(|copy| *copy.borrow_mut() = None);
 }
 
 /// Takes the bytes of the file at `offset`.
 pub fn file_feed(offset: u64, bytes: Vec<u8>) -> Result<(), String> {
+    // A copy read through in slices takes them itself, and lets each
+    // go once it is passed: nothing of it is kept as an index is.
+    let fed = COPY.with(|copy| match copy.borrow_mut().as_mut() {
+        Some(copy) => Ok(copy.feed(offset, bytes).map_err(str::to_string)),
+        None => Err(bytes),
+    });
+    let bytes = match fed {
+        Ok(result) => return result,
+        Err(bytes) => bytes,
+    };
     FILE.with(|file| {
         let mut file = file.borrow_mut();
         let Some(file) = file.as_mut() else {
@@ -193,6 +211,114 @@ pub fn file_feed(offset: u64, bytes: Vec<u8>) -> Result<(), String> {
         }
         file.pieces.insert(offset, bytes);
         Ok(())
+    })
+}
+
+/// The bytes of the source a copy read through asks for at a time:
+/// what the host reads and the module holds, however long the file.
+const STREAM_SLICE: u64 = 4 << 20;
+
+/// Whether a copy read through in slices is running.
+pub fn stream_running() -> bool {
+    COPY.with(|copy| copy.borrow().is_some())
+}
+
+/// Starts the copy of the file begun from `from` to `to`, read through
+/// a slice at a time. `keep`: its pieces are handed over (otherwise the
+/// pass only measures); `least`: the least bytes of a frame planned as
+/// a range of the source. `false` when the pair is not one copied this
+/// way, or no file was begun.
+pub fn stream_open(
+    from: &Format,
+    to: &Format,
+    copy: &CopyOptions,
+    keep: bool,
+    least: usize,
+) -> bool {
+    let Some(length) = FILE.with(|file| file.borrow().as_ref().map(|file| file.length)) else {
+        return false;
+    };
+    let settings = Settings {
+        keep,
+        least,
+        chunk: STREAM_SLICE,
+        reluctant: false,
+    };
+    let opened = Sliced::open(from, to, copy, length, settings);
+    let running = opened.is_some();
+    COPY.with(|copy| *copy.borrow_mut() = opened);
+    running
+}
+
+/// What one round of a copy read through came to.
+pub struct Round {
+    /// The pieces made, in order, and the bytes of those that are
+    /// bytes.
+    pub pieces: Vec<Piece>,
+    pub bytes: Vec<u8>,
+    /// The range of the source to feed before the next round.
+    pub need: Option<(u64, u64)>,
+    /// The copy is whole.
+    pub done: Option<Done>,
+}
+
+/// A finished copy read through.
+pub struct Done {
+    pub outcome: Outcome,
+    /// Bytes of the source fed, and the most held at once.
+    pub read: u64,
+    pub held: u64,
+    /// The pieces of the new file that are ranges of the source, and
+    /// the bytes they stand for.
+    pub ranges: u64,
+    pub range_bytes: u64,
+}
+
+/// Runs the copy until it needs more of the source, has pieces to hand
+/// over, or is done. After an error, and once done, the copy is
+/// dropped.
+pub fn stream_advance() -> Result<Round, Failed> {
+    COPY.with(|copy| {
+        let mut held = copy.borrow_mut();
+        let Some(copy) = held.as_mut() else {
+            return Err(Failed {
+                error: MediaError::malformed("no copy was begun").into(),
+                warnings: Vec::new(),
+                losses: Vec::new(),
+                refusal: None,
+            });
+        };
+        let progress = match copy.advance() {
+            Ok(progress) => progress,
+            Err(failed) => {
+                *held = None;
+                return Err(failed);
+            }
+        };
+        let (pieces, bytes) = copy.take();
+        let mut round = Round {
+            pieces,
+            bytes,
+            need: None,
+            done: None,
+        };
+        match progress {
+            Progress::Need { offset, length } => round.need = Some((offset, length)),
+            Progress::More => {}
+            Progress::Done => {
+                let (read, most) = copy.read();
+                let (ranges, range_bytes) = copy.copies();
+                round.done = copy.outcome().map(|outcome| Done {
+                    outcome,
+                    read,
+                    held: most,
+                    ranges,
+                    range_bytes,
+                });
+                *held = None;
+            }
+        }
+        Ok(round)
     })
 }
 

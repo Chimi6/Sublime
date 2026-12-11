@@ -80,6 +80,7 @@ struct Held {
     keyframe: bool,
     discard_end: u64,
     data: Vec<u8>,
+    origin: Option<u64>,
 }
 
 enum Phase {
@@ -89,9 +90,12 @@ enum Phase {
     Passing,
 }
 
-/// Selects, strips and trims between a demuxer and `inner`.
+/// Selects, strips and trims between a demuxer and `inner`: a sink
+/// lent for one conversion (`new`), or one the filter keeps (`owning`),
+/// for a copy fed a step at a time as slices of its source arrive
+/// (`stream::slices`).
 pub struct Filter<'a> {
-    inner: &'a mut dyn MediaSink,
+    inner: Box<dyn MediaSink + 'a>,
     options: MediaOptions,
     /// Whether the target's container holds a track.
     accepts: &'a dyn Fn(&Track) -> bool,
@@ -135,6 +139,16 @@ pub struct Filter<'a> {
 impl<'a> Filter<'a> {
     pub fn new(
         inner: &'a mut dyn MediaSink,
+        options: MediaOptions,
+        accepts: &'a dyn Fn(&Track) -> bool,
+        target: &'static str,
+        most: usize,
+    ) -> Filter<'a> {
+        Filter::owning(Box::new(inner), options, accepts, target, most)
+    }
+
+    pub fn owning(
+        inner: Box<dyn MediaSink + 'a>,
         options: MediaOptions,
         accepts: &'a dyn Fn(&Track) -> bool,
         target: &'static str,
@@ -309,6 +323,7 @@ impl<'a> Filter<'a> {
             keyframe: packet.keyframe,
             discard_end,
             data: packet.data,
+            origin: packet.origin,
         };
         self.inner.packet(&moved)
     }
@@ -351,6 +366,7 @@ impl<'a> Filter<'a> {
             keyframe: packet.keyframe,
             discard_end: packet.discard_end,
             data: packet.data.to_vec(),
+            origin: packet.origin,
         });
         Ok(())
     }
@@ -385,6 +401,7 @@ impl<'a> Filter<'a> {
                 keyframe: packet.keyframe,
                 discard_end: packet.discard_end,
                 data: &packet.data,
+                origin: packet.origin,
             })?;
         }
         Ok(())
@@ -711,6 +728,7 @@ mod tests {
                         keyframe: time % 500 == 0,
                         discard_end: 0,
                         data: &[1],
+                        origin: None,
                     })
                     .unwrap();
             }
@@ -723,10 +741,12 @@ mod tests {
                     keyframe: true,
                     discard_end: 0,
                     data: &[2],
+                    origin: None,
                 })
                 .unwrap();
         }
         filter.finish().unwrap();
+        drop(filter);
         collect
     }
 
@@ -803,6 +823,7 @@ mod tests {
         let mut filter = Filter::new(&mut collect, second, &accepts, "the test", 8);
         let error = filter.start(&header()).unwrap_err();
         assert!(error.to_string().contains("no audio track 2"), "{error}");
+        drop(filter);
         let backwards = MediaOptions {
             start: Some(5),
             end: Some(5),

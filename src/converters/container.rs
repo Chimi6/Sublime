@@ -131,34 +131,40 @@ pub fn plan(
     Ok((plan, prepared.notes))
 }
 
-/// Writes what `demuxer` reads as a file of `brand`, a packet at a time
-/// through the push muxer: the way in for a converter whose source is
-/// another family of container (Matroska, Ogg, MPEG-TS), which has no
-/// index to plan a copy from. `source` is where the packets' ranges are
-/// read. The stream-copy options that choose tracks, remove tags and
-/// turn the picture are honoured; a cut is not (it needs the index
-/// first), and is refused. The index is written last, or in pieces with
-/// `--layout fragmented`: with it last, the media's length is written
-/// back over the file's start (`Context::amend`), which a file allows
-/// and a pipe does not. A file copied into its own format afterwards
-/// has its index first.
-pub fn write_from(
-    demuxer: &mut dyn crate::media::Demuxer,
-    source: &mut dyn Source,
-    brand: Brand,
-    name: &'static str,
-    output: &mut dyn Write,
-    context: &mut Context<'_>,
-) -> Result<(), ConvertError> {
-    use crate::io::isobmff::mux::{Layout as Where, Mp4Writer, PacketTime, WriterOptions};
-    use crate::media::{Data, TrackKind};
-    let copy = context.options.copy.clone();
-    if copy.start.is_some() || copy.end.is_some() {
-        return Err(ConvertError::Unsupported(
-            "a cut (--start, --end) is not made while changing between these containers; change the container first, then cut the result".to_string(),
-        ));
+/// Why `start_writer` made no muxer: an error, or the tracks asked for
+/// that the file cannot describe.
+pub enum NotStarted {
+    Error(ConvertError),
+    Refused(crate::media::options::StreamsUnsupported),
+}
+
+impl From<MediaError> for NotStarted {
+    fn from(error: MediaError) -> NotStarted {
+        NotStarted::Error(error.into())
     }
-    let media = demuxer.media().clone();
+}
+
+/// What `write_from` settles before the first packet: the muxer of a
+/// file of `brand` for the tracks of `media` the options keep, and
+/// where each of `media`'s tracks lands in it (`None`: left out).
+/// `lose` is told of each thing left out, as it is decided. A cut is
+/// refused, and so is a copy with a track asked for that the file
+/// cannot describe. Apart from `write_from`, this is for a copy that
+/// is fed its source a slice at a time (`converters::sliced`) and so
+/// cannot stay inside one call.
+pub fn start_writer(
+    media: &crate::media::Media,
+    brand: Brand,
+    copy: &CopyOptions,
+    lose: &mut dyn FnMut(String),
+) -> Result<(crate::io::isobmff::mux::Mp4Writer, Vec<Option<usize>>), NotStarted> {
+    use crate::io::isobmff::mux::{Layout as Where, Mp4Writer, WriterOptions};
+    use crate::media::TrackKind;
+    if copy.start.is_some() || copy.end.is_some() {
+        return Err(NotStarted::Error(ConvertError::Unsupported(
+            "a cut (--start, --end) is not made while changing between these containers; change the container first, then cut the result".to_string(),
+        )));
+    }
     // Which tracks stay, and where each lands in the file written. A
     // video, audio or subtitle track asked for that this file cannot
     // describe is not dropped unasked: the copy is refused for all of
@@ -188,7 +194,7 @@ pub fn write_from(
             } else {
                 said::left_out(track.kind.name(), track.codec.name())
             };
-            context.loss(name, Location::default(), said);
+            lose(said);
             places.push(None);
             continue;
         }
@@ -200,7 +206,7 @@ pub fn write_from(
         if !described {
             if copy.drop_unsupported {
                 let said = said::dropped(index + 1, track.kind.name(), track.codec.name(), target);
-                context.loss(name, Location::default(), said);
+                lose(said);
             } else {
                 unheld.push((index, track.clone()));
             }
@@ -217,17 +223,17 @@ pub fn write_from(
     }
     if !unheld.is_empty() {
         let refusal = crate::converters::media::refusal(target, &unheld, None);
-        return Err(crate::converters::media::refuse(context, name, refusal));
+        return Err(NotStarted::Refused(refusal));
     }
     if kept.is_empty() {
-        return Err(ConvertError::Unsupported(
+        return Err(NotStarted::Error(ConvertError::Unsupported(
             "no track is left to write".to_string(),
-        ));
+        )));
     }
     let mut metadata = media.metadata.clone();
     if copy.strip_metadata {
         if !metadata.is_empty() {
-            context.loss(name, Location::default(), said::TAGS_REMOVED);
+            lose(said::TAGS_REMOVED.to_string());
         }
         metadata = Default::default();
     }
@@ -257,6 +263,42 @@ pub fn write_from(
     for (track, ticks) in priming.into_iter().enumerate() {
         writer.set_priming(track, ticks);
     }
+    Ok((writer, places))
+}
+
+/// Writes what `demuxer` reads as a file of `brand`, a packet at a time
+/// through the push muxer: the way in for a converter whose source is
+/// another family of container (Matroska, Ogg, MPEG-TS), which has no
+/// index to plan a copy from. `source` is where the packets' ranges are
+/// read. The stream-copy options that choose tracks, remove tags and
+/// turn the picture are honoured; a cut is not (it needs the index
+/// first), and is refused. The index is written last, or in pieces with
+/// `--layout fragmented`: with it last, the media's length is written
+/// back over the file's start (`Context::amend`), which a file allows
+/// and a pipe does not. A file copied into its own format afterwards
+/// has its index first.
+pub fn write_from(
+    demuxer: &mut dyn crate::media::Demuxer,
+    source: &mut dyn Source,
+    brand: Brand,
+    name: &'static str,
+    output: &mut dyn Write,
+    context: &mut Context<'_>,
+) -> Result<(), ConvertError> {
+    use crate::io::isobmff::mux::PacketTime;
+    use crate::media::Data;
+    let copy = context.options.copy.clone();
+    let media = demuxer.media().clone();
+    let started = start_writer(&media, brand, &copy, &mut |loss| {
+        context.loss(name, Location::default(), loss);
+    });
+    let (mut writer, places) = match started {
+        Ok(started) => started,
+        Err(NotStarted::Error(error)) => return Err(error),
+        Err(NotStarted::Refused(refusal)) => {
+            return Err(crate::converters::media::refuse(context, name, refusal));
+        }
+    };
     let mut buffer = Vec::new();
     while let Some(packet) = demuxer.next_packet()? {
         let Some(track) = places.get(packet.track).copied().flatten() else {

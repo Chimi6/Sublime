@@ -30,7 +30,10 @@ rules of its filter.
   (only where the source has one), `duration`, `keyframe`, `discard_end`
   (ticks of decoded sound to drop from the end: the last packet of an
   Opus or Vorbis stream cut inside a packet), `data` (borrowed: a demuxer
-  reuses one buffer).
+  reuses one buffer), `origin` (where `data` lies in the source file,
+  when the file holds these bytes in one run: a Matroska frame stored
+  plainly. A copy written as a plan names the range instead of the
+  bytes: `DOCS/formats/media.md`, "A copy read in slices").
 - `MediaSink`: `start(&Header)`, `packet(&Packet)`, `finish()`, `done()`
   (the sink wants no more: a demuxer stops reading), `notes(&mut Notes)`.
   A muxer is a sink; a demuxer is a function from a `Source` to a sink,
@@ -42,7 +45,11 @@ rules of its filter.
   one element, page, frame or transport packet and says whether input
   remains; `end(sink)` flushes and finishes. The functions above are
   `stream::run` over them; `bridge::Pull` steps them to hand packets out
-  one at a time as a `media::Demuxer`.
+  one at a time as a `media::Demuxer`. A step that fails because its
+  source's bytes have not arrived (`stream::awaits`) has passed nothing
+  on and is taken again: the Matroska, Ogg and MPEG-TS readers keep to
+  that, so a file can be fed to them a slice at a time
+  (`stream::slices`).
 
 Packet times are presentation times. A track whose decoder discards
 output at the start (Opus pre-skip) has `codec_delay` set and its first

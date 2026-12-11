@@ -9,6 +9,7 @@ use std::io::{self, Write};
 
 use super::ids;
 use crate::io::ebml;
+use crate::media::stream::slices::Claim;
 use crate::media::stream::{
     Codec, Header, Kind, MediaSink, Notes, Packet, TagKey, Track, cannot_hold, rescale,
 };
@@ -82,6 +83,14 @@ pub struct MatroskaMuxer {
     amendments: Vec<(u64, Vec<u8>, &'static str)>,
     notes: Notes,
     scratch: Vec<u8>,
+    /// For a file written as a plan (`stream::slices`): how the output
+    /// is told that a frame is a run of the source, and the least
+    /// bytes of a frame it is told of.
+    plans: Option<(Claim, usize)>,
+    /// The frames of the open cluster that are runs of the source:
+    /// where each starts in `cluster`, its length, where it lies in
+    /// the source.
+    runs: Vec<(usize, usize, u64)>,
 }
 
 /// A `MediaSink` writing a Matroska or WebM file to `output`.
@@ -143,6 +152,28 @@ impl MatroskaMuxer {
             amendments: Vec::new(),
             notes: Notes::default(),
             scratch: Vec::new(),
+            plans: None,
+            runs: Vec::new(),
+        }
+    }
+
+    /// Has the muxer say, before it writes a frame of at least `least`
+    /// bytes that is a run of the source (`Packet::origin`), that it
+    /// is one (`claim`). The bytes written are the same either way.
+    pub fn plan(&mut self, claim: Claim, least: usize) {
+        self.plans = Some((claim, least));
+    }
+
+    /// Notes that the `length` bytes just added to the cluster, ending
+    /// `after` bytes before its end, are the source's at `origin`.
+    fn run(&mut self, packet: &Packet<'_>, after: usize) {
+        let length = packet.data.len();
+        if let (Some((_, least)), Some(origin)) = (&self.plans, packet.origin)
+            && length >= *least
+            && length > 0
+            && let Some(start) = self.cluster.len().checked_sub(after + length)
+        {
+            self.runs.push((start, length, origin));
         }
     }
 
@@ -198,9 +229,30 @@ impl MatroskaMuxer {
         head.extend_from_slice(&time);
         self.put(output, &head)?;
         let cluster = std::mem::take(&mut self.cluster);
-        self.put(output, &cluster)?;
+        let runs = std::mem::take(&mut self.runs);
+        // The cluster's bytes in order: between the frames that are
+        // runs of the source, each of which is announced and then
+        // written like the rest.
+        let mut written = 0;
+        for (start, length, origin) in &runs {
+            let (Some(before), Some(frame)) = (
+                cluster.get(written..*start),
+                cluster.get(*start..start + length),
+            ) else {
+                continue;
+            };
+            self.put(output, before)?;
+            if let Some((claim, _)) = &self.plans {
+                claim.next(*origin, *length);
+            }
+            self.put(output, frame)?;
+            written = start + length;
+        }
+        self.put(output, cluster.get(written..).unwrap_or(&[]))?;
         self.cluster = cluster;
         self.cluster.clear();
+        self.runs = runs;
+        self.runs.clear();
         self.cluster_open = false;
         Ok(())
     }
@@ -622,6 +674,7 @@ impl MatroskaMuxer {
             ebml::write_size(&mut self.cluster, (4 + packet.data.len()) as u64);
             self.cluster.extend_from_slice(&block_head);
             self.cluster.extend_from_slice(packet.data);
+            self.run(packet, 0);
             return Ok(());
         }
         let mut group = std::mem::take(&mut self.scratch);
@@ -630,6 +683,7 @@ impl MatroskaMuxer {
         ebml::write_size(&mut group, (4 + packet.data.len()) as u64);
         group.extend_from_slice(&block_head);
         group.extend_from_slice(packet.data);
+        let frame_end = group.len();
         if let Some(duration) = played {
             let ticks = rescale(duration, 1, super::TIMESTAMP_SCALE).max(0) as u64;
             ebml::uint_element(&mut group, ids::BLOCK_DURATION, ticks);
@@ -643,6 +697,7 @@ impl MatroskaMuxer {
             ebml::int_element(&mut group, ids::DISCARD_PADDING, discard);
         }
         ebml::element(&mut self.cluster, ids::BLOCK_GROUP, &group);
+        self.run(packet, group.len() - frame_end);
         self.scratch = group;
         Ok(())
     }

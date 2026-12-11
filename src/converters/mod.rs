@@ -154,6 +154,8 @@ pub mod rows_document;
     not(feature = "trimmed")
 ))]
 pub mod rtf;
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+pub mod sliced;
 #[cfg(any(feature = "audio", feature = "media", not(feature = "trimmed")))]
 pub mod source;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]

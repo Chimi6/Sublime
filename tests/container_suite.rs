@@ -1741,6 +1741,7 @@ fn tags_that_describe_the_old_file_do_not_cross_families() {
                     keyframe: packet.keyframe,
                     discard_end: packet.discard_end,
                     data: &packet.data,
+                    origin: None,
                 })
                 .unwrap();
         }

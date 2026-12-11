@@ -242,17 +242,27 @@ export class SublimeThreads {
         this.workers = workers.length + 1;
         return worker;
       };
-      for (let slot = 0; slot < this.#poolSize; slot += 1) {
-        ready.push(this.#grow().ready);
-      }
     }
     const converter = this.#worker();
-    ready.push(converter.ready);
     converter.post(first);
     this.#pool = workers;
     this.#converter = converter;
-    this.workers = workers.length + 1;
+    this.workers = 1;
     try {
+      // The conversion worker's instance must be the module's first on
+      // this memory: the first instance to start is the one that writes
+      // the data into the memory, and the only one whose thread-local
+      // storage is the copy written with it (a pool worker's is made for
+      // each thread it runs). Were a pool worker to start first, the
+      // conversion worker's thread-locals would lie at address zero and
+      // start as zeros whatever they were declared as. So the pool
+      // starts once the conversion worker is ready.
+      await converter.ready;
+      if (this.threaded) {
+        for (let slot = 0; slot < this.#poolSize; slot += 1) {
+          ready.push(this.#grow().ready);
+        }
+      }
       await Promise.all(ready);
     } catch (error) {
       this.#end();
@@ -530,8 +540,10 @@ export class SublimeThreads {
   /**
    * Copies a media file between containers without decoding or holding
    * it; `Sublime.remux`, with the same arguments and result. The rounds
-   * that gather the file's index run one conversion-queue turn each, so
-   * other calls may come between them, but not another `remux`.
+   * that gather the file's index, or that read a file without one
+   * through (Matroska, WebM, Ogg, MPEG-TS: a round a slice of four
+   * megabytes), run one conversion-queue turn each, so other calls may
+   * come between them, but not another `remux`.
    */
   async remux(source, from, to, options = {}) {
     if (!this.#mediaCode) {
@@ -540,9 +552,16 @@ export class SublimeThreads {
       };
     }
     const { remux } = this.#mediaCode;
+    // A copy read through a second time (`writeTo` without a `Blob`)
+    // takes its turn like a first.
+    const later = (work) => {
+      const turn = this.#remuxing.then(work);
+      this.#remuxing = turn.catch(() => {});
+      return turn;
+    };
     const turn = this.#remuxing.then(async () => {
       try {
-        return await remux(this.#media(), source, from, to, options);
+        return await remux(this.#media(), source, from, to, options, later);
       } catch (error) {
         if (!(error instanceof Crash)) {
           throw error;
@@ -605,6 +624,7 @@ export class SublimeThreads {
       planFeed: (offset, bytes) => call("planFeed", { offset, bytes }),
       planInfo: () => call("planInfo"),
       planRun: (from, to, options) => call("planRun", { from, to, options }),
+      planStream: (from, to, options, keep, least) => call("planStream", { from, to, options, keep, least }),
       muxOpen: (options) => call("muxOpen", { options }),
       muxTrack: (handle, options, description) => call("muxTrack", { handle, options, description }),
       muxChunks: async (handle, chunks) => {

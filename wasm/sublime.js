@@ -330,9 +330,12 @@ export class Sublime {
    * Copies a media file from one container to another (or into its own)
    * without decoding it and without holding it: `source` is a `Blob` (a
    * `File` from an input or a drop), or `{ size, read(offset, length) }`
-   * where `read` returns the bytes or a promise of them. Only the file's
-   * index is read (some kilobytes to a few megabytes, wherever in the
-   * file it lies); the samples are never brought into the module.
+   * where `read` returns the bytes or a promise of them. Of an MP4, MOV,
+   * M4A or 3GP file only the index is read (some kilobytes to a few
+   * megabytes, wherever in the file it lies); the samples are never
+   * brought into the module. A Matroska, WebM, Ogg, Opus or MPEG-TS file
+   * has no index to plan from: it is read through once, four megabytes
+   * at a time, and never held either (see the end of this comment).
    *
    * `from` and `to` are "mp4", "mov", "m4a" (and "3gp" to read). `options`
    * are `convert`'s for these formats: `{ "no-audio": true }` (mute),
@@ -352,6 +355,20 @@ export class Sublime {
    * (downloaded, uploaded, or written to disk). Otherwise, or to stream
    * it somewhere, `await result.writeTo((bytes, position) => ...)` reads
    * the source a few megabytes at a time and hands each piece over.
+   *
+   * From "mkv", "webm", "ogg", "opus" and "ts" (into those, "flac", "mp4",
+   * "mov" and "m4a", as far as `convert` goes, with its options, refusals
+   * and bytes) the file is read through instead. With a `Blob` source,
+   * `blob` is the new file, made as the source was read: frames of a
+   * Matroska or WebM source of `options.sliceBytes` bytes and more (4096
+   * when not given) are slices of the source, the rest bytes the module
+   * made, a few megabytes a `Blob`; `ranges` and `rangeBytes` count the
+   * slices, and `pieces` is empty. With `{ size, read }`, or
+   * `options.blob: false`, the first pass only measures (`size`, the
+   * status, `losses`; `blob` is null) and `writeTo` reads the source a
+   * second time, writing the file in order as it is made. `read` and
+   * `held` are the bytes of the source the first pass read and the most
+   * of it the module held at once.
    */
   async remux(source, from, to, options = {}) {
     if (!this.exports) {
@@ -364,10 +381,27 @@ export class Sublime {
       };
     }
     const { remux } = this.#code();
+    // A copy read through a second time (`writeTo` without a `Blob`)
+    // takes its turn like a first, and a crash in it reloads the module.
+    const later = (work) => {
+      const turn = this.#remuxing.then(async () => {
+        try {
+          return await work();
+        } catch (error) {
+          if (!(error instanceof WebAssembly.RuntimeError)) {
+            throw error;
+          }
+          this.#restart();
+          throw new Error(`the copy crashed (${error.message}); Sublime was reloaded`);
+        }
+      });
+      this.#remuxing = turn.catch(() => {});
+      return turn;
+    };
     // One at a time: the module holds one file's index while it plans.
     const turn = this.#remuxing.then(async () => {
       try {
-        return await remux(this.#media(), source, from, to, options);
+        return await remux(this.#media(), source, from, to, options, later);
       } catch (error) {
         if (!(error instanceof WebAssembly.RuntimeError)) {
           throw error;
@@ -383,8 +417,10 @@ export class Sublime {
   #remuxing = Promise.resolve();
 
   /**
-   * What a media file (MP4, MOV, M4A, 3GP) holds, read from its index
-   * alone: `source` as `remux` takes it. Resolves to
+   * What a media file holds, read from its index alone (MP4, MOV, M4A,
+   * 3GP) or from its start (Matroska, WebM, Ogg, FLAC, MPEG-TS, which
+   * give no per-track `duration`, `samples` or `keyframes`): `source` as
+   * `remux` takes it. Resolves to
    * `{ brand, fragmented, duration, tracks, tags, pictures }`: `duration`
    * in seconds; each track `{ id, kind ("video", "audio", "subtitle",
    * "other"), codec ("h264", "hevc", "av1", "vp9", "aac", "opus", ...),

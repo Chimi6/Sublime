@@ -220,6 +220,7 @@ impl PushMuxer {
                 keyframe: chunk.keyframe,
                 discard_end: 0,
                 data: &chunk.data,
+                origin: None,
             };
             self.muxer.packet(&mut self.output, &packet)?;
         }

@@ -138,7 +138,7 @@ pub struct MediaPair {
 }
 
 /// Whether `container`, written here, holds `track`.
-fn holds(container: Container, track: &Track) -> bool {
+pub(crate) fn holds(container: Container, track: &Track) -> bool {
     match container {
         Container::Matroska => crate::io::matroska::holds(track, false),
         Container::WebM => crate::io::matroska::holds(track, true),
@@ -276,7 +276,10 @@ impl From<MediaError> for Stopped {
 
 /// The refusal of a copy into `target` for `tracks` of the stream
 /// model.
-fn stream_refusal(target: &'static str, tracks: &[(usize, Track)]) -> StreamsUnsupported {
+pub(crate) fn stream_refusal(
+    target: &'static str,
+    tracks: &[(usize, Track)],
+) -> StreamsUnsupported {
     let shared: Vec<(usize, media::Track)> = tracks
         .iter()
         .map(|(index, track)| (*index, bridge::shared_track(track, *index, None)))
@@ -944,6 +947,65 @@ pub fn same_format(format: &'static Format, optioned: bool) -> Option<&'static E
         return None;
     }
     entries.iter().find(|entry| entry.from.id == format.id)
+}
+
+/// What one of this module's pairs is made of, for a copy that runs it
+/// a step at a time (`converters::sliced`).
+pub(crate) enum Route {
+    /// Between two of this module's containers: a demuxer, the filter,
+    /// a muxer.
+    Stream {
+        name: &'static str,
+        read: Container,
+        write: Container,
+        /// What the target is called, the most tracks it holds, its
+        /// format's id, and whether it is sound alone.
+        target: &'static str,
+        most: usize,
+        id: &'static str,
+        sound_only: bool,
+    },
+    /// Into MP4, MOV or M4A: a demuxer pulled into `Mp4Writer`.
+    Iso {
+        name: &'static str,
+        read: Container,
+        brand: Brand,
+    },
+}
+
+/// The pair that copies `from` into `to`, when this module has it.
+pub(crate) fn route(from: &Format, to: &Format) -> Option<Route> {
+    let stream = every_pair()
+        .iter()
+        .find(|pair| pair.from.id == from.id && pair.to.id == to.id)
+        .map(|pair| Route::Stream {
+            name: pair.name,
+            read: pair.read,
+            write: pair.write.container,
+            target: pair.write.name,
+            most: pair.write.most,
+            id: pair.write.format.id,
+            sound_only: sound_only(pair.write),
+        });
+    stream.or_else(|| {
+        crossings()
+            .0
+            .iter()
+            .find(|pair| pair.from.id == from.id && pair.to.id == to.id)
+            .map(|pair| Route::Iso {
+                name: pair.name,
+                read: pair.read,
+                brand: pair.brand,
+            })
+    })
+}
+
+/// Whether a copy out of `read` into `write` crosses out of Matroska's
+/// family, so that the tags that describe the source file itself stay
+/// behind (`media::carried`).
+pub(crate) fn leaves_matroska(read: Container, write: Option<Container>) -> bool {
+    let matroska = |container| matches!(container, Container::Matroska | Container::WebM);
+    matroska(read) && !write.is_some_and(matroska)
 }
 
 /// Every container's format: what the registry lists.

@@ -11,11 +11,11 @@ use crate::audio::metadata::MAX_BYTES as MAX_ATTACHMENT_BYTES;
 use crate::io::ebml::{self, Elements, UNKNOWN};
 use crate::io::ogg::codecs::{self, VorbisModes};
 use crate::limits::{Depth, EBML_HELD};
-use crate::media::stream::buffer::Buffered;
+use crate::media::stream::buffer::{Buffered, Held};
 use crate::media::stream::{
     Attachment, Audio, Chapter, Codec, Colour, Header, Kind, MAX_ENTRIES, MAX_PACKET_BYTES,
     MAX_PRIVATE_BYTES, MAX_TRACKS, MediaError, MediaSink, Notes, Packet, Steps, Tag, TagKey, Track,
-    Video, rescale, xiph,
+    Video, awaits, rescale, xiph,
 };
 
 /// The most bytes passed over looking for a cluster after damage.
@@ -104,8 +104,18 @@ pub struct MatroskaReader<'s, 'a> {
 
 impl<'s, 'a> MatroskaReader<'s, 'a> {
     pub fn new(source: &'s mut Source<'a>) -> MatroskaReader<'s, 'a> {
+        MatroskaReader::over(Held::Lent(source))
+    }
+
+    /// A reader that keeps its source: one stepped as slices of the
+    /// file arrive (`media::stream::slices`).
+    pub fn owning(source: Source<'a>) -> MatroskaReader<'s, 'a> {
+        MatroskaReader::over(Held::Owned(Box::new(source)))
+    }
+
+    fn over(source: Held<'s, 'a>) -> MatroskaReader<'s, 'a> {
         MatroskaReader {
-            input: Buffered::new(source),
+            input: Buffered::over(source),
             notes: Notes::default(),
             scale: super::TIMESTAMP_SCALE,
             duration: None,
@@ -126,8 +136,41 @@ impl<'s, 'a> MatroskaReader<'s, 'a> {
 
 impl Steps for MatroskaReader<'_, '_> {
     /// One element: a header, a held master element, or a block and its
-    /// frames.
+    /// frames. A step stopped by a source whose bytes have not arrived
+    /// (`awaits`) goes back to where it began: an element's bytes are
+    /// all read before anything is made of them, so nothing was passed
+    /// on or kept, and the step is taken again whole.
     fn step(&mut self, sink: &mut dyn MediaSink) -> Result<bool, MediaError> {
+        let began = self.input.position();
+        let stepped = self.element(sink);
+        self.again(began, stepped)
+    }
+
+    fn end(&mut self, sink: &mut dyn MediaSink) -> Result<(), MediaError> {
+        let began = self.input.position();
+        let ended = self.close(sink);
+        self.again(began, ended)
+    }
+
+    fn take_notes(&mut self) -> Notes {
+        std::mem::take(&mut self.notes)
+    }
+}
+
+impl MatroskaReader<'_, '_> {
+    /// `result`, with the input put back at `began` when it is a wait
+    /// for bytes.
+    fn again<T>(&mut self, began: u64, result: Result<T, MediaError>) -> Result<T, MediaError> {
+        if let Err(error) = &result
+            && awaits(error)
+            && self.input.can_seek()
+        {
+            self.input.seek_to(began)?;
+        }
+        result
+    }
+
+    fn element(&mut self, sink: &mut dyn MediaSink) -> Result<bool, MediaError> {
         let Some((id, size, position)) = self.next_header()? else {
             return Ok(false);
         };
@@ -168,7 +211,14 @@ impl Steps for MatroskaReader<'_, '_> {
                     ));
                 }
                 let mut block = std::mem::take(&mut self.block);
-                let read = self.input.read_into(&mut block, size as usize)?;
+                let at = self.input.position();
+                let read = match self.input.read_into(&mut block, size as usize) {
+                    Ok(read) => read,
+                    Err(error) => {
+                        self.block = block;
+                        return Err(error.into());
+                    }
+                };
                 if (read as u64) < size {
                     self.notes
                         .warn("the file ends inside a block: it is cut short");
@@ -181,9 +231,9 @@ impl Steps for MatroskaReader<'_, '_> {
                         duration: None,
                         discard: 0,
                     };
-                    self.frames(&block, &notes, sink)
+                    self.frames(&block, at, &notes, sink)
                 } else {
-                    self.group(&block, sink)
+                    self.group(&block, at, sink)
                 };
                 self.block = block;
                 result?;
@@ -221,16 +271,12 @@ impl Steps for MatroskaReader<'_, '_> {
         Ok(true)
     }
 
-    fn end(&mut self, sink: &mut dyn MediaSink) -> Result<(), MediaError> {
+    fn close(&mut self, sink: &mut dyn MediaSink) -> Result<(), MediaError> {
         if !self.started {
             self.begin(sink)?;
         }
         sink.finish()?;
         Ok(())
-    }
-
-    fn take_notes(&mut self) -> Notes {
-        std::mem::take(&mut self.notes)
     }
 }
 
@@ -708,8 +754,11 @@ impl MatroskaReader<'_, '_> {
                     continue;
                 }
                 self.input.seek_to(position)?;
-                let Ok(Some((found, size, _))) = self.next_header() else {
-                    continue;
+                let (found, size) = match self.next_header() {
+                    Ok(Some((found, size, _))) => (found, size),
+                    // Not a refusal: the bytes there have not come yet.
+                    Err(error) if awaits(&error) => return Err(error),
+                    _ => continue,
                 };
                 if found != id {
                     self.notes
@@ -754,7 +803,8 @@ impl MatroskaReader<'_, '_> {
         Ok(())
     }
 
-    fn group(&mut self, group: &[u8], sink: &mut dyn MediaSink) -> Result<(), MediaError> {
+    /// `group` is a BlockGroup's body, which lies at `at` in the file.
+    fn group(&mut self, group: &[u8], at: u64, sink: &mut dyn MediaSink) -> Result<(), MediaError> {
         let mut block = None;
         let mut notes = BlockNotes {
             keyframe: Some(true),
@@ -774,15 +824,21 @@ impl MatroskaReader<'_, '_> {
             }
         }
         match block {
-            Some(block) => self.frames(block, &notes, sink),
+            Some(block) => {
+                // Where the Block's body starts inside the group's.
+                let inside = (block.as_ptr() as usize).saturating_sub(group.as_ptr() as usize);
+                self.frames(block, at + inside as u64, &notes, sink)
+            }
             None => Ok(()),
         }
     }
 
     /// Hands the frames of one block to the sink.
+    /// `block` is a block's body, which lies at `at` in the file.
     fn frames(
         &mut self,
         block: &[u8],
+        at: u64,
         notes: &BlockNotes,
         sink: &mut dyn MediaSink,
     ) -> Result<(), MediaError> {
@@ -817,6 +873,7 @@ impl MatroskaReader<'_, '_> {
         } else {
             lace_sizes(lacing, payload, &mut laces)
         };
+        let payload_at = at + (number_length + 3) as u64;
         let Some(mut at) = frames_start else {
             self.laces = laces;
             self.notes.warn(damaged);
@@ -838,6 +895,9 @@ impl MatroskaReader<'_, '_> {
                 self.notes.warn(damaged);
                 break;
             };
+            // A frame stored plainly is a run of the file; one that is
+            // unpacked here is not.
+            let origin = (packing == Packing::Plain).then_some(payload_at + at as u64);
             at += size;
             let data = match &packing {
                 Packing::Plain => frame,
@@ -886,6 +946,7 @@ impl MatroskaReader<'_, '_> {
                 keyframe,
                 discard_end: discard,
                 data,
+                origin,
             };
             if let Err(error) = sink.packet(&packet) {
                 result = Err(MediaError::from(error));

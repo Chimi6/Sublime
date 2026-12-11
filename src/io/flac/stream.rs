@@ -220,6 +220,7 @@ impl<'s, 'a> FlacPacketReader<'s, 'a> {
                     keyframe: true,
                     discard_end: 0,
                     data: frame,
+                    origin: None,
                 })?;
                 self.position += samples as i64;
             }
@@ -281,7 +282,7 @@ impl Steps for FlacPacketReader<'_, '_> {
 
 /// A `MediaSink` writing one FLAC track as a FLAC file.
 pub struct FlacStreamWriter<'a> {
-    output: &'a mut dyn Write,
+    output: Box<dyn Write + 'a>,
     info: StreamInfo,
     /// Where the stream description's body is in the output.
     info_at: u64,
@@ -291,6 +292,12 @@ pub struct FlacStreamWriter<'a> {
 
 impl<'a> FlacStreamWriter<'a> {
     pub fn new(output: &'a mut dyn Write) -> FlacStreamWriter<'a> {
+        FlacStreamWriter::owning(Box::new(output))
+    }
+
+    /// A writer that keeps its output: one fed a step at a time
+    /// (`media::stream::slices`).
+    pub fn owning(output: Box<dyn Write + 'a>) -> FlacStreamWriter<'a> {
         FlacStreamWriter {
             output,
             info: StreamInfo::default(),
