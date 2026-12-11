@@ -309,8 +309,8 @@ fn restore_narrow_early<const ORDER: usize>(samples: &mut [i32], oldest_first: &
     }
 }
 
-/// `restore_lpc` for any order: the orders past the twelve a subset
-/// stream uses.
+/// `restore_lpc` for any order: the orders past the sixteen our own
+/// encoder goes to (twelve up to 48 kHz, where a subset stream stops).
 fn restore_lpc_long(samples: &mut [i32], oldest_first: &[i64], shift: u32) {
     let order = oldest_first.len();
     for index in order..samples.len() {
@@ -363,6 +363,10 @@ fn restore_lpc_any(samples: &mut [i32], oldest_first: &[i64], shift: u32, narrow
         10 => restore_lpc::<10>(samples, oldest_first, shift),
         11 => restore_lpc::<11>(samples, oldest_first, shift),
         12 => restore_lpc::<12>(samples, oldest_first, shift),
+        13 => restore_lpc::<13>(samples, oldest_first, shift),
+        14 => restore_lpc::<14>(samples, oldest_first, shift),
+        15 => restore_lpc::<15>(samples, oldest_first, shift),
+        16 => restore_lpc::<16>(samples, oldest_first, shift),
         _ => restore_lpc_long(samples, oldest_first, shift),
     }
 }

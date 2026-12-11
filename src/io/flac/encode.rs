@@ -38,6 +38,11 @@ pub struct Params {
     /// pairing thoroughly); otherwise the pairing is picked from a cheap
     /// estimate and only its two channels are coded.
     pub full_stereo: bool,
+    /// Where the pairing is estimated: how near the second cheapest
+    /// pairing's estimate may be to the cheapest's, in 1024ths of it,
+    /// for the estimate not to be trusted; the channels of both are
+    /// then coded and the sizes compared. Zero trusts it always.
+    pub close_pairings: u64,
 }
 
 impl Params {
@@ -86,6 +91,7 @@ impl Params {
                 orders_tried: 1,
                 max_partition_order: 4,
                 full_stereo: false,
+                close_pairings: 0,
             },
             Effort::Balanced => Params {
                 block_size: if high_rate { 8192 } else { 4096 },
@@ -95,10 +101,11 @@ impl Params {
                 orders_tried: 1,
                 max_partition_order: 6,
                 full_stereo: false,
+                close_pairings: 64,
             },
             Effort::Max => {
                 // The whole block, each half, each third, and the block
-                // with each third cut out: nine fits, of which the two
+                // with each third cut out: nine fits, of which the three
                 // expected cheapest are run.
                 let mut windows = vec![tukey];
                 windows.extend(halves);
@@ -112,12 +119,16 @@ impl Params {
                 }
                 Params {
                     block_size: if high_rate { 8192 } else { 4096 },
-                    max_order: 12,
+                    // Past 48 kHz the subset allows predictors of up to
+                    // 32 coefficients; sixteen is where they stop
+                    // paying for their time.
+                    max_order: if high_rate { 16 } else { 12 },
                     windows,
                     differences: Vec::new(),
-                    orders_tried: 2,
+                    orders_tried: 3,
                     max_partition_order: 6,
                     full_stereo: true,
+                    close_pairings: 0,
                 }
             }
         }
@@ -393,6 +404,22 @@ fn fixed_residual(samples: &[i32], order: usize, bits: u32, residual: &mut [i32]
 pub fn frame_room(block: usize, channels: usize, bits: u32) -> usize {
     let subframe = (block * (bits as usize + 1)).div_ceil(8) + 8;
     16 + channels * subframe + 2
+}
+
+/// The cheapest and the second cheapest of the four stereo pairings,
+/// each a cost and the pairing's code in a frame header.
+fn rank(pairings: [(u64, u32); 4]) -> [(u64, u32); 2] {
+    let mut best = pairings[0];
+    let mut second = (u64::MAX, pairings[0].1);
+    for pairing in &pairings[1..] {
+        if pairing.0 < best.0 {
+            second = best;
+            best = *pairing;
+        } else if pairing.0 < second.0 {
+            second = *pairing;
+        }
+    }
+    [best, second]
 }
 
 impl FrameEncoder {
@@ -788,35 +815,45 @@ impl FrameEncoder {
                 10 => plane == 2 || plane == 3,
                 _ => plane < 2,
             };
-            if self.params.full_stereo {
+            // The pairings, cheapest first, by what their channels cost
+            // coded with one fit each (every pairing on an equal
+            // footing), or by a cheap estimate that makes none of them.
+            let [best, second] = if self.params.full_stereo {
                 self.derive(true, true);
-                // Every pairing is compared by what its channels cost
-                // coded: all four with one fit, on an equal footing.
-                // (Coding all four thoroughly instead finds a pairing a
-                // little cheaper still on some music, a tenth of a
-                // percent at most on the recordings tried, for half
-                // again the time.)
                 for plane in 0..4 {
                     let extra = u32::from(plane == 3);
                     self.choose(plane, self.bits + extra, false);
                 }
-                let mut best = (u64::MAX, assignment);
-                for pairing in self.pairing_costs() {
-                    if pairing.0 < best.0 {
-                        best = pairing;
-                    }
-                }
-                assignment = best.1;
+                rank(self.pairing_costs())
             } else {
-                // Only the channels the pairing takes are made.
-                assignment = self.estimate_assignment();
-                self.derive(assignment == 10, assignment >= 8);
+                self.estimate_assignment()
+            };
+            assignment = best.1;
+            let margin = best.0 / 1024 * self.params.close_pairings;
+            let close = self.params.close_pairings > 0 && second.0 - best.0 <= margin;
+            // Too close to call: the channels of both pairings are coded
+            // thoroughly and the sizes compared. Otherwise only the
+            // cheapest's are (and, where estimated, made).
+            let wanted =
+                |plane: usize| in_pairing(best.1, plane) || (close && in_pairing(second.1, plane));
+            if !self.params.full_stereo {
+                self.derive(wanted(2), wanted(3));
             }
-            // The channels that will be written are coded thoroughly.
             for plane in 0..4 {
-                if in_pairing(assignment, plane) {
+                if wanted(plane) {
                     let extra = u32::from(plane == 3);
                     self.choose(plane, self.bits + extra, true);
+                }
+            }
+            if close {
+                let cost = |pairing: u32| {
+                    (0..4)
+                        .filter(|plane| in_pairing(pairing, *plane))
+                        .map(|plane| self.planes[plane].choice.bits)
+                        .sum::<u64>()
+                };
+                if cost(second.1) < cost(best.1) {
+                    assignment = second.1;
                 }
             }
         } else {
@@ -892,13 +929,14 @@ impl FrameEncoder {
         }
     }
 
-    /// Picks a stereo pairing from the second-order fixed predictor's
-    /// residual of each candidate: a cheap stand-in for coding all four.
+    /// Ranks the stereo pairings by the second-order fixed predictor's
+    /// residual of each candidate, a cheap stand-in for coding all four:
+    /// the cheapest and the second cheapest, each with its estimate.
     /// The side's residual is the left's less the right's and the mid's
     /// half their sum (but for the bit the halving drops), so one pass
     /// over the left and the right measures all four, before the mid
     /// and the side exist.
-    fn estimate_assignment<'a>(&'a self) -> u32 {
+    fn estimate_assignment<'a>(&'a self) -> [(u64, u32); 2] {
         let left: &'a [i32] = &self.planes[0].samples;
         let right: &'a [i32] = &self.planes[1].samples;
         let length = left.len().min(right.len());
@@ -949,13 +987,7 @@ impl FrameEncoder {
             (cost[3] + cost[1], 9),
             (cost[2] + cost[3], 10),
         ];
-        let mut best = pairings[0];
-        for pairing in &pairings[1..] {
-            if pairing.0 < best.0 {
-                best = *pairing;
-            }
-        }
-        best.1
+        rank(pairings)
     }
 
     fn write_header(&mut self, block_size: usize, assignment: u32, number: u64) {

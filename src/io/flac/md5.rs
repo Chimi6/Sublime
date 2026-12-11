@@ -67,8 +67,8 @@ fn compress(state: &mut [u32; 4], block: &[u8; 64]) {
         *word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     }
     let [mut a, mut b, mut c, mut d] = *state;
-    // One step: `$a` becomes the new word; `$early` is what else joins
-    // the sum before the rotation, late.
+    // One step: `$a` becomes the new word; `$late` is what joins the
+    // sum after the barrier, the mixed value last.
     macro_rules! step {
         ($a:ident, $b:ident, $step:expr, $($late:expr),+) => {
             let ready = $a
