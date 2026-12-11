@@ -764,20 +764,23 @@ has the measurements.
 ## Bundles
 
 A page that converts one kind of file can load a module with only those
-formats. The zip holds five bundles beside the full modules, each small
+formats. The zip holds six bundles beside the full modules, each small
 and fast like them, and threaded where threads pay (the image and audio
-writers run on threads; the data and document converters barely do).
+writers run on threads; the data and document converters barely do) and
+for media, so that a page on the threaded loader has one (a stream copy
+starts no thread; that build is the fast one for that loader).
 A bundle's files are `sublime-<bundle>.wasm`, `sublime-<bundle>-fast.wasm`
 and `sublime-<bundle>-threads.wasm`:
 
 | Bundle | Families (formats) | Small: bytes, gzip, brotli | Fast | Threaded |
 |---|---|---|---|---|
-| `sublime` | every one | 3,577,395, 1,532,036, 1,212,776 | 5,842,674, 2,145,903, 1,614,674 | 5,527,231, 2,153,359, 1,625,976 |
-| `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 535,958, 236,166, 199,673 | 768,208, 300,143, 242,688 | 762,545, 311,909, 253,872 |
-| `sublime-images-heic` | images and heic: the same and HEIC | 842,713, 360,827, 298,159 | 1,311,089, 488,576, 384,561 | 1,397,105, 543,924, 424,786 |
-| `sublime-audio` | audio and media: WAV, AIFF, FLAC, and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 646,329, 297,428, 250,474 | 1,035,253, 399,719, 317,186 | 1,064,309, 433,038, 344,827 |
-| `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, Excel, OpenDocument spreadsheet | 566,732, 248,752, 206,903 | 879,472, 336,482, 264,933 | none |
-| `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,632,133, 1,138,936, 908,867 | 4,133,482, 1,544,437, 1,176,615 | none |
+| `sublime` | every one | 3,577,423, 1,532,084, 1,212,835 | 5,842,805, 2,145,985, 1,614,159 | 5,527,378, 2,153,566, 1,627,502 |
+| `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 536,067, 236,184, 199,912 | 768,380, 300,173, 242,585 | 762,717, 311,938, 253,651 |
+| `sublime-images-heic` | images and heic: the same and HEIC | 842,822, 360,867, 298,041 | 1,311,261, 488,620, 384,829 | 1,397,277, 543,979, 424,666 |
+| `sublime-audio` | audio and media: WAV, AIFF, FLAC, and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 646,446, 297,522, 250,607 | 1,035,421, 399,769, 317,623 | 1,064,461, 433,097, 344,462 |
+| `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (no audio codec) | 530,085, 250,138, 212,870 | 852,744, 333,859, 266,877 | 804,668, 335,898, 270,844 |
+| `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, Excel, OpenDocument spreadsheet | 566,841, 248,762, 207,275 | 879,648, 336,500, 264,837 | none |
+| `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,632,242, 1,138,902, 909,219 | 4,133,655, 1,544,509, 1,176,468 | none |
 
 A bundle converts between its own formats exactly as the full module
 does, byte for byte, and loads the same way:
@@ -806,15 +809,22 @@ what the bundle converts (so `formatFor("photo.heic")` is `null` in
 back `unknown-format` with a message naming the bundle's families:
 `'heic' (HEIC image) is not in this build: it comes with the heic family,
 and this build has the images family`. `encodeRGBA` and `encodeRGB` in a
-bundle without images (`audio`, `data`) come back the same way for any
+bundle without images (`audio`, `media`, `data`) come back the same way for any
 image format. A bundle without PDF (`images`, `images-heic`, `audio`,
-`data`) has no fonts to take: `addFont` throws "fonts are for writing
+`media`, `data`) has no fonts to take: `addFont` throws "fonts are for writing
 PDF, which is not in this build" and `uncovered(text)` finds nothing.
 The video and audio containers are the `media` family, which
 `sublime-audio.wasm` is built with beside `audio`: it, its fast and its
 threaded build have `remux`, `probe` and `createMuxer` as the full
 modules do, and the loaders import `sublime-media.js` for them, so it
-ships beside them. The other bundles have none of the media
+ships beside them. `sublime-media.wasm` is `media` alone, for a page
+that works on video: it changes a file's container, takes its sound out,
+mutes it, strips its tags, turns it and cuts it (`convert` and `remux`),
+describes it (`probe`) and writes WebCodecs output (`createMuxer`), all
+by copying streams, and it has no audio codec: a FLAC file's frames are
+copied into and out of Ogg, Matroska and MP4, and `wav` and `aiff` are
+not in that build (`wav -> flac` comes back `unknown-format`, "it comes
+with the audio family"). The other bundles have none of the media
 calls and their pages need not ship `sublime-media.js`: the loaders do
 not ask for it, `createMuxer` and `probe` throw "video and audio
 containers are not in this build", and `remux` comes back
@@ -838,8 +848,8 @@ for a page that picks the smallest module covering a conversion:
       "variant": "threads",
       "loader": "sublime-threads.js",
       "formats": ["bmp", "cur", "heic", "ico", "jpeg", "pam", "pbm", "pgm", "png", "ppm", "qoi", "tga", "tiff", "webp"],
-      "bytes": 1397105,
-      "brotli": 424786
+      "bytes": 1397277,
+      "brotli": 424666
     }
   ]
 }
@@ -873,8 +883,8 @@ pick("heic", "jpeg", "threads").file; // "sublime-images-heic-threads.wasm"
 
 Why these: the document formats are most of the module (Pages, PDF, Word,
 OpenDocument, RTF and their shared model), so `sublime-documents.wasm`
-is still three quarters of the full one, while images, data and audio
-(with its containers) come to a sixth of it. HEIC is a bundle of its own because its
+is still three quarters of the full one, while images, data, media and
+audio (with the containers) each come to a sixth of it. HEIC is a bundle of its own because its
 decoder and encoder (HEVC) are nearly as large as all the other image
 formats together. Other sets are a build away (the families are Cargo
 features, listed in `DOCS/CONTRIBUTING.md`), images with PDF for one:

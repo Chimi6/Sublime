@@ -63,12 +63,14 @@ running on the visitor's machine with nothing uploaded. Each release
 publishes `sublime-<version>-wasm.zip` with `sublime.wasm`, a small
 `sublime.js` that loads it, and a working page; `sublime-fast.wasm` in
 the same zip is the same converter built for speed (about twice as fast
-on images, 60% larger, for browsers from 2021 on and Safari 16.4). Five
+on images, 60% larger, for browsers from 2021 on and Safari 16.4). Six
 bundles beside them carry some formats only, for a page that needs no
 more: `sublime-images.wasm` (200 KB with brotli, against 1.21 MB for the
-whole), `sublime-images-heic.wasm`, `sublime-audio.wasm`,
-`sublime-data.wasm` and `sublime-documents.wasm`, the image and audio
-ones threaded too; `bundles.json` lists them all for a page to pick from.
+whole), `sublime-images-heic.wasm`, `sublime-audio.wasm` (audio files and
+the containers), `sublime-media.wasm` (the video and audio containers
+alone, for a page that remuxes, cuts or muxes video),
+`sublime-data.wasm` and `sublime-documents.wasm`, the image, audio and
+media ones threaded too; `bundles.json` lists them all for a page to pick from.
 See `wasm/README.md`.
 
     import { Sublime } from "./sublime.js";
