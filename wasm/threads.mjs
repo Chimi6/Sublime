@@ -44,9 +44,9 @@ check(again.status.startsWith("converted") && utf8(again.bytes.slice(4, 12)) ===
 // added without waiting for one another and are written in order.
 const webm = read("tests/fixtures/containers/vp8-opus.webm");
 const audioOnly = await sublime.convert(webm, "webm", "opus", { noVideo: true });
-check(audioOnly.status === "converted" && utf8(audioOnly.bytes.slice(0, 4)) === "OggS", `webm -> opus: ${audioOnly.status} ${audioOnly.message}`);
+check(audioOnly.status === "converted-with-loss" && audioOnly.losses.join() === "the video track (vp8) was left out" && utf8(audioOnly.bytes.slice(0, 4)) === "OggS", `webm -> opus: ${audioOnly.status} ${audioOnly.message}`);
 const muted = await sublime.convert(webm, "webm", "mkv", { noAudio: true, stripMetadata: true, end: "0:01" });
-check(muted.status === "converted" && muted.bytes.length < webm.length, `webm -> mkv, muted and cut: ${muted.status} ${muted.message}`);
+check(muted.status === "converted-with-loss" && muted.losses.join("; ") === "the audio track (opus) was left out; tags and other metadata were removed; cut to the stretch from 0.000 s to 1.000 s" && muted.bytes.length < webm.length, `webm -> mkv, muted and cut: ${muted.status} ${muted.message}`);
 const muxer = sublime.createMuxer("webm", { tracks: [{ codec: "vp8", codedWidth: 64, codedHeight: 48 }, { codec: "opus", sampleRate: 48000, numberOfChannels: 1 }] });
 const adding = [];
 for (let frame = 0; frame < 50; frame += 1) {
