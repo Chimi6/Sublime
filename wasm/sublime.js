@@ -58,8 +58,12 @@
 //   new AudioEncoder({ output: (chunk, meta) => mux.addAudioChunk(chunk, meta), error });
 //   ... mux.finish();
 //
-// Both are in `sublime-media.js`, which this file imports; wasm/README.md
-// has the whole of it.
+// Both are in `sublime-media.js`, which `load` imports for a module that
+// has the video and audio containers (the full modules and the bundles
+// with the audio family): ship it beside this file with those. A bundle
+// without audio never asks for it, and says of `remux`, `probe` and
+// `createMuxer` that they are not in this build. wasm/README.md has the
+// whole of it.
 //
 // A conversion that traps (the engine's stack or memory ran out) leaves the
 // module's state broken, so the instance is dropped and a fresh one made
@@ -67,7 +71,12 @@
 // `crashed: true`, and later calls work as before. The fresh instance holds
 // no fonts: add them again (`fonts()` is empty until then).
 
-import { Muxer, exportsBackend, probe, remux } from "./sublime-media.js";
+/** Whether a compiled module has the media calls: the audio family's containers. */
+function hasMedia(module) {
+  return WebAssembly.Module.exports(module).some((entry) => entry.name === "mux_open");
+}
+
+const NO_MEDIA = "video and audio containers are not in this build: remux, probe and createMuxer come with the audio family";
 
 const STATUS = ["converted", "failed", "converted-with-loss", "no-path", "unknown-format"];
 
@@ -85,14 +94,37 @@ export class Sublime {
       bytes = await response.arrayBuffer();
     }
     const { module, instance } = await WebAssembly.instantiate(bytes, {});
-    return new Sublime(instance, module);
+    // Only a module with the containers needs the media code.
+    const media = hasMedia(module) ? await import("./sublime-media.js") : null;
+    return new Sublime(instance, module, media);
   }
 
-  /** `module` (the compiled `WebAssembly.Module`) lets a trapped instance be replaced. */
-  constructor(instance, module) {
+  /**
+   * `module` (the compiled `WebAssembly.Module`) lets a trapped instance
+   * be replaced. `media` is `sublime-media.js` as imported
+   * (`await import("./sublime-media.js")`), for a module that has the
+   * video and audio containers; `load` passes it.
+   */
+  constructor(instance, module, media = null) {
     this.exports = instance.exports;
     this.module = module;
     this.restarting = null;
+    this.#mediaCode = media;
+    this.#hasMedia = "mux_open" in instance.exports;
+  }
+
+  #mediaCode = null;
+  #hasMedia = false;
+
+  /** `sublime-media.js`, or why `remux`, `probe` and `createMuxer` are not to be had. */
+  #code() {
+    if (!this.#hasMedia) {
+      throw new Error(NO_MEDIA);
+    }
+    if (!this.#mediaCode) {
+      throw new Error("sublime-media.js is not loaded: use Sublime.load, or pass it to the constructor");
+    }
+    return this.#mediaCode;
   }
 
   /** Resolves once the module can convert again after a crash. */
@@ -244,6 +276,13 @@ export class Sublime {
     if (!this.exports) {
       return { ...Sublime.#crashed("Sublime is reloading after a failed conversion; await ready() and retry"), pieces: [], size: 0, blob: null };
     }
+    if (!this.#hasMedia) {
+      return {
+        status: "unknown-format", bytes: new Uint8Array(0), message: NO_MEDIA, parts: 0, warnings: [], losses: [],
+        uncovered: null, crashed: false, pieces: [], size: 0, blob: null,
+      };
+    }
+    const { remux } = this.#code();
     // One at a time: the module holds one file's index while it plans.
     const turn = this.#remuxing.then(async () => {
       try {
@@ -272,9 +311,10 @@ export class Sublime {
    * `height`, `rotation` for video and `sampleRate`, `channels` for
    * audio; `tags` by name (`TITLE`, `ARTIST`, `LOCATION`, `MAKE`, ...);
    * `pictures` the count of cover images. Rejects when the file is not
-   * one of these.
+   * one of these, or the module is a bundle without the audio family.
    */
   async probe(source) {
+    const { probe } = this.#code();
     const turn = this.#remuxing.then(() => probe(this.#media(), source));
     this.#remuxing = turn.catch(() => {});
     return turn;
@@ -338,12 +378,13 @@ export class Sublime {
     if (!this.exports) {
       throw new Error("Sublime is reloading after a failed conversion; await ready() and retry");
     }
+    const { Muxer } = this.#code();
     return new Muxer(this.#media(), format, options);
   }
 
   /** The module's media calls, on whichever instance is current. */
   #media() {
-    return exportsBackend(() => {
+    return this.#code().exportsBackend(() => {
       if (!this.exports) {
         throw new Error("Sublime was reloaded after a crash; start the muxer or the copy again");
       }

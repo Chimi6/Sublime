@@ -5,6 +5,7 @@
 //! frame flag, size and MD5. The reader must give the same tracks and,
 //! packet for packet, the same times, flags and bytes; where it and
 //! ffmpeg differ by design, the comparison says how.
+#![cfg(any(feature = "audio", not(feature = "trimmed")))]
 
 use std::fs;
 use std::io::Cursor;

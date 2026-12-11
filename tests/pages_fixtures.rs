@@ -1,6 +1,10 @@
 //! Every Pages fixture is a ZIP of IWA streams. This opens each one with our
 //! ZIP reader, verifies every entry's checksum, and checks that the main
 //! document stream has the IWA chunk framing.
+#![cfg(any(
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 
 use std::path::PathBuf;
 

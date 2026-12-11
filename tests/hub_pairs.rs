@@ -2,6 +2,7 @@
 //! the two-hop path through JSON produces (compared as JSON, since the
 //! direct path keeps infinities and NaN as floats where JSON cannot), on
 //! every fixture of the source format, and refuse exactly what it refuses.
+#![cfg(any(feature = "data", not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;

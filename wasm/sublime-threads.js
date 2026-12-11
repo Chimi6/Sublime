@@ -28,7 +28,10 @@
 // Without them (`crossOriginIsolated` false, or no `SharedArrayBuffer`),
 // `load` falls back: it loads `sublime-fast.wasm`, or failing that
 // `sublime.wasm`, from beside the threaded module and runs it in one
-// worker behind the same API. `sublime.threaded` says which happened and
+// worker behind the same API. A threaded bundle falls back to the same
+// bundle: `sublime-images-heic-threads.wasm` to
+// `sublime-images-heic-fast.wasm`, then `sublime-images-heic.wasm`
+// (`fallbackNames`; `options.fallback` names others). `sublime.threaded` says which happened and
 // `sublime.module` which file is running.
 //
 // Workers. `threads` is how many threads convert at once:
@@ -48,7 +51,11 @@
 // Blob of its slices) and `createMuxer` (WebCodecs chunks in, an MP4 out
 // a piece at a time) are `Sublime`'s, with `addChunk` and `finish`
 // asynchronous; neither uses threads (they copy and index, and compute
-// nothing), and neither blocks the page.
+// nothing), and neither blocks the page. Their code is `sublime-media.js`,
+// which `load` imports for a module that has the video and audio
+// containers (the full modules and the bundles with the audio family):
+// ship it beside this file with those. A bundle without audio never asks
+// for it.
 //
 // A conversion that traps, on any thread, cannot be continued: every worker
 // is ended, the memory dropped, and both are made again from the compiled
@@ -56,9 +63,22 @@
 // calls wait for the new workers and then run. Fonts are gone with the
 // memory: add them again.
 
-import { Muxer, probe, remux } from "./sublime-media.js";
+const NO_MEDIA = "video and audio containers are not in this build: remux, probe and createMuxer come with the audio family";
 
 const MODULE_NAMES = ["sublime-threads.wasm", "sublime-fast.wasm", "sublime.wasm"];
+
+/**
+ * The files a threaded module falls back to, by its file name: the same
+ * build without threads, fast and then small. `sublime-threads.wasm`
+ * gives `["sublime-fast.wasm", "sublime.wasm"]`, a bundle's
+ * `sublime-<bundle>-threads.wasm` gives `sublime-<bundle>-fast.wasm` and
+ * `sublime-<bundle>.wasm`; a name of neither shape gives the full ones.
+ */
+export function fallbackNames(threadedName) {
+  const bundle = /^sublime(-.+)?-threads\.wasm$/.exec(threadedName);
+  const part = bundle && bundle[1] ? bundle[1] : "";
+  return [`sublime${part}-fast.wasm`, `sublime${part}.wasm`];
+}
 
 /** Threads by default at most; `options.threads` may ask for more. */
 export const DEFAULT_MOST_THREADS = 8;
@@ -85,8 +105,10 @@ export class SublimeThreads {
    *   this file. It must be of the page's origin.
    * - `fallback`: what to load where threads cannot run, in order: URLs,
    *   Responses, or bytes of `sublime-fast.wasm` and `sublime.wasm`.
-   *   Default: those two names beside `source` when it is a URL. `false`
-   *   (or nothing to fall back to) makes `load` reject instead.
+   *   Default: beside `source` when it is a URL, the same build without
+   *   threads (`fallbackNames`: a bundle's own fast and small files, the
+   *   full ones for `sublime-threads.wasm`). `false` (or nothing to fall
+   *   back to) makes `load` reject instead.
    * - `maximumMemory`: the most bytes the shared memory may grow to.
    *   Default 4 GiB, halved until the engine grants the reservation.
    */
@@ -121,6 +143,7 @@ export class SublimeThreads {
   module = "";
 
   #compiled = null;
+  #mediaCode = null;
   #remuxing = Promise.resolve();
   #limits = null;
   #maximumMemory = 0;
@@ -157,6 +180,11 @@ export class SublimeThreads {
     } else {
       await this.#fallBack(source, options.fallback);
     }
+    // `sublime-media.js`, only for a module with the video and audio
+    // containers: a bundle without the audio family never asks for it.
+    if (WebAssembly.Module.exports(this.#compiled).some((entry) => entry.name === "mux_open")) {
+      this.#mediaCode = await import("./sublime-media.js");
+    }
     this.#starting = this.#start();
     await this.#starting;
   }
@@ -169,7 +197,7 @@ export class SublimeThreads {
     if (candidates === undefined) {
       const located = typeof source === "string" || source instanceof URL;
       const base = located ? new URL(source, typeof location === "undefined" ? undefined : location.href) : null;
-      candidates = base ? MODULE_NAMES.slice(1).map((name) => new URL(name, base)) : [];
+      candidates = base ? fallbackNames(nameOf(source, MODULE_NAMES[0])).map((name) => new URL(name, base)) : [];
     }
     if (!candidates || !candidates.length) {
       throw new Error(`Sublime's threaded module cannot run here and there is no fallback: ${why}`);
@@ -408,6 +436,18 @@ export class SublimeThreads {
     return this.#converted("encode", bytesOf(pixels, "the pixels"), { width, height, channels: 3, to }, options);
   }
 
+  /**
+   * The shared memory's buffer, long enough to hold `end`. A worker grows
+   * the memory and this thread's `memory.buffer` can still be the shorter
+   * one of before; growing by nothing brings it up to date.
+   */
+  #reaching(end) {
+    if (end > this.#memory.buffer.byteLength) {
+      this.#memory.grow(0);
+    }
+    return this.#memory.buffer;
+  }
+
   /** `convert` and the pixel encoders: bytes in, a result out. */
   async #converted(kind, input, fields, options) {
     // `copy` is `Sublime`'s; the result here is always a copy (see `convert`).
@@ -421,12 +461,13 @@ export class SublimeThreads {
         // Straight into the shared memory, and the result straight out of
         // it: one copy each way and none through a message.
         const { pointer } = await this.#send("alloc", { length: input.length });
-        new Uint8Array(this.#memory.buffer, pointer, input.length).set(input);
+        new Uint8Array(this.#reaching(pointer + input.length), pointer, input.length).set(input);
         result = await this.#send(kind, {
           ...fields, inputPointer: pointer, inputLength: input.length, options: optionText,
         });
         if (result.outputLength !== undefined) {
-          result.bytes = new Uint8Array(this.#memory.buffer, result.outputPointer, result.outputLength).slice();
+          const end = result.outputPointer + result.outputLength;
+          result.bytes = new Uint8Array(this.#reaching(end), result.outputPointer, result.outputLength).slice();
         }
       } else {
         // A message clones the whole buffer under a view: send the view's
@@ -474,6 +515,12 @@ export class SublimeThreads {
    * other calls may come between them, but not another `remux`.
    */
   async remux(source, from, to, options = {}) {
+    if (!this.#mediaCode) {
+      return {
+        status: "unknown-format", message: NO_MEDIA, warnings: [], losses: [], crashed: false, pieces: [], size: 0, blob: null,
+      };
+    }
+    const { remux } = this.#mediaCode;
     const turn = this.#remuxing.then(async () => {
       try {
         return await remux(this.#media(), source, from, to, options);
@@ -499,6 +546,7 @@ export class SublimeThreads {
 
   /** What a media file holds, from its index alone; `Sublime.probe`. */
   async probe(source) {
+    const { probe } = this.#code();
     const turn = this.#remuxing.then(() => probe(this.#media(), source));
     this.#remuxing = turn.catch(() => {});
     return turn;
@@ -515,7 +563,16 @@ export class SublimeThreads {
    * are written from here and never leave the page's thread.
    */
   createMuxer(format, options = {}) {
+    const { Muxer } = this.#code();
     return new Muxer(this.#media(), format, options);
+  }
+
+  /** `sublime-media.js`, or that the module has no containers. */
+  #code() {
+    if (!this.#mediaCode) {
+      throw new Error(NO_MEDIA);
+    }
+    return this.#mediaCode;
   }
 
   /** The module's media calls, each a message to the conversion worker. */

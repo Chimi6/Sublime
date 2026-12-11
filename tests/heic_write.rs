@@ -1,6 +1,7 @@
 //! The HEIC writer: images written and read back by the reader here
 //! (which is bit-exact with libheif's decoding), at their size, with
 //! their alpha, depth, profile, and Exif, and close to the source.
+#![cfg(any(feature = "heic", not(feature = "trimmed")))]
 
 use sublime::image::ColorType;
 use sublime::io::heif::read_heif_rows;

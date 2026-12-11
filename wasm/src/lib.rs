@@ -59,6 +59,7 @@
 //! host's pointers and lengths into slices, and the one that reclaims a
 //! buffer the host was given. Everything past them is safe library code.
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 mod media;
 
 use std::cell::RefCell;
@@ -83,12 +84,16 @@ thread_local! {
     static MESSAGE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static WARNINGS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static REPORT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    /// What a media call leaves beside its output: the ranges a plan
-    /// needs, a plan's pieces, a finished muxer's patches. Lines of text.
-    static AUX: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     /// The fonts the host added, in the order they are searched. Each
     /// holds the bytes the host wrote, once, for as long as it is listed.
     static FONTS: RefCell<Vec<AddedFont>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+thread_local! {
+    /// What a media call leaves beside its output: the ranges a plan
+    /// needs, a plan's pieces, a finished muxer's patches. Lines of text.
+    static AUX: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// A font the host added: the parsed face and which face of its file.
@@ -416,6 +421,7 @@ fn reset() {
     WARNINGS.with(|warnings| warnings.borrow_mut().clear());
     REPORT.with(|report| report.borrow_mut().clear());
     OUTPUT.with(|output| *output.borrow_mut() = Vec::new());
+    #[cfg(any(feature = "audio", not(feature = "trimmed")))]
     AUX.with(|aux| aux.borrow_mut().clear());
     PARTS.with(|parts| parts.set(0));
 }
@@ -856,20 +862,24 @@ pub extern "C" fn message_len() -> usize {
     MESSAGE.with(|message| message.borrow().len())
 }
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn aux_ptr() -> *const u8 {
     AUX.with(|aux| aux.borrow().as_ptr())
 }
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn aux_len() -> usize {
     AUX.with(|aux| aux.borrow().len())
 }
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 /// The status of a plan that needs more of the file first: the ranges
 /// are in the aux buffer, a line each of `offset length`.
 const NEED: u32 = 5;
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 /// Starts planning the copy of a file of `length` bytes that stays with
 /// the host. The host then calls `file_plan`, feeds what it asks for
 /// with `file_feed`, and calls it again until it answers.
@@ -878,6 +888,7 @@ pub extern "C" fn file_begin(length: f64) {
     media::file_begin(if length >= 0.0 { length as u64 } else { 0 });
 }
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 /// Gives the module the file's bytes at `offset`. 0, or 1 and why not.
 ///
 /// # Safety
@@ -909,12 +920,14 @@ pub unsafe extern "C" fn file_feed(offset: f64, ptr: *mut u8, len: usize) -> u32
     }
 }
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 /// Forgets the file begun.
 #[unsafe(no_mangle)]
 pub extern "C" fn file_end() {
     media::file_end();
 }
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 /// Plans the copy of the file begun from one container format to
 /// another (or into its own), with `convert_with`'s options. Statuses
 /// are `convert`'s, and one more: 5, the plan needs the ranges listed in
@@ -947,6 +960,7 @@ pub unsafe extern "C" fn file_plan(
     plan_copy(from, to, options)
 }
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 fn plan_copy(from: &[u8], to: &[u8], options_text: &[u8]) -> u32 {
     reset();
     let known = registry::all_formats();
@@ -1043,6 +1057,7 @@ fn plan_copy(from: &[u8], to: &[u8], options_text: &[u8]) -> u32 {
     finish_message(plan.loss_descriptions().join("; "), &report.losses, always)
 }
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 /// Describes the file begun (`file_begin`, `file_feed`): 0 and JSON in
 /// the message buffer (`media.rs`'s `describe`: brand, duration, tracks
 /// with codec, size, rotation, sample rate, sample and key frame counts,
@@ -1071,6 +1086,7 @@ pub extern "C" fn file_info() -> u32 {
     }
 }
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 /// The text the host wrote at `ptr`.
 ///
 /// # Safety
@@ -1083,6 +1099,7 @@ unsafe fn host_text<'a>(ptr: *const u8, len: usize) -> Result<&'a str, String> {
     std::str::from_utf8(bytes).map_err(|_| "options must be UTF-8".to_string())
 }
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 /// A count or a number from a media call, or -1 with the reason in the
 /// message buffer.
 fn handle_or_message(result: Result<usize, String>) -> i32 {
@@ -1095,6 +1112,7 @@ fn handle_or_message(result: Result<usize, String>) -> i32 {
     }
 }
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 /// Opens a push muxer: lines of `format=mp4|mov|m4a`,
 /// `layout=end|reserve|fragmented`, `reserve=<bytes>` (the room for the
 /// index, for `reserve`), `fragment=<milliseconds>` (a piece's length,
@@ -1112,6 +1130,7 @@ pub unsafe extern "C" fn mux_open(options_ptr: *const u8, options_len: usize) ->
     handle_or_message(text.and_then(media::mux_open))
 }
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 /// Adds a track to muxer `handle` from a WebCodecs decoder config: lines
 /// of `codec=` (the codec string), `width=` and `height=` (`codedWidth`,
 /// `codedHeight`), `rotation=`, `sampleRate=`, `channels=`
@@ -1141,6 +1160,7 @@ pub unsafe extern "C" fn mux_track(
     handle_or_message(text.and_then(|text| media::mux_track(handle as usize, text, description)))
 }
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 /// 1 when muxer `handle` writes chunks in the order they come, so the
 /// host may write a chunk's bytes itself and pass only its size
 /// (`mux_chunk` with no data); 0 when it gathers them (the fragmented
@@ -1150,6 +1170,7 @@ pub extern "C" fn mux_takes_sizes(handle: u32) -> i32 {
     handle_or_message(media::mux_takes_sizes(handle as usize).map(usize::from))
 }
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 /// Gives muxer `handle` a chunk of track `track`. `timestamp`, `decode`
 /// and `duration` are microseconds, as WebCodecs counts; `decode` is NaN
 /// when the chunk is decoded when it is shown (no B-frames), and
@@ -1206,6 +1227,7 @@ pub unsafe extern "C" fn mux_chunk(
     }
 }
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 /// Ends muxer `handle`'s file. The output buffer holds what is left to
 /// write at the file's end and then the bytes of each patch; the aux
 /// buffer says which is which, a line each: `tail length`, then
@@ -1240,6 +1262,7 @@ pub extern "C" fn mux_finish(handle: u32) -> u32 {
     0
 }
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 /// Drops muxer `handle` without finishing its file.
 #[unsafe(no_mangle)]
 pub extern "C" fn mux_close(handle: u32) {
@@ -1472,6 +1495,19 @@ static ALLOCATOR: allocator::Cached = allocator::Cached;
 /// What it holds back: at most `KEPT_BYTES` of each class in each set that
 /// was ever that busy, returned to no one until the module is dropped.
 ///
+/// It also keeps each thread's idea of the memory's size current
+/// (`seen`). One thread grows the shared memory, and in V8 another goes on
+/// believing the old size until it next enters a function: `memory.size`
+/// says so, and `memory.fill` and `memory.copy`, which check their bounds
+/// against that size, trap on the new pages ("memory access out of
+/// bounds") though the pages are there and an ordinary store reaches them.
+/// A thread that waited in the C library's allocator while another grew
+/// the memory comes out with a block in the new pages and no function
+/// entered since, and the caller's first act is to fill or copy into it.
+/// `memory.grow(0)` brings the thread up to date, so every block leaves
+/// here through `seen`, which asks for that when the block ends past what
+/// the thread believes. `DOCS/benchmarks/wasm.md` has the measurements.
+///
 /// The rest of this file's `unsafe`: an allocator is nothing else. Each
 /// block is documented where it stands.
 #[cfg(feature = "threads")]
@@ -1494,6 +1530,20 @@ mod allocator {
     /// The bytes of one class a set keeps at most, and the fewest blocks.
     const KEPT_BYTES: usize = 64 << 10;
     const KEPT_LEAST: usize = 4;
+
+    /// `block`, of `size` bytes, for a caller whose thread knows the memory
+    /// reaches its end: the last step of every allocation (see the module's
+    /// notes). The size is one load; the growth by nothing, which brings
+    /// this thread's view up to date, happens only after another thread has
+    /// grown the memory, a few times in a conversion.
+    #[inline]
+    fn seen(block: *mut u8, size: usize) -> *mut u8 {
+        let end = (block as usize).wrapping_add(size);
+        if end > core::arch::wasm32::memory_size::<0>() << 16 {
+            core::arch::wasm32::memory_grow::<0>(0);
+        }
+        block
+    }
 
     /// The allocator installed above, in the threaded module only.
     pub struct Cached;
@@ -1585,7 +1635,7 @@ mod allocator {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             let Some((class, size)) = class_of(layout) else {
                 // SAFETY: the caller's layout, passed on as it is.
-                return unsafe { System.alloc(layout) };
+                return seen(unsafe { System.alloc(layout) }, layout.size());
             };
             let shard = shard();
             shard.lock();
@@ -1603,17 +1653,19 @@ mod allocator {
             };
             shard.unlock();
             if !block.is_null() {
-                return block;
+                // Another thread may have freed it into this set, from pages
+                // this one has not seen.
+                return seen(block, size);
             }
             // SAFETY: a valid layout of the class's size.
-            unsafe { System.alloc(class_layout(size)) }
+            seen(unsafe { System.alloc(class_layout(size)) }, size)
         }
 
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
             if class_of(layout).is_none() {
                 // SAFETY: the caller's layout; the C library knows which of
                 // its pages are new and need no clearing.
-                return unsafe { System.alloc_zeroed(layout) };
+                return seen(unsafe { System.alloc_zeroed(layout) }, layout.size());
             }
             // SAFETY: a block of at least `layout.size()` bytes, cleared.
             unsafe {
@@ -1661,10 +1713,10 @@ mod allocator {
                 // grown or shrunk by the C library.
                 (None, None) => {
                     // SAFETY: the block is `System`'s for `layout`.
-                    unsafe { System.realloc(block, layout, new_size) }
+                    seen(unsafe { System.realloc(block, layout, new_size) }, new_size)
                 }
                 // The class's block already holds the new size.
-                (Some((old, _)), Some((new, _))) if old == new => block,
+                (Some((old, _)), Some((new, _))) if old == new => seen(block, new_size),
                 _ => {
                     // SAFETY: a new block by the rules above, the bytes both
                     // hold copied, and the old one given up by its own layout.

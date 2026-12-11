@@ -3,6 +3,7 @@
 //! survives XML to JSON to XML to JSON as the same tree, every malformed
 //! document is refused, and the JSON-first fixtures write the XML beside
 //! them or are refused where the mapping has no answer.
+#![cfg(any(feature = "data", not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;

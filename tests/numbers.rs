@@ -1,6 +1,10 @@
 //! Numbers documents as workbooks: sheets of tables, each table a part.
 //! Fixtures are from numbers-parser's test data (`tests/fixtures/numbers/
 //! README.md`), checked against what numbers-parser reads from them.
+#![cfg(any(
+    all(feature = "data", feature = "spreadsheets", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 
 use std::path::PathBuf;
 

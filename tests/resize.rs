@@ -1,5 +1,6 @@
 //! Resizing images (`--width`, `--height`, `--fit`, `--scale`, `--sizes`)
 //! through the binary: sizes, reports, refusals, and the paths it takes.
+#![cfg(any(feature = "images", not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;
@@ -172,6 +173,7 @@ fn icon_sizes_are_the_ones_named() {
     );
 }
 
+#[cfg(any(feature = "pdf", not(feature = "trimmed")))]
 #[test]
 fn a_pdf_page_follows_the_resized_image() {
     let input = fixture("png/basn6a08.png");
@@ -186,6 +188,7 @@ fn a_pdf_page_follows_the_resized_image() {
     assert!(media_box(&half).contains("16"), "{}", media_box(&half));
 }
 
+#[cfg(any(feature = "pdf", not(feature = "trimmed")))]
 #[test]
 fn a_picture_read_from_a_pdf_is_resized() {
     let input = fixture("pdf/gs-120x80.pdf");
@@ -245,6 +248,7 @@ fn bad_values_and_combinations_are_refused() {
     assert!(fs::metadata(&output_path).is_err());
 }
 
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
 #[test]
 fn a_resize_given_to_what_is_not_an_image_is_warned_of() {
     let input = fixture("csv/simple.csv");
@@ -261,6 +265,7 @@ fn a_resize_given_to_what_is_not_an_image_is_warned_of() {
     assert_eq!(code(&strict), 4);
 }
 
+#[cfg(any(all(feature = "documents", feature = "pdf"), not(feature = "trimmed")))]
 #[test]
 fn check_and_formats_list_the_options() {
     let check = run(&["check", "png", "jpeg"]);

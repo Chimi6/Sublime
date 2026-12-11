@@ -5,6 +5,7 @@
 //! the streams, each one's packet count, the MD5 of its packets' bytes,
 //! its key frames and every packet's time. Then every fixture goes into
 //! every container that holds one of its codecs and is read back.
+#![cfg(any(feature = "audio", not(feature = "trimmed")))]
 
 use std::fs;
 use std::io::Cursor;

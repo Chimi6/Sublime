@@ -16,6 +16,9 @@ dependencies: every parser, codec and writer is our own.
   table of every converter. `src/planner/`: path finding and execution.
 - `src/limits.rs`: nesting, size and budget guards. Every reader of
   untrusted input uses them.
+- `src/simd/`: hand-written vector kernels for the fast and threaded WebAssembly modules
+  (`wasm32` with `simd128` only), each beside the scalar loop it must
+  match to the byte; `check.rs` holds them to it. Safe code, like the rest.
 - `src/cli/`: the only code that prints.
 - `tests/`: integration tests; `tests/fixtures/<format>/` byte-exact samples;
   `tests/fixtures/hostile/` inputs that must fail cleanly.
@@ -28,8 +31,10 @@ dependencies: every parser, codec and writer is our own.
 ## Rules
 
 - No new dependencies. `DOCS/DEPENDENCIES.md` explains the bar; CI enforces it.
-- No `unsafe` (forbidden in `Cargo.toml`; `wasm/src/lib.rs` is the one
-  exception). No `unwrap()` or `expect()` outside tests: return an error.
+- No `unsafe` (forbidden in `Cargo.toml`; the `wasm/` crate's boundary,
+  `wasm/src/lib.rs` and the exports of `wasm/examples/simd_check.rs`, is
+  the one exception; the vector kernels in `src/simd/` need none). No
+  `unwrap()` or `expect()` outside tests: return an error.
 - The library never prints; it emits events through `Context`.
 - Every loss is reported with `context.loss(...)`. Declared fidelity must
   match what the converter does.

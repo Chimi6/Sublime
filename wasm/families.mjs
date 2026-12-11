@@ -1,0 +1,13 @@
+// The format families of the bundles, as src/families.rs lists them: for
+// wasm/bundle.mjs and wasm/manifest.mjs. Keep the two lists alike.
+export const FAMILIES = {
+  data: ["csv", "tsv", "json", "jsonl", "yaml", "toml", "xml"],
+  spreadsheets: ["xlsx", "ods"],
+  documents: ["markdown", "markdown-json", "html", "text", "docx", "odt", "rtf", "epub"],
+  pdf: ["pdf"],
+  iwork: ["pages", "pages-json", "numbers"],
+  images: ["png", "jpeg", "webp", "bmp", "tga", "qoi", "pbm", "pgm", "ppm", "pam", "ico", "cur", "tiff"],
+  heic: ["heic"],
+  audio: ["wav", "aiff", "flac", "mp4", "mov", "m4a", "3gp", "mkv", "webm", "ogg", "opus", "ts"],
+  game: ["z64", "v64", "n64"],
+};

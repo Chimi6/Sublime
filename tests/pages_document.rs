@@ -1,6 +1,7 @@
 //! The Pages document reader against the fixtures: paragraphs, styles,
 //! lists, links, footnotes, and breaks must come out as the fixture README
 //! says they went in.
+#![cfg(any(feature = "iwork", not(feature = "trimmed")))]
 
 use std::path::PathBuf;
 

@@ -2,6 +2,7 @@
 //! libheif) wrote: every picture decodes to the very samples libheif
 //! decodes (their checksums below), and the rows come out turned,
 //! mirrored, and cropped as the file says, with its profile and Exif.
+#![cfg(any(feature = "heic", not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;

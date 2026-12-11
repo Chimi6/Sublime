@@ -2,6 +2,10 @@
 //! page holds its image at the image's size, the pixels inflate and
 //! un-predict to the source's (the alpha to the soft mask), and a JPEG
 //! is embedded byte for byte.
+#![cfg(any(
+    all(feature = "documents", feature = "pdf", feature = "images"),
+    not(feature = "trimmed")
+))]
 
 use std::fs;
 use std::path::PathBuf;

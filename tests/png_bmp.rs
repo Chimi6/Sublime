@@ -2,6 +2,7 @@
 //! to PNG through the converters and comes back as the same pixels, the
 //! written BMP reads back in Pillow's terms (checked by the BMP round
 //! trip), and a file without an extension is detected by its magic.
+#![cfg(any(feature = "images", not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;
