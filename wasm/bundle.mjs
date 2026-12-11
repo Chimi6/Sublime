@@ -1,0 +1,233 @@
+// Tests a bundle: a module built with some format families only
+// (`--features images,heic`). It lists those families' formats and no
+// others, says "not in this build" of the rest, converts a sample of each
+// family it has, and ends the hostile corpus's cases it can read cleanly.
+// Given the bundle's fast build, both must write the same bytes; given its
+// threaded build and the full threaded module, the threaded bundle runs
+// the same cases and the hostile ones through the threaded loader, and all
+// of them must write what the small bundle wrote. Run from the repository
+// root:
+//   node wasm/bundle.mjs <families> <module.wasm> [<fast.wasm>|-]
+//     [--threads <bundle-threads.wasm> <sublime-threads.wasm>]
+// with <families> comma separated (`images,heic`).
+import { readFileSync } from "node:fs";
+import { Sublime } from "./sublime.js";
+import { FAMILIES } from "./families.mjs";
+
+
+const args = process.argv.slice(2);
+const threadsAt = args.indexOf("--threads");
+const [threadedPath, fullThreadedPath] = threadsAt >= 0 ? args.slice(threadsAt + 1, threadsAt + 3) : [];
+const [familyList, smallPath, fastArgument] = threadsAt >= 0 ? args.slice(0, threadsAt) : args;
+const fastPath = fastArgument && fastArgument !== "-" ? fastArgument : null;
+const families = familyList.split(",");
+if (families.includes("heic") && !families.includes("images")) families.push("images");
+for (const family of families) {
+  if (!FAMILIES[family]) throw new Error(`no family ${family}`);
+}
+const has = (...needed) => needed.every((family) => families.includes(family));
+const small = await Sublime.load(readFileSync(smallPath));
+const fast = fastPath ? await Sublime.load(readFileSync(fastPath)) : null;
+const failures = [];
+const check = (condition, what) => { if (!condition) failures.push(what); };
+const read = (path) => new Uint8Array(readFileSync(`tests/fixtures/${path}`));
+const encode = (text) => new TextEncoder().encode(text);
+const decode = (bytes) => new TextDecoder().decode(bytes);
+const same = (one, other) => one.length === other.length && one.every((byte, index) => byte === other[index]);
+
+// What it lists: formats of the families named only, some of each.
+const listed = small.formats().map((format) => format.id);
+const inFamilies = new Set(families.flatMap((family) => FAMILIES[family]));
+for (const id of listed) check(inFamilies.has(id), `lists ${id}, of a family left out`);
+for (const family of families) {
+  check(FAMILIES[family].some((id) => listed.includes(id)), `lists nothing of ${family}`);
+}
+check(small.paths().every((path) => listed.includes(path.from) && listed.includes(path.to)), "paths name only listed formats");
+
+// What it says of the rest.
+const absent = Object.values(FAMILIES).flat().filter((id) => !listed.includes(id));
+for (const id of absent) {
+  const result = small.convert(encode("x"), id, listed[0]);
+  check(result.status === "unknown-format" && result.message.includes("is not in this build"), `${id} -> ${listed[0]}: ${result.status} ${result.message}`);
+  const back = small.convert(encode("x"), listed[0], id);
+  check(back.status === "unknown-format" && back.message.includes("is not in this build"), `${listed[0]} -> ${id}: ${back.status} ${back.message}`);
+}
+check(small.formatFor("x.unknown-extension") === null, "an unknown extension has no format");
+
+// Pixels in hand: written where images are in, refused as not in this build where not.
+const [wide, high] = [24, 16];
+const rgba = new Uint8Array(wide * high * 4).map((_, index) => (index * 37) & 255);
+const drawn = small.encodeRGBA(wide, high, rgba, "png");
+if (has("images")) {
+  check(drawn.status.startsWith("converted") && drawn.bytes[1] === 0x50, `encodeRGBA -> png: ${drawn.status} ${drawn.message}`);
+} else {
+  check(drawn.status === "unknown-format" && drawn.message.includes("is not in this build"), `encodeRGBA without images: ${drawn.status} ${drawn.message}`);
+}
+
+// Samples in hand: the same, by the audio family.
+const tone = Int16Array.from({ length: 4410 }, (_, index) => Math.round(8000 * Math.sin(index / 11)));
+const sung = small.encodeAudio(tone, { sampleRate: 44100, channels: 1 }, "mp3");
+if (has("audio")) {
+  check(sung.status.startsWith("converted") && sung.bytes[0] === 0xFF, `encodeAudio -> mp3: ${sung.status} ${sung.message}`);
+} else {
+  check(sung.status === "unknown-format" && sung.message.includes("is not in this build"), `encodeAudio without audio: ${sung.status} ${sung.message}`);
+}
+
+// A sample of each family, kept to run again on the other builds.
+const cases = [];
+const convert = (name, bytes, from, to, options = {}) => {
+  const result = small.convert(bytes, from, to, options);
+  if (!result.status.startsWith("converted")) {
+    failures.push(`${name} ${from} -> ${to}: ${result.status} ${result.message}`);
+    return result.bytes;
+  }
+  cases.push({ name, bytes, from, to, options, expected: result.bytes, status: result.status });
+  if (fast) {
+    const other = fast.convert(bytes, from, to, options);
+    check(other.status === result.status && same(other.bytes, result.bytes), `${name} ${from} -> ${to}: the small and fast builds differ`);
+  }
+  return result.bytes;
+};
+
+if (has("images")) {
+  const png = read("png/basn6a08.png");
+  const jpeg = convert("basn6a08", png, "png", "jpeg");
+  check(jpeg[0] === 0xff && jpeg[1] === 0xd8, "png -> jpeg is a JPEG");
+  convert("basn6a08", jpeg, "jpeg", "png");
+  const webp = convert("basn6a08", png, "png", "webp", { effort: "fast" });
+  check(decode(webp.slice(8, 12)) === "WEBP", "png -> webp is a WebP");
+  convert("gradient", read("webp/gradient-100x75-lossless-m4.webp"), "webp", "png");
+  for (const to of ["bmp", "tga", "qoi", "ppm", "pam", "ico", "tiff"]) {
+    const bytes = convert("basn6a08", png, "png", to);
+    convert("basn6a08", bytes, to, "png");
+  }
+  convert("edges", read("jpeg/edges-100x75-q100-444.jpg"), "jpeg", "webp");
+  convert("edges", read("jpeg/edges-100x75-q100-444.jpg"), "jpeg", "png", { width: 50 });
+}
+if (has("heic")) {
+  const heic = read("heic/apple-photo.heic");
+  const png = convert("apple-photo", heic, "heic", "png");
+  convert("apple-photo", heic, "heic", "jpeg");
+  const again = convert("apple-photo", png, "png", "heic", { quality: 60, effort: "fast" });
+  check(decode(again.slice(4, 12)) === "ftypheic", "png -> heic is a HEIC");
+}
+if (has("images", "pdf")) {
+  const pdf = convert("basn6a08", read("png/basn6a08.png"), "png", "pdf");
+  check(decode(pdf.slice(0, 5)) === "%PDF-", "png -> pdf is a PDF");
+  convert("basn6a08", pdf, "pdf", "png");
+}
+if (has("audio")) {
+  const wave = read("wav/pcm16-stereo.wav");
+  for (const effort of ["fast", "balanced", "max"]) {
+    const flac = convert("pcm16-stereo", wave, "wav", "flac", { effort });
+    check(decode(flac.slice(0, 4)) === "fLaC", `wav -> flac (${effort}) is a FLAC`);
+    check(same(convert("pcm16-stereo", flac, "flac", "wav"), wave), `flac -> wav (${effort}) gives the WAV back`);
+  }
+  convert("pcm16-stereo", wave, "wav", "aiff");
+  const mp3 = convert("pcm16-stereo", wave, "wav", "mp3", { quality: 80 });
+  check(mp3[0] === 0xFF || decode(mp3.slice(0, 3)) === "ID3", "wav -> mp3 is an MP3");
+  check(convert("pcm16-stereo", mp3, "mp3", "wav").length === wave.length, "mp3 -> wav is as long as the WAV");
+}
+if (has("data")) {
+  const json = convert("rows", encode("a,b\n1,2\n"), "csv", "json");
+  check(decode(json).includes("\"a\""), "csv -> json");
+  convert("rows", json, "json", "yaml");
+  convert("numbers", read("toml/numbers.toml"), "toml", "json");
+  convert("rows", json, "json", "xml");
+  convert("rows", encode("a,b\n1,2\n"), "csv", "tsv");
+}
+if (has("data", "spreadsheets")) {
+  const rows = encode("name,amount,day\nAnn,1234.5,2024-01-05\n");
+  for (const book of ["xlsx", "ods"]) {
+    const bytes = convert("rows", rows, "csv", book);
+    check(decode(convert("rows", bytes, book, "csv")) === decode(rows), `csv -> ${book} -> csv keeps the rows`);
+  }
+  convert("date1904", read("xlsx/date1904.xlsx"), "xlsx", "json");
+  convert("sheets", read("ods/sheets.ods"), "ods", "xlsx");
+}
+if (has("documents")) {
+  const word = read("pages/reference/lists.docx");
+  check(decode(convert("lists", word, "docx", "markdown")).startsWith("# Lists"), "docx -> markdown starts with the title");
+  const book = convert("lists", word, "docx", "epub");
+  check(decode(convert("lists", book, "epub", "markdown")).includes("# Lists"), "epub -> markdown");
+  convert("sample", read("markdown/sample.md"), "markdown", "html");
+  convert("sample", read("markdown/sample.md"), "markdown", "odt");
+  convert("sample", read("markdown/sample.md"), "markdown", "rtf");
+}
+if (has("documents", "pdf")) {
+  const pdf = convert("sample", read("markdown/sample.md"), "markdown", "pdf");
+  check(decode(pdf.slice(0, 5)) === "%PDF-", "markdown -> pdf is a PDF");
+  convert("sample", pdf, "pdf", "text");
+  const added = small.addFont(read("fonts/DroidSans.ttf"));
+  check(added.family === "Droid Sans", `addFont reads a font: ${JSON.stringify(added)}`);
+  small.clearFonts();
+}
+if (!has("pdf")) {
+  let refused = "";
+  try { small.addFont(read("fonts/DroidSans.ttf")); } catch (error) { refused = error.message; }
+  check(refused.includes("not in this build"), `addFont without PDF: ${refused}`);
+  check(small.uncovered("Привет").characters === 0, "uncovered without PDF finds nothing");
+}
+if (has("documents", "iwork")) {
+  const pages = read("pages/text-styles.pages");
+  check(decode(convert("text-styles", pages, "pages", "markdown")).startsWith("# Text Styles"), "pages -> markdown");
+  convert("text-styles", pages, "pages", "docx");
+}
+if (has("game")) {
+  const rom = new Uint8Array(4096).map((_, index) => index * 7);
+  rom.set([0x80, 0x37, 0x12, 0x40]);
+  convert("rom", rom, "z64", "v64");
+}
+
+// The hostile corpus: every case this build reads ends as it should.
+const directory = "tests/fixtures/hostile";
+const hostileCases = [];
+for (const line of readFileSync(`${directory}/cases.txt`, "utf8").split("\n")) {
+  if (!line.trim() || line.startsWith("#")) continue;
+  const [name, to, expect] = line.trim().split(/\s+/);
+  const from = small.formatFor(name);
+  const target = small.formatFor(`x.${to}`);
+  if (!from || !target) continue;
+  const bytes = new Uint8Array(readFileSync(`${directory}/${name}`));
+  const result = small.convert(bytes, from, target);
+  if (result.status === "no-path") continue;
+  hostileCases.push({ name, bytes, from, to: target, expect });
+  const ended = result.status.startsWith("converted") ? "ok" : "error";
+  check(!result.crashed && ended === expect, `hostile ${name} -> ${to}: ${result.status} ${result.message}, expected ${expect}`);
+}
+
+// The threaded bundle, and the full threaded module on the same cases.
+if (threadedPath) {
+  const { SublimeThreads } = await import("./sublime-threads.js");
+  const threaded = await SublimeThreads.load(new Uint8Array(readFileSync(threadedPath)), { threads: 4 });
+  const full = await SublimeThreads.load(new Uint8Array(readFileSync(fullThreadedPath)), { threads: 4 });
+  check(threaded.threaded, "the threaded bundle runs on threads");
+  const threadedFormats = (await threaded.formats()).map((format) => format.id);
+  check(threadedFormats.join(",") === listed.join(","), `the threaded bundle lists what the small one does: ${threadedFormats}`);
+  const refused = await threaded.convert(encode("x"), absent[0], listed[0]);
+  check(refused.status === "unknown-format" && refused.message.includes("is not in this build"), `threaded ${absent[0]}: ${refused.status} ${refused.message}`);
+  for (const { name, bytes, from, to, options, expected, status } of cases) {
+    const mine = await threaded.convert(bytes, from, to, options);
+    check(mine.status === status && same(mine.bytes, expected), `threaded ${name} ${from} -> ${to}: ${mine.status}, differs from the small bundle`);
+    const theirs = await full.convert(bytes, from, to, options);
+    check(same(theirs.bytes, mine.bytes), `threaded ${name} ${from} -> ${to}: differs from the full threaded module`);
+  }
+  for (const { name, bytes, from, to, expect } of hostileCases) {
+    const result = await threaded.convert(bytes, from, to);
+    const ended = result.status.startsWith("converted") ? "ok" : "error";
+    check(!result.crashed && ended === expect, `threaded hostile ${name} -> ${to}: ${result.status} ${result.message}, expected ${expect}`);
+  }
+  if (has("images")) {
+    const pixels = await threaded.encodeRGBA(wide, high, rgba, "png");
+    check(same(pixels.bytes, drawn.bytes), "threaded encodeRGBA writes what the small bundle wrote");
+  }
+  threaded.close();
+  full.close();
+}
+
+if (failures.length) {
+  console.error(`bundle ${familyList}: ${failures.length} failure(s)\n  ` + failures.join("\n  "));
+  process.exit(1);
+}
+const builds = ["small", fast ? "fast" : null, threadedPath ? "threaded" : null].filter(Boolean).join(", ");
+console.log(`bundle ${familyList} (${builds}): ${listed.length} formats, ${absent.length} not in this build, ${cases.length} conversions, ${hostileCases.length} hostile cases; passed`);

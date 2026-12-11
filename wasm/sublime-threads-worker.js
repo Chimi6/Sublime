@@ -59,6 +59,22 @@
   // of each thread it starts. The same 2 MiB the command line's threads get.
   const ENVIRONMENT = ["RUST_MIN_STACK=2097152"];
 
+  /**
+   * The shared memory's buffer, long enough to hold `end`. One thread grows
+   * the memory and another's `memory.buffer` can go on being the shorter
+   * buffer of before (V8 tells the other threads, and each takes it in when
+   * it next enters a function; a worker that was still starting may not have
+   * been told at all). A view past its end throws, so where the buffer is
+   * too short the memory is grown by nothing, which brings this thread up
+   * to date, and read again.
+   */
+  function reaching(memory, end) {
+    if (end > memory.buffer.byteLength) {
+      memory.grow(0);
+    }
+    return memory.buffer;
+  }
+
   /** What the module wrote to standard output and error: a panic's message. */
   let said = "";
 
@@ -68,8 +84,9 @@
    * Nothing here reaches a file, the network, or the page.
    */
   function imports(memory, control, slots, post) {
-    const view = () => new DataView(memory.buffer);
-    const bytes = (pointer, length) => new Uint8Array(memory.buffer, pointer >>> 0, length >>> 0);
+    // A view for the `length` bytes at `pointer`, and those bytes.
+    const view = (pointer, length) => new DataView(reaching(memory, (pointer >>> 0) + length));
+    const bytes = (pointer, length) => new Uint8Array(reaching(memory, (pointer >>> 0) + (length >>> 0)), pointer >>> 0, length >>> 0);
     const encoded = ENVIRONMENT.map((entry) => new TextEncoder().encode(`${entry}\0`));
     return {
       env: { memory },
@@ -132,14 +149,14 @@
         },
         // The environment: one variable, the threads' stack size.
         environ_sizes_get: (countPointer, sizePointer) => {
-          view().setUint32(countPointer, encoded.length, true);
-          view().setUint32(sizePointer, encoded.reduce((total, entry) => total + entry.length, 0), true);
+          view(countPointer, 4).setUint32(countPointer, encoded.length, true);
+          view(sizePointer, 4).setUint32(sizePointer, encoded.reduce((total, entry) => total + entry.length, 0), true);
           return 0;
         },
         environ_get: (listPointer, textPointer) => {
           let text = textPointer >>> 0;
           encoded.forEach((entry, index) => {
-            view().setUint32(listPointer + 4 * index, text, true);
+            view(listPointer + 4 * index, 4).setUint32(listPointer + 4 * index, text, true);
             bytes(text, entry.length).set(entry);
             text += entry.length;
           });
@@ -148,22 +165,22 @@
         // Clocks: the standard library's timed waits. No converter reads one.
         clock_time_get: (clock, _precision, pointer) => {
           const milliseconds = clock === 0 ? Date.now() : performance.now();
-          view().setBigUint64(pointer, BigInt(Math.round(milliseconds * 1e6)), true);
+          view(pointer, 8).setBigUint64(pointer, BigInt(Math.round(milliseconds * 1e6)), true);
           return 0;
         },
         // Standard output and error: kept, so a crash can say why.
         fd_write: (descriptor, vectors, count, writtenPointer) => {
           let written = 0;
           for (let index = 0; index < count; index += 1) {
-            const pointer = view().getUint32(vectors + 8 * index, true);
-            const length = view().getUint32(vectors + 8 * index + 4, true);
+            const pointer = view(vectors + 8 * index, 8).getUint32(vectors + 8 * index, true);
+            const length = view(vectors + 8 * index, 8).getUint32(vectors + 8 * index + 4, true);
             if (descriptor === 1 || descriptor === 2) {
               // A copy first: a decoder may refuse a view of shared memory.
               said = (said + new TextDecoder().decode(bytes(pointer, length).slice())).slice(-4096);
             }
             written += length;
           }
-          view().setUint32(writtenPointer, written, true);
+          view(writtenPointer, 4).setUint32(writtenPointer, written, true);
           return 0;
         },
         // The three standard streams are character devices; nothing else is open.
@@ -172,7 +189,7 @@
             return EBADF;
           }
           bytes(pointer, 24).fill(0);
-          view().setUint8(pointer, 2);
+          view(pointer, 1).setUint8(pointer, 2);
           return 0;
         },
         // No directories are given to the module, so it can open no file:
@@ -218,6 +235,10 @@
           now = Atomics.load(control, state);
         }
         try {
+          // The thread's stack was made by the thread that started it,
+          // perhaps in pages added since this worker last looked: see
+          // `reaching`. Up to date before the module runs here.
+          memory.grow(0);
           instance.exports.wasi_thread_start(Atomics.load(control, state + 1), Atomics.load(control, state + 2));
         } catch (error) {
           // A trap on a thread: the memory is not to be trusted and the
@@ -239,14 +260,14 @@
     const shared = Boolean(memory);
     const given = shared ? imports(memory, new Int32Array(controlBuffer), slots, post) : {};
     let exports;
-    const buffer = () => (shared ? memory.buffer : exports.memory.buffer);
+    const buffer = (end) => (shared ? reaching(memory, end) : exports.memory.buffer);
     // Addresses are unsigned; past 2 GiB the i32 an export returns is not.
-    const copy = (pointer, length) => new Uint8Array(buffer(), pointer >>> 0, length >>> 0).slice();
+    const copy = (pointer, length) => new Uint8Array(buffer((pointer >>> 0) + (length >>> 0)), pointer >>> 0, length >>> 0).slice();
     const text = (pointer, length) => new TextDecoder().decode(copy(pointer, length));
     const message = () => text(exports.message_ptr(), exports.message_len());
     const place = (bytes) => {
       const pointer = exports.alloc(bytes.length) >>> 0;
-      new Uint8Array(buffer(), pointer, bytes.length).set(bytes);
+      new Uint8Array(buffer(pointer + bytes.length), pointer, bytes.length).set(bytes);
       return pointer;
     };
     // What a conversion left in the module, for the page.

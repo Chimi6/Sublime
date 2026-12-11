@@ -3,6 +3,7 @@
 //! the pixels Pillow decodes (`.pix` beside it), every corrupt image is
 //! refused, and every decoded image survives our writer and reader
 //! unchanged.
+#![cfg(any(feature = "images", not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;

@@ -1,4 +1,5 @@
 //! Runs the built binary as a subprocess and checks stdout, stderr, and exit codes.
+#![cfg(not(feature = "trimmed"))]
 
 use std::fs;
 use std::io::Write;

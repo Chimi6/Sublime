@@ -1,5 +1,6 @@
 //! Regression tests for small silent-wrong-output bugs found by the
 //! November 2026 audit. Each runs the built binary on a tiny input.
+#![cfg(not(feature = "trimmed"))]
 
 use std::io::Write;
 use std::process::{Command, Output, Stdio};

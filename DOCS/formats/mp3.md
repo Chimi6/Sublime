@@ -44,6 +44,57 @@ exactly as many samples as went in; tags and pictures cross; the three
 WebAssembly modules, one of them threaded, write the same bytes. The
 sound itself is judged by the benchmark, not by a test.
 
+## Quality and bitrate
+
+`--quality` is Sublime's own scale, 1 to 100 with 100 the best, as for
+every lossy format. For MP3 it sets a variable bitrate at the level LAME
+calls `-V n`, where `n = (100 - quality) / 10` (any quality between two
+rows lies between their levels):
+
+| `--quality` | LAME's level | About, on music (kbps) | Cutoff (kHz) |
+|---|---|---|---|
+| 100 | `-V0` | 240 | 19.5 |
+| 90 | `-V1` | 205 | 19.0 |
+| 80 (the default) | `-V2` | 175 | 18.5 |
+| 70 | `-V3` | 155 | 18.0 |
+| 60 | `-V4` | 135 | 17.5 |
+| 50 | `-V5` | 115 | 16.5 |
+| 40 | `-V6` | 95 | 15.5 |
+| 30 | `-V7` | 75 | 14.5 |
+| 20 | `-V8` | 60 | 12.5 |
+| 10 | `-V9` | 40 | 10.5 |
+
+The bitrates are what the levels came to over the benchmark's thirteen
+recordings at 100, 80 and 50 (where LAME's `-V0`, `-V2` and `-V5` came
+to the same within 1%; LAME's own documentation says 245, 190 and 130
+for typical music) and on shorter excerpts at 30 and 10; the rows
+between are read off the line. Quiet or simple material takes less,
+dense material more.
+`--bitrate` asks for a constant rate instead and the quality is then
+not used: 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256 or
+320 kbps at 32, 44.1 and 48 kHz; 8, 16, 24, 32, 40, 48, 56, 64, 80, 96,
+112, 128, 144 or 160 at the lower rates.
+
+## The description frame and gapless playback
+
+An MP3 stream cannot say where its audio starts and ends: the encoder's
+filters put 528 samples of their own before the first sample, a decoder's
+another 529, and the last frame is filled out with silence. The fix
+everyone reads is LAME's: a first, silent frame holding `Xing` (or `Info`
+at a constant rate) with the frame and byte counts and a seek table, and
+after them LAME's 36-byte extension, whose fields include the encoder's
+delay and the padding at the end. A decoder that reads them cuts both
+and plays exactly the samples that were encoded. This is the LAME info
+frame's format, and ours is laid out as LAME's is.
+
+The extension begins with nine bytes naming the encoder. ffmpeg (and so
+Chrome and Firefox, which decode MP3 with it) honours the delay and
+padding only when that name starts with `LAME`, `Lavf` or `Lavc`; with
+any other name the file plays with silence at its start and runs long.
+So ours reads `LAMESubl1`: `LAME` is the marker those decoders look for,
+and `Subl` (with a revision digit) says that Sublime, not LAME, wrote
+the file. A tool that prints the field shows it whole.
+
 ## The decoder
 
 `header.rs` reads the frame header and the description frame

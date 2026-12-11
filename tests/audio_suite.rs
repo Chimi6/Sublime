@@ -4,6 +4,7 @@
 //! for sample (`expected.txt` beside each set); every fixture survives a
 //! trip through every format and every FLAC effort; tags and pictures
 //! cross with it; and no damaged file panics.
+#![cfg(any(feature = "audio", not(feature = "trimmed")))]
 
 use std::fs;
 use std::io::Cursor;

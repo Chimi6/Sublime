@@ -280,6 +280,7 @@ impl MarkdownToXlsx {
 
 /// Tables (each as CSV) as Markdown: one table alone, several each under a
 /// heading of its name.
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub fn tables_to_markdown(
     tables: &[(String, Vec<u8>)],
     output: &mut dyn Write,
@@ -394,6 +395,18 @@ impl MarkdownTablesToJson {
             converter: self,
         }
     }
+}
+
+/// Tables as Markdown, in a build without the documents family.
+#[cfg(not(any(feature = "documents", not(feature = "trimmed"))))]
+pub fn tables_to_markdown(
+    _tables: &[(String, Vec<u8>)],
+    _output: &mut dyn Write,
+    _context: &mut Context<'_>,
+) -> Result<(), ConvertError> {
+    Err(ConvertError::Unsupported(
+        "Markdown is not in this build".to_string(),
+    ))
 }
 
 #[cfg(test)]

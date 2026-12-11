@@ -2,6 +2,7 @@
 //! reads to the JSON beside it, every invalid document is refused, the
 //! JSON-first fixtures write the YAML beside them, and JSON survives the
 //! trip through YAML and back as the same tree (JSON is a subset of YAML).
+#![cfg(any(feature = "data", not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;

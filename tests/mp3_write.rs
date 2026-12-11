@@ -3,6 +3,8 @@
 //! in, to the sample, and close to it; tags and pictures cross; what the
 //! format cannot hold is refused by name.
 
+#![cfg(any(feature = "audio", not(feature = "trimmed")))]
+
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::process::Command;

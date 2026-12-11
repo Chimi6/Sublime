@@ -10,6 +10,8 @@
 //! steps these tests count in. The references here are themselves
 //! rounded to 16 bits, so a difference of one step is rounding.
 
+#![cfg(any(feature = "audio", not(feature = "trimmed")))]
+
 use std::fs;
 use std::io::Cursor;
 use std::path::PathBuf;
