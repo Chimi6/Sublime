@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Generates the container fixtures under tests/fixtures/media from
+# Generates the container fixtures under tests/fixtures/containers from
 # synthetic sources with ffmpeg (and mkvmerge and opusenc where they are
 # installed). The outputs are committed; rerun only to add a variant.
 # ffmpeg's encoders are not deterministic across versions, so a rerun
-# changes the bytes: regenerate tests/fixtures/media/expected.txt after
-# (scripts/gen-media-expected.sh).
+# changes the bytes: regenerate tests/fixtures/containers/expected.txt after
+# (scripts/gen-container-expected.sh).
 #
-#   scripts/gen-media-fixtures.sh [out-dir]
+#   scripts/gen-container-fixtures.sh [out-dir]
 set -euo pipefail
 
-out="${1:-tests/fixtures/media}"
+out="${1:-tests/fixtures/containers}"
 mkdir -p "$out"
-work="$(mktemp -d "${TMPDIR:-/tmp}/media-fixtures.XXXXXX")"
+work="$(mktemp -d "${TMPDIR:-/tmp}/container-fixtures.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
 encoders="$(ffmpeg -hide_banner -encoders 2>/dev/null)"

@@ -6,7 +6,7 @@
 use super::Config;
 use super::bits::{self, BitReader, Usability};
 use super::video::Sets;
-use crate::media::{Codec, Video};
+use crate::media::stream::{Codec, Video};
 
 pub(super) const NAL_SLICE_IDR: u8 = 5;
 pub(super) const NAL_SEI: u8 = 6;
@@ -250,7 +250,7 @@ pub(super) fn configuration(sets: &Sets) -> Result<Config, String> {
 pub(super) mod tests {
     use super::super::bits::tests::BitWriter;
     use super::*;
-    use crate::media::Colour;
+    use crate::media::stream::Colour;
 
     /// x264's sequence parameter set for 320x240, High profile, level
     /// 1.3 (`tests/fixtures/ts/h264-aac.ts`).

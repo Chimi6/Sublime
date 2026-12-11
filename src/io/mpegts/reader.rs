@@ -11,8 +11,8 @@ use super::psi::{self, Declared, Sections};
 use super::video::{self, Standard};
 use super::{Config, Frame, Output, TIMESCALE, mpeg2, pes};
 use crate::audio::Source;
-use crate::media::{Header, Kind, MAX_PACKET_BYTES, MAX_TRACKS};
-use crate::media::{MediaError, MediaSink, Notes, Packet, Track};
+use crate::media::stream::{Header, Kind, MAX_PACKET_BYTES, MAX_TRACKS};
+use crate::media::stream::{MediaError, MediaSink, Notes, Packet, Track};
 
 /// The most programs of an association table whose maps are watched for.
 const MAX_PROGRAMS: usize = 64;

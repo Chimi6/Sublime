@@ -336,7 +336,7 @@ pub struct ConvertOptions {
     pub resize: crate::image::size::ResizeOptions,
     /// What a conversion between media containers keeps: which tracks,
     /// whether tags, which span of time; everything when empty.
-    pub media: crate::media::filter::MediaOptions,
+    pub media: crate::media::stream::filter::MediaOptions,
 }
 
 impl ConvertOptions {
@@ -354,7 +354,7 @@ impl ConvertOptions {
     /// hop that moves packets.
     pub fn after_media_hop(&self) -> ConvertOptions {
         ConvertOptions {
-            media: crate::media::filter::MediaOptions::default(),
+            media: crate::media::stream::filter::MediaOptions::default(),
             ..self.clone()
         }
     }

@@ -10,8 +10,8 @@ use crate::io::flac::meta::{
     BLOCK_PICTURE, BLOCK_VORBIS_COMMENT, StreamInfo, read_comments, read_picture,
 };
 use crate::limits::{OGG_PACKET, OGG_STREAMS};
-use crate::media::buffer::Buffered;
-use crate::media::{
+use crate::media::stream::buffer::Buffered;
+use crate::media::stream::{
     Audio, Codec, Header, Kind, MediaError, MediaSink, Metadata, Notes, Packet, Tag, TagKey, Track,
     Video, rescale, xiph,
 };

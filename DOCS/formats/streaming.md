@@ -1,8 +1,8 @@
-# The media hub (`src/media`)
+# The streaming media hub (`src/media/stream`)
 
 Containers (Matroska and WebM, Ogg, MPEG-TS, and ISO BMFF when it lands)
 do not convert through samples: they move coded packets from one wrapper
-to another without decoding. `src/media` is the model they share, as
+to another without decoding. `src/media/stream` is the model they share, as
 `src/audio` is for PCM and `src/image` for pixels.
 
 Written on `feat/ebml-ogg-ts` while ISO BMFF was being written on

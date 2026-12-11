@@ -82,7 +82,7 @@ use sublime::image::size;
 use sublime::io::font::Font;
 use sublime::io::matroska::push::{PushMuxer, TrackConfig, track_of};
 use sublime::io::pdf::compose::Uncovered;
-use sublime::media::filter::{TrackChoice, parse_time};
+use sublime::media::stream::filter::{TrackChoice, parse_time};
 use sublime::planner::{self, PlanError, PlanOptions};
 use sublime::registry;
 

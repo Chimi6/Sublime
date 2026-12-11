@@ -306,7 +306,7 @@ const quickPng = sublime.convert(heic, "heic", "png", { effort: "fast" });
 check(quickPng.status.startsWith("converted") && sameBytes(sublime.convert(quickPng.bytes, "png", "pam").bytes, sublime.convert(png.bytes, "png", "pam").bytes), "png at effort fast holds the same pixels");
 
 // Media containers: streams copied between WebM, Matroska and Ogg.
-const media = (name) => new Uint8Array(readFileSync(`tests/fixtures/media/${name}`));
+const media = (name) => new Uint8Array(readFileSync(`tests/fixtures/containers/${name}`));
 const startsWith = (bytes, text) => new TextDecoder("latin1").decode(bytes.slice(0, text.length)) === text;
 const webm = media("vp8-opus.webm");
 const asMkv = sublime.convert(webm, "webm", "mkv");
@@ -332,7 +332,7 @@ const clip = sublime.convert(webm, "webm", "webm", { start: "0:01", end: 1.5, no
 check(clip.status === "converted" && clip.bytes.length < webm.length / 2 && count(clip.bytes, [...new TextEncoder().encode("A title")]) === 0, `a cut, muted, stripped webm: ${clip.status} ${clip.message} ${clip.bytes.length}`);
 check(sublime.convert(webm, "webm", "webm", { start: 2, end: 1 }).status === "failed", "end before start is refused");
 check(sublime.convert(webm, "webm", "webm", { track: "sound" }).status === "failed", "a bad track is refused");
-const oggFlac = sublime.convert(new Uint8Array(readFileSync("tests/fixtures/media/cover.flac")), "flac", "ogg");
+const oggFlac = sublime.convert(new Uint8Array(readFileSync("tests/fixtures/containers/cover.flac")), "flac", "ogg");
 check(oggFlac.status === "converted" && startsWith(oggFlac.bytes, "OggS"), `flac -> ogg: ${oggFlac.status} ${oggFlac.message}`);
 const transport = sublime.convert(new Uint8Array(readFileSync("tests/fixtures/ts/h264-aac.ts")), "ts", "mkv");
 check(transport.status === "converted", `ts -> mkv: ${transport.status} ${transport.message}`);

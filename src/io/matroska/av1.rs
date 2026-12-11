@@ -228,13 +228,13 @@ mod tests {
     use super::*;
     use crate::audio::Source;
     use crate::io::matroska::read_matroska;
-    use crate::media::{Codec, Collect};
+    use crate::media::stream::{Codec, Collect};
 
     #[test]
     fn the_record_is_the_one_ffmpeg_wrote() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/media/av1-opus.webm"
+            "/tests/fixtures/containers/av1-opus.webm"
         );
         let bytes = std::fs::read(path).unwrap();
         let mut cursor = std::io::Cursor::new(&bytes);

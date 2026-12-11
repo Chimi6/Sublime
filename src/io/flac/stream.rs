@@ -10,8 +10,8 @@ use super::crc::crc16_update;
 use super::decode::{FrameError, MAX_HEADER_BYTES, parse_header};
 use super::meta::{self, StreamInfo};
 use crate::audio::Source;
-use crate::media::buffer::Buffered;
-use crate::media::{
+use crate::media::stream::buffer::Buffered;
+use crate::media::stream::{
     Audio, Codec, Header, Kind, MediaError, MediaSink, Notes, Packet, Track, cannot_hold,
 };
 

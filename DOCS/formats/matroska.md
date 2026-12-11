@@ -4,7 +4,7 @@ EBML elements (RFC 8794) holding tracks of coded packets in clusters
 (RFC 9559). WebM is the same syntax with the DocType `webm` and a short
 list of codecs (VP8, VP9, AV1, Opus, Vorbis). `src/io/ebml` reads and
 builds elements; `src/io/matroska` knows what they mean: `reader.rs`
-demuxes into the media hub (`DOCS/formats/media.md`), `writer.rs` muxes
+demuxes into the media hub (`DOCS/formats/streaming.md`), `writer.rs` muxes
 out of it, `push.rs` is the muxer a host pushes encoder output into.
 
 ## Status
@@ -19,16 +19,16 @@ out of it, `push.rs` is the muxer a host pushes encoder output into.
 - Benchmarks against ffmpeg, mkvmerge and the Rust crates:
   `DOCS/benchmarks/mkv-remux.md`.
 
-Oracles (`tests/media_suite.rs`): every fixture in
-`tests/fixtures/media` (ffmpeg and mkvmerge output: VP8, VP9, AV1,
+Oracles (`tests/container_suite.rs`): every fixture in
+`tests/fixtures/containers` (ffmpeg and mkvmerge output: VP8, VP9, AV1,
 H.264 with B-frames, HEVC; Opus, Vorbis, FLAC, AAC, MP3, AC-3; SubRip;
 chapters, an attachment, tags; live output with no sizes; laced blocks;
 zlib-compressed frames) demuxes to the packets ffmpeg reads: count, the
 MD5 of the bytes, key frames, and each time to the millisecond. Every
 fixture then goes through every container that holds one of its codecs
 and reads back the same. Cut short at every length and with bytes
-flipped, none panics; `tests/fixtures/hostile/media-ebml-*` are the
-lies told on purpose (`scripts/gen-media-hostile.py`).
+flipped, none panics; `tests/fixtures/hostile/container-ebml-*` are the
+lies told on purpose (`scripts/gen-container-hostile.py`).
 
 ## Reading
 

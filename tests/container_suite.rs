@@ -1,7 +1,7 @@
 //! The containers against ffmpeg: every fixture under
-//! `tests/fixtures/media` (made by `scripts/gen-media-fixtures.sh` with
+//! `tests/fixtures/containers` (made by `scripts/gen-container-fixtures.sh` with
 //! ffmpeg, mkvmerge, opusenc and flac) is demuxed and held to what ffmpeg
-//! read from it (`expected.txt`, from `scripts/gen-media-expected.sh`):
+//! read from it (`expected.txt`, from `scripts/gen-container-expected.sh`):
 //! the streams, each one's packet count, the MD5 of its packets' bytes,
 //! its key frames and every packet's time. Then every fixture goes into
 //! every container that holds one of its codecs and is read back.
@@ -14,12 +14,12 @@ use sublime::audio::{Source, TagKey};
 use sublime::converters::media::{Container, read_media, remux};
 use sublime::event::amend_bytes;
 use sublime::io::flac::md5::Md5;
-use sublime::media::filter::{MediaOptions, TrackChoice};
-use sublime::media::{Codec, Collect, Kind, MediaError, Notes};
+use sublime::media::stream::filter::{MediaOptions, TrackChoice};
+use sublime::media::stream::{Codec, Collect, Kind, MediaError, Notes};
 
 fn fixture_dir() -> PathBuf {
     let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    path.push("tests/fixtures/media");
+    path.push("tests/fixtures/containers");
     path
 }
 

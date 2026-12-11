@@ -18,8 +18,8 @@ use crate::io::flac::stream::{FlacStreamWriter, read_flac_packets};
 use crate::io::matroska::{MatroskaWriter, read_matroska};
 use crate::io::mpegts::read_mpegts;
 use crate::io::ogg::{OggWriter, read_ogg};
-use crate::media::filter::{Filter, MediaOptions};
-use crate::media::{Codec, Kind, MediaError, MediaSink, Notes, Track};
+use crate::media::stream::filter::{Filter, MediaOptions};
+use crate::media::stream::{Codec, Kind, MediaError, MediaSink, Notes, Track};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Container {

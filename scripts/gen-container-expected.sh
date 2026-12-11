@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Writes tests/fixtures/media/expected.txt: what ffmpeg reads from each
-# container fixture, for tests/media_suite.rs to hold our demuxers to.
+# Writes tests/fixtures/containers/expected.txt: what ffmpeg reads from each
+# container fixture, for tests/container_suite.rs to hold our demuxers to.
 # One line a stream:
 #
 #   file|stream|codec|packets|md5 of the packets' bytes|key frames|times
 #
 # with the times in microseconds between commas. Streams that are a
 # cover picture or an attachment are left out. Run after
-# scripts/gen-media-fixtures.sh.
+# scripts/gen-container-fixtures.sh.
 set -euo pipefail
 
-dir="${1:-tests/fixtures/media}"
+dir="${1:-tests/fixtures/containers}"
 out="$dir/expected.txt"
 : > "$out"
 for file in "$dir"/*; do

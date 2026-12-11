@@ -11,7 +11,9 @@ use std::collections::VecDeque;
 use std::io;
 
 use super::MatroskaMuxer;
-use crate::media::{Audio, Codec, Header, Kind, Packet, Track, Video, cannot_hold, rescale};
+use crate::media::stream::{
+    Audio, Codec, Header, Kind, Packet, Track, Video, cannot_hold, rescale,
+};
 
 /// Chunk times are microseconds, as WebCodecs counts them.
 const TIMESCALE: u32 = 1_000_000;
@@ -317,7 +319,7 @@ mod tests {
     use super::*;
     use crate::audio::Source;
     use crate::io::matroska::read_matroska;
-    use crate::media::Collect;
+    use crate::media::stream::Collect;
 
     fn configs() -> Vec<TrackConfig> {
         vec![

@@ -13,7 +13,7 @@ use super::pes::tests::pes;
 use super::psi::tests::section;
 use super::read_mpegts;
 use crate::audio::Source;
-use crate::media::{Codec, Collect, Header, Kind, MediaError, MediaSink, Notes, Packet};
+use crate::media::stream::{Codec, Collect, Header, Kind, MediaError, MediaSink, Notes, Packet};
 
 const MAP_PID: u16 = 0x1000;
 const VIDEO_PID: u16 = 0x100;

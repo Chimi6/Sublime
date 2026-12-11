@@ -2,7 +2,7 @@
 
 Reading only. `read_mpegts(source, sink)` demultiplexes one program of a
 transport stream (ISO/IEC 13818-1: `.ts`, `.m2ts`, `.mts`) into the media
-hub (`DOCS/formats/media.md`): a `Header` of tracks, then packets in the
+hub (`DOCS/formats/streaming.md`): a `Header` of tracks, then packets in the
 file's order. Nothing is decoded. The source is read once, front to back,
 so a pipe works as a file does; memory is a 64 KiB window on the source,
 the PES packet in progress of each stream, and (until the header is sent)

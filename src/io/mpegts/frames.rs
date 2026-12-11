@@ -6,7 +6,7 @@
 
 use super::bits::BitReader;
 use super::{Config, Frame, Output, TIMESCALE};
-use crate::media::{Audio, Codec, Notes, rescale};
+use crate::media::stream::{Audio, Codec, Notes, rescale};
 
 /// Which family of headers a stream's frames have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

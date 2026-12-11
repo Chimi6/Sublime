@@ -5,7 +5,7 @@
 //! found again after damage.
 
 use crate::audio::Source;
-use crate::media::{MediaError, Notes};
+use crate::media::stream::{MediaError, Notes};
 
 /// The bytes of a transport packet.
 pub(super) const PACKET_BYTES: usize = 188;

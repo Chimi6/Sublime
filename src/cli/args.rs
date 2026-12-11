@@ -138,7 +138,7 @@ pub struct ConvertArgs {
     pub resize: Box<crate::image::size::ResizeOptions>,
     /// What a conversion between media containers keeps; boxed as
     /// `resize` is.
-    pub media: Box<crate::media::filter::MediaOptions>,
+    pub media: Box<crate::media::stream::filter::MediaOptions>,
     pub via: Option<String>,
     /// The inputs are images merged into `output`, a page each (the last
     /// of three or more positionals names a PDF).
@@ -349,7 +349,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
     let mut page: Option<u32> = None;
     let mut font: Option<String> = None;
     let mut resize = crate::image::size::ResizeOptions::default();
-    let mut media = crate::media::filter::MediaOptions::default();
+    let mut media = crate::media::stream::filter::MediaOptions::default();
     let mut out_dir: Option<String> = None;
     let mut jobs: Option<usize> = None;
     let mut recursive = false;
@@ -424,7 +424,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
             }
             "--track" => {
                 let value = take_value(&mut iterator, "--track")?;
-                let choice = crate::media::filter::TrackChoice::parse(&value);
+                let choice = crate::media::stream::filter::TrackChoice::parse(&value);
                 if choice.is_none() {
                     return Err(ArgsError::InvalidValue {
                         flag: "--track".to_string(),
@@ -438,7 +438,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
             "--start" | "--end" => {
                 let flag = arg;
                 let value = take_value(&mut iterator, &flag)?;
-                let Some(time) = crate::media::filter::parse_time(&value) else {
+                let Some(time) = crate::media::stream::filter::parse_time(&value) else {
                     return Err(ArgsError::InvalidValue { flag, value });
                 };
                 if flag == "--start" {

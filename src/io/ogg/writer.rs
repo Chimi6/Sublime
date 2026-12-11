@@ -12,7 +12,7 @@ use super::reader::PICTURE_FIELD;
 use crate::io::flac::meta::{
     BLOCK_PICTURE, BLOCK_VORBIS_COMMENT, StreamInfo, write_comments, write_picture,
 };
-use crate::media::{
+use crate::media::stream::{
     Codec, Header, Kind, MediaSink, Metadata, Notes, Packet, Tag, TagKey, Track, cannot_hold,
     rescale, xiph,
 };

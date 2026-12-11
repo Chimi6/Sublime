@@ -27,7 +27,7 @@ mod video;
 
 pub use reader::read_mpegts;
 
-use crate::media::{Audio, Codec, Video};
+use crate::media::stream::{Audio, Codec, Video};
 
 /// Ticks a second of every time in a transport stream.
 pub const TIMESCALE: u32 = 90_000;

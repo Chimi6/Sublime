@@ -3,7 +3,7 @@
 //! removed, and the Exp-Golomb codes of the parameter sets. Every read
 //! past the end is `None`: a parameter set is untrusted.
 
-use crate::media::Colour;
+use crate::media::stream::Colour;
 
 /// Where the next `00 00 01` starts at or after `from`.
 pub(super) fn find_start_code(data: &[u8], from: usize) -> Option<usize> {

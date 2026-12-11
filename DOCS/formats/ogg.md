@@ -4,7 +4,7 @@ Logical streams of packets laced into checksummed pages (RFC 3533).
 `src/io/ogg`: `page.rs` (the header, the checksum, a page builder),
 `codecs.rs` (which codec a stream announces; how many samples a packet
 decodes to), `reader.rs` and `writer.rs` to and from the media hub
-(`DOCS/formats/media.md`). `.opus` is its own format id for an Ogg file
+(`DOCS/formats/streaming.md`). `.opus` is its own format id for an Ogg file
 of one Opus stream; `.ogg`, `.oga` and `.ogv` are `ogg`.
 
 ## Status
@@ -24,7 +24,7 @@ of one Opus stream; `.ogg`, `.oga` and `.ogv` are `ogg`.
   the file holds Vorbis.
 - Benchmarks: `DOCS/benchmarks/ogg-remux.md`.
 
-Oracles (`tests/media_suite.rs`): fixtures from ffmpeg, opusenc and
+Oracles (`tests/container_suite.rs`): fixtures from ffmpeg, opusenc and
 `flac --ogg` demux to the packets ffmpeg reads (count, MD5, times);
 round trips through every container keep bytes and times; a cut Opus
 file is the exact number of samples asked for; `opusinfo`, `ogginfo`
@@ -86,7 +86,7 @@ Serial numbers are fixed, so the same input writes the same bytes.
 `--start` keeps the packets from 80 ms before the cut and sets the
 pre-skip in `OpusHead` to what lies before it; `--end` sets the last
 page's position inside its last packet. The result plays the exact
-samples asked for (`tests/media_suite.rs`, `opus_is_cut_to_the_sample`),
+samples asked for (`tests/container_suite.rs`, `opus_is_cut_to_the_sample`),
 and the same cut survives Matroska (CodecDelay, DiscardPadding) and
 back. Vorbis starts at a packet (about 20 ms) and ends at the sample.
 

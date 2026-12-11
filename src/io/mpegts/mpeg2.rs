@@ -5,7 +5,7 @@
 
 use super::bits::find_start_code;
 use super::{Config, Frame, Output};
-use crate::media::{Codec, Notes, Video};
+use crate::media::stream::{Codec, Notes, Video};
 
 const CODE_PICTURE: u8 = 0x00;
 const CODE_SEQUENCE: u8 = 0xB3;

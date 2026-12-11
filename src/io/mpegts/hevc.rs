@@ -5,7 +5,7 @@
 use super::Config;
 use super::bits::{self, BitReader, Usability};
 use super::video::Sets;
-use crate::media::{Codec, Video};
+use crate::media::stream::{Codec, Video};
 
 pub(super) const NAL_VIDEO_SET: u8 = 32;
 pub(super) const NAL_SEQUENCE_SET: u8 = 33;
@@ -362,7 +362,7 @@ pub(super) fn configuration(sets: &Sets) -> Result<Config, String> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::media::Colour;
+    use crate::media::stream::Colour;
 
     /// x265's parameter sets for 320x240, Main profile, level 2
     /// (`tests/fixtures/ts/hevc-ac3.ts`).

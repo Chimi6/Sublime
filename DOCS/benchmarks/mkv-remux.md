@@ -194,7 +194,7 @@ Load average 8.5 before the checks and 10.9 after.
   on 600 s in this film (one every 2 s); ffmpeg's begins at the same
   key frame and runs 2.16 s longer at the end. On a film whose key
   frames do not fall on the cut, ours begins up to one group of
-  pictures early (`DOCS/formats/media.md`).
+  pictures early (`DOCS/formats/streaming.md`).
 - A file written into a pipe passes the same checks. What it lacks is
   what cannot be written afterwards: the Segment's size, the SeekHead's
   entry for the Cues, and the Duration where the source states none

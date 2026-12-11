@@ -5,7 +5,7 @@
 
 use super::bits::AnnexB;
 use super::{Frame, Output, avc, hevc};
-use crate::media::Notes;
+use crate::media::stream::Notes;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Standard {
@@ -185,7 +185,7 @@ impl Parser {
 mod tests {
     use super::super::avc::tests::{PPS, SPS_1920X1080};
     use super::*;
-    use crate::media::Codec;
+    use crate::media::stream::Codec;
 
     fn annex_b(units: &[&[u8]]) -> Vec<u8> {
         let mut bytes = Vec::new();

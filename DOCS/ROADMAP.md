@@ -258,7 +258,7 @@ yet (After v1, above). Containers are native from the start.
 
 | Format | Extensions | Status | Tier | Effort | Directions and notes |
 |---|---|---|---|---|---|
-| Remuxing | mp4, mov, mkv, webm, avi | [~] | B | L | Move streams between containers without decoding. Shipped: MKV, WebM, Ogg, Opus and FLAC files among themselves, MPEG-TS into MKV, with track selection, metadata stripping and cuts at key frames (`DOCS/formats/media.md`). MKV -> MP4 waits for ISO BMFF; AVI for RIFF. |
+| Remuxing | mp4, mov, mkv, webm, avi | [~] | B | L | Move streams between containers without decoding. Shipped: MKV, WebM, Ogg, Opus and FLAC files among themselves, MPEG-TS into MKV, with track selection, metadata stripping and cuts at key frames (`DOCS/formats/streaming.md`). MKV -> MP4 waits for ISO BMFF; AVI for RIFF. |
 | Transcoding | any | [ ] | B | S (plumbing) | External tier around ffmpeg with fidelity declared lossy; the framework already anticipates it. |
 | Animated GIF <-> video | gif | [ ] | C | — | Through External once transcoding exists; GIF <-> APNG/WebP animation natively. |
 | Subtitles | see Document | — | A | — | Listed under Document. |

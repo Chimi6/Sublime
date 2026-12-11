@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use sublime::audio::Source;
 use sublime::io::flac::md5::Md5;
 use sublime::io::mpegts::read_mpegts;
-use sublime::media::{Codec, Collect, Collected, Kind, MediaError, Notes, Track};
+use sublime::media::stream::{Codec, Collect, Collected, Kind, MediaError, Notes, Track};
 
 const FIXTURES: [&str; 7] = [
     "h264-aac.ts",

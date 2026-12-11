@@ -11,8 +11,8 @@ use crate::audio::metadata::MAX_BYTES as MAX_ATTACHMENT_BYTES;
 use crate::io::ebml::{self, Elements, UNKNOWN};
 use crate::io::ogg::codecs::{self, VorbisModes};
 use crate::limits::{Depth, EBML_HELD};
-use crate::media::buffer::Buffered;
-use crate::media::{
+use crate::media::stream::buffer::Buffered;
+use crate::media::stream::{
     Attachment, Audio, Chapter, Codec, Colour, Header, Kind, MAX_ENTRIES, MAX_PACKET_BYTES,
     MAX_PRIVATE_BYTES, MAX_TRACKS, MediaError, MediaSink, Notes, Packet, Tag, TagKey, Track, Video,
     rescale, xiph,

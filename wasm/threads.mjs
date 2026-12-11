@@ -42,7 +42,7 @@ check(again.status.startsWith("converted") && utf8(again.bytes.slice(4, 12)) ===
 
 // Media containers and the push muxer, through the worker: chunks are
 // added without waiting for one another and are written in order.
-const webm = read("tests/fixtures/media/vp8-opus.webm");
+const webm = read("tests/fixtures/containers/vp8-opus.webm");
 const audioOnly = await sublime.convert(webm, "webm", "opus", { track: "audio" });
 check(audioOnly.status === "converted" && utf8(audioOnly.bytes.slice(0, 4)) === "OggS", `webm -> opus: ${audioOnly.status} ${audioOnly.message}`);
 const muted = await sublime.convert(webm, "webm", "mkv", { noAudio: true, stripMetadata: true, end: "0:01" });

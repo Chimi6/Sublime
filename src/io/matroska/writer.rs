@@ -9,7 +9,7 @@ use std::io::{self, Write};
 
 use super::ids;
 use crate::io::ebml;
-use crate::media::{
+use crate::media::stream::{
     Codec, Header, Kind, MediaSink, Notes, Packet, TagKey, Track, cannot_hold, rescale,
 };
 
