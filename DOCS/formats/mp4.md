@@ -1,0 +1,186 @@
+# MP4, MOV, M4A, 3GP
+
+The ISO base media file format (ISO/IEC 14496-12) and QuickTime, the
+format it was drawn from: a file is a tree of boxes, each a 32-bit size
+and a four-character type. `moov` is the index (a `trak` per track, with
+a sample table that says where every sample lies in the file and when it
+plays); `mdat` is the samples; a fragmented file has a short `moov` and
+then `moof`/`mdat` pairs, each `moof` indexing the samples after it.
+Sublime reads all of these and writes MP4, MOV and M4A
+(`src/io/isobmff`), and never decodes a sample: every conversion here is
+a stream copy. The model it converts through is `DOCS/formats/media.md`.
+
+## Status
+
+- `mp4`, `mov`, `m4a`, `3gp` read; `mp4`, `mov`, `m4a` written; every
+  pair between them, and each into itself. Shipped.
+- The stream-copy options on all of them (below). Shipped.
+- A push muxer in the library (`io::isobmff::mux::Mp4Writer`) and in the
+  WebAssembly module (`createMuxer`), and a planned copy for files that
+  stay outside the module (`remux`): `wasm/README.md`. Shipped.
+- Benchmarks against `ffmpeg -c copy`, MP4Box and the `mp4` and
+  `mp4parse` crates: `DOCS/benchmarks/mp4-remux.md`.
+
+Oracles: 23 fixtures written by ffmpeg (`scripts/gen-media-fixtures.sh`,
+`tests/fixtures/mp4`: H.264, HEVC, AV1, VP9 video; AAC, Opus, MP3, AC-3,
+FLAC, ALAC and uncompressed audio; index first and last, fragmented both
+ways, QuickTime, 3GP, rotation, two audio tracks, subtitles, a track that
+starts late, tags, cover art and location in each of the three places
+files keep it). `tests/media_suite.rs` holds our demuxer to the packets
+ffmpeg reads from each (a count and an MD5 a stream), copies every
+fixture into every container in every layout and reads it back (bytes,
+times, edit lists, codec configuration), runs each option, drives the
+push muxer in all its layouts, and damages every fixture. By hand,
+`scripts/media-check` copies every fixture into every container and
+layout (207 files) and has ffmpeg decode each, compare its packets with
+the source's (`-c copy -f streamhash`) and its decoded pictures and
+sound; `scripts/media-check-wasm` does the same for what the module's
+muxer writes. Hostile inputs: `scripts/gen-media-hostile.py`.
+
+## On the command line
+
+    sublime convert clip.mov clip.mp4                  # change the container
+    sublime convert clip.mp4 sound.m4a                 # the audio alone
+    sublime convert clip.mp4 silent.mp4 --no-audio     # mute
+    sublime convert clip.mov clean.mp4 --strip-metadata
+    sublime convert phone.mp4 upright.mp4 --rotate 90
+    sublime convert long.mp4 part.mp4 --start 1:30 --end 2:45
+    sublime convert clip.mp4 stream.mp4 --layout fragmented
+    sublime convert film.mp4 french.m4a --audio-track 2
+
+| Flag | Does |
+|---|---|
+| `--no-audio` | leaves the audio tracks out |
+| `--no-video` | leaves the video tracks out (what writing `.m4a` does by itself) |
+| `--audio-track <n>` | keeps only the nth audio track, from 1 |
+| `--strip-metadata` | leaves out tags, cover art, creation dates, track and handler names, timed-metadata tracks |
+| `--rotate <90\|180\|270>` | turns the picture clockwise, on top of any turn it has; the track header's matrix changes and no frame is touched |
+| `--start <time>`, `--end <time>` | keeps a stretch: seconds (`12.5`) or `[h:]m:s` (`1:30`) |
+| `--layout <where>` | `faststart` (default: the index first), `end` (the index last), `fragmented` |
+
+A file converts into its own format (`clip.mp4` to `cut.mp4`), with any
+of the options or with none: with none the index is moved to the front.
+A track left out, tags removed and a cut are reported as losses (exit
+code 2), as a resize is for an image; a turn is not.
+
+### A cut
+
+Nothing is re-encoded, so the picture can start only at a key frame: the
+cut starts at the key frame at or before `--start` (a warning says
+where), and every other track is cut to match. What is kept is the
+samples from there to the last one shown before `--end`; an edit list on
+each track then says exactly what plays: audio starts at the picture's
+start, not at its own frame boundary, and reordered frames past the end
+are hidden. A lossy audio track also keeps the frame before the cut,
+which the edit list skips: such frames overlap, and the first one heard
+needs its neighbour to decode whole. Uncompressed audio is cut to the
+frame. A player that ignores edit lists shows up to a frame more at each
+end.
+
+### The index first
+
+A stream copy knows every sample's size before it writes anything, so
+the index goes first at no cost: the new `moov` is built, then the
+samples are copied behind it. There is no second pass and nothing is
+written back, so it works into a pipe. (`ffmpeg -movflags +faststart`
+writes the file and then rewrites it.)
+
+## What is read
+
+- `ftyp` (the brand decides QuickTime or ISO; a file with none is
+  QuickTime), `moov`/`trak`/`mdia`/`minf`/`stbl` wherever `moov` lies,
+  found by walking the top-level box headers: a file is never read
+  through, and only the index is ever read (`media::Source`).
+- Sample entries: `avc1`/`avc3`, `hvc1`/`hev1` (and Dolby Vision's
+  `dvh1`/`dvhe` as HEVC), `av01`, `vp09`, `vp08`; `mp4a` (AAC, and MP3
+  by its object type), `.mp3`, `Opus`, `fLaC`, `alac`, `ac-3`, `ec-3`;
+  QuickTime's uncompressed audio (`sowt`, `twos`, `in24`, `in32`,
+  `fl32`, `fl64`, `lpcm`, `raw `) and ISO's (`ipcm`, `fpcm`); `tx3g`,
+  `text`, `wvtt`. QuickTime's version 1 and 2 sound descriptions and
+  its `wave` atom. Anything else is a track of an unknown codec, copied
+  within the family.
+- `stts`, `ctts` (both versions), `stss`, `stsc`, `stsz`, `stz2`,
+  `stco`, `co64`; `elst` (both versions); `tkhd`'s matrix (rotation),
+  flags, layer, volume and size; `mdhd`'s language; `hdlr`.
+- Fragments: `mvex`/`trex`, `moof`/`traf`/`tfhd` (every base-offset
+  rule), `tfdt`, `trun` (every flag). `sidx` and `mfra` are not needed
+  and not read.
+- Tags: iTunes' list (`udta/meta/ilst`, with `covr`, `trkn`, `disk`,
+  free-form `----` items), QuickTime's text atoms in `udta` (`©nam`,
+  `©xyz`, ...), QuickTime's keyed metadata (`moov/meta` with `keys`),
+  and 3GPP's `loci`. Location, make, model and software are tags like
+  any other (`LOCATION`, `MAKE`, `MODEL`, `SOFTWARE`).
+
+An uncompressed audio track has millions of samples of a few bytes; it
+is read chunk by chunk (pieces of at most 1 MiB), never sample by sample.
+
+## What is written
+
+- Sample tables in their run-length forms; `co64` and 64-bit `mdat`
+  sizes when the file passes 4 GiB, version 1 headers when a duration
+  passes 32 bits.
+- Samples in the order the source holds them, each track's in its own
+  order: a copy reads the source front to back, and neighbouring samples
+  kept together are copied as one range.
+- Video sample entries as the source had them (colour, pixel aspect and
+  the rest ride along); audio entries likewise between files of one
+  family, and rebuilt between QuickTime and ISO, whose sound
+  descriptions differ (AAC and ALAC get QuickTime's `wave` form in a
+  MOV; uncompressed audio becomes `ipcm`/`fpcm` in an MP4).
+- Tags as they were between files of one family (`udta` and `meta`
+  copied whole); translated between QuickTime and ISO.
+- Fragmented: `moov` with `mvex`, then `moof` (`tfhd` with
+  default-base-is-moof, `tfdt`, one `trun` with every field) and `mdat`
+  every two seconds, cut at video key frames. A track that starts late
+  keeps its edit list; samples carry their real decode times.
+
+## The push muxer
+
+`Mp4Writer::new(tracks, options)` and then `write(track, time, data,
+out)` a packet at a time (or `account(track, time, length, out)` when
+the caller writes the bytes itself), `finish(out)` at the end. It holds
+the index only: 4 bytes a sample plus 12 a chunk (a chunk is a run of
+one track's packets, so with two tracks taking turns nearly every
+packet starts one): a few megabytes an hour, whatever the bit rate. Three layouts (`Layout`):
+
+- `End`: media first, index last. One pass; `finish` returns one patch,
+  the media's length over the `mdat` header.
+- `Reserve(bytes)`: room is left before the media, and `finish` returns
+  the index as a patch into it. An index that outgrows the room goes at
+  the end, with a warning.
+- `Fragmented(milliseconds)`: nothing is ever written back.
+
+A packet's duration is the gap to the next packet of its track; its own
+stated duration matters for the last. Packets must come in decode order
+(`dts` not going back); the muxer writes them as they come, so the caller
+interleaves. Timestamps may start anywhere: the earliest track starts at
+zero, a track that starts later gets a leading gap in its edit list, and
+video whose first frame is shown after it is decoded gets the edit that
+puts it at zero.
+
+## Limits and what is not done
+
+- 16,777,216 samples a file (155 hours of video at 30 frames a second),
+  256 tracks, an index of at most 512 MiB, 1,048,576 top-level boxes.
+  A sample past the end of the file (a download cut short) ends its
+  track there, with a warning.
+- Encrypted tracks (`encv`, `enca`) are refused. A reference movie
+  (media in another file) is refused. A track whose samples use more
+  than one sample description is refused.
+- Between QuickTime and ISO: subtitle, timecode and timed-metadata
+  tracks are left out (a loss); a codec with no description in the
+  other family is refused (ProRes into MP4); QuickTime holds no cover
+  art and no free-form tags.
+- Boxes the reader does not model are left behind: top-level `uuid` and
+  `meta` (XMP; said as a loss), `iods`, track `tapt`, `sidx`, `mfra`.
+  Sample groups (`sgpd`, `sbgp`) and `sdtp` are copied when every sample
+  of the track is kept and dropped by a cut.
+- A cut keeps the first part of an edit list that has several.
+- A source that is not interleaved stays that way: samples are not
+  reordered across tracks.
+- The fragmented writer writes no `sidx` or `mfra`, and one `trun` a
+  track a fragment.
+- No codec is decoded: nothing here changes a codec, a frame rate or a
+  size. FLAC and ALAC in MP4 are copied; neither is unpacked into a
+  `.flac` file or decoded to WAV yet.
+- Matroska, WebM, Ogg and MPEG-TS are other modules' (`media.md`).

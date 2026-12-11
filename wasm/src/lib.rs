@@ -56,10 +56,18 @@
 //!   here covers, by script, so a host fetches a font only when needed.
 //! - `formats()` and `paths()` write JSON into the message buffer and
 //!   return its length.
+//! - Media files too large to bring in are copied by plan (`file_begin`,
+//!   `file_feed`, `file_plan`) and written by the push muxer (`mux_open`,
+//!   `mux_track`, `mux_chunk`, `mux_finish`: MP4, MOV and M4A, and WebM
+//!   and Matroska); `media.rs` says how, and each export below what it
+//!   takes and leaves.
 //!
 //! This is the one place in Sublime with `unsafe`: the lines that turn the
 //! host's pointers and lengths into slices, and the one that reclaims a
 //! buffer the host was given. Everything past them is safe library code.
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+mod media;
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -72,6 +80,7 @@ use sublime::image::ColorType;
 use sublime::image::size;
 use sublime::io::font::Font;
 use sublime::io::pdf::compose::Uncovered;
+use sublime::media::options as copy_options;
 use sublime::planner::{self, PlanError, PlanOptions};
 use sublime::registry;
 
@@ -85,6 +94,13 @@ thread_local! {
     /// The fonts the host added, in the order they are searched. Each
     /// holds the bytes the host wrote, once, for as long as it is listed.
     static FONTS: RefCell<Vec<AddedFont>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+thread_local! {
+    /// What a media call leaves beside its output: the ranges a plan
+    /// needs, a plan's pieces, a finished muxer's patches. Lines of text.
+    static AUX: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// A font the host added: the parsed face and which face of its file.
@@ -346,6 +362,54 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 };
                 given.push(parsed.ok_or_else(|| invalid(expected))?);
             }
+            "no-audio" | "no-video" | "strip-metadata" => {
+                let on = match value {
+                    "true" | "1" | "" => true,
+                    "false" | "0" => false,
+                    _ => return Err(invalid("true or false")),
+                };
+                let (flag, setting) = match key {
+                    "no-audio" => (&mut options.copy.no_audio, Setting::NoAudio),
+                    "no-video" => (&mut options.copy.no_video, Setting::NoVideo),
+                    _ => (&mut options.copy.strip_metadata, Setting::StripMetadata),
+                };
+                *flag = on;
+                if on {
+                    given.push(setting);
+                }
+            }
+            "audio-track" => {
+                let track = value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|track| *track > 0)
+                    .ok_or_else(|| invalid("a track number from 1"))?;
+                options.copy.audio_track = Some(track);
+                given.push(Setting::AudioTrack);
+            }
+            "rotate" => {
+                let turn =
+                    copy_options::parse_rotate(value).ok_or_else(|| invalid("90, 180 or 270"))?;
+                options.copy.rotate = Some(turn);
+                given.push(Setting::Rotate);
+            }
+            "start" | "end" => {
+                let time = copy_options::parse_time(value)
+                    .ok_or_else(|| invalid("seconds (12.5) or [hours:]minutes:seconds (1:30)"))?;
+                if key == "start" {
+                    options.copy.start = Some(time);
+                    given.push(Setting::Start);
+                } else {
+                    options.copy.end = Some(time);
+                    given.push(Setting::End);
+                }
+            }
+            "layout" => {
+                let layout = copy_options::Layout::parse(value)
+                    .ok_or_else(|| invalid("faststart, end, or fragmented"))?;
+                options.copy.layout = Some(layout);
+                given.push(Setting::Layout);
+            }
             "font" => {
                 return Err(
                     "font is not an option here: the module reads no files; add fonts with addFont (add_font)"
@@ -359,6 +423,9 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
         // The command line's words, without the dashes.
         return Err(conflict.replace("--", ""));
     }
+    if let Some(conflict) = options.copy.conflict() {
+        return Err(conflict.replace("--", ""));
+    }
     Ok((options, given))
 }
 
@@ -370,6 +437,8 @@ fn reset() {
     WARNINGS.with(|warnings| warnings.borrow_mut().clear());
     REPORT.with(|report| report.borrow_mut().clear());
     OUTPUT.with(|output| *output.borrow_mut() = Vec::new());
+    #[cfg(any(feature = "media", not(feature = "trimmed")))]
+    AUX.with(|aux| aux.borrow_mut().clear());
     PARTS.with(|parts| parts.set(0));
 }
 
@@ -477,7 +546,9 @@ fn encode_samples(
     let samples = match kind {
         0 => {
             let pairs = bytes.chunks_exact(2);
-            ints = pairs.map(|pair| i16::from_le_bytes([pair[0], pair[1]])).collect();
+            ints = pairs
+                .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
             Samples::Int16(&ints)
         }
         1 | 2 => {
@@ -492,7 +563,9 @@ fn encode_samples(
             }
         }
         _ => {
-            set_message("the sample kind must be 0 (16-bit, interleaved), 1 (float, interleaved), or 2 (float, a channel after another)");
+            set_message(
+                "the sample kind must be 0 (16-bit, interleaved), 1 (float, interleaved), or 2 (float, a channel after another)",
+            );
             return FAILED;
         }
     };
@@ -514,7 +587,14 @@ fn encode_samples(
     let mut sink = Report::default();
     let mut context = Context::new(&mut sink, &options);
     let mut result = Vec::new();
-    let outcome = audio::encode_samples(to, sample_rate, channels, &samples, &mut result, &mut context);
+    let outcome = audio::encode_samples(
+        to,
+        sample_rate,
+        channels,
+        &samples,
+        &mut result,
+        &mut context,
+    );
     let amendments = std::mem::take(&mut context.amendments);
     sublime::event::amend_bytes(&mut result, &amendments);
     unused.append(&mut sink.warnings);
@@ -681,7 +761,12 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
             return FAILED;
         }
     };
-    let plan = match registry::plan(from, to, &plan_options, options.resize.is_set()) {
+    let plan = match registry::plan(
+        from,
+        to,
+        &plan_options,
+        options.resize.is_set() || options.copy.is_set(),
+    ) {
         Ok(plan) => plan,
         Err(error @ PlanError::NoPath { .. }) => {
             set_message(&error.to_string());
@@ -938,6 +1023,413 @@ pub extern "C" fn message_len() -> usize {
     MESSAGE.with(|message| message.borrow().len())
 }
 
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+#[unsafe(no_mangle)]
+pub extern "C" fn aux_ptr() -> *const u8 {
+    AUX.with(|aux| aux.borrow().as_ptr())
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+#[unsafe(no_mangle)]
+pub extern "C" fn aux_len() -> usize {
+    AUX.with(|aux| aux.borrow().len())
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// The status of a plan that needs more of the file first: the ranges
+/// are in the aux buffer, a line each of `offset length`.
+const NEED: u32 = 5;
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Starts planning the copy of a file of `length` bytes that stays with
+/// the host. The host then calls `file_plan`, feeds what it asks for
+/// with `file_feed`, and calls it again until it answers.
+#[unsafe(no_mangle)]
+pub extern "C" fn file_begin(length: f64) {
+    media::file_begin(if length >= 0.0 { length as u64 } else { 0 });
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Gives the module the file's bytes at `offset`. 0, or 1 and why not.
+///
+/// # Safety
+///
+/// `ptr` must have come from `alloc(len)` with `len` bytes written, and
+/// the host must not use or release it afterwards: the module owns it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn file_feed(offset: f64, ptr: *mut u8, len: usize) -> u32 {
+    if ptr.is_null() {
+        set_message("no bytes were fed");
+        return FAILED;
+    }
+    // SAFETY: the caller upholds the contract above; `alloc` made this
+    // buffer with exactly this length and capacity.
+    let bytes = unsafe { Vec::from_raw_parts(ptr, len, len.max(1)) };
+    match media::file_feed(
+        if offset >= 0.0 {
+            offset as u64
+        } else {
+            u64::MAX
+        },
+        bytes,
+    ) {
+        Ok(()) => 0,
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Forgets the file begun.
+#[unsafe(no_mangle)]
+pub extern "C" fn file_end() {
+    media::file_end();
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Plans the copy of the file begun from one container format to
+/// another (or into its own), with `convert_with`'s options. Statuses
+/// are `convert`'s, and one more: 5, the plan needs the ranges listed in
+/// the aux buffer (`offset length` a line) fed first. Once converted, the
+/// aux buffer lists the new file's pieces in order, a line each:
+/// `copy offset length` for a range of the source the host copies
+/// itself, `bytes length` for the next `length` bytes of the output
+/// buffer. Losses, warnings and the message are `convert_with`'s.
+///
+/// # Safety
+///
+/// As `convert_with`, for the three pointer and length pairs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn file_plan(
+    from_ptr: *const u8,
+    from_len: usize,
+    to_ptr: *const u8,
+    to_len: usize,
+    options_ptr: *const u8,
+    options_len: usize,
+) -> u32 {
+    // SAFETY: the caller upholds the contract above.
+    let (from, to, options) = unsafe {
+        (
+            std::slice::from_raw_parts(from_ptr, from_len),
+            std::slice::from_raw_parts(to_ptr, to_len),
+            std::slice::from_raw_parts(options_ptr, options_len),
+        )
+    };
+    plan_copy(from, to, options)
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+fn plan_copy(from: &[u8], to: &[u8], options_text: &[u8]) -> u32 {
+    reset();
+    let known = registry::all_formats();
+    let found = |id: &[u8]| {
+        std::str::from_utf8(id)
+            .map_err(|_| "format ids must be UTF-8".to_string())
+            .and_then(|id| find_by_id(id, &known).map_err(|error| error.to_string()))
+    };
+    let (from, to) = match (found(from), found(to)) {
+        (Ok(from), Ok(to)) => (from, to),
+        (Err(message), _) | (_, Err(message)) => {
+            set_message(&message);
+            return UNKNOWN_FORMAT;
+        }
+    };
+    let (options, given) = match parse_options(options_text) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            set_message(&message);
+            return FAILED;
+        }
+    };
+    let plan = match registry::plan(from, to, &PlanOptions::default(), false) {
+        Ok(plan) => plan,
+        Err(error) => {
+            set_message(&error.to_string());
+            return NO_PATH;
+        }
+    };
+    let brand = sublime::converters::container::brand_of(to)
+        .filter(|_| sublime::converters::container::is_container(from) && plan.hops.len() == 1);
+    let Some(brand) = brand else {
+        set_message(
+            "only a copy between the containers with an index (mp4, mov, m4a, 3gp) is planned; Matroska, WebM, Ogg and MPEG-TS files are read front to back: convert them whole",
+        );
+        return NO_PATH;
+    };
+    let honoured = plan.options();
+    let mut warnings: Vec<String> = given
+        .iter()
+        .filter(|setting| !honoured.iter().any(|other| other.same(setting)))
+        .map(|setting| {
+            format!(
+                "{} has no effect on {} -> {}",
+                setting.flag().trim_start_matches('-'),
+                from.id,
+                to.id
+            )
+        })
+        .collect();
+    let planned = match media::file_plan(brand, &options.copy) {
+        Ok(planned) => planned,
+        Err(error) => {
+            set_message(&error.to_string());
+            return FAILED;
+        }
+    };
+    let (pieces, notes) = match planned {
+        media::Planned::Need(ranges) => {
+            let lines: Vec<String> = ranges
+                .iter()
+                .map(|(offset, length)| format!("{offset} {length}"))
+                .collect();
+            AUX.with(|aux| *aux.borrow_mut() = lines.join("\n").into_bytes());
+            return NEED;
+        }
+        media::Planned::Done(pieces, notes) => (pieces, notes),
+    };
+    let mut lines = Vec::with_capacity(pieces.pieces.len());
+    let mut output = Vec::new();
+    for piece in pieces.pieces {
+        match piece {
+            sublime::io::isobmff::remux::Piece::Bytes(bytes) => {
+                lines.push(format!("bytes {}", bytes.len()));
+                output.extend_from_slice(&bytes);
+            }
+            sublime::io::isobmff::remux::Piece::Copy { offset, length } => {
+                lines.push(format!("copy {offset} {length}"));
+            }
+        }
+    }
+    AUX.with(|aux| *aux.borrow_mut() = lines.join("\n").into_bytes());
+    OUTPUT.with(|buffer| *buffer.borrow_mut() = output);
+    PARTS.with(|cell| cell.set(1));
+    warnings.extend(notes.warnings.iter().map(|warning| one_line(warning)));
+    WARNINGS.with(|buffer| *buffer.borrow_mut() = warnings.join("\n").into_bytes());
+    let report = Report {
+        losses: notes.losses.iter().map(|loss| one_line(loss)).collect(),
+        warnings: Vec::new(),
+        uncovered: None,
+    };
+    REPORT.with(|buffer| *buffer.borrow_mut() = report.json().into_bytes());
+    let always = plan.worst_fidelity() == sublime::converter::FidelityKind::Lossy;
+    finish_message(plan.loss_descriptions().join("; "), &report.losses, always)
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Describes the file begun (`file_begin`, `file_feed`): 0 and JSON in
+/// the message buffer (`media.rs`'s `describe`: brand, duration, tracks
+/// with codec, size, rotation, sample rate, sample and key frame counts,
+/// and tags), 5 and the ranges to feed first in the aux buffer, as
+/// `file_plan` asks for them, or 1 and why not.
+#[unsafe(no_mangle)]
+pub extern "C" fn file_info() -> u32 {
+    reset();
+    match media::file_info() {
+        Ok(Ok(json)) => {
+            set_message(&json);
+            0
+        }
+        Ok(Err(ranges)) => {
+            let lines: Vec<String> = ranges
+                .iter()
+                .map(|(offset, length)| format!("{offset} {length}"))
+                .collect();
+            AUX.with(|aux| *aux.borrow_mut() = lines.join("\n").into_bytes());
+            NEED
+        }
+        Err(error) => {
+            set_message(&error.to_string());
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// The text the host wrote at `ptr`.
+///
+/// # Safety
+///
+/// `ptr` and `len` must describe a region the host wrote into memory
+/// from `alloc` and keeps alive for the whole call.
+unsafe fn host_text<'a>(ptr: *const u8, len: usize) -> Result<&'a str, String> {
+    // SAFETY: the caller upholds the contract above.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    std::str::from_utf8(bytes).map_err(|_| "options must be UTF-8".to_string())
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// A count or a number from a media call, or -1 with the reason in the
+/// message buffer.
+fn handle_or_message(result: Result<usize, String>) -> i32 {
+    match result {
+        Ok(handle) => handle as i32,
+        Err(message) => {
+            set_message(&message);
+            -1
+        }
+    }
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Opens a push muxer: lines of `format=mp4|mov|m4a`,
+/// `layout=end|reserve|fragmented`, `reserve=<bytes>` (the room for the
+/// index, for `reserve`), `fragment=<milliseconds>` (a piece's length,
+/// for `fragmented`), and `tag.NAME=value`. Returns its number, or -1
+/// and why not in the message buffer.
+///
+/// # Safety
+///
+/// The pointer and length must describe a region the host wrote into
+/// memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mux_open(options_ptr: *const u8, options_len: usize) -> i32 {
+    // SAFETY: the caller upholds the contract above.
+    let text = unsafe { host_text(options_ptr, options_len) };
+    handle_or_message(text.and_then(media::mux_open))
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Adds a track to muxer `handle` from a WebCodecs decoder config: lines
+/// of `codec=` (the codec string), `width=` and `height=` (`codedWidth`,
+/// `codedHeight`), `rotation=`, `sampleRate=`, `channels=`
+/// (`numberOfChannels`), and optionally `timescale=`, `language=`,
+/// `name=`; and the config's `description` bytes (none: a length of 0).
+/// Returns the track's number, or -1 and why not.
+///
+/// # Safety
+///
+/// Both pointer and length pairs must describe regions the host wrote
+/// into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mux_track(
+    handle: u32,
+    options_ptr: *const u8,
+    options_len: usize,
+    description_ptr: *const u8,
+    description_len: usize,
+) -> i32 {
+    // SAFETY: the caller upholds the contract above.
+    let (text, description) = unsafe {
+        (
+            host_text(options_ptr, options_len),
+            std::slice::from_raw_parts(description_ptr, description_len),
+        )
+    };
+    handle_or_message(text.and_then(|text| media::mux_track(handle as usize, text, description)))
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// 1 when muxer `handle` writes chunks in the order they come, so the
+/// host may write a chunk's bytes itself and pass only its size
+/// (`mux_chunk` with no data); 0 when it gathers them (the fragmented
+/// layout) and needs the bytes; -1 for no such muxer.
+#[unsafe(no_mangle)]
+pub extern "C" fn mux_takes_sizes(handle: u32) -> i32 {
+    handle_or_message(media::mux_takes_sizes(handle as usize).map(usize::from))
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Gives muxer `handle` a chunk of track `track`. `timestamp`, `decode`
+/// and `duration` are microseconds, as WebCodecs counts; `decode` is NaN
+/// when the chunk is decoded when it is shown (no B-frames), and
+/// `duration` NaN when the chunk states none. `key` is 1 for a key
+/// chunk. With `data_len` 0 the chunk's `size` alone is given, and the
+/// host writes the chunk's bytes itself, after the bytes this call
+/// leaves in the output buffer (the start of the file, before the first
+/// chunk; nothing after). Otherwise the bytes are at `data_ptr` and the
+/// output buffer holds what there is to write now. Returns 0, or 1 and
+/// why not in the message buffer.
+///
+/// # Safety
+///
+/// `data_ptr` and `data_len` must describe a region the host wrote into
+/// memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn mux_chunk(
+    handle: u32,
+    track: u32,
+    data_ptr: *const u8,
+    data_len: usize,
+    size: f64,
+    timestamp: f64,
+    decode: f64,
+    duration: f64,
+    key: u32,
+) -> u32 {
+    // SAFETY: the caller upholds the contract above.
+    let data = (data_len > 0).then(|| unsafe { std::slice::from_raw_parts(data_ptr, data_len) });
+    let time = media::ChunkTime {
+        timestamp,
+        decode,
+        duration,
+        key: key != 0,
+    };
+    let size = if size >= 0.0 { size as u64 } else { 0 };
+    let mut output = Vec::new();
+    let result = media::mux_chunk(
+        handle as usize,
+        track as usize,
+        data,
+        size,
+        &time,
+        &mut output,
+    );
+    OUTPUT.with(|buffer| *buffer.borrow_mut() = output);
+    match result {
+        Ok(()) => 0,
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Ends muxer `handle`'s file. The output buffer holds what is left to
+/// write at the file's end and then the bytes of each patch; the aux
+/// buffer says which is which, a line each: `tail length`, then
+/// `patch offset length` for bytes to write over the file from `offset`
+/// (the media's length, and with `reserve` the index). Warnings are read
+/// as `convert_with`'s. The muxer is gone afterwards. Returns 0, or 1
+/// and why not.
+#[unsafe(no_mangle)]
+pub extern "C" fn mux_finish(handle: u32) -> u32 {
+    reset();
+    let mut output = Vec::new();
+    let finished = match media::mux_finish(handle as usize, &mut output) {
+        Ok(finished) => finished,
+        Err(message) => {
+            set_message(&message);
+            return FAILED;
+        }
+    };
+    let mut lines = vec![format!("tail {}", output.len())];
+    for patch in &finished.patches {
+        lines.push(format!("patch {} {}", patch.offset, patch.bytes.len()));
+        output.extend_from_slice(&patch.bytes);
+    }
+    AUX.with(|aux| *aux.borrow_mut() = lines.join("\n").into_bytes());
+    OUTPUT.with(|buffer| *buffer.borrow_mut() = output);
+    let warnings: Vec<String> = finished
+        .warnings
+        .iter()
+        .map(|warning| one_line(warning))
+        .collect();
+    WARNINGS.with(|buffer| *buffer.borrow_mut() = warnings.join("\n").into_bytes());
+    0
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Drops muxer `handle` without finishing its file.
+#[unsafe(no_mangle)]
+pub extern "C" fn mux_close(handle: u32) {
+    media::mux_close(handle as usize);
+}
+
 /// An option as JSON, for a host to build its controls from: `name` (the
 /// key `convert_with` takes), `flag` (the command line's), `type`
 /// (`integer` with `min` and `max`, `number` with `min`, which it must be
@@ -990,6 +1482,25 @@ fn option_json(json: &mut String, option: &Setting) {
         Setting::Bitrate => json.push_str(",\"type\":\"integer\",\"min\":8,\"max\":320"),
         Setting::Sheet | Setting::Delimiter | Setting::Font | Setting::Sizes => {
             json.push_str(",\"type\":\"text\"")
+        }
+        Setting::NoAudio | Setting::NoVideo | Setting::StripMetadata => {
+            json.push_str(",\"type\":\"boolean\",\"default\":false")
+        }
+        Setting::AudioTrack => json.push_str(",\"type\":\"integer\",\"min\":1"),
+        Setting::Rotate => {
+            json.push_str(",\"type\":\"choice\",\"values\":[\"90\",\"180\",\"270\"]")
+        }
+        Setting::Start | Setting::End => json.push_str(",\"type\":\"time\""),
+        Setting::Layout => {
+            json.push_str(",\"type\":\"choice\",\"values\":[");
+            for (index, layout) in copy_options::Layout::ALL.iter().enumerate() {
+                if index > 0 {
+                    json.push(',');
+                }
+                json_string(json, layout.name());
+            }
+            json.push_str("],\"default\":");
+            json_string(json, copy_options::Layout::default().name());
         }
     }
     json.push_str(",\"description\":");
@@ -1374,7 +1885,11 @@ mod allocator {
                     unsafe {
                         let moved = self.alloc(new_layout);
                         if !moved.is_null() {
-                            std::ptr::copy_nonoverlapping(block, moved, layout.size().min(new_size));
+                            std::ptr::copy_nonoverlapping(
+                                block,
+                                moved,
+                                layout.size().min(new_size),
+                            );
                             self.dealloc(block, layout);
                         }
                         moved

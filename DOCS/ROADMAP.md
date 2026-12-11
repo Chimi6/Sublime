@@ -239,11 +239,11 @@ below are what ffmpeg covers until our own code replaces it.
 | WAV | wav | [x] | S | S | RIFF keystone; PCM, float, extensible, RF64. The hub's file form. Both ways. |
 | AIFF, AIFF-C | aiff, aif, aifc | [x] | A | S | Apple's WAV. Both ways; compressed AIFF-C is not read. |
 | AU, VOC, CAF | au, voc, caf | [ ] | C | S | Simple containers. |
-| FLAC | flac | [x] | A | M | Our own decoder and encoder, lossless both ways (`DOCS/benchmarks/wav-flac.md`). Ogg FLAC is not read. |
+| FLAC | flac | [x] | A | M | Our own decoder and encoder, lossless both ways (`DOCS/benchmarks/wav-flac.md`). Ogg FLAC holds the same frames and converts to and from a FLAC file without decoding. |
 | MP3 | mp3 | [x] | A | L | Our own Layer III decoder and encoder (MPEG-1, 2 and 2.5), both ways with WAV, AIFF and FLAC; variable bitrate by quality, constant by bitrate (`DOCS/benchmarks/wav-mp3.md`: level with LAME at `-V5` on our score, behind it above). Layer I and II are not read; no resampling. |
-| Ogg Vorbis | ogg, oga | [ ] | B | L | Decoder feasible; encoder XL. |
-| Opus | opus | [ ] | C | XL | External. |
-| AAC, M4A, ALAC | aac, m4a | [ ] | C | XL | ALAC decode is M and documented; AAC is External. |
+| Ogg Vorbis | ogg, oga | [~] | B | L | The container is read and written and its streams (Vorbis, Opus, FLAC) copied to and from Matroska, WebM and FLAC files (`DOCS/formats/ogg.md`). Decoder feasible; encoder XL. |
+| Opus | opus | [~] | C | XL | Opus files are read, written and cut to the sample without decoding; the codec itself is External. |
+| AAC, M4A, ALAC | aac, m4a | [~] | C | XL | M4A is read and written as a container (`DOCS/formats/mp4.md`): its tracks are copied, tagged, cut, and taken out of a video, whatever their codec. Decoding is not there: ALAC decode is M and documented; AAC is External. |
 | WavPack, APE, TTA | wv, ape, tta | [ ] | D | L | Niche lossless codecs. |
 | MIDI | mid, midi | [ ] | A | S | To JSON/CSV (events) and back is trivial and useful. MIDI -> WAV needs a synthesizer: a small general-MIDI sine or wavetable renderer is B and fun. |
 | Tracker modules | mod, xm, s3m, it | [ ] | B | M | Rendering modules to WAV is a well-trodden path and a genuine novelty. MOD is S. |
@@ -258,7 +258,7 @@ yet (After v1, above). Containers are native from the start.
 
 | Format | Extensions | Status | Tier | Effort | Directions and notes |
 |---|---|---|---|---|---|
-| Remuxing | mp4, mov, mkv, webm, avi | [ ] | B | L | Move streams between containers without decoding: MKV -> MP4 is the common ask. Needs ISO BMFF, EBML, RIFF keystones. |
+| Remuxing | mp4, mov, m4a, 3gp, mkv, webm, avi | [~] | B | L | Move streams between containers without decoding. Shipped: MP4, MOV and M4A both ways and 3GP read, with mute, the audio alone, metadata removed, rotation, cuts at key frames, fast start and fragments (`DOCS/formats/mp4.md`, `DOCS/benchmarks/mp4-remux.md`); MKV, WebM, Ogg, Opus and FLAC files among themselves and MPEG-TS into MKV (`DOCS/formats/streaming.md`); and between the two families: MKV, WebM, Ogg, Opus, FLAC and MPEG-TS into MP4, MOV and M4A, and MP4, MOV, M4A into MKV, WebM, Ogg, Opus and FLAC, with one set of options (`DOCS/formats/media.md`). Open: a cut and a fast-start index when writing MP4 from the other family, subtitles, chapters and rotation across the families, the two models in `src/media` folded into one, and a browser `remux` for Matroska sources. RIFF (AVI) after. |
 | Transcoding | any | [ ] | B | S (plumbing) | External tier around ffmpeg with fidelity declared lossy; the framework already anticipates it. |
 | Animated GIF <-> video | gif | [ ] | C | — | Through External once transcoding exists; GIF <-> APNG/WebP animation natively. |
 | Subtitles | see Document | — | A | — | Listed under Document. |

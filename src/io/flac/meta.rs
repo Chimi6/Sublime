@@ -2,7 +2,8 @@
 //! tags (a Vorbis comment block) and its pictures (PICTURE blocks), to
 //! and from the hub's metadata.
 
-use crate::audio::{AudioError, Layout, Metadata, Notes, Picture, TagKey};
+use crate::audio::metadata::MAX_BYTES;
+use crate::audio::{AudioError, Layout, Metadata, Notes, Picture, Source, TagKey};
 
 pub const BLOCK_STREAMINFO: u8 = 0;
 pub const BLOCK_PADDING: u8 = 1;
@@ -240,6 +241,79 @@ pub fn write_picture(picture: &Picture) -> Vec<u8> {
     body.extend_from_slice(&(picture.data.len() as u32).to_be_bytes());
     body.extend_from_slice(&picture.data);
     body
+}
+
+/// Reads the metadata blocks after the `fLaC` marker. Returns the stream
+/// description, the tags and pictures, and the speaker mask if any.
+pub(super) fn read_blocks(
+    source: &mut Source<'_>,
+    notes: &mut Notes,
+) -> Result<(StreamInfo, Metadata, Option<Layout>), AudioError> {
+    let mut info: Option<StreamInfo> = None;
+    let mut metadata = Metadata::default();
+    let mut layout = None;
+    loop {
+        let mut header = [0u8; 4];
+        source.read_exact(&mut header)?;
+        let last = header[0] & 0x80 != 0;
+        let kind = header[0] & 0x7F;
+        let length = u64::from(u32::from_be_bytes([0, header[1], header[2], header[3]]));
+        match (kind, &info) {
+            (BLOCK_STREAMINFO, None) => {
+                let body = source.read_bytes(length, 1 << 16)?;
+                info = Some(StreamInfo::parse(&body)?);
+            }
+            (_, None) => {
+                return Err(AudioError::malformed(
+                    "the FLAC does not start with its stream description",
+                ));
+            }
+            (BLOCK_VORBIS_COMMENT, Some(_)) => {
+                let body = source.read_bytes(length, MAX_BYTES)?;
+                layout = read_comments(&body, &mut metadata, notes).or(layout);
+            }
+            (BLOCK_PICTURE, Some(_)) => {
+                let body = source.read_bytes(length, MAX_BYTES)?;
+                match read_picture(&body) {
+                    Some(picture) => metadata.pictures.push(picture),
+                    None => notes.warn("a damaged FLAC picture block is dropped"),
+                }
+            }
+            (kind, Some(_)) => {
+                match kind {
+                    BLOCK_APPLICATION => {
+                        notes.warn("an application's own FLAC block is dropped (it is not carried)")
+                    }
+                    BLOCK_CUESHEET => {
+                        notes.warn("the FLAC's cue sheet is dropped (it is not carried)")
+                    }
+                    BLOCK_STREAMINFO => {
+                        return Err(AudioError::malformed(
+                            "the FLAC has two stream descriptions",
+                        ));
+                    }
+                    _ => {}
+                }
+                if source.skip(length)? < length {
+                    return Err(AudioError::malformed("the file ends inside a chunk"));
+                }
+            }
+        }
+        if metadata.bytes() > MAX_BYTES {
+            return Err(AudioError::malformed(
+                "the file's tags are too large to hold",
+            ));
+        }
+        if last {
+            break;
+        }
+    }
+    match info {
+        Some(info) => Ok((info, metadata, layout)),
+        None => Err(AudioError::malformed(
+            "the FLAC does not start with its stream description",
+        )),
+    }
 }
 
 #[cfg(test)]

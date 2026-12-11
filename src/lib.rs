@@ -3,7 +3,9 @@
 //! The library never prints. It emits typed events through a sink that the
 //! caller provides. See `DOCS/CONTRIBUTING.md` for the drop-in recipe.
 
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+// The audio hub, and with `media` alone the part of it the containers
+// share (`src/audio/mod.rs` says which).
+#[cfg(any(feature = "audio", feature = "media", not(feature = "trimmed")))]
 pub mod audio;
 pub mod cli;
 pub mod converter;
@@ -21,6 +23,15 @@ pub mod image;
 pub mod inspect;
 pub mod io;
 pub mod limits;
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+pub mod media;
+// Without the media family, what stands in for the media hub: the
+// stream-copy options, which the conversion options and the command line
+// name in every build.
+#[cfg(not(any(feature = "media", not(feature = "trimmed"))))]
+pub mod media {
+    pub mod options;
+}
 pub mod order;
 pub mod planner;
 pub mod registry;

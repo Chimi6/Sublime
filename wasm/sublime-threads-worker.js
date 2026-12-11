@@ -374,6 +374,106 @@
         exports.paths();
         return { message: message() };
       },
+      // The push muxer and the planned copy (`sublime-media.js` on the
+      // page): the module's media exports, a call a message.
+      planBegin: ({ length }) => {
+        exports.file_begin(length);
+        return {};
+      },
+      planEnd: () => {
+        exports.file_end();
+        return {};
+      },
+      planFeed: ({ offset, bytes }) => {
+        // The module takes the buffer over.
+        const code = exports.file_feed(offset, place(bytes), bytes.length);
+        return { code, message: code ? message() : "" };
+      },
+      planInfo: () => {
+        const code = exports.file_info();
+        return { code, message: message(), aux: text(exports.aux_ptr(), exports.aux_len()) };
+      },
+      planRun: ({ from, to, options }) => {
+        const parts = [from, to, options].map((part) => new TextEncoder().encode(part));
+        const pointers = parts.map(place);
+        const code = exports.file_plan(
+          pointers[0], parts[0].length, pointers[1], parts[1].length, pointers[2], parts[2].length,
+        );
+        parts.forEach((part, index) => exports.dealloc(pointers[index], part.length));
+        return {
+          code,
+          message: message(),
+          aux: text(exports.aux_ptr(), exports.aux_len()),
+          bytes: code === 5 ? new Uint8Array(0) : copy(exports.output_ptr(), exports.output_len()),
+          warnings: text(exports.warnings_ptr(), exports.warnings_len()),
+          report: text(exports.report_ptr(), exports.report_len()),
+        };
+      },
+      muxOpen: ({ options }) => {
+        const bytes = new TextEncoder().encode(options);
+        const pointer = place(bytes);
+        const handle = exports.mux_open(pointer, bytes.length);
+        exports.dealloc(pointer, bytes.length);
+        return { handle, message: handle < 0 ? message() : "" };
+      },
+      muxTrack: ({ handle, options, description }) => {
+        const bytes = new TextEncoder().encode(options);
+        const pointer = place(bytes);
+        const descriptionPointer = place(description);
+        const track = exports.mux_track(handle, pointer, bytes.length, descriptionPointer, description.length);
+        exports.dealloc(descriptionPointer, description.length);
+        exports.dealloc(pointer, bytes.length);
+        return { track, message: track < 0 ? message() : "" };
+      },
+      // Many chunks a message: their times, and their bytes only where
+      // the module needs them. What the module wrote for each comes back
+      // end to end, with each one's length.
+      muxChunks: ({ handle, chunks }) => {
+        const lengths = [];
+        const pieces = [];
+        let code = 0;
+        let said = "";
+        for (const chunk of chunks) {
+          const pointer = chunk.data ? place(chunk.data) : 0;
+          const length = chunk.data ? chunk.data.length : 0;
+          code = exports.mux_chunk(
+            handle, chunk.track, pointer, length, chunk.size, chunk.timestamp, chunk.decode, chunk.duration, chunk.key,
+          );
+          if (chunk.data) {
+            exports.dealloc(pointer, length);
+          }
+          const produced = exports.output_len() >>> 0;
+          lengths.push(produced);
+          if (produced) {
+            pieces.push(copy(exports.output_ptr(), produced));
+          }
+          if (code !== 0) {
+            said = message();
+            break;
+          }
+        }
+        const bytes = new Uint8Array(lengths.reduce((sum, length) => sum + length, 0));
+        let at = 0;
+        for (const piece of pieces) {
+          bytes.set(piece, at);
+          at += piece.length;
+        }
+        return { code, message: said, lengths, bytes };
+      },
+      muxFinish: ({ handle }) => {
+        const code = exports.mux_finish(handle);
+        return {
+          code,
+          message: code ? message() : "",
+          aux: text(exports.aux_ptr(), exports.aux_len()),
+          bytes: copy(exports.output_ptr(), exports.output_len()),
+          warnings: text(exports.warnings_ptr(), exports.warnings_len()),
+        };
+      },
+      muxClose: ({ handle }) => {
+        exports.mux_close(handle);
+        return {};
+      },
       // For the tests: a real trap, on a thread (which this call then waits
       // for, as a conversion waits for its threads) or here.
       crash: ({ where }) => {

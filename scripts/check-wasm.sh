@@ -51,10 +51,15 @@ node wasm/smoke.mjs
 node wasm/hostile.mjs
 node wasm/smoke.mjs "$fast_module"
 node wasm/hostile.mjs "$fast_module"
+# Media: the container conversions, the planned copy, and the push muxer,
+# through the plain loader on both modules and the threaded loader on its.
+node wasm/media.mjs "$module"
+node wasm/media.mjs "$fast_module"
 # The threaded module runs on workers behind an asynchronous loader, so it
 # has a test of its own for what smoke.mjs and hostile.mjs cover, and for
 # its pool, its crashes and its fallback to the other two.
 node wasm/threads.mjs "$threads_module" "$fast_module" "$module"
+node wasm/media.mjs "$threads_module" threads
 # The crash of a thread that had not seen the memory grow: 200 first
 # conversions on new instances, several at once (about 25 s on four cores).
 node wasm/threads-stress.mjs "$threads_module"

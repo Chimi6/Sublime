@@ -26,6 +26,7 @@ pub(crate) fn convert_options(
         font: font_option(args.font.as_deref())?,
         fonts: Vec::new(),
         resize: (*args.resize).clone(),
+        copy: (*args.copy).clone(),
     })
 }
 
@@ -67,7 +68,30 @@ fn given_settings(args: &crate::cli::args::ConvertArgs) -> Vec<crate::format::Se
             given.push(setting);
         }
     }
+    given.extend(copy_settings(&args.copy));
     given
+}
+
+/// The stream-copy options given, as settings.
+pub(crate) fn copy_settings(
+    copy: &crate::media::options::CopyOptions,
+) -> Vec<crate::format::Setting> {
+    use crate::format::Setting;
+    let given = [
+        (copy.no_audio, Setting::NoAudio),
+        (copy.no_video, Setting::NoVideo),
+        (copy.audio_track.is_some(), Setting::AudioTrack),
+        (copy.strip_metadata, Setting::StripMetadata),
+        (copy.rotate.is_some(), Setting::Rotate),
+        (copy.start.is_some(), Setting::Start),
+        (copy.end.is_some(), Setting::End),
+        (copy.layout.is_some(), Setting::Layout),
+    ];
+    given
+        .into_iter()
+        .filter(|(is_given, _)| *is_given)
+        .map(|(_, setting)| setting)
+        .collect()
 }
 
 /// Each option given that nothing being converted honours (`honoured`,

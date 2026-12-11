@@ -2,7 +2,9 @@
 # Builds the browser bundles, the module with some format families only
 # (wasm/README.md, Bundles), into wasm/target/bundles/ as the release names
 # them: each small and fast, and threaded where threads pay (the image and
-# audio writers start threads; the others' barely do). Tests each with
+# audio writers start threads; the others' barely do), and media too, for
+# a page that is on the threaded loader (a copy starts no thread: its
+# threaded build is the fast one for that loader). Tests each with
 # wasm/bundle.mjs (what it lists and leaves out, a sample of each family,
 # the hostile cases it reads, its builds writing the same bytes, and the
 # threaded one against the full threaded module); fails when one is larger
@@ -17,7 +19,8 @@ cd "$(dirname "$0")/.."
 bundles=(
   "images images threads"
   "images-heic heic threads"
-  "audio audio threads"
+  "audio audio,media threads"
+  "media media threads"
   "data data,spreadsheets -"
   "documents documents,pdf,iwork -"
 )

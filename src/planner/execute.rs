@@ -56,9 +56,16 @@ pub fn execute_in_memory(
     };
     let mut buffer = Vec::new();
     let mut is_first = true;
-    let early_options = context.options.before_last_hop();
-    let mut early = Context::new(&mut *context.sink, &early_options);
+    // The first container pair spends the options that choose tracks
+    // and cut the span; the hops after it copy everything.
+    let mut media_spent = false;
     for converter in first_hops {
+        let mut early_options = context.options.before_last_hop();
+        if media_spent {
+            early_options = early_options.after_media_hop();
+        }
+        media_spent |= converter.converter.copies_streams();
+        let mut early = Context::new(&mut *context.sink, &early_options);
         let mut next = Vec::new();
         if is_first {
             run_hop(converter, Input::Stream(&mut input), &mut next, &mut early)?;
@@ -71,6 +78,16 @@ pub fn execute_in_memory(
     }
     if is_first {
         run_hop(last, input, output, context)
+    } else if media_spent {
+        let last_options = context.options.after_media_hop();
+        let mut source: &[u8] = &buffer;
+        let (result, amendments) = {
+            let mut last_context = Context::new(&mut *context.sink, &last_options);
+            let result = run_hop(last, Input::Stream(&mut source), output, &mut last_context);
+            (result, last_context.amendments)
+        };
+        context.amendments.extend(amendments);
+        result
     } else {
         let mut source: &[u8] = &buffer;
         run_hop(last, Input::Stream(&mut source), output, context)

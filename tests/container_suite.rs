@@ -1,0 +1,1420 @@
+//! The containers against ffmpeg: every fixture under
+//! `tests/fixtures/containers` (made by `scripts/gen-container-fixtures.sh` with
+//! ffmpeg, mkvmerge, opusenc and flac) is demuxed and held to what ffmpeg
+//! read from it (`expected.txt`, from `scripts/gen-container-expected.sh`):
+//! the streams, each one's packet count, the MD5 of its packets' bytes,
+//! its key frames and every packet's time. Then every fixture goes into
+//! every container that holds one of its codecs and is read back.
+#![cfg(any(feature = "media", not(feature = "trimmed")))]
+
+use std::fs;
+use std::io::Cursor;
+use std::path::PathBuf;
+
+use sublime::audio::{Source, TagKey};
+use sublime::converters::media::{Container, read_media, remux};
+use sublime::event::amend_bytes;
+use sublime::io::flac::md5::Md5;
+use sublime::media::stream::filter::MediaOptions;
+use sublime::media::stream::{Codec, Collect, Kind, MediaError, Notes};
+
+fn fixture_dir() -> PathBuf {
+    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    path.push("tests/fixtures/containers");
+    path
+}
+
+fn container_of(name: &str) -> Container {
+    match name.rsplit('.').next().unwrap_or("") {
+        "mkv" | "mka" => Container::Matroska,
+        "webm" => Container::WebM,
+        "ogg" | "oga" | "ogv" => Container::Ogg,
+        "opus" => Container::Opus,
+        "flac" => Container::Flac,
+        "ts" | "m2ts" => Container::MpegTs,
+        other => panic!("no container for .{other}"),
+    }
+}
+
+fn demux(
+    container: Container,
+    bytes: &[u8],
+    seekable: bool,
+) -> Result<(Collect, Notes), MediaError> {
+    let mut collect = Collect::default();
+    let notes = if seekable {
+        let mut cursor = Cursor::new(bytes);
+        let mut source = Source::seekable(&mut cursor);
+        read_media(container, &mut source, &mut collect)?
+    } else {
+        let mut reader: &[u8] = bytes;
+        let mut source = Source::stream(&mut reader);
+        read_media(container, &mut source, &mut collect)?
+    };
+    assert!(collect.finished, "the demuxer finished its sink");
+    Ok((collect, notes))
+}
+
+fn convert(
+    from: Container,
+    to: Container,
+    bytes: &[u8],
+    options: MediaOptions,
+) -> Result<(Vec<u8>, Notes), MediaError> {
+    let mut cursor = Cursor::new(bytes);
+    let mut source = Source::seekable(&mut cursor);
+    let mut output = Vec::new();
+    let remuxed = remux(from, to, &mut source, &mut output, options)?;
+    let amendments: Vec<sublime::event::Amendment> = remuxed
+        .amendments
+        .into_iter()
+        .map(|(offset, bytes, what)| sublime::event::Amendment {
+            offset,
+            bytes,
+            what,
+        })
+        .collect();
+    amend_bytes(&mut output, &amendments);
+    Ok((output, remuxed.notes))
+}
+
+fn md5_hex(md5: Md5) -> String {
+    md5.finish()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+struct Expected {
+    file: String,
+    codec: String,
+    packets: usize,
+    md5: String,
+    keyframes: usize,
+    times: Vec<i64>,
+}
+
+fn expectations() -> Vec<Expected> {
+    let text = fs::read_to_string(fixture_dir().join("expected.txt")).expect("expected.txt");
+    text.lines()
+        .map(|line| {
+            let fields: Vec<&str> = line.split('|').collect();
+            Expected {
+                file: fields[0].to_string(),
+                codec: fields[2].to_string(),
+                packets: fields[3].parse().expect("a count"),
+                md5: fields[4].to_string(),
+                keyframes: fields[5].parse().expect("a count"),
+                times: fields[6]
+                    .split(',')
+                    .map(|time| time.parse().expect("a time"))
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+/// ffmpeg's name for a codec.
+fn ffmpeg_name(codec: &Codec) -> &'static str {
+    match codec {
+        Codec::Vp8 => "vp8",
+        Codec::Vp9 => "vp9",
+        Codec::Av1 => "av1",
+        Codec::H264 => "h264",
+        Codec::Hevc => "hevc",
+        Codec::Theora => "theora",
+        Codec::Opus => "opus",
+        Codec::Vorbis => "vorbis",
+        Codec::Flac => "flac",
+        Codec::Aac => "aac",
+        Codec::Mp3 => "mp3",
+        Codec::Ac3 => "ac3",
+        Codec::SubRip => "subrip",
+        _ => "other",
+    }
+}
+
+/// The microseconds a packet's time may differ from ffmpeg's. Matroska
+/// times are whole milliseconds, and where a track has a codec delay
+/// ffmpeg rounds after subtracting it and we do not round at all. ffmpeg
+/// times a Vorbis stream's first packet before zero by the length it
+/// would have had, and the frames of a laced block from the lacing; a
+/// chained file's second link starts again from zero there and carries
+/// on here.
+fn tolerance(file: &str, codec: &str, index: usize) -> Option<i64> {
+    if file == "chained.opus" && index > 100 {
+        return None;
+    }
+    if codec == "vorbis" && index == 0 {
+        return Some(3_000);
+    }
+    if file.starts_with("laced-") || file.starts_with("mkvmerge-") {
+        return Some(3_000);
+    }
+    // ffmpeg starts an AC-3 or MP3 track in Matroska a packet early.
+    if matches!(codec, "ac3") {
+        return Some(6_000);
+    }
+    Some(1_000)
+}
+
+#[test]
+fn every_fixture_reads_as_ffmpeg_reads_it() {
+    let expectations = expectations();
+    let mut files: Vec<&str> = expectations.iter().map(|line| line.file.as_str()).collect();
+    files.dedup();
+    assert!(files.len() >= 20, "the fixtures are listed");
+    for file in files {
+        let bytes = fs::read(fixture_dir().join(file)).expect("a fixture");
+        for seekable in [true, false] {
+            let (collect, _) = demux(container_of(file), &bytes, seekable)
+                .unwrap_or_else(|error| panic!("{file}: {error}"));
+            let streams: Vec<&Expected> = expectations
+                .iter()
+                .filter(|line| line.file == file)
+                .collect();
+            assert_eq!(collect.header.tracks.len(), streams.len(), "{file}: tracks");
+            for (index, expected) in streams.iter().enumerate() {
+                let track = &collect.header.tracks[index];
+                assert_eq!(ffmpeg_name(&track.codec), expected.codec, "{file}: codec");
+                let packets: Vec<_> = collect
+                    .packets
+                    .iter()
+                    .filter(|packet| packet.track == index)
+                    .collect();
+                assert_eq!(packets.len(), expected.packets, "{file} #{index}: packets");
+                let mut md5 = Md5::default();
+                for packet in &packets {
+                    md5.update(&packet.data);
+                }
+                assert_eq!(md5_hex(md5), expected.md5, "{file} #{index}: bytes");
+                let keyframes = packets.iter().filter(|packet| packet.keyframe).count();
+                assert_eq!(keyframes, expected.keyframes, "{file} #{index}: key frames");
+                for (number, (packet, time)) in packets.iter().zip(&expected.times).enumerate() {
+                    let Some(tolerance) = tolerance(file, &expected.codec, number) else {
+                        continue;
+                    };
+                    let ours = track.to_nanoseconds(packet.pts) / 1000;
+                    assert!(
+                        (ours - time).abs() <= tolerance,
+                        "{file} #{index} packet {number}: {ours} µs against ffmpeg's {time}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+const TARGETS: [Container; 5] = [
+    Container::Matroska,
+    Container::WebM,
+    Container::Ogg,
+    Container::Opus,
+    Container::Flac,
+];
+
+/// The microseconds a time may move through a container: Matroska and
+/// WebM keep milliseconds.
+fn precision(container: Container) -> i64 {
+    match container {
+        Container::Matroska | Container::WebM => 1_000,
+        _ => 50,
+    }
+}
+
+#[test]
+fn every_fixture_survives_every_container() {
+    let mut conversions = 0;
+    for entry in fs::read_dir(fixture_dir()).expect("the fixtures") {
+        let path = entry.expect("an entry").path();
+        let file = path.file_name().unwrap().to_str().unwrap().to_string();
+        if file == "expected.txt" {
+            continue;
+        }
+        let from = container_of(&file);
+        let bytes = fs::read(&path).expect("a fixture");
+        let (original, _) = demux(from, &bytes, true).expect("a fixture reads");
+        for to in TARGETS {
+            let converted = convert(from, to, &bytes, MediaOptions::default());
+            let (output, _) = match converted {
+                Ok(converted) => converted,
+                // No track of the fixture is something the target holds.
+                Err(MediaError::Io(error)) if error.kind() == std::io::ErrorKind::Unsupported => {
+                    continue;
+                }
+                Err(error) => panic!("{file} to {to:?}: {error}"),
+            };
+            conversions += 1;
+            let (back, _) = demux(to, &output, true)
+                .unwrap_or_else(|error| panic!("{file} to {to:?}, read back: {error}"));
+            assert!(!back.header.tracks.is_empty());
+            // Each track written is one of the original's, in order.
+            let mut searched = 0;
+            for (index, track) in back.header.tracks.iter().enumerate() {
+                let source = (searched..original.header.tracks.len())
+                    .find(|candidate| original.header.tracks[*candidate].codec == track.codec)
+                    .unwrap_or_else(|| panic!("{file} to {to:?}: a track of {:?}", track.codec));
+                searched = source + 1;
+                let before = &original.header.tracks[source];
+                assert_eq!(track.kind, before.kind);
+                assert_eq!(
+                    track.video.map(|video| (video.width, video.height)),
+                    before.video.map(|video| (video.width, video.height))
+                );
+                assert_eq!(
+                    track.audio.map(|audio| audio.channels),
+                    before.audio.map(|audio| audio.channels)
+                );
+                let ours: Vec<_> = back
+                    .packets
+                    .iter()
+                    .filter(|packet| packet.track == index)
+                    .collect();
+                let theirs: Vec<_> = original
+                    .packets
+                    .iter()
+                    .filter(|packet| packet.track == source)
+                    .collect();
+                assert_eq!(ours.len(), theirs.len(), "{file} to {to:?}: packets");
+                let limit = precision(to).max(precision(from));
+                for (number, (after, before_packet)) in ours.iter().zip(&theirs).enumerate() {
+                    assert_eq!(
+                        after.data, before_packet.data,
+                        "{file} to {to:?}: packet {number}"
+                    );
+                    assert_eq!(after.keyframe, before_packet.keyframe);
+                    let after_time = track.to_nanoseconds(after.pts) / 1000;
+                    let before_time = before.to_nanoseconds(before_packet.pts) / 1000;
+                    // Containers differ in where they put a Vorbis
+                    // stream's first packet, which decodes to nothing:
+                    // before zero or at it.
+                    let limit = if track.codec == Codec::Vorbis {
+                        3_000
+                    } else {
+                        limit
+                    };
+                    {
+                        assert!(
+                            (after_time - before_time).abs() <= limit,
+                            "{file} to {to:?}: packet {number} at {after_time} µs, was {before_time}"
+                        );
+                    }
+                }
+            }
+            // Tags travel wherever both ends hold them.
+            if let Some(title) = original.header.metadata.first(&TagKey::Title) {
+                assert_eq!(
+                    back.header.metadata.first(&TagKey::Title),
+                    Some(title),
+                    "{file} to {to:?}: the title"
+                );
+            }
+        }
+    }
+    assert!(conversions >= 60, "{conversions} conversions ran");
+}
+
+fn fixture(name: &str) -> Vec<u8> {
+    fs::read(fixture_dir().join(name)).expect("a fixture")
+}
+
+#[test]
+fn a_recording_without_sizes_gets_its_index_and_length() {
+    let live = fixture("live-vp8-opus.webm");
+    let (read, _) = demux(Container::WebM, &live, false).expect("reads as a stream");
+    assert_eq!(read.header.duration, None);
+    let (output, notes) = convert(
+        Container::WebM,
+        Container::WebM,
+        &live,
+        MediaOptions::default(),
+    )
+    .expect("remuxes");
+    assert!(notes.losses.is_empty(), "{:?}", notes.losses);
+    let (back, _) = demux(Container::WebM, &output, true).expect("reads back");
+    let duration = back.header.duration.expect("a duration");
+    assert!(
+        (2_000_000_000..2_020_000_000).contains(&duration),
+        "{duration}"
+    );
+    // The Cues element, and the seek index's entry for it.
+    let cues = [0x1C, 0x53, 0xBB, 0x6B];
+    let places = output.windows(4).filter(|window| *window == cues).count();
+    assert_eq!(places, 2);
+    // The segment's size is stated.
+    let segment = output
+        .windows(4)
+        .position(|window| window == [0x18, 0x53, 0x80, 0x67]);
+    let size_at = segment.expect("a segment") + 4;
+    assert_ne!(
+        &output[size_at..size_at + 8],
+        &[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+    );
+}
+
+#[test]
+fn tracks_are_chosen_muted_and_stripped() {
+    let webm = fixture("vp8-opus.webm");
+    let audio = MediaOptions {
+        no_video: true,
+        ..MediaOptions::default()
+    };
+    let (output, _) = convert(Container::WebM, Container::WebM, &webm, audio).unwrap();
+    let (back, _) = demux(Container::WebM, &output, true).unwrap();
+    assert_eq!(back.header.tracks.len(), 1);
+    assert_eq!(back.header.tracks[0].kind, Kind::Audio);
+
+    let muted = MediaOptions {
+        no_audio: true,
+        ..MediaOptions::default()
+    };
+    let (output, _) = convert(Container::WebM, Container::Matroska, &webm, muted).unwrap();
+    let (back, _) = demux(Container::Matroska, &output, true).unwrap();
+    assert_eq!(back.header.tracks.len(), 1);
+    assert_eq!(back.header.tracks[0].kind, Kind::Video);
+    assert_eq!(back.header.metadata.first(&TagKey::Title), Some("A title"));
+
+    let stripped = MediaOptions {
+        strip_metadata: true,
+        ..MediaOptions::default()
+    };
+    for (name, container) in [
+        ("h264-aac-srt.mkv", Container::Matroska),
+        ("tone-vorbis.ogg", Container::Ogg),
+        ("opusenc.opus", Container::Opus),
+        ("cover.flac", Container::Flac),
+        ("cover-flac.oga", Container::Ogg),
+    ] {
+        let bytes = fixture(name);
+        let (before, _) = demux(container, &bytes, true).unwrap();
+        assert!(!before.header.metadata.is_empty(), "{name} has tags");
+        let (output, _) = convert(container, container, &bytes, stripped).unwrap();
+        let (back, _) = demux(container, &output, true).unwrap();
+        assert!(
+            back.header.metadata.is_empty(),
+            "{name}: {:?}",
+            back.header.metadata.tags
+        );
+        for track in &back.header.tracks {
+            assert!(track.tags.is_empty() && track.name.is_empty(), "{name}");
+        }
+        assert_eq!(back.packets.len(), before.packets.len(), "{name}");
+        assert!(
+            !output.windows(7).any(|window| window == b"A title"),
+            "{name}"
+        );
+        assert!(
+            !output.windows(7).any(|window| window == b"Someone"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn metadata_chapters_and_attachments_are_read() {
+    let (read, _) = demux(Container::Matroska, &fixture("h264-aac-srt.mkv"), true).unwrap();
+    let header = &read.header;
+    assert_eq!(header.metadata.first(&TagKey::Title), Some("A title"));
+    assert_eq!(header.metadata.first(&TagKey::Artist), Some("Someone"));
+    assert_eq!(header.chapters.len(), 2);
+    assert_eq!(header.chapters[1].title, "Second half");
+    assert_eq!(header.chapters[1].start, 1_000_000_000);
+    assert_eq!(header.attachments.len(), 1);
+    assert_eq!(header.attachments[0].name, "font.ttf");
+    assert_eq!(header.attachments[0].data, b"not really a font");
+    assert_eq!(header.tracks[1].language, "fra");
+    assert_eq!(header.tracks[1].name, "Commentary");
+    assert_eq!(header.tracks[2].kind, Kind::Subtitle);
+    let video = header.tracks[0].video.expect("a picture");
+    assert_eq!((video.width, video.height), (160, 120));
+    assert!(header.tracks[0].private.len() > 20, "an avcC");
+
+    let (flac, _) = demux(Container::Ogg, &fixture("cover-flac.oga"), true).unwrap();
+    assert_eq!(flac.header.metadata.pictures.len(), 1);
+    assert_eq!(flac.header.metadata.pictures[0].mime, "image/png");
+    // A picture moves between FLAC blocks, Ogg comments and Matroska
+    // attachments.
+    let bytes = fixture("cover.flac");
+    let (ogg, _) = convert(
+        Container::Flac,
+        Container::Ogg,
+        &bytes,
+        MediaOptions::default(),
+    )
+    .unwrap();
+    let (back, _) = demux(Container::Ogg, &ogg, true).unwrap();
+    assert_eq!(back.header.metadata.pictures, flac.header.metadata.pictures);
+    let (mkv, _) = convert(
+        Container::Flac,
+        Container::Matroska,
+        &bytes,
+        MediaOptions::default(),
+    )
+    .unwrap();
+    let (back, _) = demux(Container::Matroska, &mkv, true).unwrap();
+    assert_eq!(back.header.attachments.len(), 1);
+    assert_eq!(back.header.attachments[0].name, "cover.png");
+}
+
+/// The samples an Opus file plays: its last page's position less its
+/// pre-skip.
+fn opus_length(bytes: &[u8]) -> (u64, u16) {
+    let pre_skip = u16::from_le_bytes([bytes[28 + 10], bytes[28 + 11]]);
+    let last = bytes
+        .windows(4)
+        .rposition(|window| window == b"OggS")
+        .expect("a page");
+    let granule = u64::from_le_bytes(bytes[last + 6..last + 14].try_into().unwrap());
+    (granule - u64::from(pre_skip), pre_skip)
+}
+
+#[test]
+fn opus_is_cut_to_the_sample() {
+    let opus = fixture("tone.opus");
+    assert_eq!(opus_length(&opus), (96_000, 312));
+    let cut = MediaOptions {
+        start: Some(500_000_000),
+        end: Some(1_234_500_000),
+        ..MediaOptions::default()
+    };
+    // 0.7345 s at 48 kHz.
+    let (output, _) = convert(Container::Opus, Container::Opus, &opus, cut).unwrap();
+    let (samples, pre_skip) = opus_length(&output);
+    assert_eq!(samples, 35_256);
+    // 80 ms of packets before the cut settle the decoder.
+    assert!(pre_skip >= 3840, "{pre_skip}");
+    // The same cut from WebM, and through Matroska and back.
+    let webm = fixture("opus-only.webm");
+    let (from_webm, _) = convert(Container::WebM, Container::Opus, &webm, cut).unwrap();
+    assert_eq!(opus_length(&from_webm).0, 35_256);
+    let (mkv, _) = convert(
+        Container::Opus,
+        Container::Matroska,
+        &output,
+        MediaOptions::default(),
+    )
+    .unwrap();
+    let (back, _) = convert(
+        Container::Matroska,
+        Container::Opus,
+        &mkv,
+        MediaOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(opus_length(&back), (35_256, pre_skip));
+    // A stream that ends inside its last packet keeps its length.
+    let trimmed = fixture("trimmed-end.opus");
+    let (length, _) = opus_length(&trimmed);
+    assert_eq!(length, 96_504);
+    for through in [
+        Container::Opus,
+        Container::Ogg,
+        Container::Matroska,
+        Container::WebM,
+    ] {
+        let (middle, _) =
+            convert(Container::Opus, through, &trimmed, MediaOptions::default()).unwrap();
+        let (back, _) =
+            convert(through, Container::Opus, &middle, MediaOptions::default()).unwrap();
+        assert_eq!(opus_length(&back).0, 96_504, "{through:?}");
+    }
+}
+
+#[test]
+fn video_is_cut_at_a_key_frame() {
+    let webm = fixture("vp8-opus.webm");
+    let cut = MediaOptions {
+        start: Some(1_300_000_000),
+        end: Some(1_800_000_000),
+        ..MediaOptions::default()
+    };
+    let (output, _) = convert(Container::WebM, Container::WebM, &webm, cut).unwrap();
+    let (back, _) = demux(Container::WebM, &output, true).unwrap();
+    let video: Vec<_> = back
+        .packets
+        .iter()
+        .filter(|packet| packet.track == 0)
+        .collect();
+    // The key frame at 1 s starts the output; frames to 1.8 s follow.
+    assert!(video[0].keyframe);
+    assert_eq!(video[0].pts, 0);
+    assert_eq!(video.len(), 20);
+    let audio: Vec<_> = back
+        .packets
+        .iter()
+        .filter(|packet| packet.track == 1)
+        .collect();
+    let last = audio.last().unwrap();
+    let end = back.header.tracks[1].to_nanoseconds(last.pts) + last.duration.unwrap() as i64
+        - last.discard_end as i64;
+    assert!((end - 800_000_000).abs() <= 1_000_000, "{end}");
+    let duration = back.header.duration.unwrap();
+    assert!(
+        (795_000_000..=805_000_000).contains(&duration),
+        "{duration}"
+    );
+    // A start past the end leaves nothing, and says so.
+    let late = MediaOptions {
+        start: Some(60_000_000_000),
+        ..MediaOptions::default()
+    };
+    assert!(convert(Container::WebM, Container::WebM, &webm, late).is_err());
+}
+
+#[test]
+fn a_flac_file_and_ogg_flac_hold_the_same_frames() {
+    let flac = fixture("cover.flac");
+    let (ogg, _) = convert(
+        Container::Flac,
+        Container::Ogg,
+        &flac,
+        MediaOptions::default(),
+    )
+    .unwrap();
+    let (back, _) = convert(
+        Container::Ogg,
+        Container::Flac,
+        &ogg,
+        MediaOptions::default(),
+    )
+    .unwrap();
+    let (first, _) = demux(Container::Flac, &flac, true).unwrap();
+    let (second, _) = demux(Container::Flac, &back, true).unwrap();
+    assert_eq!(first.packets, second.packets);
+    assert_eq!(
+        first.header.tracks[0].private,
+        second.header.tracks[0].private
+    );
+    // The file decodes: the audio reader checks it against the
+    // signature the stream description still carries. Where the build
+    // has the FLAC codec, which the media family alone does not.
+    #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+    {
+        let mut cursor = Cursor::new(&back);
+        let mut source = Source::seekable(&mut cursor);
+        let mut samples = sublime::audio::Collect::default();
+        sublime::converters::audio::read_audio(
+            sublime::converters::audio::AudioFormat::Flac,
+            &mut source,
+            &mut samples,
+        )
+        .expect("the FLAC decodes and its signature holds");
+        assert_eq!(samples.ints.len(), 88_200);
+    }
+}
+
+#[test]
+fn damaged_files_are_refused_not_panicked_on() {
+    for entry in fs::read_dir(fixture_dir()).expect("the fixtures") {
+        let path = entry.expect("an entry").path();
+        let file = path.file_name().unwrap().to_str().unwrap().to_string();
+        if file == "expected.txt" {
+            continue;
+        }
+        let container = container_of(&file);
+        let bytes = fs::read(&path).expect("a fixture");
+        // Cut short at every length up to the headers' end, then at
+        // steps; then with bytes flipped through the file.
+        let mut lengths: Vec<usize> = (0..bytes.len().min(600)).collect();
+        lengths.extend((600..bytes.len()).step_by(997));
+        for length in lengths {
+            for seekable in [true, false] {
+                let _ = demux_quietly(container, &bytes[..length], seekable);
+            }
+        }
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        for _ in 0..300 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let mut damaged = bytes.clone();
+            let at = (state % damaged.len() as u64) as usize;
+            damaged[at] ^= (state >> 32) as u8 | 1;
+            let second = ((state >> 20) % damaged.len() as u64) as usize;
+            damaged[second] = (state >> 40) as u8;
+            let _ = demux_quietly(container, &damaged, true);
+            let mut output = Vec::new();
+            let mut cursor = Cursor::new(&damaged);
+            let mut source = Source::seekable(&mut cursor);
+            let _ = remux(
+                container,
+                Container::Matroska,
+                &mut source,
+                &mut output,
+                MediaOptions::default(),
+            );
+        }
+    }
+}
+
+fn demux_quietly(container: Container, bytes: &[u8], seekable: bool) -> Result<(), MediaError> {
+    let mut collect = Collect::default();
+    if seekable {
+        let mut cursor = Cursor::new(bytes);
+        let mut source = Source::seekable(&mut cursor);
+        read_media(container, &mut source, &mut collect)?;
+    } else {
+        let mut reader: &[u8] = bytes;
+        let mut source = Source::stream(&mut reader);
+        read_media(container, &mut source, &mut collect)?;
+    }
+    Ok(())
+}
+
+// Crossing between the two families of container: this file's (the
+// streaming half, `media::stream`) and MP4, MOV and M4A (the shared
+// model), through `bridge::Pull`, `container::write_from` and
+// `bridge::drain`.
+
+use sublime::converter::{ConvertError, ConvertOptions, Input};
+use sublime::event::{Context, Event, Sink};
+use sublime::io::isobmff::demux::Mp4Demuxer;
+use sublime::media::options::CopyOptions;
+use sublime::media::{Data, Demuxer};
+
+/// What a conversion said.
+#[derive(Default)]
+struct Gather {
+    losses: Vec<String>,
+    warnings: Vec<String>,
+}
+
+impl Sink for Gather {
+    fn emit(&mut self, event: &Event) {
+        match event {
+            Event::LossDetected { description, .. } => self.losses.push(description.clone()),
+            Event::Warning { message } => self.warnings.push(message.clone()),
+            _ => {}
+        }
+    }
+}
+
+/// A conversion's output, its losses and its warnings.
+type Crossed = (Vec<u8>, Vec<String>, Vec<String>);
+
+/// Converts `bytes` with the one registered converter from `from` to
+/// `to`, as the command line would, with `copy`'s options.
+fn cross(bytes: &[u8], from: &str, to: &str, copy: CopyOptions) -> Result<Crossed, ConvertError> {
+    let known = sublime::registry::all_formats();
+    let from = sublime::format::find_by_id(from, &known).expect("from");
+    let to = sublime::format::find_by_id(to, &known).expect("to");
+    let plan = sublime::registry::plan(from, to, &Default::default(), copy.is_set())
+        .unwrap_or_else(|_| panic!("no path from {} to {}", from.id, to.id));
+    assert_eq!(
+        plan.hops.len(),
+        1,
+        "{} to {}: one stream copy",
+        from.id,
+        to.id
+    );
+    assert!(plan.hops[0].converter.copies_streams());
+    let options = ConvertOptions {
+        copy,
+        ..ConvertOptions::default()
+    };
+    let mut sink = Gather::default();
+    let mut context = Context::new(&mut sink, &options);
+    let mut input = Cursor::new(bytes);
+    let mut output = Vec::new();
+    plan.hops[0]
+        .converter
+        .convert(Input::Rewindable(&mut input), &mut output, &mut context)?;
+    let amendments = std::mem::take(&mut context.amendments);
+    amend_bytes(&mut output, &amendments);
+    Ok((output, sink.losses, sink.warnings))
+}
+
+/// The format id a fixture's name stands for.
+fn id_of(name: &str) -> &'static str {
+    match name.rsplit('.').next().unwrap_or("") {
+        "mkv" | "mka" => "mkv",
+        "webm" => "webm",
+        "ogg" | "oga" | "ogv" => "ogg",
+        "opus" => "opus",
+        "flac" => "flac",
+        "ts" | "m2ts" => "ts",
+        "mov" => "mov",
+        "m4a" => "m4a",
+        "3gp" => "3gp",
+        "mp4" => "mp4",
+        other => panic!("no format for .{other}"),
+    }
+}
+
+/// One packet as the comparisons take it: when it is presented, in
+/// microseconds from the file's start, whether it is a key frame, and
+/// its bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Shown {
+    micros: i64,
+    keyframe: bool,
+    data: Vec<u8>,
+}
+
+/// One track, by the short name both models give its codec.
+#[derive(Debug)]
+struct Lane {
+    codec: String,
+    video: bool,
+    packets: Vec<Shown>,
+}
+
+/// The tracks of a file of this half, as the stream demuxers read it.
+fn lanes_of_stream(container: Container, bytes: &[u8]) -> Vec<Lane> {
+    let (collect, _) = demux(container, bytes, true).expect("the file reads");
+    collect
+        .header
+        .tracks
+        .iter()
+        .enumerate()
+        .map(|(index, track)| Lane {
+            codec: sublime::media::stream::bridge::shared_codec(&track.codec)
+                .name()
+                .to_string(),
+            video: track.kind == Kind::Video,
+            packets: collect
+                .packets
+                .iter()
+                .filter(|packet| packet.track == index)
+                .map(|packet| Shown {
+                    micros: track.to_nanoseconds(packet.pts).div_euclid(1000),
+                    keyframe: packet.keyframe,
+                    data: packet.data.clone(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// The tracks of an MP4, MOV or M4A file, as its own demuxer reads it:
+/// each packet's presentation time is its `pts` through the track's
+/// edit list (a gap before it, the media skipped at its start).
+fn lanes_of_mp4(bytes: &[u8]) -> Vec<Lane> {
+    let mut source: &[u8] = bytes;
+    let mut demuxer = Mp4Demuxer::open(&mut source).expect("the MP4 reads");
+    let media = demuxer.media().clone();
+    let mut lanes: Vec<Lane> = media
+        .tracks
+        .iter()
+        .map(|track| Lane {
+            codec: track.codec.name().to_string(),
+            video: track.kind == sublime::media::TrackKind::Video,
+            packets: Vec::new(),
+        })
+        .collect();
+    let mut last = vec![i64::MIN; media.tracks.len()];
+    while let Some(packet) = demuxer.next_packet().expect("a packet") {
+        let Data::Range { offset, length } = packet.data else {
+            panic!("a file's packets are ranges");
+        };
+        let mut data = vec![0u8; length as usize];
+        sublime::media::Source::read_at(&mut source, offset, &mut data).expect("its bytes");
+        let track = &media.tracks[packet.track];
+        assert!(
+            packet.dts >= last[packet.track],
+            "decode times never go back"
+        );
+        last[packet.track] = packet.dts;
+        let mut gap = 0i128;
+        let mut skipped = 0i64;
+        for edit in &track.edits {
+            match edit.media_time {
+                None => gap += i128::from(edit.duration),
+                Some(media_time) => {
+                    skipped = media_time;
+                    break;
+                }
+            }
+        }
+        let shown = i128::from(packet.pts - skipped) * 1_000_000 / i128::from(track.timescale)
+            + gap * 1_000_000 / i128::from(media.timescale.max(1));
+        lanes[packet.track].packets.push(Shown {
+            micros: shown as i64,
+            keyframe: packet.keyframe,
+            data,
+        });
+    }
+    lanes
+}
+
+/// Holds `after` to `before`: for each of `after`'s tracks, the next of
+/// `before`'s with its codec has the same packets (bytes and key
+/// frames), each presented within `limit` microseconds of where it was,
+/// counted from the earliest track's start in each file.
+fn same_streams(what: &str, before: &[Lane], after: &[Lane], limit: i64) {
+    assert!(!after.is_empty(), "{what}: no track");
+    let start = |lanes: &[Lane], kept: &[usize]| {
+        kept.iter()
+            .filter_map(|index| lanes[*index].packets.first())
+            .map(|packet| packet.micros)
+            .min()
+            .unwrap_or(0)
+    };
+    let mut pairs = Vec::new();
+    let mut searched = 0;
+    for (index, lane) in after.iter().enumerate() {
+        let source = (searched..before.len())
+            .find(|candidate| before[*candidate].codec == lane.codec)
+            .unwrap_or_else(|| panic!("{what}: a {} track from nowhere", lane.codec));
+        searched = source + 1;
+        pairs.push((source, index));
+    }
+    let before_kept: Vec<usize> = pairs.iter().map(|pair| pair.0).collect();
+    let after_kept: Vec<usize> = pairs.iter().map(|pair| pair.1).collect();
+    let before_start = start(before, &before_kept);
+    let after_start = start(after, &after_kept);
+    for (source, index) in pairs {
+        let (was, is) = (&before[source], &after[index]);
+        assert_eq!(
+            was.packets.len(),
+            is.packets.len(),
+            "{what}: {} packets",
+            is.codec
+        );
+        for (number, (old, new)) in was.packets.iter().zip(&is.packets).enumerate() {
+            assert!(
+                old.data == new.data,
+                "{what}: {} packet {number} bytes",
+                is.codec
+            );
+            assert_eq!(
+                old.keyframe, new.keyframe,
+                "{what}: {} packet {number}",
+                is.codec
+            );
+            let moved = (new.micros - after_start) - (old.micros - before_start);
+            assert!(
+                moved.abs() <= limit,
+                "{what}: {} packet {number} at {} µs, was {}",
+                is.codec,
+                new.micros - after_start,
+                old.micros - before_start
+            );
+        }
+    }
+}
+
+/// The codecs of this half's fixtures that an MP4 file holds.
+fn mp4_holds(codec: &str) -> bool {
+    matches!(
+        codec,
+        "h264" | "hevc" | "vp8" | "vp9" | "av1" | "aac" | "opus" | "flac" | "mp3" | "ac3" | "eac3"
+    )
+}
+
+/// A millisecond of Matroska's rounding, and the half a millisecond its
+/// times may already be off by.
+const MILLISECOND: i64 = 1_600;
+
+#[test]
+fn every_fixture_mp4_holds_crosses_into_mp4_and_back() {
+    let mut files: Vec<PathBuf> = fs::read_dir(fixture_dir())
+        .expect("the fixtures")
+        .map(|entry| entry.expect("an entry").path())
+        .collect();
+    let transport = fixture_dir().join("../ts");
+    files.extend(
+        fs::read_dir(transport)
+            .expect("the transport streams")
+            .map(|entry| entry.expect("an entry").path()),
+    );
+    let mut crossed = 0;
+    for path in files {
+        let file = path.file_name().unwrap().to_str().unwrap().to_string();
+        let known = [
+            "mkv", "mka", "webm", "ogg", "oga", "ogv", "opus", "flac", "ts", "m2ts",
+        ];
+        if !path.is_file() || !known.contains(&file.rsplit('.').next().unwrap_or("")) {
+            continue;
+        }
+        let bytes = fs::read(&path).expect("a fixture");
+        let container = container_of(&file);
+        let original = lanes_of_stream(container, &bytes);
+        let wanted = original
+            .iter()
+            .filter(|lane| mp4_holds(&lane.codec))
+            .count();
+        let converted = cross(&bytes, id_of(&file), "mp4", CopyOptions::default());
+        if wanted == 0 {
+            assert!(
+                converted.is_err(),
+                "{file}: nothing MP4 holds, yet it converted"
+            );
+            continue;
+        }
+        let (mp4, losses, _) = converted.unwrap_or_else(|error| panic!("{file} to mp4: {error}"));
+        crossed += 1;
+        let in_mp4 = lanes_of_mp4(&mp4);
+        assert_eq!(in_mp4.len(), wanted, "{file}: tracks in the MP4");
+        // A track left out is said to be.
+        if wanted < original.len() {
+            assert!(!losses.is_empty(), "{file}: a track was dropped silently");
+        }
+        // Within a track MPEG-TS and Ogg times cross exactly; where a
+        // track starts against the others is an edit counted in the
+        // movie's milliseconds. Matroska's times are rounded to the
+        // millisecond already, and sound is put back on its own sample
+        // grid within that.
+        let rounded = matches!(container, Container::Matroska | Container::WebM);
+        let limit = if rounded {
+            2 * MILLISECOND
+        } else {
+            MILLISECOND
+        };
+        same_streams(&format!("{file} to mp4"), &original, &in_mp4, limit);
+        for lane in in_mp4.iter().filter(|lane| lane.video) {
+            assert!(
+                lane.packets[0].keyframe,
+                "{file}: the MP4's video starts on a key frame"
+            );
+        }
+
+        // And back into Matroska: the packets the fixture had.
+        let (mkv, _, _) = cross(&mp4, "mp4", "mkv", CopyOptions::default())
+            .unwrap_or_else(|error| panic!("{file} to mp4 to mkv: {error}"));
+        let back = lanes_of_stream(Container::Matroska, &mkv);
+        assert_eq!(back.len(), wanted, "{file}: tracks back in Matroska");
+        same_streams(
+            &format!("{file} to mp4 to mkv"),
+            &original,
+            &back,
+            limit + MILLISECOND,
+        );
+
+        // The configuration each codec needs came through both ways.
+        let (first, _) = demux(container, &bytes, true).expect("reads");
+        let (last, _) = demux(Container::Matroska, &mkv, true).expect("reads");
+        for track in &last.header.tracks {
+            let source = first
+                .header
+                .tracks
+                .iter()
+                .find(|candidate| candidate.codec == track.codec)
+                .expect("the track's source");
+            match track.codec {
+                Codec::H264 | Codec::Hevc | Codec::Aac | Codec::Flac => {
+                    assert!(
+                        track.private == source.private,
+                        "{file}: {:?} configuration",
+                        track.codec
+                    );
+                }
+                Codec::Opus => {
+                    // The identification header's fields: channels,
+                    // pre-skip, input rate, gain, mapping family.
+                    assert_eq!(
+                        track.private.get(9..19),
+                        source.private.get(9..19),
+                        "{file}: OpusHead"
+                    );
+                    assert_eq!(track.codec_delay, source.codec_delay, "{file}: Opus delay");
+                }
+                _ => {}
+            }
+            assert_eq!(
+                track
+                    .audio
+                    .map(|audio| (audio.channels, audio.sample_rate as u32)),
+                source
+                    .audio
+                    .map(|audio| (audio.channels, audio.sample_rate as u32)),
+                "{file}: the sound's shape"
+            );
+            assert_eq!(
+                track.video.map(|video| (video.width, video.height)),
+                source.video.map(|video| (video.width, video.height)),
+                "{file}: the picture's size"
+            );
+        }
+    }
+    assert!(crossed >= 24, "{crossed} fixtures crossed");
+}
+
+fn mp4_fixture(name: &str) -> Vec<u8> {
+    fs::read(fixture_dir().join("../mp4").join(name)).expect("an MP4 fixture")
+}
+
+#[test]
+fn mp4_fixtures_cross_into_matroska_webm_ogg_and_back() {
+    // Each fixture, the targets it goes into, and how many of its
+    // tracks each target holds.
+    let cases: [(&str, &[(&str, usize)]); 14] = [
+        ("h264-aac.mp4", &[("mkv", 2)]),
+        ("h264-aac-faststart.mp4", &[("mkv", 2)]),
+        ("h264-aac-fragmented.mp4", &[("mkv", 2)]),
+        ("h264-aac.mov", &[("mkv", 2)]),
+        ("hevc-aac.mp4", &[("mkv", 2)]),
+        (
+            "vp9-opus.mp4",
+            &[("mkv", 2), ("webm", 2), ("opus", 1), ("ogg", 1)],
+        ),
+        ("av1-opus.mp4", &[("mkv", 2), ("webm", 2), ("opus", 1)]),
+        ("flac.mp4", &[("mkv", 1), ("flac", 1), ("ogg", 1)]),
+        ("h264-mp3.mp4", &[("mkv", 2)]),
+        ("h264-ac3.mp4", &[("mkv", 2)]),
+        ("aac-tags-cover.m4a", &[("mkv", 1)]),
+        ("alac.m4a", &[("mkv", 1)]),
+        ("audio-late.mp4", &[("mkv", 2)]),
+        ("phone.3gp", &[("mkv", 2)]),
+    ];
+    for (name, targets) in cases {
+        let bytes = mp4_fixture(name);
+        let original = lanes_of_mp4(&bytes);
+        for (to, tracks) in targets {
+            let what = format!("{name} to {to}");
+            let (output, _, _) = cross(&bytes, id_of(name), to, CopyOptions::default())
+                .unwrap_or_else(|error| panic!("{what}: {error}"));
+            let container = container_of(&format!("x.{to}"));
+            let written = lanes_of_stream(container, &output);
+            assert_eq!(written.len(), *tracks, "{what}: tracks");
+            // An Ogg or FLAC file counts samples: exact. Matroska
+            // rounds to the millisecond.
+            let limit = match *to {
+                "mkv" | "webm" => MILLISECOND,
+                _ => 30,
+            };
+            same_streams(&what, &original, &written, limit);
+            // And back: the MP4 written from it holds what the first
+            // one did.
+            let (again, _, _) = cross(&output, to, "mp4", CopyOptions::default())
+                .unwrap_or_else(|error| panic!("{what}, and back to mp4: {error}"));
+            let returned = lanes_of_mp4(&again);
+            assert_eq!(returned.len(), *tracks, "{what} and back: tracks");
+            same_streams(
+                &format!("{what} and back"),
+                &original,
+                &returned,
+                limit + MILLISECOND,
+            );
+        }
+    }
+    // Tags cross with the streams.
+    let tagged_source = mp4_fixture("aac-tags-cover.m4a");
+    let (mkv, _, _) =
+        cross(&tagged_source, "m4a", "mkv", CopyOptions::default()).expect("m4a to mkv");
+    let (tagged, _) = demux(Container::Matroska, &mkv, true).expect("reads");
+    let source = {
+        let mut source: &[u8] = &tagged_source;
+        Mp4Demuxer::open(&mut source)
+            .expect("reads")
+            .media()
+            .clone()
+    };
+    let title = source
+        .metadata
+        .first(&TagKey::Title)
+        .expect("the fixture has a title");
+    assert_eq!(tagged.header.metadata.first(&TagKey::Title), Some(title));
+}
+
+#[test]
+fn what_does_not_cross_is_said() {
+    // A subtitle track, a turned picture: neither has a place on the
+    // other side yet.
+    let plain = CopyOptions::default;
+    let (_, losses, _) =
+        cross(&mp4_fixture("subtitle.mp4"), "mp4", "mkv", plain()).expect("mp4 to mkv");
+    assert!(
+        losses.iter().any(|loss| loss.contains("subtitle")),
+        "{losses:?}"
+    );
+    let (_, losses, _) =
+        cross(&mp4_fixture("rotated-270.mp4"), "mp4", "mkv", plain()).expect("mp4 to mkv");
+    assert!(
+        losses.iter().any(|loss| loss.contains("rotation")),
+        "{losses:?}"
+    );
+    let (_, losses, _) =
+        cross(&fixture("h264-aac-srt.mkv"), "mkv", "mp4", plain()).expect("mkv to mp4");
+    assert!(
+        losses.iter().any(|loss| loss.contains("subtitle")),
+        "{losses:?}"
+    );
+    // Vorbis is not something MP4 holds: the track is dropped and said
+    // to be, and the video goes over.
+    let (mp4, losses, _) =
+        cross(&fixture("vp9-vorbis.webm"), "webm", "mp4", plain()).expect("webm to mp4");
+    assert!(
+        losses.iter().any(|loss| loss.contains("vorbis")),
+        "{losses:?}"
+    );
+    assert_eq!(lanes_of_mp4(&mp4).len(), 1);
+    // M4A is sound alone.
+    let (m4a, losses, _) =
+        cross(&fixture("h264-aac-srt.mkv"), "mkv", "m4a", plain()).expect("mkv to m4a");
+    let lanes = lanes_of_mp4(&m4a);
+    assert_eq!(lanes.len(), 1);
+    assert_eq!(lanes[0].codec, "aac");
+    assert!(
+        losses.iter().any(|loss| loss.contains("video")),
+        "{losses:?}"
+    );
+}
+
+#[test]
+fn the_shared_options_mean_the_same_across_the_families() {
+    let mkv = fixture("h264-aac-srt.mkv");
+    let muted = CopyOptions {
+        no_audio: true,
+        ..CopyOptions::default()
+    };
+    let (mp4, _, _) = cross(&mkv, "mkv", "mp4", muted).expect("muted");
+    let lanes = lanes_of_mp4(&mp4);
+    assert_eq!(lanes.len(), 1);
+    assert!(lanes[0].video);
+    let sound = CopyOptions {
+        no_video: true,
+        ..CopyOptions::default()
+    };
+    let (mp4, _, _) = cross(&mkv, "mkv", "mp4", sound).expect("sound alone");
+    let lanes = lanes_of_mp4(&mp4);
+    assert_eq!(lanes.len(), 1);
+    assert_eq!(lanes[0].codec, "aac");
+    let turned = CopyOptions {
+        rotate: Some(90),
+        strip_metadata: true,
+        ..CopyOptions::default()
+    };
+    let (mp4, _, _) = cross(&mkv, "mkv", "mp4", turned).expect("turned");
+    let media = {
+        let mut source: &[u8] = &mp4;
+        Mp4Demuxer::open(&mut source)
+            .expect("reads")
+            .media()
+            .clone()
+    };
+    assert_eq!(media.tracks[0].video.map(|video| video.rotation), Some(90));
+    assert!(media.metadata.is_empty(), "the tags were removed");
+    // Matroska's default flag is not whether a track plays: every
+    // track written is enabled.
+    assert!(media.tracks.iter().all(|track| track.enabled));
+    // A cut into MP4 from another family is refused, and says how.
+    let cut = CopyOptions {
+        start: Some(500_000),
+        ..CopyOptions::default()
+    };
+    let refused = cross(&mkv, "mkv", "mp4", cut).expect_err("a cut is refused");
+    assert!(refused.to_string().contains("cut"), "{refused}");
+    // In pieces, for streaming: read back, the same packets.
+    let pieces = CopyOptions {
+        layout: Some(sublime::media::options::Layout::Fragmented),
+        ..CopyOptions::default()
+    };
+    let (fragmented, _, _) = cross(&mkv, "mkv", "mp4", pieces).expect("fragmented");
+    let original = lanes_of_stream(Container::Matroska, &mkv);
+    same_streams(
+        "fragmented",
+        &original,
+        &lanes_of_mp4(&fragmented),
+        2 * MILLISECOND,
+    );
+
+    // Out of MP4, the filter of this half carries the options out.
+    let two = mp4_fixture("two-audio.mp4");
+    let second = CopyOptions {
+        audio_track: Some(2),
+        ..CopyOptions::default()
+    };
+    let (output, _, _) = cross(&two, "mp4", "mkv", second).expect("the second audio track");
+    let before = lanes_of_mp4(&two);
+    let after = lanes_of_stream(Container::Matroska, &output);
+    assert_eq!(after.len(), before.len() - 1);
+    let audio: Vec<&Lane> = before.iter().filter(|lane| !lane.video).collect();
+    let kept: Vec<&Lane> = after.iter().filter(|lane| !lane.video).collect();
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].packets[0].data == audio[1].packets[0].data);
+    let third = CopyOptions {
+        audio_track: Some(3),
+        ..CopyOptions::default()
+    };
+    assert!(
+        cross(&two, "mp4", "mkv", third).is_err(),
+        "there is no third audio track"
+    );
+    let source = mp4_fixture("h264-aac.mp4");
+    let cut = CopyOptions {
+        start: Some(600_000),
+        no_audio: true,
+        ..CopyOptions::default()
+    };
+    let (output, _, _) = cross(&source, "mp4", "mkv", cut).expect("a cut out of mp4");
+    let after = lanes_of_stream(Container::Matroska, &output);
+    let before = lanes_of_mp4(&source);
+    assert_eq!(after.len(), 1);
+    assert!(
+        after[0].packets[0].keyframe,
+        "the cut starts on a key frame"
+    );
+    assert!(after[0].packets.len() < before[0].packets.len());
+    assert!(
+        after[0].packets[0].micros.abs() <= MILLISECOND,
+        "the cut starts at zero"
+    );
+}
+
+#[test]
+fn two_stream_copies_are_never_planned_in_a_row() {
+    let known = sublime::registry::all_formats();
+    let plans = |from: &str, to: &str| {
+        let from = sublime::format::find_by_id(from, &known).expect("from");
+        let to = sublime::format::find_by_id(to, &known).expect("to");
+        sublime::registry::plan(from, to, &Default::default(), false).is_ok()
+    };
+    // Each would need two copies (through mkv or mp4), and the second
+    // could carry only what all three containers hold.
+    assert!(!plans("ts", "webm"));
+    assert!(!plans("3gp", "webm"));
+    assert!(!plans("3gp", "ogg"));
+    assert!(!plans("ts", "ogg"));
+    for (from, to) in [
+        ("mkv", "mp4"),
+        ("webm", "mp4"),
+        ("ts", "mp4"),
+        ("ogg", "m4a"),
+        ("opus", "m4a"),
+        ("flac", "mp4"),
+        ("mkv", "mov"),
+        ("mp4", "mkv"),
+        ("mp4", "webm"),
+        ("m4a", "opus"),
+        ("mov", "mkv"),
+        ("3gp", "mkv"),
+        ("mp4", "flac"),
+    ] {
+        assert!(plans(from, to), "{from} to {to}");
+    }
+}
+
+#[test]
+fn a_pulled_file_comes_in_decode_order_with_lengths() {
+    use sublime::converters::media::pull;
+    let transport = fixture_dir().join("../ts");
+    let files = [
+        fixture_dir().join("h264-aac-srt.mkv"),
+        fixture_dir().join("hevc-flac.mkv"),
+        fixture_dir().join("vp8-opus.webm"),
+        fixture_dir().join("tone.opus"),
+        fixture_dir().join("cover.flac"),
+        transport.join("h264-bframes-mp3.ts"),
+        transport.join("hevc-ac3.ts"),
+    ];
+    for path in files {
+        let file = path.file_name().unwrap().to_str().unwrap().to_string();
+        let bytes = fs::read(&path).expect("a fixture");
+        // From a pipe as from a file: nothing is sought.
+        for seekable in [true, false] {
+            let mut cursor = Cursor::new(&bytes);
+            let mut reader: &[u8] = &bytes;
+            let mut source = if seekable {
+                Source::seekable(&mut cursor)
+            } else {
+                Source::stream(&mut reader)
+            };
+            let mut pulled = pull(container_of(&file), &mut source).expect("opens");
+            let media = pulled.media().clone();
+            let mut last: Vec<Option<i64>> = vec![None; media.tracks.len()];
+            let mut before: Option<(i64, u32)> = None;
+            let mut reordered = false;
+            let mut count = 0;
+            while let Some(packet) = pulled.next_packet().expect("a packet") {
+                count += 1;
+                let track = &media.tracks[packet.track];
+                assert!(matches!(packet.data, Data::Bytes(_)));
+                if let Some(earlier) = last[packet.track] {
+                    assert!(packet.dts >= earlier, "{file}: decode times never go back");
+                }
+                last[packet.track] = Some(packet.dts);
+                assert!(
+                    packet.dts <= packet.pts,
+                    "{file}: decoded before it is shown"
+                );
+                reordered |= packet.dts != packet.pts;
+                // Sound lasts what it decodes to; a picture, the gap
+                // to the next.
+                let is_sound = track.kind == sublime::media::TrackKind::Audio;
+                assert!(packet.duration > 0 || !is_sound, "{file}: a length");
+                if let Some((time, scale)) = before {
+                    let order = sublime::media::earlier(time, scale, packet.dts, track.timescale);
+                    assert!(
+                        order.is_le(),
+                        "{file}: packets come by decode time across tracks"
+                    );
+                }
+                before = Some((packet.dts, track.timescale));
+            }
+            assert!(count > 20, "{file}");
+            // The files with B-frames show them: an edit skips the
+            // offset so the first picture is shown at zero.
+            let has_b_frames = [
+                "h264-aac-srt.mkv",
+                "hevc-flac.mkv",
+                "h264-bframes-mp3.ts",
+                "hevc-ac3.ts",
+            ];
+            if has_b_frames.contains(&file.as_str()) {
+                assert!(
+                    reordered,
+                    "{file}: reordered frames get decode times of their own"
+                );
+                let skipped = media.tracks[0]
+                    .edits
+                    .first()
+                    .and_then(|edit| edit.media_time);
+                assert!(
+                    skipped.is_some_and(|ticks| ticks > 0),
+                    "{file}: {skipped:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn hostile_and_damaged_files_cross_without_panicking() {
+    let hostile = fixture_dir().join("../hostile");
+    for entry in fs::read_dir(hostile).expect("the hostile fixtures") {
+        let path = entry.expect("an entry").path();
+        let file = path.file_name().unwrap().to_str().unwrap().to_string();
+        if !path.is_file() {
+            continue;
+        }
+        let bytes = fs::read(&path).expect("a fixture");
+        if file.starts_with("container-") {
+            for to in ["mp4", "m4a"] {
+                let _ = cross(&bytes, id_of(&file), to, CopyOptions::default());
+            }
+        } else if file.starts_with("media-") {
+            for to in ["mkv", "webm", "opus"] {
+                let _ = cross(&bytes, "mp4", to, CopyOptions::default());
+            }
+        }
+    }
+    // Bytes flipped through whole files, and files cut short, in both
+    // directions.
+    let transport = fixture_dir().join("../ts/h264-bframes-mp3.ts");
+    let sources = [
+        (fixture("h264-aac-srt.mkv"), "mkv", "mp4"),
+        (fixture("vp8-opus.webm"), "webm", "mp4"),
+        (fixture("tone.opus"), "opus", "m4a"),
+        (fs::read(transport).expect("a fixture"), "ts", "mp4"),
+        (mp4_fixture("h264-aac.mp4"), "mp4", "mkv"),
+        (mp4_fixture("vp9-opus.mp4"), "mp4", "webm"),
+    ];
+    for (bytes, from, to) in sources {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..200 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let mut damaged = bytes.clone();
+            let at = (state % damaged.len() as u64) as usize;
+            damaged[at] ^= (state >> 32) as u8 | 1;
+            let second = ((state >> 20) % damaged.len() as u64) as usize;
+            damaged[second] = (state >> 40) as u8;
+            let _ = cross(&damaged, from, to, CopyOptions::default());
+        }
+        for length in (0..bytes.len()).step_by(bytes.len() / 60 + 1) {
+            let _ = cross(&bytes[..length], from, to, CopyOptions::default());
+        }
+    }
+}

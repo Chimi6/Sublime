@@ -35,6 +35,12 @@ impl std::fmt::Display for HeifError {
 
 impl std::error::Error for HeifError {}
 
+impl From<crate::io::isobmff::boxes::BoxError> for HeifError {
+    fn from(error: crate::io::isobmff::boxes::BoxError) -> HeifError {
+        HeifError::new(error.0)
+    }
+}
+
 impl From<hevc::HevcError> for HeifError {
     fn from(error: hevc::HevcError) -> HeifError {
         HeifError(error.0)

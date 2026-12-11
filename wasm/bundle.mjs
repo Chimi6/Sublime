@@ -5,15 +5,18 @@
 // Given the bundle's fast build, both must write the same bytes; given its
 // threaded build and the full threaded module, the threaded bundle runs
 // the same cases and the hostile ones through the threaded loader, and all
-// of them must write what the small bundle wrote. Run from the repository
-// root:
+// of them must write what the small bundle wrote. A bundle with the media
+// family has the video and audio containers: `createMuxer`, `remux` and
+// `probe`, in every build of it, and with media alone no audio codec (a
+// WAV is not in that build, and a FLAC file is copied, never decoded). A
+// bundle without it has none of the media calls and never asks for
+// `sublime-media.js`: its loaders are run from a directory without that
+// file. Run from the repository root:
 //   node wasm/bundle.mjs <families> <module.wasm> [<fast.wasm>|-]
 //     [--threads <bundle-threads.wasm> <sublime-threads.wasm>]
 // with <families> comma separated (`images,heic`).
-import { readFileSync } from "node:fs";
-import { Sublime } from "./sublime.js";
-import { FAMILIES } from "./families.mjs";
-
+import { copyFileSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { CARRIES, FAMILIES } from "./families.mjs";
 
 const args = process.argv.slice(2);
 const threadsAt = args.indexOf("--threads");
@@ -26,6 +29,19 @@ for (const family of families) {
   if (!FAMILIES[family]) throw new Error(`no family ${family}`);
 }
 const has = (...needed) => needed.every((family) => families.includes(family));
+// The loaders: these, or for a bundle without media, copies of them with
+// no `sublime-media.js` beside them, which a page with that bundle would
+// not ship.
+let loaders = new URL("./", import.meta.url);
+if (!has("media")) {
+  loaders = new URL("./target/bundles-build/without-media/", import.meta.url);
+  rmSync(loaders, { recursive: true, force: true });
+  mkdirSync(loaders, { recursive: true });
+  for (const name of ["sublime.js", "sublime-threads.js", "sublime-threads-worker.js"]) {
+    copyFileSync(new URL(name, import.meta.url), new URL(name, loaders));
+  }
+}
+const { Sublime } = await import(new URL("sublime.js", loaders));
 const small = await Sublime.load(readFileSync(smallPath));
 const fast = fastPath ? await Sublime.load(readFileSync(fastPath)) : null;
 const failures = [];
@@ -37,7 +53,7 @@ const same = (one, other) => one.length === other.length && one.every((byte, ind
 
 // What it lists: formats of the families named only, some of each.
 const listed = small.formats().map((format) => format.id);
-const inFamilies = new Set(families.flatMap((family) => FAMILIES[family]));
+const inFamilies = new Set(families.flatMap((family) => [...FAMILIES[family], ...(CARRIES[family] ?? [])]));
 for (const id of listed) check(inFamilies.has(id), `lists ${id}, of a family left out`);
 for (const family of families) {
   check(FAMILIES[family].some((id) => listed.includes(id)), `lists nothing of ${family}`);
@@ -128,6 +144,127 @@ if (has("audio")) {
   check(mp3[0] === 0xFF || decode(mp3.slice(0, 3)) === "ID3", "wav -> mp3 is an MP3");
   check(convert("pcm16-stereo", mp3, "mp3", "wav").length === wave.length, "mp3 -> wav is as long as the WAV");
 }
+// The containers come with media: a copy of each kind, and the media
+// calls, which each build of the bundle must have and no other bundle may.
+const MEDIA_EXPORTS = [
+  "file_begin", "file_feed", "file_end", "file_plan", "file_info", "aux_ptr", "aux_len",
+  "mux_open", "mux_track", "mux_takes_sizes", "mux_chunk", "mux_finish", "mux_close",
+];
+const exported = (path) => WebAssembly.Module.exports(new WebAssembly.Module(readFileSync(path))).map((entry) => entry.name);
+const refusal = async (run) => {
+  try {
+    await run();
+    return "";
+  } catch (error) {
+    return error.message;
+  }
+};
+/** `createMuxer`, `remux` and `probe` on a module: all there with media, all refused without. */
+const media = async (module, what) => {
+  if (!has("media")) {
+    const muxer = await refusal(() => module.createMuxer("mp4", { audio: true }));
+    check(muxer.includes("not in this build"), `${what}: createMuxer without media: ${muxer}`);
+    const probed = await refusal(() => module.probe(new Blob([new Uint8Array(64)])));
+    check(probed.includes("not in this build"), `${what}: probe without media: ${probed}`);
+    const copied = await module.remux(new Blob([new Uint8Array(64)]), "mp4", "mov");
+    check(copied.status === "unknown-format" && copied.message.includes("not in this build") && copied.blob === null, `${what}: remux without media: ${copied.status} ${copied.message}`);
+    return;
+  }
+  const clip = read("mp4/h264-aac.mp4");
+  const info = await module.probe(new Blob([clip]));
+  check(info.tracks.length === 2 && info.tracks[0].codec === "h264" && info.tracks[1].codec === "aac" && info.tracks[1].samples === 23, `${what}: probe: ${JSON.stringify(info)}`);
+  const inMatroska = await module.probe(new Blob([read("containers/h264-aac-srt.mkv")]));
+  check(inMatroska.brand === "matroska" && inMatroska.tracks.length === 3, `${what}: probe of a Matroska file: ${JSON.stringify(inMatroska)}`);
+  const whole = await module.convert(clip, "mp4", "mov");
+  const planned = await module.remux(new Blob([clip]), "mp4", "mov");
+  check(planned.status === whole.status && planned.blob !== null, `${what}: remux: ${planned.status} ${planned.message}`);
+  if (planned.blob) {
+    check(same(new Uint8Array(await planned.blob.arrayBuffer()), whole.bytes), `${what}: remux writes what convert does`);
+  }
+  // The audio track's packets as an encoder would emit them, into an M4A:
+  // the sizes and times are the fixture's own.
+  const rows = decode(read("mp4/h264-aac.packets.txt")).trim().split("\n");
+  const timescales = rows[0].split(" ").slice(1).map(Number);
+  const mux = module.createMuxer("m4a", { audio: { codec: "mp4a.40.2", sampleRate: 22050, numberOfChannels: 1 } });
+  for (const row of rows.slice(1)) {
+    const [stream, pts, , duration, size, offset] = row.split(" ").map(Number);
+    if (stream !== 1) continue;
+    const data = clip.subarray(offset, offset + size);
+    await mux.addAudioChunk({
+      type: "key",
+      timestamp: Math.round(pts * 1e6 / timescales[stream]),
+      duration: Math.round(duration * 1e6 / timescales[stream]),
+      byteLength: data.length,
+      copyTo(destination) {
+        new Uint8Array(destination.buffer ?? destination, destination.byteOffset ?? 0).set(data);
+      },
+    });
+  }
+  const finished = await mux.finish();
+  const written = await module.probe(new Blob([finished.bytes]));
+  check(written.brand === "M4A" && written.tracks.length === 1 && written.tracks[0].samples === 23, `${what}: createMuxer writes an M4A: ${JSON.stringify(written)}`);
+  return finished.bytes;
+};
+for (const [what, path] of [["small", smallPath], ["fast", fastPath], ["threaded", threadedPath]]) {
+  if (!path) continue;
+  const names = exported(path);
+  for (const name of MEDIA_EXPORTS) {
+    check(names.includes(name) === has("media"), `the ${what} build ${has("media") ? "lacks" : "has"} the media export ${name}`);
+  }
+}
+// Which loader file a module asks for follows from these: the loaders
+// import `sublime-media.js` for a module that exports `mux_open`. Without
+// media they were loaded above from a directory that has no such file;
+// with it, `media` below runs that file's `probe`, `remux` and muxer.
+if (has("media")) {
+  const clip = read("mp4/h264-aac.mp4");
+  const mov = convert("h264-aac", clip, "mp4", "mov");
+  check(decode(mov.slice(4, 12)) === "ftypqt  ", "mp4 -> mov is a QuickTime file");
+  convert("h264-aac", clip, "mp4", "m4a", { "strip-metadata": true });
+  convert("h264-aac", clip, "mp4", "mp4", { layout: "fragmented" });
+  const matroska = read("containers/h264-aac-srt.mkv");
+  const fromMatroska = convert("h264-aac-srt", matroska, "mkv", "mp4");
+  check(decode(fromMatroska.slice(4, 8)) === "ftyp", "mkv -> mp4 is an MP4");
+  convert("vp8-opus", read("containers/vp8-opus.webm"), "webm", "mkv");
+  convert("tone", read("containers/tone.opus"), "opus", "ogg");
+  // A FLAC file's frames, copied out of Ogg and back in: no codec.
+  const frames = convert("tone-flac", read("containers/tone-flac.oga"), "ogg", "flac");
+  check(decode(frames.slice(0, 4)) === "fLaC", "ogg -> flac is a FLAC file");
+  convert("tone-flac", frames, "flac", "ogg");
+  convert("tone-flac", frames, "flac", "mkv");
+  convert("h264-aac", read("ts/h264-aac.ts"), "ts", "mp4");
+  // The sound alone, a mute, the tags gone, a cut: what a video page asks.
+  const webm = read("containers/vp8-opus.webm");
+  const sound = convert("vp8-opus", webm, "webm", "opus", { "no-video": true });
+  check(decode(sound.slice(0, 4)) === "OggS", "webm -> opus is an Ogg file");
+  convert("vp8-opus", webm, "webm", "webm", { "no-audio": true, "strip-metadata": true });
+  convert("h264-aac", clip, "mp4", "mp4", { rotate: 90 });
+  convert("h264-aac", clip, "mp4", "mp4", { start: "0", end: "0.5" });
+}
+if (has("media") && !has("audio")) {
+  // No audio codec: a WAV is not this build's, whatever it is asked to
+  // become, and FLAC is carried but neither decoded nor encoded.
+  const wave = read("wav/pcm16-stereo.wav");
+  check(!listed.includes("wav") && !listed.includes("aiff") && listed.includes("flac"), `media alone lists ${listed}`);
+  for (const [from, to] of [["wav", "flac"], ["flac", "wav"], ["wav", "aiff"], ["wav", "ogg"]]) {
+    const result = small.convert(wave, from, to);
+    check(result.status === "unknown-format" && result.message.includes("is not in this build") && result.message.includes("audio family"), `media alone, ${from} -> ${to}: ${result.status} ${result.message}`);
+  }
+  check(!small.paths().some((path) => path.from === "wav" || path.to === "wav" || path.to === "aiff"), "media alone has no path with a WAV or an AIFF");
+}
+if (has("media", "audio")) {
+  // Both: a WAV reaches a container through the FLAC codec, and a FLAC
+  // track comes back out as samples.
+  const wave = read("wav/pcm16-stereo.wav");
+  const ogg = convert("pcm16-stereo", wave, "wav", "ogg");
+  check(decode(ogg.slice(0, 4)) === "OggS", "wav -> ogg is an Ogg file");
+  check(same(convert("pcm16-stereo", ogg, "ogg", "wav"), wave), "wav -> ogg -> wav gives the WAV back");
+}
+const muxed = await media(small, "small");
+if (fast) {
+  const other = await media(fast, "fast");
+  check(!muxed || same(other, muxed), "the small and fast builds' muxers write the same file");
+}
 if (has("data")) {
   const json = convert("rows", encode("a,b\n1,2\n"), "csv", "json");
   check(decode(json).includes("\"a\""), "csv -> json");
@@ -198,9 +335,11 @@ for (const line of readFileSync(`${directory}/cases.txt`, "utf8").split("\n")) {
 
 // The threaded bundle, and the full threaded module on the same cases.
 if (threadedPath) {
-  const { SublimeThreads } = await import("./sublime-threads.js");
+  const { SublimeThreads } = await import(new URL("sublime-threads.js", loaders));
   const threaded = await SublimeThreads.load(new Uint8Array(readFileSync(threadedPath)), { threads: 4 });
-  const full = await SublimeThreads.load(new Uint8Array(readFileSync(fullThreadedPath)), { threads: 4 });
+  // The full module has the containers, so its loader is the one with `sublime-media.js` beside it.
+  const { SublimeThreads: FullThreads } = await import("./sublime-threads.js");
+  const full = await FullThreads.load(new Uint8Array(readFileSync(fullThreadedPath)), { threads: 4 });
   check(threaded.threaded, "the threaded bundle runs on threads");
   const threadedFormats = (await threaded.formats()).map((format) => format.id);
   check(threadedFormats.join(",") === listed.join(","), `the threaded bundle lists what the small one does: ${threadedFormats}`);
@@ -221,6 +360,8 @@ if (threadedPath) {
     const pixels = await threaded.encodeRGBA(wide, high, rgba, "png");
     check(same(pixels.bytes, drawn.bytes), "threaded encodeRGBA writes what the small bundle wrote");
   }
+  const other = await media(threaded, "threaded");
+  check(!muxed || same(other, muxed), "the threaded build's muxer writes what the small bundle's wrote");
   threaded.close();
   full.close();
 }

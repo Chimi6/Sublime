@@ -28,17 +28,55 @@
 //   const img = ctx.getImageData(0, 0, w, h);
 //   const out = sublime.encodeRGBA(img.width, img.height, img.data, "png", { effort: "fast" });
 //
+// Media containers convert like any file, streams copied and never
+// re-encoded, with options to choose tracks, strip tags and cut:
+//
+//   sublime.convert(webm, "webm", "opus", { noVideo: true });
+//   sublime.convert(mkv, "mkv", "webm", { noAudio: true, stripMetadata: true, start: "0:30", end: 75.5 });
+//   sublime.convert(recording, "webm", "webm");  // a MediaRecorder file gets its index and length
+//
 // Copies. The input is written into the module's memory once and read
 // there in place. The module keeps its output in its own memory until the
 // next call, so `result.bytes` is a copy the caller owns (and can
 // transfer); with `{ copy: false }` it is a view of that memory instead,
 // valid until the next call on this instance.
 //
+// Video and audio files are large, and two things here never hold one.
+// A stream copy (a change of container, the audio alone, a cut, a turn,
+// tags removed: nothing re-encoded) is planned from the file's index and
+// comes back as a Blob made of slices of the file:
+//
+//   const out = await sublime.remux(file, "mov", "mp4", { "strip-metadata": true });
+//   // out.blob: the new file; out.losses, out.warnings as convert's
+//
+// And a push muxer takes the chunks of WebCodecs encoders as they are
+// emitted and writes a real MP4, MOV, M4A, WebM or Matroska file a piece
+// at a time:
+//
+//   const mux = sublime.createMuxer("webm", { video: true, audio: true, onData: (bytes, position) => ... });
+//   new VideoEncoder({ output: (chunk, meta) => mux.addVideoChunk(chunk, meta), error });
+//   new AudioEncoder({ output: (chunk, meta) => mux.addAudioChunk(chunk, meta), error });
+//   ... mux.finish();
+//
+// Both are in `sublime-media.js`, which `load` imports for a module that
+// has the video and audio containers (the full modules and the bundles
+// with the media family): ship it beside this file with those. A bundle
+// without media never asks for it, and says of `remux`, `probe` and
+// `createMuxer` that they are not in this build. wasm/README.md has the
+// whole of it.
+//
 // A conversion that traps (the engine's stack or memory ran out) leaves the
 // module's state broken, so the instance is dropped and a fresh one made
 // from the compiled module; that call returns `status: "failed"` with
 // `crashed: true`, and later calls work as before. The fresh instance holds
 // no fonts: add them again (`fonts()` is empty until then).
+
+/** Whether a compiled module has the media calls: the media family's containers. */
+function hasMedia(module) {
+  return WebAssembly.Module.exports(module).some((entry) => entry.name === "mux_open");
+}
+
+const NO_MEDIA = "video and audio containers are not in this build: remux, probe and createMuxer come with the media family";
 
 const STATUS = ["converted", "failed", "converted-with-loss", "no-path", "unknown-format"];
 
@@ -56,14 +94,37 @@ export class Sublime {
       bytes = await response.arrayBuffer();
     }
     const { module, instance } = await WebAssembly.instantiate(bytes, {});
-    return new Sublime(instance, module);
+    // Only a module with the containers needs the media code.
+    const media = hasMedia(module) ? await import("./sublime-media.js") : null;
+    return new Sublime(instance, module, media);
   }
 
-  /** `module` (the compiled `WebAssembly.Module`) lets a trapped instance be replaced. */
-  constructor(instance, module) {
+  /**
+   * `module` (the compiled `WebAssembly.Module`) lets a trapped instance
+   * be replaced. `media` is `sublime-media.js` as imported
+   * (`await import("./sublime-media.js")`), for a module that has the
+   * video and audio containers; `load` passes it.
+   */
+  constructor(instance, module, media = null) {
     this.exports = instance.exports;
     this.module = module;
     this.restarting = null;
+    this.#mediaCode = media;
+    this.#hasMedia = "mux_open" in instance.exports;
+  }
+
+  #mediaCode = null;
+  #hasMedia = false;
+
+  /** `sublime-media.js`, or why `remux`, `probe` and `createMuxer` are not to be had. */
+  #code() {
+    if (!this.#hasMedia) {
+      throw new Error(NO_MEDIA);
+    }
+    if (!this.#mediaCode) {
+      throw new Error("sublime-media.js is not loaded: use Sublime.load, or pass it to the constructor");
+    }
+    return this.#mediaCode;
   }
 
   /** Resolves once the module can convert again after a crash. */
@@ -258,6 +319,153 @@ export class Sublime {
     return this.#result(code, copy);
   }
 
+  /**
+   * Copies a media file from one container to another (or into its own)
+   * without decoding it and without holding it: `source` is a `Blob` (a
+   * `File` from an input or a drop), or `{ size, read(offset, length) }`
+   * where `read` returns the bytes or a promise of them. Only the file's
+   * index is read (some kilobytes to a few megabytes, wherever in the
+   * file it lies); the samples are never brought into the module.
+   *
+   * `from` and `to` are "mp4", "mov", "m4a" (and "3gp" to read). `options`
+   * are `convert`'s for these formats: `{ "no-audio": true }` (mute),
+   * `{ "no-video": true }` or `to: "m4a"` (the audio alone),
+   * `{ "audio-track": 2 }`, `{ "strip-metadata": true }`,
+   * `{ rotate: 90 }`, `{ start: 12.5, end: "1:30" }` (a cut, from the key
+   * frame before `start`), `{ layout: "end" }` (the index after the
+   * media; the default puts it first, so the file plays while it
+   * downloads). `layout: "fragmented"` is not planned: use `convert`.
+   *
+   * Resolves to `{ status, message, warnings, losses, crashed, pieces,
+   * size, blob, writeTo }`, statuses as `convert`'s. `pieces` is the new
+   * file in order: each a Uint8Array (written here: the index) or
+   * `{ offset, length }` (a range of the source). For a `Blob` source,
+   * `blob` is the new file made of those, which copies nothing: its
+   * ranges are slices of the source, read only when the blob is
+   * (downloaded, uploaded, or written to disk). Otherwise, or to stream
+   * it somewhere, `await result.writeTo((bytes, position) => ...)` reads
+   * the source a few megabytes at a time and hands each piece over.
+   */
+  async remux(source, from, to, options = {}) {
+    if (!this.exports) {
+      return { ...Sublime.#crashed("Sublime is reloading after a failed conversion; await ready() and retry"), pieces: [], size: 0, blob: null };
+    }
+    if (!this.#hasMedia) {
+      return {
+        status: "unknown-format", bytes: new Uint8Array(0), message: NO_MEDIA, parts: 0, warnings: [], losses: [],
+        uncovered: null, crashed: false, pieces: [], size: 0, blob: null,
+      };
+    }
+    const { remux } = this.#code();
+    // One at a time: the module holds one file's index while it plans.
+    const turn = this.#remuxing.then(async () => {
+      try {
+        return await remux(this.#media(), source, from, to, options);
+      } catch (error) {
+        if (!(error instanceof WebAssembly.RuntimeError)) {
+          throw error;
+        }
+        this.#restart();
+        return { ...Sublime.#crashed(`the copy crashed (${error.message}); Sublime was reloaded`), pieces: [], size: 0, blob: null };
+      }
+    });
+    this.#remuxing = turn.catch(() => {});
+    return turn;
+  }
+
+  #remuxing = Promise.resolve();
+
+  /**
+   * What a media file (MP4, MOV, M4A, 3GP) holds, read from its index
+   * alone: `source` as `remux` takes it. Resolves to
+   * `{ brand, fragmented, duration, tracks, tags, pictures }`: `duration`
+   * in seconds; each track `{ id, kind ("video", "audio", "subtitle",
+   * "other"), codec ("h264", "hevc", "av1", "vp9", "aac", "opus", ...),
+   * duration, samples, keyframes, language, enabled }` with `width`,
+   * `height`, `rotation` for video and `sampleRate`, `channels` for
+   * audio; `tags` by name (`TITLE`, `ARTIST`, `LOCATION`, `MAKE`, ...);
+   * `pictures` the count of cover images. Rejects when the file is not
+   * one of these, or the module is a bundle without the media family.
+   */
+  async probe(source) {
+    const { probe } = this.#code();
+    const turn = this.#remuxing.then(() => probe(this.#media(), source));
+    this.#remuxing = turn.catch(() => {});
+    return turn;
+  }
+
+  /**
+   * A push muxer: give it encoded chunks as they are made and it writes
+   * an MP4, MOV or M4A file, a piece at a time, holding only the file's
+   * index (4 to 16 bytes a chunk), or a WebM or Matroska file, holding
+   * one cluster and a short queue that puts the tracks' chunks in order.
+   * Made for WebCodecs: a `VideoEncoder`'s and an `AudioEncoder`'s output
+   * callbacks pass straight through.
+   *
+   *   const mux = sublime.createMuxer("mp4", {
+   *     video: true, audio: true,
+   *     onData: (bytes, position) => file.write(bytes, { at: position }),
+   *   });
+   *   const video = new VideoEncoder({ output: (chunk, meta) => mux.addVideoChunk(chunk, meta), error: console.error });
+   *   const audio = new AudioEncoder({ output: (chunk, meta) => mux.addAudioChunk(chunk, meta), error: console.error });
+   *   // ... encode ...
+   *   await video.flush(); await audio.flush();
+   *   const { size } = mux.finish();
+   *
+   * `format` is "mp4", "mov", "m4a", "webm" or "mkv". WebM holds VP8,
+   * VP9, AV1, Opus and Vorbis, and a track of anything else is refused
+   * when it is added; WebM and Matroska have one layout (leave `layout`
+   * out) and take no `rotation`. `options`:
+   *
+   * - `video`, `audio`: `true` to say such a track is coming (the muxer
+   *   then holds the first chunks until every track said to come has
+   *   shown its `decoderConfig`, so name only what will come), or the
+   *   decoder config itself, to add the track at once.
+   * - `tracks`: decoder configs for any number of tracks, as `addTrack`
+   *   takes them; `addChunk(number, chunk)` then names the track.
+   * - `layout`: `"end"` (the default: media first, index last; one pass),
+   *   `"faststart"` (room is left for the index at the start and it is
+   *   written there at the end, so the file plays while it downloads),
+   *   or `"fragmented"` (pieces with an index each: nothing is ever
+   *   written back, a file cut short still plays, and it is what Media
+   *   Source Extensions take). `faststart: true` and `fragmented: true`
+   *   say the same.
+   * - `reserve` (bytes) or `expectedDuration` (seconds): the room
+   *   `faststart` leaves; 4 MiB when neither is given (about three
+   *   quarters of an hour of video at 30 frames a second with audio).
+   *   An index that outgrows it is written at the end instead, with a
+   *   warning from `finish`.
+   * - `fragmentDuration` (seconds, default 2): a fragmented file's piece.
+   * - `tags`: `{ title: "...", artist: "..." }`.
+   * - `onData(bytes, position)`: called with each piece of the file and
+   *   where it belongs. Positions go up, except at `finish`, which goes
+   *   back to write the media's length (and with `faststart` the index)
+   *   over the start; `fragmented` never goes back. Without `onData` the
+   *   file is gathered in memory and `finish()` returns it.
+   *
+   * See `Muxer` in `sublime-media.js` for `addTrack`, `addChunk`,
+   * `addVideoChunk`, `addAudioChunk`, `finish` and `close`. Chunks are
+   * written in the order they are given: interleave the tracks by time
+   * (encoders running side by side do).
+   */
+  createMuxer(format, options = {}) {
+    if (!this.exports) {
+      throw new Error("Sublime is reloading after a failed conversion; await ready() and retry");
+    }
+    const { Muxer } = this.#code();
+    return new Muxer(this.#media(), format, options);
+  }
+
+  /** The module's media calls, on whichever instance is current. */
+  #media() {
+    return this.#code().exportsBackend(() => {
+      if (!this.exports) {
+        throw new Error("Sublime was reloaded after a crash; start the muxer or the copy again");
+      }
+      return this.exports;
+    });
+  }
+
   /** The bytes of whatever holds them, as a view: nothing is copied. */
   static #bytes(data, what) {
     if (data instanceof Uint8Array) {
@@ -274,8 +482,10 @@ export class Sublime {
 
   /** Options as the module takes them: `key=value` lines. */
   static #options(flags) {
+    // `noAudio` is the command line's `--no-audio`.
+    const name = (key) => key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
     return new TextEncoder().encode(
-      Object.entries(flags).map(([key, value]) => `${key}=${value}`).join("\n"),
+      Object.entries(flags).map(([key, value]) => `${name(key)}=${value}`).join("\n"),
     );
   }
 

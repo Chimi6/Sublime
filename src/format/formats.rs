@@ -544,6 +544,75 @@ pub static AIFF: Format = Format {
     write_options: &[],
 };
 
+/// The options a stream copy between media containers honours when it
+/// reads: which tracks and which stretch.
+const COPY_READ: &[Setting] = &[
+    Setting::NoAudio,
+    Setting::NoVideo,
+    Setting::AudioTrack,
+    Setting::Start,
+    Setting::End,
+];
+
+/// What a stream copy into Matroska, WebM or Ogg honours when it writes:
+/// those containers have no turn to state and one place for the index.
+const STREAM_WRITE: &[Setting] = &[Setting::StripMetadata];
+
+/// And when it writes: what is carried beside the tracks, and how.
+const COPY_WRITE: &[Setting] = &[Setting::StripMetadata, Setting::Rotate, Setting::Layout];
+
+/// MP4 (ISO/IEC 14496-14). Files are branded many ways (`isom`, `mp42`,
+/// `avc1`, `dash`); the commonest is the magic and the rest go by
+/// their extension.
+pub static MP4: Format = Format {
+    id: "mp4",
+    display_name: "MP4 video",
+    extensions: &["mp4", "m4v"],
+    magic: Some(b"????ftypisom"),
+    category: Category::Video,
+    also_pictures: false,
+    read_options: COPY_READ,
+    write_options: COPY_WRITE,
+};
+
+/// QuickTime. A file with no `ftyp` box (it starts with its index or
+/// its media) goes by its extension.
+pub static MOV: Format = Format {
+    id: "mov",
+    display_name: "QuickTime movie",
+    extensions: &["mov", "qt"],
+    magic: Some(b"????ftypqt  "),
+    category: Category::Video,
+    also_pictures: false,
+    read_options: COPY_READ,
+    write_options: COPY_WRITE,
+};
+
+/// MPEG-4 audio: an MP4 file that holds only audio. Known by its
+/// extension: many are branded as plain MP4.
+pub static M4A: Format = Format {
+    id: "m4a",
+    display_name: "M4A audio",
+    extensions: &["m4a", "m4b"],
+    magic: None,
+    category: Category::Audio,
+    also_pictures: false,
+    read_options: &[Setting::AudioTrack, Setting::Start, Setting::End],
+    write_options: &[Setting::StripMetadata, Setting::Layout],
+};
+
+/// 3GPP and 3GPP2: MP4 as phones wrote it. Read only.
+pub static THREE_GP: Format = Format {
+    id: "3gp",
+    display_name: "3GPP video",
+    extensions: &["3gp", "3g2"],
+    magic: Some(b"????ftyp3g"),
+    category: Category::Video,
+    also_pictures: false,
+    read_options: COPY_READ,
+    write_options: &[],
+};
+
 /// MPEG audio Layer III. A file starts with a frame or with an ID3 tag,
 /// neither a signature to tell it by: its extension says what it is.
 pub static MP3: Format = Format {
@@ -570,4 +639,66 @@ pub static FLAC: Format = Format {
     also_pictures: false,
     read_options: &[],
     write_options: &[Setting::Effort],
+};
+
+/// Matroska: video (`.mkv`), audio alone (`.mka`), subtitles alone
+/// (`.mks`). WebM starts with the same bytes and is told by its
+/// extension; read by its content, it is read the same way.
+pub static MKV: Format = Format {
+    id: "mkv",
+    display_name: "Matroska video",
+    extensions: &["mkv", "mka", "mks", "mk3d"],
+    magic: Some(&[0x1A, 0x45, 0xDF, 0xA3]),
+    category: Category::Video,
+    also_pictures: false,
+    read_options: COPY_READ,
+    write_options: STREAM_WRITE,
+};
+
+pub static WEBM: Format = Format {
+    id: "webm",
+    display_name: "WebM video",
+    extensions: &["webm", "weba"],
+    magic: None,
+    category: Category::Video,
+    also_pictures: false,
+    read_options: COPY_READ,
+    write_options: STREAM_WRITE,
+};
+
+/// Ogg holding Vorbis, Opus, FLAC or Theora. An Opus file is Ogg too
+/// and is told by its extension.
+pub static OGG: Format = Format {
+    id: "ogg",
+    display_name: "Ogg audio",
+    extensions: &["ogg", "oga", "ogv", "ogx"],
+    magic: Some(b"OggS"),
+    category: Category::Audio,
+    also_pictures: false,
+    read_options: COPY_READ,
+    write_options: STREAM_WRITE,
+};
+
+pub static OPUS: Format = Format {
+    id: "opus",
+    display_name: "Opus audio",
+    extensions: &["opus"],
+    magic: None,
+    category: Category::Audio,
+    also_pictures: false,
+    read_options: &[Setting::AudioTrack, Setting::Start, Setting::End],
+    write_options: STREAM_WRITE,
+};
+
+/// An MPEG transport stream: broadcasts, camcorders (`.m2ts`, `.mts`),
+/// HLS segments.
+pub static MPEGTS: Format = Format {
+    id: "ts",
+    display_name: "MPEG transport stream",
+    extensions: &["ts", "m2ts", "mts"],
+    magic: None,
+    category: Category::Video,
+    also_pictures: false,
+    read_options: COPY_READ,
+    write_options: &[],
 };

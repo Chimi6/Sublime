@@ -15,6 +15,8 @@ pub mod markdown_docx;
 pub mod markdown_html;
 pub mod markdown_json;
 pub mod markdown_text;
+pub mod media;
+pub mod mp4_remux;
 pub mod ods_csv;
 pub mod pages_docx;
 pub mod pages_html;
@@ -73,6 +75,7 @@ pub const NAMES: &[&str] = &[
     "qoi-png",
     "wav-aiff",
     "wav-flac",
+    "mp4-remux",
     "wav-mp3",
     "ppm-png",
     "tga-png",
@@ -87,6 +90,8 @@ pub const NAMES: &[&str] = &[
     "yaml-json",
     "z64-v64",
     "resize",
+    "mkv-remux",
+    "ogg-remux",
 ];
 
 pub fn run(pair: &str, mode: &str, args: &[String]) -> Result<(), String> {
@@ -121,6 +126,7 @@ pub fn run(pair: &str, mode: &str, args: &[String]) -> Result<(), String> {
         "webp-png" => webp_png::run(mode, args),
         "qoi-png" => qoi_png::run(mode, args),
         "wav-aiff" => wav_aiff::run(mode, args),
+        "mp4-remux" => mp4_remux::run(mode, args),
         "wav-flac" => wav_flac::run(mode, args),
         "wav-mp3" => wav_mp3::run(mode, args),
         "ppm-png" => ppm_png::run(mode, args),
@@ -133,6 +139,7 @@ pub fn run(pair: &str, mode: &str, args: &[String]) -> Result<(), String> {
         "yaml-json" => yaml_json::run(mode, args),
         "z64-v64" => z64_v64::run(mode, args),
         "resize" => resize::run(mode, args),
+        "mkv-remux" | "ogg-remux" => media::run(mode, args),
         other => Err(format!(
             "unknown pair '{other}'; known: {}",
             NAMES.join(", ")

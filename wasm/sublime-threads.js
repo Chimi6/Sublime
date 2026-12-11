@@ -47,11 +47,23 @@
 // the worker stays), up to `2 * pool + 16` in all; with the default pool
 // that has not been seen to happen. With the fallback there is one worker.
 //
+// Media: `remux` (a stream copy of a file that stays where it is, as a
+// Blob of its slices) and `createMuxer` (WebCodecs chunks in, an MP4 out
+// a piece at a time) are `Sublime`'s, with `addChunk` and `finish`
+// asynchronous; neither uses threads (they copy and index, and compute
+// nothing), and neither blocks the page. Their code is `sublime-media.js`,
+// which `load` imports for a module that has the video and audio
+// containers (the full modules and the bundles with the media family):
+// ship it beside this file with those. A bundle without media never asks
+// for it.
+//
 // A conversion that traps, on any thread, cannot be continued: every worker
 // is ended, the memory dropped, and both are made again from the compiled
 // module. That call returns `status: "failed"` with `crashed: true`; later
 // calls wait for the new workers and then run. Fonts are gone with the
 // memory: add them again.
+
+const NO_MEDIA = "video and audio containers are not in this build: remux, probe and createMuxer come with the media family";
 
 const MODULE_NAMES = ["sublime-threads.wasm", "sublime-fast.wasm", "sublime.wasm"];
 
@@ -131,6 +143,8 @@ export class SublimeThreads {
   module = "";
 
   #compiled = null;
+  #mediaCode = null;
+  #remuxing = Promise.resolve();
   #limits = null;
   #maximumMemory = 0;
   #workerUrl = null;
@@ -165,6 +179,11 @@ export class SublimeThreads {
       this.module = nameOf(source, MODULE_NAMES[0]);
     } else {
       await this.#fallBack(source, options.fallback);
+    }
+    // `sublime-media.js`, only for a module with the video and audio
+    // containers: a bundle without the media family never asks for it.
+    if (WebAssembly.Module.exports(this.#compiled).some((entry) => entry.name === "mux_open")) {
+      this.#mediaCode = await import("./sublime-media.js");
     }
     this.#starting = this.#start();
     await this.#starting;
@@ -448,7 +467,9 @@ export class SublimeThreads {
   async #converted(kind, input, fields, options) {
     // `copy` is `Sublime`'s; the result here is always a copy (see `convert`).
     const { copy: _copy, ...flags } = options;
-    const optionText = Object.entries(flags).map(([key, value]) => `${key}=${value}`).join("\n");
+    // `noAudio` is the command line's `--no-audio`.
+    const name = (key) => key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
+    const optionText = Object.entries(flags).map(([key, value]) => `${name(key)}=${value}`).join("\n");
     const run = async () => {
       let result;
       if (this.threaded) {
@@ -499,6 +520,102 @@ export class SublimeThreads {
       losses,
       uncovered,
       crashed: false,
+    };
+  }
+
+  /**
+   * Copies a media file between containers without decoding or holding
+   * it; `Sublime.remux`, with the same arguments and result. The rounds
+   * that gather the file's index run one conversion-queue turn each, so
+   * other calls may come between them, but not another `remux`.
+   */
+  async remux(source, from, to, options = {}) {
+    if (!this.#mediaCode) {
+      return {
+        status: "unknown-format", message: NO_MEDIA, warnings: [], losses: [], crashed: false, pieces: [], size: 0, blob: null,
+      };
+    }
+    const { remux } = this.#mediaCode;
+    const turn = this.#remuxing.then(async () => {
+      try {
+        return await remux(this.#media(), source, from, to, options);
+      } catch (error) {
+        if (!(error instanceof Crash)) {
+          throw error;
+        }
+        return {
+          status: "failed",
+          message: `the copy crashed (${error.message}); Sublime was reloaded`,
+          warnings: [],
+          losses: [],
+          crashed: true,
+          pieces: [],
+          size: 0,
+          blob: null,
+        };
+      }
+    });
+    this.#remuxing = turn.catch(() => {});
+    return turn;
+  }
+
+  /** What a media file holds, from its index alone; `Sublime.probe`. */
+  async probe(source) {
+    const { probe } = this.#code();
+    const turn = this.#remuxing.then(() => probe(this.#media(), source));
+    this.#remuxing = turn.catch(() => {});
+    return turn;
+  }
+
+  /**
+   * A push muxer; `Sublime.createMuxer`, with the same options. Its
+   * `addChunk`, `addVideoChunk`, `addAudioChunk` and `finish` return
+   * promises: chunks are taken in the order of the calls whether or not
+   * each is awaited, their times go to the worker a few hundred at a
+   * time, and a failure rejects the call that met it, every later one,
+   * and `finish`. With `layout: "fragmented"`, and for WebM and
+   * Matroska, the chunks' bytes go to the worker too; otherwise they
+   * are written from here and never leave the page's thread.
+   */
+  createMuxer(format, options = {}) {
+    const { Muxer } = this.#code();
+    return new Muxer(this.#media(), format, options);
+  }
+
+  /** `sublime-media.js`, or that the module has no containers. */
+  #code() {
+    if (!this.#mediaCode) {
+      throw new Error(NO_MEDIA);
+    }
+    return this.#mediaCode;
+  }
+
+  /** The module's media calls, each a message to the conversion worker. */
+  #media() {
+    const call = (kind, fields) => this.#call(kind, fields);
+    return {
+      asynchronous: true,
+      planBegin: (length) => call("planBegin", { length }),
+      planEnd: () => call("planEnd"),
+      planFeed: (offset, bytes) => call("planFeed", { offset, bytes }),
+      planInfo: () => call("planInfo"),
+      planRun: (from, to, options) => call("planRun", { from, to, options }),
+      muxOpen: (options) => call("muxOpen", { options }),
+      muxTrack: (handle, options, description) => call("muxTrack", { handle, options, description }),
+      muxChunks: async (handle, chunks) => {
+        const answer = await call("muxChunks", { handle, chunks });
+        const outputs = [];
+        let at = 0;
+        for (const length of answer.lengths) {
+          outputs.push(answer.bytes.subarray(at, at + length));
+          at += length;
+        }
+        return { code: answer.code, message: answer.message, outputs };
+      },
+      muxFinish: (handle) => call("muxFinish", { handle }),
+      muxClose: (handle) => {
+        call("muxClose", { handle }).catch(() => {});
+      },
     };
   }
 

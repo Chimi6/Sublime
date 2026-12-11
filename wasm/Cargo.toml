@@ -22,16 +22,21 @@ threads = ["sublime/wasm-threads"]
 
 # The library's format families, passed on: a module of some families only
 # (the bundles) is built with `--features images,heic` and the like, and a
-# build that names none has them all, as the library's own does.
-data = ["sublime/data"]
-spreadsheets = ["sublime/spreadsheets"]
-documents = ["sublime/documents"]
-pdf = ["sublime/pdf"]
-iwork = ["sublime/iwork"]
-images = ["sublime/images"]
-heic = ["sublime/heic"]
-audio = ["sublime/audio"]
-game = ["sublime/game"]
+# build that names none has them all, as the library's own does. A family
+# turns `trimmed` on, as there: the switch this crate reads to leave out
+# the exports of a family the build does not have (the media calls, which
+# come with `media`). It is not for naming by hand.
+data = ["sublime/data", "trimmed"]
+spreadsheets = ["sublime/spreadsheets", "trimmed"]
+documents = ["sublime/documents", "trimmed"]
+pdf = ["sublime/pdf", "trimmed"]
+iwork = ["sublime/iwork", "trimmed"]
+images = ["sublime/images", "trimmed"]
+heic = ["sublime/heic", "trimmed"]
+audio = ["sublime/audio", "trimmed"]
+media = ["sublime/media", "trimmed"]
+game = ["sublime/game", "trimmed"]
+trimmed = []
 
 # The vector kernels' check (`sublime::simd::check`) as a module of its own,
 # built as the fast module is and run under node by scripts/check-wasm.sh.

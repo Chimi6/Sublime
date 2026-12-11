@@ -34,10 +34,17 @@ pub(super) fn run_chain(
     let mut outcomes: Vec<HopOutcome> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(hop_count - 1);
         let mut next_source = HopSource::Original(input);
+        // The first container pair spends the options that choose
+        // tracks and cut the span; the hops after it copy everything.
+        let mut media_spent = false;
         for &converter in &plan.hops[..hop_count - 1] {
             let (pipe_writer, pipe_reader) = pipe();
             let source = std::mem::replace(&mut next_source, HopSource::Pipe(pipe_reader));
-            let thread_options = options.before_last_hop();
+            let mut thread_options = options.before_last_hop();
+            if media_spent {
+                thread_options = thread_options.after_media_hop();
+            }
+            media_spent |= converter.converter.copies_streams();
             let handle = std::thread::Builder::new()
                 .stack_size(crate::limits::STACK)
                 .spawn_scoped(scope, move || {
@@ -47,7 +54,12 @@ pub(super) fn run_chain(
             handles.push(handle);
         }
         let last_converter = plan.hops[hop_count - 1];
-        let final_outcome = run_hop_collecting(last_converter, next_source, output, &options);
+        let last_options = if media_spent {
+            options.after_media_hop()
+        } else {
+            options.clone()
+        };
+        let final_outcome = run_hop_collecting(last_converter, next_source, output, &last_options);
 
         let mut collected = Vec::with_capacity(hop_count);
         for handle in handles {

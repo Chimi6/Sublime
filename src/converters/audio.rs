@@ -4,18 +4,18 @@
 //! pairs are. Everything audio is reached from here: the registry asks
 //! this module for its pairs and its formats and knows nothing else.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::sync::OnceLock;
 
 use crate::audio::checked::Checked;
 use crate::audio::fit::Fitted;
-use crate::audio::source::Seekable;
 use crate::audio::{
     AudioError, AudioSink, Block, Layout, Metadata, Notes, SampleFormat, Source, Spec,
 };
 use crate::converter::{
-    ConvertError, Converter, Entry, Fidelity, FidelityKind, Input, Location, RewindableRead, Tier,
+    ConvertError, Converter, Entry, Fidelity, FidelityKind, Input, Location, Tier,
 };
+use crate::converters::source::File;
 use crate::event::Context;
 use crate::format::Format;
 use crate::format::formats;
@@ -39,25 +39,6 @@ pub struct AudioPair {
     pub read: AudioFormat,
     pub write: AudioFormat,
     pub fidelity: Fidelity,
-}
-
-/// A converter's file input as the hub's seekable source.
-struct File<'a>(&'a mut dyn RewindableRead);
-
-impl Read for File<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(buffer)
-    }
-}
-
-impl Seekable for File<'_> {
-    fn seek_to(&mut self, position: u64) -> std::io::Result<()> {
-        self.0.seek_to(position)
-    }
-
-    fn length(&self) -> Option<u64> {
-        self.0.length()
-    }
 }
 
 impl Converter for AudioPair {
@@ -313,23 +294,6 @@ pub fn read_audio(
     let mut notes = read?;
     checked.notes(&mut notes);
     Ok(notes)
-}
-
-impl From<AudioError> for ConvertError {
-    fn from(error: AudioError) -> Self {
-        match error {
-            AudioError::Malformed(message) => ConvertError::Malformed {
-                location: Location::default(),
-                message,
-            },
-            AudioError::Unsupported(message) => ConvertError::Unsupported(message),
-            // A sink's refusal of a stream its format cannot hold.
-            AudioError::Io(error) if error.kind() == std::io::ErrorKind::Unsupported => {
-                ConvertError::Unsupported(error.to_string())
-            }
-            AudioError::Io(error) => ConvertError::Io(error),
-        }
-    }
 }
 
 /// One audio format: what its reader and its writer lose. Every pair

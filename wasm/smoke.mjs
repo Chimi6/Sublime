@@ -333,6 +333,119 @@ check(sublime.convert(csv.buffer.slice(csv.byteOffset, csv.byteOffset + csv.byte
 const quickPng = sublime.convert(heic, "heic", "png", { effort: "fast" });
 check(quickPng.status.startsWith("converted") && sameBytes(sublime.convert(quickPng.bytes, "png", "pam").bytes, sublime.convert(png.bytes, "png", "pam").bytes), "png at effort fast holds the same pixels");
 
+// Media containers: streams copied between WebM, Matroska and Ogg.
+const media = (name) => new Uint8Array(readFileSync(`tests/fixtures/containers/${name}`));
+const startsWith = (bytes, text) => new TextDecoder("latin1").decode(bytes.slice(0, text.length)) === text;
+const webm = media("vp8-opus.webm");
+const asMkv = sublime.convert(webm, "webm", "mkv");
+check(asMkv.status === "converted" && startsWith(asMkv.bytes, "\x1a\x45\xdf\xa3"), `webm -> mkv: ${asMkv.status} ${asMkv.message}`);
+const asOpus = sublime.convert(webm, "webm", "opus", { noVideo: true });
+check(asOpus.status === "converted" && startsWith(asOpus.bytes, "OggS"), `webm -> opus with noVideo: ${asOpus.status} ${asOpus.message}`);
+const dropped = sublime.convert(webm, "webm", "opus");
+check(dropped.status === "converted-with-loss" && dropped.losses.some(loss => String(loss.description ?? loss).includes("VP8")), `webm -> opus says the video is dropped: ${dropped.status} ${JSON.stringify(dropped.losses)}`);
+const opusBack = sublime.convert(asOpus.bytes, "opus", "webm");
+check(opusBack.status === "converted", `opus -> webm: ${opusBack.status} ${opusBack.message}`);
+const cuesId = [0x1c, 0x53, 0xbb, 0x6b];
+const count = (bytes, pattern) => {
+  let found = 0;
+  for (let at = 0; at + pattern.length <= bytes.length; at += 1) {
+    if (pattern.every((byte, offset) => bytes[at + offset] === byte)) found += 1;
+  }
+  return found;
+};
+const live = media("live-vp8-opus.webm");
+const indexed = sublime.convert(live, "webm", "webm");
+check(indexed.status === "converted" && count(live, cuesId) === 0 && count(indexed.bytes, cuesId) === 2, `a recording gets its index: ${indexed.status} ${indexed.message}`);
+const clip = sublime.convert(webm, "webm", "webm", { start: "0:01", end: 1.5, noAudio: true, stripMetadata: true });
+check(clip.status === "converted" && clip.bytes.length < webm.length / 2 && count(clip.bytes, [...new TextEncoder().encode("A title")]) === 0, `a cut, muted, stripped webm: ${clip.status} ${clip.message} ${clip.bytes.length}`);
+check(sublime.convert(webm, "webm", "webm", { start: 2, end: 1 }).status === "failed", "end before start is refused");
+check(sublime.convert(webm, "webm", "webm", { audioTrack: "sound" }).status === "failed", "a bad track is refused");
+check(sublime.convert(webm, "webm", "webm", { audioTrack: 2 }).status === "failed", "an audio track the file does not have is refused");
+check(sublime.convert(webm, "webm", "webm", { track: "audio" }).status === "failed", "the old track option is not known");
+const oggFlac = sublime.convert(new Uint8Array(readFileSync("tests/fixtures/containers/cover.flac")), "flac", "ogg");
+check(oggFlac.status === "converted" && startsWith(oggFlac.bytes, "OggS"), `flac -> ogg: ${oggFlac.status} ${oggFlac.message}`);
+const transport = sublime.convert(new Uint8Array(readFileSync("tests/fixtures/ts/h264-aac.ts")), "ts", "mkv");
+check(transport.status === "converted", `ts -> mkv: ${transport.status} ${transport.message}`);
+const webmFormat = sublime.formats().find(format => format.id === "webm");
+check(["no-audio", "no-video", "audio-track", "start", "end"].every(name => webmFormat.read_options.some(option => option.name === name)) && webmFormat.write_options.some(option => option.name === "strip-metadata"), "formats() lists the stream-copy options");
+
+// The push muxer (`sublime-media.js`): encoded chunks in, a WebM out,
+// whole or in pieces. The tracks come with the encoders' first chunks.
+const opusHead = new Uint8Array([...new TextEncoder().encode("OpusHead"), 1, 2, 0x38, 1, 0x80, 0xbb, 0, 0, 0, 0, 0]);
+// What an EncodedVideoChunk or EncodedAudioChunk offers.
+const encoded = (type, timestamp, duration, bytes) => ({ type, timestamp, duration, byteLength: bytes.length, copyTo: (target) => target.set(bytes) });
+const pushChunks = (muxer) => {
+  // Video runs a second ahead of the audio, as encoders do; each
+  // encoder's first chunk brings its stream's configuration.
+  for (let frame = 0; frame < 60; frame += 1) {
+    const chunk = encoded(frame % 30 === 0 ? "key" : "delta", frame * 33333, 33333, new Uint8Array(200).fill(frame));
+    muxer.addVideoChunk(chunk, frame === 0 ? { decoderConfig: { codec: "vp09.00.10.08", codedWidth: 320, codedHeight: 240 } } : {});
+    if (frame >= 30) {
+      for (let packet = 0; packet < 2; packet += 1) {
+        const time = ((frame - 30) * 2 + packet) * 20000;
+        muxer.addAudioChunk(encoded("key", time, 20000, new Uint8Array([0xf8, 1, 2, 3])),
+          time === 0 ? { decoderConfig: { codec: "opus", sampleRate: 48000, numberOfChannels: 2, description: opusHead } } : {});
+      }
+    }
+  }
+};
+const whole = sublime.createMuxer("webm", { video: true, audio: true });
+pushChunks(whole);
+const finished = whole.finish();
+check(finished.bytes.length === finished.size && finished.warnings.length === 0 && count(finished.bytes, cuesId) === 2, `the muxer returns the whole file: ${finished.size}`);
+// The codec string's profile, level and depth, as WebM's list of VP9 features.
+check(count(finished.bytes, [1, 1, 0, 2, 1, 10, 3, 1, 8, 4, 1, 1]) === 1, "the VP9 track states its profile, level and depth");
+const pieces = [];
+const streamed = sublime.createMuxer("webm", { video: true, audio: true, onData: (bytes, position) => pieces.push({ bytes: bytes.slice(), position }) });
+pushChunks(streamed);
+const tail = streamed.finish();
+// In order to the end of the file, then back over its start.
+const assembled = new Uint8Array(tail.size);
+const patches = [];
+let expectedPosition = 0;
+for (const piece of pieces) {
+  if (piece.position === expectedPosition) {
+    assembled.set(piece.bytes, piece.position);
+    expectedPosition += piece.bytes.length;
+  } else {
+    patches.push(piece);
+  }
+}
+check(expectedPosition === tail.size && tail.bytes === null && pieces.length - patches.length >= 3, `the muxer hands out the file in order: ${pieces.length} pieces, ${expectedPosition} of ${tail.size}`);
+const unpatched = sublime.convert(assembled, "webm", "mkv");
+check(unpatched.status === "converted", `the file reads before its patches: ${unpatched.status} ${unpatched.message}`);
+for (const { position, bytes } of patches) assembled.set(bytes, position);
+check(patches.length === 3 && patches.every((patch) => patch.position < 200) && sameBytes(assembled, finished.bytes), `the pieces and the patches make the whole file: ${patches.length} patches`);
+const reread = sublime.convert(finished.bytes, "webm", "opus", { noVideo: true });
+check(reread.status === "converted" && reread.bytes.length > 400, `the muxed file's audio comes back out: ${reread.status} ${reread.message}`);
+// And the file a muxer wrote goes on into MP4, streams copied.
+const muxedToMp4 = sublime.convert(finished.bytes, "webm", "mp4");
+check(muxedToMp4.status.startsWith("converted") && startsWith(muxedToMp4.bytes.slice(4), "ftyp"), `the muxed WebM converts to MP4: ${muxedToMp4.status} ${muxedToMp4.message}`);
+// An AV1 encoder gives no description: the track's av1C is made from
+// the sequence header in its first key chunk.
+const av1 = sublime.createMuxer("webm", { tracks: [{ codec: "av01.0.00M.08", codedWidth: 160, codedHeight: 120 }] });
+av1.addChunk(0, new Uint8Array([0x12, 0x00, 0x0a, 0x0a, 0, 0, 0, 3, 180, 255, 113, 43, 228, 1, 0x32, 0x01, 0x80]), { type: "key", timestamp: 0, duration: 40000 });
+check(count(av1.finish().bytes, [0x81, 0x00, 0x0c, 0x00, 0x0a, 0x0a, 0, 0, 0, 3, 180]) === 1, "an AV1 track gets its av1C from the stream");
+// Matroska holds what WebM does not, with tags.
+const avcC = new Uint8Array([1, 100, 0, 31, 0xff, 0xe1, 0, 4, 0x67, 0x64, 0, 31, 1, 0, 2, 0x68, 0xee]);
+const matroska = sublime.createMuxer("mkv", {
+  tracks: [{ codec: "avc1.64001f", codedWidth: 64, codedHeight: 48, description: avcC }, { codec: "mp4a.40.2", sampleRate: 48000, numberOfChannels: 2 }],
+  tags: { title: "A pushed file" },
+});
+matroska.addChunk(0, new Uint8Array([0, 0, 0, 1, 0x65]), { type: "key", timestamp: 0, duration: 40000 });
+matroska.addChunk(1, new Uint8Array([0x21, 0x10, 0x04]), { type: "key", timestamp: 0, duration: 21333 });
+const pushedMkv = matroska.finish();
+check(startsWith(pushedMkv.bytes, "\x1a\x45\xdf\xa3") && count(pushedMkv.bytes, [...new TextEncoder().encode("A pushed file")]) === 1 && count(pushedMkv.bytes, [...new TextEncoder().encode("V_MPEG4/ISO/AVC")]) === 1, "a Matroska file is pushed with H.264, AAC and a title");
+let refusedMuxer = "";
+try { sublime.createMuxer("webm", { tracks: [{ codec: "avc1.64001f", codedWidth: 16, codedHeight: 16, description: new Uint8Array(8) }] }); } catch (error) { refusedMuxer = error.message; }
+check(refusedMuxer.includes("WebM does not hold"), `H.264 into WebM is refused: ${refusedMuxer}`);
+let refusedLayout = "";
+try { sublime.createMuxer("webm", { layout: "faststart" }); } catch (error) { refusedLayout = error.message; }
+check(refusedLayout.includes("one layout"), `a layout for WebM is refused: ${refusedLayout}`);
+let refusedLate = "";
+try { whole.addChunk(0, new Uint8Array(1), { type: "key", timestamp: 0 }); } catch (error) { refusedLate = error.message; }
+check(refusedLate.includes("finished"), `a chunk after finish is refused: ${refusedLate}`);
+
 if (failures.length) {
   console.error("smoke test failed:\n  " + failures.join("\n  "));
   process.exit(1);

@@ -337,6 +337,9 @@ pub struct ConvertOptions {
     /// The size an image written is resized to, and an icon's sizes;
     /// nothing when empty.
     pub resize: crate::image::size::ResizeOptions,
+    /// What a stream copy between media containers does on the way:
+    /// tracks left out, tags removed, the picture turned, a stretch cut.
+    pub copy: crate::media::options::CopyOptions,
 }
 
 impl ConvertOptions {
@@ -345,6 +348,20 @@ impl ConvertOptions {
     pub fn before_last_hop(&self) -> ConvertOptions {
         ConvertOptions {
             resize: crate::image::size::ResizeOptions::default(),
+            ..self.clone()
+        }
+    }
+
+    /// These options for a hop after a container pair has run: tracks
+    /// are chosen, tags stripped and the span cut once, by the first
+    /// hop that moves packets.
+    pub fn after_media_hop(&self) -> ConvertOptions {
+        let layout = self.copy.layout;
+        ConvertOptions {
+            copy: crate::media::options::CopyOptions {
+                layout,
+                ..Default::default()
+            },
             ..self.clone()
         }
     }
@@ -423,6 +440,17 @@ pub trait Converter: Sync {
     /// carries only a document's tables into a data format: there would be
     /// nothing for it to carry. A constant; it runs none of the conversion.
     fn drops_tables(&self) -> bool {
+        false
+    }
+
+    /// Whether this converter moves coded streams from one container to
+    /// another without decoding them (the container pairs). The planner
+    /// never puts two such converters in a row: what the second could
+    /// carry on is only what all three containers hold, and the pair from
+    /// the first's input straight to the second's output exists exactly
+    /// when there is such a codec. A constant; it runs none of the
+    /// conversion.
+    fn copies_streams(&self) -> bool {
         false
     }
 

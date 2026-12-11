@@ -11,70 +11,35 @@
 //! survive. Nothing is resampled or mixed here: an adapter between a
 //! reader and a writer (`fit::Fitted`) changes the sample format only
 //! where the target cannot hold the source's, and says what that cost.
+//!
+//! The media family shares part of this module, and a build with `media`
+//! and without `audio` has that part alone: what a file carries beside
+//! its samples (`metadata`), where its bytes come from (`source`), the
+//! speaker `Layout` a Vorbis comment may state, and what a reader has to
+//! say (`Notes`, `AudioError`, `cannot_hold`). The samples themselves
+//! (`samples`: `Spec`, `Block`, `AudioSink`, `Collect`), the adapters
+//! (`checked`, `fit`) and the PCM packing (`pcm`) are the audio family's.
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod checked;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod fit;
 pub mod metadata;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod pcm;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+mod samples;
 pub mod source;
 
 use std::fmt;
 use std::io;
 
 pub use metadata::{Metadata, Picture, Tag, TagKey};
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub use samples::{
+    AudioSink, BLOCK_FRAMES, Block, Collect, MAX_BLOCK_SAMPLES, MAX_CHANNELS, SampleFormat, Spec,
+};
 pub use source::Source;
-
-/// The most channels a stream may have: WAV's field is 16 bits, but a
-/// frame is allocated whole many times over, and nothing real passes 64.
-pub const MAX_CHANNELS: u16 = 255;
-
-/// The frames a reader aims to put in one block. A sink takes any size.
-pub const BLOCK_FRAMES: usize = 4096;
-
-/// The most samples (frames times channels) one block may hold: what a
-/// sink may be asked to buffer at once.
-pub const MAX_BLOCK_SAMPLES: usize = 1 << 22;
-
-/// How one sample is stored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SampleFormat {
-    /// A signed integer of 1 to 32 bits.
-    Int(u8),
-    /// IEEE 754 single precision, full scale at 1.0.
-    Float32,
-    /// IEEE 754 double precision, full scale at 1.0.
-    Float64,
-}
-
-impl SampleFormat {
-    /// The bits of one sample.
-    pub fn bits(self) -> u32 {
-        match self {
-            SampleFormat::Int(bits) => u32::from(bits),
-            SampleFormat::Float32 => 32,
-            SampleFormat::Float64 => 64,
-        }
-    }
-
-    /// The whole bytes a sample takes in a byte-aligned container.
-    pub fn bytes(self) -> usize {
-        self.bits().div_ceil(8) as usize
-    }
-
-    pub fn is_float(self) -> bool {
-        !matches!(self, SampleFormat::Int(_))
-    }
-}
-
-impl fmt::Display for SampleFormat {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SampleFormat::Int(bits) => write!(formatter, "{bits}-bit integer"),
-            SampleFormat::Float32 => formatter.write_str("32-bit float"),
-            SampleFormat::Float64 => formatter.write_str("64-bit float"),
-        }
-    }
-}
 
 /// Which speaker each channel feeds, as the bit mask WAV's extensible
 /// header defines (`dwChannelMask`; channels come in the order of their
@@ -123,55 +88,6 @@ impl Layout {
     }
 }
 
-/// The shape of a stream: settled before the first sample.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Spec {
-    pub channels: u16,
-    /// Frames a second.
-    pub sample_rate: u32,
-    pub format: SampleFormat,
-    pub layout: Layout,
-    /// The frames to come, when the source knows (a stream of unknown
-    /// length does not). A sink told a count gets exactly that many.
-    pub frames: Option<u64>,
-}
-
-impl Spec {
-    /// The bytes a frame takes in a byte-aligned container.
-    pub fn frame_bytes(&self) -> usize {
-        usize::from(self.channels) * self.format.bytes()
-    }
-}
-
-/// Some whole frames of interleaved samples, in the spec's format.
-#[derive(Debug, Clone, Copy)]
-pub enum Block<'a> {
-    Int(&'a [i32]),
-    Float32(&'a [f32]),
-    Float64(&'a [f64]),
-}
-
-impl Block<'_> {
-    /// The samples in the block (frames times channels).
-    pub fn samples(&self) -> usize {
-        match self {
-            Block::Int(samples) => samples.len(),
-            Block::Float32(samples) => samples.len(),
-            Block::Float64(samples) => samples.len(),
-        }
-    }
-
-    /// Whether the block is in `format`'s representation.
-    pub fn is(&self, format: SampleFormat) -> bool {
-        matches!(
-            (self, format),
-            (Block::Int(_), SampleFormat::Int(_))
-                | (Block::Float32(_), SampleFormat::Float32)
-                | (Block::Float64(_), SampleFormat::Float64)
-        )
-    }
-}
-
 /// What a reader, an adapter or a writer has to say about a conversion
 /// beside its result: what it tolerated, and what could not be carried.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -203,31 +119,6 @@ impl Notes {
             self.lose(loss);
         }
     }
-}
-
-/// Where audio goes as it is read: `start` once, then `block` with whole
-/// frames until the stream is over, then `finish`. A writer is a sink; so
-/// are the adapters between a reader and a writer.
-pub trait AudioSink {
-    /// The sample format the sink will store a stream of `spec` in: the
-    /// spec's own unless the target cannot hold it. `fit::Fitted` asks
-    /// before `start` and converts the samples when the answer differs.
-    fn holds(&self, spec: &Spec) -> SampleFormat {
-        spec.format
-    }
-
-    /// The stream's shape and everything it carries beside samples.
-    fn start(&mut self, spec: &Spec, metadata: &Metadata) -> io::Result<()>;
-
-    /// Whole frames, interleaved, in the format `start` was given.
-    fn block(&mut self, block: Block<'_>) -> io::Result<()>;
-
-    /// The stream is over: every frame has been given.
-    fn finish(&mut self) -> io::Result<()>;
-
-    /// Adds what the sink tolerated and what it could not hold to
-    /// `notes`; asked once, after `finish`.
-    fn notes(&mut self, _notes: &mut Notes) {}
 }
 
 /// What goes wrong reading an audio file: the file, a feature of its
@@ -282,38 +173,4 @@ impl From<io::Error> for AudioError {
 #[inline(never)]
 pub fn cannot_hold(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, message.into())
-}
-
-/// A sink that keeps everything: the whole-file readers of tests and of
-/// callers that want the samples in memory.
-#[derive(Debug, Default)]
-pub struct Collect {
-    pub spec: Option<Spec>,
-    pub metadata: Metadata,
-    pub ints: Vec<i32>,
-    pub floats: Vec<f32>,
-    pub doubles: Vec<f64>,
-    pub finished: bool,
-}
-
-impl AudioSink for Collect {
-    fn start(&mut self, spec: &Spec, metadata: &Metadata) -> io::Result<()> {
-        self.spec = Some(*spec);
-        self.metadata = metadata.clone();
-        Ok(())
-    }
-
-    fn block(&mut self, block: Block<'_>) -> io::Result<()> {
-        match block {
-            Block::Int(samples) => self.ints.extend_from_slice(samples),
-            Block::Float32(samples) => self.floats.extend_from_slice(samples),
-            Block::Float64(samples) => self.doubles.extend_from_slice(samples),
-        }
-        Ok(())
-    }
-
-    fn finish(&mut self) -> io::Result<()> {
-        self.finished = true;
-        Ok(())
-    }
 }
