@@ -174,7 +174,23 @@ pub fn write_from(
         layout,
         metadata,
     };
+    // What an audio track's edit list skips at its start (Opus
+    // pre-skip, as a Matroska demuxer states it) is said again in the
+    // file written; a video track's is made from its packets' times.
+    let priming: Vec<i64> = kept
+        .iter()
+        .map(|track| {
+            let first = track.edits.iter().find_map(|edit| edit.media_time);
+            match track.kind {
+                TrackKind::Audio => first.unwrap_or(0),
+                _ => 0,
+            }
+        })
+        .collect();
     let mut writer = Mp4Writer::new(kept, options)?;
+    for (track, ticks) in priming.into_iter().enumerate() {
+        writer.set_priming(track, ticks);
+    }
     let mut buffer = Vec::new();
     while let Some(packet) = demuxer.next_packet()? {
         let Some(track) = places.get(packet.track).copied().flatten() else {
@@ -251,6 +267,11 @@ impl Converter for ContainerPair {
             context.loss(self.name, Location::default(), loss);
         }
         Ok(())
+    }
+
+    /// A stream copy: the planner never follows one with another.
+    fn copies_streams(&self) -> bool {
+        true
     }
 }
 

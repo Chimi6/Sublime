@@ -209,6 +209,7 @@ pub fn all_converters() -> &'static [Entry] {
         for pair in media::pairs() {
             all.push(pair.entry());
         }
+        all.extend(media::crossing_entries());
         for pair in container::pairs() {
             all.push(pair.entry());
         }
