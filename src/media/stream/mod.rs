@@ -94,7 +94,7 @@ pub struct Audio {
 /// One stream of a file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Track {
-    /// The track's number in its source, for messages and `--track`.
+    /// The track's number in its source, for messages.
     pub id: u32,
     pub kind: Kind,
     pub codec: Codec,

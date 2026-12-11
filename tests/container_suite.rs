@@ -14,7 +14,7 @@ use sublime::audio::{Source, TagKey};
 use sublime::converters::media::{Container, read_media, remux};
 use sublime::event::amend_bytes;
 use sublime::io::flac::md5::Md5;
-use sublime::media::stream::filter::{MediaOptions, TrackChoice};
+use sublime::media::stream::filter::MediaOptions;
 use sublime::media::stream::{Codec, Collect, Kind, MediaError, Notes};
 
 fn fixture_dir() -> PathBuf {
@@ -355,7 +355,7 @@ fn a_recording_without_sizes_gets_its_index_and_length() {
 fn tracks_are_chosen_muted_and_stripped() {
     let webm = fixture("vp8-opus.webm");
     let audio = MediaOptions {
-        track: Some(TrackChoice::Audio),
+        no_video: true,
         ..MediaOptions::default()
     };
     let (output, _) = convert(Container::WebM, Container::WebM, &webm, audio).unwrap();

@@ -11,7 +11,7 @@ out of it, `push.rs` is the muxer a host pushes encoder output into.
 
 - `mkv` and `webm` to each other, to `ogg`, `opus` and `flac` (the audio
   tracks those hold), and into themselves (a recording gets its index
-  and length; with `--track`, `--no-audio`, `--strip-metadata`,
+  and length; with `--no-audio`, `--no-video`, `--audio-track`, `--strip-metadata`,
   `--start`, `--end`, a file is filtered or cut): shipped, streams
   copied bit for bit.
 - From `ogg`, `opus`, `flac` and `ts` into `mkv` (and `webm` where the

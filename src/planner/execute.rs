@@ -64,7 +64,7 @@ pub fn execute_in_memory(
         if media_spent {
             early_options = early_options.after_media_hop();
         }
-        media_spent |= crate::converters::media::is_media_pair(converter);
+        media_spent |= converter.converter.copies_streams();
         let mut early = Context::new(&mut *context.sink, &early_options);
         let mut next = Vec::new();
         if is_first {

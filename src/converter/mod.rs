@@ -334,9 +334,6 @@ pub struct ConvertOptions {
     /// The size an image written is resized to, and an icon's sizes;
     /// nothing when empty.
     pub resize: crate::image::size::ResizeOptions,
-    /// What a conversion between media containers keeps: which tracks,
-    /// whether tags, which span of time; everything when empty.
-    pub media: crate::media::stream::filter::MediaOptions,
     /// What a stream copy between media containers does on the way:
     /// tracks left out, tags removed, the picture turned, a stretch cut.
     pub copy: crate::media::options::CopyOptions,
@@ -356,8 +353,12 @@ impl ConvertOptions {
     /// are chosen, tags stripped and the span cut once, by the first
     /// hop that moves packets.
     pub fn after_media_hop(&self) -> ConvertOptions {
+        let layout = self.copy.layout;
         ConvertOptions {
-            media: crate::media::stream::filter::MediaOptions::default(),
+            copy: crate::media::options::CopyOptions {
+                layout,
+                ..Default::default()
+            },
             ..self.clone()
         }
     }

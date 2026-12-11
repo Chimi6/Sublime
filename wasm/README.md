@@ -233,7 +233,7 @@ Opus file holds one Opus stream).
 
 ```js
 // The Opus track of a WebM, as an .opus file.
-sublime.convert(webm, "webm", "opus", { track: "audio" });
+sublime.convert(webm, "webm", "opus", { noVideo: true });
 // Matroska to WebM, muted, without tags, from 0:30 to 1:15.5.
 sublime.convert(mkv, "mkv", "webm", { noAudio: true, stripMetadata: true, start: "0:30", end: 75.5 });
 // A MediaRecorder file (no sizes, no index, no duration) made seekable.
@@ -244,8 +244,9 @@ sublime.convert(ts, "ts", "mkv");
 
 | Option | Value | What it does |
 |---|---|---|
-| `track` | `"audio"`, `"video"`, or a number from 1 | Keeps the audio tracks, the video tracks, or that one track. |
 | `noAudio` | `true` | Drops the audio tracks. |
+| `noVideo` | `true` | Drops the video tracks. |
+| `audioTrack` | a number from 1 | Keeps only that audio track. |
 | `stripMetadata` | `true` | Drops tags, cover pictures, track names, chapter titles. |
 | `start`, `end` | seconds (`12.5`) or `"h:mm:ss.fff"` | The span kept, measured on the input. |
 

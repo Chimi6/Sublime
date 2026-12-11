@@ -27,7 +27,6 @@ fn convert_with(
         font: None,
         fonts: Vec::new(),
         resize: Default::default(),
-        media: Default::default(),
         copy: Default::default(),
     };
     let mut sink = NullSink;

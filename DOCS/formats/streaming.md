@@ -72,13 +72,19 @@ it was; any other fourcc is `Other("MP4/dtsc")`.
 
 ## The filter
 
-`media::filter::Filter` sits between every demuxer and muxer and carries
-out the options (`MediaOptions` in `ConvertOptions::media`):
+`media::stream::filter::Filter` sits between every demuxer and muxer and
+carries out the shared stream-copy options (`media::options::CopyOptions`
+in `ConvertOptions::copy`, turned into the filter's own `MediaOptions`
+by `MediaOptions::from_copy`: the same fields, times in nanoseconds):
 
-- `--track audio|video|<n>` keeps the audio tracks, the video tracks, or
-  the nth track; `--no-audio` drops the audio tracks. A track the target
-  cannot hold is dropped and reported as a loss; when none is left the
+- `--no-audio` drops the audio tracks, `--no-video` the video tracks,
+  and `--audio-track <n>` keeps only the nth audio track (from 1; a
+  number the file does not have is an error). A track the target cannot
+  hold is dropped and reported as a loss; when none is left the
   conversion fails.
+- `--rotate` and `--layout` are not honoured: Matroska and Ogg have no
+  turn to state and one place for the index, so these pairs do not
+  claim them and the command line warns that the flag has no effect.
 - `--strip-metadata` drops tags, pictures, image attachments, track
   names, chapter titles, and the fields of a Vorbis comment header
   carried in a track's configuration.

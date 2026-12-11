@@ -311,8 +311,8 @@ const startsWith = (bytes, text) => new TextDecoder("latin1").decode(bytes.slice
 const webm = media("vp8-opus.webm");
 const asMkv = sublime.convert(webm, "webm", "mkv");
 check(asMkv.status === "converted" && startsWith(asMkv.bytes, "\x1a\x45\xdf\xa3"), `webm -> mkv: ${asMkv.status} ${asMkv.message}`);
-const asOpus = sublime.convert(webm, "webm", "opus", { track: "audio" });
-check(asOpus.status === "converted" && startsWith(asOpus.bytes, "OggS"), `webm -> opus with track: audio: ${asOpus.status} ${asOpus.message}`);
+const asOpus = sublime.convert(webm, "webm", "opus", { noVideo: true });
+check(asOpus.status === "converted" && startsWith(asOpus.bytes, "OggS"), `webm -> opus with noVideo: ${asOpus.status} ${asOpus.message}`);
 const dropped = sublime.convert(webm, "webm", "opus");
 check(dropped.status === "converted-with-loss" && dropped.losses.some(loss => String(loss.description ?? loss).includes("VP8")), `webm -> opus says the video is dropped: ${dropped.status} ${JSON.stringify(dropped.losses)}`);
 const opusBack = sublime.convert(asOpus.bytes, "opus", "webm");
@@ -331,13 +331,15 @@ check(indexed.status === "converted" && count(live, cuesId) === 0 && count(index
 const clip = sublime.convert(webm, "webm", "webm", { start: "0:01", end: 1.5, noAudio: true, stripMetadata: true });
 check(clip.status === "converted" && clip.bytes.length < webm.length / 2 && count(clip.bytes, [...new TextEncoder().encode("A title")]) === 0, `a cut, muted, stripped webm: ${clip.status} ${clip.message} ${clip.bytes.length}`);
 check(sublime.convert(webm, "webm", "webm", { start: 2, end: 1 }).status === "failed", "end before start is refused");
-check(sublime.convert(webm, "webm", "webm", { track: "sound" }).status === "failed", "a bad track is refused");
+check(sublime.convert(webm, "webm", "webm", { audioTrack: "sound" }).status === "failed", "a bad track is refused");
+check(sublime.convert(webm, "webm", "webm", { audioTrack: 2 }).status === "failed", "an audio track the file does not have is refused");
+check(sublime.convert(webm, "webm", "webm", { track: "audio" }).status === "failed", "the old track option is not known");
 const oggFlac = sublime.convert(new Uint8Array(readFileSync("tests/fixtures/containers/cover.flac")), "flac", "ogg");
 check(oggFlac.status === "converted" && startsWith(oggFlac.bytes, "OggS"), `flac -> ogg: ${oggFlac.status} ${oggFlac.message}`);
 const transport = sublime.convert(new Uint8Array(readFileSync("tests/fixtures/ts/h264-aac.ts")), "ts", "mkv");
 check(transport.status === "converted", `ts -> mkv: ${transport.status} ${transport.message}`);
 const webmFormat = sublime.formats().find(format => format.id === "webm");
-check(["track", "no-audio", "strip-metadata", "start", "end"].every(name => webmFormat.read_options.some(option => option.name === name)), "formats() lists the media options");
+check(["no-audio", "no-video", "audio-track", "start", "end"].every(name => webmFormat.read_options.some(option => option.name === name)) && webmFormat.write_options.some(option => option.name === "strip-metadata"), "formats() lists the stream-copy options");
 
 // The push muxer: encoded chunks in, a WebM out, whole or in pieces.
 const opusHead = new Uint8Array([...new TextEncoder().encode("OpusHead"), 1, 2, 0x38, 1, 0x80, 0xbb, 0, 0, 0, 0, 0]);
@@ -380,7 +382,7 @@ const unpatched = sublime.convert(assembled, "webm", "mkv");
 check(unpatched.status === "converted", `the file reads before its patches: ${unpatched.status} ${unpatched.message}`);
 for (const { position, data } of tail.patches) assembled.set(data, position);
 check(tail.patches.length === 3 && sameBytes(assembled, finished.bytes), "the pieces and the patches make the whole file");
-const reread = sublime.convert(finished.bytes, "webm", "opus", { track: "audio" });
+const reread = sublime.convert(finished.bytes, "webm", "opus", { noVideo: true });
 check(reread.status === "converted" && reread.bytes.length > 400, `the muxed file's audio comes back out: ${reread.status} ${reread.message}`);
 // An AV1 encoder gives no description: the track's av1C is made from
 // the sequence header in its first key chunk.

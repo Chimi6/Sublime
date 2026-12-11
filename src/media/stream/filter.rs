@@ -1,6 +1,7 @@
 //! The adapter between a demuxer and a muxer that carries out what a
 //! conversion was asked for beside the change of container: which tracks
-//! are kept (`--track`, `--no-audio`, and whatever the target cannot
+//! are kept (`--no-audio`, `--no-video`, `--audio-track`, and whatever the
+//! target cannot
 //! hold), whether tags travel (`--strip-metadata`), and the span of time
 //! (`--start`, `--end`). Nothing is decoded, so a cut falls where the
 //! streams allow one: at a video key frame, at a packet of sound.
@@ -9,38 +10,19 @@ use std::io;
 
 use super::xiph;
 use super::{Codec, Header, Kind, MAX_PACKET_BYTES, MediaSink, Notes, Packet, Track, rescale};
+use crate::media::options::CopyOptions;
 
-/// The tracks `--track` keeps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrackChoice {
-    /// Every audio track, and nothing else.
-    Audio,
-    /// Every video track, and nothing else.
-    Video,
-    /// The one track with this number, counted from 1 in the file's
-    /// order.
-    Number(u32),
-}
-
-impl TrackChoice {
-    pub fn parse(text: &str) -> Option<TrackChoice> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "audio" => Some(TrackChoice::Audio),
-            "video" => Some(TrackChoice::Video),
-            digits => match digits.parse::<u32>() {
-                Ok(number) if number >= 1 => Some(TrackChoice::Number(number)),
-                _ => None,
-            },
-        }
-    }
-}
-
-/// What a conversion between containers was asked for beside the
-/// container.
+/// What the filter is asked for: the stream-copy options
+/// (`media::options::CopyOptions`) that mean something to a copy of
+/// packets, with times in nanoseconds. `--rotate` and `--layout` are not
+/// here: Matroska and Ogg have neither a turn to write nor a choice of
+/// where the index goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MediaOptions {
-    pub track: Option<TrackChoice>,
     pub no_audio: bool,
+    pub no_video: bool,
+    /// The one audio track kept, counted from 1 among the audio tracks.
+    pub audio_track: Option<u32>,
     pub strip_metadata: bool,
     /// Nanoseconds from the start of the file where the output begins.
     pub start: Option<u64>,
@@ -49,6 +31,19 @@ pub struct MediaOptions {
 }
 
 impl MediaOptions {
+    /// The filter's options out of a conversion's.
+    pub fn from_copy(copy: &CopyOptions) -> MediaOptions {
+        let nanoseconds = |micros: u64| micros.saturating_mul(1000);
+        MediaOptions {
+            no_audio: copy.no_audio,
+            no_video: copy.no_video,
+            audio_track: copy.audio_track,
+            strip_metadata: copy.strip_metadata,
+            start: copy.start.map(nanoseconds),
+            end: copy.end.map(nanoseconds),
+        }
+    }
+
     pub fn is_set(&self) -> bool {
         *self != MediaOptions::default()
     }
@@ -60,50 +55,12 @@ impl MediaOptions {
         {
             return Some("--end must be later than --start");
         }
-        if self.no_audio && self.track == Some(TrackChoice::Audio) {
-            return Some("--no-audio and --track audio leave nothing");
-        }
         None
     }
 
     fn trims(&self) -> bool {
         self.start.is_some() || self.end.is_some()
     }
-}
-
-/// A time on the command line as nanoseconds: seconds with a fraction
-/// (`90`, `12.5`) or `[hours:]minutes:seconds` (`1:30`, `0:01:30.25`).
-pub fn parse_time(text: &str) -> Option<u64> {
-    let text = text.trim();
-    let mut parts: Vec<&str> = text.split(':').collect();
-    if parts.is_empty() || parts.len() > 3 {
-        return None;
-    }
-    let seconds_text = parts.pop()?;
-    let (whole, fraction) = match seconds_text.split_once('.') {
-        Some((whole, fraction)) => (whole, fraction),
-        None => (seconds_text, ""),
-    };
-    let all_digits = |digits: &str| digits.bytes().all(|byte| byte.is_ascii_digit());
-    if whole.is_empty() || !all_digits(whole) || !all_digits(fraction) || fraction.len() > 9 {
-        return None;
-    }
-    let mut total: u64 = whole.parse().ok()?;
-    let mut unit = 60u64;
-    while let Some(part) = parts.pop() {
-        if part.is_empty() || !all_digits(part) {
-            return None;
-        }
-        let count: u64 = part.parse().ok()?;
-        total = total.checked_add(count.checked_mul(unit)?)?;
-        unit *= 60;
-    }
-    let mut nanoseconds = 0u64;
-    if !fraction.is_empty() {
-        let digits: u64 = fraction.parse().ok()?;
-        nanoseconds = digits * 10u64.pow(9 - fraction.len() as u32);
-    }
-    total.checked_mul(1_000_000_000)?.checked_add(nanoseconds)
 }
 
 /// Opus needs 80 ms of packets before a cut for its output to settle.
@@ -184,15 +141,19 @@ impl<'a> Filter<'a> {
         }
     }
 
-    fn chosen(&self, position: usize, track: &Track) -> bool {
-        if self.options.no_audio && track.kind == Kind::Audio {
-            return false;
-        }
-        match self.options.track {
-            None => true,
-            Some(TrackChoice::Audio) => track.kind == Kind::Audio,
-            Some(TrackChoice::Video) => track.kind == Kind::Video,
-            Some(TrackChoice::Number(number)) => position + 1 == number as usize,
+    /// Whether the options keep `track`, the `audio_number`th audio
+    /// track from 1 when it is one.
+    fn chosen(&self, track: &Track, audio_number: u32) -> bool {
+        match track.kind {
+            Kind::Audio => {
+                !self.options.no_audio
+                    && self
+                        .options
+                        .audio_track
+                        .is_none_or(|wanted| wanted == audio_number)
+            }
+            Kind::Video => !self.options.no_video,
+            Kind::Subtitle | Kind::Other => true,
         }
     }
 
@@ -440,8 +401,15 @@ impl MediaSink for Filter<'_> {
     fn start(&mut self, header: &Header) -> io::Result<()> {
         let mut tracks = Vec::new();
         self.map = Vec::with_capacity(header.tracks.len());
-        for (position, track) in header.tracks.iter().enumerate() {
-            if !self.chosen(position, track) {
+        if let Some(conflict) = self.options.conflict() {
+            return Err(super::cannot_hold(conflict));
+        }
+        let mut audio_number = 0u32;
+        for track in &header.tracks {
+            if track.kind == Kind::Audio {
+                audio_number += 1;
+            }
+            if !self.chosen(track, audio_number) {
                 self.map.push(None);
                 continue;
             }
@@ -465,6 +433,14 @@ impl MediaSink for Filter<'_> {
             }
             self.map.push(Some(tracks.len()));
             tracks.push(track.clone());
+        }
+        if let Some(wanted) = self.options.audio_track
+            && !self.options.no_audio
+            && wanted > audio_number
+        {
+            return Err(super::cannot_hold(format!(
+                "there is no audio track {wanted}: the file has {audio_number}"
+            )));
         }
         if tracks.is_empty() {
             let reason = if header.tracks.is_empty() {
@@ -636,18 +612,6 @@ mod tests {
     }
 
     #[test]
-    fn times_parse() {
-        assert_eq!(parse_time("90"), Some(90_000_000_000));
-        assert_eq!(parse_time("12.5"), Some(12_500_000_000));
-        assert_eq!(parse_time("1:30"), Some(90_000_000_000));
-        assert_eq!(parse_time("0:01:30.25"), Some(90_250_000_000));
-        assert_eq!(parse_time(""), None);
-        assert_eq!(parse_time("1:2:3:4"), None);
-        assert_eq!(parse_time("-3"), None);
-        assert_eq!(parse_time("1.5x"), None);
-    }
-
-    #[test]
     fn a_cut_starts_at_the_key_frame_before_the_start() {
         let options = MediaOptions {
             start: Some(700_000_000),
@@ -677,7 +641,7 @@ mod tests {
     #[test]
     fn tracks_are_chosen_and_renumbered() {
         let options = MediaOptions {
-            track: Some(TrackChoice::Audio),
+            no_video: true,
             ..MediaOptions::default()
         };
         let collect = run(options);
@@ -691,5 +655,41 @@ mod tests {
         });
         assert_eq!(muted.header.tracks[0].kind, Kind::Video);
         assert_eq!(muted.packets.len(), 20);
+    }
+
+    #[test]
+    fn the_options_are_the_shared_ones() {
+        let copy = CopyOptions {
+            no_video: true,
+            audio_track: Some(1),
+            start: Some(1_500_000),
+            rotate: Some(90),
+            ..CopyOptions::default()
+        };
+        let options = MediaOptions::from_copy(&copy);
+        assert!(options.no_video && !options.no_audio);
+        assert_eq!(options.start, Some(1_500_000_000));
+        let first = run(MediaOptions {
+            audio_track: Some(1),
+            ..MediaOptions::default()
+        });
+        assert_eq!(first.header.tracks.len(), 2);
+        // The header has one audio track: there is no second.
+        let mut collect = Collect::default();
+        let accepts = |_: &Track| true;
+        let second = MediaOptions {
+            audio_track: Some(2),
+            ..MediaOptions::default()
+        };
+        let mut filter = Filter::new(&mut collect, second, &accepts, "the test", 8);
+        let error = filter.start(&header()).unwrap_err();
+        assert!(error.to_string().contains("no audio track 2"), "{error}");
+        let backwards = MediaOptions {
+            start: Some(5),
+            end: Some(5),
+            ..MediaOptions::default()
+        };
+        let mut filter = Filter::new(&mut collect, backwards, &accepts, "the test", 8);
+        assert!(filter.start(&header()).is_err());
     }
 }

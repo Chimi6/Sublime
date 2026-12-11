@@ -134,11 +134,11 @@ run_pair() {
   # webm -> opus: the sound alone, as an Ogg Opus file.
   bytes="$(size_of "$vp9_webm")"
   media_warm "$vp9_webm"
-  cmd_ours=("$sublime" convert -q --track audio "$vp9_webm" "$data/out-ours.opus")
+  cmd_ours=("$sublime" convert -q --no-video "$vp9_webm" "$data/out-ours.opus")
   set_command ffmpeg "${copy[@]}" -i "$vp9_webm" -vn -c copy "$data/out-ffmpeg.opus"
   set_command mkvextract mkvextract -q "$vp9_webm" tracks "1:$data/out-mkvextract.opus"
   alternated 5 ours ffmpeg mkvextract
-  standard_rows "webm -> opus (\`--track audio\`)" "vp9+opus" "$bytes" ffmpeg mkvextract
+  standard_rows "webm -> opus (\`--no-video\`)" "vp9+opus" "$bytes" ffmpeg mkvextract
   size_row "webm -> opus, vp9+opus" "$bytes" opus ffmpeg mkvextract
   rm -f "$data"/out-*
 
@@ -212,7 +212,7 @@ check_pair() {
   check_decodes "mkv -> webm, vp9+opus" "$out-minute.webm" "the first $minute s (\`--end $minute\`)"
   rm -f "$out"*
 
-  "$sublime" convert -q --track audio "$vp9_webm" "$out.opus"
+  "$sublime" convert -q --no-video "$vp9_webm" "$out.opus"
   check_hashes "webm -> opus, vp9+opus" "the input's sound (\`-map 0:a\`)" "$(stream_hashes "$vp9_webm" -map 0:a)" "$(stream_hashes "$out.opus")"
   check_ogg "webm -> opus, vp9+opus" "$out.opus" opusinfo
   check_decodes "webm -> opus, vp9+opus" "$out.opus" "the whole output"

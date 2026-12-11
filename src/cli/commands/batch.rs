@@ -139,7 +139,7 @@ pub fn run(args: &ConvertArgs, renderer: &mut dyn Sink) -> Result<ExitCode, CliE
             from,
             to,
             &plan_options,
-            args.resize.is_set() || args.media.is_set(),
+            args.resize.is_set() || args.copy.is_set(),
         )?;
         jobs.push(Job {
             input,

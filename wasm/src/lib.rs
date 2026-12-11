@@ -89,7 +89,6 @@ use sublime::io::font::Font;
 use sublime::io::matroska::push::{PushMuxer, TrackConfig, track_of};
 use sublime::io::pdf::compose::Uncovered;
 use sublime::media::options as copy_options;
-use sublime::media::stream::filter::TrackChoice;
 use sublime::planner::{self, PlanError, PlanOptions};
 use sublime::registry;
 
@@ -362,12 +361,6 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 };
                 given.push(parsed.ok_or_else(|| invalid(expected))?);
             }
-            "track" => {
-                let choice = TrackChoice::parse(value)
-                    .ok_or_else(|| invalid("audio, video, or a track number from 1"))?;
-                options.media.track = Some(choice);
-                given.push(Setting::Track);
-            }
             "no-audio" | "no-video" | "strip-metadata" => {
                 let on = match value {
                     "true" | "1" | "" => true,
@@ -429,13 +422,7 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
         // The command line's words, without the dashes.
         return Err(conflict.replace("--", ""));
     }
-    // The options both families of container share fill both sets
-    // until the two are one.
-    options.media.no_audio = options.copy.no_audio;
-    options.media.strip_metadata = options.copy.strip_metadata;
-    options.media.start = options.copy.start.map(|micros| micros.saturating_mul(1000));
-    options.media.end = options.copy.end.map(|micros| micros.saturating_mul(1000));
-    if let Some(conflict) = options.media.conflict() {
+    if let Some(conflict) = options.copy.conflict() {
         return Err(conflict.replace("--", ""));
     }
     Ok((options, given))
@@ -631,7 +618,7 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
         from,
         to,
         &plan_options,
-        options.resize.is_set() || options.media.is_set(),
+        options.resize.is_set() || options.copy.is_set(),
     ) {
         Ok(plan) => plan,
         Err(error @ PlanError::NoPath { .. }) => {
@@ -1331,7 +1318,6 @@ fn option_json(json: &mut String, option: &Setting) {
         Setting::Sheet | Setting::Delimiter | Setting::Font | Setting::Sizes => {
             json.push_str(",\"type\":\"text\"")
         }
-        Setting::Track => json.push_str(",\"type\":\"text\""),
         Setting::NoAudio | Setting::NoVideo | Setting::StripMetadata => {
             json.push_str(",\"type\":\"boolean\",\"default\":false")
         }

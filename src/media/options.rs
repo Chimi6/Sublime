@@ -52,6 +52,16 @@ impl CopyOptions {
     pub fn is_set(&self) -> bool {
         *self != CopyOptions::default()
     }
+
+    /// Why the options cannot all be honoured, when they cannot.
+    pub fn conflict(&self) -> Option<&'static str> {
+        if let (Some(start), Some(end)) = (self.start, self.end)
+            && end <= start
+        {
+            return Some("--end must be later than --start");
+        }
+        None
+    }
 }
 
 /// A time as `--start` and `--end` take it: seconds (`90`, `12.5`) or

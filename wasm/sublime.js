@@ -31,7 +31,7 @@
 // Media containers convert like any file, streams copied and never
 // re-encoded, with options to choose tracks, strip tags and cut:
 //
-//   sublime.convert(webm, "webm", "opus", { track: "audio" });
+//   sublime.convert(webm, "webm", "opus", { noVideo: true });
 //   sublime.convert(mkv, "mkv", "webm", { noAudio: true, stripMetadata: true, start: "0:30", end: 75.5 });
 //   sublime.convert(recording, "webm", "webm");  // a MediaRecorder file gets its index and length
 //

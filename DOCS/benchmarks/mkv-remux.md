@@ -73,7 +73,7 @@ little about a remuxer.
 
 **Commands.**
 
-    sublime convert -q IN OUT                       (and --track audio for webm to opus)
+    sublime convert -q IN OUT                       (and --no-video for webm to opus; the flag was --track audio when these runs were made)
     ffmpeg -hide_banner -loglevel error -y -i IN -map 0 -c copy OUT     (-vn -c copy for webm to opus)
     mkvmerge -q -o OUT IN                           (--webm for mkv to webm)
     mkvextract -q IN tracks 1:OUT.opus
@@ -226,8 +226,8 @@ Load average 8.5 before the checks and 10.9 after.
 | mkv -> webm, vp9+opus (966.4 MB): throughput (MB/s of input) [cpu 8] | 987.9 | 413.6 (ffmpeg) | 687.6 (mkvmerge) | PASS |
 | mkv -> webm, vp9+opus: peak memory (MB) | 8.1 | 71.5 (ffmpeg) | 47.9 (mkvmerge) | PASS |
 | [extra] mkv -> webm, vp9+opus: output size (% of the input) | 100.000 | 100.000 (ffmpeg) | 99.978 (mkvmerge) | n/a |
-| webm -> opus (`--track audio`), vp9+opus (966.4 MB): throughput (MB/s of input) [cpu 8] | 7354.1 | 2816.0 (ffmpeg) | 5492.7 (mkvextract) | PASS |
-| webm -> opus (`--track audio`), vp9+opus: peak memory (MB) | 5.1 | 70.0 (ffmpeg) | 26.8 (mkvextract) | PASS |
+| webm -> opus (`--no-video`), vp9+opus (966.4 MB): throughput (MB/s of input) [cpu 8] | 7354.1 | 2816.0 (ffmpeg) | 5492.7 (mkvextract) | PASS |
+| webm -> opus (`--no-video`), vp9+opus: peak memory (MB) | 5.1 | 70.0 (ffmpeg) | 26.8 (mkvextract) | PASS |
 | [extra] webm -> opus, vp9+opus: output size (% of the input) | 0.716 | 0.716 (ffmpeg) | 0.718 (mkvextract) | n/a |
 | ts -> mkv, h264+aac (467.1 MB): throughput (MB/s of input) [cpu 8] | 2178.4 | 844.3 (ffmpeg) | 440.0 (mkvmerge) | PASS |
 | ts -> mkv, h264+aac: peak memory (MB) | 11.2 | 81.0 (ffmpeg) | 56.1 (mkvmerge) | PASS |
@@ -278,8 +278,8 @@ Load average 3.9, 8.4, 12.9 before the run and 7.6, 8.3, 12.3 after;
 | mkv -> webm, vp9+opus (966.4 MB): throughput (MB/s of input) [cpu 8] | 2169.2 | 517.9 (ffmpeg) | 708.0 (mkvmerge) | PASS |
 | mkv -> webm, vp9+opus: peak memory (MB) | 7.8 | 71.1 (ffmpeg) | 47.8 (mkvmerge) | PASS |
 | [extra] mkv -> webm, vp9+opus: output size (% of the input) | 100.000 | 100.000 (ffmpeg) | 99.978 (mkvmerge) | n/a |
-| webm -> opus (`--track audio`), vp9+opus (966.4 MB): throughput (MB/s of input) [cpu 8] | 8142.4 | 3000.3 (ffmpeg) | 6128.9 (mkvextract) | PASS |
-| webm -> opus (`--track audio`), vp9+opus: peak memory (MB) | 5.2 | 70.1 (ffmpeg) | 26.9 (mkvextract) | PASS |
+| webm -> opus (`--no-video`), vp9+opus (966.4 MB): throughput (MB/s of input) [cpu 8] | 8142.4 | 3000.3 (ffmpeg) | 6128.9 (mkvextract) | PASS |
+| webm -> opus (`--no-video`), vp9+opus: peak memory (MB) | 5.2 | 70.1 (ffmpeg) | 26.9 (mkvextract) | PASS |
 | [extra] webm -> opus, vp9+opus: output size (% of the input) | 0.716 | 0.716 (ffmpeg) | 0.718 (mkvextract) | n/a |
 | ts -> mkv, h264+aac (467.1 MB): throughput (MB/s of input) [cpu 8] | 2342.4 | 868.5 (ffmpeg) | 448.5 (mkvmerge) | PASS |
 | ts -> mkv, h264+aac: peak memory (MB) | 11.1 | 81.6 (ffmpeg) | 56.2 (mkvmerge) | PASS |

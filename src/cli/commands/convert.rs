@@ -56,7 +56,7 @@ pub fn run(
         from,
         to,
         &plan_options,
-        args.resize.is_set() || args.media.is_set(),
+        args.resize.is_set() || args.copy.is_set(),
     )?;
 
     super::check_unused_options(

@@ -25,7 +25,6 @@ pub(crate) fn convert_options(
         font: font_option(args.font.as_deref())?,
         fonts: Vec::new(),
         resize: (*args.resize).clone(),
-        media: *args.media,
         copy: (*args.copy).clone(),
     })
 }
@@ -64,9 +63,6 @@ fn given_settings(args: &crate::cli::args::ConvertArgs) -> Vec<crate::format::Se
         if is_given {
             given.push(setting);
         }
-    }
-    if args.media.track.is_some() {
-        given.push(Setting::Track);
     }
     given.extend(copy_settings(&args.copy));
     given

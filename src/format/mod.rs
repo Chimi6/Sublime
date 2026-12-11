@@ -92,8 +92,6 @@ pub enum Setting {
     Scale,
     /// `--sizes`: the sizes an icon holds.
     Sizes,
-    /// `--track`: the tracks of a media file that are kept.
-    Track,
     /// `--no-audio`: leave the audio tracks out of a copied file.
     NoAudio,
     /// `--no-video`: leave the video tracks out.
@@ -126,7 +124,6 @@ impl Setting {
             Setting::Fit => "--fit",
             Setting::Scale => "--scale",
             Setting::Sizes => "--sizes",
-            Setting::Track => "--track",
             Setting::NoAudio => "--no-audio",
             Setting::NoVideo => "--no-video",
             Setting::AudioTrack => "--audio-track",
@@ -178,9 +175,6 @@ impl Setting {
             Setting::Sizes => {
                 "The icon sizes to write, from 1 to 256 between commas (16,32,48); the standard sizes that fit the image when absent."
             }
-            Setting::Track => {
-                "The tracks to keep: audio, video, or one track by its number from 1; every track the target holds when absent."
-            }
             Setting::NoAudio => {
                 "Leave the audio out (mute): the other tracks are copied as they are."
             }
@@ -229,16 +223,6 @@ impl Setting {
         std::mem::discriminant(self) == std::mem::discriminant(other)
     }
 }
-
-/// The options of a conversion between media containers: what the
-/// filter between a demuxer and a muxer carries out.
-pub const MEDIA: [Setting; 5] = [
-    Setting::Track,
-    Setting::NoAudio,
-    Setting::StripMetadata,
-    Setting::Start,
-    Setting::End,
-];
 
 /// The options that resize an image written: every raster writer's (and
 /// PDF's, for a page made from an image).

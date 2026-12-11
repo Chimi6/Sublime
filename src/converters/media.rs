@@ -13,7 +13,7 @@ use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Location
 use crate::converters::audio::File;
 use crate::event::Context;
 use crate::format::formats;
-use crate::format::{Format, MEDIA, Setting};
+use crate::format::{Format, Setting};
 use crate::io::flac::stream::{FlacStreamWriter, read_flac_packets};
 use crate::io::matroska::{MatroskaWriter, read_matroska};
 use crate::io::mpegts::read_mpegts;
@@ -209,7 +209,7 @@ impl Converter for MediaPair {
         output: &mut dyn Write,
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
-        let options = context.options.media;
+        let options = MediaOptions::from_copy(&context.options.copy);
         let write = self.write.container;
         let remuxed = match input {
             Input::Rewindable(reader) => {
@@ -238,9 +238,25 @@ impl Converter for MediaPair {
         true
     }
 
-    /// The options are the filter's, whatever the two containers.
+    /// The stream-copy options the filter carries out, whatever the two
+    /// containers: the tracks kept, tags removed, the stretch cut. A
+    /// source that holds no pictures has none to leave out or to mute
+    /// beside, and a FLAC file has one track. `--rotate` and `--layout`
+    /// are never here: these containers have neither.
     fn options(&self, _from: &'static Format, _to: &'static Format) -> Vec<Setting> {
-        MEDIA.to_vec()
+        let mut options = vec![Setting::StripMetadata, Setting::Start, Setting::End];
+        let source = CONTAINERS
+            .iter()
+            .find(|kindred| kindred.container == self.read);
+        let reads = source.map_or(0, |kindred| kindred.reads);
+        if reads & (codecs::WEB_VIDEO | codecs::THEORA | codecs::BROADCAST) != 0 {
+            options.push(Setting::NoAudio);
+            options.push(Setting::NoVideo);
+        }
+        if self.read != Container::Flac {
+            options.push(Setting::AudioTrack);
+        }
+        options
     }
 }
 
@@ -321,12 +337,6 @@ pub fn is_media_format(format: &'static Format) -> bool {
     CONTAINERS
         .iter()
         .any(|kindred| kindred.format.id == format.id)
-}
-
-/// Whether `entry` is a container pair: the filter's options are spent
-/// by the first such hop of a plan.
-pub fn is_media_pair(entry: &Entry) -> bool {
-    every_pair().iter().any(|pair| pair.name == entry.name)
 }
 
 #[cfg(test)]

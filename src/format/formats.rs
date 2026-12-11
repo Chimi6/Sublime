@@ -554,6 +554,10 @@ const COPY_READ: &[Setting] = &[
     Setting::End,
 ];
 
+/// What a stream copy into Matroska, WebM or Ogg honours when it writes:
+/// those containers have no turn to state and one place for the index.
+const STREAM_WRITE: &[Setting] = &[Setting::StripMetadata];
+
 /// And when it writes: what is carried beside the tracks, and how.
 const COPY_WRITE: &[Setting] = &[Setting::StripMetadata, Setting::Rotate, Setting::Layout];
 
@@ -630,8 +634,8 @@ pub static MKV: Format = Format {
     magic: Some(&[0x1A, 0x45, 0xDF, 0xA3]),
     category: Category::Video,
     also_pictures: false,
-    read_options: &super::MEDIA,
-    write_options: &[],
+    read_options: COPY_READ,
+    write_options: STREAM_WRITE,
 };
 
 pub static WEBM: Format = Format {
@@ -641,8 +645,8 @@ pub static WEBM: Format = Format {
     magic: None,
     category: Category::Video,
     also_pictures: false,
-    read_options: &super::MEDIA,
-    write_options: &[],
+    read_options: COPY_READ,
+    write_options: STREAM_WRITE,
 };
 
 /// Ogg holding Vorbis, Opus, FLAC or Theora. An Opus file is Ogg too
@@ -654,8 +658,8 @@ pub static OGG: Format = Format {
     magic: Some(b"OggS"),
     category: Category::Audio,
     also_pictures: false,
-    read_options: &super::MEDIA,
-    write_options: &[],
+    read_options: COPY_READ,
+    write_options: STREAM_WRITE,
 };
 
 pub static OPUS: Format = Format {
@@ -665,8 +669,8 @@ pub static OPUS: Format = Format {
     magic: None,
     category: Category::Audio,
     also_pictures: false,
-    read_options: &super::MEDIA,
-    write_options: &[],
+    read_options: &[Setting::AudioTrack, Setting::Start, Setting::End],
+    write_options: STREAM_WRITE,
 };
 
 /// An MPEG transport stream: broadcasts, camcorders (`.m2ts`, `.mts`),
@@ -678,6 +682,6 @@ pub static MPEGTS: Format = Format {
     magic: None,
     category: Category::Video,
     also_pictures: false,
-    read_options: &super::MEDIA,
+    read_options: COPY_READ,
     write_options: &[],
 };

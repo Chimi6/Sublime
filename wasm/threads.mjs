@@ -43,7 +43,7 @@ check(again.status.startsWith("converted") && utf8(again.bytes.slice(4, 12)) ===
 // Media containers and the push muxer, through the worker: chunks are
 // added without waiting for one another and are written in order.
 const webm = read("tests/fixtures/containers/vp8-opus.webm");
-const audioOnly = await sublime.convert(webm, "webm", "opus", { track: "audio" });
+const audioOnly = await sublime.convert(webm, "webm", "opus", { noVideo: true });
 check(audioOnly.status === "converted" && utf8(audioOnly.bytes.slice(0, 4)) === "OggS", `webm -> opus: ${audioOnly.status} ${audioOnly.message}`);
 const muted = await sublime.convert(webm, "webm", "mkv", { noAudio: true, stripMetadata: true, end: "0:01" });
 check(muted.status === "converted" && muted.bytes.length < webm.length, `webm -> mkv, muted and cut: ${muted.status} ${muted.message}`);
@@ -57,7 +57,7 @@ for (let frame = 0; frame < 50; frame += 1) {
 const muxed = await muxer.finish();
 await Promise.all(adding);
 check(muxed.bytes.length === muxed.size && muxed.size > 15000, `the muxer in the worker returns the file: ${muxed.size}`);
-const remuxed = await sublime.convert(muxed.bytes, "webm", "opus", { track: "audio" });
+const remuxed = await sublime.convert(muxed.bytes, "webm", "opus", { noVideo: true });
 check(remuxed.status === "converted" && remuxed.bytes.length > 300, `the muxed file reads back: ${remuxed.status} ${remuxed.message}`);
 const refusedTrack = await sublime.createMuxer("webm", { tracks: [{ codec: "flac", sampleRate: 44100, numberOfChannels: 2 }] })
   .then((bad) => bad.finish()).then(() => "", (error) => error.message);

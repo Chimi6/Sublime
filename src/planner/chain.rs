@@ -44,7 +44,7 @@ pub(super) fn run_chain(
             if media_spent {
                 thread_options = thread_options.after_media_hop();
             }
-            media_spent |= crate::converters::media::is_media_pair(converter);
+            media_spent |= converter.converter.copies_streams();
             let handle = std::thread::Builder::new()
                 .stack_size(crate::limits::STACK)
                 .spawn_scoped(scope, move || {
