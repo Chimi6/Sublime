@@ -291,8 +291,20 @@ pub fn shared_media(header: &Header) -> (Media, Vec<String>) {
     if !header.attachments.is_empty() {
         losses.push("attached files are left out: the target has no place for them".to_string());
     }
-    if header.tracks.iter().any(|track| !track.tags.is_empty()) {
-        losses.push("tags of single tracks are left out".to_string());
+    // Tags that only restate the track entry of an older file are no
+    // loss; the others are named.
+    let mut of_tracks: Vec<&str> = Vec::new();
+    for tag in header.tracks.iter().flat_map(|track| &track.tags) {
+        let name = tag.key.name();
+        if media::carried::track_tag_crosses(&tag.key) && !of_tracks.contains(&name) {
+            of_tracks.push(name);
+        }
+    }
+    if !of_tracks.is_empty() {
+        losses.push(format!(
+            "tags of single tracks are left out: {}",
+            of_tracks.join(", ")
+        ));
     }
     let shaped = header
         .tracks

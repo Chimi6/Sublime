@@ -441,6 +441,22 @@ check(await rejects(async () => {
   }
 }
 
+// --- tags that describe the old file stay behind when the family changes ---
+{
+  // What `ffmpeg -i clip.mp4 -c copy clip.mkv` writes: the MP4's brands
+  // and ffmpeg's name as tags.
+  const fromMp4 = container("from-mp4.mkv");
+  const before = await sublime.probe(new Blob([fromMp4]));
+  check(["MAJOR_BRAND", "MINOR_VERSION", "COMPATIBLE_BRANDS", "ENCODER", "TITLE", "COMMENT"].every((name) => name in before.tags), `the Matroska file has the old MP4's brands as tags: ${JSON.stringify(before.tags)}`);
+  for (const to of ["mp4", "mov"]) {
+    const crossed = await sublime.convert(fromMp4, "mkv", to);
+    const after = await sublime.probe(new Blob([crossed.bytes]));
+    check(crossed.status.startsWith("converted") && Object.keys(after.tags).sort().join() === (to === "mp4" ? "COMMENT,TITLE" : "COMMENT,TITLE") && after.tags.TITLE === "A title" && after.tags.COMMENT === "Kept", `mkv -> ${to} carries the tags a person set and no other: ${crossed.status} ${JSON.stringify(after.tags)}`);
+  }
+  const within = await sublime.probe(new Blob([(await sublime.convert(fromMp4, "mkv", "mkv")).bytes]));
+  check(within.tags.MAJOR_BRAND === "isom" && "ENCODER" in within.tags, `mkv -> mkv keeps the file's tags as they are: ${JSON.stringify(within.tags)}`);
+}
+
 // --- an option's name, either way it is written, at every entry point ---
 // `noAudio` and `"no-audio"` are one option: the module takes both.
 {

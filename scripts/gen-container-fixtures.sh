@@ -45,6 +45,15 @@ ff "${tone44[@]}" -c:a flac "${tags[@]}" "$out/flac-only.mka"
 ff "${audio[@]}" -c:a libmp3lame -b:a 32k "$out/mp3-only.mka"
 ff "${audio[@]}" -c:a ac3 -b:a 64k "$out/ac3-only.mka"
 
+# A Matroska file made from an MP4 as `ffmpeg -i clip.mp4 -c copy clip.mkv`
+# makes one: ffmpeg writes the MP4's brands and its own name as tags of
+# the file and the tracks' handler names as tags of the tracks. Not
+# bitexact, which leaves them out.
+if [ -f tests/fixtures/mp4/h264-aac.mp4 ]; then
+  ffmpeg -hide_banner -loglevel error -y -i tests/fixtures/mp4/h264-aac.mp4 -c copy \
+    -metadata title="A title" -metadata comment="Kept" "$out/from-mp4.mkv"
+fi
+
 # What a browser's MediaRecorder writes: no sizes, no Cues, no duration.
 ff -i "$out/vp8-opus.webm" -c copy -live 1 -f webm - > "$out/live-vp8-opus.webm" </dev/null
 ff -i "$out/opus-only.webm" -c copy -live 1 -f webm - > "$out/live-opus.webm" </dev/null

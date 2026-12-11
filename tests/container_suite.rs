@@ -1545,3 +1545,207 @@ fn every_family_says_what_a_copy_left_out_in_the_same_words() {
     );
     assert!(warnings.is_empty(), "{warnings:?}");
 }
+
+/// The tags of the MP4 a conversion wrote.
+fn mp4_tags(bytes: &[u8]) -> Vec<(String, String)> {
+    let mut source: &[u8] = bytes;
+    let media = Mp4Demuxer::open(&mut source)
+        .expect("reads")
+        .media()
+        .clone();
+    media
+        .metadata
+        .tags
+        .iter()
+        .map(|tag| (tag.key.name().to_string(), tag.value.clone()))
+        .collect()
+}
+
+/// `from-mp4.mkv` is what `ffmpeg -i clip.mp4 -c copy clip.mkv` writes:
+/// the old MP4's brands and ffmpeg's own name as tags of the file, and
+/// the MP4 tracks' handler names as tags of the tracks. They describe a
+/// file that is gone, so they stay behind when the container changes
+/// family, and the tags a person set go over.
+#[test]
+fn tags_that_describe_the_old_file_do_not_cross_families() {
+    let mkv = fixture("from-mp4.mkv");
+    let (before, _) = demux(Container::Matroska, &mkv, true).unwrap();
+    let names = |tags: &[sublime::audio::Tag]| -> Vec<String> {
+        tags.iter().map(|tag| tag.key.name().to_string()).collect()
+    };
+    let read = names(&before.header.metadata.tags);
+    for expected in [
+        "TITLE",
+        "COMMENT",
+        "MAJOR_BRAND",
+        "MINOR_VERSION",
+        "COMPATIBLE_BRANDS",
+        "ENCODER",
+    ] {
+        assert!(read.contains(&expected.to_string()), "{expected}: {read:?}");
+    }
+    assert_eq!(
+        names(&before.header.tracks[0].tags),
+        ["HANDLER_NAME", "ENCODER"]
+    );
+    assert_eq!(names(&before.header.tracks[1].tags), ["HANDLER_NAME"]);
+
+    for to in ["mp4", "mov", "m4a"] {
+        let (output, losses, _) = cross(&mkv, "mkv", to, CopyOptions::default()).expect(to);
+        let tags = mp4_tags(&output);
+        let mut kept: Vec<&str> = tags.iter().map(|(name, _)| name.as_str()).collect();
+        kept.sort_unstable();
+        assert_eq!(kept, ["COMMENT", "TITLE"], "mkv to {to}: {tags:?}");
+        assert!(tags.contains(&("TITLE".to_string(), "A title".to_string())));
+        assert!(tags.contains(&("COMMENT".to_string(), "Kept".to_string())));
+        // The video track's ENCODER (the codec's: still true of the
+        // stream) has no place in an MP4 track and is said to be lost;
+        // the handler names are not a loss.
+        let of_tracks: Vec<&String> = losses
+            .iter()
+            .filter(|loss| loss.contains("tags of single tracks"))
+            .collect();
+        assert_eq!(
+            of_tracks,
+            ["tags of single tracks are left out: ENCODER"],
+            "mkv to {to}: {losses:?}"
+        );
+    }
+
+    // Within the family everything stays, as ffmpeg leaves it.
+    let (output, _, _) = cross(&mkv, "mkv", "mkv", CopyOptions::default()).expect("mkv to mkv");
+    let (after, _) = demux(Container::Matroska, &output, true).unwrap();
+    assert_eq!(names(&after.header.metadata.tags), read);
+    assert_eq!(
+        names(&after.header.tracks[0].tags),
+        ["HANDLER_NAME", "ENCODER"]
+    );
+
+    // Out of MP4, the name of the program that wrote the MP4 (`©too`)
+    // stays behind as well.
+    let (mp4, _, _) = cross(&mkv, "mkv", "mp4", CopyOptions::default()).expect("mkv to mp4");
+    let mut options = sublime::io::isobmff::mux::WriterOptions {
+        brand: sublime::io::isobmff::mux::Brand::Mp4,
+        layout: sublime::io::isobmff::mux::Layout::End,
+        metadata: Default::default(),
+    };
+    options
+        .metadata
+        .add(TagKey::from_name("ENCODER"), "Lavf62.12.103");
+    options.metadata.add(TagKey::Title, "A title");
+    let written = {
+        let mut source: &[u8] = &mp4;
+        let mut demuxer = Mp4Demuxer::open(&mut source).expect("reads");
+        let mut tracks = demuxer.media().tracks.clone();
+        for track in &mut tracks {
+            track.native = None;
+        }
+        let mut writer = sublime::io::isobmff::mux::Mp4Writer::new(tracks, options).unwrap();
+        let mut out = Vec::new();
+        while let Some(packet) = demuxer.next_packet().unwrap() {
+            let Data::Range { offset, length } = packet.data else {
+                panic!("ranges");
+            };
+            let mut data = vec![0u8; length as usize];
+            sublime::media::Source::read_at(&mut source, offset, &mut data).unwrap();
+            let time = sublime::io::isobmff::mux::PacketTime {
+                dts: packet.dts,
+                pts: packet.pts,
+                duration: Some(packet.duration),
+                keyframe: packet.keyframe,
+            };
+            writer.write(packet.track, time, &data, &mut out).unwrap();
+        }
+        let finished = writer.finish(&mut out).unwrap();
+        for patch in finished.patches {
+            let start = patch.offset as usize;
+            out[start..start + patch.bytes.len()].copy_from_slice(&patch.bytes);
+        }
+        out
+    };
+    let tagged = mp4_tags(&written);
+    assert!(
+        tagged.iter().any(|(name, _)| name == "ENCODER"),
+        "{tagged:?}"
+    );
+    let (output, _, _) = cross(&written, "mp4", "mkv", CopyOptions::default()).expect("to mkv");
+    let (after, _) = demux(Container::Matroska, &output, true).unwrap();
+    assert_eq!(names(&after.header.metadata.tags), ["TITLE"], "mp4 to mkv");
+    // Into its own family it stays.
+    let (output, _, _) = cross(&written, "mp4", "mp4", CopyOptions::default()).expect("to mp4");
+    assert!(
+        mp4_tags(&output).iter().any(|(name, _)| name == "ENCODER"),
+        "mp4 to mp4 keeps the tags as they are"
+    );
+
+    // Matroska into Ogg: the handler name is not written into the
+    // stream's comments, and the codec's encoder is.
+    let mut header = demux(Container::WebM, &fixture("opus-only.webm"), true)
+        .unwrap()
+        .0;
+    for name in [
+        "MAJOR_BRAND",
+        "MINOR_VERSION",
+        "COMPATIBLE_BRANDS",
+        "ENCODER",
+    ] {
+        header
+            .header
+            .metadata
+            .add(TagKey::from_name(name), "of the old file");
+    }
+    for (name, value) in [
+        ("HANDLER_NAME", "SoundHandler"),
+        ("VENDOR_ID", "[0][0][0][0]"),
+    ] {
+        header.header.tracks[0].tags.push(sublime::audio::Tag {
+            key: TagKey::from_name(name),
+            value: value.to_string(),
+        });
+    }
+    let mut matroska = Vec::new();
+    {
+        use sublime::media::stream::MediaSink;
+        let mut writer = sublime::io::matroska::MatroskaWriter::new(&mut matroska, false);
+        writer.start(&header.header).unwrap();
+        for packet in &header.packets {
+            writer
+                .packet(&sublime::media::stream::Packet {
+                    track: packet.track,
+                    pts: packet.pts,
+                    dts: packet.dts,
+                    duration: packet.duration,
+                    keyframe: packet.keyframe,
+                    discard_end: packet.discard_end,
+                    data: &packet.data,
+                })
+                .unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    for to in ["ogg", "opus"] {
+        let (output, _, _) = cross(&matroska, "mkv", to, CopyOptions::default()).expect(to);
+        let (after, _) = demux(container_of(&format!("x.{to}")), &output, true).unwrap();
+        let mut found = names(&after.header.metadata.tags);
+        found.extend(names(&after.header.tracks[0].tags));
+        found.sort_unstable();
+        found.dedup();
+        assert_eq!(found, ["ARTIST", "DATE", "ENCODER", "TITLE"], "mkv to {to}");
+        // The file's ENCODER (the program that wrote the old file) is
+        // gone; the track's (the codec's, which ffmpeg wrote) is kept.
+        let encoders: Vec<&str> = after
+            .header
+            .metadata
+            .tags
+            .iter()
+            .chain(&after.header.tracks[0].tags)
+            .filter(|tag| tag.key.name() == "ENCODER")
+            .map(|tag| tag.value.as_str())
+            .collect();
+        assert_eq!(encoders.len(), 1, "mkv to {to}: {encoders:?}");
+        assert!(
+            encoders[0].ends_with("libopus"),
+            "mkv to {to}: {encoders:?}"
+        );
+    }
+}

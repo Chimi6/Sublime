@@ -12,7 +12,7 @@ use super::bridge::shared_codec;
 use super::xiph;
 use super::{Codec, Header, Kind, MAX_PACKET_BYTES, MediaSink, Notes, Packet, Track, rescale};
 use crate::media::options::CopyOptions;
-use crate::media::said;
+use crate::media::{carried, said};
 
 /// What the filter is asked for: the stream-copy options
 /// (`media::options::CopyOptions`) that mean something to a copy of
@@ -95,6 +95,10 @@ pub struct Filter<'a> {
     target: &'static str,
     /// The most tracks the target holds.
     most: usize,
+    /// Whether the source is a Matroska or MP4 file and the target of
+    /// another family: tags that describe the source file stay behind
+    /// (`media::carried`).
+    foreign: bool,
     /// For each source track, its index in the output, when kept.
     map: Vec<Option<usize>>,
     /// The output's header, held back until the cut is known.
@@ -129,6 +133,7 @@ impl<'a> Filter<'a> {
             accepts,
             target,
             most,
+            foreign: false,
             map: Vec::new(),
             header: Header::default(),
             reference: None,
@@ -141,6 +146,14 @@ impl<'a> Filter<'a> {
             latest: i64::MIN,
             notes: Notes::default(),
         }
+    }
+
+    /// Says whether the copy takes a Matroska or MP4 file's streams into
+    /// another family of container, where the tags that describe the
+    /// file itself are not carried.
+    pub fn foreign(mut self, foreign: bool) -> Filter<'a> {
+        self.foreign = foreign;
+        self
     }
 
     /// Whether the options keep `track`, the `audio_number`th audio
@@ -501,6 +514,14 @@ impl MediaSink for Filter<'_> {
             attachments: header.attachments.clone(),
             duration: header.duration,
         };
+        if self.foreign {
+            carried::keep_what_crosses(&mut output.metadata);
+            for track in &mut output.tracks {
+                track
+                    .tags
+                    .retain(|tag| carried::track_tag_crosses(&tag.key));
+            }
+        }
         if self.options.strip_metadata {
             let had = !output.metadata.is_empty()
                 || output

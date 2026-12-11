@@ -10,6 +10,7 @@
 //! means, the form of each codec's configuration, and what a container
 //! module owes the model. Read it before writing a demuxer or a muxer.
 
+pub mod carried;
 pub mod configs;
 pub mod options;
 pub mod said;

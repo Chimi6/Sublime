@@ -278,7 +278,10 @@ codec delay has its first packet before zero.
   tags of single tracks, display size and colour have no place in
   `Media`; rotation, subtitle and data tracks and whatever only `native`
   held have none in `Header`: each is reported as a loss by the pair
-  that crosses.
+  that crosses. Not a loss, and not carried either way between the two
+  models: the tags that describe the source file itself
+  (`media::carried`: an MP4's brands as ffmpeg records them in Matroska,
+  the name of the program that wrote the file, a track's handler name).
 - **`Pull`** makes a stream demuxer a `Demuxer`. Each reader
   (`MatroskaReader`, `OggReader`, `FlacPacketReader`, `MpegTsReader`)
   implements `Steps`: one element, page, frame or transport packet a

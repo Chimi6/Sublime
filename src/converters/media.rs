@@ -174,18 +174,25 @@ pub fn remux(
     output: &mut dyn Write,
     options: MediaOptions,
 ) -> Result<Remuxed, MediaError> {
-    write_through(write, output, options, &mut |sink| {
+    // What a Matroska file says of itself has no place in an Ogg or a
+    // FLAC file's comments.
+    let matroska = |container| matches!(container, Container::Matroska | Container::WebM);
+    let foreign = matroska(read) && !matroska(write);
+    write_through(write, output, options, foreign, &mut |sink| {
         read_media(read, source, sink)
     })
 }
 
 /// Writes a file of `write` on `output` from whatever `feed` pushes
 /// into the sink it is given: the filter `options` describe, and behind
-/// it the container's muxer.
+/// it the container's muxer. `foreign`: the source is a Matroska or MP4
+/// file and `write` another family, so the tags that describe the
+/// source file itself stay behind (`media::carried`).
 fn write_through(
     write: Container,
     output: &mut dyn Write,
     options: MediaOptions,
+    foreign: bool,
     feed: &mut dyn FnMut(&mut dyn MediaSink) -> Result<Notes, MediaError>,
 ) -> Result<Remuxed, MediaError> {
     let Some(target) = CONTAINERS
@@ -200,20 +207,23 @@ fn write_through(
     match write {
         Container::Matroska | Container::WebM => {
             let mut writer = MatroskaWriter::new(output, write == Container::WebM);
-            let mut filter = Filter::new(&mut writer, options, &accepts, target.name, target.most);
+            let mut filter = Filter::new(&mut writer, options, &accepts, target.name, target.most)
+                .foreign(foreign);
             notes = feed(&mut filter)?;
             filter.notes(&mut notes);
             amendments = writer.amendments();
         }
         Container::Ogg | Container::Opus => {
             let mut writer = OggWriter::new(output);
-            let mut filter = Filter::new(&mut writer, options, &accepts, target.name, target.most);
+            let mut filter = Filter::new(&mut writer, options, &accepts, target.name, target.most)
+                .foreign(foreign);
             notes = feed(&mut filter)?;
             filter.notes(&mut notes);
         }
         Container::Flac | Container::MpegTs => {
             let mut writer = FlacStreamWriter::new(output);
-            let mut filter = Filter::new(&mut writer, options, &accepts, target.name, target.most);
+            let mut filter = Filter::new(&mut writer, options, &accepts, target.name, target.most)
+                .foreign(foreign);
             notes = feed(&mut filter)?;
             filter.notes(&mut notes);
             if let Some((offset, bytes)) = writer.amendment() {
@@ -266,8 +276,13 @@ struct Held<'d> {
 }
 
 impl<'d> Held<'d> {
-    fn new(inner: &'d mut dyn Demuxer, brand: Brand, notes: &mut Notes) -> Held<'d> {
+    /// `foreign`: the source is a Matroska file, whose tags that
+    /// describe the file itself stay behind (`media::carried`).
+    fn new(inner: &'d mut dyn Demuxer, brand: Brand, foreign: bool, notes: &mut Notes) -> Held<'d> {
         let mut media = inner.media().clone();
+        if foreign {
+            media::carried::keep_what_crosses(&mut media.metadata);
+        }
         let mut places = Vec::with_capacity(media.tracks.len());
         let mut kept = Vec::new();
         for track in std::mem::take(&mut media.tracks) {
@@ -345,7 +360,8 @@ impl IntoIso {
         }
         let mut pulled = pull(self.read, source)?;
         let mut notes = Notes::default();
-        let mut held = Held::new(&mut pulled, self.brand, &mut notes);
+        let foreign = matches!(self.read, Container::Matroska | Container::WebM);
+        let mut held = Held::new(&mut pulled, self.brand, foreign, &mut notes);
         // Every packet comes with its bytes: there are no ranges to
         // read.
         let mut nothing: &[u8] = &[];
@@ -467,7 +483,8 @@ impl Converter for FromIso {
         };
         let options = MediaOptions::from_copy(&context.options.copy);
         let mut demuxer = Mp4Demuxer::open(source)?;
-        let remuxed = write_through(self.write, output, options, &mut |sink| {
+        // Out of the MP4 family: what the file says of itself stays.
+        let remuxed = write_through(self.write, output, options, true, &mut |sink| {
             bridge::drain(&mut demuxer, source, sink)
         })?;
         for warning in remuxed.notes.warnings {
