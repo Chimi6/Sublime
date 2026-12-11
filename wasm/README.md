@@ -771,12 +771,12 @@ and `sublime-<bundle>-threads.wasm`:
 
 | Bundle | Families (formats) | Small: bytes, gzip, brotli | Fast | Threaded |
 |---|---|---|---|---|
-| `sublime` | every one | 3,282,045, 1,398,157, 1,106,337 | 5,289,677, 1,941,981, 1,465,467 | 5,032,000, 1,956,417, 1,483,063 |
-| `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 529,787, 233,430, 197,587 | 759,172, 296,287, 239,262 | 754,236, 308,383, 250,675 |
-| `sublime-images-heic` | images and heic: the same and HEIC | 837,634, 358,310, 296,041 | 1,306,160, 485,673, 382,224 | 1,392,895, 541,486, 422,177 |
-| `sublime-audio` | audio: WAV, AIFF, FLAC | 320,930, 151,453, 131,657 | 439,282, 182,191, 152,103 | 529,401, 224,042, 183,646 |
-| `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, Excel, OpenDocument spreadsheet | 561,810, 246,418, 204,942 | 870,729, 332,313, 261,876 | none |
-| `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,626,147, 1,135,783, 907,110 | 4,125,463, 1,540,501, 1,174,303 | none |
+| `sublime` | every one | 3,577,395, 1,532,036, 1,212,776 | 5,842,674, 2,145,903, 1,614,674 | 5,527,231, 2,153,359, 1,625,976 |
+| `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 535,958, 236,166, 199,673 | 768,208, 300,143, 242,688 | 762,545, 311,909, 253,872 |
+| `sublime-images-heic` | images and heic: the same and HEIC | 842,713, 360,827, 298,159 | 1,311,089, 488,576, 384,561 | 1,397,105, 543,924, 424,786 |
+| `sublime-audio` | audio: WAV, AIFF, FLAC, and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 646,329, 297,428, 250,474 | 1,035,253, 399,719, 317,186 | 1,064,309, 433,038, 344,827 |
+| `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, Excel, OpenDocument spreadsheet | 566,732, 248,752, 206,903 | 879,472, 336,482, 264,933 | none |
+| `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,632,133, 1,138,936, 908,867 | 4,133,482, 1,544,437, 1,176,615 | none |
 
 A bundle converts between its own formats exactly as the full module
 does, byte for byte, and loads the same way:
@@ -836,8 +836,8 @@ for a page that picks the smallest module covering a conversion:
       "variant": "threads",
       "loader": "sublime-threads.js",
       "formats": ["bmp", "cur", "heic", "ico", "jpeg", "pam", "pbm", "pgm", "png", "ppm", "qoi", "tga", "tiff", "webp"],
-      "bytes": 1392895,
-      "brotli": 422177
+      "bytes": 1397105,
+      "brotli": 424786
     }
   ]
 }
@@ -871,8 +871,8 @@ pick("heic", "jpeg", "threads").file; // "sublime-images-heic-threads.wasm"
 
 Why these: the document formats are most of the module (Pages, PDF, Word,
 OpenDocument, RTF and their shared model), so `sublime-documents.wasm`
-is still four fifths of the full one, while images, data and audio come
-to a sixth or a tenth of it. HEIC is a bundle of its own because its
+is still three quarters of the full one, while images, data and audio
+(with its containers) come to a sixth of it. HEIC is a bundle of its own because its
 decoder and encoder (HEVC) are nearly as large as all the other image
 formats together. Other sets are a build away (the families are Cargo
 features, listed in `DOCS/CONTRIBUTING.md`), images with PDF for one:
