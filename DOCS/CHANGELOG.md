@@ -6,6 +6,8 @@ section under a version heading.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-11
+
 ### Added
 
 - The size budgets of the media and audio browser bundles follow `remux` read through (the window, the recorder, the copy run a step at a time and the module's `file_stream`: 40 KB of `sublime-media.wasm`, 72 KB of its fast build), each about 2.5% over what is built: `sublime-media.wasm` to 608,000 bytes (it is 593,502; the budget was 567,000), `sublime-media-fast.wasm` to 988,000 (963,757; 915,000), `sublime-media-threads.wasm` to 922,000 (899,583; 860,000), `sublime-audio.wasm` to 847,000 (826,616; 806,000), `sublime-audio-fast.wasm` to 1,386,000 (1,352,399; 1,310,000), `sublime-audio-threads.wasm` to 1,404,000 (1,370,233; 1,339,000). The full modules and the binary fit theirs: `sublime.wasm` 3,752,401 bytes (budget 3,788,000), `sublime-fast.wasm` 6,152,577 (6,197,000), `sublime-threads.wasm` 5,823,719 (5,875,000), the binary 6,802,320 (6,925,000).
