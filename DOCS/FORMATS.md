@@ -234,11 +234,27 @@ graph LR
   aiff --- flac
 ```
 
-| from \ to | aiff | flac | wav |
+| from \ to | aiff | flac | m4a | wav |
+|---|:-:|:-:|:-:|:-:|
+| **aiff** | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **flac** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **m4a** |  |  | · |  |
+| **wav** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |  | · |
+
+### video
+
+```mermaid
+graph LR
+  mp4 --- mov
+  3gp --- mp4
+  3gp --- mov
+```
+
+| from \ to | 3gp | mov | mp4 |
 |---|:-:|:-:|:-:|
-| **aiff** | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
-| **flac** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
-| **wav** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · |
+| **3gp** | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **mov** |  | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **mp4** |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · |
 
 ### game
 
@@ -268,11 +284,12 @@ graph LR
   csv --- document{{document}}
   tsv --- document{{document}}
   pdf --- image{{image}}
+  m4a --- video{{video}}
 ```
 
 ## Options
 
-Two flags tune what a writer makes, each with one meaning everywhere. `--quality` (1 to 100) is the fidelity a lossy format keeps, with each format's own default. `--effort` (`fast`, `balanced`, or `max`; `balanced` when absent) is how much work a writer spends on smaller output at the same fidelity. Every image writer also takes `--width`, `--height`, `--fit` and `--scale` to resize the picture, and ICO `--sizes` for the sizes an icon holds; [RESIZING.md](RESIZING.md) says how. The other options pick what is read or name what is written. The tables below give the options each format honours when read and when written; a flag the conversion does not use is warned about, and refused under `--strict`. `sublime check <from> <to>` lists a path's.
+Two flags tune what a writer makes, each with one meaning everywhere. `--quality` (1 to 100) is the fidelity a lossy format keeps, with each format's own default. `--effort` (`fast`, `balanced`, or `max`; `balanced` when absent) is how much work a writer spends on smaller output at the same fidelity. Every image writer also takes `--width`, `--height`, `--fit` and `--scale` to resize the picture, and ICO `--sizes` for the sizes an icon holds; [RESIZING.md](RESIZING.md) says how. The media containers (MP4, MOV, M4A) copy their tracks without decoding them and take `--no-audio`, `--no-video`, `--audio-track`, `--strip-metadata`, `--rotate`, `--start`, `--end` and `--layout`, with which a file also converts into its own format; [formats/mp4.md](formats/mp4.md) says what each does. The other options pick what is read or name what is written. The tables below give the options each format honours when read and when written; a flag the conversion does not use is warned about, and refused under `--strict`. `sublime check <from> <to>` lists a path's.
 
 ## Formats
 
@@ -332,7 +349,16 @@ Two flags tune what a writer makes, each with one meaning everywhere. `--quality
 |---|---|---|---|---|---|---|
 | aiff | AIFF audio | aiff, aif, aifc | - | - | wav-to-aiff, flac-to-aiff | aiff-to-wav, aiff-to-flac |
 | flac | FLAC audio | flac | - | `--effort (default balanced)` | wav-to-flac, aiff-to-flac | flac-to-wav, flac-to-aiff |
+| m4a | M4A audio | m4a, m4b | `--audio-track`, `--start`, `--end` | `--strip-metadata`, `--layout (default faststart)` | mp4-to-m4a, mov-to-m4a, 3gp-to-m4a | m4a-to-mp4, m4a-to-mov |
 | wav | WAV audio | wav, wave, rf64, bw64 | - | - | aiff-to-wav, flac-to-wav | wav-to-aiff, wav-to-flac |
+
+### video formats
+
+| Id | Name | Extensions | Options read | Options written | Produced by | Consumed by |
+|---|---|---|---|---|---|---|
+| 3gp | 3GPP video | 3gp, 3g2 | `--no-audio`, `--no-video`, `--audio-track`, `--start`, `--end` | - | - | 3gp-to-mp4, 3gp-to-mov, 3gp-to-m4a |
+| mov | QuickTime movie | mov, qt | `--no-audio`, `--no-video`, `--audio-track`, `--start`, `--end` | `--strip-metadata`, `--rotate`, `--layout (default faststart)` | mp4-to-mov, m4a-to-mov, 3gp-to-mov | mov-to-mp4, mov-to-m4a |
+| mp4 | MP4 video | mp4, m4v | `--no-audio`, `--no-video`, `--audio-track`, `--start`, `--end` | `--strip-metadata`, `--rotate`, `--layout (default faststart)` | mov-to-mp4, m4a-to-mp4, 3gp-to-mp4 | mp4-to-mov, mp4-to-m4a |
 
 ### game formats
 

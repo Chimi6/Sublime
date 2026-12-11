@@ -243,7 +243,7 @@ below are what ffmpeg covers until our own code replaces it.
 | MP3 | mp3 | [ ] | A | L | Decoder (layer III) is a classic L project; encoder is XL and patent-free now but still XL: External for encode. |
 | Ogg Vorbis | ogg, oga | [ ] | B | L | Decoder feasible; encoder XL. |
 | Opus | opus | [ ] | C | XL | External. |
-| AAC, M4A, ALAC | aac, m4a | [ ] | C | XL | ALAC decode is M and documented; AAC is External. |
+| AAC, M4A, ALAC | aac, m4a | [~] | C | XL | M4A is read and written as a container (`DOCS/formats/mp4.md`): its tracks are copied, tagged, cut, and taken out of a video, whatever their codec. Decoding is not there: ALAC decode is M and documented; AAC is External. |
 | WavPack, APE, TTA | wv, ape, tta | [ ] | D | L | Niche lossless codecs. |
 | MIDI | mid, midi | [ ] | A | S | To JSON/CSV (events) and back is trivial and useful. MIDI -> WAV needs a synthesizer: a small general-MIDI sine or wavetable renderer is B and fun. |
 | Tracker modules | mod, xm, s3m, it | [ ] | B | M | Rendering modules to WAV is a well-trodden path and a genuine novelty. MOD is S. |
@@ -258,7 +258,7 @@ yet (After v1, above). Containers are native from the start.
 
 | Format | Extensions | Status | Tier | Effort | Directions and notes |
 |---|---|---|---|---|---|
-| Remuxing | mp4, mov, mkv, webm, avi | [ ] | B | L | Move streams between containers without decoding: MKV -> MP4 is the common ask. Needs ISO BMFF, EBML, RIFF keystones. |
+| Remuxing | mp4, mov, m4a, 3gp, mkv, webm, avi | [~] | B | L | Move streams between containers without decoding. ISO BMFF is shipped: MP4, MOV and M4A both ways and 3GP read, with mute, the audio alone, metadata removed, rotation, cuts at key frames, fast start and fragments (`DOCS/formats/mp4.md`, `DOCS/benchmarks/mp4-remux.md`), through the media model (`DOCS/formats/media.md`). MKV -> MP4 waits for the EBML demuxer, written against the same model; RIFF (AVI) after. |
 | Transcoding | any | [ ] | B | S (plumbing) | External tier around ffmpeg with fidelity declared lossy; the framework already anticipates it. |
 | Animated GIF <-> video | gif | [ ] | C | — | Through External once transcoding exists; GIF <-> APNG/WebP animation natively. |
 | Subtitles | see Document | — | A | — | Listed under Document. |

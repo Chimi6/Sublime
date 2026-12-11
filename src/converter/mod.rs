@@ -334,6 +334,9 @@ pub struct ConvertOptions {
     /// The size an image written is resized to, and an icon's sizes;
     /// nothing when empty.
     pub resize: crate::image::size::ResizeOptions,
+    /// What a stream copy between media containers does on the way:
+    /// tracks left out, tags removed, the picture turned, a stretch cut.
+    pub copy: crate::media::options::CopyOptions,
 }
 
 impl ConvertOptions {

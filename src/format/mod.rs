@@ -92,6 +92,22 @@ pub enum Setting {
     Scale,
     /// `--sizes`: the sizes an icon holds.
     Sizes,
+    /// `--no-audio`: leave the audio tracks out of a copied file.
+    NoAudio,
+    /// `--no-video`: leave the video tracks out.
+    NoVideo,
+    /// `--audio-track`: the one audio track kept.
+    AudioTrack,
+    /// `--strip-metadata`: leave out tags, dates and timed metadata.
+    StripMetadata,
+    /// `--rotate`: turn the picture by a quarter turn or two.
+    Rotate,
+    /// `--start`: where the stretch kept begins.
+    Start,
+    /// `--end`: where the stretch kept ends.
+    End,
+    /// `--layout`: where a written file's index goes.
+    Layout,
 }
 
 impl Setting {
@@ -108,6 +124,14 @@ impl Setting {
             Setting::Fit => "--fit",
             Setting::Scale => "--scale",
             Setting::Sizes => "--sizes",
+            Setting::NoAudio => "--no-audio",
+            Setting::NoVideo => "--no-video",
+            Setting::AudioTrack => "--audio-track",
+            Setting::StripMetadata => "--strip-metadata",
+            Setting::Rotate => "--rotate",
+            Setting::Start => "--start",
+            Setting::End => "--end",
+            Setting::Layout => "--layout",
         }
     }
 
@@ -151,6 +175,30 @@ impl Setting {
             Setting::Sizes => {
                 "The icon sizes to write, from 1 to 256 between commas (16,32,48); the standard sizes that fit the image when absent."
             }
+            Setting::NoAudio => {
+                "Leave the audio out (mute): the other tracks are copied as they are."
+            }
+            Setting::NoVideo => {
+                "Leave the video out: the audio is copied as it is (what writing M4A does by itself)."
+            }
+            Setting::AudioTrack => {
+                "The one audio track to keep, from 1; every audio track is kept when absent."
+            }
+            Setting::StripMetadata => {
+                "Leave out tags, cover art, creation dates, track names and timed metadata tracks: where and on what a recording was made."
+            }
+            Setting::Rotate => {
+                "Turn the picture 90, 180 or 270 degrees clockwise, on top of any turn it has. The frames are not re-encoded: players turn them."
+            }
+            Setting::Start => {
+                "Where the stretch kept begins: seconds (12.5) or [hours:]minutes:seconds (1:30). Nothing is re-encoded, so the picture starts at the key frame before."
+            }
+            Setting::End => {
+                "Where the stretch kept ends: seconds (90) or [hours:]minutes:seconds (1:30)."
+            }
+            Setting::Layout => {
+                "Where the index goes: faststart (before the media, so the file plays while it downloads), end (after it), or fragmented (in pieces through the file, as streaming wants)."
+            }
         }
     }
 
@@ -160,6 +208,7 @@ impl Setting {
             Setting::Quality { default } => format!("--quality (default {default})"),
             Setting::Effort => "--effort (default balanced)".to_string(),
             Setting::Fit => "--fit (default contain)".to_string(),
+            Setting::Layout => "--layout (default faststart)".to_string(),
             other => other.flag().to_string(),
         }
     }

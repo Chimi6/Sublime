@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 
 use crate::converter::Entry;
 use crate::converters::audio;
+use crate::converters::container;
 use crate::converters::csv_to_json;
 use crate::converters::csv_to_xlsx;
 use crate::converters::docx_to_html::DocxToHtml;
@@ -204,6 +205,9 @@ pub fn all_converters() -> &'static [Entry] {
         for pair in audio::pairs() {
             all.push(pair.entry());
         }
+        for pair in container::pairs() {
+            all.push(pair.entry());
+        }
         all
     })
 }
@@ -228,7 +232,7 @@ pub fn converters_for(
         .any(|format| {
             let pictures =
                 format.id != crate::format::formats::PDF.id && image::is_image_format(format);
-            pictures || audio::is_audio_format(format)
+            pictures || audio::is_audio_format(format) || container::is_container(format)
         });
     if touches_images {
         all_converters()
@@ -252,6 +256,14 @@ pub fn plan(
     {
         return Ok(crate::planner::Plan { hops: vec![entry] });
     }
+    // A media file copies into its own container: nothing asked for
+    // still moves its index to the front, and the stream-copy options
+    // (a cut, a turn, a track left out) need no second format.
+    if from == to
+        && let Some(entry) = container::same_format(from)
+    {
+        return Ok(crate::planner::Plan { hops: vec![entry] });
+    }
     crate::planner::plan(converters_for(from, to, options.via), from, to, options)
 }
 
@@ -268,6 +280,9 @@ pub fn all_formats() -> Vec<&'static Format> {
         push_unique(&mut formats, format);
     }
     for format in audio::codecs() {
+        push_unique(&mut formats, format);
+    }
+    for format in container::formats() {
         push_unique(&mut formats, format);
     }
     formats.sort_by(|left, right| left.id.cmp(right.id));
@@ -327,7 +342,12 @@ mod tests {
         let options = PlanOptions::default();
         let is_picture = |format: &Format| format.category == Category::Image;
         // Games and audio are islands: no path joins them to the rest.
-        let is_game = |format: &Format| matches!(format.category, Category::Game | Category::Audio);
+        let is_game = |format: &Format| {
+            matches!(
+                format.category,
+                Category::Game | Category::Audio | Category::Video
+            )
+        };
         for from in &formats {
             for to in &formats {
                 if from == to || is_game(from) || is_game(to) {
@@ -436,6 +456,7 @@ mod tests {
         assert_eq!(
             ids,
             vec![
+                "3gp",
                 "aiff",
                 "bmp",
                 "csv",
@@ -449,8 +470,11 @@ mod tests {
                 "jpeg",
                 "json",
                 "jsonl",
+                "m4a",
                 "markdown",
                 "markdown-json",
+                "mov",
+                "mp4",
                 "n64",
                 "numbers",
                 "ods",
