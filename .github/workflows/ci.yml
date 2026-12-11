@@ -94,6 +94,26 @@ jobs:
       - run: cargo clippy --release --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml -- -D warnings
       - run: cargo clippy --release --features threads --target wasm32-wasip1-threads --manifest-path wasm/Cargo.toml -- -D warnings
       - run: ./scripts/check-wasm.sh
+        env:
+          SUBLIME_SKIP_BUNDLES: "1"
+
+  wasm-bundles:
+    name: wasm bundles
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,wasm32-wasip1-threads
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            wasm -> wasm/target
+      - run: ./scripts/check-wasm.sh
+        env:
+          SUBLIME_WASM_BUILD_ONLY: "1"
+      - run: ./scripts/check-bundles.sh
 
   deps-gate:
     name: dependency ledger

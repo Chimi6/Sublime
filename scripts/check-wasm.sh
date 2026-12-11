@@ -42,6 +42,11 @@ CARGO_ENCODED_RUSTFLAGS="${flags}${separator}-Ctarget-feature=+simd128${separato
 module="wasm/target/wasm32-unknown-unknown/release/sublime_wasm.wasm"
 fast_module="wasm/target/wasm32-unknown-unknown/fast/sublime_wasm.wasm"
 threads_module="wasm/target/wasm32-wasip1-threads/fast/sublime_wasm.wasm"
+# SUBLIME_WASM_BUILD_ONLY=1: build the three modules and stop (CI's bundle
+# job needs them built, not tested again).
+if [ -n "${SUBLIME_WASM_BUILD_ONLY:-}" ]; then
+  exit 0
+fi
 node wasm/smoke.mjs
 node wasm/hostile.mjs
 node wasm/smoke.mjs "$fast_module"
@@ -72,6 +77,9 @@ fits() {
 fits "wasm module" "$module" wasm/size-budget
 fits "fast wasm module" "$fast_module" wasm/size-budget-fast
 fits "threaded wasm module" "$threads_module" wasm/size-budget-threads
-# The browser bundles: the module with some format families only.
-scripts/check-bundles.sh || failed=1
+# The browser bundles: the module with some format families only. CI runs
+# them as a job of their own (SUBLIME_SKIP_BUNDLES=1 here); a release runs them.
+if [ -z "${SUBLIME_SKIP_BUNDLES:-}" ]; then
+  scripts/check-bundles.sh || failed=1
+fi
 exit "$failed"
