@@ -228,7 +228,7 @@ const STRETCHES: usize = 8;
 /// up to that order leaves in each stretch without running it, and from
 /// that the bits its residual is expected to take.
 pub struct Covariance {
-    /// For each stretch, `sums[row * (MAX_ORDER + 1) + column]`.
+    /// For each stretch, `sums[row * (order + 1) + column]`.
     sums: Vec<f64>,
     order: usize,
     stretches: usize,
@@ -237,13 +237,10 @@ pub struct Covariance {
     predicted: usize,
 }
 
-const WIDTH: usize = MAX_ORDER + 1;
-const TABLE: usize = WIDTH * WIDTH;
-
 impl Covariance {
     pub fn new() -> Covariance {
         Covariance {
-            sums: vec![0.0; TABLE * STRETCHES],
+            sums: Vec::new(),
             order: 0,
             stretches: 1,
             stretch: 0,
@@ -256,6 +253,12 @@ impl Covariance {
     /// with one product added at the start and one taken off the end.
     pub fn measure(&mut self, samples: &[f64], max_order: usize) {
         let length = samples.len();
+        // A table is as wide as the order asks: twelve coefficients
+        // take a sixth of what thirty-two do.
+        let width = max_order + 1;
+        let table = width * width;
+        self.sums.clear();
+        self.sums.resize(table * STRETCHES, 0.0);
         self.order = max_order;
         self.predicted = length - max_order;
         self.stretches = (self.predicted / 64).clamp(1, STRETCHES);
@@ -267,22 +270,22 @@ impl Covariance {
             } else {
                 start + self.stretch
             };
-            let sums = &mut self.sums[stretch * TABLE..(stretch + 1) * TABLE];
+            let sums = &mut self.sums[stretch * table..(stretch + 1) * table];
             let body = &samples[start..end];
             for (lag, sum) in sums.iter_mut().enumerate().take(max_order + 1) {
                 *sum = dot(body, &samples[start - lag..end - lag]);
             }
             for row in 1..=max_order {
                 for column in row..=max_order {
-                    let before = sums[(row - 1) * WIDTH + column - 1];
+                    let before = sums[(row - 1) * width + column - 1];
                     let gained = samples[start - row] * samples[start - column];
                     let lost = samples[end - row] * samples[end - column];
-                    sums[row * WIDTH + column] = before + gained - lost;
+                    sums[row * width + column] = before + gained - lost;
                 }
             }
             for row in 1..=max_order {
                 for column in 0..row {
-                    sums[row * WIDTH + column] = sums[column * WIDTH + row];
+                    sums[row * width + column] = sums[column * width + row];
                 }
             }
         }
@@ -300,15 +303,16 @@ impl Covariance {
             *slot = -value;
         }
         let filter = &filter[..=real.len().min(self.order)];
+        let width = self.order + 1;
         // The logarithms are taken of the product of the stretches'
         // energies at once; scaled so the product stays a number.
         let scale = 0.5 / self.stretch.max(1) as f64;
         let mut product = 1.0f64;
         for stretch in 0..self.stretches {
-            let table = &self.sums[stretch * TABLE..];
+            let table = &self.sums[stretch * width * width..];
             let mut energy = 0.0;
             for (row, left) in filter.iter().enumerate() {
-                let sums = &table[row * WIDTH..];
+                let sums = &table[row * width..];
                 let mut sum = 0.0;
                 for (right, entry) in filter.iter().zip(sums) {
                     sum += right * entry;

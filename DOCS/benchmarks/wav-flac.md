@@ -1,6 +1,6 @@
 # WAV <-> FLAC
 
-**Latest** (2026-12-10, `feat/audio-core`, third run, on a loaded machine: over ten recordings the FLACs are 55.47% of the WAVs at fast against `flac -0`'s 57.59, 53.13% at balanced against `flac -5`'s 53.27, 53.02% at max against `flac -8`'s 53.08 (25 of 30 size rows pass); on one core balanced encodes at 154.2 and 191.2 MB/s against 116.0 and 143.8 and max at 54.2 and 61.1 against 50.5 and 57.1 (PASS), fast at 202.0 and 241.9 against 260.1 and 277.6 (FAIL), and decode runs at 196.3 and 215.9 against `flac -d`'s 236.6 and 246.4 (FAIL); on the performance cores encode passes only at max on the 16-bit input (381.5 against `flac -8 -j 16`'s 369.0) and decode passes (261.0 and 374.9 against 225.2 and 262.6); peak memory 5.0 to 6.7 MB on one core against 3.2 to 3.7 and 13.6 to 34.3 with threads against 5.9 to 13.4 (FAIL throughout).)
+**Latest** (2026-12-10, `perf/flac`, fourth run, on a machine with other work running: over ten recordings the FLACs are 55.47% of the WAVs at fast against `flac -0`'s 57.59, 53.10% at balanced against `flac -5`'s 53.27, 53.02% at max against `flac -8`'s 53.08 (29 of 30 size rows pass; max is 1,452 bytes larger on one recording); on one core every time row passes: fast encodes at 341.5 and 406.1 MB/s against 259.9 and 303.0, balanced at 188.7 and 178.6 against 123.7 and 159.4, max at 62.6 and 74.8 against 51.6 and 63.1, and decode runs at 278.0 and 339.6 against `flac -d`'s 252.5 and 275.1; on the performance cores seven of eight time rows pass (fast 980.5 and 1013.1 against `flac -j 16`'s 809.8 and 816.1; max on the 96 kHz input 592.2 against 615.8, FAIL); peak memory passes at balanced and max on the 16-bit input with threads (11.4 MB against 12.6 and 12.5) and fails elsewhere: 5.0 to 6.8 MB on one core against 3.1 to 3.8, of which 4.6 is the program before it reads a sample.)
 
 ## Purpose
 
@@ -105,6 +105,171 @@ The size rows are not timed: each tool encodes each recording once.
   (its API takes the samples), which is its memory line.
 
 ## Results
+
+### 2026-12-10, `perf/flac`, fourth run
+
+| Target | Ours | flac | ffmpeg | Rust crates | Result |
+|---|---|---|---|---|---|
+| wav -> flac, fast, cd (211.3 MB), one core: throughput (MB/s of input) [cpu 8] | 341.5 | 259.9 (-0) | 150.2 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, fast, cd, one core: peak memory (MB) | 5.4 | 3.4 (-0) | 71.3 | n/a (one setting: see balanced) | FAIL |
+| wav -> flac, fast, cd (211.3 MB), the performance cores: throughput (MB/s of input) [cpus 0-15] | 980.5 | 809.8 (-0 -j 16) | 214.7 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, fast, cd, the performance cores: peak memory (MB) | 8.7 | 6.1 (-0 -j 16) | 71.0 | n/a (one setting: see balanced) | FAIL |
+| wav -> flac, balanced, cd (211.3 MB), one core: throughput (MB/s of input) [cpu 8] | 188.7 | 123.7 (-5) | 175.8 | 25.3 (flacenc) | PASS |
+| wav -> flac, balanced, cd, one core: peak memory (MB) | 5.6 | 3.6 (-5) | 71.5 | 1853.4 (flacenc) | FAIL |
+| wav -> flac, balanced, cd (211.3 MB), the performance cores: throughput (MB/s of input) [cpus 0-15] | 986.2 | 844.6 (-5 -j 16) | 210.4 | 121.9 (flacenc) | PASS |
+| wav -> flac, balanced, cd, the performance cores: peak memory (MB) | 11.4 | 12.6 (-5 -j 16) | 70.8 | 1857.1 (flacenc) | PASS |
+| wav -> flac, max, cd (211.3 MB), one core: throughput (MB/s of input) [cpu 8] | 62.6 | 51.6 (-8) | 90.0 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, max, cd, one core: peak memory (MB) | 6.1 | 3.5 (-8) | 71.4 | n/a (one setting: see balanced) | FAIL |
+| wav -> flac, max, cd (211.3 MB), the performance cores: throughput (MB/s of input) [cpus 0-15] | 442.5 | 422.0 (-8 -j 16) | 98.0 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, max, cd, the performance cores: peak memory (MB) | 11.4 | 12.5 (-8 -j 16) | 71.3 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, fast, hires (277.9 MB), one core: throughput (MB/s of input) [cpu 8] | 406.1 | 303.0 (-0) | 241.1 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, fast, hires, one core: peak memory (MB) | 5.5 | 3.8 (-0) | 73.2 | n/a (one setting: see balanced) | FAIL |
+| wav -> flac, fast, hires (277.9 MB), the performance cores: throughput (MB/s of input) [cpus 0-15] | 1013.1 | 816.1 (-0 -j 16) | 298.2 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, fast, hires, the performance cores: peak memory (MB) | 11.9 | 6.4 (-0 -j 16) | 72.7 | n/a (one setting: see balanced) | FAIL |
+| wav -> flac, balanced, hires (277.9 MB), one core: throughput (MB/s of input) [cpu 8] | 178.6 | 159.4 (-5) | 240.2 | 35.2 (flacenc) | PASS |
+| wav -> flac, balanced, hires, one core: peak memory (MB) | 6.0 | 3.7 (-5) | 73.9 | 1674.1 (flacenc) | FAIL |
+| wav -> flac, balanced, hires (277.9 MB), the performance cores: throughput (MB/s of input) [cpus 0-15] | 990.0 | 839.5 (-5 -j 16) | 280.1 | 170.2 (flacenc) | PASS |
+| wav -> flac, balanced, hires, the performance cores: peak memory (MB) | 18.6 | 12.4 (-5 -j 16) | 73.2 | 1678.1 (flacenc) | FAIL |
+| wav -> flac, max, hires (277.9 MB), one core: throughput (MB/s of input) [cpu 8] | 74.8 | 63.1 (-8) | 131.5 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, max, hires, one core: peak memory (MB) | 6.8 | 3.6 (-8) | 73.6 | n/a (one setting: see balanced) | FAIL |
+| wav -> flac, max, hires (277.9 MB), the performance cores: throughput (MB/s of input) [cpus 0-15] | 592.2 | 615.8 (-8 -j 16) | 140.8 | n/a (one setting: see balanced) | FAIL |
+| wav -> flac, max, hires, the performance cores: peak memory (MB) | 19.7 | 12.7 (-8 -j 16) | 73.1 | n/a (one setting: see balanced) | FAIL |
+| wav -> flac, fast, classical-16-44 (47.4 MB): size (% of the WAV) | 41.05 | 41.24 (-0) | 41.50 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, balanced, classical-16-44 (47.4 MB): size (% of the WAV) | 39.31 | 39.35 (-5) | 39.53 | 39.36 (flacenc) | PASS |
+| wav -> flac, max, classical-16-44 (47.4 MB): size (% of the WAV) | 39.24 | 39.24 (-8) | 39.49 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, fast, rock-16-44 (47.3 MB): size (% of the WAV) | 75.82 | 76.57 (-0) | 76.31 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, balanced, rock-16-44 (47.3 MB): size (% of the WAV) | 73.13 | 73.20 (-5) | 73.44 | 73.19 (flacenc) | PASS |
+| wav -> flac, max, rock-16-44 (47.3 MB): size (% of the WAV) | 72.96 | 72.96 (-8) | 73.37 | n/a (one setting: see balanced) | FAIL |
+| wav -> flac, fast, surf-16-44 (38.8 MB): size (% of the WAV) | 46.79 | 68.63 (-0) | 47.49 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, balanced, surf-16-44 (38.8 MB): size (% of the WAV) | 43.69 | 43.92 (-5) | 44.19 | 43.83 (flacenc) | PASS |
+| wav -> flac, max, surf-16-44 (38.8 MB): size (% of the WAV) | 43.56 | 43.57 (-8) | 43.96 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, fast, electronic-16-44 (28.5 MB): size (% of the WAV) | 65.58 | 69.09 (-0) | 66.47 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, balanced, electronic-16-44 (28.5 MB): size (% of the WAV) | 62.70 | 63.20 (-5) | 63.41 | 62.80 (flacenc) | PASS |
+| wav -> flac, max, electronic-16-44 (28.5 MB): size (% of the WAV) | 62.16 | 62.17 (-8) | 62.89 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, fast, jazz-16-44 (49.3 MB): size (% of the WAV) | 76.22 | 79.72 (-0) | 76.92 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, balanced, jazz-16-44 (49.3 MB): size (% of the WAV) | 70.37 | 70.89 (-5) | 71.02 | 70.57 (flacenc) | PASS |
+| wav -> flac, max, jazz-16-44 (49.3 MB): size (% of the WAV) | 70.18 | 70.19 (-8) | 70.54 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, fast, speech-16-44 (15.1 MB): size (% of the WAV) | 59.96 | 60.13 (-0) | 61.23 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, balanced, speech-16-44 (15.1 MB): size (% of the WAV) | 58.58 | 58.69 (-5) | 58.98 | 58.70 (flacenc) | PASS |
+| wav -> flac, max, speech-16-44 (15.1 MB): size (% of the WAV) | 58.44 | 58.46 (-8) | 58.85 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, fast, orchestra-24-48 (95.9 MB): size (% of the WAV) | 57.96 | 58.12 (-0) | 58.25 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, balanced, orchestra-24-48 (95.9 MB): size (% of the WAV) | 56.42 | 56.42 (-5) | 56.50 | 56.85 (flacenc) | PASS |
+| wav -> flac, max, orchestra-24-48 (95.9 MB): size (% of the WAV) | 56.40 | 56.40 (-8) | 56.50 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, fast, rock-24-44 (80.6 MB): size (% of the WAV) | 62.86 | 65.39 (-0) | 63.08 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, balanced, rock-24-44 (80.6 MB): size (% of the WAV) | 62.20 | 62.22 (-5) | 62.28 | 62.30 (flacenc) | PASS |
+| wav -> flac, max, rock-24-44 (80.6 MB): size (% of the WAV) | 62.15 | 62.15 (-8) | 62.25 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, fast, piano-24-96 (164.5 MB): size (% of the WAV) | 48.27 | 48.48 (-0) | 48.37 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, balanced, piano-24-96 (164.5 MB): size (% of the WAV) | 45.54 | 45.82 (-5) | 45.84 | 45.77 (flacenc) | PASS |
+| wav -> flac, max, piano-24-96 (164.5 MB): size (% of the WAV) | 45.52 | 45.69 (-8) | 45.65 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, fast, live-rock-24-96 (113.3 MB): size (% of the WAV) | 46.90 | 47.08 (-0) | 47.50 | n/a (one setting: see balanced) | PASS |
+| wav -> flac, balanced, live-rock-24-96 (113.3 MB): size (% of the WAV) | 44.76 | 44.88 (-5) | 45.39 | 57.03 (flacenc) | PASS |
+| wav -> flac, max, live-rock-24-96 (113.3 MB): size (% of the WAV) | 44.75 | 44.82 (-8) | 45.33 | n/a (one setting: see balanced) | PASS |
+| flac -> wav, cd (123.3 MB, 211.3 MB of samples), one core: throughput (MB/s of decoded samples) [cpu 8] | 278.0 | 252.5 (-d) | 210.8 | 200.4 (claxon), 247.1 (symphonia) | PASS |
+| flac -> wav, cd, one core: peak memory (MB) | 5.0 | 3.1 (-d) | 68.5 | 5.8 (claxon), 5.8 (symphonia) | FAIL |
+| flac -> wav, cd (123.3 MB, 211.3 MB of samples), the performance cores: throughput (MB/s of decoded samples) [cpus 0-15] | 371.6 | 251.3 (-d) | 981.1 | 198.7 (claxon), 241.1 (symphonia) | PASS |
+| flac -> wav, cd, the performance cores: peak memory (MB) | 5.2 | 3.1 (-d) | 70.0 | 5.7 (claxon), 5.7 (symphonia) | FAIL |
+| flac -> wav, hires (126.3 MB, 277.9 MB of samples), one core: throughput (MB/s of decoded samples) [cpu 8] | 339.6 | 275.1 (-d) | 295.2 | 211.5 (claxon), 239.8 (symphonia) | PASS |
+| flac -> wav, hires, one core: peak memory (MB) | 5.2 | 3.3 (-d) | 69.7 | 5.9 (claxon), 5.9 (symphonia) | FAIL |
+| flac -> wav, hires (126.3 MB, 277.9 MB of samples), the performance cores: throughput (MB/s of decoded samples) [cpus 0-15] | 507.2 | 273.8 (-d) | 107.2 | 207.8 (claxon), 242.4 (symphonia) | PASS |
+| flac -> wav, hires, the performance cores: peak memory (MB) | 5.2 | 3.4 (-d) | 69.1 | 5.8 (claxon), 5.8 (symphonia) | FAIL |
+
+pinning: cpus 0-15 (bench_pin=set); runs a command: three alternated rounds (each row names its cores: the fastest one, or the performance cores)
+commit: 00e29fb
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(TM) i7-13700K
+
+Load average 7.5 before the run and 5.1 after, on 24 logical
+processors: other builds were running, as in every block here. The
+commands of a row are alternated, so a disturbance falls on all of
+them; margins under a tenth are not settled by one run (the run before
+this one, a quarter of an hour earlier at load 8, read the one-core
+rows within 3% of these but for two: `flac -d` on `cd`, 216.5 there
+and 252.5 here against our 219.8 and 278.0, and max on `hires`, which
+then fitted sixteen coefficients and read 55.0 against 58.8).
+
+Against the third run, row by row:
+
+- **Fast passes `flac -0` on one core: 1.31 and 1.34 times it** (0.78
+  and 0.87 in the third run), with the same files but for a few bytes
+  (55.47% of the WAVs against 57.59%). On the performance cores 1.21
+  and 1.24 (0.82 and 0.78).
+- **Decode passes `flac -d` on one core: 1.10 and 1.23** (0.83 and
+  0.88), and 1.48 and 1.85 on the performance cores.
+- **Balanced: 1.53 and 1.12 on one core** (1.33 and 1.33), smaller than
+  `flac -5` on all ten recordings (nine) by 0.32% in total (0.26%). The
+  96 kHz input is where it gave speed for size: nine blocks in ten
+  there have two stereo pairings close enough that both are coded. On
+  the performance cores 1.17 and 1.18 (0.91 and 0.99).
+- **Max: 1.21 and 1.19 on one core** (1.07 and 1.07), no larger than
+  `flac -8` on nine recordings (six), 0.10% smaller in total. On the
+  performance cores 1.05 and 0.96 (1.03 and 0.85): a tie, see below.
+- **Memory with threads**: 8.7, 11.4 and 11.4 MB on `cd` (13.6, 17.2,
+  25.8) and 11.9, 18.6, 19.7 on `hires` (14.3, 21.7, 34.3). Two rows
+  pass. On one core nothing moved (5.0 to 6.8 MB).
+
+What each change was worth, in millions of cycles on one pinned core
+(the best of three runs of the whole conversion, `cd` and `hires`;
+instruction and cycle counts from `perf_event_open`, since they hold
+still where wall time on this machine does not):
+
+| Path | Before | After | flac | What changed |
+|---|---|---|---|---|
+| decode | 4,774 / 5,127 | 3,991 / 4,414 | | a Rice code with one shift; predictors undone in 32 bits and a term early |
+| | | 3,938 / 4,349 | | CRC-16 sixteen bytes a step |
+| | | 3,592 / 3,846 | 4,085 / 5,835 (`-d`) | MD5 from 6.0 to 4.8 cycles a byte |
+| fast | 5,285 / 5,715 | 3,438 / 3,966 | | the residual written two codes a store; sums in 32-bit lanes; the MD5 and CRC above in part |
+| | | 3,161 / 3,784 | | stereo pairing estimated from left and right alone |
+| | | 2,767 / 3,395 | 3,811 / 4,379 (`-0`) | MD5 at 4.8 cycles a byte |
+| balanced | 6,222 / 7,143 | 4,296 / 5,414 | | the same |
+| | | 5,474 / 7,902 | 8,508 / 8,856 (`-5`) | the two cheapest pairings coded when close (size: -0.06%) |
+| max | 19,675 / 20,681 | 16,877 / 17,864 | | the same |
+| | | 17,515 / 19,449 | 21,184 / 23,424 (`-8`) | three predictors run, not two (size: six to nine recordings of ten no larger) |
+
+With threads, by CPU seconds of the two serial threads for a 1.1 GB
+16-bit input at fast: the thread that hashes 1.50 to 1.02, the thread
+that reads and hands out blocks 0.98 to 0.91.
+
+Where ours beats flac:
+
+- **Every time row on one core**, by 1.10 to 1.53.
+- **Size, 29 of 30 rows**: fast by 0.27 to 31.8% (3.7% in total),
+  balanced by 0.002 to 0.78% (0.32%), max by 0.001 to 0.36% on nine
+  (0.10%).
+- **Seven of eight time rows on the performance cores**, by 1.05 to
+  1.85.
+
+Where it does not:
+
+- **Max on the performance cores is a tie with `flac -8 -j 16`**: 1.05
+  on `cd`, 0.96 on `hires` (FAIL), and 0.96 and 0.90 in the run before
+  (when max still used sixteen coefficients at 96 kHz). One core is
+  1.2 times flac; with sixteen workers ours are at 79% of the wall
+  time each and flac's at 98%: ours starts sixteen workers beside the
+  two serial threads on sixteen processors, flac sixteen threads in
+  all, and the machine had five other jobs runnable. Not separated
+  further.
+- **Max is larger than `flac -8` on rock-16-44, by 1,452 bytes of 36
+  MB (0.004%).** Every lever that was measured for max is in
+  `DOCS/STATE.md`; none buys a tenth of a percent without doubling the
+  time.
+- **Memory on one core, every row**: 5.0 to 6.8 MB against 3.1 to 3.8.
+  By mapping (`/proc/<pid>/smaps`), 4.6 MB of ours is file-backed
+  pages, the program's code and tables and the C library's, before a
+  sample is read (`sublime --version` is 3.3 MB, `flac --version`
+  3.0); the encoder's own heap is under 1 MB. Nothing in the codec
+  moves this row.
+- **Memory with threads, six rows of eight**: fast at 8.7 and 11.9 MB
+  against 6.1 and 6.4; the 96 kHz input at balanced and max (18.6 and
+  19.7 against 12.4 and 12.7), where a block is twice as long and each
+  of sixteen workers holds four channels of it, their residuals and
+  the block in doubles; and decoding (5.2 against 3.1 and 3.4: the
+  program again).
+
+Our decoded WAVs were the same bytes as `flac -d`'s on both shapes.
+Beside the harness: 285 FLACs from the reference encoder (15
+recordings at 19 settings) decode to `flac -d`'s samples, and 45
+encodes (the 15 at three efforts) pass `flac -t`, decode by `flac -d`
+and by our decoder to the WAV's samples, and are the same bytes on one
+thread and on sixteen.
 
 ### 2026-12-10, `feat/audio-core`, third run
 
@@ -422,42 +587,45 @@ What this run found, and what was changed before the second:
 
 ## Conclusions
 
-- **Balanced is the result to keep**: smaller than `flac -5` on nine
-  recordings of ten and a third faster on one core. What pays for it
-  is in `DOCS/formats/flac.md`: the stereo pairing is picked from a
-  cheap estimate so only two channels are coded, where `flac -5` codes
-  four, and the time saved goes to predictors of order 12 where
-  `flac -5` stops at 8, and to counting the Rice partitions exactly.
-- **Max ties `flac -8`, it does not beat it.** Over the ten recordings
-  its files total 0.1% less (53.02% of the WAVs against 53.08%); on four they are larger, by 0.01 points
-  at most. It is 7% faster on one core in a run that wants repeating.
-  Coding all four stereo channels with all nine fits (the first run)
-  is smaller on some music (electronic-16-44: 62.08% against 62.16%
-  now and flac's 62.17%) for half again the time; a file-size-first
-  setting above max could offer it.
-- **Fast loses to `flac -0` on speed and is not close.** Either it
-  should do less (it is fixed predictors already; what is left is the
-  stereo pairing and the partition search) or stand beside `flac -3`.
-  Not decided.
-- **The decoder is 12 to 17% behind `flac -d` on one core.** The time
-  is in the Rice loop, which waits on a count of leading zeros and two
-  shifts for every sample (about ten cycles), and in the MD5; flac's
-  loops are written with intrinsics. Decoding several values from one
-  look at the window is the next thing to try.
-- **Threads stop paying near 600 MB/s.** One thread feeds the pool and
-  one hashes; `flac -j` reaches 770 to 800 at its fastest level. Not
-  worth more until something asks for it: on one core, where the work
-  is, the default effort is ahead.
-- **Memory is a few megabytes more than flac's and constant.** The
-  one-core difference is the hub's blocks (a 64 KiB read becomes
-  16,384 frames of 32-bit samples before it is cut into FLAC blocks)
-  and the encoder's tables; with threads it is three blocks in flight
-  a worker.
+- **On one core ours is ahead of `flac` on every row that is timed**,
+  at every effort and in decoding, by a tenth to a half, and its files
+  are no larger on 29 of 30 rows. What was behind in the first
+  milestone (fast at 0.8, decode at 0.85) was not a matter of design:
+  the MD5 of the samples, a third of both, ran at 6.0 cycles a byte
+  where the algorithm allows 4.5 (the compiler ordered each step's
+  additions badly); the Rice decoder took three shifts a code; the
+  encoder's sums fell out of vector lanes for being 64-bit; and the
+  residual was written with a branch a code.
+- **Balanced is still the result to keep**: smaller than `flac -5` on
+  all ten recordings and 1.1 to 1.5 times its speed on one core. It
+  spends a quarter to a half more time than it did to settle the
+  stereo pairing by coding both candidates when the estimate has them
+  close, which is where its one losing size row went.
+- **Max ties `flac -8` on size and that is the format, not the
+  encoder.** 0.10% smaller in total, larger on one recording by 0.004%,
+  1.2 times its speed on one core. Everything that might have opened a
+  gap was measured (`DOCS/STATE.md`): more predictors run, longer
+  predictors, finer Rice partitions, every stereo channel coded in
+  full, predictors refitted by reweighted least squares, other block
+  sizes, and blocks of several sizes in one stream. The largest, the
+  last, is 0.14% for three times the time. At one block size and
+  twelve coefficients the reference encoder's best is within 0.15% of
+  what there is to have, so no effort above max is offered.
+- **Threads: ahead at fast and balanced (1.2 times `flac -j 16`), a
+  tie at max.** The ceiling is the MD5, one thread at 4.8 cycles a
+  byte, about 1 GB/s; fast and balanced now run at 980 to 1,010 MB/s
+  against flac's 810 to 845.
+- **Memory is what still fails throughout on one core, and it is the
+  program, not the codec**: 4.6 MB of the 5 to 7 are the binary's and
+  the C library's pages. With threads it passes where blocks are 4096
+  samples and the effort is balanced or max, and fails at fast (8.7 MB
+  against 6.1) and at 96 kHz (19 against 13).
 - **Not justified by these numbers**: any claim about music in
-  general. Ten recordings, one machine under load, margins of
-  hundredths of a percent on size at max: the size rows say that ours
-  and flac's best are the same size to within what a different record
-  collection would move.
-- Tech debt (`STATE.md`): the fast speed rows, the decode one-core
-  rows, the max and balanced size rows that fail, the thread ceiling,
-  and a quiet rerun of every time row.
+  general. Ten recordings, one machine with other work on it, and at
+  max margins of thousandths of a percent on size: ours and flac's
+  best are the same size to within what a different record collection
+  would move.
+- Tech debt (`STATE.md`): max on the performance cores (a tie that
+  reads as a loss on the 96 kHz input), the one max size row, memory
+  with threads at fast and at 96 kHz, and a rerun of every time row on
+  a quiet machine.
