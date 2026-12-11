@@ -16,10 +16,12 @@ use crate::image::checked::Checked;
 use crate::image::resample::Resized;
 use crate::image::{ColorType, Image};
 use crate::io::bmp::{BmpError, BmpRows, BmpRowsError, read_bmp_rows, read_bmp_rows_seekable};
+#[cfg(any(feature = "heic", not(feature = "trimmed")))]
 use crate::io::heif::{HeifNotes, HeifRowsError, read_heif_rows, read_heif_rows_from};
 use crate::io::ico::{IcoNotes, IcoRows, read_ico_rows};
 use crate::io::jpeg::{DEFAULT_QUALITY, JpegError, JpegNotes, JpegRows, read_jpeg_rows};
 use crate::io::netpbm::{Kind, NetpbmNotes, NetpbmRows, read_netpbm_rows};
+#[cfg(any(feature = "pdf", not(feature = "trimmed")))]
 use crate::io::pdf::{PdfDocument, PdfNotes, page_jpeg, read_pdf_rows};
 use crate::io::png::{PngError, PngNotes, PngRows, RowSink, RowsError, read_png_rows};
 use crate::io::qoi::{QoiRows, read_qoi_rows};
@@ -76,6 +78,7 @@ impl Converter for ImagePair {
         // BMP's pixel data, a WebP's bitstream, an interlaced PNG).
         match (self.read, self.write, resizes) {
             // A PDF page whose image is a plain JPEG gives its bytes.
+            #[cfg(any(feature = "pdf", not(feature = "trimmed")))]
             (ImageFormat::Pdf, ImageFormat::Jpeg, _) => {
                 let mut pdf = Vec::new();
                 input.read_to_end(&mut pdf)?;
@@ -97,6 +100,7 @@ impl Converter for ImagePair {
                 })
             }
             // A JPEG goes onto a PDF page as it is, unless it is resized.
+            #[cfg(any(feature = "pdf", not(feature = "trimmed")))]
             (ImageFormat::Jpeg, ImageFormat::Pdf, false) => {
                 let effort = context.options.effort.unwrap_or_default();
                 let mut document = PdfDocument::new(output)?.with_effort(effort);
@@ -173,6 +177,11 @@ fn write_rows(
             let mut rows = TiffRows::new(output).with_effort(effort);
             feed(&mut rows, context)
         }
+        #[cfg(not(any(feature = "pdf", not(feature = "trimmed"))))]
+        ImageFormat::Pdf => Err(ConvertError::Unsupported(
+            "PDF is not in this build".to_string(),
+        )),
+        #[cfg(any(feature = "pdf", not(feature = "trimmed")))]
         ImageFormat::Pdf => {
             let mut document = PdfDocument::new(output)?.with_effort(effort);
             let mut page = document.image_page();
@@ -180,6 +189,11 @@ fn write_rows(
             document.finish()?;
             Ok(())
         }
+        #[cfg(not(any(feature = "heic", not(feature = "trimmed"))))]
+        ImageFormat::Heic => Err(ConvertError::Unsupported(
+            "HEIC is not in this build".to_string(),
+        )),
+        #[cfg(any(feature = "heic", not(feature = "trimmed")))]
         ImageFormat::Heic => {
             let quality = context
                 .options
@@ -443,6 +457,13 @@ fn read_unguarded(
             let notes = read_ico_rows(input, sink).map_err(rows_error)?;
             report_ico_notes(notes, context);
         }
+        #[cfg(not(any(feature = "pdf", not(feature = "trimmed"))))]
+        ImageFormat::Pdf => {
+            return Err(ConvertError::Unsupported(
+                "PDF is not in this build".to_string(),
+            ));
+        }
+        #[cfg(any(feature = "pdf", not(feature = "trimmed")))]
         ImageFormat::Pdf => {
             let notes = read_pdf_rows(input, sink, context.options.page).map_err(rows_error)?;
             report_pdf_notes(notes, name, context);
@@ -455,6 +476,13 @@ fn read_unguarded(
             let notes = read_netpbm_rows(input, sink).map_err(rows_error)?;
             report_netpbm_notes(notes, name, context);
         }
+        #[cfg(not(any(feature = "heic", not(feature = "trimmed"))))]
+        ImageFormat::Heic => {
+            return Err(ConvertError::Unsupported(
+                "HEIC is not in this build".to_string(),
+            ));
+        }
+        #[cfg(any(feature = "heic", not(feature = "trimmed")))]
         ImageFormat::Heic => {
             // The container's items sit anywhere in the file: a file is
             // read an item at a time, a stream whole.
@@ -551,6 +579,7 @@ fn report_tiff_notes(notes: TiffNotes, name: &'static str, context: &mut Context
     }
 }
 
+#[cfg(any(feature = "pdf", not(feature = "trimmed")))]
 fn report_pdf_notes(notes: PdfNotes, name: &'static str, context: &mut Context<'_>) {
     if notes.pages > 1 && context.options.page.is_none() {
         context.warning(format!(
@@ -580,6 +609,7 @@ fn report_pdf_notes(notes: PdfNotes, name: &'static str, context: &mut Context<'
     }
 }
 
+#[cfg(any(feature = "heic", not(feature = "trimmed")))]
 fn report_heif_notes(notes: HeifNotes, name: &'static str, context: &mut Context<'_>) {
     if let Some(depth) = notes.deep {
         context.loss(
@@ -669,7 +699,24 @@ struct Codec {
 
 const JPEG_LOSS: &str = "JPEG is lossy: the image is re-encoded at the quality given (85 by default, 4:2:0 chroma below 90) and alpha is flattened onto white";
 
-static CODECS: [Codec; 15] = [
+/// How many codecs the build has: the image family's thirteen, PDF, and
+/// HEIC, each when its family is in.
+const CODEC_COUNT: usize = if cfg!(any(feature = "images", not(feature = "trimmed"))) {
+    13
+} else {
+    0
+} + if cfg!(any(feature = "pdf", not(feature = "trimmed"))) {
+    1
+} else {
+    0
+} + if cfg!(any(feature = "heic", not(feature = "trimmed"))) {
+    1
+} else {
+    0
+};
+
+static CODECS: [Codec; CODEC_COUNT] = [
+    #[cfg(any(feature = "images", not(feature = "trimmed")))]
     Codec {
         format: &formats::PNG,
         kind: ImageFormat::Png,
@@ -678,12 +725,14 @@ static CODECS: [Codec; 15] = [
         )),
         write: Some(Fidelity::Lossless),
     },
+    #[cfg(any(feature = "images", not(feature = "trimmed")))]
     Codec {
         format: &formats::BMP,
         kind: ImageFormat::Bmp,
         read: Some(Fidelity::Lossless),
         write: Some(Fidelity::Lossless),
     },
+    #[cfg(any(feature = "images", not(feature = "trimmed")))]
     Codec {
         format: &formats::JPEG,
         kind: ImageFormat::Jpeg,
@@ -692,6 +741,7 @@ static CODECS: [Codec; 15] = [
         )),
         write: Some(Fidelity::Lossy(JPEG_LOSS)),
     },
+    #[cfg(any(feature = "images", not(feature = "trimmed")))]
     Codec {
         format: &formats::WEBP,
         kind: ImageFormat::Webp,
@@ -700,12 +750,14 @@ static CODECS: [Codec; 15] = [
         )),
         write: Some(Fidelity::Lossless),
     },
+    #[cfg(any(feature = "images", not(feature = "trimmed")))]
     Codec {
         format: &formats::QOI,
         kind: ImageFormat::Qoi,
         read: Some(Fidelity::Lossless),
         write: Some(Fidelity::Lossless),
     },
+    #[cfg(any(feature = "images", not(feature = "trimmed")))]
     Codec {
         format: &formats::PBM,
         kind: ImageFormat::Netpbm(Kind::Pbm),
@@ -714,6 +766,7 @@ static CODECS: [Codec; 15] = [
             "black and white: color becomes luma, alpha is flattened onto white, and gray below half is black",
         )),
     },
+    #[cfg(any(feature = "images", not(feature = "trimmed")))]
     Codec {
         format: &formats::PGM,
         kind: ImageFormat::Netpbm(Kind::Pgm),
@@ -722,18 +775,21 @@ static CODECS: [Codec; 15] = [
             "color becomes luma and alpha is flattened onto white",
         )),
     },
+    #[cfg(any(feature = "images", not(feature = "trimmed")))]
     Codec {
         format: &formats::PPM,
         kind: ImageFormat::Netpbm(Kind::Ppm),
         read: Some(Fidelity::Conditional(NETPBM_READ)),
         write: Some(Fidelity::Conditional("alpha is flattened onto white")),
     },
+    #[cfg(any(feature = "images", not(feature = "trimmed")))]
     Codec {
         format: &formats::PAM,
         kind: ImageFormat::Netpbm(Kind::Pam),
         read: Some(Fidelity::Conditional(NETPBM_READ)),
         write: Some(Fidelity::Lossless),
     },
+    #[cfg(any(feature = "images", not(feature = "trimmed")))]
     Codec {
         format: &formats::TGA,
         kind: ImageFormat::Tga,
@@ -742,6 +798,7 @@ static CODECS: [Codec; 15] = [
         )),
         write: Some(Fidelity::Lossless),
     },
+    #[cfg(any(feature = "images", not(feature = "trimmed")))]
     Codec {
         format: &formats::TIFF,
         kind: ImageFormat::Tiff,
@@ -750,6 +807,7 @@ static CODECS: [Codec; 15] = [
         )),
         write: Some(Fidelity::Lossless),
     },
+    #[cfg(any(feature = "images", not(feature = "trimmed")))]
     Codec {
         format: &formats::ICO,
         kind: ImageFormat::Ico,
@@ -760,6 +818,7 @@ static CODECS: [Codec; 15] = [
             "the image is the icon's largest size (scaled down to 256 pixels if larger), with the standard smaller sizes added (or the sizes --sizes names), scaled by area averaging",
         )),
     },
+    #[cfg(any(feature = "pdf", not(feature = "trimmed")))]
     Codec {
         format: &formats::PDF,
         kind: ImageFormat::Pdf,
@@ -768,6 +827,7 @@ static CODECS: [Codec; 15] = [
         )),
         write: Some(Fidelity::Lossless),
     },
+    #[cfg(any(feature = "heic", not(feature = "trimmed")))]
     Codec {
         format: &formats::HEIC,
         kind: ImageFormat::Heic,
@@ -778,6 +838,7 @@ static CODECS: [Codec; 15] = [
             "HEIC is lossy: the image is coded with HEVC at the quality given (50 by default, as heif-enc), 4:2:0 chroma, 16-bit samples at 10 bits; the color profile and Exif are carried",
         )),
     },
+    #[cfg(any(feature = "images", not(feature = "trimmed")))]
     Codec {
         format: &formats::CUR,
         kind: ImageFormat::Ico,
@@ -953,7 +1014,7 @@ pub fn decode_image(bytes: &[u8], sink: &mut dyn RowSink) -> std::io::Result<()>
     .map_err(|error| std::io::Error::other(error.to_string()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "images", not(feature = "trimmed"))))]
 mod tests {
     use super::*;
 

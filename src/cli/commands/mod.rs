@@ -200,3 +200,19 @@ fn zip_folder(root: &std::path::Path) -> std::io::Result<Vec<u8>> {
     }
     zip.finish()
 }
+
+/// Merging images into a PDF in a build without the images or the pdf
+/// family: it says so (`merge.rs` is the command).
+#[cfg(not(any(all(feature = "images", feature = "pdf"), not(feature = "trimmed"))))]
+pub mod merge {
+    use crate::cli::args::ConvertArgs;
+    use crate::cli::{CliError, ExitCode};
+    use crate::event::Sink;
+
+    pub fn run(_args: &ConvertArgs, _renderer: &mut dyn Sink) -> Result<ExitCode, CliError> {
+        Err(CliError::Usage(
+            "merging images into a PDF is not in this build: it needs the images and pdf families"
+                .to_string(),
+        ))
+    }
+}

@@ -20,6 +20,19 @@ sublime = { path = ".." }
 # host (`sublime-threads.js`) runs on a pool of workers.
 threads = ["sublime/wasm-threads"]
 
+# The library's format families, passed on: a module of some families only
+# (the bundles) is built with `--features images,heic` and the like, and a
+# build that names none has them all, as the library's own does.
+data = ["sublime/data"]
+spreadsheets = ["sublime/spreadsheets"]
+documents = ["sublime/documents"]
+pdf = ["sublime/pdf"]
+iwork = ["sublime/iwork"]
+images = ["sublime/images"]
+heic = ["sublime/heic"]
+audio = ["sublime/audio"]
+game = ["sublime/game"]
+
 # The vector kernels' check (`sublime::simd::check`) as a module of its own,
 # built as the fast module is and run under node by scripts/check-wasm.sh.
 [[example]]

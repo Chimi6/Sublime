@@ -2,6 +2,7 @@
 //! rewrite of it, whose fonts state half the size they draw) reads as the
 //! Markdown it was made from; HTML carries the same headings and lists;
 //! Word holds the same document, read back through the Word reader.
+#![cfg(any(all(feature = "documents", feature = "pdf"), not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;

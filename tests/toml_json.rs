@@ -2,6 +2,7 @@
 //! valid document reads to the JSON beside it, comes back through the TOML
 //! writer to the same JSON, every invalid document is refused, and the
 //! JSON-first fixtures write the TOML beside them.
+#![cfg(any(feature = "data", not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;

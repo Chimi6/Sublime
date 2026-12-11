@@ -1,46 +1,148 @@
 //! Our own format readers and writers. Zero dependencies.
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod aiff;
 pub mod base64;
+#[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod bmp;
+#[cfg(any(
+    feature = "data",
+    feature = "spreadsheets",
+    feature = "documents",
+    feature = "pdf",
+    not(feature = "trimmed")
+))]
 pub mod cjk;
 pub mod csv;
 pub mod deflate;
 pub mod digits;
 pub mod docx;
+#[cfg(any(
+    feature = "documents",
+    all(feature = "pdf", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod epub;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod flac;
+#[cfg(any(feature = "pdf", not(feature = "trimmed")))]
 pub mod font;
+#[cfg(any(feature = "heic", not(feature = "trimmed")))]
 pub mod heif;
+#[cfg(any(feature = "heic", not(feature = "trimmed")))]
 pub mod hevc;
+#[cfg(any(
+    feature = "documents",
+    all(feature = "pdf", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod html;
+#[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod ico;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod id3;
+#[cfg(any(
+    feature = "spreadsheets",
+    feature = "documents",
+    feature = "iwork",
+    not(feature = "trimmed")
+))]
 pub mod iwa;
+#[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod jpeg;
 pub mod json;
+#[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod lzw;
 pub mod markdown;
+#[cfg(any(feature = "game", not(feature = "trimmed")))]
 pub mod n64;
+#[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod netpbm;
+#[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
 pub mod ods;
+#[cfg(any(
+    feature = "documents",
+    all(feature = "pdf", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod odt;
+#[cfg(any(
+    feature = "pdf",
+    feature = "images",
+    feature = "heic",
+    not(feature = "trimmed")
+))]
 pub mod orient;
+#[cfg_attr(feature = "trimmed", allow(dead_code, unused_imports))]
+#[cfg(any(
+    feature = "spreadsheets",
+    feature = "documents",
+    feature = "iwork",
+    not(feature = "trimmed")
+))]
 pub mod pages;
+#[cfg(any(feature = "pdf", not(feature = "trimmed")))]
 pub mod pdf;
+#[cfg_attr(feature = "trimmed", allow(dead_code, unused_imports))]
 pub mod png;
+#[cfg(any(
+    feature = "spreadsheets",
+    feature = "documents",
+    feature = "iwork",
+    not(feature = "trimmed")
+))]
 pub mod protobuf;
+#[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod qoi;
+#[cfg(any(
+    feature = "documents",
+    all(feature = "pdf", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod rtf;
 pub mod scan;
+#[cfg(any(
+    feature = "spreadsheets",
+    feature = "documents",
+    feature = "iwork",
+    not(feature = "trimmed")
+))]
 pub mod snappy;
+#[cfg(any(
+    feature = "data",
+    feature = "spreadsheets",
+    feature = "documents",
+    all(feature = "pdf", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 pub mod text;
+#[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod tga;
+#[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod tiff;
 pub mod toml;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod wav;
+#[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod webp;
+#[cfg(any(
+    feature = "data",
+    feature = "spreadsheets",
+    feature = "documents",
+    feature = "iwork",
+    not(feature = "trimmed")
+))]
 pub mod xlsx;
 pub mod xml;
 pub mod yaml;
 pub mod zip;
+
+// Without the pdf family, what stands in for its font and PDF modules: the
+// few items the conversion options and the WebAssembly module name, which
+// refuse fonts and find no text without one.
+#[cfg(not(any(feature = "pdf", not(feature = "trimmed"))))]
+#[path = "absent/font.rs"]
+pub mod font;
+#[cfg(not(any(feature = "pdf", not(feature = "trimmed"))))]
+#[path = "absent/pdf.rs"]
+pub mod pdf;

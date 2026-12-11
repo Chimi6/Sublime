@@ -64,12 +64,14 @@ the specification is the reviewer.
 
 ## Adding a format or converter
 
-Six places, and the compiler or a test catches anything you miss.
+Seven places, and the compiler or a test catches anything you miss.
 
 1. `src/format/formats.rs`: add a `pub static` for the format if it is new.
    Give it an id, display name, extensions, magic bytes if the format has a
    reliable signature, and a category (data, document, image, audio, video,
    archive). Categories only group listings and docs; code stays flat.
+   Then put it in its family in `src/families.rs` (see Format families
+   below); `families::tests` fails for a format in none.
 2. `src/converters/<from>_to_<to>.rs`: a struct implementing `Converter`
    (write `convert`), and a `const fn entry` on it returning the `Entry`
    that declares `name`, `from`, `to`, `fidelity`, and `tier`: data the
@@ -77,9 +79,11 @@ Six places, and the compiler or a test catches anything you miss.
    and the `Write` you are given. Call
    `context.loss(...)` for every loss, `context.warning(...)` for tolerated
    oddities, `context.progress(...)` every few thousand records.
-3. `src/converters/mod.rs`: one `pub mod` line.
-4. `src/registry.rs`: your `entry()` in `CONVERTERS`, and bump the array
-   length.
+3. `src/converters/mod.rs`: one `pub mod` line, gated on the families
+   whose converters need the module (and `src/io/mod.rs` the same for a
+   new reader or writer).
+4. `src/registry.rs`: your `entry()` in `CONVERTERS`, gated on the
+   families of its two formats.
 5. `tests/fixtures/<format>/`: real sample files, including nasty ones.
 6. `cargo run --release -- paths --markdown > DOCS/FORMATS.md` and
    `cargo run --release -- paths --conversions > DOCS/CONVERSIONS.md`, and
@@ -90,6 +94,58 @@ Then add a line to `CHANGELOG.md` and, if the work changes direction, to
 `DOCS/formats/<format>.md` and as an entry under Tech Debt in `STATE.md`,
 and so does any benchmark line that fails; remove the entry when it is
 fixed.
+
+## Format families
+
+Every format belongs to one family, a Cargo feature, so that a build can
+leave families out (`cargo build --release --features images,data`; the
+browser bundles in `wasm/README.md` are such builds). A build that names
+no family has all of them: that is the default, and it is not a `default`
+feature list because cargo hashes enabled features into the symbols and
+the release binary would change. Each family turns on `trimmed`, the one
+switch the code reads.
+
+| Family | Formats |
+|---|---|
+| `data` | CSV, TSV, JSON, JSON Lines, YAML, TOML, XML |
+| `spreadsheets` | Excel (xlsx), OpenDocument spreadsheet (ods) |
+| `documents` | Markdown, Markdown events (markdown-json), HTML, text, Word (docx), OpenDocument text (odt), RTF, EPUB |
+| `pdf` | PDF (and the fonts it is set in) |
+| `iwork` | Pages, pages-json, Numbers |
+| `images` | PNG, JPEG, WebP, BMP, TGA, QOI, PBM, PGM, PPM, PAM, ICO, CUR, TIFF |
+| `heic` | HEIC (turns `images` on) |
+| `audio` | WAV, AIFF, FLAC |
+| `game` | z64, v64, n64 |
+
+The rule is one line: a converter is in a build when the families of
+both its formats are. So a registry line carries the gate of its two
+families, written for the full build too:
+
+    #[cfg(any(all(feature = "data", feature = "documents"), not(feature = "trimmed")))]
+    rows_document::CSV_TO_MARKDOWN.entry(),
+
+(one family: `#[cfg(any(feature = "images", not(feature = "trimmed")))]`).
+A module in `src/io/mod.rs` or `src/converters/mod.rs` is gated on the
+families whose converters use it, any of them; one used by code every
+build has (the command line, the planner, the document model) is not
+gated. A converter type that serves several families (one `ToOds` for
+CSV, Excel, Markdown and Numbers sources) gates the arms of the families
+that may be out, each with a twin that says "not in this build", so the
+code of a left-out family is not kept alive by the type. Without PDF,
+`src/io/absent/` stands in for the font and PDF modules: the few items
+code every build has names.
+
+What a build without a family says: its formats are not listed
+(`sublime formats` ends with the ones left out, the module's `formats()`
+leaves them out), naming one by id or extension fails with "'heic' (HEIC
+image) is not in this build: it comes with the heic family, and this
+build has the images family" (`src/families.rs`), and a missing path
+says "in this build". An integration test that needs families starts
+with the same gate as an inner attribute (`#![cfg(...)]`); `tests/
+families.rs` runs only in builds that leave something out. CI builds and
+tests the bundles' sets (`ci.yml`, job families); `scripts/check-bundles.sh`
+builds the browser bundles. Run `cargo clippy --all-targets --features
+<set> -- -D warnings` for a set your change touches.
 
 ## Fidelity contract
 
