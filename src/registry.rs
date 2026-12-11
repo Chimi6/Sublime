@@ -451,6 +451,7 @@ mod tests {
                 "jsonl",
                 "markdown",
                 "markdown-json",
+                "mp3",
                 "n64",
                 "numbers",
                 "ods",

@@ -255,6 +255,11 @@ fn split_terminated(encoding: u8, bytes: &[u8]) -> (&[u8], &[u8]) {
     }
 }
 
+/// The genre ID3v1 numbers `number`.
+pub fn genre_name(number: usize) -> Option<&'static str> {
+    GENRES.get(number).copied()
+}
+
 /// A genre as text: `(17)` and `17` name ID3v1's list, `(17)Rock` and
 /// plain text are the text.
 fn genre_text(value: &str) -> String {

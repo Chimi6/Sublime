@@ -146,6 +146,7 @@ fn write(kind: AudioFormat, effort: Effort, collect: &Collect) -> (Vec<u8>, Note
                 flac = FlacWriter::new(&mut bytes, effort);
                 &mut flac
             }
+            AudioFormat::Mp3 => unreachable!("the lossless formats only"),
         };
         let mut cursor = Cursor::new(&staged);
         let mut source = Source::seekable(&mut cursor);
@@ -408,6 +409,7 @@ fn a_stream_of_unknown_length_is_written_with_its_length() {
                     flac = FlacWriter::new(&mut bytes, Effort::Balanced);
                     &mut flac
                 }
+                AudioFormat::Mp3 => unreachable!("the lossless formats only"),
             };
             replay(&piped, sink);
         }

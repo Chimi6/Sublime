@@ -232,13 +232,17 @@ graph LR
   wav --- aiff
   wav --- flac
   aiff --- flac
+  mp3 --- wav
+  mp3 --- aiff
+  mp3 --- flac
 ```
 
-| from \ to | aiff | flac | wav |
-|---|:-:|:-:|:-:|
-| **aiff** | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
-| **flac** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
-| **wav** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · |
+| from \ to | aiff | flac | mp3 | wav |
+|---|:-:|:-:|:-:|:-:|
+| **aiff** | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **flac** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **mp3** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **wav** | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |  | · |
 
 ### game
 
@@ -330,9 +334,10 @@ Two flags tune what a writer makes, each with one meaning everywhere. `--quality
 
 | Id | Name | Extensions | Options read | Options written | Produced by | Consumed by |
 |---|---|---|---|---|---|---|
-| aiff | AIFF audio | aiff, aif, aifc | - | - | wav-to-aiff, flac-to-aiff | aiff-to-wav, aiff-to-flac |
-| flac | FLAC audio | flac | - | `--effort (default balanced)` | wav-to-flac, aiff-to-flac | flac-to-wav, flac-to-aiff |
-| wav | WAV audio | wav, wave, rf64, bw64 | - | - | aiff-to-wav, flac-to-wav | wav-to-aiff, wav-to-flac |
+| aiff | AIFF audio | aiff, aif, aifc | - | - | wav-to-aiff, flac-to-aiff, mp3-to-aiff | aiff-to-wav, aiff-to-flac |
+| flac | FLAC audio | flac | - | `--effort (default balanced)` | wav-to-flac, aiff-to-flac, mp3-to-flac | flac-to-wav, flac-to-aiff |
+| mp3 | MP3 audio | mp3 | - | - | - | mp3-to-wav, mp3-to-aiff, mp3-to-flac |
+| wav | WAV audio | wav, wave, rf64, bw64 | - | - | aiff-to-wav, flac-to-wav, mp3-to-wav | wav-to-aiff, wav-to-flac |
 
 ### game formats
 

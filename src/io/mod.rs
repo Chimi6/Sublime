@@ -21,6 +21,7 @@ pub mod jpeg;
 pub mod json;
 pub mod lzw;
 pub mod markdown;
+pub mod mp3;
 pub mod n64;
 pub mod netpbm;
 pub mod ods;

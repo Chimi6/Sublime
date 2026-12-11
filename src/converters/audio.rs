@@ -19,6 +19,7 @@ use crate::format::Format;
 use crate::format::formats;
 use crate::io::aiff::{AiffWriter, read_aiff};
 use crate::io::flac::{FlacWriter, read_flac};
+use crate::io::mp3::read_mp3;
 use crate::io::wav::{WavWriter, read_wav};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -26,6 +27,7 @@ pub enum AudioFormat {
     Wav,
     Aiff,
     Flac,
+    Mp3,
 }
 
 pub struct AudioPair {
@@ -89,6 +91,9 @@ impl Converter for AudioPair {
                 }
                 Ok(())
             }
+            AudioFormat::Mp3 => Err(ConvertError::Unsupported(
+                "MP3 is not written yet".to_string(),
+            )),
         }
     }
 }
@@ -149,6 +154,7 @@ pub fn read_audio(
         AudioFormat::Wav => read_wav(source, &mut checked),
         AudioFormat::Aiff => read_aiff(source, &mut checked),
         AudioFormat::Flac => read_flac(source, &mut checked),
+        AudioFormat::Mp3 => read_mp3(source, &mut checked),
     };
     let refused = match (checked.failure(), &read) {
         (Some(message), _) => Some(message),
@@ -193,7 +199,7 @@ struct Codec {
     write: Option<Fidelity>,
 }
 
-static CODECS: [Codec; 3] = [
+static CODECS: [Codec; 4] = [
     Codec {
         format: &formats::WAV,
         kind: AudioFormat::Wav,
@@ -221,6 +227,14 @@ static CODECS: [Codec; 3] = [
         write: Some(Fidelity::Conditional(
             "integer samples are kept bit for bit; float samples become integers (32-bit float to 24 bits, 64-bit to 32), clipped at full scale; more than 8 channels or a rate past 1,048,575 Hz does not fit",
         )),
+    },
+    Codec {
+        format: &formats::MP3,
+        kind: AudioFormat::Mp3,
+        read: Some(Fidelity::Conditional(
+            "the audio is decoded to 16-bit samples, without the samples the encoder added around it when the file says how many; tags and pictures (ID3v2, and ID3v1 and APE when the input is a file) are kept; damaged frames become silence",
+        )),
+        write: None,
     },
 ];
 
