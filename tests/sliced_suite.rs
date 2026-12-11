@@ -727,7 +727,7 @@ fn what_is_not_copied_in_slices_is_not_opened() {
     assert!(!open("flac", "ogg"));
     assert!(!open("mkv", "ts"));
     assert!(!open("ts", "webm"));
-    assert!(!open("png", "mp4"));
+    assert!(!open("m4a", "mp4"));
 }
 
 #[test]
