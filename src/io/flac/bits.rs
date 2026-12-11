@@ -67,7 +67,9 @@ impl<'a> BitReader<'a> {
         } else {
             self.window &= !0u64 << (64 - self.count);
         }
-        while self.count <= 56 && self.position < self.bytes.len() {
+        // At most 63 bits are held, here as after a whole word: a
+        // shift by every bit held is then always a shift.
+        while self.count < 56 && self.position < self.bytes.len() {
             self.window |= u64::from(self.bytes[self.position]) << (56 - self.count);
             self.position += 1;
             self.count += 8;
@@ -169,6 +171,7 @@ impl<'a> BitReader<'a> {
         let mut window = self.window;
         let mut count = self.count;
         let mut excess = 0u64;
+        let stop = parameter + 1;
         for value in values.iter_mut() {
             if count < 32
                 && let Some(next) = bytes.get(position..position + 8)
@@ -182,14 +185,16 @@ impl<'a> BitReader<'a> {
                 count += taken * 8;
             }
             let zeros = window.leading_zeros();
-            let needed = zeros + 1 + parameter;
+            let needed = zeros + stop;
             let folded = if needed <= count {
-                // Quotient, stop bit and remainder all lie in the window.
-                let after_stop = window << zeros << 1;
-                let remainder = (after_stop >> 1) >> (63 - parameter);
-                window = after_stop << parameter;
+                // Quotient, stop bit and remainder all lie in the window
+                // (which holds 63 bits at most, so `needed` is a
+                // shift): its top `needed` bits are the stop bit and
+                // the remainder.
+                let tail = window >> (needed.wrapping_neg() & 63);
+                window <<= needed;
                 count -= needed;
-                (u64::from(zeros) << parameter) | remainder
+                tail.wrapping_add(u64::from(zeros).wrapping_sub(1) << parameter)
             } else {
                 // A long quotient, or the end of the bytes: the careful
                 // path, through the reader itself.
