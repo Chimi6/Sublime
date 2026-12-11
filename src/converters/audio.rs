@@ -10,7 +10,9 @@ use std::sync::OnceLock;
 use crate::audio::checked::Checked;
 use crate::audio::fit::Fitted;
 use crate::audio::source::Seekable;
-use crate::audio::{AudioError, AudioSink, Notes, Source};
+use crate::audio::{
+    AudioError, AudioSink, Block, Layout, Metadata, Notes, SampleFormat, Source, Spec,
+};
 use crate::converter::{
     ConvertError, Converter, Entry, Fidelity, FidelityKind, Input, Location, RewindableRead, Tier,
 };
@@ -19,7 +21,7 @@ use crate::format::Format;
 use crate::format::formats;
 use crate::io::aiff::{AiffWriter, read_aiff};
 use crate::io::flac::{FlacWriter, read_flac};
-use crate::io::mp3::read_mp3;
+use crate::io::mp3::{Mp3Writer, Options as Mp3Options, Rate, read_mp3};
 use crate::io::wav::{WavWriter, read_wav};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,36 +69,205 @@ impl Converter for AudioPair {
     ) -> Result<(), ConvertError> {
         // Every pair streams: the reader hands blocks of frames to the
         // writer and no more than a block is held, whatever the length.
-        match self.write {
-            AudioFormat::Wav => {
-                let mut writer = WavWriter::new(output);
-                self.read_into(input, &mut writer, context)
+        let read = self.read;
+        let mut input = Some(input);
+        let mut fill = |writer: &mut dyn AudioSink| match input.take() {
+            Some(Input::Rewindable(reader)) => {
+                let mut file = File(reader);
+                let mut source = Source::seekable(&mut file);
+                read_audio(read, &mut source, writer)
             }
-            AudioFormat::Aiff => {
-                let mut writer = AiffWriter::new(output);
-                self.read_into(input, &mut writer, context)
+            Some(Input::Stream(reader)) => {
+                let mut source = Source::stream(reader);
+                read_audio(read, &mut source, writer)
             }
-            AudioFormat::Flac => {
-                let effort = context.options.effort.unwrap_or_default();
-                let mut writer = FlacWriter::new(output, effort);
-                self.read_into(input, &mut writer, context)?;
-                // The stream's signature and sizes, known only now, go
-                // over the description the file started with.
-                if let Some((offset, bytes)) = writer.amendment() {
-                    context.amend(
-                        offset,
-                        bytes,
-                        "the FLAC stream's MD5 signature (and its length, if the input did not state one)",
-                    );
-                }
-                Ok(())
-            }
-            AudioFormat::Mp3 => Err(ConvertError::Unsupported(
-                "MP3 is not written yet".to_string(),
-            )),
-        }
+            None => Ok(Notes::default()),
+        };
+        write_audio(self.write, self.name, output, context, &mut fill)
     }
 }
+
+/// Makes `format`'s writer over `output`, lets `fill` give it a stream,
+/// and reports what was said along the way.
+fn write_audio(
+    format: AudioFormat,
+    name: &'static str,
+    output: &mut dyn Write,
+    context: &mut Context<'_>,
+    fill: &mut dyn FnMut(&mut dyn AudioSink) -> Result<Notes, ConvertError>,
+) -> Result<(), ConvertError> {
+    let notes = match format {
+        AudioFormat::Wav => fill(&mut WavWriter::new(output))?,
+        AudioFormat::Aiff => fill(&mut AiffWriter::new(output))?,
+        AudioFormat::Flac => {
+            let effort = context.options.effort.unwrap_or_default();
+            let mut writer = FlacWriter::new(output, effort);
+            let notes = fill(&mut writer)?;
+            // The stream's signature and sizes, known only now, go
+            // over the description the file started with.
+            if let Some((offset, bytes)) = writer.amendment() {
+                context.amend(
+                    offset,
+                    bytes,
+                    "the FLAC stream's MD5 signature (and its length, if the input did not state one)",
+                );
+            }
+            notes
+        }
+        AudioFormat::Mp3 => {
+            let quality = context.options.quality.unwrap_or(MP3_QUALITY);
+            // A bitrate asks for a constant rate; a quality (or
+            // neither) for whatever each frame needs.
+            let rate = match context.options.bitrate {
+                Some(kilobits) => Rate::Constant(kilobits),
+                None => Rate::Variable((100.0 - f32::from(quality)) / 10.0),
+            };
+            if context.options.bitrate.is_some() && context.options.quality.is_some() {
+                context.warning(
+                    "a bitrate sets a constant rate; the quality is not used with it".to_string(),
+                );
+            }
+            let options = Mp3Options {
+                rate,
+                effort: context.options.effort.unwrap_or_default(),
+            };
+            let mut writer = Mp3Writer::new(output, options);
+            let notes = fill(&mut writer)?;
+            // The frame and byte counts and the padding, known only
+            // now, go over the description the audio started with.
+            if let Some((offset, bytes)) = writer.amendment() {
+                context.amend(
+                    offset,
+                    bytes,
+                    "the MP3's description frame (its length, seek table and the samples to cut from its end)",
+                );
+            }
+            notes
+        }
+    };
+    for warning in notes.warnings {
+        context.warning(warning);
+    }
+    for loss in notes.losses {
+        context.loss(name, Location::default(), loss);
+    }
+    Ok(())
+}
+
+/// Samples a caller holds, with no file around them.
+pub enum Samples<'a> {
+    /// Interleaved 16-bit integers.
+    Int16(&'a [i16]),
+    /// Interleaved floats, full scale at one.
+    Float32(&'a [f32]),
+    /// Floats a channel after another: the first channel whole, then
+    /// the second.
+    Planar32(&'a [f32]),
+}
+
+/// Writes `samples` (of `channels` channels at `sample_rate`) as `to`,
+/// with no container read first: what `convert` does with a WAV of the
+/// same samples. The fidelity the writer declares.
+pub fn encode_samples(
+    to: &'static Format,
+    sample_rate: u32,
+    channels: u16,
+    samples: &Samples<'_>,
+    output: &mut dyn Write,
+    context: &mut Context<'_>,
+) -> Result<Fidelity, ConvertError> {
+    let Some(codec) = CODECS.iter().find(|codec| codec.format.id == to.id) else {
+        return Err(ConvertError::Unsupported(format!(
+            "{} is not an audio format",
+            to.id
+        )));
+    };
+    let Some(fidelity) = codec.write else {
+        return Err(ConvertError::Unsupported(format!(
+            "{} is not written",
+            to.id
+        )));
+    };
+    let count = match samples {
+        Samples::Int16(samples) => samples.len(),
+        Samples::Float32(samples) | Samples::Planar32(samples) => samples.len(),
+    };
+    let width = usize::from(channels.max(1));
+    let malformed = |message: &str| ConvertError::Malformed {
+        location: Location::default(),
+        message: message.to_string(),
+    };
+    if channels == 0 || count % width != 0 {
+        return Err(malformed(
+            "the samples are not whole frames of the channels given",
+        ));
+    }
+    let spec = Spec {
+        channels,
+        sample_rate,
+        format: match samples {
+            Samples::Int16(_) => SampleFormat::Int(16),
+            Samples::Float32(_) | Samples::Planar32(_) => SampleFormat::Float32,
+        },
+        layout: Layout::UNSPECIFIED,
+        frames: Some((count / width) as u64),
+    };
+    let mut fill = |writer: &mut dyn AudioSink| -> Result<Notes, ConvertError> {
+        let mut fitted = Fitted::new(writer);
+        let mut checked = Checked::new(&mut fitted);
+        let fed = feed(&spec, samples, &mut checked);
+        if let Some(message) = checked.failure() {
+            return Err(malformed(message));
+        }
+        fed.map_err(AudioError::from)?;
+        let mut notes = Notes::default();
+        checked.notes(&mut notes);
+        Ok(notes)
+    };
+    write_audio(codec.kind, "samples", output, context, &mut fill)?;
+    Ok(fidelity)
+}
+
+/// Hands `samples` to `sink` a block at a time.
+fn feed(spec: &Spec, samples: &Samples<'_>, sink: &mut dyn AudioSink) -> std::io::Result<()> {
+    let width = usize::from(spec.channels);
+    let block = crate::audio::BLOCK_FRAMES * width;
+    sink.start(spec, &Metadata::default())?;
+    match samples {
+        Samples::Int16(samples) => {
+            let mut wide = Vec::with_capacity(block);
+            for part in samples.chunks(block) {
+                wide.clear();
+                wide.extend(part.iter().map(|sample| i32::from(*sample)));
+                sink.block(Block::Int(&wide))?;
+            }
+        }
+        Samples::Float32(samples) => {
+            for part in samples.chunks(block) {
+                sink.block(Block::Float32(part))?;
+            }
+        }
+        Samples::Planar32(samples) => {
+            let frames = samples.len() / width;
+            let mut woven = Vec::with_capacity(block);
+            for start in (0..frames).step_by(crate::audio::BLOCK_FRAMES) {
+                let end = (start + crate::audio::BLOCK_FRAMES).min(frames);
+                woven.clear();
+                for frame in start..end {
+                    for channel in 0..width {
+                        woven.push(samples[channel * frames + frame]);
+                    }
+                }
+                sink.block(Block::Float32(&woven))?;
+            }
+        }
+    }
+    sink.finish()
+}
+
+/// The quality an MP3 is written at when none is asked for: LAME's
+/// `-V 2`.
+pub const MP3_QUALITY: u8 = 80;
 
 impl AudioPair {
     pub const fn entry(&'static self) -> Entry {
@@ -108,34 +279,6 @@ impl AudioPair {
             tier: Tier::Native,
             converter: self,
         }
-    }
-
-    /// Reads the input into `writer` and reports what the reader and the
-    /// writer had to say.
-    fn read_into(
-        &self,
-        input: Input<'_>,
-        writer: &mut dyn AudioSink,
-        context: &mut Context<'_>,
-    ) -> Result<(), ConvertError> {
-        let notes = match input {
-            Input::Rewindable(reader) => {
-                let mut file = File(reader);
-                let mut source = Source::seekable(&mut file);
-                read_audio(self.read, &mut source, writer)?
-            }
-            Input::Stream(reader) => {
-                let mut source = Source::stream(reader);
-                read_audio(self.read, &mut source, writer)?
-            }
-        };
-        for warning in notes.warnings {
-            context.warning(warning);
-        }
-        for loss in notes.losses {
-            context.loss(self.name, Location::default(), loss);
-        }
-        Ok(())
     }
 }
 
@@ -234,7 +377,9 @@ static CODECS: [Codec; 4] = [
         read: Some(Fidelity::Conditional(
             "the audio is decoded to 16-bit samples, without the samples the encoder added around it when the file says how many; tags and pictures (ID3v2, and ID3v1 and APE when the input is a file) are kept; damaged frames become silence",
         )),
-        write: None,
+        write: Some(Fidelity::Lossy(
+            "the audio is encoded with loss: what the ear would not hear is left out, more of it the lower the quality or bitrate, and nothing above a cutoff (18.5 kHz at the default quality); tags and pictures are kept; one or two channels at 8 to 48 kHz only",
+        )),
     },
 ];
 

@@ -240,7 +240,7 @@ below are what ffmpeg covers until our own code replaces it.
 | AIFF, AIFF-C | aiff, aif, aifc | [x] | A | S | Apple's WAV. Both ways; compressed AIFF-C is not read. |
 | AU, VOC, CAF | au, voc, caf | [ ] | C | S | Simple containers. |
 | FLAC | flac | [x] | A | M | Our own decoder and encoder, lossless both ways (`DOCS/benchmarks/wav-flac.md`). Ogg FLAC is not read. |
-| MP3 | mp3 | [~] | A | L | Our own Layer III decoder (MPEG-1, 2 and 2.5), to WAV, AIFF and FLAC; Layer I and II are not read. The encoder is next. |
+| MP3 | mp3 | [x] | A | L | Our own Layer III decoder and encoder (MPEG-1, 2 and 2.5), both ways with WAV, AIFF and FLAC; variable bitrate by quality, constant by bitrate (`DOCS/benchmarks/wav-mp3.md`: level with LAME at `-V5` on our score, behind it above). Layer I and II are not read; no resampling. |
 | Ogg Vorbis | ogg, oga | [ ] | B | L | Decoder feasible; encoder XL. |
 | Opus | opus | [ ] | C | XL | External. |
 | AAC, M4A, ALAC | aac, m4a | [ ] | C | XL | ALAC decode is M and documented; AAC is External. |

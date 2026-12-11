@@ -108,7 +108,8 @@ pub fn symphonia_to_wav(input: &str, output: &str) -> Result<(), String> {
     let mut decoder = symphonia::default::get_codecs()
         .make(&params, &DecoderOptions::default())
         .map_err(text)?;
-    let bits = params.bits_per_sample.ok_or("no bit depth")?;
+    // A lossy codec states no depth: its samples are given as 16 bits.
+    let bits = params.bits_per_sample.unwrap_or(16);
     let channels = params.channels.ok_or("no channels")?.count() as u16;
     let rate = params.sample_rate.ok_or("no rate")?;
     let mut writer = wav_writer(output, channels, rate, bits as u16)?;

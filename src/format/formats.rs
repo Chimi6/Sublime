@@ -554,7 +554,11 @@ pub static MP3: Format = Format {
     category: Category::Audio,
     also_pictures: false,
     read_options: &[],
-    write_options: &[],
+    write_options: &[
+        Setting::Quality { default: 80 },
+        Setting::Bitrate,
+        Setting::Effort,
+    ],
 };
 
 pub static FLAC: Format = Format {

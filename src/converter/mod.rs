@@ -312,6 +312,9 @@ pub struct ConvertOptions {
     pub quality: Option<u8>,
     /// The work a writer spends on size; balanced when absent.
     pub effort: Option<crate::format::Effort>,
+    /// A constant bitrate in kilobits a second for a lossy audio writer
+    /// (`Setting::Bitrate`); the quality decides when absent.
+    pub bitrate: Option<u32>,
     /// The page to read from a paged document (PDF): 1-based, the first
     /// when absent.
     pub page: Option<u32>,
