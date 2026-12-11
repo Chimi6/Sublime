@@ -139,8 +139,9 @@ is read chunk by chunk (pieces of at most 1 MiB), never sample by sample.
 `Mp4Writer::new(tracks, options)` and then `write(track, time, data,
 out)` a packet at a time (or `account(track, time, length, out)` when
 the caller writes the bytes itself), `finish(out)` at the end. It holds
-the index only: about 4 bytes a sample plus 12 a chunk, a megabyte or
-two for an hour. Three layouts (`Layout`):
+the index only: 4 bytes a sample plus 12 a chunk (a chunk is a run of
+one track's packets, so with two tracks taking turns nearly every
+packet starts one): a few megabytes an hour, whatever the bit rate. Three layouts (`Layout`):
 
 - `End`: media first, index last. One pass; `finish` returns one patch,
   the media's length over the `mdat` header.

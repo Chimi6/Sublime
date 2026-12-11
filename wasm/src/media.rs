@@ -280,7 +280,8 @@ struct Muxer {
 }
 
 /// The room left for the index by `layout=reserve` when the host names
-/// none: an hour and more of video and audio.
+/// none: about three quarters of an hour of video at 30 frames a second
+/// taking turns with its audio.
 const DEFAULT_RESERVE: u64 = 4 << 20;
 
 fn lines(text: &str) -> impl Iterator<Item = Result<(&str, &str), String>> {

@@ -474,9 +474,11 @@ handle.flush();
 handle.close();
 ```
 
-The muxer holds only the file's index, about four bytes a chunk: a
-megabyte or two for an hour. Chunks are passed on as they arrive and
-never gathered, so memory does not grow with the file, and with the
+The muxer holds only the file's index: four bytes a chunk, and twelve
+more wherever the track changes (with video and audio taking turns,
+nearly every chunk), so a few megabytes an hour whatever the bit rate
+(two hours of video at 30 frames a second with its audio, 553,504 chunks: 14 MB while muxing, and 34 MB for the moment at `finish` when the 10 MB index is written). Chunks are passed on as they arrive and
+never gathered, so memory does not grow with the media, and with the
 layouts that write chunks in arrival order (`end` and `faststart`) a
 chunk's bytes never enter the module at all: the module is told its size
 and times, and `onData` is called with the chunk itself.
@@ -500,8 +502,9 @@ and times, and `onData` is called with the chunk itself.
   what Media Source Extensions take. (`faststart: true` and
   `fragmented: true` are accepted for the same.)
 - `reserve` (bytes) or `expectedDuration` (seconds): the room `faststart`
-  leaves. 4 MiB when neither is given, which holds more than an hour of
-  video and audio; `expectedDuration` reserves 64 KiB and 2 KiB a second.
+  leaves. 4 MiB when neither is given, about three quarters of an hour
+  of video at 30 frames a second with its audio; `expectedDuration`
+  reserves 64 KiB and 3 KiB a second, enough at 60 frames a second.
   An index that outgrows the room is written at the end instead and
   `finish` says so in `warnings`: the file is whole, but not fast-start.
   To make any file fast-start afterwards, `remux` it into its own format.

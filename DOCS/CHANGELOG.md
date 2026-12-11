@@ -51,6 +51,7 @@ section under a version heading.
 
 ### Fixed
 
+- The push muxer holds less: a chunk of the index costs twelve bytes, not sixteen, and the index is no longer copied whole to be written at the end. Measured in the module on two hours of video at 30 frames a second with audio (553,504 chunks): 14 MB held while muxing, 34 MB at `finish`. What `wasm/README.md` said of it is corrected: the index is 4 to 16 bytes a chunk (a few megabytes an hour, not one or two), the room `faststart` leaves by default (4 MiB) holds about three quarters of an hour at 30 frames a second, and `expectedDuration` now reserves 3 KiB a second, enough at 60.
 - The WebAssembly modules' `status` follows the file converted, as the command line's exit code does. A conversion along a path that is lossless for some files and not others reported `converted-with-loss` for every file, also when `losses` was empty: a 64 by 48 8-bit PPM to PNG, which the command line converts with exit 0, or a Pages document to Word that lost nothing. It is now `converted` when nothing of this file was reported lost, and `converted-with-loss` when something was or when the path loses something of every file (into JPEG or HEIC, a document into Markdown). `message` still says what the path may lose, so a `converted` result can carry one. All three modules and both loaders; the status is built in the module (`wasm/src/lib.rs`), so the loaders did not change.
 
 ## [1.1.4] - 2026-12-10

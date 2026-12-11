@@ -275,7 +275,7 @@ export class Sublime {
   /**
    * A push muxer: give it encoded chunks as they are made and it writes
    * an MP4, MOV or M4A file, a piece at a time, holding only the file's
-   * index (a few bytes a chunk). Made for WebCodecs: a `VideoEncoder`'s
+   * index (4 to 16 bytes a chunk). Made for WebCodecs: a `VideoEncoder`'s
    * and an `AudioEncoder`'s output callbacks pass straight through.
    *
    *   const mux = sublime.createMuxer("mp4", {
@@ -304,7 +304,8 @@ export class Sublime {
    *   Source Extensions take). `faststart: true` and `fragmented: true`
    *   say the same.
    * - `reserve` (bytes) or `expectedDuration` (seconds): the room
-   *   `faststart` leaves; 4 MiB when neither is given (an hour and more).
+   *   `faststart` leaves; 4 MiB when neither is given (about three
+   *   quarters of an hour of video at 30 frames a second with audio).
    *   An index that outgrows it is written at the end instead, with a
    *   warning from `finish`.
    * - `fragmentDuration` (seconds, default 2): a fragmented file's piece.

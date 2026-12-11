@@ -640,24 +640,25 @@ impl Prepared {
             at += length;
         }
         let media_length = at;
+        let outs: Vec<TrackOut> = tracks
+            .iter()
+            .zip(tables)
+            .zip(&self.outs)
+            .map(|((table, tables), (entry, look))| TrackOut {
+                track: table.track.clone(),
+                entry: entry.clone(),
+                tables,
+                look: look.clone(),
+            })
+            .collect();
         let movie = MovieOut {
             flavor: self.brand.flavor(),
             timescale: self.movie.timescale,
             creation: self.movie.creation,
             modification: self.movie.modification,
-            tracks: tracks
-                .iter()
-                .zip(tables)
-                .zip(&self.outs)
-                .map(|((table, tables), (entry, look))| TrackOut {
-                    track: table.track.clone(),
-                    entry: entry.clone(),
-                    tables,
-                    look: look.clone(),
-                })
-                .collect(),
-            udta: self.udta.clone(),
-            meta: self.meta.clone(),
+            tracks: outs.iter().collect(),
+            udta: &self.udta,
+            meta: self.meta.as_deref(),
             fragmented: false,
         };
         let model: Vec<&crate::media::Track> = tracks.iter().map(|table| &table.track).collect();

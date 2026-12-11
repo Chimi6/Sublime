@@ -71,9 +71,10 @@ export class Muxer {
     if (how === "faststart") {
       how = "reserve";
     }
-    // Room for the index: about two kilobytes a second covers video at 60
-    // frames a second with its sound; four megabytes when no length is given.
-    const room = reserve ?? (expectedDuration ? 65536 + Math.ceil(expectedDuration) * 2048 : undefined);
+    // Room for the index: three kilobytes a second covers video at 60
+    // frames a second taking turns with its sound, chunk by chunk; four
+    // megabytes when no length is given.
+    const room = reserve ?? (expectedDuration ? 65536 + Math.ceil(expectedDuration) * 3072 : undefined);
     const text = lines({
       format,
       layout: how,

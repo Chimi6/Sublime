@@ -77,8 +77,11 @@ pub struct SampleTables {
     any_offset: bool,
     sync: Vec<u32>,
     some_not_sync: bool,
-    /// Each chunk: where it starts and the samples in it.
-    chunks: Vec<(u64, u32)>,
+    /// Each chunk: where it starts, and the samples in it. Two lists,
+    /// so that a chunk costs twelve bytes and not sixteen: tracks that
+    /// take turns start a chunk with nearly every sample.
+    chunk_offsets: Vec<u64>,
+    chunk_samples: Vec<u32>,
     /// Ticks, all samples together.
     pub duration: u64,
     /// The composition offset of the first sample.
@@ -100,7 +103,8 @@ impl SampleTables {
 
     /// Starts a chunk at `offset`; the samples pushed next lie in it.
     pub fn begin_chunk(&mut self, offset: u64) {
-        self.chunks.push((offset, 0));
+        self.chunk_offsets.push(offset);
+        self.chunk_samples.push(0);
     }
 
     fn add_time(&mut self, count: u32, delta: u32) {
@@ -132,8 +136,8 @@ impl SampleTables {
         } else if sync && self.some_not_sync {
             self.sync.push(number);
         }
-        if let Some(chunk) = self.chunks.last_mut() {
-            chunk.1 += 1;
+        if let Some(samples) = self.chunk_samples.last_mut() {
+            *samples += 1;
         }
     }
 
@@ -142,8 +146,8 @@ impl SampleTables {
     pub fn push_constant(&mut self, frames: u32, ticks: u32) {
         self.count += u64::from(frames);
         self.add_time(frames, ticks);
-        if let Some(chunk) = self.chunks.last_mut() {
-            chunk.1 += frames;
+        if let Some(samples) = self.chunk_samples.last_mut() {
+            *samples += frames;
         }
     }
 
@@ -163,14 +167,6 @@ impl SampleTables {
         }
         self.duration -= u64::from(old);
         self.add_time(1, duration);
-    }
-
-    /// The bytes the tables take in the file, give or take their
-    /// headers: what the index will weigh.
-    pub fn weight(&self) -> u64 {
-        let entries = self.sizes.len() + self.sync.len() + 2 * self.chunks.len();
-        let runs = self.times.len() + self.offsets.len();
-        (entries * 4 + runs * 8) as u64 + 3 * self.chunks.len() as u64 * 4
     }
 
     fn write(&self, writer: &mut BoxWriter, base: u64, wide: bool) {
@@ -204,7 +200,7 @@ impl SampleTables {
         writer.u32(0);
         let mut runs = 0u32;
         let mut last = None;
-        for (index, (_, samples)) in self.chunks.iter().enumerate() {
+        for (index, samples) in self.chunk_samples.iter().enumerate() {
             if last != Some(*samples) {
                 writer.u32(index as u32 + 1);
                 writer.u32(*samples);
@@ -231,8 +227,8 @@ impl SampleTables {
         }
         writer.close();
         writer.open_full(if wide { b"co64" } else { b"stco" }, 0, 0);
-        writer.u32(self.chunks.len() as u32);
-        for (offset, _) in &self.chunks {
+        writer.u32(self.chunk_offsets.len() as u32);
+        for offset in &self.chunk_offsets {
             let offset = offset + base;
             if wide {
                 writer.u64(offset);
@@ -322,16 +318,16 @@ pub struct TrackOut {
 
 /// A movie to write.
 #[derive(Debug, Clone)]
-pub struct MovieOut {
+pub struct MovieOut<'a> {
     pub flavor: Flavor,
     pub timescale: u32,
     pub creation: u64,
     pub modification: u64,
-    pub tracks: Vec<TrackOut>,
+    pub tracks: Vec<&'a TrackOut>,
     /// The movie's `udta` payload; nothing when empty.
-    pub udta: Vec<u8>,
+    pub udta: &'a [u8],
     /// The movie's `meta` payload (QuickTime's keyed metadata).
-    pub meta: Option<Vec<u8>>,
+    pub meta: Option<&'a [u8]>,
     /// Whether the samples follow in movie fragments.
     pub fragmented: bool,
 }
@@ -388,7 +384,7 @@ impl TrackOut {
 /// the tables hold, as `co64` when `wide`; the box's size depends on
 /// neither `base` nor the offsets' values, so a caller sizes the index
 /// with any base and writes it again with the true one.
-pub fn build_moov(movie: &MovieOut, base: u64, wide: bool) -> Vec<u8> {
+pub fn build_moov(movie: &MovieOut<'_>, base: u64, wide: bool) -> Vec<u8> {
     let timescale = movie.timescale.max(1);
     let duration = movie
         .tracks
@@ -542,9 +538,9 @@ pub fn build_moov(movie: &MovieOut, base: u64, wide: bool) -> Vec<u8> {
         writer.close();
     }
     if !movie.udta.is_empty() {
-        writer.leaf(b"udta", &movie.udta);
+        writer.leaf(b"udta", movie.udta);
     }
-    if let Some(meta) = &movie.meta {
+    if let Some(meta) = movie.meta {
         writer.leaf(b"meta", meta);
     }
     writer.finish()
@@ -1007,15 +1003,15 @@ impl Mp4Writer {
         Ok(())
     }
 
-    fn movie(&self, fragmented: bool) -> MovieOut {
+    fn movie(&self, fragmented: bool) -> MovieOut<'_> {
         MovieOut {
             flavor: self.options.brand.flavor(),
             timescale: self.timescale,
             creation: 0,
             modification: 0,
-            tracks: self.tracks.iter().map(|found| found.out.clone()).collect(),
-            udta: self.udta.clone(),
-            meta: self.meta.clone(),
+            tracks: self.tracks.iter().map(|found| &found.out).collect(),
+            udta: &self.udta,
+            meta: self.meta.as_deref(),
             fragmented,
         }
     }
