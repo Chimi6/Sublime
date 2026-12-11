@@ -342,7 +342,7 @@ check(asMkv.status === "converted" && startsWith(asMkv.bytes, "\x1a\x45\xdf\xa3"
 const asOpus = sublime.convert(webm, "webm", "opus", { noVideo: true });
 check(asOpus.status === "converted-with-loss" && asOpus.losses.join() === "the video track (vp8) was left out" && startsWith(asOpus.bytes, "OggS"), `webm -> opus with noVideo: ${asOpus.status} ${asOpus.message}`);
 const dropped = sublime.convert(webm, "webm", "opus");
-check(dropped.status === "converted-with-loss" && dropped.losses.some(loss => String(loss.description ?? loss).includes("VP8")), `webm -> opus says the video is dropped: ${dropped.status} ${JSON.stringify(dropped.losses)}`);
+check(dropped.status === "converted-with-loss" && dropped.error === null && dropped.losses.join() === "the video track (vp8) was left out", `webm -> opus says the video is left out: ${dropped.status} ${JSON.stringify(dropped.losses)}`);
 const opusBack = sublime.convert(asOpus.bytes, "opus", "webm");
 check(opusBack.status === "converted", `opus -> webm: ${opusBack.status} ${opusBack.message}`);
 const cuesId = [0x1c, 0x53, 0xbb, 0x6b];

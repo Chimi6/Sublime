@@ -234,8 +234,15 @@ fn every_fixture_survives_every_container() {
         let from = container_of(&file);
         let bytes = fs::read(&path).expect("a fixture");
         let (original, _) = demux(from, &bytes, true).expect("a fixture reads");
+        // What a target does not hold is dropped here, to see that what
+        // it does hold survives; that such a copy is refused unasked is
+        // `a_stream_the_target_cannot_hold_is_refused_unless_dropping_is_asked_for`.
+        let dropping = MediaOptions {
+            drop_unsupported: true,
+            ..MediaOptions::default()
+        };
         for to in TARGETS {
-            let converted = convert(from, to, &bytes, MediaOptions::default());
+            let converted = convert(from, to, &bytes, dropping);
             let (output, _) = match converted {
                 Ok(converted) => converted,
                 // No track of the fixture is something the target holds.
@@ -677,6 +684,7 @@ use sublime::media::{Data, Demuxer};
 struct Gather {
     losses: Vec<String>,
     warnings: Vec<String>,
+    refusal: Option<sublime::media::options::StreamsUnsupported>,
 }
 
 impl Sink for Gather {
@@ -684,6 +692,7 @@ impl Sink for Gather {
         match event {
             Event::LossDetected { description, .. } => self.losses.push(description.clone()),
             Event::Warning { message } => self.warnings.push(message.clone()),
+            Event::StreamsUnsupported { refusal, .. } => self.refusal = Some(refusal.clone()),
             _ => {}
         }
     }
@@ -934,7 +943,11 @@ fn every_fixture_mp4_holds_crosses_into_mp4_and_back() {
             .iter()
             .filter(|lane| mp4_holds(&lane.codec))
             .count();
-        let converted = cross(&bytes, id_of(&file), "mp4", CopyOptions::default());
+        let dropping = CopyOptions {
+            drop_unsupported: true,
+            ..CopyOptions::default()
+        };
+        let converted = cross(&bytes, id_of(&file), "mp4", dropping);
         if wanted == 0 {
             assert!(
                 converted.is_err(),
@@ -1112,8 +1125,12 @@ fn what_does_not_cross_is_said() {
     // A subtitle track, a turned picture: neither has a place on the
     // other side yet.
     let plain = CopyOptions::default;
+    let dropping = || CopyOptions {
+        drop_unsupported: true,
+        ..CopyOptions::default()
+    };
     let (_, losses, _) =
-        cross(&mp4_fixture("subtitle.mp4"), "mp4", "mkv", plain()).expect("mp4 to mkv");
+        cross(&mp4_fixture("subtitle.mp4"), "mp4", "mkv", dropping()).expect("mp4 to mkv");
     assert!(
         losses.iter().any(|loss| loss.contains("subtitle")),
         "{losses:?}"
@@ -1125,15 +1142,15 @@ fn what_does_not_cross_is_said() {
         "{losses:?}"
     );
     let (_, losses, _) =
-        cross(&fixture("h264-aac-srt.mkv"), "mkv", "mp4", plain()).expect("mkv to mp4");
+        cross(&fixture("h264-aac-srt.mkv"), "mkv", "mp4", dropping()).expect("mkv to mp4");
     assert!(
         losses.iter().any(|loss| loss.contains("subtitle")),
         "{losses:?}"
     );
-    // Vorbis is not something MP4 holds: the track is dropped and said
-    // to be, and the video goes over.
+    // Vorbis is not something MP4 holds: asked to, the copy drops the
+    // track and says so, and the video goes over.
     let (mp4, losses, _) =
-        cross(&fixture("vp9-vorbis.webm"), "webm", "mp4", plain()).expect("webm to mp4");
+        cross(&fixture("vp9-vorbis.webm"), "webm", "mp4", dropping()).expect("webm to mp4");
     assert!(
         losses.iter().any(|loss| loss.contains("vorbis")),
         "{losses:?}"
@@ -1154,8 +1171,11 @@ fn what_does_not_cross_is_said() {
 #[test]
 fn the_shared_options_mean_the_same_across_the_families() {
     let mkv = fixture("h264-aac-srt.mkv");
+    // The file has a subtitle track, which MP4 does not take from
+    // Matroska: dropped, here, so the other options can be seen.
     let muted = CopyOptions {
         no_audio: true,
+        drop_unsupported: true,
         ..CopyOptions::default()
     };
     let (mp4, _, _) = cross(&mkv, "mkv", "mp4", muted).expect("muted");
@@ -1164,6 +1184,7 @@ fn the_shared_options_mean_the_same_across_the_families() {
     assert!(lanes[0].video);
     let sound = CopyOptions {
         no_video: true,
+        drop_unsupported: true,
         ..CopyOptions::default()
     };
     let (mp4, _, _) = cross(&mkv, "mkv", "mp4", sound).expect("sound alone");
@@ -1173,6 +1194,7 @@ fn the_shared_options_mean_the_same_across_the_families() {
     let turned = CopyOptions {
         rotate: Some(90),
         strip_metadata: true,
+        drop_unsupported: true,
         ..CopyOptions::default()
     };
     let (mp4, _, _) = cross(&mkv, "mkv", "mp4", turned).expect("turned");
@@ -1198,6 +1220,7 @@ fn the_shared_options_mean_the_same_across_the_families() {
     // In pieces, for streaming: read back, the same packets.
     let pieces = CopyOptions {
         layout: Some(sublime::media::options::Layout::Fragmented),
+        drop_unsupported: true,
         ..CopyOptions::default()
     };
     let (fragmented, _, _) = cross(&mkv, "mkv", "mp4", pieces).expect("fragmented");
@@ -1747,5 +1770,279 @@ fn tags_that_describe_the_old_file_do_not_cross_families() {
             encoders[0].ends_with("libopus"),
             "mkv to {to}: {encoders:?}"
         );
+    }
+}
+
+/// A conversion that must be refused for streams the target cannot
+/// hold: the error's words, the refusal the event carried, and how
+/// many bytes had been written.
+fn refused(
+    bytes: &[u8],
+    from: &str,
+    to: &str,
+    copy: CopyOptions,
+) -> (String, sublime::media::options::StreamsUnsupported) {
+    let known = sublime::registry::all_formats();
+    let from_format = sublime::format::find_by_id(from, &known).expect("from");
+    let to_format = sublime::format::find_by_id(to, &known).expect("to");
+    let plan = sublime::registry::plan(from_format, to_format, &Default::default(), copy.is_set())
+        .unwrap_or_else(|_| panic!("no path from {from} to {to}"));
+    assert_eq!(plan.hops.len(), 1, "{from} to {to}: one stream copy");
+    let options = ConvertOptions {
+        copy,
+        ..ConvertOptions::default()
+    };
+    let mut sink = Gather::default();
+    let mut context = Context::new(&mut sink, &options);
+    let mut input = Cursor::new(bytes);
+    let mut output = Vec::new();
+    let outcome =
+        plan.hops[0]
+            .converter
+            .convert(Input::Rewindable(&mut input), &mut output, &mut context);
+    let error = match outcome {
+        Ok(()) => panic!("{from} to {to} was not refused"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, ConvertError::Unsupported(_)),
+        "{from} to {to}: {error:?}"
+    );
+    assert!(
+        output.is_empty(),
+        "{from} to {to}: refused before anything is written"
+    );
+    let refusal = sink
+        .refusal
+        .unwrap_or_else(|| panic!("{from} to {to}: no refusal beside the error: {error}"));
+    assert_eq!(error.to_string(), refusal.to_string(), "{from} to {to}");
+    assert_eq!(refusal.target, to);
+    (error.to_string(), refusal)
+}
+
+/// A refusal's streams as `index kind codec: holders`.
+fn listed(refusal: &sublime::media::options::StreamsUnsupported) -> Vec<String> {
+    refusal
+        .streams
+        .iter()
+        .map(|stream| {
+            format!(
+                "{} {} {}: {}",
+                stream.index,
+                stream.kind,
+                stream.codec,
+                stream.holdable_in.join(" ")
+            )
+        })
+        .collect()
+}
+
+/// A whole stream does not vanish unasked. A copy into a container
+/// that cannot hold one of the file's video, audio or subtitle streams
+/// is refused before a byte is written, naming every such stream and
+/// the containers that hold it; leaving the stream out, or asking for
+/// what the target cannot hold to be dropped, lets the copy go ahead,
+/// with a loss that names each stream. Every pair of families.
+#[test]
+fn a_stream_the_target_cannot_hold_is_refused_unless_dropping_is_asked_for() {
+    let plain = CopyOptions::default;
+    let dropping = || CopyOptions {
+        drop_unsupported: true,
+        ..CopyOptions::default()
+    };
+    let mkv = fixture("h264-aac-srt.mkv");
+    let webm = fixture("vp9-vorbis.webm");
+    let ogv = fixture("theora-vorbis.ogv");
+    let transport = fs::read(fixture_dir().join("../ts/mpeg2-mp2.ts")).expect("a transport stream");
+    let subtitled = mp4_fixture("subtitle.mp4");
+
+    // Matroska into WebM: H.264, AAC and SubRip are none of them WebM's.
+    // Every stream is listed, not the first alone.
+    let (message, refusal) = refused(&mkv, "mkv", "webm", plain());
+    assert_eq!(
+        listed(&refusal),
+        [
+            "0 video h264: mkv mp4 mov",
+            "1 audio aac: mkv mp4 mov m4a",
+            "2 subtitle text: mkv",
+        ]
+    );
+    assert_eq!(
+        message,
+        "webm cannot hold track 1 (video, h264; mkv, mp4 and mov can) or track 2 (audio, aac; mkv, mp4, mov and m4a can) or track 3 (subtitle, text; mkv can). Streams are copied, never re-encoded: convert to a container that holds them, leave the tracks out (--no-video, --no-audio), or pass --drop-unsupported to drop what webm cannot hold (each reported as a loss)"
+    );
+    // Left out, a stream is not what the copy is refused for.
+    let muted = CopyOptions {
+        no_audio: true,
+        ..CopyOptions::default()
+    };
+    let (_, refusal) = refused(&mkv, "mkv", "webm", muted);
+    assert_eq!(
+        listed(&refusal),
+        ["0 video h264: mkv mp4 mov", "2 subtitle text: mkv"]
+    );
+
+    // Matroska into MP4: the subtitle track. Vorbis in WebM into MP4:
+    // the sound, which would otherwise be a silent MP4.
+    let (_, refusal) = refused(&mkv, "mkv", "mp4", plain());
+    assert_eq!(listed(&refusal), ["2 subtitle text: mkv"]);
+    let (_, refusal) = refused(&webm, "webm", "mp4", plain());
+    assert_eq!(listed(&refusal), ["1 audio vorbis: mkv webm ogg"]);
+    let (_, refusal) = refused(&webm, "webm", "mov", plain());
+    assert_eq!(listed(&refusal), ["1 audio vorbis: mkv webm ogg"]);
+    // Asked to, the copy drops it and names it.
+    let (mp4, losses, _) = cross(&webm, "webm", "mp4", dropping()).expect("dropping");
+    assert_eq!(lanes_of_mp4(&mp4).len(), 1);
+    assert!(
+        losses.contains(&"track 2 (audio, vorbis) was dropped: mp4 does not hold it".to_string()),
+        "{losses:?}"
+    );
+    // Left out, it is a track left out, as anywhere.
+    let silent = CopyOptions {
+        no_audio: true,
+        ..CopyOptions::default()
+    };
+    let (mp4, losses, _) = cross(&webm, "webm", "mp4", silent).expect("muted");
+    assert_eq!(lanes_of_mp4(&mp4).len(), 1);
+    assert!(
+        losses.contains(&"the audio track (vorbis) was left out".to_string()),
+        "{losses:?}"
+    );
+    let (mp4, losses, _) = cross(&mkv, "mkv", "mp4", dropping()).expect("dropping");
+    assert_eq!(lanes_of_mp4(&mp4).len(), 2);
+    assert!(
+        losses.contains(&"track 3 (subtitle, text) was dropped: mp4 does not hold it".to_string()),
+        "{losses:?}"
+    );
+
+    // Ogg into MP4: neither Theora nor Vorbis. A transport stream of
+    // MPEG-2 video and layer II sound: the same, and nothing but
+    // Matroska holds either.
+    let (_, refusal) = refused(&ogv, "ogg", "mp4", plain());
+    assert_eq!(
+        listed(&refusal),
+        ["0 video mkv:V_THEORA: mkv", "1 audio vorbis: mkv webm ogg"]
+    );
+    let (_, refusal) = refused(&transport, "ts", "mp4", plain());
+    assert_eq!(
+        listed(&refusal),
+        ["0 video mkv:V_MPEG2: mkv", "1 audio mkv:A_MPEG/L2: mkv"]
+    );
+    // Dropping all of it leaves nothing, which is an error of its own.
+    assert!(cross(&transport, "ts", "mp4", dropping()).is_err());
+    let (output, _, _) = cross(&transport, "ts", "mkv", plain()).expect("Matroska holds both");
+    assert_eq!(lanes_of_stream(Container::Matroska, &output).len(), 2);
+
+    // A target that is sound alone leaves pictures and text out by its
+    // nature (as writing .m4a always has), each said; sound it cannot
+    // hold is still refused.
+    let (m4a, losses, _) = cross(&mkv, "mkv", "m4a", plain()).expect("mkv to m4a");
+    assert_eq!(lanes_of_mp4(&m4a).len(), 1);
+    for left_out in [
+        "the video track (h264) was left out",
+        "the subtitle track (text) was left out",
+    ] {
+        assert!(losses.contains(&left_out.to_string()), "{losses:?}");
+    }
+    let (_, losses, _) =
+        cross(&fixture("vp8-opus.webm"), "webm", "opus", plain()).expect("webm to opus");
+    assert_eq!(losses, ["the video track (vp8) was left out"]);
+    let (_, losses, _) = cross(&ogv, "ogg", "ogg", plain()).expect("ogv to ogg");
+    assert_eq!(losses, ["the video track (mkv:V_THEORA) was left out"]);
+    let (_, refusal) = refused(&mkv, "mkv", "ogg", plain());
+    assert_eq!(listed(&refusal), ["1 audio aac: mkv mp4 mov m4a"]);
+    let (_, refusal) = refused(&mkv, "mkv", "flac", plain());
+    assert_eq!(listed(&refusal), ["1 audio aac: mkv mp4 mov m4a"]);
+    let (_, refusal) = refused(&transport, "ts", "m4a", plain());
+    assert_eq!(listed(&refusal), ["1 audio mkv:A_MPEG/L2: mkv"]);
+
+    // Out of MP4: a subtitle track has no form in Matroska yet, and
+    // what holds it is the family it came from.
+    let (_, refusal) = refused(&subtitled, "mp4", "mkv", plain());
+    assert_eq!(refusal.streams.len(), 1);
+    assert_eq!(refusal.streams[0].kind, "subtitle");
+    assert_eq!(refusal.streams[0].holdable_in, ["mp4"]);
+    let index = refusal.streams[0].index;
+    let (output, losses, _) = cross(&subtitled, "mp4", "mkv", dropping()).expect("dropping");
+    assert!(!lanes_of_stream(Container::Matroska, &output).is_empty());
+    assert!(
+        losses.iter().any(|loss| loss.contains("subtitle")),
+        "{losses:?}"
+    );
+    // H.264 and AAC out of MP4 into WebM: both, by their places.
+    let (_, refusal) = refused(&mp4_fixture("h264-aac.mp4"), "mp4", "webm", plain());
+    assert_eq!(
+        listed(&refusal),
+        ["0 video h264: mkv mp4 mov", "1 audio aac: mkv mp4 mov m4a"]
+    );
+    // Into an Opus file the picture stays out and AAC is refused.
+    let (_, refusal) = refused(&mp4_fixture("h264-aac.mp4"), "mp4", "ogg", plain());
+    assert_eq!(listed(&refusal), ["1 audio aac: mkv mp4 mov m4a"]);
+
+    // Between MP4 and QuickTime: the subtitle track does not cross
+    // either, and within MP4 it is copied.
+    let (_, refusal) = refused(&subtitled, "mp4", "mov", plain());
+    assert_eq!(refusal.streams.len(), 1);
+    assert_eq!(
+        (refusal.streams[0].index, refusal.streams[0].kind),
+        (index, "subtitle")
+    );
+    assert_eq!(refusal.streams[0].holdable_in, ["mp4"]);
+    let (mov, losses, _) = cross(&subtitled, "mp4", "mov", dropping()).expect("dropping");
+    assert_eq!(
+        lanes_of_mp4(&mov).len(),
+        lanes_of_mp4(&subtitled).len() - 1,
+        "the video and the sound go over"
+    );
+    let dropped = format!(
+        "track {} (subtitle, text) was dropped: mov does not hold it",
+        index + 1
+    );
+    assert!(losses.contains(&dropped), "{losses:?}");
+    let (_, losses, _) = cross(&subtitled, "mp4", "mp4", dropping()).expect("within MP4");
+    assert!(
+        !losses.iter().any(|loss| loss.contains("dropped")),
+        "{losses:?}"
+    );
+    let (_, losses, _) = cross(&subtitled, "mp4", "m4a", plain()).expect("mp4 to m4a");
+    assert!(
+        !losses.iter().any(|loss| loss.contains("dropped")),
+        "{losses:?}"
+    );
+    // A codec this code does not name is described by the QuickTime
+    // file's own sample entry, which an MP4 cannot take: here H.264
+    // under a made-up name.
+    let mut unnamed = mp4_fixture("h264-aac.mov");
+    let entries: Vec<usize> = unnamed
+        .windows(4)
+        .enumerate()
+        .filter(|(_, window)| window == b"avc1")
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(entries.len(), 1, "one sample entry names the codec");
+    unnamed[entries[0]..entries[0] + 4].copy_from_slice(b"zzzz");
+    let (_, refusal) = refused(&unnamed, "mov", "mp4", plain());
+    assert_eq!(listed(&refusal), ["0 video mp4:zzzz: mov"]);
+    let (mp4, losses, _) = cross(&unnamed, "mov", "mp4", dropping()).expect("dropping");
+    assert_eq!(lanes_of_mp4(&mp4).len(), 1);
+    assert!(
+        losses.contains(&"track 1 (video, mp4:zzzz) was dropped: mp4 does not hold it".to_string()),
+        "{losses:?}"
+    );
+    let (_, losses, _) = cross(&unnamed, "mov", "mov", plain()).expect("within QuickTime");
+    assert!(losses.is_empty(), "{losses:?}");
+
+    // A file the target holds all of is never refused, asked to drop
+    // or not, and loses nothing for the asking.
+    for (bytes, from, to) in [
+        (fixture("vp8-opus.webm"), "webm", "mkv"),
+        (fixture("vp8-opus.webm"), "webm", "mp4"),
+        (mp4_fixture("h264-aac.mp4"), "mp4", "mkv"),
+        (mp4_fixture("h264-aac.mp4"), "mp4", "mov"),
+    ] {
+        let (one, losses, _) = cross(&bytes, from, to, plain()).expect("plain");
+        let (other, dropped, _) = cross(&bytes, from, to, dropping()).expect("dropping");
+        assert!(one == other, "{from} to {to}: the same file either way");
+        assert_eq!(losses, dropped, "{from} to {to}");
     }
 }

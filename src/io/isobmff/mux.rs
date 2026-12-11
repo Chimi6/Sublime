@@ -35,6 +35,15 @@ pub enum Brand {
 }
 
 impl Brand {
+    /// The id of the format a file of this brand is (`mp4`).
+    pub fn id(self) -> &'static str {
+        match self {
+            Brand::Mp4 => "mp4",
+            Brand::M4a => "m4a",
+            Brand::Mov => "mov",
+        }
+    }
+
     pub fn flavor(self) -> Flavor {
         match self {
             Brand::Mp4 | Brand::M4a => Flavor::Iso,

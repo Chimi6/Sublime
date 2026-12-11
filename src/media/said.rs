@@ -23,6 +23,13 @@ pub fn audio_left_out(number: u32, codec: &str) -> String {
     format!("audio track {number} ({codec}) was left out")
 }
 
+/// Track `number` (from 1 among the source's tracks) was dropped
+/// because `target`, the id of the format written, cannot hold it and
+/// the copy was asked to drop such tracks (`--drop-unsupported`).
+pub fn dropped(number: usize, kind: &str, codec: &str, target: &str) -> String {
+    format!("track {number} ({kind}, {codec}) was dropped: {target} does not hold it")
+}
+
 /// The stretch a cut kept, in seconds of the source: a loss.
 pub fn cut(start: f64, end: Option<f64>) -> String {
     let shown_end = match end {

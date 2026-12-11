@@ -398,7 +398,7 @@ export class SublimeThreads {
   /**
    * Converts `input` from one format id to another; what `Sublime.convert`
    * returns, as a promise:
-   * `{ status, bytes, message, parts, warnings, losses, uncovered, crashed }`.
+   * `{ status, bytes, message, parts, warnings, losses, uncovered, error, crashed }`.
    * `options` are the same (`{ quality: 60, effort: "fast", width: 640, ... }`).
    * `input` is a Uint8Array, any other typed array or DataView, or an
    * ArrayBuffer; it is not changed or kept.
@@ -509,10 +509,11 @@ export class SublimeThreads {
         warnings: [],
         losses: [],
         uncovered: null,
+        error: null,
         crashed: true,
       };
     }
-    const { losses, uncovered } = result.report ? JSON.parse(result.report) : { losses: [], uncovered: null };
+    const { losses, uncovered, error = null } = result.report ? JSON.parse(result.report) : { losses: [], uncovered: null };
     return {
       status: result.status,
       bytes: result.bytes,
@@ -521,6 +522,7 @@ export class SublimeThreads {
       warnings: result.warnings ? result.warnings.split("\n") : [],
       losses,
       uncovered,
+      error,
       crashed: false,
     };
   }
@@ -534,7 +536,7 @@ export class SublimeThreads {
   async remux(source, from, to, options = {}) {
     if (!this.#mediaCode) {
       return {
-        status: "unknown-format", message: NO_MEDIA, warnings: [], losses: [], crashed: false, pieces: [], size: 0, blob: null,
+        status: "unknown-format", message: NO_MEDIA, warnings: [], losses: [], error: null, crashed: false, pieces: [], size: 0, blob: null,
       };
     }
     const { remux } = this.#mediaCode;
@@ -550,6 +552,7 @@ export class SublimeThreads {
           message: `the copy crashed (${error.message}); Sublime was reloaded`,
           warnings: [],
           losses: [],
+          error: null,
           crashed: true,
           pieces: [],
           size: 0,

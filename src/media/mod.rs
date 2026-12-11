@@ -328,6 +328,12 @@ pub enum MediaError {
     /// The file is sound but holds what this code does not handle, or
     /// what the target container cannot hold.
     Unsupported(String),
+    /// The target container cannot hold these tracks of the source, and
+    /// dropping them was not asked for: each with its place among the
+    /// source's tracks, from 0. Whoever knows the containers makes the
+    /// refusal a caller reads from it
+    /// (`options::StreamsUnsupported`).
+    Unheld(Vec<(usize, Track)>),
     Io(io::Error),
 }
 
@@ -349,6 +355,11 @@ impl fmt::Display for MediaError {
             MediaError::Malformed(message) | MediaError::Unsupported(message) => {
                 formatter.write_str(message)
             }
+            MediaError::Unheld(tracks) => write!(
+                formatter,
+                "the target container cannot hold {} of the file's tracks",
+                tracks.len()
+            ),
             MediaError::Io(error) => write!(formatter, "{error}"),
         }
     }

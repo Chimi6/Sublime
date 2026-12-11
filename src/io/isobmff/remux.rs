@@ -37,6 +37,10 @@ pub struct Options {
     /// the key frame before it.
     pub start: Option<f64>,
     pub end: Option<f64>,
+    /// Drop a video, audio or subtitle track the target cannot describe,
+    /// with a loss, where the copy is otherwise refused
+    /// (`MediaError::Unheld`).
+    pub drop_unsupported: bool,
 }
 
 impl Options {
@@ -50,6 +54,7 @@ impl Options {
             rotate: None,
             start: None,
             end: None,
+            drop_unsupported: false,
         }
     }
 }
@@ -169,10 +174,23 @@ pub fn prepare(mut movie: Movie, options: &Options) -> Result<Prepared, MediaErr
     let mut audio_number = 0u32;
     let mut audio_found = false;
     let mut kept = Vec::new();
-    for table in std::mem::take(&mut movie.tracks) {
+    // Tracks asked for that the target cannot describe: the copy is
+    // refused for all of them at once, unless dropping was asked for.
+    let mut unheld = Vec::new();
+    for (index, table) in std::mem::take(&mut movie.tracks).into_iter().enumerate() {
         let id = table.track.id;
         let name = table.track.codec.name().to_string();
-        let keep = match table.track.kind {
+        // A codec this code does not name is described by the source's
+        // own sample entry, which the other flavor cannot take.
+        let streams = matches!(table.track.kind, TrackKind::Video | TrackKind::Audio);
+        let described = if streams {
+            let known = same_flavor || !matches!(table.track.codec, Codec::Unknown(_));
+            known && entry::write(&table.track, flavor, same_flavor).is_ok()
+        } else {
+            // Text tracks do not cross between QuickTime and MP4.
+            same_flavor || table.track.kind != TrackKind::Subtitle
+        };
+        let asked = match table.track.kind {
             TrackKind::Video => {
                 if options.brand == Brand::M4a || !options.keep_video {
                     notes.losses.push(said::left_out("video", &name));
@@ -205,7 +223,7 @@ pub fn prepare(mut movie: Movie, options: &Options) -> Result<Prepared, MediaErr
                         .losses
                         .push(format!("track {id} (timed metadata) was removed"));
                     false
-                } else if !same_flavor || options.brand == Brand::M4a {
+                } else if options.brand == Brand::M4a || (!same_flavor && described) {
                     notes.losses.push(format!(
                         "track {id} ({name}) was left out: it does not carry over to this container"
                     ));
@@ -215,9 +233,26 @@ pub fn prepare(mut movie: Movie, options: &Options) -> Result<Prepared, MediaErr
                 }
             }
         };
-        if keep {
-            kept.push(table);
+        if !asked {
+            continue;
         }
+        if !described {
+            if options.drop_unsupported {
+                notes.losses.push(said::dropped(
+                    index + 1,
+                    table.track.kind.name(),
+                    &name,
+                    options.brand.id(),
+                ));
+            } else {
+                unheld.push((index, table.track.clone()));
+            }
+            continue;
+        }
+        kept.push(table);
+    }
+    if !unheld.is_empty() {
+        return Err(MediaError::Unheld(unheld));
     }
     if let Some(wanted) = options.audio_track
         && options.keep_audio

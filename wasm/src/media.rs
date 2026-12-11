@@ -205,11 +205,28 @@ pub enum Planned {
 }
 
 /// Plans the copy of the file begun into `brand`.
-pub fn file_plan(brand: Brand, copy: &CopyOptions) -> Result<Planned, MediaError> {
-    with_index(|file| container::plan(file, brand, copy)).map(|outcome| match outcome {
-        Ok((plan, notes)) => Planned::Done(plan, notes),
-        Err(ranges) => Planned::Need(ranges),
-    })
+pub fn file_plan(brand: Brand, copy: &CopyOptions) -> Result<Planned, container::NotPlanned> {
+    use container::NotPlanned;
+    // A copy refused for streams the target cannot hold comes back as
+    // the refusal itself, for the host to act on.
+    let mut refused = None;
+    let outcome = with_index(|file| match container::plan(file, brand, copy) {
+        Ok(planned) => Ok(planned),
+        Err(NotPlanned::Error(error)) => Err(error),
+        Err(NotPlanned::Refused(refusal)) => {
+            let message = refusal.to_string();
+            refused = Some(refusal);
+            Err(MediaError::unsupported(message))
+        }
+    });
+    if let Some(refusal) = refused {
+        return Err(NotPlanned::Refused(refusal));
+    }
+    match outcome {
+        Ok(Ok((plan, notes))) => Ok(Planned::Done(plan, notes)),
+        Ok(Err(ranges)) => Ok(Planned::Need(ranges)),
+        Err(error) => Err(NotPlanned::Error(error)),
+    }
 }
 
 /// What the file begun holds, as JSON (`describe`), or the ranges to

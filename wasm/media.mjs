@@ -54,7 +54,7 @@ const formats = await sublime.formats();
 const mp4 = formats.find((format) => format.id === "mp4");
 check(mp4 && mp4.category === "video" && mp4.extensions.includes("mp4"), "formats lists mp4 as video");
 const names = (options) => options.map((option) => option.name).join(",");
-check(mp4 && names(mp4.read_options) === "no-audio,no-video,audio-track,start,end", `mp4 read options: ${mp4 && names(mp4.read_options)}`);
+check(mp4 && names(mp4.read_options) === "no-audio,no-video,audio-track,start,end,drop-unsupported", `mp4 read options: ${mp4 && names(mp4.read_options)}`);
 check(mp4 && names(mp4.write_options) === "strip-metadata,rotate,layout", `mp4 write options: ${mp4 && names(mp4.write_options)}`);
 const layout = mp4 && mp4.write_options.find((option) => option.name === "layout");
 check(layout && layout.type === "choice" && layout.values.join(",") === "faststart,end,fragmented" && layout.default === "faststart", `the layout option: ${JSON.stringify(layout)}`);
@@ -104,7 +104,9 @@ check(await rejects(() => sublime.probe(new Blob([container("h264-aac-srt.mkv").
 // A planned copy needs an index: these files convert whole instead.
 const unplanned = await sublime.remux(new Blob([container("h264-aac-srt.mkv")]), "mkv", "mp4");
 check(unplanned.status === "no-path" && unplanned.message.includes("convert"), `a Matroska file is not planned: ${unplanned.status} ${unplanned.message}`);
-const whole = await sublime.convert(container("h264-aac-srt.mkv"), "mkv", "mp4");
+// (Its subtitle track is not something MP4 takes from Matroska: dropped
+// here, on request. Without the request the copy is refused: below.)
+const whole = await sublime.convert(container("h264-aac-srt.mkv"), "mkv", "mp4", { dropUnsupported: true });
 check(whole.status === "converted-with-loss" && new TextDecoder().decode(whole.bytes.slice(4, 8)) === "ftyp", `mkv -> mp4, whole: ${whole.status} ${whole.message}`);
 const fromWhole = await sublime.probe(new Blob([whole.bytes]));
 check(fromWhole.tracks.length === 2 && fromWhole.tracks[0].samples === 50 && fromWhole.tracks[1].samples === 95, `the MP4 made from it holds its packets: ${JSON.stringify(fromWhole.tracks)}`);
@@ -423,6 +425,62 @@ check(await rejects(async () => {
   const mux = sublime.createMuxer("mp4", { tracks: [audioConfig] });
   mux.close();
   check((await sublime.convert(clip, "mp4", "mov")).status === "converted", "a closed muxer leaves the module working");
+}
+
+// --- a stream the target cannot hold: refused, with an error a page can act on ---
+{
+  const matroska = container("h264-aac-srt.mkv");
+  const vorbis = container("vp9-vorbis.webm");
+  // Every stream WebM cannot hold, not the first alone.
+  const refused = await sublime.convert(matroska, "mkv", "webm");
+  check(refused.status === "failed" && refused.bytes.length === 0 && refused.crashed === false, `mkv (H.264, AAC, SubRip) -> webm is refused: ${refused.status} ${refused.message}`);
+  check(JSON.stringify(refused.error) === JSON.stringify({
+    code: "stream-unsupported",
+    target: "webm",
+    streams: [
+      { index: 0, kind: "video", codec: "h264", holdableIn: ["mkv", "mp4", "mov"] },
+      { index: 1, kind: "audio", codec: "aac", holdableIn: ["mkv", "mp4", "mov", "m4a"] },
+      { index: 2, kind: "subtitle", codec: "text", holdableIn: ["mkv"] },
+    ],
+  }), `the refusal lists every stream: ${JSON.stringify(refused.error)}`);
+  check(refused.message === "webm cannot hold track 1 (video, h264; mkv, mp4 and mov can) or track 2 (audio, aac; mkv, mp4, mov and m4a can) or track 3 (subtitle, text; mkv can). Streams are copied, never re-encoded: convert to a container that holds them, leave the tracks out (no-video, no-audio), or pass drop-unsupported to drop what webm cannot hold (each reported as a loss)", `the message names the options: ${refused.message}`);
+  // The streams are the ones probe lists, by index.
+  const probed = await sublime.probe(new Blob([matroska]));
+  check(refused.error.streams.every((stream) => probed.tracks[stream.index].kind === stream.kind && probed.tracks[stream.index].codec === stream.codec), "a refused stream's index, kind and codec are probe's");
+  // A silent MP4 is not written unasked.
+  const silent = await sublime.convert(vorbis, "webm", "mp4");
+  check(silent.status === "failed" && silent.error && silent.error.code === "stream-unsupported" && silent.error.target === "mp4" && JSON.stringify(silent.error.streams) === JSON.stringify([{ index: 1, kind: "audio", codec: "vorbis", holdableIn: ["mkv", "webm", "ogg"] }]), `webm (VP9, Vorbis) -> mp4 is refused for the sound: ${silent.status} ${JSON.stringify(silent.error)}`);
+  // What a page offers next: drop it, or leave it out.
+  for (const [options, loss] of [
+    [{ dropUnsupported: true }, "track 2 (audio, vorbis) was dropped: mp4 does not hold it"],
+    [{ "drop-unsupported": true }, "track 2 (audio, vorbis) was dropped: mp4 does not hold it"],
+    [{ noAudio: true }, "the audio track (vorbis) was left out"],
+  ]) {
+    const made = await sublime.convert(vorbis, "webm", "mp4", options);
+    check(made.status === "converted-with-loss" && made.error === null && made.losses.includes(loss), `webm -> mp4 ${JSON.stringify(options)}: ${made.status} ${JSON.stringify(made.losses)} ${made.message}`);
+    const held = made.bytes.length ? await sublime.probe(new Blob([made.bytes])) : { tracks: [] };
+    check(held.tracks.length === 1 && held.tracks[0].codec === "vp9", `webm -> mp4 ${JSON.stringify(options)} holds the video: ${JSON.stringify(held.tracks)}`);
+  }
+  // Any other failure has no such error, and a conversion that worked has none.
+  check((await sublime.convert(matroska.slice(0, 40), "mkv", "mp4")).error === null, "a damaged file fails without a refusal");
+  check((await sublime.convert(clip, "mp4", "mov")).error === null && (await sublime.convert(clip, "mp4", "mkv", { dropUnsupported: true })).status === "converted", "a file the target holds all of converts, asked to drop or not");
+  // A target that is sound alone leaves the picture out, as writing m4a does.
+  const sound = await sublime.convert(container("vp8-opus.webm"), "webm", "ogg");
+  check(sound.status === "converted-with-loss" && sound.error === null && sound.losses.join() === "the video track (vp8) was left out", `webm -> ogg leaves the picture out: ${sound.status} ${JSON.stringify(sound.losses)}`);
+  const noSound = await sublime.convert(clip, "mp4", "ogg");
+  check(noSound.status === "failed" && JSON.stringify(noSound.error?.streams) === JSON.stringify([{ index: 1, kind: "audio", codec: "aac", holdableIn: ["mkv", "mp4", "mov", "m4a"] }]), `mp4 (H.264, AAC) -> ogg is refused for the sound alone: ${noSound.status} ${JSON.stringify(noSound.error)}`);
+  // The planned copy says the same as the conversion.
+  const subtitled = fixture("subtitle.mp4");
+  const whole = await sublime.convert(subtitled, "mp4", "mov");
+  const planned = await sublime.remux(new Blob([subtitled]), "mp4", "mov");
+  check(whole.status === "failed" && whole.error?.code === "stream-unsupported" && whole.error.target === "mov" && whole.error.streams.length === 1 && whole.error.streams[0].kind === "subtitle" && whole.error.streams[0].holdableIn.join() === "mp4", `mp4 with subtitles -> mov is refused: ${whole.status} ${JSON.stringify(whole.error)}`);
+  check(planned.status === "failed" && planned.blob === null && planned.pieces.length === 0 && JSON.stringify(planned.error) === JSON.stringify(whole.error) && planned.message === whole.message, `remux refuses as convert does: ${planned.status} ${planned.message} ${JSON.stringify(planned.error)}`);
+  for (const options of [{ dropUnsupported: true }, { "drop-unsupported": true }]) {
+    const dropped = await sublime.remux(new Blob([subtitled]), "mp4", "mov", options);
+    const converted = await sublime.convert(subtitled, "mp4", "mov", options);
+    check(dropped.status === "converted-with-loss" && dropped.error === null && dropped.losses.some((loss) => loss.includes("(subtitle, text) was dropped: mov does not hold it")) && same(new Uint8Array(await dropped.blob.arrayBuffer()), converted.bytes), `remux ${JSON.stringify(options)} drops the subtitles and says so: ${dropped.status} ${JSON.stringify(dropped.losses)}`);
+  }
+  check((await sublime.remux(new Blob([clip]), "mp4", "mov")).error === null, "a planned copy that worked has no error");
 }
 
 // --- what a copy left out, removed or cut is said in the same words by every container ---

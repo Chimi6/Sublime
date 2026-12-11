@@ -144,7 +144,14 @@ export class Sublime {
    * actually lost (`message` has it too, after what the path may lose).
    * `uncovered` is null, or for a PDF written without a font for some of
    * its text `{ characters, scripts: [{ script, characters }], sample }`:
-   * what `addFont` would fix.
+   * what `addFont` would fix. `error` is null, or for a copy between
+   * video or audio containers that was refused (`status: "failed"`)
+   * because the target cannot hold some of the file's streams
+   * `{ code: "stream-unsupported", target, streams: [{ index, kind,
+   * codec, holdableIn }] }`: every such stream, by its index in what
+   * `probe` lists, and the containers that hold it. Leave the stream
+   * out (`noVideo`, `noAudio`), pass `dropUnsupported: true` to drop
+   * each with a loss, or convert to one of `holdableIn`.
    *
    * `input` is a Uint8Array, any other typed array or DataView, or an
    * ArrayBuffer. It is copied into the module's memory once and read
@@ -353,7 +360,7 @@ export class Sublime {
     if (!this.#hasMedia) {
       return {
         status: "unknown-format", bytes: new Uint8Array(0), message: NO_MEDIA, parts: 0, warnings: [], losses: [],
-        uncovered: null, crashed: false, pieces: [], size: 0, blob: null,
+        uncovered: null, error: null, crashed: false, pieces: [], size: 0, blob: null,
       };
     }
     const { remux } = this.#code();
@@ -511,13 +518,13 @@ export class Sublime {
     const reportText = new TextDecoder().decode(
       new Uint8Array(this.exports.memory.buffer, this.exports.report_ptr() >>> 0, this.exports.report_len() >>> 0),
     );
-    const { losses, uncovered } = reportText ? JSON.parse(reportText) : { losses: [], uncovered: null };
-    return { status, bytes, message: this.#message(), parts, warnings, losses, uncovered, crashed: false };
+    const { losses, uncovered, error = null } = reportText ? JSON.parse(reportText) : { losses: [], uncovered: null };
+    return { status, bytes, message: this.#message(), parts, warnings, losses, uncovered, error, crashed: false };
   }
 
   static #crashed(message) {
     return {
-      status: "failed", bytes: new Uint8Array(0), message, parts: 0, warnings: [], losses: [], uncovered: null, crashed: true,
+      status: "failed", bytes: new Uint8Array(0), message, parts: 0, warnings: [], losses: [], uncovered: null, error: null, crashed: true,
     };
   }
 

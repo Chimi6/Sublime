@@ -280,6 +280,10 @@ fn every_fixture_survives_every_container_and_layout() {
                     .any(|track| track.frame.is_some());
                 let copy = CopyOptions {
                     layout: Some(layout),
+                    // A subtitle track does not cross between QuickTime
+                    // and MP4: dropped here, as `kept` expects, so that
+                    // what does cross is checked.
+                    drop_unsupported: true,
                     ..CopyOptions::default()
                 };
                 let result = convert(&bytes, from, to, copy);

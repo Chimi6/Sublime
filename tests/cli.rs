@@ -1250,3 +1250,116 @@ fn a_movie_from_a_pipe_is_read_and_written_to_one() {
         stdout(&checked)
     );
 }
+
+/// A copy into a container that cannot hold one of the file's streams
+/// is refused (exit 1, nothing written), in words and, in the JSON log,
+/// as an event a program reads; `--drop-unsupported` and `--no-audio`
+/// let it go ahead.
+#[test]
+fn a_copy_with_a_stream_the_target_cannot_hold_is_refused() {
+    let input = fixture("containers/vp9-vorbis.webm");
+    let output = temp_path("silent.mp4");
+    let _ = std::fs::remove_file(&output);
+    let refused = run(&["convert", input.to_str().unwrap(), output.to_str().unwrap()]);
+    assert_eq!(code(&refused), 1, "{}", stderr(&refused));
+    let said = stderr(&refused);
+    assert!(
+        said.contains("error: mp4 cannot hold track 2 (audio, vorbis; mkv, webm and ogg can)"),
+        "{said}"
+    );
+    assert!(said.contains("--no-audio"), "{said}");
+    assert!(said.contains("--drop-unsupported"), "{said}");
+    assert!(!output.exists(), "nothing is written of a refused copy");
+
+    let logged = run(&[
+        "--log-format",
+        "json",
+        "convert",
+        input.to_str().unwrap(),
+        output.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&logged), 1);
+    let log = stderr(&logged);
+    let event = log
+        .lines()
+        .find(|line| line.contains("\"event\":\"streams_unsupported\""))
+        .unwrap_or_else(|| panic!("no streams_unsupported event: {log}"));
+    for field in [
+        "\"converter\":\"webm-to-mp4\"",
+        "\"code\":\"stream-unsupported\"",
+        "\"target\":\"mp4\"",
+        "\"streams\":[{\"index\":1,\"kind\":\"audio\",\"codec\":\"vorbis\",\"holdable_in\":[\"mkv\",\"webm\",\"ogg\"]}]",
+        "\"message\":\"mp4 cannot hold track 2 (audio, vorbis; mkv, webm and ogg can).",
+    ] {
+        assert!(event.contains(field), "{field}: {event}");
+    }
+    assert!(
+        log.lines()
+            .any(|line| line.contains("\"event\":\"error\"") && line.contains("\"exit_code\":1")),
+        "{log}"
+    );
+    assert!(!output.exists());
+
+    // Every stream the target cannot hold is in the one event.
+    let matroska = fixture("containers/h264-aac-srt.mkv");
+    let webm = temp_path("refused.webm");
+    let all = run(&[
+        "--log-format",
+        "json",
+        "convert",
+        matroska.to_str().unwrap(),
+        webm.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&all), 1);
+    let log = stderr(&all);
+    for stream in [
+        "{\"index\":0,\"kind\":\"video\",\"codec\":\"h264\",\"holdable_in\":[\"mkv\",\"mp4\",\"mov\"]}",
+        "{\"index\":1,\"kind\":\"audio\",\"codec\":\"aac\",\"holdable_in\":[\"mkv\",\"mp4\",\"mov\",\"m4a\"]}",
+        "{\"index\":2,\"kind\":\"subtitle\",\"codec\":\"text\",\"holdable_in\":[\"mkv\"]}",
+    ] {
+        assert!(log.contains(stream), "{stream}: {log}");
+    }
+
+    // Asked to drop it: written, with the loss (exit 2).
+    let dropped = run(&[
+        "convert",
+        input.to_str().unwrap(),
+        output.to_str().unwrap(),
+        "--drop-unsupported",
+    ]);
+    assert_eq!(code(&dropped), 2, "{}", stderr(&dropped));
+    assert!(
+        stderr(&dropped).contains("track 2 (audio, vorbis) was dropped: mp4 does not hold it"),
+        "{}",
+        stderr(&dropped)
+    );
+    assert!(position_in(&output, b"vp09").is_some());
+    let _ = std::fs::remove_file(&output);
+    // Left out: the same file, said as a track left out.
+    let muted = run(&[
+        "convert",
+        input.to_str().unwrap(),
+        output.to_str().unwrap(),
+        "--no-audio",
+    ]);
+    assert_eq!(code(&muted), 2, "{}", stderr(&muted));
+    assert!(
+        stderr(&muted).contains("the audio track (vorbis) was left out"),
+        "{}",
+        stderr(&muted)
+    );
+    let _ = std::fs::remove_file(&output);
+    // A conversion that has nothing to drop is warned of nothing and
+    // loses nothing for the flag.
+    let plain = temp_path("plain.mkv");
+    let kept = run(&[
+        "convert",
+        input.to_str().unwrap(),
+        plain.to_str().unwrap(),
+        "--drop-unsupported",
+    ]);
+    assert_eq!(code(&kept), 0, "{}", stderr(&kept));
+    let _ = std::fs::remove_file(&plain);
+    // And the flag is in the help and the formats' options.
+    assert!(stdout(&run(&["--help"])).contains("--drop-unsupported"));
+}

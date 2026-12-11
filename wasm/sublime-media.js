@@ -537,7 +537,7 @@ export async function remux(backend, source, from, to, options = {}) {
   const answer = await gather(backend, source, () => backend.planRun(from, to, optionText));
   const status = STATUS[answer.code] ?? "failed";
   const converted = status === "converted" || status === "converted-with-loss";
-  const { losses } = answer.report ? JSON.parse(answer.report) : { losses: [] };
+  const { losses, error = null } = answer.report ? JSON.parse(answer.report) : { losses: [] };
   const pieces = [];
   let size = 0;
   if (converted) {
@@ -559,6 +559,7 @@ export async function remux(backend, source, from, to, options = {}) {
     message: answer.message,
     warnings: answer.warnings ? answer.warnings.split("\n") : [],
     losses,
+    error,
     crashed: false,
     pieces,
     size,

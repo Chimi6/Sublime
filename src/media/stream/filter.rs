@@ -30,6 +30,9 @@ pub struct MediaOptions {
     pub start: Option<u64>,
     /// Nanoseconds from the start of the file where the output ends.
     pub end: Option<u64>,
+    /// Drop a track the target cannot hold, with a loss, where the copy
+    /// would otherwise be refused.
+    pub drop_unsupported: bool,
 }
 
 impl MediaOptions {
@@ -43,6 +46,7 @@ impl MediaOptions {
             strip_metadata: copy.strip_metadata,
             start: copy.start.map(nanoseconds),
             end: copy.end.map(nanoseconds),
+            drop_unsupported: copy.drop_unsupported,
         }
     }
 
@@ -95,6 +99,15 @@ pub struct Filter<'a> {
     target: &'static str,
     /// The most tracks the target holds.
     most: usize,
+    /// The id of the format written (`webm`), for a loss that names it.
+    target_id: &'static str,
+    /// Whether the target is sound alone (an Ogg, Opus or FLAC file as
+    /// written here): pictures and text are left out of it by its
+    /// nature, as writing `.m4a` leaves them out.
+    sound_only: bool,
+    /// The tracks asked for that the target cannot hold, by their place
+    /// in the source: why `start` refused the copy.
+    refused: Vec<(usize, Track)>,
     /// Whether the source is a Matroska or MP4 file and the target of
     /// another family: tags that describe the source file stay behind
     /// (`media::carried`).
@@ -133,6 +146,9 @@ impl<'a> Filter<'a> {
             accepts,
             target,
             most,
+            target_id: target,
+            sound_only: false,
+            refused: Vec::new(),
             foreign: false,
             map: Vec::new(),
             header: Header::default(),
@@ -154,6 +170,21 @@ impl<'a> Filter<'a> {
     pub fn foreign(mut self, foreign: bool) -> Filter<'a> {
         self.foreign = foreign;
         self
+    }
+
+    /// Names the format written by its id and says whether it is sound
+    /// alone.
+    pub fn target(mut self, id: &'static str, sound_only: bool) -> Filter<'a> {
+        self.target_id = id;
+        self.sound_only = sound_only;
+        self
+    }
+
+    /// The tracks the copy was refused for: asked for, and not something
+    /// the target holds. Each with its place among the source's tracks.
+    /// Empty when `start` did not refuse, or refused for another reason.
+    pub fn take_refused(&mut self) -> Vec<(usize, Track)> {
+        std::mem::take(&mut self.refused)
     }
 
     /// Whether the options keep `track`, the `audio_number`th audio
@@ -436,7 +467,7 @@ impl MediaSink for Filter<'_> {
             return Err(super::cannot_hold(conflict));
         }
         let mut audio_number = 0u32;
-        for track in &header.tracks {
+        for (place, track) in header.tracks.iter().enumerate() {
             if track.kind == Kind::Audio {
                 audio_number += 1;
             }
@@ -453,11 +484,26 @@ impl MediaSink for Filter<'_> {
                 continue;
             }
             if !(self.accepts)(track) {
-                self.notes.lose(format!(
-                    "{} is dropped: {} does not hold it",
-                    track.describe(),
-                    self.target
-                ));
+                // A whole stream does not vanish unasked: the copy is
+                // refused unless dropping it was asked for. Two things
+                // are left out as a matter of course, each with its
+                // loss: what is not sound, from a target that is sound
+                // alone, and data tracks.
+                let codec = shared_codec(&track.codec);
+                let by_nature = self.sound_only && track.kind != Kind::Audio;
+                if by_nature || track.kind == Kind::Other {
+                    self.notes
+                        .lose(said::left_out(track.kind.name(), codec.name()));
+                } else if self.options.drop_unsupported {
+                    self.notes.lose(said::dropped(
+                        place + 1,
+                        track.kind.name(),
+                        codec.name(),
+                        self.target_id,
+                    ));
+                } else {
+                    self.refused.push((place, track.clone()));
+                }
                 self.map.push(None);
                 continue;
             }
@@ -479,6 +525,15 @@ impl MediaSink for Filter<'_> {
         {
             return Err(super::cannot_hold(format!(
                 "there is no audio track {wanted}: the file has {audio_number}"
+            )));
+        }
+        if !self.refused.is_empty() {
+            // Whoever made the filter says which and what holds them
+            // (`take_refused`).
+            return Err(super::cannot_hold(format!(
+                "{} cannot hold {} of the file's tracks",
+                self.target,
+                self.refused.len()
             )));
         }
         if tracks.is_empty() {
