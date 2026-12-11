@@ -33,6 +33,10 @@ hound = "3"
 claxon = "0.4"
 flacenc = "0.4"
 symphonia = { version = "0.5", default-features = false, features = ["flac", "aiff", "pcm", "wav"] }
+matroska-demuxer = "0.8"
+webm-iterable = "0.7"
+ogg = "0.9"
+mpeg2ts = "0.6"
 
 # Its own workspace root: the parent manifest excludes this crate, and without
 # this table cargo goes on looking upward, so a checkout nested inside another
