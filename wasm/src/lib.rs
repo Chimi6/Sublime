@@ -1007,7 +1007,15 @@ pub extern "C" fn paths() -> usize {
 /// A track line of `muxer_open`: fields between tabs.
 fn track_config(line: &str) -> Result<TrackConfig, String> {
     let fields: Vec<&str> = line.split('\t').collect();
-    let [codec, width, height, sample_rate, channels, description, first] = fields.as_slice()
+    let [
+        codec,
+        width,
+        height,
+        sample_rate,
+        channels,
+        description,
+        first,
+    ] = fields.as_slice()
     else {
         return Err("a track is seven fields between tabs".to_string());
     };
