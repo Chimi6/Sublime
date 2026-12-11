@@ -380,7 +380,8 @@ export class SublimeThreads {
     const id = (this.#nextId += 1);
     return new Promise((resolve, reject) => {
       this.#pending = { id, resolve, reject };
-      this.#converter.post({ kind, id, ...fields });
+      // The call's name and number last: no field of a call can take their place.
+      this.#converter.post({ ...fields, kind, id });
     });
   }
 
@@ -448,7 +449,8 @@ export class SublimeThreads {
    */
   async encodeAudio(pcm, spec, to, options = {}) {
     const { bytes, kind, sampleRate, channels } = samplesOf(pcm, spec);
-    return this.#converted("encodeAudio", bytes, { sampleRate, channels, kind, to }, options);
+    // `form`, not `kind`: a message's `kind` is the name of the call.
+    return this.#converted("encodeAudio", bytes, { sampleRate, channels, form: kind, to }, options);
   }
 
   /**

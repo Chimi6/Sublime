@@ -88,6 +88,36 @@ await same("apple-photo", jpeg, "jpeg", "png", { effort: "fast" });
     }
   }
 }
+// Samples in hand, through each module's encodeAudio, in each form.
+{
+  const frames = 30000;
+  const channels = [220, 331].map((hertz) => Float32Array.from({ length: frames }, (_, frame) => 0.5 * Math.sin(2 * Math.PI * hertz * frame / 48000)));
+  const interleaved = Float32Array.from({ length: frames * 2 }, (_, index) => channels[index % 2][index >> 1]);
+  const sixteen = Int16Array.from(interleaved, (sample) => Math.round(sample * 32767));
+  const cases = [
+    ["a channel each", channels, { sampleRate: 48000 }, "mp3", { quality: 80 }],
+    ["a channel each", channels, { sampleRate: 48000 }, "mp3", { bitrate: 128 }],
+    ["float frames", interleaved, { sampleRate: 48000, channels: 2 }, "mp3", {}],
+    ["16-bit frames", sixteen, { sampleRate: 48000, channels: 2 }, "mp3", { quality: 50 }],
+    ["16-bit frames", sixteen, { sampleRate: 48000, channels: 2 }, "flac", {}],
+    ["a channel each", channels, { sampleRate: 48000 }, "flac", { effort: "fast" }],
+    ["16-bit frames", sixteen, { sampleRate: 48000, channels: 2 }, "wav", {}],
+  ];
+  for (const [form, pcm, spec, to, options] of cases) {
+    const one = small.encodeAudio(pcm, spec, to, options);
+    if (!one.status.startsWith("converted")) {
+      failures.push(`encodeAudio (${form}) -> ${to}: ${one.status} ${one.message}`);
+    }
+    for (const [title, module] of others) {
+      const other = await module.encodeAudio(pcm, spec, to, options);
+      const equal = one.status === other.status && one.bytes.length === other.bytes.length
+        && one.bytes.every((byte, index) => byte === other.bytes[index]);
+      if (!equal) {
+        failures.push(`encodeAudio (${form}) -> ${to} ${JSON.stringify(options)}: ${title} differs (${one.status}, ${one.bytes.length} bytes; ${other.status}, ${other.bytes.length} bytes ${other.message})`);
+      }
+    }
+  }
+}
 const pages = read("pages/text-styles.pages");
 await same("text-styles", pages, "pages", "docx");
 await same("text-styles", pages, "pages", "markdown");

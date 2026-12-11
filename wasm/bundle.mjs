@@ -360,6 +360,8 @@ if (threadedPath) {
     const pixels = await threaded.encodeRGBA(wide, high, rgba, "png");
     check(same(pixels.bytes, drawn.bytes), "threaded encodeRGBA writes what the small bundle wrote");
   }
+  const samples = await threaded.encodeAudio(tone, { sampleRate: 44100, channels: 1 }, "mp3");
+  check(samples.status === sung.status && !samples.crashed && same(samples.bytes, sung.bytes), `threaded encodeAudio writes what the small bundle wrote: ${samples.status} ${samples.message}`);
   const other = await media(threaded, "threaded");
   check(!muxed || same(other, muxed), "the threaded build's muxer writes what the small bundle's wrote");
   threaded.close();
