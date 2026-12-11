@@ -120,9 +120,11 @@ impl Params {
                 Params {
                     block_size: if high_rate { 8192 } else { 4096 },
                     // Past 48 kHz the subset allows predictors of up to
-                    // 32 coefficients; sixteen is where they stop
-                    // paying for their time.
-                    max_order: if high_rate { 16 } else { 12 },
+                    // 32 coefficients, and sixteen make the two 96 kHz
+                    // recordings tried 0.13% and 0.05% smaller, for a
+                    // fifth more time, which is the margin over
+                    // `flac -8` there: twelve at every rate.
+                    max_order: 12,
                     windows,
                     differences: Vec::new(),
                     orders_tried: 3,

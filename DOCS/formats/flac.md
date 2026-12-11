@@ -61,7 +61,7 @@ One table says what each effort tries (`Params::new` in `encode.rs`):
 | | fast | balanced | max |
 |---|---|---|---|
 | block (up to 48 kHz / above) | 2304 / 4608 | 4096 / 8192 | 4096 / 8192 |
-| predictors (up to 48 kHz / above) | fixed | fixed, linear to order 12 | fixed, linear to order 12 / 16 |
+| predictors | fixed | fixed, linear to order 12 | fixed, linear to order 12 |
 | fits of the linear predictor | none | 1 (Tukey window) | 9 (whole, halves, thirds, the block less each third) |
 | predictors run and coded | 1 | 2 (linear, fixed) | 4 (three linear, fixed) |
 | Rice partition order, up to | 4 | 6 | 6 |
