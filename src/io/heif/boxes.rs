@@ -7,6 +7,7 @@ use std::sync::Mutex;
 
 use super::HeifError;
 use crate::converter::RewindableRead;
+pub use crate::io::isobmff::boxes::{BoxRef, Reader, boxes};
 
 /// Where items' bytes are read from: the file in memory, or the file
 /// itself, an item's extents at a time (its `meta` box read ahead), so
@@ -113,115 +114,6 @@ pub fn read_head(reader: &mut dyn RewindableRead) -> Result<Vec<u8>, super::Heif
         at = at
             .checked_add(size)
             .ok_or_else(|| HeifError::new("a box running past its container"))?;
-    }
-}
-
-/// A box: its four-character type and its payload.
-pub struct BoxRef<'a> {
-    pub kind: [u8; 4],
-    pub payload: &'a [u8],
-}
-
-/// The boxes laid end to end in `data`.
-pub fn boxes(data: &[u8]) -> Result<Vec<BoxRef<'_>>, HeifError> {
-    let mut found = Vec::new();
-    let mut at = 0usize;
-    while at + 8 <= data.len() {
-        let size32 = u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
-        let kind = [data[at + 4], data[at + 5], data[at + 6], data[at + 7]];
-        let (header, size) = match size32 {
-            0 => (8, data.len() - at),
-            1 => {
-                let large = data
-                    .get(at + 8..at + 16)
-                    .ok_or_else(|| HeifError::new("a box cut short"))?;
-                let large = u64::from_be_bytes(large.try_into().unwrap_or([0; 8]));
-                (
-                    16,
-                    usize::try_from(large).map_err(|_| HeifError::new("a box too large"))?,
-                )
-            }
-            size => (8, size as usize),
-        };
-        // `at` is inside `data`; a 64-bit size may be anything.
-        if size < header || size > data.len() - at {
-            return Err(HeifError::new("a box running past its container"));
-        }
-        found.push(BoxRef {
-            kind,
-            payload: &data[at + header..at + size],
-        });
-        at += size;
-    }
-    Ok(found)
-}
-
-/// Reads big-endian fields.
-pub struct Reader<'a> {
-    data: &'a [u8],
-    at: usize,
-}
-
-impl<'a> Reader<'a> {
-    pub fn new(data: &'a [u8]) -> Reader<'a> {
-        Reader { data, at: 0 }
-    }
-
-    pub fn bytes(&mut self, count: usize) -> Result<&'a [u8], HeifError> {
-        let slice = self
-            .data
-            .get(self.at..self.at + count)
-            .ok_or_else(|| HeifError::new("a box field past the box's end"))?;
-        self.at += count;
-        Ok(slice)
-    }
-
-    pub fn u8(&mut self) -> Result<u8, HeifError> {
-        Ok(self.bytes(1)?[0])
-    }
-
-    pub fn u16(&mut self) -> Result<u16, HeifError> {
-        let bytes = self.bytes(2)?;
-        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
-    }
-
-    pub fn u32(&mut self) -> Result<u32, HeifError> {
-        let bytes = self.bytes(4)?;
-        Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-    }
-
-    /// An unsigned number of 0, 4, or 8 bytes (`iloc`'s sizes).
-    pub fn sized(&mut self, size: u8) -> Result<u64, HeifError> {
-        Ok(match size {
-            0 => 0,
-            4 => u64::from(self.u32()?),
-            8 => {
-                let bytes = self.bytes(8)?;
-                u64::from_be_bytes(bytes.try_into().unwrap_or([0; 8]))
-            }
-            _ => return Err(HeifError::new("an item location field of an odd size")),
-        })
-    }
-
-    /// A full box's version and flags.
-    pub fn full_box(&mut self) -> Result<(u8, u32), HeifError> {
-        let value = self.u32()?;
-        Ok(((value >> 24) as u8, value & 0x00FF_FFFF))
-    }
-
-    /// A NUL-terminated string.
-    pub fn string(&mut self) -> Result<&'a str, HeifError> {
-        let rest = &self.data[self.at.min(self.data.len())..];
-        let end = rest
-            .iter()
-            .position(|&byte| byte == 0)
-            .unwrap_or(rest.len());
-        self.at += (end + 1).min(rest.len());
-        Ok(std::str::from_utf8(&rest[..end]).unwrap_or(""))
-    }
-
-    pub fn rest(&self) -> &'a [u8] {
-        &self.data[self.at.min(self.data.len())..]
     }
 }
 
@@ -481,7 +373,7 @@ pub fn read_meta(file: &[u8]) -> Result<Meta<'_>, HeifError> {
                         if version == 0 {
                             Ok(u32::from(entry.u16()?))
                         } else {
-                            entry.u32()
+                            Ok(entry.u32()?)
                         }
                     };
                     let from = read_id(&mut entry)?;
