@@ -8,7 +8,7 @@
 use super::bits::BitWriter;
 use super::crc::{crc8, crc16};
 use super::lpc::{self, Covariance, MAX_ORDER, Predictors, Quantized, Window};
-use super::rice::{RicePlan, RiceSearch, fold, rough_bits};
+use super::rice::{self, RicePlan, RiceSearch, fold, rough_bits};
 use crate::format::Effort;
 
 /// What an encoder tries.
@@ -227,36 +227,52 @@ fn precision_for(bits: u32, block_size: usize, order: usize) -> u32 {
 /// The sums of the absolute residuals the fixed predictors of orders 0
 /// to 4 leave over `samples[4..]`. Samples of at most 27 bits leave
 /// residuals that fit 32, so the arithmetic is 32-bit and in vector
-/// lanes; wider samples take the 64-bit path.
+/// lanes, summed in runs short enough that a lane's sum fits 32 bits
+/// too; wider samples take the 64-bit path.
 fn fixed_sums(samples: &[i32], bits: u32) -> [u64; 5] {
     let mut sums = [0u64; 5];
     if samples.len() < 5 {
         return sums;
     }
     let length = samples.len();
+    if bits <= 27 {
+        // A residual is under 2^(bits + 4).
+        let run = 1usize << (28 - bits).min(10);
+        let current = samples[4..].chunks(run);
+        let first = samples[3..length - 1].chunks(run);
+        let second = samples[2..length - 2].chunks(run);
+        let third = samples[1..length - 3].chunks(run);
+        let fourth = samples[..length - 4].chunks(run);
+        let runs = current.zip(first).zip(second).zip(third).zip(fourth);
+        for ((((current, first), second), third), fourth) in runs {
+            let mut part = [0u32; 5];
+            let together = current.iter().zip(first).zip(second).zip(third).zip(fourth);
+            for ((((current, first), second), third), fourth) in together {
+                let one = current - first;
+                let before_one = first - second;
+                let two = one - before_one;
+                let before_two = before_one - (second - third);
+                let three = two - before_two;
+                let before_three = before_two - ((second - third) - (third - fourth));
+                let four = three - before_three;
+                part[0] += current.unsigned_abs();
+                part[1] += one.unsigned_abs();
+                part[2] += two.unsigned_abs();
+                part[3] += three.unsigned_abs();
+                part[4] += four.unsigned_abs();
+            }
+            for (sum, part) in sums.iter_mut().zip(part) {
+                *sum += u64::from(part);
+            }
+        }
+        return sums;
+    }
     let current = &samples[4..];
     let first = &samples[3..length - 1];
     let second = &samples[2..length - 2];
     let third = &samples[1..length - 3];
     let fourth = &samples[..length - 4];
     let together = current.iter().zip(first).zip(second).zip(third).zip(fourth);
-    if bits <= 27 {
-        for ((((current, first), second), third), fourth) in together {
-            let one = current - first;
-            let before_one = first - second;
-            let two = one - before_one;
-            let before_two = before_one - (second - third);
-            let three = two - before_two;
-            let before_three = before_two - ((second - third) - (third - fourth));
-            let four = three - before_three;
-            sums[0] += u64::from(current.unsigned_abs());
-            sums[1] += u64::from(one.unsigned_abs());
-            sums[2] += u64::from(two.unsigned_abs());
-            sums[3] += u64::from(three.unsigned_abs());
-            sums[4] += u64::from(four.unsigned_abs());
-        }
-        return sums;
-    }
     for ((((current, first), second), third), fourth) in together {
         let [current, first, second, third, fourth] =
             [*current, *first, *second, *third, *fourth].map(i64::from);
@@ -394,12 +410,8 @@ impl FrameEncoder {
     /// partitions, which is most of a candidate's cost.
     fn consider(&mut self, plane: usize, kind: Kind, order: usize, header_bits: u64) -> bool {
         let block_size = self.planes[plane].samples.len();
-        fold(&self.residual[order..block_size], &mut self.trial_folded);
-        let sum: u64 = self
-            .trial_folded
-            .iter()
-            .map(|value| u64::from(*value))
-            .sum();
+        let bound = fold(&self.residual[order..block_size], &mut self.trial_folded);
+        let sum = rice::sum(&self.trial_folded, bound);
         let rough = header_bits + rough_bits(sum, self.trial_folded.len() as u64);
         if rough > self.screen.saturating_add(self.screen / 64) {
             return false;
@@ -407,6 +419,7 @@ impl FrameEncoder {
         self.screen = self.screen.min(rough);
         self.search.plan(
             &self.trial_folded,
+            bound,
             block_size,
             order,
             self.params.max_partition_order,
@@ -674,16 +687,15 @@ impl FrameEncoder {
         writer.write(u32::from(wide), 2);
         writer.write(plan.partition_order, 4);
         let size = samples.len() >> plan.partition_order;
-        let mut start = 0;
-        for (partition, parameter) in plan.parameters.iter().enumerate() {
-            let end = ((partition + 1) * size - order).min(choice.folded.len());
-            let parameter = u32::from(*parameter);
-            writer.write(parameter, if wide { 5 } else { 4 });
-            for value in &choice.folded[start..end] {
-                writer.write_rice(*value, parameter);
-            }
-            start = end;
-        }
+        let parameter_bits = if wide { 5 } else { 4 };
+        writer.write_partitions(
+            &choice.folded,
+            &plan.parameters,
+            parameter_bits,
+            size,
+            order,
+            plan.bits,
+        );
     }
 
     /// Encodes one frame: `interleaved` holds its samples, at most a
@@ -694,30 +706,22 @@ impl FrameEncoder {
         for plane in &mut self.planes {
             plane.shifted = 0;
         }
-        for (channel, plane) in self.planes[..channels].iter_mut().enumerate() {
-            plane.samples.clear();
-            let frames = interleaved.chunks_exact(channels);
-            plane.samples.extend(frames.map(|frame| frame[channel]));
+        if let ([left, right], true) = (&mut self.planes[..channels.min(2)], channels == 2) {
+            left.samples.clear();
+            right.samples.clear();
+            let frames = interleaved.chunks_exact(2);
+            left.samples.extend(frames.clone().map(|frame| frame[0]));
+            right.samples.extend(frames.map(|frame| frame[1]));
+        } else {
+            for (channel, plane) in self.planes[..channels].iter_mut().enumerate() {
+                plane.samples.clear();
+                let frames = interleaved.chunks_exact(channels);
+                plane.samples.extend(frames.map(|frame| frame[channel]));
+            }
         }
         let stereo = self.planes.len() == channels + 2;
         let mut assignment = (channels - 1) as u32;
         if stereo {
-            let (pair, derived) = self.planes.split_at_mut(2);
-            let (mid, side) = derived.split_at_mut(1);
-            mid[0].samples.clear();
-            side[0].samples.clear();
-            let pairs = || pair[0].samples.iter().zip(&pair[1].samples);
-            if self.bits <= 30 {
-                let means = pairs().map(|(left, right)| (left + right) >> 1);
-                mid[0].samples.extend(means);
-            } else {
-                let means = pairs()
-                    .map(|(left, right)| ((i64::from(*left) + i64::from(*right)) >> 1) as i32);
-                mid[0].samples.extend(means);
-            }
-            side[0]
-                .samples
-                .extend(pairs().map(|(left, right)| left - right));
             let in_pairing = |pairing: u32, plane: usize| match pairing {
                 8 => plane == 0 || plane == 3,
                 9 => plane == 3 || plane == 1,
@@ -725,6 +729,7 @@ impl FrameEncoder {
                 _ => plane < 2,
             };
             if self.params.full_stereo {
+                self.derive(true, true);
                 // Every pairing is compared by what its channels cost
                 // coded: all four with one fit, on an equal footing.
                 // (Coding all four thoroughly instead finds a pairing a
@@ -743,7 +748,9 @@ impl FrameEncoder {
                 }
                 assignment = best.1;
             } else {
+                // Only the channels the pairing takes are made.
                 assignment = self.estimate_assignment();
+                self.derive(assignment == 10, assignment >= 8);
             }
             // The channels that will be written are coded thoroughly.
             for plane in 0..4 {
@@ -796,32 +803,85 @@ impl FrameEncoder {
         ]
     }
 
+    /// Makes the mid and the side of a stereo pair, each if asked.
+    fn derive(&mut self, mid: bool, side: bool) {
+        let (pair, derived) = self.planes.split_at_mut(2);
+        let [left, right] = pair else {
+            return;
+        };
+        let [mid_plane, side_plane] = derived else {
+            return;
+        };
+        let pairs = || left.samples.iter().zip(&right.samples);
+        if mid {
+            mid_plane.samples.clear();
+            if self.bits <= 30 {
+                let means = pairs().map(|(left, right)| (left + right) >> 1);
+                mid_plane.samples.extend(means);
+            } else {
+                let means = pairs()
+                    .map(|(left, right)| ((i64::from(*left) + i64::from(*right)) >> 1) as i32);
+                mid_plane.samples.extend(means);
+            }
+        }
+        if side {
+            side_plane.samples.clear();
+            side_plane
+                .samples
+                .extend(pairs().map(|(left, right)| left - right));
+        }
+    }
+
     /// Picks a stereo pairing from the second-order fixed predictor's
     /// residual of each candidate: a cheap stand-in for coding all four.
-    fn estimate_assignment(&self) -> u32 {
+    /// The side's residual is the left's less the right's and the mid's
+    /// half their sum (but for the bit the halving drops), so one pass
+    /// over the left and the right measures all four, before the mid
+    /// and the side exist.
+    fn estimate_assignment<'a>(&'a self) -> u32 {
+        let left: &'a [i32] = &self.planes[0].samples;
+        let right: &'a [i32] = &self.planes[1].samples;
+        let length = left.len().min(right.len());
+        // Left, right, mid, side.
         let mut cost = [0u64; 4];
-        for (plane, cost) in cost.iter_mut().enumerate() {
-            let samples = &self.planes[plane].samples;
-            let mut sum = 0u64;
-            if samples.len() >= 3 && self.bits <= 28 {
-                // 32-bit arithmetic is exact, and goes in vector lanes.
-                let length = samples.len();
-                let history = samples[2..]
-                    .iter()
-                    .zip(&samples[1..length - 1])
-                    .zip(&samples[..length - 2]);
-                for ((current, first), second) in history {
-                    let value = current - 2 * first + second;
-                    sum += u64::from(value.unsigned_abs());
+        if length >= 3 && self.bits <= 27 {
+            // 32-bit arithmetic is exact and goes in vector lanes, in
+            // runs short enough that a lane's sum fits too (a residual
+            // here is under 2^(bits + 3)).
+            let run = 1usize << (28 - self.bits).min(10);
+            let of = |samples: &'a [i32], back: usize| samples[2 - back..length - back].chunks(run);
+            let lefts = of(left, 0).zip(of(left, 1)).zip(of(left, 2));
+            let rights = of(right, 0).zip(of(right, 1)).zip(of(right, 2));
+            for (((left, left_one), left_two), ((right, right_one), right_two)) in lefts.zip(rights)
+            {
+                let mut part = [0u32; 4];
+                let lefts = left.iter().zip(left_one).zip(left_two);
+                let rights = right.iter().zip(right_one).zip(right_two);
+                for (((left, left_one), left_two), ((right, right_one), right_two)) in
+                    lefts.zip(rights)
+                {
+                    let left = left - 2 * left_one + left_two;
+                    let right = right - 2 * right_one + right_two;
+                    part[0] += left.unsigned_abs();
+                    part[1] += right.unsigned_abs();
+                    part[2] += (left + right).unsigned_abs() >> 1;
+                    part[3] += (left - right).unsigned_abs();
                 }
-            } else {
-                for window in samples.windows(3) {
-                    let value =
-                        i64::from(window[2]) - 2 * i64::from(window[1]) + i64::from(window[0]);
-                    sum += value.unsigned_abs();
+                for (sum, part) in cost.iter_mut().zip(part) {
+                    *sum += u64::from(part);
                 }
             }
-            *cost = sum;
+        } else {
+            for (left, right) in left.windows(3).zip(right.windows(3)) {
+                let residual = |window: &[i32]| {
+                    i64::from(window[2]) - 2 * i64::from(window[1]) + i64::from(window[0])
+                };
+                let (left, right) = (residual(left), residual(right));
+                cost[0] += left.unsigned_abs();
+                cost[1] += right.unsigned_abs();
+                cost[2] += (left + right).unsigned_abs() >> 1;
+                cost[3] += (left - right).unsigned_abs();
+            }
         }
         let pairings = [
             (cost[0] + cost[1], 1),
