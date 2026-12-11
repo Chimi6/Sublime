@@ -114,6 +114,7 @@ switch the code reads.
 | `iwork` | Pages, pages-json, Numbers |
 | `images` | PNG, JPEG, WebP, BMP, TGA, QOI, PBM, PGM, PPM, PAM, ICO, CUR, TIFF |
 | `heic` | HEIC (turns `images` on) |
+| `audio` | WAV, AIFF, FLAC |
 | `game` | z64, v64, n64 |
 
 The rule is one line: a converter is in a build when the families of

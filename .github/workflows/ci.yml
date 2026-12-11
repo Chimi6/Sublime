@@ -45,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        features: ["images", "heic", "data,spreadsheets", "documents,pdf,iwork"]
+        features: ["images", "heic", "audio", "data,spreadsheets", "documents,pdf,iwork"]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

@@ -28,7 +28,10 @@
 // Without them (`crossOriginIsolated` false, or no `SharedArrayBuffer`),
 // `load` falls back: it loads `sublime-fast.wasm`, or failing that
 // `sublime.wasm`, from beside the threaded module and runs it in one
-// worker behind the same API. `sublime.threaded` says which happened and
+// worker behind the same API. A threaded bundle falls back to the same
+// bundle: `sublime-images-heic-threads.wasm` to
+// `sublime-images-heic-fast.wasm`, then `sublime-images-heic.wasm`
+// (`fallbackNames`; `options.fallback` names others). `sublime.threaded` says which happened and
 // `sublime.module` which file is running.
 //
 // Workers. `threads` is how many threads convert at once:
@@ -51,6 +54,19 @@
 // memory: add them again.
 
 const MODULE_NAMES = ["sublime-threads.wasm", "sublime-fast.wasm", "sublime.wasm"];
+
+/**
+ * The files a threaded module falls back to, by its file name: the same
+ * build without threads, fast and then small. `sublime-threads.wasm`
+ * gives `["sublime-fast.wasm", "sublime.wasm"]`, a bundle's
+ * `sublime-<bundle>-threads.wasm` gives `sublime-<bundle>-fast.wasm` and
+ * `sublime-<bundle>.wasm`; a name of neither shape gives the full ones.
+ */
+export function fallbackNames(threadedName) {
+  const bundle = /^sublime(-.+)?-threads\.wasm$/.exec(threadedName);
+  const part = bundle && bundle[1] ? bundle[1] : "";
+  return [`sublime${part}-fast.wasm`, `sublime${part}.wasm`];
+}
 
 /** Threads by default at most; `options.threads` may ask for more. */
 export const DEFAULT_MOST_THREADS = 8;
@@ -77,8 +93,10 @@ export class SublimeThreads {
    *   this file. It must be of the page's origin.
    * - `fallback`: what to load where threads cannot run, in order: URLs,
    *   Responses, or bytes of `sublime-fast.wasm` and `sublime.wasm`.
-   *   Default: those two names beside `source` when it is a URL. `false`
-   *   (or nothing to fall back to) makes `load` reject instead.
+   *   Default: beside `source` when it is a URL, the same build without
+   *   threads (`fallbackNames`: a bundle's own fast and small files, the
+   *   full ones for `sublime-threads.wasm`). `false` (or nothing to fall
+   *   back to) makes `load` reject instead.
    * - `maximumMemory`: the most bytes the shared memory may grow to.
    *   Default 4 GiB, halved until the engine grants the reservation.
    */
@@ -160,7 +178,7 @@ export class SublimeThreads {
     if (candidates === undefined) {
       const located = typeof source === "string" || source instanceof URL;
       const base = located ? new URL(source, typeof location === "undefined" ? undefined : location.href) : null;
-      candidates = base ? MODULE_NAMES.slice(1).map((name) => new URL(name, base)) : [];
+      candidates = base ? fallbackNames(nameOf(source, MODULE_NAMES[0])).map((name) => new URL(name, base)) : [];
     }
     if (!candidates || !candidates.length) {
       throw new Error(`Sublime's threaded module cannot run here and there is no fallback: ${why}`);

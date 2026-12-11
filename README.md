@@ -38,7 +38,7 @@ every one. They are `data` (CSV, TSV, JSON, JSON Lines, YAML, TOML, XML),
 `spreadsheets` (Excel, OpenDocument spreadsheet), `documents` (Markdown,
 HTML, text, Word, OpenDocument text, RTF, EPUB), `pdf`, `iwork` (Pages,
 Numbers), `images` (PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO, TIFF),
-`heic`, and `game` (N64 ROMs). A conversion is in the build when both its
+`heic`, `audio` (WAV, AIFF, FLAC), and `game` (N64 ROMs). A conversion is in the build when both its
 formats' families are; `sublime formats` lists what the build converts
 and names what it leaves out, and a format left out is refused as "not in
 this build". On Linux the full binary is 5.8 MB; `images,data` is 1.6 MB,
@@ -63,11 +63,13 @@ running on the visitor's machine with nothing uploaded. Each release
 publishes `sublime-<version>-wasm.zip` with `sublime.wasm`, a small
 `sublime.js` that loads it, and a working page; `sublime-fast.wasm` in
 the same zip is the same converter built for speed (about twice as fast
-on images, 60% larger, for browsers from 2021 on and Safari 16.4). Four
+on images, 60% larger, for browsers from 2021 on and Safari 16.4). Five
 bundles beside them carry some formats only, for a page that needs no
-more: `sublime-images.wasm` (193 KB with brotli, against 1.06 MB for the
-whole), `sublime-images-heic.wasm`, `sublime-data.wasm` and
-`sublime-documents.wasm`. See `wasm/README.md`.
+more: `sublime-images.wasm` (198 KB with brotli, against 1.11 MB for the
+whole), `sublime-images-heic.wasm`, `sublime-audio.wasm`,
+`sublime-data.wasm` and `sublime-documents.wasm`, the image and audio
+ones threaded too; `bundles.json` lists them all for a page to pick from.
+See `wasm/README.md`.
 
     import { Sublime } from "./sublime.js";
     const sublime = await Sublime.load("./sublime.wasm");
