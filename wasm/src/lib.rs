@@ -546,7 +546,9 @@ fn encode_samples(
     let samples = match kind {
         0 => {
             let pairs = bytes.chunks_exact(2);
-            ints = pairs.map(|pair| i16::from_le_bytes([pair[0], pair[1]])).collect();
+            ints = pairs
+                .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
             Samples::Int16(&ints)
         }
         1 | 2 => {
@@ -561,7 +563,9 @@ fn encode_samples(
             }
         }
         _ => {
-            set_message("the sample kind must be 0 (16-bit, interleaved), 1 (float, interleaved), or 2 (float, a channel after another)");
+            set_message(
+                "the sample kind must be 0 (16-bit, interleaved), 1 (float, interleaved), or 2 (float, a channel after another)",
+            );
             return FAILED;
         }
     };
@@ -583,7 +587,14 @@ fn encode_samples(
     let mut sink = Report::default();
     let mut context = Context::new(&mut sink, &options);
     let mut result = Vec::new();
-    let outcome = audio::encode_samples(to, sample_rate, channels, &samples, &mut result, &mut context);
+    let outcome = audio::encode_samples(
+        to,
+        sample_rate,
+        channels,
+        &samples,
+        &mut result,
+        &mut context,
+    );
     let amendments = std::mem::take(&mut context.amendments);
     sublime::event::amend_bytes(&mut result, &amendments);
     unused.append(&mut sink.warnings);
