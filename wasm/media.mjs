@@ -1,0 +1,344 @@
+// Media through the module under node: the container conversions, the
+// planned copy of a file that stays outside the module (`remux`), `probe`,
+// and the push muxer fed chunks shaped as WebCodecs emits them. Run from
+// the repository root after scripts/check-wasm.sh has built the modules:
+//   node wasm/media.mjs <sublime.wasm>            (the plain loader)
+//   node wasm/media.mjs <sublime-threads.wasm> threads
+// With SUBLIME_MEDIA_DUMP=<dir> every file the muxer and the copies write
+// is left there, for ffmpeg to judge (scripts/media-check does not see
+// what the module writes).
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { Sublime } from "./sublime.js";
+import { SublimeThreads } from "./sublime-threads.js";
+
+const [modulePath, mode] = process.argv.slice(2);
+const threaded = mode === "threads";
+const module = new Uint8Array(readFileSync(modulePath));
+const sublime = threaded ? await SublimeThreads.load(module, { threads: 2 }) : await Sublime.load(module);
+const failures = [];
+const check = (condition, what) => { if (!condition) failures.push(what); };
+const fixture = (name) => new Uint8Array(readFileSync(`tests/fixtures/mp4/${name}`));
+const same = (left, right) => left.length === right.length && left.every((byte, index) => byte === right[index]);
+const dumpDirectory = process.env.SUBLIME_MEDIA_DUMP;
+const dump = (name, bytes) => {
+  if (dumpDirectory) {
+    mkdirSync(dumpDirectory, { recursive: true });
+    writeFileSync(`${dumpDirectory}/${threaded ? "threads-" : ""}${name}`, bytes);
+  }
+};
+/** A source that counts what is read of it. */
+const counting = (bytes) => {
+  const source = {
+    size: bytes.length,
+    reads: 0,
+    readBytes: 0,
+    read(offset, length) {
+      source.reads += 1;
+      source.readBytes += length;
+      return bytes.subarray(offset, offset + length);
+    },
+  };
+  return source;
+};
+const rejects = async (run) => {
+  try {
+    await run();
+    return false;
+  } catch {
+    return true;
+  }
+};
+
+// --- formats() lists the containers and their options ---
+const formats = await sublime.formats();
+const mp4 = formats.find((format) => format.id === "mp4");
+check(mp4 && mp4.category === "video" && mp4.extensions.includes("mp4"), "formats lists mp4 as video");
+const names = (options) => options.map((option) => option.name).join(",");
+check(mp4 && names(mp4.read_options) === "no-audio,no-video,audio-track,start,end", `mp4 read options: ${mp4 && names(mp4.read_options)}`);
+check(mp4 && names(mp4.write_options) === "strip-metadata,rotate,layout", `mp4 write options: ${mp4 && names(mp4.write_options)}`);
+const layout = mp4 && mp4.write_options.find((option) => option.name === "layout");
+check(layout && layout.type === "choice" && layout.values.join(",") === "faststart,end,fragmented" && layout.default === "faststart", `the layout option: ${JSON.stringify(layout)}`);
+check(mp4 && mp4.read_options.find((option) => option.name === "no-audio").type === "boolean", "no-audio is a boolean");
+check(formats.some((format) => format.id === "m4a" && format.category === "audio"), "formats lists m4a as audio");
+check((await sublime.paths()).some((path) => path.from === "mov" && path.to === "mp4"), "paths lists mov -> mp4");
+
+// --- convert, whole in memory ---
+const clip = fixture("h264-aac.mp4");
+const moved = await sublime.convert(clip, "mp4", "mov");
+check(moved.status === "converted" && new TextDecoder().decode(moved.bytes.slice(4, 12)) === "ftypqt  ", `mp4 -> mov: ${moved.status} ${moved.message}`);
+const audio = await sublime.convert(clip, "mp4", "m4a");
+check(audio.status === "converted-with-loss" && audio.losses.length === 1 && audio.losses[0].includes("video"), `mp4 -> m4a says the picture was left out: ${JSON.stringify(audio.losses)}`);
+const own = await sublime.convert(clip, "mp4", "mp4", { rotate: 90, "strip-metadata": true });
+check(own.status.startsWith("converted"), `mp4 -> mp4 with options: ${own.status} ${own.message}`);
+const unused = await sublime.convert(clip, "mp4", "m4a", { rotate: 90 });
+check(unused.warnings.some((warning) => warning.includes("rotate has no effect")), `rotate into m4a is warned of: ${JSON.stringify(unused.warnings)}`);
+check((await sublime.convert(clip, "mp4", "mp4", { rotate: 45 })).status === "failed", "a turn of 45 degrees is refused");
+check((await sublime.convert(clip.slice(0, 900), "mp4", "mov")).status === "failed", "a file cut short fails cleanly");
+
+// --- probe ---
+const described = await sublime.probe(counting(clip));
+check(described.tracks.length === 2 && described.brand === "isom" && Math.abs(described.duration - 1) < 0.01, `probe: ${JSON.stringify(described)}`);
+const [picture, sound] = described.tracks;
+check(picture.kind === "video" && picture.codec === "h264" && picture.width === 64 && picture.height === 64 && picture.rotation === 0 && picture.samples === 12 && picture.keyframes === 2, `the video track: ${JSON.stringify(picture)}`);
+check(sound.kind === "audio" && sound.codec === "aac" && sound.sampleRate === 22050 && sound.channels === 1 && sound.samples === 23, `the audio track: ${JSON.stringify(sound)}`);
+const tagged = await sublime.probe(new Blob([fixture("gps.mov")]));
+check(tagged.tags.LOCATION === "+48.8577+002.2950/" && tagged.tags.MAKE === "A Maker" && tagged.tags.TITLE === "Shot somewhere", `probe reads tags: ${JSON.stringify(tagged.tags)}`);
+check((await sublime.probe(new Blob([fixture("aac-tags-cover.m4a")]))).pictures === 1, "probe counts cover art");
+check((await sublime.probe(new Blob([fixture("rotated-270.mp4")]))).tracks[0].rotation === 270, "probe reads the rotation");
+check(await rejects(() => sublime.probe(new Blob([new Uint8Array(64)]))), "probe rejects what is not media");
+check(await rejects(() => sublime.probe(new Blob([clip.slice(0, 900)]))), "probe rejects a file with no index");
+
+// --- remux: planned in the module, copied outside it ---
+const cases = [
+  ["h264-aac.mp4", "mp4", "mov", {}],
+  ["h264-aac.mp4", "mp4", "m4a", {}],
+  ["h264-aac.mp4", "mp4", "mp4", { "no-audio": true }],
+  ["h264-aac.mp4", "mp4", "mp4", { rotate: 90, layout: "end" }],
+  ["h264-aac.mp4", "mp4", "mp4", { start: 0.6, end: "0:00.9" }],
+  ["gps.mov", "mov", "mp4", { "strip-metadata": true }],
+  ["h264-aac-fragmented.mp4", "mp4", "mp4", {}],
+  ["h264-pcm.mov", "mov", "mov", {}],
+  ["two-audio.mp4", "mp4", "m4a", { "audio-track": 2 }],
+  ["phone.3gp", "3gp", "mp4", {}],
+];
+for (const [name, from, to, options] of cases) {
+  const what = `${name} -> ${to} ${JSON.stringify(options)}`;
+  const bytes = fixture(name);
+  const whole = await sublime.convert(bytes, from, to, options);
+  const planned = await sublime.remux(new Blob([bytes]), from, to, options);
+  check(planned.status === whole.status && planned.message === whole.message, `${what}: the plan's status (${planned.status}: ${planned.message}) is the conversion's (${whole.status}: ${whole.message})`);
+  check(JSON.stringify(planned.losses) === JSON.stringify(whole.losses) && JSON.stringify(planned.warnings) === JSON.stringify(whole.warnings), `${what}: losses and warnings agree`);
+  if (!planned.blob) {
+    failures.push(`${what}: no blob (${planned.status}: ${planned.message})`);
+    continue;
+  }
+  const blobBytes = new Uint8Array(await planned.blob.arrayBuffer());
+  check(same(blobBytes, whole.bytes), `${what}: the blob is the converted file (${blobBytes.length} and ${whole.bytes.length} bytes)`);
+  check(planned.size === whole.bytes.length, `${what}: the size is stated`);
+  dump(`remux-${name}-${Object.keys(options).join("-") || "plain"}.${to}`, blobBytes);
+  // The same through a reader and a positioned sink.
+  const source = counting(bytes);
+  const read = await sublime.remux(source, from, to, options);
+  const written = new Uint8Array(read.size);
+  const end = await read.writeTo((piece, position) => written.set(piece, position), 1000);
+  check(end === read.size && same(written, whole.bytes), `${what}: writeTo writes the converted file`);
+  check(read.blob === null, `${what}: no blob without a Blob`);
+}
+// Only the index is read: the PCM file is 44 KB of samples.
+const pcm = counting(fixture("h264-pcm.mov"));
+const pcmPlan = await sublime.remux(pcm, "mov", "mov");
+check(pcmPlan.status === "converted" && pcm.readBytes < 16000, `planning read ${pcm.readBytes} bytes of ${pcm.size} in ${pcm.reads} reads`);
+check(pcmPlan.pieces.filter((piece) => !(piece instanceof Uint8Array)).length <= 30, `the copy is a few ranges: ${pcmPlan.pieces.length} pieces`);
+const refused = await sublime.remux(new Blob([clip]), "mp4", "mp4", { layout: "fragmented" });
+check(refused.status === "failed" && refused.blob === null, `a fragmented file is not planned: ${refused.status} ${refused.message}`);
+check((await sublime.remux(new Blob([clip]), "mp4", "png")).status === "no-path", "a copy into a picture has no path");
+check((await sublime.remux(new Blob([clip.slice(0, 900)]), "mp4", "mov")).status === "failed", "a file cut short fails cleanly, planned");
+// Two at once take turns.
+const [first, second] = await Promise.all([
+  sublime.remux(new Blob([clip]), "mp4", "mov"),
+  sublime.remux(new Blob([fixture("alac.m4a")]), "m4a", "mp4"),
+]);
+check(first.status === "converted" && second.status === "converted" && first.size !== second.size, "two copies at once each get their own file");
+
+// --- the push muxer ---
+/** A fixture's packets as ffprobe lists them, with their bytes. */
+const packets = (name) => {
+  const bytes = fixture(`${name}.mp4`);
+  const rows = new TextDecoder().decode(fixture(`${name}.packets.txt`)).trim().split("\n");
+  const timescales = rows[0].split(" ").slice(1).map(Number);
+  return rows.slice(1).map((row) => {
+    const [stream, pts, dts, duration, size, offset, key] = row.split(" ").map(Number);
+    const micros = (ticks) => Math.round(ticks * 1e6 / timescales[stream]);
+    return {
+      stream, key, timestamp: micros(pts), decode: micros(dts), duration: micros(duration),
+      data: bytes.subarray(offset, offset + size),
+    };
+  });
+};
+/** A packet as the encoder's output callback would receive it. */
+const encoded = (packet) => ({
+  type: packet.key ? "key" : "delta",
+  timestamp: packet.timestamp,
+  duration: packet.duration,
+  byteLength: packet.data.length,
+  copyTo(destination) {
+    new Uint8Array(destination.buffer ?? destination, destination.byteOffset ?? 0).set(packet.data);
+  },
+});
+/** The payload of the first box of a type in a file. */
+const boxPayload = (bytes, type) => {
+  const needle = new TextEncoder().encode(type);
+  for (let at = 4; at + 4 <= bytes.length; at += 1) {
+    if (needle.every((byte, index) => bytes[at + index] === byte)) {
+      const size = new DataView(bytes.buffer, bytes.byteOffset).getUint32(at - 4);
+      return bytes.slice(at + 4, at - 4 + size);
+    }
+  }
+  throw new Error(`no ${type} box`);
+};
+/** Whether `chunks` lie in `file` in order. */
+const holds = (file, chunks) => {
+  let from = 0;
+  for (const chunk of chunks) {
+    const found = Buffer.from(file.buffer, file.byteOffset, file.length).indexOf(Buffer.from(chunk), from);
+    if (found < 0) {
+      return false;
+    }
+    from = found + chunk.length;
+  }
+  return true;
+};
+
+const h264 = packets("h264-aac");
+const soundSeconds = h264.filter((packet) => packet.stream === 1).reduce((sum, packet) => sum + packet.duration, 0) / 1e6;
+const videoConfig = { codec: "avc1.64000a", codedWidth: 64, codedHeight: 64, description: boxPayload(clip, "avcC") };
+// No description: the module makes AAC-LC's from the rate and channels.
+const audioConfig = { codec: "mp4a.40.2", sampleRate: 22050, numberOfChannels: 1 };
+for (const how of ["end", "faststart", "fragmented"]) {
+  for (const sink of ["memory", "onData"]) {
+    const what = `muxer (${how}, ${sink})`;
+    const written = [];
+    let length = 0;
+    let backwards = 0;
+    const options = { layout: how, tags: { title: "Pushed" }, fragmentDuration: 0.4 };
+    if (sink === "onData") {
+      options.onData = (bytes, position) => {
+        if (position < length) {
+          backwards += 1;
+        }
+        written.push([bytes.slice(), position]);
+        length = Math.max(length, position + bytes.length);
+      };
+    }
+    const mux = sublime.createMuxer("mp4", options);
+    const video = mux.addTrack(videoConfig);
+    const sound = mux.addTrack(audioConfig, { language: "fra" });
+    for (const packet of h264) {
+      // B-frames: the decode time goes with the chunk.
+      const result = mux.addChunk(packet.stream === 0 ? video : sound, encoded(packet), packet.stream === 0 ? { dts: packet.decode } : {});
+      if (packet.stream === 1) {
+        await result;
+      }
+    }
+    const finished = await mux.finish();
+    let file = finished.bytes;
+    if (sink === "onData") {
+      check(finished.bytes === null, `${what}: the bytes went to onData`);
+      file = new Uint8Array(length);
+      for (const [bytes, position] of written) {
+        file.set(bytes, position);
+      }
+      check(how === "fragmented" ? backwards === 0 : backwards >= 1, `${what}: ${backwards} writes went back`);
+    }
+    check(finished.size === file.length && finished.warnings.length === 0, `${what}: ${finished.size} bytes, ${JSON.stringify(finished.warnings)}`);
+    dump(`mux-h264-aac-${how}-${sink}.mp4`, file);
+    const info = await sublime.probe(new Blob([file]));
+    const [v, a] = info.tracks;
+    check(info.tracks.length === 2 && v.codec === "h264" && v.samples === 12 && v.keyframes === 2 && a.codec === "aac" && a.samples === 23 && a.language === "fra", `${what}: ${JSON.stringify(info.tracks)}`);
+    check(Math.abs(v.duration - 1) < 0.001 && Math.abs(a.duration - soundSeconds) < 0.001, `${what}: durations ${v.duration} and ${a.duration}`);
+    check(info.fragmented === (how === "fragmented") && info.tags.TITLE === "Pushed", `${what}: fragmented ${info.fragmented}, tags ${JSON.stringify(info.tags)}`);
+    check(holds(file, h264.filter((packet) => packet.stream === 0).map((packet) => packet.data)), `${what}: the video chunks are in the file in order`);
+    const again = await sublime.convert(file, "mp4", "mov");
+    check(again.status === "converted", `${what}: the file converts on: ${again.status} ${again.message}`);
+    const indexFirst = Buffer.from(file).indexOf("moov") < Buffer.from(file).indexOf("mdat");
+    check(indexFirst === (how !== "end"), `${what}: the index is ${indexFirst ? "first" : "last"}`);
+  }
+}
+
+// An encoder's callbacks passed straight through: AV1 and Opus, neither
+// with a description, the audio's first chunk arriving first.
+const av1 = packets("av1-opus");
+for (const how of ["end", "fragmented"]) {
+  const what = `muxer (callbacks, ${how})`;
+  const mux = sublime.createMuxer("mp4", { video: true, audio: true, layout: how, expectedDuration: 1 });
+  let seenVideo = false;
+  let seenAudio = false;
+  for (const packet of av1) {
+    if (packet.stream === 0) {
+      mux.addVideoChunk(encoded(packet), seenVideo ? {} : { decoderConfig: { codec: "av01.0.00M.08", codedWidth: 64, codedHeight: 64 } });
+      seenVideo = true;
+    } else {
+      mux.addAudioChunk(encoded(packet), seenAudio ? {} : { decoderConfig: { codec: "opus", sampleRate: 48000, numberOfChannels: 1 } });
+      seenAudio = true;
+    }
+  }
+  const finished = await mux.finish();
+  dump(`mux-av1-opus-${how}.mp4`, finished.bytes);
+  const info = await sublime.probe(new Blob([finished.bytes]));
+  check(info.tracks.length === 2 && info.tracks[0].codec === "av1" && info.tracks[0].samples === 12 && info.tracks[1].codec === "opus" && info.tracks[1].samples === 51, `${what}: ${JSON.stringify(info.tracks)}`);
+  // The record made from the key frame says what ffmpeg's says (profile,
+  // level, bit depth, subsampling), and carries the key frame's own
+  // sequence header after it.
+  const record = boxPayload(finished.bytes, "av1C");
+  const sequenceHeader = av1.find((packet) => packet.stream === 0).data.subarray(0, 12);
+  check(same(record.subarray(0, 4), boxPayload(fixture("av1-opus.mp4"), "av1C").subarray(0, 4)) && same(record.subarray(4), sequenceHeader), `${what}: the AV1 record is read from the first key frame: ${Buffer.from(record).toString("hex")}`);
+}
+
+// An audio file, and QuickTime.
+for (const format of ["m4a", "mov"]) {
+  const mux = sublime.createMuxer(format, { audio: audioConfig, layout: "faststart", reserve: 4096 });
+  for (const packet of h264.filter((packet) => packet.stream === 1)) {
+    mux.addAudioChunk(encoded(packet));
+  }
+  const finished = await mux.finish();
+  dump(`mux-aac.${format}`, finished.bytes);
+  const info = await sublime.probe(new Blob([finished.bytes]));
+  check(info.tracks.length === 1 && info.tracks[0].samples === 23 && info.brand === (format === "m4a" ? "M4A" : "qt"), `muxer (${format}): ${JSON.stringify(info)}`);
+}
+
+// A reserve too small: the index goes last, and finish says so.
+{
+  const mux = sublime.createMuxer("mp4", { tracks: [videoConfig], layout: "faststart", reserve: 16 });
+  for (const packet of h264.filter((packet) => packet.stream === 0)) {
+    mux.addChunk(0, packet.data, { timestamp: packet.timestamp, dts: packet.decode, key: packet.key === 1 });
+  }
+  const finished = await mux.finish();
+  check(finished.warnings.length === 1 && finished.warnings[0].includes("reserved"), `a small reserve is warned of: ${JSON.stringify(finished.warnings)}`);
+  check((await sublime.probe(new Blob([finished.bytes]))).tracks[0].samples === 12, "and the file is whole");
+}
+
+// What is refused.
+check(await rejects(async () => {
+  const mux = sublime.createMuxer("mp4");
+  mux.addTrack({ codec: "theora", codedWidth: 64, codedHeight: 64 });
+  await mux.finish();
+}), "an unknown codec is refused");
+check(await rejects(async () => {
+  const mux = sublime.createMuxer("mp4");
+  mux.addTrack({ codec: "avc1.64000a", codedWidth: 64, codedHeight: 64 });
+  await mux.finish();
+}), "H.264 without a description (Annex B) is refused");
+check(await rejects(async () => {
+  const mux = sublime.createMuxer("m4a");
+  mux.addTrack(videoConfig);
+  await mux.finish();
+}), "video in M4A is refused");
+check(await rejects(async () => {
+  const mux = sublime.createMuxer("avi");
+  await mux.finish();
+}), "an unknown container is refused");
+check(await rejects(async () => {
+  const mux = sublime.createMuxer("mp4", { tracks: [audioConfig] });
+  await mux.addChunk(0, new Uint8Array(8), { timestamp: 1000, type: "key" });
+  await mux.addChunk(0, new Uint8Array(8), { timestamp: 0, type: "key" });
+  await mux.finish();
+}), "time going backwards is refused");
+check(await rejects(async () => {
+  const mux = sublime.createMuxer("mp4", { tracks: [audioConfig] });
+  await mux.finish();
+  await mux.addChunk(0, new Uint8Array(8), { timestamp: 0, type: "key" });
+}), "a chunk after finish is refused");
+{
+  const mux = sublime.createMuxer("mp4", { tracks: [audioConfig] });
+  mux.close();
+  check((await sublime.convert(clip, "mp4", "mov")).status === "converted", "a closed muxer leaves the module working");
+}
+
+if (threaded) {
+  sublime.close();
+}
+if (failures.length > 0) {
+  console.error(failures.join("\n"));
+  process.exit(1);
+}
+console.log(`media (${threaded ? "threaded loader" : "plain loader"}): ok`);

@@ -337,6 +337,9 @@ pub struct ConvertOptions {
     /// What a conversion between media containers keeps: which tracks,
     /// whether tags, which span of time; everything when empty.
     pub media: crate::media::stream::filter::MediaOptions,
+    /// What a stream copy between media containers does on the way:
+    /// tracks left out, tags removed, the picture turned, a stretch cut.
+    pub copy: crate::media::options::CopyOptions,
 }
 
 impl ConvertOptions {

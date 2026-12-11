@@ -186,6 +186,10 @@ time_cmd() {
     for argument in "$@"; do
       case "$(basename -- "$argument")" in out-*) rm -f -- "$argument" ;; esac
     done
+    # A pair that writes gigabytes sets `bench_before_run` (to `sync`):
+    # run before each timed run and outside its time, so that no run pays
+    # for flushing what the one before it wrote.
+    if [ -n "${bench_before_run:-}" ]; then "$bench_before_run"; fi
     local start end
     local status=0
     start="$(date +%s.%N)"

@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Checks the container converters against ffmpeg, by hand (never in CI):
+# every fixture in tests/fixtures/mp4 (or the files given) is copied into
+# MP4, MOV and M4A in each layout, and each output must (1) decode without
+# an error (`ffmpeg -v error -i out -f null -`), (2) hand ffmpeg the same
+# packets as the source did, stream for stream (`-c copy -f streamhash`),
+# (3) last as long, and (4) decode to the same pictures and sound.
+# Prints a line a failure and a count at the end.
+# Needs ffmpeg and ffprobe and a release build (`cargo build --release`).
+set -uo pipefail
+cd "$(dirname "$0")/.."
+sublime="${SUBLIME:-target/release/sublime}"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+if [ "$#" -gt 0 ]; then
+  files=("$@")
+else
+  files=(tests/fixtures/mp4/*.m* tests/fixtures/mp4/*.3gp)
+fi
+
+# The hashes of a file's audio and video streams, in order, without the
+# stream numbers (a copy may leave a stream out).
+hashes() { # <file> <kinds: a or av>
+  local selectors=()
+  [[ "$2" == *v* ]] && selectors+=(-map "0:V?")
+  selectors+=(-map "0:a?")
+  ffmpeg -v error -i "$1" "${selectors[@]}" -c copy -f streamhash -hash md5 - < /dev/null 2>&1 | sed 's/^[0-9]*,//' | sort
+}
+# The decoded pictures, each with its time (<with times>: yes), or in order
+# alone. Nothing for a file with no picture.
+pictures() { # <file> <with times>
+  ffprobe -v error -select_streams V -show_entries stream=index -of csv=p=0 "$1" | grep -q . || return 0
+  ffmpeg -v error -i "$1" -map "0:V" -f framehash -hash md5 - < /dev/null 2> /dev/null | grep -v '^#' \
+    | awk -F, -v times="$2" '{ if (times == "yes") print $3 "," $NF; else print $NF }' | md5sum
+}
+# The decoded sound as one stream: ffmpeg cuts uncompressed audio into
+# packets of its own, so its frames are not compared one by one.
+sound() {
+  ffmpeg -v error -i "$1" -map "0:a?" -c:a pcm_s16le -f streamhash -hash md5 - < /dev/null 2> /dev/null | sed 's/^[0-9]*,//' | sort
+}
+duration() {
+  ffprobe -v error -show_entries format=duration -of csv=p=0 "$1"
+}
+
+checked=0
+failed=0
+fail() {
+  echo "FAIL $1"
+  failed=$((failed + 1))
+}
+for file in "${files[@]}"; do
+  name="$(basename "$file")"
+  for to in mp4 mov m4a; do
+    for layout in faststart end fragmented; do
+      out="$work/out.$to"
+      kinds=av
+      [ "$to" = m4a ] && kinds=a
+      wanted="$(hashes "$file" "$kinds")"
+      [ -z "$wanted" ] && continue
+      checked=$((checked + 1))
+      what="$name -> $to ($layout)"
+      "$sublime" convert -q "$file" "$out" --layout "$layout" 2> "$work/err"
+      code=$?
+      # 2 is a conversion that left something out (the picture, for M4A).
+      if [ "$code" != 0 ] && [ "$code" != 2 ]; then
+        fail "$what: exit $code: $(cat "$work/err")"
+        continue
+      fi
+      errors="$(ffmpeg -v error -i "$out" -f null - < /dev/null 2>&1)"
+      source_errors="$(ffmpeg -v error -i "$file" -f null - < /dev/null 2>&1)"
+      if [ -n "$errors" ] && [ "$errors" != "$source_errors" ]; then
+        fail "$what: ffmpeg decoding: $errors"
+        continue
+      fi
+      if [ "$(hashes "$out" "$kinds")" != "$wanted" ]; then
+        fail "$what: stream hashes differ"
+        continue
+      fi
+      # A fragmented file states no length, and ffmpeg takes its tracks
+      # whole where the source's edit list hid an encoder's lead-in.
+      slack=0.05
+      [ "$layout" = fragmented ] && slack=0.2
+      if [ "$kinds" = av ]; then
+        before="$(duration "$file")"
+        after="$(duration "$out")"
+        close="$(awk -v a="$before" -v b="$after" -v slack="$slack" 'BEGIN { d = a - b; if (d < 0) d = -d; print (d < slack) ? "yes" : "no" }')"
+        if [ "$close" != yes ]; then
+          fail "$what: lasts $after s, the source $before s"
+          continue
+        fi
+        # ffmpeg places a fragmented file's streams by its own reckoning of
+        # where each starts, so there the pictures are compared in order.
+        timed=yes
+        [ "$layout" = fragmented ] && timed=no
+        if [ "$(pictures "$file" "$timed")" != "$(pictures "$out" "$timed")" ]; then
+          fail "$what: decoded pictures differ"
+          continue
+        fi
+      fi
+      if [ "$layout" != fragmented ] && [ "$(sound "$file")" != "$(sound "$out")" ]; then
+        fail "$what: decoded sound differs"
+      fi
+    done
+  done
+done
+echo "$checked copies checked, $failed failed"
+[ "$failed" = 0 ]

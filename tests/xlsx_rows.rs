@@ -28,6 +28,7 @@ fn convert_with(
         fonts: Vec::new(),
         resize: Default::default(),
         media: Default::default(),
+        copy: Default::default(),
     };
     let mut sink = NullSink;
     let mut context = Context::new(&mut sink, &options);

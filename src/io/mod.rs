@@ -17,6 +17,7 @@ pub mod hevc;
 pub mod html;
 pub mod ico;
 pub mod id3;
+pub mod isobmff;
 pub mod iwa;
 pub mod jpeg;
 pub mod json;

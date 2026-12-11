@@ -7,7 +7,8 @@ and no JavaScript beyond the one small file that moves bytes in and out.
 
 ## Use it on a page
 
-Put `sublime.wasm` and `sublime.js` next to your page and:
+Put `sublime.wasm`, `sublime.js` and `sublime-media.js` (which `sublime.js`
+imports) next to your page and:
 
 ```html
 <script type="module">
@@ -80,6 +81,12 @@ The API (`sublime.js`):
   PDFs (see Fonts below).
 - `sublime.paths()`: `[{ from, to, fidelity }]`.
 - `sublime.formatFor(fileName)`: a format id from the extension, or null.
+- `await sublime.remux(file, from, to, options)`, `await
+  sublime.probe(file)` and `sublime.createMuxer(format, options)`: video
+  and audio files too large to hold, copied between containers as a
+  `Blob` of slices, described from their index, and written from
+  WebCodecs chunks (see Video and audio files below). These live in
+  `sublime-media.js`, which `sublime.js` imports: put it beside it.
 
 Format ids are the ones `sublime formats` prints (`pages`, `docx`,
 `markdown`, `html`, `text`, `csv`, `json`, ...).
@@ -107,9 +114,13 @@ Each entry of a format's `read_options` and `write_options`:
 - `description`: one line for a label or tooltip.
 
 The options are `quality`, `effort`, `sheet`, `page`, and `delimiter`,
-and the resize options every image writer takes: `width`, `height`,
+the resize options every image writer takes: `width`, `height`,
 `fit` (`contain`, `cover`, `fill`, `inside`), `scale`, and for ICO
-`sizes` (see `DOCS/RESIZING.md`).
+`sizes` (see `DOCS/RESIZING.md`), and those of the media containers:
+`no-audio`, `no-video`, `audio-track`, `strip-metadata`, `rotate`,
+`start`, `end` and `layout` (see Video and audio files below). Two more
+types come with them: `boolean`, and `time` (seconds as a number, or
+`[hours:]minutes:seconds` as text).
 For a conversion, offer the source format's `read_options` and the
 target's `write_options`; one that the path chosen does not use comes
 back in `warnings`.
@@ -475,6 +486,253 @@ The page must be served over HTTP(S), not opened from disk, because
 browsers refuse to fetch a module from `file://`. Any static host works;
 no server code is involved.
 
+## Video and audio files
+
+MP4, MOV, M4A and 3GP are converted without decoding: the tracks'
+samples are copied and a new index is written around them, so the
+conversions here are the ones that need no codec. `formats()` lists the
+four (3GP is read only) and `convert` takes them like any other format:
+
+```js
+sublime.convert(bytes, "mov", "mp4");                         // change the container
+sublime.convert(bytes, "mp4", "m4a");                         // the audio alone
+sublime.convert(bytes, "mp4", "mp4", { "no-audio": true });    // mute
+sublime.convert(bytes, "mp4", "mp4", { "strip-metadata": true }); // no GPS, device, dates, tags
+sublime.convert(bytes, "mp4", "mp4", { rotate: 90 });          // turn the picture (metadata only)
+sublime.convert(bytes, "mp4", "mp4", { start: 12.5, end: "1:30" }); // cut, from the key frame before
+sublime.convert(bytes, "mov", "mp4", { layout: "fragmented" }); // for Media Source Extensions
+```
+
+The options (`formats()` describes each, as for any format):
+
+| Option | Type | Does |
+|---|---|---|
+| `no-audio` | boolean | leaves the audio tracks out |
+| `no-video` | boolean | leaves the video tracks out (writing `m4a` does it by itself) |
+| `audio-track` | integer, from 1 | keeps only that audio track |
+| `strip-metadata` | boolean | leaves out tags, cover art, creation dates, names, timed-metadata tracks |
+| `rotate` | `90`, `180`, `270` | turns the picture clockwise, on top of any turn it has; no frame is touched |
+| `start`, `end` | time: seconds, or `"[h:]m:s"` | the stretch kept; the picture starts at the key frame at or before `start`, and a warning says where |
+| `layout` | `faststart`, `end`, `fragmented` | where the index goes: first (the default, so the file plays as it downloads), last, or in pieces |
+
+A file converts into its own format, with any of these or none. A track
+left out, tags removed and a cut come back in `losses` (the status is
+`converted-with-loss`), as a resize does. `DOCS/formats/mp4.md` has what
+is read and written and what is not.
+
+### Large files: `remux` and `probe`
+
+`convert` takes the whole file into the module's memory and gives the
+whole result back, which a 1 GB video does not allow. `remux` does the
+same conversions on a file that stays where it is:
+
+```js
+const file = input.files[0];                       // a File: nothing is read yet
+const out = await sublime.remux(file, "mov", "mp4", { "strip-metadata": true });
+if (out.status.startsWith("converted")) {
+  download(out.blob, "clip.mp4");                  // a Blob of the new file
+}
+```
+
+The module reads only the file's index (some kilobytes to a few
+megabytes, wherever in the file it lies: `remux` asks for the ranges it
+needs with `file.slice`). The result is a plan: `out.pieces`, the new
+file in order, each piece either bytes written here (the new index) or
+`{ offset, length }`, a range of the source. `out.blob` is that plan as a
+`Blob` whose ranges are slices of the source file. Making it copies
+nothing; the browser reads the source only when the blob is downloaded,
+uploaded, or written, and then from disk to its destination. A gigabyte
+is "converted" in the time it takes to read its index, in a few megabytes
+of memory, on the page's main thread if you like.
+
+- `source`: a `Blob` (a `File`), or `{ size, read(offset, length) }`
+  whose `read` returns a `Uint8Array` or a promise of one (an OPFS
+  handle, a `fetch` with a `Range` header, a file in node).
+- `from`, `to`, `options`: as `convert`'s. `layout: "fragmented"` is not
+  planned (its pieces interleave and must be written): `failed`, with a
+  message; use `convert`, or the push muxer.
+- The result: `{ status, message, warnings, losses, crashed, pieces,
+  size, blob, writeTo }`. `blob` is null when the source was not a
+  `Blob`. `await out.writeTo((bytes, position) => ..., chunkBytes)` reads
+  the source a piece at a time (4 MiB by default) and hands each over
+  with where it belongs: for an OPFS `FileSystemSyncAccessHandle`
+  (`handle.write(bytes, { at: position })`), a `WritableStream`, or node.
+- The index is first by default, so the file plays while it downloads;
+  no second pass is needed for it, since the plan knows every size
+  before anything is written.
+
+`await sublime.probe(source)` reads the same index and says what the
+file holds, for a page to show before it offers anything:
+
+```js
+{ brand: "isom", fragmented: false, duration: 62.4,
+  tracks: [
+    { id: 1, kind: "video", codec: "h264", duration: 62.4, samples: 1872, keyframes: 32,
+      language: "und", enabled: true, width: 1920, height: 1080, rotation: 90 },
+    { id: 2, kind: "audio", codec: "aac", duration: 62.4, samples: 2926, keyframes: 2926,
+      language: "eng", enabled: true, sampleRate: 48000, channels: 2 } ],
+  tags: { TITLE: "...", LOCATION: "+48.8577+002.2950/", MAKE: "..." }, pictures: 0 }
+```
+
+`codec` is one of `h264`, `hevc`, `av1`, `vp9`, `vp8`, `aac`, `opus`,
+`mp3`, `flac`, `alac`, `ac3`, `eac3`, `pcm`, `text`, `webvtt`, or
+`mp4:<type>` for one the module has no name for. It rejects for a file
+that is not MP4, MOV, M4A or 3GP.
+
+Fragmented sources (a `MediaRecorder` file, a DASH download) are read
+too; each fragment's index is one more small read, so a long one takes a
+moment to plan.
+
+### A muxer for WebCodecs
+
+`createMuxer` writes a real file from encoded chunks as they are made.
+It takes what WebCodecs emits as it is: an encoder's output callback is
+called with `(chunk, metadata)`, and both pass straight through.
+
+```js
+const file = await (await navigator.storage.getDirectory()).getFileHandle("out.mp4", { create: true });
+const handle = await file.createSyncAccessHandle();      // in a worker
+
+const mux = sublime.createMuxer("mp4", {
+  video: true, audio: true,                               // the tracks that will come
+  onData: (bytes, position) => handle.write(bytes, { at: position }),
+});
+
+const video = new VideoEncoder({
+  output: (chunk, metadata) => mux.addVideoChunk(chunk, metadata),
+  error: (error) => console.error(error),
+});
+video.configure({ codec: "avc1.640028", width: 1920, height: 1080, bitrate: 6_000_000,
+                  avc: { format: "avc" } });               // not Annex B: see below
+
+const audio = new AudioEncoder({
+  output: (chunk, metadata) => mux.addAudioChunk(chunk, metadata),
+  error: (error) => console.error(error),
+});
+audio.configure({ codec: "mp4a.40.2", sampleRate: 48000, numberOfChannels: 2, bitrate: 128_000 });
+
+// ... video.encode(frame, { keyFrame }) and audio.encode(data) as the frames come ...
+
+await video.flush();
+await audio.flush();
+const { size, warnings } = mux.finish();
+handle.flush();
+handle.close();
+```
+
+The muxer holds only the file's index: four bytes a chunk, and twelve
+more wherever the track changes (with video and audio taking turns,
+nearly every chunk), so a few megabytes an hour whatever the bit rate
+(two hours of video at 30 frames a second with its audio, 553,504 chunks: 14 MB while muxing, and 34 MB for the moment at `finish` when the 10 MB index is written). Chunks are passed on as they arrive and
+never gathered, so memory does not grow with the media, and with the
+layouts that write chunks in arrival order (`end` and `faststart`) a
+chunk's bytes never enter the module at all: the module is told its size
+and times, and `onData` is called with the chunk itself.
+
+`sublime.createMuxer(format, options)`: `format` is `"mp4"`, `"mov"` or
+`"m4a"`.
+
+- `video`, `audio`: `true` for a track that will come, taken from the
+  `decoderConfig` of that encoder's first output; or a decoder config
+  object, to add the track at once. While a track said to come has not
+  shown itself, the other's chunks are held (a second or so of them), so
+  name only what will come; `finish` writes what did.
+- `tracks`: an array of decoder configs, for any number of tracks;
+  `addChunk(number, chunk)` then names the track by its place in it.
+- `layout`: `"end"` (default) writes the media as it comes and the index
+  after it: one pass, and the file is whole only at `finish`.
+  `"faststart"` leaves room for the index at the start and writes it
+  there at `finish`, so the file plays while it downloads. `"fragmented"`
+  writes a short index and then pieces, each with its own: nothing is
+  ever written back, a recording cut short plays to the cut, and it is
+  what Media Source Extensions take. (`faststart: true` and
+  `fragmented: true` are accepted for the same.)
+- `reserve` (bytes) or `expectedDuration` (seconds): the room `faststart`
+  leaves. 4 MiB when neither is given, about three quarters of an hour
+  of video at 30 frames a second with its audio; `expectedDuration`
+  reserves 64 KiB and 3 KiB a second, enough at 60 frames a second.
+  An index that outgrows the room is written at the end instead and
+  `finish` says so in `warnings`: the file is whole, but not fast-start.
+  To make any file fast-start afterwards, `remux` it into its own format.
+- `fragmentDuration` (seconds, default 2): the length of a fragmented
+  file's pieces; each starts at a video key frame, so encode one at least
+  that often.
+- `tags`: `{ title: "...", artist: "..." }`.
+- `onData(bytes, position)`: called with each piece of the file and the
+  position it belongs at. Positions only go up until `finish`, which
+  goes back over the start once or twice: to write the media's length
+  (`end`, `faststart`) and the index into its room (`faststart`). So the
+  sink must take a position: an OPFS sync access handle
+  (`write(bytes, { at })`), a `FileSystemWritableFileStream`
+  (`write({ type: "write", position, data })`), or a buffer.
+  `fragmented` never goes back, and suits an upload or a `SourceBuffer`.
+  The bytes are yours (a chunk's are a copy made for the call). Without
+  `onData` the file is gathered in memory and `finish()` returns it as
+  `bytes`.
+
+The muxer:
+
+- `addVideoChunk(chunk, metadata)`, `addAudioChunk(chunk, metadata)`: an
+  encoder's output callback, as it is.
+- `addTrack(config, { timescale, language, name, rotation })`: a track
+  from a decoder config; returns its number. Before the first chunk.
+- `addChunk(track, chunk, meta)`: `chunk` is an `EncodedVideoChunk` or
+  `EncodedAudioChunk`, or its bytes (a typed array or `ArrayBuffer`) with
+  `meta` `{ timestamp, duration, type }` in the chunk's own terms:
+  microseconds, and `"key"` or `"delta"` (`key: true` is taken too).
+  `meta.dts` is the decode time in microseconds, for reordered frames.
+- `finish()`: writes what is left and returns `{ size, warnings, bytes }`
+  (`bytes` null with `onData`). `close()` drops the muxer instead.
+- `size`: the bytes written so far.
+
+What each config becomes:
+
+| `codec` | Needs | Written as |
+|---|---|---|
+| `avc1.*`, `avc3.*` | `description` (the `avcC` record): configure the encoder with `avc: { format: "avc" }` | `avc1` with `avcC` |
+| `hvc1.*`, `hev1.*` | `description` (`hvcC`): `hevc: { format: "hevc" }` | `hvc1` with `hvcC` |
+| `av01.*` | nothing: the record is read from the first key chunk when there is no `description` | `av01` with `av1C` |
+| `vp09.*` | nothing: the record is made from the codec string | `vp09` with `vpcC` |
+| `vp8` | nothing | `vp08` with `vpcC` |
+| `mp4a.40.*` | `description` (the AudioSpecificConfig) when the encoder gives one; AAC-LC's is made from the rate and channels otherwise. Raw AAC, not ADTS: `aac: { format: "aac" }` | `mp4a` with `esds` |
+| `opus` | `description` (OpusHead) when given | `Opus` with `dOps` |
+| `flac` | `description` (`fLaC` and the stream info) | `fLaC` with `dfLa` |
+| `mp3`, `mp4a.6b` | nothing | `mp4a` with `esds` |
+
+Video also needs `codedWidth` and `codedHeight`, audio `sampleRate` and
+`numberOfChannels`; all are in the config an encoder emits. Anything
+else is refused with a message naming it, when the track is added.
+
+Things to know:
+
+- **Order.** Chunks are written in the order they are given. Two
+  encoders running side by side interleave well enough; a muxer fed all
+  of one track and then all of the other writes a file that plays but
+  seeks badly over a network.
+- **Timestamps** are the chunks' own (microseconds) and may start
+  anywhere: the earliest track starts at zero and a track that starts
+  later keeps its delay. Video is counted in 90,000 ticks a second and
+  audio in its sample rate (`timescale` on `addTrack` overrides). A
+  chunk's `duration` may be missing: the next chunk's timestamp gives it.
+- **B-frames.** A chunk carries when it is shown, not when it is
+  decoded. Without `meta.dts` each chunk is taken to be decoded when it
+  is shown, and chunks must come in that order; an encoder that reorders
+  frames needs `dts` given, or is refused ("time goes back"). Browsers'
+  encoders do not reorder unless asked to.
+- **Errors.** A chunk that is refused (an unknown track, time going
+  back) throws, and the muxer stays failed: every later call throws the
+  same. Nothing more is written.
+- **The threaded loader.** `SublimeThreads` has the same `createMuxer`,
+  `remux` and `probe`. `addChunk`, `addVideoChunk`, `addAudioChunk` and
+  `finish` return promises there (the module is in a worker); chunks are
+  taken in the order of the calls whether or not each is awaited, and a
+  failure rejects the call that met it, every later one, and `finish`.
+  `onData` is called on the page's thread. None of this uses threads:
+  the plain loader does it as fast.
+
+Both `sublime.js` and `sublime-threads.js` import `sublime-media.js`,
+which holds the muxer and the copy; ship it beside them.
+
 ## The fast module
 
 The zip holds two builds of the same converter. `sublime.wasm` is built
@@ -820,7 +1078,8 @@ node wasm/smoke.mjs
 The small module lands at
 `wasm/target/wasm32-unknown-unknown/release/sublime_wasm.wasm` and the
 fast one at `wasm/target/wasm32-unknown-unknown/fast/sublime_wasm.wasm`;
-`scripts/check-wasm.sh` builds both, runs the smoke and hostile tests on
+`scripts/check-wasm.sh` builds both, runs the smoke, hostile and media
+tests (`media.mjs`: the containers, `remux`, `probe` and the muxer) on
 each, checks that they write the same bytes, and holds each to its size
 budget. Every release publishes `sublime-<version>-wasm.zip` with both
 modules, the JavaScript, this page, and the licenses, built from the same
@@ -831,8 +1090,11 @@ commit as the binaries.
 The crate (`src/lib.rs`) exports a few C-ABI functions over the module's
 linear memory: `alloc`/`dealloc` for the host's buffers, `convert` and
 `convert_with` (the same with options as `key=value` lines),
-`encode_pixels` (pixels in, an image out), readers
-for the output, message, warning, and loss buffers, and `add_font`,
+`encode_pixels` (pixels in, an image out), the media calls (`file_begin`,
+`file_feed`, `file_plan`, `file_info` and `file_end` for a file that stays
+with the host; `mux_open`, `mux_track`, `mux_chunk`, `mux_finish` and
+`mux_close` for the push muxer; `src/media.rs` has how each works), readers
+for the output, message, warning, loss, and aux buffers, and `add_font`,
 `fonts`, `clear_fonts`, and `uncovered` for the fonts (`add_font` takes
 over the buffer it is given, which is how a font is held once). It calls the library's
 planner and converters directly; multi-step paths run one step at a time

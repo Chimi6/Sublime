@@ -94,14 +94,22 @@ pub enum Setting {
     Sizes,
     /// `--track`: the tracks of a media file that are kept.
     Track,
-    /// `--no-audio`: a media file's audio tracks are dropped.
+    /// `--no-audio`: leave the audio tracks out of a copied file.
     NoAudio,
-    /// `--strip-metadata`: a media file's tags are dropped.
+    /// `--no-video`: leave the video tracks out.
+    NoVideo,
+    /// `--audio-track`: the one audio track kept.
+    AudioTrack,
+    /// `--strip-metadata`: leave out tags, dates and timed metadata.
     StripMetadata,
-    /// `--start`: where the kept span of a media file begins.
+    /// `--rotate`: turn the picture by a quarter turn or two.
+    Rotate,
+    /// `--start`: where the stretch kept begins.
     Start,
-    /// `--end`: where the kept span of a media file ends.
+    /// `--end`: where the stretch kept ends.
     End,
+    /// `--layout`: where a written file's index goes.
+    Layout,
 }
 
 impl Setting {
@@ -120,9 +128,13 @@ impl Setting {
             Setting::Sizes => "--sizes",
             Setting::Track => "--track",
             Setting::NoAudio => "--no-audio",
+            Setting::NoVideo => "--no-video",
+            Setting::AudioTrack => "--audio-track",
             Setting::StripMetadata => "--strip-metadata",
+            Setting::Rotate => "--rotate",
             Setting::Start => "--start",
             Setting::End => "--end",
+            Setting::Layout => "--layout",
         }
     }
 
@@ -169,15 +181,29 @@ impl Setting {
             Setting::Track => {
                 "The tracks to keep: audio, video, or one track by its number from 1; every track the target holds when absent."
             }
-            Setting::NoAudio => "Drop the audio tracks.",
+            Setting::NoAudio => {
+                "Leave the audio out (mute): the other tracks are copied as they are."
+            }
+            Setting::NoVideo => {
+                "Leave the video out: the audio is copied as it is (what writing M4A does by itself)."
+            }
+            Setting::AudioTrack => {
+                "The one audio track to keep, from 1; every audio track is kept when absent."
+            }
             Setting::StripMetadata => {
-                "Drop tags, cover pictures, track names and chapter titles; the streams are untouched."
+                "Leave out tags, cover art, creation dates, track names and timed metadata tracks: where and on what a recording was made."
+            }
+            Setting::Rotate => {
+                "Turn the picture 90, 180 or 270 degrees clockwise, on top of any turn it has. The frames are not re-encoded: players turn them."
             }
             Setting::Start => {
-                "Where the output begins, in seconds or h:mm:ss.fff. Streams are copied, so video begins at the key frame at or before it."
+                "Where the stretch kept begins: seconds (12.5) or [hours:]minutes:seconds (1:30). Nothing is re-encoded, so the picture starts at the key frame before."
             }
             Setting::End => {
-                "Where the output ends, in seconds or h:mm:ss.fff from the start of the input."
+                "Where the stretch kept ends: seconds (90) or [hours:]minutes:seconds (1:30)."
+            }
+            Setting::Layout => {
+                "Where the index goes: faststart (before the media, so the file plays while it downloads), end (after it), or fragmented (in pieces through the file, as streaming wants)."
             }
         }
     }
@@ -188,6 +214,7 @@ impl Setting {
             Setting::Quality { default } => format!("--quality (default {default})"),
             Setting::Effort => "--effort (default balanced)".to_string(),
             Setting::Fit => "--fit (default contain)".to_string(),
+            Setting::Layout => "--layout (default faststart)".to_string(),
             other => other.flag().to_string(),
         }
     }

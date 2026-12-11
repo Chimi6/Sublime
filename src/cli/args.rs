@@ -10,6 +10,8 @@ USAGE
   sublime convert <input> [output] [--to <format>] [--from <format>] [--strict] [--via <format>] [--sheet <name|number>] [--page <n>] [--font <file.ttf>] [--quality <1-100>] [--effort <level>] [--delimiter <char>]
                   [--width <px>] [--height <px>] [--fit <mode>] [--scale <factor>] [--sizes <list>]
                   [--track <audio|video|n>] [--no-audio] [--strip-metadata] [--start <time>] [--end <time>]
+                  [--track <audio|video|n>] [--no-audio] [--no-video] [--audio-track <n>] [--strip-metadata] [--rotate <degrees>]
+                  [--start <time>] [--end <time>] [--layout <where>]
   sublime convert <inputs...> [out-dir/] --to <format> [--out-dir <dir>] [-r] [--jobs <n>] [--dry-run]
   sublime convert <images...> <output.pdf>
   sublime check <from> <to> [--strict]
@@ -47,15 +49,20 @@ FLAGS
   --sizes <list>      ICO: the icon sizes to write (16,32,48); the standard sizes that fit when absent.
                       A resized image is reported as a loss. With any of these an image converts
                       to its own format too (photo.jpg to thumb.jpg).
-  --track <which>     Media (MKV, WebM, Ogg, Opus, MPEG-TS): keep the audio tracks (audio), the video
-                      tracks (video), or one track by its number from 1. Streams are copied, never
-                      re-encoded; a track the target container cannot hold is dropped and reported.
-  --no-audio          Media: drop the audio tracks.
-  --strip-metadata    Media: drop tags, cover pictures, track names and chapter titles.
-  --start <time>      Media: where the output begins, in seconds (12.5) or h:mm:ss.fff. Video begins
-                      at the key frame at or before it; Opus is cut to the sample.
-  --end <time>        Media: where the output ends, from the start of the input. With any of these
-                      a media file converts to its own format too (talk.webm to clip.webm).
+  --track <which>     MKV, WebM, Ogg, Opus, MPEG-TS: keep the audio tracks (audio), the video tracks
+                      (video), or one track by its number from 1.
+  --no-audio          Video: leave the audio out (mute). Tracks are copied, never re-encoded.
+  --no-video          Video: leave the picture out and keep the audio (writing .m4a does this by itself).
+  --audio-track <n>   Video and audio: keep only the nth audio track (from 1).
+  --strip-metadata    Video and audio: leave out tags, cover art, dates, track names and timed metadata
+                      (where and on what it was recorded).
+  --rotate <degrees>  Video: turn the picture 90, 180 or 270 degrees clockwise; players turn it, nothing is re-encoded.
+  --start <time>      Video and audio: keep from here: seconds (12.5) or [h:]m:s (1:30). Nothing is
+                      re-encoded, so the picture starts at the key frame before.
+  --end <time>        Video and audio: keep up to here.
+  --layout <where>    MP4, MOV, M4A: faststart (the default: the index first, so the file plays as it
+                      downloads), end (the index last), or fragmented (in pieces, for streaming).
+                      With any of these a file converts to its own format too (clip.mp4 to cut.mp4).
   --delimiter <char>  CSV: the delimiter read and written (; | or tab). Read CSV finds its own (a semicolon export reads as one) when absent; written CSV uses commas.
   --out-dir <dir>     Batch: write outputs into this directory (created if needed), keeping each input's name with the new extension. A trailing positional ending in / does the same. Without it, outputs go beside their inputs.
   -r, --recursive     Batch: descend into directories given as inputs, mirroring their structure under --out-dir.
@@ -139,6 +146,8 @@ pub struct ConvertArgs {
     /// What a conversion between media containers keeps; boxed as
     /// `resize` is.
     pub media: Box<crate::media::stream::filter::MediaOptions>,
+    /// What a stream copy between media containers does on the way.
+    pub copy: Box<crate::media::options::CopyOptions>,
     pub via: Option<String>,
     /// The inputs are images merged into `output`, a page each (the last
     /// of three or more positionals names a PDF).
@@ -216,12 +225,15 @@ impl fmt::Display for ArgsError {
                     "--effort" => "fast, balanced, or max",
                     "--jobs" => "a number from 1",
                     "--delimiter" => "one character (such as ; or |) or tab",
+                    "--audio-track" => "a track number from 1",
+                    "--rotate" => "90, 180 or 270",
+                    "--start" | "--end" => "seconds (12.5) or [hours:]minutes:seconds (1:30)",
+                    "--layout" => "faststart, end, or fragmented",
                     "--width" | "--height" => "a whole number of pixels from 1 to 1048576",
                     "--fit" => "contain, cover, fill, or inside",
                     "--scale" => "a number above 0, such as 0.5",
                     "--sizes" => "sizes from 1 to 256 between commas, such as 16,32,48",
                     "--track" => "audio, video, or a track number from 1",
-                    "--start" | "--end" => "a time in seconds (12.5) or as h:mm:ss.fff",
                     _ => "another value",
                 };
                 write!(
@@ -350,6 +362,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
     let mut font: Option<String> = None;
     let mut resize = crate::image::size::ResizeOptions::default();
     let mut media = crate::media::stream::filter::MediaOptions::default();
+    let mut copy = crate::media::options::CopyOptions::default();
     let mut out_dir: Option<String> = None;
     let mut jobs: Option<usize> = None;
     let mut recursive = false;
@@ -433,18 +446,15 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
                 }
                 media.track = choice;
             }
-            "--no-audio" => media.no_audio = true,
-            "--strip-metadata" => media.strip_metadata = true,
-            "--start" | "--end" => {
+            "--no-audio" => copy.no_audio = true,
+            "--no-video" => copy.no_video = true,
+            "--strip-metadata" => copy.strip_metadata = true,
+            "--audio-track" | "--rotate" | "--start" | "--end" | "--layout" => {
                 let flag = arg;
                 let value = take_value(&mut iterator, &flag)?;
-                let Some(time) = crate::media::stream::filter::parse_time(&value) else {
+                let parsed = parse_copy(&flag, &value, &mut copy);
+                if parsed.is_none() {
                     return Err(ArgsError::InvalidValue { flag, value });
-                };
-                if flag == "--start" {
-                    media.start = Some(time);
-                } else {
-                    media.end = Some(time);
                 }
             }
             "--out-dir" => out_dir = Some(take_value(&mut iterator, "--out-dir")?),
@@ -471,6 +481,12 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
     if let Some(conflict) = resize.conflict() {
         return Err(ArgsError::Conflict(conflict));
     }
+    // The flags both families of container share fill both option
+    // sets until the two are one.
+    media.no_audio = copy.no_audio;
+    media.strip_metadata = copy.strip_metadata;
+    media.start = copy.start.map(|micros| micros.saturating_mul(1000));
+    media.end = copy.end.map(|micros| micros.saturating_mul(1000));
     if let Some(conflict) = media.conflict() {
         return Err(ArgsError::Conflict(conflict));
     }
@@ -523,7 +539,29 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
         font,
         resize: Box::new(resize),
         media: Box::new(media),
+        copy: Box::new(copy),
     })
+}
+
+/// Sets the stream-copy option `flag` from `value`; `None` when the
+/// value is not one the flag takes.
+#[inline(never)]
+fn parse_copy(
+    flag: &str,
+    value: &str,
+    copy: &mut crate::media::options::CopyOptions,
+) -> Option<()> {
+    use crate::media::options;
+    match flag {
+        "--audio-track" => {
+            copy.audio_track = Some(value.parse::<u32>().ok().filter(|track| *track > 0)?);
+        }
+        "--rotate" => copy.rotate = Some(options::parse_rotate(value)?),
+        "--start" => copy.start = Some(options::parse_time(value)?),
+        "--end" => copy.end = Some(options::parse_time(value)?),
+        _ => copy.layout = Some(options::Layout::parse(value)?),
+    }
+    Some(())
 }
 
 /// Sets the resize option `flag` from `value`; `None` when the value is

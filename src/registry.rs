@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 
 use crate::converter::Entry;
 use crate::converters::audio;
+use crate::converters::container;
 use crate::converters::csv_to_json;
 use crate::converters::csv_to_xlsx;
 use crate::converters::docx_to_html::DocxToHtml;
@@ -208,6 +209,9 @@ pub fn all_converters() -> &'static [Entry] {
         for pair in media::pairs() {
             all.push(pair.entry());
         }
+        for pair in container::pairs() {
+            all.push(pair.entry());
+        }
         all
     })
 }
@@ -232,7 +236,10 @@ pub fn converters_for(
         .any(|format| {
             let pictures =
                 format.id != crate::format::formats::PDF.id && image::is_image_format(format);
-            pictures || audio::is_audio_format(format) || media::is_media_format(format)
+            pictures
+                || audio::is_audio_format(format)
+                || media::is_media_format(format)
+                || container::is_container(format)
         });
     if touches_images {
         all_converters()
@@ -257,11 +264,13 @@ pub fn plan(
     {
         return Ok(crate::planner::Plan { hops: vec![entry] });
     }
-    // A container is rewritten into itself: with an option to cut, mute
-    // or strip it, and without one to give a recording its index and
-    // its length.
+    // A media file copies into its own container: nothing asked for
+    // still moves an MP4's index to the front and gives a recording its
+    // seek index and its length, and the stream-copy options (a cut, a
+    // turn, a track left out) need no second format.
     if from == to
-        && let Some(entry) = media::same_format(from, resizing)
+        && let Some(entry) =
+            container::same_format(from).or_else(|| media::same_format(from, resizing))
     {
         return Ok(crate::planner::Plan { hops: vec![entry] });
     }
@@ -284,6 +293,9 @@ pub fn all_formats() -> Vec<&'static Format> {
         push_unique(&mut formats, format);
     }
     for format in media::containers() {
+        push_unique(&mut formats, format);
+    }
+    for format in container::formats() {
         push_unique(&mut formats, format);
     }
     formats.sort_by(|left, right| left.id.cmp(right.id));
@@ -458,6 +470,7 @@ mod tests {
         assert_eq!(
             ids,
             vec![
+                "3gp",
                 "aiff",
                 "bmp",
                 "csv",
@@ -471,9 +484,12 @@ mod tests {
                 "jpeg",
                 "json",
                 "jsonl",
+                "m4a",
                 "markdown",
                 "markdown-json",
                 "mkv",
+                "mov",
+                "mp4",
                 "n64",
                 "numbers",
                 "ods",

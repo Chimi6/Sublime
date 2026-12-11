@@ -26,6 +26,7 @@ pub(crate) fn convert_options(
         fonts: Vec::new(),
         resize: (*args.resize).clone(),
         media: *args.media,
+        copy: (*args.copy).clone(),
     })
 }
 
@@ -64,20 +65,33 @@ fn given_settings(args: &crate::cli::args::ConvertArgs) -> Vec<crate::format::Se
             given.push(setting);
         }
     }
-    let media = &args.media;
-    let filtering = [
-        (media.track.is_some(), Setting::Track),
-        (media.no_audio, Setting::NoAudio),
-        (media.strip_metadata, Setting::StripMetadata),
-        (media.start.is_some(), Setting::Start),
-        (media.end.is_some(), Setting::End),
-    ];
-    for (is_given, setting) in filtering {
-        if is_given {
-            given.push(setting);
-        }
+    if args.media.track.is_some() {
+        given.push(Setting::Track);
     }
+    given.extend(copy_settings(&args.copy));
     given
+}
+
+/// The stream-copy options given, as settings.
+pub(crate) fn copy_settings(
+    copy: &crate::media::options::CopyOptions,
+) -> Vec<crate::format::Setting> {
+    use crate::format::Setting;
+    let given = [
+        (copy.no_audio, Setting::NoAudio),
+        (copy.no_video, Setting::NoVideo),
+        (copy.audio_track.is_some(), Setting::AudioTrack),
+        (copy.strip_metadata, Setting::StripMetadata),
+        (copy.rotate.is_some(), Setting::Rotate),
+        (copy.start.is_some(), Setting::Start),
+        (copy.end.is_some(), Setting::End),
+        (copy.layout.is_some(), Setting::Layout),
+    ];
+    given
+        .into_iter()
+        .filter(|(is_given, _)| *is_given)
+        .map(|(_, setting)| setting)
+        .collect()
 }
 
 /// Each option given that nothing being converted honours (`honoured`,

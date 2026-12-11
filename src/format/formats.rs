@@ -544,6 +544,71 @@ pub static AIFF: Format = Format {
     write_options: &[],
 };
 
+/// The options a stream copy between media containers honours when it
+/// reads: which tracks and which stretch.
+const COPY_READ: &[Setting] = &[
+    Setting::NoAudio,
+    Setting::NoVideo,
+    Setting::AudioTrack,
+    Setting::Start,
+    Setting::End,
+];
+
+/// And when it writes: what is carried beside the tracks, and how.
+const COPY_WRITE: &[Setting] = &[Setting::StripMetadata, Setting::Rotate, Setting::Layout];
+
+/// MP4 (ISO/IEC 14496-14). Files are branded many ways (`isom`, `mp42`,
+/// `avc1`, `dash`); the commonest is the magic and the rest go by
+/// their extension.
+pub static MP4: Format = Format {
+    id: "mp4",
+    display_name: "MP4 video",
+    extensions: &["mp4", "m4v"],
+    magic: Some(b"????ftypisom"),
+    category: Category::Video,
+    also_pictures: false,
+    read_options: COPY_READ,
+    write_options: COPY_WRITE,
+};
+
+/// QuickTime. A file with no `ftyp` box (it starts with its index or
+/// its media) goes by its extension.
+pub static MOV: Format = Format {
+    id: "mov",
+    display_name: "QuickTime movie",
+    extensions: &["mov", "qt"],
+    magic: Some(b"????ftypqt  "),
+    category: Category::Video,
+    also_pictures: false,
+    read_options: COPY_READ,
+    write_options: COPY_WRITE,
+};
+
+/// MPEG-4 audio: an MP4 file that holds only audio. Known by its
+/// extension: many are branded as plain MP4.
+pub static M4A: Format = Format {
+    id: "m4a",
+    display_name: "M4A audio",
+    extensions: &["m4a", "m4b"],
+    magic: None,
+    category: Category::Audio,
+    also_pictures: false,
+    read_options: &[Setting::AudioTrack, Setting::Start, Setting::End],
+    write_options: &[Setting::StripMetadata, Setting::Layout],
+};
+
+/// 3GPP and 3GPP2: MP4 as phones wrote it. Read only.
+pub static THREE_GP: Format = Format {
+    id: "3gp",
+    display_name: "3GPP video",
+    extensions: &["3gp", "3g2"],
+    magic: Some(b"????ftyp3g"),
+    category: Category::Video,
+    also_pictures: false,
+    read_options: COPY_READ,
+    write_options: &[],
+};
+
 pub static FLAC: Format = Format {
     id: "flac",
     display_name: "FLAC audio",
