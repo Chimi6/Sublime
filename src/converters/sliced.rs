@@ -269,8 +269,8 @@ struct Crossing {
     /// itself stay behind.
     foreign: bool,
     pull: Pull<'static>,
-    /// What is said before anything is read.
-    first: Vec<String>,
+    /// What is said of the file once it is written, last.
+    last: Vec<String>,
     writing: Option<Writing>,
 }
 
@@ -397,18 +397,18 @@ impl Sliced {
                         (None, true) => {}
                     }
                 }
-                let mut first = Vec::new();
+                // Said of the file once it is written (`cross`), never
+                // of a copy refused or failed.
+                let mut last = Vec::new();
                 if copy.layout == Some(Layout::FastStart) {
-                    first.push(
-                        "the index is written after the media when the container changes; convert the result into its own format to move it to the front".to_string(),
-                    );
+                    last.push(pairs::LAYOUT_CROSSED.to_string());
                 }
                 let crossing = Crossing {
                     brand,
                     copy: copy.clone(),
                     foreign: pairs::leaves_matroska(read, None),
                     pull,
-                    first,
+                    last,
                     writing: None,
                 };
                 (name, Stage::Crossing(Box::new(crossing)))
@@ -550,10 +550,7 @@ impl Sliced {
     fn cross(&mut self, crossing: &mut Crossing) -> Result<Progress, Failed> {
         if crossing.writing.is_none() {
             if let Err(error) = crossing.pull.settle() {
-                let fail = |error: ConvertError| Failed {
-                    warnings: crossing.first.clone(),
-                    ..Failed::plain(error)
-                };
+                let fail = Failed::plain;
                 return match self.wanted(waits(&error)).map_err(fail)? {
                     Some(need) => Ok(need),
                     None => Err(fail(error.into())),
@@ -641,9 +638,9 @@ impl Sliced {
             }
         };
         let notes = crossing.pull.take_notes();
-        let mut warnings = std::mem::take(&mut crossing.first);
-        warnings.extend(finished.warnings);
+        let mut warnings = finished.warnings;
         warnings.extend(notes.warnings);
+        warnings.append(&mut crossing.last);
         let mut losses = writing.losses;
         losses.extend(notes.losses);
         self.outcome = Some(Outcome {
@@ -669,8 +666,7 @@ impl Sliced {
         error: ConvertError,
     ) -> Failed {
         let notes = crossing.pull.take_notes();
-        let mut warnings = std::mem::take(&mut crossing.first);
-        warnings.extend(notes.warnings);
+        let warnings = notes.warnings;
         losses.extend(notes.losses);
         Failed {
             error,

@@ -489,6 +489,11 @@ const FROM_ISO: Fidelity = Fidelity::Conditional(
     "streams are copied bit for bit, never re-encoded; a file with a video, audio or subtitle track the target container does not hold is refused unless the track is left out or --drop-unsupported drops it (a loss), and a target that is sound alone leaves pictures and subtitles out; timecode and timed-metadata tracks are dropped, as are the picture's rotation and what only the MP4 sample entry stated (colour, pixel aspect); an edit list becomes a start offset and a codec delay; times are kept to the target's precision (a millisecond in Matroska and WebM)",
 );
 
+/// The warning of a copy into MP4, MOV or M4A from another family
+/// asked for `--layout faststart`: the index goes last. Said once the
+/// file is written, after what the copy itself said.
+pub const LAYOUT_CROSSED: &str = "the index is written after the media when the container changes; convert the result into its own format to move it to the front";
+
 /// A pair from one of this module's containers into MP4, MOV or M4A.
 pub struct IntoIso {
     pub name: &'static str,
@@ -505,11 +510,6 @@ impl IntoIso {
         output: &mut dyn Write,
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
-        if context.options.copy.layout == Some(Layout::FastStart) {
-            context.warning(
-                "the index is written after the media when the container changes; convert the result into its own format to move it to the front",
-            );
-        }
         let mut pulled = pull(self.read, source)?;
         let foreign = matches!(self.read, Container::Matroska | Container::WebM);
         let mut held = Carried::new(&mut pulled, foreign);
@@ -530,6 +530,10 @@ impl IntoIso {
         }
         for loss in notes.losses {
             context.loss(self.name, Location::default(), loss);
+        }
+        // Said of a file written, not of a copy refused or failed.
+        if written.is_ok() && context.options.copy.layout == Some(Layout::FastStart) {
+            context.warning(LAYOUT_CROSSED);
         }
         written
     }

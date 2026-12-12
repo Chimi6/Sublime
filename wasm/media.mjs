@@ -539,6 +539,22 @@ check(await rejects(async () => {
     const copied = await sublime.remux(new Blob([bytes]), from, to, options);
     check(copied.status === "failed" && copied.message === empty.message && JSON.stringify(copied.error) === JSON.stringify(empty.error) && copied.blob === null, `remux ${what} leaves nothing as convert does: ${copied.status} ${JSON.stringify(copied.error)}`);
   }
+  // The index of a copy into MP4 from another family goes last, which
+  // `layout: "faststart"` hears as a warning: of a file written, never of
+  // a copy refused or failed.
+  const LAYOUT = "the index is written after the media when the container changes; convert the result into its own format to move it to the front";
+  for (const [options, wrote] of [
+    [{ layout: "faststart" }, false],
+    [{ layout: "faststart", start: 1 }, false],
+    [{ layout: "faststart", dropUnsupported: true }, true],
+  ]) {
+    const what = `mkv -> mp4 ${JSON.stringify(options)}`;
+    const made = await sublime.convert(matroska, "mkv", "mp4", options);
+    const copied = await sublime.remux(new Blob([matroska]), "mkv", "mp4", options);
+    for (const [how, result] of [["convert", made], ["remux", copied]]) {
+      check(result.status.startsWith("converted") === wrote && result.warnings.includes(LAYOUT) === wrote, `${how} ${what}: ${result.status}, warnings ${JSON.stringify(result.warnings)}`);
+    }
+  }
   // Any other failure has no such error, and a conversion that worked has none.
   check((await sublime.convert(matroska.slice(0, 40), "mkv", "mp4")).error === null, "a damaged file fails without a refusal");
   check((await sublime.convert(clip, "mp4", "mov")).error === null && (await sublime.convert(clip, "mp4", "mkv", { dropUnsupported: true })).status === "converted", "a file the target holds all of converts, asked to drop or not");
