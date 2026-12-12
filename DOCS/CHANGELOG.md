@@ -6,6 +6,8 @@ section under a version heading.
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-12
+
 ### Fixed
 
 - A copy into MP4, MOV or M4A from Matroska, WebM, Ogg or MPEG-TS asked for `layout: "faststart"` (`--layout faststart`) warns that the index is written last only when the file is written. In 1.4.0 a copy refused for a stream the target cannot hold, or failed for any reason, still carried that warning in `warnings` (and on the command line) beside its error. The warning now comes after what the copy itself said, in `convert`, `remux` read through and the command line alike (`converters::media::LAYOUT_CROSSED`). `wasm/media.mjs` checks a refused copy, a failed one (a cut) and one written.
