@@ -67,7 +67,9 @@ pub struct UnsupportedStream {
 }
 
 /// Why a stream copy was refused: the target container cannot hold
-/// these streams of the source, and dropping one was not asked for.
+/// these streams of the source, and dropping one was not asked for; or
+/// (`nothing_left`) it was asked for, these were dropped, and no stream
+/// was left to write.
 /// A copy never re-encodes, so the choices are another container,
 /// leaving the stream out (`--no-video`, `--no-audio`), or
 /// `--drop-unsupported`. The error a converter returns carries this as
@@ -78,14 +80,59 @@ pub struct UnsupportedStream {
 pub struct StreamsUnsupported {
     /// The id of the format that was to be written (`webm`).
     pub target: &'static str,
-    /// Every stream the target cannot hold, in the source's order.
+    /// Every stream the target cannot hold, in the source's order: the
+    /// streams the copy was refused for, or with `nothing_left` those it
+    /// dropped.
     pub streams: Vec<UnsupportedStream>,
+    /// The streams were dropped as asked (`--drop-unsupported`), and
+    /// that left nothing to write.
+    pub nothing_left: bool,
 }
 
 impl StreamsUnsupported {
     /// The code a caller matches on, in the module's result and the
-    /// command line's JSON log.
+    /// command line's JSON log, for a copy refused.
     pub const CODE: &'static str = "stream-unsupported";
+
+    /// The code for a copy that dropped what the target cannot hold and
+    /// had nothing left to write.
+    pub const NO_STREAMS: &'static str = "no-streams";
+
+    /// `CODE` or `NO_STREAMS`, as the case is.
+    pub fn code(&self) -> &'static str {
+        if self.nothing_left {
+            Self::NO_STREAMS
+        } else {
+            Self::CODE
+        }
+    }
+
+    /// The same streams, dropped as asked, with nothing else to write.
+    pub fn left_nothing(mut self) -> StreamsUnsupported {
+        self.nothing_left = true;
+        self
+    }
+}
+
+/// An option a refusal points to as a way out. Each front end names it
+/// in its own words: the command line by its flag (`Remedy::flag`), the
+/// browser module by the option a page passes (`noAudio`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remedy {
+    NoVideo,
+    NoAudio,
+    DropUnsupported,
+}
+
+impl Remedy {
+    /// The command line's flag.
+    pub fn flag(self) -> &'static str {
+        match self {
+            Remedy::NoVideo => "--no-video",
+            Remedy::NoAudio => "--no-audio",
+            Remedy::DropUnsupported => "--drop-unsupported",
+        }
+    }
 }
 
 /// `mkv, mp4 and mov`.
@@ -98,11 +145,46 @@ fn listed(ids: &[&'static str]) -> String {
 }
 
 impl std::fmt::Display for StreamsUnsupported {
+    /// The refusal in the command line's words: its flags.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{} cannot hold ", self.target)?;
+        formatter.write_str(&self.message(Remedy::flag))
+    }
+}
+
+impl StreamsUnsupported {
+    /// The refusal for a person, each option it points to named by
+    /// `name`: a front end's words for it.
+    pub fn message(&self, name: impl Fn(Remedy) -> &'static str) -> String {
+        let mut text = String::new();
+        // Writing to a String does not fail.
+        let _ = self.write_message(&mut text, &name);
+        text
+    }
+
+    fn write_message(
+        &self,
+        formatter: &mut dyn std::fmt::Write,
+        name: &dyn Fn(Remedy) -> &'static str,
+    ) -> std::fmt::Result {
+        if self.nothing_left {
+            write!(
+                formatter,
+                "nothing is left to write: {} cannot hold ",
+                self.target
+            )?;
+        } else {
+            write!(formatter, "{} cannot hold ", self.target)?;
+        }
+        let count = self.streams.len();
         for (place, stream) in self.streams.iter().enumerate() {
             if place > 0 {
-                formatter.write_str(" or ")?;
+                // Refused for any one of them; dropped, all of them.
+                let joining = match (self.nothing_left, place + 1 == count) {
+                    (false, _) => " or ",
+                    (true, true) => " and ",
+                    (true, false) => ", ",
+                };
+                formatter.write_str(joining)?;
             }
             let holders = if stream.holdable_in.is_empty() {
                 "no container written here can".to_string()
@@ -121,10 +203,17 @@ impl std::fmt::Display for StreamsUnsupported {
             1 => ("it", "the track"),
             _ => ("them", "the tracks"),
         };
+        if self.nothing_left {
+            return write!(
+                formatter,
+                ", dropped as {} asks, and no other track is kept. Streams are copied, never re-encoded: convert to a container that holds {it}",
+                name(Remedy::DropUnsupported)
+            );
+        }
         let mut flags: Vec<&str> = Vec::new();
-        for (kind, flag) in [("video", "--no-video"), ("audio", "--no-audio")] {
+        for (kind, remedy) in [("video", Remedy::NoVideo), ("audio", Remedy::NoAudio)] {
             if self.streams.iter().any(|stream| stream.kind == kind) {
-                flags.push(flag);
+                flags.push(name(remedy));
             }
         }
         write!(
@@ -136,7 +225,8 @@ impl std::fmt::Display for StreamsUnsupported {
         }
         write!(
             formatter,
-            "or pass --drop-unsupported to drop what {} cannot hold (each reported as a loss)",
+            "or pass {} to drop what {} cannot hold (each reported as a loss)",
+            name(Remedy::DropUnsupported),
             self.target
         )
     }
@@ -233,6 +323,7 @@ mod tests {
                 codec: "h264".to_string(),
                 holdable_in: vec!["mkv", "mp4", "mov"],
             }],
+            nothing_left: false,
         };
         assert_eq!(
             one.to_string(),
@@ -260,10 +351,27 @@ mod tests {
                     holdable_in: Vec::new(),
                 },
             ],
+            nothing_left: false,
         };
         assert_eq!(
             two.to_string(),
             "mp4 cannot hold track 2 (audio, vorbis; mkv, webm and ogg can) or track 3 (subtitle, text; mkv can) or track 4 (audio, mkv:A_MPEG/L2; no container written here can). Streams are copied, never re-encoded: convert to a container that holds them, leave the tracks out (--no-audio), or pass --drop-unsupported to drop what mp4 cannot hold (each reported as a loss)"
+        );
+        // Another front end's names for the options.
+        let named = two.message(|remedy| match remedy {
+            Remedy::NoVideo => "noVideo",
+            Remedy::NoAudio => "noAudio",
+            Remedy::DropUnsupported => "dropUnsupported",
+        });
+        assert!(named.ends_with(
+            "leave the tracks out (noAudio), or pass dropUnsupported to drop what mp4 cannot hold (each reported as a loss)"
+        ));
+        assert_eq!(two.code(), "stream-unsupported");
+        let empty = one.left_nothing();
+        assert_eq!(empty.code(), "no-streams");
+        assert_eq!(
+            empty.to_string(),
+            "nothing is left to write: webm cannot hold track 1 (video, h264; mkv, mp4 and mov can), dropped as --drop-unsupported asks, and no other track is kept. Streams are copied, never re-encoded: convert to a container that holds it"
         );
     }
 }

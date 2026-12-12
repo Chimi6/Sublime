@@ -112,6 +112,9 @@ pub struct Filter<'a> {
     /// The tracks asked for that the target cannot hold, by their place
     /// in the source: why `start` refused the copy.
     refused: Vec<(usize, Track)>,
+    /// `refused` holds the tracks dropped as asked
+    /// (`drop_unsupported`), which left nothing to write.
+    nothing_left: bool,
     /// Whether the source is a Matroska or MP4 file and the target of
     /// another family: tags that describe the source file stay behind
     /// (`media::carried`).
@@ -163,6 +166,7 @@ impl<'a> Filter<'a> {
             target_id: target,
             sound_only: false,
             refused: Vec::new(),
+            nothing_left: false,
             foreign: false,
             map: Vec::new(),
             header: Header::default(),
@@ -199,6 +203,13 @@ impl<'a> Filter<'a> {
     /// Empty when `start` did not refuse, or refused for another reason.
     pub fn take_refused(&mut self) -> Vec<(usize, Track)> {
         std::mem::take(&mut self.refused)
+    }
+
+    /// Whether the tracks `take_refused` gives were dropped as asked
+    /// (`drop_unsupported`) and nothing was left to write, rather than
+    /// refused.
+    pub fn left_nothing(&self) -> bool {
+        self.nothing_left
     }
 
     /// Whether the options keep `track`, the `audio_number`th audio
@@ -484,6 +495,7 @@ impl MediaSink for Filter<'_> {
             return Err(super::cannot_hold(conflict));
         }
         let mut audio_number = 0u32;
+        let mut dropped = Vec::new();
         for (place, track) in header.tracks.iter().enumerate() {
             if track.kind == Kind::Audio {
                 audio_number += 1;
@@ -518,6 +530,7 @@ impl MediaSink for Filter<'_> {
                         codec.name(),
                         self.target_id,
                     ));
+                    dropped.push((place, track.clone()));
                 } else {
                     self.refused.push((place, track.clone()));
                 }
@@ -551,6 +564,16 @@ impl MediaSink for Filter<'_> {
                 "{} cannot hold {} of the file's tracks",
                 self.target,
                 self.refused.len()
+            )));
+        }
+        if tracks.is_empty() && !dropped.is_empty() {
+            // What was dropped as asked is all there was to write: the
+            // caller says which (`take_refused`, `left_nothing`).
+            self.refused = dropped;
+            self.nothing_left = true;
+            return Err(super::cannot_hold(format!(
+                "nothing is left to write: {} holds none of the tracks asked for",
+                self.target
             )));
         }
         if tracks.is_empty() {

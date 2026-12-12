@@ -487,7 +487,10 @@ export class Muxer {
   }
 }
 
-/** A reader of `source`: a `Blob`, or `{ size, read(offset, length) }`. */
+/**
+ * A reader of `source`: a `Blob`, or `{ size, read(offset, length) }`.
+ * Each read of a `Blob` is a new buffer, for a caller that keeps it.
+ */
 function reader(source) {
   const isBlob = typeof Blob !== "undefined" && source instanceof Blob;
   return isBlob
@@ -495,9 +498,67 @@ function reader(source) {
     : async (offset, length) => view(await source.read(offset, length), "what read returns");
 }
 
+/**
+ * A reader of `source` whose reads of a `Blob` all go into one buffer:
+ * what it returns is good until the next read, for a caller that copies
+ * it at once (into the module). A copy read through reads a file four
+ * megabytes at a time, and a new buffer for each is a gigabyte of
+ * garbage for a gigabyte's file (Firefox let 450 MB of it build up). The
+ * bytes come through a reader that fills a buffer given it (BYOB), which
+ * hands the same memory back; where a `Blob`'s stream has none (an
+ * older engine), each read is a new buffer, as with `reader`.
+ */
+function reusingReader(source) {
+  const isBlob = typeof Blob !== "undefined" && source instanceof Blob;
+  if (!isBlob) {
+    return reader(source);
+  }
+  let buffer = null;
+  let byob = typeof source.stream === "function";
+  return async (offset, length) => {
+    const slice = source.slice(offset, offset + length);
+    let stream = null;
+    if (byob) {
+      try {
+        stream = slice.stream().getReader({ mode: "byob" });
+      } catch {
+        byob = false;
+      }
+    }
+    if (!stream) {
+      return new Uint8Array(await slice.arrayBuffer());
+    }
+    if (!buffer || buffer.byteLength < length) {
+      buffer = new ArrayBuffer(length);
+    }
+    let filled = 0;
+    try {
+      while (filled < length) {
+        // The buffer is handed to the stream and comes back in `value`:
+        // the same memory, a new `ArrayBuffer` object over it.
+        const { value, done } = await stream.read(new Uint8Array(buffer, filled, length - filled));
+        if (value) {
+          buffer = value.buffer;
+          filled += value.byteLength;
+        }
+        if (done) {
+          break;
+        }
+      }
+    } catch (error) {
+      // The buffer may be the stream's now: the next read makes another.
+      buffer = null;
+      throw error;
+    } finally {
+      stream.releaseLock();
+    }
+    return new Uint8Array(buffer, 0, filled);
+  };
+}
+
 /** Runs `ask` until it stops asking for ranges of the source, feeding each. */
 async function gather(backend, source, ask) {
-  const read = reader(source);
+  const read = reusingReader(source);
   await backend.planBegin(source.size);
   try {
     // The module asks for the file's index a range at a time; a file
@@ -599,6 +660,63 @@ async function through(backend, read, length, from, to, optionText, keep, least,
   }
 }
 
+/**
+ * The new file as `Blob` parts, put together a round of pieces at a
+ * time (each a Uint8Array or `{ offset, length }` of `source`). A range
+ * that goes on where the one before it ended, with nothing between, is
+ * joined to it, across rounds too, and the run becomes one slice of the
+ * source: every slice is a `Blob` of its own to the browser, and Firefox
+ * copies a `Blob` of thousands of a file's slices whole into its parent
+ * process when it is given a URL (`URL.createObjectURL`). The bytes made
+ * in a round go into one `Blob` at its end, and are let go.
+ */
+function assembler(source) {
+  const parts = [];
+  let run = null;
+  let made = [];
+  let slices = 0;
+  const endRun = () => {
+    if (run) {
+      parts.push(source.slice(run.offset, run.offset + run.length));
+      slices += 1;
+      run = null;
+    }
+  };
+  const endMade = () => {
+    if (made.length > 0) {
+      parts.push(new Blob(made));
+      made = [];
+    }
+  };
+  return {
+    add(pieces) {
+      for (const piece of pieces) {
+        if (piece instanceof Uint8Array) {
+          if (piece.length > 0) {
+            endRun();
+            made.push(piece);
+          }
+        } else if (piece.length > 0) {
+          endMade();
+          if (run && run.offset + run.length === piece.offset) {
+            run.length += piece.length;
+          } else {
+            endRun();
+            run = { offset: piece.offset, length: piece.length };
+          }
+        }
+      }
+      endMade();
+    },
+    /** The parts end to end, and how many are slices of the source. */
+    finish() {
+      endRun();
+      endMade();
+      return { parts, slices };
+    },
+  };
+}
+
 /** `patches` written over `parts`, an array of Blobs end to end, each patch where it lies. */
 function patched(parts, patches) {
   for (const patch of patches) {
@@ -634,17 +752,14 @@ function patched(parts, patches) {
  */
 async function remuxThrough(backend, source, from, to, optionText, least, wantsBlob, turn) {
   const isBlob = wantsBlob && typeof Blob !== "undefined" && source instanceof Blob;
-  const read = reader(source);
-  // With a `Blob` the new file is put together as it is made: each
-  // round's pieces become one `Blob` (the bytes made are copied into it
-  // and let go; a range is a slice of the source). Without one the first
-  // pass only measures, and `writeTo` makes the file.
-  const parts = [];
-  const take = (pieces) => {
-    parts.push(new Blob(pieces.map((piece) => (
-      piece instanceof Uint8Array ? piece : source.slice(piece.offset, piece.offset + piece.length)
-    ))));
-  };
+  // Every read is fed to the module, or copied, before the next.
+  const read = reusingReader(source);
+  // With a `Blob` the new file is put together as it is made: the bytes
+  // made in a round are copied into a `Blob` and let go, and runs of the
+  // source are slices of it (`assembler`). Without one the first pass
+  // only measures, and `writeTo` makes the file.
+  const assembly = assembler(source);
+  const take = (pieces) => assembly.add(pieces);
   const first = await through(
     backend, read, source.size, from, to, optionText, isBlob ? 1 : 0, isBlob ? least : 0, isBlob ? take : () => {},
   );
@@ -654,6 +769,7 @@ async function remuxThrough(backend, source, from, to, optionText, least, wantsB
   const { losses, error = null } = answer.report ? JSON.parse(answer.report) : { losses: [] };
   // The patches outlive the answer whose bytes they are views of.
   const kept = patches.map((patch) => ({ offset: patch.offset, bytes: patch.bytes.slice() }));
+  const { parts, slices } = assembly.finish();
   const blob = converted && isBlob ? new Blob(patched(parts, kept), { type: MIME[to] ?? "" }) : null;
   return {
     status,
@@ -669,7 +785,7 @@ async function remuxThrough(backend, source, from, to, optionText, least, wantsB
     read: first.read,
     held: first.held,
     /** How many pieces of `blob` are slices of the source, and the bytes they stand for. */
-    ranges: isBlob ? first.ranges : 0,
+    ranges: isBlob ? slices : 0,
     rangeBytes: isBlob ? first.rangeBytes : 0,
     /**
      * Writes the file through `write(bytes, position)`, which may return
@@ -818,10 +934,9 @@ export async function remux(backend, source, from, to, options = {}, turn = (wor
   if (converted && isBlob) {
     // Slices of the source are references: the browser copies nothing
     // until the blob is read, and then from disk to wherever it goes.
-    const parts = pieces.map((piece) => (
-      piece instanceof Uint8Array ? piece : source.slice(piece.offset, piece.offset + piece.length)
-    ));
-    result.blob = new Blob(parts, { type: MIME[to] ?? "" });
+    const assembly = assembler(source);
+    assembly.add(pieces);
+    result.blob = new Blob(assembly.finish().parts, { type: MIME[to] ?? "" });
   }
   return result;
 }

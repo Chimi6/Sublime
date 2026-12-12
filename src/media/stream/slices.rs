@@ -295,9 +295,15 @@ pub struct Recorder {
     bytes: Vec<u8>,
     pieces: Vec<Piece>,
     claim: Claim,
-    /// Ranges planned so far, and the bytes they stand for.
+    /// Ranges planned so far, and the bytes they stand for. A range
+    /// that goes on from the one before it, with nothing written
+    /// between, is the same range, even when the pieces were taken in
+    /// between: the host joins the two.
     copies: u64,
     copied: u64,
+    /// Where in the source the last range ended, when nothing was
+    /// written after it.
+    run_end: Option<u64>,
 }
 
 impl Recorder {
@@ -310,6 +316,7 @@ impl Recorder {
             claim: Claim::default(),
             copies: 0,
             copied: 0,
+            run_end: None,
         }
     }
 
@@ -337,6 +344,8 @@ impl Recorder {
         }
         self.position += length;
         self.copied += length;
+        let goes_on = self.run_end == Some(offset);
+        self.run_end = offset.checked_add(length);
         if let Some(Piece::Copy {
             offset: last,
             length: run,
@@ -346,7 +355,9 @@ impl Recorder {
             *run += length;
             return;
         }
-        self.copies += 1;
+        if !goes_on {
+            self.copies += 1;
+        }
         if self.keep {
             self.pieces.push(Piece::Copy { offset, length });
         }
@@ -354,6 +365,9 @@ impl Recorder {
 
     fn literal(&mut self, bytes: &[u8]) {
         self.position += bytes.len() as u64;
+        if !bytes.is_empty() {
+            self.run_end = None;
+        }
         if !self.keep || bytes.is_empty() {
             return;
         }
@@ -585,6 +599,35 @@ mod tests {
         assert_eq!(recorder.borrow().position(), 39);
         assert_eq!(recorder.borrow().copies(), (2, 18));
         assert_eq!(recorder.borrow().waiting(), (0, 0));
+    }
+
+    #[test]
+    fn a_range_that_goes_on_after_the_pieces_were_taken_is_counted_once() {
+        let recorder = Rc::new(RefCell::new(Recorder::new(true)));
+        let mut tape = Tape(recorder.clone());
+        recorder.borrow_mut().copy(100, 10);
+        assert_eq!(recorder.borrow_mut().take().0.len(), 1);
+        // Taken between: handed over as two pieces, counted as one.
+        recorder.borrow_mut().copy(110, 10);
+        assert_eq!(
+            recorder.borrow_mut().take().0,
+            [Piece::Copy {
+                offset: 110,
+                length: 10
+            }]
+        );
+        assert_eq!(recorder.borrow().copies(), (1, 20));
+        // Bytes written between end the run.
+        tape.write_all(b"x").unwrap();
+        recorder.borrow_mut().copy(120, 10);
+        assert_eq!(recorder.borrow().copies(), (2, 30));
+        // A pass that only measures counts the same.
+        let measuring = Rc::new(RefCell::new(Recorder::new(false)));
+        measuring.borrow_mut().copy(100, 10);
+        measuring.borrow_mut().copy(110, 10);
+        Tape(measuring.clone()).write_all(b"x").unwrap();
+        measuring.borrow_mut().copy(120, 10);
+        assert_eq!(measuring.borrow().copies(), (2, 30));
     }
 
     #[test]

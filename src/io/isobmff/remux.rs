@@ -177,6 +177,9 @@ pub fn prepare(mut movie: Movie, options: &Options) -> Result<Prepared, MediaErr
     // Tracks asked for that the target cannot describe: the copy is
     // refused for all of them at once, unless dropping was asked for.
     let mut unheld = Vec::new();
+    // Dropped as asked: when nothing else is kept, the copy fails
+    // naming them (`MediaError::NothingLeft`).
+    let mut dropped = Vec::new();
     for (index, table) in std::mem::take(&mut movie.tracks).into_iter().enumerate() {
         let id = table.track.id;
         let name = table.track.codec.name().to_string();
@@ -244,6 +247,7 @@ pub fn prepare(mut movie: Movie, options: &Options) -> Result<Prepared, MediaErr
                     &name,
                     options.brand.id(),
                 ));
+                dropped.push((index, table.track.clone()));
             } else {
                 unheld.push((index, table.track.clone()));
             }
@@ -265,6 +269,9 @@ pub fn prepare(mut movie: Movie, options: &Options) -> Result<Prepared, MediaErr
     let has_media = kept
         .iter()
         .any(|table| matches!(table.track.kind, TrackKind::Video | TrackKind::Audio));
+    if !has_media && !dropped.is_empty() {
+        return Err(MediaError::NothingLeft(dropped));
+    }
     if !has_media {
         let wanted = if options.brand == Brand::M4a || !options.keep_video {
             "the file has no audio track to keep"
