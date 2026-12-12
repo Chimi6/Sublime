@@ -9,6 +9,7 @@
 // what the module writes).
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { Sublime } from "./sublime.js";
+import { remux as remuxWith } from "./sublime-media.js";
 import { SublimeThreads } from "./sublime-threads.js";
 
 const [modulePath, mode] = process.argv.slice(2);
@@ -110,6 +111,60 @@ check(whole.status === "converted-with-loss" && new TextDecoder().decode(whole.b
 const through = await sublime.remux(new Blob([container("h264-aac-srt.mkv")]), "mkv", "mp4", { dropUnsupported: true });
 check(through.status === whole.status && through.message === whole.message && through.blob !== null && through.pieces.length === 0, `a Matroska file is copied by reading it through: ${through.status} ${through.message}`);
 check(through.blob && same(new Uint8Array(await through.blob.arrayBuffer()), whole.bytes), "mkv -> mp4 read through is convert's bytes");
+// A run of the source handed over in many rounds (a pass reads four
+// megabytes a round) is one slice of it in the blob: Firefox copies a
+// Blob of thousands of a file's slices whole when it is given a URL.
+// A module stand-in hands over the rounds a long laced source makes.
+{
+  const sourceBytes = Uint8Array.from({ length: 300_000 }, (_, index) => (index * 7) % 251);
+  const rounds = [];
+  // 200 rounds of 1000 bytes each, end to end; then 50 rounds with a
+  // header made here before each range, which no slice can stand for.
+  for (let index = 0; index < 200; index += 1) {
+    rounds.push({ rows: [`copy ${index * 1000} 1000`], bytes: [] });
+  }
+  for (let index = 0; index < 50; index += 1) {
+    rounds.push({ rows: ["bytes 2", `copy ${200_000 + index * 1000} 1000`], bytes: [0xa3, index] });
+  }
+  const expected = [];
+  for (const round of rounds) {
+    let at = 0;
+    for (const row of round.rows) {
+      const [kind, first, second] = row.split(" ");
+      if (kind === "bytes") {
+        expected.push(...round.bytes.slice(at, at + Number(first)));
+        at += Number(first);
+      } else {
+        expected.push(...sourceBytes.subarray(Number(first), Number(first) + Number(second)));
+      }
+    }
+  }
+  let round = 0;
+  const standIn = {
+    asynchronous: false,
+    planBegin: () => {},
+    planEnd: () => {},
+    planFeed: () => ({ code: 0, message: "" }),
+    planRun: () => ({ code: 3, message: "", aux: "", bytes: new Uint8Array(0), warnings: "", report: "" }),
+    planStream: () => {
+      if (round === rounds.length) {
+        return { code: 0, message: "", aux: `size ${expected.length}\nread ${sourceBytes.length} ${sourceBytes.length}\nranges 51 250000`, bytes: new Uint8Array(0), warnings: "", report: "" };
+      }
+      const { rows, bytes } = rounds[round];
+      round += 1;
+      return { code: 5, message: "", aux: [...rows, "need 0 0"].join("\n"), bytes: Uint8Array.from(bytes), warnings: "", report: "" };
+    },
+  };
+  const source = new Blob([sourceBytes]);
+  let slicesMade = 0;
+  source.slice = (...range) => {
+    slicesMade += 1;
+    return Blob.prototype.slice.apply(source, range);
+  };
+  const joined = await remuxWith(standIn, source, "mkv", "mp4", {});
+  check(joined.status === "converted" && same(new Uint8Array(await joined.blob.arrayBuffer()), Uint8Array.from(expected)), `a copy handed over in 250 rounds is its bytes: ${joined.status}`);
+  check(joined.ranges === 51 && slicesMade === 51, `250 ranges, 200 of them one run, are 51 slices of the source: ${joined.ranges} reported, ${slicesMade} made`);
+}
 // Out of MP4 there is an index, and the copy into Matroska is not one
 // planned from it: that one converts whole.
 const unplanned = await sublime.remux(new Blob([clip]), "mp4", "mkv");
@@ -449,7 +504,10 @@ check(await rejects(async () => {
       { index: 2, kind: "subtitle", codec: "text", holdableIn: ["mkv"] },
     ],
   }), `the refusal lists every stream: ${JSON.stringify(refused.error)}`);
-  check(refused.message === "webm cannot hold track 1 (video, h264; mkv, mp4 and mov can) or track 2 (audio, aac; mkv, mp4, mov and m4a can) or track 3 (subtitle, text; mkv can). Streams are copied, never re-encoded: convert to a container that holds them, leave the tracks out (no-video, no-audio), or pass drop-unsupported to drop what webm cannot hold (each reported as a loss)", `the message names the options: ${refused.message}`);
+  check(refused.message === "webm cannot hold track 1 (video, h264; mkv, mp4 and mov can) or track 2 (audio, aac; mkv, mp4, mov and m4a can) or track 3 (subtitle, text; mkv can). Streams are copied, never re-encoded: convert to a container that holds them, leave the tracks out (noVideo, noAudio), or pass dropUnsupported to drop what webm cannot hold (each reported as a loss)", `the message names the options as a page passes them: ${refused.message}`);
+  // A copy read through says the same, in the same words.
+  const refusedThrough = await sublime.remux(new Blob([matroska]), "mkv", "webm");
+  check(refusedThrough.status === "failed" && refusedThrough.message === refused.message && JSON.stringify(refusedThrough.error) === JSON.stringify(refused.error), `remux read through refuses in a page's words: ${refusedThrough.message}`);
   // The streams are the ones probe lists, by index.
   const probed = await sublime.probe(new Blob([matroska]));
   check(refused.error.streams.every((stream) => probed.tracks[stream.index].kind === stream.kind && probed.tracks[stream.index].codec === stream.codec), "a refused stream's index, kind and codec are probe's");
@@ -466,6 +524,36 @@ check(await rejects(async () => {
     check(made.status === "converted-with-loss" && made.error === null && made.losses.includes(loss), `webm -> mp4 ${JSON.stringify(options)}: ${made.status} ${JSON.stringify(made.losses)} ${made.message}`);
     const held = made.bytes.length ? await sublime.probe(new Blob([made.bytes])) : { tracks: [] };
     check(held.tracks.length === 1 && held.tracks[0].codec === "vp9", `webm -> mp4 ${JSON.stringify(options)} holds the video: ${JSON.stringify(held.tracks)}`);
+  }
+  // Dropping what the target cannot hold may leave nothing: a failure
+  // with its own code and the streams dropped, from convert and remux.
+  for (const [bytes, from, to, options, dropped] of [
+    [vorbis, "webm", "m4a", { dropUnsupported: true }, [1]],
+    [vorbis, "webm", "mp4", { dropUnsupported: true, noVideo: true }, [1]],
+    [matroska, "mkv", "webm", { dropUnsupported: true }, [0, 1, 2]],
+    [fixture("subtitle.mp4"), "mp4", "mov", { dropUnsupported: true, noVideo: true, noAudio: true }, [2]],
+  ]) {
+    const what = `${from} -> ${to} ${JSON.stringify(options)}`;
+    const empty = await sublime.convert(bytes, from, to, options);
+    check(empty.status === "failed" && empty.error?.code === "no-streams" && empty.error.target === to && JSON.stringify(empty.error.streams.map((stream) => stream.index)) === JSON.stringify(dropped) && empty.message.startsWith(`nothing is left to write: ${to} cannot hold`) && empty.message.includes("dropped as dropUnsupported asks"), `${what} leaves nothing: ${empty.status} ${JSON.stringify(empty.error)} ${empty.message}`);
+    const copied = await sublime.remux(new Blob([bytes]), from, to, options);
+    check(copied.status === "failed" && copied.message === empty.message && JSON.stringify(copied.error) === JSON.stringify(empty.error) && copied.blob === null, `remux ${what} leaves nothing as convert does: ${copied.status} ${JSON.stringify(copied.error)}`);
+  }
+  // The index of a copy into MP4 from another family goes last, which
+  // `layout: "faststart"` hears as a warning: of a file written, never of
+  // a copy refused or failed.
+  const LAYOUT = "the index is written after the media when the container changes; convert the result into its own format to move it to the front";
+  for (const [options, wrote] of [
+    [{ layout: "faststart" }, false],
+    [{ layout: "faststart", start: 1 }, false],
+    [{ layout: "faststart", dropUnsupported: true }, true],
+  ]) {
+    const what = `mkv -> mp4 ${JSON.stringify(options)}`;
+    const made = await sublime.convert(matroska, "mkv", "mp4", options);
+    const copied = await sublime.remux(new Blob([matroska]), "mkv", "mp4", options);
+    for (const [how, result] of [["convert", made], ["remux", copied]]) {
+      check(result.status.startsWith("converted") === wrote && result.warnings.includes(LAYOUT) === wrote, `${how} ${what}: ${result.status}, warnings ${JSON.stringify(result.warnings)}`);
+    }
   }
   // Any other failure has no such error, and a conversion that worked has none.
   check((await sublime.convert(matroska.slice(0, 40), "mkv", "mp4")).error === null, "a damaged file fails without a refusal");

@@ -512,8 +512,11 @@ if (out.error?.code === "stream-unsupported") {
 }
 ```
 
-- `code`: `"stream-unsupported"`, the one code there is. It is stable:
-  match on it, not on the message.
+- `code`: `"stream-unsupported"`, or `"no-streams"` when
+  `dropUnsupported` dropped what the target cannot hold and that left
+  nothing to write (`webm` with VP9 and Vorbis into `m4a`; `streams` are
+  then the streams dropped). Codes are stable: match on them, not on the
+  message.
 - `target`: the id of the format that was to be written.
 - `streams`: **every** stream the target cannot hold that the options
   had not left out, in the file's order. For each: `index`, its place
@@ -524,8 +527,10 @@ if (out.error?.code === "stream-unsupported") {
   `holdableIn`, the ids of the containers written here that hold the
   stream as it is, empty when none does.
 
-Nothing is written of a refused copy. On the command line the same
-refusal is exit code 1 with the message, and with `--log-format json` an
+Nothing is written of a refused copy. The message names the options
+as a page passes them (`noVideo`, `noAudio`, `dropUnsupported`). On the
+command line the same refusal, naming its flags (`--no-video`), is exit
+code 1 with the message, and with `--log-format json` an
 event beside the error: `{"event":"streams_unsupported","converter":
 "mkv-to-webm","code":"stream-unsupported","target":"webm","streams":
 [{"index":0,"kind":"video","codec":"h264","holdable_in":["mkv","mp4",
@@ -542,7 +547,7 @@ M4A, 3GP, Matroska, WebM, Ogg, Opus files and MPEG-TS:
 // Matroska to MP4: streams copied, the file never in the module's memory.
 const out = await sublime.remux(file, "mkv", "mp4", { dropUnsupported: true });
 if (out.status.startsWith("converted")) {
-  download(out.blob, "film.mp4");
+  download(out.blob, "film.mp4"); // in Firefox, a large file: blob: false and writeTo (below)
   // out.losses: the subtitle track, chapters and attachments, when it had any
   // (without dropUnsupported a file with subtitles is refused: see Errors)
 }
@@ -684,8 +689,21 @@ The result has the same fields, used a little differently:
   line: lower, and more of the file is slices of the source (every slice
   is a `Blob` to the browser: a two-hour film has 216,000 pictures);
   higher, and more of it is copied (`out.ranges` and `out.rangeBytes`
-  say how it fell). `out.pieces` is empty: the pieces went into the blob
-  as they were made.
+  say how it fell). Frames that lie end to end in the source and in the
+  new file (the frames of a laced block, a run that falls across two
+  reads) are one slice. `out.pieces` is empty: the pieces went into the
+  blob as they were made.
+
+  **In Firefox, write a large result with `blob: false` and `writeTo`,
+  not `download(out.blob)`.** A video's frames are separated by headers
+  in the source, so its blob is thousands of slices (a gigabyte of
+  Matroska into MP4: one a frame of 4 KB and more), and Firefox copies a
+  `Blob` of that many slices of a file whole into its parent process
+  when it is given a URL (`URL.createObjectURL`, which `download` and a
+  `<video>` use): a gigabyte more of memory for a gigabyte's file. A blob
+  of a few slices costs it nothing, and Chrome and Safari neither. Write
+  the file to the origin's storage as below and hand that `File` on, or
+  set `sliceBytes` higher to copy more of the file into the blob instead.
 - **`{ size, read }`, or `options.blob: false`: nothing is made yet.**
   The first pass only measures: `out.size`, `status`, `losses` and
   `warnings` are known, `out.blob` is null. `await out.writeTo(write,
@@ -710,8 +728,10 @@ The result has the same fields, used a little differently:
   of it the module held at once.
 
 Reading is the cost: the copy takes the time it takes the browser to
-read the file once (twice with `writeTo` and no `Blob`), and the module
-keeps up with any disk: under node, a 946 MB Matroska file is measured
+read the file once (twice with `writeTo` and no `Blob`), into one buffer
+used again for every read where the `Blob`'s stream has a reader that
+fills a buffer given it (BYOB; node's has, and an engine without one
+makes a buffer a read), and the module keeps up with any disk: under node, a 946 MB Matroska file is measured
 in 0.36 s and written to MP4 in 0.7 to 0.9 s more, in 26 MB of the
 module's memory; `convert` cannot hold that file at all.
 

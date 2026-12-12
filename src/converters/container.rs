@@ -38,7 +38,9 @@ impl From<MediaError> for ConvertError {
                 message,
             },
             MediaError::Unsupported(message) => ConvertError::Unsupported(message),
-            unheld @ MediaError::Unheld(_) => ConvertError::Unsupported(unheld.to_string()),
+            unheld @ (MediaError::Unheld(_) | MediaError::NothingLeft(_)) => {
+                ConvertError::Unsupported(unheld.to_string())
+            }
             MediaError::Io(error) => ConvertError::Io(error),
         }
     }
@@ -105,6 +107,9 @@ fn prepared(
         Ok(prepared) => Ok(prepared),
         Err(MediaError::Unheld(tracks)) => Err(NotPlanned::Refused(
             crate::converters::media::refusal(brand.id(), &tracks, Some(flavor)),
+        )),
+        Err(MediaError::NothingLeft(tracks)) => Err(NotPlanned::Refused(
+            crate::converters::media::refusal(brand.id(), &tracks, Some(flavor)).left_nothing(),
         )),
         Err(error) => Err(NotPlanned::Error(error)),
     }
@@ -173,6 +178,7 @@ pub fn start_writer(
     let mut places: Vec<Option<usize>> = Vec::with_capacity(media.tracks.len());
     let mut kept = Vec::new();
     let mut unheld = Vec::new();
+    let mut dropped = Vec::new();
     let mut audio_number = 0u32;
     for (index, track) in media.tracks.iter().enumerate() {
         let asked = match track.kind {
@@ -207,6 +213,7 @@ pub fn start_writer(
             if copy.drop_unsupported {
                 let said = said::dropped(index + 1, track.kind.name(), track.codec.name(), target);
                 lose(said);
+                dropped.push((index, track.clone()));
             } else {
                 unheld.push((index, track.clone()));
             }
@@ -224,6 +231,10 @@ pub fn start_writer(
     if !unheld.is_empty() {
         let refusal = crate::converters::media::refusal(target, &unheld, None);
         return Err(NotStarted::Refused(refusal));
+    }
+    if kept.is_empty() && !dropped.is_empty() {
+        let refusal = crate::converters::media::refusal(target, &dropped, None);
+        return Err(NotStarted::Refused(refusal.left_nothing()));
     }
     if kept.is_empty() {
         return Err(NotStarted::Error(ConvertError::Unsupported(

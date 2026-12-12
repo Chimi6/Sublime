@@ -140,7 +140,7 @@ fn write_event(writer: &mut JsonWriter<&mut Vec<u8>>, event: &Event) -> std::io:
             writer.key("converter")?;
             writer.string(converter)?;
             writer.key("code")?;
-            writer.string(crate::media::options::StreamsUnsupported::CODE)?;
+            writer.string(refusal.code())?;
             writer.key("target")?;
             writer.string(refusal.target)?;
             writer.key("streams")?;

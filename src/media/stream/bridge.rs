@@ -66,7 +66,9 @@ pub fn stream_error(error: media::MediaError) -> MediaError {
     match error {
         media::MediaError::Malformed(message) => MediaError::Malformed(message),
         media::MediaError::Unsupported(message) => MediaError::Unsupported(message),
-        unheld @ media::MediaError::Unheld(_) => MediaError::Unsupported(unheld.to_string()),
+        unheld @ (media::MediaError::Unheld(_) | media::MediaError::NothingLeft(_)) => {
+            MediaError::Unsupported(unheld.to_string())
+        }
         media::MediaError::Io(error) => MediaError::Io(error),
     }
 }

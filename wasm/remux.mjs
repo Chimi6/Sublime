@@ -261,8 +261,30 @@ for (const [name, to, options] of [
   // The module's memory grew by the slices in hand and what a round
   // makes, not by the file (convert, before, held it twice over).
   check(memory() <= before + (1 << 20), `${what}: the module's memory grew from ${before} to ${memory()}`);
-  const blobbed = await sublime.remux(new Blob([long]), from, to, options);
-  check(blobbed.blob && same(new Uint8Array(await blobbed.blob.arrayBuffer()), expected.bytes), `${what}: the blob's bytes`);
+  // From a Blob every read goes into one buffer, through a reader that
+  // fills the buffer it is given (BYOB): no read is a new buffer
+  // (`arrayBuffer`). Where a Blob's stream has no such reader, each read
+  // is a buffer of its own, and the bytes are the same.
+  for (const byob of [true, false]) {
+    const blob = new Blob([long]);
+    let buffers = 0;
+    let streams = 0;
+    blob.slice = (...range) => {
+      const slice = Blob.prototype.slice.apply(blob, range);
+      slice.arrayBuffer = () => {
+        buffers += 1;
+        return Blob.prototype.arrayBuffer.call(slice);
+      };
+      slice.stream = () => {
+        streams += 1;
+        return byob ? Blob.prototype.stream.call(slice) : new ReadableStream({ start: (controller) => controller.close() });
+      };
+      return slice;
+    };
+    const blobbed = await sublime.remux(blob, from, to, options);
+    check(blobbed.blob && same(new Uint8Array(await blobbed.blob.arrayBuffer()), expected.bytes), `${what}: the blob's bytes (${byob ? "BYOB" : "no BYOB"})`);
+    check(byob ? buffers === 0 && streams >= 3 : buffers >= 3, `${what}: ${byob ? "BYOB" : "no BYOB"}: ${buffers} reads were buffers of their own, ${streams} streams`);
+  }
   // What the file holds is told from its start.
   const probed = counting(long);
   const described = await sublime.probe(probed);
