@@ -115,7 +115,7 @@ switch the code reads.
 | `iwork` | Pages, pages-json, Numbers |
 | `images` | PNG, JPEG, WebP, BMP, TGA, QOI, PBM, PGM, PPM, PAM, ICO, CUR, TIFF |
 | `heic` | HEIC (turns `images` on) |
-| `audio` | WAV, AIFF, FLAC, MP3 |
+| `audio` | WAV, AIFF, FLAC, MP3, AAC (ADTS) |
 | `media` | The video and audio containers, copied stream for stream and never decoded: MP4, MOV, M4A, 3GP, Matroska (mkv), WebM, Ogg, Opus, MPEG-TS; and FLAC files as streams (carried: `audio`'s format, no codec) |
 | `game` | z64, v64, n64 |
 
@@ -171,7 +171,7 @@ Audio only (`any(feature = "audio", not(feature = "trimmed"))`), and so
 not in a media-only build: `audio::{samples, checked, fit, pcm}` (`Spec`,
 `Block`, `AudioSink`, `Collect`, the adapters, PCM packing),
 `io::flac::{bits, decode, encode, lpc, rice, sign, reader, writer}`
-(`read_flac`, `FlacWriter`), `io::{wav, aiff, id3, mp3}` (MP3 reads and
+(`read_flac`, `FlacWriter`), `io::{wav, aiff, id3, mp3, aac, alac}` (MP3 reads and
 writes ID3, which no container does here), `converters::audio`; without
 it `converters/absent/audio.rs` stands in for the last, with what the
 WebAssembly module asks before it encodes samples.
@@ -191,9 +191,15 @@ since `io::flac::stream` needs a frame's header and no decoder. So a
 media-only build takes the FLAC out of an Ogg or Matroska file and puts
 one in, and says of `wav`, `aiff` and `mp3` that they are not in this build
 (`wav -> flac`, `flac -> wav` and `wav -> ogg` are refused there).
-Nothing in the library is gated on both families at once: with both,
-the planner joins the two sets of pairs by itself (`wav -> ogg` goes
-through `flac`). Tests are: a test of the container suites that decodes
+One thing in the library is gated on both families at once
+(`any(all(feature = "audio", feature = "media"), not(feature =
+"trimmed"))`): decoding an M4A file's sound, the pairs from `m4a` to
+`wav`, `aiff`, `flac` and `mp3` (`converters::m4a`, the `M4a` arm of
+`converters::audio`), which need the ISO BMFF demuxer and the AAC and
+ALAC decoders (`io::{aac, alac}`, audio's). With both, the pair into
+FLAC stands in for the stream copy of the same name and copies a FLAC
+track itself. Otherwise the planner joins the two sets of pairs by
+itself (`wav -> ogg` goes through `flac`). Tests are: a test of the container suites that decodes
 (`tests/container_suite.rs`, the FLAC read back as samples) has that part
 under the audio gate inside a file under the media gate, so it runs in
 the full and the `audio,media` builds.

@@ -10,6 +10,7 @@ section under a version heading.
 
 - AAC decoding, our own (`src/io/aac`): AAC-LC with every tool of the profile (block switching, both window shapes, temporal noise shaping, mid/side and intensity stereo, perceptual noise substitution, pulse data), one to eight channels, every sampling rate, from an MP4 track's setup and its packets or from ADTS frames. Against ffmpeg's decoder on files from ffmpeg's encoder and libfdk_aac: 135 to 138 dB signal to difference, no sample more than one 16-bit step apart (`DOCS/formats/aac.md`). HE-AAC (band replication, parametric stereo) is not decoded: its AAC-LC core is, at half the rate, with a note the converters report as a loss.
 - ALAC decoding, our own (`src/io/alac`): 16, 20, 24 and 32 bits, one to eight channels, bit for bit against ffmpeg's decoder (`DOCS/formats/alac.md`).
+- `.aac` files (ADTS, a new format in the audio family) and M4A files convert to WAV, AIFF, FLAC and MP3. M4A's sound is decoded (`src/converters/m4a.rs`, in builds with both the audio and media families): AAC and ALAC by the new decoders, FLAC and MP3 by their readers, the edit list cutting the encoder's priming and padding, tags and cover art kept; a FLAC track into FLAC is still copied as it is, by the same pair, and `--audio-track` picks the track. Before, only an M4A holding FLAC converted to these formats. Opus in M4A is refused by name.
 
 ## [1.4.1] - 2026-12-12
 

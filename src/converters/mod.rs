@@ -69,6 +69,8 @@ pub mod image;
 pub mod json_to_csv;
 #[cfg(any(feature = "iwork", not(feature = "trimmed")))]
 pub mod json_to_pages;
+#[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+pub mod m4a;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub mod markdown_json_to_markdown;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]

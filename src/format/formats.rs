@@ -619,6 +619,20 @@ pub static THREE_GP: Format = Format {
     write_options: &[],
 };
 
+/// AAC in ADTS frames: the raw `.aac` stream radio and some recorders
+/// write. Like an MP3 it starts with a frame or an ID3 tag, so its
+/// extension says what it is. Read only.
+pub static AAC: Format = Format {
+    id: "aac",
+    display_name: "AAC audio (ADTS)",
+    extensions: &["aac", "adts"],
+    magic: None,
+    category: Category::Audio,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[],
+};
+
 /// MPEG audio Layer III. A file starts with a frame or with an ID3 tag,
 /// neither a signature to tell it by: its extension says what it is.
 pub static MP3: Format = Format {

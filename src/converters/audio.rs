@@ -18,7 +18,9 @@ use crate::converter::{
 use crate::converters::source::File;
 use crate::event::Context;
 use crate::format::Format;
+use crate::format::Setting;
 use crate::format::formats;
+use crate::io::aac::read_aac;
 use crate::io::aiff::{AiffWriter, read_aiff};
 use crate::io::flac::{FlacWriter, read_flac};
 use crate::io::mp3::{Mp3Writer, Options as Mp3Options, Rate, read_mp3};
@@ -30,6 +32,12 @@ pub enum AudioFormat {
     Aiff,
     Flac,
     Mp3,
+    /// AAC in ADTS frames: read only.
+    Aac,
+    /// The sound of an M4A file: read only, through its demuxer
+    /// (`converters::m4a`), so with the media family too.
+    #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+    M4a,
 }
 
 pub struct AudioPair {
@@ -48,6 +56,10 @@ impl Converter for AudioPair {
         output: &mut dyn Write,
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        if self.read == AudioFormat::M4a {
+            return crate::converters::m4a::convert(self.name, self.write, input, output, context);
+        }
         // Every pair streams: the reader hands blocks of frames to the
         // writer and no more than a block is held, whatever the length.
         let read = self.read;
@@ -66,11 +78,38 @@ impl Converter for AudioPair {
         };
         write_audio(self.write, self.name, output, context, &mut fill)
     }
+
+    /// The pairs out of M4A read the codec an earlier stream copy may
+    /// have carried in, which they may not decode (Opus out of an Opus
+    /// file): the planner takes them as it takes a copy, and puts none
+    /// after another.
+    fn copies_streams(&self) -> bool {
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        let reads_m4a = self.read == AudioFormat::M4a;
+        #[cfg(not(any(all(feature = "audio", feature = "media"), not(feature = "trimmed"))))]
+        let reads_m4a = false;
+        reads_m4a
+    }
+
+    /// An M4A file's track is chosen with `--audio-track`; a cut or
+    /// leaving the tags out is a stream copy's, and so only a FLAC
+    /// track's into FLAC.
+    fn options(&self, from: &'static Format, to: &'static Format) -> Vec<Setting> {
+        let mut options = from.read_options.to_vec();
+        if from.id == formats::M4A.id {
+            options = vec![Setting::AudioTrack];
+            if to.id == formats::FLAC.id {
+                options.extend([Setting::Start, Setting::End, Setting::StripMetadata]);
+            }
+        }
+        options.extend_from_slice(to.write_options);
+        options
+    }
 }
 
 /// Makes `format`'s writer over `output`, lets `fill` give it a stream,
 /// and reports what was said along the way.
-fn write_audio(
+pub(crate) fn write_audio(
     format: AudioFormat,
     name: &'static str,
     output: &mut dyn Write,
@@ -124,6 +163,17 @@ fn write_audio(
                 );
             }
             notes
+        }
+        AudioFormat::Aac => {
+            return Err(ConvertError::Unsupported(
+                "AAC is read, not written".to_string(),
+            ));
+        }
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        AudioFormat::M4a => {
+            return Err(ConvertError::Unsupported(
+                "M4A is written by a stream copy, not through the audio hub".to_string(),
+            ));
         }
     };
     for warning in notes.warnings {
@@ -279,6 +329,11 @@ pub fn read_audio(
         AudioFormat::Aiff => read_aiff(source, &mut checked),
         AudioFormat::Flac => read_flac(source, &mut checked),
         AudioFormat::Mp3 => read_mp3(source, &mut checked),
+        AudioFormat::Aac => read_aac(source, &mut checked),
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        AudioFormat::M4a => Err(AudioError::unsupported(
+            "an M4A file is read through its demuxer, not as a stream",
+        )),
     };
     let refused = match (checked.failure(), &read) {
         (Some(message), _) => Some(message),
@@ -306,7 +361,7 @@ struct Codec {
     write: Option<Fidelity>,
 }
 
-static CODECS: [Codec; 4] = [
+static CODECS: &[Codec] = &[
     Codec {
         format: &formats::WAV,
         kind: AudioFormat::Wav,
@@ -345,6 +400,23 @@ static CODECS: [Codec; 4] = [
             "the audio is encoded with loss: what the ear would not hear is left out, more of it the lower the quality or bitrate, and nothing above a cutoff (18.5 kHz at the default quality); tags and pictures are kept; one or two channels at 8 to 48 kHz only",
         )),
     },
+    Codec {
+        format: &formats::AAC,
+        kind: AudioFormat::Aac,
+        read: Some(Fidelity::Conditional(
+            "AAC-LC is decoded to 16-bit samples, the encoder's priming at the start kept (an ADTS stream does not say how long it is); HE-AAC is decoded as its AAC-LC core alone, at half the rate, without band replication or parametric stereo (a loss); an ID3 tag is kept; damaged frames become silence",
+        )),
+        write: None,
+    },
+    #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+    Codec {
+        format: &formats::M4A,
+        kind: AudioFormat::M4a,
+        read: Some(Fidelity::Conditional(
+            "one audio track is decoded (the first, or --audio-track's) and other tracks are left out; AAC-LC is decoded to 16-bit samples with the encoder's priming cut as the edit list says, and HE-AAC as its AAC-LC core alone, at half the rate (a loss); ALAC and FLAC are decoded bit for bit and MP3 as an MP3 file is, and a FLAC track into FLAC is copied as it is; tags and cover art are kept; Opus and other codecs are refused",
+        )),
+        write: None,
+    },
 ];
 
 /// The worse of two fidelities, carrying both texts when both lose.
@@ -373,11 +445,11 @@ pub fn pairs() -> &'static [AudioPair] {
     static PAIRS: OnceLock<Vec<AudioPair>> = OnceLock::new();
     PAIRS.get_or_init(|| {
         let mut pairs = Vec::new();
-        for from in &CODECS {
+        for from in CODECS {
             let Some(read) = &from.read else {
                 continue;
             };
-            for to in &CODECS {
+            for to in CODECS {
                 let Some(write) = &to.write else {
                     continue;
                 };
