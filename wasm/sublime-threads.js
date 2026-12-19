@@ -64,6 +64,7 @@
 // memory: add them again.
 
 const NO_MEDIA = "video and audio containers are not in this build: remux, probe and createMuxer come with the media family";
+const NO_DECODE = "audio is not decoded in this build: decodeAudio and probeAudio come with the audio family";
 
 const MODULE_NAMES = ["sublime-threads.wasm", "sublime-fast.wasm", "sublime.wasm"];
 
@@ -144,6 +145,7 @@ export class SublimeThreads {
 
   #compiled = null;
   #mediaCode = null;
+  #decodeCode = null;
   #remuxing = Promise.resolve();
   #limits = null;
   #maximumMemory = 0;
@@ -184,6 +186,10 @@ export class SublimeThreads {
     // containers: a bundle without the media family never asks for it.
     if (WebAssembly.Module.exports(this.#compiled).some((entry) => entry.name === "mux_open")) {
       this.#mediaCode = await import("./sublime-media.js");
+    }
+    // `sublime-decode.js`, only for a module with the audio family.
+    if (WebAssembly.Module.exports(this.#compiled).some((entry) => entry.name === "decode_open")) {
+      this.#decodeCode = await import("./sublime-decode.js");
     }
     this.#starting = this.#start();
     await this.#starting;
@@ -604,6 +610,63 @@ export class SublimeThreads {
   createMuxer(format, options = {}) {
     const { Muxer } = this.#code();
     return new Muxer(this.#media(), format, options);
+  }
+
+  /**
+   * Decodes an audio file to samples a chunk at a time without holding
+   * it, on the conversion worker; `Sublime.decodeAudio`. Each chunk's
+   * channels come from the worker in one transferred buffer, a
+   * `Float32Array` view of it a channel.
+   */
+  decodeAudio(source, options = {}) {
+    return this.#decoding().decodeAudio(this.#decodeBackend(), source, options);
+  }
+
+  /** What an audio file is, without decoding it; `Sublime.probeAudio`. */
+  async probeAudio(source) {
+    return this.#decoding().probeAudio(this.#decodeBackend(), source);
+  }
+
+  /** `sublime-decode.js`, or that the module has no audio family. */
+  #decoding() {
+    if (!this.#decodeCode) {
+      throw new Error(NO_DECODE);
+    }
+    return this.#decodeCode;
+  }
+
+  /** The module's decode calls, each a message to the conversion worker. */
+  #decodeBackend() {
+    const code = this.#decoding();
+    const counts = new Map();
+    const call = async (kind, fields) => {
+      try {
+        return await this.#call(kind, fields);
+      } catch (error) {
+        if (error instanceof Crash) {
+          throw new code.AudioDecodeError({ code: "failed", message: `the decoding crashed (${error.message}); Sublime was reloaded` });
+        }
+        throw error;
+      }
+    };
+    return {
+      decodeOpen: (length, start, end, chunkFrames, probe) => call("decodeOpen", { length, start, end, chunkFrames, probe }),
+      decodeFeed: (handle, offset, bytes) => call("decodeFeed", { handle, offset, bytes }),
+      decodeStep: async (handle) => {
+        const answer = await call("decodeStep", { handle, count: counts.get(handle) ?? 0 });
+        if (answer.code === code.INFO) {
+          counts.set(handle, JSON.parse(answer.message).channels);
+        } else if (answer.code === code.CHUNK) {
+          const count = counts.get(handle) ?? 0;
+          answer.channels = code.channelsOf(answer.bytes.buffer, count, answer.frames);
+        }
+        return answer;
+      },
+      decodeClose: async (handle) => {
+        counts.delete(handle);
+        await call("decodeClose", { handle }).catch(() => {});
+      },
+    };
   }
 
   /** `sublime-media.js`, or that the module has no containers. */

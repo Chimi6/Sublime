@@ -302,6 +302,86 @@ new Blob([out.bytes], { type: "audio/mpeg" });
   analyses frames on every worker and writes the same bytes. Decoding it
   back takes 0.5 s (1.3 s in the small module). `DOCS/benchmarks/wav-mp3.md`.
 
+## Decoding audio without holding it: `decodeAudio` and `probeAudio`
+
+`decodeAudioData` takes a whole file and hands back all of it as floats
+at the context's rate: 1.4 GB for an hour of stereo, resampled, and
+neither AIFF nor, in some browsers, FLAC. `decodeAudio` reads the file a
+megabyte or so at a time and hands the samples over a chunk at a time,
+at the file's own rate:
+
+```js
+// `file` is a File from an input or a drop (any Blob), or { size, read(offset, length) }.
+const info = await sublime.probeAudio(file);
+// { container: "flac", codec: "flac", sampleRate: 96000, channels: 2, bitDepth: 24,
+//   frames: 345600000, duration: 3600, estimated: false, decodable: true }
+
+for await (const { channels, sampleRate, frameOffset } of sublime.decodeAudio(file, { start: 30, end: 90 })) {
+  // channels: a Float32Array a channel, full scale at 1.0; frameOffset: the
+  // frame of the audio its first sample is (here from 30 * sampleRate on).
+}
+
+// Or with a callback; resolves to the description, `read` and `held`.
+const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (chunk) => draw(chunk) });
+```
+
+- **What is decoded.** WAV (RIFF, RF64, the extensible format) and AIFF
+  and AIFF-C with 8, 16, 24 and 32-bit integers and 32 and 64-bit
+  floats; FLAC; MP3 (MPEG-1, 2 and 2.5 Layer III); and the first audio
+  track of an MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg or MPEG-TS file
+  when it is FLAC, MP3 or uncompressed. Anything else is described
+  (`probeAudio`, `decodable: false`) and refused by name:
+  `AudioDecodeError` with `code: "codec-unsupported"` and `codec` (`aac`,
+  `alac`, `opus`, `vorbis`, `ac3`, ...). Decoders for those are being
+  written; they plug in without a change here.
+- **The samples.** Planar `Float32Array`s at the file's own rate,
+  never resampled, mixed or clipped: an integer sample over its full
+  scale (a 16-bit sample divided by 32768), a float as stored. The
+  samples of a WAV, AIFF or FLAC are bit for bit what `convert` writes
+  as a WAV, at that scale; an MP3's are the decoder's own before the
+  rounding to 16 bits `convert` does (rounded, they are its WAV).
+- **A span.** `start` and `end` are seconds of the audio; the first
+  chunk starts at frame `Math.round(start * sampleRate)` and the last
+  ends before `Math.round(end * sampleRate)`, exactly: the frames are
+  those of decoding the whole file. An MP3's encoder delay and padding
+  (LAME's and Xing's description frame) are cut as `convert` cuts them,
+  so frame 0 is the first sample that went into the encoder. How the
+  start is reached: arithmetic for WAV and AIFF; FLAC's seek table and
+  then a bisection on frame headers, each checked against its CRC;
+  MP3 frame headers counted from the start (no decoding; the Xing table
+  of contents is not exact enough), with sixteen frames decoded before
+  the start so the bit reservoir and the filters are full; an MP4's
+  sample tables. Matroska, WebM, Ogg and MPEG-TS are read from their
+  start, packets before the span passed over without decoding.
+- **Chunks.** `chunkFrames` frames each (65,536 when not given), the
+  last shorter. The chunk's buffer is the caller's: keep it, transfer it,
+  or let it go.
+- **Memory.** The module holds a slice of the file (1 MiB, two at most
+  across a step) and a chunk, whatever the file's length; an MP4's
+  sample tables beside them. `summary.read` and `summary.held` are the
+  bytes of the file read and the most held at once. A `Blob` is read
+  into one buffer, used again for every read.
+- **`probeAudio`.** Reads the file's start (and an Ogg file's last page)
+  only. `frames` is exact where the file says (WAV, AIFF, FLAC with a
+  length, MP3 with a frame count, MP4, Ogg); `duration` is seconds,
+  from `frames`, from the container (Matroska), or with `estimated:
+  true` from the file's size (an MP3 without a frame count, a FLAC
+  without a length, at its first frame's bit rate or uncompressed);
+  null when nothing says (MPEG-TS).
+- **Errors.** `decodeAudio` and `probeAudio` reject (or the iterator
+  throws) with an `AudioDecodeError`: `code` is `codec-unsupported`
+  (with `codec`), `damaged`, `not-audio`, `range-invalid` (a start or
+  end that is not a time of the file) or `failed`, and `message` says
+  more.
+- **Where.** In every build with the audio family: the full modules,
+  their fast and threaded builds, and the `sublime-audio` bundles. The
+  loaders import `sublime-decode.js` for such a module: ship it beside
+  them. The threaded loader decodes on its conversion worker; a chunk's
+  channels come back in one transferred buffer. A build without audio
+  throws "audio is not decoded in this build".
+- **Several at once.** Each `decodeAudio` is a reading of its own (64
+  at most at once); leaving a `for await` loop early ends it.
+
 ## Fonts
 
 A written PDF is set in the standard Helvetica and Courier, which every
@@ -1098,7 +1178,8 @@ for a page that picks the smallest module covering a conversion:
       "loader": "sublime-threads.js",
       "formats": ["bmp", "cur", "heic", "ico", "jpeg", "pam", "pbm", "pgm", "png", "ppm", "qoi", "tga", "tiff", "webp"],
       "bytes": 1399345,
-      "brotli": 424781
+      "brotli": 424781,
+      "decodeAudio": false
     }
   ]
 }
@@ -1117,6 +1198,9 @@ for a page that picks the smallest module covering a conversion:
   the full module.
 - `bytes`: its size; `brotli`: compressed at quality 11, what a server
   sending brotli sends.
+- `decodeAudio`: whether the module decodes audio (`decodeAudio`,
+  `probeAudio`: the audio family; its loaders then import
+  `sublime-decode.js`).
 
 To pick: keep the entries of the variant the page can run whose
 `formats` hold both ends of the conversion, and take the smallest
