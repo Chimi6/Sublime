@@ -15,6 +15,8 @@ use crate::converters::csv_to_json;
     not(feature = "trimmed")
 ))]
 use crate::converters::csv_to_xlsx;
+#[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+use crate::converters::decode;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::docx_to_html::DocxToHtml;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
@@ -579,6 +581,10 @@ pub fn all_converters() -> &'static [Entry] {
         all.extend(crossings);
         #[cfg(any(feature = "media", not(feature = "trimmed")))]
         for pair in container::pairs() {
+            all.push(pair.entry());
+        }
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        for pair in decode::pairs() {
             all.push(pair.entry());
         }
         all

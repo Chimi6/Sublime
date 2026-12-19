@@ -31,3 +31,16 @@ match from a few bytes back. They are written anew here, not copied.
 src/io/zip/crc32.rs joins two checksums as zlib's crc32_combine does since
 1.2.12 (Copyright 1995-2022 Jean-loup Gailly and Mark Adler; zlib License),
 by multiplying polynomials. It is written anew here, not copied.
+
+src/io/opus follows the reference decoder that RFC 6716 prints (Copyright
+2011 IETF Trust and the persons identified as the document authors, among
+them Xiph.Org Foundation, Skype Limited, Octasic, Jean-Marc Valin,
+Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding and Erik de
+Castro Lopo), with the corrections of RFC 8251, under the BSD 3-Clause
+License: redistribution in source and binary forms is permitted provided
+the copyright notice, the conditions and the disclaimer are retained, and
+the names of Internet Society, IETF, IETF Trust and the contributors may
+not be used to endorse products derived from it without permission. Its
+arithmetic is written anew in Rust; src/io/opus/tables.rs holds the
+reference's constant tables, read out of the RFC's own text by
+scripts/gen-opus-tables.py.
