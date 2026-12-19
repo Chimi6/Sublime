@@ -1,6 +1,8 @@
 //! Our own format readers and writers. Zero dependencies.
 
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub mod aac;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod aiff;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod alac;

@@ -8,6 +8,7 @@ section under a version heading.
 
 ### Added
 
+- AAC decoding, our own (`src/io/aac`): AAC-LC with every tool of the profile (block switching, both window shapes, temporal noise shaping, mid/side and intensity stereo, perceptual noise substitution, pulse data), one to eight channels, every sampling rate, from an MP4 track's setup and its packets or from ADTS frames. Against ffmpeg's decoder on files from ffmpeg's encoder and libfdk_aac: 135 to 138 dB signal to difference, no sample more than one 16-bit step apart (`DOCS/formats/aac.md`). HE-AAC (band replication, parametric stereo) is not decoded: its AAC-LC core is, at half the rate, with a note the converters report as a loss.
 - ALAC decoding, our own (`src/io/alac`): 16, 20, 24 and 32 bits, one to eight channels, bit for bit against ffmpeg's decoder (`DOCS/formats/alac.md`).
 
 ## [1.4.1] - 2026-12-12
