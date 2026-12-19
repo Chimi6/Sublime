@@ -5,6 +5,7 @@
 //! text chunks and an `ID3 ` chunk. Knows nothing of conversion:
 //! `read_aiff` fills an `AudioSink`, `AiffWriter` is one.
 
+pub mod locate;
 mod reader;
 mod writer;
 

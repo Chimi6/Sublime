@@ -14,14 +14,14 @@ const READ_BYTES: usize = 1 << 16;
 
 /// What the common chunk settles.
 #[derive(Clone, Copy)]
-struct Shape {
-    channels: u16,
-    frames: u64,
-    sample_rate: u32,
-    format: SampleFormat,
-    endian: Endian,
+pub(super) struct Shape {
+    pub(super) channels: u16,
+    pub(super) frames: u64,
+    pub(super) sample_rate: u32,
+    pub(super) format: SampleFormat,
+    pub(super) endian: Endian,
     /// One-byte samples around 128 (`raw `) rather than signed.
-    offset_binary: bool,
+    pub(super) offset_binary: bool,
 }
 
 impl Shape {
@@ -38,7 +38,11 @@ fn be32(bytes: &[u8], at: usize) -> u32 {
     u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
-fn read_shape(body: &[u8], compressed: bool, notes: &mut Notes) -> Result<Shape, AudioError> {
+pub(super) fn read_shape(
+    body: &[u8],
+    compressed: bool,
+    notes: &mut Notes,
+) -> Result<Shape, AudioError> {
     let needed = if compressed { 22 } else { 18 };
     if body.len() < needed {
         return Err(AudioError::malformed("the AIFF common chunk is too short"));

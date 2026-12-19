@@ -15,15 +15,15 @@ const READ_BYTES: usize = 1 << 16;
 
 /// What the `fmt ` chunk settles.
 #[derive(Clone, Copy)]
-struct Shape {
-    float: bool,
-    channels: u16,
-    sample_rate: u32,
+pub(super) struct Shape {
+    pub(super) float: bool,
+    pub(super) channels: u16,
+    pub(super) sample_rate: u32,
     /// Bytes one sample takes in the file.
-    container: usize,
+    pub(super) container: usize,
     /// The bits of those bytes that are the sample.
-    bits: u8,
-    mask: u32,
+    pub(super) bits: u8,
+    pub(super) mask: u32,
 }
 
 fn le16(bytes: &[u8], at: usize) -> u16 {
@@ -38,7 +38,7 @@ fn le64(bytes: &[u8], at: usize) -> u64 {
     u64::from(le32(bytes, at)) | (u64::from(le32(bytes, at + 4)) << 32)
 }
 
-fn format_name(tag: u16) -> &'static str {
+pub(super) fn format_name(tag: u16) -> &'static str {
     match tag {
         0x0002 => "Microsoft ADPCM",
         0x0006 => "A-law",
@@ -50,7 +50,7 @@ fn format_name(tag: u16) -> &'static str {
     }
 }
 
-fn read_shape(body: &[u8]) -> Result<Shape, AudioError> {
+pub(super) fn read_shape(body: &[u8]) -> Result<Shape, AudioError> {
     if body.len() < 16 {
         return Err(AudioError::malformed("the WAV format chunk is too short"));
     }

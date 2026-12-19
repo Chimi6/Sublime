@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- `audio::decode` in the library: the streaming decoder the browser's `decodeAudio` runs (`Reading`, fed the file as it asks; `decode_slice` and `probe_slice` for a file in memory), and the `PacketDecoder` trait a codec's decoder implements to be decoded by it (`DOCS/STATE.md`).
+
 ## [1.4.1] - 2026-12-12
 
 ### Fixed

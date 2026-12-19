@@ -323,7 +323,7 @@ impl Sliced {
         }
         let window = Rc::new(RefCell::new(window));
         let recorder = Rc::new(RefCell::new(Recorder::new(settings.keep)));
-        let source = Source::owned(Box::new(Front(window.clone())));
+        let source = Source::owned(Box::new(Front::new(window.clone())));
         let tape = || Tape(recorder.clone());
         // A frame is planned as a range only when the plan is kept.
         let least = Some(settings.least).filter(|least| settings.keep && *least > 0);

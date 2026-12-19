@@ -26,19 +26,20 @@ const MAX_FRAME: usize = 1 << 13;
 /// The frames gathered before the sink is handed a block.
 const BLOCK_SAMPLES: usize = 1152 * 4;
 
-/// The file's bytes, a window at a time.
-struct Feed<'s, 'a> {
-    source: &'s mut Source<'a>,
+/// The file's bytes, a window at a time. The source is lent to each
+/// call, so a feed outlives a borrow of it (`packets`: a file read as
+/// its slices arrive). A read that has to wait (`audio::window`) leaves
+/// the feed as it was: the call is made again.
+pub(super) struct Feed {
     bytes: Vec<u8>,
     start: usize,
     end: usize,
     at_end: bool,
 }
 
-impl<'s, 'a> Feed<'s, 'a> {
-    fn new(source: &'s mut Source<'a>) -> Feed<'s, 'a> {
+impl Feed {
+    pub(super) fn new() -> Feed {
         Feed {
-            source,
             bytes: vec![0; WINDOW],
             start: 0,
             end: 0,
@@ -46,13 +47,20 @@ impl<'s, 'a> Feed<'s, 'a> {
         }
     }
 
-    fn held(&self) -> &[u8] {
+    pub(super) fn held(&self) -> &[u8] {
         &self.bytes[self.start..self.end]
+    }
+
+    /// Forgets what is held: the source was moved.
+    pub(super) fn restart(&mut self) {
+        self.start = 0;
+        self.end = 0;
+        self.at_end = false;
     }
 
     /// Reads until `count` bytes are held, or the file ends. Whether
     /// they are.
-    fn ensure(&mut self, count: usize) -> Result<bool, AudioError> {
+    fn ensure(&mut self, source: &mut Source<'_>, count: usize) -> Result<bool, AudioError> {
         if self.end - self.start >= count {
             return Ok(true);
         }
@@ -62,14 +70,14 @@ impl<'s, 'a> Feed<'s, 'a> {
         self.bytes.copy_within(self.start..self.end, 0);
         self.end -= self.start;
         self.start = 0;
-        let read = self.source.fill(&mut self.bytes[self.end..])?;
+        let read = source.fill(&mut self.bytes[self.end..])?;
         self.at_end = self.end + read < self.bytes.len();
         self.end += read;
         Ok(self.end >= count)
     }
 
     /// Passes over `count` bytes, held or not.
-    fn skip(&mut self, count: u64) -> Result<(), AudioError> {
+    pub(super) fn skip(&mut self, source: &mut Source<'_>, count: u64) -> Result<(), AudioError> {
         let held = (self.end - self.start) as u64;
         if count <= held {
             self.start += count as usize;
@@ -78,7 +86,7 @@ impl<'s, 'a> Feed<'s, 'a> {
         self.start = self.end;
         if !self.at_end {
             let wanted = count - held;
-            let passed = self.source.skip(wanted)?;
+            let passed = source.skip(wanted)?;
             self.at_end = passed < wanted;
         }
         Ok(())
@@ -86,10 +94,10 @@ impl<'s, 'a> Feed<'s, 'a> {
 }
 
 /// Finds the frames of one stream in a file.
-#[derive(Default)]
-struct Framer {
+#[derive(Default, Clone)]
+pub(super) struct Framer {
     /// The first frame's header: every later frame is of its stream.
-    first: Option<Header>,
+    pub(super) first: Option<Header>,
     /// Whether the bytes at hand follow a frame directly.
     adjacent: bool,
     /// A free-format stream's frame size, without padding.
@@ -102,7 +110,7 @@ struct Framer {
     cut_short: bool,
 }
 
-fn header_at(bytes: &[u8], at: usize) -> Option<Header> {
+pub(super) fn header_at(bytes: &[u8], at: usize) -> Option<Header> {
     let field = bytes.get(at..at + 4)?;
     Header::parse([field[0], field[1], field[2], field[3]])
 }
@@ -110,15 +118,19 @@ fn header_at(bytes: &[u8], at: usize) -> Option<Header> {
 impl Framer {
     /// The header of the next frame and its length; the frame's bytes
     /// are then the first held. None at the end of the file.
-    fn next(&mut self, feed: &mut Feed<'_, '_>) -> Result<Option<(Header, usize)>, AudioError> {
+    pub(super) fn next(
+        &mut self,
+        feed: &mut Feed,
+        source: &mut Source<'_>,
+    ) -> Result<Option<(Header, usize)>, AudioError> {
         loop {
-            if !feed.ensure(4)? {
+            if !feed.ensure(source, 4)? {
                 return Ok(None);
             }
-            if self.pass_tag(feed)? {
+            if self.pass_tag(feed, source)? {
                 continue;
             }
-            match self.frame_here(feed)? {
+            match self.frame_here(feed, source)? {
                 Some(found) => {
                     self.adjacent = true;
                     if self.first.is_none() {
@@ -134,33 +146,33 @@ impl Framer {
                     let step = onward.map_or(held.len(), |position| position + 1);
                     self.passed += step as u64;
                     self.adjacent = false;
-                    feed.skip(step as u64)?;
+                    feed.skip(source, step as u64)?;
                 }
             }
         }
     }
 
     /// Passes over a tag that lies between or after the frames.
-    fn pass_tag(&mut self, feed: &mut Feed<'_, '_>) -> Result<bool, AudioError> {
+    fn pass_tag(&mut self, feed: &mut Feed, source: &mut Source<'_>) -> Result<bool, AudioError> {
         let held = feed.held();
         let old_tag = held.starts_with(b"TAG") && self.adjacent;
         let new_tag = held.starts_with(b"ID3");
         let ape_tag = held.starts_with(b"APET");
         if old_tag {
-            feed.skip(ID3V1_BYTES as u64)?;
+            feed.skip(source, ID3V1_BYTES as u64)?;
             return Ok(true);
         }
         if new_tag {
-            feed.ensure(10)?;
+            feed.ensure(source, 10)?;
             if let Some(length) = id3::tag_length(feed.held()) {
-                feed.skip(length as u64)?;
+                feed.skip(source, length as u64)?;
                 return Ok(true);
             }
         }
         if ape_tag {
-            feed.ensure(APE_FOOTER_BYTES)?;
+            feed.ensure(source, APE_FOOTER_BYTES)?;
             if let Some(size) = ape_size(feed.held()) {
-                feed.skip((APE_FOOTER_BYTES + size) as u64)?;
+                feed.skip(source, (APE_FOOTER_BYTES + size) as u64)?;
                 return Ok(true);
             }
         }
@@ -170,7 +182,8 @@ impl Framer {
     /// The frame that starts at the first byte held, when one does.
     fn frame_here(
         &mut self,
-        feed: &mut Feed<'_, '_>,
+        feed: &mut Feed,
+        source: &mut Source<'_>,
     ) -> Result<Option<(Header, usize)>, AudioError> {
         let Some(header) = header_at(feed.held(), 0) else {
             return Ok(None);
@@ -182,7 +195,7 @@ impl Framer {
         if self.first.is_some_and(|first| !first.same_stream(&header)) {
             return Ok(None);
         }
-        feed.ensure(2 * MAX_FRAME)?;
+        feed.ensure(source, 2 * MAX_FRAME)?;
         let held = feed.held();
         let length = match header.frame_bytes() {
             Some(length) => length,
@@ -259,17 +272,18 @@ struct Census {
 
 /// Counts the stream's frames from the first byte held to the end of
 /// the file.
-fn count_frames(feed: &mut Feed<'_, '_>) -> Result<Census, AudioError> {
+fn count_frames(source: &mut Source<'_>) -> Result<Census, AudioError> {
+    let mut feed = Feed::new();
     let mut framer = Framer::default();
     let mut frames = 0u64;
     let mut first = true;
-    while let Some((header, length)) = framer.next(feed)? {
+    while let Some((header, length)) = framer.next(&mut feed, source)? {
         let describes = first && read_info(&header, &feed.held()[..length]).is_some();
         first = false;
         if !describes {
             frames += 1;
         }
-        feed.skip(length as u64)?;
+        feed.skip(source, length as u64)?;
     }
     Ok(Census {
         frames,
@@ -349,11 +363,10 @@ pub fn read_mp3_with(
         read_tail(source, &mut metadata)?;
         source.seek_to(audio_start)?;
         carried.clear();
-        let mut feed = Feed::new(source);
-        census = Some(count_frames(&mut feed)?);
+        census = Some(count_frames(source)?);
         source.seek_to(audio_start)?;
     }
-    let mut feed = Feed::new(source);
+    let mut feed = Feed::new();
     feed.bytes[..carried.len()].copy_from_slice(&carried);
     feed.end = carried.len();
     let mut framer = Framer::default();
@@ -362,13 +375,13 @@ pub fn read_mp3_with(
     let mut info: Option<Info> = None;
     let mut first = true;
     let mut floats: Vec<f32> = Vec::new();
-    while let Some((header, length)) = framer.next(&mut feed)? {
+    while let Some((header, length)) = framer.next(&mut feed, source)? {
         let frame = &feed.held()[..length];
         if first {
             first = false;
             info = read_info(&header, frame);
             if info.is_some() {
-                feed.skip(length as u64)?;
+                feed.skip(source, length as u64)?;
                 continue;
             }
         }
@@ -385,7 +398,7 @@ pub fn read_mp3_with(
         stream.undecoded += u64::from(!outcome.decoded);
         stream.unchecked += u64::from(outcome.check_failed);
         stream.take(&floats, header.channels(), sink)?;
-        feed.skip(length as u64)?;
+        feed.skip(source, length as u64)?;
     }
     let Some(mut stream) = stream else {
         if framer.other_layers > 1 {
