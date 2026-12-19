@@ -24,6 +24,8 @@ pub mod lpc;
 pub mod md5;
 pub mod meta;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub mod packets;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 mod reader;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod rice;

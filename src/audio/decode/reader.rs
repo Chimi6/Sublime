@@ -1,0 +1,566 @@
+//! The reading: a file told apart, described, sought in and decoded a
+//! chunk at a time, by whoever feeds it the file (`Reading`), and the
+//! same for a file already in memory (`decode_slice`, `probe_slice`).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use super::pcm::PcmFile;
+use super::{Bytes, DecodeError, Described, PacketDecoder, Packets, Planar, Setup, decoder_for};
+use crate::audio::window::Window;
+use crate::audio::{MAX_BLOCK_SAMPLES, MAX_CHANNELS};
+use crate::io::aiff::locate::AiffLocate;
+use crate::io::flac::packets::FlacPackets;
+use crate::io::id3;
+use crate::io::mp3::packets::{self as mp3, Mp3Packets};
+use crate::io::wav::locate::WavLocate;
+
+/// The frames of a chunk when none are asked for.
+pub const CHUNK_FRAMES: usize = 1 << 16;
+
+/// The bytes of the file asked for at a time when none are said: what
+/// its host reads and the window holds.
+pub const SOURCE_CHUNK: u64 = 1 << 20;
+
+/// The bytes of a file's start it is told apart by.
+const SNIFF_BYTES: usize = 1 << 12;
+
+/// How a file is read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Options {
+    /// Seconds into the audio the first frame wanted lies; none is the
+    /// start.
+    pub start: Option<f64>,
+    /// Seconds into the audio the frame after the last wanted lies;
+    /// none is the end.
+    pub end: Option<f64>,
+    /// The frames of every chunk but the last.
+    pub chunk_frames: usize,
+    /// Describe the file and decode nothing.
+    pub probe: bool,
+    /// The bytes of the file asked for at a time.
+    pub source_chunk: u64,
+    /// Makes every read of the file wait once (`Window::reluctant`):
+    /// for tests.
+    #[doc(hidden)]
+    pub reluctant: bool,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            start: None,
+            end: None,
+            chunk_frames: CHUNK_FRAMES,
+            probe: false,
+            source_chunk: SOURCE_CHUNK,
+            reluctant: false,
+        }
+    }
+}
+
+/// What a file's audio is: all a probe asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Info {
+    /// The file's format: `wav`, `aiff`, `flac`, `mp3`, `mp4`, `mov`,
+    /// `matroska`, `webm`, `ogg`, `mpegts`.
+    pub container: &'static str,
+    /// The codec's name: `pcm`, `flac`, `mp3`, `aac`, `opus`, ...
+    pub codec: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// Bits a sample, where the file states them.
+    pub bits: Option<u16>,
+    /// Frames of audio, when the file says exactly.
+    pub frames: Option<u64>,
+    /// Seconds of audio: `frames` at the rate, else what the container
+    /// states, else with `estimated` what the file's size suggests;
+    /// none when nothing says.
+    pub duration: Option<f64>,
+    pub estimated: bool,
+    /// Whether this build decodes the codec.
+    pub decodable: bool,
+}
+
+/// What `Reading::advance` came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Feed these bytes of the file (`Reading::feed`) and advance
+    /// again. A length of zero asks for nothing: advance again.
+    Need { offset: u64, length: u64 },
+    /// The file is described: `Reading::info`. Once, before any chunk.
+    Info,
+    /// A chunk is ready: `Reading::chunk`, good until the next advance.
+    Chunk,
+    /// The span asked for has been handed out whole.
+    Done,
+}
+
+/// What kind of file the first bytes show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Wav,
+    Aiff,
+    Flac,
+    Mp3,
+    Carried(&'static str),
+}
+
+enum Stage {
+    Sniff,
+    /// An ID3 tag starts the file and ends past what was read: the
+    /// bytes after it tell.
+    Tagged(u64),
+    Open,
+    Described,
+    Seek,
+    Decode,
+    Flush,
+    Done,
+}
+
+/// A file being decoded by a host that feeds it.
+pub struct Reading {
+    window: Rc<RefCell<Window>>,
+    options: Options,
+    stage: Stage,
+    source: Option<Box<dyn Packets>>,
+    decoder: Option<Result<Box<dyn PacketDecoder>, DecodeError>>,
+    described: Option<Described>,
+    info: Option<Info>,
+    /// The frames of the decode line wanted: from `first` to before
+    /// `last`, or to the last packet.
+    first: u64,
+    last: Option<u64>,
+    /// The decode-line frame the next decoded frame is.
+    position: u64,
+    /// One packet's frames, and the frames kept and not yet handed
+    /// out, the first of them frame `pending_at` of the audio.
+    scratch: Planar,
+    pending: Planar,
+    pending_at: u64,
+    /// The chunk handed out, and its first frame.
+    chunk: Planar,
+    chunk_at: u64,
+    /// Whether the packets are over: what is pending is all there is.
+    ended: bool,
+}
+
+fn kind_of(head: &[u8]) -> Option<Kind> {
+    let at = |offset: usize, magic: &[u8]| head.get(offset..offset + magic.len()) == Some(magic);
+    let riff = at(0, b"RIFF") || at(0, b"RF64") || at(0, b"BW64");
+    if riff && at(8, b"WAVE") {
+        return Some(Kind::Wav);
+    }
+    if at(0, b"FORM") && (at(8, b"AIFF") || at(8, b"AIFC")) {
+        return Some(Kind::Aiff);
+    }
+    if at(0, b"fLaC") {
+        return Some(Kind::Flac);
+    }
+    if at(0, b"OggS") {
+        return Some(Kind::Carried("ogg"));
+    }
+    if at(0, &[0x1A, 0x45, 0xDF, 0xA3]) {
+        return Some(Kind::Carried("matroska"));
+    }
+    let boxes: [&[u8]; 8] = [
+        b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot", b"styp",
+    ];
+    if boxes.iter().any(|kind| at(4, kind)) {
+        return Some(Kind::Carried("mp4"));
+    }
+    let synced = |first: usize, step: usize| {
+        (0..3).all(|packet| {
+            head.get(first + packet * step)
+                .is_none_or(|byte| *byte == 0x47)
+        }) && head.get(first) == Some(&0x47)
+    };
+    if synced(0, 188) || synced(4, 192) {
+        return Some(Kind::Carried("mpegts"));
+    }
+    None
+}
+
+impl Reading {
+    /// A reading of a file of `length` bytes, of which nothing is here
+    /// yet.
+    pub fn new(length: u64, options: Options) -> Reading {
+        let mut window = Window::new(length, options.source_chunk);
+        if options.reluctant {
+            window.reluctant();
+        }
+        Reading {
+            window: Rc::new(RefCell::new(window)),
+            options,
+            stage: Stage::Sniff,
+            source: None,
+            decoder: None,
+            described: None,
+            info: None,
+            first: 0,
+            last: None,
+            position: 0,
+            scratch: Planar::default(),
+            pending: Planar::default(),
+            pending_at: 0,
+            chunk: Planar::default(),
+            chunk_at: 0,
+            ended: false,
+        }
+    }
+
+    /// Takes the file's bytes at `offset`: what `Step::Need` asked for.
+    pub fn feed(&mut self, offset: u64, bytes: Vec<u8>) -> Result<(), &'static str> {
+        self.window.borrow_mut().feed(offset, bytes)
+    }
+
+    /// What the file's audio is, once `Step::Info` has said so.
+    pub fn info(&self) -> Option<&Info> {
+        self.info.as_ref()
+    }
+
+    /// The chunk `Step::Chunk` announced, and which frame of the audio
+    /// its first is.
+    pub fn chunk(&self) -> (&Planar, u64) {
+        (&self.chunk, self.chunk_at)
+    }
+
+    /// Bytes of the file fed so far, and the most held at once.
+    pub fn read(&self) -> (u64, u64) {
+        let window = self.window.borrow();
+        (window.fed(), window.peak())
+    }
+
+    /// Runs until the file has to be fed, the file is described, a
+    /// chunk is ready, or the span is done. After an error nothing
+    /// more comes.
+    pub fn advance(&mut self) -> Result<Step, DecodeError> {
+        loop {
+            match self.step() {
+                Ok(step) => {
+                    let mut window = self.window.borrow_mut();
+                    if window.waits() {
+                        return Err(DecodeError::Io(std::io::Error::other(
+                            "a read that waited for more of the file was passed over",
+                        )));
+                    }
+                    window.progress();
+                    if let Some(step) = step {
+                        return Ok(step);
+                    }
+                }
+                Err(error) if error.waits() => {
+                    let need = self.window.borrow_mut().need()?;
+                    let Some((offset, length)) = need else {
+                        return Err(DecodeError::Io(std::io::Error::other(
+                            "a read waited for nothing",
+                        )));
+                    };
+                    return Ok(Step::Need { offset, length });
+                }
+                Err(error) => {
+                    self.stage = Stage::Done;
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    fn bytes(&self) -> Bytes {
+        Bytes::new(self.window.clone(), self.options.source_chunk)
+    }
+
+    fn source_of(&self, kind: Kind) -> Result<Box<dyn Packets>, DecodeError> {
+        Ok(match kind {
+            Kind::Wav => Box::new(PcmFile::new(self.bytes(), WavLocate::new())),
+            Kind::Aiff => Box::new(PcmFile::new(self.bytes(), AiffLocate::new())),
+            Kind::Flac => Box::new(FlacPackets::new(self.bytes())),
+            Kind::Mp3 => Box::new(Mp3Packets::new(self.window.clone())),
+            #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+            Kind::Carried(container) => super::carried::open(container, self.bytes())?,
+            #[cfg(not(any(all(feature = "audio", feature = "media"), not(feature = "trimmed"))))]
+            Kind::Carried(container) => {
+                return Err(DecodeError::unsupported(
+                    container,
+                    format!(
+                        "{container} files are not read in this build: the containers come with the media family"
+                    ),
+                ));
+            }
+        })
+    }
+
+    /// One step of the reading. A step that waits for bytes has changed
+    /// nothing it will not find again.
+    fn step(&mut self) -> Result<Option<Step>, DecodeError> {
+        match self.stage {
+            Stage::Sniff => {
+                let length = self.window.borrow().length();
+                let mut head = vec![0u8; (length.min(SNIFF_BYTES as u64)) as usize];
+                self.bytes().read_at(0, &mut head)?;
+                let kind = match (kind_of(&head), id3::tag_length(&head)) {
+                    (Some(kind), _) => kind,
+                    (None, Some(tag)) => match head.get(tag..tag + 4) {
+                        Some(b"fLaC") => Kind::Flac,
+                        Some(_) => Kind::Mp3,
+                        None => {
+                            self.stage = Stage::Tagged(tag as u64);
+                            return Ok(None);
+                        }
+                    },
+                    (None, None) if mp3::sniff(&head) => Kind::Mp3,
+                    (None, None) => {
+                        return Err(DecodeError::NotAudio(
+                            "the file is not audio in a format read here".to_string(),
+                        ));
+                    }
+                };
+                self.source = Some(self.source_of(kind)?);
+                self.stage = Stage::Open;
+                Ok(None)
+            }
+            Stage::Tagged(tag) => {
+                let mut marker = [0u8; 4];
+                let got = self.bytes().read_at(tag, &mut marker)?;
+                let flac = got == 4 && &marker == b"fLaC";
+                let kind = if flac { Kind::Flac } else { Kind::Mp3 };
+                self.source = Some(self.source_of(kind)?);
+                self.stage = Stage::Open;
+                Ok(None)
+            }
+            Stage::Open => {
+                let Some(source) = self.source.as_mut() else {
+                    return Err(DecodeError::damaged("no file was opened"));
+                };
+                let described = source.open()?;
+                if described.sample_rate == 0
+                    || described.channels == 0
+                    || described.channels > MAX_CHANNELS
+                {
+                    return Err(DecodeError::damaged(
+                        "the audio declares no sample rate, no channels, or more than 255",
+                    ));
+                }
+                let setup = Setup {
+                    coding: &described.coding,
+                    private: &described.private,
+                    sample_rate: described.sample_rate,
+                    channels: described.channels,
+                };
+                let decoder = decoder_for(&setup);
+                // A decoder knows its stream better than its container.
+                let (sample_rate, channels) = match &decoder {
+                    Ok(decoder) => (decoder.sample_rate(), decoder.channels()),
+                    Err(_) => (described.sample_rate, described.channels),
+                };
+                let rate = f64::from(sample_rate.max(1));
+                self.info = Some(Info {
+                    container: described.container,
+                    codec: described.coding.name().to_string(),
+                    sample_rate,
+                    channels,
+                    bits: described.bits,
+                    frames: described.frames,
+                    duration: match described.frames {
+                        Some(frames) => Some(frames as f64 / rate),
+                        None => described.duration,
+                    },
+                    estimated: described.frames.is_none() && described.estimated,
+                    decodable: decoder.is_ok(),
+                });
+                self.decoder = Some(decoder);
+                self.described = Some(described);
+                self.stage = Stage::Described;
+                Ok(Some(Step::Info))
+            }
+            Stage::Described => {
+                if self.options.probe {
+                    self.stage = Stage::Done;
+                    return Ok(Some(Step::Done));
+                }
+                if let Some(Err(_)) = &self.decoder
+                    && let Some(Err(error)) = self.decoder.take()
+                {
+                    return Err(error);
+                }
+                self.span()?;
+                self.stage = Stage::Seek;
+                Ok(None)
+            }
+            Stage::Seek => {
+                let (Some(source), Some(Ok(decoder))) =
+                    (self.source.as_mut(), self.decoder.as_mut())
+                else {
+                    return Err(DecodeError::damaged("no file was opened"));
+                };
+                if self.first > 0 {
+                    self.position = source.seek(self.first, decoder.as_ref())?;
+                    decoder.reset();
+                }
+                self.stage = Stage::Decode;
+                Ok(None)
+            }
+            Stage::Decode => self.decode(),
+            Stage::Flush => {
+                self.stage = Stage::Done;
+                if self.pending.frames() == 0 {
+                    return Ok(Some(Step::Done));
+                }
+                let frames = self.pending.frames();
+                self.hand_out(frames);
+                Ok(Some(Step::Chunk))
+            }
+            Stage::Done => Ok(Some(Step::Done)),
+        }
+    }
+
+    /// Settles the frames wanted from the seconds asked for.
+    fn span(&mut self) -> Result<(), DecodeError> {
+        let (Some(info), Some(described)) = (&self.info, &self.described) else {
+            return Err(DecodeError::damaged("no file was opened"));
+        };
+        let rate = f64::from(info.sample_rate);
+        let invalid = |message: String| Err(DecodeError::RangeInvalid(message));
+        let frame_at = |seconds: f64| (seconds * rate).round().min(u64::MAX as f64) as u64;
+        let start = match self.options.start {
+            None => 0,
+            Some(start) if start.is_finite() && start >= 0.0 => frame_at(start),
+            Some(start) => {
+                return invalid(format!("the start, {start}, is not a time in the file"));
+            }
+        };
+        let mut end = match self.options.end {
+            None => None,
+            Some(end) if end.is_finite() && end >= 0.0 => Some(frame_at(end)),
+            Some(end) => return invalid(format!("the end, {end}, is not a time in the file")),
+        };
+        if end.is_some_and(|end| end <= start) {
+            return invalid("the end is not after the start".to_string());
+        }
+        if let Some(frames) = described.frames {
+            if self.options.start.is_some() && start >= frames && start > 0 {
+                return invalid(format!(
+                    "the start is at or past the end of the audio, which lasts {:.3} seconds",
+                    frames as f64 / rate
+                ));
+            }
+            end = Some(end.map_or(frames, |end| end.min(frames)));
+        }
+        let channels = usize::from(info.channels);
+        let most = (MAX_BLOCK_SAMPLES / channels.max(1)).max(1);
+        self.options.chunk_frames = self.options.chunk_frames.clamp(1, most);
+        self.first = start.saturating_add(described.lead);
+        self.last = end.map(|end| end.saturating_add(described.lead));
+        self.scratch = Planar::new(channels);
+        self.pending = Planar::new(channels);
+        self.chunk = Planar::new(channels);
+        Ok(())
+    }
+
+    /// Moves the first `frames` pending frames into the chunk.
+    fn hand_out(&mut self, frames: usize) {
+        self.chunk.clear();
+        self.chunk.append(&self.pending, 0, frames);
+        for channel in &mut self.pending.channels {
+            channel.drain(..frames.min(channel.len()));
+        }
+        self.chunk_at = self.pending_at;
+        self.pending_at += frames as u64;
+    }
+
+    /// Hands out a chunk when one is full, and otherwise decodes one
+    /// packet.
+    fn decode(&mut self) -> Result<Option<Step>, DecodeError> {
+        let chunk_frames = self.options.chunk_frames;
+        if self.pending.frames() >= chunk_frames {
+            self.hand_out(chunk_frames);
+            return Ok(Some(Step::Chunk));
+        }
+        if self.ended || self.last.is_some_and(|last| self.position >= last) {
+            self.stage = Stage::Flush;
+            return Ok(None);
+        }
+        let (Some(source), Some(Ok(decoder)), Some(described)) =
+            (self.source.as_mut(), self.decoder.as_mut(), &self.described)
+        else {
+            return Err(DecodeError::damaged("no file was opened"));
+        };
+        let Some(packet) = source.next()? else {
+            self.ended = true;
+            return Ok(None);
+        };
+        self.scratch.clear();
+        let taken = match decoder.decode(packet.data, &mut self.scratch) {
+            Ok(taken) => taken,
+            Err(DecodeError::Incomplete) if packet.open => {
+                if source.grow()? {
+                    return Ok(None);
+                }
+                return Err(DecodeError::damaged("the file ends inside a frame"));
+            }
+            Err(DecodeError::Incomplete) => {
+                return Err(DecodeError::damaged("a packet ends inside a frame"));
+            }
+            Err(error) => return Err(error),
+        };
+        source.advance(taken)?;
+        let frames = self.scratch.frames();
+        let from = self.position;
+        self.position += frames as u64;
+        let keep_from = self.first.saturating_sub(from).min(frames as u64) as usize;
+        let keep_to = match self.last {
+            Some(last) => last.saturating_sub(from).min(frames as u64) as usize,
+            None => frames,
+        };
+        if keep_to > keep_from {
+            if self.pending.frames() == 0 {
+                let at = from + keep_from as u64;
+                self.pending_at = at.saturating_sub(described.lead);
+            }
+            self.pending.append(&self.scratch, keep_from, keep_to);
+        }
+        Ok(None)
+    }
+}
+
+/// Runs a reading of a file that is all in `bytes`, handing `on_chunk`
+/// each chunk and the frame of the audio its first is.
+pub fn decode_slice(
+    bytes: &[u8],
+    options: Options,
+    on_chunk: &mut dyn FnMut(&Planar, u64),
+) -> Result<Info, DecodeError> {
+    let mut reading = Reading::new(bytes.len() as u64, options);
+    loop {
+        match reading.advance()? {
+            Step::Need { offset, length } => {
+                let end = offset.saturating_add(length).min(bytes.len() as u64);
+                let slice = bytes.get(offset as usize..end as usize).unwrap_or(&[]);
+                reading
+                    .feed(offset, slice.to_vec())
+                    .map_err(|message| DecodeError::Io(std::io::Error::other(message)))?;
+            }
+            Step::Info => {}
+            Step::Chunk => {
+                let (chunk, at) = reading.chunk();
+                on_chunk(chunk, at);
+            }
+            Step::Done => break,
+        }
+    }
+    match reading.info() {
+        Some(info) => Ok(info.clone()),
+        None => Err(DecodeError::damaged("the file was not described")),
+    }
+}
+
+/// Describes the audio of a file that is all in `bytes`, decoding
+/// nothing.
+pub fn probe_slice(bytes: &[u8]) -> Result<Info, DecodeError> {
+    let options = Options {
+        probe: true,
+        ..Options::default()
+    };
+    decode_slice(bytes, options, &mut |_, _| {})
+}

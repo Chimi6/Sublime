@@ -10,6 +10,7 @@ pub mod encoder;
 pub mod filter;
 pub mod header;
 pub mod huffman;
+pub mod packets;
 pub mod psycho;
 pub mod quantize;
 mod reader;

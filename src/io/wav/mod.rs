@@ -4,6 +4,7 @@
 //! `LIST`/`INFO` chunk and an `id3 ` chunk. Knows nothing of conversion:
 //! `read_wav` fills an `AudioSink`, `WavWriter` is one.
 
+pub mod locate;
 mod reader;
 mod writer;
 

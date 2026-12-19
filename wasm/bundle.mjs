@@ -150,6 +150,13 @@ const MEDIA_EXPORTS = [
   "file_begin", "file_feed", "file_end", "file_plan", "file_stream", "file_info", "aux_ptr", "aux_len",
   "mux_open", "mux_track", "mux_takes_sizes", "mux_chunk", "mux_finish", "mux_close",
 ];
+// The decoder's exports, in a build with the audio family and in no
+// other; the loaders import `sublime-decode.js` for a module with
+// `decode_open`.
+const DECODE_EXPORTS = [
+  "decode_open", "decode_feed", "decode_advance", "decode_need_offset", "decode_need_length",
+  "decode_chunk_frames", "decode_chunk_at", "decode_chunk_ptr", "decode_read", "decode_held", "decode_close",
+];
 const exported = (path) => WebAssembly.Module.exports(new WebAssembly.Module(readFileSync(path))).map((entry) => entry.name);
 const refusal = async (run) => {
   try {
@@ -224,7 +231,30 @@ for (const [what, path] of [["small", smallPath], ["fast", fastPath], ["threaded
   for (const name of MEDIA_EXPORTS) {
     check(names.includes(name) === has("media"), `the ${what} build ${has("media") ? "lacks" : "has"} the media export ${name}`);
   }
+  for (const name of DECODE_EXPORTS) {
+    check(names.includes(name) === has("audio"), `the ${what} build ${has("audio") ? "lacks" : "has"} the decode export ${name}`);
+  }
 }
+/** Decodes a FLAC in Ogg on `sublime` (`decodeAudio`), or checks that the build says it does not decode. */
+const decoded = async (sublime, what) => {
+  const file = new Blob([read("containers/tone-flac.oga")]);
+  if (!has("audio")) {
+    let refused = "";
+    try {
+      await sublime.probeAudio(file);
+    } catch (error) {
+      refused = error.message;
+    }
+    check(refused.includes("not decoded in this build"), `${what} probeAudio without audio: ${refused}`);
+    return null;
+  }
+  const info = await sublime.probeAudio(file);
+  check(info.codec === "flac" && info.container === "ogg" && info.decodable, `${what} probeAudio: ${JSON.stringify(info)}`);
+  const samples = [];
+  const summary = await sublime.decodeAudio(file, { chunkFrames: 4096, onChunk: (chunk) => samples.push(...chunk.channels[0]) });
+  check(samples.length === info.frames && summary.frames === info.frames, `${what} decodeAudio: ${samples.length} frames of ${info.frames}`);
+  return samples;
+};
 // Which loader file a module asks for follows from these: the loaders
 // import `sublime-media.js` for a module that exports `mux_open`. Without
 // media they were loaded above from a directory that has no such file;
@@ -277,6 +307,11 @@ if (has("media", "audio")) {
   check(same(convert("pcm16-stereo", ogg, "ogg", "wav"), wave), "wav -> ogg -> wav gives the WAV back");
 }
 const muxed = await media(small, "small");
+const sounds = await decoded(small, "small");
+if (fast) {
+  const fastSounds = await decoded(fast, "fast");
+  check(!sounds || fastSounds.every((sample, index) => Object.is(sample, sounds[index])), "the small and fast builds decode the same samples");
+}
 if (fast) {
   const other = await media(fast, "fast");
   check(!muxed || same(other, muxed), "the small and fast builds' muxers write the same file");
@@ -378,6 +413,8 @@ if (threadedPath) {
   }
   const samples = await threaded.encodeAudio(tone, { sampleRate: 44100, channels: 1 }, "mp3");
   check(samples.status === sung.status && !samples.crashed && same(samples.bytes, sung.bytes), `threaded encodeAudio writes what the small bundle wrote: ${samples.status} ${samples.message}`);
+  const threadedSounds = await decoded(threaded, "threaded");
+  check(!sounds || threadedSounds.every((sample, index) => Object.is(sample, sounds[index])), "the threaded build decodes what the small one does");
   const other = await media(threaded, "threaded");
   check(!muxed || same(other, muxed), "the threaded build's muxer writes what the small bundle's wrote");
   threaded.close();

@@ -67,11 +67,17 @@
 //!   `mux_track`, `mux_chunk`, `mux_finish`: MP4, MOV and M4A, and WebM
 //!   and Matroska); `media.rs` says how, and each export below what it
 //!   takes and leaves.
+//! - Audio files are decoded to samples a chunk at a time without being
+//!   held (`decode_open`, `decode_feed`, `decode_advance`, the chunk's
+//!   `decode_chunk_*`, `decode_close`), in a build with the audio
+//!   family: `decode.rs`.
 //!
 //! This is the one place in Sublime with `unsafe`: the lines that turn the
 //! host's pointers and lengths into slices, and the one that reclaims a
 //! buffer the host was given. Everything past them is safe library code.
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+mod decode;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 mod media;
 
@@ -1741,6 +1747,151 @@ pub extern "C" fn mux_finish(handle: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn mux_close(handle: u32) {
     media::mux_close(handle as usize);
+}
+
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+/// What `decode_advance` answers: the reading wants bytes of the file
+/// (`decode_need_offset`, `decode_need_length`), it has described the
+/// file (the JSON in the message buffer), or a chunk is ready.
+const DECODE_NEED: u32 = 5;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+const DECODE_INFO: u32 = 6;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+const DECODE_CHUNK: u32 = 7;
+
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+/// Opens the decoding of an audio file of `length` bytes that stays
+/// with the host, from `start` to `end` seconds of its audio (NaN: the
+/// start, the end), in chunks of `chunk_frames` frames (0: 65,536);
+/// with `probe`, the file is described and nothing decoded. A handle,
+/// or -1 and the error's JSON in the message buffer.
+#[unsafe(no_mangle)]
+pub extern "C" fn decode_open(
+    length: f64,
+    start: f64,
+    end: f64,
+    chunk_frames: u32,
+    probe: u32,
+) -> i32 {
+    match decode::open(length, start, end, chunk_frames, probe != 0) {
+        Ok(handle) => i32::try_from(handle).unwrap_or(-1),
+        Err(json) => {
+            set_message(&json);
+            -1
+        }
+    }
+}
+
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+/// Gives decoding `handle` the file's bytes at `offset`: what
+/// `decode_advance` asked for. 0, or 1 and why not.
+///
+/// # Safety
+///
+/// `ptr` must have come from `alloc(len)` with `len` bytes written, and
+/// the host must not use or release it afterwards: the module owns it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn decode_feed(handle: u32, offset: f64, ptr: *mut u8, len: usize) -> u32 {
+    if ptr.is_null() {
+        set_message("no bytes were fed");
+        return FAILED;
+    }
+    // SAFETY: the caller upholds the contract above; `alloc` made this
+    // buffer with exactly this length and capacity.
+    let bytes = unsafe { Vec::from_raw_parts(ptr, len, len.max(1)) };
+    let offset = if offset >= 0.0 {
+        offset as u64
+    } else {
+        u64::MAX
+    };
+    match decode::feed(handle as usize, offset, bytes) {
+        Ok(()) => 0,
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+/// Runs decoding `handle` to its next answer: 0 the span is decoded
+/// whole, 1 it failed (the message buffer holds
+/// `{"code","message","codec"?}`, `code` one of `codec-unsupported`,
+/// `damaged`, `not-audio`, `range-invalid`, `failed`), 5 feed the range
+/// `decode_need_offset` and `decode_need_length` name, 6 the file is
+/// described (the JSON in the message buffer), 7 a chunk is ready.
+#[unsafe(no_mangle)]
+pub extern "C" fn decode_advance(handle: u32) -> u32 {
+    match decode::advance(handle as usize) {
+        decode::Answer::Need => DECODE_NEED,
+        decode::Answer::Info(json) => {
+            set_message(&json);
+            DECODE_INFO
+        }
+        decode::Answer::Chunk => DECODE_CHUNK,
+        decode::Answer::Done => CONVERTED,
+        decode::Answer::Failed(json) => {
+            set_message(&json);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+/// The offset of the range decoding `handle` asked for.
+#[unsafe(no_mangle)]
+pub extern "C" fn decode_need_offset(handle: u32) -> f64 {
+    decode::need(handle as usize).0 as f64
+}
+
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+/// The length of the range decoding `handle` asked for.
+#[unsafe(no_mangle)]
+pub extern "C" fn decode_need_length(handle: u32) -> f64 {
+    decode::need(handle as usize).1 as f64
+}
+
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+/// The frames of the chunk ready.
+#[unsafe(no_mangle)]
+pub extern "C" fn decode_chunk_frames(handle: u32) -> u32 {
+    u32::try_from(decode::chunk(handle as usize, 0).0).unwrap_or(0)
+}
+
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+/// The frame of the audio the chunk ready starts at.
+#[unsafe(no_mangle)]
+pub extern "C" fn decode_chunk_at(handle: u32) -> f64 {
+    decode::chunk(handle as usize, 0).1 as f64
+}
+
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+/// Where channel `channel` of the chunk ready lies: `decode_chunk_frames`
+/// 32-bit floats, good until the next call on the module.
+#[unsafe(no_mangle)]
+pub extern "C" fn decode_chunk_ptr(handle: u32, channel: u32) -> *const f32 {
+    decode::chunk(handle as usize, channel as usize).2
+}
+
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+/// Bytes of the file decoding `handle` was fed so far.
+#[unsafe(no_mangle)]
+pub extern "C" fn decode_read(handle: u32) -> f64 {
+    decode::read(handle as usize).0 as f64
+}
+
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+/// The most bytes of the file decoding `handle` held at once.
+#[unsafe(no_mangle)]
+pub extern "C" fn decode_held(handle: u32) -> f64 {
+    decode::read(handle as usize).1 as f64
+}
+
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+/// Drops decoding `handle`.
+#[unsafe(no_mangle)]
+pub extern "C" fn decode_close(handle: u32) {
+    decode::close(handle as usize);
 }
 
 /// An option as JSON, for a host to build its controls from: `name` (the

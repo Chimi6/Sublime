@@ -217,3 +217,11 @@ media-mp4-fragment-offset-negative.mp4 mov error
 media-mp4-fragment-base-offset-wraps.mp4 mov error
 media-mp4-fragment-time-huge.mp4 mov ok
 media-mp4-fragment-no-header.mp4 mov error
+# The streaming decoder's (`tests/decode_suite.rs` holds what decoding
+# each comes to); the conversion reads them too.
+decode-aiff-ssnd-offset-past-end.aiff wav ok
+decode-flac-endless-blocks.flac wav error
+decode-flac-seektable-lies.flac wav ok
+decode-mp3-id3-past-end.mp3 wav error
+decode-wav-data-without-format.wav flac error
+decode-wav-fmt-4gib.wav flac error
