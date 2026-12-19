@@ -564,8 +564,19 @@ pub fn all_converters() -> &'static [Entry] {
         for pair in media::pairs() {
             all.push(pair.entry());
         }
+        // With both families, M4A's sound is decoded into the audio
+        // formats, and the pair into FLAC copies a FLAC track itself:
+        // the stream copy it stands in for is not listed beside it.
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        let crossings = media::crossing_entries().filter(|entry| {
+            !audio::pairs()
+                .iter()
+                .any(|pair| pair.from.id == entry.from.id && pair.to.id == entry.to.id)
+        });
+        #[cfg(all(feature = "media", feature = "trimmed", not(feature = "audio")))]
+        let crossings = media::crossing_entries();
         #[cfg(any(feature = "media", not(feature = "trimmed")))]
-        all.extend(media::crossing_entries());
+        all.extend(crossings);
         #[cfg(any(feature = "media", not(feature = "trimmed")))]
         for pair in container::pairs() {
             all.push(pair.entry());
@@ -856,6 +867,7 @@ mod tests {
             ids,
             vec![
                 "3gp",
+                "aac",
                 "aiff",
                 "bmp",
                 "csv",
