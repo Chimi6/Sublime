@@ -78,6 +78,8 @@ pub mod ods;
 pub mod odt;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod ogg;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub mod opus;
 #[cfg(any(
     feature = "pdf",
     feature = "images",
@@ -133,6 +135,8 @@ pub mod tga;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod tiff;
 pub mod toml;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub mod vorbis;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod wav;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]

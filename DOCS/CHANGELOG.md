@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- Decoders of our own for Vorbis and Opus (`io::vorbis`, `io::opus`), in the audio family. Vorbis: all of Vorbis I (codebook lookup types 0 to 2, floors 0 and 1, residues 0 to 2, coupling, block sizes 64 to 8192); against libvorbis on files of oggenc and ffmpeg (mono to 5.1, 8 to 96 kHz, quality -1 to 9) no sample is more than 2.4e-7 of full scale apart (135 to 137 dB). Opus (RFC 6716 with RFC 8251): SILK, CELT and hybrid frames of every size, mono and stereo, the redundant frames of a switch between modes, channel mapping families 0, 1, 2 and 255, pre-skip and output gain; on RFC 8251's twelve conformance vectors every packet's final range is the encoder's and every sample within one 16-bit step of the reference (SILK-only vectors bit for bit), and against opusdec SILK is equal to the sample and CELT within 2.4e-7. Lost packets are not concealed. `tests/vorbis_decode.rs`, `tests/opus_decode.rs`, `tests/opus_vectors.rs`.
+
 ## [1.4.1] - 2026-12-12
 
 ### Fixed
