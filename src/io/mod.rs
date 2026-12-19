@@ -2,6 +2,8 @@
 
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod aiff;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub mod alac;
 pub mod base64;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod bmp;

@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- ALAC decoding, our own (`src/io/alac`): 16, 20, 24 and 32 bits, one to eight channels, bit for bit against ffmpeg's decoder (`DOCS/formats/alac.md`).
+
 ## [1.4.1] - 2026-12-12
 
 ### Fixed
