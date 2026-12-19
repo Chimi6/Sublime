@@ -70,8 +70,30 @@ fn id_of(name: &str) -> Option<&'static str> {
 
 /// Whether one stream copy takes `from` to `to`.
 fn one_copy(from: &'static Format, to: &'static Format, copy: &CopyOptions) -> bool {
-    sublime::registry::plan(from, to, &Default::default(), copy.is_set())
-        .is_ok_and(|plan| plan.hops.len() == 1 && plan.hops[0].converter.copies_streams())
+    sublime::registry::plan(from, to, &Default::default(), copy.is_set()).is_ok_and(|plan| {
+        plan.hops.len() == 1 && plan.hops[0].converter.copies_streams() && !decodes(&plan.hops[0])
+    })
+}
+
+/// Whether a pair decodes sound (`converters::decode`): it is not a
+/// copy, and is never made in slices.
+fn decodes(entry: &sublime::converter::Entry) -> bool {
+    use sublime::converter::Fidelity;
+    match entry.fidelity {
+        Fidelity::Conditional(text) | Fidelity::Lossy(text) => text.contains("track is decoded:"),
+        Fidelity::Lossless => false,
+    }
+}
+
+/// Whether a copy into FLAC decoded a Vorbis or Opus stream instead (as
+/// it does when the input is a file): the slices refuse it.
+fn decoded(expected: &Result<Copied, String>) -> bool {
+    expected.as_ref().is_ok_and(|copied| {
+        copied
+            .losses
+            .iter()
+            .any(|loss| loss.contains("float samples converted"))
+    })
 }
 
 /// The conversion, as the command line and the module run it.
@@ -374,6 +396,9 @@ fn every_copy_in_slices_is_the_conversions_bytes() {
                 }
                 let what = format!("{name} to {target}, {asked}");
                 let expected = whole(&bytes, from, to, &copy);
+                if decoded(&expected) {
+                    continue;
+                }
                 let measured = hold(&what, &bytes, from, to, &copy, &expected);
                 match &expected {
                     Ok(_) => copies += 1,

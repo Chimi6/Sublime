@@ -27,6 +27,8 @@ pub mod csv_to_json;
     not(feature = "trimmed")
 ))]
 pub mod csv_to_xlsx;
+#[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+pub mod decode;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub mod docx_to_html;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]

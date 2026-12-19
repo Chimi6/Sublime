@@ -335,3 +335,62 @@ fn measure() {
     }
     let _ = fs::remove_dir_all(&work);
 }
+
+/// The samples of a WAV file of 32-bit floats.
+fn wav_floats(bytes: &[u8]) -> Vec<f32> {
+    let mut at = 12;
+    while at + 8 <= bytes.len() {
+        let size = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+        if &bytes[at..at + 4] == b"data" {
+            return floats(&bytes[at + 8..at + 8 + size]);
+        }
+        at += 8 + size + (size & 1);
+    }
+    panic!("no data chunk");
+}
+
+/// The command line converts Opus files, in Ogg and in WebM, to WAV: the
+/// same samples as the decoder's, more than two channels put in WAV's
+/// order (5.1: front left, front right, centre, LFE, rear left, rear
+/// right).
+#[test]
+fn the_command_line_decodes_to_wav() {
+    let work = std::env::temp_dir().join(format!("sublime-opus-cli-{}", std::process::id()));
+    fs::create_dir_all(&work).unwrap();
+    for (name, channels) in [
+        ("silk-stereo.opus", 2),
+        ("surround-5.1.opus", 6),
+        ("ffmpeg-stereo.webm", 2),
+    ] {
+        const WAV_ORDER: [usize; 6] = [0, 2, 1, 5, 3, 4];
+        let input = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/opus")
+            .join(name);
+        let output = work.join("out.wav");
+        let status = std::process::Command::new(env!("CARGO_BIN_EXE_sublime"))
+            .args(["-q", "convert"])
+            .arg(&input)
+            .arg(&output)
+            .status()
+            .expect("the binary");
+        assert!(status.success(), "{name}");
+        let written = wav_floats(&fs::read(&output).unwrap());
+        let stream = demux(name);
+        let (_, planes) = decode(&stream, ticks(name));
+        assert_eq!(written.len(), planes[0].len() * channels, "{name}");
+        for (index, sample) in written.iter().enumerate() {
+            let channel = index % channels;
+            let source = if channels == 6 {
+                WAV_ORDER[channel]
+            } else {
+                channel
+            };
+            assert_eq!(
+                *sample,
+                planes[source][index / channels],
+                "{name} at {index}"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&work);
+}

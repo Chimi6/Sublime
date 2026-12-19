@@ -426,3 +426,50 @@ fn measure() {
         }
     }
 }
+
+/// The command line converts Ogg Vorbis to WAV: the decoder's samples,
+/// 5.1 put in WAV's order (front left, front right, centre, LFE, rear
+/// left, rear right).
+#[test]
+fn the_command_line_decodes_to_wav() {
+    const WAV_ORDER: [usize; 6] = [0, 2, 1, 5, 3, 4];
+    let work = std::env::temp_dir().join(format!("sublime-vorbis-cli-{}", std::process::id()));
+    fs::create_dir_all(&work).unwrap();
+    for (name, channels) in [("stereo-44k-q5", 2), ("surround-48k-q3", 6)] {
+        let input = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/vorbis")
+            .join(format!("{name}.ogg"));
+        let output = work.join("out.wav");
+        let status = std::process::Command::new(env!("CARGO_BIN_EXE_sublime"))
+            .args(["-q", "convert"])
+            .arg(&input)
+            .arg(&output)
+            .status()
+            .expect("the binary");
+        assert!(status.success(), "{name}");
+        let bytes = fs::read(&output).unwrap();
+        let data = bytes
+            .windows(4)
+            .position(|window| window == b"data")
+            .expect("a data chunk");
+        let size = u32::from_le_bytes(bytes[data + 4..data + 8].try_into().unwrap()) as usize;
+        let written = floats(&bytes[data + 8..data + 8 + size]);
+        let stream = demux(&fixture(&format!("vorbis/{name}.ogg")), Container::Ogg);
+        let (_, planes) = decode(&stream);
+        assert_eq!(written.len(), planes[0].len() * channels, "{name}");
+        for (index, sample) in written.iter().enumerate() {
+            let channel = index % channels;
+            let source = if channels == 6 {
+                WAV_ORDER[channel]
+            } else {
+                channel
+            };
+            assert_eq!(
+                *sample,
+                planes[source][index / channels],
+                "{name} at {index}"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&work);
+}

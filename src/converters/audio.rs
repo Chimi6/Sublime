@@ -70,7 +70,7 @@ impl Converter for AudioPair {
 
 /// Makes `format`'s writer over `output`, lets `fill` give it a stream,
 /// and reports what was said along the way.
-fn write_audio(
+pub(crate) fn write_audio(
     format: AudioFormat,
     name: &'static str,
     output: &mut dyn Write,
@@ -348,7 +348,7 @@ static CODECS: [Codec; 4] = [
 ];
 
 /// The worse of two fidelities, carrying both texts when both lose.
-fn combine(read: &Fidelity, write: &Fidelity) -> Fidelity {
+pub(crate) fn combine(read: &Fidelity, write: &Fidelity) -> Fidelity {
     let text = |fidelity: &Fidelity| match fidelity {
         Fidelity::Lossless => None,
         Fidelity::Conditional(text) | Fidelity::Lossy(text) => Some(*text),
@@ -396,6 +396,15 @@ pub fn pairs() -> &'static [AudioPair] {
             }
         }
         pairs
+    })
+}
+
+/// Every writer: its format, its kind and what it loses.
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+pub(crate) fn writers() -> impl Iterator<Item = (&'static Format, AudioFormat, &'static Fidelity)> {
+    CODECS.iter().filter_map(|codec| {
+        let write = codec.write.as_ref()?;
+        Some((codec.format, codec.kind, write))
     })
 }
 
