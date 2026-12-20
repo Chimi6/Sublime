@@ -1673,7 +1673,11 @@ its message carrying the engine's error and, for a panic, the panic's own
 text; calls made afterwards wait for the new workers by themselves (no
 `ready()` needed). As with `Sublime`, the new memory holds no fonts.
 `await sublime.crash("thread")` (or `"converter"`) forces a real trap,
-for testing a page's handling.
+for testing a page's handling. `await sublime.stressMemory(threads,
+rounds)` is for the module's own tests (`wasm/threads-stress.mjs`, the
+full threaded module only): its
+threads ask for memory while the memory grows, and it resolves to
+`{ crashed, set }` or `{ crashed: true, message }`.
 
 **Build it.** The target is `wasm32-wasip1-threads`: on stable Rust it is
 the one WebAssembly target whose standard library has `std::thread`.

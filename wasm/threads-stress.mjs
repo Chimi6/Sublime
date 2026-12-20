@@ -12,11 +12,21 @@
 // convert at once. Before the fix (`seen` in the module's allocator) this
 // failed in every one of 34 runs (24 threads, and pinned to 4 and to 2); see
 // DOCS/benchmarks/wasm.md. Run from the repository root:
-//   node wasm/threads-stress.mjs <sublime-threads.wasm> [conversions] [at once] [threads]
+//   node wasm/threads-stress.mjs <sublime-threads.wasm> [conversions] [at once] [threads] [instances]
+//
+// Then the same bug where the C library's allocator met it: `calloc` and
+// `realloc` clear or copy a block themselves, inside, after waiting for
+// their lock and before the module's allocator could bring the thread up
+// to date, so the module no longer lets them (1.6.0). `stressMemory` has
+// eight threads ask for cleared blocks and grow vectors while the memory
+// grows, on `instances` new instances (60), six at once. Before that fix
+// it crashed on 15 of 60 instances (and 2 to 8 in 60 on a quieter
+// machine), inside `calloc`, as the HEIC conversions above did once in
+// a few thousand; see DOCS/benchmarks/wasm.md.
 import { readFileSync } from "node:fs";
 import { SublimeThreads } from "./sublime-threads.js";
 
-const [path, conversionsText = "200", atOnceText = "8", threadsText = "5"] = process.argv.slice(2);
+const [path, conversionsText = "200", atOnceText = "8", threadsText = "5", instancesText = "60"] = process.argv.slice(2);
 const conversions = Number(conversionsText);
 const atOnce = Number(atOnceText);
 const threads = Number(threadsText);
@@ -47,8 +57,25 @@ const one = async () => {
 };
 await Promise.all(Array.from({ length: atOnce }, one));
 
+const instances = Number(instancesText);
+let stressed = 0;
+const stress = async () => {
+  while (stressed < instances && failures.length < 5) {
+    stressed += 1;
+    const sublime = await SublimeThreads.load(module, { threads: 8 });
+    const result = await sublime.stressMemory(8, 256);
+    sublime.close();
+    if (result.crashed) {
+      failures.push(`stressMemory on instance ${stressed}: ${result.message}`);
+    } else if (result.set !== 0) {
+      failures.push(`stressMemory on instance ${stressed}: ${result.set} bytes set in cleared blocks`);
+    }
+  }
+};
+await Promise.all(Array.from({ length: 6 }, stress));
+
 if (failures.length) {
-  console.error(`threads stress: failed after ${started} conversions\n  ` + failures.join("\n  "));
+  console.error(`threads stress: failed after ${started} conversions and ${stressed} stressed instances\n  ` + failures.join("\n  "));
   process.exit(1);
 }
-console.log(`threads stress: ${conversions} first conversions on new instances, ${atOnce} at once on ${threads} threads each, none crashed`);
+console.log(`threads stress: ${conversions} first conversions on new instances, ${atOnce} at once on ${threads} threads each, and the allocator stressed on ${instances} more; none crashed`);
