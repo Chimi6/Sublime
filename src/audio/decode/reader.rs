@@ -48,6 +48,13 @@ pub struct Options {
     /// The audio track decoded, from one, of a file that has several;
     /// none is the first.
     pub track: Option<u32>,
+    /// Hand out the stream's packets as they are, not decoded
+    /// (`Step::Packet`): what a stream copy of the codec takes. Every
+    /// packet from the start to the last, or with `start` and `end`
+    /// those that hold the frames asked for and the one before the
+    /// first of them (whose overlap the first decodes with); the
+    /// priming, the padding and a link's trims are not cut.
+    pub packets: bool,
     /// Makes every read of the file wait once (`Window::reluctant`):
     /// for tests.
     #[doc(hidden)]
@@ -63,6 +70,7 @@ impl Default for Options {
             probe: false,
             source_chunk: SOURCE_CHUNK,
             track: None,
+            packets: false,
             reluctant: false,
         }
     }
@@ -110,6 +118,9 @@ pub enum Step {
     Info,
     /// A chunk is ready: `Reading::chunk`, good until the next advance.
     Chunk,
+    /// With `Options::packets`, a packet is ready: `Reading::packet`,
+    /// good until the next advance.
+    Packet,
     /// The span asked for has been handed out whole.
     Done,
 }
@@ -167,6 +178,11 @@ pub struct Reading {
     /// Frames still to drop from the start of what is decoded: a link
     /// of a chain's start.
     skip: u64,
+    /// With `Options::packets`, the packet handed out and the
+    /// decode-line frame it starts at.
+    packet: Vec<u8>,
+    packet_at: u64,
+    packet_frames: u64,
 }
 
 fn kind_of(head: &[u8]) -> Option<Kind> {
@@ -234,6 +250,9 @@ impl Reading {
             chunk_at: 0,
             ended: false,
             skip: 0,
+            packet: Vec::new(),
+            packet_at: 0,
+            packet_frames: 0,
         }
     }
 
@@ -272,6 +291,13 @@ impl Reading {
     /// its first is.
     pub fn chunk(&self) -> (&Planar, u64) {
         (&self.chunk, self.chunk_at)
+    }
+
+    /// The packet `Step::Packet` announced, the frame of the decode line
+    /// (the priming included) it starts at, and the frames it decodes
+    /// to (zero when there is no decoder to say).
+    pub fn packet(&self) -> (&[u8], u64, u64) {
+        (&self.packet, self.packet_at, self.packet_frames)
     }
 
     /// Bytes of the file fed so far, and the most held at once.
@@ -485,13 +511,21 @@ impl Reading {
                     self.stage = Stage::Done;
                     return Ok(Some(Step::Done));
                 }
-                if let Some(Err(_)) = &self.decoder
+                // A copy of packets needs no decoder unless it cuts.
+                let cut = self.options.start.is_some() || self.options.end.is_some();
+                let needed = !self.options.packets || cut;
+                if needed
+                    && let Some(Err(_)) = &self.decoder
                     && let Some(Err(error)) = self.decoder.take()
                 {
                     return Err(error);
                 }
                 self.span()?;
                 self.stage = Stage::Seek;
+                Ok(None)
+            }
+            Stage::Seek if self.options.packets && self.first == 0 => {
+                self.stage = Stage::Decode;
                 Ok(None)
             }
             Stage::Seek => {
@@ -502,6 +536,7 @@ impl Reading {
                 };
                 if self.first > 0 {
                     if decoder.primes()
+                        && !self.options.packets
                         && let Some(packet) = source.next()?
                     {
                         // What the first packet says that later ones
@@ -516,6 +551,7 @@ impl Reading {
                 self.stage = Stage::Decode;
                 Ok(None)
             }
+            Stage::Decode if self.options.packets => self.hand_packet(),
             Stage::Decode => self.decode(),
             Stage::Flush => {
                 self.stage = Stage::Done;
@@ -592,6 +628,16 @@ impl Reading {
         self.options.chunk_frames = self.options.chunk_frames.clamp(1, most);
         self.first = start.saturating_add(described.lead);
         self.last = end.map(|end| end.saturating_add(described.lead));
+        if self.options.packets {
+            // Every packet unless a cut is asked for: the priming and
+            // the padding are the copy's.
+            if self.options.start.is_none() {
+                self.first = 0;
+            }
+            if self.options.end.is_none() {
+                self.last = None;
+            }
+        }
         self.scratch = Planar::new(channels);
         self.pending = Planar::new(channels);
         self.chunk = Planar::new(channels);
@@ -703,6 +749,50 @@ impl Reading {
     }
 }
 
+impl Reading {
+    /// Hands out the next packet the copy keeps, as it is.
+    fn hand_packet(&mut self) -> Result<Option<Step>, DecodeError> {
+        if self.ended || self.last.is_some_and(|last| self.position >= last) {
+            self.stage = Stage::Done;
+            self.gather_warnings();
+            return Ok(Some(Step::Done));
+        }
+        let Some(source) = self.source.as_mut() else {
+            return Err(DecodeError::damaged("no file was opened"));
+        };
+        let Some(packet) = source.next()? else {
+            self.ended = true;
+            return Ok(None);
+        };
+        if packet.open {
+            return Err(DecodeError::damaged(
+                "the stream frames itself: its packets are not copied whole",
+            ));
+        }
+        let decoder = match &self.decoder {
+            Some(Ok(decoder)) => Some(decoder),
+            _ => None,
+        };
+        let frames = decoder
+            .and_then(|decoder| decoder.frames_in(packet.data))
+            .map_or(0, u64::from);
+        let from = self.position;
+        self.position += frames;
+        // The packet that holds the first frame asked for is kept, and
+        // the one before it.
+        let wanted = self.first == 0 || from + frames.saturating_mul(2) > self.first;
+        if wanted {
+            self.packet.clear();
+            self.packet.extend_from_slice(packet.data);
+            self.packet_at = from;
+            self.packet_frames = frames;
+        }
+        let taken = packet.data.len();
+        source.advance(taken)?;
+        Ok(wanted.then_some(Step::Packet))
+    }
+}
+
 /// Runs a reading of a file that is all in `bytes`, handing `on_chunk`
 /// each chunk and the frame of the audio its first is.
 pub fn decode_slice(
@@ -720,7 +810,7 @@ pub fn decode_slice(
                     .feed(offset, slice.to_vec())
                     .map_err(|message| DecodeError::Io(std::io::Error::other(message)))?;
             }
-            Step::Info => {}
+            Step::Info | Step::Packet => {}
             Step::Chunk => {
                 let (chunk, at) = reading.chunk();
                 on_chunk(chunk, at);

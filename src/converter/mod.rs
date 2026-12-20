@@ -454,6 +454,16 @@ pub trait Converter: Sync {
         false
     }
 
+    /// Whether a plan ends with this converter: nothing is put after it.
+    /// For a pair whose output only feeds pairs its own input already
+    /// has, which would carry what it copied (an AAC track into ADTS
+    /// frames) less well than decoding the source directly (an edit list
+    /// that ADTS cannot say, played). A constant; it runs none of the
+    /// conversion.
+    fn ends_plans(&self) -> bool {
+        false
+    }
+
     /// Whether `convert_parts` writes each part of a many-part input (every
     /// sheet, table, or page) as its own output, where `convert` writes
     /// only the first.

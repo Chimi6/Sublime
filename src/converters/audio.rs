@@ -58,9 +58,70 @@ impl Converter for AudioPair {
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
         #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        if self.read == AudioFormat::M4a && self.write == AudioFormat::Aac {
+            return self.m4a_into_adts(input, output, context);
+        }
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
         if self.read == AudioFormat::M4a {
             return crate::converters::m4a::convert(self.name, self.write, input, output, context);
         }
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        if self.read == AudioFormat::Aac && self.write == AudioFormat::M4a {
+            return self.adts_into_m4a(input, output, context);
+        }
+        self.transcode(input, output, context)
+    }
+
+    /// The pairs out of M4A read the codec an earlier stream copy may
+    /// have carried in, which they may not decode (Opus out of an Opus
+    /// file): the planner takes them as it takes a copy, and puts none
+    /// after another. So are the pairs into M4A, which write AAC: a copy
+    /// after one could carry it nowhere an M4A file's AAC cannot go
+    /// directly (an AAC track into WebM or Opus would be refused).
+    fn copies_streams(&self) -> bool {
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        let touches_m4a = self.read == AudioFormat::M4a || self.write == AudioFormat::M4a;
+        #[cfg(not(any(all(feature = "audio", feature = "media"), not(feature = "trimmed"))))]
+        let touches_m4a = false;
+        touches_m4a
+    }
+
+    /// M4A into ADTS copies an AAC track and leaves its edit list
+    /// behind: as the containers' pairs into ADTS, it ends a plan.
+    fn ends_plans(&self) -> bool {
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        let copies_aac = self.read == AudioFormat::M4a && self.write == AudioFormat::Aac;
+        #[cfg(not(any(all(feature = "audio", feature = "media"), not(feature = "trimmed"))))]
+        let copies_aac = false;
+        copies_aac
+    }
+
+    /// An M4A file's track is chosen with `--audio-track`; a cut or
+    /// leaving the tags out is a stream copy's: a FLAC track's into
+    /// FLAC, and an AAC track's into ADTS (whose other tracks are
+    /// decoded as the containers' are).
+    fn options(&self, from: &'static Format, to: &'static Format) -> Vec<Setting> {
+        let mut options = from.read_options.to_vec();
+        if from.id == formats::M4A.id {
+            options = vec![Setting::AudioTrack];
+            if to.id == formats::FLAC.id || to.id == formats::AAC.id {
+                options.extend([Setting::Start, Setting::End, Setting::StripMetadata]);
+            }
+        }
+        options.extend_from_slice(to.write_options);
+        options
+    }
+}
+
+impl AudioPair {
+    /// Reads the input as its format and writes it as the pair's, the
+    /// samples between: what every pair does that is not a copy.
+    fn transcode(
+        &self,
+        input: Input<'_>,
+        output: &mut dyn Write,
+        context: &mut Context<'_>,
+    ) -> Result<(), ConvertError> {
         // Every pair streams: the reader hands blocks of frames to the
         // writer and no more than a block is held, whatever the length.
         let read = self.read;
@@ -80,33 +141,48 @@ impl Converter for AudioPair {
         write_audio(self.write, self.name, output, context, &mut fill)
     }
 
-    /// The pairs out of M4A read the codec an earlier stream copy may
-    /// have carried in, which they may not decode (Opus out of an Opus
-    /// file): the planner takes them as it takes a copy, and puts none
-    /// after another. So are the pairs into M4A, which write AAC: a copy
-    /// after one could carry it nowhere an M4A file's AAC cannot go
-    /// directly (an AAC track into WebM or Opus would be refused).
-    fn copies_streams(&self) -> bool {
-        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
-        let touches_m4a = self.read == AudioFormat::M4a || self.write == AudioFormat::M4a;
-        #[cfg(not(any(all(feature = "audio", feature = "media"), not(feature = "trimmed"))))]
-        let touches_m4a = false;
-        touches_m4a
+    /// An M4A file's AAC track copied into ADTS frames; any other track
+    /// decoded and encoded, as the containers' tracks are.
+    #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+    fn m4a_into_adts(
+        &self,
+        input: Input<'_>,
+        output: &mut dyn Write,
+        context: &mut Context<'_>,
+    ) -> Result<(), ConvertError> {
+        use crate::converters::aac_copy::{self, Copied};
+        let mut rewound = input.into_rewindable()?;
+        match aac_copy::into_adts(&mut rewound, self.name, output, context)? {
+            Copied::Done => return Ok(()),
+            Copied::Declined(why) => aac_copy::declined(self.name, why, context),
+        }
+        crate::converter::RewindableRead::rewind(&mut rewound)?;
+        crate::converters::decode::decode_into(
+            &mut rewound,
+            AudioFormat::Aac,
+            self.name,
+            output,
+            context,
+        )
     }
 
-    /// An M4A file's track is chosen with `--audio-track`; a cut or
-    /// leaving the tags out is a stream copy's, and so only a FLAC
-    /// track's into FLAC.
-    fn options(&self, from: &'static Format, to: &'static Format) -> Vec<Setting> {
-        let mut options = from.read_options.to_vec();
-        if from.id == formats::M4A.id {
-            options = vec![Setting::AudioTrack];
-            if to.id == formats::FLAC.id {
-                options.extend([Setting::Start, Setting::End, Setting::StripMetadata]);
-            }
+    /// An ADTS stream's frames copied into an M4A file; a stream the
+    /// copy declines decoded and encoded.
+    #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+    fn adts_into_m4a(
+        &self,
+        input: Input<'_>,
+        output: &mut dyn Write,
+        context: &mut Context<'_>,
+    ) -> Result<(), ConvertError> {
+        use crate::converters::aac_copy::{self, Copied};
+        let mut rewound = input.into_rewindable()?;
+        match aac_copy::into_m4a(&mut rewound, self.name, output, context)? {
+            Copied::Done => return Ok(()),
+            Copied::Declined(why) => aac_copy::declined(self.name, why, context),
         }
-        options.extend_from_slice(to.write_options);
-        options
+        crate::converter::RewindableRead::rewind(&mut rewound)?;
+        self.transcode(Input::Rewindable(&mut rewound), output, context)
     }
 }
 
@@ -510,7 +586,7 @@ static CODECS: &[Codec] = &[
 ];
 
 /// What writing AAC loses, in an ADTS stream or an M4A file.
-const AAC_WRITE: &str = "the audio is encoded as AAC-LC with loss: what the ear would not hear is left out, more of it the lower the quality or bitrate, and nothing above a cutoff (19 kHz at the default quality); 1, 2, 3, 5 or 6 channels at the standard's rates (8 to 96 kHz) only; tags and pictures are kept in an ID3 tag; the stream starts with the encoder's 1024 samples of priming, which ADTS has no way to say to cut";
+pub(crate) const AAC_WRITE: &str = "the audio is encoded as AAC-LC with loss: what the ear would not hear is left out, more of it the lower the quality or bitrate, and nothing above a cutoff (19 kHz at the default quality); 1, 2, 3, 5 or 6 channels at the standard's rates (8 to 96 kHz) only; tags and pictures are kept in an ID3 tag; the stream starts with the encoder's 1024 samples of priming, which ADTS has no way to say to cut";
 
 /// What writing an M4A file loses.
 #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
@@ -537,6 +613,23 @@ pub(crate) fn combine(read: &Fidelity, write: &Fidelity) -> Fidelity {
     }
 }
 
+/// The fidelity of a pair that copies AAC when it can: M4A into ADTS
+/// and ADTS into M4A.
+#[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+fn copied(read: AudioFormat, write: AudioFormat) -> Option<Fidelity> {
+    use crate::converters::aac_copy;
+    match (read, write) {
+        (AudioFormat::M4a, AudioFormat::Aac) => Some(aac_copy::into_adts_fidelity()),
+        (AudioFormat::Aac, AudioFormat::M4a) => Some(aac_copy::into_m4a_fidelity()),
+        _ => None,
+    }
+}
+
+#[cfg(not(any(all(feature = "audio", feature = "media"), not(feature = "trimmed"))))]
+fn copied(_read: AudioFormat, _write: AudioFormat) -> Option<Fidelity> {
+    None
+}
+
 /// Every pair between two codecs, built once.
 pub fn pairs() -> &'static [AudioPair] {
     static PAIRS: OnceLock<Vec<AudioPair>> = OnceLock::new();
@@ -554,13 +647,14 @@ pub fn pairs() -> &'static [AudioPair] {
                     continue;
                 }
                 let name = format!("{}-to-{}", from.format.id, to.format.id);
+                let fidelity = copied(from.kind, to.kind).unwrap_or_else(|| combine(read, write));
                 pairs.push(AudioPair {
                     name: Box::leak(name.into_boxed_str()),
                     from: from.format,
                     to: to.format,
                     read: from.kind,
                     write: to.kind,
-                    fidelity: combine(read, write),
+                    fidelity,
                 });
             }
         }

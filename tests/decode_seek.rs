@@ -96,7 +96,7 @@ fn span_with(
                     .feed(offset, bytes[offset as usize..end].to_vec())
                     .expect("feed");
             }
-            Step::Info => {}
+            Step::Info | Step::Packet => {}
             Step::Chunk => {
                 let (chunk, _) = reading.chunk();
                 if channels.is_empty() {

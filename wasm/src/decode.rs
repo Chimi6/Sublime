@@ -207,6 +207,11 @@ pub fn advance(handle: usize) -> Answer {
             None => Answer::Failed(error_json("failed", "the file was not described", None)),
         },
         Ok(Step::Chunk) => Answer::Chunk,
+        Ok(Step::Packet) => Answer::Failed(error_json(
+            "failed",
+            "a packet was handed out where samples were asked for",
+            None,
+        )),
         Ok(Step::Done) => {
             let mut json = String::from("{\"warnings\":");
             warnings_json(&mut json, open.reading.warnings());

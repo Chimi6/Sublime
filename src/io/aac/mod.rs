@@ -19,6 +19,7 @@
 //! the core's rate (with a note) and coupling channels (read and left
 //! out, with a note).
 
+pub mod adts;
 pub mod config;
 mod decode;
 mod huffman;

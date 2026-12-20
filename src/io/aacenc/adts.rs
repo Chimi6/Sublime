@@ -13,31 +13,7 @@ use crate::io::id3::{MAX_TAG_BYTES, write_id3};
 /// The header of one ADTS frame of `length` bytes (the header's seven
 /// included) of an AAC-LC stream.
 pub fn adts_header(rate_index: usize, arrangement: u8, length: usize) -> [u8; 7] {
-    let length = length.min(0x1FFF) as u64;
-    let mut bits = 0u64;
-    let mut put = |value: u64, count: u32| {
-        bits = (bits << count) | (value & ((1 << count) - 1));
-    };
-    put(0xFFF, 12);
-    // MPEG-4, layer 0, no CRC.
-    put(0, 1);
-    put(0, 2);
-    put(1, 1);
-    // The object type less one: AAC-LC.
-    put(1, 2);
-    put(rate_index as u64, 4);
-    put(0, 1);
-    put(u64::from(arrangement), 3);
-    // Original, home, and the two copyright bits.
-    put(0, 4);
-    put(length, 13);
-    // A variable rate's buffer fullness, and one block in the frame.
-    put(0x7FF, 11);
-    put(0, 2);
-    let bytes = bits.to_be_bytes();
-    let mut header = [0u8; 7];
-    header.copy_from_slice(&bytes[1..8]);
-    header
+    crate::io::aac::adts::header(1, rate_index, arrangement, length)
 }
 
 pub struct AdtsWriter<'a> {

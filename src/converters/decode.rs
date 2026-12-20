@@ -28,7 +28,7 @@ use crate::format::{Format, Setting, formats};
 
 /// What decoding loses, whatever the writer: the reader's half of a
 /// pair's fidelity.
-const READ: Fidelity = Fidelity::Conditional(
+pub(crate) const READ: Fidelity = Fidelity::Conditional(
     "one audio track is decoded (the first, or --audio-track's), as the browser's decodeAudio decodes it, and other tracks (video, subtitles, further sound) and chapters are dropped; FLAC, ALAC and uncompressed samples are kept bit for bit to 24 bits (32-bit integers pass through 32-bit floats), AAC and MP3 are decoded to 16-bit samples (HE-AAC with band replication and parametric stereo, at twice the core's rate; band replication that first appears after the first frame, or keeps the core's rate, is left out), Vorbis and Opus to 32-bit floats (Opus at 48 kHz); the edit list, codec delay, pre-skip and Ogg start and end positions are applied; a chained Ogg file is decoded link by link and stops where the rate or channels change; --start and --end cut the sound; tags are kept; AMR, AC-3 and other codecs are refused",
 );
 
@@ -52,7 +52,26 @@ pub struct DecodePair {
     fidelity: Fidelity,
 }
 
+/// Whether a file of `format` may carry AAC: Ogg, Opus and WebM files
+/// do not.
+fn carries_aac(format: &Format) -> bool {
+    let carriers = [
+        &formats::MP4,
+        &formats::MOV,
+        &formats::THREE_GP,
+        &formats::MKV,
+        &formats::MPEGTS,
+    ];
+    carriers.iter().any(|carrier| carrier.id == format.id)
+}
+
 impl DecodePair {
+    /// Whether the pair copies an AAC track into ADTS frames (and
+    /// decodes and encodes only a track of another codec).
+    fn copies_aac(&self) -> bool {
+        self.write == AudioFormat::Aac && carries_aac(self.from)
+    }
+
     pub const fn entry(&'static self) -> Entry {
         Entry {
             name: self.name,
@@ -73,6 +92,16 @@ impl Converter for DecodePair {
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
         let mut rewound = input.into_rewindable()?;
+        if self.copies_aac() {
+            // An AAC track into ADTS: its access units are copied, not
+            // decoded and encoded again.
+            use crate::converters::aac_copy::{self, Copied};
+            match aac_copy::into_adts(&mut rewound, self.name, output, context)? {
+                Copied::Done => return Ok(()),
+                Copied::Declined(why) => aac_copy::declined(self.name, why, context),
+            }
+            rewound.rewind()?;
+        }
         if self.write == AudioFormat::Flac
             && let Some(copy) = stream_copy(self.from)
         {
@@ -95,6 +124,13 @@ impl Converter for DecodePair {
     /// source's pair decodes directly.
     fn copies_streams(&self) -> bool {
         true
+    }
+
+    /// Into ADTS an AAC track is copied, its edit list left behind: a
+    /// pair after it would decode what this pair's source decodes better
+    /// directly.
+    fn ends_plans(&self) -> bool {
+        self.copies_aac()
     }
 
     /// The track decoded, the stretch kept and leaving the tags out;
@@ -154,7 +190,7 @@ fn probe(reader: &mut dyn RewindableRead, track: Option<u32>) -> Option<Coding> 
                     .described()
                     .map(|described| described.coding.clone());
             }
-            Step::Chunk | Step::Done => return None,
+            Step::Chunk | Step::Packet | Step::Done => return None,
         }
     }
 }
@@ -201,7 +237,7 @@ pub fn decode_into(
 }
 
 /// The bytes `reader` holds.
-fn length_of(reader: &mut dyn RewindableRead) -> std::io::Result<u64> {
+pub(crate) fn length_of(reader: &mut dyn RewindableRead) -> std::io::Result<u64> {
     if let Some(length) = reader.length() {
         return Ok(length);
     }
@@ -219,7 +255,7 @@ fn length_of(reader: &mut dyn RewindableRead) -> std::io::Result<u64> {
 }
 
 /// Hands the reading the bytes it asked for.
-fn feed(
+pub(crate) fn feed(
     reading: &mut Reading,
     reader: &mut dyn RewindableRead,
     offset: u64,
@@ -247,7 +283,7 @@ fn feed(
 }
 
 /// What a decoding error is to a conversion.
-fn convert_error(error: DecodeError) -> ConvertError {
+pub(crate) fn convert_error(error: DecodeError) -> ConvertError {
     match error {
         DecodeError::Io(error) => ConvertError::Io(error),
         DecodeError::Unsupported { message, .. } | DecodeError::RangeInvalid(message) => {
@@ -398,6 +434,7 @@ fn decode_file(
                     sink,
                 )?;
             }
+            Step::Packet => {}
             Step::Done => break,
         }
     }
@@ -519,12 +556,18 @@ pub fn pairs() -> &'static [DecodePair] {
                     continue;
                 }
                 let name = format!("{}-to-{}", from.id, to.id);
+                // Into ADTS an AAC track is copied.
+                let fidelity = if write == AudioFormat::Aac && carries_aac(from) {
+                    crate::converters::aac_copy::into_adts_fidelity()
+                } else {
+                    combine(&READ, fidelity)
+                };
                 pairs.push(DecodePair {
                     name: Box::leak(name.into_boxed_str()),
                     from,
                     to,
                     write,
-                    fidelity: combine(&READ, fidelity),
+                    fidelity,
                 });
             }
         }

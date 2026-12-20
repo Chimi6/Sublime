@@ -23,9 +23,43 @@ AAC-LC with its own encoder (`src/io/aacenc`).
   families). The edit list says which samples play: the encoder's
   priming is cut at the start and its padding at the end (ffmpeg cuts
   the first and keeps the second).
-- `wav`, `aiff`, `flac`, `mp3` and `aac` to `aac` and `m4a`, and the
-  sound of Ogg, Opus, Matroska and WebM files to `aac` (to `m4a` when it
-  is Vorbis alone): shipped, our own AAC-LC encoder (Encoding, below).
+- `wav`, `aiff`, `flac` and `mp3` to `aac` and `m4a`, and the sound of
+  Ogg, Opus and WebM files (and of the containers below when it is not
+  AAC) to `aac` (to `m4a` when it is Vorbis alone): shipped, our own
+  AAC-LC encoder (Encoding, below).
+- AAC copied, not decoded (`src/converters/aac_copy.rs`,
+  `src/io/aac/adts.rs`), with the audio and media families: the AAC
+  track of an MP4, MOV, 3GP, M4A, Matroska or MPEG-TS file into `aac`
+  is its access units byte for byte, each behind an ADTS header made
+  from the AudioSpecificConfig (the object type less one, the rate's
+  index, the channel configuration; HE-AAC v1 and v2 by their LC core
+  and its rate, the band replication left to the stream to signal, as
+  ffmpeg writes it; no checksum; buffer fullness 0x7FF). A setup of
+  channel configuration 0 has its program configuration put at the
+  start of the first frame's raw data block, ahead of the access unit,
+  unless the unit already starts with one (ffmpeg's way; our ADTS
+  reader takes the arrangement from there). A setup an ADTS header
+  cannot state (an object type past LTP, a rate of its own, 960-sample
+  frames) is decoded and encoded instead, with a loss saying why. The
+  source's edit list cannot be said in ADTS: its priming and padding
+  are played, and said as a loss. `--start` and `--end` keep whole
+  frames, from the one before the frame the start falls in (which the
+  first frame asked for overlaps) to the one the end falls in, with a
+  warning giving the times kept; a stream with noise substitution
+  decodes its noise differently from a cut on. `--audio-track` and
+  `--strip-metadata` as for decoding; tags go into an ID3 tag. Byte for
+  byte what `ffmpeg -c:a copy -f adts` writes from MP4, M4A and
+  Matroska; out of MPEG-TS the payloads are the same and the headers
+  ours (the source's buffer fullness is not kept). The planner ends a
+  plan with this copy: nothing decodes the ADTS stream after it.
+- `aac` to `m4a` copies the frames' access units into the MP4 (the
+  setup in the `esds` is the one the first frame settles: two bytes, a
+  program configuration's, or HE-AAC stated outright); the stream does
+  not say how much priming it has, so the file has no edit list (a
+  warning) and plays the priming as the ADTS stream does. `aac -> m4a
+  -> aac` gives back the same access units. A stream of frames of
+  several raw data blocks is encoded instead. `aac` to `mp4`, `mov` and
+  `mkv` still go through FLAC (decoded).
 - AAC-LC: every tool of the profile (block switching, both window
   shapes, TNS, mid/side and intensity stereo, PNS, pulse data), one to
   eight channels in the numbered arrangements (1 to 7, 11, 12) or a
@@ -173,7 +207,8 @@ first when there are tags) and `M4aWriter` (audio and media families)
 as an M4A file through the MP4 muxer. In the browser,
 `encodeAudio(pcm, spec, "m4a" | "aac", { quality | bitrate, effort })`;
 on the command line any audio format (and the sound of Ogg, Opus,
-Matroska and WebM files, for `.aac`) converts to `m4a` and `aac`.
+Matroska and WebM files, for `.aac`) converts to `m4a` and `aac`, but
+AAC itself, which is copied (Status, above).
 
 What it does, a block of 1024 samples a channel at a time
 (`encoder.rs` has the details):

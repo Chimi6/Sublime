@@ -671,6 +671,37 @@ check(await rejects(async () => {
   }
 }
 
+// --- AAC into ADTS and back: copied, as the command line copies it ---
+// A container's AAC track into `.aac` is its access units behind ADTS
+// headers, never decoded and encoded again; an ADTS stream into M4A and
+// back is the same frames. `remux` copies only between containers and
+// leaves these to `convert`.
+if (formats.some((format) => format.id === "aac")) {
+  const adtsUnits = (bytes) => {
+    let at = 0;
+    if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+      at = 10 + ((bytes[6] << 21) | (bytes[7] << 14) | (bytes[8] << 7) | bytes[9]);
+    }
+    const units = [];
+    while (at + 7 <= bytes.length && bytes[at] === 0xff) {
+      const length = ((bytes[at + 3] & 3) << 11) | (bytes[at + 4] << 3) | (bytes[at + 5] >> 5);
+      const header = bytes[at + 1] & 1 ? 7 : 9;
+      units.push(bytes.subarray(at + header, at + length));
+      at += length;
+    }
+    return { units, whole: at === bytes.length };
+  };
+  const intoAdts = await sublime.convert(clip, "mp4", "aac", { stripMetadata: true });
+  const copied = adtsUnits(intoAdts.bytes);
+  check(intoAdts.status === "converted-with-loss" && copied.whole && copied.units.length === 23 && intoAdts.losses.some((loss) => loss.includes("edit list")), `mp4 -> aac copies the AAC track: ${intoAdts.status} ${intoAdts.message} ${JSON.stringify(intoAdts.losses)}`);
+  const intoM4a = await sublime.convert(intoAdts.bytes, "aac", "m4a");
+  check(intoM4a.status.startsWith("converted") && intoM4a.warnings.some((warning) => warning.includes("no edit list")), `aac -> m4a copies the frames: ${intoM4a.status} ${intoM4a.message}`);
+  const back = await sublime.convert(intoM4a.bytes, "m4a", "aac");
+  check(back.status.startsWith("converted") && same(back.bytes, intoAdts.bytes), `mp4 -> aac -> m4a -> aac is the same frames: ${back.status} ${back.message}`);
+  const notCopied = await sublime.remux(new Blob([clip]), "mp4", "aac");
+  check(notCopied.status === "no-path" || notCopied.status === "failed", `remux leaves mp4 -> aac to convert: ${notCopied.status} ${notCopied.message}`);
+}
+
 if (threaded) {
   sublime.close();
 }
