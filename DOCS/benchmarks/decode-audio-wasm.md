@@ -1,5 +1,7 @@
 # Audio decoded a chunk at a time in the module
 
+**MP3** (2026-12-20, `perf/mp3-decode`): `decodeAudio` of the hour's MP3 in a worker, the fast module, takes 2.26 to 2.33 s in headless Chrome 158 against `decodeAudioData`'s 4.79 to 9.85 s and this module's 6.26 to 6.56 s before; in Firefox 162, 2.67 to 2.90 s against 6.08 to 6.16 s and 7.50 to 8.47 s; under node, 2.10 to 2.16 s against 5.73 to 5.76 s. Faster than the browsers' own decoder by twice or more, in a fifth of its memory. See the first block.
+
 **In browsers** (2026-12-19, `fix/decode-audio`, headless Chrome for Testing 158.0.8127.107 kept to the performance cores): an hour of stereo 44.1 kHz decoded by `decodeAudio` in a worker (the fast module) takes 6.1 s of MP3, 2.4 s of FLAC and 0.8 s of WAV, against `decodeAudioData` at the file's rate 4.5 to 4.8 s, 3.4 s and 2.1 s; copied into one `Float32Array` a channel and made an `AudioBuffer`, 6.9 s, 3.3 s and 1.7 s. `decodeAudio` peaks at 0.4 to 0.6 GB for the browser's processes against 3.1 to 3.8 GB for `decodeAudioData`. 1.5.0's loader never finished the FLAC or the WAV in a worker (its BYOB reads of the `Blob` stopped settling); the gap LimeKit saw in Chrome is the scheduler's (left to it on this loaded machine the same MP3 took 15 to 29 s; 10.4 s on the efficiency cores alone), not the loader's. Firefox 162: 6.9 s, 2.6 s and 1.2 s against `decodeAudioData`'s 6.0 s, 5.2 s and 8.3 s.
 
 **Latest** (2026-12-19, `perf/audio-decode`: ten minutes of Opus decode 1.30 to 1.45 times as fast as in 1.5.0 and AAC 1.28 times, in the fast module; see the last block. Before, `feat/decode-audio`, the fast module under node 26, pinned to one performance core): `decodeAudio` decodes an hour of stereo MP3 (61.5 MB) in 5.2 to 5.3 s, about 690 times real time, an hour of FLAC (330 MB) in 2.0 s and an hour of 16-bit WAV (635 MB) in 0.47 s, never holding more than 2 MiB of the file; the module's memory ends at 5.6 to 5.9 MB whatever the file. A minute from the middle takes 0.14 s of MP3 (32.5 MB read: the frame headers before it), 0.07 s of FLAC (8.1 MB read) and 0.02 s of WAV (12.6 MB).
@@ -37,6 +39,47 @@ go. "Module" is the size of its `WebAssembly.Memory` before and after;
 included.
 
 ## Results
+
+### 2026-12-20, `perf/mp3-decode`: the MP3 decoder
+
+The MP3 decoder made fast (`DOCS/benchmarks/mp3-wav.md` has what
+changed and the command line's numbers): the fast module of this branch
+against the same built from `feat/audio-1.6` (the 1.5.0 decoder), both
+by `scripts/check-wasm.sh`'s commands, on the hour's MP3 of the browser
+section below (`hour.mp3`, LAME at 192 kb/s, 86,401,611 bytes).
+
+**Browsers** (`bench/pairs/decode-audio-browser/run.mjs temp/bench
+<browser> 1 native,drop hour.mp3`, then `drop` with the module before
+in its place; two rounds, in turn; `BENCH_CPUS=0-15`; load average 4
+to 7, other agents' tests running):
+
+| Browser | `decodeAudioData` | `decodeAudio` (`drop`), this branch | `decodeAudio`, before | Peak |
+|---|---|---|---|---|
+| Chrome for Testing 158.0.8127.107 | 9.85, 4.79 s | **2.26, 2.33 s** | 6.26, 6.56 s | 3.3 GB against 0.63 to 0.65 GB |
+| Firefox 162.0.1 | 6.08, 6.16 s | **2.67, 2.90 s** | 7.50, 8.47 s | 2.4 GB against 0.87 to 0.88 GB |
+
+`decodeAudioData` decodes on threads of the browser's (FFmpeg); the
+module on one, the worker's. Its first round in Chrome came while the
+machine's load was falling from 20.
+
+**Node** (`bench/pairs/decode-audio-wasm.mjs`, pinned to core 2, the two
+modules in turn, at a load average under 5): 2.10 to 2.16 s (1,670 to 1,710
+times real time) against 5.73 to 5.76 s (2.7 times). Later rounds at a
+load average of 20 to 180 kept the ratio (5.0 to 7.9 s against 15.2 to
+22.5 s).
+
+**Where the module's time goes** (`node --cpu-prof`, a build with its
+name section and the decoder's stages kept out of line): Huffman
+decoding 32%, the synthesis window 16%, the synthesis's cosine
+transform 14%, the inverse transforms with their turns between rows and
+columns 12% (and 6% more in the window and transform of rows),
+scalefactors and requantisation 6%, the loader's JavaScript 5%.
+Hand-written SIMD kernels for the window and for the last halvings of
+the cosine transform gave nothing over the vectoriser's code
+(`DOCS/benchmarks/wasm.md`, Rejected), so none is kept: what made the
+module fast is the same as what made the command line fast, the
+transforms written over rows of subbands and columns of steps that the
+compiler runs four lanes at a time, here with `simd128`.
 
 ### 2026-12-19, `fix/decode-audio`: browsers
 

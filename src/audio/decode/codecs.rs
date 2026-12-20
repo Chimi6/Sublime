@@ -231,10 +231,21 @@ impl PacketDecoder for Mp3Decoder {
             let length = header.frame_bytes().unwrap_or(left).min(left);
             let frame = &packet[at..at + length];
             at += length.max(1);
-            self.samples.clear();
-            self.frames.decode(&header, frame, &mut self.samples);
             let coded = header.channels();
             let wanted = usize::from(self.channels);
+            if coded == wanted && out.channels.len() == coded {
+                // Straight into the planes, then to full scale at 1.0.
+                let start = out.frames();
+                self.frames.decode_planar(&header, frame, &mut out.channels);
+                for channel in &mut out.channels {
+                    for sample in channel.iter_mut().skip(start) {
+                        *sample *= MP3_SCALE;
+                    }
+                }
+                continue;
+            }
+            self.samples.clear();
+            self.frames.decode(&header, frame, &mut self.samples);
             if coded == wanted {
                 out.spread(&self.samples, |sample| sample * MP3_SCALE);
             } else if coded == 1 {

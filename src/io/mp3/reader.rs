@@ -445,6 +445,35 @@ pub fn read_mp3_with(
     Ok(notes)
 }
 
+/// A sample rounded to the nearest 16-bit value (halves away from zero),
+/// and whether it was beyond full scale and clipped. The same as
+/// `round` then `clamp`, in steps the compiler can vectorise: `round`
+/// is a library call on the baseline x86-64, and so is a conversion to
+/// an integer that saturates.
+#[inline]
+fn to_sixteen(sample: f32) -> (i32, bool) {
+    /// One and a half times 2^23: added to a number within 2^22 it
+    /// leaves the nearest whole number (halves to even) in the low bits.
+    const MAGIC: f32 = 12_582_912.0;
+    // Not a number is zero, and counted as clipped, as `round` and
+    // `clamp` then a conversion make it.
+    let missing = sample.is_nan();
+    let limited = if missing {
+        0.0
+    } else {
+        sample.clamp(-40_000.0, 40_000.0)
+    };
+    let even = (limited + MAGIC) - MAGIC;
+    // Exact: what rounding to even took off, at most a half.
+    let taken = limited - even;
+    let up = f32::from(u8::from(taken == 0.5 && limited > 0.0));
+    let down = f32::from(u8::from(taken == -0.5 && limited < 0.0));
+    let rounded = even + up - down;
+    let clipped = rounded.clamp(-32_768.0, 32_767.0);
+    let value = (clipped + MAGIC).to_bits() as i32 - MAGIC.to_bits() as i32;
+    (value, clipped != rounded || missing)
+}
+
 /// The decoded stream on its way to the sink.
 struct Stream {
     channels: usize,
@@ -506,10 +535,9 @@ impl Stream {
 
     #[inline]
     fn push(&mut self, sample: f32) {
-        let rounded = sample.round();
-        let clipped = rounded.clamp(-32768.0, 32767.0);
-        self.clipped += u64::from(clipped != rounded);
-        self.pending.push(clipped as i32);
+        let (value, clipped) = to_sixteen(sample);
+        self.clipped += u64::from(clipped);
+        self.pending.push(value);
     }
 
     /// Takes one frame's samples, of `channels` channels.
@@ -524,9 +552,15 @@ impl Stream {
         self.skip -= dropped;
         let samples = &samples[dropped as usize * channels..];
         if channels == self.channels {
-            for sample in samples {
-                self.push(*sample);
+            let from = self.pending.len();
+            self.pending.resize(from + samples.len(), 0);
+            let mut clipped = 0u32;
+            for (target, sample) in self.pending[from..].iter_mut().zip(samples) {
+                let (value, beyond) = to_sixteen(*sample);
+                *target = value;
+                clipped += u32::from(beyond);
             }
+            self.clipped += u64::from(clipped);
         } else if channels == 1 {
             self.remixed = true;
             for sample in samples {
@@ -556,5 +590,56 @@ impl Stream {
         }
         sink.finish()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The vectorisable rounding is `round` then `clamp`, halves and the
+    /// edges of the range included.
+    #[test]
+    fn rounding_to_sixteen_bits_is_round_then_clamp() {
+        let mut values = vec![
+            0.0,
+            -0.0,
+            0.5,
+            -0.5,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            0.499_999_97,
+            -0.499_999_97,
+            32_766.5,
+            32_767.0,
+            32_767.5,
+            32_768.0,
+            -32_768.0,
+            -32_768.5,
+            -32_769.0,
+            1e9,
+            -1e9,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        let mut state = 0x1234_5678u32;
+        for _ in 0..100_000 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let value = (state as i32) as f32 / 32_768.0;
+            values.push(value);
+            values.push(value.trunc() + 0.5);
+        }
+        for value in values {
+            let rounded = value.round();
+            let clipped = rounded.clamp(-32_768.0, 32_767.0);
+            assert_eq!(
+                to_sixteen(value),
+                (clipped as i32, clipped != rounded),
+                "{value}"
+            );
+        }
     }
 }

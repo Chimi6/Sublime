@@ -107,6 +107,30 @@ blocks, alias reduction, the inverse transform with its four windows,
 and the synthesis filter (`filter.rs`: the 32-point cosine transform by
 halving, then the 512-tap window). Single precision throughout.
 
+How it is fast (`DOCS/benchmarks/mp3-wav.md`):
+
+- **Huffman codes** are read from a word of the bits ahead, refilled
+  from memory only when fewer bits are left than a pair can take; a
+  table entry holds the pair, its code's length and the length with
+  the signs, so the next code is found before this one's signs are
+  read; signs are put on without a branch.
+- **The long inverse transform** (a cosine transform of type IV, 18
+  points) is a 9-point complex FFT (three of three points, then three
+  across them) between two turns, run on rows across the subbands
+  (each line of every subband side by side), so that every step runs
+  over four subbands or more at once.
+- **The synthesis filter's matrixing** runs on 36 steps at once, a
+  granule of each channel or both granules of one: the 32-point
+  cosine transform by halving down to 8 points, then the 8 points'
+  last three halvings with every value held at once. The window keeps
+  33 of each step's 64 values (the others are those negated or
+  mirrored) and sums outputs `j` and `32 - j` from the same two.
+
+The output is what a decoder that kept each stage as the standard
+writes it gives, but for rounding (the inverse transform's FFT): on the
+benchmark's song 0.035 of a 16-bit step from 1.5.0's, no sample more
+than one step apart, and as close to ffmpeg's and mpg123's as before.
+
 `reader.rs` finds the frames: a frame is one when another of its stream
 follows it, when it follows one, or when the file or a tag ends it, so
 junk and tags between frames are passed over (with a warning for what is

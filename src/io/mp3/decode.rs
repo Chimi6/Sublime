@@ -8,7 +8,9 @@
 #![allow(clippy::needless_range_loop)]
 
 use super::bits::BitReader;
-use super::filter::{self, BLOCK_NORMAL, BLOCK_SHORT, Synthesis, Tables};
+use super::filter::{
+    self, BLOCK_NORMAL, BLOCK_SHORT, Column, LANES, Row, STEPS, SUBBANDS, Synthesis, Tables,
+};
 use super::header::{Header, crc16};
 use super::huffman::{self, LEAF, ROOT};
 use super::tables::{
@@ -131,7 +133,9 @@ pub fn quarter_power(quarters: i32) -> f32 {
 
 /// One channel's state between frames.
 struct Channel {
-    overlap: Box<[[f32; 18]; 32]>,
+    /// What each subband's last transform leaves for the next, a row
+    /// across the subbands for each of its 18 samples.
+    overlap: Box<[Row; 18]>,
     synthesis: Synthesis,
     /// The scalefactors of the granule before, which the second granule
     /// of a frame may share.
@@ -141,7 +145,7 @@ struct Channel {
 impl Default for Channel {
     fn default() -> Channel {
         Channel {
-            overlap: Box::new([[0.0; 18]; 32]),
+            overlap: Box::new([[0.0; SUBBANDS]; 18]),
             synthesis: Synthesis::default(),
             scalefactors: [0; MAX_BANDS + 1],
         }
@@ -157,6 +161,32 @@ struct Lines {
     /// The right channel's scalefactors as intensity positions: 255
     /// where the band is not intensity coded.
     positions: [u8; MAX_BANDS + 1],
+}
+
+/// Where a frame's samples go.
+enum Place<'a> {
+    /// The channels (how many is the second field) interleaved.
+    Interleaved(&'a mut [f32], usize),
+    /// Each channel in its own slice (the second empty for one channel).
+    Planar(&'a mut [f32], &'a mut [f32]),
+}
+
+impl Place<'_> {
+    /// Where sample `sample` of `channel` goes, and how far apart that
+    /// channel's samples are.
+    fn channel(&mut self, channel: usize, sample: usize) -> (&mut [f32], usize) {
+        match self {
+            Place::Interleaved(all, channels) => {
+                let start = (sample * *channels + channel).min(all.len());
+                (&mut all[start..], *channels)
+            }
+            Place::Planar(left, right) => {
+                let plane = if channel == 0 { left } else { right };
+                let start = sample.min(plane.len());
+                (&mut plane[start..], 1)
+            }
+        }
+    }
 }
 
 /// What became of a frame.
@@ -206,6 +236,47 @@ impl Decoder {
         let channels = header.channels();
         let start = out.len();
         out.resize(start + header.samples() * channels, 0.0);
+        self.decode_to(
+            header,
+            frame,
+            Place::Interleaved(&mut out[start..], channels),
+        )
+    }
+
+    /// Decodes `frame` as `decode` does, each channel's samples added to
+    /// its own plane: `planes` holds one for each of `header.channels()`,
+    /// all as long. Nothing is decoded when it does not.
+    pub fn decode_planar(
+        &mut self,
+        header: &Header,
+        frame: &[u8],
+        planes: &mut [Vec<f32>],
+    ) -> Outcome {
+        let samples = header.samples();
+        match planes {
+            [only] if header.channels() == 1 => {
+                let start = only.len();
+                only.resize(start + samples, 0.0);
+                self.decode_to(header, frame, Place::Planar(&mut only[start..], &mut []))
+            }
+            [left, right] if header.channels() == 2 && left.len() == right.len() => {
+                let start = left.len();
+                left.resize(start + samples, 0.0);
+                right.resize(start + samples, 0.0);
+                let place = Place::Planar(&mut left[start..], &mut right[start..]);
+                self.decode_to(header, frame, place)
+            }
+            _ => Outcome {
+                decoded: false,
+                check_failed: false,
+            },
+        }
+    }
+
+    /// Decodes `frame` into `place`, which holds the frame's samples, as
+    /// silence until they are written.
+    fn decode_to(&mut self, header: &Header, frame: &[u8], mut place: Place<'_>) -> Outcome {
+        let channels = header.channels();
         let mut outcome = Outcome {
             decoded: false,
             check_failed: false,
@@ -247,10 +318,14 @@ impl Decoder {
         if needed > main_bits {
             return outcome;
         }
-        let tables = filter::tables();
         let main = std::mem::take(&mut self.main);
         let mut reader = BitReader::new(&main);
-        for granule in 0..header.granules() {
+        let tables = filter::tables();
+        // The synthesis filter's matrixing runs over 36 steps at once:
+        // a granule of each channel, or both granules of one.
+        let mut time = [[0f32; LANES]; 32];
+        let granules = header.granules();
+        for granule in 0..granules {
             for channel in 0..channels {
                 let info = &side.granules[granule][channel];
                 let end = reader.position() + info.part2_3_length;
@@ -262,35 +337,68 @@ impl Decoder {
                 let scale = side.granules[granule][1].scalefac_compress & 1;
                 let [left, right] = &mut *self.lines;
                 stereo(header, left, right, scale);
-            }
-            for channel in 0..channels {
-                let info = &side.granules[granule][channel];
-                let lines = &mut self.lines[channel];
-                let state = &mut self.channels[channel];
-                let mut time = [[0f32; 32]; 18];
-                // A mixed block's first subbands are long ones with the
-                // normal window, whatever the block's type.
-                let mixed = match (info.mixed, header.band_table()) {
-                    (false, _) => 0,
-                    (true, 8) => 4,
-                    (true, _) => 2,
-                };
-                hybrid(tables, lines, info, mixed, &mut state.overlap, &mut time);
-                let base = start + granule * 576 * channels + channel;
-                for (step, bands) in time.iter_mut().enumerate() {
-                    let mut pcm = [0f32; 32];
-                    state.synthesis.step(tables, bands, &mut pcm);
-                    let from = base + step * 32 * channels;
-                    let targets = out[from..].iter_mut().step_by(channels);
-                    for (target, sample) in targets.zip(&pcm) {
-                        *target = *sample;
-                    }
+                for channel in 0..2 {
+                    let first = channel * STEPS;
+                    self.transform(
+                        tables,
+                        header,
+                        &side.granules[granule][channel],
+                        channel,
+                        &mut time,
+                        first,
+                    );
                 }
+                filter::matrix(tables, &mut time);
+                for channel in 0..2 {
+                    let first = channel * STEPS;
+                    let (out, stride) = place.channel(channel, granule * 576);
+                    let synthesis = &mut self.channels[channel].synthesis;
+                    synthesis.window(tables, &time, first, STEPS, out, stride);
+                }
+            } else {
+                let first = granule * STEPS;
+                self.transform(
+                    tables,
+                    header,
+                    &side.granules[granule][0],
+                    0,
+                    &mut time,
+                    first,
+                );
             }
+        }
+        if channels == 1 {
+            filter::matrix(tables, &mut time);
+            let synthesis = &mut self.channels[0].synthesis;
+            let (out, stride) = place.channel(0, 0);
+            synthesis.window(tables, &time, 0, granules * STEPS, out, stride);
         }
         self.main = main;
         outcome.decoded = true;
         outcome
+    }
+
+    /// A granule of one channel from its lines, in `self.lines`, to its
+    /// subband samples in time, lanes `first..first + 18` of `time`.
+    fn transform(
+        &mut self,
+        tables: &Tables,
+        header: &Header,
+        info: &GranuleInfo,
+        channel: usize,
+        time: &mut [Column; 32],
+        first: usize,
+    ) {
+        // A mixed block's first subbands are long ones with the normal
+        // window, whatever the block's type.
+        let mixed = match (info.mixed, header.band_table()) {
+            (false, _) => 0,
+            (true, 8) => 4,
+            (true, _) => 2,
+        };
+        let lines = &mut self.lines[channel];
+        let state = &mut self.channels[channel];
+        hybrid(tables, lines, info, mixed, &mut state.overlap, time, first);
     }
 
     /// Reads one channel of one granule: scalefactors, then lines scaled
@@ -435,6 +543,46 @@ fn read_scalefactors(
     preflag
 }
 
+/// The bits ahead of a reader, held in a word so that the next code is
+/// found without a load from memory.
+struct Cache<'a, 'b> {
+    reader: &'b BitReader<'a>,
+    /// Bits from the start of the reader's slice.
+    position: usize,
+    /// The bits from `position` on, the next in the top bit.
+    cache: u64,
+    /// How many of `cache`'s bits are the slice's.
+    count: u32,
+}
+
+impl<'a, 'b> Cache<'a, 'b> {
+    fn new(reader: &'b BitReader<'a>) -> Cache<'a, 'b> {
+        Cache {
+            reader,
+            position: reader.position(),
+            cache: 0,
+            count: 0,
+        }
+    }
+
+    /// Makes sure at least `wanted` bits (at most 57) are held.
+    #[inline(always)]
+    fn hold(&mut self, wanted: u32) {
+        if self.count < wanted {
+            self.cache = self.reader.window_at(self.position);
+            self.count = 64 - (self.position & 7) as u32;
+        }
+    }
+
+    /// Steps over `count` bits, no more than are held.
+    #[inline(always)]
+    fn take(&mut self, count: u32) {
+        self.cache <<= count;
+        self.count -= count;
+        self.position += count as usize;
+    }
+}
+
 /// Reads the Huffman-coded lines of one channel of one granule, up to
 /// bit `end`, as signed values to the power 4/3. The count of lines
 /// read: the rest are zero.
@@ -449,6 +597,7 @@ fn read_lines(
     let big_end = (info.big_values * 2).min(576);
     let bounds = [info.region_starts[0], info.region_starts[1], 576];
     let mut line = 0;
+    let mut bits = Cache::new(reader);
     'regions: for (region, bound) in bounds.iter().enumerate() {
         let bound = (*bound).min(big_end);
         if bound <= line {
@@ -462,11 +611,19 @@ fn read_lines(
             continue;
         }
         let escape = u32::from(LINBITS[table]);
+        // The most bits one pair can take: its code, and with escapes
+        // two values' high parts; a sign each.
+        let most = if escape > 0 {
+            19 + 2 * escape + 2
+        } else {
+            19 + 2
+        };
         while line < bound {
-            if reader.position() >= end {
+            if bits.position >= end {
                 break 'regions;
             }
-            let window = reader.window();
+            bits.hold(most);
+            let window = bits.cache;
             let mut entry = book[(window >> (64 - ROOT)) as usize];
             if entry & LEAF == 0 {
                 let width = entry >> 16;
@@ -477,58 +634,78 @@ fn read_lines(
                     .unwrap_or(LEAF);
             }
             let mut used = (entry >> 8) & 31;
-            let mut rest = window << used;
-            for (target, value) in lines[line..line + 2]
-                .iter_mut()
-                .zip([(entry >> 4) & 15, entry & 15])
-            {
-                let mut size = value;
-                if size == 15 && escape > 0 {
-                    size += (rest >> (64 - escape)) as u32;
-                    rest <<= escape;
-                    used += escape;
+            let mut sizes = [(entry >> 4) & 15, entry & 15];
+            if escape > 0 && (sizes[0] == 15 || sizes[1] == 15) {
+                // An escape: fifteen and the value's high part follow
+                // (each value's sign comes after its own escape bits).
+                let mut rest = window << used;
+                for (target, size) in lines[line..line + 2].iter_mut().zip(&mut sizes) {
+                    if *size == 15 {
+                        *size += (rest >> (64 - escape)) as u32;
+                        rest <<= escape;
+                        used += escape;
+                    }
+                    if *size == 0 {
+                        *target = 0.0;
+                        continue;
+                    }
+                    let power = powers[*size as usize];
+                    *target = if rest >> 63 != 0 { -power } else { power };
+                    rest <<= 1;
+                    used += 1;
                 }
-                if size == 0 {
-                    *target = 0.0;
-                    continue;
-                }
-                let power = powers[size as usize];
-                *target = if rest >> 63 != 0 { -power } else { power };
-                rest <<= 1;
-                used += 1;
+                bits.take(used);
+                line += 2;
+                continue;
             }
-            reader.skip(used as usize);
+            // No escape: each value other than zero is followed by its
+            // sign, taken without a branch. The entry has the length of
+            // the whole, so the next code is found without waiting for
+            // the signs.
+            bits.take((entry >> 16) & 31);
+            let rest = window << used;
+            let first_nonzero = u32::from(sizes[0] != 0);
+            let first_sign = (rest >> 63) as u32 & first_nonzero;
+            let rest = rest << first_nonzero;
+            let second_nonzero = u32::from(sizes[1] != 0);
+            let second_sign = (rest >> 63) as u32 & second_nonzero;
+            let pair = &mut lines[line..line + 2];
+            pair[0] = f32::from_bits(powers[sizes[0] as usize].to_bits() | first_sign << 31);
+            pair[1] = f32::from_bits(powers[sizes[1] as usize].to_bits() | second_sign << 31);
             line += 2;
         }
     }
     // The quadruples of values no larger than one, to the end of the
     // granule's bits.
-    while line + 4 <= 576 && reader.position() < end {
-        let window = reader.window();
+    while line + 4 <= 576 && bits.position < end {
+        // A code of at most six bits and four signs.
+        bits.hold(10);
+        let window = bits.cache;
         let (values, length) = if info.count1_table {
             (!(window >> 60) as u32 & 15, 4)
         } else {
             let entry = u32::from(all.quads[(window >> 58) as usize]);
             (entry & 15, entry >> 4)
         };
-        let mut used = length;
         let mut rest = window << length;
+        let mut used = length;
         let mut four = [0f32; 4];
         for (place, value) in four.iter_mut().enumerate() {
-            if values & (8 >> place) == 0 {
-                continue;
-            }
-            *value = if rest >> 63 != 0 { -1.0 } else { 1.0 };
-            rest <<= 1;
-            used += 1;
+            // Each value that is one is followed by its sign.
+            let one = (values >> (3 - place)) & 1;
+            let sign = (rest >> 63) as u32 & one;
+            *value = f32::from_bits(f32::from(one as u8).to_bits() | sign << 31);
+            rest <<= one;
+            used += one;
         }
-        if reader.position() + used as usize > end {
+        if bits.position + used as usize > end {
             break;
         }
         lines[line..line + 4].copy_from_slice(&four);
-        reader.skip(used as usize);
+        bits.take(used);
         line += 4;
     }
+    reader.set_position(bits.position);
     lines[line..].fill(0.0);
     line
 }
@@ -652,8 +829,9 @@ fn hybrid(
     target: &mut Lines,
     info: &GranuleInfo,
     mixed_subbands: usize,
-    overlap: &mut [[f32; 18]; 32],
-    time: &mut [[f32; 32]; 18],
+    overlap: &mut [Row; 18],
+    time: &mut [Column; 32],
+    first: usize,
 ) {
     let short = info.is_short();
     let lines = &mut target.lines;
@@ -697,33 +875,58 @@ fn hybrid(
     if boundaries > 0 {
         count = count.max(boundaries * 18 + 8);
     }
-    let active = count.div_ceil(18).min(32);
-    for (subband, overlap) in overlap.iter_mut().enumerate() {
+    let active = count.div_ceil(18).min(SUBBANDS);
+    // The lines as rows across the subbands, so that each step of the
+    // transforms runs over every subband at once.
+    let mut rows = [[0f32; SUBBANDS]; 18];
+    for (subband, column) in lines.chunks_exact(18).enumerate().take(active) {
+        for (row, line) in rows.iter_mut().zip(column) {
+            row[subband] = *line;
+        }
+    }
+    let mut outs = [[0f32; SUBBANDS]; 18];
+    let long_end = long_subbands.min(active);
+    if long_end > 0 {
+        let mut folded = [[0f32; SUBBANDS]; 18];
+        tables.dct4_rows(&rows, &mut folded, long_end);
+        let normal_end = mixed_subbands.min(long_end);
+        tables.window_rows(&folded, BLOCK_NORMAL, overlap, &mut outs, 0..normal_end);
+        tables.window_rows(
+            &folded,
+            info.block_type,
+            overlap,
+            &mut outs,
+            normal_end..long_end,
+        );
+    }
+    for subband in long_end..active {
+        let mut column = [0f32; 18];
+        let mut previous = [0f32; 18];
+        for (at, row) in rows.iter().enumerate() {
+            column[at] = row[subband];
+            previous[at] = overlap[at][subband];
+        }
         let mut out = [0f32; 18];
-        if subband >= active {
-            tables.inverse_silent(overlap, &mut out);
-        } else if subband >= long_subbands {
-            tables.inverse_short(&lines[subband * 18..subband * 18 + 18], overlap, &mut out);
-        } else {
-            let block_type = if subband < mixed_subbands {
-                BLOCK_NORMAL
-            } else {
-                info.block_type
-            };
-            tables.inverse_long(
-                &lines[subband * 18..subband * 18 + 18],
-                block_type,
-                overlap,
-                &mut out,
-            );
+        tables.inverse_short(&column, &mut previous, &mut out);
+        for at in 0..18 {
+            outs[at][subband] = out[at];
+            overlap[at][subband] = previous[at];
         }
-        if subband % 2 == 1 {
-            for sample in out.iter_mut().skip(1).step_by(2) {
-                *sample = -*sample;
-            }
+    }
+    for (out, held) in outs.iter_mut().zip(overlap.iter_mut()) {
+        out[active..].copy_from_slice(&held[active..]);
+        held[active..].fill(0.0);
+    }
+    // Every other sample of every other subband negated, and each
+    // subband's samples put together for the synthesis filter.
+    for out in outs.iter_mut().skip(1).step_by(2) {
+        for sample in out.iter_mut().skip(1).step_by(2) {
+            *sample = -*sample;
         }
-        for (step, sample) in out.iter().enumerate() {
-            time[step][subband] = *sample;
+    }
+    for (subband, column) in time.iter_mut().enumerate() {
+        for (sample, out) in column[first..first + STEPS].iter_mut().zip(&outs) {
+            *sample = out[subband];
         }
     }
 }
@@ -739,6 +942,54 @@ mod tests {
         assert_eq!(quarter_power(-4), 0.5);
         assert!((quarter_power(-1) - 0.840_896_4).abs() < 1e-6);
         assert!((quarter_power(3) - 1.681_792_8).abs() < 1e-6);
+    }
+
+    /// Planes hold what the interleaved samples hold, for one channel and
+    /// two, MPEG-1 and MPEG-2 (one granule a frame).
+    #[test]
+    fn planes_are_the_interleaved_samples() {
+        let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mp3/lame/");
+        for name in [
+            "cbr-128-44-joint",
+            "cbr-64-48-mono",
+            "mpeg2-24-mono",
+            "mpeg2-16-stereo",
+        ] {
+            let bytes = std::fs::read(format!("{directory}{name}.mp3")).expect("a fixture");
+            let mut interleaved_decoder = Decoder::new();
+            let mut planar_decoder = Decoder::new();
+            let mut interleaved = Vec::new();
+            let mut planes = Vec::new();
+            let mut at = 0;
+            let mut frames = 0;
+            while let Some(header) = bytes
+                .get(at..at + 4)
+                .and_then(|field| Header::parse([field[0], field[1], field[2], field[3]]))
+            {
+                let length = header.frame_bytes().expect("a bitrate");
+                let Some(frame) = bytes.get(at..at + length) else {
+                    break;
+                };
+                if planes.is_empty() {
+                    planes = vec![Vec::new(); header.channels()];
+                }
+                interleaved_decoder.decode(&header, frame, &mut interleaved);
+                planar_decoder.decode_planar(&header, frame, &mut planes);
+                at += length;
+                frames += 1;
+            }
+            assert!(frames > 10, "{name}");
+            let channels = planes.len();
+            for (channel, plane) in planes.iter().enumerate() {
+                let expected: Vec<f32> = interleaved
+                    .iter()
+                    .skip(channel)
+                    .step_by(channels)
+                    .copied()
+                    .collect();
+                assert_eq!(plane, &expected, "{name} channel {channel}");
+            }
+        }
     }
 
     #[test]

@@ -9,8 +9,10 @@ use super::tables::QUAD_A;
 /// The bits the first lookup takes.
 pub const ROOT: u32 = 9;
 
-/// Set in an entry that ends a code: its length is in bits 8 to 12 and
-/// the pair of values in the low eight. Otherwise the entry points at a
+/// Set in an entry that ends a code: its length is in bits 8 to 12, the
+/// pair of values in the low eight, and in bits 16 to 20 the length with
+/// a bit for each value other than zero (its sign), which is what the
+/// pair takes when neither value escapes. Otherwise the entry points at a
 /// second table: its index bits in bits 16 and up, its place in the low
 /// sixteen.
 pub const LEAF: u32 = 1 << 31;
@@ -78,7 +80,9 @@ impl Book {
             let bits = word >> 8;
             let first = (pair / code.side) as u32;
             let second = (pair % code.side) as u32;
-            let leaf = LEAF | (length << 8) | (first << 4) | second;
+            let signs = u32::from(first != 0) + u32::from(second != 0);
+            let whole = (length + signs) << 16;
+            let leaf = LEAF | whole | (length << 8) | (first << 4) | second;
             if length <= ROOT {
                 let start = (bits << (ROOT - length)) as usize;
                 let span = 1usize << (ROOT - length);
@@ -131,7 +135,12 @@ fn cube_root(value: f64) -> f64 {
     }
     let mut guess = value.max(1.0);
     for _ in 0..64 {
-        guess = (2.0 * guess + value / (guess * guess)) / 3.0;
+        let next = (2.0 * guess + value / (guess * guess)) / 3.0;
+        // Where it stands still it would stay: the same bits as all 64.
+        if next == guess {
+            break;
+        }
+        guess = next;
     }
     guess
 }
