@@ -2,7 +2,7 @@
 //! another, each decoded and handed to the sink as 16-bit samples.
 
 use super::config::{AdtsHeader, Config, Program};
-use super::decode::{Decoder, FRAME};
+use super::decode::Decoder;
 use crate::audio::metadata::MAX_BYTES;
 use crate::audio::{AudioError, AudioSink, Block, Metadata, Notes, SampleFormat, Source, Spec};
 use crate::io::id3;
@@ -140,11 +140,14 @@ impl Feed<'_, '_> {
 }
 
 /// The decoder for the stream a first frame starts: its header says
-/// the arrangement, or its first element does.
+/// the arrangement, or its first element does; the frame says whether
+/// the stream has band replication and parametric stereo.
 fn decoder_for(header: &AdtsHeader, payload: &[u8]) -> Result<Decoder, AudioError> {
     let setup = Config::from_adts(header);
     if header.channel_config != 0 {
-        return Decoder::new(&setup);
+        let mut config = Config::parse(&setup)?;
+        config.settle(payload);
+        return Decoder::with_config(config);
     }
     // No numbered arrangement: the frame starts with a program
     // configuration.
@@ -166,6 +169,7 @@ fn decoder_for(header: &AdtsHeader, payload: &[u8]) -> Result<Decoder, AudioErro
     let mut config = Config::parse(&stereo)?;
     config.channel_config = 0;
     config.program = Some(program);
+    config.settle(payload);
     Decoder::with_config(config)
 }
 
@@ -276,7 +280,7 @@ pub fn read_aac(source: &mut Source<'_>, sink: &mut dyn AudioSink) -> Result<Not
             blocks += header.blocks as u64;
             feed.skip(header.frame_bytes);
         }
-        total = Some(blocks * FRAME as u64);
+        total = Some(blocks);
         feed.source.seek_to(start)?;
         feed.start = 0;
         feed.end = 0;
@@ -314,7 +318,9 @@ pub fn read_aac(source: &mut Source<'_>, sink: &mut dyn AudioSink) -> Result<Not
         };
         if output.is_none() {
             // The decoder knows the stream's shape once it has decoded
-            // a frame of it.
+            // a frame of it, and the frames a block gives.
+            let block_frames = decoder.max_frames() as u64;
+            total = total.map(|blocks| blocks * block_frames);
             let spec = Spec {
                 channels: decoder.channels(),
                 sample_rate: decoder.sample_rate(),

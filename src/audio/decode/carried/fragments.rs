@@ -15,7 +15,10 @@
 //! one before it; one found by a seek must state it, or the file is
 //! read from its first fragment.
 
-use super::{IsoPackets, Reads, choose_iso, decode_error, describe_iso, read_sample, rescale};
+use super::{
+    IsoPackets, Reads, choose_iso, decode_error, describe_iso, read_sample, rescale, settle_iso,
+};
+use crate::audio::decode::codecs::aac_block_frames;
 use crate::audio::decode::{
     Beside, Bytes, Coding, DecodeError, Described, Packet, PacketDecoder, Packets,
 };
@@ -187,6 +190,9 @@ struct FragmentPackets {
     /// later fragment's time so that it lands where counting packets
     /// puts it.
     excess: u64,
+    /// For AAC, the frames a packet decodes to: 1,024, or 2,048 with
+    /// band replication.
+    block: u64,
     /// Where the first `moof` starts.
     first_moof: Option<u64>,
     /// The random access index: each fragment's decode time and `moof`.
@@ -216,6 +222,7 @@ impl FragmentPackets {
             scale: 1,
             origin: 0,
             excess: 0,
+            block: crate::io::aac::FRAME as u64,
             first_moof: None,
             random: None,
             fragment: Fragment::default(),
@@ -232,7 +239,7 @@ impl FragmentPackets {
         let ticks = u64::try_from(time.saturating_sub(self.origin)).unwrap_or(0);
         let frames = rescale(ticks, self.scale, self.rate);
         match self.coding {
-            Coding::Aac { .. } => aac_place(frames, self.excess),
+            Coding::Aac { .. } => aac_place(frames, self.excess, self.block),
             _ => frames,
         }
     }
@@ -263,7 +270,7 @@ impl FragmentPackets {
             starts.push(start);
             ticks = ticks.saturating_add(u64::from(sample.duration));
             decoded = match self.coding {
-                Coding::Aac { .. } => start.saturating_add(crate::io::aac::FRAME as u64),
+                Coding::Aac { .. } => start.saturating_add(self.block),
                 _ => match base {
                     Some(base) => rescale(base.saturating_add(ticks), self.scale, self.rate),
                     None => place.saturating_add(rescale(ticks, self.scale, self.rate)),
@@ -452,9 +459,9 @@ impl FragmentPackets {
 
 /// Where on the decode line an AAC fragment lies whose time comes to
 /// `frames` from the first's: less the first fragment's `excess`, on
-/// AAC's steps of 1,024, as counting packets puts them.
-fn aac_place(frames: u64, excess: u64) -> u64 {
-    let step = crate::io::aac::FRAME as u64;
+/// steps of a packet's `step` frames, as counting packets puts them.
+fn aac_place(frames: u64, excess: u64, step: u64) -> u64 {
+    let step = step.max(1);
     let frames = frames.saturating_sub(excess);
     (frames + step / 2) / step * step
 }
@@ -484,8 +491,9 @@ impl FragmentPackets {
             left_out: left,
         };
         let table = &self.fragments.movie.tracks[index];
-        let track = table.track.clone();
+        let mut track = table.track.clone();
         let in_moov = !table.samples.is_empty();
+        let moov_first = table.samples.first().copied();
         let start = table.start;
         let in_moov_ticks = ticks_inside(&table.samples, self.bytes.length());
         self.index = index;
@@ -496,18 +504,26 @@ impl FragmentPackets {
         let random = demux::random_access(&mut Reads(&mut self.bytes), self.track_id);
         self.random = random.map_err(decode_error)?;
         let length = self.bytes.length();
-        let (first_time, (first_ticks, first_count)) = match (&first, in_moov) {
-            (_, true) => (Some(start), in_moov_ticks),
+        let (first_time, (first_ticks, first_count), first_sample) = match (&first, in_moov) {
+            (_, true) => (Some(start), in_moov_ticks, moov_first),
             (Some(top), false) => {
                 let (time, samples) = self.read_moof(top)?;
-                (time, ticks_inside(&samples, length))
+                (
+                    time,
+                    ticks_inside(&samples, length),
+                    samples.first().copied(),
+                )
             }
-            (None, false) => (None, (0, 0)),
+            (None, false) => (None, (0, 0), None),
         };
         let Some(first_time) = first_time else {
             return Ok(None);
         };
         self.origin = first_time;
+        // An AAC setup that leaves band replication to the stream is
+        // settled by the first packet.
+        settle_iso(&mut self.bytes, &mut track, first_sample.as_ref())?;
+        let block = aac_block_frames(&track.config);
         let last = self.last_fragment()?;
         let origin = self.origin;
         let since = |time: i64| u64::try_from(time.saturating_sub(origin)).unwrap_or(0);
@@ -522,21 +538,21 @@ impl FragmentPackets {
                     return 0;
                 };
                 match coding {
-                    // AAC's packets decode to 1,024 frames each,
-                    // whatever the durations say, as the whole index
-                    // counts them.
+                    // AAC's packets decode to 1,024 frames each (2,048
+                    // with band replication), whatever the durations
+                    // say, as the whole index counts them.
                     Coding::Aac { .. } => {
-                        let step = crate::io::aac::FRAME as u64;
-                        let packets = first_count.saturating_mul(step);
+                        let packets = first_count.saturating_mul(block);
                         excess = rescale(first_ticks, scale, rate).saturating_sub(packets);
-                        let place = aac_place(rescale(since(time), scale, rate), excess);
-                        place.saturating_add(count.saturating_mul(step))
+                        let place = aac_place(rescale(since(time), scale, rate), excess, block);
+                        place.saturating_add(count.saturating_mul(block))
                     }
                     _ => rescale(since(time).saturating_add(ticks), scale, rate),
                 }
             },
         );
         self.excess = excess;
+        self.block = block;
         let end = last;
         self.coding = described.coding.clone();
         self.rate = u64::from(described.sample_rate.max(1));

@@ -415,15 +415,23 @@ fn decode_aac(
     packets: &mut Packets<'_, '_>,
     sink: &mut dyn AudioSink,
 ) -> Result<Notes, ConvertError> {
-    let mut decoder = aac::Decoder::new(&track.config)?;
+    // The first packet settles what a setup leaves to the stream: band
+    // replication and parametric stereo.
+    let first = packets.next()?.map(<[u8]>::to_vec);
+    let mut config = aac::Config::parse(&track.config)?;
+    if let Some(first) = &first {
+        config.settle(first);
+    }
+    let mut decoder = aac::Decoder::with_config(config)?;
     let channels = usize::from(decoder.channels());
     let rate = decoder.sample_rate();
     let (skip, length) = played(media, track);
-    // The track counts samples at the output's rate; the decoder gives
-    // its core's, half that when band replication is left out.
+    // The track counts samples in its own timescale; the decoder gives
+    // its core's rate, or twice it with band replication.
     let skip = to_rate(skip, track.timescale, rate);
     // No more than the packets decode to, whatever the tables say.
-    let most = (packet_count * aac::FRAME as u64).saturating_sub(skip);
+    let block_frames = decoder.max_frames();
+    let most = (packet_count * block_frames as u64).saturating_sub(skip);
     let length = length.map(|length| to_rate(length, track.timescale, rate).min(most));
     let spec = Spec {
         channels: decoder.channels(),
@@ -437,7 +445,7 @@ fn decode_aac(
     let mut planes = vec![Vec::new(); channels];
     let mut damaged = 0u64;
     let mut notes = Notes::default();
-    while let Some(packet) = packets.next()? {
+    let mut decode_one = |packet: &[u8], output: &mut Pcm16| -> Result<(), ConvertError> {
         let frames = match decoder.decode(packet, &mut planes) {
             Ok(frames) => frames,
             Err(AudioError::Unsupported(message)) => {
@@ -447,12 +455,19 @@ fn decode_aac(
                 damaged += 1;
                 for plane in &mut planes {
                     plane.clear();
-                    plane.resize(aac::FRAME, 0.0);
+                    plane.resize(block_frames, 0.0);
                 }
-                aac::FRAME
+                block_frames
             }
         };
         output.take(&planes, frames, sink)?;
+        Ok(())
+    };
+    if let Some(first) = &first {
+        decode_one(first, &mut output)?;
+    }
+    while let Some(packet) = packets.next()? {
+        decode_one(packet, &mut output)?;
     }
     output.pad(channels, sink)?;
     sink.finish()?;

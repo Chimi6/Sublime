@@ -254,17 +254,19 @@ for (const [path, exact] of [
   }
 }
 {
-  // HE-AAC: the AAC-LC core at half the rate, and a warning that says so.
-  for (const [path, from] of [["aac/he-48-44-stereo.aac", "aac"], ["aac/he2-32-44.m4a", "m4a"]]) {
+  // HE-AAC: band replication and parametric stereo, at twice the core's
+  // rate, with nothing to warn of; an ADTS stream's first frame says so.
+  for (const [path, from, channels] of [["aac/he-48-44-stereo.aac", "aac", 2], ["aac/he-24-32-mono.aac", "aac", 1], ["aac/he2-32-44.m4a", "m4a", 2]]) {
     const bytes = fixture(path);
     const expected = wavSamples((await sublime.convert(bytes, from, "wav")).bytes);
     const decoded = await decodeAll(blob(bytes));
     check(sameFloats(sixteen(decoded.channels), expected), `${path}: differs from convert's WAV once rounded`);
-    check(decoded.info.sampleRate === 22050, `${path}: ${decoded.info.sampleRate} Hz`);
-    check(decoded.summary.warnings.some((warning) => warning.code === "he-aac-core-only" && warning.message.includes("HE-AAC")), `${path}: warnings ${JSON.stringify(decoded.summary.warnings)}`);
+    const rate = path.includes("-32-") && from === "aac" ? 32000 : 44100;
+    check(decoded.info.sampleRate === rate && decoded.info.channels === channels, `${path}: ${decoded.info.sampleRate} Hz, ${decoded.info.channels} channels`);
+    check(decoded.summary.warnings.length === 0, `${path}: warnings ${JSON.stringify(decoded.summary.warnings)}`);
   }
   const info = await sublime.probeAudio(blob(fixture("aac/he2-32-44.m4a")));
-  check(info.warnings.length === 1 && info.warnings[0].code === "he-aac-core-only" && info.warnings[0].message.includes("HE-AAC"), `probe he2: ${JSON.stringify(info)}`);
+  check(info.sampleRate === 44100 && info.channels === 2 && info.warnings.length === 0, `probe he2: ${JSON.stringify(info)}`);
   const plain = await decodeAll(blob(fixture("aac/lc-128-44-stereo.aac")));
   check(plain.summary.warnings.length === 0, `lc-128: warnings ${JSON.stringify(plain.summary.warnings)}`);
   // Opus: at 48 kHz from its pre-skip; an Ogg file's length exactly.
