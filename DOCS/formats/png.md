@@ -112,3 +112,9 @@ against zlib's levels 1 and 6). The pixels are the same.
 - On noise-like images the filter heuristic can choose Average where a
   fixed Sub compresses smaller; the measured case is in
   `DOCS/benchmarks/png-bmp.md`.
+
+## Orientation
+
+An `eXIf` chunk before the image data turns the pixels upright, as
+browsers show them; one after it is not read. The rule for every format:
+[orientation.md](orientation.md).

@@ -933,6 +933,19 @@ fn read_meta_rows(
     if let Some(tiff) = exif(meta, file) {
         notes.exif_dropped = !sink.exif(&tiff);
     }
+    // The rows come out turned by `irot` and `imir` (never by the Exif's
+    // orientation, a copy at most); a sink is told the turn as Exif
+    // would name it.
+    let turns = meta
+        .properties_of(item)
+        .any(|property| matches!(property, Property::Rotation(_) | Property::Mirror(_)));
+    if turns {
+        let placed = placement(meta, item, 1, 1);
+        sink.turned(crate::io::orient::orientation_of(
+            [placed.x_from[0], placed.x_from[1]],
+            [placed.y_from[0], placed.y_from[1]],
+        ));
+    }
     notes.other_images = other_images(meta);
     // A grid whose rows come out top to bottom streams a band of tiles at
     // a time; anything else is decoded whole first.

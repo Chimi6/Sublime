@@ -77,3 +77,9 @@ Lossless only:
   general LZ77; libwebp at its default effort writes files about 6%
   smaller on a real photograph (and takes about ten times longer).
 - VP8 inter frames do not occur in WebP and are refused.
+
+## Orientation
+
+The `EXIF` chunk's orientation is not applied: Chromium and Firefox do
+not apply it either. The rule for every format:
+[orientation.md](orientation.md).

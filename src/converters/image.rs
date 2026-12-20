@@ -99,13 +99,24 @@ impl Converter for ImagePair {
                     read_resized(read, &mut again, sink, name, context)
                 })
             }
-            // A JPEG goes onto a PDF page as it is, unless it is resized.
+            // A JPEG goes onto a PDF page as it is, unless it is resized
+            // or its Exif turns it (a PDF viewer would show it as stored).
             #[cfg(any(feature = "pdf", not(feature = "trimmed")))]
             (ImageFormat::Jpeg, ImageFormat::Pdf, false) => {
-                let effort = context.options.effort.unwrap_or_default();
-                let mut document = PdfDocument::new(output)?.with_effort(effort);
                 let mut jpeg = Vec::new();
                 input.read_to_end(&mut jpeg)?;
+                let turned = crate::io::jpeg::reader::exif_orientation_of(&jpeg)
+                    .is_some_and(|orientation| (2..=8).contains(&orientation));
+                if turned {
+                    let mut bytes = &jpeg[..];
+                    let mut again = Input::Stream(&mut bytes);
+                    let (read, name) = (self.read, self.name);
+                    return write_rows(self.write, output, context, &mut |sink, context| {
+                        read_resized(read, &mut again, sink, name, context)
+                    });
+                }
+                let effort = context.options.effort.unwrap_or_default();
+                let mut document = PdfDocument::new(output)?.with_effort(effort);
                 document
                     .jpeg_page(&jpeg)
                     .map_err(|failure| ConvertError::Malformed {
@@ -721,7 +732,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
         format: &formats::PNG,
         kind: ImageFormat::Png,
         read: Some(Fidelity::Conditional(
-            "16-bit samples stay 16-bit into PNG, TIFF, and Netpbm and become 8-bit elsewhere (and from interlaced files); metadata (gamma, color profile, text) is dropped",
+            "pixels turned upright by the orientation of an eXIf chunk before the image data; 16-bit samples stay 16-bit into PNG, TIFF, and Netpbm and become 8-bit elsewhere (and from interlaced files); metadata (gamma, color profile, text, Exif) is dropped",
         )),
         write: Some(Fidelity::Lossless),
     },
@@ -746,7 +757,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
         format: &formats::WEBP,
         kind: ImageFormat::Webp,
         read: Some(Fidelity::Conditional(
-            "pixels as decoded (a lossy WebP decodes exactly as libwebp does); an animation keeps its first frame; metadata (ICC, Exif, XMP) is dropped",
+            "pixels as decoded (a lossy WebP decodes exactly as libwebp does); an animation keeps its first frame; metadata (ICC, Exif, XMP) is dropped, and the Exif orientation is not applied, as browsers do not apply it",
         )),
         write: Some(Fidelity::Lossless),
     },
@@ -803,7 +814,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
         format: &formats::TIFF,
         kind: ImageFormat::Tiff,
         read: Some(Fidelity::Conditional(
-            "the first page is read; 16-bit gray and RGB stay 16-bit into PNG, TIFF, and Netpbm and become 8-bit elsewhere; CMYK becomes RGB, and metadata (resolution, EXIF, ICC, XMP) is dropped",
+            "the first page is read, turned upright by its Orientation tag; 16-bit gray and RGB stay 16-bit into PNG, TIFF, and Netpbm and become 8-bit elsewhere; CMYK becomes RGB, and metadata (resolution, EXIF, ICC, XMP) is dropped",
         )),
         write: Some(Fidelity::Lossless),
     },

@@ -12,6 +12,7 @@ use std::thread::JoinHandle;
 
 use crate::image::{ColorType, Image};
 use crate::io::deflate::{InflateError, Inflater, Progress};
+use crate::io::orient::Oriented;
 use crate::io::zip::crc32::crc32_update;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +32,9 @@ const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
 #[derive(Debug, Default)]
 pub struct PngNotes {
     pub sixteen_bit: bool,
+    /// The Exif orientation of an `eXIf` chunk before the image data,
+    /// when it gives one from 1 to 8: the rows are turned upright.
+    pub orientation: Option<u16>,
     pub dropped_chunks: Vec<[u8; 4]>,
 }
 
@@ -93,6 +97,13 @@ pub trait RowSink {
     fn exif(&mut self, _exif: &[u8]) -> bool {
         false
     }
+    /// The image's stored pixels are shown turned or mirrored, as Exif
+    /// orientation `orientation` (1 to 8) says, and the rows to come are
+    /// already upright: `start` names the size as displayed. Readers call
+    /// it before `start` when the file says how to turn the image (and
+    /// with 1 when it says the image is upright), so a caller can tell the
+    /// stored size and the turn apart.
+    fn turned(&mut self, _orientation: u16) {}
     /// A reader's offer, before `start`, of 16-bit samples for an image
     /// of `color`, made only when its samples are deeper than 8 bits.
     /// True when the sink takes them: every row then holds big-endian
@@ -158,15 +169,24 @@ impl From<std::io::Error> for RowsError {
 /// without holding the image: each row is unfiltered from the inflater's
 /// output and handed over. An interlaced image is decoded whole first
 /// (its rows arrive out of order) and then handed over row by row.
+///
+/// An `eXIf` chunk's orientation, when it comes before the image data
+/// (where browsers read it), turns the rows upright on their way.
 pub fn read_png_rows(reader: &mut dyn Read, sink: &mut dyn RowSink) -> Result<PngNotes, RowsError> {
-    let (image, notes) = read_png_inner(reader, Some(sink))?;
+    let mut oriented = Oriented::new(sink, None);
+    let (image, notes) = read_png_inner(reader, Some(&mut oriented))?;
     if image.height > 0 {
-        sink.start(image.width, image.height, image.color)?;
+        oriented.start(image.width, image.height, image.color)?;
         for y in 0..image.height {
-            sink.row(image.row(y))?;
+            oriented.row(image.row(y))?;
         }
     }
     Ok(notes)
+}
+
+/// The orienting sink as the plain sink the decoder writes to.
+fn as_row_sink<'a>(sink: &'a mut Oriented<'_>) -> &'a mut (dyn RowSink + 'a) {
+    sink
 }
 
 /// Input is read in pieces of this size.
@@ -184,11 +204,25 @@ const MAX_WHOLE_CHUNK: usize = PIECE;
 /// image the moment it is complete. Memory is the image plus a few
 /// hundred kilobytes, whatever the file's size.
 pub fn read_png_from(reader: &mut dyn Read) -> Result<(Image, PngNotes), PngError> {
-    match read_png_inner(reader, None) {
-        Ok(result) => Ok(result),
-        Err(RowsError::Png(error)) => Err(error),
-        Err(RowsError::Io(error)) => Err(PngError(format!("row sink failed: {error}"))),
+    let failed = |error: std::io::Error| PngError(format!("row sink failed: {error}"));
+    let (image, notes) = match read_png_inner(reader, None) {
+        Ok(result) => result,
+        Err(RowsError::Png(error)) => return Err(error),
+        Err(RowsError::Io(error)) => return Err(failed(error)),
+    };
+    let Some(orientation) = notes.orientation.filter(|&orientation| orientation != 1) else {
+        return Ok((image, notes));
+    };
+    // The image comes back whole (8 bits a sample): it is turned whole.
+    let mut upright = Collect::default();
+    let mut oriented = Oriented::new(&mut upright, Some(orientation));
+    oriented
+        .start(image.width, image.height, image.color)
+        .map_err(failed)?;
+    for y in 0..image.height {
+        oriented.row(image.row(y)).map_err(failed)?;
     }
+    Ok((upright.image, notes))
 }
 
 /// The reader behind both entry points. With a sink, a non-interlaced
@@ -196,7 +230,7 @@ pub fn read_png_from(reader: &mut dyn Read) -> Result<(Image, PngNotes), PngErro
 /// one comes back whole for the caller to hand over.
 fn read_png_inner(
     reader: &mut dyn Read,
-    mut sink: Option<&mut (dyn RowSink + '_)>,
+    mut sink: Option<&mut Oriented<'_>>,
 ) -> Result<(Image, PngNotes), RowsError> {
     let mut source = Source::new(reader);
     if source.exact(SIGNATURE.len())? != SIGNATURE {
@@ -297,7 +331,26 @@ fn read_png_inner(
                         }
                         crc = crc32_update(crc, piece);
                         remaining -= piece.len();
-                        decoder.feed(piece, sink.as_deref_mut())?;
+                        decoder.feed(piece, sink.as_deref_mut().map(as_row_sink))?;
+                    }
+                }
+                // Exif before the image data says how the image is shown
+                // (browsers read it there and nowhere else); it is not
+                // carried.
+                b"eXIf" if decoder.is_none() && length <= MAX_WHOLE_CHUNK => {
+                    let data = source.whole_chunk(length, &kind)?;
+                    crc = crc32_update(crc, data);
+                    if notes.orientation.is_none() {
+                        notes.orientation = crate::io::orient::exif_chunk_orientation(data)
+                            .filter(|orientation| (1..=8).contains(orientation));
+                        if let (Some(sink), Some(orientation)) =
+                            (sink.as_deref_mut(), notes.orientation)
+                        {
+                            sink.set_orientation(orientation);
+                        }
+                    }
+                    if !notes.dropped_chunks.contains(&kind) {
+                        notes.dropped_chunks.push(kind);
                     }
                 }
                 b"IEND" => {
@@ -338,7 +391,7 @@ fn read_png_inner(
     // before whatever stopped the chunks: its rows are delivered, and an
     // error in it is the earlier one.
     if let Some(decoder) = decoder.as_mut() {
-        decoder.settle(sink)?;
+        decoder.settle(sink.map(as_row_sink))?;
     }
     read?;
     let header = header.ok_or_else(|| PngError("no IHDR chunk".to_string()))?;
