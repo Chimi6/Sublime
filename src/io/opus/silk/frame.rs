@@ -506,24 +506,12 @@ impl Channel {
                 residual.copy_from_slice(excitation);
             }
             let target = &mut out[excitation_start..excitation_start + subframe_length];
-            // The orders a frame has, with the taps unrolled.
-            match order {
-                10 => synthesis_filter::<10>(&mut lpc, filter, residual, target, gain_q10),
-                16 => synthesis_filter::<16>(&mut lpc, filter, residual, target, gain_q10),
-                _ => {
-                    for (at, (sample, value)) in target.iter_mut().zip(residual.iter()).enumerate()
-                    {
-                        let mut prediction = (order >> 1) as i32;
-                        for (tap, weight) in filter[..order].iter().enumerate() {
-                            let state = lpc[MAX_ORDER + at - tap - 1];
-                            prediction = mla_wb(prediction, state, i32::from(*weight));
-                        }
-                        let state = value.wrapping_add(prediction.wrapping_shl(4));
-                        lpc[MAX_ORDER + at] = state;
-                        let scaled = shift_round(mul_ww(state, gain_q10), 8);
-                        *sample = saturate_16(scaled) as i16;
-                    }
-                }
+            // The two orders a frame has (`order` is 10 or 16), with the
+            // taps unrolled.
+            if order == 10 {
+                synthesis_filter::<10>(&mut lpc, filter, residual, target, gain_q10);
+            } else {
+                synthesis_filter::<16>(&mut lpc, filter, residual, target, gain_q10);
             }
             lpc.copy_within(subframe_length..subframe_length + MAX_ORDER, 0);
         }
