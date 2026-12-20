@@ -808,6 +808,32 @@ mod codecs {
     }
 
     #[test]
+    fn adts_whose_channels_a_program_configuration_arranges_decodes() {
+        // ffmpeg's encoder, four channels (quad): no numbered
+        // configuration says front pair and back pair, so the ADTS
+        // headers state 0 and each frame starts with the arrangement.
+        let name = "aac/pce-96-44-quad.aac";
+        let bytes = fixture(name);
+        let configuration = ((bytes[2] & 1) << 2) | (bytes[3] >> 6);
+        assert_eq!(configuration, 0);
+        let info = decode::probe_slice(&bytes).expect("probe");
+        assert!(info.decodable, "{info:?}");
+        assert_eq!((info.channels, info.sample_rate), (4, 44_100));
+        let (collect, _) = converted(&bytes, "aac");
+        for options in [Options::default(), awkward()] {
+            let decoded = decode_with(&bytes, options).expect("decodes");
+            assert_eq!(decoded.channels.len(), 4);
+            assert_eq!(sixteen(&decoded.channels), collect.ints, "{name}");
+        }
+        spans_agree(name, &bytes, Agreement::Noise(0.1));
+        // A program configuration cut short is damage, not a panic.
+        let header = sublime::io::aac::AdtsHeader::parse(&bytes).expect("header");
+        let mut short = bytes[..header.payload_start() + 2].to_vec();
+        short.extend_from_slice(&bytes[header.frame_bytes..]);
+        let _ = decode::probe_slice(&short);
+    }
+
+    #[test]
     fn he_aac_decodes_its_core_and_says_so() {
         for (name, from) in [
             ("aac/he-48-44-stereo.aac", "aac"),

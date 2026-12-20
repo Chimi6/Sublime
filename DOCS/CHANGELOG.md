@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- `decodeAudio` and `probeAudio` read an ADTS (`.aac`) stream whose channels a program configuration arranges (channel configuration 0, as ffmpeg writes four channels in quad), which 1.5.0 refused while the command line converted it.
+
 ## [1.5.0] - 2026-12-19
 
 ### Added
