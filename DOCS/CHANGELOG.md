@@ -6,6 +6,15 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Changed
+
+- **`warnings` from `probeAudio` and `decodeAudio`'s summary are now `{ code, message }` objects, not strings** (a shape change; match on `code`): `he-aac-core-only`, `aac-channel-left-out`, `aac-coupling-left-out`, `aac-damaged-silence`, `packets-dropped`, `opus-concealed`, or `decoder-note`, beside the words as before (wasm/README.md, Warnings).
+- `probeAudio` (and `decodeAudio`'s `info` and summary): `bitDepth` is the source's bits a sample for PCM, FLAC and ALAC only, and `null` for every lossy codec (an MP4's AAC, Opus in Matroska and AC-3 said 16 or 32, the container's sample size); `frames` is set whenever `duration` is, and the other way round (AC-3, AAC and Opus in Matroska had seconds and no frames; an estimate from the file's size now has both, `estimated` marking both). Each field is documented in wasm/README.md.
+
+### Fixed
+
+- MPEG audio Layer II and I files (`.mp2`, `.mp1`) and ASF files (`.wma`) are refused as `codec-unsupported` with `codec` `mp2`, `mp1` or `wma` (the message naming WMA 1, 2, 9 Professional, Lossless or Voice from the stream's format tag), not as `not-audio`, and `probeAudio` describes them (`decodable: false`) from their header; MP2 in MPEG-TS is named `mp2`, not `mkv:A_MPEG/L2`.
+
 ## [1.5.0] - 2026-12-19
 
 ### Added

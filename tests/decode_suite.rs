@@ -208,11 +208,13 @@ fn a_probe_describes_without_decoding() {
     assert_eq!((info.container, info.codec.as_str()), ("flac", "flac"));
     assert_eq!(info.sample_rate, 96_000);
     assert!(info.frames.is_some());
-    // A FLAC that does not say how long it is: an estimate, flagged.
+    // A FLAC that does not say how long it is: an estimate, flagged, in
+    // seconds and in frames alike.
     let info = decode::probe_slice(&fixture("flac/piped-unknown-length.flac")).expect("probe");
-    assert_eq!(info.frames, None);
     assert!(info.estimated);
-    assert!(info.duration.is_some_and(|seconds| seconds > 0.0));
+    let seconds = info.duration.expect("an estimate");
+    assert!(seconds > 0.0);
+    assert_eq!(info.frames, Some((seconds * 44_100.0).round() as u64));
     // A probe reads the file's start, not its samples.
     let bytes = fixture("flac/level8.flac");
     let mut reading = Reading::new(
@@ -459,6 +461,7 @@ fn codecs_without_a_decoder_are_refused_by_name() {
         ("containers/ac3-only.mka", "ac3"),
         ("mp4/h264-ac3.mp4", "ac3"),
         ("ts/eac3.ts", "eac3"),
+        ("ts/mpeg2-mp2.ts", "mp2"),
     ] {
         let bytes = fixture(name);
         let error = decode_with(&bytes, Options::default())
@@ -472,6 +475,124 @@ fn codecs_without_a_decoder_are_refused_by_name() {
         assert!(!info.decodable);
         assert!(info.sample_rate > 0 && info.channels > 0, "{name}");
     }
+}
+
+#[test]
+fn mpeg_layer_two_and_wma_files_are_refused_by_name_not_as_no_audio() {
+    for (name, codec, container, rate, channels) in [
+        ("refused/tone.mp2", "mp2", "mp2", 48_000, 2),
+        ("refused/tone-mpeg2.mp2", "mp2", "mp2", 24_000, 1),
+        ("refused/id3-tone.mp2", "mp2", "mp2", 48_000, 2),
+        ("refused/tone-v1.wma", "wma", "asf", 48_000, 2),
+        ("refused/tone-v2.wma", "wma", "asf", 48_000, 2),
+    ] {
+        let bytes = fixture(name);
+        let error = decode_with(&bytes, Options::default())
+            .err()
+            .unwrap_or_else(|| panic!("{name} decoded"));
+        assert_eq!(error.code(), "codec-unsupported", "{name}: {error}");
+        assert_eq!(error.codec(), Some(codec), "{name}");
+        // Described all the same, from the header.
+        let info = decode::probe_slice(&bytes).expect("probe");
+        let described = (
+            info.container,
+            info.codec.as_str(),
+            info.sample_rate,
+            info.channels,
+            info.decodable,
+            info.bits,
+        );
+        assert_eq!(
+            described,
+            (container, codec, rate, channels, false, None),
+            "{name}"
+        );
+        let seconds = info
+            .duration
+            .unwrap_or_else(|| panic!("{name}: no duration"));
+        assert!((seconds - 0.3).abs() < 0.1, "{name}: {seconds} s");
+        assert!(info.frames.is_some(), "{name}");
+    }
+    // The WMA ffmpeg does not write, named by the stream's format tag in
+    // the Stream Properties Object (its type-specific data, 78 bytes in).
+    let wma = fixture("refused/tone-v2.wma");
+    let stream_properties = [
+        0x91, 0x07, 0xDC, 0xB7, 0xB7, 0xA9, 0xCF, 0x11, 0x8E, 0xE6, 0x00, 0xC0, 0x0C, 0x20, 0x53,
+        0x65,
+    ];
+    let object = wma
+        .windows(16)
+        .position(|window| window == stream_properties)
+        .expect("a Stream Properties Object");
+    let tag_at = object + 78;
+    assert_eq!(wma[tag_at..tag_at + 2], [0x61, 0x01], "WMA 2's tag");
+    for (tag, codec, words) in [
+        (0x0160, "wma", "Windows Media Audio 1"),
+        (0x0162, "wma", "Windows Media Audio 9 Professional"),
+        (0x0163, "wma", "Windows Media Audio 9 Lossless"),
+        (0x000A, "wma", "Windows Media Audio 9 Voice"),
+        (0x0055, "asf", "ASF"),
+    ] {
+        let mut bytes = wma.clone();
+        bytes[tag_at..tag_at + 2].copy_from_slice(&u16::to_le_bytes(tag));
+        let error = decode_with(&bytes, Options::default())
+            .err()
+            .expect("refused");
+        assert_eq!(error.code(), "codec-unsupported", "{tag:#06x}: {error}");
+        assert_eq!(error.codec(), Some(codec), "{tag:#06x}");
+        assert!(error.to_string().contains(words), "{tag:#06x}: {error}");
+    }
+    // A Layer II frame or two in noise is not taken for a file of them.
+    let mut noise: Vec<u8> = (0..4096u32).map(|index| (index * 7 % 251) as u8).collect();
+    noise[100..104].copy_from_slice(&[0xFF, 0xFD, 0x84, 0x04]);
+    let error = decode_with(&noise, Options::default())
+        .err()
+        .expect("refused");
+    assert_eq!(error.code(), "not-audio", "{error}");
+}
+
+/// What every fixture that is audio says of itself: a bit depth only
+/// for the codecs that keep the source's (PCM, FLAC, ALAC), and frames
+/// and seconds both or neither.
+#[test]
+fn a_description_has_a_depth_only_for_lossless_codecs_and_frames_with_its_seconds() {
+    let mut described = 0;
+    for set in [
+        "wav",
+        "aiff",
+        "flac",
+        "mp3/lame",
+        "aac",
+        "alac",
+        "vorbis",
+        "opus",
+        "containers",
+        "mp4",
+        "ts",
+        "refused",
+    ] {
+        for name in listing(set, &[""]) {
+            let Ok(info) = decode::probe_slice(&fixture(&name)) else {
+                continue;
+            };
+            described += 1;
+            let lossless = matches!(info.codec.as_str(), "pcm" | "flac" | "alac");
+            assert_eq!(info.bits.is_some(), lossless, "{name}: {info:?}");
+            assert_eq!(
+                info.frames.is_some(),
+                info.duration.is_some(),
+                "{name}: {info:?}"
+            );
+            if let (Some(frames), Some(seconds)) = (info.frames, info.duration) {
+                let rate = f64::from(info.sample_rate);
+                assert!(
+                    (frames as f64 - seconds * rate).abs() <= 1.0,
+                    "{name}: {info:?}"
+                );
+            }
+        }
+    }
+    assert!(described > 100, "only {described} files described");
 }
 
 #[test]
@@ -828,13 +949,20 @@ mod codecs {
                 decoded.info.warnings
             );
         }
-        // An M4A's setup says so before anything is decoded.
+        // An M4A's setup says so before anything is decoded, by a name a
+        // host matches on.
         let info = decode::probe_slice(&fixture("aac/he2-32-44.m4a")).expect("probe");
         assert!(
             info.warnings
                 .iter()
                 .any(|warning| warning.contains("HE-AAC"))
         );
+        let codes: Vec<&str> = info
+            .warnings
+            .iter()
+            .map(|warning| decode::warning_code(warning))
+            .collect();
+        assert_eq!(codes, ["he-aac-core-only"]);
     }
 
     #[test]

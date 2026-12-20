@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 
-use sublime::audio::decode::{DecodeError, Info, Options, Reading, Step};
+use sublime::audio::decode::{DecodeError, Info, Options, Reading, Step, warning_code};
 
 /// The most readings open at once: a guard against a page that opens
 /// one per file and never closes them.
@@ -177,14 +177,20 @@ pub fn info_json(info: &Info) -> String {
     json
 }
 
-/// What is said of the audio, as a JSON array of strings.
+/// What is said of the audio, as a JSON array of `{"code","message"}`:
+/// the code a short name to match on (`warning_code`), the message the
+/// words.
 fn warnings_json(json: &mut String, warnings: &[String]) {
     json.push('[');
     for (index, warning) in warnings.iter().enumerate() {
         if index > 0 {
             json.push(',');
         }
+        json.push_str("{\"code\":");
+        json_string(json, warning_code(warning));
+        json.push_str(",\"message\":");
         json_string(json, warning);
+        json.push('}');
     }
     json.push(']');
 }

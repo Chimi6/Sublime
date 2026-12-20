@@ -261,10 +261,10 @@ for (const [path, exact] of [
     const decoded = await decodeAll(blob(bytes));
     check(sameFloats(sixteen(decoded.channels), expected), `${path}: differs from convert's WAV once rounded`);
     check(decoded.info.sampleRate === 22050, `${path}: ${decoded.info.sampleRate} Hz`);
-    check(decoded.summary.warnings.some((warning) => warning.includes("HE-AAC")), `${path}: warnings ${JSON.stringify(decoded.summary.warnings)}`);
+    check(decoded.summary.warnings.some((warning) => warning.code === "he-aac-core-only" && warning.message.includes("HE-AAC")), `${path}: warnings ${JSON.stringify(decoded.summary.warnings)}`);
   }
   const info = await sublime.probeAudio(blob(fixture("aac/he2-32-44.m4a")));
-  check(info.warnings.some((warning) => warning.includes("HE-AAC")), `probe he2: ${JSON.stringify(info)}`);
+  check(info.warnings.length === 1 && info.warnings[0].code === "he-aac-core-only" && info.warnings[0].message.includes("HE-AAC"), `probe he2: ${JSON.stringify(info)}`);
   const plain = await decodeAll(blob(fixture("aac/lc-128-44-stereo.aac")));
   check(plain.summary.warnings.length === 0, `lc-128: warnings ${JSON.stringify(plain.summary.warnings)}`);
   // Opus: at 48 kHz from its pre-skip; an Ogg file's length exactly.
@@ -289,7 +289,7 @@ for (const [path, codec] of [["containers/ac3-only.mka", "ac3"]]) {
   const info = await sublime.probeAudio(blob(fixture("wav/pcm24-stereo.wav")));
   check(info.container === "wav" && info.codec === "pcm" && info.bitDepth === 24 && info.channels === 2 && !info.estimated, `probe wav: ${JSON.stringify(info)}`);
   const piped = await sublime.probeAudio(blob(fixture("flac/piped-unknown-length.flac")));
-  check(piped.frames === null && piped.estimated && piped.duration > 0, `probe piped flac: ${JSON.stringify(piped)}`);
+  check(piped.estimated && piped.duration > 0 && piped.frames === Math.round(piped.duration * piped.sampleRate), `probe piped flac: ${JSON.stringify(piped)}`);
 }
 
 // --- errors are named ---
@@ -308,6 +308,39 @@ for (const [path, codec] of [["containers/ac3-only.mka", "ac3"]]) {
     check(chunk.channels[0].length === 100, "the first chunk");
     break;
   }
+}
+
+// --- MPEG audio Layer II and WMA: refused by codec, not as no audio ---
+for (const [path, codec, container] of [
+  ["refused/tone.mp2", "mp2", "mp2"],
+  ["refused/id3-tone.mp2", "mp2", "mp2"],
+  ["refused/tone-v1.wma", "wma", "asf"],
+  ["refused/tone-v2.wma", "wma", "asf"],
+  ["ts/mpeg2-mp2.ts", "mp2", "mpegts"],
+]) {
+  const error = await rejection(() => sublime.decodeAudio(blob(fixture(path)), { onChunk() {} }));
+  check(error?.name === "AudioDecodeError" && error.code === "codec-unsupported" && error.codec === codec, `${path}: ${error?.code} ${error?.codec} ${error?.message}`);
+  const info = await sublime.probeAudio(blob(fixture(path)));
+  check(info.codec === codec && info.container === container && !info.decodable && info.sampleRate > 0 && info.bitDepth === null, `probe ${path}: ${JSON.stringify(info)}`);
+}
+
+// --- a depth for lossless codecs only, frames with seconds ---
+for (const [path, bitDepth] of [
+  ["wav/pcm24-stereo.wav", 24],
+  ["flac/stereo20.flac", 20],
+  ["alac/24-48-stereo.m4a", 24],
+  ["mp3/lame/cbr-128-44-joint.mp3", null],
+  ["aac/fdk-24-16-mono.aac", null],
+  ["aac/he2-32-44.m4a", null],
+  ["vorbis/stereo-44k-q5.ogg", null],
+  ["opus/ffmpeg-stereo.webm", null],
+  ["containers/ac3-only.mka", null],
+  ["ts/aac.ts", null],
+]) {
+  const info = await sublime.probeAudio(blob(fixture(path)));
+  check(info.bitDepth === bitDepth, `${path}: bitDepth ${info.bitDepth}, not ${bitDepth}`);
+  check((info.frames === null) === (info.duration === null), `${path}: frames ${info.frames}, duration ${info.duration}`);
+  check(info.frames === null || Math.abs(info.frames - info.duration * info.sampleRate) <= 1, `${path}: ${info.frames} frames is not ${info.duration} s`);
 }
 
 // --- the hostile corpus ends in an error or samples ---
