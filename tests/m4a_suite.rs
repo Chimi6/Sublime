@@ -89,23 +89,53 @@ fn aac_in_m4a_plays_what_the_edit_list_says() {
     assert_eq!(title.map(|tag| tag.value.as_str()), Some("A Title"));
 }
 
+/// HE-AAC in M4A, whose setup says it has band replication (and
+/// parametric stereo): at the output's rate, the edit list's samples,
+/// and ffmpeg's but for rounding (and for where band replication's
+/// predictor is ill-conditioned: `DOCS/formats/aac.md`).
 #[test]
-fn he_aac_v2_in_m4a_is_its_core() {
-    let mut collect = Collect::default();
-    let bytes = fixture("aac/he2-32-44.m4a");
-    let mut source: &[u8] = &bytes;
-    let notes = read_m4a(&mut source, None, &mut collect).expect("an M4A file");
-    let spec = collect.spec.expect("a stream");
-    // Parametric stereo's core is one channel at half the rate.
-    assert_eq!(spec.channels, 1);
-    assert_eq!(spec.sample_rate, 22050);
-    assert_eq!(collect.ints.len(), 13230);
-    assert!(notes.losses.iter().any(|loss| loss.contains("HE-AAC")));
+fn he_aac_in_m4a_decodes_as_ffmpeg_does() {
+    let streams = [
+        ("he2-32-44", 2, 44100, 26460),
+        ("he-64-48-stereo", 2, 48000, 24000),
+    ];
+    for (name, channels, rate, frames) in streams {
+        let mut collect = Collect::default();
+        let bytes = fixture(&format!("aac/{name}.m4a"));
+        let mut source: &[u8] = &bytes;
+        let notes = read_m4a(&mut source, None, &mut collect).expect("an M4A file");
+        assert!(notes.losses.is_empty(), "{name}: {:?}", notes.losses);
+        let spec = collect.spec.expect("a stream");
+        assert_eq!(usize::from(spec.channels), channels, "{name}");
+        assert_eq!(spec.sample_rate, rate, "{name}");
+        assert_eq!(collect.ints.len(), frames * channels, "{name}");
+        // ffmpeg cuts the priming too, but not the padding at the end.
+        let raw = fixture(&format!("aac/{name}.m4a.pcm"));
+        let theirs: Vec<i32> = raw
+            .chunks_exact(2)
+            .map(|pair| i32::from(i16::from_le_bytes([pair[0], pair[1]])))
+            .collect();
+        let mut signal = 0f64;
+        let mut noise = 0f64;
+        let mut worst = 0;
+        for (one, other) in collect.ints.iter().zip(&theirs) {
+            signal += f64::from(*other).powi(2);
+            noise += f64::from(one - other).powi(2);
+            worst = worst.max((one - other).abs());
+        }
+        let ratio = 10.0 * (signal / noise.max(1.0)).log10();
+        assert!(ratio > 80.0, "{name}: {ratio:.1} dB");
+        assert!(worst <= 8, "{name}: {worst} steps apart");
+    }
 }
 
 #[test]
 fn damaged_files_never_panic() {
-    for name in ["alac/24-48-stereo.m4a", "aac/lc-96-44.m4a"] {
+    for name in [
+        "alac/24-48-stereo.m4a",
+        "aac/lc-96-44.m4a",
+        "aac/he2-32-44.m4a",
+    ] {
         let bytes = fixture(name);
         let mut state = 0x1234_5678u32;
         for _ in 0..200 {

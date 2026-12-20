@@ -14,7 +14,7 @@
 use std::collections::VecDeque;
 use std::io;
 
-use super::codecs::{decoded_rate, opus_pre_skip};
+use super::codecs::{aac_block_frames, aac_settled, aac_unsettled, decoded_rate, opus_pre_skip};
 use super::{Bytes, Coding, DecodeError, Described, Packet, PacketDecoder, Packets, PcmLayout};
 use crate::audio::SampleFormat;
 use crate::audio::pcm::Endian;
@@ -196,18 +196,30 @@ impl Packets for IsoPackets {
                 "the file holds no audio track".to_string(),
             ));
         };
-        let track = table.track;
+        let mut track = table.track;
         let audio = track.audio.unwrap_or_default();
         let coding = shared_coding(&track.codec, &track.config);
+        // An AAC setup that leaves band replication to the stream is
+        // settled by the first packet.
+        if matches!(coding, Coding::Aac { .. }) && aac_unsettled(&track.config) {
+            if let Some(first) = table.samples.first() {
+                let size = u64::from(first.size).min(MAX_PACKET_BYTES) as usize;
+                let mut packet = vec![0u8; size];
+                let read = self.bytes.read_at(first.offset, &mut packet)?;
+                packet.truncate(read);
+                track.config = aac_settled(&track.config, &packet, false);
+            }
+        }
         // The decoder's rate, which times are counted in: an HE-AAC
-        // track's core rate is half what the track states.
+        // track's is twice its core's.
         let sample_rate = decoded_rate(&coding, &track.config).unwrap_or(audio.sample_rate);
+        let block_frames = aac_block_frames(&track.config);
         let rate = u64::from(sample_rate.max(1));
         let scale = u64::from(track.timescale.max(1));
         // Where each packet starts on the decode line: by the sample
         // table, but for AAC, whose every packet decodes to 1024 frames
-        // whatever the table says (a fragmented file may give the first
-        // a duration of its own).
+        // (2048 with band replication) whatever the table says (a
+        // fragmented file may give the first a duration of its own).
         let mut starts = Vec::with_capacity(table.samples.len());
         let mut ticks = 0u64;
         let mut decoded = 0u64;
@@ -215,7 +227,7 @@ impl Packets for IsoPackets {
             match coding {
                 Coding::Aac { .. } => {
                     starts.push(decoded);
-                    decoded = decoded.saturating_add(crate::io::aac::FRAME as u64);
+                    decoded = decoded.saturating_add(block_frames);
                 }
                 _ => starts.push(rescale(ticks, scale, rate)),
             }
@@ -494,9 +506,22 @@ impl Packets for StreamPackets {
                 Coding::Other(shared.name().to_string())
             }
         };
+        let mut track = track;
+        // An AAC setup that leaves band replication to the stream is
+        // settled by the first packet, read ahead (it stays queued).
+        if matches!(coding, Coding::Aac { .. }) && aac_unsettled(&track.private) {
+            let mut steps = 0u32;
+            while self.catch.queue.is_empty() && !self.ended && steps < MAX_HEADER_STEPS {
+                self.step()?;
+                steps += 1;
+            }
+            if let Some((packet, _)) = self.catch.queue.front() {
+                track.private = aac_settled(&track.private, packet, false);
+            }
+        }
         let stated = audio.sample_rate.round().clamp(0.0, f64::from(u32::MAX)) as u32;
         // The decoder's rate, which times are counted in: Opus decodes
-        // at 48 kHz, HE-AAC's core at half the rate the track states.
+        // at 48 kHz, HE-AAC at twice its core's rate.
         let sample_rate = decoded_rate(&coding, &track.private).unwrap_or(stated);
         let rate = u64::from(sample_rate.max(1));
         // Opus's pre-skip is the decoder's lead in Ogg and Matroska

@@ -404,7 +404,7 @@ static CODECS: &[Codec] = &[
         format: &formats::AAC,
         kind: AudioFormat::Aac,
         read: Some(Fidelity::Conditional(
-            "AAC-LC is decoded to 16-bit samples, the encoder's priming at the start kept (an ADTS stream does not say how long it is); HE-AAC is decoded as its AAC-LC core alone, at half the rate, without band replication or parametric stereo (a loss); an ID3 tag is kept; damaged frames become silence",
+            "AAC-LC and HE-AAC (band replication and parametric stereo, at twice the core's rate) are decoded to 16-bit samples, the encoder's priming at the start kept (an ADTS stream does not say how long it is); band replication that first appears after the first frame, or keeps the core's rate, is left out (a loss); an ID3 tag is kept; damaged frames become silence",
         )),
         write: None,
     },
@@ -413,7 +413,7 @@ static CODECS: &[Codec] = &[
         format: &formats::M4A,
         kind: AudioFormat::M4a,
         read: Some(Fidelity::Conditional(
-            "one audio track is decoded (the first, or --audio-track's) and other tracks are left out; AAC-LC is decoded to 16-bit samples with the encoder's priming cut as the edit list says, and HE-AAC as its AAC-LC core alone, at half the rate (a loss); ALAC and FLAC are decoded bit for bit and MP3 as an MP3 file is, and a FLAC track into FLAC is copied as it is; tags and cover art are kept; Opus and other codecs are refused",
+            "one audio track is decoded (the first, or --audio-track's) and other tracks are left out; AAC-LC and HE-AAC (band replication and parametric stereo, at twice the core's rate) are decoded to 16-bit samples with the encoder's priming cut as the edit list says (band replication that first appears after the first frame, or keeps the core's rate, is left out, a loss); ALAC and FLAC are decoded bit for bit and MP3 as an MP3 file is, and a FLAC track into FLAC is copied as it is; tags and cover art are kept; Opus and other codecs are refused",
         )),
         write: None,
     },

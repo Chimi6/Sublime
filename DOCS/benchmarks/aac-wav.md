@@ -1,6 +1,11 @@
 # AAC and ALAC -> WAV
 
-**Latest** (2026-12-19, `feat/aac-alac-decode`, first run: ten minutes of
+**Latest** (2026-12-19, `feat/he-aac`: ten minutes of HE-AAC to WAV in
+0.72 s against ffmpeg's 0.56 (0.78x) for v1 at 64 kb/s, from M4A and
+from ADTS alike, and 0.68 against 0.61 (0.90x) for v2 at 32 kb/s; 7 MB
+of memory against 72. The samples are ffmpeg's to 84 dB and more.)
+
+**Before** (2026-12-19, `feat/aac-alac-decode`, first run: ten minutes of
 AAC-LC to WAV in 0.54 s against ffmpeg's 0.48 (0.89x) from M4A and 0.53
 against 0.49 (0.92x) from ADTS, a libfdk_aac file at 256 kb/s in 0.57
 against 0.57 (1.00x), ALAC in 1.20 against 1.18 (0.98x); 6 MB of memory
@@ -30,6 +35,12 @@ encoded as:
 - `aac10.aac`: the same stream in ADTS (`-c copy -f adts`).
 - `fdk10.m4a`: libfdk_aac at 256 kb/s, 19.3 MB.
 - `alac10.m4a`: ffmpeg's ALAC encoder, 68.3 MB.
+- `he10.m4a`: libfdk_aac HE-AAC v1 (`-profile:a aac_he`) at 64 kb/s,
+  4.9 MB (a 22.05 kHz core, band replication to 44.1 kHz).
+- `he10.aac`: the same stream in ADTS (`-c copy -f adts`), whose header
+  says AAC-LC at 22.05 kHz (implicit signalling).
+- `he2_10.m4a`: libfdk_aac HE-AAC v2 (`-profile:a aac_he_v2`) at 32
+  kb/s, 2.5 MB (one core channel, parametric stereo).
 
 ## Method
 
@@ -51,6 +62,42 @@ the 105.8 MB WAV to the same tmpfs.
 - Whole-process times: writing the WAV is part of both.
 
 ## Results
+
+### 2026-12-19, `feat/he-aac`, HE-AAC
+
+Machine: Intel Core i7-13700K, Linux, rustc 1.100.1, ffmpeg 8.1.3.
+Built on 04a241a with this branch's changes. Pinned to core 10 (core 2,
+the usual one, had another benchmark's ffmpeg on it); load average 3
+to 6.
+
+| Target | Ours | ffmpeg | Result |
+|---|---|---|---|
+| m4a (HE-AAC v1, 64 kb/s) -> wav, 10 min: seconds | 0.72 | 0.56 | FAIL (0.78x) |
+| aac (ADTS, the same stream) -> wav: seconds | 0.72 | 0.57 | FAIL (0.79x) |
+| m4a (HE-AAC v2, 32 kb/s) -> wav: seconds | 0.68 | 0.61 | FAIL (0.90x) |
+| peak memory, every row (MB) | 6.6 to 7.1 | 71.0 to 72.9 | PASS |
+
+The three rounds of each command were within 0.01 s of each other. Ours
+gives the edit list's 26,460,000 frames; ffmpeg's M4A output has the
+encoder's padding at the end besides.
+
+Where the time goes, decoding `he10.aac` alone on one core (0.59 s in
+all, timed by hand inside the decoder): the AAC-LC core 0.19 s; the QMF
+synthesis 0.17 s and analysis 0.08 s (both channels); the generator and
+the adjustment 0.11 s (the covariances of the inverse filter 0.04, the
+assembly 0.03, the envelope estimate 0.02); gathering the QMF samples
+0.02. The rest of the 0.72 is the 16-bit conversion and the WAV.
+
+The QMF banks are what was made faster here (from 1.21 s for the whole
+conversion at first): the analysis is one 32-point complex FFT a slot
+(the 64 real values packed as 32 complex ones; it was a 64-point FFT),
+the synthesis two DCT-IVs of 64 by a 32-point FFT each (it was a
+128-point FFT), and the FFT's real and imaginary parts are held apart
+so its butterflies are vector operations; the analysis window is read
+forward. ffmpeg's banks are its MDCTs with SIMD written by hand. What
+is left to try: a radix-4 or split-radix FFT, the two DCT-IVs of a slot
+as one transform, and the WebAssembly modules' `simd128` kernels
+(`src/simd/`) for the synthesis window and the FFT.
 
 ### 2026-12-19, `feat/aac-alac-decode`, first run
 

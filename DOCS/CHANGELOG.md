@@ -6,6 +6,15 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- HE-AAC is decoded, our own: spectral band replication (v1) and parametric stereo (v2) at twice the core's rate, in `.aac` and M4A to WAV, AIFF, FLAC and MP3 and in `decodeAudio` and `probeAudio` (ADTS, MP4, M4A, Matroska, MPEG-TS). A v2 stream is stereo. A stream whose setup does not say it is HE-AAC (every ADTS file, many MP4s) is settled by its first frame, as FFmpeg settles it. The samples are FFmpeg's to 84 to 134 dB (`DOCS/formats/aac.md`). Before, such a stream was its AAC-LC core alone at half the rate, mono for v2, with a loss; the loss is now reported only for band replication that first appears after the first frame or keeps the core's rate.
+- `DOCS/benchmarks/aac-wav.md`: ten minutes of HE-AAC to WAV in 0.72 s against ffmpeg's 0.56 for v1 and 0.68 against 0.61 for v2, in 7 MB of memory against 72.
+
+### Changed
+
+- The size budgets are raised for HE-AAC (band replication and parametric stereo: 167 KB of the binary, 78 to 166 KB of each module with the audio family), each to about 1% over what is built: the binary to 7,445,000 bytes (`size-budget`; it is 7,370,544), `sublime.wasm` to 4,135,000, `sublime-fast.wasm` to 6,874,000, `sublime-threads.wasm` to 6,519,000, and the audio bundle's to 1,204,000, 2,048,000 and 2,033,000.
+
 ## [1.5.0] - 2026-12-19
 
 ### Added

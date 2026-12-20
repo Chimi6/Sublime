@@ -326,6 +326,14 @@ pub trait PacketDecoder {
         0
     }
 
+    /// Whether the stream's first packet is decoded (and its output
+    /// thrown away) before a seek: it carries what later packets only
+    /// restate now and then, and `reset` keeps (HE-AAC's band
+    /// replication header and parametric stereo's modes).
+    fn primes(&self) -> bool {
+        false
+    }
+
     /// What of the stream the decoder leaves out or could not decode so
     /// far (HE-AAC's band replication, damaged packets made silence),
     /// each said once: for the host's warnings.

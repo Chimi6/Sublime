@@ -418,6 +418,15 @@ impl Reading {
                     return Err(DecodeError::damaged("no file was opened"));
                 };
                 if self.first > 0 {
+                    if decoder.primes()
+                        && let Some(packet) = source.next()?
+                    {
+                        // What the first packet says that later ones
+                        // may not: its output is not wanted.
+                        self.scratch.clear();
+                        let _ = decoder.decode(packet.data, &mut self.scratch);
+                        self.scratch.clear();
+                    }
                     self.position = source.seek(self.first, decoder.as_ref())?;
                     decoder.reset();
                 }

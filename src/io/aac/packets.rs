@@ -7,8 +7,10 @@
 //! The file says nothing of its length: it is estimated from the first
 //! frame's size, and the decoding runs to the last frame. A seek reads
 //! the frame headers from the first (a frame's header gives its length
-//! and its blocks of 1024 frames), so the frame reached is the one asked
-//! for to the sample.
+//! and its blocks, of 1024 frames, or 2048 with band replication), so
+//! the frame reached is the one asked for to the sample. An ADTS header
+//! never says whether the stream is HE-AAC: the first frame is looked
+//! at before the stream is described (`Config::settled`).
 
 use std::collections::VecDeque;
 
@@ -53,6 +55,9 @@ pub struct AdtsPackets {
     /// The offsets and positions of the last frames a seek passed over,
     /// as many as the decoder warms up on.
     recent: VecDeque<(u64, u64)>,
+    /// The frames a raw data block decodes to: 2048 with band
+    /// replication.
+    block_frames: u64,
 }
 
 impl AdtsPackets {
@@ -66,6 +71,7 @@ impl AdtsPackets {
             position: 0,
             pending: 0,
             recent: VecDeque::new(),
+            block_frames: FRAME as u64,
         }
     }
 
@@ -135,9 +141,11 @@ impl AdtsPackets {
     }
 }
 
-/// The frames an ADTS frame decodes to.
-fn frames_of(header: &AdtsHeader) -> u64 {
-    (header.blocks * FRAME) as u64
+impl AdtsPackets {
+    /// The frames an ADTS frame decodes to.
+    fn frames_of(&self, header: &AdtsHeader) -> u64 {
+        header.blocks as u64 * self.block_frames
+    }
 }
 
 impl Packets for AdtsPackets {
@@ -163,22 +171,36 @@ impl Packets for AdtsPackets {
                 "an ADTS stream whose channels a program configuration in its frames arranges is not decoded here",
             ));
         }
-        let private = Config::from_adts(&header).to_vec();
-        let config = Config::parse(&private).map_err(|error| match error {
+        let setup = Config::from_adts(&header).to_vec();
+        let as_decode_error = |error| match error {
             crate::audio::AudioError::Unsupported(message) => {
                 DecodeError::unsupported("aac", message)
             }
             other => DecodeError::from(other),
-        })?;
-        let channels = config.channels()? as u16;
-        let rate = f64::from(config.sample_rate.max(1));
+        };
+        Config::parse(&setup).map_err(as_decode_error)?;
+        // The first frame says whether the stream has band replication
+        // and parametric stereo: the setup is restated to say so.
+        let frame = self.bytes_at(offset, header.frame_bytes)?;
+        let end = header.frame_bytes.min(frame.len());
+        let payload = frame.get(header.payload_start()..end).unwrap_or(&[]);
+        let private = Config::settled(&setup, payload);
+        let config = Config::parse(&private).map_err(as_decode_error)?;
+        self.block_frames = config.frames_per_block() as u64;
+        let channels = if config.parametric() {
+            2
+        } else {
+            config.channels()? as u16
+        };
+        let output_rate = config.output_rate();
+        let rate = f64::from(output_rate.max(1));
         let bytes = self.bytes.length().saturating_sub(offset) as f64;
-        let frames = bytes / header.frame_bytes.max(1) as f64 * frames_of(&header) as f64;
+        let frames = bytes / header.frame_bytes.max(1) as f64 * self.frames_of(&header) as f64;
         Ok(Described {
             container: "aac",
             coding: Coding::Aac { adts: true },
             private,
-            sample_rate: config.sample_rate,
+            sample_rate: output_rate,
             channels,
             bits: None,
             lead: 0,
@@ -201,7 +223,7 @@ impl Packets for AdtsPackets {
         // wait below is taken again from where the walk was.
         let warmup = decoder.warmup() as usize;
         while let Some((at, header)) = self.frame_from(self.offset)? {
-            let length = frames_of(&header);
+            let length = self.frames_of(&header);
             if self.position + length > frame {
                 break;
             }

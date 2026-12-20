@@ -2,11 +2,12 @@
 //! 14496-3, 4.4.2.1), the stereo tools run over each pair, and every
 //! channel's lines turned into samples through the filterbank.
 
-use super::config::{Config, Program};
+use super::config::{Config, Program, Signal};
 use super::ics::{
     BOOK_INTENSITY_IN, BOOK_INTENSITY_OUT, BOOK_NOISE, BOOK_ZERO, Info, LINES, MAX_BANDS,
     SHORT_LINES, Sequence, Shape, Stream, tools,
 };
+use super::sbr;
 use super::transform::{Imdct, kaiser_window, sine_window};
 use crate::audio::{AudioError, Layout};
 use crate::io::mp3::bits::BitReader;
@@ -219,15 +220,30 @@ pub struct Decoder {
     noise: u32,
     /// What the stream had that was left out, said once each.
     notes: Vec<&'static str>,
+    /// Band replication of each element, at the element's first
+    /// channel; empty when the stream has none.
+    replication: Vec<Option<sbr::Element>>,
+    /// Parametric stereo makes the second channel of a single one.
+    parametric: bool,
+    /// The element the last channel element read is (for the fill
+    /// elements after it), and whether band replication's data was seen.
+    last_element: Option<usize>,
+    found_sbr: bool,
 }
 
 /// The fill element payloads that carry band replication's data.
 const EXTENSION_SBR: u32 = 13;
 const EXTENSION_SBR_CRC: u32 = 14;
 
-/// What is said of a stream with band replication (HE-AAC): its core
-/// is decoded, the rest is not.
-pub const BAND_REPLICATION: &str = "the stream is HE-AAC: its AAC-LC core is decoded at half the sampling rate, and spectral band replication (the upper half of the spectrum) and parametric stereo are not, so the audio has nothing above a quarter of the stream's stated rate and a parametric stereo stream is mono";
+/// What is said of a stream whose band replication is left out: one
+/// whose setup did not say so and whose first frame did not have it
+/// (the reference decoders leave it out as well), or one that keeps its
+/// core's rate (downsampled band replication).
+pub const BAND_REPLICATION: &str = "the stream has spectral band replication (HE-AAC) that is not decoded: it first appears after the stream's first frame, or keeps the core's sampling rate, so its AAC-LC core is given alone and the audio has nothing above a quarter of the stream's stated rate";
+
+/// What is said of parametric stereo a single channel was not settled
+/// with: its setup rules it out, or its first frame did not have it.
+const PS_LEFT_OUT: &str = "the stream has parametric stereo that its setup rules out or its first frame did not have, which is left out: the audio is mono";
 
 /// What the noise generator starts from (the reference decoders' seed).
 const NOISE_SEED: u32 = 0x1F2E_3D4C;
@@ -323,12 +339,30 @@ impl Decoder {
             }
         }
         let index = config.frequency_index;
-        let channels = (0..count).map(|_| Channel::new(index)).collect();
+        let parametric = config.parametric();
+        let mut channels: Vec<Channel> = (0..count).map(|_| Channel::new(index)).collect();
+        if parametric {
+            channels.push(Channel::new(index));
+            order = vec![0, 1];
+            layout = Layout(0x3);
+        }
         let spare = (0..2).map(|_| Channel::new(index)).collect();
         // Build the shared tables now, not inside the first frame.
         tools();
         let mut notes = Vec::new();
-        if config.sbr == super::config::Signal::Present {
+        let mut replication = Vec::new();
+        if config.replicated() {
+            let rate = config.output_rate();
+            let read_ps = count == 1;
+            replication = (0..channels.len()).map(|_| None).collect();
+            for slot in &slots {
+                let pair = slot.kind == Kind::Pair;
+                let element = sbr::Element::new(rate, pair, read_ps && slot.kind == Kind::Single);
+                if let Some(place) = replication.get_mut(slot.channel) {
+                    *place = Some(element);
+                }
+            }
+        } else if config.sbr == Signal::Present {
             notes.push(BAND_REPLICATION);
         }
         Ok(Decoder {
@@ -341,6 +375,10 @@ impl Decoder {
             filterbank: Filterbank::new(),
             noise: NOISE_SEED,
             notes,
+            replication,
+            parametric,
+            last_element: None,
+            found_sbr: false,
         })
     }
 
@@ -349,9 +387,10 @@ impl Decoder {
         &self.config
     }
 
-    /// Frames a second of what `decode` gives.
+    /// Frames a second of what `decode` gives: twice the core's with
+    /// band replication.
     pub fn sample_rate(&self) -> u32 {
-        self.config.sample_rate
+        self.config.output_rate()
     }
 
     /// The channels `decode` gives.
@@ -365,9 +404,21 @@ impl Decoder {
         self.layout
     }
 
-    /// The most frames one packet decodes to.
+    /// The frames one raw data block decodes to: 1024, or 2048 with
+    /// band replication.
     pub fn max_frames(&self) -> usize {
-        FRAME
+        self.config.frames_per_block()
+    }
+
+    /// Whether band replication's data, and parametric stereo's, have
+    /// been read so far.
+    pub fn found(&self) -> (bool, bool) {
+        let ps = self
+            .replication
+            .iter()
+            .flatten()
+            .any(|element| element.found_ps());
+        (self.found_sbr, ps)
     }
 
     /// What the stream has had so far that the decoder leaves out, each
@@ -384,6 +435,9 @@ impl Decoder {
             channel.shape = Shape::Sine;
         }
         self.noise = NOISE_SEED;
+        for element in self.replication.iter_mut().flatten() {
+            element.reset();
+        }
     }
 
     fn note(&mut self, note: &'static str) {
@@ -410,7 +464,7 @@ impl Decoder {
             return Err(error);
         }
         self.finish_block(planes);
-        Ok(FRAME)
+        Ok(self.max_frames())
     }
 
     /// Decodes the raw data blocks of one ADTS frame's payload, of
@@ -442,7 +496,7 @@ impl Decoder {
             for (whole, part) in gathered.iter_mut().zip(planes.iter()) {
                 whole.extend_from_slice(part);
             }
-            frames += FRAME;
+            frames += self.max_frames();
         }
         for (plane, whole) in planes.iter_mut().zip(gathered) {
             *plane = whole;
@@ -463,6 +517,7 @@ impl Decoder {
             channel.fresh = false;
         }
         let mut seen = [0usize; 3];
+        self.last_element = None;
         loop {
             if reader.position() + 3 > total {
                 // A block with no end marker: tolerated where the
@@ -484,7 +539,10 @@ impl Decoder {
                     let tag = reader.read(4) as u8;
                     self.read_pair(reader, tag, &mut seen)?;
                 }
-                2 => self.read_coupling(reader)?,
+                2 => {
+                    self.read_coupling(reader)?;
+                    self.last_element = None;
+                }
                 4 => {
                     // Data stream element: bytes for something else.
                     reader.skip(4);
@@ -565,6 +623,7 @@ impl Decoder {
             .read(reader, index, None, None, &mut self.noise)?;
         channel.stream.shape_noise();
         channel.fresh = true;
+        self.last_element = place;
         if place.is_none() {
             self.note("the stream has a channel its setup does not list, which is left out");
         }
@@ -632,6 +691,7 @@ impl Decoder {
         right.stream.shape_noise();
         left.fresh = true;
         right.fresh = true;
+        self.last_element = place;
         if place.is_none() {
             self.note("the stream has a channel its setup does not list, which is left out");
         }
@@ -688,23 +748,44 @@ impl Decoder {
     }
 
     /// A fill element: padding, or an extension's payload. Band
-    /// replication's data rides here in a stream whose setup did not
-    /// say so (implicit signalling): it is noted and passed over.
+    /// replication's data rides here, for the channel element before
+    /// it; a stream whose setup did not say it has it, and that was not
+    /// settled by its first frame, has it noted and passed over.
     fn read_fill(&mut self, reader: &mut BitReader<'_>, count: usize) {
+        let start = reader.position();
         if count > 0 {
-            let start = reader.position();
             let extension = reader.read(4);
             if extension == EXTENSION_SBR || extension == EXTENSION_SBR_CRC {
-                self.note(BAND_REPLICATION);
+                self.found_sbr = true;
+                let replicated = !self.replication.is_empty();
+                let place = self.last_element;
+                let element = place
+                    .and_then(|place| self.replication.get_mut(place))
+                    .and_then(Option::as_mut);
+                let mut unwanted = false;
+                if let Some(element) = element {
+                    let crc = extension == EXTENSION_SBR_CRC;
+                    element.read(reader, 8 * count - 4, crc);
+                    unwanted = element.found_ps() && !self.parametric;
+                }
+                if unwanted {
+                    self.note(PS_LEFT_OUT);
+                }
+                if !replicated {
+                    self.note(BAND_REPLICATION);
+                }
             }
-            reader.set_position(start);
         }
-        reader.skip(8 * count);
+        reader.set_position(start + 8 * count);
     }
 
     /// Runs the filterbank over every channel and hands the samples
     /// out in the output's order.
     fn finish_block(&mut self, planes: &mut [Vec<f32>]) {
+        if !self.replication.is_empty() {
+            self.finish_replicated(planes);
+            return;
+        }
         let index = self.config.frequency_index;
         for (channel, place) in self.channels.iter_mut().zip(&self.order) {
             if !channel.fresh {
@@ -719,6 +800,51 @@ impl Decoder {
             if let Some(plane) = planes.get_mut(*place) {
                 plane.clear();
                 plane.extend_from_slice(&channel.samples);
+            }
+        }
+    }
+}
+
+impl Decoder {
+    /// The filterbank over every channel the core codes, then band
+    /// replication over each element (and parametric stereo's second
+    /// channel), the samples handed out in the output's order.
+    fn finish_replicated(&mut self, planes: &mut [Vec<f32>]) {
+        let index = self.config.frequency_index;
+        let core_channels = self.channels.len() - usize::from(self.parametric);
+        for channel in self.channels.iter_mut().take(core_channels) {
+            if !channel.fresh {
+                let mut info = Info::silent(index);
+                info.shape = channel.shape;
+                channel.stream.info = info;
+                channel.stream.lines.fill(0.0);
+            }
+            self.filterbank.synthesize(channel);
+        }
+        for (place, element) in self.replication.iter_mut().enumerate() {
+            let Some(element) = element else {
+                continue;
+            };
+            let pair = self
+                .slots
+                .iter()
+                .any(|slot| slot.channel == place && slot.kind == Kind::Pair);
+            let left = &self.channels[place].samples;
+            let right = match self.channels.get(place + 1) {
+                Some(channel) if pair => &channel.samples[..],
+                _ => &[][..],
+            };
+            element.apply(left, right, self.parametric);
+            let count = if pair || self.parametric { 2 } else { 1 };
+            for offset in 0..count {
+                let target = self
+                    .order
+                    .get(place + offset)
+                    .and_then(|at| planes.get_mut(*at));
+                if let Some(plane) = target {
+                    plane.clear();
+                    plane.extend_from_slice(element.output(offset));
+                }
             }
         }
     }

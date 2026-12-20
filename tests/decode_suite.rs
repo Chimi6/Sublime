@@ -808,33 +808,46 @@ mod codecs {
     }
 
     #[test]
-    fn he_aac_decodes_its_core_and_says_so() {
-        for (name, from) in [
-            ("aac/he-48-44-stereo.aac", "aac"),
-            ("aac/he2-32-44.m4a", "m4a"),
+    fn he_aac_decodes_at_twice_its_core_rate() {
+        for (name, from, rate, channels) in [
+            ("aac/he-48-44-stereo.aac", "aac", 44_100, 2),
+            ("aac/he-24-32-mono.aac", "aac", 32_000, 1),
+            ("aac/he2-24-48.aac", "aac", 48_000, 2),
+            ("aac/he2-32-44.m4a", "m4a", 44_100, 2),
+            ("aac/he-64-48-stereo.m4a", "m4a", 48_000, 2),
         ] {
             let bytes = fixture(name);
             let (collect, _) = converted(&bytes, from);
             let decoded = decode(&bytes);
             assert_eq!(sixteen(&decoded.channels), collect.ints, "{name}");
-            assert_eq!(decoded.info.sample_rate, 22_050, "{name}");
+            assert_eq!(decoded.info.sample_rate, rate, "{name}");
+            assert_eq!(decoded.info.channels, channels, "{name}");
             assert!(
-                decoded
-                    .info
-                    .warnings
-                    .iter()
-                    .any(|warning| warning.contains("HE-AAC")),
+                decoded.info.warnings.is_empty(),
                 "{name}: {:?}",
                 decoded.info.warnings
             );
+            // A probe says as much before anything is decoded: an ADTS
+            // stream's first frame is looked at for it.
+            let info = decode::probe_slice(&bytes).expect("probe");
+            assert_eq!(
+                (info.sample_rate, info.channels),
+                (rate, channels),
+                "{name}"
+            );
+            spans_agree(name, &bytes, Agreement::Noise(0.15));
         }
-        // An M4A's setup says so before anything is decoded.
-        let info = decode::probe_slice(&fixture("aac/he2-32-44.m4a")).expect("probe");
-        assert!(
-            info.warnings
-                .iter()
-                .any(|warning| warning.contains("HE-AAC"))
+        // The v2 stream in MPEG-TS, whose setup says AAC-LC at the core's
+        // rate: the first packet settles it, and the samples are the
+        // ADTS file's.
+        let carried = decode_with(&fixture("aac/he2-24-48.ts"), awkward()).expect("decodes");
+        let alone = decode(&fixture("aac/he2-24-48.aac"));
+        assert_eq!(carried.info.container, "mpegts");
+        assert_eq!(
+            (carried.info.sample_rate, carried.info.channels),
+            (48_000, 2)
         );
+        same_bits(&carried.channels, &alone.channels, "he2-24-48.ts");
     }
 
     #[test]
@@ -928,6 +941,7 @@ mod codecs {
         // samples of the M4A's, the edit list become a codec delay.
         for name in [
             "aac/lc-96-44.m4a",
+            "aac/he-64-48-stereo.m4a",
             "alac/24-48-stereo.m4a",
             "alac/16-44-mono.m4a",
         ] {

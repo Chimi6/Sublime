@@ -26,12 +26,48 @@ Sublime decodes it with its own decoder (`src/io/aac`).
   shapes, TNS, mid/side and intensity stereo, PNS, pulse data), one to
   eight channels in the numbered arrangements (1 to 7, 11, 12) or a
   program configuration's, every sampling rate of the standard.
-- HE-AAC (v1, spectral band replication; v2, with parametric stereo):
-  **not decoded**. Its AAC-LC core is, at half the stream's rate, and
-  the conversion reports a loss: nothing above a quarter of the stated
-  rate, and a v2 stream is mono. Band replication is recognised whether
-  the setup says so (explicit, hierarchical or backward compatible) or
-  only the stream's fill elements do (implicit).
+- HE-AAC v1 (spectral band replication, 4.6.18) and v2 (with
+  parametric stereo, subpart 8): decoded (`src/io/aac/sbr`,
+  `src/io/aac/ps.rs`), at twice the core's rate; a v2 stream is stereo.
+  Every tool: the header and both elements' data (the four frame
+  classes, time and frequency coded envelopes and noise floors,
+  coupled pairs, inverse filtering, added sinusoids), the 32-band QMF
+  analysis and 64-band synthesis, the generator's patches and linear
+  predictor, the adjustment (gains, the limiter and its boost, the
+  smoothing, noise and sinusoids); parametric stereo's IID and ICC in
+  both resolutions and the 10/20/34-band modes, its extension (IPD and
+  OPD, applied as FFmpeg applies them), the hybrid filterbank in both
+  configurations, the decorrelator (all-pass links, transient
+  reduction) and both mixing methods.
+- How a stream says it is HE-AAC: its setup does (explicit signalling:
+  object type 5 or 29, hierarchical, or the backward compatible sync
+  extension), or only its first frame does (implicit: an ADTS header
+  always says AAC-LC at the core's rate, and so do many MP4 setups).
+  The first frame is looked at before anything is described
+  (`Config::settle`): band replication found there makes the stream
+  HE-AAC; its parametric stereo makes a single channel two. Band
+  replication that first appears later is left out, with a loss, as
+  FFmpeg leaves it out. A packet source that settles a setup hands it
+  on restated (`Config::explicit`, backward compatible signalling), so
+  the decoder and the times agree. Band replication that keeps the
+  core's rate (downsampled) is not decoded: the core is, with a loss.
+- A single channel whose stream has no parametric stereo is mono.
+  FFmpeg makes every single-channel HE-AAC stream stereo (two equal
+  channels) unless its setup rules parametric stereo out; we do so
+  only when the setup says the stream has it or its first frame does.
+- Timing: band replication's delay is part of the decoder's. The output
+  is FFmpeg's sample for sample: the first 2048 frames of an ADTS
+  stream (the core's 1024 at twice the rate) are given, an M4A's edit
+  list (counted at the output rate) cuts the priming, and the QMF banks'
+  and the generator's lag (t_HFAdj, 6 slots ahead of the synthesis)
+  are FFmpeg's. Parametric stereo's hybrid filter reads the six slots
+  band replication holds ahead rather than delaying by them, as FFmpeg
+  does (the standard's decoder would be 384 frames later).
+- A seek keeps the last band replication header and the parametric
+  stereo modes (a stream restates them only now and then), so the frame
+  after a seek decodes as HE-AAC at once; six frames before it are
+  decoded and dropped. The noise generator's place is not known after
+  a seek: the replicated noise is another draw of the same spectrum.
 - Refused by name: the Main, SSR and LTP profiles, the error resilient
   and low delay types, xHE-AAC (USAC), frames of 960 samples. Coupling
   channels are read and left out, with a loss.
@@ -60,17 +96,69 @@ there (24.9 dB). With that one rule taken out the file matches like the
 rest (135.9 dB); the noise generator advances as ffmpeg's does, so the
 bands after it are the same.
 
+### HE-AAC
+
+Against ffmpeg 8.1.3's own decoder (`-c:a aac`, not libfdk_aac's) on
+files libfdk_aac wrote (the only HE-AAC encoder at hand; ffmpeg's own
+writes none): v1 mono and stereo and v2, at 32, 44.1 and 48 kHz, 24 to
+64 kb/s, in ADTS (implicit signalling) and M4A (explicit). Before any
+rounding (`scripts/aac-compare.sh`, ADTS), signal to difference:
+
+| Input | Channels | dB | Largest difference (16-bit steps) |
+|---|---|---|---|
+| the fixtures (0.6 s: v1 stereo 44.1 kHz, v1 mono 32 kHz, v2 48 kHz) | every one | 132.7 to 133.5 | 0.008 to 0.012 |
+| pink noise, v2 24 kb/s, 6 s | both | 132.2, 134.2 | 0.003 |
+| pink and brown noise, v1 48 kb/s, 6 s | pink, brown | 133.3, 98.7 | 0.003, 0.45 |
+| tones sweeping, clicks, noise, v1 stereo 48 kb/s at 32, 44.1, 48 kHz, 6 s | first, second | 130.4 to 132.1, 94.9 to 109.2 | 0.03 to 2.0 |
+| the same, v1 mono 24 kb/s | one | 98.8 to 115.9 | 0.08 to 0.85 |
+| the same, v2 24 kb/s | both | 84.2 to 99.8 | 0.9 to 6.4 |
+
+Where nothing is ill-conditioned (below) a channel is FFmpeg's to
+130 dB and more, as close as the AAC-LC core is: the order of
+operations (but for the QMF banks' transforms, and the covariances,
+summed four at a time), the tables and the noise are FFmpeg's. Rounded to 16 bits
+the 18 files of the matrix (the ADTS and M4A ones, by `sublime
+convert`) are 85 to 106 dB from FFmpeg's, at most 1 to 4 steps apart;
+the fixtures (`tests/aac_suite.rs`, `tests/m4a_suite.rs`) are held to
+80 dB and 8 steps.
+
+What is left is one thing, and it is precision, not a different
+reading. The high band's generator whitens each low band with a
+two-tap linear predictor (4.6.18.6.2) found from the band's
+covariances; for a strongly coloured or tonal band their determinant
+is near zero and the predictor moves with the last bits of the QMF
+analysis, which is ours by FFT and FFmpeg's by its MDCT. There, for a
+run of frames, the replicated band (above the core's quarter rate) is
+FFmpeg's to 75 to 90 dB rather than to 130: a test perturbing our own
+analysis by 1e-12 moves our output in the same frames by as much. It
+shows in the second channel of brown noise (98.7 dB over the file,
+against 133.3 for the first, pink, channel) and in sweeping tones (84
+to 116 dB); it is far below hearing.
+
+A single channel's HE-AAC without parametric stereo is compared on its
+one channel against the first of FFmpeg's two.
+
 ## Notes
 
 - The Huffman codebooks, scale factor bands and TNS limits are
   generated from FFmpeg's copies of the standard's tables
-  (`scripts/gen-aac-tables.py` writes `src/io/aac/tables.rs`).
+  (`scripts/gen-aac-tables.py` writes `src/io/aac/tables.rs`); so are
+  band replication's and parametric stereo's (`gen-aac-tables.py sbr`
+  writes `src/io/aac/sbr/tables.rs`: the QMF window, the noise table,
+  the start offsets, both sets of Huffman codes, counted out from the
+  lengths FFmpeg lists in code order, the band maps and the
+  dequantisation); what can be computed is (the QMF twiddles, the
+  hybrid filters, the mixing matrices, the all-pass phases).
+- The HE-AAC fixtures (`he-*`, `he2-*`: ADTS, M4A and the v2 stream in
+  MPEG-TS) and their references come from `scripts/gen-aac-fixtures.sh
+  he`, which leaves the rest alone.
 - Output is 16-bit, rounded half to even and clipped at full scale (a
   clipped sample is counted in a warning), as ffmpeg's conversion to
   16 bits is. `Decoder::decode` gives planar floats for a caller that
   wants them.
 - An ADTS stream does not say how long it is or how much priming it
-  has, so its first 1024 samples (the filterbank's delay) are given, as
+  has, so its first 1024 samples (the filterbank's delay; 2048 at the
+  output rate with band replication) are given, as
   ffmpeg gives them.
 
 ## Speed
