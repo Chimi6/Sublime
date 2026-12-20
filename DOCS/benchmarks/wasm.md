@@ -704,6 +704,8 @@ to 11.
 | `h2v1_fancy` (4:2:2 files, written by cjpeg) | JPEG to PAM 121 to 115 (4.4%, 27 runs; a first sitting 2.4%) | Under 5% |
 | RGB to all three of Y, Cb, Cr (quality 90 and over, where chroma is not halved) | PAM to JPEG at quality 95: 3.7%, 4.0%, 5.3%, 10.2% (48, 48, 64 and 120 runs) | On the line, mostly under it |
 | The forward DCT without the centring of samples | PAM to JPEG 3% by the fastest run, 7.6% by a disturbed median of 16 | Replaced by `fdct_samples` |
+| MP3's synthesis window (2026-12-20, `perf/mp3-decode`): the sixteen outputs `j` and `32 - j` of a step as four vectors each, held over the eight pairs of steps | `decodeAudio` of an hour of MP3 under node: 2.16 and 2.09 s without, 2.10 and 2.11 s with (two rounds each, alternated) | Nothing to take: the scalar loop, written over rows of 16 that lie side by side, is what the vectoriser makes of it already |
+| MP3's 32-point cosine transform, its last three halvings (8 points) four lanes at a time with every value in a vector (`perf/mp3-decode`) | the same: 2.10 and 2.13 s without, 2.10 and 2.12 s with | The same: the scalar code holds the eight values of a lane in locals over 36 lanes side by side, and is vectorised as it stands |
 
 Not written, because the profile bounds what they could give: Adler-32
 (7 ms of 571 in JPEG to PNG, 1.2% if it cost nothing), CRC-32 (5 of
