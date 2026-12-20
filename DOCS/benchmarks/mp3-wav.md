@@ -1,6 +1,6 @@
 # MP3 -> WAV
 
-**Latest** (2026-12-20, `perf/mp3-decode`: our decoder writes WAV at 302.9 MB/s on one performance core against 1.5.0's 113.8 (2.66 times), minimp3's 228.5 (1.33 times), mpg123's 209.6 (1.45 times), ffmpeg's 139.1 and `lame --decode`'s 125.3: PASS. 2.57 G instructions and 0.72 G cycles of user space where 1.5.0 took 8.01 G and 2.15 G, minimp3 2.13 G and 0.81 G, mpg123 1.48 G and 0.92 G. The samples are within 0.035 of a 16-bit step of 1.5.0's, never more than a step, and as close to ffmpeg's and mpg123's as before.)
+**Latest** (2026-12-20, `perf/mp3-decode`: our decoder writes WAV at 302.9 MB/s on one performance core against 1.5.0's 113.8 (2.66 times), minimp3's 228.5 (1.33 times), mpg123's 209.6 (1.45 times), ffmpeg's 139.1 and `lame --decode`'s 125.3: PASS. 2.57 G instructions and 0.72 G cycles of user space where 1.5.0 took 8.01 G and 2.15 G, minimp3 2.13 G and 0.81 G, mpg123 1.48 G and 0.92 G. The samples are within 0.035 of a 16-bit step of 1.5.0's, never more than a step, and as close to ffmpeg's and mpg123's as before; on every core the command line decodes an hour of MP3 to WAV in 0.50 s, 3.5 times its own speed on one core. How far this is from what the machine allows: `mp3-decode-limits.md`.)
 
 ## Purpose
 
@@ -117,6 +117,26 @@ cycles on this file; every step but the inverse transform's FFT gives
 | A table entry with the pair's whole length, so the next code does not wait for the signs | 2.52 G | 0.71 G |
 | Not a number rounded as 1.5.0 rounded it (the tests hold it) | 2.57 G | 0.72 G |
 
+**Every core.** The command line decodes a file in stretches of 64
+frames on up to eight threads, each primed with the bit reservoir's
+bytes and warmed up on the granule before (`DOCS/formats/mp3.md`), and
+writes the stretches in order while the next ones decode: the same
+samples to the bit. An hour of MP3 (the browser benchmark's
+`hour.mp3`: LAME at 192 kb/s, 86.4 MB) to WAV on standard output, sent
+to `/dev/null`:
+
+| | Wall | User | Peak memory |
+|---|---|---|---|
+| 1.5.0, one core | 7.65 s | 5.79 s | 6.4 MB |
+| this branch, one core | 1.74 s | 1.72 s | 6.6 MB |
+| this branch, every core (eight threads) | 0.50 s (1.27 GB/s of WAV) | 2.41 s | 25 MB |
+
+The one thread that turns the samples to 16 bits and writes them, 13%
+of the work on one core, is what holds every core at 3.5 times one.
+The rounds at a load average of 30 and more took 0.5 to 21 s: a thread
+the system holds back holds its stretch, and the batch waits for it
+(each thread takes the next stretch left, so a slow one takes fewer).
+
 ### 2026-12-10, `feat/mp3`, first run
 
 Machine: Intel Core i7-13700K, Linux, rustc 1.100.1; load average 5 to
@@ -155,6 +175,10 @@ Ours against each other decoder over the whole file, sample for sample
   over four lanes (rows across the subbands, columns of 36 steps), and
   the two transforms that were tables (an 18 by 18 matrix, a recursive
   cosine transform on one value at a time) are an FFT and a transform
-  over all of a granule's steps at once.
-- **Memory.** Constant: a file is scanned once for its length, then
-  decoded a frame at a time into a WAV whose header was written first.
+  over all of a granule's steps at once. Where the time goes now and
+  how far the machine would let it go: `mp3-decode-limits.md` (Huffman
+  decoding a quarter to a third, the synthesis window a fifth).
+- **Memory.** On one core, constant as before: a file is scanned once
+  for its length, then decoded a frame at a time into a WAV whose
+  header was written first. On every core, the stretches in flight:
+  25 MB for eight threads, whatever the length.

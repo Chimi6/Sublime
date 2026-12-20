@@ -18,7 +18,7 @@ use super::tables::{
 };
 
 /// The most bytes a frame's main data may start before the frame.
-const RESERVOIR: usize = 511;
+pub const RESERVOIR: usize = 511;
 
 /// What the side information says of one channel of one granule.
 #[derive(Debug, Clone, Copy, Default)]
@@ -271,6 +271,23 @@ impl Decoder {
                 check_failed: false,
             },
         }
+    }
+
+    /// Takes `frame`'s main data into the bit reservoir without decoding
+    /// it, as `decode` would. A decoder that starts in the middle of a
+    /// stream is given the frames before its first this way, since that
+    /// frame's data may begin in theirs.
+    pub fn prime(&mut self, header: &Header, frame: &[u8]) {
+        let main_offset = header.main_offset();
+        if frame
+            .get(main_offset - header.side_bytes()..main_offset)
+            .is_none()
+        {
+            return;
+        }
+        self.reservoir.extend_from_slice(&frame[main_offset..]);
+        let excess = self.reservoir.len().saturating_sub(RESERVOIR);
+        self.reservoir.drain(..excess);
     }
 
     /// Decodes `frame` into `place`, which holds the frame's samples, as

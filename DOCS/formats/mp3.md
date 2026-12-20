@@ -107,7 +107,8 @@ blocks, alias reduction, the inverse transform with its four windows,
 and the synthesis filter (`filter.rs`: the 32-point cosine transform by
 halving, then the 512-tap window). Single precision throughout.
 
-How it is fast (`DOCS/benchmarks/mp3-wav.md`):
+How it is fast (`DOCS/benchmarks/mp3-wav.md`, and
+`DOCS/benchmarks/mp3-decode-limits.md` for how fast it could be):
 
 - **Huffman codes** are read from a word of the bits ahead, refilled
   from memory only when fewer bits are left than a pair can take; a
@@ -125,6 +126,16 @@ How it is fast (`DOCS/benchmarks/mp3-wav.md`):
   last three halvings with every value held at once. The window keeps
   33 of each step's 64 values (the others are those negated or
   mirrored) and sums outputs `j` and `32 - j` from the same two.
+- **Several frames at once.** On the command line (and in the threaded
+  module) a file is decoded in stretches of 64 frames on every core,
+  and written in order while the next stretches decode. A decoder that
+  starts in the middle is given the data of the frames before (the
+  reservoir, without decoding) and decodes the last granule before its
+  first frame, dropping its samples: the overlap and the filter's 16
+  steps are then what a decoder from the start holds, so the samples
+  are the same to the bit (`io::mp3::reader`'s tests cut every fixture
+  into stretches of 2, 3 and 5). A stream that changes its channels,
+  version or rate is decoded in order from there.
 
 The output is what a decoder that kept each stage as the standard
 writes it gives, but for rounding (the inverse transform's FFT): on the
