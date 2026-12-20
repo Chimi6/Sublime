@@ -434,7 +434,9 @@ conversion runs, with two things changed under them
   the Matroska reader, which reads an element's header and then its
   body, goes back to where the step began (every element's bytes are
   read before anything is made of them; what a step notes twice is
-  noted once). The FLAC file reader is not such a reader. The window
+  noted once). The FLAC file reader (`FlacPacketReader::owning`) reads
+  its description over from the start, and a frame goes on from what
+  was read of it (the bytes read stay in its own window). The window
   drops what the reader has passed, keeping what the step now waiting
   asked for wherever it lies (a Matroska file's tags at its end, read
   from the first cluster), so it holds a slice or two; one step may ask
@@ -445,7 +447,7 @@ conversion runs, with two things changed under them
   `Piece::Copy`), handed over as they are made. A stream packet says
   where it lies in the file when it lies there whole (`Packet::origin`:
   a Matroska frame stored plainly, each frame of a laced block its
-  own; never an Ogg packet, which may lie across pages, nor a transport
+  own, a FLAC file's frame, an MP4 sample; never an Ogg packet, which may lie across pages, nor a transport
   stream's access unit, which is put together and, for video,
   rewritten). The filter and `Pull` carry it along. A muxer that
   writes such a frame says so first (`slices::Claim`: the next write is
@@ -462,8 +464,12 @@ conversion runs, with two things changed under them
 
 `converters::sliced::Sliced` is the copy: `open(from, to, options,
 length, settings)` for a pair of `converters::media` (out of Matroska,
-WebM, Ogg, Opus or MPEG-TS; `MediaPair` is run as `stream::run` a step
-at a time, `IntoIso` as `Pull` into `Mp4Writer` a packet at a time,
+WebM, Ogg, Opus, MPEG-TS or FLAC, and out of MP4, MOV, M4A or 3GP
+into those; only the pair the registry plans for the two formats, so
+M4A into FLAC, the audio pair's with the audio family, is not one;
+`MediaPair` is run as `stream::run` a step at a time, `IntoIso` as
+`Pull` into `Mp4Writer` a packet at a time, `FromIso` as `bridge::Drain`
+a packet at a time,
 with `container::start_writer`, which is `write_from`'s own first half,
 and the filter set up as `write_through` sets it up, so a copy the
 conversion refuses for a stream the target cannot hold is refused here
@@ -478,6 +484,23 @@ media's bytes. The module's `file_stream` (`wasm/src/media.rs`,
 `wasm/README.md`) is this behind the calls `remux` already made
 (`file_begin`, `file_feed`, `file_end`).
 
-Not done this way: MP4, MOV, M4A and 3GP into these containers
-(`FromIso`: the MP4 demuxer has an index and `drain` reads each packet
-at its range, which would have to wait likewise), and FLAC files.
+Out of MP4, MOV, M4A and 3GP (`FromIso`) the index is read first:
+`Mp4Demuxer::open` over the window read anywhere (`slices::Reach`, a
+`media::Source`), taken again from the start until every box it read
+was there (the index may be at the end; what is fed for it is held
+until it is whole, asked for 64 KB at a time). Then `bridge::Drain`,
+`drain` a packet at a time: a sample whose bytes are not in waits, and
+the same sample is taken again. The samples of a file need not be
+stored in the order they are copied (a file that is not interleaved
+keeps its sound after its pictures), so before each wait the window is
+told where each track's next sample lies (`Window::mark`) and keeps the
+slices that hold them. Into Matroska or WebM a sample of at least
+`least` bytes, or any sample in a pass that only measures, is handed
+on without its bytes (`Drain::blind`): the muxer names it as a range or
+only counts it and writes none of what it was given. Opus samples are
+always read (their length in samples is read from them), and so is
+every sample into Ogg and FLAC, whose muxers read what they write.
+
+Not done this way: MP4, MOV, M4A and 3GP among themselves (planned by
+the index, `io::isobmff::remux`), and M4A into FLAC with the audio
+family (the audio pair, which decodes).

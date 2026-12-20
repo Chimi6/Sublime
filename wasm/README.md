@@ -684,8 +684,10 @@ if (out.status.startsWith("converted")) {
 
 What is read of the file depends on what it is. MP4, MOV, M4A and 3GP
 have an index, and a copy out of one into another of them is planned
-from it; Matroska, WebM, Ogg and MPEG-TS have none to plan from (see
-"Files without an index", below) and are read through.
+from it; Matroska, WebM, Ogg, MPEG-TS and FLAC have none to plan from
+(see "Files without an index", below) and are read through, and so is
+a copy out of MP4, MOV, M4A or 3GP into those (its index first, then
+its samples).
 
 For MP4, MOV, M4A and 3GP the module reads only the file's index (some
 kilobytes to a few megabytes, wherever in the file it lies: `remux` asks
@@ -706,10 +708,10 @@ like.
   3GP, `layout: "fragmented"` is not planned (its pieces interleave and
   must be written): `failed`, with a message; use `convert`, or the push
   muxer.
-- **Not out of MP4, MOV, M4A or 3GP into Matroska, WebM or Ogg, and not
-  out of a FLAC file.** `remux(file, "mp4", "mkv")` returns
-  `status: "no-path"` with a message that says so; `convert` does those
-  with the file in memory.
+- Out of MP4, MOV, M4A or 3GP into Matroska, WebM, Ogg, Opus or FLAC,
+  the copy is read through as below: the index is read where it lies,
+  then the samples. Not M4A into FLAC: with the audio family that is
+  the audio pair's (`status: "no-path"`; `convert` does it).
 - The result: `{ status, message, warnings, losses, crashed, pieces,
   size, blob, writeTo }`. `blob` is null when the source was not a
   `Blob`. `await out.writeTo((bytes, position) => ..., chunkBytes)` reads
@@ -752,7 +754,7 @@ Fragmented sources (a `MediaRecorder` file, a DASH download) are read
 too; each fragment's index is one more small read, so a long one takes a
 moment to plan.
 
-#### Files without an index: Matroska, WebM, Ogg, MPEG-TS
+#### Files without an index: Matroska, WebM, Ogg, MPEG-TS, FLAC
 
 A Matroska file's index (its Cues) is optional and a browser's recording
 has none; Ogg and MPEG-TS have none at all. So `remux` reads such a
@@ -774,9 +776,24 @@ await sublime.remux(file, "mkv", "webm", { start: 12.5, end: "1:30" }); // cut
 await sublime.remux(file, "webm", "opus", { noVideo: true }); // the sound alone
 await sublime.remux(file, "ts", "mp4");                       // a broadcast or camera stream
 await sublime.remux(file, "opus", "m4a");                     // Ogg Opus into M4A
+await sublime.remux(file, "mp4", "mkv");                      // MP4 into Matroska
+await sublime.remux(file, "mov", "webm", { noAudio: true });  // a phone's VP9 into WebM
+await sublime.remux(file, "flac", "mkv");                     // a FLAC file into Matroska
+await sublime.remux(file, "flac", "m4a");                     // ... or into M4A
 ```
 
-From `mkv`, `webm`, `ogg`, `opus` and `ts`, into every container
+An MP4, MOV, M4A or 3GP file is read by its index: its boxes where
+they lie (the index may be at the end), 64 KB at a time, then its
+samples by their offsets, four megabytes at a time; the slices that
+hold each track's next sample are kept, so a file whose sound is
+stored after its pictures is not read twice. Into Matroska or WebM a
+sample of 4 KB and more is a slice of the source in the new file and
+does not pass through the module (the slices read are for the smaller
+samples around it). A FLAC file is read through, and its frames
+are slices of the source in a Matroska, MP4 or M4A file.
+
+From `mkv`, `webm`, `ogg`, `opus`, `ts`, `flac`, `mp4`, `mov`, `m4a`
+and `3gp`, into every container
 `convert` takes them to (`mkv`, `webm`, `ogg`, `opus`, `flac`, `mp4`,
 `mov`, `m4a`, as far as the codecs allow), with every option, and with
 `convert`'s refusals: a file with a stream the target cannot hold is

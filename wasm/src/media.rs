@@ -229,8 +229,8 @@ pub fn stream_running() -> bool {
 /// a range of the source. `false` when the pair is not one copied this
 /// way, or no file was begun.
 pub fn stream_open(
-    from: &Format,
-    to: &Format,
+    from: &'static Format,
+    to: &'static Format,
     copy: &CopyOptions,
     keep: bool,
     least: usize,

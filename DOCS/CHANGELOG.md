@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- `remux` in the browser copies out of MP4, MOV, M4A and 3GP into Matroska, WebM, Ogg, Opus and FLAC, and out of FLAC files into Matroska, Ogg, MP4, MOV, M4A and FLAC, without holding the file (they were `no-path`, and `convert` held the file twice over). An MP4's index is read where it lies (at its end too), then its samples by their offsets, a slice at a time, keeping the slices that hold each track's next sample so a file that is not interleaved is not read twice; a FLAC file is read through. Into Matroska and WebM a sample of 4 KB and more, and into Matroska, MP4 and M4A a FLAC frame, is a slice of the source in the new `Blob`. The bytes, status, message, warnings, losses and refusals are `convert`'s for the same file and options (`tests/sliced_suite.rs`, `wasm/remux.mjs`). M4A into FLAC stays `no-path` where the audio family is in the module: that pair is the audio converter's.
+
 ## [1.5.0] - 2026-12-19
 
 ### Added

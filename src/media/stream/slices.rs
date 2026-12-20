@@ -25,10 +25,41 @@
 //! made them, and a range stands for bytes that code would have copied.
 
 use std::cell::{Cell, RefCell};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::rc::Rc;
 
+use crate::audio::source::Seekable;
 pub use crate::audio::window::{Front, Window};
+
+/// A `Window` read anywhere, as a file with an index is read (the boxes
+/// of an MP4 wherever they lie, then its samples by their offsets): a
+/// read of bytes not fed waits and names them, as a `Front` does.
+pub struct Reach(Front);
+
+impl Reach {
+    pub fn new(window: Rc<RefCell<Window>>) -> Reach {
+        Reach(Front::new(window))
+    }
+}
+
+impl crate::media::Source for Reach {
+    fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+        self.0.seek_to(offset)?;
+        let mut filled = 0;
+        while filled < buffer.len() {
+            let read = self.0.read(&mut buffer[filled..])?;
+            if read == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            filled += read;
+        }
+        Ok(())
+    }
+
+    fn length(&self) -> u64 {
+        self.0.length().unwrap_or(0)
+    }
+}
 
 /// One piece of a planned file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

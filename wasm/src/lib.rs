@@ -1249,7 +1249,7 @@ fn plan_copy(from: &[u8], to: &[u8], options_text: &[u8]) -> u32 {
         .filter(|_| sublime::converters::container::is_container(from) && plan.hops.len() == 1);
     let Some(brand) = brand else {
         set_message(
-            "only a copy between the containers with an index (mp4, mov, m4a, 3gp) is planned; Matroska, WebM, Ogg and MPEG-TS files are read front to back: convert them whole",
+            "only a copy between the containers with an index (mp4, mov, m4a, 3gp) is planned; the other copies are read through (file_stream)",
         );
         return NO_PATH;
     };
@@ -1324,8 +1324,10 @@ fn plan_copy(from: &[u8], to: &[u8], options_text: &[u8]) -> u32 {
 
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 /// Copies the file begun out of a container that has no index to plan a
-/// copy from (Matroska, WebM, Ogg, MPEG-TS) into any container its
-/// pairs write, by reading it through: the host calls this again and
+/// copy from (Matroska, WebM, Ogg, MPEG-TS, a FLAC file) into any
+/// container its pairs write, and out of MP4, MOV, M4A or 3GP into
+/// those (by its index, then its samples), by reading it through: the
+/// host calls this again and
 /// again, and each answer says what to do before the next call. The
 /// arguments are `convert_with`'s formats and options, read by the
 /// first call only; `keep` (0 or 1) says whether the new file's pieces
@@ -1429,7 +1431,7 @@ fn stream_start(
     let running = plan.hops.len() == 1 && media::stream_open(from, to, &options.copy, keep, least);
     if !running {
         set_message(&format!(
-            "a copy of {} into {} is not made without holding the file: remux copies between mp4, mov, m4a and 3gp by their index, and out of mkv, webm, ogg, opus and ts by reading them through; convert this file whole",
+            "a copy of {} into {} is not made without holding the file: remux copies between mp4, mov, m4a and 3gp by their index, and out of mkv, webm, ogg, opus, ts, flac, mp4, mov, m4a and 3gp into the other containers by reading them through; convert this file whole",
             from.id, to.id
         ));
         return Err(NO_PATH);

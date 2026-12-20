@@ -1112,6 +1112,23 @@ impl Mp4Demuxer {
     pub fn movie(&self) -> &Movie {
         &self.movie
     }
+
+    /// The next sample of each track that has one: the track, where
+    /// the sample lies and its bytes. What a reader of the file in
+    /// slices keeps in hand, since the tracks' samples need not be
+    /// stored together.
+    pub fn next_samples(&self) -> Vec<(usize, u64, u64)> {
+        self.movie
+            .tracks
+            .iter()
+            .zip(&self.cursors)
+            .enumerate()
+            .filter_map(|(track, (table, (at, _)))| {
+                let sample = table.samples.get(*at)?;
+                Some((track, sample.offset, u64::from(sample.size)))
+            })
+            .collect()
+    }
 }
 
 impl Demuxer for Mp4Demuxer {

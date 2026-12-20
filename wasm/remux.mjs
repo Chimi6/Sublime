@@ -1,8 +1,9 @@
 // `remux` out of the containers that have no index (Matroska, WebM, Ogg,
-// MPEG-TS) under node: the file stays outside the module, is read through
-// a slice at a time, and what comes out is held to `convert` of the same
-// file with the same options, byte for byte, with its status, message,
-// warnings and losses. Run from the repository root after
+// MPEG-TS, FLAC) and out of MP4, MOV, M4A and 3GP into those, under node:
+// the file stays outside the module, is read through a slice at a time
+// (an MP4 by its index, then its samples), and what comes out is held to
+// `convert` of the same file with the same options, byte for byte, with
+// its status, message, warnings and losses. Run from the repository root after
 // scripts/check-wasm.sh has built the modules:
 //   node wasm/remux.mjs <sublime.wasm>            (the plain loader)
 //   node wasm/remux.mjs <sublime-threads.wasm> threads
@@ -31,7 +32,11 @@ const check = (condition, what) => {
 const same = (left, right) => left.length === right.length && Buffer.compare(left, right) === 0;
 const formatOf = (name) => ({
   mkv: "mkv", mka: "mkv", webm: "webm", ogg: "ogg", oga: "ogg", ogv: "ogg", opus: "opus", ts: "ts", m2ts: "ts",
+  flac: "flac", mp4: "mp4", mov: "mov", m4a: "m4a", "3gp": "3gp",
 })[name.split(".").pop()];
+/** MP4's family: a copy among these is planned by the index (`media.mjs`), not read through. */
+const INDEXED = ["mp4", "mov", "m4a", "3gp"];
+const planned = (from, to) => INDEXED.includes(from) && INDEXED.includes(to);
 /** A source that counts what is read of it. */
 const counting = (bytes) => {
   const source = {
@@ -80,7 +85,7 @@ const OPTIONS = [
   { layout: "faststart" },
 ];
 const fixtures = [];
-for (const directory of ["tests/fixtures/containers", "tests/fixtures/ts"]) {
+for (const directory of ["tests/fixtures/containers", "tests/fixtures/ts", "tests/fixtures/mp4", "tests/fixtures/flac"]) {
   for (const name of readdirSync(directory).sort()) {
     if (formatOf(name)) {
       fixtures.push({ name, from: formatOf(name), bytes: new Uint8Array(readFileSync(`${directory}/${name}`)) });
@@ -111,7 +116,9 @@ const hold = async (what, bytes, from, to, options, expected) => {
   const { all, ordered } = await written(measured, 1000);
   check(ordered, `${what}: writeTo writes in order`);
   check(same(all, expected.bytes), `${what}: writeTo wrote ${all.length} bytes that are not convert's ${expected.bytes.length}`);
-  check(source.readBytes <= 2 * firstPass, `${what}: the second pass read more than the first`);
+  // The first pass reads what it measures by (into Matroska, no
+  // frame of an MP4 at all); the second reads what it writes.
+  check(source.readBytes <= firstPass + bytes.length, `${what}: the second pass read more than the file`);
   // The file as a Blob: the copy is a Blob of pieces, every frame that
   // can be a slice of the source being one.
   for (const sliceBytes of [1, undefined]) {
@@ -143,6 +150,9 @@ let refusals = 0;
 let decoded = 0;
 for (const { name, from, bytes } of fixtures) {
   for (const to of TARGETS) {
+    if (planned(from, to)) {
+      continue;
+    }
     for (const options of OPTIONS) {
       const expected = await sublime.convert(bytes, from, to, options);
       const what = `${name} -> ${to} ${JSON.stringify(options)}`;
@@ -153,7 +163,10 @@ for (const { name, from, bytes } of fixtures) {
       }
       // Sound that convert decodes (Vorbis or Opus into FLAC, with the
       // audio family) is not a copy: remux makes none of it.
-      if ((expected.losses ?? []).some((loss) => loss.includes("float samples converted"))) {
+      // So is M4A into FLAC with the audio family: its sound is decoded,
+      // or its FLAC copied, by the audio pair.
+      const audioPair = from === "m4a" && to === "flac";
+      if (audioPair || (expected.losses ?? []).some((loss) => loss.includes("float samples converted"))) {
         const copy = await sublime.remux(counting(bytes), from, to, options);
         check(!copy.status.startsWith("converted") && copy.size === 0, `${what}: convert decodes and remux says ${copy.status}`);
         decoded += 1;
@@ -167,18 +180,28 @@ for (const { name, from, bytes } of fixtures) {
     }
   }
 }
-check(copies > 600, `${copies} copies were held to convert`);
+check(copies > 900, `${copies} copies were held to convert`);
 check(refusals > 50, `${refusals} refusals were held to convert`);
 check(refused > 50, `${refused} copies were refused for a stream the target cannot hold`);
 
 // --- what is not copied this way says so ---
 {
   const clip = new Uint8Array(readFileSync("tests/fixtures/mp4/h264-aac.mp4"));
-  const out = await sublime.remux(new Blob([clip]), "mp4", "mkv");
-  check(out.status === "no-path" && out.message.includes("convert") && out.blob === null, `mp4 -> mkv is not planned: ${out.status} ${out.message}`);
+  // Out of MP4 into Matroska and out of a FLAC file: read through, and
+  // the frames are slices of the source.
+  const out = await sublime.remux(new Blob([clip]), "mp4", "mkv", { sliceBytes: 1 });
+  const wanted = await sublime.convert(clip, "mp4", "mkv");
+  check(out.status === wanted.status && out.blob && same(new Uint8Array(await out.blob.arrayBuffer()), wanted.bytes), `mp4 -> mkv: ${out.status} ${out.message}`);
+  check(out.ranges > 0 && out.rangeBytes > clip.length / 2, `mp4 -> mkv: ${out.ranges} slices of ${out.rangeBytes} bytes`);
   const flac = new Uint8Array(readFileSync("tests/fixtures/containers/cover.flac"));
-  const fromFlac = await sublime.remux(new Blob([flac]), "flac", "ogg");
-  check(fromFlac.status === "no-path", `flac -> ogg is not read through: ${fromFlac.status}`);
+  for (const to of ["ogg", "mkv", "m4a"]) {
+    const fromFlac = await sublime.remux(new Blob([flac]), "flac", to, { sliceBytes: 1 });
+    const flacWanted = await sublime.convert(flac, "flac", to);
+    check(fromFlac.status === flacWanted.status && fromFlac.blob && same(new Uint8Array(await fromFlac.blob.arrayBuffer()), flacWanted.bytes), `flac -> ${to}: ${fromFlac.status} ${fromFlac.message}`);
+    check((to === "ogg") === (fromFlac.ranges === 0), `flac -> ${to}: ${fromFlac.ranges} slices`);
+  }
+  const noTs = await sublime.remux(new Blob([clip]), "mp4", "ts");
+  check(noTs.status === "no-path", `nothing writes MPEG-TS: ${noTs.status}`);
   const picture = await sublime.remux(new Blob([clip]), "mkv", "png");
   check(picture.status === "no-path", `a copy into a picture has no path: ${picture.status}`);
   const unknown = await sublime.remux(new Blob([clip]), "mkv", "nothing");
@@ -198,7 +221,7 @@ for (const directory of ["tests/fixtures/hostile", "tests/fixtures/ts/hostile"])
       continue;
     }
     const bytes = new Uint8Array(readFileSync(`${directory}/${name}`));
-    for (const to of ["mkv", "mp4"]) {
+    for (const to of INDEXED.includes(from) ? ["mkv", "ogg"] : ["mkv", "mp4"]) {
       const expected = await sublime.convert(bytes, from, to);
       if (expected.status === "no-path" || expected.crashed) {
         continue;
@@ -218,7 +241,7 @@ for (const directory of ["tests/fixtures/hostile", "tests/fixtures/ts/hostile"])
 }
 check(hostile > 60, `${hostile} hostile files were copied`);
 for (const { name, from, bytes } of fixtures) {
-  const to = from === "ogg" || from === "opus" ? "mkv" : "mp4";
+  const to = from === "ogg" || from === "opus" || INDEXED.includes(from) ? "mkv" : "mp4";
   for (const length of [1, 40, Math.floor(bytes.length / 3), bytes.length - 7]) {
     const cut = bytes.slice(0, length);
     const expected = await sublime.convert(cut, from, to);
@@ -298,6 +321,73 @@ for (const [name, to, options] of [
   const probed = counting(long);
   const described = await sublime.probe(probed);
   check(described.tracks.length > 0 && probed.readBytes < long.length / 3, `${what}: probe read ${probed.readBytes} bytes of ${long.length}`);
+}
+
+// --- an MP4 and a FLAC file of several slices ---
+// An MP4 made of a WebM fixture end to end (its index after the media,
+// as a copy across families writes it), read by its index and then its
+// samples; and a FLAC file of two minutes of tone and hiss, read through.
+// Each is held to convert, and the module holds two slices of it at most.
+{
+  const webm = fixtures.find((fixture) => fixture.name === "vp8-opus.webm").bytes;
+  const repeats = Math.ceil((3 * SLICE + 100_000) / webm.length);
+  const longWebm = new Uint8Array(webm.length * repeats);
+  for (let index = 0; index < repeats; index += 1) {
+    longWebm.set(webm, index * webm.length);
+  }
+  const mp4 = (await sublime.convert(longWebm, "webm", "mp4")).bytes;
+  const rate = 44_100;
+  const frames = rate * 120;
+  const wav = new Uint8Array(44 + frames * 4);
+  const header = new DataView(wav.buffer);
+  wav.set(new TextEncoder().encode("RIFF"), 0);
+  header.setUint32(4, 36 + frames * 4, true);
+  wav.set(new TextEncoder().encode("WAVEfmt "), 8);
+  header.setUint32(16, 16, true);
+  header.setUint16(20, 1, true);
+  header.setUint16(22, 2, true);
+  header.setUint32(24, rate, true);
+  header.setUint32(28, rate * 4, true);
+  header.setUint16(32, 4, true);
+  header.setUint16(34, 16, true);
+  wav.set(new TextEncoder().encode("data"), 36);
+  header.setUint32(40, frames * 4, true);
+  let noise = 0x12345678;
+  for (let frame = 0; frame < frames; frame += 1) {
+    for (let channel = 0; channel < 2; channel += 1) {
+      noise ^= noise << 13;
+      noise ^= noise >>> 17;
+      noise ^= noise << 5;
+      const hiss = ((noise >>> 0) % 2001) - 1000;
+      header.setInt16(44 + frame * 4 + channel * 2, Math.round(Math.sin(frame * 440 * 2 * Math.PI / rate) * 12_000 + hiss), true);
+    }
+  }
+  const flac = (await sublime.convert(wav, "wav", "flac")).bytes;
+  check(mp4.length > 3 * SLICE && flac.length > 3 * SLICE, `the long files: ${mp4.length} and ${flac.length} bytes`);
+  for (const [bytes, from, to] of [
+    [mp4, "mp4", "mkv"], [mp4, "mp4", "webm"], [mp4, "mp4", "opus"],
+    [flac, "flac", "mkv"], [flac, "flac", "m4a"], [flac, "flac", "ogg"],
+  ]) {
+    const what = `a long ${from} (${bytes.length} bytes) -> ${to}`;
+    const expected = await sublime.convert(bytes, from, to);
+    const before = memory();
+    const source = counting(bytes);
+    const out = await sublime.remux(source, from, to);
+    check(out.status === expected.status && out.message === expected.message, `${what}: remux ${out.status} (${out.message}), convert ${expected.status}`);
+    if (!out.status.startsWith("converted")) {
+      continue;
+    }
+    const firstPass = source.readBytes;
+    check(firstPass <= bytes.length + (1 << 20) && source.most <= SLICE, `${what}: ${firstPass} bytes read in reads of at most ${source.most}`);
+    check(out.held <= 2 * SLICE + (1 << 20), `${what}: the module held ${out.held} bytes of the source at once`);
+    const { all, ordered } = await written(out);
+    check(ordered && same(all, expected.bytes), `${what}: writeTo's bytes`);
+    check(memory() <= before + (2 << 20), `${what}: the module's memory grew from ${before} to ${memory()}`);
+    const blobbed = await sublime.remux(new Blob([bytes]), from, to, { sliceBytes: 1 });
+    check(blobbed.blob && same(new Uint8Array(await blobbed.blob.arrayBuffer()), expected.bytes), `${what}: the blob's bytes`);
+    check(to === "ogg" || to === "opus" || blobbed.rangeBytes > expected.bytes.length / 2, `${what}: ${blobbed.ranges} slices of ${blobbed.rangeBytes} bytes`);
+    console.log(JSON.stringify({ long: from, to, bytes: bytes.length, output: out.size, read: firstPass, held: out.held, moduleGrew: memory() - before, slices: blobbed.ranges, sliceBytes: blobbed.rangeBytes }));
+  }
 }
 
 // --- two copies at once take turns ---
