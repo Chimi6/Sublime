@@ -253,6 +253,17 @@ const decoded = async (sublime, what) => {
   const samples = [];
   const summary = await sublime.decodeAudio(file, { chunkFrames: 4096, onChunk: (chunk) => samples.push(...chunk.channels[0]) });
   check(samples.length === info.frames && summary.frames === info.frames, `${what} decodeAudio: ${samples.length} frames of ${info.frames}`);
+  // The codecs decoded only here: AAC, ALAC, Vorbis, Opus.
+  for (const [path, codec] of [["mp4/aac-tags-cover.m4a", "aac"], ["mp4/alac.m4a", "alac"], ["containers/tone-vorbis.ogg", "vorbis"], ["containers/tone.opus", "opus"]]) {
+    let frames = 0;
+    const decodedSummary = await sublime.decodeAudio(new Blob([read(path)]), {
+      onChunk: (chunk) => {
+        frames += chunk.channels[0].length;
+        samples.push(...chunk.channels[0].subarray(0, 64));
+      },
+    });
+    check(decodedSummary.codec === codec && frames > 4096, `${what} decodeAudio ${path}: ${frames} frames, ${JSON.stringify(decodedSummary)}`);
+  }
   return samples;
 };
 // Which loader file a module asks for follows from these: the loaders

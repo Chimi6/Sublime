@@ -518,7 +518,7 @@
           return { code, at: exports.decode_chunk_at(handle), frames, bytes: new Uint8Array(all.buffer) };
         }
         if (code === 0) {
-          return { code, read: exports.decode_read(handle), held: exports.decode_held(handle) };
+          return { code, read: exports.decode_read(handle), held: exports.decode_held(handle), message: message() };
         }
         return { code, message: message() };
       },

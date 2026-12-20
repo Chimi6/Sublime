@@ -395,6 +395,7 @@ impl Packets for FlacPackets {
         Ok(Some(Packet {
             data: held,
             open: true,
+            trim_end: 0,
         }))
     }
 

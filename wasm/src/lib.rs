@@ -1815,7 +1815,9 @@ pub unsafe extern "C" fn decode_feed(handle: u32, offset: f64, ptr: *mut u8, len
 
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 /// Runs decoding `handle` to its next answer: 0 the span is decoded
-/// whole, 1 it failed (the message buffer holds
+/// whole (the message buffer holds `{"warnings":[...]}`, what is said
+/// of the audio: HE-AAC decoded as its core, damaged packets), 1 it
+/// failed (the message buffer holds
 /// `{"code","message","codec"?}`, `code` one of `codec-unsupported`,
 /// `damaged`, `not-audio`, `range-invalid`, `failed`), 5 feed the range
 /// `decode_need_offset` and `decode_need_length` name, 6 the file is
@@ -1829,7 +1831,10 @@ pub extern "C" fn decode_advance(handle: u32) -> u32 {
             DECODE_INFO
         }
         decode::Answer::Chunk => DECODE_CHUNK,
-        decode::Answer::Done => CONVERTED,
+        decode::Answer::Done(json) => {
+            set_message(&json);
+            CONVERTED
+        }
         decode::Answer::Failed(json) => {
             set_message(&json);
             FAILED

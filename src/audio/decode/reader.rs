@@ -9,6 +9,7 @@ use super::pcm::PcmFile;
 use super::{Bytes, DecodeError, Described, PacketDecoder, Packets, Planar, Setup, decoder_for};
 use crate::audio::window::Window;
 use crate::audio::{MAX_BLOCK_SAMPLES, MAX_CHANNELS};
+use crate::io::aac::packets::{self as adts, AdtsPackets};
 use crate::io::aiff::locate::AiffLocate;
 use crate::io::flac::packets::FlacPackets;
 use crate::io::id3;
@@ -80,6 +81,11 @@ pub struct Info {
     pub estimated: bool,
     /// Whether this build decodes the codec.
     pub decodable: bool,
+    /// What of the audio is not decoded as it was made, each said once:
+    /// HE-AAC decoded as its AAC-LC core, damaged packets made silence
+    /// or dropped. What the description is given knows of; the reading
+    /// adds what it finds as it decodes (`Reading::warnings`).
+    pub warnings: Vec<String>,
 }
 
 /// What `Reading::advance` came to.
@@ -103,6 +109,8 @@ enum Kind {
     Aiff,
     Flac,
     Mp3,
+    /// AAC in ADTS frames: a `.aac` file.
+    Adts,
     Carried(&'static str),
 }
 
@@ -157,6 +165,9 @@ fn kind_of(head: &[u8]) -> Option<Kind> {
     }
     if at(0, b"fLaC") {
         return Some(Kind::Flac);
+    }
+    if adts::sniff(head) {
+        return Some(Kind::Adts);
     }
     if at(0, b"OggS") {
         return Some(Kind::Carried("ogg"));
@@ -277,6 +288,7 @@ impl Reading {
             Kind::Aiff => Box::new(PcmFile::new(self.bytes(), AiffLocate::new())),
             Kind::Flac => Box::new(FlacPackets::new(self.bytes())),
             Kind::Mp3 => Box::new(Mp3Packets::new(self.window.clone())),
+            Kind::Adts => Box::new(AdtsPackets::new(self.bytes())),
             #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
             Kind::Carried(container) => super::carried::open(container, self.bytes())?,
             #[cfg(not(any(all(feature = "audio", feature = "media"), not(feature = "trimmed"))))]
@@ -303,6 +315,7 @@ impl Reading {
                     (Some(kind), _) => kind,
                     (None, Some(tag)) => match head.get(tag..tag + 4) {
                         Some(b"fLaC") => Kind::Flac,
+                        Some(_) if head.get(tag..).is_some_and(adts::sniff) => Kind::Adts,
                         Some(_) => Kind::Mp3,
                         None => {
                             self.stage = Stage::Tagged(tag as u64);
@@ -321,10 +334,16 @@ impl Reading {
                 Ok(None)
             }
             Stage::Tagged(tag) => {
-                let mut marker = [0u8; 4];
+                let mut marker = vec![0u8; SNIFF_BYTES];
                 let got = self.bytes().read_at(tag, &mut marker)?;
-                let flac = got == 4 && &marker == b"fLaC";
-                let kind = if flac { Kind::Flac } else { Kind::Mp3 };
+                marker.truncate(got);
+                let kind = if marker.starts_with(b"fLaC") {
+                    Kind::Flac
+                } else if adts::sniff(&marker) {
+                    Kind::Adts
+                } else {
+                    Kind::Mp3
+                };
                 self.source = Some(self.source_of(kind)?);
                 self.stage = Stage::Open;
                 Ok(None)
@@ -368,6 +387,10 @@ impl Reading {
                     },
                     estimated: described.frames.is_none() && described.estimated,
                     decodable: decoder.is_ok(),
+                    warnings: match &decoder {
+                        Ok(decoder) => decoder.notes(),
+                        Err(_) => Vec::new(),
+                    },
                 });
                 self.decoder = Some(decoder);
                 self.described = Some(described);
@@ -404,6 +427,7 @@ impl Reading {
             Stage::Decode => self.decode(),
             Stage::Flush => {
                 self.stage = Stage::Done;
+                self.gather_warnings();
                 if self.pending.frames() == 0 {
                     return Ok(Some(Step::Done));
                 }
@@ -413,6 +437,26 @@ impl Reading {
             }
             Stage::Done => Ok(Some(Step::Done)),
         }
+    }
+
+    /// What the decoder has found to say since the description, added
+    /// to its warnings.
+    fn gather_warnings(&mut self) {
+        let (Some(info), Some(Ok(decoder))) = (self.info.as_mut(), self.decoder.as_ref()) else {
+            return;
+        };
+        for note in decoder.notes() {
+            let said = info.warnings.contains(&note);
+            if !said {
+                info.warnings.push(note);
+            }
+        }
+    }
+
+    /// The warnings of the description and those found while
+    /// decoding: complete once the reading is done.
+    pub fn warnings(&self) -> &[String] {
+        self.info.as_ref().map_or(&[], |info| &info.warnings)
     }
 
     /// Settles the frames wanted from the seconds asked for.
@@ -504,8 +548,10 @@ impl Reading {
             }
             Err(error) => return Err(error),
         };
+        let trim_end = packet.trim_end;
         source.advance(taken)?;
-        let frames = self.scratch.frames();
+        let decoded = self.scratch.frames();
+        let frames = decoded.saturating_sub(usize::try_from(trim_end).unwrap_or(usize::MAX));
         let from = self.position;
         self.position += frames as u64;
         let keep_from = self.first.saturating_sub(from).min(frames as u64) as usize;

@@ -20,3 +20,19 @@ mod tables;
 
 pub use decoder::Decoder;
 pub use setup::Identification;
+
+/// The decoded channel each WAV-order channel takes, for the channel
+/// order Vorbis and Opus (mapping family 1) share (Vorbis I, section
+/// 4.3.9): `None` for one and two channels, which need no reordering,
+/// and for more than eight.
+pub fn wav_order(channels: usize) -> Option<[usize; 8]> {
+    let order = match channels {
+        3 => [0, 2, 1, 0, 0, 0, 0, 0],
+        5 => [0, 2, 1, 3, 4, 0, 0, 0],
+        6 => [0, 2, 1, 5, 3, 4, 0, 0],
+        7 => [0, 2, 1, 6, 5, 3, 4, 0],
+        8 => [0, 2, 1, 7, 5, 6, 3, 4],
+        _ => return None,
+    };
+    Some(order)
+}

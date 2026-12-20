@@ -71,7 +71,7 @@ fn id_of(name: &str) -> Option<&'static str> {
 /// Whether one stream copy takes `from` to `to`.
 fn one_copy(from: &'static Format, to: &'static Format, copy: &CopyOptions) -> bool {
     sublime::registry::plan(from, to, &Default::default(), copy.is_set()).is_ok_and(|plan| {
-        plan.hops.len() == 1 && plan.hops[0].converter.copies_streams() && !decodes(&plan.hops[0])
+        plan.hops.len() == 1 && plan.hops[0].converter.copies_streams() && !decodes(plan.hops[0])
     })
 }
 

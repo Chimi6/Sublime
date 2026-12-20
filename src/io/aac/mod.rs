@@ -2,7 +2,8 @@
 //! Knows nothing of conversion or of containers: `Decoder` takes a
 //! stream's setup (the AudioSpecificConfig an MP4 track carries) and its
 //! access units one at a time and gives samples; `read_aac` reads a file
-//! of ADTS frames (`.aac`) into an `AudioSink`.
+//! of ADTS frames (`.aac`) into an `AudioSink`, and `packets` hands such
+//! a file's frames to the streaming decoder (`audio::decode`).
 //!
 //! Decoded: the Low Complexity profile (AAC-LC) with every tool it has
 //! (block switching, both window shapes, temporal noise shaping,
@@ -19,6 +20,7 @@ pub mod config;
 mod decode;
 mod huffman;
 mod ics;
+pub mod packets;
 mod reader;
 mod tables;
 pub mod transform;

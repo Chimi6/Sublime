@@ -194,6 +194,7 @@ impl Packets for Mp3Packets {
         Ok(Some(Packet {
             data: &self.feed.held()[..length],
             open: false,
+            trim_end: 0,
         }))
     }
 

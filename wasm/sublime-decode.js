@@ -158,7 +158,13 @@ async function* run(backend, source, { start, end, chunkFrames, probe }) {
       } else if (answer.code === CHUNK) {
         yield { chunk: { channels: answer.channels, sampleRate, frameOffset: answer.at } };
       } else if (answer.code === DONE) {
-        yield { done: { read: answer.read, held: answer.held } };
+        let warnings = [];
+        try {
+          warnings = JSON.parse(answer.message).warnings ?? [];
+        } catch {
+          // A module that says nothing at the end.
+        }
+        yield { done: { read: answer.read, held: answer.held, warnings } };
         return;
       } else {
         throw failure(answer.message);
@@ -296,7 +302,7 @@ export function exportsDecodeBackend(getExports) {
         return { code, at: exports.decode_chunk_at(handle), channels: channelsOf(all.buffer, count, frames) };
       }
       if (code === DONE) {
-        return { code, read: exports.decode_read(handle), held: exports.decode_held(handle) };
+        return { code, read: exports.decode_read(handle), held: exports.decode_held(handle), message: message() };
       }
       return { code, message: message() };
     },

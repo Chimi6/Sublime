@@ -306,7 +306,8 @@ new Blob([out.bytes], { type: "audio/mpeg" });
 
 `decodeAudioData` takes a whole file and hands back all of it as floats
 at the context's rate: 1.4 GB for an hour of stereo, resampled, and
-neither AIFF nor, in some browsers, FLAC. `decodeAudio` reads the file a
+neither AIFF nor ALAC, nor in some browsers FLAC or Opus in MP4.
+`decodeAudio` reads the file a
 megabyte or so at a time and hands the samples over a chunk at a time,
 at the file's own rate:
 
@@ -314,45 +315,77 @@ at the file's own rate:
 // `file` is a File from an input or a drop (any Blob), or { size, read(offset, length) }.
 const info = await sublime.probeAudio(file);
 // { container: "flac", codec: "flac", sampleRate: 96000, channels: 2, bitDepth: 24,
-//   frames: 345600000, duration: 3600, estimated: false, decodable: true }
+//   frames: 345600000, duration: 3600, estimated: false, decodable: true, warnings: [] }
 
 for await (const { channels, sampleRate, frameOffset } of sublime.decodeAudio(file, { start: 30, end: 90 })) {
   // channels: a Float32Array a channel, full scale at 1.0; frameOffset: the
   // frame of the audio its first sample is (here from 30 * sampleRate on).
 }
 
-// Or with a callback; resolves to the description, `read` and `held`.
+// Or with a callback; resolves to the description, `read`, `held` and
+// `warnings` (all of them, those found while decoding too).
 const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (chunk) => draw(chunk) });
 ```
 
 - **What is decoded.** WAV (RIFF, RF64, the extensible format) and AIFF
   and AIFF-C with 8, 16, 24 and 32-bit integers and 32 and 64-bit
-  floats; FLAC; MP3 (MPEG-1, 2 and 2.5 Layer III); and the first audio
-  track of an MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg or MPEG-TS file
-  when it is FLAC, MP3 or uncompressed. Anything else is described
-  (`probeAudio`, `decodable: false`) and refused by name:
-  `AudioDecodeError` with `code: "codec-unsupported"` and `codec` (`aac`,
-  `alac`, `opus`, `vorbis`, `ac3`, ...). Decoders for those are being
-  written; they plug in without a change here.
+  floats; FLAC; MP3 (MPEG-1, 2 and 2.5 Layer III); AAC in ADTS frames
+  (a `.aac` file); and the first audio track of a container:
+
+  | Codec | MP4, MOV, M4A, 3GP | Matroska, WebM | Ogg (`.ogg`, `.opus`) | MPEG-TS |
+  |---|---|---|---|---|
+  | AAC (LC; HE-AAC as its LC core) | yes | yes | | yes |
+  | ALAC | yes | yes | | |
+  | Vorbis | | yes | yes | |
+  | Opus | yes | yes | yes | |
+  | FLAC | yes | yes | yes | |
+  | MP3 | yes | yes | | yes |
+  | uncompressed | yes | yes | | |
+
+  Anything else is described (`probeAudio`, `decodable: false`) and
+  refused by name: `AudioDecodeError` with `code: "codec-unsupported"`
+  and `codec` (`ac3`, `eac3`, ...).
+- **HE-AAC.** Its spectral band replication and parametric stereo are
+  not decoded: the AAC-LC core is, at half the stated rate (a 44.1 kHz
+  HE-AAC stream decodes at 22,050 Hz, `sampleRate` says so), and
+  `warnings` says what was left out (in `probeAudio`'s answer when the
+  setup states it, as an M4A's does; in the summary when the frames do,
+  as an ADTS file's). Other warnings: damaged AAC packets made silence,
+  damaged Vorbis or Opus packets dropped, Opus frames the reference
+  decoder would conceal.
 - **The samples.** Planar `Float32Array`s at the file's own rate,
   never resampled, mixed or clipped: an integer sample over its full
   scale (a 16-bit sample divided by 32768), a float as stored. The
-  samples of a WAV, AIFF or FLAC are bit for bit what `convert` writes
-  as a WAV, at that scale; an MP3's are the decoder's own before the
-  rounding to 16 bits `convert` does (rounded, they are its WAV).
+  samples of a WAV, AIFF, FLAC or ALAC are bit for bit what `convert`
+  writes as a WAV, at that scale, and so are Vorbis's and Opus's (32-bit
+  floats in both, Opus at 48 kHz); an MP3's and an AAC's are the
+  decoder's own before the rounding to 16 bits `convert` does (rounded,
+  they are its WAV). Vorbis and Opus channels of more than two are put
+  in WAV's order, as `convert` puts them.
 - **A span.** `start` and `end` are seconds of the audio; the first
   chunk starts at frame `Math.round(start * sampleRate)` and the last
   ends before `Math.round(end * sampleRate)`, exactly: the frames are
   those of decoding the whole file. An MP3's encoder delay and padding
   (LAME's and Xing's description frame) are cut as `convert` cuts them,
-  so frame 0 is the first sample that went into the encoder. How the
+  so frame 0 is the first sample that went into the encoder; so are an
+  MP4's edit list (AAC's priming), Opus's pre-skip and a Matroska file's
+  codec delay at the start, and at the end the edit list's length, an
+  Ogg file's last position and Matroska's discard padding. How the
   start is reached: arithmetic for WAV and AIFF; FLAC's seek table and
   then a bisection on frame headers, each checked against its CRC;
   MP3 frame headers counted from the start (no decoding; the Xing table
   of contents is not exact enough), with sixteen frames decoded before
-  the start so the bit reservoir and the filters are full; an MP4's
-  sample tables. Matroska, WebM, Ogg and MPEG-TS are read from their
-  start, packets before the span passed over without decoding.
+  the start so the bit reservoir and the filters are full; ADTS frame
+  headers counted the same way; an MP4's sample tables. Matroska, WebM,
+  Ogg and MPEG-TS are read from their start, packets before the span
+  passed over without decoding (Vorbis is the exception: a packet's
+  length depends on the one before, so a Vorbis span is decoded from
+  the start and cut). Before the start an AAC decoder is run through
+  two packets and an Opus decoder through 64, after which their output
+  is that of decoding from the start, bit for bit, but for AAC's
+  perceptual noise substitution: its noise generator runs through the
+  whole stream, so the noise of a span's noise-filled bands is another
+  draw of the same spectrum (a few hundredths of the signal).
 - **Chunks.** `chunkFrames` frames each (65,536 when not given), the
   last shorter. The chunk's buffer is the caller's: keep it, transfer it,
   or let it go.
@@ -366,8 +399,10 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   length, MP3 with a frame count, MP4, Ogg); `duration` is seconds,
   from `frames`, from the container (Matroska), or with `estimated:
   true` from the file's size (an MP3 without a frame count, a FLAC
-  without a length, at its first frame's bit rate or uncompressed);
-  null when nothing says (MPEG-TS).
+  without a length, at its first frame's bit rate or uncompressed; an
+  ADTS file at its first frame's size); null when nothing says
+  (MPEG-TS). `warnings` is what the setup says will not be decoded as
+  it was made (HE-AAC).
 - **Errors.** `decodeAudio` and `probeAudio` reject (or the iterator
   throws) with an `AudioDecodeError`: `code` is `codec-unsupported`
   (with `codec`), `damaged`, `not-audio`, `range-invalid` (a start or

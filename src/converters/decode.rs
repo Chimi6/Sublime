@@ -24,7 +24,7 @@ use crate::format::{Format, formats};
 use crate::io::flac::read_flac;
 use crate::io::flac::stream::FlacStreamWriter;
 use crate::io::opus::Decoder as OpusDecoder;
-use crate::io::vorbis::Decoder as VorbisDecoder;
+use crate::io::vorbis::{Decoder as VorbisDecoder, wav_order};
 use crate::media::stream::xiph::split_headers;
 use crate::media::stream::{Codec, Header, Kind, MediaSink, Packet};
 
@@ -203,20 +203,6 @@ struct Decoding<'s> {
     notes: Notes,
     /// Packets whose framing was broken, dropped.
     broken: u64,
-}
-
-/// The decoded channel each WAV-order channel takes, for the order
-/// Vorbis and Opus share (Vorbis I, section 4.3.9).
-fn wav_order(channels: usize) -> Option<[usize; 8]> {
-    let order = match channels {
-        3 => [0, 2, 1, 0, 0, 0, 0, 0],
-        5 => [0, 2, 1, 3, 4, 0, 0, 0],
-        6 => [0, 2, 1, 5, 3, 4, 0, 0],
-        7 => [0, 2, 1, 6, 5, 3, 4, 0],
-        8 => [0, 2, 1, 7, 5, 6, 3, 4],
-        _ => return None,
-    };
-    Some(order)
 }
 
 impl<'s> Decoding<'s> {

@@ -1,15 +1,21 @@
 //! The packet decoders there are: each codec's own decoder
-//! (`io::flac::decode`, `io::mp3::decode`, `audio::pcm`) behind
+//! (`io::flac::decode`, `io::mp3::decode`, `audio::pcm`, `io::aac`,
+//! `io::alac`, `io::vorbis`, `io::opus`) behind
 //! `PacketDecoder`. A new codec's lines go here and in
 //! `super::decoder_for`.
 
 use super::{Coding, DecodeError, PacketDecoder, PcmLayout, Planar, Setup, full_scale};
+use crate::audio::AudioError;
 use crate::audio::pcm::{self, Packing};
 use crate::audio::{MAX_CHANNELS, SampleFormat};
+use crate::io::aac::{self, AdtsHeader};
+use crate::io::alac;
 use crate::io::flac::decode::{Decoder as FlacFrames, FrameError, parse_header};
 use crate::io::flac::meta::StreamInfo;
 use crate::io::mp3::decode::Decoder as Mp3Frames;
 use crate::io::mp3::header::Header as Mp3Header;
+use crate::io::opus;
+use crate::io::vorbis::wav_order;
 
 /// Uncompressed samples: a packet is whole frames.
 pub struct PcmDecoder {
@@ -264,5 +270,380 @@ impl PacketDecoder for Mp3Decoder {
 
     fn warmup(&self) -> u32 {
         MP3_WARMUP
+    }
+}
+
+/// The frames before a seek point an AAC decoder is run through: one
+/// for the transform's overlap and the window shape, one more to spare.
+const AAC_WARMUP: u32 = 2;
+
+/// AAC-LC, and the LC core of HE-AAC at half the stated rate, with a
+/// note that band replication is left out. A packet that cannot be
+/// decoded is silence of its length, as the conversion makes it.
+pub struct AacDecoder {
+    decoder: aac::Decoder,
+    adts: bool,
+    planes: Vec<Vec<f32>>,
+    damaged: u64,
+}
+
+impl PacketDecoder for AacDecoder {
+    fn new(setup: &Setup<'_>) -> Result<AacDecoder, DecodeError> {
+        let Coding::Aac { adts } = setup.coding else {
+            return Err(DecodeError::damaged("the stream is not AAC"));
+        };
+        let decoder =
+            aac::Decoder::new(setup.private).map_err(|error| codec_error("aac", error))?;
+        let planes = vec![Vec::new(); usize::from(decoder.channels())];
+        Ok(AacDecoder {
+            decoder,
+            adts: *adts,
+            planes,
+            damaged: 0,
+        })
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.decoder.sample_rate()
+    }
+
+    fn channels(&self) -> u16 {
+        self.decoder.channels()
+    }
+
+    fn decode(&mut self, packet: &[u8], out: &mut Planar) -> Result<usize, DecodeError> {
+        let (payload, blocks) = if self.adts {
+            let Some(header) = AdtsHeader::parse(packet) else {
+                return Err(DecodeError::damaged("an ADTS frame's header is damaged"));
+            };
+            let end = header.frame_bytes.min(packet.len());
+            let payload = packet.get(header.payload_start()..end).unwrap_or(&[]);
+            (payload, header.blocks)
+        } else {
+            (packet, 1)
+        };
+        let frames = match self
+            .decoder
+            .decode_blocks(payload, blocks, &mut self.planes)
+        {
+            Ok(frames) => frames,
+            Err(AudioError::Unsupported(message)) => {
+                return Err(DecodeError::unsupported("aac", message));
+            }
+            Err(_) => {
+                self.damaged += 1;
+                let frames = aac::FRAME * blocks;
+                for plane in &mut self.planes {
+                    plane.clear();
+                    plane.resize(frames, 0.0);
+                }
+                frames
+            }
+        };
+        for (channel, plane) in out.channels.iter_mut().zip(&self.planes) {
+            channel.extend_from_slice(&plane[..frames.min(plane.len())]);
+        }
+        Ok(packet.len())
+    }
+
+    fn frames_in(&self, packet: &[u8]) -> Option<u32> {
+        let blocks = if self.adts {
+            AdtsHeader::parse(packet)?.blocks
+        } else {
+            1
+        };
+        u32::try_from(aac::FRAME * blocks).ok()
+    }
+
+    fn reset(&mut self) {
+        self.decoder.reset();
+    }
+
+    fn warmup(&self) -> u32 {
+        AAC_WARMUP
+    }
+
+    fn notes(&self) -> Vec<String> {
+        let mut notes: Vec<String> = self
+            .decoder
+            .notes()
+            .iter()
+            .map(|note| (*note).to_string())
+            .collect();
+        if self.damaged > 0 {
+            notes.push(format!("{} damaged AAC packets are silence", self.damaged));
+        }
+        notes
+    }
+}
+
+/// Apple Lossless: packets stand alone, and decode bit for bit.
+pub struct AlacDecoder {
+    decoder: alac::Decoder,
+    planes: Vec<Vec<f32>>,
+}
+
+impl PacketDecoder for AlacDecoder {
+    fn new(setup: &Setup<'_>) -> Result<AlacDecoder, DecodeError> {
+        let decoder =
+            alac::Decoder::new(setup.private).map_err(|error| codec_error("alac", error))?;
+        let planes = vec![Vec::new(); usize::from(decoder.channels())];
+        Ok(AlacDecoder { decoder, planes })
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.decoder.sample_rate()
+    }
+
+    fn channels(&self) -> u16 {
+        self.decoder.channels()
+    }
+
+    fn decode(&mut self, packet: &[u8], out: &mut Planar) -> Result<usize, DecodeError> {
+        let frames = self
+            .decoder
+            .decode(packet, &mut self.planes)
+            .map_err(|error| codec_error("alac", error))?;
+        for (channel, plane) in out.channels.iter_mut().zip(&self.planes) {
+            channel.extend_from_slice(&plane[..frames.min(plane.len())]);
+        }
+        Ok(packet.len())
+    }
+
+    fn frames_in(&self, _packet: &[u8]) -> Option<u32> {
+        // Every packet but the last holds the stream's frame length,
+        // and a seek never passes over the last.
+        Some(self.decoder.cookie().frame_length)
+    }
+
+    fn reset(&mut self) {
+        self.decoder.reset();
+    }
+}
+
+/// An error of a codec's own decoder as the reading names it.
+fn codec_error(codec: &str, error: AudioError) -> DecodeError {
+    match error {
+        AudioError::Unsupported(message) => DecodeError::unsupported(codec, message),
+        other => DecodeError::from(other),
+    }
+}
+
+/// Planes in the stream's channel order into `out` in WAV's, as the
+/// conversion writes Vorbis and Opus: output channel `n` takes decoded
+/// channel `order[n]`.
+fn reordered(planes: &[Vec<f32>], frames: usize, order: &[usize], out: &mut Planar) {
+    for (channel, source) in out.channels.iter_mut().zip(order) {
+        if let Some(plane) = planes.get(*source) {
+            channel.extend_from_slice(&plane[..frames.min(plane.len())]);
+        }
+    }
+}
+
+/// The channel order of a Vorbis or Opus stream (Opus of mapping
+/// family 0 or 1) in WAV's: the identity for one and two channels, and
+/// for an order the stream defines itself.
+fn xiph_order(channels: usize, family_ordered: bool) -> Vec<usize> {
+    match wav_order(channels) {
+        Some(order) if family_ordered => order[..channels].to_vec(),
+        _ => (0..channels).collect(),
+    }
+}
+
+fn dropped_note(dropped: u64) -> Vec<String> {
+    if dropped == 0 {
+        return Vec::new();
+    }
+    vec![format!(
+        "{dropped} packets whose framing is damaged are dropped"
+    )]
+}
+
+/// The Vorbis decoder, in a build with the containers that carry it.
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+pub fn vorbis(setup: &Setup<'_>) -> Result<Box<dyn PacketDecoder>, DecodeError> {
+    Ok(Box::new(VorbisDecoder::new(setup)?))
+}
+
+/// Vorbis is carried only by the containers, which this build has not.
+#[cfg(not(any(feature = "media", not(feature = "trimmed"))))]
+pub fn vorbis(_setup: &Setup<'_>) -> Result<Box<dyn PacketDecoder>, DecodeError> {
+    Err(DecodeError::unsupported(
+        "vorbis",
+        "vorbis audio is not decoded in this build: its containers come with the media family",
+    ))
+}
+
+/// Vorbis: the first packet after the start or a seek decodes to
+/// nothing, each after to a quarter of its block and of the one before.
+/// How long a packet is depends on the one before, so a seek does not
+/// count packets: the reading decodes from the start and cuts.
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+pub struct VorbisDecoder {
+    decoder: crate::io::vorbis::Decoder,
+    order: Vec<usize>,
+    planes: Vec<Vec<f32>>,
+    dropped: u64,
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+impl PacketDecoder for VorbisDecoder {
+    fn new(setup: &Setup<'_>) -> Result<VorbisDecoder, DecodeError> {
+        let headers = crate::media::stream::xiph::split_headers(setup.private)
+            .filter(|headers| headers.len() == 3)
+            .ok_or_else(|| {
+                DecodeError::damaged("the Vorbis track's three header packets are damaged")
+            })?;
+        let decoder = crate::io::vorbis::Decoder::new(headers[0], headers[1], headers[2])
+            .map_err(|error| codec_error("vorbis", error))?;
+        let channels = decoder.channels();
+        if channels > 8 {
+            return Err(DecodeError::unsupported(
+                "vorbis",
+                format!("a Vorbis stream of {channels} channels is not decoded: one to eight are"),
+            ));
+        }
+        Ok(VorbisDecoder {
+            order: xiph_order(channels, true),
+            decoder,
+            planes: Vec::new(),
+            dropped: 0,
+        })
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.decoder.sample_rate()
+    }
+
+    fn channels(&self) -> u16 {
+        self.decoder.channels() as u16
+    }
+
+    fn decode(&mut self, packet: &[u8], out: &mut Planar) -> Result<usize, DecodeError> {
+        match self.decoder.decode(packet, &mut self.planes) {
+            Ok(frames) => reordered(&self.planes, frames, &self.order, out),
+            // A damaged packet is passed over, as the conversion does.
+            Err(_) => self.dropped += 1,
+        }
+        Ok(packet.len())
+    }
+
+    fn frames_in(&self, _packet: &[u8]) -> Option<u32> {
+        None
+    }
+
+    fn reset(&mut self) {
+        self.decoder.reset();
+    }
+
+    fn notes(&self) -> Vec<String> {
+        dropped_note(self.dropped)
+    }
+}
+
+/// The packets before a seek point an Opus decoder is run through: past
+/// the 80 ms its states need to settle (RFC 7845, 4.6) at the usual
+/// 20 ms a packet.
+const OPUS_WARMUP: u32 = 64;
+
+/// Where the pre-skip lies in an `OpusHead`.
+const PRE_SKIP_AT: usize = 10;
+
+/// The frames at 48 kHz an `OpusHead` says to drop from the start.
+pub fn opus_pre_skip(head: &[u8]) -> Option<u64> {
+    if !head.starts_with(b"OpusHead") {
+        return None;
+    }
+    let field = head.get(PRE_SKIP_AT..PRE_SKIP_AT + 2)?;
+    Some(u64::from(u16::from_le_bytes([field[0], field[1]])))
+}
+
+/// Opus, at 48 kHz whatever rate it was made from. The pre-skip is not
+/// the decoder's to drop: the packet source counts it in its lead, so
+/// that a seek lands on the frame asked for.
+pub struct OpusDecoder {
+    decoder: opus::Decoder,
+    order: Vec<usize>,
+    planes: Vec<Vec<f32>>,
+    dropped: u64,
+}
+
+impl PacketDecoder for OpusDecoder {
+    fn new(setup: &Setup<'_>) -> Result<OpusDecoder, DecodeError> {
+        let mut head = setup.private.to_vec();
+        if let Some(field) = head.get_mut(PRE_SKIP_AT..PRE_SKIP_AT + 2) {
+            field.fill(0);
+        }
+        let decoder = opus::Decoder::new(&head).map_err(|error| codec_error("opus", error))?;
+        let channels = decoder.channels();
+        if channels > 8 {
+            return Err(DecodeError::unsupported(
+                "opus",
+                format!("an Opus stream of {channels} channels is not decoded: one to eight are"),
+            ));
+        }
+        let family_ordered = decoder.head().mapping_family <= 1;
+        Ok(OpusDecoder {
+            order: xiph_order(channels, family_ordered),
+            decoder,
+            planes: Vec::new(),
+            dropped: 0,
+        })
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.decoder.sample_rate()
+    }
+
+    fn channels(&self) -> u16 {
+        self.decoder.channels() as u16
+    }
+
+    fn decode(&mut self, packet: &[u8], out: &mut Planar) -> Result<usize, DecodeError> {
+        match self.decoder.decode(packet, &mut self.planes) {
+            Ok(frames) => reordered(&self.planes, frames, &self.order, out),
+            Err(_) => self.dropped += 1,
+        }
+        Ok(packet.len())
+    }
+
+    fn frames_in(&self, packet: &[u8]) -> Option<u32> {
+        u32::try_from(opus::packet_frames(packet)?).ok()
+    }
+
+    fn reset(&mut self) {
+        self.decoder.reset();
+    }
+
+    fn warmup(&self) -> u32 {
+        OPUS_WARMUP
+    }
+
+    fn notes(&self) -> Vec<String> {
+        let mut notes = dropped_note(self.dropped);
+        let concealed = self.decoder.concealed();
+        if concealed > 0 {
+            notes.push(format!(
+                "{concealed} Opus frames were empty or switched modes without a redundant frame; libopus conceals them, here they are silence or start cold"
+            ));
+        }
+        notes
+    }
+}
+
+/// The rate a stream of `coding` decodes at where a container may state
+/// another: Opus's 48 kHz, an HE-AAC stream's core rate, an ALAC
+/// cookie's. `None` to go by the container.
+pub fn decoded_rate(coding: &Coding, private: &[u8]) -> Option<u32> {
+    match coding {
+        Coding::Opus => Some(opus::SAMPLE_RATE),
+        Coding::Aac { .. } => aac::Config::parse(private)
+            .ok()
+            .map(|config| config.sample_rate),
+        Coding::Alac => alac::Cookie::parse(private)
+            .ok()
+            .map(|cookie| cookie.sample_rate)
+            .filter(|rate| *rate > 0),
+        _ => None,
     }
 }

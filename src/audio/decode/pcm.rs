@@ -139,6 +139,7 @@ impl<L: Locate> Packets for PcmFile<L> {
         Ok(Some(Packet {
             data: &self.packet,
             open: false,
+            trim_end: 0,
         }))
     }
 

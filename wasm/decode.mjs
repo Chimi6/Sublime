@@ -1,7 +1,7 @@
 // `decodeAudio` and `probeAudio` through the module under node: every WAV,
-// AIFF, FLAC and MP3 fixture decodes to what `convert` writes as a WAV
-// (bit for bit at full scale; an MP3 once rounded to the 16 bits
-// `convert` writes), chunks are the size asked for and follow one another,
+// AIFF, FLAC, MP3, AAC, ALAC, Vorbis and Opus fixture decodes to what
+// `convert` writes as a WAV (bit for bit at full scale; an MP3 and AAC
+// once rounded to the 16 bits `convert` writes), chunks are the size asked for and follow one another,
 // a span is exactly those frames of the whole, errors are named, and a
 // long file is decoded in the memory of a slice and a chunk. Run from the
 // repository root after scripts/check-wasm.sh has built the modules:
@@ -179,7 +179,105 @@ for (const path of ["containers/flac-only.mka", "containers/tone-flac.oga", "mp4
   const matroska = await decodeAll(blob(fixture("containers/flac-only.mka")));
   check(sameFloats(ogg.channels, matroska.channels), "one FLAC stream in Ogg and in Matroska decodes alike");
 }
-for (const [path, codec] of [["mp4/alac.m4a", "alac"], ["mp4/aac-tags-cover.m4a", "aac"], ["containers/tone.opus", "opus"]]) {
+// --- AAC, ALAC, Vorbis and Opus: what convert writes as a WAV ---
+/** Samples rounded to 16 bits as the AAC conversion rounds them: half to even. */
+const sixteen = (channels) => channels.map((channel) => Float32Array.from(channel, (sample) => {
+  const scaled = sample * 32768;
+  let rounded = Math.round(scaled);
+  if (Math.abs(scaled % 1) === 0.5 && rounded % 2 !== 0) rounded -= 1;
+  return Math.max(-32768, Math.min(32767, rounded)) / 32768 + 0;
+}));
+/** The root of the power of `left` less `right` over that of `right`, `right` read `shift` frames early. */
+const relative = (left, right, shift) => {
+  let difference = 0;
+  let power = 0;
+  left.forEach((channel, index) => {
+    for (let frame = shift; frame < channel.length; frame += 1) {
+      const wanted = right[index][frame - shift];
+      difference += (channel[frame] - wanted) ** 2;
+      power += wanted ** 2;
+    }
+  });
+  return Math.sqrt(difference / Math.max(power, Number.MIN_VALUE));
+};
+let codecFiles = 0;
+const codecs = [
+  ...listing("aac", [".aac"]).map((path) => [path, "aac", "aac"]),
+  ...listing("aac", [".m4a"]).map((path) => [path, "m4a", "aac"]),
+  ...listing("alac", [".m4a"]).map((path) => [path, "m4a", "alac"]),
+  ...listing("vorbis", [".ogg"]).map((path) => [path, "ogg", "vorbis"]),
+  ...listing("opus", [".opus"]).map((path) => [path, "opus", "opus"]),
+  ["opus/ffmpeg-stereo.webm", "webm", "opus"],
+  ["containers/vp9-vorbis.webm", "webm", "vorbis"],
+];
+for (const [path, from, codec] of codecs) {
+  const bytes = fixture(path);
+  const wav = await sublime.convert(bytes, from, "wav");
+  check(wav.status.startsWith("converted"), `${path} -> wav: ${wav.status} ${wav.message}`);
+  const expected = wavSamples(wav.bytes);
+  const decoded = await decodeAll(blob(bytes), { chunkFrames: 4000 });
+  check(decoded.info.codec === codec && decoded.info.decodable, `${path}: ${JSON.stringify(decoded.info)}`);
+  const lossy16 = codec === "aac";
+  const samples = lossy16 ? sixteen(decoded.channels) : decoded.channels;
+  check(sameFloats(samples, expected), `${path}: differs from convert's WAV${lossy16 ? " once rounded" : ""}`);
+  codecFiles += 1;
+}
+check(codecFiles >= 30, `only ${codecFiles} AAC, ALAC, Vorbis and Opus files compared`);
+// A span of each: those frames of the whole, read from the middle. AAC's
+// perceptual noise substitution draws from a generator that runs through
+// the stream, so after a seek its noise is another draw: the frames are
+// the whole's, the noise a few hundredths of the signal.
+for (const [path, exact] of [
+  ["aac/lc-128-44-stereo.aac", false],
+  ["aac/fdk-24-16-mono.aac", true],
+  ["aac/lc-96-44.m4a", false],
+  ["alac/24-48-stereo.m4a", true],
+  ["vorbis/stereo-44k-q5.ogg", true],
+  ["opus/hybrid-stereo.opus", true],
+  ["opus/ffmpeg-stereo.webm", true],
+]) {
+  const bytes = fixture(path);
+  const whole = await decodeAll(blob(bytes));
+  const frames = whole.channels[0].length;
+  const rate = whole.info.sampleRate;
+  for (const [from, to] of [[Math.floor(frames / 3), Math.floor((frames * 2) / 3)], [1024 * 5 + 7, 1024 * 9]]) {
+    const span = await decodeAll(blob(bytes), { start: from / rate, end: to / rate, chunkFrames: 777 });
+    const want = whole.channels.map((channel) => channel.subarray(from, to));
+    check(span.chunks[0]?.frameOffset === from && span.channels[0].length === to - from, `${path}: the span ${from}..${to} is ${span.chunks[0]?.frameOffset} + ${span.channels[0].length}`);
+    if (exact) {
+      check(sameFloats(span.channels, want), `${path}: the span ${from}..${to} differs`);
+    } else {
+      const aligned = relative(span.channels, want, 0);
+      const early = relative(span.channels, want, 1);
+      check(aligned <= 0.1 && aligned < early, `${path}: the span ${from}..${to} differs by ${aligned} (a frame off: ${early})`);
+    }
+  }
+}
+{
+  // HE-AAC: the AAC-LC core at half the rate, and a warning that says so.
+  for (const [path, from] of [["aac/he-48-44-stereo.aac", "aac"], ["aac/he2-32-44.m4a", "m4a"]]) {
+    const bytes = fixture(path);
+    const expected = wavSamples((await sublime.convert(bytes, from, "wav")).bytes);
+    const decoded = await decodeAll(blob(bytes));
+    check(sameFloats(sixteen(decoded.channels), expected), `${path}: differs from convert's WAV once rounded`);
+    check(decoded.info.sampleRate === 22050, `${path}: ${decoded.info.sampleRate} Hz`);
+    check(decoded.summary.warnings.some((warning) => warning.includes("HE-AAC")), `${path}: warnings ${JSON.stringify(decoded.summary.warnings)}`);
+  }
+  const info = await sublime.probeAudio(blob(fixture("aac/he2-32-44.m4a")));
+  check(info.warnings.some((warning) => warning.includes("HE-AAC")), `probe he2: ${JSON.stringify(info)}`);
+  const plain = await decodeAll(blob(fixture("aac/lc-128-44-stereo.aac")));
+  check(plain.summary.warnings.length === 0, `lc-128: warnings ${JSON.stringify(plain.summary.warnings)}`);
+  // Opus: at 48 kHz from its pre-skip; an Ogg file's length exactly.
+  const opus = await sublime.probeAudio(blob(fixture("containers/tone.opus")));
+  const tone = await decodeAll(blob(fixture("containers/tone.opus")));
+  check(opus.sampleRate === 48000 && opus.frames === tone.channels[0].length, `tone.opus: ${JSON.stringify(opus)} decoded ${tone.channels[0].length}`);
+  // AAC in MPEG-TS and Matroska, and in an MP4 with video.
+  for (const path of ["ts/aac.ts", "containers/h264-aac-srt.mkv", "mp4/h264-aac.mp4"]) {
+    const decoded = await decodeAll(blob(fixture(path)));
+    check(decoded.info.codec === "aac" && decoded.channels[0].length > 4096, `${path}: ${JSON.stringify(decoded.info)}`);
+  }
+}
+for (const [path, codec] of [["containers/ac3-only.mka", "ac3"]]) {
   const error = await rejection(() => sublime.decodeAudio(blob(fixture(path)), { onChunk() {} }));
   check(error?.name === "AudioDecodeError" && error.code === "codec-unsupported" && error.codec === codec, `${path}: ${error?.code} ${error?.codec} ${error?.message}`);
   const info = await sublime.probeAudio(blob(fixture(path)));
@@ -305,4 +403,4 @@ if (failures.length) {
   console.error(`decode (${threaded ? "threads" : modulePath}): ${failures.length} failure(s)\n  ` + failures.join("\n  "));
   process.exit(1);
 }
-console.log(`decode (${threaded ? "threads" : modulePath}): ${lossless.length} lossless files, ${mp3s} MP3s; passed`);
+console.log(`decode (${threaded ? "threads" : modulePath}): ${lossless.length} lossless files, ${mp3s} MP3s, ${codecFiles} AAC, ALAC, Vorbis and Opus files; passed`);

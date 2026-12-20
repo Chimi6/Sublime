@@ -14,6 +14,7 @@
 use std::collections::VecDeque;
 use std::io;
 
+use super::codecs::{decoded_rate, opus_pre_skip};
 use super::{Bytes, Coding, DecodeError, Described, Packet, PacketDecoder, Packets, PcmLayout};
 use crate::audio::SampleFormat;
 use crate::audio::pcm::Endian;
@@ -93,10 +94,16 @@ fn pcm(bits: u16, float: bool, big_endian: bool) -> Coding {
     })
 }
 
-fn shared_coding(codec: &SharedCodec) -> Coding {
+/// What an MP4 track's codec is coded with; `private` its setup.
+fn shared_coding(codec: &SharedCodec, private: &[u8]) -> Coding {
     match codec {
         SharedCodec::Flac => Coding::Flac,
         SharedCodec::Mp3 => Coding::Mp3,
+        SharedCodec::Aac => Coding::Aac { adts: false },
+        SharedCodec::Alac => Coding::Alac,
+        // MP4 stores Opus's setup as `dOps`, not the `OpusHead` the
+        // decoder reads.
+        SharedCodec::Opus if private.starts_with(b"OpusHead") => Coding::Opus,
         SharedCodec::Pcm {
             bits,
             float,
@@ -191,22 +198,45 @@ impl Packets for IsoPackets {
         };
         let track = table.track;
         let audio = track.audio.unwrap_or_default();
-        let rate = u64::from(audio.sample_rate.max(1));
+        let coding = shared_coding(&track.codec, &track.config);
+        // The decoder's rate, which times are counted in: an HE-AAC
+        // track's core rate is half what the track states.
+        let sample_rate = decoded_rate(&coding, &track.config).unwrap_or(audio.sample_rate);
+        let rate = u64::from(sample_rate.max(1));
         let scale = u64::from(track.timescale.max(1));
-        let coding = shared_coding(&track.codec);
+        // Where each packet starts on the decode line: by the sample
+        // table, but for AAC, whose every packet decodes to 1024 frames
+        // whatever the table says (a fragmented file may give the first
+        // a duration of its own).
         let mut starts = Vec::with_capacity(table.samples.len());
         let mut ticks = 0u64;
+        let mut decoded = 0u64;
         for sample in &table.samples {
-            starts.push(rescale(ticks, scale, rate));
+            match coding {
+                Coding::Aac { .. } => {
+                    starts.push(decoded);
+                    decoded = decoded.saturating_add(crate::io::aac::FRAME as u64);
+                }
+                _ => starts.push(rescale(ticks, scale, rate)),
+            }
             ticks = ticks.saturating_add(u64::from(sample.duration));
         }
-        let total = rescale(ticks, scale, rate);
+        let total = match coding {
+            Coding::Aac { .. } => decoded,
+            _ => rescale(ticks, scale, rate),
+        };
         // The edit list's first stretch that plays says where the audio
         // starts in the media and how long it lasts.
         let edit = track.edits.iter().find(|edit| edit.media_time.is_some());
+        // Opus without an edit list drops its pre-skip all the same:
+        // the decoder is made not to (`codecs::OpusDecoder`).
+        let unedited = match coding {
+            Coding::Opus => opus_pre_skip(&track.config).unwrap_or(0),
+            _ => 0,
+        };
         let lead = edit
             .and_then(|edit| edit.media_time)
-            .map_or(0, |time| rescale(time.max(0) as u64, scale, rate));
+            .map_or(unedited, |time| rescale(time.max(0) as u64, scale, rate));
         let edited = edit
             .filter(|edit| edit.duration > 0)
             .map(|edit| rescale(edit.duration, movie_scale, rate));
@@ -220,7 +250,7 @@ impl Packets for IsoPackets {
             container: flavor,
             coding,
             private: track.config,
-            sample_rate: audio.sample_rate,
+            sample_rate,
             channels: audio.channels,
             bits: Some(audio.bits).filter(|bits| *bits > 0),
             lead,
@@ -260,6 +290,7 @@ impl Packets for IsoPackets {
         Ok(Some(Packet {
             data: &self.packet,
             open: false,
+            trim_end: 0,
         }))
     }
 
@@ -276,7 +307,9 @@ impl Packets for IsoPackets {
 struct Catch {
     header: Option<Header>,
     track: Option<usize>,
-    queue: VecDeque<Vec<u8>>,
+    /// Each packet, and the ticks of the track's timescale to drop from
+    /// the end of what it decodes to.
+    queue: VecDeque<(Vec<u8>, u64)>,
 }
 
 impl MediaSink for Catch {
@@ -298,7 +331,8 @@ impl MediaSink for Catch {
                 "a unit of the file holds more packets than any real one",
             ));
         }
-        self.queue.push_back(packet.data.to_vec());
+        self.queue
+            .push_back((packet.data.to_vec(), packet.discard_end));
         Ok(())
     }
 
@@ -320,6 +354,10 @@ struct StreamPackets {
     passed: u64,
     /// The Ogg file's last position of the audio, once looked for.
     tail: Option<Option<u64>>,
+    /// The audio track's timescale and the decoder's rate: a packet's
+    /// ticks to drop are frames times one over the other.
+    timescale: u64,
+    rate: u64,
 }
 
 impl StreamPackets {
@@ -339,6 +377,8 @@ impl StreamPackets {
             steps: 0,
             passed: 0,
             tail: None,
+            timescale: 1,
+            rate: 1,
         }
     }
 
@@ -437,10 +477,13 @@ impl Packets for StreamPackets {
         let duration = header.duration;
         let track = header.tracks[index].clone();
         let audio = track.audio.unwrap_or_default();
-        let sample_rate = audio.sample_rate.round().clamp(0.0, f64::from(u32::MAX)) as u32;
         let coding = match &track.codec {
             stream::Codec::Flac => Coding::Flac,
             stream::Codec::Mp3 => Coding::Mp3,
+            stream::Codec::Aac => Coding::Aac { adts: false },
+            stream::Codec::Alac => Coding::Alac,
+            stream::Codec::Vorbis => Coding::Vorbis,
+            stream::Codec::Opus => Coding::Opus,
             stream::Codec::Other(id) if id == "A_PCM/INT/LIT" => pcm(audio.bit_depth, false, false),
             stream::Codec::Other(id) if id == "A_PCM/INT/BIG" => pcm(audio.bit_depth, false, true),
             stream::Codec::Other(id) if id == "A_PCM/FLOAT/IEEE" => {
@@ -451,19 +494,39 @@ impl Packets for StreamPackets {
                 Coding::Other(shared.name().to_string())
             }
         };
+        let stated = audio.sample_rate.round().clamp(0.0, f64::from(u32::MAX)) as u32;
+        // The decoder's rate, which times are counted in: Opus decodes
+        // at 48 kHz, HE-AAC's core at half the rate the track states.
+        let sample_rate = decoded_rate(&coding, &track.private).unwrap_or(stated);
         let rate = u64::from(sample_rate.max(1));
-        let lead = rescale(track.codec_delay, 1_000_000_000, rate);
+        // Opus's pre-skip is the decoder's lead in Ogg and Matroska
+        // alike, as the conversion drops it; Matroska's codec delay
+        // states it again.
+        let lead = match coding {
+            Coding::Opus => opus_pre_skip(&track.private).unwrap_or(0),
+            // ffmpeg states a codec delay for Vorbis that is its own
+            // decoder's (whose first packet gives a half block); ours
+            // gives nothing for the first packet, as libvorbis does,
+            // and the conversion keeps every frame it gives.
+            Coding::Vorbis => 0,
+            // Nanoseconds to the nearest frame: a delay of 1024 frames
+            // is stated as 23,219,955 ns or as 23,219,954.
+            _ => rescale(
+                track.codec_delay.saturating_add(500_000_000 / rate),
+                1_000_000_000,
+                rate,
+            ),
+        };
         let mut frames = flac_frames(&coding, &track.private);
         if frames.is_none() && self.container == "ogg" && single {
-            // An Ogg page's position counts the stream's frames, at
-            // 48 kHz for Opus, from before its pre-skip.
+            // An Ogg page's position counts the stream's frames (at
+            // 48 kHz for Opus) from before the pre-skip.
             frames = self
                 .ogg_tail()?
                 .map(|granule| granule.saturating_sub(lead).min(u64::MAX / 2));
-            if track.codec == stream::Codec::Opus {
-                frames = frames.map(|frames| rescale(frames, 48_000, rate));
-            }
         }
+        self.timescale = u64::from(track.timescale.max(1));
+        self.rate = rate;
         Ok(Described {
             container: self.container,
             coding,
@@ -494,7 +557,7 @@ impl Packets for StreamPackets {
                 .queue
                 .iter()
                 .take(warmup + 1)
-                .map(|packet| decoder.frames_in(packet).map(u64::from))
+                .map(|(packet, _)| decoder.frames_in(packet).map(u64::from))
                 .collect();
             // A packet that does not say how long it is: decoding goes
             // on from here, and the reading cuts what is before.
@@ -515,11 +578,16 @@ impl Packets for StreamPackets {
         while self.catch.queue.is_empty() && !self.ended {
             self.step()?;
         }
-        Ok(self
-            .catch
-            .queue
-            .front()
-            .map(|data| Packet { data, open: false }))
+        let (timescale, rate) = (self.timescale, self.rate);
+        Ok(self.catch.queue.front().map(|(data, discard)| Packet {
+            data,
+            open: false,
+            // Rounded up, as the conversion drops them.
+            trim_end: u64::try_from(
+                (u128::from(*discard) * u128::from(rate)).div_ceil(u128::from(timescale)),
+            )
+            .unwrap_or(u64::MAX),
+        }))
     }
 
     fn advance(&mut self, _taken: usize) -> Result<(), DecodeError> {

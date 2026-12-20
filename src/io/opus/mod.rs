@@ -133,6 +133,21 @@ impl Head {
     }
 }
 
+/// The frames at 48 kHz a packet decodes to, read from its first
+/// bytes (the table of contents and the frame count) without decoding
+/// it; `None` for an empty packet or one whose count is cut off. In a
+/// packet of several streams, every stream lasts as long as the first.
+pub fn packet_frames(packet: &[u8]) -> Option<usize> {
+    let toc_byte = *packet.first()?;
+    let toc = packet::Toc::read(toc_byte);
+    let count = match toc_byte & 3 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => usize::from(*packet.get(1)? & 0x3F),
+    };
+    Some(toc.frame_samples * count)
+}
+
 /// An Opus stream's decoder: built from its `OpusHead`, then given its
 /// audio packets in order.
 ///

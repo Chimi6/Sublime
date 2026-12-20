@@ -10,12 +10,14 @@
 //! - A **packet source** (`Packets`) finds the coded packets of one
 //!   stream in a file and says what the stream is (`Described`): the
 //!   WAV and AIFF chunk walks (`io::wav::locate`, `io::aiff::locate`
-//!   over `pcm::PcmFile`), the FLAC and MP3 framers (`io::flac::packets`,
-//!   `io::mp3::packets`), and, in a build with the media family, the
+//!   over `pcm::PcmFile`), the FLAC, MP3 and ADTS framers
+//!   (`io::flac::packets`, `io::mp3::packets`, `io::aac::packets`), and,
+//!   in a build with the media family, the
 //!   first audio track of an MP4, MOV, M4A, Matroska, WebM, Ogg or
 //!   MPEG-TS file through the containers' own demuxers (`carried`).
 //! - A **packet decoder** (`PacketDecoder`) turns one packet into
-//!   samples. `decoder_for` is the list of them; a codec there is no
+//!   samples: PCM, FLAC, MP3, AAC, ALAC, Vorbis and Opus
+//!   (`codecs`). `decoder_for` is the list of them; a codec there is no
 //!   decoder for is refused by name (`DecodeError::Unsupported`), and
 //!   adding one is an `impl PacketDecoder` and a line in that list.
 //! - The **reading** (`reader::Reading`) drives the two: it sniffs the
@@ -172,6 +174,17 @@ pub enum Coding {
     Flac,
     /// A packet is an MPEG Layer III frame, header included. No setup.
     Mp3,
+    /// AAC (LC, or the LC core of HE-AAC): the setup is an
+    /// AudioSpecificConfig. A packet is one raw access unit, or with
+    /// `adts` a whole ADTS frame, header included (a `.aac` file).
+    Aac { adts: bool },
+    /// Apple Lossless: the setup is the ALACSpecificConfig (the magic
+    /// cookie), bare or in its box.
+    Alac,
+    /// Vorbis: the setup is the three header packets, Xiph-laced.
+    Vorbis,
+    /// Opus: the setup is the `OpusHead`.
+    Opus,
     /// A codec there is no decoder for, by the name a host is given.
     Other(String),
 }
@@ -183,6 +196,10 @@ impl Coding {
             Coding::Pcm(_) => "pcm",
             Coding::Flac => "flac",
             Coding::Mp3 => "mp3",
+            Coding::Aac { .. } => "aac",
+            Coding::Alac => "alac",
+            Coding::Vorbis => "vorbis",
+            Coding::Opus => "opus",
             Coding::Other(name) => name,
         }
     }
@@ -263,7 +280,9 @@ pub fn full_scale(bits: u32) -> f32 {
 /// To add a codec: write its decoder as a module of its own under
 /// `src/io/<codec>/`, implement this trait for it in `codecs.rs` (or
 /// beside the decoder), name it in `Coding`, and add its line to
-/// `decoder_for` and, for the containers, to `carried::coding`.
+/// `decoder_for`, to `codecs::decoded_rate` when its decoder's rate is
+/// not what a container states, and, for the containers, to
+/// `carried::shared_coding` and `StreamPackets::open`.
 pub trait PacketDecoder {
     /// A decoder for the stream `setup` describes. `Unsupported` for a
     /// stream of this codec the decoder does not take (a profile, a
@@ -306,6 +325,13 @@ pub trait PacketDecoder {
     fn warmup(&self) -> u32 {
         0
     }
+
+    /// What of the stream the decoder leaves out or could not decode so
+    /// far (HE-AAC's band replication, damaged packets made silence),
+    /// each said once: for the host's warnings.
+    fn notes(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// The decoder for a stream, or that there is none for its codec.
@@ -314,6 +340,10 @@ pub fn decoder_for(setup: &Setup<'_>) -> Result<Box<dyn PacketDecoder>, DecodeEr
         Coding::Pcm(_) => Box::new(codecs::PcmDecoder::new(setup)?),
         Coding::Flac => Box::new(codecs::FlacDecoder::new(setup)?),
         Coding::Mp3 => Box::new(codecs::Mp3Decoder::new(setup)?),
+        Coding::Aac { .. } => Box::new(codecs::AacDecoder::new(setup)?),
+        Coding::Alac => Box::new(codecs::AlacDecoder::new(setup)?),
+        Coding::Vorbis => codecs::vorbis(setup)?,
+        Coding::Opus => Box::new(codecs::OpusDecoder::new(setup)?),
         Coding::Other(name) => {
             return Err(DecodeError::unsupported(
                 name.clone(),
@@ -356,6 +386,11 @@ pub struct Packet<'a> {
     /// The stream frames itself: `data` starts at a packet and runs
     /// past its end, or ends short of it (`Packets::grow`).
     pub open: bool,
+    /// Frames of what the packet decodes to that are dropped from its
+    /// end: the padding the last packet of an Opus or Vorbis stream
+    /// was cut in (Matroska's DiscardPadding, the last Ogg page's
+    /// position).
+    pub trim_end: u64,
 }
 
 /// The packets of one audio stream of a file read through a `Window`.

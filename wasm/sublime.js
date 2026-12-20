@@ -67,8 +67,8 @@
 //
 // Audio is decoded to samples a chunk at a time, from a `File` that is
 // never held: planar 32-bit floats at the file's own rate, nothing
-// resampled (WAV, AIFF, FLAC, MP3, and FLAC, MP3 and PCM in MP4, MOV,
-// M4A, Matroska, WebM, Ogg and MPEG-TS):
+// resampled (WAV, AIFF, FLAC, MP3, AAC; and AAC, ALAC, Vorbis, Opus,
+// FLAC, MP3 and PCM in MP4, MOV, M4A, Matroska, WebM, Ogg and MPEG-TS):
 //
 //   for await (const { channels, sampleRate, frameOffset } of sublime.decodeAudio(file, { start: 30, end: 90 })) { ... }
 //   const info = await sublime.probeAudio(file);  // { codec, sampleRate, channels, duration, ... }
@@ -186,16 +186,19 @@ export class Sublime {
    * of the file and a chunk of samples, however long the file is.
    *
    * WAV, AIFF and AIFF-C (8, 16, 24 and 32-bit integers, 32 and 64-bit
-   * floats), FLAC and MP3; and FLAC, MP3 and uncompressed audio in MP4,
-   * MOV, M4A, 3GP, Matroska, WebM, Ogg and MPEG-TS (the first audio
-   * track). A codec without a decoder here (AAC, ALAC, Opus, Vorbis,
-   * AC-3) is refused by name: an `AudioDecodeError` with `code:
-   * "codec-unsupported"` and `codec`. The other codes are `damaged`,
-   * `not-audio`, `range-invalid` and `failed`.
+   * floats), FLAC, MP3 and AAC (ADTS); and the first audio track of an
+   * MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg or MPEG-TS file: AAC (LC, and
+   * HE-AAC as its LC core at half the rate, with a warning), ALAC, Vorbis,
+   * Opus (at 48 kHz), FLAC, MP3 or uncompressed, as each container holds
+   * them. A codec without a decoder here (AC-3, E-AC-3, ...) is refused
+   * by name: an `AudioDecodeError` with `code: "codec-unsupported"` and
+   * `codec`. The other codes are `damaged`, `not-audio`, `range-invalid`
+   * and `failed`.
    *
    * `options`: `start` and `end` in seconds of the audio (a sample-exact
    * span: the first chunk starts at `round(start * sampleRate)`; MP3's
-   * encoder delay and padding are cut as `convert` cuts them), `chunkFrames`
+   * encoder delay and padding, an MP4's edit list and Opus's pre-skip are
+   * cut as `convert` cuts them), `chunkFrames`
    * (frames a chunk, 65,536 when not given; the last chunk may be
    * shorter), and `onChunk(chunk)`.
    *
@@ -204,8 +207,9 @@ export class Sublime {
    * file's own `sampleRate`, never resampled; `frameOffset` the frame of
    * the audio its first sample is. With `onChunk`, resolves once every
    * chunk was handed to it (awaited when it returns a promise) to the
-   * summary: what `probeAudio` says, with `read` (bytes of the file read)
-   * and `held` (the most of it the module held at once). Without, returns
+   * summary: what `probeAudio` says, with `read` (bytes of the file read),
+   * `held` (the most of it the module held at once) and `warnings` (all
+   * of them, those found while decoding too). Without, returns
    * an async iterator of the chunks, with `info` (a promise of what
    * `probeAudio` says) and `summary` (once it is done); leaving the loop
    * early stops the decoding.
@@ -217,10 +221,12 @@ export class Sublime {
   /**
    * What an audio file is, without decoding it: `{ container, codec,
    * sampleRate, channels, bitDepth, frames, duration, estimated,
-   * decodable }`. `frames` (exact) and `duration` (seconds) are null when
-   * the file does not say; `estimated` marks a duration worked out from
-   * the file's size (an MP3 without a frame count, a FLAC without a
-   * length); `decodable` says whether `decodeAudio` decodes its codec.
+   * decodable, warnings }`. `frames` (exact) and `duration` (seconds) are
+   * null when the file does not say; `estimated` marks a duration worked
+   * out from the file's size (an MP3 without a frame count, a FLAC without
+   * a length, an ADTS file); `decodable` says whether `decodeAudio`
+   * decodes its codec; `warnings` what its setup says will not be decoded
+   * as made (HE-AAC's band replication).
    * Rejects with an `AudioDecodeError` (`not-audio`, `damaged`).
    */
   async probeAudio(source) {

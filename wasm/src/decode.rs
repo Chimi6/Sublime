@@ -29,7 +29,9 @@ pub enum Answer {
     Info(String),
     /// A chunk is ready.
     Chunk,
-    Done,
+    /// The span is decoded: the JSON of what is said of it
+    /// (`{"warnings":[...]}`).
+    Done(String),
     /// The JSON of the error.
     Failed(String),
 }
@@ -166,10 +168,25 @@ pub fn info_json(info: &Info) -> String {
     json.push_str(",\"duration\":");
     json.push_str(&info.duration.map_or("null".to_string(), number));
     json.push_str(&format!(
-        ",\"estimated\":{},\"decodable\":{}}}",
+        ",\"estimated\":{},\"decodable\":{}",
         info.estimated, info.decodable
     ));
+    json.push_str(",\"warnings\":");
+    warnings_json(&mut json, &info.warnings);
+    json.push('}');
     json
+}
+
+/// What is said of the audio, as a JSON array of strings.
+fn warnings_json(json: &mut String, warnings: &[String]) {
+    json.push('[');
+    for (index, warning) in warnings.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        json_string(json, warning);
+    }
+    json.push(']');
 }
 
 /// Runs the reading of `handle` to its next answer.
@@ -184,7 +201,12 @@ pub fn advance(handle: usize) -> Answer {
             None => Answer::Failed(error_json("failed", "the file was not described", None)),
         },
         Ok(Step::Chunk) => Answer::Chunk,
-        Ok(Step::Done) => Answer::Done,
+        Ok(Step::Done) => {
+            let mut json = String::from("{\"warnings\":");
+            warnings_json(&mut json, open.reading.warnings());
+            json.push('}');
+            Answer::Done(json)
+        }
         Err(error) => Answer::Failed(failed(&error)),
     });
     answer.unwrap_or_else(|| Answer::Failed(error_json("failed", "no such reading", None)))
