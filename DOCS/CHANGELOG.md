@@ -6,6 +6,8 @@ section under a version heading.
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-20
+
 ### Changed
 
 - MP3 decodes 2.66 times as fast on one core: a song (4 min 41 s at LAME's `-V2`) to WAV at 302.9 MB/s against 1.5.0's 113.8, minimp3's 228.5, mpg123's 209.6 and ffmpeg's 139.1 (`DOCS/benchmarks/mp3-wav.md`). `decodeAudio` decodes an hour of MP3 in 2.26 to 2.33 s in Chrome against `decodeAudioData`'s 4.79 to 9.85 s (6.3 to 6.6 s before), and in 2.67 to 2.90 s in Firefox against 6.1 s (7.5 to 8.5 s before; `DOCS/benchmarks/decode-audio-wasm.md`). The long inverse transform is a 9-point FFT run over rows of subbands, the synthesis filter's cosine transform runs over 36 steps at once and its window keeps half of each step's values, Huffman codes are read from a word of bits held ahead with their signs put on without branches, a sample is rounded to 16 bits without a library call, and `decodeAudio` takes the samples into its channels without an interleaved copy. The samples are within 0.035 of a 16-bit step of 1.5.0's, never a step more, and as close to ffmpeg's and mpg123's as before.
