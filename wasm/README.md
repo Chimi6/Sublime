@@ -1262,10 +1262,13 @@ for a page that picks the smallest module covering a conversion:
       "families": ["heic", "images"],
       "variant": "threads",
       "loader": "sublime-threads.js",
+      "files": ["sublime-threads.js", "sublime-threads-worker.js"],
+      "fallback": ["sublime-images-heic-fast.wasm", "sublime-images-heic.wasm"],
       "formats": ["bmp", "cur", "heic", "ico", "jpeg", "pam", "pbm", "pgm", "png", "ppm", "qoi", "tga", "tiff", "webp"],
+      "decodeAudio": false,
+      "media": false,
       "bytes": 1399345,
-      "brotli": 424781,
-      "decodeAudio": false
+      "brotli": 424781
     }
   ]
 }
@@ -1279,6 +1282,16 @@ for a page that picks the smallest module covering a conversion:
 - `variant`: `small` (built for size, runs anywhere), `fast` (128-bit
   SIMD), or `threads` (SIMD and threads; needs a cross-origin isolated
   page). `loader`: the script that loads it.
+- `files`: every script to ship beside the module, the loader first:
+  for `sublime-threads.js` its worker, `sublime-threads-worker.js`;
+  `sublime-media.js` for a module with the media family, and
+  `sublime-decode.js` for one with the audio family (the loaders import
+  each only for a module that has it). An updater that installs the
+  module and these has all the module needs; `wasm/bundle.mjs
+  --manifest` holds the list to the loaders' own imports.
+- `fallback`: for a threaded module, the files its loader falls back to
+  on a page that is not cross-origin isolated (`fallbackNames`), each
+  an entry of its own with its own `files`.
 - `formats`: the format ids it converts, as its `formats()` lists them.
   A conversion from one to another of them is in the file when it is in
   the full module.
@@ -1286,7 +1299,9 @@ for a page that picks the smallest module covering a conversion:
   sending brotli sends.
 - `decodeAudio`: whether the module decodes audio (`decodeAudio`,
   `probeAudio`: the audio family; its loaders then import
-  `sublime-decode.js`).
+  `sublime-decode.js`). `media`: whether it has the video and audio
+  containers (`remux`, `probe`, `createMuxer`: the media family; its
+  loaders then import `sublime-media.js`).
 
 To pick: keep the entries of the variant the page can run whose
 `formats` hold both ends of the conversion, and take the smallest

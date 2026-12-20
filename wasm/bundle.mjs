@@ -15,8 +15,66 @@
 //   node wasm/bundle.mjs <families> <module.wasm> [<fast.wasm>|-]
 //     [--threads <bundle-threads.wasm> <sublime-threads.wasm>]
 // with <families> comma separated (`images,heic`).
+//
+//   node wasm/bundle.mjs --manifest <bundles.json>
+// checks bundles.json against the loaders instead: each entry's `files`
+// must be its loader and every script the loader imports or starts
+// (read from their source, `import ... from`, `import()` and
+// `new URL(..., import.meta.url)`, followed through what they import),
+// but those it imports only for a module with the media or audio
+// family when the module has not, and nothing else; and a threaded
+// module's `fallback` must be on the list.
 import { copyFileSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { CARRIES, FAMILIES } from "./families.mjs";
+
+if (process.argv[2] === "--manifest") {
+  const { bundles } = JSON.parse(readFileSync(process.argv[3], "utf8"));
+  const failures = [];
+  const check = (condition, what) => { if (!condition) failures.push(what); };
+  /** The scripts beside it that `name` imports or starts, by name. */
+  const importsOf = (name) => {
+    const source = readFileSync(new URL(name, import.meta.url), "utf8");
+    const patterns = [
+      /\bimport\s[^;]*?\bfrom\s*["']\.\/([^"']+)["']/g,
+      /\bimport\s*\(\s*["']\.\/([^"']+)["']\s*\)/g,
+      /\bnew URL\(\s*["']\.\/([^"']+\.m?js)["']\s*,\s*import\.meta\.url\s*\)/g,
+    ];
+    return new Set(patterns.flatMap((pattern) => [...source.matchAll(pattern)].map((match) => match[1])));
+  };
+  /** `name` and everything it brings in, followed through. */
+  const reached = (name) => {
+    const all = new Set([name]);
+    for (const script of all) {
+      for (const imported of importsOf(script)) all.add(imported);
+    }
+    return all;
+  };
+  // What a loader imports only for a module that has these calls.
+  const onlyFor = { "sublime-media.js": "media", "sublime-decode.js": "decodeAudio" };
+  const listedFiles = new Set(bundles.map((bundle) => bundle.file));
+  for (const bundle of bundles) {
+    const wanted = [...reached(bundle.loader)].filter((script) => !onlyFor[script] || bundle[onlyFor[script]]);
+    const files = bundle.files ?? [];
+    check(files[0] === bundle.loader, `${bundle.file}: files start with ${files[0]}, not its loader ${bundle.loader}`);
+    for (const script of wanted) check(files.includes(script), `${bundle.file}: ${bundle.loader} brings in ${script}, which files leaves out`);
+    for (const script of files) check(wanted.includes(script), `${bundle.file}: files lists ${script}, which ${bundle.loader} does not bring in`);
+    check(new Set(files).size === files.length, `${bundle.file}: files lists one twice`);
+    if (bundle.variant === "threads") {
+      check(Array.isArray(bundle.fallback) && bundle.fallback.length > 0, `${bundle.file}: no fallback`);
+      for (const name of bundle.fallback ?? []) check(listedFiles.has(name), `${bundle.file}: falls back to ${name}, which is not in bundles.json`);
+    }
+  }
+  // The decoding and the media code are each imported by both loaders.
+  for (const loader of ["sublime.js", "sublime-threads.js"]) {
+    for (const script of Object.keys(onlyFor)) check(reached(loader).has(script), `${loader} no longer imports ${script}: the test is out of date`);
+  }
+  if (failures.length) {
+    console.error(`bundles.json: ${failures.length} failure(s)\n  ` + failures.join("\n  "));
+    process.exit(1);
+  }
+  console.log(`bundles.json: the files of ${bundles.length} modules are what their loaders import; passed`);
+  process.exit(0);
+}
 
 const args = process.argv.slice(2);
 const threadsAt = args.indexOf("--threads");
