@@ -592,7 +592,13 @@ fn a_description_has_a_depth_only_for_lossless_codecs_and_frames_with_its_second
             }
         }
     }
-    assert!(described > 100, "only {described} files described");
+    // Without the media family the container fixtures are not read.
+    let least = if cfg!(any(feature = "media", not(feature = "trimmed"))) {
+        100
+    } else {
+        80
+    };
+    assert!(described > least, "only {described} files described");
 }
 
 #[test]
