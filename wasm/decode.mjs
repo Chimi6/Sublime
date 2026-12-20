@@ -310,6 +310,48 @@ for (const [path, codec] of [["containers/ac3-only.mka", "ac3"]]) {
   }
 }
 
+// --- `info` settles before the first step, and the iterator still works ---
+{
+  const bytes = fixture("flac/level8.flac");
+  const expected = await decodeAll(blob(bytes));
+  // Awaited first, as wasm/README.md shows: it must not wait for `next()`.
+  const decoding = sublime.decodeAudio(blob(bytes));
+  const timeout = new Promise((resolve) => setTimeout(() => resolve("timed out"), 10_000));
+  const info = await Promise.race([decoding.info, timeout]);
+  check(info !== "timed out" && info.codec === "flac" && info.sampleRate === expected.info.sampleRate, `info before next(): ${JSON.stringify(info)}`);
+  const chunks = [];
+  for await (const chunk of decoding) {
+    chunks.push(chunk);
+  }
+  const frames = chunks.reduce((sum, chunk) => sum + chunk.channels[0].length, 0);
+  check(frames === expected.channels[0].length && chunks[0]?.frameOffset === 0, `after info: ${frames} of ${expected.channels[0].length} frames`);
+  check(decoding.summary?.read > 0 && decoding.summary.codec === "flac", `the summary after info: ${JSON.stringify(decoding.summary)}`);
+  // A file that is not audio: `info` says so with no step taken.
+  const refused = sublime.decodeAudio(blob(fixture("png/basi0g01.png")));
+  const why = await rejection(() => Promise.race([refused.info, timeout]));
+  check(why?.code === "not-audio", `info of a PNG: ${why?.code} ${why?.message}`);
+  const thrown = await rejection(() => refused.next());
+  check(thrown?.code === "not-audio", `the first step of a PNG: ${thrown?.code}`);
+  // A span that is none of the file's: described, then refused at the first step.
+  const beyond = sublime.decodeAudio(blob(bytes), { start: 1e6 });
+  const described = await Promise.race([beyond.info, timeout]);
+  const range = await rejection(() => beyond.next());
+  check(described?.codec === "flac" && range?.code === "range-invalid", `a span past the end: ${JSON.stringify(described)} ${range?.code}`);
+  // Described and left: `return()` closes the reading. More than the
+  // module holds open at once (64), so a leak would show.
+  for (let index = 0; index < 70; index += 1) {
+    const left = sublime.decodeAudio(blob(bytes));
+    await left.info;
+    await left.return();
+  }
+  const after = await decodeAll(blob(bytes));
+  check(after.channels[0].length === expected.channels[0].length, "decoding goes on after 70 readings were described and left");
+  // `onChunk` as before.
+  let handed = 0;
+  const summary = await sublime.decodeAudio(blob(bytes), { onChunk(chunk) { handed += chunk.channels[0].length; } });
+  check(handed === expected.channels[0].length && summary.frames === handed, `onChunk: ${handed}, ${JSON.stringify(summary)}`);
+}
+
 // --- MPEG audio Layer II and WMA: refused by codec, not as no audio ---
 for (const [path, codec, container] of [
   ["refused/tone.mp2", "mp2", "mp2"],
@@ -341,6 +383,52 @@ for (const [path, bitDepth] of [
   check(info.bitDepth === bitDepth, `${path}: bitDepth ${info.bitDepth}, not ${bitDepth}`);
   check((info.frames === null) === (info.duration === null), `${path}: frames ${info.frames}, duration ${info.duration}`);
   check(info.frames === null || Math.abs(info.frames - info.duration * info.sampleRate) <= 1, `${path}: ${info.frames} frames is not ${info.duration} s`);
+}
+
+// --- the threaded loader: the decoding runs on its worker ---
+if (threaded) {
+  const bytes = fixture("flac/level8.flac");
+  const whole = await decodeAll(blob(bytes));
+  // Calls made while a decoding is under way run between its steps.
+  const decoding = sublime.decodeAudio(blob(bytes), { chunkFrames: 1000 });
+  const first = await decoding.next();
+  const formats = await sublime.formats();
+  check(!first.done && formats.length > 10, "a call during a decoding");
+  let frames = first.value.channels[0].length;
+  for await (const chunk of decoding) {
+    frames += chunk.channels[0].length;
+  }
+  check(frames === whole.channels[0].length, `the decoding after the call: ${frames} frames`);
+  // A reader that is slow: chunks come no faster than they are taken,
+  // and every one arrives.
+  let taken = 0;
+  for await (const chunk of sublime.decodeAudio(blob(bytes), { chunkFrames: 500 })) {
+    taken += chunk.channels[0].length;
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  check(taken === whole.channels[0].length, `a slow reader took ${taken} frames`);
+  // A crash during a decoding fails it by name, and the next works. Two
+  // minutes of stereo: more than the worker sends ahead of the caller.
+  const seconds = 120;
+  const long = new Uint8Array(44 + 48000 * 4 * seconds);
+  const header = new DataView(long.buffer);
+  long.set(new TextEncoder().encode("RIFF"), 0);
+  header.setUint32(4, long.length - 8, true);
+  long.set(new TextEncoder().encode("WAVEfmt "), 8);
+  [[16, 16, 4], [20, 1, 2], [22, 2, 2], [24, 48000, 4], [28, 192000, 4], [32, 4, 2], [34, 16, 2]].forEach(([at, value, size]) => (size === 4 ? header.setUint32(at, value, true) : header.setUint16(at, value, true)));
+  long.set(new TextEncoder().encode("data"), 36);
+  header.setUint32(40, long.length - 44, true);
+  const doomed = sublime.decodeAudio(blob(long));
+  await doomed.next();
+  await sublime.crash("converter");
+  const crashed = await rejection(async () => {
+    for await (const chunk of doomed) {
+      check(chunk.channels.length > 0, "a chunk after the crash");
+    }
+  });
+  check(crashed?.name === "AudioDecodeError" && /crashed/.test(crashed.message), `a decoding when the worker crashed: ${crashed}`);
+  const again = await decodeAll(blob(bytes));
+  check(again.channels[0].length === whole.channels[0].length, "a decoding after the crash");
 }
 
 // --- the hostile corpus ends in an error or samples ---

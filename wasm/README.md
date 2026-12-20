@@ -317,7 +317,11 @@ const info = await sublime.probeAudio(file);
 // { container: "flac", codec: "flac", sampleRate: 96000, channels: 2, bitDepth: 24,
 //   frames: 345600000, duration: 3600, estimated: false, decodable: true, warnings: [] }
 
-for await (const { channels, sampleRate, frameOffset } of sublime.decodeAudio(file, { start: 30, end: 90 })) {
+const decoding = sublime.decodeAudio(file, { start: 30, end: 90 });
+// What probeAudio says, as soon as the file's start is read: it settles
+// whether or not the loop below has begun.
+const { sampleRate, channels: count } = await decoding.info;
+for await (const { channels, frameOffset } of decoding) {
   // channels: a Float32Array a channel, full scale at 1.0; frameOffset: the
   // frame of the audio its first sample is (here from 30 * sampleRate on).
 }
@@ -408,8 +412,22 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
 - **Memory.** The module holds a slice of the file (1 MiB, two at most
   across a step) and a chunk, whatever the file's length; an MP4's
   sample tables beside them. `summary.read` and `summary.held` are the
-  bytes of the file read and the most held at once. A `Blob` is read
-  into one buffer, used again for every read.
+  bytes of the file read and the most held at once.
+- **Reading a `Blob`.** A read of a `Blob` costs a turn of the event
+  loop or more whatever its length (in Chrome a round trip to the
+  browser's process, milliseconds on a busy machine), so once two of
+  the module's reads follow one another the loader reads 4 MiB at a
+  time and serves the module's megabytes from that, reading the next
+  4 MiB while the module decodes; in a worker it reads with
+  `FileReaderSync`, which takes no turn of the event loop at all.
+  An hour's WAV is read in 160 reads, not 607. Each block is read with
+  `arrayBuffer()` into a buffer of its own, not with a BYOB reader into
+  one buffer used again as before: in Chrome 158 a BYOB read of a
+  `Blob` was seen to never settle, at random, hundreds of reads into a
+  file, which stopped the decoding for good.
+  `{ size, read }` is called as the module asks, a megabyte at a time.
+  Decode in a worker when you can: the steps are the module's and run
+  on the thread that called.
 - **`probeAudio`.** Reads the file's start (and an Ogg file's last page)
   only, and answers:
 
@@ -433,11 +451,22 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
 - **Where.** In every build with the audio family: the full modules,
   their fast and threaded builds, and the `sublime-audio` bundles. The
   loaders import `sublime-decode.js` for such a module: ship it beside
-  them. The threaded loader decodes on its conversion worker; a chunk's
-  channels come back in one transferred buffer. A build without audio
-  throws "audio is not decoded in this build".
+  them. The threaded loader runs each decoding on its conversion worker
+  from start to end: the worker reads a `Blob` itself (node's
+  file-backed `Blob`s, which cannot be sent, and `{ size, read }` are
+  read on the page's side as the worker asks), decodes, and sends each
+  chunk in a buffer of its own, transferred, never more than 8 MiB of
+  chunks ahead of the caller (it waits for them to be taken). Nothing
+  else goes through the page's thread, so a busy page slows only how
+  fast it takes chunks, and other calls (`convert`, ...) run between
+  the decoding's steps. A build without audio throws "audio is not
+  decoded in this build".
 - **Several at once.** Each `decodeAudio` is a reading of its own (64
-  at most at once); leaving a `for await` loop early ends it.
+  at most at once). It starts when `decodeAudio` is called and reads
+  up to the description, then waits for the first step: leave it
+  (`break` out of the loop, or `return()` on the iterator) to end it
+  if it is not run to its end; one that is left open stays open.
+  `probeAudio` closes its own.
 
 ## Fonts
 
