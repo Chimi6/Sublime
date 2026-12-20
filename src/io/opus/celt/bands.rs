@@ -202,58 +202,96 @@ fn unspread(samples: &mut [f32], blocks: usize, pulses: i32, spread: i32) {
     }
 }
 
+/// Pulse counts the table of pyramid sizes goes to: a band's most, and
+/// the one past it a vector's count is read against.
+const PYRAMID_PULSES: usize = MAX_BAND + 2;
+
+/// U(n, k) for every n up to `MAX_BAND` and k below `PYRAMID_PULSES`, a
+/// row a pulse count, so that a vector, read a dimension at a time with
+/// few pulses, reads along a row: the vectors of n integers whose
+/// magnitudes sum to k and whose first is not zero, counted. A count past
+/// 32 bits is held as `u32::MAX`, more than any index read against it (a
+/// band is split before its codebook passes 32 bits).
+fn pyramid() -> &'static [u32] {
+    const ROW: usize = MAX_BAND + 1;
+    static TABLE: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = vec![0u32; ROW * PYRAMID_PULSES];
+        // U(0, 0) = 1, U(0, k) = 0 and U(n, 0) = 0 otherwise.
+        table[0] = 1;
+        for pulses in 1..PYRAMID_PULSES {
+            for dimension in 1..ROW {
+                let at = pulses * ROW + dimension;
+                table[at] = table[at - 1]
+                    .saturating_add(table[at - ROW])
+                    .saturating_add(table[at - ROW - 1]);
+            }
+        }
+        table
+    })
+}
+
 /// Reads the vector of `pulses` unit pulses over `count` samples that
-/// one codebook index stands for.
+/// one codebook index stands for (RFC 6716, section 4.3.4.2), as
+/// libopus's `cwrsi` does: a dimension at a time, looking the pyramid's
+/// sizes up rather than building them.
 fn decode_pulses(pulses_out: &mut [i32], pulses: usize, range: &mut RangeDecoder<'_>) {
+    let table = pyramid();
+    let size = |dimension: usize, pulses: usize| -> u32 {
+        table
+            .get(pulses * (MAX_BAND + 1) + dimension)
+            .copied()
+            .unwrap_or(u32::MAX)
+    };
     let count = pulses_out.len();
-    // The row U(count, 0..=pulses + 1) of the pyramid's sizes, built
-    // from the row of two dimensions.
-    let mut row = [0u32; MAX_BAND + 2];
-    let length = pulses + 2;
-    row[1] = 1;
-    for (index, entry) in row.iter_mut().enumerate().take(length).skip(2) {
-        *entry = (index as u32) * 2 - 1;
+    if count == 0 {
+        return;
     }
-    for _ in 2..count {
-        let mut carried = 1u32;
-        for index in 2..length {
-            let next = row[index]
-                .wrapping_add(row[index - 1])
-                .wrapping_add(carried);
-            row[index - 1] = carried;
-            carried = next;
-        }
-        row[length - 1] = carried;
-    }
-    let total = row[pulses].wrapping_add(row[pulses + 1]);
+    let mut left = pulses.min(MAX_BAND);
+    let total = size(count, left).wrapping_add(size(count, left + 1));
     let mut index = range.uint(total);
-    let mut left = pulses;
-    for slot in pulses_out.iter_mut() {
-        let mut below = row[left + 1];
-        let negative = index >= below;
-        if negative {
-            index -= below;
-        }
+    if count == 1 {
+        let magnitude = left as i32;
+        pulses_out[0] = if index != 0 { -magnitude } else { magnitude };
+        return;
+    }
+    let (body, tail) = pulses_out.split_at_mut(count - 2);
+    for (place, slot) in body.iter_mut().enumerate() {
+        let dimension = count - place;
         let before = left;
-        below = row[left];
+        // Are this dimension's pulses negative?
+        let positive_end = size(dimension, left + 1);
+        let negative = index >= positive_end;
+        if negative {
+            index -= positive_end;
+        }
+        // How many pulses this dimension took: as many as the
+        // dimensions after it have fewer than the index says.
+        let mut below = size(dimension, left);
         while below > index && left > 0 {
             left -= 1;
-            below = row[left];
+            below = size(dimension, left);
         }
         index = index.wrapping_sub(below);
         let magnitude = (before - left) as i32;
         *slot = if negative { -magnitude } else { magnitude };
-        // The row of one dimension fewer.
-        let mut carried = 0u32;
-        for position in 1..left + 2 {
-            let next = row[position]
-                .wrapping_sub(row[position - 1])
-                .wrapping_sub(carried);
-            row[position - 1] = carried;
-            carried = next;
-        }
-        row[left + 1] = carried;
     }
+    // Two dimensions: U(2, k) = 2k - 1.
+    let before = left;
+    let positive_end = 2 * left as u32 + 1;
+    let negative = index >= positive_end;
+    if negative {
+        index -= positive_end;
+    }
+    left = ((index + 1) >> 1) as usize;
+    if left > 0 {
+        index -= 2 * left as u32 - 1;
+    }
+    let magnitude = (before - left) as i32;
+    tail[0] = if negative { -magnitude } else { magnitude };
+    // One: the rest, its sign the index.
+    let magnitude = left as i32;
+    tail[1] = if index != 0 { -magnitude } else { magnitude };
 }
 
 /// Which of the band's blocks got a pulse, one bit each.

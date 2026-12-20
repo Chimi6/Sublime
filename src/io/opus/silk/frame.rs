@@ -506,20 +506,54 @@ impl Channel {
                 residual.copy_from_slice(excitation);
             }
             let target = &mut out[excitation_start..excitation_start + subframe_length];
-            for (at, (sample, value)) in target.iter_mut().zip(residual.iter()).enumerate() {
-                let mut prediction = (order >> 1) as i32;
-                for (tap, weight) in filter[..order].iter().enumerate() {
-                    let state = lpc[MAX_ORDER + at - tap - 1];
-                    prediction = mla_wb(prediction, state, i32::from(*weight));
-                }
-                let state = value.wrapping_add(prediction.wrapping_shl(4));
-                lpc[MAX_ORDER + at] = state;
-                let scaled = shift_round(mul_ww(state, gain_q10), 8);
-                *sample = saturate_16(scaled) as i16;
+            // The two orders a frame has (`order` is 10 or 16), with the
+            // taps unrolled.
+            if order == 10 {
+                synthesis_filter::<10>(&mut lpc, filter, residual, target, gain_q10);
+            } else {
+                synthesis_filter::<16>(&mut lpc, filter, residual, target, gain_q10);
             }
             lpc.copy_within(subframe_length..subframe_length + MAX_ORDER, 0);
         }
         self.lpc_state_q14.copy_from_slice(&lpc[..MAX_ORDER]);
+    }
+}
+
+/// The short-term synthesis filter of one subframe, of `ORDER` taps:
+/// each sample of `residual` plus the prediction from the `ORDER` before
+/// it (in `lpc` after its first `MAX_ORDER - ORDER`), scaled by the gain
+/// into `target`.
+fn synthesis_filter<const ORDER: usize>(
+    lpc: &mut [i32],
+    filter: &[i16],
+    residual: &[i32],
+    target: &mut [i16],
+    gain_q10: i32,
+) {
+    let Some(weights) = filter
+        .get(..ORDER)
+        .and_then(|taps| <&[i16; ORDER]>::try_from(taps).ok())
+    else {
+        return;
+    };
+    for (at, (sample, value)) in target.iter_mut().zip(residual).enumerate() {
+        let end = MAX_ORDER + at;
+        let Some(window) = lpc
+            .get(end - ORDER..end)
+            .and_then(|states| <&[i32; ORDER]>::try_from(states).ok())
+        else {
+            return;
+        };
+        let mut prediction = (ORDER >> 1) as i32;
+        for (state, weight) in window.iter().rev().zip(weights) {
+            prediction = mla_wb(prediction, *state, i32::from(*weight));
+        }
+        let state = value.wrapping_add(prediction.wrapping_shl(4));
+        if let Some(slot) = lpc.get_mut(end) {
+            *slot = state;
+        }
+        let scaled = shift_round(mul_ww(state, gain_q10), 8);
+        *sample = saturate_16(scaled) as i16;
     }
 }
 

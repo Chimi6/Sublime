@@ -64,6 +64,8 @@ fn detect(held: &[u8]) -> Option<(usize, usize)> {
 
 /// Reads the source a packet at a time.
 pub(super) struct PacketReader {
+    /// Where the first packet's sync byte lies in the file.
+    first: u64,
     window: Vec<u8>,
     start: usize,
     end: usize,
@@ -78,7 +80,9 @@ pub(super) struct PacketReader {
 impl PacketReader {
     /// Finds the packets at the start of `source`.
     pub(super) fn open(source: &mut Source<'_>) -> Result<PacketReader, MediaError> {
+        let began = source.position();
         let mut reader = PacketReader {
+            first: began,
             window: vec![0; WINDOW_BYTES],
             start: 0,
             end: 0,
@@ -94,14 +98,27 @@ impl PacketReader {
             ));
         };
         reader.start = offset;
+        reader.first = began + offset as u64;
         reader.stride = stride;
         Ok(reader)
     }
 
     /// The distance between packets found at the start.
-    #[cfg(test)]
+    /// Where the first packet's sync byte lies in the file.
+    pub(super) fn first(&self) -> u64 {
+        self.first
+    }
+
     pub(super) fn stride(&self) -> usize {
         self.stride
+    }
+
+    /// Forgets what is held: the source was moved to a packet's start.
+    pub(super) fn restart(&mut self) {
+        self.start = 0;
+        self.end = 0;
+        self.at_end = false;
+        self.locked = true;
     }
 
     fn held(&self) -> &[u8] {

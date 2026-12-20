@@ -412,6 +412,10 @@ fn dijkstra(
             Some(cost) => cost,
             None => break,
         };
+        let arrived_by = incoming[current].and_then(|(edge, _)| edges.get(edge));
+        if arrived_by.is_some_and(|converter| converter.converter.ends_plans()) {
+            continue;
+        }
         for (edge_index, converter) in edges.iter().enumerate() {
             if edge_source(converter) != (current_id, current_held) {
                 continue;

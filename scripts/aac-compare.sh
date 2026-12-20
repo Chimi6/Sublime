@@ -30,15 +30,22 @@ if sys.byteorder == "big":
     ours.byteswap()
     theirs.byteswap()
 channels, name = int(sys.argv[3]), sys.argv[4]
-frames = min(len(ours), len(theirs)) // channels
-note = "" if len(ours) == len(theirs) else f" (lengths {len(ours) // channels} and {len(theirs) // channels} frames)"
+# ffmpeg gives a single channel's HE-AAC as two equal channels: ours,
+# one, is held to the first.
+ours_channels = 1 if channels == 2 and len(ours) * 2 == len(theirs) else channels
+frames = min(len(ours) // ours_channels, len(theirs) // channels)
+note = "" if len(ours) // ours_channels == len(theirs) // channels else f" (lengths {len(ours) // ours_channels} and {len(theirs) // channels} frames)"
+if ours_channels != channels:
+    note += " (one channel, against ffmpeg's first of two)"
 print(f"{name}: {frames} frames{note}")
-for channel in range(channels):
+for channel in range(ours_channels):
     worst = signal = noise = 0.0
-    for index in range(channel, frames * channels, channels):
-        apart = ours[index] - theirs[index]
+    for frame in range(frames):
+        mine = ours[frame * ours_channels + channel]
+        reference = theirs[frame * channels + channel]
+        apart = mine - reference
         worst = max(worst, abs(apart))
-        signal += theirs[index] * theirs[index]
+        signal += reference * reference
         noise += apart * apart
     ratio = "exact" if noise == 0 else f"{10 * math.log10(signal / noise):.1f} dB"
     print(f"  channel {channel}: largest difference {worst:.3e} ({worst * 32768:.4f} of a 16-bit step), signal to difference {ratio}")

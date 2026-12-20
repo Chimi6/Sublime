@@ -4,7 +4,7 @@
 //! frames is cut away when the file says how much that was, so the
 //! samples that come out are the samples that went in.
 
-use super::decode::Decoder;
+use super::decode::{Decoder, Outcome, RESERVOIR};
 use super::header::{Header, Info, read_info};
 use super::tags::{APE_FOOTER_BYTES, ID3V1_BYTES, ape_size, read_ape, read_id3v1};
 use crate::audio::metadata::MAX_BYTES;
@@ -371,10 +371,9 @@ pub fn read_mp3_with(
     feed.end = carried.len();
     let mut framer = Framer::default();
     let mut stream: Option<Stream> = None;
-    let mut decoder = Decoder::new();
+    let mut batch = Batch::new();
     let mut info: Option<Info> = None;
     let mut first = true;
-    let mut floats: Vec<f32> = Vec::new();
     while let Some((header, length)) = framer.next(&mut feed, source)? {
         let frame = &feed.held()[..length];
         if first {
@@ -393,12 +392,14 @@ pub fn read_mp3_with(
         let Some(stream) = stream.as_mut() else {
             continue;
         };
-        floats.clear();
-        let outcome = decoder.decode(&header, frame, &mut floats);
-        stream.undecoded += u64::from(!outcome.decoded);
-        stream.unchecked += u64::from(outcome.check_failed);
-        stream.take(&floats, header.channels(), sink)?;
+        batch.push(header, frame);
+        if batch.full() {
+            batch.flush(stream, sink)?;
+        }
         feed.skip(source, length as u64)?;
+    }
+    if let Some(stream) = stream.as_mut() {
+        batch.finish(stream, sink)?;
     }
     let Some(mut stream) = stream else {
         if framer.other_layers > 1 {
@@ -443,6 +444,366 @@ pub fn read_mp3_with(
         notes.warn("the MP3 changes between mono and stereo; every frame is given the channels of the first");
     }
     Ok(notes)
+}
+
+/// A sample rounded to the nearest 16-bit value (halves away from zero),
+/// and whether it was beyond full scale and clipped. The same as
+/// `round` then `clamp`, in steps the compiler can vectorise: `round`
+/// is a library call on the baseline x86-64, and so is a conversion to
+/// an integer that saturates.
+#[inline]
+fn to_sixteen(sample: f32) -> (i32, bool) {
+    /// One and a half times 2^23: added to a number within 2^22 it
+    /// leaves the nearest whole number (halves to even) in the low bits.
+    const MAGIC: f32 = 12_582_912.0;
+    // Not a number is zero, and counted as clipped, as `round` and
+    // `clamp` then a conversion make it.
+    let missing = sample.is_nan();
+    let limited = if missing {
+        0.0
+    } else {
+        sample.clamp(-40_000.0, 40_000.0)
+    };
+    let even = (limited + MAGIC) - MAGIC;
+    // Exact: what rounding to even took off, at most a half.
+    let taken = limited - even;
+    let up = f32::from(u8::from(taken == 0.5 && limited > 0.0));
+    let down = f32::from(u8::from(taken == -0.5 && limited < 0.0));
+    let rounded = even + up - down;
+    let clipped = rounded.clamp(-32_768.0, 32_767.0);
+    let value = (clipped + MAGIC).to_bits() as i32 - MAGIC.to_bits() as i32;
+    (value, clipped != rounded || missing)
+}
+
+/// The frames a thread decodes at a time, when several do.
+const SEGMENT_FRAMES: usize = 64;
+
+/// The stretches a batch holds for each thread: more than one, so that a
+/// thread the system holds back leaves its share to the others.
+const SEGMENTS_PER_THREAD: usize = 2;
+
+/// The most threads one file is decoded on: past them the one thread
+/// that writes the samples in order is the limit.
+const MOST_THREADS: usize = 8;
+
+/// Frames gathered to be decoded together, on several threads where
+/// there are several, and handed on in order.
+///
+/// A frame depends on the frames before it in three ways: its data may
+/// begin in theirs (the bit reservoir, at most 511 bytes back), its
+/// inverse transforms overlap the granule before, and the synthesis
+/// filter holds the last 16 steps (less than a granule's 18). So a
+/// decoder that starts at frame `k` and is given the data of the frames
+/// before it (`Decoder::prime`, without decoding) and then decodes the
+/// last granule before `k` (one frame of MPEG-1, two of MPEG-2's one
+/// granule each), whose samples it drops, holds then what a decoder that
+/// started at the beginning holds: the same samples follow, bit for bit.
+/// The first stretch of each batch is decoded by the decoder that ended
+/// the batch before, and the last stretch's decoder carries on.
+///
+/// A stream that changes its channels, its version or its sample rate is
+/// decoded in order from where it does: a channel a frame does not have
+/// keeps what it held, from further back than a granule.
+struct Batch {
+    /// The frames' bytes, one after another.
+    bytes: Vec<u8>,
+    /// Each frame's header and where its bytes are.
+    frames: Vec<(Header, std::ops::Range<usize>)>,
+    /// The decoder that decoded the last frame handed on.
+    decoder: Decoder,
+    /// The frames a batch holds.
+    capacity: usize,
+    /// The threads that decode a batch.
+    threads: usize,
+    /// The first frame's channels, granules and sample rate.
+    shape: Option<(usize, usize, u32)>,
+    /// Once the stream has changed shape, every frame is decoded in order.
+    in_order: bool,
+    /// What each stretch of the batch being decoded decoded to.
+    parts: Vec<Decoded>,
+    /// What the batch before decoded to, written while this one decodes.
+    pending: Vec<Decoded>,
+}
+
+/// What one stretch of a batch decoded to: its samples, and for each
+/// frame its channels, its count of samples and what became of it.
+#[derive(Default)]
+struct Decoded {
+    samples: Vec<f32>,
+    frames: Vec<(usize, usize, Outcome)>,
+}
+
+impl Batch {
+    fn new() -> Batch {
+        let threads = if crate::threads::AVAILABLE {
+            threads().min(MOST_THREADS)
+        } else {
+            1
+        };
+        Batch {
+            bytes: Vec::new(),
+            frames: Vec::new(),
+            decoder: Decoder::new(),
+            capacity: if threads > 1 {
+                threads * SEGMENTS_PER_THREAD * SEGMENT_FRAMES
+            } else {
+                1
+            },
+            threads,
+            shape: None,
+            in_order: threads <= 1,
+            parts: Vec::new(),
+            pending: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, header: Header, frame: &[u8]) {
+        let shape = (header.channels(), header.granules(), header.sample_rate());
+        if *self.shape.get_or_insert(shape) != shape {
+            self.in_order = true;
+        }
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(frame);
+        self.frames.push((header, start..self.bytes.len()));
+    }
+
+    fn full(&self) -> bool {
+        self.frames.len() >= self.capacity
+    }
+
+    /// Decodes the frames held, and meanwhile hands the samples of the
+    /// batch before to `stream`.
+    fn flush(&mut self, stream: &mut Stream, sink: &mut dyn AudioSink) -> Result<(), AudioError> {
+        let frames: Vec<(Header, &[u8])> = self
+            .frames
+            .iter()
+            .map(|(header, range)| (*header, &self.bytes[range.clone()]))
+            .collect();
+        let starts = if self.in_order {
+            vec![0]
+        } else {
+            segment_starts(&frames, SEGMENT_FRAMES)
+        };
+        self.parts.resize_with(starts.len(), Decoded::default);
+        let decoded = &mut self.parts[..starts.len()];
+        for part in decoded.iter_mut() {
+            part.samples.clear();
+            part.frames.clear();
+        }
+        let ends: Vec<usize> = starts
+            .iter()
+            .skip(1)
+            .copied()
+            .chain([frames.len()])
+            .collect();
+        let pending = &mut self.pending;
+        let mut written = Ok(());
+        let write = || written = hand_on(pending, stream, sink);
+        let threads = self.threads;
+        decode_segments(
+            &mut self.decoder,
+            &frames,
+            &starts,
+            &ends,
+            decoded,
+            threads,
+            write,
+        );
+        written?;
+        self.parts.truncate(starts.len());
+        std::mem::swap(&mut self.parts, &mut self.pending);
+        self.frames.clear();
+        self.bytes.clear();
+        Ok(())
+    }
+
+    /// Decodes what is left and hands every sample on.
+    fn finish(&mut self, stream: &mut Stream, sink: &mut dyn AudioSink) -> Result<(), AudioError> {
+        if !self.frames.is_empty() {
+            self.flush(stream, sink)?;
+        }
+        hand_on(&mut self.pending, stream, sink)
+    }
+}
+
+/// Hands decoded stretches to `stream`, in order, and empties them.
+fn hand_on(
+    parts: &mut [Decoded],
+    stream: &mut Stream,
+    sink: &mut dyn AudioSink,
+) -> Result<(), AudioError> {
+    for part in parts.iter_mut() {
+        let mut at = 0;
+        for (channels, count, outcome) in &part.frames {
+            stream.undecoded += u64::from(!outcome.decoded);
+            stream.unchecked += u64::from(outcome.check_failed);
+            stream.take(&part.samples[at..at + count], *channels, sink)?;
+            at += count;
+        }
+        part.samples.clear();
+        part.frames.clear();
+    }
+    Ok(())
+}
+
+/// How many threads may decode.
+#[cfg(any(not(target_family = "wasm"), feature = "wasm-threads"))]
+fn threads() -> usize {
+    crate::threads::count!()
+}
+
+#[cfg(not(any(not(target_family = "wasm"), feature = "wasm-threads")))]
+fn threads() -> usize {
+    1
+}
+
+/// The frames a decoder starting at frame `start` decodes and drops
+/// before it: the last granule before `start`.
+fn warm_up(header: &Header) -> usize {
+    3 - header.granules().clamp(1, 2)
+}
+
+/// Where each stretch of `frames` starts: every `segment` frames, where
+/// the frames before hold the granule to warm up on and the bit
+/// reservoir's bytes before that.
+fn segment_starts(frames: &[(Header, &[u8])], segment: usize) -> Vec<usize> {
+    let mut starts = vec![0];
+    let mut start = segment.max(1);
+    while start < frames.len() {
+        if primed_from(frames, start).is_some() {
+            starts.push(start);
+        }
+        start += segment.max(1);
+    }
+    starts
+}
+
+/// The first frame a decoder starting at `start` is primed from: the
+/// frames from there to the warm-up hold at least the reservoir's bytes.
+fn primed_from(frames: &[(Header, &[u8])], start: usize) -> Option<usize> {
+    let (header, _) = frames.get(start)?;
+    let warm = start.checked_sub(warm_up(header))?;
+    let mut held = 0;
+    let mut from = warm;
+    while held < RESERVOIR {
+        from = from.checked_sub(1)?;
+        let (header, frame) = &frames[from];
+        held += frame.len().saturating_sub(header.main_offset());
+    }
+    Some(from)
+}
+
+/// Decodes the stretch of `frames` from `start` to `end` with `decoder`,
+/// which is either the one that decoded the frame before `start` or a
+/// new one, then primed and warmed up on the frames before.
+fn decode_segment(
+    decoder: &mut Decoder,
+    frames: &[(Header, &[u8])],
+    start: usize,
+    end: usize,
+    fresh: bool,
+    out: &mut Decoded,
+) {
+    if fresh && let Some(from) = primed_from(frames, start) {
+        let warm = start - warm_up(&frames[start].0);
+        for (header, frame) in &frames[from..warm] {
+            decoder.prime(header, frame);
+        }
+        let mut dropped = Vec::new();
+        for (header, frame) in &frames[warm..start] {
+            dropped.clear();
+            decoder.decode(header, frame, &mut dropped);
+        }
+    }
+    for (header, frame) in &frames[start..end] {
+        let before = out.samples.len();
+        let outcome = decoder.decode(header, frame, &mut out.samples);
+        let count = out.samples.len() - before;
+        out.frames.push((header.channels(), count, outcome));
+    }
+}
+
+/// Decodes each stretch on up to `threads` threads where there are
+/// threads, while this thread does `meanwhile`: the first stretch with
+/// `decoder`, then each thread takes the next stretch left, primed and
+/// warmed up. `decoder` then holds what the decoder of the last stretch
+/// held.
+fn decode_segments(
+    decoder: &mut Decoder,
+    frames: &[(Header, &[u8])],
+    starts: &[usize],
+    ends: &[usize],
+    decoded: &mut [Decoded],
+    threads: usize,
+    meanwhile: impl FnOnce(),
+) {
+    let Some((first, rest)) = decoded.split_first_mut() else {
+        meanwhile();
+        return;
+    };
+    if rest.is_empty() || threads <= 1 || crate::threads::NONE {
+        // In order: every stretch is the first's decoder's.
+        meanwhile();
+        decode_segment(decoder, frames, starts[0], ends[0], false, first);
+        let parts = rest.iter_mut().zip(starts[1..].iter().zip(&ends[1..]));
+        for (out, (start, end)) in parts {
+            decode_segment(decoder, frames, *start, *end, false, out);
+        }
+        return;
+    }
+    #[cfg(any(not(target_family = "wasm"), feature = "wasm-threads"))]
+    {
+        let queue = std::sync::Mutex::new(rest.iter_mut().enumerate());
+        let queue = &queue;
+        let mut others: Vec<Decoder> = (1..threads.min(starts.len()))
+            .map(|_| Decoder::new())
+            .collect();
+        let mut lasts = vec![0usize; others.len() + 1];
+        std::thread::scope(|scope| {
+            let (carried_last, other_lasts) = lasts.split_at_mut(1);
+            let carried = &mut *decoder;
+            scope.spawn(move || {
+                decode_segment(carried, frames, starts[0], ends[0], false, first);
+                carried_last[0] = take_segments(carried, frames, starts, ends, queue, 0);
+            });
+            for (fresh, last) in others.iter_mut().zip(other_lasts) {
+                scope.spawn(move || *last = take_segments(fresh, frames, starts, ends, queue, 0));
+            }
+            meanwhile();
+        });
+        let latest = (0..lasts.len()).max_by_key(|index| lasts[*index]);
+        if let Some(other) = latest.and_then(|index| index.checked_sub(1)) {
+            std::mem::swap(decoder, &mut others[other]);
+        }
+    }
+}
+
+/// The stretches after the first, each with its place, for the threads
+/// to take in order.
+#[cfg(any(not(target_family = "wasm"), feature = "wasm-threads"))]
+type Queue<'a> = std::sync::Mutex<std::iter::Enumerate<std::slice::IterMut<'a, Decoded>>>;
+
+/// Decodes stretches from `queue` with `decoder` until none is left;
+/// the last one's number (`last` when there were none).
+#[cfg(any(not(target_family = "wasm"), feature = "wasm-threads"))]
+fn take_segments(
+    decoder: &mut Decoder,
+    frames: &[(Header, &[u8])],
+    starts: &[usize],
+    ends: &[usize],
+    queue: &Queue<'_>,
+    mut last: usize,
+) -> usize {
+    loop {
+        let next = queue.lock().ok().and_then(|mut stretches| stretches.next());
+        let Some((index, out)) = next else {
+            return last;
+        };
+        // The queue holds the stretches after the first.
+        let number = index + 1;
+        decode_segment(decoder, frames, starts[number], ends[number], true, out);
+        last = number;
+    }
 }
 
 /// The decoded stream on its way to the sink.
@@ -506,10 +867,9 @@ impl Stream {
 
     #[inline]
     fn push(&mut self, sample: f32) {
-        let rounded = sample.round();
-        let clipped = rounded.clamp(-32768.0, 32767.0);
-        self.clipped += u64::from(clipped != rounded);
-        self.pending.push(clipped as i32);
+        let (value, clipped) = to_sixteen(sample);
+        self.clipped += u64::from(clipped);
+        self.pending.push(value);
     }
 
     /// Takes one frame's samples, of `channels` channels.
@@ -524,9 +884,15 @@ impl Stream {
         self.skip -= dropped;
         let samples = &samples[dropped as usize * channels..];
         if channels == self.channels {
-            for sample in samples {
-                self.push(*sample);
+            let from = self.pending.len();
+            self.pending.resize(from + samples.len(), 0);
+            let mut clipped = 0u32;
+            for (target, sample) in self.pending[from..].iter_mut().zip(samples) {
+                let (value, beyond) = to_sixteen(*sample);
+                *target = value;
+                clipped += u32::from(beyond);
             }
+            self.clipped += u64::from(clipped);
         } else if channels == 1 {
             self.remixed = true;
             for sample in samples {
@@ -556,5 +922,148 @@ impl Stream {
         }
         sink.finish()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The frames of a stream, found header to header from its first.
+    fn frames_of(bytes: &[u8]) -> Vec<(Header, &[u8])> {
+        let mut at = (0..bytes.len().saturating_sub(4))
+            .find(|at| {
+                Header::parse([bytes[*at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]).is_some()
+            })
+            .unwrap_or(bytes.len());
+        let mut frames = Vec::new();
+        while let Some(header) = bytes
+            .get(at..at + 4)
+            .and_then(|field| Header::parse([field[0], field[1], field[2], field[3]]))
+        {
+            let Some(frame) = header
+                .frame_bytes()
+                .and_then(|length| bytes.get(at..at + length))
+            else {
+                break;
+            };
+            frames.push((header, frame));
+            at += frame.len();
+        }
+        frames
+    }
+
+    /// Stretches decoded by decoders that start in the middle, primed and
+    /// warmed up, give the samples of one decoder from the start, to the
+    /// bit: MPEG-1, 2 and 2.5, one channel and two, every block type of
+    /// the conformance streams, stretches as short as can be.
+    #[test]
+    fn stretches_decode_as_one_decoder_does() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mp3/");
+        let mut tried = 0;
+        for set in ["lame", "conformance"] {
+            let mut names: Vec<_> = std::fs::read_dir(format!("{root}{set}"))
+                .expect("the fixtures")
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| {
+                    path.extension()
+                        .is_some_and(|extension| extension == "mp3" || extension == "bit")
+                })
+                .collect();
+            names.sort();
+            for path in names {
+                let bytes = std::fs::read(&path).expect("a fixture");
+                let frames = frames_of(&bytes);
+                let shape =
+                    |header: &Header| (header.channels(), header.granules(), header.sample_rate());
+                let Some(first) = frames.first().map(|(header, _)| shape(header)) else {
+                    continue;
+                };
+                if frames.len() < 8 || frames.iter().any(|(header, _)| shape(header) != first) {
+                    continue;
+                }
+                let mut whole = Decoder::new();
+                let mut expected = Vec::new();
+                for (header, frame) in &frames {
+                    whole.decode(header, frame, &mut expected);
+                }
+                for segment in [2, 3, 5] {
+                    let starts = segment_starts(&frames, segment);
+                    assert!(starts.len() > 1, "{path:?}");
+                    let ends: Vec<usize> = starts
+                        .iter()
+                        .skip(1)
+                        .copied()
+                        .chain([frames.len()])
+                        .collect();
+                    let mut parts: Vec<Decoded> =
+                        starts.iter().map(|_| Decoded::default()).collect();
+                    let mut decoder = Decoder::new();
+                    let threads = 3;
+                    decode_segments(
+                        &mut decoder,
+                        &frames,
+                        &starts,
+                        &ends,
+                        &mut parts,
+                        threads,
+                        || {},
+                    );
+                    let joined: Vec<f32> = parts
+                        .iter()
+                        .flat_map(|part| part.samples.iter().copied())
+                        .collect();
+                    assert!(joined == expected, "{path:?} in stretches of {segment}");
+                }
+                tried += 1;
+            }
+        }
+        assert!(tried >= 20, "{tried} streams");
+    }
+
+    /// The vectorisable rounding is `round` then `clamp`, halves and the
+    /// edges of the range included.
+    #[test]
+    fn rounding_to_sixteen_bits_is_round_then_clamp() {
+        let mut values = vec![
+            0.0,
+            -0.0,
+            0.5,
+            -0.5,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            0.499_999_97,
+            -0.499_999_97,
+            32_766.5,
+            32_767.0,
+            32_767.5,
+            32_768.0,
+            -32_768.0,
+            -32_768.5,
+            -32_769.0,
+            1e9,
+            -1e9,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        let mut state = 0x1234_5678u32;
+        for _ in 0..100_000 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let value = (state as i32) as f32 / 32_768.0;
+            values.push(value);
+            values.push(value.trunc() + 0.5);
+        }
+        for value in values {
+            let rounded = value.round();
+            let clipped = rounded.clamp(-32_768.0, 32_767.0);
+            assert_eq!(
+                to_sixteen(value),
+                (clipped as i32, clipped != rounded),
+                "{value}"
+            );
+        }
     }
 }

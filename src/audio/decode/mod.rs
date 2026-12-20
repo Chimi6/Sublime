@@ -35,6 +35,7 @@
 pub mod codecs;
 pub mod pcm;
 pub mod reader;
+pub mod refused;
 
 #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
 pub mod carried;
@@ -47,7 +48,7 @@ use std::rc::Rc;
 use super::pcm::Endian;
 use super::source::Seekable;
 use super::window::{Front, Window};
-use super::{AudioError, SampleFormat};
+use super::{AudioError, Layout, Metadata, SampleFormat};
 
 pub use reader::{Info, Options, Reading, Step, decode_slice, probe_slice};
 
@@ -190,6 +191,12 @@ pub enum Coding {
 }
 
 impl Coding {
+    /// Whether the codec gives back the source's samples, whose bit
+    /// depth is then the source's.
+    pub fn is_lossless(&self) -> bool {
+        matches!(self, Coding::Pcm(_) | Coding::Flac | Coding::Alac)
+    }
+
     /// The codec's name for a host: `pcm`, `flac`, `mp3`, `aac`.
     pub fn name(&self) -> &str {
         match self {
@@ -326,11 +333,25 @@ pub trait PacketDecoder {
         0
     }
 
+    /// Whether the stream's first packet is decoded (and its output
+    /// thrown away) before a seek: it carries what later packets only
+    /// restate now and then, and `reset` keeps (HE-AAC's band
+    /// replication header and parametric stereo's modes).
+    fn primes(&self) -> bool {
+        false
+    }
+
     /// What of the stream the decoder leaves out or could not decode so
     /// far (HE-AAC's band replication, damaged packets made silence),
     /// each said once: for the host's warnings.
     fn notes(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// Where the channels of what `decode` puts out are meant to sound,
+    /// in WAV's order: what a conversion writes beside the samples.
+    fn layout(&self) -> Layout {
+        Layout::implied(self.channels())
     }
 }
 
@@ -345,12 +366,40 @@ pub fn decoder_for(setup: &Setup<'_>) -> Result<Box<dyn PacketDecoder>, DecodeEr
         Coding::Vorbis => codecs::vorbis(setup)?,
         Coding::Opus => Box::new(codecs::OpusDecoder::new(setup)?),
         Coding::Other(name) => {
-            return Err(DecodeError::unsupported(
-                name.clone(),
-                format!("{name} audio is not decoded in this build"),
-            ));
+            let message = refused::words(name, setup.private)
+                .unwrap_or_else(|| format!("{name} audio is not decoded in this build"));
+            return Err(DecodeError::unsupported(name.clone(), message));
         }
     })
+}
+
+/// A warning's name for a host, from its words (`PacketDecoder::notes`
+/// and the reading's warnings): `he-aac-core-only`, `he-aac-ps-left-out`,
+/// `aac-channel-left-out`, `aac-coupling-left-out`,
+/// `aac-damaged-silence`, `packets-dropped`, `opus-concealed`,
+/// `ogg-links-dropped`, and
+/// `decoder-note` for any other. The words stay the decoders'; a new
+/// note gets its name here (`tests::every_note_has_a_name`).
+pub fn warning_code(message: &str) -> &'static str {
+    if message.starts_with("the stream has spectral band replication") {
+        "he-aac-core-only"
+    } else if message.starts_with("the stream has parametric stereo") {
+        "he-aac-ps-left-out"
+    } else if message.starts_with("a link of the chained file is coded otherwise") {
+        "ogg-links-dropped"
+    } else if message.starts_with("the stream has a channel its setup does not list") {
+        "aac-channel-left-out"
+    } else if message.starts_with("the stream's coupling channel") {
+        "aac-coupling-left-out"
+    } else if message.ends_with("damaged AAC packets are silence") {
+        "aac-damaged-silence"
+    } else if message.ends_with("packets whose framing is damaged are dropped") {
+        "packets-dropped"
+    } else if message.contains("Opus frames were empty or switched modes") {
+        "opus-concealed"
+    } else {
+        "decoder-note"
+    }
 }
 
 /// What a packet source says of its stream, settled before the first
@@ -391,6 +440,24 @@ pub struct Packet<'a> {
     /// was cut in (Matroska's DiscardPadding, the last Ogg page's
     /// position).
     pub trim_end: u64,
+    /// The packet starts a later link of a chained Ogg file, coded with
+    /// this setup: the decoder is made again from it before the packet
+    /// is decoded.
+    pub restart: Option<&'a [u8]>,
+    /// With `restart`, the frames to drop from the start of what the
+    /// link decodes to (its pre-skip, its first page's start cut): they
+    /// are not on the decode line.
+    pub trim_start: u64,
+}
+
+/// What a file holds beside the stream decoded, for a conversion to
+/// keep or to say it left out.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Beside {
+    /// The file's tags and pictures.
+    pub metadata: Metadata,
+    /// A line for each track (and the chapters) the decoding leaves out.
+    pub left_out: Vec<String>,
 }
 
 /// The packets of one audio stream of a file read through a `Window`.
@@ -422,6 +489,18 @@ pub trait Packets {
     /// Never waits: the packet was decoded before it is called, and a
     /// wait here would have it decoded twice.
     fn advance(&mut self, taken: usize) -> Result<(), DecodeError>;
+
+    /// What the file holds beside the stream, once open: a container's
+    /// tags and the tracks it has besides.
+    fn beside(&self) -> Beside {
+        Beside::default()
+    }
+
+    /// What the file's reader passed over or could not read so far,
+    /// each said once.
+    fn notes(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// A file behind a `Window`, read at offsets: what the sources written
@@ -477,5 +556,52 @@ impl Bytes {
     pub fn sparing(&self, bytes: Option<u64>) {
         let chunk = bytes.unwrap_or(self.chunk);
         self.window.borrow_mut().set_chunk(chunk);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::warning_code;
+
+    /// The notes the decoders write (`codecs.rs`, `io::aac::decode`), as
+    /// they word them, each to its name. HE-AAC's is checked on a real
+    /// stream in `tests/decode_suite.rs`.
+    #[test]
+    fn every_note_has_a_name() {
+        let notes = [
+            (
+                "the stream has spectral band replication (HE-AAC) that is not decoded: it first appears after the stream's first frame, or keeps the core's sampling rate, so its AAC-LC core is given alone and the audio has nothing above a quarter of the stream's stated rate",
+                "he-aac-core-only",
+            ),
+            (
+                "the stream has parametric stereo that its setup rules out or its first frame did not have, which is left out: the audio is mono",
+                "he-aac-ps-left-out",
+            ),
+            (
+                "a link of the chained file is coded otherwise than the first (another codec, rate or channels, or for a copy other settings): it and the links after it are dropped",
+                "ogg-links-dropped",
+            ),
+            (
+                "the stream has a channel its setup does not list, which is left out",
+                "aac-channel-left-out",
+            ),
+            (
+                "the stream's coupling channel, which adds to other channels, is left out",
+                "aac-coupling-left-out",
+            ),
+            ("3 damaged AAC packets are silence", "aac-damaged-silence"),
+            (
+                "2 packets whose framing is damaged are dropped",
+                "packets-dropped",
+            ),
+            (
+                "4 Opus frames were empty or switched modes without a redundant frame; libopus conceals them, here they are silence or start cold",
+                "opus-concealed",
+            ),
+            ("anything else", "decoder-note"),
+        ];
+        for (note, code) in notes {
+            assert_eq!(warning_code(note), code, "{note}");
+        }
     }
 }

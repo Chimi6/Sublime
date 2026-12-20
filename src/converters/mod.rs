@@ -11,6 +11,8 @@ pub mod errors;
 ))]
 pub mod input;
 
+#[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+pub mod aac_copy;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod audio;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]

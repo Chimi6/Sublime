@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>decodeAudio in a browser</title></head>
+<body>
+<pre id="log"></pre>
+<script type="module">
+// One case a load: `?file=hour.mp3&mode=<mode>&run=<n>`, its result posted
+// to /result. Modes:
+//   native         decodeAudioData on an OfflineAudioContext at the file's rate
+//   drop           decodeAudio in a worker (fast module), each chunk let go
+//   copy           decodeAudio in a worker, every chunk copied into one
+//                  Float32Array a channel, then an AudioBuffer made of them here
+//   stages         as drop, with each stage timed (read, step, feed, consumer)
+//   threads-drop   decodeAudio on the threaded loader from this page, chunks let go
+//   threads-busy   as threads-drop, with this page's thread busy 40 ms of every 50
+//   page           decodeAudio on this page's own thread (the plain loader), chunks let go
+const params = new URLSearchParams(location.search);
+const name = params.get("file");
+const mode = params.get("mode");
+const log = (text) => { console.log(text); document.getElementById("log").textContent += text + "\n"; };
+const post = (result) => fetch("/result", { method: "POST", body: JSON.stringify({ file: name, mode, run: params.get("run"), userAgent: navigator.userAgent, ...result }) });
+
+async function source() {
+  const response = await fetch(`/files/${name}`);
+  return response.blob();
+}
+
+async function native() {
+  const blob = await source();
+  const started = performance.now();
+  const bytes = await blob.arrayBuffer();
+  const read = performance.now();
+  // The file's own rate: a probe of the header is not needed, the
+  // harness names it.
+  const rate = Number(params.get("rate") || 44100);
+  const context = new OfflineAudioContext(2, 1, rate);
+  const buffer = await context.decodeAudioData(bytes);
+  const ended = performance.now();
+  return { ms: ended - started, readMs: read - started, frames: buffer.length, channels: buffer.numberOfChannels, sampleRate: buffer.sampleRate };
+}
+
+function inWorker() {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+    worker.onmessage = async (event) => {
+      const result = event.data;
+      if (result.error) {
+        reject(new Error(result.error));
+        return;
+      }
+      if (result.channels) {
+        // copy: the channels as an AudioBuffer, as a page would play them.
+        const made = performance.now();
+        const buffer = new AudioBuffer({ length: result.channels[0].length, numberOfChannels: result.channels.length, sampleRate: result.sampleRate });
+        result.channels.forEach((channel, index) => buffer.copyToChannel(channel, index));
+        result.audioBufferMs = performance.now() - made;
+        result.ms += result.audioBufferMs;
+        delete result.channels;
+      }
+      worker.terminate();
+      resolve(result);
+    };
+    worker.onerror = (event) => reject(new Error(event.message || "the worker failed"));
+    worker.postMessage({ name, mode });
+  });
+}
+
+/** The plain loader on this page's own thread: a Blob read through streams, not FileReaderSync. */
+async function onPage() {
+  const { Sublime } = await import("/wasm/sublime.js");
+  const sublime = await Sublime.load(new URL("/module/sublime-fast.wasm", location.href));
+  const blob = await source();
+  const started = performance.now();
+  let frames = 0;
+  let chunks = 0;
+  const heartbeat = setInterval(() => console.log(`decoding on the page: ${chunks} chunks`), 5000);
+  const summary = await sublime.decodeAudio(blob, {
+    onChunk(chunk) {
+      frames += chunk.channels[0].length;
+      chunks += 1;
+    },
+  });
+  clearInterval(heartbeat);
+  return { ms: performance.now() - started, frames, chunks, read: summary.read };
+}
+
+async function threads(busy) {
+  const { SublimeThreads } = await import("/wasm/sublime-threads.js");
+  const sublime = await SublimeThreads.load(new URL("/module/sublime-threads.wasm", location.href));
+  const blob = await source();
+  let stop = false;
+  if (busy) {
+    // A page that is busy: 40 ms of work in every 50.
+    const spin = () => {
+      if (stop) return;
+      const until = performance.now() + 40;
+      while (performance.now() < until) { /* busy */ }
+      setTimeout(spin, 10);
+    };
+    spin();
+  }
+  const started = performance.now();
+  let frames = 0;
+  let chunks = 0;
+  const summary = await sublime.decodeAudio(blob, {
+    onChunk(chunk) {
+      frames += chunk.channels[0].length;
+      chunks += 1;
+    },
+  });
+  const ms = performance.now() - started;
+  stop = true;
+  sublime.close();
+  return { ms, frames, chunks, threaded: sublime.threaded, held: summary.held, read: summary.read };
+}
+
+try {
+  let result;
+  if (mode === "native") result = await native();
+  else if (mode === "threads-drop") result = await threads(false);
+  else if (mode === "threads-busy") result = await threads(true);
+  else if (mode === "page") result = await onPage();
+  else result = await inWorker();
+  log(JSON.stringify(result));
+  await post(result);
+} catch (error) {
+  log(String(error));
+  await post({ error: String(error && error.message || error) });
+}
+</script>
+</body>
+</html>

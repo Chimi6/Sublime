@@ -3,7 +3,7 @@
 //! of an ADTS frame (1.A.2), which says the same in fewer bits.
 
 use crate::audio::AudioError;
-use crate::io::mp3::bits::BitReader;
+use crate::io::mp3::bits::{BitReader, BitWriter};
 
 /// The sampling frequencies an index names.
 pub const SAMPLE_RATES: [u32; 13] = [
@@ -325,6 +325,85 @@ impl Config {
             )));
         }
         Ok(channels)
+    }
+
+    /// Whether band replication is decoded: the setup says the stream
+    /// has it, at twice the core's rate (band replication that keeps the
+    /// core's rate is not decoded).
+    pub fn replicated(&self) -> bool {
+        self.sbr == Signal::Present
+            && self
+                .extension_rate
+                .is_none_or(|rate| rate > self.sample_rate)
+    }
+
+    /// The rate the decoder gives: the core's, or twice it with band
+    /// replication.
+    pub fn output_rate(&self) -> u32 {
+        if self.replicated() {
+            self.sample_rate.saturating_mul(2)
+        } else {
+            self.sample_rate
+        }
+    }
+
+    /// The frames a raw data block decodes to.
+    pub fn frames_per_block(&self) -> usize {
+        if self.replicated() { 2048 } else { 1024 }
+    }
+
+    /// Whether parametric stereo makes a single channel two.
+    pub fn parametric(&self) -> bool {
+        self.replicated() && self.ps == Signal::Present && self.channels().ok() == Some(1)
+    }
+
+    /// Whether what the stream decodes to waits on its first frame:
+    /// band replication is neither stated nor ruled out, or a single
+    /// channel's parametric stereo is not.
+    pub fn unsettled(&self) -> bool {
+        let mono = self.channels().ok() == Some(1);
+        self.sbr == Signal::Unstated || (self.replicated() && self.ps == Signal::Unstated && mono)
+    }
+
+    /// The setup restated with band replication and parametric stereo
+    /// said outright (backward compatible signalling, 1.6.5.2): what a
+    /// stream settled by its first frame is described by from then on.
+    /// None for a stream whose channels a program configuration
+    /// arranges, which is not restated.
+    pub fn explicit(&self) -> Option<Vec<u8>> {
+        if self.channel_config == 0 || self.program.is_some() {
+            return None;
+        }
+        let mut writer = BitWriter::new();
+        let write_rate = |writer: &mut BitWriter, rate: u32| match SAMPLE_RATES
+            .iter()
+            .position(|listed| *listed == rate)
+        {
+            Some(index) => writer.write(index as u32, 4),
+            None => {
+                writer.write(15, 4);
+                writer.write(rate & 0xFF_FFFF, 24);
+            }
+        };
+        writer.write(u32::from(OBJECT_LC), 5);
+        write_rate(&mut writer, self.sample_rate);
+        writer.write(u32::from(self.channel_config), 4);
+        // GASpecificConfig: 1024 samples a frame, no core coder, no
+        // extension.
+        writer.write(0, 3);
+        writer.write(0x2B7, 11);
+        writer.write(u32::from(OBJECT_SBR), 5);
+        let present = self.sbr == Signal::Present;
+        writer.write(u32::from(present), 1);
+        if present {
+            let rate = self
+                .extension_rate
+                .unwrap_or(self.sample_rate.saturating_mul(2));
+            write_rate(&mut writer, rate);
+            writer.write(0x548, 11);
+            writer.write(u32::from(self.ps == Signal::Present), 1);
+        }
+        Some(writer.finish())
     }
 
     /// The setup an ADTS header amounts to: two bytes of

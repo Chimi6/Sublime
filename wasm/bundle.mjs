@@ -15,8 +15,66 @@
 //   node wasm/bundle.mjs <families> <module.wasm> [<fast.wasm>|-]
 //     [--threads <bundle-threads.wasm> <sublime-threads.wasm>]
 // with <families> comma separated (`images,heic`).
+//
+//   node wasm/bundle.mjs --manifest <bundles.json>
+// checks bundles.json against the loaders instead: each entry's `files`
+// must be its loader and every script the loader imports or starts
+// (read from their source, `import ... from`, `import()` and
+// `new URL(..., import.meta.url)`, followed through what they import),
+// but those it imports only for a module with the media or audio
+// family when the module has not, and nothing else; and a threaded
+// module's `fallback` must be on the list.
 import { copyFileSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { CARRIES, FAMILIES } from "./families.mjs";
+
+if (process.argv[2] === "--manifest") {
+  const { bundles } = JSON.parse(readFileSync(process.argv[3], "utf8"));
+  const failures = [];
+  const check = (condition, what) => { if (!condition) failures.push(what); };
+  /** The scripts beside it that `name` imports or starts, by name. */
+  const importsOf = (name) => {
+    const source = readFileSync(new URL(name, import.meta.url), "utf8");
+    const patterns = [
+      /\bimport\s[^;]*?\bfrom\s*["']\.\/([^"']+)["']/g,
+      /\bimport\s*\(\s*["']\.\/([^"']+)["']\s*\)/g,
+      /\bnew URL\(\s*["']\.\/([^"']+\.m?js)["']\s*,\s*import\.meta\.url\s*\)/g,
+    ];
+    return new Set(patterns.flatMap((pattern) => [...source.matchAll(pattern)].map((match) => match[1])));
+  };
+  /** `name` and everything it brings in, followed through. */
+  const reached = (name) => {
+    const all = new Set([name]);
+    for (const script of all) {
+      for (const imported of importsOf(script)) all.add(imported);
+    }
+    return all;
+  };
+  // What a loader imports only for a module that has these calls.
+  const onlyFor = { "sublime-media.js": "media", "sublime-decode.js": "decodeAudio" };
+  const listedFiles = new Set(bundles.map((bundle) => bundle.file));
+  for (const bundle of bundles) {
+    const wanted = [...reached(bundle.loader)].filter((script) => !onlyFor[script] || bundle[onlyFor[script]]);
+    const files = bundle.files ?? [];
+    check(files[0] === bundle.loader, `${bundle.file}: files start with ${files[0]}, not its loader ${bundle.loader}`);
+    for (const script of wanted) check(files.includes(script), `${bundle.file}: ${bundle.loader} brings in ${script}, which files leaves out`);
+    for (const script of files) check(wanted.includes(script), `${bundle.file}: files lists ${script}, which ${bundle.loader} does not bring in`);
+    check(new Set(files).size === files.length, `${bundle.file}: files lists one twice`);
+    if (bundle.variant === "threads") {
+      check(Array.isArray(bundle.fallback) && bundle.fallback.length > 0, `${bundle.file}: no fallback`);
+      for (const name of bundle.fallback ?? []) check(listedFiles.has(name), `${bundle.file}: falls back to ${name}, which is not in bundles.json`);
+    }
+  }
+  // The decoding and the media code are each imported by both loaders.
+  for (const loader of ["sublime.js", "sublime-threads.js"]) {
+    for (const script of Object.keys(onlyFor)) check(reached(loader).has(script), `${loader} no longer imports ${script}: the test is out of date`);
+  }
+  if (failures.length) {
+    console.error(`bundles.json: ${failures.length} failure(s)\n  ` + failures.join("\n  "));
+    process.exit(1);
+  }
+  console.log(`bundles.json: the files of ${bundles.length} modules are what their loaders import; passed`);
+  process.exit(0);
+}
 
 const args = process.argv.slice(2);
 const threadsAt = args.indexOf("--threads");
@@ -88,6 +146,17 @@ if (has("audio")) {
 } else {
   check(sung.status === "unknown-format" && sung.message.includes("is not in this build"), `encodeAudio without audio: ${sung.status} ${sung.message}`);
 }
+// AAC: ADTS with the audio family, M4A with media too.
+const sungAac = small.encodeAudio(tone, { sampleRate: 44100, channels: 1 }, "aac", { bitrate: 64 });
+if (has("audio")) {
+  check(sungAac.status === "converted-with-loss" && sungAac.bytes[0] === 0xFF && (sungAac.bytes[1] & 0xF6) === 0xF0, `encodeAudio -> aac: ${sungAac.status} ${sungAac.message}`);
+}
+const sungM4a = small.encodeAudio(tone, { sampleRate: 44100, channels: 1 }, "m4a");
+if (has("audio") && has("media")) {
+  check(sungM4a.status === "converted-with-loss" && decode(sungM4a.bytes.slice(4, 8)) === "ftyp", `encodeAudio -> m4a: ${sungM4a.status} ${sungM4a.message}`);
+} else if (!has("media")) {
+  check(sungM4a.status === "unknown-format" && sungM4a.message.includes("is not in this build"), `encodeAudio -> m4a without media: ${sungM4a.status} ${sungM4a.message}`);
+}
 
 // A sample of each family, kept to run again on the other builds.
 const cases = [];
@@ -143,6 +212,13 @@ if (has("audio")) {
   const mp3 = convert("pcm16-stereo", wave, "wav", "mp3", { quality: 80 });
   check(mp3[0] === 0xFF || decode(mp3.slice(0, 3)) === "ID3", "wav -> mp3 is an MP3");
   check(convert("pcm16-stereo", mp3, "mp3", "wav").length === wave.length, "mp3 -> wav is as long as the WAV");
+  const adts = convert("pcm16-stereo", wave, "wav", "aac", { bitrate: 128 });
+  check(adts[0] === 0xFF && (adts[1] & 0xF6) === 0xF0, "wav -> aac is an ADTS stream");
+  if (has("media")) {
+    const m4a = convert("pcm16-stereo", wave, "wav", "m4a", { quality: 80 });
+    check(decode(m4a.slice(4, 8)) === "ftyp", "wav -> m4a is an M4A file");
+    check(convert("pcm16-stereo", m4a, "m4a", "wav").length === wave.length, "m4a -> wav is as long as the WAV");
+  }
 }
 // The containers come with media: a copy of each kind, and the media
 // calls, which each build of the bundle must have and no other bundle may.
@@ -424,6 +500,8 @@ if (threadedPath) {
   }
   const samples = await threaded.encodeAudio(tone, { sampleRate: 44100, channels: 1 }, "mp3");
   check(samples.status === sung.status && !samples.crashed && same(samples.bytes, sung.bytes), `threaded encodeAudio writes what the small bundle wrote: ${samples.status} ${samples.message}`);
+  const samplesM4a = await threaded.encodeAudio(tone, { sampleRate: 44100, channels: 1 }, "m4a");
+  check(samplesM4a.status === sungM4a.status && same(samplesM4a.bytes, sungM4a.bytes), `threaded encodeAudio -> m4a writes what the small bundle wrote: ${samplesM4a.status} ${samplesM4a.message}`);
   const threadedSounds = await decoded(threaded, "threaded");
   check(!sounds || threadedSounds.every((sample, index) => Object.is(sample, sounds[index])), "the threaded build decodes what the small one does");
   const other = await media(threaded, "threaded");

@@ -201,6 +201,13 @@ impl<'a> Filter<'a> {
     /// The tracks the copy was refused for: asked for, and not something
     /// the target holds. Each with its place among the source's tracks.
     /// Empty when `start` did not refuse, or refused for another reason.
+    /// Whether packets of the source's track `track` go on to the
+    /// target, once the filter has started: those of any other track
+    /// are dropped unread.
+    pub fn takes(&self, track: usize) -> bool {
+        self.map.get(track).copied().flatten().is_some()
+    }
+
     pub fn take_refused(&mut self) -> Vec<(usize, Track)> {
         std::mem::take(&mut self.refused)
     }

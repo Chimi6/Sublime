@@ -9,7 +9,10 @@ pub struct Fft {
     size: usize,
     /// Where each input goes before the passes: its index bit-reversed.
     reversed: Vec<u16>,
-    /// `exp(-2πi k/n)` for k under n/2, as (cosine, sine).
+    /// The twiddles of each pass after the first two, one after the
+    /// other: the pass of half-size h (4, 8, ... n/2) takes
+    /// `exp(-2πi k/(2h))` for k under h, from h - 4 on, so that it reads
+    /// them in order.
     twiddles: Vec<[f32; 2]>,
 }
 
@@ -20,12 +23,19 @@ impl Fft {
         let reversed = (0..size)
             .map(|index| ((index as u32).reverse_bits() >> (32 - bits)) as u16)
             .collect();
-        let twiddles = (0..size / 2)
+        let whole: Vec<[f32; 2]> = (0..size / 2)
             .map(|index| {
                 let angle = -2.0 * PI * index as f64 / size as f64;
                 [angle.cos() as f32, angle.sin() as f32]
             })
             .collect();
+        let mut twiddles = Vec::with_capacity(size);
+        let mut half = 4;
+        while half < size {
+            let stride = size / (2 * half);
+            twiddles.extend((0..half).map(|index| whole[index * stride]));
+            half *= 2;
+        }
         Fft {
             size,
             reversed,
@@ -72,11 +82,12 @@ impl Fft {
         }
         let mut half = 4;
         while half < size {
-            let stride = size / (2 * half);
+            let Some(twiddles) = self.twiddles.get(half - 4..2 * half - 4) else {
+                return;
+            };
             for block in output.chunks_exact_mut(2 * half) {
                 let (low, high) = block.split_at_mut(half);
-                for (index, (low, high)) in low.iter_mut().zip(high.iter_mut()).enumerate() {
-                    let twiddle = self.twiddles[index * stride];
+                for ((low, high), twiddle) in low.iter_mut().zip(high.iter_mut()).zip(twiddles) {
                     let real = high[0] * twiddle[0] - high[1] * twiddle[1];
                     let imaginary = high[0] * twiddle[1] + high[1] * twiddle[0];
                     *high = [low[0] - real, low[1] - imaginary];

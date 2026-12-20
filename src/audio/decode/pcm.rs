@@ -140,6 +140,8 @@ impl<L: Locate> Packets for PcmFile<L> {
             data: &self.packet,
             open: false,
             trim_end: 0,
+            restart: None,
+            trim_start: 0,
         }))
     }
 

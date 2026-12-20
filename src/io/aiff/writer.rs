@@ -1,6 +1,10 @@
 //! Writing AIFF. Integers go in a plain AIFF, big-endian; floats need
 //! AIFF-C (`fl32`, `fl64`). Sizes are 32 bits with no wider form, so a
-//! stream past 4 GiB is refused. Tags go before the samples.
+//! stream past 4 GiB is refused. Tags go before the samples. A stream of
+//! unknown length is written as it arrives when the output can be
+//! rewound, and its sizes amended at the end (`AiffWriter::amendment`);
+//! otherwise it is held (within the hub's budget) until it ends, since
+//! AIFF has no way to say a size is unknown.
 
 use std::io::{self, Write};
 
@@ -16,6 +20,12 @@ pub struct AiffWriter<'a> {
     tags: Vec<u8>,
     bytes: Vec<u8>,
     held: bool,
+    /// Whether the output takes an amendment (`Context::output_rewindable`).
+    rewindable: bool,
+    /// The length of the header written before the length was known.
+    unstated: Option<usize>,
+    /// The header with the sizes, to write over the first one.
+    amendment: Option<Vec<u8>>,
     frames: u64,
     notes: Notes,
 }
@@ -70,12 +80,35 @@ impl<'a> AiffWriter<'a> {
             tags: Vec::new(),
             bytes: Vec::new(),
             held: false,
+            rewindable: false,
+            unstated: None,
+            amendment: None,
             frames: 0,
             notes: Notes::default(),
         }
     }
 
+    /// A writer whose owner writes `amendment` over the output's start
+    /// once it is done (a file, a buffer).
+    pub fn rewindable(output: &'a mut dyn Write) -> AiffWriter<'a> {
+        let mut writer = AiffWriter::new(output);
+        writer.rewindable = true;
+        writer
+    }
+
+    /// The header with the stream's sizes, to write at offset 0 over the
+    /// one written before the length was known.
+    pub fn amendment(&self) -> Option<(u64, Vec<u8>)> {
+        self.amendment.clone().map(|bytes| (0, bytes))
+    }
+
     fn write_header(&mut self, spec: &Spec, frames: u64) -> io::Result<()> {
+        let file = self.header(spec, frames)?;
+        self.output.write_all(&file)
+    }
+
+    /// Everything before the samples, for `frames` frames.
+    fn header(&self, spec: &Spec, frames: u64) -> io::Result<Vec<u8>> {
         let too_long =
             || cannot_hold("the audio is too long for an AIFF file, which ends at 4 GiB");
         let frame_bytes = spec.frame_bytes() as u64;
@@ -116,7 +149,7 @@ impl<'a> AiffWriter<'a> {
         file.extend_from_slice(b"SSND");
         file.extend_from_slice(&(sound_size as u32).to_be_bytes());
         file.extend_from_slice(&[0; 8]);
-        self.output.write_all(&file)
+        Ok(file)
     }
 }
 
@@ -136,6 +169,12 @@ impl AudioSink for AiffWriter<'_> {
         self.spec = Some(*spec);
         match spec.frames {
             Some(frames) => self.write_header(spec, frames),
+            None if self.rewindable => {
+                // Sizes for no samples, amended at the end.
+                let header = self.header(spec, 0)?;
+                self.unstated = Some(header.len());
+                self.output.write_all(&header)
+            }
             None => {
                 self.held = true;
                 Ok(())
@@ -174,6 +213,12 @@ impl AudioSink for AiffWriter<'_> {
             self.write_header(&spec, self.frames)?;
             self.output.write_all(&self.bytes)?;
             self.bytes = Vec::new();
+        } else if let Some(unstated) = self.unstated {
+            let header = self.header(&spec, self.frames)?;
+            if header.len() != unstated {
+                return Err(io::Error::other("the AIFF header changed length"));
+            }
+            self.amendment = Some(header);
         } else if spec.frames != Some(self.frames) {
             return Err(io::Error::other(
                 "the audio ended with another number of frames than it declared",

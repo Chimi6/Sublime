@@ -20,11 +20,12 @@ and `("mkv")`, its tracks from `media::webcodecs`).
 - From `ogg`, `opus`, `flac` and `ts` into `mkv` (and `webm` where the
   codec allows): shipped.
 - The sound decoded, with both the audio and the media family: `mkv`
-  and `webm` to `wav`, `aiff` and `mp3`, and `webm` to `flac`
-  (`converters::decode`: the first Vorbis, Opus or FLAC track; video and
-  other tracks dropped, a loss). `mkv` to `flac` stays the stream copy,
-  which decodes a Vorbis or Opus track when the input is a file. Other
-  codecs (AAC, AC-3) are refused with their name. `DOCS/formats/vorbis.md`,
+  and `webm` to `wav`, `aiff`, `flac` and `mp3` (`converters::decode`,
+  through `audio::decode` as `decodeAudio` decodes it: the first audio
+  track or `--audio-track`'s, of Vorbis, Opus, FLAC, AAC, ALAC, MP3 or
+  uncompressed samples; video and other tracks dropped, a loss). A FLAC
+  track into `flac` is copied as it is. Other codecs (AC-3) are refused
+  with their name. `DOCS/formats/vorbis.md`,
   `DOCS/formats/opus.md`.
 - `mkv` and `webm` into `mp4`, `mov` and `m4a`, and `mp4`, `mov`, `m4a`
   into `mkv` and `webm` (`3gp` into `mkv`): shipped, through

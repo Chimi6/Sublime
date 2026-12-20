@@ -245,23 +245,49 @@ pub fn write_picture(picture: &Picture) -> Vec<u8> {
 
 /// Reads the metadata blocks after the `fLaC` marker. Returns the stream
 /// description, the tags and pictures, and the speaker mask if any.
+/// (The FLAC reader's; a media-only build reads them a block at a time.)
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub(super) fn read_blocks(
     source: &mut Source<'_>,
     notes: &mut Notes,
 ) -> Result<(StreamInfo, Metadata, Option<Layout>), AudioError> {
-    let mut info: Option<StreamInfo> = None;
-    let mut metadata = Metadata::default();
-    let mut layout = None;
-    loop {
+    let mut blocks = Blocks::default();
+    while !blocks.next(source, notes)? {}
+    blocks.finish()
+}
+
+/// The metadata blocks read so far: `read_blocks` a block at a time,
+/// for a reader whose source may make it wait (a file read a slice at a
+/// time). A block that fails changes nothing here, so a block whose
+/// bytes were not in is read again from its start.
+#[derive(Default)]
+pub(super) struct Blocks {
+    info: Option<StreamInfo>,
+    metadata: Metadata,
+    layout: Option<Layout>,
+}
+
+impl Blocks {
+    /// Reads the next block; `true` when it was the last.
+    pub(super) fn next(
+        &mut self,
+        source: &mut Source<'_>,
+        notes: &mut Notes,
+    ) -> Result<bool, AudioError> {
+        let Blocks {
+            info,
+            metadata,
+            layout,
+        } = self;
         let mut header = [0u8; 4];
         source.read_exact(&mut header)?;
         let last = header[0] & 0x80 != 0;
         let kind = header[0] & 0x7F;
         let length = u64::from(u32::from_be_bytes([0, header[1], header[2], header[3]]));
-        match (kind, &info) {
+        match (kind, &*info) {
             (BLOCK_STREAMINFO, None) => {
                 let body = source.read_bytes(length, 1 << 16)?;
-                info = Some(StreamInfo::parse(&body)?);
+                *info = Some(StreamInfo::parse(&body)?);
             }
             (_, None) => {
                 return Err(AudioError::malformed(
@@ -270,7 +296,7 @@ pub(super) fn read_blocks(
             }
             (BLOCK_VORBIS_COMMENT, Some(_)) => {
                 let body = source.read_bytes(length, MAX_BYTES)?;
-                layout = read_comments(&body, &mut metadata, notes).or(layout);
+                *layout = read_comments(&body, metadata, notes).or(*layout);
             }
             (BLOCK_PICTURE, Some(_)) => {
                 let body = source.read_bytes(length, MAX_BYTES)?;
@@ -304,15 +330,17 @@ pub(super) fn read_blocks(
                 "the file's tags are too large to hold",
             ));
         }
-        if last {
-            break;
-        }
+        Ok(last)
     }
-    match info {
-        Some(info) => Ok((info, metadata, layout)),
-        None => Err(AudioError::malformed(
-            "the FLAC does not start with its stream description",
-        )),
+
+    /// The description, the tags and pictures, and the speaker mask.
+    pub(super) fn finish(self) -> Result<(StreamInfo, Metadata, Option<Layout>), AudioError> {
+        match self.info {
+            Some(info) => Ok((info, self.metadata, self.layout)),
+            None => Err(AudioError::malformed(
+                "the FLAC does not start with its stream description",
+            )),
+        }
     }
 }
 

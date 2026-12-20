@@ -11,8 +11,8 @@ use std::sync::OnceLock;
 
 use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Location, Tier};
 use crate::event::Context;
-use crate::format::Format;
 use crate::format::formats;
+use crate::format::{Format, Setting};
 use crate::io::isobmff::demux;
 use crate::io::isobmff::mux::Brand;
 use crate::io::isobmff::remux::{self, Notes, Options, Plan};
@@ -400,6 +400,19 @@ impl Converter for ContainerPair {
     /// A stream copy: the planner never follows one with another.
     fn copies_streams(&self) -> bool {
         true
+    }
+
+    /// What the two formats honour, but the AAC encoder's settings that
+    /// M4A lists as written: a copy encodes nothing.
+    fn options(&self, from: &'static Format, to: &'static Format) -> Vec<Setting> {
+        let mut options = from.read_options.to_vec();
+        options.extend(to.write_options.iter().filter(|option| {
+            !matches!(
+                option,
+                Setting::Quality { .. } | Setting::Bitrate | Setting::Effort
+            )
+        }));
+        options
     }
 }
 

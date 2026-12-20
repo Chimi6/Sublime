@@ -676,6 +676,8 @@ fn encode_samples(
         .collect();
     let mut sink = Report::default();
     let mut context = Context::new(&mut sink, &options);
+    // The output is a buffer: the amendments are written below.
+    context.output_rewindable = true;
     let mut result = Vec::new();
     let outcome = audio::encode_samples(
         to,
@@ -886,6 +888,8 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
         .collect();
     let mut sink = Report::default();
     let mut context = Context::new(&mut sink, &options);
+    // The output is a buffer: the amendments are written below.
+    context.output_rewindable = true;
     // The host's bytes as a file in memory: a reader that goes back over
     // its input, or wants it whole, borrows them; as a stream each such
     // reader took a copy of the file first.
@@ -1249,7 +1253,7 @@ fn plan_copy(from: &[u8], to: &[u8], options_text: &[u8]) -> u32 {
         .filter(|_| sublime::converters::container::is_container(from) && plan.hops.len() == 1);
     let Some(brand) = brand else {
         set_message(
-            "only a copy between the containers with an index (mp4, mov, m4a, 3gp) is planned; Matroska, WebM, Ogg and MPEG-TS files are read front to back: convert them whole",
+            "only a copy between the containers with an index (mp4, mov, m4a, 3gp) is planned; the other copies are read through (file_stream)",
         );
         return NO_PATH;
     };
@@ -1324,8 +1328,10 @@ fn plan_copy(from: &[u8], to: &[u8], options_text: &[u8]) -> u32 {
 
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 /// Copies the file begun out of a container that has no index to plan a
-/// copy from (Matroska, WebM, Ogg, MPEG-TS) into any container its
-/// pairs write, by reading it through: the host calls this again and
+/// copy from (Matroska, WebM, Ogg, MPEG-TS, a FLAC file) into any
+/// container its pairs write, and out of MP4, MOV, M4A or 3GP into
+/// those (by its index, then its samples), by reading it through: the
+/// host calls this again and
 /// again, and each answer says what to do before the next call. The
 /// arguments are `convert_with`'s formats and options, read by the
 /// first call only; `keep` (0 or 1) says whether the new file's pieces
@@ -1429,7 +1435,7 @@ fn stream_start(
     let running = plan.hops.len() == 1 && media::stream_open(from, to, &options.copy, keep, least);
     if !running {
         set_message(&format!(
-            "a copy of {} into {} is not made without holding the file: remux copies between mp4, mov, m4a and 3gp by their index, and out of mkv, webm, ogg, opus and ts by reading them through; convert this file whole",
+            "a copy of {} into {} is not made without holding the file: remux copies between mp4, mov, m4a and 3gp by their index, and out of mkv, webm, ogg, opus, ts, flac, mp4, mov, m4a and 3gp into the other containers by reading them through; convert this file whole",
             from.id, to.id
         ));
         return Err(NO_PATH);
@@ -2098,6 +2104,52 @@ pub extern "C" fn set_threads(threads: usize) {
     sublime::threads::set_count(threads);
 }
 
+/// The full threaded module only (a bundle would gain the code to start
+/// threads for it, which `media` never does), for the tests
+/// (`wasm/threads-stress.mjs`):
+/// `threads` threads at once (1 to 64), each asking `rounds` times (at
+/// most 4,096) for a cleared block of 33 to 49 KiB (past what the
+/// allocator keeps, so the C library's), kept until the end, and growing
+/// a vector by 16 KiB, so that on a new instance the memory grows all the
+/// while and a block may lie in pages another thread has just added,
+/// a little past that thread's own: what the allocator must hand out
+/// ready to fill and copy (see `allocator`). Returns how many cleared
+/// blocks the threads found set at either end, which is none.
+#[cfg(all(feature = "threads", not(feature = "trimmed")))]
+#[unsafe(no_mangle)]
+pub extern "C" fn stress_memory(threads: u32, rounds: u32) -> u32 {
+    let threads = threads.clamp(1, 64) as usize;
+    let rounds = rounds.min(4096) as usize;
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|worker| {
+                scope.spawn(move || {
+                    let mut kept: Vec<Vec<u8>> = Vec::with_capacity(rounds + rounds / 64 + 1);
+                    let mut grown: Vec<u8> = Vec::new();
+                    let mut set = 0u32;
+                    for round in 0..rounds {
+                        let size = (33 << 10) + (worker * 7_919 + round * 104_729) % (16 << 10);
+                        let block = vec![0u8; size];
+                        set += u32::from(block[0] != 0) + u32::from(block[size - 1] != 0);
+                        kept.push(block);
+                        // Grown as vectors grow (each a block twice the
+                        // last, its bytes copied), and kept at 1 MiB.
+                        grown.resize(grown.len() + (16 << 10), round as u8);
+                        if grown.len() >= 1 << 20 {
+                            kept.push(std::mem::take(&mut grown));
+                        }
+                    }
+                    set
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap_or(u32::MAX))
+            .fold(0u32, u32::saturating_add)
+    })
+}
+
 #[cfg(feature = "threads")]
 #[global_allocator]
 static ALLOCATOR: allocator::Cached = allocator::Cached;
@@ -2137,7 +2189,12 @@ static ALLOCATOR: allocator::Cached = allocator::Cached;
 /// entered since, and the caller's first act is to fill or copy into it.
 /// `memory.grow(0)` brings the thread up to date, so every block leaves
 /// here through `seen`, which asks for that when the block ends past what
-/// the thread believes. `DOCS/benchmarks/wasm.md` has the measurements.
+/// the thread believes. For the same reason the C library never clears or
+/// copies a block for this allocator (`calloc`, and `realloc` when it
+/// moves one): it does so inside, after its lock and before `seen`, and
+/// that `memory.fill` or `memory.copy` trapped the same way. Blocks are
+/// cleared and moved here, after `seen`. `DOCS/benchmarks/wasm.md` has
+/// the measurements.
 ///
 /// The rest of this file's `unsafe`: an allocator is nothing else. Each
 /// block is documented where it stands.
@@ -2293,11 +2350,13 @@ mod allocator {
         }
 
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            if class_of(layout).is_none() {
-                // SAFETY: the caller's layout; the C library knows which of
-                // its pages are new and need no clearing.
-                return seen(unsafe { System.alloc_zeroed(layout) }, layout.size());
-            }
+            // Not the C library's `calloc`, which clears the block itself,
+            // before `seen`: a block it was given after waiting for its lock
+            // while another thread grew the memory, and its `memory.fill`
+            // trapped (see the module's notes). `alloc` ends in `seen`, and
+            // the clearing comes after it. `calloc` clears every block too
+            // (the C library has no pages it knows to be new), so this
+            // costs nothing it did not.
             // SAFETY: a block of at least `layout.size()` bytes, cleared.
             unsafe {
                 let block = self.alloc(layout);
@@ -2340,11 +2399,33 @@ mod allocator {
             // SAFETY: the caller promises `new_size` makes a valid layout.
             let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
             match (class_of(layout), class_of(new_layout)) {
-                // Too large to keep, before and after: the C library's block,
-                // grown or shrunk by the C library.
-                (None, None) => {
+                // Too large to keep, before and after, and no larger: the C
+                // library's block, shrunk where it is by the C library,
+                // which moves nothing for that.
+                (None, None) if new_size <= layout.size() => {
                     // SAFETY: the block is `System`'s for `layout`.
                     seen(unsafe { System.realloc(block, layout, new_size) }, new_size)
+                }
+                // Grown: a new block, the bytes copied here after `seen`, and
+                // the old one given back. Not the C library's `realloc`,
+                // whose own copy into a block in new pages trapped as
+                // `calloc`'s clearing did (see `alloc_zeroed`); what it
+                // could grow in place is copied once more.
+                (None, None) => {
+                    // SAFETY: a new block by the rules above (`alloc` ends in
+                    // `seen`), the old block's bytes copied, and the old one
+                    // given back to `System` by its own layout.
+                    unsafe {
+                        let moved = self.alloc(new_layout);
+                        if !moved.is_null() {
+                            // The old block too: another thread may have
+                            // made it, in pages this one has not seen.
+                            let block = seen(block, layout.size());
+                            std::ptr::copy_nonoverlapping(block, moved, layout.size());
+                            System.dealloc(block, layout);
+                        }
+                        moved
+                    }
                 }
                 // The class's block already holds the new size.
                 (Some((old, _)), Some((new, _))) if old == new => seen(block, new_size),
@@ -2354,6 +2435,7 @@ mod allocator {
                     unsafe {
                         let moved = self.alloc(new_layout);
                         if !moved.is_null() {
+                            let block = seen(block, layout.size());
                             std::ptr::copy_nonoverlapping(
                                 block,
                                 moved,

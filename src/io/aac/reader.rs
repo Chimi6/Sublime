@@ -2,7 +2,7 @@
 //! another, each decoded and handed to the sink as 16-bit samples.
 
 use super::config::{AdtsHeader, Config, Program};
-use super::decode::{Decoder, FRAME};
+use super::decode::Decoder;
 use crate::audio::metadata::MAX_BYTES;
 use crate::audio::{AudioError, AudioSink, Block, Metadata, Notes, SampleFormat, Source, Spec};
 use crate::io::id3;
@@ -55,18 +55,33 @@ impl Pcm16 {
         self.pending.clear();
         self.pending.resize((end - dropped) * planes.len(), 0);
         let width = planes.len();
-        for (channel, plane) in planes.iter().enumerate() {
-            let Some(samples) = plane.get(dropped..end) else {
-                continue;
-            };
-            let slots = self.pending.iter_mut().skip(channel).step_by(width);
-            for (slot, sample) in slots.zip(samples) {
-                let rounded = (sample * 32768.0).round_ties_even();
-                let clipped = rounded.clamp(-32768.0, 32767.0);
-                self.clipped += u64::from(clipped != rounded);
-                *slot = clipped as i32;
+        let mut clipped = 0u64;
+        if let [left, right] = planes
+            && let (Some(left), Some(right)) = (left.get(dropped..end), right.get(dropped..end))
+        {
+            // A pair in one pass, with no stride to get in the way.
+            let pairs = self.pending.chunks_exact_mut(2);
+            for ((pair, left), right) in pairs.zip(left).zip(right) {
+                let (first, first_clipped) = to_16_bits(*left);
+                let (second, second_clipped) = to_16_bits(*right);
+                pair[0] = first;
+                pair[1] = second;
+                clipped += u64::from(first_clipped) + u64::from(second_clipped);
+            }
+        } else {
+            for (channel, plane) in planes.iter().enumerate() {
+                let Some(samples) = plane.get(dropped..end) else {
+                    continue;
+                };
+                let slots = self.pending.iter_mut().skip(channel).step_by(width);
+                for (slot, sample) in slots.zip(samples) {
+                    let (value, was_clipped) = to_16_bits(*sample);
+                    *slot = value;
+                    clipped += u64::from(was_clipped);
+                }
             }
         }
+        self.clipped += clipped;
         sink.block(Block::Int(&self.pending))?;
         Ok(())
     }
@@ -125,11 +140,14 @@ impl Feed<'_, '_> {
 }
 
 /// The decoder for the stream a first frame starts: its header says
-/// the arrangement, or its first element does.
+/// the arrangement, or its first element does; the frame says whether
+/// the stream has band replication and parametric stereo.
 fn decoder_for(header: &AdtsHeader, payload: &[u8]) -> Result<Decoder, AudioError> {
     let setup = Config::from_adts(header);
     if header.channel_config != 0 {
-        return Decoder::new(&setup);
+        let mut config = Config::parse(&setup)?;
+        config.settle(payload);
+        return Decoder::with_config(config);
     }
     // No numbered arrangement: the frame starts with a program
     // configuration.
@@ -151,6 +169,7 @@ fn decoder_for(header: &AdtsHeader, payload: &[u8]) -> Result<Decoder, AudioErro
     let mut config = Config::parse(&stereo)?;
     config.channel_config = 0;
     config.program = Some(program);
+    config.settle(payload);
     Decoder::with_config(config)
 }
 
@@ -261,7 +280,7 @@ pub fn read_aac(source: &mut Source<'_>, sink: &mut dyn AudioSink) -> Result<Not
             blocks += header.blocks as u64;
             feed.skip(header.frame_bytes);
         }
-        total = Some(blocks * FRAME as u64);
+        total = Some(blocks);
         feed.source.seek_to(start)?;
         feed.start = 0;
         feed.end = 0;
@@ -299,7 +318,9 @@ pub fn read_aac(source: &mut Source<'_>, sink: &mut dyn AudioSink) -> Result<Not
         };
         if output.is_none() {
             // The decoder knows the stream's shape once it has decoded
-            // a frame of it.
+            // a frame of it, and the frames a block gives.
+            let block_frames = decoder.max_frames() as u64;
+            total = total.map(|blocks| blocks * block_frames);
             let spec = Spec {
                 channels: decoder.channels(),
                 sample_rate: decoder.sample_rate(),
@@ -343,4 +364,28 @@ pub fn read_aac(source: &mut Source<'_>, sink: &mut dyn AudioSink) -> Result<Not
         notes.lose(*note);
     }
     Ok(notes)
+}
+
+/// A sample at full scale 1.0 as a 16-bit integer, rounded half to
+/// even, and whether it had to be clipped (not-a-number is silence, and
+/// clipped). As `(sample * 32768.0).round_ties_even()` clamped and cast,
+/// with no call and no conversion: x86-64's baseline has no instruction
+/// for the rounding, and the call was a tenth of decoding. Within 2^22,
+/// adding 1.5 * 2^23 leaves the integer, rounded ties to even (the
+/// default rounding), in the low bits of the float's mantissa; beyond, the
+/// value is held at 2^22, which is clipped all the same.
+#[inline]
+fn to_16_bits(sample: f32) -> (i32, bool) {
+    const SHIFT: f32 = 12_582_912.0;
+    const REACH: f32 = 4_194_304.0;
+    let scaled = sample * 32768.0;
+    let missing = scaled.is_nan();
+    let held = if missing {
+        0.0
+    } else {
+        scaled.clamp(-REACH, REACH)
+    };
+    let rounded = ((held + SHIFT).to_bits() as i32).wrapping_sub(SHIFT.to_bits() as i32);
+    let clipped = rounded.clamp(-32768, 32767);
+    (clipped, missing || clipped != rounded)
 }

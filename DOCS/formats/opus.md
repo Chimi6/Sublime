@@ -87,5 +87,7 @@ whose mapping names a stream it does not have is refused.
   not make the latter; the decoder counts both (`concealed()`) and the
   converter reports them as a loss.
 - Mapping family 3 (ambisonics with a demixing matrix) is refused.
-- Chained Ogg Opus: the first stream is decoded, the rest dropped with a
-  loss.
+- Chained Ogg Opus is decoded link by link by `audio::decode`
+  (`decodeAudio` and the command line): each link's `OpusHead` makes the decoder again and its
+  pre-skip is dropped, as opusfile does; a link of another channel count
+  ends the decoding there, with a warning.

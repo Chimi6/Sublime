@@ -157,7 +157,7 @@ impl Setting {
                 "How much work goes into a smaller file: fast, balanced, or max. The content is the same."
             }
             Setting::Bitrate => {
-                "A constant bitrate in kilobits a second (MP3: 128, 192, 320 and the format's others), in place of a quality."
+                "A constant bitrate in kilobits a second (MP3: 128, 192, 320 and the format's others; AAC: any from 8 a channel), in place of a quality."
             }
             Setting::Sheet => {
                 "The worksheet to read, by name or number from 1, or the name of the one written."

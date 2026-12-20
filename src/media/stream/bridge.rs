@@ -499,24 +499,112 @@ pub fn drain(
     source: &mut dyn media::Source,
     sink: &mut dyn MediaSink,
 ) -> Result<Notes, MediaError> {
-    let (header, lanes, losses) = stream_header(demuxer.media());
-    let mut notes = Notes::default();
-    for loss in losses {
-        notes.lose(loss);
+    let mut draining = Drain::start(demuxer.media(), sink)?;
+    while draining.step(demuxer, source, sink)? {}
+    draining.finish(sink)
+}
+
+/// `drain` a packet at a time, for a copy fed its source in slices
+/// (`converters::sliced`): a packet whose bytes are not in yet waits
+/// (the read fails with `WouldBlock`), and the same packet is taken
+/// again by the next `step`.
+pub struct Drain {
+    header: Header,
+    lanes: Vec<Option<Lane>>,
+    notes: Notes,
+    buffer: Vec<u8>,
+    /// The packet taken from the demuxer whose bytes were not in.
+    pending: Option<media::Packet>,
+    /// A packet of at least this many bytes, not Opus, is handed on
+    /// with its length and origin and without its bytes: the muxer
+    /// behind names it as a range of the source (`slices::Claim`) or
+    /// only counts it, and never writes what it was given.
+    blind: Option<u64>,
+    /// For each track of the stream header, whether the sink drops its
+    /// packets unread (`ignore`): they are handed on without their
+    /// bytes.
+    ignored: Vec<bool>,
+}
+
+impl Drain {
+    /// Describes `media` in the stream model and starts `sink`.
+    pub fn start(media: &Media, sink: &mut dyn MediaSink) -> Result<Drain, MediaError> {
+        let (header, lanes, losses) = stream_header(media);
+        let mut notes = Notes::default();
+        for loss in losses {
+            notes.lose(loss);
+        }
+        if header.tracks.is_empty() {
+            return Err(MediaError::unsupported(
+                "the file has no video or audio track to copy",
+            ));
+        }
+        sink.start(&header)?;
+        Ok(Drain {
+            header,
+            lanes,
+            notes,
+            buffer: Vec::new(),
+            pending: None,
+            blind: None,
+            ignored: Vec::new(),
+        })
     }
-    if header.tracks.is_empty() {
-        return Err(MediaError::unsupported(
-            "the file has no video or audio track to copy",
-        ));
+
+    /// Hands the packets of the tracks the sink drops unread (`takes`
+    /// says no of a track of the stream header) on without their bytes.
+    pub fn ignore(&mut self, takes: impl Fn(usize) -> bool) {
+        self.ignored = (0..self.header.tracks.len())
+            .map(|track| !takes(track))
+            .collect();
     }
-    sink.start(&header)?;
-    let mut buffer = Vec::new();
-    while !sink.done() {
-        let Some(packet) = demuxer.next_packet().map_err(stream_error)? else {
-            break;
+
+    /// Whether a packet of `length` bytes of the demuxer's track `track`
+    /// is read from the source.
+    pub fn reads(&self, track: usize, length: u64) -> bool {
+        let Some(lane) = self.lanes.get(track).copied().flatten() else {
+            return false;
         };
-        let Some(lane) = lanes.get(packet.track).copied().flatten() else {
-            continue;
+        if self.ignored.get(lane.output).copied().unwrap_or(false) {
+            return false;
+        }
+        lane.is_opus || self.blind.is_none_or(|least| length < least)
+    }
+
+    /// Hands packets of `least` bytes and more on without reading them
+    /// (see `blind`); for a muxer that writes none of their bytes.
+    pub fn blind(&mut self, least: u64) {
+        self.blind = Some(least.max(1));
+    }
+
+    /// Where the packet waiting for its bytes lies, if one does.
+    pub fn waiting_at(&self) -> Option<u64> {
+        match self.pending.as_ref().map(|packet| &packet.data) {
+            Some(Data::Range { offset, .. }) => Some(*offset),
+            _ => None,
+        }
+    }
+
+    /// Moves the next packet into `sink`; `false` when there are no
+    /// more, or the sink wants none.
+    pub fn step(
+        &mut self,
+        demuxer: &mut dyn Demuxer,
+        source: &mut dyn media::Source,
+        sink: &mut dyn MediaSink,
+    ) -> Result<bool, MediaError> {
+        if sink.done() {
+            return Ok(false);
+        }
+        let packet = match self.pending.take() {
+            Some(packet) => packet,
+            None => match demuxer.next_packet().map_err(stream_error)? {
+                Some(packet) => packet,
+                None => return Ok(false),
+            },
+        };
+        let Some(lane) = self.lanes.get(packet.track).copied().flatten() else {
+            return Ok(true);
         };
         let mut origin = None;
         let data: &[u8] = match &packet.data {
@@ -528,11 +616,16 @@ pub fn drain(
                         "a packet declares a size too large to hold",
                     ));
                 }
-                buffer.resize(*length as usize, 0);
-                source.read_at(*offset, &mut buffer)?;
-                &buffer
+                let unread = !self.reads(packet.track, *length);
+                self.buffer.resize(*length as usize, 0);
+                if !unread && let Err(error) = source.read_at(*offset, &mut self.buffer) {
+                    self.pending = Some(packet);
+                    return Err(error.into());
+                }
+                &self.buffer
             }
         };
+        let header = &self.header;
         // An Opus packet that decodes past the track's stated end: the
         // rest is to be discarded (the end of a stream cut mid-packet).
         let mut discard_end = 0u64;
@@ -560,10 +653,16 @@ pub fn drain(
             data,
             origin,
         })?;
+        Ok(true)
     }
-    sink.finish()?;
-    sink.notes(&mut notes);
-    Ok(notes)
+
+    /// Finishes `sink` and says what was left out and what the sink
+    /// said.
+    pub fn finish(mut self, sink: &mut dyn MediaSink) -> Result<Notes, MediaError> {
+        sink.finish()?;
+        sink.notes(&mut self.notes);
+        Ok(self.notes)
+    }
 }
 
 /// A packet on its way through `Pull`: its times in the shared track's

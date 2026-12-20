@@ -502,6 +502,7 @@ pub struct IntoIso {
     pub to: &'static Format,
     read: Container,
     brand: Brand,
+    fidelity: Fidelity,
 }
 
 impl IntoIso {
@@ -544,7 +545,7 @@ impl IntoIso {
             name: self.name,
             from: self.from,
             to: self.to,
-            fidelity: INTO_ISO,
+            fidelity: self.fidelity,
             tier: Tier::Native,
             converter: self,
         }
@@ -558,6 +559,31 @@ impl Converter for IntoIso {
         output: &mut dyn Write,
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
+        // M4A holds no Vorbis: a file whose sound is Vorbis alone is
+        // decoded and its sound encoded as AAC, where the input can be
+        // read twice.
+        #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+        let input = match input {
+            Input::Rewindable(reader) if self.brand == Brand::M4a => {
+                if vorbis_alone(self.read, reader)? {
+                    crate::converters::decode::decode_into(
+                        reader,
+                        crate::converters::audio::AudioFormat::M4a,
+                        self.name,
+                        output,
+                        context,
+                    )?;
+                    context.loss(
+                        self.name,
+                        Location::default(),
+                        "the Vorbis stream, which M4A cannot hold, was decoded and encoded as AAC, with loss".to_string(),
+                    );
+                    return Ok(());
+                }
+                Input::Rewindable(reader)
+            }
+            other => other,
+        };
         match input {
             Input::Rewindable(reader) => {
                 let mut file = File(reader);
@@ -590,6 +616,15 @@ impl Converter for IntoIso {
             options.push(Setting::NoAudio);
             options.push(Setting::NoVideo);
         }
+        // The encoder's, for Vorbis encoded as AAC.
+        #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+        if self.fidelity != INTO_ISO {
+            options.extend([
+                Setting::Quality { default: 80 },
+                Setting::Bitrate,
+                Setting::Effort,
+            ]);
+        }
         options
     }
 }
@@ -611,7 +646,11 @@ impl FromIso {
     /// whatever the target's writer does not take. None when dropping
     /// was asked for. A target that is sound alone leaves pictures and
     /// text out by its nature.
-    fn unheld(&self, media: &Media, options: MediaOptions) -> Vec<(usize, media::Track)> {
+    pub(crate) fn unheld(
+        &self,
+        media: &Media,
+        options: MediaOptions,
+    ) -> Vec<(usize, media::Track)> {
         use media::TrackKind;
         if options.drop_unsupported {
             return Vec::new();
@@ -661,6 +700,15 @@ impl FromIso {
         unheld
     }
 
+    /// The flavor of the files read, for a refusal to say where a track
+    /// described by its own sample entry is held.
+    pub(crate) fn flavor(&self) -> crate::io::isobmff::demux::Flavor {
+        match self.from.id {
+            "mov" => crate::io::isobmff::demux::Flavor::QuickTime,
+            _ => crate::io::isobmff::demux::Flavor::Iso,
+        }
+    }
+
     pub const fn entry(&'static self) -> Entry {
         Entry {
             name: self.name,
@@ -703,11 +751,7 @@ impl Converter for FromIso {
         let mut demuxer = Mp4Demuxer::open(source)?;
         let unheld = self.unheld(demuxer.media(), options);
         if !unheld.is_empty() {
-            let flavor = match self.from.id {
-                "mov" => crate::io::isobmff::demux::Flavor::QuickTime,
-                _ => crate::io::isobmff::demux::Flavor::Iso,
-            };
-            let refusal = refusal(self.to.id, &unheld, Some(flavor));
+            let refusal = refusal(self.to.id, &unheld, Some(self.flavor()));
             return Err(refuse(context, self.name, refusal));
         }
         // Out of the MP4 family: what the file says of itself stays.
@@ -797,6 +841,7 @@ fn crossings() -> &'static (Vec<IntoIso>, Vec<FromIso>) {
                         to: iso,
                         read: kindred.container,
                         brand,
+                        fidelity: into_iso_fidelity(kindred, brand),
                     });
                 }
                 // A 3GP file's sound is AAC or AMR: nothing a FLAC or
@@ -840,27 +885,6 @@ impl Converter for MediaPair {
     ) -> Result<(), ConvertError> {
         let options = MediaOptions::from_copy(&context.options.copy);
         let write = self.write.container;
-        // A FLAC file holds FLAC alone: a Vorbis or Opus stream is
-        // decoded into one, where the input can be read twice.
-        #[cfg(any(feature = "audio", not(feature = "trimmed")))]
-        let input = match input {
-            Input::Rewindable(reader)
-                if write == Container::Flac && self.read != Container::Flac =>
-            {
-                if sound_to_decode(self.read, reader)? {
-                    return crate::converters::decode::decode_into(
-                        self.read,
-                        Input::Rewindable(reader),
-                        crate::converters::audio::AudioFormat::Flac,
-                        self.name,
-                        output,
-                        context,
-                    );
-                }
-                Input::Rewindable(reader)
-            }
-            other => other,
-        };
         let remuxed = match input {
             Input::Rewindable(reader) => {
                 let mut file = File(reader);
@@ -923,13 +947,55 @@ impl Converter for MediaPair {
     }
 }
 
-/// Whether a file of `read` has a Vorbis or Opus track and no FLAC one:
-/// its header is read, then the input is rewound.
+/// What a copy into MP4, MOV or M4A declares: the copy's fidelity, and
+/// into M4A from a container that may hold Vorbis, in a build that
+/// decodes it, what decoding such a stream and encoding it as AAC loses.
+fn into_iso_fidelity(from: &Kindred, brand: Brand) -> Fidelity {
+    #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+    if brand == Brand::M4a && from.reads & codecs::VORBIS != 0 {
+        static ENCODING: OnceLock<Fidelity> = OnceLock::new();
+        return *ENCODING.get_or_init(|| {
+            let Fidelity::Conditional(copy) = INTO_ISO else {
+                return INTO_ISO;
+            };
+            let text = format!(
+                "{copy}; a file whose sound is a Vorbis stream alone, which M4A cannot hold, is decoded and encoded as AAC instead when the input is a file (not a pipe): {}",
+                crate::converters::audio::M4A_WRITE
+            );
+            Fidelity::Conditional(Box::leak(text.into_boxed_str()))
+        });
+    }
+    let _ = (from, brand);
+    INTO_ISO
+}
+
+/// Whether a file of `read` holds sound alone, Vorbis alone: its header
+/// is read, then the input is rewound.
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
-fn sound_to_decode(
+fn vorbis_alone(
     read: Container,
     reader: &mut dyn crate::converter::RewindableRead,
 ) -> Result<bool, ConvertError> {
+    let Some(header) = peek_header(read, reader)? else {
+        return Ok(false);
+    };
+    // Subtitles an M4A file leaves out anyway.
+    let mut kept = header
+        .tracks
+        .iter()
+        .filter(|track| track.kind != Kind::Subtitle)
+        .peekable();
+    let any = kept.peek().is_some();
+    let vorbis = kept.all(|track| track.kind == Kind::Audio && track.codec == Codec::Vorbis);
+    Ok(any && vorbis)
+}
+
+/// The header of a file of `read`; the input is rewound after.
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+fn peek_header(
+    read: Container,
+    reader: &mut dyn crate::converter::RewindableRead,
+) -> Result<Option<crate::media::stream::Header>, ConvertError> {
     struct Peek {
         header: Option<crate::media::stream::Header>,
     }
@@ -956,14 +1022,7 @@ fn sound_to_decode(
         let _ = read_media(read, &mut source, &mut peek);
     }
     reader.rewind()?;
-    let Some(header) = peek.header else {
-        return Ok(false);
-    };
-    let has_flac = header
-        .tracks
-        .iter()
-        .any(|track| track.kind == Kind::Audio && track.codec == Codec::Flac);
-    Ok(!has_flac && crate::converters::decode::decodable(&header).is_some())
+    Ok(peek.header)
 }
 
 impl MediaPair {
@@ -998,40 +1057,12 @@ fn every_pair() -> &'static [MediaPair] {
                     to: to.format,
                     read: from.container,
                     write: to,
-                    fidelity: pair_fidelity(from, to),
+                    fidelity: FIDELITY,
                 });
             }
         }
         pairs
     })
-}
-
-/// What a pair declares: the copy's fidelity, and into a FLAC file from
-/// a container that may hold Vorbis or Opus, in a build that decodes
-/// them, what decoding such a stream into FLAC loses.
-fn pair_fidelity(from: &Kindred, to: &Kindred) -> Fidelity {
-    #[cfg(any(feature = "audio", not(feature = "trimmed")))]
-    if to.container == Container::Flac
-        && from.container != Container::Flac
-        && from.reads & (codecs::OPUS | codecs::VORBIS) != 0
-    {
-        static DECODING: OnceLock<Fidelity> = OnceLock::new();
-        return *DECODING.get_or_init(|| {
-            let Fidelity::Conditional(copy) = FIDELITY else {
-                return FIDELITY;
-            };
-            let decoded = match crate::converters::decode::into_flac_fidelity() {
-                Fidelity::Lossless => "",
-                Fidelity::Conditional(text) | Fidelity::Lossy(text) => text,
-            };
-            let text = format!(
-                "{copy}; a Vorbis or Opus stream, which a FLAC file cannot hold, is decoded and written as FLAC instead when the input is a file (not a pipe): {decoded}"
-            );
-            Fidelity::Conditional(Box::leak(text.into_boxed_str()))
-        });
-    }
-    let _ = (from, to);
-    FIDELITY
 }
 
 /// The pairs between two different containers: what the registry lists.
@@ -1084,13 +1115,31 @@ pub(crate) enum Route {
         read: Container,
         brand: Brand,
     },
+    /// Out of MP4, MOV, M4A or 3GP: the index read, its samples drained
+    /// into the filter and a muxer (`bridge::Drain`). The target as in
+    /// `Stream`.
+    FromIso {
+        pair: &'static FromIso,
+        write: Container,
+        target: &'static str,
+        most: usize,
+        sound_only: bool,
+    },
 }
 
-/// The pair that copies `from` into `to`, when this module has it.
-pub(crate) fn route(from: &Format, to: &Format) -> Option<Route> {
+/// Whether `entry` is `converter`'s: two pairs may join the same
+/// formats (M4A into FLAC is a stream copy and, with the audio family,
+/// the audio pair, under one name), and only the one planned is run.
+fn is(entry: &Entry, converter: &'static dyn Converter) -> bool {
+    std::ptr::addr_eq(entry.converter, converter)
+}
+
+/// What the planned pair `entry` is made of, when it is one of this
+/// module's.
+pub(crate) fn route(entry: &Entry) -> Option<Route> {
     let stream = every_pair()
         .iter()
-        .find(|pair| pair.from.id == from.id && pair.to.id == to.id)
+        .find(|pair| is(entry, *pair))
         .map(|pair| Route::Stream {
             name: pair.name,
             read: pair.read,
@@ -1100,17 +1149,30 @@ pub(crate) fn route(from: &Format, to: &Format) -> Option<Route> {
             id: pair.write.format.id,
             sound_only: sound_only(pair.write),
         });
-    stream.or_else(|| {
-        crossings()
-            .0
-            .iter()
-            .find(|pair| pair.from.id == from.id && pair.to.id == to.id)
-            .map(|pair| Route::Iso {
-                name: pair.name,
-                read: pair.read,
-                brand: pair.brand,
+    let (into, out_of) = crossings();
+    stream
+        .or_else(|| {
+            into.iter()
+                .find(|pair| is(entry, *pair))
+                .map(|pair| Route::Iso {
+                    name: pair.name,
+                    read: pair.read,
+                    brand: pair.brand,
+                })
+        })
+        .or_else(|| {
+            let pair = out_of.iter().find(|pair| is(entry, *pair))?;
+            let kindred = CONTAINERS
+                .iter()
+                .find(|kindred| kindred.container == pair.write && kindred.writes != 0)?;
+            Some(Route::FromIso {
+                pair,
+                write: pair.write,
+                target: kindred.name,
+                most: kindred.most,
+                sound_only: sound_only(kindred),
             })
-    })
+        })
 }
 
 /// Whether a copy out of `read` into `write` crosses out of Matroska's

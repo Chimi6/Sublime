@@ -672,6 +672,10 @@ struct WriterTrack {
     /// any reordering: a decoder's priming (Opus pre-skip), stated by a
     /// demuxer whose container says so (`set_priming`).
     priming: i64,
+    /// How much of the track's media is presented, when less than all of
+    /// it after the priming: an encoder's padding at the end is not
+    /// (`set_length`).
+    length: Option<i64>,
     /// The decode time of the packet taken last.
     last: Option<i64>,
     last_delta: u32,
@@ -778,6 +782,7 @@ impl Mp4Writer {
                 },
                 first: None,
                 priming: 0,
+                length: None,
                 last: None,
                 last_delta: 0,
                 fragment: Vec::new(),
@@ -808,6 +813,24 @@ impl Mp4Writer {
     pub fn set_priming(&mut self, track: usize, ticks: i64) {
         if let Some(found) = self.tracks.get_mut(track) {
             found.priming = ticks.max(0);
+        }
+    }
+
+    /// Says that only `ticks` of a track's media are presented after
+    /// its priming (an encoder's padding at the end is not): the edit
+    /// list a muxer on its own timeline makes ends there.
+    pub fn set_length(&mut self, track: usize, ticks: i64) {
+        if let Some(found) = self.tracks.get_mut(track) {
+            found.length = Some(ticks.max(0));
+        }
+    }
+
+    /// Sets the movie's timescale, which edit lists are counted in: a
+    /// track's sampling rate makes its edits exact to the sample.
+    /// Before the first packet only.
+    pub fn set_movie_timescale(&mut self, timescale: u32) {
+        if !self.started {
+            self.timescale = timescale.max(1);
         }
     }
 
@@ -1185,7 +1208,7 @@ impl Mp4Writer {
             let scale = found.out.track.timescale;
             let late = dts - rescale(origin, origin_scale, scale);
             let offset = pts - dts + found.priming;
-            if (late <= 0 && offset == 0) || !own_timeline {
+            if (late <= 0 && offset == 0 && found.length.is_none()) || !own_timeline {
                 continue;
             }
             let mut edits = Vec::new();
@@ -1195,7 +1218,10 @@ impl Mp4Writer {
                     media_time: None,
                 });
             }
-            let shown = (found.out.tables.duration as i64 - offset.max(0)).max(0);
+            let mut shown = (found.out.tables.duration as i64 - offset.max(0)).max(0);
+            if let Some(length) = found.length {
+                shown = shown.min(length);
+            }
             edits.push(Edit {
                 duration: rescale(shown, scale, movie_scale) as u64,
                 media_time: Some(offset.max(0)),

@@ -48,6 +48,19 @@ struct Header {
     compound: bool,
 }
 
+/// The bytes and samples of the ADTS or MPEG audio frame `bytes` start
+/// with, when they start with a whole one.
+pub(super) fn audio_frame(bytes: &[u8]) -> Option<(usize, u32)> {
+    [parse_adts(bytes), parse_mpeg_audio(bytes)]
+        .into_iter()
+        .find_map(|parsed| match parsed {
+            Parsed::Frame(header) if header.bytes > 0 && header.bytes <= bytes.len() => {
+                Some((header.bytes, header.samples))
+            }
+            _ => None,
+        })
+}
+
 impl Header {
     /// Whether `other` can follow this frame in one stream.
     fn agrees(&self, other: &Header) -> bool {

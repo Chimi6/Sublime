@@ -27,13 +27,19 @@ impl<'a> BitReader<'a> {
     /// are real, the rest zero.
     #[inline]
     pub fn window(&self) -> u64 {
-        let index = self.position >> 3;
+        self.window_at(self.position)
+    }
+
+    /// The bits from `position` on, as `window` gives them.
+    #[inline]
+    pub fn window_at(&self, position: usize) -> u64 {
+        let index = position >> 3;
         let whole = self.bytes.get(index..index + 8);
         let word = match whole.and_then(|chunk| <[u8; 8]>::try_from(chunk).ok()) {
             Some(chunk) => u64::from_be_bytes(chunk),
             None => self.window_at_end(index),
         };
-        word << (self.position & 7)
+        word << (position & 7)
     }
 
     #[cold]

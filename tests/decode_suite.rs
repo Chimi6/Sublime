@@ -208,11 +208,13 @@ fn a_probe_describes_without_decoding() {
     assert_eq!((info.container, info.codec.as_str()), ("flac", "flac"));
     assert_eq!(info.sample_rate, 96_000);
     assert!(info.frames.is_some());
-    // A FLAC that does not say how long it is: an estimate, flagged.
+    // A FLAC that does not say how long it is: an estimate, flagged, in
+    // seconds and in frames alike.
     let info = decode::probe_slice(&fixture("flac/piped-unknown-length.flac")).expect("probe");
-    assert_eq!(info.frames, None);
     assert!(info.estimated);
-    assert!(info.duration.is_some_and(|seconds| seconds > 0.0));
+    let seconds = info.duration.expect("an estimate");
+    assert!(seconds > 0.0);
+    assert_eq!(info.frames, Some((seconds * 44_100.0).round() as u64));
     // A probe reads the file's start, not its samples.
     let bytes = fixture("flac/level8.flac");
     let mut reading = Reading::new(
@@ -459,6 +461,7 @@ fn codecs_without_a_decoder_are_refused_by_name() {
         ("containers/ac3-only.mka", "ac3"),
         ("mp4/h264-ac3.mp4", "ac3"),
         ("ts/eac3.ts", "eac3"),
+        ("ts/mpeg2-mp2.ts", "mp2"),
     ] {
         let bytes = fixture(name);
         let error = decode_with(&bytes, Options::default())
@@ -472,6 +475,130 @@ fn codecs_without_a_decoder_are_refused_by_name() {
         assert!(!info.decodable);
         assert!(info.sample_rate > 0 && info.channels > 0, "{name}");
     }
+}
+
+#[test]
+fn mpeg_layer_two_and_wma_files_are_refused_by_name_not_as_no_audio() {
+    for (name, codec, container, rate, channels) in [
+        ("refused/tone.mp2", "mp2", "mp2", 48_000, 2),
+        ("refused/tone-mpeg2.mp2", "mp2", "mp2", 24_000, 1),
+        ("refused/id3-tone.mp2", "mp2", "mp2", 48_000, 2),
+        ("refused/tone-v1.wma", "wma", "asf", 48_000, 2),
+        ("refused/tone-v2.wma", "wma", "asf", 48_000, 2),
+    ] {
+        let bytes = fixture(name);
+        let error = decode_with(&bytes, Options::default())
+            .err()
+            .unwrap_or_else(|| panic!("{name} decoded"));
+        assert_eq!(error.code(), "codec-unsupported", "{name}: {error}");
+        assert_eq!(error.codec(), Some(codec), "{name}");
+        // Described all the same, from the header.
+        let info = decode::probe_slice(&bytes).expect("probe");
+        let described = (
+            info.container,
+            info.codec.as_str(),
+            info.sample_rate,
+            info.channels,
+            info.decodable,
+            info.bits,
+        );
+        assert_eq!(
+            described,
+            (container, codec, rate, channels, false, None),
+            "{name}"
+        );
+        let seconds = info
+            .duration
+            .unwrap_or_else(|| panic!("{name}: no duration"));
+        assert!((seconds - 0.3).abs() < 0.1, "{name}: {seconds} s");
+        assert!(info.frames.is_some(), "{name}");
+    }
+    // The WMA ffmpeg does not write, named by the stream's format tag in
+    // the Stream Properties Object (its type-specific data, 78 bytes in).
+    let wma = fixture("refused/tone-v2.wma");
+    let stream_properties = [
+        0x91, 0x07, 0xDC, 0xB7, 0xB7, 0xA9, 0xCF, 0x11, 0x8E, 0xE6, 0x00, 0xC0, 0x0C, 0x20, 0x53,
+        0x65,
+    ];
+    let object = wma
+        .windows(16)
+        .position(|window| window == stream_properties)
+        .expect("a Stream Properties Object");
+    let tag_at = object + 78;
+    assert_eq!(wma[tag_at..tag_at + 2], [0x61, 0x01], "WMA 2's tag");
+    for (tag, codec, words) in [
+        (0x0160, "wma", "Windows Media Audio 1"),
+        (0x0162, "wma", "Windows Media Audio 9 Professional"),
+        (0x0163, "wma", "Windows Media Audio 9 Lossless"),
+        (0x000A, "wma", "Windows Media Audio 9 Voice"),
+        (0x0055, "asf", "ASF"),
+    ] {
+        let mut bytes = wma.clone();
+        bytes[tag_at..tag_at + 2].copy_from_slice(&u16::to_le_bytes(tag));
+        let error = decode_with(&bytes, Options::default())
+            .err()
+            .expect("refused");
+        assert_eq!(error.code(), "codec-unsupported", "{tag:#06x}: {error}");
+        assert_eq!(error.codec(), Some(codec), "{tag:#06x}");
+        assert!(error.to_string().contains(words), "{tag:#06x}: {error}");
+    }
+    // A Layer II frame or two in noise is not taken for a file of them.
+    let mut noise: Vec<u8> = (0..4096u32).map(|index| (index * 7 % 251) as u8).collect();
+    noise[100..104].copy_from_slice(&[0xFF, 0xFD, 0x84, 0x04]);
+    let error = decode_with(&noise, Options::default())
+        .err()
+        .expect("refused");
+    assert_eq!(error.code(), "not-audio", "{error}");
+}
+
+/// What every fixture that is audio says of itself: a bit depth only
+/// for the codecs that keep the source's (PCM, FLAC, ALAC), and frames
+/// and seconds both or neither.
+#[test]
+fn a_description_has_a_depth_only_for_lossless_codecs_and_frames_with_its_seconds() {
+    let mut described = 0;
+    for set in [
+        "wav",
+        "aiff",
+        "flac",
+        "mp3/lame",
+        "aac",
+        "alac",
+        "vorbis",
+        "opus",
+        "containers",
+        "mp4",
+        "ts",
+        "refused",
+    ] {
+        for name in listing(set, &[""]) {
+            let Ok(info) = decode::probe_slice(&fixture(&name)) else {
+                continue;
+            };
+            described += 1;
+            let lossless = matches!(info.codec.as_str(), "pcm" | "flac" | "alac");
+            assert_eq!(info.bits.is_some(), lossless, "{name}: {info:?}");
+            assert_eq!(
+                info.frames.is_some(),
+                info.duration.is_some(),
+                "{name}: {info:?}"
+            );
+            if let (Some(frames), Some(seconds)) = (info.frames, info.duration) {
+                let rate = f64::from(info.sample_rate);
+                assert!(
+                    (frames as f64 - seconds * rate).abs() <= 1.0,
+                    "{name}: {info:?}"
+                );
+            }
+        }
+    }
+    // Without the media family the container fixtures are not read.
+    let least = if cfg!(any(feature = "media", not(feature = "trimmed"))) {
+        100
+    } else {
+        80
+    };
+    assert!(described > least, "only {described} files described");
 }
 
 #[test]
@@ -808,32 +935,78 @@ mod codecs {
     }
 
     #[test]
-    fn he_aac_decodes_its_core_and_says_so() {
-        for (name, from) in [
-            ("aac/he-48-44-stereo.aac", "aac"),
-            ("aac/he2-32-44.m4a", "m4a"),
+    fn adts_whose_channels_a_program_configuration_arranges_decodes() {
+        // ffmpeg's encoder, four channels (quad): no numbered
+        // configuration says front pair and back pair, so the ADTS
+        // headers state 0 and each frame starts with the arrangement.
+        let name = "aac/pce-96-44-quad.aac";
+        let bytes = fixture(name);
+        let configuration = ((bytes[2] & 1) << 2) | (bytes[3] >> 6);
+        assert_eq!(configuration, 0);
+        let info = decode::probe_slice(&bytes).expect("probe");
+        assert!(info.decodable, "{info:?}");
+        assert_eq!((info.channels, info.sample_rate), (4, 44_100));
+        let (collect, _) = converted(&bytes, "aac");
+        for options in [Options::default(), awkward()] {
+            let decoded = decode_with(&bytes, options).expect("decodes");
+            assert_eq!(decoded.channels.len(), 4);
+            assert_eq!(sixteen(&decoded.channels), collect.ints, "{name}");
+        }
+        spans_agree(name, &bytes, Agreement::Noise(0.1));
+        // A program configuration cut short is damage, not a panic.
+        let header = sublime::io::aac::AdtsHeader::parse(&bytes).expect("header");
+        let mut short = bytes[..header.payload_start() + 2].to_vec();
+        short.extend_from_slice(&bytes[header.frame_bytes..]);
+        let _ = decode::probe_slice(&short);
+    }
+
+    #[test]
+    fn he_aac_decodes_at_twice_its_core_rate() {
+        for (name, from, rate, channels) in [
+            ("aac/he-48-44-stereo.aac", "aac", 44_100, 2),
+            ("aac/he-24-32-mono.aac", "aac", 32_000, 1),
+            ("aac/he2-24-48.aac", "aac", 48_000, 2),
+            ("aac/he2-32-44.m4a", "m4a", 44_100, 2),
+            ("aac/he-64-48-stereo.m4a", "m4a", 48_000, 2),
         ] {
             let bytes = fixture(name);
             let (collect, _) = converted(&bytes, from);
             let decoded = decode(&bytes);
             assert_eq!(sixteen(&decoded.channels), collect.ints, "{name}");
-            assert_eq!(decoded.info.sample_rate, 22_050, "{name}");
+            assert_eq!(decoded.info.sample_rate, rate, "{name}");
+            assert_eq!(decoded.info.channels, channels, "{name}");
             assert!(
-                decoded
-                    .info
-                    .warnings
-                    .iter()
-                    .any(|warning| warning.contains("HE-AAC")),
+                decoded.info.warnings.is_empty(),
                 "{name}: {:?}",
                 decoded.info.warnings
             );
+            // A probe says as much before anything is decoded: an ADTS
+            // stream's first frame is looked at for it.
+            let info = decode::probe_slice(&bytes).expect("probe");
+            assert_eq!(
+                (info.sample_rate, info.channels),
+                (rate, channels),
+                "{name}"
+            );
+            spans_agree(name, &bytes, Agreement::Noise(0.15));
         }
-        // An M4A's setup says so before anything is decoded.
-        let info = decode::probe_slice(&fixture("aac/he2-32-44.m4a")).expect("probe");
-        assert!(
-            info.warnings
-                .iter()
-                .any(|warning| warning.contains("HE-AAC"))
+        // The v2 stream in MPEG-TS, whose setup says AAC-LC at the core's
+        // rate: the first packet settles it, and the samples are the
+        // ADTS file's.
+        let carried = decode_with(&fixture("aac/he2-24-48.ts"), awkward()).expect("decodes");
+        let alone = decode(&fixture("aac/he2-24-48.aac"));
+        assert_eq!(carried.info.container, "mpegts");
+        assert_eq!(
+            (carried.info.sample_rate, carried.info.channels),
+            (48_000, 2)
+        );
+        same_bits(&carried.channels, &alone.channels, "he2-24-48.ts");
+        // Spans of it: the first packet primes the decoder before the
+        // seek, as in the ADTS file.
+        spans_agree(
+            "aac/he2-24-48.ts",
+            &fixture("aac/he2-24-48.ts"),
+            Agreement::Noise(0.15),
         );
     }
 
@@ -928,6 +1101,7 @@ mod codecs {
         // samples of the M4A's, the edit list become a codec delay.
         for name in [
             "aac/lc-96-44.m4a",
+            "aac/he-64-48-stereo.m4a",
             "alac/24-48-stereo.m4a",
             "alac/16-44-mono.m4a",
         ] {
@@ -1010,6 +1184,273 @@ mod codecs {
         ] {
             spans_agree(name, &fixture(name), agreement);
         }
+    }
+
+    /// Runs the conversion's plan from `from` to `to` on `bytes` with
+    /// `options`: the output and what it reported.
+    fn convert_with(
+        bytes: &[u8],
+        from: &str,
+        to: &str,
+        options: &ConvertOptions,
+    ) -> Result<(Vec<u8>, Vec<String>), String> {
+        let known = sublime::registry::all_formats();
+        let from = sublime::format::find_by_id(from, &known).expect("from");
+        let to = sublime::format::find_by_id(to, &known).expect("to");
+        let plan = sublime::registry::plan(from, to, &Default::default(), false)
+            .map_err(|_| format!("no path from {} to {}", from.id, to.id))?;
+        let mut input = bytes.to_vec();
+        let mut said = Vec::new();
+        for hop in &plan.hops {
+            let mut sink = CollectingSink::new();
+            let mut context = Context::new(&mut sink, options);
+            let mut cursor = Cursor::new(input);
+            let mut output = Vec::new();
+            hop.converter
+                .convert(Input::Rewindable(&mut cursor), &mut output, &mut context)
+                .map_err(|error| error.to_string())?;
+            let amendments = std::mem::take(&mut context.amendments);
+            amend_bytes(&mut output, &amendments);
+            drop(context);
+            said.extend(sink.events().iter().map(|event| format!("{event:?}")));
+            input = output;
+        }
+        Ok((input, said))
+    }
+
+    /// The command line's sound out of every container agrees with
+    /// what `decodeAudio` decodes of the same file: AAC and MP3 once
+    /// rounded to the 16 bits the conversion writes, the rest bit for
+    /// bit. The pairs are direct: no copy is planned on the way.
+    #[test]
+    fn every_container_s_sound_converts_to_what_decode_audio_decodes() {
+        for (name, from, codec) in [
+            ("mp4/h264-aac.mp4", "mp4", "aac"),
+            ("mp4/h264-aac-fragmented.mp4", "mp4", "aac"),
+            ("mp4/hevc-aac.mp4", "mp4", "aac"),
+            ("mp4/h264-aac.mov", "mov", "aac"),
+            ("mp4/phone.3gp", "3gp", "aac"),
+            ("mp4/h264-mp3.mp4", "mp4", "mp3"),
+            ("mp4/h264-pcm.mov", "mov", "pcm"),
+            ("mp4/pcm24be.mov", "mov", "pcm"),
+            ("mp4/flac.mp4", "mp4", "flac"),
+            ("mp4/av1-opus.mp4", "mp4", "opus"),
+            ("mp4/vp9-opus.mp4", "mp4", "opus"),
+            ("containers/h264-aac-srt.mkv", "mkv", "aac"),
+            ("containers/zlib-h264-aac.mkv", "mkv", "aac"),
+            ("containers/mp3-only.mka", "mkv", "mp3"),
+            ("containers/hevc-flac.mkv", "mkv", "flac"),
+            ("ts/aac.ts", "ts", "aac"),
+            ("ts/h264-aac.ts", "ts", "aac"),
+            ("ts/h264-bframes-mp3.ts", "ts", "mp3"),
+        ] {
+            let bytes = fixture(name);
+            let known = sublime::registry::all_formats();
+            let source = sublime::format::find_by_id(from, &known).expect("from");
+            for to in ["wav", "aiff", "flac", "mp3"] {
+                let target = sublime::format::find_by_id(to, &known).expect("to");
+                let plan = sublime::registry::plan(source, target, &Default::default(), false)
+                    .unwrap_or_else(|_| panic!("{name}: no path to {to}"));
+                assert_eq!(plan.hops.len(), 1, "{name} -> {to}");
+            }
+            let (collect, planar) = converted(&bytes, from);
+            let decoded = decode(&bytes);
+            assert_eq!(decoded.info.codec, codec, "{name}");
+            let spec = collect.spec.expect("spec");
+            assert_eq!(spec.channels, decoded.info.channels, "{name}");
+            assert_eq!(spec.sample_rate, decoded.info.sample_rate, "{name}");
+            match codec {
+                "aac" => assert_eq!(sixteen(&decoded.channels), collect.ints, "{name}"),
+                "mp3" => assert_eq!(rounded(&decoded.channels), collect.ints, "{name}"),
+                _ => same_bits(&decoded.channels, &planar, name),
+            }
+        }
+    }
+
+    /// Into FLAC, a FLAC track is copied as it is (the stream copy's
+    /// pair stands aside for this one, and is handed the file), and
+    /// AAC out of an MP4 with video is decoded.
+    #[test]
+    fn into_flac_a_flac_track_is_copied_and_the_rest_decoded() {
+        let options = ConvertOptions::default();
+        let bytes = fixture("mp4/flac.mp4");
+        let (flac, _) = convert_with(&bytes, "mp4", "flac", &options).expect("converts");
+        let (_, copied) = reference(AudioFormat::Flac, &flac);
+        same_bits(&copied, &decode(&bytes).channels, "flac.mp4");
+        let bytes = fixture("mp4/h264-aac.mp4");
+        let (flac, said) = convert_with(&bytes, "mp4", "flac", &options).expect("converts");
+        let (collect, _) = reference(AudioFormat::Flac, &flac);
+        assert_eq!(sixteen(&decode(&bytes).channels), collect.ints);
+        assert!(
+            said.iter().any(|event| event.contains("video track")),
+            "{said:?}"
+        );
+    }
+
+    /// `--audio-track` picks the track decoded, in MP4 as in Matroska;
+    /// one past the last is refused by name; a cut is the frames of the
+    /// whole.
+    #[test]
+    fn the_audio_track_and_a_cut_are_honoured() {
+        let bytes = fixture("mp4/two-audio.mp4");
+        let first = decode(&bytes);
+        let second = decode_with(
+            &bytes,
+            Options {
+                track: Some(2),
+                ..Options::default()
+            },
+        )
+        .expect("the second track");
+        let mut options = ConvertOptions::default();
+        options.copy.audio_track = Some(2);
+        let (wav, _) = convert_with(&bytes, "mp4", "wav", &options).expect("converts");
+        let (collect, planar) = reference(AudioFormat::Wav, &wav);
+        if second.info.codec == "aac" {
+            assert_eq!(sixteen(&second.channels), collect.ints);
+        } else {
+            same_bits(&second.channels, &planar, "the second track");
+        }
+        assert_ne!(first.channels, second.channels);
+        options.copy.audio_track = Some(9);
+        let refused = convert_with(&bytes, "mp4", "wav", &options).expect_err("no ninth");
+        assert!(refused.contains("--audio-track 9"), "{refused}");
+        let refused = decode_with(
+            &bytes,
+            Options {
+                track: Some(9),
+                ..Options::default()
+            },
+        );
+        assert!(matches!(refused, Err(DecodeError::RangeInvalid(_))));
+        // A cut, in microseconds on the command line.
+        let bytes = fixture("ts/aac.ts");
+        let whole = decode(&bytes);
+        let rate = f64::from(whole.info.sample_rate);
+        let mut options = ConvertOptions::default();
+        options.copy.start = Some(250_000);
+        options.copy.end = Some(750_000);
+        let (wav, _) = convert_with(&bytes, "ts", "wav", &options).expect("converts");
+        let (collect, _) = reference(AudioFormat::Wav, &wav);
+        let span = decode_with(&bytes, span(0.25, Some(0.75))).expect("span");
+        assert_eq!(sixteen(&span.channels), collect.ints);
+        let channels = usize::from(whole.info.channels);
+        assert_eq!(collect.ints.len() / channels, (0.5 * rate).round() as usize);
+    }
+
+    /// An Ogg file with every page's serial number set to `serial`, its
+    /// checksums made again: a link to chain after another.
+    fn reserialed(bytes: &[u8], serial: u32) -> Vec<u8> {
+        let mut out = bytes.to_vec();
+        let mut at = 0;
+        while at + 27 <= out.len() {
+            assert_eq!(&out[at..at + 4], b"OggS");
+            let segments = usize::from(out[at + 26]);
+            let body: usize = out[at + 27..at + 27 + segments]
+                .iter()
+                .map(|size| usize::from(*size))
+                .sum();
+            let end = at + 27 + segments + body;
+            out[at + 14..at + 18].copy_from_slice(&serial.to_le_bytes());
+            let checksum = sublime::io::ogg::page::page_crc(&out[at..end]);
+            out[at + 22..at + 26].copy_from_slice(&checksum.to_le_bytes());
+            at = end;
+        }
+        out
+    }
+
+    /// Two files end to end, the second's serial another: a chain.
+    fn chained(first: &str, second: &str) -> Vec<u8> {
+        let mut bytes = fixture(first);
+        bytes.extend(reserialed(&fixture(second), 0x5EC0_17D5));
+        bytes
+    }
+
+    fn joined(first: &[Vec<f32>], second: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        first
+            .iter()
+            .zip(second)
+            .map(|(left, right)| left.iter().chain(right).copied().collect())
+            .collect()
+    }
+
+    /// A chained Ogg file decodes link by link, as libvorbis and
+    /// opusfile decode it: each link's headers make its decoder again,
+    /// each link's own start (Opus's pre-skip) and end are cut, so the
+    /// chain is its links' samples one after the other. Its length is
+    /// not known ahead (the last page counts from the last link's
+    /// start).
+    #[test]
+    fn a_chained_ogg_file_decodes_link_by_link() {
+        for (first, second) in [
+            // Vorbis of two qualities: other codebooks, one rate.
+            ("vorbis/stereo-44k-q5.ogg", "vorbis/stereo-44k-q-1.ogg"),
+            ("opus/celt-stereo.opus", "opus/silk-stereo.opus"),
+            ("opus/hybrid-stereo.opus", "opus/celt-stereo.opus"),
+        ] {
+            let bytes = chained(first, second);
+            let want = joined(
+                &decode(&fixture(first)).channels,
+                &decode(&fixture(second)).channels,
+            );
+            let label = format!("{first} + {second}");
+            // The command line's conversion decodes it the same.
+            let (_, planar) = converted(&bytes, "ogg");
+            same_bits(&planar, &want, &label);
+            for options in [Options::default(), awkward()] {
+                let decoded = decode_with(&bytes, options).expect("decodes");
+                assert_eq!(decoded.info.frames, None, "{label}");
+                same_bits(&decoded.channels, &want, &label);
+            }
+            // A span across the links is those frames of the chain.
+            let rate = f64::from(decode(&bytes).info.sample_rate);
+            let frames = want[0].len();
+            let (from, to) = (frames / 3, frames * 2 / 3);
+            let options = span(from as f64 / rate, Some(to as f64 / rate));
+            let decoded = decode_with(&bytes, options).expect("span");
+            same_bits(&decoded.channels, &cut(&want, from, to), &label);
+        }
+        // Another rate: the chain is decoded to where it changes, and
+        // says so.
+        let bytes = chained("vorbis/stereo-44k-q5.ogg", "vorbis/stereo-48k-q9.ogg");
+        let decoded = decode(&bytes);
+        let first = decode(&fixture("vorbis/stereo-44k-q5.ogg"));
+        same_bits(&decoded.channels, &first.channels, "a rate changed");
+        assert!(
+            decoded
+                .info
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("chained")),
+            "{:?}",
+            decoded.info.warnings
+        );
+    }
+
+    /// A Vorbis stream whose first page's position is less than its
+    /// packets decode to starts that much later, as libvorbis cuts it:
+    /// oggdec writes 26,360 frames of this file, the fixture's 26,460
+    /// less the 100 its first page says to cut (`vorbis-cut/start-100
+    /// .ogg`: `stereo-44k-q5.ogg` with its first page holding two
+    /// packets and every position 100 less).
+    #[test]
+    fn a_vorbis_stream_s_first_page_cuts_its_start() {
+        let bytes = fixture("vorbis-cut/start-100.ogg");
+        let whole = decode(&fixture("vorbis/stereo-44k-q5.ogg"));
+        let frames = whole.channels[0].len();
+        assert_eq!(frames, 26_460);
+        for options in [Options::default(), awkward()] {
+            let decoded = decode_with(&bytes, options).expect("decodes");
+            assert_eq!(decoded.info.frames, Some(26_360));
+            same_bits(
+                &decoded.channels,
+                &cut(&whole.channels, 100, frames),
+                "start-trim-100",
+            );
+        }
+        spans_agree("start-trim-100", &bytes, Agreement::Exact);
+        let (_, planar) = converted(&bytes, "ogg");
+        same_bits(&planar, &cut(&whole.channels, 100, frames), "converted");
     }
 
     #[test]

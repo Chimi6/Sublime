@@ -83,6 +83,7 @@ pub fn execute_in_memory(
         let mut source: &[u8] = &buffer;
         let (result, amendments) = {
             let mut last_context = Context::new(&mut *context.sink, &last_options);
+            last_context.output_rewindable = context.output_rewindable;
             let result = run_hop(last, Input::Stream(&mut source), output, &mut last_context);
             (result, last_context.amendments)
         };

@@ -91,6 +91,14 @@ const PAGE = 65536;
 const SLOTS = 8;
 const SLOT_WORDS = 4;
 
+/**
+ * Bytes of decoded audio the conversion worker may have sent ahead of
+ * the caller: it stops there until the caller takes a chunk. 8 MiB is 16
+ * chunks of 65,536 stereo frames: enough that a page busy for tens of
+ * milliseconds at a time takes a dozen chunks whenever it is free.
+ */
+const DECODE_AHEAD = 8 << 20;
+
 const inNode = typeof process === "object" && Boolean(process.versions && process.versions.node)
   && typeof window === "undefined" && typeof importScripts !== "function";
 
@@ -163,6 +171,9 @@ export class SublimeThreads {
   #poolSize = 0;
   #grow = null;
   #started = false;
+  /** Audio decodings under way on the conversion worker: each's message handler, by its number. */
+  #streams = new Map();
+  #nextStream = 0;
 
   async #load(source, options) {
     this.#workerUrl = options.worker ?? new URL("./sublime-threads-worker.js", import.meta.url);
@@ -304,6 +315,8 @@ export class SublimeThreads {
       } else if (message.kind === "crashed") {
         settle.reject(new Error(message.message));
         this.#crashed(message.message);
+      } else if (message.kind === "decode") {
+        this.#streams.get(message.stream)?.(message);
       } else if (this.#pending && this.#pending.id === message.id) {
         const pending = this.#pending;
         this.#pending = null;
@@ -334,11 +347,16 @@ export class SublimeThreads {
         failed(event);
       };
     }
+    // In node: kept alive while anything holds it (a call, a decoding).
+    let holds = 0;
     return {
       ready,
       post: (message, transfer = []) => worker.postMessage(message, transfer),
       end: () => worker.terminate(),
-      hold: (on) => worker[on ? "ref" : "unref"]?.(),
+      hold: (on) => {
+        holds = Math.max(0, holds + (on ? 1 : -1));
+        worker[holds ? "ref" : "unref"]?.();
+      },
     };
   }
 
@@ -357,6 +375,16 @@ export class SublimeThreads {
       this.#starting.catch(() => {});
     }
     pending?.reject(new Crash(message));
+    this.#endStreams({ type: "crashed", message });
+  }
+
+  /** Every decoding under way is told it is over: the worker it ran on is gone. */
+  #endStreams(message) {
+    const streams = [...this.#streams.values()];
+    this.#streams.clear();
+    for (const deliver of streams) {
+      deliver(message);
+    }
   }
 
   #end() {
@@ -456,7 +484,8 @@ export class SublimeThreads {
   /**
    * Writes samples already in hand as an audio file, with no WAV made
    * first; `Sublime.encodeAudio`, as a promise:
-   * `await sublime.encodeAudio(audioBuffer, null, "mp3", { quality: 80 })`.
+   * `await sublime.encodeAudio(audioBuffer, null, "mp3", { quality: 80 })`,
+   * or `"m4a"` and `"aac"` for AAC (`{ quality }` or `{ bitrate }` too).
    * `pcm` is an `AudioBuffer`, an array of Float32Arrays (one a channel),
    * or one Float32Array or Int16Array of interleaved frames with
    * `spec = { sampleRate, channels }` (`planar: true` for a Float32Array
@@ -635,38 +664,108 @@ export class SublimeThreads {
     return this.#decodeCode;
   }
 
-  /** The module's decode calls, each a message to the conversion worker. */
+  /** The decodings' way to the conversion worker: each runs there whole, as a stream. */
   #decodeBackend() {
     const code = this.#decoding();
-    const counts = new Map();
-    const call = async (kind, fields) => {
-      try {
-        return await this.#call(kind, fields);
-      } catch (error) {
-        if (error instanceof Crash) {
-          throw new code.AudioDecodeError({ code: "failed", message: `the decoding crashed (${error.message}); Sublime was reloaded` });
+    return { stream: (source, settings, probe) => this.#decodeStream(code, source, settings, probe) };
+  }
+
+  /**
+   * One decoding, run on the conversion worker from start to end: the
+   * worker reads a `Blob` itself (anything else is read here, a range at
+   * a time as the worker asks), decodes, and sends each chunk in a buffer
+   * of its own, transferred, at most `DECODE_AHEAD` bytes of them before
+   * the caller takes them. No step waits for this thread, beyond taking chunks and
+   * the reads of a source that is not a `Blob`, and calls made meanwhile
+   * (`convert`, ...) run between its steps. Yields what `sublime-decode.js`'s
+   * `run` yields.
+   */
+  async *#decodeStream(code, source, { start: from, end, chunkFrames }, probe) {
+    if (this.#closed) {
+      throw new Error("this Sublime was closed");
+    }
+    await this.#starting;
+    const converter = this.#converter;
+    const id = (this.#nextStream += 1);
+    const arrived = [];
+    let wake = null;
+    this.#streams.set(id, (message) => {
+      arrived.push(message);
+      wake?.();
+      wake = null;
+    });
+    let read = null;
+    let finished = false;
+    converter.hold(true);
+    try {
+      const opening = { kind: "decodeStart", stream: id, source: null, length: source.size, start: from, end, chunkFrames, probe, ahead: DECODE_AHEAD };
+      let sent = false;
+      if (typeof Blob !== "undefined" && source instanceof Blob) {
+        try {
+          // The worker reads it: the bytes never come through here.
+          converter.post({ ...opening, source });
+          sent = true;
+        } catch {
+          // A Blob that cannot be sent (node's of a file): read here.
         }
-        throw error;
       }
-    };
-    return {
-      decodeOpen: (length, start, end, chunkFrames, probe) => call("decodeOpen", { length, start, end, chunkFrames, probe }),
-      decodeFeed: (handle, offset, bytes) => call("decodeFeed", { handle, offset, bytes }),
-      decodeStep: async (handle) => {
-        const answer = await call("decodeStep", { handle, count: counts.get(handle) ?? 0 });
-        if (answer.code === code.INFO) {
-          counts.set(handle, JSON.parse(answer.message).channels);
-        } else if (answer.code === code.CHUNK) {
-          const count = counts.get(handle) ?? 0;
-          answer.channels = code.channelsOf(answer.bytes.buffer, count, answer.frames);
+      if (!sent) {
+        read = code.reader(source);
+        converter.post(opening);
+      }
+      let channels = 0;
+      let sampleRate = 0;
+      for (;;) {
+        if (!arrived.length) {
+          await new Promise((resolve) => {
+            wake = resolve;
+          });
+          continue;
         }
-        return answer;
-      },
-      decodeClose: async (handle) => {
-        counts.delete(handle);
-        await call("decodeClose", { handle }).catch(() => {});
-      },
-    };
+        const message = arrived.shift();
+        if (message.type === "need") {
+          // A source that is not a Blob: read here, the bytes sent over.
+          let bytes;
+          try {
+            bytes = (await read(message.offset, message.length)).slice();
+          } catch (error) {
+            converter.post({ kind: "decodeBytes", stream: id, bytes: null });
+            throw error;
+          }
+          converter.post({ kind: "decodeBytes", stream: id, bytes }, [bytes.buffer]);
+        } else if (message.type === "info") {
+          const info = JSON.parse(message.message);
+          channels = info.channels;
+          sampleRate = info.sampleRate;
+          yield { info };
+        } else if (message.type === "chunk") {
+          // Taken: the worker may make one more.
+          converter.post({ kind: "decodeTaken", stream: id });
+          const chunk = { channels: code.channelsOf(message.buffer, channels, message.frames), sampleRate, frameOffset: message.at };
+          yield { chunk };
+        } else if (message.type === "done") {
+          finished = true;
+          yield { done: { read: message.read, held: message.held, warnings: code.warningsOf(message.message) } };
+          return;
+        } else if (message.type === "failed") {
+          finished = true;
+          throw code.failure(message.message);
+        } else if (message.type === "crashed") {
+          finished = true;
+          throw new code.AudioDecodeError({ code: "failed", message: `the decoding crashed (${message.message}); Sublime was reloaded` });
+        } else {
+          finished = true;
+          throw new Error("this Sublime was closed");
+        }
+      }
+    } finally {
+      this.#streams.delete(id);
+      if (!finished && this.#converter === converter) {
+        // Left early: the worker stops and closes the reading.
+        converter.post({ kind: "decodeStop", stream: id });
+      }
+      converter.hold(false);
+    }
   }
 
   /** `sublime-media.js`, or that the module has no containers. */
@@ -798,6 +897,27 @@ export class SublimeThreads {
     throw new Error("the module did not trap");
   }
 
+  /**
+   * For tests of the threaded module's allocator (`wasm/threads-stress.mjs`):
+   * `threads` of its threads ask for cleared blocks and grow vectors,
+   * `rounds` times each, while the memory grows. Resolves to
+   * `{ crashed: false, set }` (`set`, the bytes found set in a cleared
+   * block, is 0) or `{ crashed: true, message }` once the workers have been
+   * ended after a trap. Best on a new instance, whose memory has yet to grow.
+   * The full threaded module only: with a bundle (or the fallback) it rejects.
+   */
+  async stressMemory(threads, rounds) {
+    try {
+      const { set } = await this.#call("stressMemory", { threads, rounds });
+      return { crashed: false, set };
+    } catch (error) {
+      if (error instanceof Crash) {
+        return { crashed: true, message: error.message };
+      }
+      throw error;
+    }
+  }
+
   /** Ends every worker and drops the memory. Calls after it reject. */
   close() {
     this.#closed = true;
@@ -805,6 +925,7 @@ export class SublimeThreads {
     const pending = this.#pending;
     this.#pending = null;
     pending?.reject(new Error("this Sublime was closed"));
+    this.#endStreams({ type: "closed" });
   }
 }
 

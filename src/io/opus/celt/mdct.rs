@@ -47,13 +47,21 @@ fn unit(turns: f64) -> Complex {
     }
 }
 
+/// `value` turned by `root`, the root of column `index`: the first
+/// column's are all one, and take no multiplication.
+#[inline(always)]
+fn turn(value: Complex, index: usize, root: Complex) -> Complex {
+    if index == 0 { value } else { value.times(root) }
+}
+
 /// A forward Fourier transform of one size.
 struct Fourier {
-    size: usize,
     /// The radices the size is taken apart by, outermost first.
     factors: Vec<usize>,
-    /// The size's roots of unity.
-    roots: Vec<Complex>,
+    /// The turns of each pass, outermost first: for each of the pass's
+    /// `part` columns, the `radix - 1` roots its rows after the first
+    /// are turned by, so that a pass reads them in order.
+    turns: Vec<Vec<Complex>>,
 }
 
 impl Fourier {
@@ -68,73 +76,127 @@ impl Fourier {
         }
         // The small radices do the last, largest passes.
         factors.reverse();
-        let roots = (0..size)
+        let roots: Vec<Complex> = (0..size)
             .map(|index| unit(index as f64 / size as f64))
             .collect();
-        Fourier {
-            size,
-            factors,
-            roots,
+        let mut turns = Vec::with_capacity(factors.len());
+        let mut count = size;
+        for radix in &factors {
+            let part = count / radix;
+            let step = size / count;
+            let mut pass = Vec::with_capacity(part * (radix - 1));
+            for index in 0..part {
+                for row in 1..*radix {
+                    pass.push(roots[row * index * step]);
+                }
+            }
+            turns.push(pass);
+            count = part;
         }
+        Fourier { factors, turns }
     }
 
     fn run(&self, input: &[Complex], output: &mut [Complex]) {
-        self.pass(input, 0, 1, output, &self.factors);
+        self.pass(input, 0, 1, output, 0);
     }
 
     /// The transform of every `stride`-th input from `first`, into
-    /// `output`, whose length says how many.
+    /// `output`, whose length says how many: the pass of `depth` and
+    /// those under it.
     fn pass(
         &self,
         input: &[Complex],
         first: usize,
         stride: usize,
         output: &mut [Complex],
-        factors: &[usize],
+        depth: usize,
     ) {
         let count = output.len();
-        let Some((radix, rest)) = factors.split_first() else {
+        let Some(radix) = self.factors.get(depth).copied() else {
             if let Some(slot) = output.first_mut() {
-                *slot = input[first];
+                *slot = input.get(first).copied().unwrap_or_default();
             }
             return;
         };
-        let radix = *radix;
+        let rest = &self.factors[depth + 1..];
         let part = count / radix;
-        if part == 1 {
+        if rest == [4] && part == 4 {
+            // The last pass at once, four inputs a chunk with no turns:
+            // what a pass of its own would do, without the calls.
+            for (index, chunk) in output.chunks_exact_mut(4).enumerate() {
+                let start = first + index * stride;
+                let step = stride * radix;
+                let at =
+                    |place: usize| input.get(start + place * step).copied().unwrap_or_default();
+                let quad = Fourier::four(at(0), at(1), at(2), at(3));
+                chunk.copy_from_slice(&quad);
+            }
+        } else if part == 1 {
             for (index, slot) in output.iter_mut().enumerate() {
-                *slot = input[first + index * stride];
+                *slot = input
+                    .get(first + index * stride)
+                    .copied()
+                    .unwrap_or_default();
             }
         } else {
             for (index, chunk) in output.chunks_exact_mut(part).enumerate() {
-                self.pass(input, first + index * stride, stride * radix, chunk, rest);
+                self.pass(
+                    input,
+                    first + index * stride,
+                    stride * radix,
+                    chunk,
+                    depth + 1,
+                );
             }
         }
-        let step = self.size / count;
+        let turns = &self.turns[depth];
+        if turns.len() != part * (radix - 1) {
+            return;
+        }
         match radix {
-            2 => self.radix2(output, part, step),
-            4 => self.radix4(output, part, step),
-            _ => self.radix_any(output, radix, part, step),
+            2 => Fourier::radix2(output, part, turns),
+            3 => Fourier::radix3(output, part, turns),
+            4 => Fourier::radix4(output, part, turns),
+            _ => Fourier::radix5(output, part, turns),
         }
     }
 
-    fn radix2(&self, output: &mut [Complex], part: usize, step: usize) {
+    fn radix2(output: &mut [Complex], part: usize, turns: &[Complex]) {
         let (low, high) = output.split_at_mut(part);
         for index in 0..part {
-            let turned = high[index].times(self.roots[index * step]);
+            let turned = turn(high[index], index, turns[index]);
             high[index] = low[index].minus(turned);
             low[index] = low[index].plus(turned);
         }
     }
 
-    fn radix4(&self, output: &mut [Complex], part: usize, step: usize) {
+    /// A four-point transform with no turns.
+    #[inline(always)]
+    fn four(first: Complex, one: Complex, two: Complex, three: Complex) -> [Complex; 4] {
+        let even_sum = first.plus(two);
+        let even_difference = first.minus(two);
+        let odd_sum = one.plus(three);
+        let odd_difference = one.minus(three);
+        let turned = Complex {
+            real: odd_difference.imaginary,
+            imaginary: -odd_difference.real,
+        };
+        [
+            even_sum.plus(odd_sum),
+            even_difference.plus(turned),
+            even_sum.minus(odd_sum),
+            even_difference.minus(turned),
+        ]
+    }
+
+    fn radix4(output: &mut [Complex], part: usize, turns: &[Complex]) {
         let (first, rest) = output.split_at_mut(part);
         let (second, rest) = rest.split_at_mut(part);
         let (third, fourth) = rest.split_at_mut(part);
-        for index in 0..part {
-            let one = second[index].times(self.roots[index * step]);
-            let two = third[index].times(self.roots[2 * index * step]);
-            let three = fourth[index].times(self.roots[3 * index * step]);
+        for (index, roots) in turns.chunks_exact(3).enumerate().take(part) {
+            let one = turn(second[index], index, roots[0]);
+            let two = turn(third[index], index, roots[1]);
+            let three = turn(fourth[index], index, roots[2]);
             let even_sum = first[index].plus(two);
             let even_difference = first[index].minus(two);
             let odd_sum = one.plus(three);
@@ -151,27 +213,78 @@ impl Fourier {
         }
     }
 
-    fn radix_any(&self, output: &mut [Complex], radix: usize, part: usize, step: usize) {
-        let mut column = [Complex::default(); 5];
-        let count = output.len();
-        for index in 0..part {
-            for (branch, slot) in column.iter_mut().enumerate().take(radix) {
-                *slot = output[branch * part + index];
-            }
-            for target in 0..radix {
-                let position = target * part + index;
-                let mut sum = column[0];
-                let mut turn = 0;
-                for value in column.iter().take(radix).skip(1) {
-                    turn += position * step;
-                    if turn >= self.size {
-                        turn %= self.size;
-                    }
-                    sum = sum.plus(value.times(self.roots[turn]));
-                }
-                let _ = count;
-                output[position] = sum;
-            }
+    fn radix3(output: &mut [Complex], part: usize, turns: &[Complex]) {
+        // e^(-2 pi i / 3) = -1/2 - i sqrt(3)/2.
+        const SINE: f32 = 0.866_025_4;
+        let (first, rest) = output.split_at_mut(part);
+        let (second, third) = rest.split_at_mut(part);
+        for (index, roots) in turns.chunks_exact(2).enumerate().take(part) {
+            let one = turn(second[index], index, roots[0]);
+            let two = turn(third[index], index, roots[1]);
+            let sum = one.plus(two);
+            let difference = one.minus(two);
+            let base = first[index];
+            let middle = Complex {
+                real: base.real - 0.5 * sum.real,
+                imaginary: base.imaginary - 0.5 * sum.imaginary,
+            };
+            // Times -i sqrt(3)/2.
+            let turned = Complex {
+                real: SINE * difference.imaginary,
+                imaginary: -SINE * difference.real,
+            };
+            first[index] = base.plus(sum);
+            second[index] = middle.plus(turned);
+            third[index] = middle.minus(turned);
+        }
+    }
+
+    fn radix5(output: &mut [Complex], part: usize, turns: &[Complex]) {
+        // The real and imaginary parts of e^(-2 pi i k / 5), k = 1, 2.
+        const COSINE_1: f32 = 0.309_017;
+        const COSINE_2: f32 = -0.809_017;
+        const SINE_1: f32 = 0.951_056_5;
+        const SINE_2: f32 = 0.587_785_24;
+        let (first, rest) = output.split_at_mut(part);
+        let (second, rest) = rest.split_at_mut(part);
+        let (third, rest) = rest.split_at_mut(part);
+        let (fourth, fifth) = rest.split_at_mut(part);
+        for (index, roots) in turns.chunks_exact(4).enumerate().take(part) {
+            let base = first[index];
+            let one = turn(second[index], index, roots[0]);
+            let two = turn(third[index], index, roots[1]);
+            let three = turn(fourth[index], index, roots[2]);
+            let four = turn(fifth[index], index, roots[3]);
+            let outer_sum = one.plus(four);
+            let outer_difference = one.minus(four);
+            let inner_sum = two.plus(three);
+            let inner_difference = two.minus(three);
+            let near = Complex {
+                real: base.real + COSINE_1 * outer_sum.real + COSINE_2 * inner_sum.real,
+                imaginary: base.imaginary
+                    + COSINE_1 * outer_sum.imaginary
+                    + COSINE_2 * inner_sum.imaginary,
+            };
+            let far = Complex {
+                real: base.real + COSINE_2 * outer_sum.real + COSINE_1 * inner_sum.real,
+                imaginary: base.imaginary
+                    + COSINE_2 * outer_sum.imaginary
+                    + COSINE_1 * inner_sum.imaginary,
+            };
+            // -i (SINE_1 outer + SINE_2 inner) and -i (SINE_2 outer - SINE_1 inner).
+            let near_turn = Complex {
+                real: SINE_1 * outer_difference.imaginary + SINE_2 * inner_difference.imaginary,
+                imaginary: -(SINE_1 * outer_difference.real + SINE_2 * inner_difference.real),
+            };
+            let far_turn = Complex {
+                real: SINE_2 * outer_difference.imaginary - SINE_1 * inner_difference.imaginary,
+                imaginary: -(SINE_2 * outer_difference.real - SINE_1 * inner_difference.real),
+            };
+            first[index] = base.plus(outer_sum).plus(inner_sum);
+            second[index] = near.plus(near_turn);
+            fifth[index] = near.minus(near_turn);
+            third[index] = far.plus(far_turn);
+            fourth[index] = far.minus(far_turn);
         }
     }
 }
@@ -270,36 +383,39 @@ impl Mdct {
         // The samples from a quarter to three quarters of the way are
         // `middle`; before and after, its mirror images. The window
         // is zero outside the block's middle and its two overlaps.
-        let lead = (count - OVERLAP) / 2;
+        // With the overlap at 120 the middle's first sample is the 60th.
+        const HALF: usize = OVERLAP / 2;
         let middle = &self.middle[..count];
-        for index in 0..OVERLAP {
-            let at = lead + index;
-            let sample = if at < half {
-                -middle[half - 1 - at]
-            } else {
-                middle[at - half]
-            };
-            output[index] += sample * CELT_WINDOW[index];
+        let window = &CELT_WINDOW[..OVERLAP];
+        let (rising, rest) = output.split_at_mut(OVERLAP);
+        let (flat, falling) = rest.split_at_mut(count - OVERLAP);
+        let falling = &mut falling[..OVERLAP];
+        let (before, after) = rising.split_at_mut(HALF);
+        for ((target, sample), weight) in before
+            .iter_mut()
+            .zip(middle[..HALF].iter().rev())
+            .zip(window)
+        {
+            *target += -sample * weight;
         }
-        for (index, target) in output.iter_mut().enumerate().take(count).skip(OVERLAP) {
-            let at = lead + index;
-            let sample = if at < half {
-                -middle[half - 1 - at]
-            } else if at < half + count {
-                middle[at - half]
-            } else {
-                middle[2 * count + half - 1 - at]
-            };
+        for ((target, sample), weight) in after.iter_mut().zip(&middle[..HALF]).zip(&window[HALF..])
+        {
+            *target += sample * weight;
+        }
+        for (target, sample) in flat.iter_mut().zip(&middle[HALF..count - HALF]) {
             *target += sample;
         }
-        for index in 0..OVERLAP {
-            let at = lead + count + index;
-            let sample = if at < half + count {
-                middle[at - half]
-            } else {
-                middle[2 * count + half - 1 - at]
-            };
-            output[count + index] += sample * CELT_WINDOW[OVERLAP - 1 - index];
+        let (before, after) = falling.split_at_mut(HALF);
+        let weights = window.iter().rev();
+        for ((target, sample), weight) in
+            before.iter_mut().zip(&middle[count - HALF..]).zip(weights)
+        {
+            *target += sample * weight;
+        }
+        let weights = window[..HALF].iter().rev();
+        let samples = middle[count - HALF..].iter().rev();
+        for ((target, sample), weight) in after.iter_mut().zip(samples).zip(weights) {
+            *target += sample * weight;
         }
     }
 }
