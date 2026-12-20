@@ -5,11 +5,14 @@
 //! copies by slice run).
 //!
 //! An MP4's index says where every packet lies and when it plays, so a
-//! seek there goes straight to the packet. The stream containers are
-//! read from the start: a seek passes over the packets before the
-//! frame asked for, counting the frames each holds from its header
-//! (`PacketDecoder::frames_in`) without decoding it, so that what is
-//! decoded starts exactly where decoding from the start would be.
+//! seek there goes straight to the packet. In the stream containers a
+//! seek passes over the packets before the frame asked for, counting
+//! the frames each holds from its header (`PacketDecoder::frames_in`)
+//! without decoding it, so that what is decoded starts exactly where
+//! decoding from the start would be; in Matroska, WebM and MPEG-TS it
+//! first jumps to a unit shortly before the frame, found by the file's
+//! index or its times, when the packets there say where on the decode
+//! line they lie (`jump`).
 
 use std::collections::VecDeque;
 use std::io;
@@ -26,6 +29,8 @@ use crate::io::mpegts::MpegTsReader;
 use crate::io::ogg::OggReader;
 use crate::media::stream::{self, Header, MediaSink, Steps};
 use crate::media::{self, Codec as SharedCodec};
+
+mod jump;
 
 /// The most packets of the audio track held ahead of the decoder: a
 /// unit of a container (a Matroska block group, an Ogg page) holds a
@@ -307,9 +312,9 @@ impl Packets for IsoPackets {
 struct Catch {
     header: Option<Header>,
     track: Option<usize>,
-    /// Each packet, and the ticks of the track's timescale to drop from
-    /// the end of what it decodes to.
-    queue: VecDeque<(Vec<u8>, u64)>,
+    /// Each packet, the ticks of the track's timescale to drop from the
+    /// end of what it decodes to, and when it is presented.
+    queue: VecDeque<(Vec<u8>, u64, i64)>,
 }
 
 impl MediaSink for Catch {
@@ -332,7 +337,7 @@ impl MediaSink for Catch {
             ));
         }
         self.queue
-            .push_back((packet.data.to_vec(), packet.discard_end));
+            .push_back((packet.data.to_vec(), packet.discard_end, packet.pts));
         Ok(())
     }
 
@@ -358,6 +363,14 @@ struct StreamPackets {
     /// ticks to drop are frames times one over the other.
     timescale: u64,
     rate: u64,
+    /// The audio track: its number in the file, its coding, and the
+    /// nanoseconds its block times are ahead of its packets' (Matroska's
+    /// codec delay).
+    track_id: u32,
+    coding: Option<Coding>,
+    delay: u64,
+    /// How far a seek's jump has come.
+    landing: jump::Landing,
 }
 
 impl StreamPackets {
@@ -379,6 +392,10 @@ impl StreamPackets {
             tail: None,
             timescale: 1,
             rate: 1,
+            track_id: 0,
+            coding: None,
+            delay: 0,
+            landing: jump::Landing::default(),
         }
     }
 
@@ -527,6 +544,13 @@ impl Packets for StreamPackets {
         }
         self.timescale = u64::from(track.timescale.max(1));
         self.rate = rate;
+        self.track_id = track.id;
+        self.coding = Some(coding.clone());
+        self.delay = track.codec_delay;
+        let mut duration = duration.map(|nanoseconds| nanoseconds as f64 / 1e9);
+        if duration.is_none() && frames.is_none() && self.container == "mpegts" {
+            duration = self.times_duration()?;
+        }
         Ok(Described {
             container: self.container,
             coding,
@@ -536,12 +560,13 @@ impl Packets for StreamPackets {
             bits: Some(audio.bit_depth).filter(|bits| *bits > 0),
             lead,
             frames,
-            duration: duration.map(|nanoseconds| nanoseconds as f64 / 1e9),
+            duration,
             estimated: false,
         })
     }
 
     fn seek(&mut self, frame: u64, decoder: &dyn PacketDecoder) -> Result<u64, DecodeError> {
+        self.land(frame, decoder)?;
         // Packets are passed over while the one after the warm-up ones
         // still ends before the frame asked for.
         let warmup = decoder.warmup() as usize;
@@ -557,7 +582,7 @@ impl Packets for StreamPackets {
                 .queue
                 .iter()
                 .take(warmup + 1)
-                .map(|(packet, _)| decoder.frames_in(packet).map(u64::from))
+                .map(|(packet, _, _)| decoder.frames_in(packet).map(u64::from))
                 .collect();
             // A packet that does not say how long it is: decoding goes
             // on from here, and the reading cuts what is before.
@@ -579,7 +604,7 @@ impl Packets for StreamPackets {
             self.step()?;
         }
         let (timescale, rate) = (self.timescale, self.rate);
-        Ok(self.catch.queue.front().map(|(data, discard)| Packet {
+        Ok(self.catch.queue.front().map(|(data, discard, _)| Packet {
             data,
             open: false,
             // Rounded up, as the conversion drops them.

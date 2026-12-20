@@ -8,6 +8,7 @@ section under a version heading.
 
 ### Changed
 
+- `decodeAudio` with a `start` in Matroska, WebM or MPEG-TS jumps to shortly before it instead of reading the file from its start: Matroska and WebM by their Cues (read alone, where the seek head says they lie) or, without cues, by their cluster headers read one after another and passed by their sizes; MPEG-TS by bisecting the file on its audio's PES times. Where the packets after the jump lie is read from their times on the codec's step (MP3's 1,152 or 576 frames, AAC's 1,024, Opus's 120) or from a FLAC frame's number, so spans stay exact to the sample; PCM and Vorbis, and a jump whose packets' times disagree with their lengths, read from the start as before. `probeAudio` gives an MPEG-TS file's duration, from its audio's first and last times, where it gave null.
 - `decodeAudio` with a `start` in a constant-rate MP3 goes straight to the frame instead of reading the frame headers before it: a span 75% into a 90-second file reads 139 KB of its 1.4 MB, exact to the sample as before. The jump is taken only when the file bears the constant rate out (its audio is the bytes a whole number of frames take, and the frames where it lands follow where the standard's padding puts them); a variable-rate MP3 is still read from the start, since its `Xing` or `VBRI` table of contents says where a point lies but not which frame starts there.
 
 ## [1.5.0] - 2026-12-19

@@ -311,6 +311,37 @@ pub trait Steps {
 
     /// What was tolerated and what was lost so far.
     fn take_notes(&mut self) -> Notes;
+
+    /// Where a seek finds this file's units, once the header is out:
+    /// `None` from a demuxer that cannot go on from elsewhere (`jump`).
+    fn landmarks(&self) -> Option<Landmarks> {
+        None
+    }
+
+    /// Goes on from `offset`, the start of a unit (a Matroska cluster,
+    /// a transport packet), dropping what was held of the units before
+    /// it: a seek. False from a demuxer that cannot, or before the
+    /// header is out.
+    fn jump(&mut self, _offset: u64) -> Result<bool, MediaError> {
+        Ok(false)
+    }
+}
+
+/// What a seek in a stream container finds the units of packets by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Landmarks {
+    /// Where the first unit of packets starts: Matroska's first
+    /// cluster, the first transport packet.
+    pub first_unit: u64,
+    /// The bytes from one unit's start to the next when all are of one
+    /// size (a transport packet's 188, 192 or 204); zero otherwise.
+    pub stride: u64,
+    /// Matroska: where the Segment's body starts, which cue positions
+    /// count from; where the seek head says the Cues lie; and the
+    /// nanoseconds of a tick of the block times.
+    pub segment: u64,
+    pub cues: Option<u64>,
+    pub scale: u64,
 }
 
 /// Runs `demuxer` into `sink` until the input ends or the sink wants no
