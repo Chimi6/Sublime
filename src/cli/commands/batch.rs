@@ -520,6 +520,9 @@ impl FileParts {
     }
 }
 
+/// The buffer between a converter and its output file.
+const OUTPUT_BUFFER: usize = 256 * 1024;
+
 impl crate::converter::Parts for FileParts {
     fn part(&mut self, name: &str) -> std::io::Result<&mut dyn Write> {
         if let Some(mut writer) = self.current.take() {
@@ -528,7 +531,12 @@ impl crate::converter::Parts for FileParts {
         let temporary = self.temporary(self.written.len());
         let file = File::create(&temporary)?;
         self.written.push((name.to_string(), temporary));
-        Ok(self.current.insert(BufWriter::new(file)))
+        // Writes of a few hundred kilobytes: a stream written a block at
+        // a time (decoded audio) would otherwise be a call to the system
+        // every 8 KB.
+        Ok(self
+            .current
+            .insert(BufWriter::with_capacity(OUTPUT_BUFFER, file)))
     }
 
     fn current(&mut self) -> std::io::Result<&mut dyn Write> {

@@ -92,6 +92,17 @@ The output files are byte for byte the same. The memory line passes
 (oggdec 3.0 MB and opusdec 4.4 to 4.7 MB are below it, ffmpeg's 70 MB
 above); what is left is the process and its tables.
 
+### 2026-12-19, `perf/audio-decode`, the output file's buffer
+
+Machine and inputs as above. The command line wrote the output file
+through `BufWriter::new` (8 KB), and a block of decoded Opus is 7.5 KB
+of WAV, so nearly every block was a `write` call. With 256 KB
+(`cli::commands::batch::OUTPUT_BUFFER`), three runs of opus-128k to
+WAV, `/usr/bin/time`: kernel time 0.11, 0.12, 0.11 s before and 0.02,
+0.02, 0.03 s after; user time unchanged (1.03 to 1.06 s); wall time
+1.15 -> 1.02 s. opusdec spends 0.06 to 0.07 s in the kernel on the same
+file.
+
 ## What the numbers show
 
 - **Vorbis is fast.** Ahead of every other decoder, libvorbis included

@@ -8,6 +8,7 @@ section under a version heading.
 
 ### Changed
 
+- A conversion writes its output file through a 256 KB buffer where it was 8 KB: a stream written a block at a time (decoded audio: 7.5 KB a block of Opus) made a call to the system for nearly every block. Ten minutes of Opus to WAV spends 0.02 s in the kernel where it spent 0.11.
 - Converting audio whose length is not known ahead (a decoded Ogg, Opus, Matroska or WebM file, a FLAC that states none) to WAV or AIFF no longer holds the whole output in memory: ten minutes of Opus to WAV peaks at 6.5 MB where it took 223. The samples are written as they come and the sizes written over the header at the end; the file is byte for byte as before. To standard output a WAV states its sizes as unknown (`0xFFFFFFFF`, as ffmpeg does, read to the end of the file by ffmpeg, sox and Sublime) and warns; an AIFF to standard output is still held until it ends.
 
 ## [1.5.0] - 2026-12-19
