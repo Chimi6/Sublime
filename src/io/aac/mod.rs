@@ -22,7 +22,7 @@ mod huffman;
 mod ics;
 pub mod packets;
 mod reader;
-mod tables;
+pub(crate) mod tables;
 pub mod transform;
 
 pub use config::{AdtsHeader, Config};

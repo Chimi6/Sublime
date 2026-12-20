@@ -444,6 +444,11 @@ pub fn pairs() -> &'static [DecodePair] {
                 if write == AudioFormat::Flac && flac_by_copy {
                     continue;
                 }
+                // Into M4A is the stream copy's: an Opus or FLAC track
+                // goes in as it is.
+                if write == AudioFormat::M4a {
+                    continue;
+                }
                 let name = format!("{}-to-{}", from.id, to.id);
                 pairs.push(DecodePair {
                     name: Box::leak(name.into_boxed_str()),
@@ -480,7 +485,8 @@ mod tests {
     fn every_source_reaches_every_writer_but_the_copies_into_flac() {
         let writers = writers().count();
         let copies = SOURCES.iter().filter(|source| source.2).count();
-        assert_eq!(pairs().len(), SOURCES.len() * writers - copies);
+        let into_m4a = SOURCES.len();
+        assert_eq!(pairs().len(), SOURCES.len() * writers - copies - into_m4a);
         let into_flac: Vec<&str> = pairs()
             .iter()
             .filter(|pair| pair.to.id == "flac")

@@ -3,6 +3,8 @@
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod aac;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub mod aacenc;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod aiff;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod alac;

@@ -502,6 +502,7 @@ pub struct IntoIso {
     pub to: &'static Format,
     read: Container,
     brand: Brand,
+    fidelity: Fidelity,
 }
 
 impl IntoIso {
@@ -544,7 +545,7 @@ impl IntoIso {
             name: self.name,
             from: self.from,
             to: self.to,
-            fidelity: INTO_ISO,
+            fidelity: self.fidelity,
             tier: Tier::Native,
             converter: self,
         }
@@ -558,6 +559,32 @@ impl Converter for IntoIso {
         output: &mut dyn Write,
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
+        // M4A holds no Vorbis: a file whose sound is Vorbis alone is
+        // decoded and its sound encoded as AAC, where the input can be
+        // read twice.
+        #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+        let input = match input {
+            Input::Rewindable(reader) if self.brand == Brand::M4a => {
+                if vorbis_alone(self.read, reader)? {
+                    crate::converters::decode::decode_into(
+                        self.read,
+                        Input::Rewindable(reader),
+                        crate::converters::audio::AudioFormat::M4a,
+                        self.name,
+                        output,
+                        context,
+                    )?;
+                    context.loss(
+                        self.name,
+                        Location::default(),
+                        "the Vorbis stream, which M4A cannot hold, was decoded and encoded as AAC, with loss".to_string(),
+                    );
+                    return Ok(());
+                }
+                Input::Rewindable(reader)
+            }
+            other => other,
+        };
         match input {
             Input::Rewindable(reader) => {
                 let mut file = File(reader);
@@ -589,6 +616,15 @@ impl Converter for IntoIso {
             options.push(Setting::Rotate);
             options.push(Setting::NoAudio);
             options.push(Setting::NoVideo);
+        }
+        // The encoder's, for Vorbis encoded as AAC.
+        #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+        if self.fidelity != INTO_ISO {
+            options.extend([
+                Setting::Quality { default: 80 },
+                Setting::Bitrate,
+                Setting::Effort,
+            ]);
         }
         options
     }
@@ -797,6 +833,7 @@ fn crossings() -> &'static (Vec<IntoIso>, Vec<FromIso>) {
                         to: iso,
                         read: kindred.container,
                         brand,
+                        fidelity: into_iso_fidelity(kindred, brand),
                     });
                 }
                 // A 3GP file's sound is AAC or AMR: nothing a FLAC or
@@ -921,6 +958,84 @@ impl Converter for MediaPair {
         }
         options
     }
+}
+
+/// What a copy into MP4, MOV or M4A declares: the copy's fidelity, and
+/// into M4A from a container that may hold Vorbis, in a build that
+/// decodes it, what decoding such a stream and encoding it as AAC loses.
+fn into_iso_fidelity(from: &Kindred, brand: Brand) -> Fidelity {
+    #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+    if brand == Brand::M4a && from.reads & codecs::VORBIS != 0 {
+        static ENCODING: OnceLock<Fidelity> = OnceLock::new();
+        return *ENCODING.get_or_init(|| {
+            let Fidelity::Conditional(copy) = INTO_ISO else {
+                return INTO_ISO;
+            };
+            let text = format!(
+                "{copy}; a file whose sound is a Vorbis stream alone, which M4A cannot hold, is decoded and encoded as AAC instead when the input is a file (not a pipe): {}",
+                crate::converters::audio::M4A_WRITE
+            );
+            Fidelity::Conditional(Box::leak(text.into_boxed_str()))
+        });
+    }
+    let _ = (from, brand);
+    INTO_ISO
+}
+
+/// Whether a file of `read` holds sound alone, Vorbis alone: its header
+/// is read, then the input is rewound.
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+fn vorbis_alone(
+    read: Container,
+    reader: &mut dyn crate::converter::RewindableRead,
+) -> Result<bool, ConvertError> {
+    let Some(header) = peek_header(read, reader)? else {
+        return Ok(false);
+    };
+    // Subtitles an M4A file leaves out anyway.
+    let mut kept = header
+        .tracks
+        .iter()
+        .filter(|track| track.kind != Kind::Subtitle)
+        .peekable();
+    let any = kept.peek().is_some();
+    let vorbis = kept.all(|track| track.kind == Kind::Audio && track.codec == Codec::Vorbis);
+    Ok(any && vorbis)
+}
+
+/// The header of a file of `read`; the input is rewound after.
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+fn peek_header(
+    read: Container,
+    reader: &mut dyn crate::converter::RewindableRead,
+) -> Result<Option<crate::media::stream::Header>, ConvertError> {
+    struct Peek {
+        header: Option<crate::media::stream::Header>,
+    }
+    impl MediaSink for Peek {
+        fn start(&mut self, header: &crate::media::stream::Header) -> std::io::Result<()> {
+            self.header = Some(header.clone());
+            Ok(())
+        }
+        fn packet(&mut self, _packet: &crate::media::stream::Packet<'_>) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn finish(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn done(&self) -> bool {
+            self.header.is_some()
+        }
+    }
+    let mut peek = Peek { header: None };
+    {
+        let mut file = File(&mut *reader);
+        let mut source = Source::seekable(&mut file);
+        // A file that cannot be read is the copy's to report.
+        let _ = read_media(read, &mut source, &mut peek);
+    }
+    reader.rewind()?;
+    Ok(peek.header)
 }
 
 /// Whether a file of `read` has a Vorbis or Opus track and no FLAC one:

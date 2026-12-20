@@ -350,7 +350,8 @@ export class Sublime {
    * Writes samples already in hand as an audio file, with no WAV made
    * first: `sublime.encodeAudio(audioBuffer, null, "mp3", { quality: 80 })`
    * for a decoded `AudioBuffer`. `to` is any audio format that is written
-   * ("mp3", "flac", "wav", "aiff"); `options` are `convert`'s (for MP3
+   * ("mp3", "m4a" and "aac" (AAC-LC in an M4A file or an ADTS stream),
+   * "flac", "wav", "aiff"); `options` are `convert`'s (for MP3 and AAC
    * `{ quality }` from 1 to 100, 80 by default, or `{ bitrate: 192 }` for a
    * constant rate, and `{ effort }`), and so is the result.
    *

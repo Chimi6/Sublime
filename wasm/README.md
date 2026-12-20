@@ -77,9 +77,9 @@ The API (`sublime.js`):
   `ImageData`) written as an image, with no file to parse; the result is
   `convert`'s (see Pixels from a canvas below).
 - `sublime.encodeAudio(pcm, spec, to, options)`: samples you already
-  hold (a decoded `AudioBuffer`) written as an audio file, with no WAV
-  made first; the result is `convert`'s (see Samples from an AudioBuffer
-  below).
+  hold (a decoded `AudioBuffer`) written as an audio file (MP3, M4A,
+  AAC, FLAC, WAV, AIFF), with no WAV made first; the result is
+  `convert`'s (see Samples from an AudioBuffer, and AAC and M4A, below).
 - `sublime.formats()`: `[{ id, name, extensions, category, read_options,
   write_options }]`. The two arrays hold the options that mean something
   when the format is read or written, as data to build controls from
@@ -294,13 +294,70 @@ new Blob([out.bytes], { type: "audio/mpeg" });
   says how many samples the encoder added before and after the audio,
   so a browser, ffmpeg or our own reader plays exactly the samples that
   went in: `mp3 -> wav` gives a WAV as long as the one encoded.
-- **Other targets.** `encodeAudio(pcm, spec, "flac")`, `"wav"` and
-  `"aiff"` work the same way; an image format is `no-path`.
+- **Other targets.** `encodeAudio(pcm, spec, "m4a")` and `"aac"` (see
+  AAC and M4A below), `"flac"`, `"wav"` and `"aiff"` work the same way;
+  an image format is `no-path`.
 - **Speed.** Under node on a desktop, a song of 4 min 41 s at the default
   quality: 3.8 s in the fast module (about 75 times real time), 5.2 s in
   the small one, 1.1 s in the threaded module with eight threads, which
   analyses frames on every worker and writes the same bytes. Decoding it
   back takes 0.5 s (1.3 s in the small module). `DOCS/benchmarks/wav-mp3.md`.
+
+## AAC and M4A
+
+Where a browser has no AAC encoder in WebCodecs (Firefox; Chrome on
+Linux), the module has one, in all three builds, with the same bytes
+from each: AAC-LC (`src/io/aacenc`), written as an M4A file or as a
+raw ADTS stream (`.aac`).
+
+```js
+const buffer = await audioContext.decodeAudioData(arrayBuffer);
+const out = sublime.encodeAudio(buffer, null, "m4a", { quality: 80 });
+new Blob([out.bytes], { type: "audio/mp4" });
+// A constant rate instead, and the stream without a container:
+const adts = sublime.encodeAudio(buffer, null, "aac", { bitrate: 128 });
+new Blob([adts.bytes], { type: "audio/aac" });
+// A file the page was given:
+const m4a = sublime.convert(wavBytes, "wav", "m4a", { bitrate: 192 });
+```
+
+- **Options**, MP3's names: `quality` is 1 to 100 (100 is best) and sets
+  a variable bitrate; `bitrate` asks for a constant one in kilobits a
+  second (any whole number from 8 a channel up to what the format's
+  buffer holds: 264 kbps a channel at 44.1 kHz), kept on average through
+  the bit reservoir, and padded where the sound needs less, so the file
+  is as large as the rate says; with both, the bitrate wins and a
+  warning says so. `effort` is `fast` (about twice as fast, a little
+  worse), `balanced` or `max`. The status is `converted-with-loss`. On
+  the music of `DOCS/benchmarks/wav-aac.md` (stereo, 44.1 and 48 kHz):
+
+  | `quality` | About, on music (kbps) | Cutoff (kHz) |
+  |---|---|---|
+  | 100 | 255 | 20 |
+  | 90 | 195 | 19.5 |
+  | 80 (the default) | 160 | 19 |
+  | 70 | 130 | 17 |
+  | 50 | 100 | 15 |
+  | 30 | 60 | 12 |
+  | 10 | 30 | 8 |
+
+- **What AAC holds here.** 1, 2, 3, 5 or 6 (5.1, its fourth channel the
+  low-frequency one, as a WAV's is) channels, at 8, 11.025, 12, 16,
+  22.05, 24, 32, 44.1, 48, 64, 88.2 or 96 kHz. Nothing is resampled or
+  mixed: another rate or count is `failed` with a message that says so.
+- **Length.** An AAC decoder gives 1024 samples of silence before the
+  sound (the transform's overlap). An M4A file's edit list says to cut
+  them, and the padding after the last sample: a browser, ffmpeg (which
+  cuts the first and keeps the second) and our own reader play exactly
+  what went in, and `m4a -> wav` gives a WAV as long as the one encoded.
+  An ADTS stream has no way to say so: its decoders give the silence.
+- **The M4A file** has its index first (it plays while it arrives),
+  keeps the tags and cover art of a converted file (`stripMetadata`
+  leaves them out), and is written with `layout: "end"` or
+  `"fragmented"` when asked.
+- **Speed and quality** against ffmpeg's encoder and libfdk_aac:
+  `DOCS/benchmarks/wav-aac.md`. The threaded module encodes on one
+  thread.
 
 ## Decoding audio without holding it: `decodeAudio` and `probeAudio`
 
@@ -1141,7 +1198,7 @@ and `sublime-<bundle>-threads.wasm`:
 | `sublime` | every one | 3,695,287, 1,587,983, 1,257,416 | 6,045,007, 2,222,868, 1,673,327 | 5,731,348, 2,232,978, 1,688,539 |
 | `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 537,110, 236,554, 199,941 | 770,800, 300,806, 242,966 | 764,801, 312,496, 254,299 |
 | `sublime-images-heic` | images and heic: the same and HEIC | 843,865, 361,246, 298,099 | 1,313,673, 489,162, 385,380 | 1,399,345, 544,582, 424,781 |
-| `sublime-audio` | audio and media: WAV, AIFF, FLAC, MP3, and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 826,616, 379,187, 317,352 | 1,352,399, 515,742, 404,652 | 1,370,233, 552,286, 433,921 |
+| `sublime-audio` | audio and media: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 826,616, 379,187, 317,352 | 1,352,399, 515,742, 404,652 | 1,370,233, 552,286, 433,921 |
 | `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (no audio codec) | 593,502, 279,208, 235,509 | 963,757, 374,135, 297,156 | 899,583, 374,429, 299,591 |
 | `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, Excel, OpenDocument spreadsheet | 568,033, 249,053, 207,179 | 882,086, 336,944, 265,428 | none |
 | `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,633,275, 1,139,365, 909,351 | 4,136,100, 1,545,043, 1,177,339 | none |
@@ -1214,7 +1271,8 @@ for a page that picks the smallest module covering a conversion:
       "formats": ["bmp", "cur", "heic", "ico", "jpeg", "pam", "pbm", "pgm", "png", "ppm", "qoi", "tga", "tiff", "webp"],
       "bytes": 1399345,
       "brotli": 424781,
-      "decodeAudio": false
+      "decodeAudio": false,
+      "encodeAudio": []
     }
   ]
 }
@@ -1236,6 +1294,9 @@ for a page that picks the smallest module covering a conversion:
 - `decodeAudio`: whether the module decodes audio (`decodeAudio`,
   `probeAudio`: the audio family; its loaders then import
   `sublime-decode.js`).
+- `encodeAudio`: the audio formats `encodeAudio` writes in the module:
+  `wav`, `aiff`, `flac`, `mp3` and `aac` with the audio family, and
+  `m4a` (AAC in an M4A file) with media too; empty without audio.
 
 To pick: keep the entries of the variant the page can run whose
 `formats` hold both ends of the conversion, and take the smallest

@@ -21,6 +21,7 @@ use crate::format::Format;
 use crate::format::Setting;
 use crate::format::formats;
 use crate::io::aac::read_aac;
+use crate::io::aacenc::{AdtsWriter, Options as AacOptions, Rate as AacRate};
 use crate::io::aiff::{AiffWriter, read_aiff};
 use crate::io::flac::{FlacWriter, read_flac};
 use crate::io::mp3::{Mp3Writer, Options as Mp3Options, Rate, read_mp3};
@@ -82,13 +83,15 @@ impl Converter for AudioPair {
     /// The pairs out of M4A read the codec an earlier stream copy may
     /// have carried in, which they may not decode (Opus out of an Opus
     /// file): the planner takes them as it takes a copy, and puts none
-    /// after another.
+    /// after another. So are the pairs into M4A, which write AAC: a copy
+    /// after one could carry it nowhere an M4A file's AAC cannot go
+    /// directly (an AAC track into WebM or Opus would be refused).
     fn copies_streams(&self) -> bool {
         #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
-        let reads_m4a = self.read == AudioFormat::M4a;
+        let touches_m4a = self.read == AudioFormat::M4a || self.write == AudioFormat::M4a;
         #[cfg(not(any(all(feature = "audio", feature = "media"), not(feature = "trimmed"))))]
-        let reads_m4a = false;
-        reads_m4a
+        let touches_m4a = false;
+        touches_m4a
     }
 
     /// An M4A file's track is chosen with `--audio-track`; a cut or
@@ -165,15 +168,33 @@ pub(crate) fn write_audio(
             notes
         }
         AudioFormat::Aac => {
-            return Err(ConvertError::Unsupported(
-                "AAC is read, not written".to_string(),
-            ));
+            let options = aac_options(context);
+            fill(&mut AdtsWriter::new(output, options))?
         }
         #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
         AudioFormat::M4a => {
-            return Err(ConvertError::Unsupported(
-                "M4A is written by a stream copy, not through the audio hub".to_string(),
-            ));
+            use crate::io::aacenc::{M4aWriter, Placement};
+            use crate::media::options::Layout;
+            let options = aac_options(context);
+            let placement = match context.options.copy.layout {
+                Some(Layout::End) => Placement::End,
+                Some(Layout::Fragmented) => Placement::Fragmented(2000),
+                Some(Layout::FastStart) | None => Placement::FastStart,
+            };
+            let mut writer = M4aWriter::new(output, options, placement);
+            let mut notes = if context.options.copy.strip_metadata {
+                let mut stripped = StripTags { sink: &mut writer };
+                fill(&mut stripped)?
+            } else {
+                fill(&mut writer)?
+            };
+            for (offset, bytes, what) in writer.amendments() {
+                context.amend(*offset, bytes.clone(), what);
+            }
+            let mut own = Notes::default();
+            writer.notes(&mut own);
+            notes.append(own);
+            notes
         }
     };
     for warning in notes.warnings {
@@ -183,6 +204,52 @@ pub(crate) fn write_audio(
         context.loss(name, Location::default(), loss);
     }
     Ok(())
+}
+
+/// The AAC encoder's options from the conversion's: a bitrate asks for
+/// a constant rate, a quality (or neither) for a variable one.
+pub(crate) fn aac_options(context: &mut Context<'_>) -> AacOptions {
+    let quality = context.options.quality.unwrap_or(AAC_QUALITY);
+    let rate = match context.options.bitrate {
+        Some(kilobits) => AacRate::Constant(kilobits),
+        None => AacRate::Variable(quality),
+    };
+    if context.options.bitrate.is_some() && context.options.quality.is_some() {
+        context
+            .warning("a bitrate sets a constant rate; the quality is not used with it".to_string());
+    }
+    AacOptions {
+        rate,
+        effort: context.options.effort.unwrap_or_default(),
+    }
+}
+
+/// The quality AAC is written at when none is asked for.
+pub const AAC_QUALITY: u8 = 80;
+
+/// A sink that passes everything on but the tags (`--strip-metadata`).
+#[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+struct StripTags<'a> {
+    sink: &'a mut dyn AudioSink,
+}
+
+#[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+impl AudioSink for StripTags<'_> {
+    fn start(&mut self, spec: &Spec, _metadata: &Metadata) -> std::io::Result<()> {
+        self.sink.start(spec, &Metadata::default())
+    }
+
+    fn block(&mut self, block: Block<'_>) -> std::io::Result<()> {
+        self.sink.block(block)
+    }
+
+    fn finish(&mut self) -> std::io::Result<()> {
+        self.sink.finish()
+    }
+
+    fn notes(&mut self, notes: &mut Notes) {
+        self.sink.notes(notes);
+    }
 }
 
 /// Samples a caller holds, with no file around them.
@@ -406,7 +473,7 @@ static CODECS: &[Codec] = &[
         read: Some(Fidelity::Conditional(
             "AAC-LC is decoded to 16-bit samples, the encoder's priming at the start kept (an ADTS stream does not say how long it is); HE-AAC is decoded as its AAC-LC core alone, at half the rate, without band replication or parametric stereo (a loss); an ID3 tag is kept; damaged frames become silence",
         )),
-        write: None,
+        write: Some(Fidelity::Lossy(AAC_WRITE)),
     },
     #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
     Codec {
@@ -415,9 +482,16 @@ static CODECS: &[Codec] = &[
         read: Some(Fidelity::Conditional(
             "one audio track is decoded (the first, or --audio-track's) and other tracks are left out; AAC-LC is decoded to 16-bit samples with the encoder's priming cut as the edit list says, and HE-AAC as its AAC-LC core alone, at half the rate (a loss); ALAC and FLAC are decoded bit for bit and MP3 as an MP3 file is, and a FLAC track into FLAC is copied as it is; tags and cover art are kept; Opus and other codecs are refused",
         )),
-        write: None,
+        write: Some(Fidelity::Lossy(M4A_WRITE)),
     },
 ];
+
+/// What writing AAC loses, in an ADTS stream or an M4A file.
+const AAC_WRITE: &str = "the audio is encoded as AAC-LC with loss: what the ear would not hear is left out, more of it the lower the quality or bitrate, and nothing above a cutoff (19 kHz at the default quality); 1, 2, 3, 5 or 6 channels at the standard's rates (8 to 96 kHz) only; tags and pictures are kept in an ID3 tag; the stream starts with the encoder's 1024 samples of priming, which ADTS has no way to say to cut";
+
+/// What writing an M4A file loses.
+#[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+pub(crate) const M4A_WRITE: &str = "the audio is encoded as AAC-LC with loss: what the ear would not hear is left out, more of it the lower the quality or bitrate, and nothing above a cutoff (19 kHz at the default quality); 1, 2, 3, 5 or 6 channels at the standard's rates (8 to 96 kHz) only; the encoder's priming and padding are cut by the edit list; tags and cover art are kept";
 
 /// The worse of two fidelities, carrying both texts when both lose.
 pub(crate) fn combine(read: &Fidelity, write: &Fidelity) -> Fidelity {

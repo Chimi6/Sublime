@@ -10,7 +10,8 @@ quantised spectrum in eleven Huffman codebooks; a pair may code bands as
 mid and side or by intensity, and any band may be noise (perceptual
 noise substitution). The setup is an `AudioSpecificConfig`: in an MP4
 file's `esds` box, or restated in every ADTS frame's header (`.aac`).
-Sublime decodes it with its own decoder (`src/io/aac`).
+Sublime decodes it with its own decoder (`src/io/aac`) and encodes
+AAC-LC with its own encoder (`src/io/aacenc`).
 
 ## Status
 
@@ -22,6 +23,9 @@ Sublime decodes it with its own decoder (`src/io/aac`).
   families). The edit list says which samples play: the encoder's
   priming is cut at the start and its padding at the end (ffmpeg cuts
   the first and keeps the second).
+- `wav`, `aiff`, `flac`, `mp3` and `aac` to `aac` and `m4a`, and the
+  sound of Ogg, Opus, Matroska and WebM files to `aac` (to `m4a` when it
+  is Vorbis alone): shipped, our own AAC-LC encoder (Encoding, below).
 - AAC-LC: every tool of the profile (block switching, both window
   shapes, TNS, mid/side and intensity stereo, PNS, pulse data), one to
   eight channels in the numbered arrangements (1 to 7, 11, 12) or a
@@ -73,6 +77,65 @@ bands after it are the same.
   has, so its first 1024 samples (the filterbank's delay) are given, as
   ffmpeg gives them.
 
+## Encoding
+
+`src/io/aacenc` writes AAC-LC: `Encoder` turns samples into raw data
+blocks, `AdtsWriter` writes them as an ADTS stream (`.aac`, an ID3 tag
+first when there are tags) and `M4aWriter` (audio and media families)
+as an M4A file through the MP4 muxer. In the browser,
+`encodeAudio(pcm, spec, "m4a" | "aac", { quality | bitrate, effort })`;
+on the command line any audio format (and the sound of Ogg, Opus,
+Matroska and WebM files, for `.aac`) converts to `m4a` and `aac`.
+
+What it does, a block of 1024 samples a channel at a time
+(`encoder.rs` has the details):
+
+- **Block switching.** The samples, high-passed, are cut into
+  stretches of 128; one with six times the energy of the three before
+  it is an attack, and its block is eight short windows, grouped so that
+  the attack's window is alone. Decided a block ahead, for the start
+  block before. Sine windows only (the Kaiser shape measured no better).
+- **Transform and psychoacoustic model.** The MDCT through a complex FFT
+  of a quarter of its length. The model works on its lines, as the 3GPP
+  reference model does: band energies spread 15 dB a Bark upward and 30
+  downward, a signal-to-mask ratio between noise's 5.5 dB and a tone's
+  14.5 dB plus the band's Bark (by the flatness of the band's lines), a
+  pre-echo limit (no more than four times the last block's threshold),
+  the threshold in quiet (at a loud level), and a tilt that gives the
+  bands narrow in lines for their Bark (the low ones) less noise.
+- **Mid and side**, band by band, when the perceptual entropy says it
+  needs fewer bits; for all bands at once (no mask bits) when that is
+  cheaper still.
+- **Quantisation and rate control.** One level (decibels over the
+  model's thresholds) for the whole frame. Each band's scale factor is
+  estimated from its allowed noise (and how far off the estimate was
+  last time), then stepped until the noise is allowed; the factors are
+  smoothed by a cheapest path through each and the nine under it
+  (finer: the noise stays allowed), weighing the bits of their
+  differences against the lines' (`smooth_factors`). Codebooks and
+  sections: a trellis over every codebook for the fewest bits, section
+  headers counted. A quality sets the level (a variable rate); a
+  bitrate has it searched for, frame by frame: probes along the line
+  through the last two, starting from where the last frame ended.
+- **Bit reservoir.** A constant rate's frame gets the mean, more when
+  its perceptual entropy is above the running mean, and a share of the
+  reservoir over half its capacity; what overflows is written as fill
+  elements, so the stream is the rate asked for.
+- **Not used:** TNS, PNS, intensity stereo, pulses, the Kaiser window,
+  more than one thread. 4 and 7 channels and more than 6 are refused
+  (they need a program configuration element); so are rates the
+  standard has no index for.
+
+The priming is one frame (1024 samples): an M4A file's edit list
+starts after it and ends at the last sample, in a movie timescale that
+is the sampling rate (exact to the sample); the esds box holds the
+two-byte AudioSpecificConfig. ffmpeg cuts the priming and keeps the
+padding; our reader cuts both.
+
+Quality and speed against ffmpeg's encoder and libfdk_aac:
+`DOCS/benchmarks/wav-aac.md`.
+
 ## Speed
 
-`DOCS/benchmarks/aac-wav.md`.
+`DOCS/benchmarks/aac-wav.md` (decoding), `DOCS/benchmarks/wav-aac.md`
+(encoding).

@@ -232,17 +232,18 @@ graph LR
   wav --- aiff
   wav --- flac
   wav --- mp3
+  wav --- aac
+  wav --- m4a
   aiff --- flac
   aiff --- mp3
+  aiff --- aac
+  aiff --- m4a
   flac --- mp3
-  aac --- wav
-  aac --- aiff
-  aac --- flac
-  aac --- mp3
-  m4a --- wav
-  m4a --- aiff
-  m4a --- flac
-  m4a --- mp3
+  flac --- aac
+  flac --- m4a
+  mp3 --- aac
+  mp3 --- m4a
+  aac --- m4a
   ogg --- opus
   ogg --- flac
   ogg --- m4a
@@ -250,22 +251,24 @@ graph LR
   ogg --- wav
   ogg --- aiff
   ogg --- mp3
+  ogg --- aac
   opus --- wav
   opus --- aiff
   opus --- flac
   opus --- mp3
+  opus --- aac
 ```
 
 | from \ to | aac | aiff | flac | m4a | mp3 | ogg | opus | wav |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
-| **aac** | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
-| **aiff** |  | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
-| **flac** |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
-| **m4a** |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
-| **mp3** |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
-| **ogg** |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
-| **opus** |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
-| **wav** |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 |  | · |
+| **aac** | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **aiff** | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **flac** | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **m4a** | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **mp3** | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **ogg** | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **opus** | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **wav** | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 2 |  | · |
 
 ### video
 
@@ -329,6 +332,7 @@ graph LR
   wav --- video{{video}}
   aiff --- video{{video}}
   mp3 --- video{{video}}
+  aac --- video{{video}}
 ```
 
 ## Options
@@ -391,25 +395,25 @@ Two flags tune what a writer makes, each with one meaning everywhere. `--quality
 
 | Id | Name | Extensions | Options read | Options written | Produced by | Consumed by |
 |---|---|---|---|---|---|---|
-| aac | AAC audio (ADTS) | aac, adts | - | - | - | aac-to-wav, aac-to-aiff, aac-to-flac, aac-to-mp3 |
-| aiff | AIFF audio | aiff, aif, aifc | - | - | wav-to-aiff, flac-to-aiff, mp3-to-aiff, aac-to-aiff, m4a-to-aiff, ogg-to-aiff, opus-to-aiff, mkv-to-aiff, webm-to-aiff | aiff-to-wav, aiff-to-flac, aiff-to-mp3 |
-| flac | FLAC audio | flac | - | `--effort (default balanced)` | wav-to-flac, aiff-to-flac, mp3-to-flac, aac-to-flac, m4a-to-flac, mkv-to-flac, ogg-to-flac, mp4-to-flac, mov-to-flac, opus-to-flac, webm-to-flac | flac-to-wav, flac-to-aiff, flac-to-mp3, flac-to-mkv, flac-to-ogg, flac-to-mp4, flac-to-mov, flac-to-m4a |
-| m4a | M4A audio | m4a, m4b | `--audio-track`, `--start`, `--end`, `--drop-unsupported` | `--strip-metadata`, `--layout (default faststart)` | mkv-to-m4a, webm-to-m4a, ogg-to-m4a, opus-to-m4a, flac-to-m4a, ts-to-m4a, mp4-to-m4a, mov-to-m4a, 3gp-to-m4a | m4a-to-wav, m4a-to-aiff, m4a-to-flac, m4a-to-mp3, m4a-to-mkv, m4a-to-webm, m4a-to-ogg, m4a-to-opus, m4a-to-mp4, m4a-to-mov |
-| mp3 | MP3 audio | mp3 | - | `--quality (default 80)`, `--bitrate`, `--effort (default balanced)` | wav-to-mp3, aiff-to-mp3, flac-to-mp3, aac-to-mp3, m4a-to-mp3, ogg-to-mp3, opus-to-mp3, mkv-to-mp3, webm-to-mp3 | mp3-to-wav, mp3-to-aiff, mp3-to-flac |
-| ogg | Ogg audio | ogg, oga, ogv, ogx | `--no-audio`, `--no-video`, `--audio-track`, `--start`, `--end`, `--drop-unsupported` | `--strip-metadata` | mkv-to-ogg, webm-to-ogg, opus-to-ogg, flac-to-ogg, mp4-to-ogg, mov-to-ogg, m4a-to-ogg | ogg-to-mkv, ogg-to-webm, ogg-to-opus, ogg-to-flac, ogg-to-mp4, ogg-to-mov, ogg-to-m4a, ogg-to-wav, ogg-to-aiff, ogg-to-mp3 |
-| opus | Opus audio | opus | `--audio-track`, `--start`, `--end`, `--drop-unsupported` | `--strip-metadata` | mkv-to-opus, webm-to-opus, ogg-to-opus, mp4-to-opus, mov-to-opus, m4a-to-opus | opus-to-mkv, opus-to-webm, opus-to-ogg, opus-to-mp4, opus-to-mov, opus-to-m4a, opus-to-wav, opus-to-aiff, opus-to-flac, opus-to-mp3 |
-| wav | WAV audio | wav, wave, rf64, bw64 | - | - | aiff-to-wav, flac-to-wav, mp3-to-wav, aac-to-wav, m4a-to-wav, ogg-to-wav, opus-to-wav, mkv-to-wav, webm-to-wav | wav-to-aiff, wav-to-flac, wav-to-mp3 |
+| aac | AAC audio (ADTS) | aac, adts | - | `--quality (default 80)`, `--bitrate`, `--effort (default balanced)` | wav-to-aac, aiff-to-aac, flac-to-aac, mp3-to-aac, m4a-to-aac, ogg-to-aac, opus-to-aac, mkv-to-aac, webm-to-aac | aac-to-wav, aac-to-aiff, aac-to-flac, aac-to-mp3, aac-to-m4a |
+| aiff | AIFF audio | aiff, aif, aifc | - | - | wav-to-aiff, flac-to-aiff, mp3-to-aiff, aac-to-aiff, m4a-to-aiff, ogg-to-aiff, opus-to-aiff, mkv-to-aiff, webm-to-aiff | aiff-to-wav, aiff-to-flac, aiff-to-mp3, aiff-to-aac, aiff-to-m4a |
+| flac | FLAC audio | flac | - | `--effort (default balanced)` | wav-to-flac, aiff-to-flac, mp3-to-flac, aac-to-flac, m4a-to-flac, mkv-to-flac, ogg-to-flac, mp4-to-flac, mov-to-flac, opus-to-flac, webm-to-flac | flac-to-wav, flac-to-aiff, flac-to-mp3, flac-to-aac, flac-to-m4a, flac-to-mkv, flac-to-ogg, flac-to-mp4, flac-to-mov |
+| m4a | M4A audio | m4a, m4b | `--audio-track`, `--start`, `--end`, `--drop-unsupported` | `--quality (default 80)`, `--bitrate`, `--effort (default balanced)`, `--strip-metadata`, `--layout (default faststart)` | wav-to-m4a, aiff-to-m4a, flac-to-m4a, mp3-to-m4a, aac-to-m4a, mkv-to-m4a, webm-to-m4a, ogg-to-m4a, opus-to-m4a, ts-to-m4a, mp4-to-m4a, mov-to-m4a, 3gp-to-m4a | m4a-to-wav, m4a-to-aiff, m4a-to-flac, m4a-to-mp3, m4a-to-aac, m4a-to-mkv, m4a-to-webm, m4a-to-ogg, m4a-to-opus, m4a-to-mp4, m4a-to-mov |
+| mp3 | MP3 audio | mp3 | - | `--quality (default 80)`, `--bitrate`, `--effort (default balanced)` | wav-to-mp3, aiff-to-mp3, flac-to-mp3, aac-to-mp3, m4a-to-mp3, ogg-to-mp3, opus-to-mp3, mkv-to-mp3, webm-to-mp3 | mp3-to-wav, mp3-to-aiff, mp3-to-flac, mp3-to-aac, mp3-to-m4a |
+| ogg | Ogg audio | ogg, oga, ogv, ogx | `--no-audio`, `--no-video`, `--audio-track`, `--start`, `--end`, `--drop-unsupported` | `--strip-metadata` | mkv-to-ogg, webm-to-ogg, opus-to-ogg, flac-to-ogg, mp4-to-ogg, mov-to-ogg, m4a-to-ogg | ogg-to-mkv, ogg-to-webm, ogg-to-opus, ogg-to-flac, ogg-to-mp4, ogg-to-mov, ogg-to-m4a, ogg-to-wav, ogg-to-aiff, ogg-to-mp3, ogg-to-aac |
+| opus | Opus audio | opus | `--audio-track`, `--start`, `--end`, `--drop-unsupported` | `--strip-metadata` | mkv-to-opus, webm-to-opus, ogg-to-opus, mp4-to-opus, mov-to-opus, m4a-to-opus | opus-to-mkv, opus-to-webm, opus-to-ogg, opus-to-mp4, opus-to-mov, opus-to-m4a, opus-to-wav, opus-to-aiff, opus-to-flac, opus-to-mp3, opus-to-aac |
+| wav | WAV audio | wav, wave, rf64, bw64 | - | - | aiff-to-wav, flac-to-wav, mp3-to-wav, aac-to-wav, m4a-to-wav, ogg-to-wav, opus-to-wav, mkv-to-wav, webm-to-wav | wav-to-aiff, wav-to-flac, wav-to-mp3, wav-to-aac, wav-to-m4a |
 
 ### video formats
 
 | Id | Name | Extensions | Options read | Options written | Produced by | Consumed by |
 |---|---|---|---|---|---|---|
 | 3gp | 3GPP video | 3gp, 3g2 | `--no-audio`, `--no-video`, `--audio-track`, `--start`, `--end`, `--drop-unsupported` | - | - | 3gp-to-mkv, 3gp-to-mp4, 3gp-to-mov, 3gp-to-m4a |
-| mkv | Matroska video | mkv, mka, mks, mk3d | `--no-audio`, `--no-video`, `--audio-track`, `--start`, `--end`, `--drop-unsupported` | `--strip-metadata` | webm-to-mkv, ogg-to-mkv, opus-to-mkv, flac-to-mkv, ts-to-mkv, mp4-to-mkv, mov-to-mkv, m4a-to-mkv, 3gp-to-mkv | mkv-to-webm, mkv-to-ogg, mkv-to-opus, mkv-to-flac, mkv-to-mp4, mkv-to-mov, mkv-to-m4a, mkv-to-wav, mkv-to-aiff, mkv-to-mp3 |
+| mkv | Matroska video | mkv, mka, mks, mk3d | `--no-audio`, `--no-video`, `--audio-track`, `--start`, `--end`, `--drop-unsupported` | `--strip-metadata` | webm-to-mkv, ogg-to-mkv, opus-to-mkv, flac-to-mkv, ts-to-mkv, mp4-to-mkv, mov-to-mkv, m4a-to-mkv, 3gp-to-mkv | mkv-to-webm, mkv-to-ogg, mkv-to-opus, mkv-to-flac, mkv-to-mp4, mkv-to-mov, mkv-to-m4a, mkv-to-wav, mkv-to-aiff, mkv-to-mp3, mkv-to-aac |
 | mov | QuickTime movie | mov, qt | `--no-audio`, `--no-video`, `--audio-track`, `--start`, `--end`, `--drop-unsupported` | `--strip-metadata`, `--rotate`, `--layout (default faststart)` | mkv-to-mov, webm-to-mov, ogg-to-mov, opus-to-mov, flac-to-mov, ts-to-mov, mp4-to-mov, m4a-to-mov, 3gp-to-mov | mov-to-mkv, mov-to-webm, mov-to-ogg, mov-to-opus, mov-to-flac, mov-to-mp4, mov-to-m4a |
 | mp4 | MP4 video | mp4, m4v | `--no-audio`, `--no-video`, `--audio-track`, `--start`, `--end`, `--drop-unsupported` | `--strip-metadata`, `--rotate`, `--layout (default faststart)` | mkv-to-mp4, webm-to-mp4, ogg-to-mp4, opus-to-mp4, flac-to-mp4, ts-to-mp4, mov-to-mp4, m4a-to-mp4, 3gp-to-mp4 | mp4-to-mkv, mp4-to-webm, mp4-to-ogg, mp4-to-opus, mp4-to-flac, mp4-to-mov, mp4-to-m4a |
 | ts | MPEG transport stream | ts, m2ts, mts | `--no-audio`, `--no-video`, `--audio-track`, `--start`, `--end`, `--drop-unsupported` | - | - | ts-to-mkv, ts-to-mp4, ts-to-mov, ts-to-m4a |
-| webm | WebM video | webm, weba | `--no-audio`, `--no-video`, `--audio-track`, `--start`, `--end`, `--drop-unsupported` | `--strip-metadata` | mkv-to-webm, ogg-to-webm, opus-to-webm, mp4-to-webm, mov-to-webm, m4a-to-webm | webm-to-mkv, webm-to-ogg, webm-to-opus, webm-to-mp4, webm-to-mov, webm-to-m4a, webm-to-wav, webm-to-aiff, webm-to-flac, webm-to-mp3 |
+| webm | WebM video | webm, weba | `--no-audio`, `--no-video`, `--audio-track`, `--start`, `--end`, `--drop-unsupported` | `--strip-metadata` | mkv-to-webm, ogg-to-webm, opus-to-webm, mp4-to-webm, mov-to-webm, m4a-to-webm | webm-to-mkv, webm-to-ogg, webm-to-opus, webm-to-mp4, webm-to-mov, webm-to-m4a, webm-to-wav, webm-to-aiff, webm-to-flac, webm-to-mp3, webm-to-aac |
 
 ### game formats
 

@@ -6,6 +6,16 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- AAC encoding, our own (`src/io/aacenc`): AAC-LC with block switching (attacks found in the high-passed samples, short windows grouped around them), a psychoacoustic model on the MDCT's lines (spreading, tonality from each band's flatness, the threshold in quiet, a pre-echo limit), mid/side stereo band by band, scale factors fitted to the allowed noise and smoothed for fewer bits, codebooks and sections chosen by a trellis, and a bit reservoir. `wav`, `aiff`, `flac`, `mp3` and `aac` convert to `m4a` and `aac` (ADTS); the sound of `ogg`, `opus`, `mkv` and `webm` to `aac`, and an Ogg, Matroska or WebM file whose sound is Vorbis alone, which M4A cannot hold, to `m4a` (decoded and encoded as AAC; an Opus or FLAC track is still copied). In the browser, `encodeAudio(pcm, spec, "m4a" | "aac", { quality | bitrate, effort })` in every module with the audio family (the M4A file with media too), for LimeKit's export where WebCodecs has no AAC encoder (Firefox, Chrome on Linux). MP3's options: `--quality` 1 to 100 (80 by default, about 160 kbps on music) for a variable rate, `--bitrate` for a constant one (any rate from 8 kbps a channel, padded with fill elements to the rate), `--effort`. 1, 2, 3, 5 or 6 (5.1) channels at the standard's rates (8 to 96 kHz). The M4A file's edit list cuts the encoder's 1024 samples of priming and its padding, in a movie timescale of the sampling rate, so `m4a -> wav` is as long as the input to the sample (ffmpeg cuts the priming and keeps the padding); its index is first when the length is known (`--layout end` and `fragmented` honoured), and tags and cover art are kept. On 61 minutes of music (`DOCS/benchmarks/wav-aac.md`), at 96, 128 and 192 kbps stereo our noise-to-mask score is 2.1, 2.6 and 3.9 dB better than ffmpeg's encoder at fewer bits, and 0.8 and 0.7 dB better than libfdk_aac at 96 and 128 (0.5 dB worse at 192); the signal-to-noise ratio is lower than both. On one core it encodes 1.8 times as fast as ffmpeg's encoder at 128 kbps and 3.6 times at the default quality, in 7 MB of memory against its 72.
+- `bundles.json` lists what `encodeAudio` writes in each module (`encodeAudio`): `aac` with the audio family, `m4a` with media too.
+
+### Changed
+
+- The size budgets are raised for the AAC encoder, each to about 1% over what is built: the binary to 7,371,000 bytes (`size-budget`; it is 7,301,208, +97,456), `sublime.wasm` to 4,103,000 (4,061,644, +45,408), `sublime-fast.wasm` to 6,799,000 (6,731,502, +80,054), `sublime-threads.wasm` to 6,444,000 (6,379,619, +77,989), and the `sublime-audio` bundles to 1,158,000, 1,961,000 and 1,950,000 (1,146,251, 1,941,026 and 1,930,271).
+- `wav`, `aiff`, `mp3` and `aac` to `m4a` encode AAC, where they went through FLAC and wrote FLAC in M4A (which Apple's players do not play); `flac -> m4a` encodes too, in place of the stream copy of FLAC frames (a FLAC track in Matroska or Ogg is still copied into M4A by those containers' pairs).
+
 ## [1.5.0] - 2026-12-19
 
 ### Added
