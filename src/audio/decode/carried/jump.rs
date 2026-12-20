@@ -187,7 +187,8 @@ impl StreamPackets {
     /// The time, in the track's ticks, of the packet to land at or
     /// before; `None` when the frame is too near the start for a jump.
     fn aim(&self, frame: u64, decoder: &dyn PacketDecoder) -> Option<i64> {
-        let (first_packet, _, first_time) = self.catch.queue.front()?;
+        let first = self.catch.queue.front()?;
+        let (first_packet, first_time) = (&first.data, first.pts);
         let target = frame.checked_sub(self.margin(first_packet, decoder))?;
         let ticks = super::rescale(target, self.rate, self.timescale);
         Some(first_time.saturating_add(i64::try_from(ticks).ok()?))
@@ -201,11 +202,12 @@ impl StreamPackets {
         while self.catch.queue.is_empty() && !self.ended {
             self.step()?;
         }
-        let Some((first, _, time)) = self.catch.queue.front() else {
+        let Some(queued) = self.catch.queue.front() else {
             return Ok(Stage::Done);
         };
+        let first = &queued.data;
         let flac = flac_sample(first);
-        let first_time = *time;
+        let first_time = queued.pts;
         if self.grid(first, decoder).is_none() {
             return Ok(Stage::Done);
         }
@@ -515,7 +517,7 @@ impl StreamPackets {
     /// `frame`.
     fn placed(&self, frame: u64, decoder: &dyn PacketDecoder) -> Option<u64> {
         let (first_time, first_sample) = self.landing.first?;
-        let (first_packet, _, _) = self.catch.queue.front()?;
+        let first_packet = &self.catch.queue.front()?.data;
         let grid = self.grid(first_packet, decoder)?;
         // The frames from the first packet a packet's time says, unrounded.
         let estimate = |time: i64| -> Option<i128> {
@@ -528,7 +530,8 @@ impl StreamPackets {
         let mut expected = 0u64;
         let warmup = decoder.warmup() as usize;
         let mut before = 0u64;
-        for (index, (packet, _, time)) in self.catch.queue.iter().enumerate() {
+        for (index, queued) in self.catch.queue.iter().enumerate() {
+            let (packet, time) = (&queued.data, &queued.pts);
             let here = match grid {
                 Grid::Flac => flac_sample(packet)?.checked_sub(first_sample?)?,
                 Grid::Steps { step, tolerance } => {

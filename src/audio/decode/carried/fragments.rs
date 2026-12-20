@@ -15,10 +15,11 @@
 //! one before it; one found by a seek must state it, or the file is
 //! read from its first fragment.
 
-use super::{IsoPackets, Reads, decode_error, describe_iso, read_sample, rescale};
-use crate::audio::decode::{Bytes, Coding, DecodeError, Described, Packet, PacketDecoder, Packets};
+use super::{IsoPackets, Reads, choose_iso, decode_error, describe_iso, read_sample, rescale};
+use crate::audio::decode::{
+    Beside, Bytes, Coding, DecodeError, Described, Packet, PacketDecoder, Packets,
+};
 use crate::io::isobmff::demux::{self, Fragments, Sample, TopBox};
-use crate::media;
 
 /// The bytes read at each point of a bisection.
 const PROBE_BYTES: u64 = 64 << 10;
@@ -38,6 +39,8 @@ const TAIL_TRIES: [u64; 3] = [1 << 18, 1 << 20, 16 << 20];
 /// otherwise (`IsoPackets`).
 pub(super) struct Mp4Packets {
     state: State,
+    /// The audio track asked for, from one.
+    wanted: Option<u32>,
 }
 
 enum State {
@@ -50,9 +53,10 @@ enum State {
 }
 
 impl Mp4Packets {
-    pub(super) fn new(bytes: Bytes) -> Mp4Packets {
+    pub(super) fn new(bytes: Bytes, wanted: Option<u32>) -> Mp4Packets {
         Mp4Packets {
             state: State::Head(bytes),
+            wanted,
         }
     }
 
@@ -80,9 +84,13 @@ impl Packets for Mp4Packets {
                     };
                     self.state = match head {
                         Some(fragments) => {
-                            State::Fragments(Box::new(FragmentPackets::new(bytes, fragments)))
+                            State::Fragments(Box::new(FragmentPackets::new(
+                                bytes,
+                                fragments,
+                                self.wanted,
+                            )))
                         }
-                        None => State::Whole(IsoPackets::new(bytes)),
+                        None => State::Whole(IsoPackets::new(bytes, self.wanted)),
                     };
                 }
                 State::Fragments(fragments) => {
@@ -96,7 +104,7 @@ impl Packets for Mp4Packets {
                     else {
                         return Err(DecodeError::damaged("the file was not described"));
                     };
-                    self.state = State::Whole(IsoPackets::new(fragments.bytes));
+                    self.state = State::Whole(IsoPackets::new(fragments.bytes, self.wanted));
                 }
                 State::Whole(whole) => return whole.open(),
                 State::Moving => return Err(DecodeError::damaged("the file was not described")),
@@ -114,6 +122,22 @@ impl Packets for Mp4Packets {
 
     fn advance(&mut self, taken: usize) -> Result<(), DecodeError> {
         self.packets()?.advance(taken)
+    }
+
+    fn beside(&self) -> Beside {
+        match &self.state {
+            State::Fragments(fragments) => fragments.beside(),
+            State::Whole(whole) => whole.beside(),
+            _ => Beside::default(),
+        }
+    }
+
+    fn notes(&self) -> Vec<String> {
+        match &self.state {
+            State::Fragments(fragments) => fragments.notes(),
+            State::Whole(whole) => whole.notes(),
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -147,6 +171,9 @@ enum Seeking {
 struct FragmentPackets {
     bytes: Bytes,
     fragments: Fragments,
+    /// The audio track asked for, from one, and what is beside it.
+    wanted: Option<u32>,
+    beside: Beside,
     /// The audio track's index and number.
     index: usize,
     track_id: u32,
@@ -171,11 +198,13 @@ struct FragmentPackets {
 }
 
 impl FragmentPackets {
-    fn new(bytes: Bytes, fragments: Fragments) -> FragmentPackets {
+    fn new(bytes: Bytes, fragments: Fragments, wanted: Option<u32>) -> FragmentPackets {
         let walk = fragments.after;
         FragmentPackets {
             bytes,
             fragments,
+            wanted,
+            beside: Beside::default(),
             index: 0,
             track_id: 0,
             coding: Coding::Other(String::new()),
@@ -434,16 +463,10 @@ impl FragmentPackets {
     /// last fragment; `None` when the first fragment states no decode
     /// time, so that the fragments cannot be placed by their times.
     fn describe(&mut self) -> Result<Option<Described>, DecodeError> {
-        let Some(index) = self
-            .fragments
-            .movie
-            .tracks
-            .iter()
-            .position(|table| table.track.kind == media::TrackKind::Audio)
-        else {
-            return Err(DecodeError::NotAudio(
-                "the file holds no audio track".to_string(),
-            ));
+        let (index, left) = choose_iso(&self.fragments.movie.tracks, self.wanted)?;
+        self.beside = Beside {
+            metadata: self.fragments.movie.media().metadata,
+            left_out: left,
         };
         let table = &self.fragments.movie.tracks[index];
         let track = table.track.clone();
@@ -584,6 +607,8 @@ impl Packets for FragmentPackets {
             data: &self.packet,
             open: false,
             trim_end: 0,
+            restart: None,
+            trim_start: 0,
         }))
     }
 
@@ -591,5 +616,9 @@ impl Packets for FragmentPackets {
         self.next += 1;
         self.ready = false;
         Ok(())
+    }
+
+    fn beside(&self) -> Beside {
+        self.beside.clone()
     }
 }

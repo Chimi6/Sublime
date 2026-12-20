@@ -12,10 +12,11 @@
 
 use std::collections::VecDeque;
 
-use super::config::{AdtsHeader, Config};
+use super::config::{AdtsHeader, Config, Program};
 use super::decode::FRAME;
 use crate::audio::decode::{Bytes, Coding, DecodeError, Described, Packet, PacketDecoder, Packets};
 use crate::io::id3;
+use crate::io::mp3::bits::{BitReader, BitWriter};
 
 /// The bytes read from the file at a time: several of the largest
 /// frames (8191 bytes).
@@ -135,6 +136,74 @@ impl AdtsPackets {
     }
 }
 
+/// The AudioSpecificConfig of a stream whose ADTS headers state no
+/// channel configuration: the program configuration that starts
+/// `payload`, the first frame's, written into the setup (where a
+/// configuration of 0 is followed by one), as the conversion reads it.
+fn program_setup(header: &AdtsHeader, payload: &[u8]) -> Result<Vec<u8>, DecodeError> {
+    let mut reader = BitReader::new(payload);
+    if reader.read(3) != PROGRAM_ELEMENT {
+        return Err(DecodeError::unsupported(
+            "aac",
+            "the AAC stream does not say how its channels are arranged",
+        ));
+    }
+    let program = Program::read(&mut reader, 0);
+    if reader.position() > payload.len() * 8 {
+        return Err(DecodeError::damaged(
+            "the AAC stream's program configuration is cut short",
+        ));
+    }
+    let lfe = u32::try_from(program.lfe.len()).unwrap_or(u32::MAX);
+    let counts = [program.front.len(), program.side.len(), program.back.len()];
+    if counts.iter().any(|count| *count > 15) || lfe > 3 {
+        return Err(DecodeError::damaged(
+            "the AAC stream's program configuration lists more elements than it can",
+        ));
+    }
+    let mut writer = BitWriter::new();
+    // Object type, sampling frequency index, channel configuration 0,
+    // then the GASpecificConfig: 1024-sample frames, no core coder, no
+    // extension, and the program configuration.
+    let object_type = u32::from(header.profile) + 1;
+    let frequency_index = (header.frequency_index & 0x0F) as u32;
+    writer.write(object_type, 5);
+    writer.write(frequency_index, 4);
+    writer.write(0, 4);
+    writer.write(0, 3);
+    // The element's tag, its object type and frequency index.
+    writer.write(0, 4);
+    writer.write(u32::from(header.profile & 0x03), 2);
+    writer.write(frequency_index, 4);
+    for count in counts {
+        writer.write(count as u32, 4);
+    }
+    writer.write(lfe, 2);
+    // No associated data or coupling elements, no mixdowns.
+    writer.write(0, 3);
+    writer.write(0, 4);
+    writer.write(0, 3);
+    for list in [&program.front, &program.side, &program.back] {
+        for listed in list {
+            writer.write(u32::from(listed.pair), 1);
+            writer.write(u32::from(listed.tag & 0x0F), 4);
+        }
+    }
+    for tag in &program.lfe {
+        writer.write(u32::from(tag & 0x0F), 4);
+    }
+    // Aligned to a byte of the setup, and no comment.
+    let past = writer.position() % 8;
+    if past != 0 {
+        writer.write(0, 8 - past as u32);
+    }
+    writer.write(0, 8);
+    Ok(writer.finish())
+}
+
+/// The identifier of a program configuration element.
+const PROGRAM_ELEMENT: u32 = 5;
+
 /// The frames an ADTS frame decodes to.
 fn frames_of(header: &AdtsHeader) -> u64 {
     (header.blocks * FRAME) as u64
@@ -157,13 +226,17 @@ impl Packets for AdtsPackets {
                 (header, offset)
             }
         };
-        if header.channel_config == 0 {
-            return Err(DecodeError::unsupported(
-                "aac",
-                "an ADTS stream whose channels a program configuration in its frames arranges is not decoded here",
-            ));
-        }
-        let private = Config::from_adts(&header).to_vec();
+        let private = if header.channel_config == 0 {
+            // No numbered arrangement: the first frame starts with a
+            // program configuration, which the setup carries instead.
+            let frame = self.bytes_at(offset, header.frame_bytes)?;
+            let payload = frame
+                .get(header.payload_start()..header.frame_bytes.min(frame.len()))
+                .unwrap_or(&[]);
+            program_setup(&header, payload)?
+        } else {
+            Config::from_adts(&header).to_vec()
+        };
         let config = Config::parse(&private).map_err(|error| match error {
             crate::audio::AudioError::Unsupported(message) => {
                 DecodeError::unsupported("aac", message)
@@ -232,6 +305,8 @@ impl Packets for AdtsPackets {
             data: &bytes[..header.frame_bytes.min(bytes.len())],
             open: false,
             trim_end: 0,
+            restart: None,
+            trim_start: 0,
         }))
     }
 

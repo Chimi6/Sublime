@@ -18,7 +18,9 @@ use std::collections::VecDeque;
 use std::io;
 
 use super::codecs::{decoded_rate, opus_pre_skip};
-use super::{Bytes, Coding, DecodeError, Described, Packet, PacketDecoder, Packets, PcmLayout};
+use super::{
+    Beside, Bytes, Coding, DecodeError, Described, Packet, PacketDecoder, Packets, PcmLayout,
+};
 use crate::audio::SampleFormat;
 use crate::audio::pcm::Endian;
 use crate::audio::source::Source as ByteSource;
@@ -49,11 +51,19 @@ const MAX_PACKET_BYTES: u64 = 16 << 20;
 /// The bytes of an Ogg file's end read for the last page's position.
 const OGG_TAIL_BYTES: u64 = 1 << 16;
 
-/// The packets of the first audio track of a file of `container`.
-pub fn open(container: &'static str, bytes: Bytes) -> Result<Box<dyn Packets>, DecodeError> {
+/// The bytes of an Ogg file's start read for the streams that begin it.
+const OGG_HEAD_BYTES: u64 = 1 << 16;
+
+/// The packets of an audio track of a file of `container`: the
+/// `track`th (from one), or the first.
+pub fn open(
+    container: &'static str,
+    bytes: Bytes,
+    track: Option<u32>,
+) -> Result<Box<dyn Packets>, DecodeError> {
     Ok(match container {
-        "mp4" => Box::new(fragments::Mp4Packets::new(bytes)),
-        "matroska" | "ogg" | "mpegts" => Box::new(StreamPackets::new(container, bytes)),
+        "mp4" => Box::new(fragments::Mp4Packets::new(bytes, track)),
+        "matroska" | "ogg" | "mpegts" => Box::new(StreamPackets::new(container, bytes, track)),
         other => {
             return Err(DecodeError::NotAudio(format!(
                 "{other} files are not read here"
@@ -69,6 +79,56 @@ fn decode_error(error: media::MediaError) -> DecodeError {
         media::MediaError::Unsupported(message) => DecodeError::Damaged(message),
         other => DecodeError::Damaged(other.to_string()),
     }
+}
+
+/// The place among the audio tracks a track is asked for by: the
+/// `wanted`th (from one), or the first. The error names how many there
+/// are when there is no such track.
+fn chosen(audio: &[usize], wanted: Option<u32>) -> Result<usize, DecodeError> {
+    let number = wanted.unwrap_or(1);
+    let found = usize::try_from(number)
+        .ok()
+        .and_then(|number| number.checked_sub(1))
+        .and_then(|place| audio.get(place).copied());
+    match found {
+        Some(index) => Ok(index),
+        None if audio.is_empty() => Err(DecodeError::NotAudio(
+            "the file holds no audio track".to_string(),
+        )),
+        None => Err(DecodeError::RangeInvalid(format!(
+            "--audio-track {number} names no track: the file has {} audio tracks",
+            audio.len()
+        ))),
+    }
+}
+
+/// What is said of a track left out.
+fn left_out(kind: &str, codec: &str) -> String {
+    format!("a {kind} track ({codec}) is left out: one audio track is decoded")
+}
+
+/// The audio track of an MP4 asked for (the `wanted`th, from one, or
+/// the first): its index among `tracks`, and a line for each other
+/// track the decoding leaves out.
+fn choose_iso(
+    tracks: &[demux::TrackTable],
+    wanted: Option<u32>,
+) -> Result<(usize, Vec<String>), DecodeError> {
+    let audio: Vec<usize> = tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, table)| table.track.kind == media::TrackKind::Audio)
+        .map(|(index, _)| index)
+        .collect();
+    let index = chosen(&audio, wanted)?;
+    let mut left = Vec::new();
+    for (other, table) in tracks.iter().enumerate() {
+        if other != index && table.track.kind != media::TrackKind::Other {
+            let kind = table.track.kind.name();
+            left.push(left_out(kind, table.track.codec.name()));
+        }
+    }
+    Ok((index, left))
 }
 
 /// `value` ticks of `from` a second in ticks of `to`, rounded down.
@@ -168,6 +228,9 @@ impl media::Source for Reads<'_> {
 /// The audio track of an MP4, MOV, M4A or 3GP file.
 struct IsoPackets {
     bytes: Bytes,
+    /// The audio track asked for, from one.
+    wanted: Option<u32>,
+    beside: Beside,
     /// The track's samples and their decode times on the decode line,
     /// once the index is read.
     samples: Vec<Sample>,
@@ -178,9 +241,11 @@ struct IsoPackets {
 }
 
 impl IsoPackets {
-    fn new(bytes: Bytes) -> IsoPackets {
+    fn new(bytes: Bytes, wanted: Option<u32>) -> IsoPackets {
         IsoPackets {
             bytes,
+            wanted,
+            beside: Beside::default(),
             samples: Vec::new(),
             starts: Vec::new(),
             next: 0,
@@ -199,15 +264,14 @@ impl Packets for IsoPackets {
         let movie = demux::read(&mut Reads(&mut self.bytes));
         self.bytes.sparing(None);
         let movie = movie.map_err(decode_error)?;
-        let Some(table) = movie
-            .tracks
-            .into_iter()
-            .find(|table| table.track.kind == media::TrackKind::Audio)
-        else {
-            return Err(DecodeError::NotAudio(
-                "the file holds no audio track".to_string(),
-            ));
+        let metadata = movie.media().metadata;
+        let mut tracks = movie.tracks;
+        let (index, left) = choose_iso(&tracks, self.wanted)?;
+        self.beside = Beside {
+            metadata,
+            left_out: left,
         };
+        let table = tracks.swap_remove(index);
         let samples = table.samples;
         let mut starts = Vec::with_capacity(samples.len());
         let described = describe_iso(
@@ -264,6 +328,8 @@ impl Packets for IsoPackets {
             data: &self.packet,
             open: false,
             trim_end: 0,
+            restart: None,
+            trim_start: 0,
         }))
     }
 
@@ -272,6 +338,24 @@ impl Packets for IsoPackets {
         self.ready = false;
         Ok(())
     }
+
+    fn beside(&self) -> Beside {
+        self.beside.clone()
+    }
+}
+
+/// One packet of the audio track, as the reader handed it over.
+struct Queued {
+    data: Vec<u8>,
+    /// Ticks of the track's timescale to drop from the end of what it
+    /// decodes to.
+    discard: u64,
+    /// When it is presented, in the track's timescale: negative for
+    /// what an Ogg stream's first page says to cut from its start.
+    pts: i64,
+    /// The packet starts a later link of a chained Ogg file, coded with
+    /// these headers.
+    restart: Option<Vec<u8>>,
 }
 
 /// Reads `sample`'s bytes into `packet`.
@@ -353,18 +437,26 @@ fn describe_iso(
 #[derive(Default)]
 struct Catch {
     header: Option<Header>,
+    /// The audio track asked for, from one, and the track it is.
+    wanted: Option<u32>,
     track: Option<usize>,
-    /// Each packet, the ticks of the track's timescale to drop from the
-    /// end of what it decodes to, and when it is presented.
-    queue: VecDeque<(Vec<u8>, u64, i64)>,
+    /// The audio tracks of the file, by index.
+    audio: Vec<usize>,
+    queue: VecDeque<Queued>,
+    /// The headers of a link begun and not yet given a packet.
+    restart: Option<Vec<u8>>,
 }
 
 impl MediaSink for Catch {
     fn start(&mut self, header: &Header) -> io::Result<()> {
-        self.track = header
+        self.audio = header
             .tracks
             .iter()
-            .position(|track| track.kind == stream::Kind::Audio);
+            .enumerate()
+            .filter(|(_, track)| track.kind == stream::Kind::Audio)
+            .map(|(index, _)| index)
+            .collect();
+        self.track = chosen(&self.audio, self.wanted).ok();
         self.header = Some(header.clone());
         Ok(())
     }
@@ -378,19 +470,39 @@ impl MediaSink for Catch {
                 "a unit of the file holds more packets than any real one",
             ));
         }
-        self.queue
-            .push_back((packet.data.to_vec(), packet.discard_end, packet.pts));
+        self.queue.push_back(Queued {
+            data: packet.data.to_vec(),
+            discard: packet.discard_end,
+            pts: packet.pts,
+            restart: self.restart.take(),
+        });
         Ok(())
     }
 
     fn finish(&mut self) -> io::Result<()> {
         Ok(())
     }
+
+    /// A later link of the track decoded starts a new stream: its
+    /// first packet carries the link's headers, for the decoder to be
+    /// made again from.
+    fn link(&mut self, track: usize, private: &[u8]) -> io::Result<bool> {
+        if Some(track) != self.track {
+            return Ok(false);
+        }
+        self.restart = Some(private.to_vec());
+        Ok(true)
+    }
 }
 
 /// The audio track of a Matroska, WebM, Ogg or MPEG-TS file.
 struct StreamPackets {
     container: &'static str,
+    /// What the track is coded with, once open.
+    coding: Option<Coding>,
+    beside: Beside,
+    /// What the reader said, taken as it is read.
+    notes: Vec<String>,
     bytes: Bytes,
     reader: Box<dyn Steps>,
     catch: Catch,
@@ -401,22 +513,26 @@ struct StreamPackets {
     passed: u64,
     /// The Ogg file's last position of the audio, once looked for.
     tail: Option<Option<u64>>,
+    /// The last page's position and serial number, once read, and the
+    /// serial numbers of the streams that begin the file: each read
+    /// once, as a read of one may wait while the other is let go.
+    last_page: Option<Option<(u64, u32)>>,
+    serials: Option<Vec<u32>>,
     /// The audio track's timescale and the decoder's rate: a packet's
     /// ticks to drop are frames times one over the other.
     timescale: u64,
     rate: u64,
-    /// The audio track: its number in the file, its coding, and the
-    /// nanoseconds its block times are ahead of its packets' (Matroska's
-    /// codec delay).
+    /// The audio track: its number in the file, and the nanoseconds
+    /// its block times are ahead of its packets' (Matroska's codec
+    /// delay).
     track_id: u32,
-    coding: Option<Coding>,
     delay: u64,
     /// How far a seek's jump has come.
     landing: jump::Landing,
 }
 
 impl StreamPackets {
-    fn new(container: &'static str, bytes: Bytes) -> StreamPackets {
+    fn new(container: &'static str, bytes: Bytes, wanted: Option<u32>) -> StreamPackets {
         let source = ByteSource::owned(Box::new(Front::new(bytes.window())));
         let reader: Box<dyn Steps> = match container {
             "ogg" => Box::new(OggReader::owning(source)),
@@ -425,17 +541,24 @@ impl StreamPackets {
         };
         StreamPackets {
             container,
+            coding: None,
+            beside: Beside::default(),
+            notes: Vec::new(),
             bytes,
             reader,
-            catch: Catch::default(),
+            catch: Catch {
+                wanted,
+                ..Catch::default()
+            },
             ended: false,
             steps: 0,
             passed: 0,
             tail: None,
+            last_page: None,
+            serials: None,
             timescale: 1,
             rate: 1,
             track_id: 0,
-            coding: None,
             delay: 0,
             landing: jump::Landing::default(),
         }
@@ -453,6 +576,12 @@ impl StreamPackets {
             let ended = self.reader.end(&mut self.catch);
             self.settle(ended)?;
             self.ended = true;
+            let notes = self.reader.take_notes();
+            for said in notes.losses.into_iter().chain(notes.warnings) {
+                if !self.notes.contains(&said) {
+                    self.notes.push(said);
+                }
+            }
         }
         Ok(())
     }
@@ -472,12 +601,66 @@ impl StreamPackets {
         Ok(value)
     }
 
+    /// The serial numbers of the streams that begin an Ogg file: those
+    /// of its first pages that say they begin one.
+    fn ogg_serials(&mut self) -> Result<Vec<u32>, DecodeError> {
+        if let Some(serials) = &self.serials {
+            return Ok(serials.clone());
+        }
+        let length = self.bytes.length();
+        let mut head = vec![0u8; length.min(OGG_HEAD_BYTES) as usize];
+        self.bytes.sparing(Some(OGG_HEAD_BYTES));
+        let read = self.bytes.read_at(0, &mut head);
+        self.bytes.sparing(None);
+        let read = read?;
+        head.truncate(read);
+        let mut serials = Vec::new();
+        let mut at = 0usize;
+        while let Some(page) = head.get(at..at + 27) {
+            let beginning = page[5] & 2 != 0;
+            if &page[..4] != b"OggS" || !beginning {
+                break;
+            }
+            serials.push(u32::from_le_bytes([page[14], page[15], page[16], page[17]]));
+            let segments = usize::from(page[26]);
+            let Some(table) = head.get(at + 27..at + 27 + segments) else {
+                break;
+            };
+            let body: usize = table.iter().map(|size| usize::from(*size)).sum();
+            at += 27 + segments + body;
+        }
+        self.bytes.progress();
+        self.serials = Some(serials.clone());
+        Ok(serials)
+    }
+
     /// The last granule position in an Ogg file of one stream: its
-    /// length in frames, read from the last page.
+    /// length in frames, read from the last page; `None` too when the
+    /// last page is of a stream that did not begin the file (a chain).
     fn ogg_tail(&mut self) -> Result<Option<u64>, DecodeError> {
         if let Some(tail) = self.tail {
             return Ok(tail);
         }
+        let last = match self.last_page {
+            Some(last) => last,
+            None => {
+                let last = self.ogg_last_page()?;
+                self.last_page = Some(last);
+                last
+            }
+        };
+        let serials = self.ogg_serials()?;
+        // A chain's last position counts from its last link's start.
+        let last = last
+            .filter(|(_, serial)| serials.contains(serial))
+            .map(|(granule, _)| granule);
+        self.tail = Some(last);
+        Ok(last)
+    }
+
+    /// The position and serial number of an Ogg file's last page that
+    /// has a position.
+    fn ogg_last_page(&mut self) -> Result<Option<(u64, u32)>, DecodeError> {
         let length = self.bytes.length();
         let from = length.saturating_sub(OGG_TAIL_BYTES);
         let mut end = vec![0u8; (length - from) as usize];
@@ -492,19 +675,48 @@ impl StreamPackets {
             .and_then(|rest| rest.windows(4).position(|window| window == b"OggS"))
         {
             let page = at + found;
-            if let Some(field) = end.get(page + 6..page + 14) {
-                let mut granule = [0u8; 8];
-                granule.copy_from_slice(field);
-                let granule = i64::from_le_bytes(granule);
+            if let Some(field) = end.get(page + 6..page + 18) {
+                let granule = i64::from_le_bytes([
+                    field[0], field[1], field[2], field[3], field[4], field[5], field[6], field[7],
+                ]);
+                let serial = u32::from_le_bytes([field[8], field[9], field[10], field[11]]);
                 if granule >= 0 {
-                    last = Some(granule as u64);
+                    last = Some((granule as u64, serial));
                 }
             }
             at = page + 4;
         }
         self.bytes.progress();
-        self.tail = Some(last);
         Ok(last)
+    }
+}
+
+impl StreamPackets {
+    /// The frames an Ogg Vorbis stream's first page says to cut from
+    /// its start: the first packet's time, when it is before zero.
+    fn ogg_start_cut(&mut self) -> Result<u64, DecodeError> {
+        // The first packet of the track may come after the header (a
+        // file whose other stream's data comes first).
+        let mut steps = 0;
+        while self.catch.queue.is_empty() && !self.ended && steps < MAX_HEADER_STEPS {
+            self.step()?;
+            steps += 1;
+        }
+        let first = self.catch.queue.front().map_or(0, |queued| queued.pts);
+        Ok(first.min(0).unsigned_abs())
+    }
+
+    /// The frames to cut from the start of a link a packet begins: its
+    /// pre-skip (Opus), or what its first page says (Vorbis).
+    fn link_cut(&self, queued: &Queued) -> u64 {
+        let Some(headers) = &queued.restart else {
+            return 0;
+        };
+        match self.coding {
+            Some(Coding::Opus) => opus_pre_skip(headers).unwrap_or(0),
+            Some(Coding::Vorbis) => queued.pts.min(0).unsigned_abs(),
+            _ => 0,
+        }
     }
 }
 
@@ -528,9 +740,33 @@ impl Packets for StreamPackets {
             return Err(DecodeError::damaged("the file was not described"));
         };
         let Some(index) = self.catch.track else {
-            return Err(DecodeError::NotAudio(
-                "the file holds no audio track".to_string(),
-            ));
+            return Err(chosen(&self.catch.audio, self.catch.wanted)
+                .err()
+                .unwrap_or_else(|| DecodeError::damaged("the file was not described")));
+        };
+        let mut left = Vec::new();
+        for (other, track) in header.tracks.iter().enumerate() {
+            if other == index {
+                continue;
+            }
+            let kind = match track.kind {
+                stream::Kind::Audio => "audio",
+                stream::Kind::Video => "video",
+                _ => "subtitle",
+            };
+            let codec = stream::bridge::shared_codec(&track.codec);
+            left.push(left_out(kind, codec.name()));
+        }
+        if !header.chapters.is_empty() {
+            left.push("the chapters are dropped".to_string());
+        }
+        let mut metadata = header.metadata.clone();
+        if metadata.tags.is_empty() {
+            metadata.tags = header.tracks[index].tags.clone();
+        }
+        self.beside = Beside {
+            metadata,
+            left_out: left,
         };
         let single = header.tracks.len() == 1;
         let duration = header.duration;
@@ -565,8 +801,11 @@ impl Packets for StreamPackets {
             Coding::Opus => opus_pre_skip(&track.private).unwrap_or(0),
             // ffmpeg states a codec delay for Vorbis that is its own
             // decoder's (whose first packet gives a half block); ours
-            // gives nothing for the first packet, as libvorbis does,
-            // and the conversion keeps every frame it gives.
+            // gives nothing for the first packet, as libvorbis does.
+            // In Ogg, a first page whose position is less than the
+            // frames its packets decode to says to cut the difference
+            // from the start, as libvorbis does.
+            Coding::Vorbis if self.container == "ogg" => self.ogg_start_cut()?,
             Coding::Vorbis => 0,
             // Nanoseconds to the nearest frame: a delay of 1024 frames
             // is stated as 23,219,955 ns or as 23,219,954.
@@ -579,10 +818,15 @@ impl Packets for StreamPackets {
         let mut frames = flac_frames(&coding, &track.private);
         if frames.is_none() && self.container == "ogg" && single {
             // An Ogg page's position counts the stream's frames (at
-            // 48 kHz for Opus) from before the pre-skip.
+            // 48 kHz for Opus) from before the pre-skip, and a Vorbis
+            // stream's from after what its start cut.
+            let origin = match coding {
+                Coding::Opus => lead,
+                _ => 0,
+            };
             frames = self
                 .ogg_tail()?
-                .map(|granule| granule.saturating_sub(lead).min(u64::MAX / 2));
+                .map(|granule| granule.saturating_sub(origin).min(u64::MAX / 2));
         }
         self.timescale = u64::from(track.timescale.max(1));
         self.rate = rate;
@@ -619,12 +863,23 @@ impl Packets for StreamPackets {
             if self.catch.queue.len() <= warmup {
                 break;
             }
+            // A packet that starts a link is never passed over: the
+            // decoder is made again there.
+            let starts_link = self
+                .catch
+                .queue
+                .iter()
+                .take(warmup + 1)
+                .any(|queued| queued.restart.is_some());
+            if starts_link {
+                break;
+            }
             let lengths: Option<Vec<u64>> = self
                 .catch
                 .queue
                 .iter()
                 .take(warmup + 1)
-                .map(|(packet, _, _)| decoder.frames_in(packet).map(u64::from))
+                .map(|queued| decoder.frames_in(&queued.data).map(u64::from))
                 .collect();
             // A packet that does not say how long it is: decoding goes
             // on from here, and the reading cuts what is before.
@@ -646,19 +901,33 @@ impl Packets for StreamPackets {
             self.step()?;
         }
         let (timescale, rate) = (self.timescale, self.rate);
-        Ok(self.catch.queue.front().map(|(data, discard, _)| Packet {
-            data,
+        let Some(queued) = self.catch.queue.front() else {
+            return Ok(None);
+        };
+        let trim_start = self.link_cut(queued);
+        Ok(Some(Packet {
+            data: &queued.data,
             open: false,
             // Rounded up, as the conversion drops them.
             trim_end: u64::try_from(
-                (u128::from(*discard) * u128::from(rate)).div_ceil(u128::from(timescale)),
+                (u128::from(queued.discard) * u128::from(rate)).div_ceil(u128::from(timescale)),
             )
             .unwrap_or(u64::MAX),
+            restart: queued.restart.as_deref(),
+            trim_start,
         }))
     }
 
     fn advance(&mut self, _taken: usize) -> Result<(), DecodeError> {
         self.catch.queue.pop_front();
         Ok(())
+    }
+
+    fn beside(&self) -> Beside {
+        self.beside.clone()
+    }
+
+    fn notes(&self) -> Vec<String> {
+        self.notes.clone()
     }
 }

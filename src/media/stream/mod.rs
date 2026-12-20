@@ -262,6 +262,17 @@ pub trait MediaSink {
     /// Adds what the sink tolerated and what it could not hold to
     /// `notes`; asked once, after `finish`.
     fn notes(&mut self, _notes: &mut Notes) {}
+
+    /// A later link of a chained Ogg file starts on `track`: the
+    /// packets of the track that follow are coded with `private`, the
+    /// link's own headers. True when the sink takes the link as a new
+    /// stream (a decoder made again from `private`, the link's start
+    /// skipped by it): then a link of other settings is joined too, so
+    /// long as its codec, rate and channels are the track's. False, as
+    /// a copy answers, joins only a link whose settings are the first's.
+    fn link(&mut self, _track: usize, _private: &[u8]) -> io::Result<bool> {
+        Ok(false)
+    }
 }
 
 impl<S: MediaSink + ?Sized> MediaSink for &mut S {
@@ -283,6 +294,10 @@ impl<S: MediaSink + ?Sized> MediaSink for &mut S {
 
     fn notes(&mut self, notes: &mut Notes) {
         (**self).notes(notes);
+    }
+
+    fn link(&mut self, track: usize, private: &[u8]) -> io::Result<bool> {
+        (**self).link(track, private)
     }
 }
 

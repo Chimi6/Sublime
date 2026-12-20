@@ -6,6 +6,7 @@ section under a version heading.
 
 ## [Unreleased]
 
+
 ### Changed
 
 - **`warnings` from `probeAudio` and `decodeAudio`'s summary are now `{ code, message }` objects, not strings** (a shape change; match on `code`): `he-aac-core-only`, `aac-channel-left-out`, `aac-coupling-left-out`, `aac-damaged-silence`, `packets-dropped`, `opus-concealed`, or `decoder-note`, beside the words as before (wasm/README.md, Warnings).
@@ -22,6 +23,7 @@ section under a version heading.
 ### Added
 
 - `bundles.json` lists, for each module, `files`: every script its loader imports or starts for it (`sublime.js` or `sublime-threads.js` and `sublime-threads-worker.js`, with `sublime-media.js` and `sublime-decode.js` where the module has the media or audio family), `fallback` for a threaded module, and `media` beside `decodeAudio`, so an updater installs exactly what a module needs. `wasm/bundle.mjs --manifest` holds the lists to the loaders' own imports.
+- The sound of MP4, MOV and 3GP files (with video or without), MPEG transport streams, and Matroska and WebM files of any codec `decodeAudio` decodes converts to WAV, AIFF, FLAC and MP3 on the command line: `sublime convert movie.mp4 sound.wav`, `x.ts` to `.mp3`, a Matroska file's AAC to `.flac`. AAC, ALAC, FLAC, MP3, Opus, Vorbis and uncompressed samples, the first audio track or `--audio-track`'s, cut by `--start` and `--end`, tags kept (`--strip-metadata` leaves them out), the tracks left out reported as a loss. The command line now decodes every container through the browser's decoder (`audio::decode`), so the two give the same samples (AAC and MP3 rounded to 16 bits, FLAC, ALAC and uncompressed samples to their own bits, Vorbis and Opus as 32-bit floats); 1.5.0 planned `mp4 -> wav` through a stream copy into FLAC, which failed for AAC, and had no path from MPEG-TS or 3GP. Into FLAC, a FLAC track is still copied as it is. M4A's Opus and uncompressed tracks, which 1.5.0 refused, are decoded the same way.
 
 ### Fixed
 
@@ -29,6 +31,10 @@ section under a version heading.
 - The threaded loader runs each `decodeAudio` on its conversion worker from start to end: the worker reads a `Blob` itself and streams the chunks in transferred buffers, at most 8 MiB ahead of the caller, instead of a round trip through the page for every step and every read. An hour of MP3 on a page busy 40 ms of every 50 decodes in 10.2 s instead of 41.5 s under node; other calls run between the decoding's steps, and a crash fails the decoding by name.
 - `decodeAudio` reads a `Blob` 4 MiB at a time once the module's reads follow one another, the next block read while the module decodes, and with `FileReaderSync` in a worker: in Chrome each read of a `Blob` cost milliseconds whatever its length, which made an hour of WAV take 13 s, most of it waiting on 607 reads (DOCS/benchmarks/decode-audio-wasm.md). The blocks are read with `arrayBuffer()`, no longer a BYOB reader: in Chrome 158 a BYOB read of a `Blob` sometimes never settled, hundreds of reads into a file, and the decoding stopped for good (seen in a worker and on a page, on FLAC, WAV and MP3).
 - MPEG audio Layer II and I files (`.mp2`, `.mp1`) and ASF files (`.wma`) are refused as `codec-unsupported` with `codec` `mp2`, `mp1` or `wma` (the message naming WMA 1, 2, 9 Professional, Lossless or Voice from the stream's format tag), not as `not-audio`, and `probeAudio` describes them (`decodable: false`) from their header; MP2 in MPEG-TS is named `mp2`, not `mkv:A_MPEG/L2`.
+- The command line decodes a chained Ogg file link by link and cuts a Vorbis stream's start as `decodeAudio` does (below), since both decode through the same reading.
+- `decodeAudio` decodes a chained Ogg file (Vorbis or Opus streams one after another) link by link: each link's headers make the decoder again and its own start is cut (Opus's pre-skip), so the chain is its links' samples one after the other, where 1.5.0 ran the links through one decoder and cut the result at the last link's length. A link of another rate or channel count ends the decoding there, with a warning. The length of a chain is not given ahead (`frames` and `duration` null).
+- `decodeAudio` cuts the start of an Ogg Vorbis stream whose first page says to (its granule position less than its packets decode to), as libvorbis and oggdec do.
+- `decodeAudio` and `probeAudio` read an ADTS (`.aac`) stream whose channels a program configuration arranges (channel configuration 0, as ffmpeg writes four channels in quad), which 1.5.0 refused while the command line converted it.
 
 ## [1.5.0] - 2026-12-19
 

@@ -20,6 +20,14 @@ a stream copy. The model it converts through is `DOCS/formats/media.md`.
   stay outside the module (`remux`): `wasm/README.md`. Shipped.
 - Benchmarks against `ffmpeg -c copy`, MP4Box and the `mp4` and
   `mp4parse` crates: `DOCS/benchmarks/mp4-remux.md`.
+- The sound decoded, with both the audio and the media family: `mp4`,
+  `mov` and `3gp` to `wav`, `aiff`, `flac` and `mp3`
+  (`converters::decode`, through `audio::decode` as `decodeAudio`
+  decodes it: the first audio track or `--audio-track`'s, of AAC, ALAC,
+  FLAC, MP3, Opus or uncompressed samples, the edit list applied; video
+  and the other tracks dropped, a loss; a FLAC track into `flac` copied
+  as it is). `m4a` keeps its own pairs (`converters::m4a`), which hand
+  Opus and uncompressed samples to the same decoder.
 
 Oracles: 23 fixtures written by ffmpeg (`scripts/gen-media-fixtures.sh`,
 `tests/fixtures/mp4`: H.264, HEVC, AV1, VP9 video; AAC, Opus, MP3, AC-3,

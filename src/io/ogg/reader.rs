@@ -336,7 +336,7 @@ impl OggReader<'_, '_> {
         if completed.first().is_some_and(|first| first.carried) {
             carried_packet = std::mem::take(&mut stream.packet);
         }
-        let data_from = self.describe(index, completed, page, &carried_packet)?;
+        let data_from = self.describe(index, completed, page, &carried_packet, sink)?;
         if self.stopped {
             return Ok(());
         }
@@ -376,6 +376,7 @@ impl OggReader<'_, '_> {
         completed: &[Completed],
         page: &[u8],
         carried: &[u8],
+        sink: &mut dyn MediaSink,
     ) -> Result<usize, MediaError> {
         for (position, packet) in completed.iter().enumerate() {
             let Some(stream) = self.streams.get_mut(index) else {
@@ -408,7 +409,7 @@ impl OggReader<'_, '_> {
                 && stream.headers_wanted == 1
             {
                 // No count was given and this is a frame.
-                self.finish_headers(index)?;
+                self.finish_headers(index, sink)?;
                 return Ok(position);
             }
             if stream.headers.len() < 64 && data.len() <= crate::audio::metadata::MAX_BYTES as usize
@@ -417,7 +418,7 @@ impl OggReader<'_, '_> {
             }
             let uncounted = stream.announced == Announced::Flac && stream.headers_wanted == 1;
             if stream.headers.len() >= stream.headers_wanted && !uncounted {
-                self.finish_headers(index)?;
+                self.finish_headers(index, sink)?;
             }
         }
         Ok(completed.len())
@@ -425,7 +426,7 @@ impl OggReader<'_, '_> {
 
     /// A stream's headers are all here: makes its track, or joins it to
     /// the track of the link before.
-    fn finish_headers(&mut self, index: usize) -> Result<(), MediaError> {
+    fn finish_headers(&mut self, index: usize, sink: &mut dyn MediaSink) -> Result<(), MediaError> {
         let position_in_file = self.header.tracks.len();
         let Some(stream) = self.streams.get_mut(index) else {
             return Ok(());
@@ -572,12 +573,14 @@ impl OggReader<'_, '_> {
         };
         if self.started {
             // A later link of a chain: its packets continue the track
-            // of the first link that has the same settings.
-            let same = |existing: &Track| {
+            // of the first link of the same codec, rate and channels. A
+            // sink that decodes takes a link of other settings (its
+            // decoder made again from the link's headers); a copy only
+            // one whose settings are the first's.
+            let alike = |existing: &Track| {
                 existing.codec == track.codec
                     && existing.timescale == track.timescale
                     && existing.audio == track.audio
-                    && same_settings(&existing.codec, &existing.private, &track.private)
             };
             let taken: Vec<usize> = self
                 .streams
@@ -585,15 +588,24 @@ impl OggReader<'_, '_> {
                 .filter(|other| !other.ended)
                 .filter_map(|other| other.output)
                 .collect();
-            let joined = self
+            let candidate = self
                 .header
                 .tracks
                 .iter()
                 .enumerate()
-                .position(|(output, existing)| !taken.contains(&output) && same(existing));
-            let Some(output) = joined else {
+                .position(|(output, existing)| !taken.contains(&output) && alike(existing));
+            let mut joined = None;
+            if let Some(output) = candidate {
+                let restarts = sink.link(output, &track.private)?;
+                let existing = &self.header.tracks[output];
+                let same = same_settings(&existing.codec, &existing.private, &track.private);
+                if restarts || same {
+                    joined = Some((output, restarts));
+                }
+            }
+            let Some((output, restarts)) = joined else {
                 self.notes.lose(
-                    "the file chains streams with different settings: only the first is kept",
+                    "a link of the chained file is coded otherwise than the first (another codec, rate or channels, or for a copy other settings): it and the links after it are dropped",
                 );
                 self.stopped = true;
                 return Ok(());
@@ -619,14 +631,20 @@ impl OggReader<'_, '_> {
                 return Ok(());
             };
             stream.output = Some(output);
-            stream.offset = end.max(0);
             // One stream has one start: what this link's decoder was to
             // skip at its own start, and what the link before was to
-            // drop at its end, are played.
+            // drop at its end, are played. A sink that decodes the link
+            // anew skips its start itself, and counts its times from
+            // the link's own start.
             stream.pre_skip = 0;
-            self.notes.warn(
-                "a chained file's links are joined into one stream: the few milliseconds each link marks to skip where it starts and ends are played",
-            );
+            if restarts {
+                stream.offset = 0;
+            } else {
+                stream.offset = end.max(0);
+                self.notes.warn(
+                    "a chained file's links are joined into one stream: the few milliseconds each link marks to skip where it starts and ends are played",
+                );
+            }
             return Ok(());
         }
         if self.header.tracks.is_empty() {

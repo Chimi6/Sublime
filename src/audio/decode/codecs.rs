@@ -7,7 +7,7 @@
 use super::{Coding, DecodeError, PacketDecoder, PcmLayout, Planar, Setup, full_scale};
 use crate::audio::AudioError;
 use crate::audio::pcm::{self, Packing};
-use crate::audio::{MAX_CHANNELS, SampleFormat};
+use crate::audio::{Layout, MAX_CHANNELS, SampleFormat};
 use crate::io::aac::{self, AdtsHeader};
 use crate::io::alac;
 use crate::io::flac::decode::{Decoder as FlacFrames, FrameError, parse_header};
@@ -363,6 +363,10 @@ impl PacketDecoder for AacDecoder {
         AAC_WARMUP
     }
 
+    fn layout(&self) -> Layout {
+        self.decoder.layout()
+    }
+
     fn notes(&self) -> Vec<String> {
         let mut notes: Vec<String> = self
             .decoder
@@ -418,6 +422,10 @@ impl PacketDecoder for AlacDecoder {
 
     fn reset(&mut self) {
         self.decoder.reset();
+    }
+
+    fn layout(&self) -> Layout {
+        self.decoder.layout()
     }
 }
 
@@ -617,6 +625,16 @@ impl PacketDecoder for OpusDecoder {
 
     fn warmup(&self) -> u32 {
         OPUS_WARMUP
+    }
+
+    /// Mapping families 0 and 1 are put in WAV's order; another family's
+    /// channels mean what the stream says, which WAV cannot.
+    fn layout(&self) -> Layout {
+        if self.decoder.head().mapping_family <= 1 {
+            Layout::implied(self.decoder.channels() as u16)
+        } else {
+            Layout::UNSPECIFIED
+        }
     }
 
     fn notes(&self) -> Vec<String> {

@@ -400,6 +400,8 @@ impl Packets for Mp3Packets {
             data: &self.feed.held()[..length],
             open: false,
             trim_end: 0,
+            restart: None,
+            trim_start: 0,
         }))
     }
 
