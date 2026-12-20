@@ -76,6 +76,22 @@ Machine: Intel Core i7-13700K, Linux, rustc 1.100.1.
 | opus (24 kbit/s, SILK and hybrid) -> wav: time | 1.27 s | 1.05 s (opusdec) | FAIL (0.83x) |
 | any -> wav: peak memory | 200 to 218 MB | 3.0 to 4.7 MB | FAIL: the WAV is held whole |
 
+### 2026-12-19, `perf/audio-decode`, the WAV written as it arrives
+
+Machine: Intel Core i7-13700K, Linux, rustc 1.100.1, load average 2.9 to
+3.3. The same three files; ours before (1.5.0 at 04a241a) and after the
+WAV writer's change, three runs each, the median, pinned to core 2.
+
+| Ours, to WAV | Before: time | Before: peak memory | After: time | After: peak memory |
+|---|---|---|---|---|
+| Vorbis q5 | 0.61 s | 205.4 MB | 0.61 s | 6.7 MB |
+| opus-128k | 1.70 s | 222.9 MB | 1.60 s | 6.5 MB |
+| opus-24k-speech | 1.41 s | 222.9 MB | 1.30 s | 6.5 MB |
+
+The output files are byte for byte the same. The memory line passes
+(oggdec 3.0 MB and opusdec 4.4 to 4.7 MB are below it, ffmpeg's 70 MB
+above); what is left is the process and its tables.
+
 ## What the numbers show
 
 - **Vorbis is fast.** Ahead of every other decoder, libvorbis included
@@ -86,7 +102,7 @@ Machine: Intel Core i7-13700K, Linux, rustc 1.100.1.
   spends its time in the band shapes and the inverse transform, the
   SILK path in its fixed-point synthesis filter and resampler; none is
   vectorised.
-- **Memory.** The decoded length is not known ahead, so the WAV writer
-  holds every sample until the end (`DOCS/STATE.md`, Tech Debt);
-  decoding itself takes a few megabytes. Into FLAC or MP3 the output is
-  not held.
+- **Memory.** In the first run the decoded length was not known ahead,
+  so the WAV writer held every sample until the end; since
+  `perf/audio-decode` it writes them as they come and amends the sizes
+  (6.5 to 6.7 MB). Into FLAC or MP3 the output was never held.

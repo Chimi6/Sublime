@@ -117,8 +117,31 @@ pub(crate) fn write_audio(
     fill: &mut dyn FnMut(&mut dyn AudioSink) -> Result<Notes, ConvertError>,
 ) -> Result<(), ConvertError> {
     let notes = match format {
-        AudioFormat::Wav => fill(&mut WavWriter::new(output))?,
-        AudioFormat::Aiff => fill(&mut AiffWriter::new(output))?,
+        AudioFormat::Wav => {
+            let mut writer = if context.output_rewindable {
+                WavWriter::rewindable(output)
+            } else {
+                WavWriter::new(output)
+            };
+            let notes = fill(&mut writer)?;
+            // The sizes of a stream of unknown length, known only now.
+            if let Some((offset, bytes)) = writer.amendment() {
+                context.amend(offset, bytes, "the WAV's sizes");
+            }
+            notes
+        }
+        AudioFormat::Aiff => {
+            let mut writer = if context.output_rewindable {
+                AiffWriter::rewindable(output)
+            } else {
+                AiffWriter::new(output)
+            };
+            let notes = fill(&mut writer)?;
+            if let Some((offset, bytes)) = writer.amendment() {
+                context.amend(offset, bytes, "the AIFF's sizes");
+            }
+            notes
+        }
         AudioFormat::Flac => {
             let effort = context.options.effort.unwrap_or_default();
             let mut writer = FlacWriter::new(output, effort);

@@ -362,7 +362,10 @@ pub fn write_via_part(
     context: &mut Context<'_>,
 ) -> Result<(), CliError> {
     let mut parts = FileParts::new(output);
+    // A file of one part takes the amendments (`FileParts::amend`).
+    context.output_rewindable = true;
     let executed = planner::execute_parts(plan, input, &mut parts, context);
+    context.output_rewindable = false;
     match executed {
         Ok(()) => {
             if let Err(error) = parts.amend(context) {
