@@ -126,6 +126,14 @@ check(lossless.status === "converted" && utf8(lossless.bytes.subarray(0, 4)) ===
 const losslessBack = await sublime.convert(lossless.bytes, "flac", "wav");
 check(losslessBack.status === "converted" && sameBytes(new Uint8Array(toneFrames16.buffer), losslessBack.bytes.subarray(losslessBack.bytes.length - toneFrames16.byteLength)), "encodeAudio -> flac holds the samples given");
 check((await sublime.encodeAudio(toneFrames16, { sampleRate: 96000, channels: 2 }, "mp3")).status === "failed", "encodeAudio refuses a rate MP3 does not have");
+const aacM4a = await sublime.encodeAudio([toneLeft, toneRight], { sampleRate: 44100 }, "m4a", { quality: 80 });
+check(aacM4a.status === "converted-with-loss" && utf8(aacM4a.bytes.subarray(4, 8)) === "ftyp", `encodeAudio -> m4a: ${aacM4a.status} ${aacM4a.message}`);
+check(sameBytes((await sublime.encodeAudio(toneBuffer, null, "m4a", { quality: 80 })).bytes, aacM4a.bytes), "encodeAudio -> m4a takes an AudioBuffer");
+const aacBack = await sublime.convert(aacM4a.bytes, "m4a", "wav");
+check(aacBack.status.startsWith("converted") && aacBack.bytes.length === 44 + toneFrames16.byteLength, `encodeAudio -> m4a decodes as long as it went in: ${aacBack.bytes.length}`);
+const adts = await sublime.encodeAudio(toneFrames16, { sampleRate: 44100, channels: 2 }, "aac", { bitrate: 128 });
+check(adts.status === "converted-with-loss" && adts.bytes[0] === 0xff, `encodeAudio -> aac: ${adts.status} ${adts.message}`);
+check((await sublime.encodeAudio(toneFrames16, { sampleRate: 44000, channels: 2 }, "m4a")).status === "failed", "encodeAudio refuses a rate AAC does not have");
 check((await sublime.encodeAudio(toneFrames16, { sampleRate: 44100, channels: 2 }, "png")).status === "no-path", "encodeAudio refuses an image format");
 
 // The status is this file's: 8-bit PPM to PNG may lose something of other

@@ -106,14 +106,14 @@ fn decodes(entry: &sublime::converter::Entry) -> bool {
     }
 }
 
-/// Whether a copy into FLAC decoded a Vorbis or Opus stream instead (as
-/// it does when the input is a file): the slices refuse it.
+/// Whether a copy into FLAC decoded a Vorbis or Opus stream instead, or
+/// one into M4A encoded a Vorbis stream as AAC (as they do when the input
+/// is a file): the slices refuse it.
 fn decoded(expected: &Result<Copied, String>) -> bool {
     expected.as_ref().is_ok_and(|copied| {
-        copied
-            .losses
-            .iter()
-            .any(|loss| loss.contains("float samples converted"))
+        copied.losses.iter().any(|loss| {
+            loss.contains("float samples converted") || loss.contains("decoded and encoded as AAC")
+        })
     })
 }
 

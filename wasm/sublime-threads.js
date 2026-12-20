@@ -484,7 +484,8 @@ export class SublimeThreads {
   /**
    * Writes samples already in hand as an audio file, with no WAV made
    * first; `Sublime.encodeAudio`, as a promise:
-   * `await sublime.encodeAudio(audioBuffer, null, "mp3", { quality: 80 })`.
+   * `await sublime.encodeAudio(audioBuffer, null, "mp3", { quality: 80 })`,
+   * or `"m4a"` and `"aac"` for AAC (`{ quality }` or `{ bitrate }` too).
    * `pcm` is an `AudioBuffer`, an array of Float32Arrays (one a channel),
    * or one Float32Array or Int16Array of interleaved frames with
    * `spec = { sampleRate, channels }` (`planar: true` for a Float32Array

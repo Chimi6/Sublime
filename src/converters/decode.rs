@@ -513,6 +513,11 @@ pub fn pairs() -> &'static [DecodePair] {
         let mut pairs = Vec::new();
         for from in SOURCES {
             for (to, write, fidelity) in writers() {
+                // Into M4A is the stream copy's: an Opus or FLAC track
+                // goes in as it is, and Vorbis is encoded as AAC there.
+                if write == AudioFormat::M4a {
+                    continue;
+                }
                 let name = format!("{}-to-{}", from.id, to.id);
                 pairs.push(DecodePair {
                     name: Box::leak(name.into_boxed_str()),
@@ -542,10 +547,11 @@ mod tests {
     #[test]
     fn every_source_reaches_every_writer() {
         let writers = writers().count();
-        assert_eq!(pairs().len(), SOURCES.len() * writers);
+        assert_eq!(pairs().len(), SOURCES.len() * (writers - 1));
         assert!(stands_in_for(&formats::MP4, &formats::FLAC));
         assert!(stands_in_for(&formats::MPEGTS, &formats::WAV));
         assert!(!stands_in_for(&formats::M4A, &formats::WAV));
+        assert!(!stands_in_for(&formats::MKV, &formats::M4A));
     }
 
     #[test]

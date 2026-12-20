@@ -165,10 +165,12 @@ for (const { name, from, bytes } of fixtures) {
       // (`converters::decode`) and copies only a FLAC track, which is
       // what remux makes: held to convert where both copy, and
       // otherwise remux makes nothing (M4A's sound too, by the audio
-      // pair). A transport stream into Ogg is
-      // planned through its sound decoded into FLAC, which remux has no
-      // path for.
-      const decodes = from !== "flac" && (to === "flac" || (from === "ts" && to === "ogg"));
+      // pair). A transport stream into Ogg is planned through its sound
+      // decoded into FLAC, which remux has no path for. Vorbis into M4A
+      // is decoded and encoded as AAC: no copy either.
+      const encodes = (loss) => loss.includes("decoded and encoded as AAC");
+      const decodes = (from !== "flac" && (to === "flac" || (from === "ts" && to === "ogg")))
+        || (expected.losses ?? []).some(encodes);
       if (decodes) {
         const copy = await sublime.remux(counting(bytes), from, to, options);
         if (copy.status.startsWith("converted") && expected.status.startsWith("converted")) {
