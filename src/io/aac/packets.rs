@@ -305,6 +305,8 @@ impl Packets for AdtsPackets {
             data: &bytes[..header.frame_bytes.min(bytes.len())],
             open: false,
             trim_end: 0,
+            restart: None,
+            trim_start: 0,
         }))
     }
 

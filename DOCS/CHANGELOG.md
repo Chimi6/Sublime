@@ -8,6 +8,8 @@ section under a version heading.
 
 ### Fixed
 
+- `decodeAudio` decodes a chained Ogg file (Vorbis or Opus streams one after another) link by link: each link's headers make the decoder again and its own start is cut (Opus's pre-skip), so the chain is its links' samples one after the other, where 1.5.0 ran the links through one decoder and cut the result at the last link's length. A link of another rate or channel count ends the decoding there, with a warning. The length of a chain is not given ahead (`frames` and `duration` null).
+- `decodeAudio` cuts the start of an Ogg Vorbis stream whose first page says to (its granule position less than its packets decode to), as libvorbis and oggdec do.
 - `decodeAudio` and `probeAudio` read an ADTS (`.aac`) stream whose channels a program configuration arranges (channel configuration 0, as ffmpeg writes four channels in quad), which 1.5.0 refused while the command line converted it.
 
 ## [1.5.0] - 2026-12-19

@@ -70,7 +70,11 @@ apart by serial number, at most `limits::OGG_STREAMS` (64).
   (Vorbis: the same identification and setup headers) continues that
   track where it ended; its tags are dropped, and the few milliseconds
   each link marks to skip are played (warned). A link with different
-  settings ends the reading, reported as a loss.
+  settings ends the reading, reported as a loss. A sink that decodes
+  (`MediaSink::link` answers true: `audio::decode`'s) is told where each
+  later link starts and with which headers, and takes a link of other
+  settings too, so long as its codec, rate and channels are the first's:
+  it makes its decoder again there and cuts the link's own start.
 - **Theora.** One frame a packet, timed by counting at the stream's
   frame rate; a key frame is a packet whose second bit is clear.
 

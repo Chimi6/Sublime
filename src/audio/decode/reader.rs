@@ -6,7 +6,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::pcm::PcmFile;
-use super::{Bytes, DecodeError, Described, PacketDecoder, Packets, Planar, Setup, decoder_for};
+use super::{
+    Beside, Bytes, DecodeError, Described, PacketDecoder, Packets, Planar, Setup, decoder_for,
+};
+use crate::audio::Layout;
 use crate::audio::window::Window;
 use crate::audio::{MAX_BLOCK_SAMPLES, MAX_CHANNELS};
 use crate::io::aac::packets::{self as adts, AdtsPackets};
@@ -41,6 +44,9 @@ pub struct Options {
     pub probe: bool,
     /// The bytes of the file asked for at a time.
     pub source_chunk: u64,
+    /// The audio track decoded, from one, of a file that has several;
+    /// none is the first.
+    pub track: Option<u32>,
     /// Makes every read of the file wait once (`Window::reluctant`):
     /// for tests.
     #[doc(hidden)]
@@ -55,6 +61,7 @@ impl Default for Options {
             chunk_frames: CHUNK_FRAMES,
             probe: false,
             source_chunk: SOURCE_CHUNK,
+            track: None,
             reluctant: false,
         }
     }
@@ -152,6 +159,9 @@ pub struct Reading {
     chunk_at: u64,
     /// Whether the packets are over: what is pending is all there is.
     ended: bool,
+    /// Frames still to drop from the start of what is decoded: a link
+    /// of a chain's start.
+    skip: u64,
 }
 
 fn kind_of(head: &[u8]) -> Option<Kind> {
@@ -218,6 +228,28 @@ impl Reading {
             chunk: Planar::default(),
             chunk_at: 0,
             ended: false,
+            skip: 0,
+        }
+    }
+
+    /// What the file's source says of the stream, once described.
+    pub fn described(&self) -> Option<&Described> {
+        self.described.as_ref()
+    }
+
+    /// What the file holds beside the stream, once described.
+    pub fn beside(&self) -> Beside {
+        self.source
+            .as_ref()
+            .map_or_else(Beside::default, |source| source.beside())
+    }
+
+    /// Where the decoded channels are meant to sound.
+    pub fn layout(&self) -> Layout {
+        match (&self.decoder, &self.info) {
+            (Some(Ok(decoder)), _) => decoder.layout(),
+            (_, Some(info)) => Layout::implied(info.channels),
+            _ => Layout::UNSPECIFIED,
         }
     }
 
@@ -283,6 +315,12 @@ impl Reading {
     }
 
     fn source_of(&self, kind: Kind) -> Result<Box<dyn Packets>, DecodeError> {
+        let alone = !matches!(kind, Kind::Carried(_));
+        if alone && self.options.track.is_some_and(|track| track != 1) {
+            return Err(DecodeError::RangeInvalid(
+                "the file holds one audio stream: no other track can be chosen".to_string(),
+            ));
+        }
         Ok(match kind {
             Kind::Wav => Box::new(PcmFile::new(self.bytes(), WavLocate::new())),
             Kind::Aiff => Box::new(PcmFile::new(self.bytes(), AiffLocate::new())),
@@ -290,7 +328,9 @@ impl Reading {
             Kind::Mp3 => Box::new(Mp3Packets::new(self.window.clone())),
             Kind::Adts => Box::new(AdtsPackets::new(self.bytes())),
             #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
-            Kind::Carried(container) => super::carried::open(container, self.bytes())?,
+            Kind::Carried(container) => {
+                super::carried::open(container, self.bytes(), self.options.track)?
+            }
             #[cfg(not(any(all(feature = "audio", feature = "media"), not(feature = "trimmed"))))]
             Kind::Carried(container) => {
                 return Err(DecodeError::unsupported(
@@ -445,7 +485,11 @@ impl Reading {
         let (Some(info), Some(Ok(decoder))) = (self.info.as_mut(), self.decoder.as_ref()) else {
             return;
         };
-        for note in decoder.notes() {
+        let source_notes = self
+            .source
+            .as_ref()
+            .map_or_else(Vec::new, |source| source.notes());
+        for note in decoder.notes().into_iter().chain(source_notes) {
             let said = info.warnings.contains(&note);
             if !said {
                 info.warnings.push(note);
@@ -525,15 +569,47 @@ impl Reading {
             self.stage = Stage::Flush;
             return Ok(None);
         }
-        let (Some(source), Some(Ok(decoder)), Some(described)) =
-            (self.source.as_mut(), self.decoder.as_mut(), &self.described)
-        else {
+        let (Some(source), Some(Ok(decoder)), Some(described), Some(info)) = (
+            self.source.as_mut(),
+            self.decoder.as_mut(),
+            &self.described,
+            self.info.as_mut(),
+        ) else {
             return Err(DecodeError::damaged("no file was opened"));
         };
         let Some(packet) = source.next()? else {
             self.ended = true;
             return Ok(None);
         };
+        if let Some(private) = packet.restart {
+            // A later link of a chain: its own decoder, which must put
+            // out what the first did.
+            for note in decoder.notes() {
+                if !info.warnings.contains(&note) {
+                    info.warnings.push(note);
+                }
+            }
+            let setup = Setup {
+                coding: &described.coding,
+                private,
+                sample_rate: info.sample_rate,
+                channels: info.channels,
+            };
+            let made = decoder_for(&setup)
+                .ok()
+                .filter(|made| made.sample_rate() == info.sample_rate)
+                .filter(|made| made.channels() == info.channels);
+            let Some(made) = made else {
+                let note = "a link of the chained file cannot be decoded as the first is (another rate or channels, or damaged headers): the decoding stops where it starts".to_string();
+                if !info.warnings.contains(&note) {
+                    info.warnings.push(note);
+                }
+                self.ended = true;
+                return Ok(None);
+            };
+            *decoder = made;
+            self.skip = packet.trim_start;
+        }
         self.scratch.clear();
         let taken = match decoder.decode(packet.data, &mut self.scratch) {
             Ok(taken) => taken,
@@ -551,7 +627,11 @@ impl Reading {
         let trim_end = packet.trim_end;
         source.advance(taken)?;
         let decoded = self.scratch.frames();
-        let frames = decoded.saturating_sub(usize::try_from(trim_end).unwrap_or(usize::MAX));
+        let ending = decoded.saturating_sub(usize::try_from(trim_end).unwrap_or(usize::MAX));
+        // A link's start skipped is not on the decode line.
+        let skipped = self.skip.min(ending as u64) as usize;
+        self.skip -= skipped as u64;
+        let frames = ending - skipped;
         let from = self.position;
         self.position += frames as u64;
         let keep_from = self.first.saturating_sub(from).min(frames as u64) as usize;
@@ -564,7 +644,8 @@ impl Reading {
                 let at = from + keep_from as u64;
                 self.pending_at = at.saturating_sub(described.lead);
             }
-            self.pending.append(&self.scratch, keep_from, keep_to);
+            self.pending
+                .append(&self.scratch, skipped + keep_from, skipped + keep_to);
         }
         Ok(None)
     }

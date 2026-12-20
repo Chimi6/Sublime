@@ -47,7 +47,7 @@ use std::rc::Rc;
 use super::pcm::Endian;
 use super::source::Seekable;
 use super::window::{Front, Window};
-use super::{AudioError, SampleFormat};
+use super::{AudioError, Layout, Metadata, SampleFormat};
 
 pub use reader::{Info, Options, Reading, Step, decode_slice, probe_slice};
 
@@ -332,6 +332,12 @@ pub trait PacketDecoder {
     fn notes(&self) -> Vec<String> {
         Vec::new()
     }
+
+    /// Where the channels of what `decode` puts out are meant to sound,
+    /// in WAV's order: what a conversion writes beside the samples.
+    fn layout(&self) -> Layout {
+        Layout::implied(self.channels())
+    }
 }
 
 /// The decoder for a stream, or that there is none for its codec.
@@ -391,6 +397,24 @@ pub struct Packet<'a> {
     /// was cut in (Matroska's DiscardPadding, the last Ogg page's
     /// position).
     pub trim_end: u64,
+    /// The packet starts a later link of a chained Ogg file, coded with
+    /// this setup: the decoder is made again from it before the packet
+    /// is decoded.
+    pub restart: Option<&'a [u8]>,
+    /// With `restart`, the frames to drop from the start of what the
+    /// link decodes to (its pre-skip, its first page's start cut): they
+    /// are not on the decode line.
+    pub trim_start: u64,
+}
+
+/// What a file holds beside the stream decoded, for a conversion to
+/// keep or to say it left out.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Beside {
+    /// The file's tags and pictures.
+    pub metadata: Metadata,
+    /// A line for each track (and the chapters) the decoding leaves out.
+    pub left_out: Vec<String>,
 }
 
 /// The packets of one audio stream of a file read through a `Window`.
@@ -422,6 +446,18 @@ pub trait Packets {
     /// Never waits: the packet was decoded before it is called, and a
     /// wait here would have it decoded twice.
     fn advance(&mut self, taken: usize) -> Result<(), DecodeError>;
+
+    /// What the file holds beside the stream, once open: a container's
+    /// tags and the tracks it has besides.
+    fn beside(&self) -> Beside {
+        Beside::default()
+    }
+
+    /// What the file's reader passed over or could not read so far,
+    /// each said once.
+    fn notes(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// A file behind a `Window`, read at offsets: what the sources written

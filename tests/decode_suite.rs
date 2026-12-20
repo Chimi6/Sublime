@@ -1038,6 +1038,116 @@ mod codecs {
         }
     }
 
+    /// An Ogg file with every page's serial number set to `serial`, its
+    /// checksums made again: a link to chain after another.
+    fn reserialed(bytes: &[u8], serial: u32) -> Vec<u8> {
+        let mut out = bytes.to_vec();
+        let mut at = 0;
+        while at + 27 <= out.len() {
+            assert_eq!(&out[at..at + 4], b"OggS");
+            let segments = usize::from(out[at + 26]);
+            let body: usize = out[at + 27..at + 27 + segments]
+                .iter()
+                .map(|size| usize::from(*size))
+                .sum();
+            let end = at + 27 + segments + body;
+            out[at + 14..at + 18].copy_from_slice(&serial.to_le_bytes());
+            let checksum = sublime::io::ogg::page::page_crc(&out[at..end]);
+            out[at + 22..at + 26].copy_from_slice(&checksum.to_le_bytes());
+            at = end;
+        }
+        out
+    }
+
+    /// Two files end to end, the second's serial another: a chain.
+    fn chained(first: &str, second: &str) -> Vec<u8> {
+        let mut bytes = fixture(first);
+        bytes.extend(reserialed(&fixture(second), 0x5EC0_17D5));
+        bytes
+    }
+
+    fn joined(first: &[Vec<f32>], second: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        first
+            .iter()
+            .zip(second)
+            .map(|(left, right)| left.iter().chain(right).copied().collect())
+            .collect()
+    }
+
+    /// A chained Ogg file decodes link by link, as libvorbis and
+    /// opusfile decode it: each link's headers make its decoder again,
+    /// each link's own start (Opus's pre-skip) and end are cut, so the
+    /// chain is its links' samples one after the other. Its length is
+    /// not known ahead (the last page counts from the last link's
+    /// start).
+    #[test]
+    fn a_chained_ogg_file_decodes_link_by_link() {
+        for (first, second) in [
+            // Vorbis of two qualities: other codebooks, one rate.
+            ("vorbis/stereo-44k-q5.ogg", "vorbis/stereo-44k-q-1.ogg"),
+            ("opus/celt-stereo.opus", "opus/silk-stereo.opus"),
+            ("opus/hybrid-stereo.opus", "opus/celt-stereo.opus"),
+        ] {
+            let bytes = chained(first, second);
+            let want = joined(
+                &decode(&fixture(first)).channels,
+                &decode(&fixture(second)).channels,
+            );
+            let label = format!("{first} + {second}");
+            for options in [Options::default(), awkward()] {
+                let decoded = decode_with(&bytes, options).expect("decodes");
+                assert_eq!(decoded.info.frames, None, "{label}");
+                same_bits(&decoded.channels, &want, &label);
+            }
+            // A span across the links is those frames of the chain.
+            let rate = f64::from(decode(&bytes).info.sample_rate);
+            let frames = want[0].len();
+            let (from, to) = (frames / 3, frames * 2 / 3);
+            let options = span(from as f64 / rate, Some(to as f64 / rate));
+            let decoded = decode_with(&bytes, options).expect("span");
+            same_bits(&decoded.channels, &cut(&want, from, to), &label);
+        }
+        // Another rate: the chain is decoded to where it changes, and
+        // says so.
+        let bytes = chained("vorbis/stereo-44k-q5.ogg", "vorbis/stereo-48k-q9.ogg");
+        let decoded = decode(&bytes);
+        let first = decode(&fixture("vorbis/stereo-44k-q5.ogg"));
+        same_bits(&decoded.channels, &first.channels, "a rate changed");
+        assert!(
+            decoded
+                .info
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("chained")),
+            "{:?}",
+            decoded.info.warnings
+        );
+    }
+
+    /// A Vorbis stream whose first page's position is less than its
+    /// packets decode to starts that much later, as libvorbis cuts it:
+    /// oggdec writes 26,360 frames of this file, the fixture's 26,460
+    /// less the 100 its first page says to cut (`vorbis-cut/start-100
+    /// .ogg`: `stereo-44k-q5.ogg` with its first page holding two
+    /// packets and every position 100 less).
+    #[test]
+    fn a_vorbis_stream_s_first_page_cuts_its_start() {
+        let bytes = fixture("vorbis-cut/start-100.ogg");
+        let whole = decode(&fixture("vorbis/stereo-44k-q5.ogg"));
+        let frames = whole.channels[0].len();
+        assert_eq!(frames, 26_460);
+        for options in [Options::default(), awkward()] {
+            let decoded = decode_with(&bytes, options).expect("decodes");
+            assert_eq!(decoded.info.frames, Some(26_360));
+            same_bits(
+                &decoded.channels,
+                &cut(&whole.channels, 100, frames),
+                "start-trim-100",
+            );
+        }
+        spans_agree("start-trim-100", &bytes, Agreement::Exact);
+    }
+
     #[test]
     fn opus_counts_from_its_pre_skip_at_48_khz() {
         let bytes = fixture("containers/tone.opus");

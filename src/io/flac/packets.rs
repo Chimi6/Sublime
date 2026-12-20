@@ -396,6 +396,8 @@ impl Packets for FlacPackets {
             data: held,
             open: true,
             trim_end: 0,
+            restart: None,
+            trim_start: 0,
         }))
     }
 

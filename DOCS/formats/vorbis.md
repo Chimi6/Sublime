@@ -60,7 +60,17 @@ since before 1.0), so no fixture has it.
 ## Not done
 
 - Encoding.
-- Chained Ogg Vorbis (streams one after another in a file): the first
-  stream is decoded, the rest dropped with a loss.
-- A stream whose first granule position says to drop samples at its
-  start (a cut file's) is decoded from its first sample.
+- Chained Ogg Vorbis (streams one after another in a file) is decoded
+  link by link by `audio::decode` (`decodeAudio`): each link's headers
+  make the decoder again, as libvorbis does, so a chain is its links'
+  samples one after the other; a link of another rate or channel count
+  ends the decoding there, with a warning (oggdec stops there too). Links
+  are told apart by their serial numbers, as libvorbis tells them: a
+  chain whose links share one is no valid Ogg file, and its length is
+  read wrong. The length of a chain is not known before it is decoded.
+- A stream whose first page's granule position is less than its packets
+  decode to (a cut file's) starts that much later in `audio::decode`, as
+  libvorbis cuts it (`tests/fixtures/vorbis-cut`). libvorbis cuts only
+  what the page's last packet decodes to, so a first page of more than
+  two packets with a cut larger than that is cut whole here and partly
+  there; ffmpeg cuts nothing.
