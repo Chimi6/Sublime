@@ -166,9 +166,11 @@ check(through.blob && same(new Uint8Array(await through.blob.arrayBuffer()), who
   check(joined.ranges === 51 && slicesMade === 51, `250 ranges, 200 of them one run, are 51 slices of the source: ${joined.ranges} reported, ${slicesMade} made`);
 }
 // Out of MP4 there is an index, and the copy into Matroska is not one
-// planned from it: that one converts whole.
+// planned from it: it is read through, by the index and then the
+// samples (`remux.mjs`), and comes out as convert writes it.
 const unplanned = await sublime.remux(new Blob([clip]), "mp4", "mkv");
-check(unplanned.status === "no-path" && unplanned.message.includes("convert"), `mp4 -> mkv is not planned: ${unplanned.status} ${unplanned.message}`);
+const unplannedWanted = await sublime.convert(clip, "mp4", "mkv");
+check(unplanned.status === unplannedWanted.status && unplanned.pieces.length === 0 && unplanned.blob && same(new Uint8Array(await unplanned.blob.arrayBuffer()), unplannedWanted.bytes), `mp4 -> mkv is read through: ${unplanned.status} ${unplanned.message}`);
 const fromWhole = await sublime.probe(new Blob([whole.bytes]));
 check(fromWhole.tracks.length === 2 && fromWhole.tracks[0].samples === 50 && fromWhole.tracks[1].samples === 95, `the MP4 made from it holds its packets: ${JSON.stringify(fromWhole.tracks)}`);
 const backAgain = await sublime.convert(whole.bytes, "mp4", "webm");

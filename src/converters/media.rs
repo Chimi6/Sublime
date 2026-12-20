@@ -611,7 +611,11 @@ impl FromIso {
     /// whatever the target's writer does not take. None when dropping
     /// was asked for. A target that is sound alone leaves pictures and
     /// text out by its nature.
-    fn unheld(&self, media: &Media, options: MediaOptions) -> Vec<(usize, media::Track)> {
+    pub(crate) fn unheld(
+        &self,
+        media: &Media,
+        options: MediaOptions,
+    ) -> Vec<(usize, media::Track)> {
         use media::TrackKind;
         if options.drop_unsupported {
             return Vec::new();
@@ -661,6 +665,15 @@ impl FromIso {
         unheld
     }
 
+    /// The flavor of the files read, for a refusal to say where a track
+    /// described by its own sample entry is held.
+    pub(crate) fn flavor(&self) -> crate::io::isobmff::demux::Flavor {
+        match self.from.id {
+            "mov" => crate::io::isobmff::demux::Flavor::QuickTime,
+            _ => crate::io::isobmff::demux::Flavor::Iso,
+        }
+    }
+
     pub const fn entry(&'static self) -> Entry {
         Entry {
             name: self.name,
@@ -703,11 +716,7 @@ impl Converter for FromIso {
         let mut demuxer = Mp4Demuxer::open(source)?;
         let unheld = self.unheld(demuxer.media(), options);
         if !unheld.is_empty() {
-            let flavor = match self.from.id {
-                "mov" => crate::io::isobmff::demux::Flavor::QuickTime,
-                _ => crate::io::isobmff::demux::Flavor::Iso,
-            };
-            let refusal = refusal(self.to.id, &unheld, Some(flavor));
+            let refusal = refusal(self.to.id, &unheld, Some(self.flavor()));
             return Err(refuse(context, self.name, refusal));
         }
         // Out of the MP4 family: what the file says of itself stays.
@@ -992,13 +1001,31 @@ pub(crate) enum Route {
         read: Container,
         brand: Brand,
     },
+    /// Out of MP4, MOV, M4A or 3GP: the index read, its samples drained
+    /// into the filter and a muxer (`bridge::Drain`). The target as in
+    /// `Stream`.
+    FromIso {
+        pair: &'static FromIso,
+        write: Container,
+        target: &'static str,
+        most: usize,
+        sound_only: bool,
+    },
 }
 
-/// The pair that copies `from` into `to`, when this module has it.
-pub(crate) fn route(from: &Format, to: &Format) -> Option<Route> {
+/// Whether `entry` is `converter`'s: two pairs may join the same
+/// formats (M4A into FLAC is a stream copy and, with the audio family,
+/// the audio pair, under one name), and only the one planned is run.
+fn is(entry: &Entry, converter: &'static dyn Converter) -> bool {
+    std::ptr::addr_eq(entry.converter, converter)
+}
+
+/// What the planned pair `entry` is made of, when it is one of this
+/// module's.
+pub(crate) fn route(entry: &Entry) -> Option<Route> {
     let stream = every_pair()
         .iter()
-        .find(|pair| pair.from.id == from.id && pair.to.id == to.id)
+        .find(|pair| is(entry, *pair))
         .map(|pair| Route::Stream {
             name: pair.name,
             read: pair.read,
@@ -1008,17 +1035,30 @@ pub(crate) fn route(from: &Format, to: &Format) -> Option<Route> {
             id: pair.write.format.id,
             sound_only: sound_only(pair.write),
         });
-    stream.or_else(|| {
-        crossings()
-            .0
-            .iter()
-            .find(|pair| pair.from.id == from.id && pair.to.id == to.id)
-            .map(|pair| Route::Iso {
-                name: pair.name,
-                read: pair.read,
-                brand: pair.brand,
+    let (into, out_of) = crossings();
+    stream
+        .or_else(|| {
+            into.iter()
+                .find(|pair| is(entry, *pair))
+                .map(|pair| Route::Iso {
+                    name: pair.name,
+                    read: pair.read,
+                    brand: pair.brand,
+                })
+        })
+        .or_else(|| {
+            let pair = out_of.iter().find(|pair| is(entry, *pair))?;
+            let kindred = CONTAINERS
+                .iter()
+                .find(|kindred| kindred.container == pair.write && kindred.writes != 0)?;
+            Some(Route::FromIso {
+                pair,
+                write: pair.write,
+                target: kindred.name,
+                most: kindred.most,
+                sound_only: sound_only(kindred),
             })
-    })
+        })
 }
 
 /// Whether a copy out of `read` into `write` crosses out of Matroska's

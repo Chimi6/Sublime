@@ -6,7 +6,6 @@ section under a version heading.
 
 ## [Unreleased]
 
-
 ### Changed
 
 - **`warnings` from `probeAudio` and `decodeAudio`'s summary are now `{ code, message }` objects, not strings** (a shape change; match on `code`): `he-aac-core-only`, `aac-channel-left-out`, `aac-coupling-left-out`, `aac-damaged-silence`, `packets-dropped`, `opus-concealed`, or `decoder-note`, beside the words as before (wasm/README.md, Warnings).
@@ -24,6 +23,7 @@ section under a version heading.
 
 - `bundles.json` lists, for each module, `files`: every script its loader imports or starts for it (`sublime.js` or `sublime-threads.js` and `sublime-threads-worker.js`, with `sublime-media.js` and `sublime-decode.js` where the module has the media or audio family), `fallback` for a threaded module, and `media` beside `decodeAudio`, so an updater installs exactly what a module needs. `wasm/bundle.mjs --manifest` holds the lists to the loaders' own imports.
 - The sound of MP4, MOV and 3GP files (with video or without), MPEG transport streams, and Matroska and WebM files of any codec `decodeAudio` decodes converts to WAV, AIFF, FLAC and MP3 on the command line: `sublime convert movie.mp4 sound.wav`, `x.ts` to `.mp3`, a Matroska file's AAC to `.flac`. AAC, ALAC, FLAC, MP3, Opus, Vorbis and uncompressed samples, the first audio track or `--audio-track`'s, cut by `--start` and `--end`, tags kept (`--strip-metadata` leaves them out), the tracks left out reported as a loss. The command line now decodes every container through the browser's decoder (`audio::decode`), so the two give the same samples (AAC and MP3 rounded to 16 bits, FLAC, ALAC and uncompressed samples to their own bits, Vorbis and Opus as 32-bit floats); 1.5.0 planned `mp4 -> wav` through a stream copy into FLAC, which failed for AAC, and had no path from MPEG-TS or 3GP. Into FLAC, a FLAC track is still copied as it is. M4A's Opus and uncompressed tracks, which 1.5.0 refused, are decoded the same way.
+- `remux` in the browser copies out of MP4, MOV, M4A and 3GP into Matroska, WebM, Ogg, Opus and FLAC, and out of FLAC files into Matroska, Ogg, MP4, MOV, M4A and FLAC, without holding the file (they were `no-path`, and `convert` held the file twice over). An MP4's index is read where it lies (at its end too), then its samples by their offsets, a slice at a time, keeping the slices that hold each track's next sample so a file that is not interleaved is not read twice; a FLAC file is read through. Into Matroska and WebM a sample of 4 KB and more, and into Matroska, MP4 and M4A a FLAC frame, is a slice of the source in the new `Blob`. The bytes, status, message, warnings, losses and refusals are `convert`'s for the same file and options (`tests/sliced_suite.rs`, `wasm/remux.mjs`). M4A into FLAC stays `no-path` where the audio family is in the module: that pair is the audio converter's.
 
 ### Fixed
 
