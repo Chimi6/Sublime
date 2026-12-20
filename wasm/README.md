@@ -373,12 +373,27 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   Ogg file's last position and Matroska's discard padding. How the
   start is reached: arithmetic for WAV and AIFF; FLAC's seek table and
   then a bisection on frame headers, each checked against its CRC;
-  MP3 frame headers counted from the start (no decoding; the Xing table
-  of contents is not exact enough), with sixteen frames decoded before
-  the start so the bit reservoir and the filters are full; ADTS frame
-  headers counted the same way; an MP4's sample tables. Matroska, WebM,
-  Ogg and MPEG-TS are read from their start, packets before the span
-  passed over without decoding (Vorbis is the exception: a packet's
+  a constant-rate MP3 by arithmetic (frame k lies k frames' bytes in,
+  with the padding the standard's rule puts before it), when the file
+  bears the rule out, and any other MP3 by its frame headers counted
+  from the start (no decoding; a Xing or VBRI table of contents says
+  where a point lies, not which frame starts there), with sixteen
+  frames decoded before the start so the bit reservoir and the filters
+  are full; ADTS frame headers counted the same way; an MP4's sample
+  tables, and in a fragmented MP4 the fragment found by its random
+  access index (`mfra`) or by bisecting the file on the fragments'
+  decode times, only the fragments from there on read. Matroska and
+  WebM jump to the cluster before the start that the Cues name (read
+  alone, where the seek head says they lie) or, without cues, that the
+  cluster headers say (read one after another, each passed by its
+  size); MPEG-TS bisects the file on its audio's PES times. Where the
+  packets after such a jump lie is read from their times, which the
+  codec's step (MP3's 1,152 or 576 frames, AAC's 1,024, Opus's 120)
+  makes exact, or from a FLAC frame's own number; a jump the packets
+  there do not bear out (their times disagree with their lengths) is
+  undone, as is any for PCM and Vorbis. What is read from the start,
+  Ogg among it, passes the packets before the span without decoding
+  them (Vorbis is the exception: a packet's
   length depends on the one before, so a Vorbis span is decoded from
   the start and cut). Before the start an AAC decoder is run through
   two packets and an Opus decoder through 64, after which their output
@@ -394,15 +409,18 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   sample tables beside them. `summary.read` and `summary.held` are the
   bytes of the file read and the most held at once. A `Blob` is read
   into one buffer, used again for every read.
-- **`probeAudio`.** Reads the file's start (and an Ogg file's last page)
-  only. `frames` is exact where the file says (WAV, AIFF, FLAC with a
-  length, MP3 with a frame count, MP4, Ogg); `duration` is seconds,
-  from `frames`, from the container (Matroska), or with `estimated:
+- **`probeAudio`.** Reads the file's start only, and its end where the
+  length is told there: an Ogg file's last page, an MPEG-TS file's last
+  PES packet of the audio, a fragmented MP4's last fragment. `frames`
+  is exact where the file says (WAV, AIFF, FLAC with a length, MP3 with
+  a frame count, MP4, Ogg); `duration` is seconds, from `frames`, from
+  the container (Matroska), from the audio's first and last times and
+  the frames of its last PES packet (MPEG-TS), or with `estimated:
   true` from the file's size (an MP3 without a frame count, a FLAC
   without a length, at its first frame's bit rate or uncompressed; an
-  ADTS file at its first frame's size); null when nothing says
-  (MPEG-TS). `warnings` is what the setup says will not be decoded as
-  it was made (HE-AAC).
+  ADTS file at its first frame's size); null when nothing says.
+  `warnings` is what the setup says will not be decoded as it was made
+  (HE-AAC).
 - **Errors.** `decodeAudio` and `probeAudio` reject (or the iterator
   throws) with an `AudioDecodeError`: `code` is `codec-unsupported`
   (with `codec`), `damaged`, `not-audio`, `range-invalid` (a start or

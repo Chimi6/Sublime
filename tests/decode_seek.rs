@@ -1,6 +1,7 @@
 //! Seeks of the streaming decoder (`audio::decode`) that jump instead
 //! of reading from the start: a constant-rate MP3 by arithmetic,
 //! Matroska and WebM by their cues or cluster headers, MPEG-TS by its
+//! times, a fragmented MP4 by its fragment index or its fragments'
 //! times. Each reads a small part of a long file for a span 75% in,
 //! and the span is the frames the whole decode gives there, bit for
 //! bit.
@@ -228,7 +229,8 @@ fn a_variable_rate_mp3_is_counted_and_exact() {
 
 /// The containers, built here around the MP3 frames above (Matroska
 /// and MPEG-TS, as no writer of ours puts MP3 in them) or written by
-/// the stream copy from a FLAC file (Matroska with its cues).
+/// the stream copy from a FLAC file (Matroska with its cues, fragmented
+/// MP4).
 #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
 mod containers {
     use super::*;
@@ -487,5 +489,81 @@ mod containers {
         assert!(read <= 400 << 10, "{read}");
         assert!(bytes.len() > 5 << 20, "{}", bytes.len());
         deep_span_is_cheap_and_exact("mp3 in mpeg-ts", &bytes, 44_100.0, 800 << 10);
+    }
+
+    /// Where each `moof` of a fragmented file starts and the decode
+    /// time its first track fragment states, and that track's number.
+    fn fragments(bytes: &[u8]) -> (u32, Vec<(u64, u64)>) {
+        let be32 = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().expect("four"));
+        let mut found = Vec::new();
+        let mut track = 0;
+        let mut at = 0;
+        while at + 8 <= bytes.len() {
+            let size = be32(at) as usize;
+            if &bytes[at + 4..at + 8] == b"moof" {
+                let moof = &bytes[at..at + size];
+                let tfhd = moof
+                    .windows(4)
+                    .position(|kind| kind == b"tfhd")
+                    .expect("tfhd");
+                track = u32::from_be_bytes(moof[tfhd + 8..tfhd + 12].try_into().expect("id"));
+                let tfdt = moof
+                    .windows(4)
+                    .position(|kind| kind == b"tfdt")
+                    .expect("tfdt");
+                let time = if moof[tfdt + 4] == 1 {
+                    u64::from_be_bytes(moof[tfdt + 8..tfdt + 16].try_into().expect("time"))
+                } else {
+                    u64::from(u32::from_be_bytes(
+                        moof[tfdt + 8..tfdt + 12].try_into().expect("time"),
+                    ))
+                };
+                found.push((time, at as u64));
+            }
+            at += size.max(8);
+        }
+        (track, found)
+    }
+
+    /// `bytes` with a random access index of its fragments at its end.
+    fn indexed(bytes: &[u8]) -> Vec<u8> {
+        let (track, entries) = fragments(bytes);
+        let mut tfra = vec![1, 0, 0, 0];
+        tfra.extend_from_slice(&track.to_be_bytes());
+        tfra.extend_from_slice(&0u32.to_be_bytes());
+        tfra.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        for (time, offset) in &entries {
+            tfra.extend_from_slice(&time.to_be_bytes());
+            tfra.extend_from_slice(&offset.to_be_bytes());
+            tfra.extend_from_slice(&[1, 1, 1]);
+        }
+        let boxed = |kind: &[u8], body: &[u8]| {
+            let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(body);
+            out
+        };
+        let tfra = boxed(b"tfra", &tfra);
+        let size = (8 + tfra.len() + 16) as u32;
+        let mut mfro = vec![0, 0, 0, 0];
+        mfro.extend_from_slice(&size.to_be_bytes());
+        let mfra = boxed(b"mfra", &[tfra, boxed(b"mfro", &mfro)].concat());
+        [bytes, &mfra].concat()
+    }
+
+    #[test]
+    fn a_fragmented_mp4_is_read_a_fragment_at_a_time() {
+        let mut options = ConvertOptions::default();
+        options.copy.layout = Some(sublime::media::options::Layout::Fragmented);
+        let bytes = copied("mp4", &options);
+        let (_, entries) = fragments(&bytes);
+        assert!(entries.len() >= 50, "{} fragments", entries.len());
+        // The description reads moov, the first fragment and the last.
+        let (info, read) = probe(&bytes);
+        assert_eq!(info.frames, Some(44_100 * 120));
+        assert!(read <= 400 << 10, "{read}");
+        deep_span_is_cheap_and_exact("flac in fragmented mp4", &bytes, 44_100.0, 1200 << 10);
+        let bytes = indexed(&bytes);
+        deep_span_is_cheap_and_exact("flac in fragmented mp4, mfra", &bytes, 44_100.0, 1200 << 10);
     }
 }
