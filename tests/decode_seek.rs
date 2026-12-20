@@ -566,4 +566,34 @@ mod containers {
         let bytes = indexed(&bytes);
         deep_span_is_cheap_and_exact("flac in fragmented mp4, mfra", &bytes, 44_100.0, 1200 << 10);
     }
+
+    /// ffmpeg's fragmented AAC gives the first packet the encoder's
+    /// priming as a duration of its own (3,675 ticks, not 1,024): the
+    /// fragments after it are placed, and the file's length counted, by
+    /// packets of 1,024 frames, as the whole index counts them.
+    #[test]
+    fn fragmented_aac_is_placed_by_its_packets_not_its_first_duration() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/mp4/h264-aac-fragmented.mp4"
+        );
+        let bytes = std::fs::read(path).expect("fixture");
+        let all = whole(&bytes);
+        let (info, _) = probe(&bytes);
+        assert_eq!(info.frames, Some(all[0].len() as u64));
+        // A span in the second fragment (from packet 9 on) is the whole
+        // decode's frames there: not bit for bit, as the noise of the
+        // bands perceptual noise substitution fills is another draw
+        // after a seek, but not a packet away either.
+        let (from, to) = (15_000, 20_000);
+        let (part, _) = span(&bytes, from, to, f64::from(info.sample_rate));
+        let there = cut(&all, from, to);
+        assert_eq!(part[0].len(), there[0].len());
+        let worst = part[0]
+            .iter()
+            .zip(&there[0])
+            .map(|(left, right)| (left - right).abs())
+            .fold(0f32, f32::max);
+        assert!(worst < 1e-3, "{worst}");
+    }
 }

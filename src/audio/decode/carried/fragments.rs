@@ -83,13 +83,11 @@ impl Packets for Mp4Packets {
                         return Err(DecodeError::damaged("the file was not described"));
                     };
                     self.state = match head {
-                        Some(fragments) => {
-                            State::Fragments(Box::new(FragmentPackets::new(
-                                bytes,
-                                fragments,
-                                self.wanted,
-                            )))
-                        }
+                        Some(fragments) => State::Fragments(Box::new(FragmentPackets::new(
+                            bytes,
+                            fragments,
+                            self.wanted,
+                        ))),
                         None => State::Whole(IsoPackets::new(bytes, self.wanted)),
                     };
                 }
@@ -183,6 +181,12 @@ struct FragmentPackets {
     scale: u64,
     /// The first fragment's decode time: the decode line's start.
     origin: i64,
+    /// For AAC, the frames the first fragment's durations come to past
+    /// its packets' 1,024 each (a muxer that gives the first packet the
+    /// encoder's priming as a duration of its own), taken off every
+    /// later fragment's time so that it lands where counting packets
+    /// puts it.
+    excess: u64,
     /// Where the first `moof` starts.
     first_moof: Option<u64>,
     /// The random access index: each fragment's decode time and `moof`.
@@ -211,6 +215,7 @@ impl FragmentPackets {
             rate: 1,
             scale: 1,
             origin: 0,
+            excess: 0,
             first_moof: None,
             random: None,
             fragment: Fragment::default(),
@@ -227,11 +232,7 @@ impl FragmentPackets {
         let ticks = u64::try_from(time.saturating_sub(self.origin)).unwrap_or(0);
         let frames = rescale(ticks, self.scale, self.rate);
         match self.coding {
-            // On AAC's steps of 1,024, as counting packets puts them.
-            Coding::Aac { .. } => {
-                let step = crate::io::aac::FRAME as u64;
-                (frames + step / 2) / step * step
-            }
+            Coding::Aac { .. } => aac_place(frames, self.excess),
             _ => frames,
         }
     }
@@ -322,9 +323,10 @@ impl FragmentPackets {
         Ok(None)
     }
 
-    /// The decode time after the file's last fragment: by the random
-    /// access index, or by the last `moof` in the file's end.
-    fn last_time(&mut self) -> Result<Option<i64>, DecodeError> {
+    /// The file's last fragment: its decode time, and the ticks and the
+    /// number of its samples; found by the random access index, or as
+    /// the last `moof` in the file's end.
+    fn last_fragment(&mut self) -> Result<Option<(i64, u64, u64)>, DecodeError> {
         let last = match &self.random {
             Some(entries) => entries.last().map(|(_, offset)| *offset),
             None => self.last_moof()?,
@@ -339,18 +341,8 @@ impl FragmentPackets {
         let Some(time) = time else {
             return Ok(None);
         };
-        let length = self.bytes.length();
-        let ticks: u64 = samples
-            .iter()
-            .take_while(|sample| {
-                sample
-                    .offset
-                    .checked_add(u64::from(sample.size))
-                    .is_some_and(|end| end <= length)
-            })
-            .map(|sample| u64::from(sample.duration))
-            .sum();
-        Ok(Some(time.saturating_add(i64::try_from(ticks).unwrap_or(0))))
+        let (ticks, count) = ticks_inside(&samples, self.bytes.length());
+        Ok(Some((time, ticks, count)))
     }
 
     /// Where the last `moof` with a fragment of the audio track starts,
@@ -458,6 +450,29 @@ impl FragmentPackets {
     }
 }
 
+/// Where on the decode line an AAC fragment lies whose time comes to
+/// `frames` from the first's: less the first fragment's `excess`, on
+/// AAC's steps of 1,024, as counting packets puts them.
+fn aac_place(frames: u64, excess: u64) -> u64 {
+    let step = crate::io::aac::FRAME as u64;
+    let frames = frames.saturating_sub(excess);
+    (frames + step / 2) / step * step
+}
+
+/// The ticks of `samples` that lie inside a file of `length` bytes, and
+/// how many they are.
+fn ticks_inside(samples: &[Sample], length: u64) -> (u64, u64) {
+    let inside = samples.iter().take_while(|sample| {
+        sample
+            .offset
+            .checked_add(u64::from(sample.size))
+            .is_some_and(|end| end <= length)
+    });
+    inside.fold((0, 0), |(ticks, count), sample| {
+        (ticks.saturating_add(u64::from(sample.duration)), count + 1)
+    })
+}
+
 impl FragmentPackets {
     /// What the audio track is, read from `moov` and the first and the
     /// last fragment; `None` when the first fragment states no decode
@@ -472,6 +487,7 @@ impl FragmentPackets {
         let track = table.track.clone();
         let in_moov = !table.samples.is_empty();
         let start = table.start;
+        let in_moov_ticks = ticks_inside(&table.samples, self.bytes.length());
         self.index = index;
         self.track_id = track.id;
         let after = self.fragments.after;
@@ -479,24 +495,49 @@ impl FragmentPackets {
         self.first_moof = first.map(|top| top.at);
         let random = demux::random_access(&mut Reads(&mut self.bytes), self.track_id);
         self.random = random.map_err(decode_error)?;
-        let first_time = match (&first, in_moov) {
-            (_, true) => Some(start),
-            (Some(top), false) => self.read_moof(top)?.0,
-            (None, false) => None,
+        let length = self.bytes.length();
+        let (first_time, (first_ticks, first_count)) = match (&first, in_moov) {
+            (_, true) => (Some(start), in_moov_ticks),
+            (Some(top), false) => {
+                let (time, samples) = self.read_moof(top)?;
+                (time, ticks_inside(&samples, length))
+            }
+            (None, false) => (None, (0, 0)),
         };
         let Some(first_time) = first_time else {
             return Ok(None);
         };
         self.origin = first_time;
-        let end = self.last_time()?;
+        let last = self.last_fragment()?;
         let origin = self.origin;
-        let ticks = end.map_or(0, |end| {
-            u64::try_from(end.saturating_sub(origin)).unwrap_or(0)
-        });
+        let since = |time: i64| u64::try_from(time.saturating_sub(origin)).unwrap_or(0);
+        let mut excess = 0;
         let movie = &self.fragments.movie;
-        let described = describe_iso(movie.flavor, movie.timescale, track, |_, rate, scale| {
-            rescale(ticks, scale, rate)
-        });
+        let described = describe_iso(
+            movie.flavor,
+            movie.timescale,
+            track,
+            |coding, rate, scale| {
+                let Some((time, ticks, count)) = last else {
+                    return 0;
+                };
+                match coding {
+                    // AAC's packets decode to 1,024 frames each,
+                    // whatever the durations say, as the whole index
+                    // counts them.
+                    Coding::Aac { .. } => {
+                        let step = crate::io::aac::FRAME as u64;
+                        let packets = first_count.saturating_mul(step);
+                        excess = rescale(first_ticks, scale, rate).saturating_sub(packets);
+                        let place = aac_place(rescale(since(time), scale, rate), excess);
+                        place.saturating_add(count.saturating_mul(step))
+                    }
+                    _ => rescale(since(time).saturating_add(ticks), scale, rate),
+                }
+            },
+        );
+        self.excess = excess;
+        let end = last;
         self.coding = described.coding.clone();
         self.rate = u64::from(described.sample_rate.max(1));
         self.scale = u64::from(self.fragments.movie.tracks[index].track.timescale.max(1));
