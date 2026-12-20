@@ -12,7 +12,7 @@ use super::video::{self, Standard};
 use super::{Config, Frame, Output, TIMESCALE, mpeg2, pes};
 use crate::audio::Source;
 use crate::media::stream::buffer::Held;
-use crate::media::stream::{Header, Kind, MAX_PACKET_BYTES, MAX_TRACKS};
+use crate::media::stream::{Header, Kind, Landmarks, MAX_PACKET_BYTES, MAX_TRACKS};
 use crate::media::stream::{MediaError, MediaSink, Notes, Packet, Steps, Track};
 
 /// The most programs of an association table whose maps are watched for.
@@ -540,6 +540,21 @@ impl Demuxer {
         }
     }
 
+    /// Forgets every packet in progress and every count: the input was
+    /// moved, and what comes next does not continue what came before.
+    fn restart(&mut self) {
+        for index in 0..self.streams.len() {
+            self.lose_unit(index);
+            if let Some(stream) = self.streams.get_mut(index) {
+                stream.counter = None;
+            }
+        }
+        for table in &mut self.tables {
+            table.sections.reset();
+            table.counter = None;
+        }
+    }
+
     fn drop_stream(&mut self, index: usize) {
         self.lose_unit(index);
         if let Some(stream) = self.streams.get_mut(index) {
@@ -846,6 +861,8 @@ pub struct MpegTsReader<'s, 'a> {
     notes: Notes,
     /// The sink wanted no more: nothing held is flushed at the end.
     stopped: bool,
+    /// Where the first packet starts.
+    first_packet: u64,
 }
 
 impl<'s, 'a> MpegTsReader<'s, 'a> {
@@ -868,6 +885,7 @@ impl<'s, 'a> MpegTsReader<'s, 'a> {
             demuxer: Demuxer::new(),
             notes: Notes::default(),
             stopped: false,
+            first_packet: 0,
         }
     }
 }
@@ -880,7 +898,11 @@ impl Steps for MpegTsReader<'_, '_> {
         }
         let packets = match &mut self.packets {
             Some(packets) => packets,
-            None => self.packets.insert(PacketReader::open(self.source.get())?),
+            None => {
+                let opened = PacketReader::open(self.source.get())?;
+                self.first_packet = opened.first();
+                self.packets.insert(opened)
+            }
         };
         let Some(packet) = packets.next(self.source.get(), &mut self.notes)? else {
             return Ok(false);
@@ -909,5 +931,30 @@ impl Steps for MpegTsReader<'_, '_> {
 
     fn take_notes(&mut self) -> Notes {
         mem::take(&mut self.notes)
+    }
+
+    fn landmarks(&self) -> Option<Landmarks> {
+        let packets = self.packets.as_ref().filter(|_| self.demuxer.started)?;
+        Some(Landmarks {
+            first_unit: self.first_packet,
+            stride: packets.stride() as u64,
+            ..Landmarks::default()
+        })
+    }
+
+    /// Goes on from the transport packet whose sync byte is at
+    /// `offset`.
+    fn jump(&mut self, offset: u64) -> Result<bool, MediaError> {
+        let Some(packets) = self.packets.as_mut().filter(|_| self.demuxer.started) else {
+            return Ok(false);
+        };
+        if !self.source.get().can_seek() {
+            return Ok(false);
+        }
+        self.source.get().seek_to(offset)?;
+        packets.restart();
+        self.demuxer.restart();
+        self.stopped = false;
+        Ok(true)
     }
 }

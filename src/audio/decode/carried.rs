@@ -5,11 +5,14 @@
 //! copies by slice run).
 //!
 //! An MP4's index says where every packet lies and when it plays, so a
-//! seek there goes straight to the packet. The stream containers are
-//! read from the start: a seek passes over the packets before the
-//! frame asked for, counting the frames each holds from its header
-//! (`PacketDecoder::frames_in`) without decoding it, so that what is
-//! decoded starts exactly where decoding from the start would be.
+//! seek there goes straight to the packet. In the stream containers a
+//! seek passes over the packets before the frame asked for, counting
+//! the frames each holds from its header (`PacketDecoder::frames_in`)
+//! without decoding it, so that what is decoded starts exactly where
+//! decoding from the start would be; in Matroska, WebM and MPEG-TS it
+//! first jumps to a unit shortly before the frame, found by the file's
+//! index or its times, when the packets there say where on the decode
+//! line they lie (`jump`).
 
 use std::collections::VecDeque;
 use std::io;
@@ -26,6 +29,9 @@ use crate::io::mpegts::MpegTsReader;
 use crate::io::ogg::OggReader;
 use crate::media::stream::{self, Header, MediaSink, Steps};
 use crate::media::{self, Codec as SharedCodec};
+
+mod fragments;
+mod jump;
 
 /// The most packets of the audio track held ahead of the decoder: a
 /// unit of a container (a Matroska block group, an Ogg page) holds a
@@ -46,7 +52,7 @@ const OGG_TAIL_BYTES: u64 = 1 << 16;
 /// The packets of the first audio track of a file of `container`.
 pub fn open(container: &'static str, bytes: Bytes) -> Result<Box<dyn Packets>, DecodeError> {
     Ok(match container {
-        "mp4" => Box::new(IsoPackets::new(bytes)),
+        "mp4" => Box::new(fragments::Mp4Packets::new(bytes)),
         "matroska" | "ogg" | "mpegts" => Box::new(StreamPackets::new(container, bytes)),
         other => {
             return Err(DecodeError::NotAudio(format!(
@@ -193,11 +199,6 @@ impl Packets for IsoPackets {
         let movie = demux::read(&mut Reads(&mut self.bytes));
         self.bytes.sparing(None);
         let movie = movie.map_err(decode_error)?;
-        let flavor = match movie.flavor {
-            demux::Flavor::Iso => "mp4",
-            demux::Flavor::QuickTime => "mov",
-        };
-        let movie_scale = u64::from(movie.timescale.max(1));
         let Some(table) = movie
             .tracks
             .into_iter()
@@ -207,68 +208,38 @@ impl Packets for IsoPackets {
                 "the file holds no audio track".to_string(),
             ));
         };
-        let track = table.track;
-        let audio = track.audio.unwrap_or_default();
-        let coding = shared_coding(&track.codec, &track.config);
-        // The decoder's rate, which times are counted in: an HE-AAC
-        // track's core rate is half what the track states.
-        let sample_rate = decoded_rate(&coding, &track.config).unwrap_or(audio.sample_rate);
-        let rate = u64::from(sample_rate.max(1));
-        let scale = u64::from(track.timescale.max(1));
-        // Where each packet starts on the decode line: by the sample
-        // table, but for AAC, whose every packet decodes to 1024 frames
-        // whatever the table says (a fragmented file may give the first
-        // a duration of its own).
-        let mut starts = Vec::with_capacity(table.samples.len());
-        let mut ticks = 0u64;
-        let mut decoded = 0u64;
-        for sample in &table.samples {
-            match coding {
-                Coding::Aac { .. } => {
-                    starts.push(decoded);
-                    decoded = decoded.saturating_add(crate::io::aac::FRAME as u64);
+        let samples = table.samples;
+        let mut starts = Vec::with_capacity(samples.len());
+        let described = describe_iso(
+            movie.flavor,
+            movie.timescale,
+            table.track,
+            |coding, rate, scale| {
+                // Where each packet starts on the decode line: by the
+                // sample table, but for AAC, whose every packet decodes
+                // to 1024 frames whatever the table says (a fragmented
+                // file may give the first a duration of its own).
+                let mut ticks = 0u64;
+                let mut decoded = 0u64;
+                for sample in &samples {
+                    match coding {
+                        Coding::Aac { .. } => {
+                            starts.push(decoded);
+                            decoded = decoded.saturating_add(crate::io::aac::FRAME as u64);
+                        }
+                        _ => starts.push(rescale(ticks, scale, rate)),
+                    }
+                    ticks = ticks.saturating_add(u64::from(sample.duration));
                 }
-                _ => starts.push(rescale(ticks, scale, rate)),
-            }
-            ticks = ticks.saturating_add(u64::from(sample.duration));
-        }
-        let total = match coding {
-            Coding::Aac { .. } => decoded,
-            _ => rescale(ticks, scale, rate),
-        };
-        // The edit list's first stretch that plays says where the audio
-        // starts in the media and how long it lasts.
-        let edit = track.edits.iter().find(|edit| edit.media_time.is_some());
-        // Opus without an edit list drops its pre-skip all the same:
-        // the decoder is made not to (`codecs::OpusDecoder`).
-        let unedited = match coding {
-            Coding::Opus => opus_pre_skip(&track.config).unwrap_or(0),
-            _ => 0,
-        };
-        let lead = edit
-            .and_then(|edit| edit.media_time)
-            .map_or(unedited, |time| rescale(time.max(0) as u64, scale, rate));
-        let edited = edit
-            .filter(|edit| edit.duration > 0)
-            .map(|edit| rescale(edit.duration, movie_scale, rate));
-        let left = total.saturating_sub(lead);
-        let frames = flac_frames(&coding, &track.config)
-            .filter(|_| edit.is_none())
-            .unwrap_or_else(|| edited.map_or(left, |edited| edited.min(left)));
-        self.samples = table.samples;
+                match coding {
+                    Coding::Aac { .. } => decoded,
+                    _ => rescale(ticks, scale, rate),
+                }
+            },
+        );
+        self.samples = samples;
         self.starts = starts;
-        Ok(Described {
-            container: flavor,
-            coding,
-            private: track.config,
-            sample_rate,
-            channels: audio.channels,
-            bits: Some(audio.bits).filter(|bits| *bits > 0),
-            lead,
-            frames: Some(frames),
-            duration: None,
-            estimated: false,
-        })
+        Ok(described)
     }
 
     fn seek(&mut self, frame: u64, decoder: &dyn PacketDecoder) -> Result<u64, DecodeError> {
@@ -286,16 +257,7 @@ impl Packets for IsoPackets {
             return Ok(None);
         };
         if !self.ready {
-            if u64::from(sample.size) > MAX_PACKET_BYTES {
-                return Err(DecodeError::damaged(
-                    "an audio packet is larger than any real one",
-                ));
-            }
-            self.packet.resize(sample.size as usize, 0);
-            let read = self.bytes.read_at(sample.offset, &mut self.packet)?;
-            if read < self.packet.len() {
-                return Err(DecodeError::damaged("the file ends before its audio does"));
-            }
+            read_sample(&mut self.bytes, sample, &mut self.packet)?;
             self.ready = true;
         }
         Ok(Some(Packet {
@@ -312,15 +274,89 @@ impl Packets for IsoPackets {
     }
 }
 
+/// Reads `sample`'s bytes into `packet`.
+fn read_sample(
+    bytes: &mut Bytes,
+    sample: &Sample,
+    packet: &mut Vec<u8>,
+) -> Result<(), DecodeError> {
+    if u64::from(sample.size) > MAX_PACKET_BYTES {
+        return Err(DecodeError::damaged(
+            "an audio packet is larger than any real one",
+        ));
+    }
+    packet.resize(sample.size as usize, 0);
+    let read = bytes.read_at(sample.offset, packet)?;
+    if read < packet.len() {
+        return Err(DecodeError::damaged("the file ends before its audio does"));
+    }
+    Ok(())
+}
+
+/// What an MP4 audio track is. `total` gives the frames on the decode
+/// line its samples come to, from its coding, the decoder's rate and
+/// the track's timescale.
+fn describe_iso(
+    flavor: demux::Flavor,
+    movie_timescale: u32,
+    track: media::Track,
+    total: impl FnOnce(&Coding, u64, u64) -> u64,
+) -> Described {
+    let flavor = match flavor {
+        demux::Flavor::Iso => "mp4",
+        demux::Flavor::QuickTime => "mov",
+    };
+    let movie_scale = u64::from(movie_timescale.max(1));
+    let audio = track.audio.unwrap_or_default();
+    let coding = shared_coding(&track.codec, &track.config);
+    // The decoder's rate, which times are counted in: an HE-AAC
+    // track's core rate is half what the track states.
+    let sample_rate = decoded_rate(&coding, &track.config).unwrap_or(audio.sample_rate);
+    let rate = u64::from(sample_rate.max(1));
+    let scale = u64::from(track.timescale.max(1));
+    let total = total(&coding, rate, scale);
+    // The edit list's first stretch that plays says where the audio
+    // starts in the media and how long it lasts.
+    let edit = track.edits.iter().find(|edit| edit.media_time.is_some());
+    // Opus without an edit list drops its pre-skip all the same:
+    // the decoder is made not to (`codecs::OpusDecoder`).
+    let unedited = match coding {
+        Coding::Opus => opus_pre_skip(&track.config).unwrap_or(0),
+        _ => 0,
+    };
+    let lead = edit
+        .and_then(|edit| edit.media_time)
+        .map_or(unedited, |time| rescale(time.max(0) as u64, scale, rate));
+    let edited = edit
+        .filter(|edit| edit.duration > 0)
+        .map(|edit| rescale(edit.duration, movie_scale, rate));
+    let left = total.saturating_sub(lead);
+    let frames = flac_frames(&coding, &track.config)
+        .filter(|_| edit.is_none())
+        .unwrap_or_else(|| edited.map_or(left, |edited| edited.min(left)));
+    Described {
+        container: flavor,
+        coding,
+        private: track.config,
+        sample_rate,
+        channels: audio.channels,
+        bits: Some(audio.bits).filter(|bits| *bits > 0),
+        lead,
+        frames: Some(frames),
+        duration: None,
+        estimated: false,
+    }
+}
+
 /// What a stream container's reader hands over, kept for the audio
 /// track: the header, and that track's packets as they come.
 #[derive(Default)]
 struct Catch {
     header: Option<Header>,
     track: Option<usize>,
-    /// Each packet, and the ticks of the track's timescale to drop from
-    /// the end of what it decodes to.
-    queue: VecDeque<(Vec<u8>, u64)>,
+    /// Each packet, the ticks of the track's timescale to drop from the
+    /// end of what it decodes to, and when it is presented.
+    queue: VecDeque<(Vec<u8>, u64, i64)>,
 }
 
 impl MediaSink for Catch {
@@ -343,7 +379,7 @@ impl MediaSink for Catch {
             ));
         }
         self.queue
-            .push_back((packet.data.to_vec(), packet.discard_end));
+            .push_back((packet.data.to_vec(), packet.discard_end, packet.pts));
         Ok(())
     }
 
@@ -369,6 +405,14 @@ struct StreamPackets {
     /// ticks to drop are frames times one over the other.
     timescale: u64,
     rate: u64,
+    /// The audio track: its number in the file, its coding, and the
+    /// nanoseconds its block times are ahead of its packets' (Matroska's
+    /// codec delay).
+    track_id: u32,
+    coding: Option<Coding>,
+    delay: u64,
+    /// How far a seek's jump has come.
+    landing: jump::Landing,
 }
 
 impl StreamPackets {
@@ -390,6 +434,10 @@ impl StreamPackets {
             tail: None,
             timescale: 1,
             rate: 1,
+            track_id: 0,
+            coding: None,
+            delay: 0,
+            landing: jump::Landing::default(),
         }
     }
 
@@ -538,6 +586,13 @@ impl Packets for StreamPackets {
         }
         self.timescale = u64::from(track.timescale.max(1));
         self.rate = rate;
+        self.track_id = track.id;
+        self.coding = Some(coding.clone());
+        self.delay = track.codec_delay;
+        let mut duration = duration.map(|nanoseconds| nanoseconds as f64 / 1e9);
+        if duration.is_none() && frames.is_none() && self.container == "mpegts" {
+            duration = self.times_duration()?;
+        }
         Ok(Described {
             container: self.container,
             coding,
@@ -547,12 +602,13 @@ impl Packets for StreamPackets {
             bits: Some(audio.bit_depth).filter(|bits| *bits > 0),
             lead,
             frames,
-            duration: duration.map(|nanoseconds| nanoseconds as f64 / 1e9),
+            duration,
             estimated: false,
         })
     }
 
     fn seek(&mut self, frame: u64, decoder: &dyn PacketDecoder) -> Result<u64, DecodeError> {
+        self.land(frame, decoder)?;
         // Packets are passed over while the one after the warm-up ones
         // still ends before the frame asked for.
         let warmup = decoder.warmup() as usize;
@@ -568,7 +624,7 @@ impl Packets for StreamPackets {
                 .queue
                 .iter()
                 .take(warmup + 1)
-                .map(|(packet, _)| decoder.frames_in(packet).map(u64::from))
+                .map(|(packet, _, _)| decoder.frames_in(packet).map(u64::from))
                 .collect();
             // A packet that does not say how long it is: decoding goes
             // on from here, and the reading cuts what is before.
@@ -590,7 +646,7 @@ impl Packets for StreamPackets {
             self.step()?;
         }
         let (timescale, rate) = (self.timescale, self.rate);
-        Ok(self.catch.queue.front().map(|(data, discard)| Packet {
+        Ok(self.catch.queue.front().map(|(data, discard, _)| Packet {
             data,
             open: false,
             // Rounded up, as the conversion drops them.

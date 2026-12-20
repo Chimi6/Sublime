@@ -5,20 +5,84 @@
 //! padding becomes the stream's lead and length, as `read_mp3` cuts
 //! them.
 //!
-//! A seek counts frames from the first: a frame's header gives its
-//! length, so the file is read through without decoding, and the frame
-//! reached is the one asked for to the sample. (The table of contents a
-//! description frame may hold is a hundred points of a variable-rate
-//! file: near, and not exact.)
+//! A seek goes straight to its frame in a constant-rate stream: frame
+//! `k` of one lies `k` frames' bytes after the first, plus the padding
+//! bytes the standard's rule (a byte whenever the fractions of a byte
+//! the rate leaves add up to one) has put before it (`Constant`). That
+//! is believed only when the file bears it out: the audio's bytes come
+//! to what a whole number of frames take (as many as the description
+//! frame states, when it does), a header of the stream's rate lies
+//! where frame `k` starts, and the frames after it follow where the
+//! rule puts them. Otherwise, and in a variable-rate stream, a seek
+//! counts frames from the first: a frame's header gives its length, so
+//! the file is read through without decoding, and the frame reached is
+//! the one asked for to the sample.
+//!
+//! The table of contents a `Xing` or `VBRI` frame may hold is not used.
+//! It says where a point of the stream lies to a 256th of the file
+//! (Xing) or in steps of the frames its writer chose (VBRI, its sizes
+//! scaled), but never which frame starts where a jump lands, and
+//! nothing in a frame says its number: a span read from there would be
+//! near the frames asked for, not those frames. Exactness wins, so a
+//! variable-rate file is still counted through.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::header::{Header, Info, read_info};
 use super::reader::{DECODER_DELAY, Feed, Framer, header_at};
+use super::tags::{APE_FOOTER_BYTES, ID3V1_BYTES, ape_size};
 use crate::audio::Source;
-use crate::audio::decode::{Coding, DecodeError, Described, Packet, PacketDecoder, Packets};
+use crate::audio::decode::{Bytes, Coding, DecodeError, Described, Packet, PacketDecoder, Packets};
 use crate::audio::window::{Front, Window};
+
+/// The frames a seek passes over before a jump is worth the reads that
+/// check it.
+const JUMP_FRAMES: u64 = 64;
+
+/// The frames after the one a jump lands on whose places are checked.
+const CHECKED_FRAMES: u64 = 16;
+
+/// The bytes of a file's end read for the tags after its audio.
+const TAIL_BYTES: u64 = 1 << 12;
+
+/// Where the frames of a constant-rate stream lie: frame `k` starts
+/// `k * base + (k * remainder) / rate` bytes after the first, or a
+/// byte later (where the padding starts its round is the encoder's).
+#[derive(Debug, Clone, Copy)]
+struct Constant {
+    /// The first audio frame's offset.
+    start: u64,
+    /// A frame's bytes without padding.
+    base: u64,
+    /// What a frame leaves over of a byte, in 1/`rate` bytes.
+    remainder: u64,
+    rate: u64,
+    /// The first audio frame's header: every frame's rate and kind.
+    header: Header,
+}
+
+impl Constant {
+    /// Bytes from the first audio frame to frame `index`, or a byte
+    /// short of it.
+    fn offset(&self, index: u64) -> u64 {
+        let padded = u128::from(index) * u128::from(self.remainder) / u128::from(self.rate.max(1));
+        let whole = u128::from(index) * u128::from(self.base) + padded;
+        u64::try_from(whole).unwrap_or(u64::MAX)
+    }
+
+    /// Whether `bytes` from the first frame on are `frames` frames.
+    fn holds(&self, frames: u64, bytes: u64) -> bool {
+        let least = self.offset(frames);
+        bytes == least || bytes == least.saturating_add(1)
+    }
+
+    /// The frames `bytes` from the first frame on come to, rounded.
+    fn frames_in(&self, bytes: u64) -> u64 {
+        let per_frame = self.base as f64 + self.remainder as f64 / self.rate.max(1) as f64;
+        (bytes as f64 / per_frame.max(1.0)).round() as u64
+    }
+}
 
 /// The frames of an MP3 file.
 pub struct Mp3Packets {
@@ -37,6 +101,9 @@ pub struct Mp3Packets {
     index: u64,
     /// The length of the frame handed out.
     pending: usize,
+    /// Where each frame of a constant-rate stream lies, once looked
+    /// for: `None` inside when the file does not bear the rule out.
+    constant: Option<Option<Constant>>,
 }
 
 /// Whether `head`, a file's first bytes, holds two Layer III frames of
@@ -80,7 +147,129 @@ impl Mp3Packets {
             looked: false,
             index: 0,
             pending: 0,
+            constant: None,
         }
+    }
+
+    /// The file read at offsets, asking for what the reading asks for
+    /// once a jump is done.
+    fn bytes(&self) -> Bytes {
+        let chunk = self.window.borrow().chunk();
+        Bytes::new(self.window.clone(), chunk)
+    }
+
+    /// Where the frames lie, when the stream is of a constant rate and
+    /// the file bears that out: its audio, from the first frame to the
+    /// tags at its end, is the bytes a whole number of frames take (as
+    /// many as the description frame states, when it states them).
+    fn constant(&mut self) -> Result<Option<Constant>, DecodeError> {
+        if let Some(constant) = self.constant {
+            return Ok(constant);
+        }
+        let (Some(header), Some((_, start))) = (self.header, self.start.as_ref()) else {
+            return Ok(None);
+        };
+        let start = *start;
+        // A free-format stream's frame length is found, not stated.
+        if header.frame_bytes().is_none() {
+            self.constant = Some(None);
+            return Ok(None);
+        }
+        let slot: u64 = if header.is_mpeg1() { 144 } else { 72 };
+        let rate = u64::from(header.sample_rate().max(1));
+        let product = slot * u64::from(header.bitrate());
+        let constant = Constant {
+            start,
+            base: product / rate,
+            remainder: product % rate,
+            rate,
+            header,
+        };
+        let end = self.audio_end()?;
+        let bytes = end.saturating_sub(start);
+        let frames = self
+            .info
+            .and_then(|info| info.frames)
+            .map_or_else(|| constant.frames_in(bytes), u64::from);
+        let found = (constant.base > 0 && constant.holds(frames, bytes)).then_some(constant);
+        self.constant = Some(found);
+        Ok(found)
+    }
+
+    /// Where the audio ends: before an ID3v1 tag and an APE tag at the
+    /// file's end.
+    fn audio_end(&mut self) -> Result<u64, DecodeError> {
+        let mut bytes = self.bytes();
+        let length = bytes.length();
+        let from = length.saturating_sub(TAIL_BYTES);
+        let mut tail = vec![0u8; (length - from) as usize];
+        bytes.sparing(Some(TAIL_BYTES));
+        let read = bytes.read_at(from, &mut tail);
+        bytes.sparing(None);
+        read?;
+        let mut end = tail.len();
+        if end >= ID3V1_BYTES && tail[end - ID3V1_BYTES..].starts_with(b"TAG") {
+            end -= ID3V1_BYTES;
+        }
+        if end >= APE_FOOTER_BYTES
+            && let Some(size) = ape_size(&tail[end - APE_FOOTER_BYTES..end])
+        {
+            // The size counts the items and the footer; a header before
+            // them is as long as the footer.
+            let items = end.saturating_sub(size);
+            let headed = items >= APE_FOOTER_BYTES
+                && tail[items - APE_FOOTER_BYTES..].starts_with(b"APETAGEX");
+            end = if headed {
+                items - APE_FOOTER_BYTES
+            } else {
+                items
+            };
+        }
+        Ok(from + end as u64)
+    }
+
+    /// Where frame `index` of a constant-rate stream starts, when a
+    /// header of the stream's rate lies there and the frames after it
+    /// follow where the rule puts them.
+    fn landing(&mut self, constant: &Constant, index: u64) -> Result<Option<u64>, DecodeError> {
+        let least = constant.start.saturating_add(constant.offset(index));
+        let reach = constant.offset(index + CHECKED_FRAMES + 1) - constant.offset(index) + 8;
+        let mut bytes = self.bytes();
+        let mut held = vec![0u8; reach as usize];
+        bytes.sparing(Some(reach));
+        let read = bytes.read_at(least, &mut held);
+        bytes.sparing(None);
+        held.truncate(read?);
+        // Frame `index + frame` starts here, or a byte later.
+        let places = |frame: u64| {
+            let at = constant.offset(index + frame) - constant.offset(index);
+            [at as usize, at as usize + 1]
+        };
+        let fits = |at: usize| {
+            header_at(&held, at).filter(|found| {
+                found.layer == 3
+                    && found.same_stream(&constant.header)
+                    && found.bitrate_index == constant.header.bitrate_index
+            })
+        };
+        let Some(first) = places(0).into_iter().find(|at| fits(*at).is_some()) else {
+            return Ok(None);
+        };
+        let mut at = first;
+        for frame in 1..=CHECKED_FRAMES {
+            let Some(length) = fits(at).and_then(|header| header.frame_bytes()) else {
+                return Ok(None);
+            };
+            at += length;
+            if at + 4 > held.len() {
+                // The file ends: the frames checked are all it has.
+                break;
+            }
+            if !places(frame).contains(&at) || fits(at).is_none() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(least + first as u64))
     }
 
     /// Where the bytes the feed holds start in the file.
@@ -162,11 +351,27 @@ impl Packets for Mp3Packets {
     }
 
     fn seek(&mut self, frame: u64, decoder: &dyn PacketDecoder) -> Result<u64, DecodeError> {
-        let (Some(header), Some((framer, offset))) = (self.header, self.start.as_ref()) else {
+        let Some(header) = self.header else {
             return Ok(0);
         };
         let per_frame = header.samples() as u64;
         let wanted = (frame / per_frame).saturating_sub(u64::from(decoder.warmup()));
+        // A constant-rate stream: straight to the frame. Every read
+        // comes before anything is changed, so a wait loses nothing.
+        if wanted >= self.index.saturating_add(JUMP_FRAMES)
+            && let Some(constant) = self.constant()?
+            && let Some(offset) = self.landing(&constant, wanted)?
+            && let Some((framer, _)) = self.start.as_ref()
+        {
+            self.framer = framer.clone();
+            self.source.seek_to(offset)?;
+            self.feed.restart();
+            self.index = wanted;
+            return Ok(self.index * per_frame);
+        }
+        let Some((framer, offset)) = self.start.as_ref() else {
+            return Ok(0);
+        };
         if wanted < self.index {
             self.framer = framer.clone();
             self.source.seek_to(*offset)?;
