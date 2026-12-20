@@ -395,7 +395,7 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
 
   | Codec | MP4, MOV, M4A, 3GP | Matroska, WebM | Ogg (`.ogg`, `.opus`) | MPEG-TS |
   |---|---|---|---|---|
-  | AAC (LC; HE-AAC as its LC core) | yes | yes | | yes |
+  | AAC (LC, HE-AAC v1 and v2) | yes | yes | | yes |
   | ALAC | yes | yes | | |
   | Vorbis | | yes | yes | |
   | Opus | yes | yes | yes | |
@@ -418,18 +418,20 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
 
   | `code` | What was not decoded as it was made |
   |---|---|
-  | `he-aac-core-only` | HE-AAC: its spectral band replication and parametric stereo are left out; the AAC-LC core is decoded at half the stated rate (a 44.1 kHz HE-AAC stream decodes at 22,050 Hz, `sampleRate` says so) |
+  | `he-aac-core-only` | HE-AAC whose spectral band replication is not decoded: band replication that keeps the core's rate (downsampled), or that first appears after the stream's first frame; the AAC-LC core is given alone, with nothing above a quarter of the stated rate. HE-AAC whose first frame has band replication (nearly all of it) is decoded whole, at twice the core's rate, with no warning |
+  | `he-aac-ps-left-out` | HE-AAC v2's parametric stereo that the setup rules out or the first frame did not have: the audio is mono |
   | `aac-channel-left-out` | an AAC channel the stream's setup does not list |
   | `aac-coupling-left-out` | an AAC coupling channel (it adds to others) |
   | `aac-damaged-silence` | damaged AAC packets, made silence (the message counts them) |
   | `packets-dropped` | Vorbis or Opus packets whose framing is damaged, dropped |
   | `opus-concealed` | Opus frames the reference decoder would conceal, silence or started cold here |
+  | `ogg-links-dropped` | a later link of a chained Ogg file coded otherwise than the first (another codec, rate or channels): it and the links after it |
   | `decoder-note` | anything else a decoder says (read `message`) |
 
   `he-aac-core-only` is in `probeAudio`'s answer when the setup states
-  it, as an M4A's does; in the summary when the frames do, as an ADTS
-  file's. The others are found while decoding, so only the summary has
-  them.
+  band replication at the core's rate; in the summary when it first
+  comes later in the frames. The others are found while decoding, so
+  only the summary has them.
 - **The samples.** Planar `Float32Array`s at the file's own rate,
   never resampled, mixed or clipped: an integer sample over its full
   scale (a 16-bit sample divided by 32768), a float as stored. The
@@ -508,14 +510,14 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   |---|---|
   | `container` | the file's format: `wav`, `aiff`, `flac`, `mp3`, `aac` (ADTS), `mp4`, `mov`, `matroska` (WebM too), `ogg`, `mpegts`, and for the refused ones `mp2`, `mp1`, `asf` |
   | `codec` | `pcm`, `flac`, `mp3`, `aac`, `alac`, `vorbis`, `opus`, or the name of one not decoded (`ac3`, `eac3`, `mp2`, `wma`, ...) |
-  | `sampleRate` | frames a second of what `decodeAudio` gives: the decoder's rate where it differs from the container's (Opus at 48,000; HE-AAC at its core's half rate) |
+  | `sampleRate` | frames a second of what `decodeAudio` gives: the decoder's rate where it differs from the container's (Opus at 48,000; HE-AAC at twice its core's rate, found from the first frame where the setup does not say) |
   | `channels` | channels of what `decodeAudio` gives |
   | `bitDepth` | bits a sample of the source, for the codecs that keep them: PCM (as stored: 8 to 32 for integers, 32 or 64 for floats, a WAV's valid bits when it states fewer), FLAC and ALAC. `null` for every lossy codec (MP3, AAC, Vorbis, Opus, AC-3, ...), which has none: its samples are the decoder's floats |
   | `frames` | frames of audio at `sampleRate`. Exact where the file counts them (WAV, AIFF, FLAC with a length, MP3 with a Xing frame count, MP4, Ogg); otherwise `duration` at the rate, rounded. `null` exactly when `duration` is |
   | `duration` | seconds: `frames` over the rate where the file counts frames; else what the container states (Matroska, ASF); else, for MPEG-TS, the audio's first and last times and the frames of its last PES packet; else, with `estimated`, what the file's size suggests (an MP3 without a frame count or a FLAC without a length at its first frame's bit rate or uncompressed, an ADTS or MPEG audio Layer II file at its first frame's size). `null` when nothing says (a live WebM) |
   | `estimated` | `frames` and `duration` are worked out from the file's size, not stated: the decoding may give more or fewer frames |
   | `decodable` | whether `decodeAudio` decodes the codec in this build |
-  | `warnings` | `{ code, message }` for what the setup says will not be decoded as it was made (HE-AAC); see **Warnings** |
+  | `warnings` | `{ code, message }` for what the setup says will not be decoded as it was made (HE-AAC whose band replication keeps the core's rate); see **Warnings** |
 - **Errors.** `decodeAudio` and `probeAudio` reject (or the iterator
   throws) with an `AudioDecodeError`: `code` is `codec-unsupported`
   (with `codec`), `damaged`, `not-audio`, `range-invalid` (a start or

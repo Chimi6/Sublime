@@ -29,7 +29,7 @@ use crate::format::{Format, Setting, formats};
 /// What decoding loses, whatever the writer: the reader's half of a
 /// pair's fidelity.
 const READ: Fidelity = Fidelity::Conditional(
-    "one audio track is decoded (the first, or --audio-track's), as the browser's decodeAudio decodes it, and other tracks (video, subtitles, further sound) and chapters are dropped; FLAC, ALAC and uncompressed samples are kept bit for bit to 24 bits (32-bit integers pass through 32-bit floats), AAC and MP3 are decoded to 16-bit samples (HE-AAC as its AAC-LC core alone, at half the rate), Vorbis and Opus to 32-bit floats (Opus at 48 kHz); the edit list, codec delay, pre-skip and Ogg start and end positions are applied; a chained Ogg file is decoded link by link and stops where the rate or channels change; --start and --end cut the sound; tags are kept; AMR, AC-3 and other codecs are refused",
+    "one audio track is decoded (the first, or --audio-track's), as the browser's decodeAudio decodes it, and other tracks (video, subtitles, further sound) and chapters are dropped; FLAC, ALAC and uncompressed samples are kept bit for bit to 24 bits (32-bit integers pass through 32-bit floats), AAC and MP3 are decoded to 16-bit samples (HE-AAC with band replication and parametric stereo, at twice the core's rate; band replication that first appears after the first frame, or keeps the core's rate, is left out), Vorbis and Opus to 32-bit floats (Opus at 48 kHz); the edit list, codec delay, pre-skip and Ogg start and end positions are applied; a chained Ogg file is decoded link by link and stops where the rate or channels change; --start and --end cut the sound; tags are kept; AMR, AC-3 and other codecs are refused",
 );
 
 /// The containers whose sound is decoded here.

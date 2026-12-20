@@ -374,14 +374,19 @@ pub fn decoder_for(setup: &Setup<'_>) -> Result<Box<dyn PacketDecoder>, DecodeEr
 }
 
 /// A warning's name for a host, from its words (`PacketDecoder::notes`
-/// and the reading's warnings): `he-aac-core-only`,
+/// and the reading's warnings): `he-aac-core-only`, `he-aac-ps-left-out`,
 /// `aac-channel-left-out`, `aac-coupling-left-out`,
-/// `aac-damaged-silence`, `packets-dropped`, `opus-concealed`, and
+/// `aac-damaged-silence`, `packets-dropped`, `opus-concealed`,
+/// `ogg-links-dropped`, and
 /// `decoder-note` for any other. The words stay the decoders'; a new
 /// note gets its name here (`tests::every_note_has_a_name`).
 pub fn warning_code(message: &str) -> &'static str {
-    if message.starts_with("the stream is HE-AAC") {
+    if message.starts_with("the stream has spectral band replication") {
         "he-aac-core-only"
+    } else if message.starts_with("the stream has parametric stereo") {
+        "he-aac-ps-left-out"
+    } else if message.starts_with("a link of the chained file is coded otherwise") {
+        "ogg-links-dropped"
     } else if message.starts_with("the stream has a channel its setup does not list") {
         "aac-channel-left-out"
     } else if message.starts_with("the stream's coupling channel") {
@@ -565,8 +570,16 @@ mod tests {
     fn every_note_has_a_name() {
         let notes = [
             (
-                "the stream is HE-AAC: its AAC-LC core is decoded at half the sampling rate",
+                "the stream has spectral band replication (HE-AAC) that is not decoded: it first appears after the stream's first frame, or keeps the core's sampling rate, so its AAC-LC core is given alone and the audio has nothing above a quarter of the stream's stated rate",
                 "he-aac-core-only",
+            ),
+            (
+                "the stream has parametric stereo that its setup rules out or its first frame did not have, which is left out: the audio is mono",
+                "he-aac-ps-left-out",
+            ),
+            (
+                "a link of the chained file is coded otherwise than the first (another codec, rate or channels, or for a copy other settings): it and the links after it are dropped",
+                "ogg-links-dropped",
             ),
             (
                 "the stream has a channel its setup does not list, which is left out",

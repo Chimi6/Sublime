@@ -995,6 +995,13 @@ mod codecs {
             (48_000, 2)
         );
         same_bits(&carried.channels, &alone.channels, "he2-24-48.ts");
+        // Spans of it: the first packet primes the decoder before the
+        // seek, as in the ADTS file.
+        spans_agree(
+            "aac/he2-24-48.ts",
+            &fixture("aac/he2-24-48.ts"),
+            Agreement::Noise(0.15),
+        );
     }
 
     #[test]

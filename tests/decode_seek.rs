@@ -567,6 +567,63 @@ mod containers {
         deep_span_is_cheap_and_exact("flac in fragmented mp4, mfra", &bytes, 44_100.0, 1200 << 10);
     }
 
+    /// HE-AAC in a fragmented MP4: the first packet settles the setup
+    /// (band replication at twice the core's rate), each packet is 2,048
+    /// frames on the decode line, and the length and a seek's landing
+    /// count them so.
+    #[test]
+    fn fragmented_he_aac_counts_packets_of_2048_frames() {
+        use std::io::Cursor;
+        use sublime::converter::Input;
+        use sublime::event::{CollectingSink, Context, amend_bytes};
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/aac/he-64-48-stereo.m4a"
+        );
+        let source = std::fs::read(path).expect("fixture");
+        let mut options = ConvertOptions::default();
+        options.copy.layout = Some(sublime::media::options::Layout::Fragmented);
+        let known = sublime::registry::all_formats();
+        let m4a = sublime::format::find_by_id("m4a", &known).expect("m4a");
+        let plan = sublime::registry::plan(m4a, m4a, &Default::default(), true).expect("plan");
+        let mut sink = CollectingSink::new();
+        let mut context = Context::new(&mut sink, &options);
+        let mut bytes = Vec::new();
+        plan.hops[0]
+            .converter
+            .convert(
+                Input::Rewindable(&mut Cursor::new(source.clone())),
+                &mut bytes,
+                &mut context,
+            )
+            .expect("copies");
+        let amendments = std::mem::take(&mut context.amendments);
+        amend_bytes(&mut bytes, &amendments);
+        drop(context);
+        let (_, entries) = fragments(&bytes);
+        // The fixture is a second long: one fragment, read as fragments are.
+        assert!(!entries.is_empty(), "{} fragments", entries.len());
+        let all = whole(&bytes);
+        let unfragmented = whole(&source);
+        assert_eq!(all[0].len(), unfragmented[0].len());
+        let (info, _) = probe(&bytes);
+        assert_eq!(info.sample_rate, 48_000);
+        assert_eq!(info.frames, Some(all[0].len() as u64));
+        let (from, to) = (all[0].len() * 3 / 5, all[0].len() * 4 / 5);
+        let (part, _) = span(&bytes, from, to, 48_000.0);
+        let there = cut(&all, from, to);
+        assert_eq!(part[0].len(), there[0].len());
+        // Band replication's noise and the transform's settle within the
+        // warm-up: not bit for bit, but not a packet away.
+        let energy: f32 = there[0].iter().map(|sample| sample * sample).sum();
+        let error: f32 = part[0]
+            .iter()
+            .zip(&there[0])
+            .map(|(left, right)| (left - right) * (left - right))
+            .sum();
+        assert!(error <= energy * 0.02, "{error} of {energy}");
+    }
+
     /// ffmpeg's fragmented AAC gives the first packet the encoder's
     /// priming as a duration of its own (3,675 ticks, not 1,024): the
     /// fragments after it are placed, and the file's length counted, by
