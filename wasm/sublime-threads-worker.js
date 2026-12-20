@@ -367,6 +367,16 @@
         exports.dealloc(pointer, bytes.length);
         return { message: message() };
       },
+      // An image's size and orientation (probeImage), the bytes by message.
+      probeImage: ({ bytes, from }) => {
+        const fromBytes = new TextEncoder().encode(from);
+        const fromPointer = place(fromBytes);
+        const pointer = place(bytes);
+        const code = exports.probe_image(fromPointer, fromBytes.length, pointer, bytes.length);
+        exports.dealloc(pointer, bytes.length);
+        exports.dealloc(fromPointer, fromBytes.length);
+        return { code, message: message() };
+      },
       formats: () => {
         exports.formats();
         return { message: message() };

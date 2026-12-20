@@ -745,6 +745,19 @@ export class SublimeThreads {
     return JSON.parse((await this.#call("uncovered", { bytes })).message);
   }
 
+  /**
+   * An image file's size as displayed and as stored, and its orientation;
+   * `Sublime.probeImage`, as a promise (rejected with the reason when the
+   * file cannot be read as `from`).
+   */
+  async probeImage(input, from) {
+    const { code, message } = await this.#call("probeImage", { bytes: bytesOf(input, "the input"), from });
+    if (code !== 0) {
+      throw new Error(message);
+    }
+    return JSON.parse(message);
+  }
+
   /** Every format: `[{id, name, extensions, category, read_options, write_options}]`. */
   async formats() {
     return JSON.parse((await this.#call("formats")).message);

@@ -377,6 +377,83 @@ pub fn read_image(
     read_rows(format, input, sink, name, context)
 }
 
+/// What an image file is, as read by `probe_image`: its size as shown
+/// (what a conversion writes, and what a browser shows) and as stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageProbe {
+    /// The size as displayed: the stored size turned by the orientation.
+    pub width: u32,
+    pub height: u32,
+    /// The size of the pixels as the file stores them.
+    pub stored_width: u32,
+    pub stored_height: u32,
+    /// How the stored pixels are turned to be shown, as Exif names it
+    /// (1 to 8), when the file says (HEIF's `irot` and `imir` given in
+    /// these terms); `None` when it does not.
+    pub orientation: Option<u16>,
+    pub color: ColorType,
+}
+
+/// A sink that keeps what a reader says before the first row, then
+/// stops it.
+#[derive(Default)]
+struct Probe {
+    orientation: Option<u16>,
+    size: Option<(u32, u32, ColorType)>,
+}
+
+impl RowSink for Probe {
+    fn start(&mut self, width: u32, height: u32, color: ColorType) -> std::io::Result<()> {
+        self.size = Some((width, height, color));
+        Err(std::io::Error::other("probed"))
+    }
+
+    fn row(&mut self, _pixels: &[u8]) -> std::io::Result<()> {
+        Err(std::io::Error::other("probed"))
+    }
+
+    fn turned(&mut self, orientation: u16) {
+        self.orientation = Some(orientation);
+    }
+}
+
+/// Reads an image's size and orientation: the reader runs until it would
+/// hand over the first row (for JPEG and PNG, that is after the headers;
+/// a format decoded whole, as WebP and HEIC are, is decoded first).
+pub fn probe_image(
+    format: ImageFormat,
+    bytes: &[u8],
+    context: &mut Context<'_>,
+) -> Result<ImageProbe, ConvertError> {
+    let mut probe = Probe::default();
+    let mut source = bytes;
+    let mut input = Input::Stream(&mut source);
+    let read = read_unguarded(format, &mut input, &mut probe, "probe", context);
+    let Some((width, height, color)) = probe.size else {
+        read?;
+        return Err(ConvertError::Malformed {
+            location: Location::default(),
+            message: "the image has no pixels".to_string(),
+        });
+    };
+    let transposed = probe
+        .orientation
+        .is_some_and(|orientation| orientation >= 5);
+    let (stored_width, stored_height) = if transposed {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    Ok(ImageProbe {
+        width,
+        height,
+        stored_width,
+        stored_height,
+        orientation: probe.orientation,
+        color,
+    })
+}
+
 /// Reads `format` into `sink` as `read_rows` does, resized on the way
 /// when the options ask for it, and reports the resize as a loss.
 fn read_resized(

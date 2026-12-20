@@ -6,8 +6,9 @@ them for display: Exif's Orientation tag (TIFF tag 274), or in HEIF the
 Sublime shows an image the way a browser's `<img>` does under CSS
 `image-orientation: from-image`, the default in every engine: what a
 reader turns, every conversion and resize (`--width`, `--height`, `--fit`,
-`--scale`) sees already upright. A resize is measured against the upright
-size, so a box of a browser preview's shape fits without stretching.
+`--scale`) sees already upright, and `probeImage` reports both shapes. A
+resize is measured against the upright size, so a box of a browser
+preview's shape fits without stretching.
 
 ## The rule
 
@@ -47,6 +48,16 @@ turn twice. PNG, WebP and TIFF Exif is not carried. A JPEG whose Exif turns
 it is not copied onto a PDF page as it is (a PDF viewer would show it as
 stored): it is decoded, turned and drawn.
 
+## Telling the stored size from the shown one
+
+`probeImage(bytes, format)` in the browser (`converters::image::probe_image`
+in the library) gives `width` and `height` as shown, `storedWidth` and
+`storedHeight` as stored, and `orientation`: the Exif value the reader
+applies (HEIF's `irot` and `imir` put in the same terms: a quarter turn
+anticlockwise is 8, `imir` axis 0 is 4 and axis 1 is 2), or `null` when
+the file says nothing Sublime applies. A reader tells a sink the turn
+through `RowSink::turned` before `start`.
+
 ## Tests
 
 `tests/fixtures/orientation/` (`scripts/gen-orientation-fixtures.py`,
@@ -55,4 +66,5 @@ each orientation as PNG, WebP (lossless) and TIFF, and a PNG whose `eXIf`
 follows its `IDAT`. `tests/orientation.rs` converts, resizes and
 re-encodes them through the binary and checks every pixel or block against
 Exif's definitions (the PNG and TIFF outputs match Pillow's
-`ImageOps.exif_transpose` to the byte).
+`ImageOps.exif_transpose` to the byte); `wasm/smoke.mjs` and
+`wasm/threads.mjs` check `probeImage` and the conversions in the modules.

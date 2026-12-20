@@ -10,6 +10,10 @@ section under a version heading.
 
 - A PNG whose `eXIf` chunk says how to turn it (Exif orientation 2 to 8, before the image data, where browsers read it) converts and resizes upright, as browsers show it, where it came out as stored: a phone photo tagged 6 was sideways, and stretched when the resize box followed the browser preview's shape. A resize measures the upright image. TIFF's Orientation tag is applied the same way. A JPEG whose Exif turns it is no longer copied onto a PDF page as stored (PDF viewers ignore Exif); it is decoded and drawn upright. A WebP's `EXIF` orientation stays unapplied, as Chromium and Firefox leave it. The rule for every format: `DOCS/formats/orientation.md`.
 
+### Added
+
+- `probeImage(bytes, from)` in the browser (and `converters::image::probe_image` in the library): an image's size as displayed (`width`, `height`, what `convert` writes and an `<img>` shows) and as stored (`storedWidth`, `storedHeight`), its `orientation` (Exif's 1 to 8, HEIF's `irot`/`imir` in the same terms, or `null`) and `color`, without converting it; JPEG, PNG and TIFF are read no further than their headers. The threaded loader has it as a promise. Made for LimeKit, to size resizes from what its previews show.
+
 ## [1.5.0] - 2026-12-19
 
 ### Added

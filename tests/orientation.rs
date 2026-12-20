@@ -1,4 +1,4 @@
-//! Exif orientation, through the binary: every PNG (eXIf
+//! Exif orientation, through the binary and the probe: every PNG (eXIf
 //! before the image data) and TIFF (Orientation tag) of
 //! tests/fixtures/orientation (scripts/gen-orientation-fixtures.py) comes
 //! out turned upright, in a conversion, a resize and a lossy re-encode,
@@ -10,6 +10,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+use sublime::converter::ConvertOptions;
+use sublime::converters::image::{ImageProbe, probe_image, reader_for};
+use sublime::event::{Context, NullSink};
+use sublime::image::ColorType;
 
 /// The stored picture: 48 by 32, six 16-pixel blocks.
 const WIDTH: usize = 48;
@@ -205,6 +210,112 @@ fn what_browsers_do_not_turn_is_not_turned() {
     }
     let late = "orientation-6-after-idat.png";
     assert_blocks(&convert(late, None, &[]), 1, 1.0, 0, late);
+}
+
+fn probe(name: &str, format: &str) -> ImageProbe {
+    let bytes = fs::read(fixture(name)).expect("fixture");
+    let options = ConvertOptions::default();
+    let mut sink = NullSink;
+    let mut context = Context::new(&mut sink, &options);
+    let reader = reader_for(format).expect("a reader");
+    probe_image(reader, &bytes, &mut context).expect("probed")
+}
+
+#[test]
+fn the_probe_gives_the_displayed_and_the_stored_size() {
+    for orientation in 1..=8u16 {
+        let transposed = orientation >= 5;
+        let (width, height) = if transposed { (32, 48) } else { (48, 32) };
+        for (extension, format) in [("png", "png"), ("tif", "tiff")] {
+            let found = probe(&format!("orientation-{orientation}.{extension}"), format);
+            assert_eq!(
+                found,
+                ImageProbe {
+                    width,
+                    height,
+                    stored_width: 48,
+                    stored_height: 32,
+                    orientation: Some(orientation),
+                    color: ColorType::Rgb,
+                },
+                "{extension} {orientation}"
+            );
+        }
+        let webp = probe(&format!("orientation-{orientation}.webp"), "webp");
+        assert_eq!((webp.width, webp.height), (48, 32));
+        assert_eq!(webp.orientation, None);
+    }
+    let late = probe("orientation-6-after-idat.png", "png");
+    assert_eq!((late.width, late.height, late.orientation), (48, 32, None));
+}
+
+#[test]
+fn the_probe_names_a_jpeg_exif_turn() {
+    let jpeg = fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/jpeg/edges-100x75-q75-420.jpg"),
+    )
+    .expect("fixture");
+    let options = ConvertOptions::default();
+    let mut sink = NullSink;
+    let mut context = Context::new(&mut sink, &options);
+    let reader = reader_for("jpeg").expect("a reader");
+    let plain = probe_image(reader, &jpeg, &mut context).expect("probed");
+    assert_eq!(
+        (plain.width, plain.height, plain.orientation),
+        (100, 75, None)
+    );
+    // An Exif segment saying 6 put after the SOI.
+    let mut tiff = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06".to_vec();
+    tiff.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    let mut turned = jpeg[..2].to_vec();
+    turned.extend_from_slice(&[0xFF, 0xE1]);
+    turned.extend_from_slice(&((tiff.len() + 8) as u16).to_be_bytes());
+    turned.extend_from_slice(b"Exif\0\0");
+    turned.extend_from_slice(&tiff);
+    turned.extend_from_slice(&jpeg[2..]);
+    let found = probe_image(reader, &turned, &mut context).expect("probed");
+    assert_eq!(
+        (
+            found.width,
+            found.height,
+            found.stored_width,
+            found.stored_height
+        ),
+        (75, 100, 100, 75)
+    );
+    assert_eq!(found.orientation, Some(6));
+}
+
+#[cfg(any(feature = "heic", not(feature = "trimmed")))]
+#[test]
+fn the_probe_names_heif_turns_as_exif_would() {
+    let heic = |name: &str| {
+        let bytes = fs::read(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/heic")
+                .join(format!("{name}.heic")),
+        )
+        .expect("fixture");
+        let options = ConvertOptions::default();
+        let mut sink = NullSink;
+        let mut context = Context::new(&mut sink, &options);
+        let reader = reader_for("heic").expect("a reader");
+        probe_image(reader, &bytes, &mut context).expect("probed")
+    };
+    let still = heic("turn0");
+    let turned = heic("turn1");
+    // A quarter turn anticlockwise (irot 1) is Exif's 8.
+    assert_eq!(turned.orientation, Some(8));
+    assert_eq!((turned.width, turned.height), (still.height, still.width));
+    assert_eq!(
+        (turned.stored_width, turned.stored_height),
+        (still.width, still.height)
+    );
+    // imir axis 0 flips top to bottom (4), axis 1 left to right (2).
+    assert_eq!(heic("mirror0").orientation, Some(4));
+    assert_eq!(heic("mirror1").orientation, Some(2));
+    assert_eq!(heic("x265-tiny").orientation, None);
 }
 
 #[cfg(any(feature = "pdf", not(feature = "trimmed")))]
