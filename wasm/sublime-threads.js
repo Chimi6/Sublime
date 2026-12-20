@@ -897,6 +897,27 @@ export class SublimeThreads {
     throw new Error("the module did not trap");
   }
 
+  /**
+   * For tests of the threaded module's allocator (`wasm/threads-stress.mjs`):
+   * `threads` of its threads ask for cleared blocks and grow vectors,
+   * `rounds` times each, while the memory grows. Resolves to
+   * `{ crashed: false, set }` (`set`, the bytes found set in a cleared
+   * block, is 0) or `{ crashed: true, message }` once the workers have been
+   * ended after a trap. Best on a new instance, whose memory has yet to grow.
+   * The full threaded module only: with a bundle (or the fallback) it rejects.
+   */
+  async stressMemory(threads, rounds) {
+    try {
+      const { set } = await this.#call("stressMemory", { threads, rounds });
+      return { crashed: false, set };
+    } catch (error) {
+      if (error instanceof Crash) {
+        return { crashed: true, message: error.message };
+      }
+      throw error;
+    }
+  }
+
   /** Ends every worker and drops the memory. Calls after it reject. */
   close() {
     this.#closed = true;

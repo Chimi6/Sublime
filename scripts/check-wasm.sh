@@ -73,7 +73,8 @@ node wasm/media.mjs "$threads_module" threads
 node wasm/remux.mjs "$threads_module" threads
 node wasm/decode.mjs "$threads_module" threads
 # The crash of a thread that had not seen the memory grow: 200 first
-# conversions on new instances, several at once (about 25 s on four cores).
+# conversions on new instances, several at once (about 25 s on four cores),
+# then the module's allocator stressed on 60 more (`stressMemory`).
 node wasm/threads-stress.mjs "$threads_module"
 # agree.mjs also holds the kernels the threaded module shares with the fast
 # one to the small module's scalar loops, at every width a kernel steps over.

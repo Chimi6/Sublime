@@ -662,6 +662,13 @@
         exports.convert_with(from, 3, to, 4, 0xfffffff0, 64, 0, 0);
         return {};
       },
+      // For the tests: threads asking for memory while it grows.
+      stressMemory: ({ threads, rounds }) => {
+        if (!exports.stress_memory) {
+          throw new Error("this module has no stress_memory (the full threaded module has)");
+        }
+        return { set: exports.stress_memory(threads, rounds) };
+      },
       // How many pool workers were busy at once at most, for sizing the pool.
       peak: () => ({ peak: shared ? Atomics.load(new Int32Array(controlBuffer), 2) : 0 }),
     };
