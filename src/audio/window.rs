@@ -83,6 +83,11 @@ impl Window {
         self.chunk = chunk.max(1);
     }
 
+    /// What is asked for at a time when a read wants less.
+    pub fn chunk(&self) -> u64 {
+        self.chunk
+    }
+
     /// Where the reader is.
     pub fn position(&self) -> u64 {
         self.position

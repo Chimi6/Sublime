@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Changed
+
+- `decodeAudio` with a `start` in a constant-rate MP3 goes straight to the frame instead of reading the frame headers before it: a span 75% into a 90-second file reads 139 KB of its 1.4 MB, exact to the sample as before. The jump is taken only when the file bears the constant rate out (its audio is the bytes a whole number of frames take, and the frames where it lands follow where the standard's padding puts them); a variable-rate MP3 is still read from the start, since its `Xing` or `VBRI` table of contents says where a point lies but not which frame starts there.
+
 ## [1.5.0] - 2026-12-19
 
 ### Added
