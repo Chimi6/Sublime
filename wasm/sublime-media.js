@@ -497,68 +497,76 @@ function reader(source) {
     ? async (offset, length) => new Uint8Array(await source.slice(offset, offset + length).arrayBuffer())
     : async (offset, length) => view(await source.read(offset, length), "what read returns");
 }
+/**
+ * Bytes of a `Blob` read at once while a copy reads a file through from
+ * one range to the next. Each read of a `Blob` costs a turn of the event
+ * loop or more (in Chrome, a round trip to the browser's process).
+ */
+const BLOCK = 4 << 20;
 
 /**
- * A reader of `source` whose reads of a `Blob` all go into one buffer:
- * what it returns is good until the next read, for a caller that copies
- * it at once (into the module). A copy read through reads a file four
- * megabytes at a time, and a new buffer for each is a gigabyte of
- * garbage for a gigabyte's file (Firefox let 450 MB of it build up). The
- * bytes come through a reader that fills a buffer given it (BYOB), which
- * hands the same memory back; where a `Blob`'s stream has none (an
- * older engine), each read is a new buffer, as with `reader`.
+ * A reader of `source` for a caller that copies what each read returns
+ * at once (into the module): good until the next read. A `Blob` is read
+ * as asked until two reads follow one another; from then on a block of
+ * `BLOCK` bytes at a time, the next block read while the module works on
+ * the one before; in a worker with `FileReaderSync`, which takes no turn
+ * of the event loop. Each block is a buffer of its own (`arrayBuffer()`),
+ * as `decodeAudio` reads (`sublime-decode.js`), not a BYOB reader into
+ * one buffer used again as 1.4.1 read: in Chrome 158 a BYOB read of a
+ * `Blob`'s stream was seen to never settle, at random, hundreds of reads
+ * into a file. The cost is a block's buffer of garbage a read through
+ * (two are alive at once, the block in hand and the one ahead), which
+ * the engine collects as it goes.
  */
-function reusingReader(source) {
+function readingAhead(source) {
   const isBlob = typeof Blob !== "undefined" && source instanceof Blob;
   if (!isBlob) {
     return reader(source);
   }
-  let buffer = null;
-  let byob = typeof source.stream === "function";
+  const size = source.size;
+  const sync = typeof FileReaderSync === "function" ? new FileReaderSync() : null;
+  const read = async (offset, length) => new Uint8Array(await source.slice(offset, offset + length).arrayBuffer());
+  /** The bytes last read, `{ start, bytes }`, and the block being read after them. */
+  let block = null;
+  let ahead = null;
+  /** Where the last read asked for ended. */
+  let end = -1;
   return async (offset, length) => {
-    const slice = source.slice(offset, offset + length);
-    let stream = null;
-    if (byob) {
-      try {
-        stream = slice.stream().getReader({ mode: "byob" });
-      } catch {
-        byob = false;
-      }
+    if (block && offset >= block.start && offset + length <= block.start + block.bytes.length) {
+      end = offset + length;
+      return block.bytes.subarray(offset - block.start, offset - block.start + length);
     }
-    if (!stream) {
-      return new Uint8Array(await slice.arrayBuffer());
+    const onward = offset === end;
+    end = offset + length;
+    const wanted = onward ? Math.max(length, Math.min(BLOCK, size - offset)) : length;
+    if (sync) {
+      block = { start: offset, bytes: new Uint8Array(sync.readAsArrayBuffer(source.slice(offset, offset + wanted))) };
+      return block.bytes.subarray(0, length);
     }
-    if (!buffer || buffer.byteLength < length) {
-      buffer = new ArrayBuffer(length);
+    let reading;
+    if (ahead && ahead.start === offset && ahead.length >= length) {
+      reading = ahead.reading;
+    } else {
+      // Not where the block ahead starts: that one is dropped, and this
+      // range read on its own.
+      reading = read(offset, wanted);
     }
-    let filled = 0;
-    try {
-      while (filled < length) {
-        // The buffer is handed to the stream and comes back in `value`:
-        // the same memory, a new `ArrayBuffer` object over it.
-        const { value, done } = await stream.read(new Uint8Array(buffer, filled, length - filled));
-        if (value) {
-          buffer = value.buffer;
-          filled += value.byteLength;
-        }
-        if (done) {
-          break;
-        }
-      }
-    } catch (error) {
-      // The buffer may be the stream's now: the next read makes another.
-      buffer = null;
-      throw error;
-    } finally {
-      stream.releaseLock();
+    ahead = null;
+    block = { start: offset, bytes: await reading };
+    const next = offset + block.bytes.length;
+    if (onward && next < size) {
+      const nextLength = Math.min(BLOCK, size - next);
+      ahead = { start: next, length: nextLength, reading: read(next, nextLength) };
+      // Met when it is taken, or not at all.
+      ahead.reading.catch(() => {});
     }
-    return new Uint8Array(buffer, 0, filled);
+    return block.bytes.subarray(0, length);
   };
 }
 
 /** Runs `ask` until it stops asking for ranges of the source, feeding each. */
 async function gather(backend, source, ask) {
-  const read = reusingReader(source);
+  const read = readingAhead(source);
   await backend.planBegin(source.size);
   try {
     // The module asks for the file's index a range at a time; a file
@@ -753,7 +761,7 @@ function patched(parts, patches) {
 async function remuxThrough(backend, source, from, to, optionText, least, wantsBlob, turn) {
   const isBlob = wantsBlob && typeof Blob !== "undefined" && source instanceof Blob;
   // Every read is fed to the module, or copied, before the next.
-  const read = reusingReader(source);
+  const read = readingAhead(source);
   // With a `Blob` the new file is put together as it is made: the bytes
   // made in a round are copied into a `Blob` and let go, and runs of the
   // source are slices of it (`assembler`). Without one the first pass

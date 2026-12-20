@@ -304,29 +304,33 @@ for (const [name, to, options] of [
   // The module's memory grew by the slices in hand and what a round
   // makes, not by the file (convert, before, held it twice over).
   check(memory() <= before + (1 << 20), `${what}: the module's memory grew from ${before} to ${memory()}`);
-  // From a Blob every read goes into one buffer, through a reader that
-  // fills the buffer it is given (BYOB): no read is a new buffer
-  // (`arrayBuffer`). Where a Blob's stream has no such reader, each read
-  // is a buffer of its own, and the bytes are the same.
-  for (const byob of [true, false]) {
+  // From a Blob the reads through are blocks of 4 MiB, each read with
+  // `arrayBuffer()` (never a BYOB reader of its stream, which in Chrome
+  // was seen to never settle), the next block read ahead: as many reads
+  // as blocks of the file, and a few for its start and the rounds' ends.
+  {
     const blob = new Blob([long]);
     let buffers = 0;
     let streams = 0;
+    let bytesRead = 0;
     blob.slice = (...range) => {
       const slice = Blob.prototype.slice.apply(blob, range);
       slice.arrayBuffer = () => {
         buffers += 1;
+        bytesRead += slice.size;
         return Blob.prototype.arrayBuffer.call(slice);
       };
       slice.stream = () => {
         streams += 1;
-        return byob ? Blob.prototype.stream.call(slice) : new ReadableStream({ start: (controller) => controller.close() });
+        return Blob.prototype.stream.call(slice);
       };
       return slice;
     };
     const blobbed = await sublime.remux(blob, from, to, options);
-    check(blobbed.blob && same(new Uint8Array(await blobbed.blob.arrayBuffer()), expected.bytes), `${what}: the blob's bytes (${byob ? "BYOB" : "no BYOB"})`);
-    check(byob ? buffers === 0 && streams >= 3 : buffers >= 3, `${what}: ${byob ? "BYOB" : "no BYOB"}: ${buffers} reads were buffers of their own, ${streams} streams`);
+    check(blobbed.blob && same(new Uint8Array(await blobbed.blob.arrayBuffer()), expected.bytes), `${what}: the blob's bytes`);
+    const blocks = Math.ceil(long.length / SLICE);
+    check(streams === 0 && buffers >= 3 && buffers <= blocks + 8, `${what}: ${buffers} reads of ${blocks} blocks, ${streams} streams`);
+    check(bytesRead <= long.length + 2 * SLICE, `${what}: ${bytesRead} bytes read of ${long.length}`);
   }
   // What the file holds is told from its start.
   const probed = counting(long);

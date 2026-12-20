@@ -984,11 +984,16 @@ The result has the same fields, used a little differently:
   of it the module held at once.
 
 Reading is the cost: the copy takes the time it takes the browser to
-read the file once (twice with `writeTo` and no `Blob`), into one buffer
-used again for every read where the `Blob`'s stream has a reader that
-fills a buffer given it (BYOB; node's has, and an engine without one
-makes a buffer a read), and the module keeps up with any disk: under node, a 946 MB Matroska file is measured
-in 0.36 s and written to MP4 in 0.7 to 0.9 s more, in 26 MB of the
+read the file once (twice with `writeTo` and no `Blob`), 4 MiB at a
+time with the next 4 MiB read while the module works (with
+`FileReaderSync` in a worker), and the module keeps up with any disk.
+Each block is read with `arrayBuffer()` into a buffer of its own, as
+`decodeAudio` reads, not with a BYOB reader into one buffer used again
+as 1.4.1 read: in Chrome 158 a BYOB read of a `Blob` was seen to never
+settle, at random, hundreds of reads into a file. The cost is a
+block's garbage a read through, two blocks alive at once. Under node
+(measured in 1.4, reading into one buffer), a 946 MB Matroska file is
+measured in 0.36 s and written to MP4 in 0.7 to 0.9 s more, in 26 MB of the
 module's memory; `convert` cannot hold that file at all.
 
 `remux` and `probe` on one module take turns: a second call waits for
