@@ -1,7 +1,11 @@
 //! Our own format readers and writers. Zero dependencies.
 
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub mod aac;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod aiff;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub mod alac;
 pub mod base64;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod bmp;
@@ -78,6 +82,8 @@ pub mod ods;
 pub mod odt;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod ogg;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub mod opus;
 #[cfg(any(
     feature = "pdf",
     feature = "images",
@@ -133,6 +139,8 @@ pub mod tga;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod tiff;
 pub mod toml;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub mod vorbis;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod wav;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]

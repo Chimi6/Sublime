@@ -20,11 +20,14 @@ of one Opus stream; `.ogg`, `.oga` and `.ogv` are `ogg`.
   that holds Opus: shipped.
 - Theora is read (identified, timed, carried into Matroska) and not
   written.
-- Nothing is decoded: `opus` to `wav` has no path (the planner never
-  puts two stream copies in a row, so it does not offer one through
-  Matroska and FLAC that could copy nothing). Ogg FLAC to WAV works
-  through `flac`; Ogg Vorbis to WAV plans the same way and fails saying
-  the file holds Vorbis.
+- Decoded, with both the audio and the media family: `ogg` and `opus`
+  to `wav`, `aiff` and `mp3` (`converters::decode`: the first Vorbis,
+  Opus or FLAC stream, through `io::vorbis`, `io::opus` or `io::flac`),
+  and `opus` to `flac`. `ogg` to `flac` stays the stream copy, which
+  copies a FLAC stream and decodes a Vorbis or Opus one when the input
+  is a file (`DOCS/formats/vorbis.md`, `DOCS/formats/opus.md`). A
+  chained file's links reach the decoder joined into one stream, as the
+  reader gives them.
 - Benchmarks: `DOCS/benchmarks/ogg-remux.md`.
 
 Oracles (`tests/container_suite.rs`): fixtures from ffmpeg, opusenc and

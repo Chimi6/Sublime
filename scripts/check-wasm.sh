@@ -60,12 +60,18 @@ node wasm/media.mjs "$fast_module"
 # every option against `convert`, on the same loaders and modules.
 node wasm/remux.mjs "$module"
 node wasm/remux.mjs "$fast_module"
+# Audio decoded a chunk at a time from a file never held (`decodeAudio`,
+# `probeAudio`): every audio fixture against `convert`, spans, errors, and
+# an hour's WAV made as it is read, on the same loaders and modules.
+node wasm/decode.mjs "$module"
+node wasm/decode.mjs "$fast_module"
 # The threaded module runs on workers behind an asynchronous loader, so it
 # has a test of its own for what smoke.mjs and hostile.mjs cover, and for
 # its pool, its crashes and its fallback to the other two.
 node wasm/threads.mjs "$threads_module" "$fast_module" "$module"
 node wasm/media.mjs "$threads_module" threads
 node wasm/remux.mjs "$threads_module" threads
+node wasm/decode.mjs "$threads_module" threads
 # The crash of a thread that had not seen the memory grow: 200 first
 # conversions on new instances, several at once (about 25 s on four cores).
 node wasm/threads-stress.mjs "$threads_module"

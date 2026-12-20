@@ -1,0 +1,243 @@
+//! A file of ADTS frames (`.aac`) as packets for the streaming decoder
+//! (`audio::decode`): each frame whole, header included, out of a file
+//! that is fed as it is asked for. The frames are found as `read_aac`
+//! finds them: a first frame is one that another of the same stream
+//! follows, and bytes between frames that are no frame are passed over.
+//!
+//! The file says nothing of its length: it is estimated from the first
+//! frame's size, and the decoding runs to the last frame. A seek reads
+//! the frame headers from the first (a frame's header gives its length
+//! and its blocks of 1024 frames), so the frame reached is the one asked
+//! for to the sample.
+
+use std::collections::VecDeque;
+
+use super::config::{AdtsHeader, Config};
+use super::decode::FRAME;
+use crate::audio::decode::{Bytes, Coding, DecodeError, Described, Packet, PacketDecoder, Packets};
+use crate::io::id3;
+
+/// The bytes read from the file at a time: several of the largest
+/// frames (8191 bytes).
+const READ_BYTES: usize = 1 << 16;
+
+/// Whether `head`, a file's first bytes, starts with an ADTS frame that
+/// another of the same stream follows (or that runs past what is
+/// there).
+pub fn sniff(head: &[u8]) -> bool {
+    let Some(first) = AdtsHeader::parse(head) else {
+        return false;
+    };
+    match head.get(first.frame_bytes..) {
+        Some(rest) if rest.len() >= AdtsHeader::BYTES => {
+            AdtsHeader::parse(rest).is_some_and(|next| next.same_stream(&first))
+        }
+        _ => true,
+    }
+}
+
+/// The frames of an ADTS file.
+pub struct AdtsPackets {
+    bytes: Bytes,
+    /// A run of the file's bytes, and where it starts.
+    held: Vec<u8>,
+    held_at: u64,
+    /// The first frame's header and offset, once found.
+    first: Option<(AdtsHeader, u64)>,
+    /// The offset of the frame now next and the decode-line frame it
+    /// starts at.
+    offset: u64,
+    position: u64,
+    /// The length of the frame handed out.
+    pending: usize,
+    /// The offsets and positions of the last frames a seek passed over,
+    /// as many as the decoder warms up on.
+    recent: VecDeque<(u64, u64)>,
+}
+
+impl AdtsPackets {
+    pub fn new(bytes: Bytes) -> AdtsPackets {
+        AdtsPackets {
+            bytes,
+            held: Vec::new(),
+            held_at: 0,
+            first: None,
+            offset: 0,
+            position: 0,
+            pending: 0,
+            recent: VecDeque::new(),
+        }
+    }
+
+    /// The bytes from `at`, at least `count` of them unless the file
+    /// ends first. Reads when they are not held; a wait changes nothing.
+    fn bytes_at(&mut self, at: u64, count: usize) -> Result<&[u8], DecodeError> {
+        let length = self.bytes.length();
+        let wanted_end = at.saturating_add(count as u64).min(length);
+        let held_end = self.held_at + self.held.len() as u64;
+        let covered = at >= self.held_at && wanted_end <= held_end;
+        if !covered {
+            let size = (length.saturating_sub(at)).min(READ_BYTES.max(count) as u64) as usize;
+            let mut fresh = vec![0u8; size];
+            let read = self.bytes.read_at(at, &mut fresh)?;
+            fresh.truncate(read);
+            self.held = fresh;
+            self.held_at = at;
+        }
+        let from = (at - self.held_at) as usize;
+        Ok(self.held.get(from..).unwrap_or(&[]))
+    }
+
+    /// The frame at or after `at`: its offset and header, the frame held
+    /// whole from that offset; `None` when the file has no more.
+    fn frame_from(&mut self, mut at: u64) -> Result<Option<(u64, AdtsHeader)>, DecodeError> {
+        let first = self.first.map(|(header, _)| header);
+        loop {
+            let near = self.bytes_at(at, AdtsHeader::BYTES)?;
+            if near.len() < AdtsHeader::BYTES {
+                return Ok(None);
+            }
+            let header = AdtsHeader::parse(near)
+                .filter(|header| first.is_none_or(|first| first.same_stream(header)));
+            let Some(header) = header else {
+                // On to the next byte that could start a header.
+                let onward = near[1..].iter().position(|byte| *byte == 0xFF);
+                at += onward.map_or(near.len(), |position| position + 1) as u64;
+                continue;
+            };
+            let whole = self.bytes_at(at, header.frame_bytes + AdtsHeader::BYTES)?;
+            if whole.len() < header.frame_bytes {
+                if first.is_some() {
+                    // The last frame is cut short: dropped, as
+                    // `read_aac` drops it.
+                    return Ok(None);
+                }
+                at += 1;
+                continue;
+            }
+            if first.is_none() {
+                let next = whole
+                    .get(header.frame_bytes..)
+                    .filter(|rest| rest.len() >= AdtsHeader::BYTES);
+                let follows = match next {
+                    Some(rest) => {
+                        AdtsHeader::parse(rest).is_some_and(|next| next.same_stream(&header))
+                    }
+                    None => true,
+                };
+                if !follows {
+                    at += 1;
+                    continue;
+                }
+            }
+            return Ok(Some((at, header)));
+        }
+    }
+}
+
+/// The frames an ADTS frame decodes to.
+fn frames_of(header: &AdtsHeader) -> u64 {
+    (header.blocks * FRAME) as u64
+}
+
+impl Packets for AdtsPackets {
+    fn open(&mut self) -> Result<Described, DecodeError> {
+        let (header, offset) = match self.first {
+            Some(first) => first,
+            None => {
+                let head = self.bytes_at(0, 10)?;
+                let start = id3::tag_length(head).unwrap_or(0) as u64;
+                let Some((offset, header)) = self.frame_from(start)? else {
+                    return Err(DecodeError::NotAudio(
+                        "the file holds no AAC audio".to_string(),
+                    ));
+                };
+                self.first = Some((header, offset));
+                self.offset = offset;
+                (header, offset)
+            }
+        };
+        if header.channel_config == 0 {
+            return Err(DecodeError::unsupported(
+                "aac",
+                "an ADTS stream whose channels a program configuration in its frames arranges is not decoded here",
+            ));
+        }
+        let private = Config::from_adts(&header).to_vec();
+        let config = Config::parse(&private).map_err(|error| match error {
+            crate::audio::AudioError::Unsupported(message) => {
+                DecodeError::unsupported("aac", message)
+            }
+            other => DecodeError::from(other),
+        })?;
+        let channels = config.channels()? as u16;
+        let rate = f64::from(config.sample_rate.max(1));
+        let bytes = self.bytes.length().saturating_sub(offset) as f64;
+        let frames = bytes / header.frame_bytes.max(1) as f64 * frames_of(&header) as f64;
+        Ok(Described {
+            container: "aac",
+            coding: Coding::Aac { adts: true },
+            private,
+            sample_rate: config.sample_rate,
+            channels,
+            bits: None,
+            lead: 0,
+            frames: None,
+            duration: Some(frames / rate),
+            estimated: true,
+        })
+    }
+
+    fn seek(&mut self, frame: u64, decoder: &dyn PacketDecoder) -> Result<u64, DecodeError> {
+        let Some((_, start)) = self.first else {
+            return Ok(0);
+        };
+        if self.position > frame {
+            self.offset = start;
+            self.position = 0;
+            self.recent.clear();
+        }
+        // The frames passed over, the last few kept for the warm-up. A
+        // wait below is taken again from where the walk was.
+        let warmup = decoder.warmup() as usize;
+        while let Some((at, header)) = self.frame_from(self.offset)? {
+            let length = frames_of(&header);
+            if self.position + length > frame {
+                break;
+            }
+            self.recent.push_back((self.offset, self.position));
+            if self.recent.len() > warmup {
+                self.recent.pop_front();
+            }
+            self.offset = at + header.frame_bytes as u64;
+            self.position += length;
+            self.bytes.progress();
+        }
+        if let Some((offset, position)) = self.recent.front() {
+            self.offset = *offset;
+            self.position = *position;
+        }
+        self.recent.clear();
+        Ok(self.position)
+    }
+
+    fn next(&mut self) -> Result<Option<Packet<'_>>, DecodeError> {
+        let Some((at, header)) = self.frame_from(self.offset)? else {
+            return Ok(None);
+        };
+        self.offset = at;
+        self.pending = header.frame_bytes;
+        let bytes = self.bytes_at(at, header.frame_bytes)?;
+        Ok(Some(Packet {
+            data: &bytes[..header.frame_bytes.min(bytes.len())],
+            open: false,
+            trim_end: 0,
+        }))
+    }
+
+    fn advance(&mut self, _taken: usize) -> Result<(), DecodeError> {
+        self.offset += self.pending as u64;
+        self.pending = 0;
+        Ok(())
+    }
+}

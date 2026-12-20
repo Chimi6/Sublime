@@ -135,6 +135,7 @@ pub struct MediaPair {
     pub to: &'static Format,
     read: Container,
     write: &'static Kindred,
+    fidelity: Fidelity,
 }
 
 /// Whether `container`, written here, holds `track`.
@@ -839,6 +840,27 @@ impl Converter for MediaPair {
     ) -> Result<(), ConvertError> {
         let options = MediaOptions::from_copy(&context.options.copy);
         let write = self.write.container;
+        // A FLAC file holds FLAC alone: a Vorbis or Opus stream is
+        // decoded into one, where the input can be read twice.
+        #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+        let input = match input {
+            Input::Rewindable(reader)
+                if write == Container::Flac && self.read != Container::Flac =>
+            {
+                if sound_to_decode(self.read, reader)? {
+                    return crate::converters::decode::decode_into(
+                        self.read,
+                        Input::Rewindable(reader),
+                        crate::converters::audio::AudioFormat::Flac,
+                        self.name,
+                        output,
+                        context,
+                    );
+                }
+                Input::Rewindable(reader)
+            }
+            other => other,
+        };
         let remuxed = match input {
             Input::Rewindable(reader) => {
                 let mut file = File(reader);
@@ -901,13 +923,56 @@ impl Converter for MediaPair {
     }
 }
 
+/// Whether a file of `read` has a Vorbis or Opus track and no FLAC one:
+/// its header is read, then the input is rewound.
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+fn sound_to_decode(
+    read: Container,
+    reader: &mut dyn crate::converter::RewindableRead,
+) -> Result<bool, ConvertError> {
+    struct Peek {
+        header: Option<crate::media::stream::Header>,
+    }
+    impl MediaSink for Peek {
+        fn start(&mut self, header: &crate::media::stream::Header) -> std::io::Result<()> {
+            self.header = Some(header.clone());
+            Ok(())
+        }
+        fn packet(&mut self, _packet: &crate::media::stream::Packet<'_>) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn finish(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn done(&self) -> bool {
+            self.header.is_some()
+        }
+    }
+    let mut peek = Peek { header: None };
+    {
+        let mut file = File(&mut *reader);
+        let mut source = Source::seekable(&mut file);
+        // A file that cannot be read is the copy's to report.
+        let _ = read_media(read, &mut source, &mut peek);
+    }
+    reader.rewind()?;
+    let Some(header) = peek.header else {
+        return Ok(false);
+    };
+    let has_flac = header
+        .tracks
+        .iter()
+        .any(|track| track.kind == Kind::Audio && track.codec == Codec::Flac);
+    Ok(!has_flac && crate::converters::decode::decodable(&header).is_some())
+}
+
 impl MediaPair {
     pub const fn entry(&'static self) -> Entry {
         Entry {
             name: self.name,
             from: self.from,
             to: self.to,
-            fidelity: FIDELITY,
+            fidelity: self.fidelity,
             tier: Tier::Native,
             converter: self,
         }
@@ -933,11 +998,40 @@ fn every_pair() -> &'static [MediaPair] {
                     to: to.format,
                     read: from.container,
                     write: to,
+                    fidelity: pair_fidelity(from, to),
                 });
             }
         }
         pairs
     })
+}
+
+/// What a pair declares: the copy's fidelity, and into a FLAC file from
+/// a container that may hold Vorbis or Opus, in a build that decodes
+/// them, what decoding such a stream into FLAC loses.
+fn pair_fidelity(from: &Kindred, to: &Kindred) -> Fidelity {
+    #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+    if to.container == Container::Flac
+        && from.container != Container::Flac
+        && from.reads & (codecs::OPUS | codecs::VORBIS) != 0
+    {
+        static DECODING: OnceLock<Fidelity> = OnceLock::new();
+        return *DECODING.get_or_init(|| {
+            let Fidelity::Conditional(copy) = FIDELITY else {
+                return FIDELITY;
+            };
+            let decoded = match crate::converters::decode::into_flac_fidelity() {
+                Fidelity::Lossless => "",
+                Fidelity::Conditional(text) | Fidelity::Lossy(text) => text,
+            };
+            let text = format!(
+                "{copy}; a Vorbis or Opus stream, which a FLAC file cannot hold, is decoded and written as FLAC instead when the input is a file (not a pipe): {decoded}"
+            );
+            Fidelity::Conditional(Box::leak(text.into_boxed_str()))
+        });
+    }
+    let _ = (from, to);
+    FIDELITY
 }
 
 /// The pairs between two different containers: what the registry lists.
@@ -1068,7 +1162,6 @@ mod tests {
         let plans = |from: &'static Format, to: &'static Format| {
             crate::registry::plan(from, to, &options, false).is_ok()
         };
-        assert!(!plans(&formats::OPUS, &formats::WAV));
         assert!(!plans(&formats::MPEGTS, &formats::WEBM));
         assert!(!plans(&formats::WAV, &formats::OPUS));
         // Through FLAC, which takes its codec: with the audio family.
@@ -1076,6 +1169,12 @@ mod tests {
         assert_eq!(plans(&formats::WAV, &formats::OGG), decodes);
         assert_eq!(plans(&formats::OGG, &formats::WAV), decodes);
         assert_eq!(plans(&formats::MKV, &formats::WAV), decodes);
+        // An Opus file's sound is decoded with both families.
+        let both = cfg!(any(
+            all(feature = "audio", feature = "media"),
+            not(feature = "trimmed")
+        ));
+        assert_eq!(plans(&formats::OPUS, &formats::WAV), both);
         // A FLAC file's frames are copied with no codec.
         assert!(plans(&formats::FLAC, &formats::OGG));
         assert!(plans(&formats::MKV, &formats::FLAC));

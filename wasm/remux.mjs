@@ -140,6 +140,7 @@ const hold = async (what, bytes, from, to, options, expected) => {
 // with the error a caller reads, as convert gives it.)
 let copies = 0;
 let refusals = 0;
+let decoded = 0;
 for (const { name, from, bytes } of fixtures) {
   for (const to of TARGETS) {
     for (const options of OPTIONS) {
@@ -148,6 +149,14 @@ for (const { name, from, bytes } of fixtures) {
       if (expected.status === "no-path") {
         const refused = await sublime.remux(counting(bytes), from, to, options);
         check(refused.status === "no-path" && refused.size === 0, `${what}: convert has no path and remux says ${refused.status}`);
+        continue;
+      }
+      // Sound that convert decodes (Vorbis or Opus into FLAC, with the
+      // audio family) is not a copy: remux makes none of it.
+      if ((expected.losses ?? []).some((loss) => loss.includes("float samples converted"))) {
+        const copy = await sublime.remux(counting(bytes), from, to, options);
+        check(!copy.status.startsWith("converted") && copy.size === 0, `${what}: convert decodes and remux says ${copy.status}`);
+        decoded += 1;
         continue;
       }
       if (await hold(what, bytes, from, to, options, expected)) {

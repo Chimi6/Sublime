@@ -491,6 +491,41 @@
         exports.mux_close(handle);
         return {};
       },
+      // Audio decoded a chunk at a time (`sublime-decode.js` on the page):
+      // the module's decode exports, a call a message. A chunk's channels
+      // come back end to end in one buffer, which is transferred.
+      decodeOpen: ({ length, start, end, chunkFrames, probe }) => {
+        const handle = exports.decode_open(length, start, end, chunkFrames, probe ? 1 : 0);
+        return { handle, message: handle < 0 ? message() : "" };
+      },
+      decodeFeed: ({ handle, offset, bytes }) => {
+        // The module takes the buffer over.
+        const code = exports.decode_feed(handle, offset, place(bytes), bytes.length);
+        return { code, message: code ? message() : "" };
+      },
+      decodeStep: ({ handle, count }) => {
+        const code = exports.decode_advance(handle);
+        if (code === 5) {
+          return { code, need: { offset: exports.decode_need_offset(handle), length: exports.decode_need_length(handle) } };
+        }
+        if (code === 7) {
+          const frames = exports.decode_chunk_frames(handle) >>> 0;
+          const all = new Float32Array(frames * count);
+          for (let channel = 0; channel < count; channel += 1) {
+            const pointer = exports.decode_chunk_ptr(handle, channel) >>> 0;
+            all.set(new Float32Array(buffer(pointer + frames * 4), pointer, frames), channel * frames);
+          }
+          return { code, at: exports.decode_chunk_at(handle), frames, bytes: new Uint8Array(all.buffer) };
+        }
+        if (code === 0) {
+          return { code, read: exports.decode_read(handle), held: exports.decode_held(handle), message: message() };
+        }
+        return { code, message: message() };
+      },
+      decodeClose: ({ handle }) => {
+        exports.decode_close(handle);
+        return {};
+      },
       // For the tests: a real trap, on a thread (which this call then waits
       // for, as a conversion waits for its threads) or here.
       crash: ({ where }) => {

@@ -1,6 +1,6 @@
 // Writes bundles.json, the list of every module in the release with what
 // each converts, so that a page can pick the smallest that covers its
-// formats (wasm/README.md, Bundles). Run by scripts/check-bundles.sh:
+// formats (wasm/README.md, Bundles), and whether it decodes audio. Run by scripts/check-bundles.sh:
 //   node wasm/manifest.mjs <bundles.json> <path>:<file>:<families>:<variant> ...
 // <families> is comma separated, or `all` for the full modules; <variant>
 // is small, fast, or threads.
@@ -38,6 +38,9 @@ const bundles = parsed.map(({ path, file, families, variant }) => {
     variant,
     loader: variant === "threads" ? "sublime-threads.js" : "sublime.js",
     formats: formatsOf.get(families),
+    // Whether `decodeAudio` and `probeAudio` are to be had (the audio
+    // family; the loaders then import `sublime-decode.js`).
+    decodeAudio: WebAssembly.Module.exports(new WebAssembly.Module(bytes)).some((entry) => entry.name === "decode_open"),
     bytes: bytes.length,
     brotli: brotli(bytes),
   };

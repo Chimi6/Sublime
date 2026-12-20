@@ -23,6 +23,8 @@
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod checked;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub mod decode;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod fit;
 pub mod metadata;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
@@ -30,6 +32,7 @@ pub mod pcm;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 mod samples;
 pub mod source;
+pub mod window;
 
 use std::fmt;
 use std::io;
