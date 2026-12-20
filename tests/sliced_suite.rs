@@ -86,9 +86,10 @@ fn one_copy(from: &'static Format, to: &'static Format, copy: &CopyOptions) -> b
     if indexed(from) && indexed(to) {
         return false;
     }
-    // With the audio family M4A into FLAC is the audio pair's.
+    // With the audio family M4A into FLAC is the audio pair's, and so
+    // is FLAC into M4A, which encodes AAC.
     let audio = cfg!(any(feature = "audio", not(feature = "trimmed")));
-    if audio && from.id == "m4a" && to.id == "flac" {
+    if audio && matches!((from.id, to.id), ("m4a", "flac") | ("flac", "m4a")) {
         return false;
     }
     sublime::registry::plan(from, to, &Default::default(), copy.is_set()).is_ok_and(|plan| {
@@ -108,13 +109,16 @@ fn decodes(entry: &sublime::converter::Entry) -> bool {
 
 /// Whether a copy into FLAC decoded a Vorbis or Opus stream instead, or
 /// one into M4A encoded a Vorbis stream as AAC (as they do when the input
-/// is a file): the slices refuse it.
+/// is a file): the slices refuse it. A refusal by the decoder (an audio
+/// track asked for that is not there, as `audio::decode` words it) is
+/// not the copy's either.
 fn decoded(expected: &Result<Copied, String>) -> bool {
-    expected.as_ref().is_ok_and(|copied| {
-        copied.losses.iter().any(|loss| {
+    match expected {
+        Ok(copied) => copied.losses.iter().any(|loss| {
             loss.contains("float samples converted") || loss.contains("decoded and encoded as AAC")
-        })
-    })
+        }),
+        Err(refusal) => refusal.contains("names no track"),
+    }
 }
 
 /// The conversion, as the command line and the module run it.
@@ -779,10 +783,10 @@ fn what_is_not_copied_in_slices_is_not_opened() {
     let open = |from: &str, to: &str| {
         Sliced::open(format(from), format(to), &nothing, 1000, WHOLE).is_some()
     };
+    let audio = cfg!(any(feature = "audio", not(feature = "trimmed")));
     assert!(open("mkv", "mp4"));
     assert!(open("webm", "webm"));
     assert!(open("ts", "mkv"));
-    assert!(open("ogg", "flac"));
     assert!(open("opus", "m4a"));
     assert!(open("mp4", "mkv"));
     assert!(open("mov", "webm"));
@@ -790,7 +794,6 @@ fn what_is_not_copied_in_slices_is_not_opened() {
     assert!(open("m4a", "ogg"));
     assert!(open("flac", "ogg"));
     assert!(open("flac", "mkv"));
-    assert!(open("flac", "m4a"));
     // The index of an MP4 plans its copy among its family
     // (`io::isobmff::remux`); nothing writes MPEG-TS; WebM holds no
     // FLAC.
@@ -800,9 +803,12 @@ fn what_is_not_copied_in_slices_is_not_opened() {
     assert!(!open("ts", "webm"));
     assert!(!open("flac", "webm"));
     // With the audio family M4A into FLAC is the audio pair's, which
-    // decodes: not this copy.
-    let audio = cfg!(any(feature = "audio", not(feature = "trimmed")));
+    // decodes, FLAC into M4A the one that encodes AAC, and Ogg into FLAC
+    // `converters::decode`'s, which decodes Vorbis and Opus and copies
+    // only a FLAC track: not this copy.
     assert_eq!(open("m4a", "flac"), !audio);
+    assert_eq!(open("flac", "m4a"), !audio);
+    assert_eq!(open("ogg", "flac"), !audio);
 }
 
 /// What a long copy out of a file with an index or a FLAC file read and
@@ -923,6 +929,8 @@ fn a_long_flac_file_is_read_once_in_slices_and_never_held() {
         strip_metadata: true,
         ..CopyOptions::default()
     };
+    // With the audio family FLAC into M4A encodes AAC: no copy.
+    let audio = cfg!(any(feature = "audio", not(feature = "trimmed")));
     for (target, copy) in [
         ("mkv", &nothing),
         ("ogg", &nothing),
@@ -930,6 +938,9 @@ fn a_long_flac_file_is_read_once_in_slices_and_never_held() {
         ("mp4", &nothing),
         ("flac", &cut),
     ] {
+        if audio && target == "m4a" {
+            continue;
+        }
         let what = format!("flac to {target}");
         let measured = hold_long(&what, &flac, "flac", target, copy);
         if copy.start.is_none() {
