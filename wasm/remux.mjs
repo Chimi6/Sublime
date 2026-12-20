@@ -151,12 +151,23 @@ for (const { name, from, bytes } of fixtures) {
         check(refused.status === "no-path" && refused.size === 0, `${what}: convert has no path and remux says ${refused.status}`);
         continue;
       }
-      // Sound that convert decodes (Vorbis or Opus into FLAC, with the
-      // audio family) is not a copy: remux makes none of it.
-      if ((expected.losses ?? []).some((loss) => loss.includes("float samples converted"))) {
+      // Into FLAC, with the audio family, convert decodes the sound
+      // (`converters::decode`) and copies only a FLAC track, which is
+      // what remux makes: held to convert where both copy, and
+      // otherwise remux makes nothing. A transport stream into Ogg is
+      // planned through its sound decoded into FLAC, which remux has no
+      // path for.
+      const decodes = from !== "flac" && (to === "flac" || (from === "ts" && to === "ogg"));
+      if (decodes) {
         const copy = await sublime.remux(counting(bytes), from, to, options);
-        check(!copy.status.startsWith("converted") && copy.size === 0, `${what}: convert decodes and remux says ${copy.status}`);
-        decoded += 1;
+        if (copy.status.startsWith("converted") && expected.status.startsWith("converted")) {
+          if (await hold(what, bytes, from, to, options, expected)) {
+            copies += 1;
+          }
+        } else {
+          check(!copy.status.startsWith("converted") && copy.size === 0, `${what}: convert decodes and remux says ${copy.status}`);
+          decoded += 1;
+        }
         continue;
       }
       if (await hold(what, bytes, from, to, options, expected)) {

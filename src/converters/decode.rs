@@ -1,53 +1,53 @@
-//! The sound of an Ogg, Opus, Matroska or WebM file decoded into the
-//! audio hub: the containers' readers (`io::ogg`, `io::matroska`) give
-//! the first Vorbis, Opus or FLAC track's packets, its decoder
-//! (`io::vorbis`, `io::opus`; a FLAC stream is put back together as a
-//! FLAC file in memory and read by `io::flac`) makes samples of them,
-//! and any audio writer takes those. A pair for each container and each writer, but
-//! Ogg and Matroska into FLAC: those are the stream copy's pairs
-//! (`media::MediaPair`, which copies a FLAC stream out of them), and
-//! they hand a Vorbis or Opus stream here.
+//! The sound of a container file decoded into the audio hub: the pairs
+//! from Ogg, Opus, Matroska, WebM, MPEG-TS, MP4, MOV and 3GP to WAV,
+//! AIFF, FLAC and MP3. The file is read by the streaming decoder the
+//! browser's `decodeAudio` runs (`audio::decode`: the containers'
+//! demuxers find one audio track's packets, a `PacketDecoder` makes
+//! samples of them), so the command line and the browser decode a file
+//! to the same samples; this module only feeds it the file and hands
+//! its chunks to a writer, in the sample format the codec has.
+//!
+//! Into FLAC these pairs stand in for the stream copy of the same name
+//! where there is one (Ogg, Matroska, MP4, MOV): a FLAC track is copied
+//! by that pair, frames as they are, and anything else is decoded here.
 //! Needs both the audio and the media family.
 
-use std::io::{self, Write};
+use std::io::Write;
 use std::sync::OnceLock;
 
 use crate::audio::checked::Checked;
+use crate::audio::decode::{Coding, DecodeError, Options, Planar, Reading, Step};
 use crate::audio::fit::Fitted;
-use crate::audio::{AudioError, AudioSink, Block, Layout, Notes, SampleFormat, Source, Spec};
-use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Location, Tier};
+use crate::audio::{AudioSink, Block, Metadata, Notes, SampleFormat, Spec};
+use crate::converter::{
+    ConvertError, Converter, Entry, Fidelity, Input, Location, RewindableRead, Tier,
+};
 use crate::converters::audio::{AudioFormat, combine, write_audio, writers};
-use crate::converters::media::{Container, read_media};
-use crate::converters::source::File;
 use crate::event::Context;
-use crate::format::{Format, formats};
-use crate::io::flac::read_flac;
-use crate::io::flac::stream::FlacStreamWriter;
-use crate::io::opus::Decoder as OpusDecoder;
-use crate::io::vorbis::{Decoder as VorbisDecoder, wav_order};
-use crate::media::stream::xiph::split_headers;
-use crate::media::stream::{Codec, Header, Kind, MediaSink, Packet};
+use crate::format::{Format, Setting, formats};
 
 /// What decoding loses, whatever the writer: the reader's half of a
 /// pair's fidelity.
 const READ: Fidelity = Fidelity::Conditional(
-    "the first Vorbis, Opus or FLAC track is decoded: FLAC bit for bit, Vorbis and Opus to 32-bit floats (Vorbis as libvorbis does, to within float rounding; Opus at 48 kHz, its SILK frames as libopus does to the sample and its CELT frames to within float rounding; an empty Opus frame, which libopus conceals, is silence); other tracks (video, subtitles, further sound) and chapters are dropped; the file's tags are kept",
+    "one audio track is decoded (the first, or --audio-track's), as the browser's decodeAudio decodes it, and other tracks (video, subtitles, further sound) and chapters are dropped; FLAC, ALAC and uncompressed samples are kept bit for bit to 24 bits (32-bit integers pass through 32-bit floats), AAC and MP3 are decoded to 16-bit samples (HE-AAC as its AAC-LC core alone, at half the rate), Vorbis and Opus to 32-bit floats (Opus at 48 kHz); the edit list, codec delay, pre-skip and Ogg start and end positions are applied; a chained Ogg file is decoded link by link and stops where the rate or channels change; --start and --end cut the sound; tags are kept; AMR, AC-3 and other codecs are refused",
 );
 
-/// The containers whose sound is decoded, how each is read, and
-/// whether a copy into a FLAC file is its own pair (it may hold FLAC).
-const SOURCES: [(&Format, Container, bool); 4] = [
-    (&formats::OGG, Container::Ogg, true),
-    (&formats::OPUS, Container::Opus, false),
-    (&formats::MKV, Container::Matroska, true),
-    (&formats::WEBM, Container::WebM, false),
+/// The containers whose sound is decoded here.
+const SOURCES: [&Format; 8] = [
+    &formats::OGG,
+    &formats::OPUS,
+    &formats::MKV,
+    &formats::WEBM,
+    &formats::MPEGTS,
+    &formats::MP4,
+    &formats::MOV,
+    &formats::THREE_GP,
 ];
 
 pub struct DecodePair {
     pub name: &'static str,
     pub from: &'static Format,
     pub to: &'static Format,
-    read: Container,
     write: AudioFormat,
     fidelity: Fidelity,
 }
@@ -72,384 +72,438 @@ impl Converter for DecodePair {
         output: &mut dyn Write,
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
-        decode_into(self.read, input, self.write, self.name, output, context)
+        let mut rewound = input.into_rewindable()?;
+        if self.write == AudioFormat::Flac
+            && let Some(copy) = stream_copy(self.from)
+        {
+            // A FLAC track into a FLAC file: its frames are copied, not
+            // decoded and encoded again.
+            let probed = probe(&mut rewound, context.options.copy.audio_track);
+            rewound.rewind()?;
+            if probed.is_some_and(|coding| coding == Coding::Flac) {
+                return copy
+                    .converter
+                    .convert(Input::Rewindable(&mut rewound), output, context);
+            }
+        }
+        decode_into(&mut rewound, self.write, self.name, output, context)
     }
 
-    /// Counted with the stream copies, so that the planner never puts a
-    /// copy before it: a copy into Ogg or Matroska could only carry a
-    /// Vorbis or Opus stream the source's own pair decodes directly, and
-    /// for anything else (an MP4's or a transport stream's AAC) it would
-    /// plan a path that fails.
+    /// Counted with the stream copies, so that the planner puts no copy
+    /// before it: every container it reads has its own pair to each
+    /// audio format, and a copy into one would only carry what the
+    /// source's pair decodes directly.
     fn copies_streams(&self) -> bool {
         true
     }
+
+    /// The track decoded, the stretch kept and leaving the tags out;
+    /// into FLAC, what the stream copy of a FLAC track takes too.
+    fn options(&self, from: &'static Format, to: &'static Format) -> Vec<Setting> {
+        let mut options = vec![
+            Setting::AudioTrack,
+            Setting::Start,
+            Setting::End,
+            Setting::StripMetadata,
+        ];
+        if self.write == AudioFormat::Flac
+            && let Some(copy) = stream_copy(from)
+        {
+            for setting in copy.converter.options(from, to) {
+                if !options.contains(&setting) {
+                    options.push(setting);
+                }
+            }
+        }
+        for setting in to.write_options {
+            if !options.contains(setting) {
+                options.push(*setting);
+            }
+        }
+        options
+    }
 }
 
-/// Decodes the sound of a file of `read` from `input` and writes it as
-/// `write`: what a pair does, and what the stream copy into a FLAC file
-/// does with a stream a FLAC file cannot hold.
+/// The stream copy from `from` into a FLAC file, when there is one: the
+/// pair a FLAC track is copied by.
+fn stream_copy(from: &'static Format) -> Option<Entry> {
+    let flac = formats::FLAC.id;
+    let stream = crate::converters::media::pairs()
+        .find(|pair| pair.from.id == from.id && pair.to.id == flac)
+        .map(|pair| pair.entry());
+    stream.or_else(|| {
+        crate::converters::media::crossing_entries()
+            .find(|entry| entry.from.id == from.id && entry.to.id == flac)
+    })
+}
+
+/// What the track a conversion would decode is coded with, when the
+/// file can be read that far.
+fn probe(reader: &mut dyn RewindableRead, track: Option<u32>) -> Option<Coding> {
+    let options = Options {
+        probe: true,
+        track,
+        ..Options::default()
+    };
+    let mut reading = Reading::new(length_of(reader).ok()?, options);
+    loop {
+        match reading.advance().ok()? {
+            Step::Need { offset, length } => feed(&mut reading, reader, offset, length).ok()?,
+            Step::Info => {
+                return reading
+                    .described()
+                    .map(|described| described.coding.clone());
+            }
+            Step::Chunk | Step::Done => return None,
+        }
+    }
+}
+
+/// Decodes the sound of the container file `reader` holds and writes
+/// it as `write`: the conversion's track, stretch and tags as its
+/// options say.
 pub fn decode_into(
-    read: Container,
-    input: Input<'_>,
+    reader: &mut dyn RewindableRead,
     write: AudioFormat,
     name: &'static str,
     output: &mut dyn Write,
     context: &mut Context<'_>,
 ) -> Result<(), ConvertError> {
-    let mut input = Some(input);
-    let mut fill = |writer: &mut dyn AudioSink| match input.take() {
-        Some(Input::Rewindable(reader)) => {
-            let mut file = File(reader);
-            let mut source = Source::seekable(&mut file);
-            decode_media(read, &mut source, writer)
+    let copy = &context.options.copy;
+    let seconds = |microseconds: u64| microseconds as f64 / 1_000_000.0;
+    let options = Options {
+        start: copy.start.map(seconds),
+        end: copy.end.map(seconds),
+        track: copy.audio_track,
+        ..Options::default()
+    };
+    let strip = copy.strip_metadata;
+    let mut fill = |sink: &mut dyn AudioSink| -> Result<Notes, ConvertError> {
+        let mut fitted = Fitted::new(sink);
+        let mut checked = Checked::new(&mut fitted);
+        let read = decode_file(reader, options, strip, &mut checked);
+        let refused = match (checked.failure(), &read) {
+            (Some(message), _) => Some(message),
+            (None, Ok(_)) => checked.complete().err(),
+            (None, Err(_)) => None,
+        };
+        if let Some(message) = refused {
+            return Err(ConvertError::Malformed {
+                location: Location::default(),
+                message: message.to_string(),
+            });
         }
-        Some(Input::Stream(reader)) => {
-            let mut source = Source::stream(reader);
-            decode_media(read, &mut source, writer)
-        }
-        None => Ok(Notes::default()),
+        let mut notes = read?;
+        checked.notes(&mut notes);
+        Ok(notes)
     };
     write_audio(write, name, output, context, &mut fill)
 }
 
-/// Reads a file of `container` from `source` and hands the samples of
-/// its first Vorbis or Opus track to `sink`, through the hub's guard
-/// and sample-format adapter.
-pub fn decode_media(
-    container: Container,
-    source: &mut Source<'_>,
+/// The bytes `reader` holds.
+fn length_of(reader: &mut dyn RewindableRead) -> std::io::Result<u64> {
+    if let Some(length) = reader.length() {
+        return Ok(length);
+    }
+    let mut counted = 0u64;
+    let mut buffer = vec![0u8; 1 << 16];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        counted += read as u64;
+    }
+    reader.rewind()?;
+    Ok(counted)
+}
+
+/// Hands the reading the bytes it asked for.
+fn feed(
+    reading: &mut Reading,
+    reader: &mut dyn RewindableRead,
+    offset: u64,
+    length: u64,
+) -> Result<(), ConvertError> {
+    reader.seek_to(offset)?;
+    let wanted = usize::try_from(length).map_err(|_| {
+        ConvertError::Io(std::io::Error::other(
+            "a read larger than memory was asked for",
+        ))
+    })?;
+    let mut bytes = vec![0u8; wanted];
+    let mut filled = 0;
+    while filled < wanted {
+        let read = reader.read(&mut bytes[filled..])?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    bytes.truncate(filled);
+    reading
+        .feed(offset, bytes)
+        .map_err(|message| ConvertError::Io(std::io::Error::other(message)))
+}
+
+/// What a decoding error is to a conversion.
+fn convert_error(error: DecodeError) -> ConvertError {
+    match error {
+        DecodeError::Io(error) => ConvertError::Io(error),
+        DecodeError::Unsupported { message, .. } | DecodeError::RangeInvalid(message) => {
+            ConvertError::Unsupported(message)
+        }
+        other => ConvertError::Malformed {
+            location: Location::default(),
+            message: other.to_string(),
+        },
+    }
+}
+
+/// How the decoded floats are written: as integers of the bits the
+/// codec carries, or as they are.
+#[derive(Clone, Copy)]
+enum Written {
+    /// Lossless integers: back to the integers they were, exactly to 24
+    /// bits.
+    Exact(u8),
+    /// AAC's 16 bits, rounded half to even as the M4A pairs round them.
+    AacSixteen,
+    /// MP3's 16 bits, rounded half away from zero as `read_mp3` does.
+    Mp3Sixteen,
+    Float,
+}
+
+/// The integer bits a lossless codec's setup states.
+fn stated_bits(coding: &Coding, private: &[u8], stated: Option<u16>) -> Option<u8> {
+    let bits = match coding {
+        Coding::Pcm(layout) => match layout.format {
+            SampleFormat::Int(bits) => u16::from(bits),
+            _ => return None,
+        },
+        Coding::Flac => {
+            let body = match private.strip_prefix(b"fLaC") {
+                Some(blocks) => blocks.get(4..)?,
+                None => private,
+            };
+            let info = crate::io::flac::meta::StreamInfo::parse(body).ok()?;
+            u16::from(info.bits)
+        }
+        Coding::Alac => {
+            let cookie = crate::io::alac::Cookie::parse(private).ok()?;
+            u16::from(cookie.bit_depth)
+        }
+        _ => stated?,
+    };
+    u8::try_from(bits)
+        .ok()
+        .filter(|bits| (1..=32).contains(bits))
+}
+
+/// Runs a reading of `reader` into `sink`.
+fn decode_file(
+    reader: &mut dyn RewindableRead,
+    options: Options,
+    strip: bool,
     sink: &mut dyn AudioSink,
 ) -> Result<Notes, ConvertError> {
-    let mut fitted = Fitted::new(sink);
-    let mut checked = Checked::new(&mut fitted);
-    let mut decoding = Decoding::new(&mut checked);
-    let read = read_media(container, source, &mut decoding);
-    let failure = decoding.failure.take();
-    let mut notes = decoding.notes();
-    if let Some(error) = failure {
-        return Err(error.into());
+    let mut notes = Notes::default();
+    let length = length_of(reader)?;
+    reader.rewind()?;
+    let mut reading = Reading::new(length, options);
+    let mut written = Written::Float;
+    let mut interleaved: Vec<f32> = Vec::new();
+    let mut integers: Vec<i32> = Vec::new();
+    let mut clipped = 0u64;
+    let mut stated: Option<u64> = None;
+    let mut given = 0u64;
+    let mut channels = 1usize;
+    loop {
+        let step = reading.advance().map_err(convert_error)?;
+        match step {
+            Step::Need { offset, length } => feed(&mut reading, reader, offset, length)?,
+            Step::Info => {
+                let (Some(info), Some(described)) = (reading.info(), reading.described()) else {
+                    return Err(convert_error(DecodeError::damaged(
+                        "the file was not described",
+                    )));
+                };
+                if !info.decodable {
+                    // The reading refuses it, by name, at its next step.
+                    continue;
+                }
+                written = match &described.coding {
+                    Coding::Aac { .. } => Written::AacSixteen,
+                    Coding::Mp3 => Written::Mp3Sixteen,
+                    Coding::Vorbis | Coding::Opus | Coding::Other(_) => Written::Float,
+                    coding => match stated_bits(coding, &described.private, described.bits) {
+                        Some(bits) => Written::Exact(bits),
+                        None => Written::Float,
+                    },
+                };
+                if let Written::Exact(bits) = written
+                    && bits > 24
+                {
+                    notes.lose(format!(
+                        "the {bits}-bit samples are decoded through 32-bit floats: what lies below their 24th bit is lost"
+                    ));
+                }
+                if let Coding::Pcm(layout) = &described.coding
+                    && layout.format == SampleFormat::Float64
+                {
+                    notes.lose("64-bit float samples are decoded to 32-bit floats".to_string());
+                }
+                let format = match written {
+                    Written::Exact(bits) => SampleFormat::Int(bits),
+                    Written::AacSixteen | Written::Mp3Sixteen => SampleFormat::Int(16),
+                    Written::Float => SampleFormat::Float32,
+                };
+                stated = span_frames(info.frames, info.sample_rate, &options);
+                channels = usize::from(info.channels.max(1));
+                let spec = Spec {
+                    channels: info.channels,
+                    sample_rate: info.sample_rate,
+                    format,
+                    layout: reading.layout(),
+                    frames: stated,
+                };
+                let beside = reading.beside();
+                for left in &beside.left_out {
+                    notes.lose(left.clone());
+                }
+                let metadata = if strip {
+                    Metadata::default()
+                } else {
+                    beside.metadata
+                };
+                sink.start(&spec, &metadata)?;
+            }
+            Step::Chunk => {
+                let (chunk, _) = reading.chunk();
+                let mut frames = chunk.frames() as u64;
+                if let Some(stated) = stated {
+                    frames = frames.min(stated.saturating_sub(given));
+                }
+                given += frames;
+                write_chunk(
+                    chunk,
+                    frames as usize,
+                    written,
+                    &mut interleaved,
+                    &mut integers,
+                    &mut clipped,
+                    sink,
+                )?;
+            }
+            Step::Done => break,
+        }
     }
-    let mut read_notes = read?;
-    if let Some(message) = checked.failure() {
-        return Err(ConvertError::Malformed {
-            location: Location::default(),
-            message: message.to_string(),
-        });
+    if let Some(stated) = stated
+        && given < stated
+    {
+        // The file ends before what it says of itself: the frames it
+        // stated are written, the rest silence.
+        let missing = stated - given;
+        notes.lose(format!(
+            "the file ends {missing} frames before the length it states: they are silence"
+        ));
+        let silence = Planar::new(channels);
+        let mut left = missing;
+        while left > 0 {
+            let part = left.min(1 << 14);
+            let mut padded = silence.clone();
+            for channel in &mut padded.channels {
+                channel.resize(part as usize, 0.0);
+            }
+            write_chunk(
+                &padded,
+                part as usize,
+                written,
+                &mut interleaved,
+                &mut integers,
+                &mut clipped,
+                sink,
+            )?;
+            left -= part;
+        }
     }
-    checked
-        .complete()
-        .map_err(|message| ConvertError::Malformed {
-            location: Location::default(),
-            message: message.to_string(),
-        })?;
-    read_notes.append(notes);
-    notes = read_notes;
-    checked.notes(&mut notes);
+    sink.finish()?;
+    for warning in reading.warnings() {
+        notes.lose(warning.clone());
+    }
+    if clipped > 0 {
+        notes.warn(format!("{clipped} samples beyond full scale were clipped"));
+    }
     Ok(notes)
 }
 
-/// The track a file's sound is decoded from: its first Vorbis, Opus or
-/// FLAC track, when it has one.
-pub fn decodable(header: &Header) -> Option<usize> {
-    header.tracks.iter().position(|track| {
-        track.kind == Kind::Audio
-            && matches!(track.codec, Codec::Vorbis | Codec::Opus | Codec::Flac)
-    })
+/// The frames a reading of `options` gives of audio that lasts `frames`
+/// at `rate`, as the reading settles them; `None` when the file does
+/// not say.
+fn span_frames(frames: Option<u64>, rate: u32, options: &Options) -> Option<u64> {
+    let frames = frames?;
+    let rate = f64::from(rate);
+    let frame_at = |seconds: f64| (seconds * rate).round().min(u64::MAX as f64) as u64;
+    let start = options.start.map_or(0, frame_at);
+    let end = options.end.map_or(frames, |end| frame_at(end).min(frames));
+    Some(end.saturating_sub(start))
 }
 
-/// Bytes written through one handle and taken out through another: the
-/// FLAC file a FLAC track's frames are put back together in.
-#[derive(Clone, Default)]
-struct Shared(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
-
-impl Write for Shared {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.borrow_mut().extend_from_slice(bytes);
-        Ok(bytes.len())
+/// Interleaves the first `frames` of `chunk` and hands them on as
+/// `written` says.
+fn write_chunk(
+    chunk: &Planar,
+    frames: usize,
+    written: Written,
+    interleaved: &mut Vec<f32>,
+    integers: &mut Vec<i32>,
+    clipped: &mut u64,
+    sink: &mut dyn AudioSink,
+) -> std::io::Result<()> {
+    if frames == 0 {
+        return Ok(());
     }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+    interleaved.clear();
+    for frame in 0..frames {
+        for channel in &chunk.channels {
+            interleaved.push(channel.get(frame).copied().unwrap_or(0.0));
+        }
     }
+    let (scale, top) = match written {
+        Written::Float => return sink.block(Block::Float32(interleaved)),
+        Written::Exact(bits) => {
+            let scale = (1u64 << (bits.clamp(1, 32) - 1)) as f64;
+            (scale, scale - 1.0)
+        }
+        Written::AacSixteen | Written::Mp3Sixteen => (32768.0, 32767.0),
+    };
+    integers.clear();
+    for sample in interleaved.iter() {
+        let scaled = f64::from(*sample) * scale;
+        let rounded = match written {
+            Written::AacSixteen => scaled.round_ties_even(),
+            _ => scaled.round(),
+        };
+        if rounded > top || rounded < -scale {
+            *clipped += 1;
+        }
+        integers.push(rounded.clamp(-scale, top) as i32);
+    }
+    sink.block(Block::Int(integers))
 }
 
-/// A FLAC track's frames, copied into a FLAC file to be read whole.
-struct FlacCopy {
-    writer: FlacStreamWriter<'static>,
-    bytes: Shared,
-}
-
-enum TrackDecoder {
-    Vorbis(Box<VorbisDecoder>),
-    Opus(Box<OpusDecoder>),
-    Flac(Box<FlacCopy>),
-}
-
-/// A media sink that decodes one track into an audio sink.
-struct Decoding<'s> {
-    sink: &'s mut dyn AudioSink,
-    track: usize,
-    decoder: Option<TrackDecoder>,
-    /// The track's sample rate and timescale: frames are ticks times
-    /// one over the other.
-    rate: u64,
-    timescale: u64,
-    /// Output channel `n` takes decoded channel `order[n]`.
-    order: [usize; 8],
-    channels: usize,
-    planes: Vec<Vec<f32>>,
-    interleaved: Vec<f32>,
-    failure: Option<AudioError>,
-    notes: Notes,
-    /// Packets whose framing was broken, dropped.
-    broken: u64,
-}
-
-impl<'s> Decoding<'s> {
-    fn new(sink: &'s mut dyn AudioSink) -> Decoding<'s> {
-        Decoding {
-            sink,
-            track: usize::MAX,
-            decoder: None,
-            rate: 1,
-            timescale: 1,
-            order: [0, 1, 2, 3, 4, 5, 6, 7],
-            channels: 0,
-            planes: Vec::new(),
-            interleaved: Vec::new(),
-            failure: None,
-            notes: Notes::default(),
-            broken: 0,
-        }
-    }
-
-    fn notes(&mut self) -> Notes {
-        let mut notes = std::mem::take(&mut self.notes);
-        if self.broken > 0 {
-            notes.lose(format!(
-                "{} packets whose framing is damaged are dropped",
-                self.broken
-            ));
-        }
-        if let Some(TrackDecoder::Opus(decoder)) = &self.decoder {
-            let concealed = decoder.concealed();
-            if concealed > 0 {
-                notes.lose(format!(
-                    "{concealed} Opus frames were empty or switched modes without a redundant frame; libopus conceals them, here they are silence or start cold"
-                ));
-            }
-        }
-        notes
-    }
-
-    /// Says what of the file is left behind: every track but `track`,
-    /// and the chapters.
-    fn note_dropped(&mut self, header: &Header, track: usize) {
-        for (index, other) in header.tracks.iter().enumerate() {
-            if index == track {
-                continue;
-            }
-            let kind = match other.kind {
-                Kind::Audio => "sound",
-                Kind::Video => "video",
-                _ => "other",
-            };
-            self.notes.lose(format!(
-                "a {kind} track ({:?}) is dropped: only the first Vorbis, Opus or FLAC track is decoded",
-                other.codec
-            ));
-        }
-        if !header.chapters.is_empty() {
-            self.notes.lose("the chapters are dropped".to_string());
-        }
-    }
-
-    /// Reads the FLAC file a FLAC track's frames made into the sink.
-    fn finish_flac(&mut self, copy: FlacCopy) -> io::Result<()> {
-        let FlacCopy { mut writer, bytes } = copy;
-        writer.finish()?;
-        let amendment = writer.amendment();
-        drop(writer);
-        let mut file = bytes.0.take();
-        if let Some((offset, replacement)) = amendment {
-            let start = usize::try_from(offset).unwrap_or(usize::MAX);
-            let end = start.saturating_add(replacement.len());
-            if let Some(target) = file.get_mut(start..end) {
-                target.copy_from_slice(&replacement);
-            }
-        }
-        let mut cursor = io::Cursor::new(file);
-        let mut source = Source::stream(&mut cursor);
-        match read_flac(&mut source, self.sink) {
-            Ok(notes) => {
-                self.notes.append(notes);
-                Ok(())
-            }
-            Err(error) => Err(self.fail(error)),
-        }
-    }
-
-    /// Stops the read with `error`, kept to be reported as itself.
-    fn fail(&mut self, error: AudioError) -> io::Error {
-        let message = error.to_string();
-        self.failure = Some(error);
-        io::Error::new(io::ErrorKind::InvalidData, message)
-    }
-}
-
-impl MediaSink for Decoding<'_> {
-    fn start(&mut self, header: &Header) -> io::Result<()> {
-        let Some(track) = decodable(header) else {
-            let found: Vec<String> = header
-                .tracks
-                .iter()
-                .filter(|track| track.kind == Kind::Audio)
-                .map(|track| format!("{:?}", track.codec))
-                .collect();
-            let message = if found.is_empty() {
-                "the file has no sound to decode".to_string()
-            } else {
-                format!(
-                    "the file's sound is {}; only Vorbis, Opus and FLAC are decoded here",
-                    found.join(", ")
-                )
-            };
-            return Err(self.fail(AudioError::unsupported(message)));
-        };
-        let chosen = &header.tracks[track];
-        self.note_dropped(header, track);
-        self.track = track;
-        if chosen.codec == Codec::Flac {
-            // Its frames make a FLAC file, read whole at the end.
-            let bytes = Shared::default();
-            let mut writer = FlacStreamWriter::owning(Box::new(bytes.clone()));
-            let mut alone = header.clone();
-            alone.tracks = vec![chosen.clone()];
-            writer.start(&alone)?;
-            self.decoder = Some(TrackDecoder::Flac(Box::new(FlacCopy { writer, bytes })));
-            return Ok(());
-        }
-        let decoder = match chosen.codec {
-            Codec::Opus => OpusDecoder::new(&chosen.private)
-                .map(|decoder| TrackDecoder::Opus(Box::new(decoder))),
-            _ => match split_headers(&chosen.private) {
-                Some(headers) if headers.len() == 3 => {
-                    VorbisDecoder::new(headers[0], headers[1], headers[2])
-                        .map(|decoder| TrackDecoder::Vorbis(Box::new(decoder)))
-                }
-                _ => Err(AudioError::malformed(
-                    "the Vorbis track's three header packets are damaged",
-                )),
-            },
-        };
-        let decoder = match decoder {
-            Ok(decoder) => decoder,
-            Err(error) => return Err(self.fail(error)),
-        };
-        let (channels, sample_rate, family_ordered) = match &decoder {
-            TrackDecoder::Vorbis(decoder) => (decoder.channels(), decoder.sample_rate(), true),
-            TrackDecoder::Opus(decoder) => (
-                decoder.channels(),
-                decoder.sample_rate(),
-                decoder.head().mapping_family <= 1,
-            ),
-            TrackDecoder::Flac(_) => (0, 0, false),
-        };
-        if channels > 8 {
-            let message =
-                format!("the {channels} channels of the stream are more than this writes");
-            return Err(self.fail(AudioError::unsupported(message)));
-        }
-        let mut layout = Layout::implied(channels as u16);
-        match wav_order(channels) {
-            Some(order) if family_ordered => self.order = order,
-            Some(_) => layout = Layout::UNSPECIFIED,
-            None => {}
-        }
-        let mut metadata = header.metadata.clone();
-        if metadata.tags.is_empty() {
-            metadata.tags = chosen.tags.clone();
-        }
-        self.channels = channels;
-        self.rate = u64::from(sample_rate);
-        self.timescale = u64::from(chosen.timescale.max(1));
-        self.decoder = Some(decoder);
-        let spec = Spec {
-            channels: channels as u16,
-            sample_rate,
-            format: SampleFormat::Float32,
-            layout,
-            frames: None,
-        };
-        self.sink.start(&spec, &metadata)
-    }
-
-    fn packet(&mut self, packet: &Packet<'_>) -> io::Result<()> {
-        if packet.track != self.track {
-            return Ok(());
-        }
-        let decoded = match self.decoder.as_mut() {
-            None => return Ok(()),
-            Some(TrackDecoder::Flac(copy)) => {
-                let mut alone = *packet;
-                alone.track = 0;
-                return copy.writer.packet(&alone);
-            }
-            Some(TrackDecoder::Vorbis(decoder)) => decoder.decode(packet.data, &mut self.planes),
-            Some(TrackDecoder::Opus(decoder)) => decoder.decode(packet.data, &mut self.planes),
-        };
-        let frames = match decoded {
-            Ok(frames) => frames,
-            Err(_) => {
-                // A damaged packet is passed over: the sound around it
-                // decodes, as a player would play it.
-                self.broken += 1;
-                return Ok(());
-            }
-        };
-        let dropped = (u128::from(packet.discard_end) * u128::from(self.rate))
-            .div_ceil(u128::from(self.timescale));
-        let kept = frames.saturating_sub(usize::try_from(dropped).unwrap_or(usize::MAX));
-        if kept == 0 {
-            return Ok(());
-        }
-        self.interleaved.clear();
-        self.interleaved.reserve(kept * self.channels);
-        for frame in 0..kept {
-            for source in &self.order[..self.channels] {
-                self.interleaved.push(self.planes[*source][frame]);
-            }
-        }
-        self.sink.block(Block::Float32(&self.interleaved))
-    }
-
-    fn finish(&mut self) -> io::Result<()> {
-        if matches!(self.decoder, Some(TrackDecoder::Flac(_)))
-            && let Some(TrackDecoder::Flac(copy)) = self.decoder.take()
-        {
-            return self.finish_flac(*copy);
-        }
-        self.sink.finish()
-    }
-}
-
-/// Every pair from a container to an audio writer, but the copies into
-/// FLAC, built once.
+/// Every pair from a container to an audio writer, built once.
 pub fn pairs() -> &'static [DecodePair] {
     static PAIRS: OnceLock<Vec<DecodePair>> = OnceLock::new();
     PAIRS.get_or_init(|| {
         let mut pairs = Vec::new();
-        for (from, read, flac_by_copy) in SOURCES {
+        for from in SOURCES {
             for (to, write, fidelity) in writers() {
-                if write == AudioFormat::Flac && flac_by_copy {
-                    continue;
-                }
                 let name = format!("{}-to-{}", from.id, to.id);
                 pairs.push(DecodePair {
                     name: Box::leak(name.into_boxed_str()),
                     from,
                     to,
-                    read,
                     write,
                     fidelity: combine(&READ, fidelity),
                 });
@@ -459,17 +513,12 @@ pub fn pairs() -> &'static [DecodePair] {
     })
 }
 
-/// What a container's copy into a FLAC file declares when a Vorbis or
-/// Opus stream is decoded into it instead: decoding's loss and the FLAC
-/// writer's.
-pub fn into_flac_fidelity() -> Fidelity {
-    static FIDELITY: OnceLock<Fidelity> = OnceLock::new();
-    *FIDELITY.get_or_init(|| {
-        let flac = writers()
-            .find(|(_, write, _)| *write == AudioFormat::Flac)
-            .map_or(Fidelity::Lossless, |(_, _, fidelity)| *fidelity);
-        combine(&READ, &flac)
-    })
+/// Whether a pair here reads `from` and writes `to`: the stream copies
+/// of the same name stand aside for it.
+pub fn stands_in_for(from: &Format, to: &Format) -> bool {
+    pairs()
+        .iter()
+        .any(|pair| pair.from.id == from.id && pair.to.id == to.id)
 }
 
 #[cfg(test)]
@@ -477,24 +526,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_source_reaches_every_writer_but_the_copies_into_flac() {
+    fn every_source_reaches_every_writer() {
         let writers = writers().count();
-        let copies = SOURCES.iter().filter(|source| source.2).count();
-        assert_eq!(pairs().len(), SOURCES.len() * writers - copies);
-        let into_flac: Vec<&str> = pairs()
-            .iter()
-            .filter(|pair| pair.to.id == "flac")
-            .map(|pair| pair.from.id)
-            .collect();
-        assert_eq!(into_flac, ["opus", "webm"]);
+        assert_eq!(pairs().len(), SOURCES.len() * writers);
+        assert!(stands_in_for(&formats::MP4, &formats::FLAC));
+        assert!(stands_in_for(&formats::MPEGTS, &formats::WAV));
+        assert!(!stands_in_for(&formats::M4A, &formats::WAV));
     }
 
     #[test]
-    fn surround_is_put_in_wav_order() {
-        // Vorbis's 5.1: front left, centre, front right, rear left,
-        // rear right, LFE.
-        let order = wav_order(6).unwrap();
-        assert_eq!(&order[..6], &[0, 2, 1, 5, 3, 4]);
-        assert!(wav_order(2).is_none());
+    fn integers_come_back_as_they_were() {
+        let mut planar = Planar::new(1);
+        let samples: Vec<i32> = vec![-8_388_608, -1, 0, 1, 8_388_607];
+        planar.channels[0] = samples
+            .iter()
+            .map(|sample| *sample as f32 / 8_388_608.0)
+            .collect();
+        let mut collect = crate::audio::Collect::default();
+        let spec = Spec {
+            channels: 1,
+            sample_rate: 8000,
+            format: SampleFormat::Int(24),
+            layout: crate::audio::Layout::implied(1),
+            frames: None,
+        };
+        collect.start(&spec, &Metadata::default()).unwrap();
+        let mut interleaved = Vec::new();
+        let mut integers = Vec::new();
+        let mut clipped = 0;
+        write_chunk(
+            &planar,
+            samples.len(),
+            Written::Exact(24),
+            &mut interleaved,
+            &mut integers,
+            &mut clipped,
+            &mut collect,
+        )
+        .unwrap();
+        assert_eq!(collect.ints, samples);
+        assert_eq!(clipped, 0);
     }
 }

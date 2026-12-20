@@ -1038,6 +1038,158 @@ mod codecs {
         }
     }
 
+    /// Runs the conversion's plan from `from` to `to` on `bytes` with
+    /// `options`: the output and what it reported.
+    fn convert_with(
+        bytes: &[u8],
+        from: &str,
+        to: &str,
+        options: &ConvertOptions,
+    ) -> Result<(Vec<u8>, Vec<String>), String> {
+        let known = sublime::registry::all_formats();
+        let from = sublime::format::find_by_id(from, &known).expect("from");
+        let to = sublime::format::find_by_id(to, &known).expect("to");
+        let plan = sublime::registry::plan(from, to, &Default::default(), false)
+            .map_err(|_| format!("no path from {} to {}", from.id, to.id))?;
+        let mut input = bytes.to_vec();
+        let mut said = Vec::new();
+        for hop in &plan.hops {
+            let mut sink = CollectingSink::new();
+            let mut context = Context::new(&mut sink, options);
+            let mut cursor = Cursor::new(input);
+            let mut output = Vec::new();
+            hop.converter
+                .convert(Input::Rewindable(&mut cursor), &mut output, &mut context)
+                .map_err(|error| error.to_string())?;
+            let amendments = std::mem::take(&mut context.amendments);
+            amend_bytes(&mut output, &amendments);
+            drop(context);
+            said.extend(sink.events().iter().map(|event| format!("{event:?}")));
+            input = output;
+        }
+        Ok((input, said))
+    }
+
+    /// The command line's sound out of every container agrees with
+    /// what `decodeAudio` decodes of the same file: AAC and MP3 once
+    /// rounded to the 16 bits the conversion writes, the rest bit for
+    /// bit. The pairs are direct: no copy is planned on the way.
+    #[test]
+    fn every_container_s_sound_converts_to_what_decode_audio_decodes() {
+        for (name, from, codec) in [
+            ("mp4/h264-aac.mp4", "mp4", "aac"),
+            ("mp4/h264-aac-fragmented.mp4", "mp4", "aac"),
+            ("mp4/hevc-aac.mp4", "mp4", "aac"),
+            ("mp4/h264-aac.mov", "mov", "aac"),
+            ("mp4/phone.3gp", "3gp", "aac"),
+            ("mp4/h264-mp3.mp4", "mp4", "mp3"),
+            ("mp4/h264-pcm.mov", "mov", "pcm"),
+            ("mp4/pcm24be.mov", "mov", "pcm"),
+            ("mp4/flac.mp4", "mp4", "flac"),
+            ("mp4/av1-opus.mp4", "mp4", "opus"),
+            ("mp4/vp9-opus.mp4", "mp4", "opus"),
+            ("containers/h264-aac-srt.mkv", "mkv", "aac"),
+            ("containers/zlib-h264-aac.mkv", "mkv", "aac"),
+            ("containers/mp3-only.mka", "mkv", "mp3"),
+            ("containers/hevc-flac.mkv", "mkv", "flac"),
+            ("ts/aac.ts", "ts", "aac"),
+            ("ts/h264-aac.ts", "ts", "aac"),
+            ("ts/h264-bframes-mp3.ts", "ts", "mp3"),
+        ] {
+            let bytes = fixture(name);
+            let known = sublime::registry::all_formats();
+            let source = sublime::format::find_by_id(from, &known).expect("from");
+            for to in ["wav", "aiff", "flac", "mp3"] {
+                let target = sublime::format::find_by_id(to, &known).expect("to");
+                let plan = sublime::registry::plan(source, target, &Default::default(), false)
+                    .unwrap_or_else(|_| panic!("{name}: no path to {to}"));
+                assert_eq!(plan.hops.len(), 1, "{name} -> {to}");
+            }
+            let (collect, planar) = converted(&bytes, from);
+            let decoded = decode(&bytes);
+            assert_eq!(decoded.info.codec, codec, "{name}");
+            let spec = collect.spec.expect("spec");
+            assert_eq!(spec.channels, decoded.info.channels, "{name}");
+            assert_eq!(spec.sample_rate, decoded.info.sample_rate, "{name}");
+            match codec {
+                "aac" => assert_eq!(sixteen(&decoded.channels), collect.ints, "{name}"),
+                "mp3" => assert_eq!(rounded(&decoded.channels), collect.ints, "{name}"),
+                _ => same_bits(&decoded.channels, &planar, name),
+            }
+        }
+    }
+
+    /// Into FLAC, a FLAC track is copied as it is (the stream copy's
+    /// pair stands aside for this one, and is handed the file), and
+    /// AAC out of an MP4 with video is decoded.
+    #[test]
+    fn into_flac_a_flac_track_is_copied_and_the_rest_decoded() {
+        let options = ConvertOptions::default();
+        let bytes = fixture("mp4/flac.mp4");
+        let (flac, _) = convert_with(&bytes, "mp4", "flac", &options).expect("converts");
+        let (_, copied) = reference(AudioFormat::Flac, &flac);
+        same_bits(&copied, &decode(&bytes).channels, "flac.mp4");
+        let bytes = fixture("mp4/h264-aac.mp4");
+        let (flac, said) = convert_with(&bytes, "mp4", "flac", &options).expect("converts");
+        let (collect, _) = reference(AudioFormat::Flac, &flac);
+        assert_eq!(sixteen(&decode(&bytes).channels), collect.ints);
+        assert!(
+            said.iter().any(|event| event.contains("video track")),
+            "{said:?}"
+        );
+    }
+
+    /// `--audio-track` picks the track decoded, in MP4 as in Matroska;
+    /// one past the last is refused by name; a cut is the frames of the
+    /// whole.
+    #[test]
+    fn the_audio_track_and_a_cut_are_honoured() {
+        let bytes = fixture("mp4/two-audio.mp4");
+        let first = decode(&bytes);
+        let second = decode_with(
+            &bytes,
+            Options {
+                track: Some(2),
+                ..Options::default()
+            },
+        )
+        .expect("the second track");
+        let mut options = ConvertOptions::default();
+        options.copy.audio_track = Some(2);
+        let (wav, _) = convert_with(&bytes, "mp4", "wav", &options).expect("converts");
+        let (collect, planar) = reference(AudioFormat::Wav, &wav);
+        if second.info.codec == "aac" {
+            assert_eq!(sixteen(&second.channels), collect.ints);
+        } else {
+            same_bits(&second.channels, &planar, "the second track");
+        }
+        assert_ne!(first.channels, second.channels);
+        options.copy.audio_track = Some(9);
+        let refused = convert_with(&bytes, "mp4", "wav", &options).expect_err("no ninth");
+        assert!(refused.contains("--audio-track 9"), "{refused}");
+        let refused = decode_with(
+            &bytes,
+            Options {
+                track: Some(9),
+                ..Options::default()
+            },
+        );
+        assert!(matches!(refused, Err(DecodeError::RangeInvalid(_))));
+        // A cut, in microseconds on the command line.
+        let bytes = fixture("ts/aac.ts");
+        let whole = decode(&bytes);
+        let rate = f64::from(whole.info.sample_rate);
+        let mut options = ConvertOptions::default();
+        options.copy.start = Some(250_000);
+        options.copy.end = Some(750_000);
+        let (wav, _) = convert_with(&bytes, "ts", "wav", &options).expect("converts");
+        let (collect, _) = reference(AudioFormat::Wav, &wav);
+        let span = decode_with(&bytes, span(0.25, Some(0.75))).expect("span");
+        assert_eq!(sixteen(&span.channels), collect.ints);
+        let channels = usize::from(whole.info.channels);
+        assert_eq!(collect.ints.len() / channels, (0.5 * rate).round() as usize);
+    }
+
     /// An Ogg file with every page's serial number set to `serial`, its
     /// checksums made again: a link to chain after another.
     fn reserialed(bytes: &[u8], serial: u32) -> Vec<u8> {
@@ -1094,6 +1246,9 @@ mod codecs {
                 &decode(&fixture(second)).channels,
             );
             let label = format!("{first} + {second}");
+            // The command line's conversion decodes it the same.
+            let (_, planar) = converted(&bytes, "ogg");
+            same_bits(&planar, &want, &label);
             for options in [Options::default(), awkward()] {
                 let decoded = decode_with(&bytes, options).expect("decodes");
                 assert_eq!(decoded.info.frames, None, "{label}");
@@ -1146,6 +1301,8 @@ mod codecs {
             );
         }
         spans_agree("start-trim-100", &bytes, Agreement::Exact);
+        let (_, planar) = converted(&bytes, "ogg");
+        same_bits(&planar, &cut(&whole.channels, 100, frames), "converted");
     }
 
     #[test]

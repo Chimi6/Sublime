@@ -154,6 +154,11 @@ dropped with a warning.
 
 ## Audio (`frames.rs`)
 
+With both the audio and the media family, a transport stream's sound
+converts to `wav`, `aiff`, `flac` and `mp3` (`converters::decode`,
+through `audio::decode` as `decodeAudio` decodes it: AAC and MP3; AC-3,
+E-AC-3 and MPEG-1 Layer II are refused by name).
+
 A PES packet holds any number of frames, and a frame may lie across two.
 The stream's bytes are cut at the frame headers, one packet a frame:
 

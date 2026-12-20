@@ -80,7 +80,7 @@ fn one_copy(from: &'static Format, to: &'static Format, copy: &CopyOptions) -> b
 fn decodes(entry: &sublime::converter::Entry) -> bool {
     use sublime::converter::Fidelity;
     match entry.fidelity {
-        Fidelity::Conditional(text) | Fidelity::Lossy(text) => text.contains("track is decoded:"),
+        Fidelity::Conditional(text) | Fidelity::Lossy(text) => text.contains("track is decoded"),
         Fidelity::Lossless => false,
     }
 }

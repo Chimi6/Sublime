@@ -36,7 +36,7 @@ pub fn convert(
     context: &mut Context<'_>,
 ) -> Result<(), ConvertError> {
     let mut rewound = input.into_rewindable()?;
-    let codec = {
+    let (codec, shared) = {
         let held;
         let mut memory: &[u8];
         let mut file;
@@ -57,7 +57,10 @@ pub fn convert(
         let track = choose_track(demuxer.media(), context.options.copy.audio_track)?;
         let codec = demuxer.media().tracks[track].codec.clone();
         let copying = codec == Codec::Flac && write == AudioFormat::Flac;
-        if !copying {
+        // Opus, uncompressed samples and the rest are the streaming
+        // decoder's, which `decodeAudio` runs.
+        let shared = !matches!(codec, Codec::Aac | Codec::Alac | Codec::Flac | Codec::Mp3);
+        if !copying && !shared {
             let cut = &context.options.copy;
             if cut.start.is_some() || cut.end.is_some() || cut.strip_metadata {
                 return Err(ConvertError::Unsupported(
@@ -70,8 +73,12 @@ pub fn convert(
             };
             return write_audio(write, name, output, context, &mut fill);
         }
-        codec
+        (codec, shared)
     };
+    if shared {
+        crate::converter::RewindableRead::rewind(&mut rewound)?;
+        return crate::converters::decode::decode_into(&mut rewound, write, name, output, context);
+    }
     // A FLAC track into a FLAC file: its frames are copied, not decoded
     // and encoded again.
     debug_assert_eq!(codec, Codec::Flac);

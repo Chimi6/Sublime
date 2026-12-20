@@ -12,10 +12,9 @@ there is no encoder.
 ## Status
 
 - Decoding: shipped. `ogg`, `mkv` and `webm` holding Vorbis to `wav`,
-  `aiff` and `mp3` through the audio hub (`converters::decode`), and to
-  `flac` through the stream copy's pairs, which decode a Vorbis or Opus
-  stream that a FLAC file cannot hold when the input is a file
-  (`converters::media`). Needs both the audio and the media family.
+  `aiff`, `flac` and `mp3` through the audio hub (`converters::decode`,
+  which runs `audio::decode`, as `decodeAudio` does). Needs both the
+  audio and the media family.
 - All of Vorbis I: codebooks of lookup types 0, 1 and 2 (ordered and
   sparse lengths), floors 0 and 1, residues 0, 1 and 2, channel coupling,
   several submaps, and block sizes from 64 to 8192 with the windows that
@@ -69,7 +68,8 @@ since before 1.0), so no fixture has it.
   chain whose links share one is no valid Ogg file, and its length is
   read wrong. The length of a chain is not known before it is decoded.
 - A stream whose first page's granule position is less than its packets
-  decode to (a cut file's) starts that much later in `audio::decode`, as
+  decode to (a cut file's) starts that much later (`audio::decode`: `decodeAudio`
+  and the command line), as
   libvorbis cuts it (`tests/fixtures/vorbis-cut`). libvorbis cuts only
   what the page's last packet decodes to, so a first page of more than
   two packets with a cut larger than that is cut whole here and partly

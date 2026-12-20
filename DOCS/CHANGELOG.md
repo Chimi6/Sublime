@@ -6,8 +6,13 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- The sound of MP4, MOV and 3GP files (with video or without), MPEG transport streams, and Matroska and WebM files of any codec `decodeAudio` decodes converts to WAV, AIFF, FLAC and MP3 on the command line: `sublime convert movie.mp4 sound.wav`, `x.ts` to `.mp3`, a Matroska file's AAC to `.flac`. AAC, ALAC, FLAC, MP3, Opus, Vorbis and uncompressed samples, the first audio track or `--audio-track`'s, cut by `--start` and `--end`, tags kept (`--strip-metadata` leaves them out), the tracks left out reported as a loss. The command line now decodes every container through the browser's decoder (`audio::decode`), so the two give the same samples (AAC and MP3 rounded to 16 bits, FLAC, ALAC and uncompressed samples to their own bits, Vorbis and Opus as 32-bit floats); 1.5.0 planned `mp4 -> wav` through a stream copy into FLAC, which failed for AAC, and had no path from MPEG-TS or 3GP. Into FLAC, a FLAC track is still copied as it is. M4A's Opus and uncompressed tracks, which 1.5.0 refused, are decoded the same way.
+
 ### Fixed
 
+- The command line decodes a chained Ogg file link by link and cuts a Vorbis stream's start as `decodeAudio` does (below), since both decode through the same reading.
 - `decodeAudio` decodes a chained Ogg file (Vorbis or Opus streams one after another) link by link: each link's headers make the decoder again and its own start is cut (Opus's pre-skip), so the chain is its links' samples one after the other, where 1.5.0 ran the links through one decoder and cut the result at the last link's length. A link of another rate or channel count ends the decoding there, with a warning. The length of a chain is not given ahead (`frames` and `duration` null).
 - `decodeAudio` cuts the start of an Ogg Vorbis stream whose first page says to (its granule position less than its packets decode to), as libvorbis and oggdec do.
 - `decodeAudio` and `probeAudio` read an ADTS (`.aac`) stream whose channels a program configuration arranges (channel configuration 0, as ffmpeg writes four channels in quad), which 1.5.0 refused while the command line converted it.

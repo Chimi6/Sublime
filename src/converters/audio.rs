@@ -413,7 +413,7 @@ static CODECS: &[Codec] = &[
         format: &formats::M4A,
         kind: AudioFormat::M4a,
         read: Some(Fidelity::Conditional(
-            "one audio track is decoded (the first, or --audio-track's) and other tracks are left out; AAC-LC is decoded to 16-bit samples with the encoder's priming cut as the edit list says, and HE-AAC as its AAC-LC core alone, at half the rate (a loss); ALAC and FLAC are decoded bit for bit and MP3 as an MP3 file is, and a FLAC track into FLAC is copied as it is; tags and cover art are kept; Opus and other codecs are refused",
+            "one audio track is decoded (the first, or --audio-track's) and other tracks are left out; AAC-LC is decoded to 16-bit samples with the encoder's priming cut as the edit list says, and HE-AAC as its AAC-LC core alone, at half the rate (a loss); ALAC and FLAC are decoded bit for bit and MP3 as an MP3 file is, and a FLAC track into FLAC is copied as it is; Opus and uncompressed samples are decoded as the browser's decodeAudio decodes them (Opus to 32-bit floats at 48 kHz); tags and cover art are kept; other codecs are refused",
         )),
         write: None,
     },
