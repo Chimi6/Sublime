@@ -1,6 +1,11 @@
 # Ogg Vorbis and Opus -> WAV
 
-**Latest** (2026-12-19, `feat/vorbis-opus-decode` at e29bb1b, first run: on 9 min 38 s of music, on one core, our Vorbis decoder is the fastest of the four, 1.3 times oggdec and 1.4 times ffmpeg's own; our Opus decoder is 0.73 times opusdec on CELT at 128 kbit/s and 0.83 times on SILK and hybrid at 24 kbit/s, between ffmpeg's own decoder and ffmpeg through libopus. Peak memory is 200 to 218 MB against 3 to 70: the WAV is held whole, its length unknown until the end.)
+**Latest** (2026-12-19, `perf/audio-decode`: on 9 min 38 s of music, on
+one core, Opus to WAV in 0.96 s against opusdec's 1.04 at 128 kbit/s
+(CELT, 1.08x) and 0.83 against 1.02 at 24 kbit/s (SILK and hybrid,
+1.23x), and Vorbis in 0.44 against oggdec's 0.70 (1.59x); 6.4 to 6.7 MB
+of memory, where 1.5.0 held the whole WAV (200 to 218 MB). First run,
+`feat/vorbis-opus-decode`: Opus 0.73x and 0.83x, Vorbis 1.31x.)
 
 ## Purpose
 
@@ -178,6 +183,44 @@ Left: `rotate_once` (the spreading rotation, about 10% of CELT) is a
 chain of a multiplication and an addition a sample, as in libopus; the
 transform is plain scalar code (no `simd128` kernel was written: the
 native build has none to use without a newer target).
+
+### 2026-12-19, `perf/audio-decode`, the branch whole
+
+The branch's last build against 1.5.0 (04a241a) and the references, on
+a quieter machine (load average 6.6 to 8.2): seven rounds (five for
+Vorbis), every command in turn within a round, pinned to core 2, the
+median of the whole process's wall and CPU (user plus system) time, the
+peak resident size of the last round.
+
+| Decoder (9 min 38 s of music) | Wall time | CPU | Speed (x real time) | Peak memory |
+|---|---|---|---|---|
+| **Vorbis q5** (11 MB) | | | | |
+| ours, 1.5.0 | 0.55 s | 0.53 s | 1051x | 200.8 MB |
+| ours, this branch | 0.44 s | 0.43 s | 1314x | 6.7 MB |
+| oggdec (libvorbis, 16-bit) | 0.70 s | 0.68 s | 826x | 3.6 MB |
+| ffmpeg (own decoder) | 0.77 s | 0.72 s | 751x | 69.5 MB |
+| **opus-128k** (10 MB) | | | | |
+| ours, 1.5.0 | 1.54 s | 1.52 s | 375x | 217.7 MB |
+| ours, this branch | 0.96 s | 0.95 s | 602x | 6.4 MB |
+| opusdec (libopus) | 1.04 s | 1.02 s | 556x | 4.6 MB |
+| ffmpeg -c:a libopus | 1.52 s | 1.50 s | 380x | 69.8 MB |
+| ffmpeg (own decoder) | 1.14 s | 1.12 s | 507x | 69.2 MB |
+| **opus-24k-speech** (2 MB) | | | | |
+| ours, 1.5.0 | 1.25 s | 1.22 s | 462x | 217.5 MB |
+| ours, this branch | 0.83 s | 0.81 s | 696x | 6.7 MB |
+| opusdec (libopus) | 1.02 s | 1.01 s | 567x | 4.7 MB |
+| ffmpeg -c:a libopus | 1.47 s | 1.45 s | 393x | 70.4 MB |
+| ffmpeg (own decoder) | 1.06 s | 1.05 s | 545x | 70.2 MB |
+
+| Target | Ours | Pass line | Result |
+|---|---|---|---|
+| ogg (Vorbis q5) -> wav: time | 0.44 s | 0.70 s (oggdec) | PASS (1.59x) |
+| opus (128 kbit/s, CELT) -> wav: time | 0.96 s | 1.04 s (opusdec) | PASS (1.08x) |
+| opus (24 kbit/s, SILK and hybrid) -> wav: time | 0.83 s | 1.02 s (opusdec) | PASS (1.23x) |
+| any -> wav: peak memory | 6.4 to 6.7 MB | 3.6 to 4.7 MB (oggdec, opusdec) | the process and its tables |
+
+Vorbis was not worked on: its 20% is the WAV no longer held and the
+output's buffer.
 
 ## What the numbers show
 
