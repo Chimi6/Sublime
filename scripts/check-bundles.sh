@@ -87,4 +87,6 @@ for bundle in "${bundles[@]}"; do
   fi
 done
 node wasm/manifest.mjs "$out/bundles.json" "${listed[@]}"
+# Each entry's `files` against what its loader imports.
+node wasm/bundle.mjs --manifest "$out/bundles.json"
 exit "$failed"

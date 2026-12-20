@@ -35,6 +35,7 @@
 pub mod codecs;
 pub mod pcm;
 pub mod reader;
+pub mod refused;
 
 #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
 pub mod carried;
@@ -190,6 +191,12 @@ pub enum Coding {
 }
 
 impl Coding {
+    /// Whether the codec gives back the source's samples, whose bit
+    /// depth is then the source's.
+    pub fn is_lossless(&self) -> bool {
+        matches!(self, Coding::Pcm(_) | Coding::Flac | Coding::Alac)
+    }
+
     /// The codec's name for a host: `pcm`, `flac`, `mp3`, `aac`.
     pub fn name(&self) -> &str {
         match self {
@@ -345,12 +352,35 @@ pub fn decoder_for(setup: &Setup<'_>) -> Result<Box<dyn PacketDecoder>, DecodeEr
         Coding::Vorbis => codecs::vorbis(setup)?,
         Coding::Opus => Box::new(codecs::OpusDecoder::new(setup)?),
         Coding::Other(name) => {
-            return Err(DecodeError::unsupported(
-                name.clone(),
-                format!("{name} audio is not decoded in this build"),
-            ));
+            let message = refused::words(name, setup.private)
+                .unwrap_or_else(|| format!("{name} audio is not decoded in this build"));
+            return Err(DecodeError::unsupported(name.clone(), message));
         }
     })
+}
+
+/// A warning's name for a host, from its words (`PacketDecoder::notes`
+/// and the reading's warnings): `he-aac-core-only`,
+/// `aac-channel-left-out`, `aac-coupling-left-out`,
+/// `aac-damaged-silence`, `packets-dropped`, `opus-concealed`, and
+/// `decoder-note` for any other. The words stay the decoders'; a new
+/// note gets its name here (`tests::every_note_has_a_name`).
+pub fn warning_code(message: &str) -> &'static str {
+    if message.starts_with("the stream is HE-AAC") {
+        "he-aac-core-only"
+    } else if message.starts_with("the stream has a channel its setup does not list") {
+        "aac-channel-left-out"
+    } else if message.starts_with("the stream's coupling channel") {
+        "aac-coupling-left-out"
+    } else if message.ends_with("damaged AAC packets are silence") {
+        "aac-damaged-silence"
+    } else if message.ends_with("packets whose framing is damaged are dropped") {
+        "packets-dropped"
+    } else if message.contains("Opus frames were empty or switched modes") {
+        "opus-concealed"
+    } else {
+        "decoder-note"
+    }
 }
 
 /// What a packet source says of its stream, settled before the first
@@ -477,5 +507,44 @@ impl Bytes {
     pub fn sparing(&self, bytes: Option<u64>) {
         let chunk = bytes.unwrap_or(self.chunk);
         self.window.borrow_mut().set_chunk(chunk);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::warning_code;
+
+    /// The notes the decoders write (`codecs.rs`, `io::aac::decode`), as
+    /// they word them, each to its name. HE-AAC's is checked on a real
+    /// stream in `tests/decode_suite.rs`.
+    #[test]
+    fn every_note_has_a_name() {
+        let notes = [
+            (
+                "the stream is HE-AAC: its AAC-LC core is decoded at half the sampling rate",
+                "he-aac-core-only",
+            ),
+            (
+                "the stream has a channel its setup does not list, which is left out",
+                "aac-channel-left-out",
+            ),
+            (
+                "the stream's coupling channel, which adds to other channels, is left out",
+                "aac-coupling-left-out",
+            ),
+            ("3 damaged AAC packets are silence", "aac-damaged-silence"),
+            (
+                "2 packets whose framing is damaged are dropped",
+                "packets-dropped",
+            ),
+            (
+                "4 Opus frames were empty or switched modes without a redundant frame; libopus conceals them, here they are silence or start cold",
+                "opus-concealed",
+            ),
+            ("anything else", "decoder-note"),
+        ];
+        for (note, code) in notes {
+            assert_eq!(warning_code(note), code, "{note}");
+        }
     }
 }

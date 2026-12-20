@@ -109,7 +109,18 @@ fn shared_coding(codec: &SharedCodec, private: &[u8]) -> Coding {
             float,
             big_endian,
         } => pcm(u16::from(*bits), *float, *big_endian),
-        other => Coding::Other(other.name().to_string()),
+        other => Coding::Other(host_name(other.name()).to_string()),
+    }
+}
+
+/// A codec's name for a host where the containers name it by a
+/// container's own id: MPEG audio of Layer I and II (in MPEG-TS, as in
+/// Matroska) as a `.mp1` or `.mp2` file is named.
+fn host_name(name: &str) -> &str {
+    match name {
+        "mkv:A_MPEG/L1" => "mp1",
+        "mkv:A_MPEG/L2" => "mp2",
+        other => other,
     }
 }
 
@@ -491,7 +502,7 @@ impl Packets for StreamPackets {
             }
             other => {
                 let shared = stream::bridge::shared_codec(other);
-                Coding::Other(shared.name().to_string())
+                Coding::Other(host_name(shared.name()).to_string())
             }
         };
         let stated = audio.sample_rate.round().clamp(0.0, f64::from(u32::MAX)) as u32;

@@ -317,7 +317,11 @@ const info = await sublime.probeAudio(file);
 // { container: "flac", codec: "flac", sampleRate: 96000, channels: 2, bitDepth: 24,
 //   frames: 345600000, duration: 3600, estimated: false, decodable: true, warnings: [] }
 
-for await (const { channels, sampleRate, frameOffset } of sublime.decodeAudio(file, { start: 30, end: 90 })) {
+const decoding = sublime.decodeAudio(file, { start: 30, end: 90 });
+// What probeAudio says, as soon as the file's start is read: it settles
+// whether or not the loop below has begun.
+const { sampleRate, channels: count } = await decoding.info;
+for await (const { channels, frameOffset } of decoding) {
   // channels: a Float32Array a channel, full scale at 1.0; frameOffset: the
   // frame of the audio its first sample is (here from 30 * sampleRate on).
 }
@@ -344,15 +348,31 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
 
   Anything else is described (`probeAudio`, `decodable: false`) and
   refused by name: `AudioDecodeError` with `code: "codec-unsupported"`
-  and `codec` (`ac3`, `eac3`, ...).
-- **HE-AAC.** Its spectral band replication and parametric stereo are
-  not decoded: the AAC-LC core is, at half the stated rate (a 44.1 kHz
-  HE-AAC stream decodes at 22,050 Hz, `sampleRate` says so), and
-  `warnings` says what was left out (in `probeAudio`'s answer when the
-  setup states it, as an M4A's does; in the summary when the frames do,
-  as an ADTS file's). Other warnings: damaged AAC packets made silence,
-  damaged Vorbis or Opus packets dropped, Opus frames the reference
-  decoder would conceal.
+  and `codec` (`ac3`, `eac3`, ...). That includes files of a codec of
+  their own there is no decoder for: MPEG audio Layer II and I (`.mp2`,
+  `.mp1`; `codec` `mp2`, `mp1`, also in MPEG-TS) and ASF (`.wma`;
+  `container` `asf`, `codec` `wma`, the message naming WMA 1, 2, 9
+  Professional, Lossless or Voice from the stream's format tag, and
+  `codec` `asf` for another codec in ASF). `not-audio` is for a file
+  that holds no audio at all, or none of a format told apart here.
+- **Warnings.** `warnings` (in `probeAudio`'s answer and the summary)
+  is an array of `{ code, message }`: `code` a short name to match on,
+  `message` the words. Each is said once. The codes:
+
+  | `code` | What was not decoded as it was made |
+  |---|---|
+  | `he-aac-core-only` | HE-AAC: its spectral band replication and parametric stereo are left out; the AAC-LC core is decoded at half the stated rate (a 44.1 kHz HE-AAC stream decodes at 22,050 Hz, `sampleRate` says so) |
+  | `aac-channel-left-out` | an AAC channel the stream's setup does not list |
+  | `aac-coupling-left-out` | an AAC coupling channel (it adds to others) |
+  | `aac-damaged-silence` | damaged AAC packets, made silence (the message counts them) |
+  | `packets-dropped` | Vorbis or Opus packets whose framing is damaged, dropped |
+  | `opus-concealed` | Opus frames the reference decoder would conceal, silence or started cold here |
+  | `decoder-note` | anything else a decoder says (read `message`) |
+
+  `he-aac-core-only` is in `probeAudio`'s answer when the setup states
+  it, as an M4A's does; in the summary when the frames do, as an ADTS
+  file's. The others are found while decoding, so only the summary has
+  them.
 - **The samples.** Planar `Float32Array`s at the file's own rate,
   never resampled, mixed or clipped: an integer sample over its full
   scale (a 16-bit sample divided by 32768), a float as stored. The
@@ -392,17 +412,37 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
 - **Memory.** The module holds a slice of the file (1 MiB, two at most
   across a step) and a chunk, whatever the file's length; an MP4's
   sample tables beside them. `summary.read` and `summary.held` are the
-  bytes of the file read and the most held at once. A `Blob` is read
-  into one buffer, used again for every read.
+  bytes of the file read and the most held at once.
+- **Reading a `Blob`.** A read of a `Blob` costs a turn of the event
+  loop or more whatever its length (in Chrome a round trip to the
+  browser's process, milliseconds on a busy machine), so once two of
+  the module's reads follow one another the loader reads 4 MiB at a
+  time and serves the module's megabytes from that, reading the next
+  4 MiB while the module decodes; in a worker it reads with
+  `FileReaderSync`, which takes no turn of the event loop at all.
+  An hour's WAV is read in 160 reads, not 607. Each block is read with
+  `arrayBuffer()` into a buffer of its own, not with a BYOB reader into
+  one buffer used again as before: in Chrome 158 a BYOB read of a
+  `Blob` was seen to never settle, at random, hundreds of reads into a
+  file, which stopped the decoding for good.
+  `{ size, read }` is called as the module asks, a megabyte at a time.
+  Decode in a worker when you can: the steps are the module's and run
+  on the thread that called.
 - **`probeAudio`.** Reads the file's start (and an Ogg file's last page)
-  only. `frames` is exact where the file says (WAV, AIFF, FLAC with a
-  length, MP3 with a frame count, MP4, Ogg); `duration` is seconds,
-  from `frames`, from the container (Matroska), or with `estimated:
-  true` from the file's size (an MP3 without a frame count, a FLAC
-  without a length, at its first frame's bit rate or uncompressed; an
-  ADTS file at its first frame's size); null when nothing says
-  (MPEG-TS). `warnings` is what the setup says will not be decoded as
-  it was made (HE-AAC).
+  only, and answers:
+
+  | Field | What it is |
+  |---|---|
+  | `container` | the file's format: `wav`, `aiff`, `flac`, `mp3`, `aac` (ADTS), `mp4`, `mov`, `matroska` (WebM too), `ogg`, `mpegts`, and for the refused ones `mp2`, `mp1`, `asf` |
+  | `codec` | `pcm`, `flac`, `mp3`, `aac`, `alac`, `vorbis`, `opus`, or the name of one not decoded (`ac3`, `eac3`, `mp2`, `wma`, ...) |
+  | `sampleRate` | frames a second of what `decodeAudio` gives: the decoder's rate where it differs from the container's (Opus at 48,000; HE-AAC at its core's half rate) |
+  | `channels` | channels of what `decodeAudio` gives |
+  | `bitDepth` | bits a sample of the source, for the codecs that keep them: PCM (as stored: 8 to 32 for integers, 32 or 64 for floats, a WAV's valid bits when it states fewer), FLAC and ALAC. `null` for every lossy codec (MP3, AAC, Vorbis, Opus, AC-3, ...), which has none: its samples are the decoder's floats |
+  | `frames` | frames of audio at `sampleRate`. Exact where the file counts them (WAV, AIFF, FLAC with a length, MP3 with a Xing frame count, MP4, Ogg); otherwise `duration` at the rate, rounded. `null` exactly when `duration` is |
+  | `duration` | seconds: `frames` over the rate where the file counts frames; else what the container states (Matroska, ASF); else, with `estimated`, what the file's size suggests (an MP3 without a frame count or a FLAC without a length at its first frame's bit rate or uncompressed, an ADTS or MPEG audio Layer II file at its first frame's size). `null` when nothing says (MPEG-TS, a live WebM) |
+  | `estimated` | `frames` and `duration` are worked out from the file's size, not stated: the decoding may give more or fewer frames |
+  | `decodable` | whether `decodeAudio` decodes the codec in this build |
+  | `warnings` | `{ code, message }` for what the setup says will not be decoded as it was made (HE-AAC); see **Warnings** |
 - **Errors.** `decodeAudio` and `probeAudio` reject (or the iterator
   throws) with an `AudioDecodeError`: `code` is `codec-unsupported`
   (with `codec`), `damaged`, `not-audio`, `range-invalid` (a start or
@@ -411,11 +451,22 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
 - **Where.** In every build with the audio family: the full modules,
   their fast and threaded builds, and the `sublime-audio` bundles. The
   loaders import `sublime-decode.js` for such a module: ship it beside
-  them. The threaded loader decodes on its conversion worker; a chunk's
-  channels come back in one transferred buffer. A build without audio
-  throws "audio is not decoded in this build".
+  them. The threaded loader runs each decoding on its conversion worker
+  from start to end: the worker reads a `Blob` itself (node's
+  file-backed `Blob`s, which cannot be sent, and `{ size, read }` are
+  read on the page's side as the worker asks), decodes, and sends each
+  chunk in a buffer of its own, transferred, never more than 8 MiB of
+  chunks ahead of the caller (it waits for them to be taken). Nothing
+  else goes through the page's thread, so a busy page slows only how
+  fast it takes chunks, and other calls (`convert`, ...) run between
+  the decoding's steps. A build without audio throws "audio is not
+  decoded in this build".
 - **Several at once.** Each `decodeAudio` is a reading of its own (64
-  at most at once); leaving a `for await` loop early ends it.
+  at most at once). It starts when `decodeAudio` is called and reads
+  up to the description, then waits for the first step: leave it
+  (`break` out of the loop, or `return()` on the iterator) to end it
+  if it is not run to its end; one that is left open stays open.
+  `probeAudio` closes its own.
 
 ## Fonts
 
@@ -1211,10 +1262,13 @@ for a page that picks the smallest module covering a conversion:
       "families": ["heic", "images"],
       "variant": "threads",
       "loader": "sublime-threads.js",
+      "files": ["sublime-threads.js", "sublime-threads-worker.js"],
+      "fallback": ["sublime-images-heic-fast.wasm", "sublime-images-heic.wasm"],
       "formats": ["bmp", "cur", "heic", "ico", "jpeg", "pam", "pbm", "pgm", "png", "ppm", "qoi", "tga", "tiff", "webp"],
+      "decodeAudio": false,
+      "media": false,
       "bytes": 1399345,
-      "brotli": 424781,
-      "decodeAudio": false
+      "brotli": 424781
     }
   ]
 }
@@ -1228,6 +1282,16 @@ for a page that picks the smallest module covering a conversion:
 - `variant`: `small` (built for size, runs anywhere), `fast` (128-bit
   SIMD), or `threads` (SIMD and threads; needs a cross-origin isolated
   page). `loader`: the script that loads it.
+- `files`: every script to ship beside the module, the loader first:
+  for `sublime-threads.js` its worker, `sublime-threads-worker.js`;
+  `sublime-media.js` for a module with the media family, and
+  `sublime-decode.js` for one with the audio family (the loaders import
+  each only for a module that has it). An updater that installs the
+  module and these has all the module needs; `wasm/bundle.mjs
+  --manifest` holds the list to the loaders' own imports.
+- `fallback`: for a threaded module, the files its loader falls back to
+  on a page that is not cross-origin isolated (`fallbackNames`), each
+  an entry of its own with its own `files`.
 - `formats`: the format ids it converts, as its `formats()` lists them.
   A conversion from one to another of them is in the file when it is in
   the full module.
@@ -1235,7 +1299,9 @@ for a page that picks the smallest module covering a conversion:
   sending brotli sends.
 - `decodeAudio`: whether the module decodes audio (`decodeAudio`,
   `probeAudio`: the audio family; its loaders then import
-  `sublime-decode.js`).
+  `sublime-decode.js`). `media`: whether it has the video and audio
+  containers (`remux`, `probe`, `createMuxer`: the media family; its
+  loaders then import `sublime-media.js`).
 
 To pick: keep the entries of the variant the page can run whose
 `formats` hold both ends of the conversion, and take the smallest

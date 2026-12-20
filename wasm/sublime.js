@@ -211,8 +211,12 @@ export class Sublime {
    * `held` (the most of it the module held at once) and `warnings` (all
    * of them, those found while decoding too). Without, returns
    * an async iterator of the chunks, with `info` (a promise of what
-   * `probeAudio` says) and `summary` (once it is done); leaving the loop
-   * early stops the decoding.
+   * `probeAudio` says, which settles as soon as the file's start is
+   * read, whether or not the iterator was stepped) and `summary` (once
+   * it is done); leaving the loop early (or `return()`) stops the
+   * decoding, and one that is neither run to its end nor left stays
+   * open. A `Blob` is read 4 MiB at a time once the reads follow one
+   * another, the next block read while the module decodes.
    */
   decodeAudio(source, options = {}) {
     return this.#decoding().decodeAudio(this.#decodeBackend(), source, options);
@@ -221,13 +225,17 @@ export class Sublime {
   /**
    * What an audio file is, without decoding it: `{ container, codec,
    * sampleRate, channels, bitDepth, frames, duration, estimated,
-   * decodable, warnings }`. `frames` (exact) and `duration` (seconds) are
-   * null when the file does not say; `estimated` marks a duration worked
-   * out from the file's size (an MP3 without a frame count, a FLAC without
-   * a length, an ADTS file); `decodable` says whether `decodeAudio`
-   * decodes its codec; `warnings` what its setup says will not be decoded
-   * as made (HE-AAC's band replication).
-   * Rejects with an `AudioDecodeError` (`not-audio`, `damaged`).
+   * decodable, warnings }`. `bitDepth` is the source's bits a sample for
+   * PCM, FLAC and ALAC, null for a lossy codec; `frames` (at
+   * `sampleRate`) and `duration` (seconds) are both null or both set,
+   * exact where the file counts frames, else from what the container
+   * states; `estimated` marks both as worked out from the file's size
+   * (an MP3 without a frame count, a FLAC without a length, an ADTS or
+   * MPEG Layer II file); `decodable` says whether `decodeAudio` decodes
+   * its codec; `warnings` (`{ code, message }`) what its setup says will
+   * not be decoded as made (`he-aac-core-only`). wasm/README.md has
+   * each field. Rejects with an `AudioDecodeError` (`not-audio`,
+   * `damaged`).
    */
   async probeAudio(source) {
     return this.#decoding().probeAudio(this.#decodeBackend(), source);

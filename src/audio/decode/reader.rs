@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::pcm::PcmFile;
+use super::refused::Refused;
 use super::{Bytes, DecodeError, Described, PacketDecoder, Packets, Planar, Setup, decoder_for};
 use crate::audio::window::Window;
 use crate::audio::{MAX_BLOCK_SAMPLES, MAX_CHANNELS};
@@ -70,14 +71,18 @@ pub struct Info {
     pub codec: String,
     pub sample_rate: u32,
     pub channels: u16,
-    /// Bits a sample, where the file states them.
+    /// Bits a sample of the source, where the file states them, for
+    /// the codecs that keep them (PCM, FLAC, ALAC); none for a lossy
+    /// codec, whose decoder makes floats.
     pub bits: Option<u16>,
-    /// Frames of audio, when the file says exactly.
+    /// Frames of audio at `sample_rate`: exact when the file counts
+    /// them, else `duration` at the rate; none when `duration` is none.
     pub frames: Option<u64>,
     /// Seconds of audio: `frames` at the rate, else what the container
     /// states, else with `estimated` what the file's size suggests;
     /// none when nothing says.
     pub duration: Option<f64>,
+    /// `duration` and `frames` are worked out from the file's size.
     pub estimated: bool,
     /// Whether this build decodes the codec.
     pub decodable: bool,
@@ -282,6 +287,25 @@ impl Reading {
         Bytes::new(self.window.clone(), self.options.source_chunk)
     }
 
+    /// Audio that is refused by name (MPEG audio of Layer I or II, ASF):
+    /// its description made the reading's source. False when `head` (the
+    /// file's start past any tag, `length` bytes from there on) is none
+    /// of those, or is an MP3.
+    fn refuse(&mut self, head: Option<&[u8]>, length: u64) -> bool {
+        let Some(head) = head else {
+            return false;
+        };
+        if mp3::sniff(head) {
+            return false;
+        }
+        let Some(refused) = Refused::sniff(head, 0, length) else {
+            return false;
+        };
+        self.source = Some(Box::new(refused));
+        self.stage = Stage::Open;
+        true
+    }
+
     fn source_of(&self, kind: Kind) -> Result<Box<dyn Packets>, DecodeError> {
         Ok(match kind {
             Kind::Wav => Box::new(PcmFile::new(self.bytes(), WavLocate::new())),
@@ -316,6 +340,9 @@ impl Reading {
                     (None, Some(tag)) => match head.get(tag..tag + 4) {
                         Some(b"fLaC") => Kind::Flac,
                         Some(_) if head.get(tag..).is_some_and(adts::sniff) => Kind::Adts,
+                        Some(_) if self.refuse(head.get(tag..), length - tag as u64) => {
+                            return Ok(None);
+                        }
                         Some(_) => Kind::Mp3,
                         None => {
                             self.stage = Stage::Tagged(tag as u64);
@@ -323,6 +350,7 @@ impl Reading {
                         }
                     },
                     (None, None) if mp3::sniff(&head) => Kind::Mp3,
+                    (None, None) if self.refuse(Some(&head), length) => return Ok(None),
                     (None, None) => {
                         return Err(DecodeError::NotAudio(
                             "the file is not audio in a format read here".to_string(),
@@ -334,6 +362,7 @@ impl Reading {
                 Ok(None)
             }
             Stage::Tagged(tag) => {
+                let length = self.window.borrow().length();
                 let mut marker = vec![0u8; SNIFF_BYTES];
                 let got = self.bytes().read_at(tag, &mut marker)?;
                 marker.truncate(got);
@@ -341,6 +370,8 @@ impl Reading {
                     Kind::Flac
                 } else if adts::sniff(&marker) {
                     Kind::Adts
+                } else if self.refuse(Some(&marker), length.saturating_sub(tag)) {
+                    return Ok(None);
                 } else {
                     Kind::Mp3
                 };
@@ -374,17 +405,29 @@ impl Reading {
                     Err(_) => (described.sample_rate, described.channels),
                 };
                 let rate = f64::from(sample_rate.max(1));
+                let duration = match described.frames {
+                    Some(frames) => Some(frames as f64 / rate),
+                    None => described.duration,
+                };
                 self.info = Some(Info {
                     container: described.container,
                     codec: described.coding.name().to_string(),
                     sample_rate,
                     channels,
-                    bits: described.bits,
-                    frames: described.frames,
-                    duration: match described.frames {
-                        Some(frames) => Some(frames as f64 / rate),
-                        None => described.duration,
+                    // A lossy codec's samples have no depth of their own.
+                    bits: if described.coding.is_lossless() {
+                        described.bits
+                    } else {
+                        None
                     },
+                    // Both or neither: frames from the seconds a
+                    // container states (or, `estimated`, suggests).
+                    frames: described.frames.or_else(|| {
+                        duration
+                            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+                            .map(|seconds| (seconds * rate).round() as u64)
+                    }),
+                    duration,
                     estimated: described.frames.is_none() && described.estimated,
                     decodable: decoder.is_ok(),
                     warnings: match &decoder {

@@ -6,6 +6,22 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Changed
+
+- **`warnings` from `probeAudio` and `decodeAudio`'s summary are now `{ code, message }` objects, not strings** (a shape change; match on `code`): `he-aac-core-only`, `aac-channel-left-out`, `aac-coupling-left-out`, `aac-damaged-silence`, `packets-dropped`, `opus-concealed`, or `decoder-note`, beside the words as before (wasm/README.md, Warnings).
+- `probeAudio` (and `decodeAudio`'s `info` and summary): `bitDepth` is the source's bits a sample for PCM, FLAC and ALAC only, and `null` for every lossy codec (an MP4's AAC, Opus in Matroska and AC-3 said 16 or 32, the container's sample size); `frames` is set whenever `duration` is, and the other way round (AC-3, AAC and Opus in Matroska had seconds and no frames; an estimate from the file's size now has both, `estimated` marking both). Each field is documented in wasm/README.md.
+
+### Added
+
+- `bundles.json` lists, for each module, `files`: every script its loader imports or starts for it (`sublime.js` or `sublime-threads.js` and `sublime-threads-worker.js`, with `sublime-media.js` and `sublime-decode.js` where the module has the media or audio family), `fallback` for a threaded module, and `media` beside `decodeAudio`, so an updater installs exactly what a module needs. `wasm/bundle.mjs --manifest` holds the lists to the loaders' own imports.
+
+### Fixed
+
+- `decodeAudio(...).info` settles on its own: the reading starts when `decodeAudio` is called and runs up to the description, so awaiting `info` before the first step (as wasm/README.md shows) no longer waits for ever. The iterator and `onChunk` are as before.
+- The threaded loader runs each `decodeAudio` on its conversion worker from start to end: the worker reads a `Blob` itself and streams the chunks in transferred buffers, at most 8 MiB ahead of the caller, instead of a round trip through the page for every step and every read. An hour of MP3 on a page busy 40 ms of every 50 decodes in 10.2 s instead of 41.5 s under node; other calls run between the decoding's steps, and a crash fails the decoding by name.
+- `decodeAudio` reads a `Blob` 4 MiB at a time once the module's reads follow one another, the next block read while the module decodes, and with `FileReaderSync` in a worker: in Chrome each read of a `Blob` cost milliseconds whatever its length, which made an hour of WAV take 13 s, most of it waiting on 607 reads (DOCS/benchmarks/decode-audio-wasm.md). The blocks are read with `arrayBuffer()`, no longer a BYOB reader: in Chrome 158 a BYOB read of a `Blob` sometimes never settled, hundreds of reads into a file, and the decoding stopped for good (seen in a worker and on a page, on FLAC, WAV and MP3).
+- MPEG audio Layer II and I files (`.mp2`, `.mp1`) and ASF files (`.wma`) are refused as `codec-unsupported` with `codec` `mp2`, `mp1` or `wma` (the message naming WMA 1, 2, 9 Professional, Lossless or Voice from the stream's format tag), not as `not-audio`, and `probeAudio` describes them (`decodable: false`) from their header; MP2 in MPEG-TS is named `mp2`, not `mkv:A_MPEG/L2`.
+
 ## [1.5.0] - 2026-12-19
 
 ### Added

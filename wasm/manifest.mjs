@@ -1,12 +1,14 @@
 // Writes bundles.json, the list of every module in the release with what
 // each converts, so that a page can pick the smallest that covers its
-// formats (wasm/README.md, Bundles), and whether it decodes audio. Run by scripts/check-bundles.sh:
+// formats (wasm/README.md, Bundles), whether it decodes audio, and the
+// scripts to ship beside it. Run by scripts/check-bundles.sh:
 //   node wasm/manifest.mjs <bundles.json> <path>:<file>:<families>:<variant> ...
 // <families> is comma separated, or `all` for the full modules; <variant>
 // is small, fast, or threads.
 import { readFileSync, writeFileSync } from "node:fs";
 import { brotliCompressSync, constants } from "node:zlib";
 import { Sublime } from "./sublime.js";
+import { fallbackNames } from "./sublime-threads.js";
 import { FAMILIES } from "./families.mjs";
 
 const [outPath, ...entries] = process.argv.slice(2);
@@ -32,15 +34,34 @@ const bundles = parsed.map(({ path, file, families, variant }) => {
   const bytes = readFileSync(path);
   const named = families === "all" ? Object.keys(FAMILIES) : families.split(",");
   if (named.includes("heic") && !named.includes("images")) named.push("images");
+  const exported = WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map((entry) => entry.name);
+  const threads = variant === "threads";
+  // Whether `decodeAudio` and `probeAudio` are to be had (the audio
+  // family; the loaders then import `sublime-decode.js`), and the media
+  // calls (the media family; `sublime-media.js`).
+  const decodeAudio = exported.includes("decode_open");
+  const media = exported.includes("mux_open");
+  const loader = threads ? "sublime-threads.js" : "sublime.js";
   return {
     file,
     families: named,
     variant,
-    loader: variant === "threads" ? "sublime-threads.js" : "sublime.js",
+    loader,
+    // Every script the loader imports or starts for this module, the
+    // loader first: what to ship beside it (wasm/bundle.mjs holds the
+    // list to the loaders' own imports).
+    files: [
+      loader,
+      ...(threads ? ["sublime-threads-worker.js"] : []),
+      ...(media ? ["sublime-media.js"] : []),
+      ...(decodeAudio ? ["sublime-decode.js"] : []),
+    ],
+    // The modules a threaded one falls back to on a page that is not
+    // cross-origin isolated, from beside it (`fallbackNames`).
+    ...(threads ? { fallback: fallbackNames(file) } : {}),
     formats: formatsOf.get(families),
-    // Whether `decodeAudio` and `probeAudio` are to be had (the audio
-    // family; the loaders then import `sublime-decode.js`).
-    decodeAudio: WebAssembly.Module.exports(new WebAssembly.Module(bytes)).some((entry) => entry.name === "decode_open"),
+    decodeAudio,
+    media,
     bytes: bytes.length,
     brotli: brotli(bytes),
   };
