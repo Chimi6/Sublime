@@ -1397,13 +1397,14 @@ fn a_copy_with_a_stream_the_target_cannot_hold_is_refused() {
     assert!(stdout(&run(&["--help"])).contains("--drop-unsupported"));
 }
 
-/// Decoded Opus, whose length is known only at its end, to WAV: written as
-/// it comes either way; into a file the sizes are amended at the end, to
-/// standard output they stay unknown (`0xFFFFFFFF`) with a warning. The
-/// samples are the same.
+/// Decoded Opus in WebM, whose length is known only at its end (the
+/// file states seconds, not frames), to WAV: written as it comes either
+/// way; into a file the sizes are amended at the end, to standard output
+/// they stay unknown (`0xFFFFFFFF`) with a warning. The samples are the
+/// same.
 #[test]
 fn a_wav_of_unknown_length_is_amended_in_a_file_and_unsized_on_a_pipe() {
-    let input = fixture("opus/celt-stereo.opus");
+    let input = fixture("opus/ffmpeg-stereo.webm");
     let input = input.to_str().expect("utf8 path");
     let path = temp_path("unknown-length.wav");
     let to_file = run(&["convert", input, path.to_str().expect("utf8 path")]);

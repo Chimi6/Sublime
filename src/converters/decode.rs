@@ -358,7 +358,10 @@ fn decode_file(
                     Written::AacSixteen | Written::Mp3Sixteen => SampleFormat::Int(16),
                     Written::Float => SampleFormat::Float32,
                 };
-                stated = span_frames(info.frames, info.sample_rate, &options);
+                // The frames the file counts, not those its stated
+                // seconds come to (`Info::frames`), which a decoding
+                // may fall short of or pass.
+                stated = span_frames(described.frames, info.sample_rate, &options);
                 channels = usize::from(info.channels.max(1));
                 let spec = Spec {
                     channels: info.channels,
