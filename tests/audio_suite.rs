@@ -385,8 +385,9 @@ fn speaker_layouts_are_read_and_kept() {
     assert!(text.contains("WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x060F"));
 }
 
-/// A stream with no length declared (a FLAC written to a pipe) is held
-/// by a WAV or AIFF writer until its length is known, and written whole.
+/// A stream with no length declared (a FLAC written to a pipe) reads
+/// back the same from a WAV (written with its sizes unknown), an AIFF
+/// (held until its length is known) and a FLAC.
 #[test]
 fn a_stream_of_unknown_length_is_written_with_its_length() {
     let (piped, _) = fixture("flac", "piped-unknown-length.flac", AudioFormat::Flac);
@@ -554,4 +555,79 @@ fn the_binary_signs_a_file_and_warns_for_a_pipe() {
     let original = fs::read(&input).expect("fixture");
     assert_eq!(fs::read(&back).expect("written"), original);
     let _ = fs::remove_dir_all(&directory);
+}
+
+/// A stream of unknown length is written as it arrives: into a WAV whose
+/// output cannot be rewound with its sizes unknown (which reads back the
+/// same), and into a WAV or AIFF whose output can be, with its sizes
+/// amended at the end to the bytes of a stream whose length was known.
+#[test]
+fn a_stream_of_unknown_length_is_written_as_it_arrives() {
+    fn amend(bytes: &mut [u8], amendment: Option<(u64, Vec<u8>)>) {
+        let (offset, patch) = amendment.expect("an amendment");
+        let offset = offset as usize;
+        bytes[offset..offset + patch.len()].copy_from_slice(&patch);
+    }
+    for expected in expectations() {
+        if expected.set == "flac" {
+            continue;
+        }
+        let name = expected.name.clone();
+        let (mut collect, _) = read(expected.kind, &expected.bytes(), true).expect("reads");
+        let known = collect.spec.expect("a stream");
+        let samples = sample_bytes(&collect);
+        let mut whole_wav = Vec::new();
+        replay(&collect, &mut WavWriter::new(&mut whole_wav));
+        let mut whole_aiff = Vec::new();
+        replay(&collect, &mut AiffWriter::new(&mut whole_aiff));
+        collect.spec = Some(sublime::audio::Spec {
+            frames: None,
+            ..known
+        });
+
+        let mut unstated = Vec::new();
+        let mut writer = WavWriter::new(&mut unstated);
+        replay(&collect, &mut writer);
+        assert!(writer.amendment().is_none(), "{name}");
+        let padding = (whole_wav.len() - unstated.len()) as u64;
+        assert_eq!(
+            padding,
+            known.frames.unwrap_or(0) * known.frame_bytes() as u64 % 2,
+            "{name}"
+        );
+        assert_eq!(
+            unstated[4..8],
+            [0xFF; 4],
+            "{name}: the RIFF size is unknown"
+        );
+        let (again, _) = read(AudioFormat::Wav, &unstated, false).expect("reads back");
+        assert!(
+            sample_bytes(&again) == samples,
+            "{name}: the samples read back"
+        );
+        let mut amended = Vec::new();
+        let mut writer = WavWriter::rewindable(&mut amended);
+        replay(&collect, &mut writer);
+        let amendment = writer.amendment();
+        amend(&mut amended, amendment);
+        assert!(
+            amended == whole_wav,
+            "{name}: the amended WAV is the whole one"
+        );
+
+        let mut held = Vec::new();
+        let mut writer = AiffWriter::new(&mut held);
+        replay(&collect, &mut writer);
+        assert!(writer.amendment().is_none(), "{name}");
+        assert!(held == whole_aiff, "{name}: the held AIFF is the whole one");
+        let mut amended = Vec::new();
+        let mut writer = AiffWriter::rewindable(&mut amended);
+        replay(&collect, &mut writer);
+        let amendment = writer.amendment();
+        amend(&mut amended, amendment);
+        assert!(
+            amended == whole_aiff,
+            "{name}: the amended AIFF is the whole one"
+        );
+    }
 }

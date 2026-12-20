@@ -2,7 +2,7 @@
 
 **In browsers** (2026-12-19, `fix/decode-audio`, headless Chrome for Testing 158.0.8127.107 kept to the performance cores): an hour of stereo 44.1 kHz decoded by `decodeAudio` in a worker (the fast module) takes 6.1 s of MP3, 2.4 s of FLAC and 0.8 s of WAV, against `decodeAudioData` at the file's rate 4.5 to 4.8 s, 3.4 s and 2.1 s; copied into one `Float32Array` a channel and made an `AudioBuffer`, 6.9 s, 3.3 s and 1.7 s. `decodeAudio` peaks at 0.4 to 0.6 GB for the browser's processes against 3.1 to 3.8 GB for `decodeAudioData`. 1.5.0's loader never finished the FLAC or the WAV in a worker (its BYOB reads of the `Blob` stopped settling); the gap LimeKit saw in Chrome is the scheduler's (left to it on this loaded machine the same MP3 took 15 to 29 s; 10.4 s on the efficiency cores alone), not the loader's. Firefox 162: 6.9 s, 2.6 s and 1.2 s against `decodeAudioData`'s 6.0 s, 5.2 s and 8.3 s.
 
-**Latest** (2026-12-19, `feat/decode-audio`, the fast module under node 26, pinned to one performance core): `decodeAudio` decodes an hour of stereo MP3 (61.5 MB) in 5.2 to 5.3 s, about 690 times real time, an hour of FLAC (330 MB) in 2.0 s and an hour of 16-bit WAV (635 MB) in 0.47 s, never holding more than 2 MiB of the file; the module's memory ends at 5.6 to 5.9 MB whatever the file. A minute from the middle takes 0.14 s of MP3 (32.5 MB read: the frame headers before it), 0.07 s of FLAC (8.1 MB read) and 0.02 s of WAV (12.6 MB).
+**Latest** (2026-12-19, `perf/audio-decode`: ten minutes of Opus decode 1.30 to 1.45 times as fast as in 1.5.0 and AAC 1.28 times, in the fast module; see the last block. Before, `feat/decode-audio`, the fast module under node 26, pinned to one performance core): `decodeAudio` decodes an hour of stereo MP3 (61.5 MB) in 5.2 to 5.3 s, about 690 times real time, an hour of FLAC (330 MB) in 2.0 s and an hour of 16-bit WAV (635 MB) in 0.47 s, never holding more than 2 MiB of the file; the module's memory ends at 5.6 to 5.9 MB whatever the file. A minute from the middle takes 0.14 s of MP3 (32.5 MB read: the frame headers before it), 0.07 s of FLAC (8.1 MB read) and 0.02 s of WAV (12.6 MB).
 
 ## Purpose
 
@@ -178,3 +178,31 @@ machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(
 load average at the start of the run: 4.36 8.15 6.51 (the machine was in use)
 
 Not measured here: a browser (the browsers section above, later); a phone.
+
+### 2026-12-19, `perf/audio-decode`: the Opus and AAC decoders
+
+The fast module of 1.5.0 (04a241a, built by `scripts/check-wasm.sh`'s
+commands) against this branch's, `decodeAudio` of a whole file by
+`bench/pairs/decode-audio-wasm.mjs` under node 26, pinned to core 2, the
+two modules in turn within each round (three rounds for opus-128k and
+Vorbis, five for the others); the harness's decode time, the median. The
+files are those of `DOCS/benchmarks/ogg-wav.md` (9 min 38 s of music)
+and `aac-music.m4a` of `DOCS/benchmarks/aac-wav.md`. The machine was
+shared (load average 5 to 20 over the rounds; the AAC rounds moved by
+half, the others by a few percent).
+
+| File | 1.5.0 | This branch | Speed-up |
+|---|---|---|---|
+| opus-128k (CELT) | 1.747 s (331x real time) | 1.202 s (481x) | 1.45x |
+| opus-24k-speech (SILK, hybrid) | 1.389 s | 1.068 s | 1.30x |
+| aac-music (AAC-LC, 128 kb/s) | 0.676 s | 0.529 s | 1.28x |
+| vorbis-q5 | 0.637 s | 0.629 s | the same (not changed) |
+
+Frames, bytes held (2 MiB at most) and the module's memory are the same
+for both. The module decodes to floats, so AAC's change here is the
+transform's (the long block in one pass, the FFT's twiddles in order),
+not the rounding to 16 bits. The threaded module carries the same
+decoders (its `decodeAudio` runs on the conversion worker) and was not
+timed separately. Module sizes: `sublime.wasm` 4,016,236 -> 4,022,260
+bytes (+6,024), fast 6,651,446 -> 6,664,787 (+13,341), threaded
+6,301,630 -> 6,315,193 (+13,563), all within budget.

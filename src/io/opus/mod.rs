@@ -264,10 +264,20 @@ impl Decoder {
             frames = Some(samples);
             at += taken;
             let width = if index < self.head.coupled { 2 } else { 1 };
-            for channel in 0..width {
-                let plane = &mut self.decoded[decoded_channel + channel];
+            if width == 2 {
+                // A coupled stream's pair apart in one pass.
+                let (left, right) = self.decoded.split_at_mut(decoded_channel + 1);
+                let (left, right) = (&mut left[decoded_channel], &mut right[0]);
+                left.clear();
+                right.clear();
+                for pair in self.interleaved.chunks_exact(2) {
+                    left.push(pair[0]);
+                    right.push(pair[1]);
+                }
+            } else {
+                let plane = &mut self.decoded[decoded_channel];
                 plane.clear();
-                plane.extend(self.interleaved.iter().skip(channel).step_by(width));
+                plane.extend_from_slice(&self.interleaved);
             }
             decoded_channel += width;
         }
@@ -276,6 +286,10 @@ impl Decoder {
         self.skipping -= skipped;
         for (plane, source) in out.iter_mut().zip(&self.head.mapping) {
             match self.decoded.get(usize::from(*source)) {
+                // A gain of one changes no sample.
+                Some(decoded) if *source != 255 && self.gain == 1.0 => {
+                    plane.extend_from_slice(&decoded[skipped..frames]);
+                }
                 Some(decoded) if *source != 255 => {
                     plane.extend(
                         decoded[skipped..frames]

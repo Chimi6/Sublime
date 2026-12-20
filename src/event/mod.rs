@@ -200,6 +200,11 @@ pub struct Context<'a> {
     /// What the plan's last converter asked to have written over its
     /// output; see `Amendment`.
     pub amendments: Vec<Amendment>,
+    /// Whether whoever owns the output applies `amendments` (a file, a
+    /// buffer): a writer that would otherwise hold its output until it
+    /// knows a size (WAV, AIFF of unknown length) may then write as it
+    /// goes and amend the size. False unless the owner says so.
+    pub output_rewindable: bool,
 }
 
 impl<'a> Context<'a> {
@@ -208,6 +213,7 @@ impl<'a> Context<'a> {
             sink,
             options,
             amendments: Vec::new(),
+            output_rewindable: false,
         }
     }
 

@@ -124,6 +124,41 @@ impl Filterbank {
         let previous = channel.shape;
         let current = info.shape;
         let lines = &channel.stream.lines;
+        if info.sequence == Sequence::OnlyLong {
+            // The common block in one pass: unfolded, windowed and
+            // overlapped as below, sample for sample, with no block
+            // between.
+            self.long.middle(lines, &mut self.middle);
+            let middle = &self.middle[..LINES];
+            let (low, high) = middle.split_at(LINES / 2);
+            let rising = self.windows.long(previous);
+            let falling = self.windows.long(current);
+            let (rising_low, rising_high) = rising.split_at(LINES / 2);
+            let (falling_low, falling_high) = falling.split_at(LINES / 2);
+            let (samples_low, samples_high) = channel.samples.split_at_mut(LINES / 2);
+            let (overlap_low, overlap_high) = channel.overlap.split_at_mut(LINES / 2);
+            let first = samples_low.iter_mut().zip(overlap_low.iter());
+            for ((sample, overlap), (value, weight)) in first.zip(low.iter().rev().zip(rising_low))
+            {
+                *sample = *overlap + -value * weight;
+            }
+            let second = samples_high.iter_mut().zip(overlap_high.iter());
+            for ((sample, overlap), (value, weight)) in second.zip(low.iter().zip(rising_high)) {
+                *sample = *overlap + value * weight;
+            }
+            let weights = falling_high.iter().rev();
+            for ((overlap, value), weight) in overlap_low.iter_mut().zip(high).zip(weights) {
+                *overlap = value * weight;
+            }
+            let weights = falling_low.iter().rev();
+            for ((overlap, value), weight) in
+                overlap_high.iter_mut().zip(high.iter().rev()).zip(weights)
+            {
+                *overlap = value * weight;
+            }
+            channel.shape = current;
+            return;
+        }
         let block = &mut self.block;
         if info.sequence == Sequence::EightShort {
             block.fill(0.0);

@@ -41,6 +41,12 @@ through every format; none panics when damaged.
   left over, an `ID3 ` chunk holding everything.
 - Sizes are 32 bits and there is no wider form: audio past 4 GiB is
   refused.
+- A stream of unknown length (a FLAC that did not state one, a decoded
+  Ogg or Opus file) is written as it arrives when the output can be
+  rewound (a file, the module's buffer), with sizes for no samples that
+  are amended at the end, so the file is byte for byte the one a stream
+  of known length gives. To a pipe it is held until it ends, within the
+  hub's 2 GiB budget: AIFF has no way to say a size is unknown.
 
 ## Not done
 

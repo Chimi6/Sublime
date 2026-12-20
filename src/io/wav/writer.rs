@@ -1,7 +1,11 @@
-//! Writing WAV. The header states every size before the samples, so a
-//! stream whose length is known is written as it arrives; one of unknown
-//! length is held (within the hub's budget) until it ends. Tags go
-//! before the samples, where a reader of a stream finds them in time.
+//! Writing WAV. The header states every size before the samples. A
+//! stream whose length is known is written as it arrives with them; one
+//! of unknown length is written as it arrives too, its sizes stated as
+//! unknown (`0xFFFFFFFF`, which readers take as running to the end of
+//! the file, as ffmpeg writes to a pipe) and, when the output can be
+//! rewound, amended once the length is known (`WavWriter::amendment`).
+//! Tags go before the samples, where a reader of a stream finds them in
+//! time.
 
 use std::io::{self, Write};
 
@@ -9,17 +13,20 @@ use super::{FORMAT_EXTENSIBLE, FORMAT_FLOAT, FORMAT_PCM, GUID_TAIL, info_identif
 use crate::audio::pcm::{self, Endian, Packing};
 use crate::audio::{AudioSink, Block, Layout, Metadata, Notes, Spec, cannot_hold};
 use crate::io::id3::{MAX_TAG_BYTES, write_id3};
-use crate::limits;
 
 pub struct WavWriter<'a> {
     output: &'a mut dyn Write,
     spec: Option<Spec>,
     /// The chunks between the format and the samples: tags.
     tags: Vec<u8>,
-    /// Sample bytes not yet written; all of them when the length is not
-    /// known until the end.
+    /// Sample bytes not yet written.
     bytes: Vec<u8>,
-    held: bool,
+    /// Whether the output takes an amendment (`Context::output_rewindable`).
+    rewindable: bool,
+    /// The header written with its sizes unknown, when the length was.
+    unstated: Option<usize>,
+    /// The header with the sizes, to write over the first one.
+    amendment: Option<Vec<u8>>,
     frames: u64,
     notes: Notes,
 }
@@ -67,23 +74,44 @@ fn tag_chunks(metadata: &Metadata, notes: &mut Notes) -> Vec<u8> {
 }
 
 impl<'a> WavWriter<'a> {
+    /// A writer whose output cannot be rewound: a stream of unknown
+    /// length is written with its sizes unknown.
     pub fn new(output: &'a mut dyn Write) -> WavWriter<'a> {
         WavWriter {
             output,
             spec: None,
             tags: Vec::new(),
             bytes: Vec::new(),
-            held: false,
+            rewindable: false,
+            unstated: None,
+            amendment: None,
             frames: 0,
             notes: Notes::default(),
         }
     }
 
-    /// Writes everything before the samples, for `frames` frames.
-    fn write_header(&mut self, spec: &Spec, frames: u64) -> io::Result<()> {
+    /// A writer whose owner writes `amendment` over the output's start
+    /// once it is done (a file, a buffer).
+    pub fn rewindable(output: &'a mut dyn Write) -> WavWriter<'a> {
+        let mut writer = WavWriter::new(output);
+        writer.rewindable = true;
+        writer
+    }
+
+    /// The header with the stream's sizes, to write at offset 0 over
+    /// the one written with them unknown.
+    pub fn amendment(&self) -> Option<(u64, Vec<u8>)> {
+        self.amendment.clone().map(|bytes| (0, bytes))
+    }
+
+    /// Everything before the samples, for `frames` frames, or with every
+    /// size unknown for `None`.
+    fn header(&self, spec: &Spec, frames: Option<u64>) -> io::Result<Vec<u8>> {
         let channels = spec.channels;
         let container = spec.format.bytes();
         let frame_bytes = container as u64 * u64::from(channels);
+        let unknown = frames.is_none();
+        let frames = frames.unwrap_or(0);
         let data_bytes = frames
             .checked_mul(frame_bytes)
             .ok_or_else(|| cannot_hold("the audio is too long for a WAV file"))?;
@@ -127,7 +155,11 @@ impl<'a> WavWriter<'a> {
         }
         let wide = riff_size > u64::from(u32::MAX) || data_bytes > u64::from(u32::MAX);
         if float {
-            let stated = if wide { u32::MAX } else { frames as u32 };
+            let stated = if wide || unknown {
+                u32::MAX
+            } else {
+                frames as u32
+            };
             chunk(&mut head, b"fact", &stated.to_le_bytes());
         }
         head.extend_from_slice(&self.tags);
@@ -144,15 +176,20 @@ impl<'a> WavWriter<'a> {
             sizes.extend_from_slice(&0u32.to_le_bytes());
             chunk(&mut file, b"ds64", &sizes);
         } else {
+            let stated = if unknown { u32::MAX } else { riff_size as u32 };
             file.extend_from_slice(b"RIFF");
-            file.extend_from_slice(&(riff_size as u32).to_le_bytes());
+            file.extend_from_slice(&stated.to_le_bytes());
             file.extend_from_slice(b"WAVE");
         }
         file.extend_from_slice(&head);
         file.extend_from_slice(b"data");
-        let stated = if wide { u32::MAX } else { data_bytes as u32 };
+        let stated = if wide || unknown {
+            u32::MAX
+        } else {
+            data_bytes as u32
+        };
         file.extend_from_slice(&stated.to_le_bytes());
-        self.output.write_all(&file)
+        Ok(file)
     }
 }
 
@@ -160,20 +197,17 @@ impl AudioSink for WavWriter<'_> {
     fn start(&mut self, spec: &Spec, metadata: &Metadata) -> io::Result<()> {
         self.tags = tag_chunks(metadata, &mut self.notes);
         self.spec = Some(*spec);
-        match spec.frames {
-            Some(frames) => self.write_header(spec, frames),
-            None => {
-                self.held = true;
-                Ok(())
-            }
+        let header = self.header(spec, spec.frames)?;
+        if spec.frames.is_none() {
+            self.unstated = Some(header.len());
         }
+        self.output.write_all(&header)
     }
 
     fn block(&mut self, block: Block<'_>) -> io::Result<()> {
         let Some(spec) = self.spec else {
             return Err(io::Error::other("audio samples before the audio's shape"));
         };
-        let before = self.bytes.len();
         match block {
             Block::Int(samples) => {
                 let bits = spec.format.bits() as u8;
@@ -184,11 +218,6 @@ impl AudioSink for WavWriter<'_> {
             Block::Float64(samples) => pcm::pack_f64(samples, Endian::Little, &mut self.bytes),
         }
         self.frames += (block.samples() / usize::from(spec.channels)) as u64;
-        if self.held {
-            limits::bytes(self.bytes.len() as u64, 1)?;
-            return Ok(());
-        }
-        debug_assert_eq!(before, 0);
         self.output.write_all(&self.bytes)?;
         self.bytes.clear();
         Ok(())
@@ -198,17 +227,32 @@ impl AudioSink for WavWriter<'_> {
         let Some(spec) = self.spec else {
             return Err(io::Error::other("the audio ended before it started"));
         };
-        if self.held {
-            self.write_header(&spec, self.frames)?;
-            self.output.write_all(&self.bytes)?;
-            self.bytes = Vec::new();
+        // Whether the data chunk's size is stated: a reader of one that
+        // is not reads to the end, so it gets no padding byte.
+        let mut sized = true;
+        if let Some(unstated) = self.unstated {
+            let header = self.header(&spec, Some(self.frames))?;
+            sized = self.rewindable && header.len() == unstated;
+            if !self.rewindable {
+                self.notes.warn(
+                    "the output cannot be rewound, so the WAV's sizes are written as unknown (0xFFFFFFFF), which readers take as running to the end of the file",
+                );
+            } else if header.len() == unstated {
+                self.amendment = Some(header);
+            } else {
+                // Past 4 GiB the sizes go in a `ds64` chunk the header
+                // has no room for.
+                self.notes.warn(
+                    "the WAV passed 4 GiB, so its sizes are left as unknown (0xFFFFFFFF), which readers take as running to the end of the file",
+                );
+            }
         } else if spec.frames != Some(self.frames) {
             return Err(io::Error::other(
                 "the audio ended with another number of frames than it declared",
             ));
         }
         let data_bytes = self.frames * spec.frame_bytes() as u64;
-        if data_bytes % 2 == 1 {
+        if sized && data_bytes % 2 == 1 {
             self.output.write_all(&[0])?;
         }
         Ok(())

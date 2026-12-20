@@ -413,11 +413,26 @@ impl MediaSink for Decoding<'_> {
         if kept == 0 {
             return Ok(());
         }
+        let channels = self.channels;
         self.interleaved.clear();
-        self.interleaved.reserve(kept * self.channels);
-        for frame in 0..kept {
-            for source in &self.order[..self.channels] {
-                self.interleaved.push(self.planes[*source][frame]);
+        self.interleaved.resize(kept * channels, 0.0);
+        if let [first, second] = self.order[..channels]
+            && let (Some(left), Some(right)) = (self.planes.get(first), self.planes.get(second))
+        {
+            let pairs = self.interleaved.chunks_exact_mut(2);
+            for ((pair, left), right) in pairs.zip(left).zip(right) {
+                pair[0] = *left;
+                pair[1] = *right;
+            }
+            return self.sink.block(Block::Float32(&self.interleaved));
+        }
+        for (slot, source) in self.order[..channels].iter().enumerate() {
+            let Some(plane) = self.planes.get(*source) else {
+                continue;
+            };
+            let targets = self.interleaved[slot..].iter_mut().step_by(channels);
+            for (target, sample) in targets.zip(plane.iter().take(kept)) {
+                *target = *sample;
             }
         }
         self.sink.block(Block::Float32(&self.interleaved))

@@ -607,18 +607,33 @@ impl Celt {
     /// `output`.
     fn emit(&mut self, samples: usize, output: &mut [f32]) {
         let newest = HISTORY - samples;
-        let channels = self.channels;
-        for channel in 0..channels {
-            let mut memory = self.deemphasis[channel];
-            let source = &self.history[channel][newest..HISTORY];
-            let targets = output.iter_mut().skip(channel).step_by(channels);
-            for (sample, target) in source.iter().zip(targets) {
-                let value = sample + memory;
-                memory = DEEMPHASIS * value;
-                *target = value * (1.0 / 32768.0);
+        if self.channels == 2 {
+            // Both channels in one pass: each filter is a chain of a
+            // multiplication and an addition a sample, and two chains
+            // run side by side.
+            let [mut left_memory, mut right_memory] = self.deemphasis;
+            let left = &self.history[0][newest..HISTORY];
+            let right = &self.history[1][newest..HISTORY];
+            let frames = output.chunks_exact_mut(2);
+            for ((left_sample, right_sample), frame) in left.iter().zip(right).zip(frames) {
+                let left_value = left_sample + left_memory;
+                let right_value = right_sample + right_memory;
+                left_memory = DEEMPHASIS * left_value;
+                right_memory = DEEMPHASIS * right_value;
+                frame[0] = left_value * (1.0 / 32768.0);
+                frame[1] = right_value * (1.0 / 32768.0);
             }
-            self.deemphasis[channel] = memory;
+            self.deemphasis = [left_memory, right_memory];
+            return;
         }
+        let mut memory = self.deemphasis[0];
+        let source = &self.history[0][newest..HISTORY];
+        for (sample, target) in source.iter().zip(output.iter_mut()) {
+            let value = sample + memory;
+            memory = DEEMPHASIS * value;
+            *target = value * (1.0 / 32768.0);
+        }
+        self.deemphasis[0] = memory;
     }
 }
 

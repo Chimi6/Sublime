@@ -1396,3 +1396,38 @@ fn a_copy_with_a_stream_the_target_cannot_hold_is_refused() {
     // And the flag is in the help and the formats' options.
     assert!(stdout(&run(&["--help"])).contains("--drop-unsupported"));
 }
+
+/// Decoded Opus, whose length is known only at its end, to WAV: written as
+/// it comes either way; into a file the sizes are amended at the end, to
+/// standard output they stay unknown (`0xFFFFFFFF`) with a warning. The
+/// samples are the same.
+#[test]
+fn a_wav_of_unknown_length_is_amended_in_a_file_and_unsized_on_a_pipe() {
+    let input = fixture("opus/celt-stereo.opus");
+    let input = input.to_str().expect("utf8 path");
+    let path = temp_path("unknown-length.wav");
+    let to_file = run(&["convert", input, path.to_str().expect("utf8 path")]);
+    assert_eq!(code(&to_file), 0, "{}", stderr(&to_file));
+    assert!(!stderr(&to_file).contains("cannot be rewound"));
+    let file = fs::read(&path).expect("written");
+    let _ = fs::remove_file(&path);
+    let piped = run(&["convert", input, "--to", "wav"]);
+    assert_eq!(code(&piped), 0, "{}", stderr(&piped));
+    assert!(stderr(&piped).contains("the output cannot be rewound, so the WAV's sizes"));
+    let streamed = piped.stdout;
+    assert_eq!(streamed.len(), file.len());
+    let data = file
+        .windows(4)
+        .position(|window| window == b"data")
+        .expect("a data chunk");
+    let riff_size = u32::from_le_bytes(file[4..8].try_into().expect("four bytes"));
+    let data_size = u32::from_le_bytes(file[data + 4..data + 8].try_into().expect("four bytes"));
+    assert_eq!(riff_size as usize, file.len() - 8);
+    assert_eq!(data_size as usize, file.len() - data - 8);
+    assert_eq!(streamed[4..8], [0xFF; 4]);
+    assert_eq!(streamed[data + 4..data + 8], [0xFF; 4]);
+    assert!(
+        streamed[data + 8..] == file[data + 8..],
+        "the samples are the same"
+    );
+}

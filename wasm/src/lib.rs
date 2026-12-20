@@ -676,6 +676,8 @@ fn encode_samples(
         .collect();
     let mut sink = Report::default();
     let mut context = Context::new(&mut sink, &options);
+    // The output is a buffer: the amendments are written below.
+    context.output_rewindable = true;
     let mut result = Vec::new();
     let outcome = audio::encode_samples(
         to,
@@ -886,6 +888,8 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
         .collect();
     let mut sink = Report::default();
     let mut context = Context::new(&mut sink, &options);
+    // The output is a buffer: the amendments are written below.
+    context.output_rewindable = true;
     // The host's bytes as a file in memory: a reader that goes back over
     // its input, or wants it whole, borrows them; as a stream each such
     // reader took a copy of the file first.
