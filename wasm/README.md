@@ -496,7 +496,20 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   draw of the same spectrum (a few hundredths of the signal).
 - **Chunks.** `chunkFrames` frames each (65,536 when not given), the
   last shorter. The chunk's buffer is the caller's: keep it, transfer it,
-  or let it go.
+  or let it go. A chunk's channels are views of one `ArrayBuffer`,
+  `chunk.buffer` (in every loader): to post a chunk to a worker, put
+  that buffer in the transfer list once. Listing each channel's
+  `.buffer` names the same buffer twice, and `postMessage` throws
+  `DataCloneError` ("duplicate transferable"):
+
+  ```js
+  for await (const chunk of sublime.decodeAudio(file)) {
+    // Not [chunk.channels[0].buffer, chunk.channels[1].buffer]: one buffer.
+    worker.postMessage({ channels: chunk.channels, frameOffset: chunk.frameOffset }, [chunk.buffer]);
+  }
+  ```
+
+  The channels arrive as views of the one buffer moved, as they were.
 - **Memory.** The module holds a slice of the file (1 MiB, two at most
   across a step) and a chunk, whatever the file's length; an MP4's
   sample tables beside them. `summary.read` and `summary.held` are the

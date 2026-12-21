@@ -380,6 +380,26 @@ for (const [path, codec] of [["containers/ac3-only.mka", "ac3"]]) {
   let handed = 0;
   const summary = await sublime.decodeAudio(blob(bytes), { onChunk(chunk) { handed += chunk.channels[0].length; } });
   check(handed === expected.channels[0].length && summary.frames === handed, `onChunk: ${handed}, ${JSON.stringify(summary)}`);
+  // A chunk's channels are views of one buffer, `chunk.buffer`: a
+  // transfer list names it once (each channel's would name it twice).
+  let moved = 0;
+  let duplicate = null;
+  for await (const chunk of sublime.decodeAudio(blob(bytes))) {
+    check(chunk.channels.length === 2 && chunk.channels.every((channel) => channel.buffer === chunk.buffer), "a chunk's channels are views of chunk.buffer");
+    if (!duplicate) {
+      try {
+        structuredClone(chunk.channels, { transfer: chunk.channels.map((channel) => channel.buffer) });
+        duplicate = "no error";
+      } catch (error) {
+        duplicate = error.name;
+      }
+    }
+    const frames = chunk.channels[0].length;
+    const sent = structuredClone({ channels: chunk.channels }, { transfer: [chunk.buffer] });
+    check(chunk.buffer.byteLength === 0 && sent.channels[1].length === frames && sent.channels[0].buffer === sent.channels[1].buffer, "a chunk moves with its buffer transferred once");
+    moved += frames;
+  }
+  check(duplicate === "DataCloneError" && moved === expected.channels[0].length, `chunk.buffer: ${duplicate}, ${moved} frames moved`);
 }
 
 // --- MPEG audio Layer II and WMA: refused by codec, not as no audio ---

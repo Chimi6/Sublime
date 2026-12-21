@@ -202,9 +202,12 @@ export class Sublime {
    * (frames a chunk, 65,536 when not given; the last chunk may be
    * shorter), and `onChunk(chunk)`.
    *
-   * Each chunk is `{ channels, sampleRate, frameOffset }`: `channels` a
-   * `Float32Array` a channel (full scale at 1.0, not clipped), at the
-   * file's own `sampleRate`, never resampled; `frameOffset` the frame of
+   * Each chunk is `{ channels, buffer, sampleRate, frameOffset }`:
+   * `channels` a `Float32Array` a channel (full scale at 1.0, not
+   * clipped), at the file's own `sampleRate`, never resampled, every one
+   * a view of the one `ArrayBuffer` that is `buffer` (to post a chunk
+   * on, transfer `[chunk.buffer]`: the channels' buffers listed each
+   * would name it twice, which throws); `frameOffset` the frame of
    * the audio its first sample is. With `onChunk`, resolves once every
    * chunk was handed to it (awaited when it returns a promise) to the
    * summary: what `probeAudio` says, with `read` (bytes of the file read),

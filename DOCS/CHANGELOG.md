@@ -14,6 +14,7 @@ section under a version heading.
 
 ### Added
 
+- `decodeAudio`'s chunks carry `buffer`, the one `ArrayBuffer` all of a chunk's channels are views of, in every loader: a transfer list names it once (`[chunk.buffer]`), where listing each channel's `.buffer` named it twice and `postMessage` threw "duplicate transferable". wasm/README.md shows it.
 - wasm/README.md says to check `decodable` (in `probeAudio`'s answer or `await decoding.info`) before decoding: a file whose header reads (an ASF header) is described, `decodable: false`, and its decoding then rejects.
 
 ## [1.6.0] - 2026-12-20

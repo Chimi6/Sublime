@@ -741,7 +741,7 @@ export class SublimeThreads {
         } else if (message.type === "chunk") {
           // Taken: the worker may make one more.
           converter.post({ kind: "decodeTaken", stream: id });
-          const chunk = { channels: code.channelsOf(message.buffer, channels, message.frames), sampleRate, frameOffset: message.at };
+          const chunk = { channels: code.channelsOf(message.buffer, channels, message.frames), buffer: message.buffer, sampleRate, frameOffset: message.at };
           yield { chunk };
         } else if (message.type === "done") {
           finished = true;
