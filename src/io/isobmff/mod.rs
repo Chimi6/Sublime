@@ -3,13 +3,16 @@
 //! and `tags` translate codec descriptions and tags to and from the
 //! shared models, `mux` writes an index and is the push muxer, and
 //! `remux` plans a file rewritten from another without touching its
-//! samples.
+//! samples. `index` describes the tracks for a player and lays a track's
+//! samples out as columns, with what kind of picture each is.
 
 pub mod boxes;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod demux;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod entry;
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+pub mod index;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod mux;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]

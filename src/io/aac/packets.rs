@@ -370,6 +370,7 @@ impl Packets for AdtsPackets {
             frames: exact,
             duration: Some(frames / rate),
             estimated: exact.is_none(),
+            start_us: Some(0),
         })
     }
 

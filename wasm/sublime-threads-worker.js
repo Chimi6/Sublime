@@ -337,7 +337,7 @@
         return bytes.subarray(0, length);
       };
     };
-    const decodeRun = async ({ stream: id, source, length, start, end, chunkFrames, probe, ahead }) => {
+    const decodeRun = async ({ stream: id, source, length, start, end, chunkFrames, probe, track = 0, ahead }) => {
       // `waiting`: bytes sent and not yet taken, `sizes` each chunk's.
       const state = { waiting: 0, sizes: [], stopped: false, wake: null, bytes: null };
       streams.set(id, state);
@@ -349,7 +349,7 @@
       });
       let handle = -1;
       try {
-        handle = exports.decode_open(length, start, end, chunkFrames, probe ? 1 : 0);
+        handle = exports.decode_open(length, start, end, chunkFrames, probe ? 1 : 0, track);
         if (handle < 0) {
           say({ type: "failed", message: message() });
           return;
@@ -606,6 +606,36 @@
           warnings: text(exports.warnings_ptr(), exports.warnings_len()),
           report: text(exports.report_ptr(), exports.report_len()),
         };
+      },
+      // A file opened for its packets (`Demuxer` in `sublime-media.js`).
+      demuxOpen: ({ length }) => {
+        const handle = exports.demux_open(length);
+        return { handle, message: handle < 0 ? message() : "" };
+      },
+      demuxFeed: ({ handle, offset, bytes }) => {
+        // The module takes the buffer over.
+        const code = exports.demux_feed(handle, offset, place(bytes), bytes.length);
+        return { code, message: code ? message() : "" };
+      },
+      demuxAdvance: ({ handle }) => {
+        const code = exports.demux_advance(handle);
+        return { code, message: message(), aux: code === 5 ? text(exports.aux_ptr(), exports.aux_len()) : "" };
+      },
+      demuxVerify: ({ handle, track, level }) => {
+        const code = exports.demux_verify(handle, track, level);
+        return { code, message: message(), aux: code === 5 ? text(exports.aux_ptr(), exports.aux_len()) : "" };
+      },
+      demuxIndex: ({ handle, track }) => {
+        const code = exports.demux_index(handle, track);
+        return { code, message: message(), bytes: code ? new Uint8Array(0) : copy(exports.output_ptr(), exports.output_len()) };
+      },
+      demuxRanges: ({ handle, track, first, count }) => {
+        const found = exports.demux_ranges(handle, track, first, count) >>> 0;
+        return { bytes: copy(exports.output_ptr(), found * 12) };
+      },
+      demuxClose: ({ handle }) => {
+        exports.demux_close(handle);
+        return {};
       },
       muxOpen: ({ options }) => {
         const bytes = new TextEncoder().encode(options);

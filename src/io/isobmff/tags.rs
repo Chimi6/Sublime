@@ -361,6 +361,7 @@ mod tests {
             fragmented: false,
             loose: Vec::new(),
             warnings: Vec::new(),
+            index_first: false,
         }
     }
 

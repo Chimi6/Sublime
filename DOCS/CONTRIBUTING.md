@@ -140,9 +140,9 @@ code every build has names. Without media, `src/lib.rs` keeps of
 conversion options and the command line name in every build). The ISO
 BMFF box reader, `io::isobmff::boxes`, is HEIF's too: `io::isobmff` is
 compiled with `media` or `heic`, and its other modules (`demux`, `entry`,
-`mux`, `remux`, `tags`) with `media` only. The WebAssembly crate reads
-the same switches (`wasm/Cargo.toml`): its media exports (`file_*`,
-`mux_*`, `aux_*`) are in a module with media only, and the loaders
+`index`, `mux`, `remux`, `tags`) with `media` only. The WebAssembly crate
+reads the same switches (`wasm/Cargo.toml`): its media exports (`file_*`,
+`mux_*`, `demux_*`, `aux_*`) are in modules with media only, and the loaders
 import `sublime-media.js` only for a module that has them.
 
 ### Audio and media
@@ -177,8 +177,8 @@ it `converters/absent/audio.rs` stands in for the last, with what the
 WebAssembly module asks before it encodes samples.
 Media only (`any(feature = "media", not(feature = "trimmed"))`), and so
 not in an audio-only build: `src/media` but for `options`,
-`io::{ebml, matroska, ogg, mpegts}`, `io::isobmff::{demux, entry, mux,
-remux, tags}`, `io::flac::stream` (a FLAC file as packets),
+`io::{ebml, matroska, ogg, mpegts}`, `io::isobmff::{demux, entry, index,
+mux, remux, tags}`, `io::flac::stream` (a FLAC file as packets),
 `converters::{media, container}`.
 
 FLAC is in both. The format is `audio`'s in `src/families.rs`, and

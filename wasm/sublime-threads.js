@@ -63,7 +63,7 @@
 // calls wait for the new workers and then run. Fonts are gone with the
 // memory: add them again.
 
-const NO_MEDIA = "video and audio containers are not in this build: remux, probe and createMuxer come with the media family";
+const NO_MEDIA = "video and audio containers are not in this build: remux, probe, openDemuxer and createMuxer come with the media family";
 const NO_DECODE = "audio is not decoded in this build: decodeAudio and probeAudio come with the audio family";
 
 const MODULE_NAMES = ["sublime-threads.wasm", "sublime-fast.wasm", "sublime.wasm"];
@@ -640,6 +640,16 @@ export class SublimeThreads {
   }
 
   /**
+   * Opens a video or audio file for its packets; `Sublime.openDemuxer`,
+   * with the same arguments and result. The index is read and held on
+   * the conversion worker, a call a message; the packets are read from
+   * the source on this thread and never go to the worker.
+   */
+  async openDemuxer(source, options = {}) {
+    return this.#code().openDemuxer(this.#media(), source, options);
+  }
+
+  /**
    * A push muxer; `Sublime.createMuxer`, with the same options. Its
    * `addChunk`, `addVideoChunk`, `addAudioChunk` and `finish` return
    * promises: chunks are taken in the order of the calls whether or not
@@ -665,8 +675,8 @@ export class SublimeThreads {
   }
 
   /** What an audio file is, without decoding it; `Sublime.probeAudio`. */
-  async probeAudio(source) {
-    return this.#decoding().probeAudio(this.#decodeBackend(), source);
+  async probeAudio(source, options = {}) {
+    return this.#decoding().probeAudio(this.#decodeBackend(), source, options);
   }
 
   /** The most bytes a fast-start MP4's index takes; `Sublime.estimateIndexBytes`. */
@@ -718,7 +728,7 @@ export class SublimeThreads {
    * (`convert`, ...) run between its steps. Yields what `sublime-decode.js`'s
    * `run` yields.
    */
-  async *#decodeStream(code, source, { start: from, end, chunkFrames }, probe) {
+  async *#decodeStream(code, source, { start: from, end, chunkFrames, track }, probe) {
     if (this.#closed) {
       throw new Error("this Sublime was closed");
     }
@@ -736,7 +746,7 @@ export class SublimeThreads {
     let finished = false;
     converter.hold(true);
     try {
-      const opening = { kind: "decodeStart", stream: id, source: null, length: source.size, start: from, end, chunkFrames, probe, ahead: DECODE_AHEAD };
+      const opening = { kind: "decodeStart", stream: id, source: null, length: source.size, start: from, end, chunkFrames, probe, track, ahead: DECODE_AHEAD };
       let sent = false;
       if (typeof Blob !== "undefined" && source instanceof Blob) {
         try {
@@ -842,6 +852,16 @@ export class SublimeThreads {
       muxClose: (handle) => {
         call("muxClose", { handle }).catch(() => {});
       },
+      demuxOpen: (length) => call("demuxOpen", { length }),
+      // A view of a longer buffer would be sent with all of it.
+      demuxFeed: (handle, offset, bytes) => call("demuxFeed", {
+        handle, offset, bytes: bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice(),
+      }),
+      demuxAdvance: (handle) => call("demuxAdvance", { handle }),
+      demuxVerify: (handle, track, level) => call("demuxVerify", { handle, track, level }),
+      demuxIndex: (handle, track) => call("demuxIndex", { handle, track }),
+      demuxRanges: (handle, track, first, count) => call("demuxRanges", { handle, track, first, count }),
+      demuxClose: (handle) => call("demuxClose", { handle }),
     };
   }
 

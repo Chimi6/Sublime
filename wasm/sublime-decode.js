@@ -149,14 +149,21 @@ function seconds(value, what) {
 
 /**
  * What a reading is asked for, checked: `{ start, end, chunkFrames }`
- * (seconds, NaN for none; frames a chunk).
+ * (seconds, NaN for none; frames a chunk) and `track` (the audio track,
+ * from one; 0 for the first).
  */
-function settings({ start, end, chunkFrames } = {}) {
+function settings({ start, end, chunkFrames, track } = {}) {
   const frames = chunkFrames === undefined ? CHUNK_FRAMES : Math.floor(Number(chunkFrames));
   if (!(frames >= 1 && frames <= 0xFFFFFFFF)) {
     throw new RangeError("chunkFrames must be a whole number of frames, 1 or more");
   }
-  return { start: seconds(start, "start"), end: seconds(end, "end"), chunkFrames: frames };
+  // The audio track of a file that has several, from 0; the module
+  // counts from one, and takes 0 for "the first".
+  if (track !== undefined && track !== null && !(Number.isInteger(track) && track >= 0 && track < 0xFFFFFFFF)) {
+    throw new RangeError("track must be the place of an audio track among the file's audio tracks, from 0");
+  }
+  const wanted = track === undefined || track === null ? 0 : track + 1;
+  return { start: seconds(start, "start"), end: seconds(end, "end"), chunkFrames: frames, track: wanted };
 }
 
 /** The warnings in what the module says when a span is decoded. */
@@ -175,9 +182,9 @@ export function warningsOf(message) {
  * (`{ info }`, `{ chunk }`), then `{ done }`. Closes the reading however
  * it ends.
  */
-async function* run(backend, source, { start, end, chunkFrames }, probe) {
+async function* run(backend, source, { start, end, chunkFrames, track }, probe) {
   const read = reader(source);
-  const opened = await backend.decodeOpen(source.size, start, end, chunkFrames, probe);
+  const opened = await backend.decodeOpen(source.size, start, end, chunkFrames, probe, track);
   if (opened.handle < 0) {
     throw failure(opened.message);
   }
@@ -235,8 +242,8 @@ function answersOf(backend, source, options, probe) {
  * What an audio file is, read from its start (and for Ogg its last page)
  * without decoding it; see `Sublime.probeAudio`.
  */
-export async function probeAudio(backend, source) {
-  const answers = answersOf(backend, source, {}, true);
+export async function probeAudio(backend, source, options = {}) {
+  const answers = answersOf(backend, source, { track: options.track }, true);
   try {
     for await (const answer of answers) {
       if (answer.info) {
@@ -376,8 +383,8 @@ export function exportsDecodeBackend(getExports) {
   };
   const channels = new Map();
   return {
-    decodeOpen: (length, start, end, chunkFrames, probe) => {
-      const handle = getExports().decode_open(length, start, end, chunkFrames, probe ? 1 : 0);
+    decodeOpen: (length, start, end, chunkFrames, probe, track = 0) => {
+      const handle = getExports().decode_open(length, start, end, chunkFrames, probe ? 1 : 0, track);
       return { handle, message: handle < 0 ? message() : "" };
     },
     decodeFeed: (handle, offset, bytes) => {

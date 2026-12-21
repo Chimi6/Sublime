@@ -634,6 +634,11 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   | `estimated` | `frames` and `duration` are worked out from the file's size, or (Matroska and WebM, but for FLAC, which states its length) from the segment's Duration, which is kept to a millisecond and counts the last block whole: the decoding may give more or fewer frames (an hour of ffmpeg's AAC in Matroska said 54 more than it decodes to) |
   | `decodable` | whether `decodeAudio` decodes the codec in this build |
   | `warnings` | `{ code, message }` for what the setup says will not be decoded as it was made (HE-AAC whose band replication keeps the core's rate); see **Warnings** |
+  | `startOffsetUs` | where frame 0 sits on the file's own clock, in microseconds: 0 for a file that is audio alone; for MP4, MOV, M4A and 3GP the gaps the track's edit list starts with and a late first sample folded in, the same number `openDemuxer` gives the track as `startUs` (a phone's recording whose sound starts 200 ms after its picture says 200000); `null` for Matroska, WebM, Ogg and MPEG-TS, where only the packets' times would say |
+- **Which track.** `decodeAudio(source, { track })` and
+  `probeAudio(source, { track })` take the audio track of a file that
+  has several by its place among the audio tracks, from 0 (the default:
+  the first); a place the file does not have is `range-invalid`.
 - **Errors.** `decodeAudio` and `probeAudio` reject (or the iterator
   throws) with an `AudioDecodeError`: `code` is `codec-unsupported`
   (with `codec`), `damaged`, `not-audio`, `range-invalid` (a start or
@@ -1135,6 +1140,203 @@ module's memory; `convert` cannot hold that file at all.
 the first, and so does a `writeTo` that reads the source again. Calling
 `remux` from inside a `writeTo` callback of the same module would wait
 for itself.
+
+### Packets for WebCodecs: `openDemuxer`
+
+`remux` copies a file and `probe` names what is in it; a player or an
+editor that decodes with WebCodecs needs the packets themselves and an
+index to seek by. `openDemuxer` reads a file's index and nothing else,
+describes each track as WebCodecs wants it configured, and hands out
+packets by number:
+
+```js
+const demuxer = await sublime.openDemuxer(file, { onIndexProgress: (read, total) => bar(read / total) });
+const video = demuxer.tracks.find((track) => track.kind === "video");
+
+const decoder = new VideoDecoder({ output: show, error: console.error });
+decoder.configure({ codec: video.codecString, description: video.description ?? undefined,
+  codedWidth: video.codedWidth, codedHeight: video.codedHeight });
+
+const index = await demuxer.index(video.id);       // typed arrays, the whole track
+const from = index.keyframes[3];                   // a sync sample
+for (const { sample, data } of await demuxer.read(video.id, from, 60)) {
+  decoder.decode(new EncodedVideoChunk({
+    type: index.flags[sample] & 1 ? "key" : "delta",
+    timestamp: (index.dts[sample] + index.ptsOffset[sample] - index.startTicks) * 1e6 / index.timescale,
+    duration: index.duration[sample] * 1e6 / index.timescale,
+    data, transfer: [data.buffer],
+  }));
+}
+demuxer.close();
+```
+
+- **What is opened.** MP4, MOV, M4A and 3GP, plain and fragmented (one
+  index across the fragments). Matroska, WebM, Ogg, MPEG-TS and FLAC
+  files are not opened yet: `DemuxError` with `code:
+  "container-unsupported"` and `container`. `source` is a `Blob` (a
+  `File`) or `{ size, read(offset, length) }`, as `remux` takes it.
+- **Where.** In every build with the media family: the full modules,
+  their fast and threaded builds, and the `sublime-media` bundles, on a
+  page or in a dedicated worker (where a `Blob` is read with
+  `FileReaderSync`). The threaded loader keeps the index on its
+  conversion worker, a call a message; packets are read from the source
+  on the thread that asked and never go through the module at all.
+- **What is read.** The index: `moov` wherever it lies, and for a
+  fragmented file every `moof` (the top-level boxes are walked by their
+  headers, the media passed over: one read a fragment, about 4 KB). An
+  hour of 1080p in one piece is three reads and 3.5 MB; in 1,800
+  fragments, 1,801 reads and 7 MB. `onIndexProgress(read, total)` says
+  how far into the file the walk has come.
+- **Times** are whole numbers in the track's own `timescale`; divide to
+  get seconds. `startUs` alone is in microseconds, on the movie's clock.
+
+The demuxer itself:
+
+| Field | What it is |
+|---|---|
+| `container` | `"mp4"` (MP4, M4A, 3GP) or `"mov"` |
+| `brand` | the file's major brand (`isom`, `qt`, `mp42`, ...) |
+| `fragmented` | the samples are indexed by movie fragments |
+| `duration`, `timescale`, `durationTicks` | the movie's length in seconds, and its own clock and length in it |
+| `creationTime` | when the file says it was made, ISO 8601, or `null` |
+| `indexAtFront` | `moov` lies before the media: the file plays while it arrives |
+| `tags`, `pictures` | as `probe` gives them |
+| `warnings` | `{ code, message }[]`: `truncated` (the file was cut short: each track's index stops at its last whole sample, or before the last fragment whose index is cut), `track-skipped`, `transform` (a display matrix that is not a turn or a flip), `note` |
+| `tracks` | below; timecode and timed-metadata tracks are left out |
+
+A track (`DemuxTrack`):
+
+| Field | What it is |
+|---|---|
+| `id` | the container's number for the track: what `index` and `read` take |
+| `kind` | `"video"`, `"audio"` or `"subtitle"` |
+| `codec` | `probe`'s name: `h264`, `hevc`, `av1`, `vp9`, `vp8`, `aac`, `opus`, ..., or `mp4:<type>` |
+| `codecString` | RFC 6381, from the stream's own configuration: `avc1.640028` (`avc3.` for that sample entry), `hvc1.2.4.L120.90` (profile space and profile, the compatibility flags, tier and level, the constraint bytes; `hev1.` for that entry, Dolby Vision's `dvh1`/`dvhe` as `hvc1`/`hev1`), `av01.0.08M.10.0.110.09.16.09.0` (the colour part only when the sequence header states one), `vp09.00.40.08` (`.01.01.01.01.00` and the like after it when the record says other than 4:2:0 BT.709 narrow range), `vp8`, `mp4a.40.2` (`.5`, `.29` for HE-AAC stated outright), `opus`, `flac`, `alac`, `mp3`, `ac-3`, `ec-3`, `pcm-s16` and its kin; the sample entry's type for a video codec with no name here (`apch`); `""` where there is none |
+| `description` | WebCodecs' `description`, a `Uint8Array`: the `avcC`, `hvcC` or `av1C` payload, VP9's `vpcC` record after its version and flags (WebCodecs needs none), the AudioSpecificConfig, the `OpusHead`, FLAC's `fLaC` and metadata blocks; `null` where the codec has none |
+| `timescale` | ticks a second of the track's times |
+| `sampleCount`, `keyframeCount` | samples, and those the container calls sync samples |
+| `bitrate` | bits a second over the track's length, or `null` |
+| `durationTicks` | the sum of the samples' durations |
+| `language`, `name` | when stated (`language` is left out for `und`; `name` is the track's `name` atom or its handler's name) |
+| `enabled` | the track header's flag |
+| `edits` | the edit list: `{ mediaTicks, durationTicks, rate }`, all in the track's timescale; `mediaTicks` is -1 for a gap |
+| `startUs` | where the track's first presented sample sits on the movie's clock, in microseconds: the gaps its edit list starts with, and how far its first sample lies past the media time the list plays from. A track without an edit list starts at its first sample's time. What `probeAudio` gives as `startOffsetUs` for the same track |
+
+A video track also has:
+
+| Field | What it is |
+|---|---|
+| `codedWidth`, `codedHeight` | the sample entry's size |
+| `displayWidth`, `displayHeight` | the clean aperture (`clap`) stretched by the pixel's shape, before any rotation |
+| `pixelAspect` | `[across, down]`: `pasp`, else the stream's own (the SPS), else `[1, 1]` |
+| `rotation`, `flip` | from the track header's matrix: quarter turns clockwise (0, 90, 180, 270), and a mirroring left to right done before them |
+| `matrix` | only when the matrix is neither: its nine numbers as real numbers |
+| `frameRate` | `{ num, den }`, exact, when every frame but the last lasts the same; else `null` |
+| `vfr`, `minFrameTicks`, `maxFrameTicks` | whether frame lengths differ, and the shortest and longest (the last frame left out, as for `frameRate`) |
+| `profile`, `level` | `"High"`, `"Main 10"`, `"Main"`, `"Profile 0"`; the level as a number (4.1) |
+| `bitDepth`, `chroma` | 8, 10 or 12; `"420"`, `"422"`, `"444"` (`"400"` for no chroma) |
+| `interlaced` | H.264: the stream may hold fields (`frame_mbs_only_flag` 0); HEVC: an interlaced source or field sequences |
+| `colour` | `{ primaries, transfer, matrix, fullRange }`, H.273 code points, from `colr` (`nclx`, `nclc`), else the stream's (the SPS's VUI, the AV1 sequence header, the VP9 record); `null` when neither says |
+| `hdr` | `null`, or `{ kind, masteringDisplay?, maxCll?, maxFall?, dolbyVision? }`: `kind` is `"pq"` or `"hlg"` by the transfer characteristic, `"dolby-vision"` when the entry has `dvcC`, `dvvC` or `dvwC` (then `dolbyVision: { profile, level, compatibility }`). `masteringDisplay` is ten numbers: the chromaticities of red, green, blue and white (x then y), then the brightest and darkest light in cd/m². From the `mdcv`/`clli` (or `SmDm`/`CoLL`) boxes, the messages in the configuration record, or, when those have none, the start of the first key sample (one read of 4 KB when the file is opened) |
+| `maxReorder` | what the stream's parameter set allows of reordering (`max_num_reorder_frames`, `sps_max_num_reorder_pics`), or `null` |
+| `hasBFrames` | some sample is shown before one decoded before it |
+| `closedGops` | no picture after a sync sample is shown before it, by the container's flags and the times. HEVC's decodable leading pictures count against it: `index` with `flags: "all"` tells those apart |
+
+An audio track also has `sampleRate` and `channels` (an AAC track's from
+its AudioSpecificConfig, the extension's rate where band replication is
+stated outright), and `encoderDelay` and `padding` in samples: the
+edit list's media time and what the list leaves unplayed at the end,
+else iTunes' `iTunSMPB`, else Opus's pre-skip, else 0.
+
+**`await demuxer.index(trackId, { flags })`** is the whole track, in
+decode order (`SampleIndex`):
+
+| Field | What it is |
+|---|---|
+| `count`, `timescale` | samples, and the ticks a second of the times |
+| `offset` | `Float64Array`: where each sample's bytes start in the file (exact below 2^53); -1 for a sample that is not one run of bytes (none in these containers) |
+| `size` | `Uint32Array`: its bytes. `offset` and `size` are the sample exactly: a group read with one `Blob.slice` is its packets end to end where they are stored so |
+| `dts` | `Float64Array`: decode times, rising |
+| `ptsOffset` | `Int32Array`: presentation time less decode time |
+| `duration` | `Uint32Array` |
+| `flags` | `Uint8Array`, the bits below |
+| `keyframes` | `Uint32Array`: the samples with flag 1, ascending |
+| `startTicks` | the media time presentation starts from (the first edit that plays; 0 without an edit list): take it off a presentation time so the first frame shown is at 0 |
+| `presentedTicks` | the length presented: that edit's, or the media's from `startTicks` on |
+| `reorderDepth` | the most samples that come before a sample in decode order and after it in presentation order, counted over the track (and no less than the stream's own `maxReorder`); 0 when nothing is reordered |
+| `flagsFrom` | `"container"`, `"keys"` or `"all"`: how far the flags were checked |
+
+| Flag | Meaning |
+|---|---|
+| 1 | sync: decoding can start here and everything shown from here on decodes (an IDR picture, a key frame) |
+| 2 | a key that does not start a closed group: an H.264 intra picture with a recovery point of zero frames, an HEVC clean random access picture with skipped leading pictures, an AV1 or VP9 intra-only frame or an AV1 key frame not shown yet. Never with 1 |
+| 4 | a leading picture that needs the group before its key: skipped when decoding starts at that key |
+| 8 | no other picture refers to it: it may be dropped |
+| 16 | damaged or missing: no bytes, or bytes that are not a picture |
+
+How the flags are found, and what `flags` costs:
+
+- `"container"`: nothing is read. Flag 1 is the sync sample table
+  (`stss`; a fragment's sample flags); `sdtp` and the fragments' flags
+  give 4 and 8; the `rap ` and `sync` sample groups and QuickTime's
+  partial sync samples give 2. The times add what they prove: a sample
+  shown before the key it follows is a leading picture, and an H.264
+  "sync sample" with such pictures after it cannot be an IDR picture, so
+  it is made 2 and they 4. (ffmpeg lists every recovery point of an
+  open-GOP H.264 stream as a sync sample; Chrome refuses to start
+  decoding at one.) An HEVC sync sample is believed at this level:
+  its decodable leading pictures are shown before it too, so the times
+  do not tell a clean random access picture from an IDR one. For AV1
+  and VP9 the file's word that a sample is
+  droppable is not taken: a sample may hold frames that are not shown
+  and that later ones refer to.
+- `"keys"`, the default: the first bytes of every sample the container
+  calls a key are read (512 bytes or so each: 1,800 reads and 0.9 MB for
+  an hour with a key every two seconds), and its first slice or frame
+  header decides: H.264 NAL unit type 5 is 1, another type with a
+  recovery point message of zero frames and an I slice is 2, anything
+  else is not a key; HEVC IDR and BLA types are 1 and CRA is 2, made 1
+  when no picture after it is shown before it; AV1 by `frame_type` and
+  `show_frame`; VP9 by its frame header. Leading pictures are still told
+  by the times (for HEVC that marks decodable ones too).
+- `"all"`: the first bytes of every sample are read, which for a file
+  whose samples lie close together is the file read through once (an
+  hour of 1080p at 5 Mb/s: 2.2 GB in 554 reads). It adds flag 8 from the
+  streams (H.264 `nal_ref_idc` 0, HEVC sub-layer non-reference pictures
+  of the highest sub-layer, a shown VP9 frame that refreshes nothing),
+  HEVC's skipped leading pictures (RASL) told from its decodable ones
+  (RADL), and keys the container does not mark.
+
+The same object is given again for the same track until more is asked
+of the flags; its arrays are yours (each has a buffer of its own, so any
+can be transferred; an index given away is made again when asked for).
+
+**`await demuxer.read(trackId, first, count)`** resolves to packets
+`first` to `first + count - 1` in decode order, fewer where the track
+ends: `{ sample, data }`, `data` a `Uint8Array` with a buffer of its
+own (transfer it). The bytes are the file's, which for these containers
+is what WebCodecs takes with the track's `description`: H.264 and HEVC
+NAL units with their lengths before them, AV1 temporal units of sized
+OBUs, VP8 and VP9 frames (superframes whole), raw AAC access units, Opus
+packets. Samples that lie within 64 KB of one another are read with one
+read of the source and cut apart.
+
+- **Memory.** The module keeps the file's index, 25 bytes a sample (to
+  check flags and to say where packets lie): 7 MB for an hour of 30
+  frames a second with its sound. A `SampleIndex` is 29 bytes a sample
+  and `keyframes`. `read` holds the packets asked for and the gaps
+  between them while they are cut, nothing after. `close()` lets the
+  module's copy go.
+- **Errors.** `openDemuxer`, `index` and `read` reject with a
+  `DemuxError`: `code` is `damaged` (the file is not what it says: no
+  index, boxes that do not add up), `not-video` (not a file told apart
+  here), `container-unsupported` (with `container`: `matroska`, `ogg`,
+  `mpegts`, `flac`) or `failed` (an encrypted file, a reference movie, a
+  track whose samples change description part way, a demuxer that is
+  closed). `codec-unsupported` is not raised here: a track of any codec
+  is handed out as it is stored, and `VideoDecoder.isConfigSupported`
+  says what the browser decodes. A track id the file does not have and a
+  `first` or `count` that is not a whole number are `RangeError`s.
 
 ### A muxer for WebCodecs
 

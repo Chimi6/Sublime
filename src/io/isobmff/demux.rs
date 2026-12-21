@@ -46,6 +46,12 @@ pub struct Sample {
     /// Presentation time less decode time.
     pub composition: i32,
     pub sync: bool,
+    /// What the file says of the sample's dependencies, as a byte of
+    /// `sdtp` (a fragment's sample flags hold the same bits): two bits
+    /// each for whether it is a leading picture, whether it depends on
+    /// others, whether others depend on it, and redundancy. Zero when
+    /// the file does not say.
+    pub dependency: u8,
 }
 
 /// The identity matrix of a track header, as 16.16 and 2.30 fixed point.
@@ -111,6 +117,9 @@ pub struct TrackTable {
     /// `sdtp`, `cslg`), whole and end to end: they describe the samples
     /// by number, so they are written back only with every sample kept.
     pub extra: Vec<u8>,
+    /// The rate of each entry of the edit list (16.16 fixed point), in
+    /// the order of `track.edits`.
+    pub edit_rates: Vec<i32>,
 }
 
 /// Which family of files a movie is from: they differ in tags, in audio
@@ -143,6 +152,9 @@ pub struct Movie {
     /// by type: what a rewrite leaves behind.
     pub loose: Vec<[u8; 4]>,
     pub warnings: Vec<String>,
+    /// The index (`moov`) lies before the media: the file can play
+    /// while it arrives.
+    pub index_first: bool,
 }
 
 impl Movie {
@@ -265,16 +277,37 @@ pub fn read(source: &mut dyn Source) -> Result<Movie, MediaError> {
     if !fragments.is_empty() {
         movie.fragmented = true;
         let mut ends: Vec<Option<i64>> = vec![None; movie.tracks.len()];
+        let last = top.last().map(|found| found.at);
         for fragment in fragments {
             let bytes = read_box(source, fragment)?;
-            read_moof(
+            let counts: Vec<usize> = movie
+                .tracks
+                .iter()
+                .map(|table| table.samples.len())
+                .collect();
+            let read = read_moof(
                 &bytes,
                 fragment.at,
                 &mut movie,
                 &defaults,
                 &mut ends,
                 &mut budget,
-            )?;
+            );
+            match read {
+                Ok(()) => {}
+                // A file that stops inside its last fragment's index
+                // ends before that fragment.
+                Err(MediaError::Malformed(_)) if Some(fragment.at) == last => {
+                    for (table, count) in movie.tracks.iter_mut().zip(counts) {
+                        table.samples.truncate(count);
+                    }
+                    movie.warnings.push(
+                        "the index of the last fragment is cut short (the file was cut short); the tracks end before it"
+                            .to_string(),
+                    );
+                }
+                Err(error) => return Err(error),
+            }
         }
         let length = source.length();
         for index in 0..movie.tracks.len() {
@@ -561,6 +594,10 @@ fn read_description(
         fragmented: false,
         loose: Vec::new(),
         warnings: Vec::new(),
+        index_first: top
+            .iter()
+            .find(|found| matches!(&found.kind, b"moov" | b"mdat"))
+            .is_some_and(|found| &found.kind == b"moov"),
     };
     for found in top {
         if matches!(&found.kind, b"uuid" | b"meta") && !movie.loose.contains(&found.kind) {
@@ -783,10 +820,11 @@ fn read_trak(
             )),
         }
     }
+    let mut edit_rates = Vec::new();
     if let Some(edts) = child(b"edts")
         && let Some(elst) = find(edts.payload, b"elst")?
     {
-        track.edits = read_elst(elst)?;
+        (track.edits, edit_rates) = read_elst(elst)?;
     }
     let mut table = TrackTable {
         track,
@@ -808,8 +846,17 @@ fn read_trak(
         tref: child(b"tref").map(|found| found.payload.to_vec()),
         constant_size: 0,
         extra: extra.finish(),
+        edit_rates,
     };
     read_samples(&tables, &mut table, described.frame_bytes, budget)?;
+    if table.track.frame.is_none()
+        && let Some(sdtp) = find(&table.extra, b"sdtp")?
+    {
+        let bytes = sdtp.get(4..).unwrap_or_default();
+        for (sample, byte) in table.samples.iter_mut().zip(bytes) {
+            sample.dependency = *byte;
+        }
+    }
     movie.tracks.push(table);
     let index = movie.tracks.len() - 1;
     drop_past_end(movie, index, file_length);
@@ -892,11 +939,12 @@ pub fn language_code(text: &str) -> u16 {
         .fold(0u16, |code, letter| code << 5 | u16::from(letter - 0x60))
 }
 
-fn read_elst(payload: &[u8]) -> Result<Vec<Edit>, MediaError> {
+fn read_elst(payload: &[u8]) -> Result<(Vec<Edit>, Vec<i32>), MediaError> {
     let mut reader = Reader::new(payload);
     let (version, _) = reader.full_box()?;
     let count = reader.u32()?;
     let mut edits = Vec::new();
+    let mut rates = Vec::new();
     for _ in 0..count {
         if reader.left() == 0 {
             break;
@@ -906,7 +954,7 @@ fn read_elst(payload: &[u8]) -> Result<Vec<Edit>, MediaError> {
         } else {
             (u64::from(reader.u32()?), i64::from(reader.i32()?))
         };
-        reader.skip(4)?;
+        let rate = reader.i32()?;
         if edits.len() >= 4096 {
             return Err(MediaError::malformed(
                 "an edit list of more than 4096 entries",
@@ -916,8 +964,9 @@ fn read_elst(payload: &[u8]) -> Result<Vec<Edit>, MediaError> {
             duration,
             media_time: (media_time >= 0).then_some(media_time),
         });
+        rates.push(rate);
     }
-    Ok(edits)
+    Ok((edits, rates))
 }
 
 /// A table of a full box: its version, its entry count, and the entries.
@@ -1052,6 +1101,7 @@ fn read_samples(
                     duration,
                     composition: 0,
                     sync: true,
+                    dependency: 0,
                 });
                 offset = offset.saturating_add(u64::from(size));
                 units -= take;
@@ -1112,6 +1162,7 @@ fn read_samples(
                 duration: 0,
                 composition: 0,
                 sync: tables.stss.is_none(),
+                dependency: 0,
             });
             offset = offset.saturating_add(u64::from(size));
         }
@@ -1315,6 +1366,7 @@ fn read_moof(
                     duration,
                     composition,
                     sync: sample_flags & NOT_SYNC == 0,
+                    dependency: (sample_flags >> 20) as u8,
                 });
                 data_at = data_at.saturating_add(u64::from(size));
                 end += i64::from(duration);

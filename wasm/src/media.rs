@@ -52,7 +52,73 @@ pub struct Sparse {
 const WINDOW: u64 = 4096;
 
 impl Sparse {
-    fn covers(&self, offset: u64, length: u64) -> Option<&[u8]> {
+    /// A file of `length` bytes of which nothing is here yet.
+    pub fn new(length: u64) -> Sparse {
+        Sparse {
+            length,
+            pieces: BTreeMap::new(),
+            held: 0,
+            missing: Vec::new(),
+        }
+    }
+
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+
+    /// The bytes fed and not dropped.
+    pub fn held(&self) -> u64 {
+        self.held
+    }
+
+    /// The file's first bytes: what says which family it is of.
+    pub fn window(&self) -> u64 {
+        WINDOW.min(self.length)
+    }
+
+    /// Takes the file's bytes at `offset`.
+    pub fn feed(&mut self, offset: u64, bytes: Vec<u8>) -> Result<(), String> {
+        let inside = offset
+            .checked_add(bytes.len() as u64)
+            .is_some_and(|end| end <= self.length);
+        if !inside {
+            return Err("the bytes fed lie past the end of the file".to_string());
+        }
+        self.held += bytes.len() as u64;
+        if self.held > limits::BUDGET {
+            return Err("the file's index is too large to hold".to_string());
+        }
+        if let Some(old) = self.pieces.insert(offset, bytes) {
+            self.held -= old.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// Drops everything fed.
+    pub fn clear(&mut self) {
+        self.pieces.clear();
+        self.held = 0;
+        self.missing.clear();
+    }
+
+    /// Forgets the reads that failed.
+    pub fn forget_missing(&mut self) {
+        self.missing.clear();
+    }
+
+    /// The last read that failed for bytes not fed.
+    pub fn missing(&mut self) -> Option<(u64, u64)> {
+        self.missing.pop()
+    }
+
+    /// The last read that failed, asked for with what follows it: a
+    /// box's header with the small box after it.
+    pub fn missing_widened(&mut self) -> Option<(u64, u64)> {
+        let (offset, wanted) = self.missing.pop()?;
+        Some((offset, wanted.max(WINDOW).min(self.length - offset)))
+    }
+
+    pub fn covers(&self, offset: u64, length: u64) -> Option<&[u8]> {
         let (start, piece) = self.pieces.range(..=offset).next_back()?;
         let from = usize::try_from(offset - start).ok()?;
         let to = from.checked_add(usize::try_from(length).ok()?)?;
@@ -127,6 +193,12 @@ fn stream_container(start: &[u8]) -> Option<(Container, &'static str)> {
     } else {
         None
     }
+}
+
+/// The name of the family of a file read front to back, by its first
+/// bytes; `None` for anything else.
+pub fn stream_family(start: &[u8]) -> Option<&'static str> {
+    stream_container(start).map(|(_, name)| name)
 }
 
 impl Source for Sparse {
@@ -465,7 +537,7 @@ fn track_shape(json: &mut String, track: &Track) {
 }
 
 /// `"tags":{...},"pictures":n}`: the end of a description.
-fn tags_json(json: &mut String, metadata: &Metadata) {
+pub fn tags_json(json: &mut String, metadata: &Metadata) {
     json.push_str("\"tags\":{");
     let mut seen: Vec<&str> = Vec::new();
     for tag in &metadata.tags {
@@ -484,7 +556,7 @@ fn tags_json(json: &mut String, metadata: &Metadata) {
     json.push_str(&format!("}},\"pictures\":{}}}", metadata.pictures.len()));
 }
 
-fn json_text(out: &mut String, text: &str) {
+pub fn json_text(out: &mut String, text: &str) {
     out.push('"');
     for character in text.chars() {
         match character {

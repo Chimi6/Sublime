@@ -567,6 +567,34 @@ for (const name of readdirSync("tests/fixtures/hostile").filter((name) => !name.
   }
 }
 
+// An audio track picked by its place among the audio tracks, and where
+// the audio starts on the file's clock.
+{
+  const two = fixture("mp4/two-audio.mp4");
+  const first = await decodeAll(blob(two));
+  const again = await decodeAll(blob(two), { track: 0 });
+  const second = await decodeAll(blob(two), { track: 1 });
+  check(sameFloats(first.channels, again.channels), "track 0 is the first audio track");
+  check(second.channels[0].length > 20000 && !sameFloats(first.channels, second.channels), `track 1 is the other tone (${second.channels[0].length} frames for ${first.channels[0].length})`);
+  const none = await rejection(() => decodeAll(blob(two), { track: 2 }));
+  check(none?.code === "range-invalid", `no third audio track (${none?.code})`);
+  check(await rejection(() => decodeAll(blob(two), { track: -1 })) instanceof RangeError, "a track is counted from 0");
+  const probed = await sublime.probeAudio(blob(two), { track: 1 });
+  check(probed.codec === "aac" && probed.startOffsetUs === 0, "probeAudio of the second track");
+  check((await sublime.probeAudio(blob(fixture("wav/pcm24-stereo.wav")))).startOffsetUs === 0, "a WAV starts at zero");
+  check((await sublime.probeAudio(blob(fixture("containers/tone.opus")))).startOffsetUs === null, "an Ogg file's start is not known unread");
+  // What openDemuxer says of the same track.
+  for (const path of ["demux/phone.mov", "demux/h264-open.mp4", "mp4/audio-late.mp4", "demux/h264-fragmented.mp4"]) {
+    const bytes = fixture(path);
+    const info = await sublime.probeAudio(blob(bytes));
+    const demuxer = await sublime.openDemuxer(blob(bytes));
+    const audio = demuxer.tracks.find((track) => track.kind === "audio");
+    check(info.startOffsetUs === audio.startUs, `${path}: startOffsetUs ${info.startOffsetUs} is the demuxer's startUs ${audio.startUs}`);
+    demuxer.close();
+  }
+  check((await sublime.probeAudio(blob(fixture("demux/phone.mov")))).startOffsetUs === 202000, "the phone's sound starts late");
+}
+
 if (threaded) {
   sublime.close();
 }

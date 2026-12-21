@@ -49,11 +49,13 @@ pub fn open(
     end: f64,
     chunk_frames: u32,
     probe: bool,
+    track: u32,
 ) -> Result<usize, String> {
     let mut options = Options {
         start: seconds(start),
         end: seconds(end),
         probe,
+        track: (track > 0).then_some(track),
         ..Options::default()
     };
     if chunk_frames > 0 {
@@ -171,6 +173,12 @@ pub fn info_json(info: &Info) -> String {
         ",\"estimated\":{},\"decodable\":{}",
         info.estimated, info.decodable
     ));
+    json.push_str(",\"startOffsetUs\":");
+    json.push_str(
+        &info
+            .start_us
+            .map_or("null".to_string(), |start| start.to_string()),
+    );
     json.push_str(",\"warnings\":");
     warnings_json(&mut json, &info.warnings);
     json.push('}');
