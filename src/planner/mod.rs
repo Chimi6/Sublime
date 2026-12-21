@@ -111,6 +111,10 @@ pub enum PlanError {
         to: &'static str,
         pruned: Vec<&'static str>,
     },
+    /// A path the options rule out, in words: what they ask for this
+    /// build cannot do (`--codec aac` with no AAC encoder), or a copy
+    /// cannot (`--codec copy` of samples).
+    Refused(String),
 }
 
 impl fmt::Display for PlanError {
@@ -141,6 +145,7 @@ impl fmt::Display for PlanError {
                     )
                 }
             }
+            PlanError::Refused(message) => formatter.write_str(message),
         }
     }
 }

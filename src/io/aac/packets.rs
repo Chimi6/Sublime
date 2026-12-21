@@ -4,8 +4,13 @@
 //! finds them: a first frame is one that another of the same stream
 //! follows, and bytes between frames that are no frame are passed over.
 //!
-//! The file says nothing of its length: it is estimated from the first
-//! frame's size, and the decoding runs to the last frame. A seek reads
+//! The file says nothing of its length. A file of a few hundred
+//! kilobytes has its frames counted, header by header, so its length is
+//! exact; a longer one's is estimated from the frames of three stretches
+//! of it (its start, its middle and its end), whose average size the
+//! file's size is divided by, and the decoding runs to the last frame.
+//! (A frame's header gives its length, but a walk of the headers reads
+//! the whole file: the frames lie back to back.) A seek reads
 //! the frame headers from the first (a frame's header gives its length
 //! and its blocks, of 1024 frames, or 2048 with band replication), so
 //! the frame reached is the one asked for to the sample. An ADTS header
@@ -215,7 +220,95 @@ impl AdtsPackets {
     fn frames_of(&self, header: &AdtsHeader) -> u64 {
         header.blocks as u64 * self.block_frames
     }
+
+    /// The stream's length in frames from its first frame (at `offset`,
+    /// `first`): counted, and so exact (the count beside it), when the
+    /// file is short enough that its stretches would be most of it;
+    /// otherwise the bytes after `offset` over the average size of the
+    /// frames of its start, its middle and its end.
+    fn length(
+        &mut self,
+        offset: u64,
+        first: &AdtsHeader,
+    ) -> Result<(f64, Option<u64>), DecodeError> {
+        let length = self.bytes.length();
+        let span = length.saturating_sub(offset);
+        let stretch = READ_BYTES as u64;
+        if span <= STRETCHES * stretch {
+            let mut counted = 0u64;
+            let mut at = offset;
+            while let Some((found, header)) = self.frame_from(at)? {
+                counted += self.frames_of(&header);
+                at = found + header.frame_bytes as u64;
+            }
+            return Ok((counted as f64, Some(counted)));
+        }
+        let middle = offset + span / 2 - stretch / 2;
+        let end = length - stretch;
+        let mut bytes = 0u64;
+        let mut counted = 0u64;
+        for start in [offset, middle, end] {
+            let (stretch_bytes, stretch_frames) = self.stretch(start)?;
+            bytes += stretch_bytes;
+            counted += stretch_frames;
+        }
+        if bytes == 0 || counted == 0 {
+            // No run of frames anywhere but the first: its size is all
+            // there is to go by.
+            let frames = span as f64 / first.frame_bytes.max(1) as f64;
+            return Ok((frames * self.frames_of(first) as f64, None));
+        }
+        Ok((span as f64 * counted as f64 / bytes as f64, None))
+    }
+
+    /// The bytes and the decoded frames of the run of whole frames in
+    /// the stretch of the file from `start`: from the first place a
+    /// header of the stream is followed by another, to the last frame
+    /// the stretch holds whole.
+    fn stretch(&mut self, start: u64) -> Result<(u64, u64), DecodeError> {
+        let Some((first, _)) = self.first else {
+            return Ok((0, 0));
+        };
+        let block_frames = self.block_frames;
+        let near = self.bytes_at(start, READ_BYTES)?;
+        let header_at = |at: usize| {
+            near.get(at..)
+                .and_then(AdtsHeader::parse)
+                .filter(|header| header.same_stream(&first))
+        };
+        let mut at = 0;
+        let found = loop {
+            if at + AdtsHeader::BYTES > near.len() {
+                break None;
+            }
+            if near[at] == 0xFF
+                && let Some(header) = header_at(at)
+                && header_at(at + header.frame_bytes).is_some()
+            {
+                break Some(at);
+            }
+            at += 1;
+        };
+        let Some(begin) = found else {
+            return Ok((0, 0));
+        };
+        let mut at = begin;
+        let mut frames = 0u64;
+        while let Some(header) = header_at(at) {
+            if at + header.frame_bytes > near.len() {
+                break;
+            }
+            frames += header.blocks as u64 * block_frames;
+            at += header.frame_bytes;
+        }
+        Ok(((at - begin) as u64, frames))
+    }
 }
+
+/// How many stretches of `READ_BYTES` a file's length is estimated
+/// from: one at its start, one in its middle and one at its end. A file
+/// no longer than they are has its frames counted instead.
+const STRETCHES: u64 = 3;
 
 impl Packets for AdtsPackets {
     fn open(&mut self) -> Result<Described, DecodeError> {
@@ -265,8 +358,7 @@ impl Packets for AdtsPackets {
         };
         let output_rate = config.output_rate();
         let rate = f64::from(output_rate.max(1));
-        let bytes = self.bytes.length().saturating_sub(offset) as f64;
-        let frames = bytes / header.frame_bytes.max(1) as f64 * self.frames_of(&header) as f64;
+        let (frames, exact) = self.length(offset, &header)?;
         Ok(Described {
             container: "aac",
             coding: Coding::Aac { adts: true },
@@ -275,9 +367,9 @@ impl Packets for AdtsPackets {
             channels,
             bits: None,
             lead: 0,
-            frames: None,
+            frames: exact,
             duration: Some(frames / rate),
-            estimated: true,
+            estimated: exact.is_none(),
         })
     }
 

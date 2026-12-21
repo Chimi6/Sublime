@@ -33,6 +33,7 @@ fn convert_with(
         fonts: Vec::new(),
         resize: Default::default(),
         copy: Default::default(),
+        adts_tags: false,
     };
     let mut sink = NullSink;
     let mut context = Context::new(&mut sink, &options);

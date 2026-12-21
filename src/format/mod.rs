@@ -112,6 +112,11 @@ pub enum Setting {
     Layout,
     /// `--drop-unsupported`: drop a stream the target cannot hold.
     DropUnsupported,
+    /// `--adts-tags`: write the tags in an ID3 tag ahead of an ADTS
+    /// stream's frames.
+    AdtsTags,
+    /// `--codec`: what the sound of an M4A file is written as.
+    Codec,
 }
 
 impl Setting {
@@ -138,6 +143,8 @@ impl Setting {
             Setting::End => "--end",
             Setting::Layout => "--layout",
             Setting::DropUnsupported => "--drop-unsupported",
+            Setting::AdtsTags => "--adts-tags",
+            Setting::Codec => "--codec",
         }
     }
 
@@ -211,6 +218,12 @@ impl Setting {
             Setting::DropUnsupported => {
                 "Drop each video, audio or subtitle track the target container cannot hold, reporting it as a loss; without this such a copy is refused."
             }
+            Setting::AdtsTags => {
+                "Write the tags in an ID3 tag ahead of the ADTS frames. Off by default: some players (Firefox) refuse an ADTS stream that starts with one, so the tags are dropped (a loss)."
+            }
+            Setting::Codec => {
+                "What the sound of an M4A file is: aac (encoded; an ADTS stream's AAC copied), flac (lossless: a FLAC file's frames copied, other sound encoded as FLAC), copy (the source's stream as it is, never encoded), or auto (AAC encoded where the build has the encoder, else a FLAC file's frames copied)."
+            }
         }
     }
 
@@ -221,6 +234,7 @@ impl Setting {
             Setting::Effort => "--effort (default balanced)".to_string(),
             Setting::Fit => "--fit (default contain)".to_string(),
             Setting::Layout => "--layout (default faststart)".to_string(),
+            Setting::Codec => "--codec (default auto)".to_string(),
             other => other.flag().to_string(),
         }
     }

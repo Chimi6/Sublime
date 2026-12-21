@@ -610,6 +610,7 @@ pub static M4A: Format = Format {
         Setting::Effort,
         Setting::StripMetadata,
         Setting::Layout,
+        Setting::Codec,
     ],
 };
 
@@ -640,6 +641,7 @@ pub static AAC: Format = Format {
         Setting::Quality { default: 80 },
         Setting::Bitrate,
         Setting::Effort,
+        Setting::AdtsTags,
     ],
 };
 

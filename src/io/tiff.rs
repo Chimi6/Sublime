@@ -29,6 +29,9 @@ pub struct TiffNotes {
     pub other_pages: usize,
     pub sixteen_bit: bool,
     pub cmyk: bool,
+    /// The Orientation tag (274) when it gives one from 1 to 8: the
+    /// rows are turned upright.
+    pub orientation: Option<u16>,
 }
 
 #[cold]
@@ -148,6 +151,8 @@ struct Tags {
     resolution: (Option<f64>, Option<f64>),
     /// 1 none, 2 inches (the default), 3 centimetres.
     resolution_unit: u32,
+    /// How the stored pixels are shown (tag 274), when the page says.
+    orientation: Option<u32>,
 }
 
 /// Reads the header and the first IFD; counts the pages after it.
@@ -196,6 +201,7 @@ fn read_tags(bytes: &[u8]) -> Result<(File<'_>, Tags, usize), TiffError> {
             282 => tags.resolution.0 = file.rational(entry),
             283 => tags.resolution.1 = file.rational(entry),
             296 => tags.resolution_unit = first_value()?,
+            274 => tags.orientation = Some(first_value()?),
             284 => tags.planar = first_value()?,
             317 => tags.predictor = first_value()?,
             320 => tags.color_map = file.values(entry)?,
@@ -539,6 +545,14 @@ fn decode(bytes: &[u8], sink: &mut dyn RowSink) -> Result<TiffNotes, RowsError> 
     let fail = |failure: TiffError| RowsError::Png(PngError(failure.0));
     let (file, tags, other_pages) = read_tags(bytes).map_err(fail)?;
     let layout = layout(&tags, file.big).map_err(fail)?;
+    // The page's Orientation turns the rows upright on their way, as the
+    // Exif of a JPEG does.
+    let orientation = tags
+        .orientation
+        .and_then(|value| u16::try_from(value).ok())
+        .filter(|value| (1..=8).contains(value));
+    let mut oriented = crate::io::orient::Oriented::new(sink, orientation);
+    let sink = &mut oriented;
     if let (Some(across), Some(down)) = tags.resolution {
         let per_inch = match tags.resolution_unit {
             2 => Some(1.0),
@@ -664,6 +678,7 @@ fn decode(bytes: &[u8], sink: &mut dyn RowSink) -> Result<TiffNotes, RowsError> 
         other_pages,
         sixteen_bit: layout.bits == 16 && !deep,
         cmyk: layout.photometric == 5,
+        orientation,
     })
 }
 

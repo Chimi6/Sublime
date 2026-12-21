@@ -32,6 +32,47 @@ impl Layout {
     }
 }
 
+/// What the sound of an M4A file is written as (`--codec`): the same
+/// call does the same whichever build runs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AudioCodec {
+    /// The build's own choice: AAC encoded where the audio family is,
+    /// a FLAC file's frames copied where only the media family is; a
+    /// copy that is never encoded (`remux`) copies.
+    #[default]
+    Auto,
+    /// The source's stream as it is, never encoded.
+    Copy,
+    /// AAC: encoded, or copied where the source is AAC already.
+    Aac,
+    /// FLAC, lossless: copied where the source is FLAC, else encoded.
+    Flac,
+}
+
+impl AudioCodec {
+    pub const ALL: [AudioCodec; 4] = [
+        AudioCodec::Auto,
+        AudioCodec::Copy,
+        AudioCodec::Aac,
+        AudioCodec::Flac,
+    ];
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            AudioCodec::Auto => "auto",
+            AudioCodec::Copy => "copy",
+            AudioCodec::Aac => "aac",
+            AudioCodec::Flac => "flac",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<AudioCodec> {
+        AudioCodec::ALL
+            .into_iter()
+            .find(|codec| codec.name() == text)
+    }
+}
+
 /// The options of a stream copy. Times are microseconds.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CopyOptions {
@@ -49,6 +90,8 @@ pub struct CopyOptions {
     /// each, where the copy would otherwise be refused
     /// (`StreamsUnsupported`).
     pub drop_unsupported: bool,
+    /// What the sound of an M4A file is written as (`--codec`).
+    pub codec: Option<AudioCodec>,
 }
 
 /// A stream of the source that the target container cannot hold.
@@ -308,6 +351,8 @@ mod tests {
     fn layouts_and_turns_parse() {
         assert_eq!(Layout::parse("end"), Some(Layout::End));
         assert_eq!(Layout::parse("moov"), None);
+        assert_eq!(AudioCodec::parse("flac"), Some(AudioCodec::Flac));
+        assert_eq!(AudioCodec::parse("alac"), None);
         assert_eq!(parse_rotate("270"), Some(270));
         assert_eq!(parse_rotate("45"), None);
         assert!(!CopyOptions::default().is_set());

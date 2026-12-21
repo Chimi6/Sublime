@@ -201,7 +201,9 @@ async function* run(backend, source, { start, end, chunkFrames }, probe) {
         sampleRate = info.sampleRate;
         yield { info };
       } else if (answer.code === CHUNK) {
-        yield { chunk: { channels: answer.channels, sampleRate, frameOffset: answer.at } };
+        // The channels are views of one buffer, which `buffer` is: what
+        // a transfer list names, once.
+        yield { chunk: { channels: answer.channels, buffer: answer.channels[0]?.buffer ?? new ArrayBuffer(0), sampleRate, frameOffset: answer.at } };
       } else if (answer.code === DONE) {
         yield { done: { read: answer.read, held: answer.held, warnings: warningsOf(answer.message) } };
         return;

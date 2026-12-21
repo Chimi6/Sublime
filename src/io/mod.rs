@@ -86,12 +86,8 @@ pub mod odt;
 pub mod ogg;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod opus;
-#[cfg(any(
-    feature = "pdf",
-    feature = "images",
-    feature = "heic",
-    not(feature = "trimmed")
-))]
+// The PNG reader, in every build, turns rows by it.
+#[cfg_attr(feature = "trimmed", allow(dead_code))]
 pub mod orient;
 #[cfg_attr(feature = "trimmed", allow(dead_code, unused_imports))]
 #[cfg(any(

@@ -68,12 +68,18 @@ pub fn read_jpeg_rows(
     // The orientation is known before the pixels: the image goes to the
     // sink upright.
     let orientation = orientation_before_scan(&bytes);
-    let mut oriented = crate::io::orient::Oriented::new(sink, orientation.unwrap_or(1));
+    let mut oriented = crate::io::orient::Oriented::new(sink, orientation);
     decoder.run(&mut oriented).map_err(|error| match error {
         Failure::Jpeg(error) => RowsError::Png(crate::io::png::PngError(error.0)),
         Failure::Io(error) => RowsError::Io(error),
     })?;
     Ok(decoder.notes)
+}
+
+/// The Exif orientation tag of a JPEG file, if it has one: what reading
+/// it turns the image by (a value outside 1 to 8 turns nothing).
+pub fn exif_orientation_of(bytes: &[u8]) -> Option<u16> {
+    orientation_before_scan(bytes)
 }
 
 /// The Exif orientation in the segments before the first scan, if any.

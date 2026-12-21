@@ -128,8 +128,9 @@ fn whole(
     to: &'static Format,
     copy: &CopyOptions,
 ) -> Result<Copied, String> {
-    let plan = sublime::registry::plan(from, to, &Default::default(), copy.is_set())
-        .map_err(|error| error.to_string())?;
+    let plan =
+        sublime::registry::plan_with(from, to, &Default::default(), copy.is_set(), copy, false)
+            .map_err(|error| error.to_string())?;
     let options = ConvertOptions {
         copy: copy.clone(),
         ..ConvertOptions::default()
@@ -507,6 +508,12 @@ fn frames_of_a_matroska_file_are_planned_as_ranges_and_the_rest_is_not() {
 /// A Matroska file of `repeats` times the packets of `vp8-opus.webm`,
 /// one after the other in time: long enough to be read in slices.
 fn long_file(repeats: i64) -> Vec<u8> {
+    long_file_of(repeats, 0)
+}
+
+/// `long_file`, each picture made `picture_bytes` long at least (its
+/// bytes after its own are zeros: nothing here decodes them).
+fn long_file_of(repeats: i64, picture_bytes: usize) -> Vec<u8> {
     let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     path.push("tests/fixtures/containers/vp8-opus.webm");
     let bytes = fs::read(path).expect("the fixture");
@@ -525,6 +532,10 @@ fn long_file(repeats: i64) -> Vec<u8> {
         for round in 0..repeats {
             for packet in &collect.packets {
                 let scale = i64::from(header.tracks[packet.track].timescale);
+                let mut data = packet.data.clone();
+                if header.tracks[packet.track].kind == sublime::media::stream::Kind::Video {
+                    data.resize(data.len().max(picture_bytes), 0);
+                }
                 writer
                     .packet(&Packet {
                         track: packet.track,
@@ -533,7 +544,7 @@ fn long_file(repeats: i64) -> Vec<u8> {
                         duration: packet.duration,
                         keyframe: packet.keyframe,
                         discard_end: 0,
-                        data: &packet.data,
+                        data: &data,
                         origin: None,
                     })
                     .expect("a packet");
@@ -803,12 +814,43 @@ fn what_is_not_copied_in_slices_is_not_opened() {
     assert!(!open("ts", "webm"));
     assert!(!open("flac", "webm"));
     // With the audio family M4A into FLAC is the audio pair's, which
-    // decodes, FLAC into M4A the one that encodes AAC, and Ogg into FLAC
-    // `converters::decode`'s, which decodes Vorbis and Opus and copies
-    // only a FLAC track: not this copy.
+    // decodes, and Ogg into FLAC `converters::decode`'s, which decodes
+    // Vorbis and Opus and copies only a FLAC track: not this copy.
     assert_eq!(open("m4a", "flac"), !audio);
-    assert_eq!(open("flac", "m4a"), !audio);
     assert_eq!(open("ogg", "flac"), !audio);
+    // FLAC into M4A is a copy in every build: the codec is kept unless
+    // AAC is asked for, which a copy never encodes.
+    assert!(open("flac", "m4a"));
+    let aac = CopyOptions {
+        codec: Some(sublime::media::options::AudioCodec::Aac),
+        ..CopyOptions::default()
+    };
+    assert!(Sliced::open(format("flac"), format("m4a"), &aac, 1000, WHOLE).is_none());
+}
+
+#[test]
+fn flac_into_m4a_in_slices_is_the_copy_convert_makes_with_codec_copy() {
+    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    path.push("tests/fixtures/containers/cover.flac");
+    let bytes = fs::read(path).expect("the fixture");
+    let copy = CopyOptions {
+        codec: Some(sublime::media::options::AudioCodec::Copy),
+        ..CopyOptions::default()
+    };
+    let (from, to) = (format("flac"), format("m4a"));
+    let expected = whole(&bytes, from, to, &copy);
+    let measured = hold(
+        "cover.flac to m4a, codec copy",
+        &bytes,
+        from,
+        to,
+        &copy,
+        &expected,
+    );
+    assert!(measured.is_some());
+    // And with nothing asked, the slices copy as well.
+    let (got, _) = sliced(&bytes, from, to, &CopyOptions::default(), WHOLE).expect("a copy");
+    assert!(got.bytes == expected.expect("converted").bytes);
 }
 
 /// What a long copy out of a file with an index or a FLAC file read and
@@ -876,6 +918,35 @@ fn a_long_mp4_is_read_by_its_index_then_its_samples_and_never_held() {
                 assert!(measured.ranges > 1000, "{what}: {measured:?}");
             }
         }
+    }
+}
+
+#[test]
+fn the_sound_alone_out_of_an_mp4_reads_only_the_sound() {
+    // Pictures of 70 KB between the sound's packets, as a film's are.
+    let matroska = long_file_of(8, 70_000);
+    let mp4 = whole(
+        &matroska,
+        format("mkv"),
+        format("mp4"),
+        &CopyOptions::default(),
+    )
+    .expect("an MP4")
+    .bytes;
+    assert!(mp4.len() > 10 << 20, "{} bytes", mp4.len());
+    let sound = CopyOptions {
+        no_video: true,
+        ..CopyOptions::default()
+    };
+    for target in ["ogg", "opus", "mkv"] {
+        let what = format!("a film's mp4 to {target}, the sound alone");
+        let measured = hold_long(&what, &mp4, "mp4", target, &sound);
+        // The index and the sound: a few hundred kilobytes of 14 MB.
+        assert!(
+            measured.fed < (mp4.len() / 20) as u64,
+            "{what}: {measured:?} of {} bytes",
+            mp4.len()
+        );
     }
 }
 

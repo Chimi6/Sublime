@@ -135,11 +135,13 @@ pub fn run(args: &ConvertArgs, renderer: &mut dyn Sink) -> Result<ExitCode, CliE
                 input.display()
             )));
         }
-        let plan = registry::plan(
+        let plan = registry::plan_with(
             from,
             to,
             &plan_options,
             args.resize.is_set() || args.copy.is_set(),
+            &args.copy,
+            false,
         )?;
         jobs.push(Job {
             input,

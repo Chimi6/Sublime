@@ -446,6 +446,80 @@ let refusedLate = "";
 try { whole.addChunk(0, new Uint8Array(1), { type: "key", timestamp: 0 }); } catch (error) { refusedLate = error.message; }
 check(refusedLate.includes("finished"), `a chunk after finish is refused: ${refusedLate}`);
 
+// Exif orientation (tests/fixtures/orientation): probeImage gives the size
+// as displayed and as stored, and a conversion or resize writes the image
+// upright, the shape a browser's <img> shows; WebP's EXIF orientation and
+// a PNG's eXIf after the image data are not applied, as browsers do not.
+const corner = (ppm) => {
+  const header = new TextDecoder().decode(ppm.subarray(0, 20)).split(/\s+/);
+  const width = Number(header[1]);
+  const height = Number(header[2]);
+  const pixels = ppm.subarray(ppm.length - width * height * 3);
+  return { width, height, first: Array.from(pixels.subarray(0, 3)) };
+};
+// The stored top-left block of each orientation's displayed top-left:
+// red, green, blue / yellow, cyan, magenta stored; Exif's eight turns.
+const shownCorner = [null, [255, 0, 0], [0, 0, 255], [255, 0, 255], [255, 255, 0], [255, 0, 0], [255, 255, 0], [255, 0, 255], [0, 0, 255]];
+for (let orientation = 1; orientation <= 8; orientation++) {
+  const transposed = orientation >= 5;
+  const [shownWidth, shownHeight] = transposed ? [32, 48] : [48, 32];
+  const png = new Uint8Array(readFileSync(`tests/fixtures/orientation/orientation-${orientation}.png`));
+  const info = sublime.probeImage(png, "png");
+  check(
+    info.format === "png" && info.width === shownWidth && info.height === shownHeight && info.storedWidth === 48 && info.storedHeight === 32 && info.orientation === orientation && info.color === "rgb",
+    `probeImage of orientation ${orientation}: ${JSON.stringify(info)}`,
+  );
+  const upright = corner(sublime.convert(png, "png", "ppm").bytes);
+  check(upright.width === shownWidth && upright.height === shownHeight && upright.first.join() === shownCorner[orientation].join(), `png ${orientation} -> ppm is upright: ${JSON.stringify(upright)}`);
+  const resized = corner(sublime.convert(png, "png", "ppm", { width: shownWidth / 2 }).bytes);
+  check(resized.width === shownWidth / 2 && resized.height === shownHeight / 2 && resized.first.join() === shownCorner[orientation].join(), `png ${orientation} resized is upright: ${JSON.stringify(resized)}`);
+  const webp = new Uint8Array(readFileSync(`tests/fixtures/orientation/orientation-${orientation}.webp`));
+  const webpInfo = sublime.probeImage(webp, "webp");
+  check(webpInfo.width === 48 && webpInfo.height === 32 && webpInfo.orientation === null, `probeImage of webp ${orientation}: ${JSON.stringify(webpInfo)}`);
+  const webpRows = corner(sublime.convert(webp, "webp", "ppm").bytes);
+  check(webpRows.width === 48 && webpRows.first.join() === "255,0,0", `webp ${orientation} is not turned: ${JSON.stringify(webpRows)}`);
+}
+const late = sublime.probeImage(readFileSync("tests/fixtures/orientation/orientation-6-after-idat.png"), "png");
+check(late.width === 48 && late.orientation === null, `eXIf after IDAT is not applied: ${JSON.stringify(late)}`);
+const plainJpeg = sublime.probeImage(readFileSync("tests/fixtures/jpeg/edges-100x75-q75-420.jpg"), "jpeg");
+check(plainJpeg.width === 100 && plainJpeg.height === 75 && plainJpeg.orientation === null, `probeImage of a jpeg: ${JSON.stringify(plainJpeg)}`);
+let probeRefused = "";
+try { sublime.probeImage(new Uint8Array([1, 2, 3]), "png"); } catch (error) { probeRefused = error.message; }
+check(probeRefused.length > 0, `probeImage refuses a broken file: ${probeRefused}`);
+let probeNotImage = "";
+try { sublime.probeImage(new Uint8Array([1, 2, 3]), "csv"); } catch (error) { probeNotImage = error.message; }
+check(probeNotImage.includes("not an image format"), `probeImage refuses a format that is not an image: ${probeNotImage}`);
+
+// --- onProgress: a long encodeAudio or convert says how far it has come ---
+{
+  const seconds = 20;
+  const long = Float32Array.from({ length: 44100 * seconds }, (_, frame) => 0.3 * Math.sin(2 * Math.PI * 440 * frame / 44100));
+  const heard = [];
+  const encoded = await sublime.encodeAudio(long, { sampleRate: 44100, channels: 1 }, "mp3", { onProgress: (fraction) => heard.push(fraction) });
+  const rising = (list) => list.every((fraction, index) => index === 0 || fraction > list[index - 1]);
+  check(encoded.status === "converted-with-loss" && !encoded.warnings.some((warning) => warning.includes("onProgress")), `encodeAudio with onProgress: ${encoded.status} ${JSON.stringify(encoded.warnings)}`);
+  check(heard.length >= 20 && heard.length <= 101 && rising(heard) && heard[heard.length - 1] === 1 && heard[0] < 0.2, `encodeAudio's progress: ${heard.length} calls, ${heard.slice(0, 3)} ... ${heard.slice(-2)}`);
+  const quiet = await sublime.encodeAudio(long, { sampleRate: 44100, channels: 1 }, "mp3");
+  check(quiet.bytes.length === encoded.bytes.length, "onProgress changes nothing of what is written");
+  // A conversion says how much of its input it has read: a minute of
+  // stereo, read a slice at a time.
+  const minute = Float32Array.from({ length: 44100 * 60 * 2 }, (_, index) => 0.3 * Math.sin(index / 7));
+  const wav = (await sublime.encodeAudio(minute, { sampleRate: 44100, channels: 2 }, "wav")).bytes;
+  const told = [];
+  const converted = await sublime.convert(wav, "wav", "flac", { onProgress: (fraction) => told.push(fraction) });
+  check(converted.status.startsWith("converted") && told.length >= 5 && rising(told) && told[told.length - 1] === 1, `convert's progress: ${converted.status}, ${told.length} calls, ${told.slice(-2)}`);
+  // A callback that throws does not stop the work, and its error is
+  // the caller's (thrown, or the promise rejected, once it is done).
+  let thrown = null;
+  try {
+    await sublime.encodeAudio(long, { sampleRate: 44100, channels: 1 }, "wav", { onProgress: () => { throw new Error("from the page"); } });
+  } catch (error) {
+    thrown = error;
+  }
+  check(thrown === null || thrown.message === "from the page", `a throwing onProgress: ${thrown?.message}`);
+  check((await sublime.convert(wav, "wav", "flac")).status.startsWith("converted"), "the module works on after a throwing onProgress");
+}
+
 if (failures.length) {
   console.error("smoke test failed:\n  " + failures.join("\n  "));
   process.exit(1);
