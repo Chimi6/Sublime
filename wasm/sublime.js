@@ -87,7 +87,7 @@ function hasMedia(module) {
   return WebAssembly.Module.exports(module).some((entry) => entry.name === "mux_open");
 }
 
-const NO_MEDIA = "video and audio containers are not in this build: remux, probe and createMuxer come with the media family";
+const NO_MEDIA = "video and audio containers are not in this build: remux, probe, openDemuxer and createMuxer come with the media family";
 
 /** Whether a compiled module decodes audio: the audio family. */
 function hasDecode(module) {
@@ -564,6 +564,43 @@ export class Sublime {
     const turn = this.#remuxing.then(() => probe(this.#media(), source));
     this.#remuxing = turn.catch(() => {});
     return turn;
+  }
+
+  /**
+   * Opens a video or audio file for its packets, to decode with
+   * WebCodecs, seek in and cut: MP4, MOV, M4A and 3GP, plain and
+   * fragmented. Only the file's index is read (`source` is a `Blob`, a
+   * `File`, or `{ size, read(offset, length) }`, as `remux` takes it; in
+   * a worker a `Blob` is read with `FileReaderSync`). Resolves to a
+   * `Demuxer` (`sublime-media.js`):
+   *
+   * - `container` (`"mp4"` or `"mov"`), `brand`, `fragmented`, `duration`
+   *   (seconds), `timescale` and `durationTicks` (the movie's clock),
+   *   `creationTime` (ISO 8601, or null), `indexAtFront`, `tags`,
+   *   `pictures`, `warnings` (`{ code, message }`: `truncated` for a
+   *   file cut short, whose index stops at the last whole sample);
+   * - `tracks`: each with `id`, `kind`, `codec`, `codecString` (RFC
+   *   6381, from the stream), `description` (WebCodecs' `description`,
+   *   or null), `timescale`, `sampleCount`, `keyframeCount`, `bitrate`,
+   *   `durationTicks`, `startUs`, `edits`, and what its picture or its
+   *   sound is (`wasm/README.md` lists every field);
+   * - `index(trackId, { flags })`: the track's whole sample index as
+   *   typed arrays (`offset`, `size`, `dts`, `ptsOffset`, `duration`,
+   *   `flags`, `keyframes`) with `count`, `timescale`, `startTicks`,
+   *   `presentedTicks`, `reorderDepth` and `flagsFrom`;
+   * - `read(trackId, first, count)`: packets in decode order, `{ sample,
+   *   data }`, each `data` a buffer of its own, in the form WebCodecs
+   *   takes with the track's `description`;
+   * - `close()`.
+   *
+   * `options.onIndexProgress(read, total)` is called as the index is
+   * gathered (a fragmented file's is spread over the file). Rejects with
+   * a `DemuxError`: `code` is `damaged`, `not-video` (not a file told
+   * apart here), `container-unsupported` with `container` (Matroska,
+   * WebM, Ogg, MPEG-TS and FLAC files are not opened yet) or `failed`.
+   */
+  async openDemuxer(source, options = {}) {
+    return this.#code().openDemuxer(this.#media(), source, options);
   }
 
   /**

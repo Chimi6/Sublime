@@ -79,6 +79,8 @@
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 mod decode;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
+mod demux;
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
 mod media;
 
 use std::cell::RefCell;
@@ -1753,6 +1755,151 @@ pub extern "C" fn mux_finish(handle: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn mux_close(handle: u32) {
     media::mux_close(handle as usize);
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Opens a file of `length` bytes that stays with the host for its
+/// packets (`demux.rs`). A handle, or -1 and the error's JSON in the
+/// message buffer. The host then calls `demux_advance`, feeding what it
+/// asks for with `demux_feed`, until it answers.
+#[unsafe(no_mangle)]
+pub extern "C" fn demux_open(length: f64) -> i32 {
+    let length = if length >= 0.0 { length as u64 } else { 0 };
+    match demux::open(length) {
+        Ok(handle) => i32::try_from(handle).unwrap_or(-1),
+        Err(json) => {
+            set_message(&json);
+            -1
+        }
+    }
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Gives file `handle` its bytes at `offset`. 0, or 1 and why not.
+///
+/// # Safety
+///
+/// `ptr` must have come from `alloc(len)` with `len` bytes written, and
+/// the host must not use or release it afterwards: the module owns it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn demux_feed(handle: u32, offset: f64, ptr: *mut u8, len: usize) -> u32 {
+    if ptr.is_null() {
+        set_message("no bytes were fed");
+        return FAILED;
+    }
+    // SAFETY: the caller upholds the contract above; `alloc` made this
+    // buffer with exactly this length and capacity.
+    let bytes = unsafe { Vec::from_raw_parts(ptr, len, len.max(1)) };
+    let offset = if offset >= 0.0 {
+        offset as u64
+    } else {
+        u64::MAX
+    };
+    match demux::feed(handle as usize, offset, bytes) {
+        Ok(()) => 0,
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// What a demuxer's step answered, for the host: 0 and JSON in the
+/// message buffer, 5 and the ranges to feed first in the aux buffer
+/// (`offset length` a line), or 1 and the error's JSON
+/// (`{"code","message"}`; `code` one of `damaged`, `not-video`,
+/// `container-unsupported` with `container`, `failed`).
+fn demux_answer(answer: demux::Answer) -> u32 {
+    match answer {
+        demux::Answer::Ready(json) => {
+            set_message(&json);
+            0
+        }
+        demux::Answer::Need(ranges) => {
+            let lines: Vec<String> = ranges
+                .iter()
+                .map(|(offset, length)| format!("{offset} {length}"))
+                .collect();
+            AUX.with(|aux| *aux.borrow_mut() = lines.join("\n").into_bytes());
+            NEED
+        }
+        demux::Answer::Failed(json) => {
+            set_message(&json);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Reads the index of file `handle` and describes it (`demux.rs`'s
+/// `describe`); answers as `demux_answer` says.
+#[unsafe(no_mangle)]
+pub extern "C" fn demux_advance(handle: u32) -> u32 {
+    demux_answer(demux::advance(handle as usize))
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Checks the flags of track `track` of file `handle` against its
+/// samples: `level` 0 as the container says, 1 the key samples read, 2
+/// every sample read. Answers as `demux_answer` says, with
+/// `{"flagsFrom"}` once done.
+#[unsafe(no_mangle)]
+pub extern "C" fn demux_verify(handle: u32, track: u32, level: u32) -> u32 {
+    let level = match level {
+        0 => "container",
+        1 => "keys",
+        _ => "all",
+    };
+    demux_answer(demux::verify(handle as usize, track as usize, level))
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// The sample index of track `track` of file `handle`: 0, the columns in
+/// the output buffer (`demux.rs`'s `index` lays them out) and what is
+/// counted once as JSON in the message buffer; or 1 and why not.
+#[unsafe(no_mangle)]
+pub extern "C" fn demux_index(handle: u32, track: u32) -> u32 {
+    let mut output = Vec::new();
+    let answer = demux::index(handle as usize, track as usize, &mut output);
+    match answer {
+        Ok(json) => {
+            OUTPUT.with(|buffer| *buffer.borrow_mut() = output);
+            set_message(&json);
+            0
+        }
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Where samples `first` to `first + count - 1` of track `track` of
+/// file `handle` lie: twelve bytes each in the output buffer, an offset
+/// (a 64-bit float) and a size (32 bits), little-endian. Returns how
+/// many there are.
+#[unsafe(no_mangle)]
+pub extern "C" fn demux_ranges(handle: u32, track: u32, first: u32, count: u32) -> u32 {
+    let mut output = Vec::new();
+    demux::ranges(
+        handle as usize,
+        track as usize,
+        first as usize,
+        count as usize,
+        &mut output,
+    );
+    let found = output.len() / 12;
+    OUTPUT.with(|buffer| *buffer.borrow_mut() = output);
+    u32::try_from(found).unwrap_or(u32::MAX)
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Drops file `handle`.
+#[unsafe(no_mangle)]
+pub extern "C" fn demux_close(handle: u32) {
+    demux::close(handle as usize);
 }
 
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]

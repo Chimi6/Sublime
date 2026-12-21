@@ -240,6 +240,55 @@ are then packets as they are. `media::configs` makes the records an
 encoder leaves out: AV1's from the first key frame, VP9's from the codec
 string, AAC-LC's from the rate and channel count.
 
+## The index for a player: `media::index` and `media::params`
+
+A copy needs only where packets lie; a page that decodes with WebCodecs
+and cuts needs more of a track and of each sample, and `media::index`
+is where that is modelled, beside the packet model and apart from it:
+
+- `TrackInfo` (with `VideoInfo`, `AudioInfo`, `EditInfo`): a track as a
+  decoder is configured and an editor lays it out. The RFC 6381 codec
+  string, the picture's sizes, pixel shape, turn and flip, exact frame
+  rate, profile, level, bit depth, chroma, colour as H.273 code points,
+  high dynamic range (mastering display, light levels, Dolby Vision's
+  record), whether pictures are reordered and whether groups are
+  closed; the sound's rate, channels, encoder delay and padding; and
+  where the track starts on the movie's clock.
+- `SampleIndex`: a track's samples as columns (offset, size, decode
+  time, presentation offset, duration, flags), with the edit list's
+  start, the presented length and the reorder depth. The flags are
+  `SYNC`, `OPEN`, `LEADING`, `DISPOSABLE` and `DAMAGED`; `Level` says
+  how far they were checked (`Container`, `Keys`, `All`).
+- `leading_by_time` and `reorder_depth`: what the times alone prove.
+
+`media::params` reads what a stream says of itself, and nothing in it
+decodes a picture: H.264's sequence parameter set (`h264`), HEVC's
+configuration record and sequence parameter set (`hevc`), AV1's record
+and sequence header (`av1`), VP9's record and frame header (`vp9`),
+AAC's setup (`aac`), each into a `Stream`; and `classify`, the kind of
+the picture in a sample from its first bytes, read through `SampleBytes`
+a few bytes at a time so that a sample of megabytes costs hundreds of
+bytes. (HEIC's HEVC decoder in `io::hevc` has a parameter set reader of
+its own, which belongs to the `heic` family and reads everything a
+decoder needs; this one is in `media` and reads what a player asks.)
+
+A container module fills these from its own structures.
+`io::isobmff::index::Indexed` does for MP4, MOV, M4A and 3GP: `open`
+(the movie from `demux::read`, described; flags from `stss`, `sdtp`,
+fragment flags, the `rap ` and `sync` sample groups and `stps`, then
+from the times), `refine` (one sample's start, for a high dynamic range
+stream whose mastering display is stated nowhere else), `index`,
+`ranges`, and `verify` (the samples' first bytes read through a
+`Source`; a read the source cannot serve yet leaves the work where it
+is, so the browser's module feeds what `ahead` asks for and calls
+again). `wasm/README.md` ("Packets for WebCodecs") has what a page sees
+and what each level of flags costs; `tests/demux_suite.rs` holds every
+sample of the fixtures to ffprobe's packets and to the picture kinds in
+ffmpeg's trace of their headers (`scripts/gen-demux-fixtures.sh`,
+`scripts/demux-expected.py`). Matroska, WebM and MPEG-TS are not filled
+in yet: theirs is an index made by reading the file through, with
+packets that are not always one run of bytes.
+
 ## What a container module owes
 
 1. A demuxer over `Source` implementing `Demuxer`, with its index bounded
