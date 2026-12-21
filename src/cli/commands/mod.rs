@@ -27,6 +27,7 @@ pub(crate) fn convert_options(
         fonts: Vec::new(),
         resize: (*args.resize).clone(),
         copy: (*args.copy).clone(),
+        adts_tags: args.adts_tags,
     })
 }
 
@@ -69,6 +70,9 @@ fn given_settings(args: &crate::cli::args::ConvertArgs) -> Vec<crate::format::Se
         }
     }
     given.extend(copy_settings(&args.copy));
+    if args.adts_tags {
+        given.push(Setting::AdtsTags);
+    }
     given
 }
 

@@ -268,7 +268,8 @@ pub(crate) fn write_audio(
         }
         AudioFormat::Aac => {
             let options = aac_options(context);
-            fill(&mut AdtsWriter::new(output, options))?
+            let tags = context.options.adts_tags && !context.options.copy.strip_metadata;
+            fill(&mut AdtsWriter::new(output, options).with_tags(tags))?
         }
         #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
         AudioFormat::M4a => {
@@ -586,7 +587,7 @@ static CODECS: &[Codec] = &[
 ];
 
 /// What writing AAC loses, in an ADTS stream or an M4A file.
-pub(crate) const AAC_WRITE: &str = "the audio is encoded as AAC-LC with loss: what the ear would not hear is left out, more of it the lower the quality or bitrate, and nothing above a cutoff (19 kHz at the default quality); 1, 2, 3, 5 or 6 channels at the standard's rates (8 to 96 kHz) only; tags and pictures are kept in an ID3 tag; the stream starts with the encoder's 1024 samples of priming, which ADTS has no way to say to cut";
+pub(crate) const AAC_WRITE: &str = "the audio is encoded as AAC-LC with loss: what the ear would not hear is left out, more of it the lower the quality or bitrate, and nothing above a cutoff (19 kHz at the default quality); 1, 2, 3, 5 or 6 channels at the standard's rates (8 to 96 kHz) only; tags and pictures are dropped, as an ID3 tag ahead of the frames makes some players refuse the stream (--adts-tags writes one); the stream starts with the encoder's 1024 samples of priming, which ADTS has no way to say to cut";
 
 /// What writing an M4A file loses.
 #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]

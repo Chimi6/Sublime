@@ -136,7 +136,7 @@ the resize options every image writer takes: `width`, `height`,
 `sizes` (see `DOCS/RESIZING.md`), and those of the media containers:
 `no-audio`, `no-video`, `audio-track`, `strip-metadata`, `rotate`,
 `start`, `end`, `layout` and `drop-unsupported` (see Video and audio
-files below). Two more
+files below), and ADTS's `adts-tags` (see AAC and M4A). Two more
 types come with them: `boolean`, and `time` (seconds as a number, or
 `[hours:]minutes:seconds` as text).
 For a conversion, offer the source format's `read_options` and the
@@ -351,6 +351,13 @@ const m4a = sublime.convert(wavBytes, "wav", "m4a", { bitrate: 192 });
   cuts the first and keeps the second) and our own reader play exactly
   what went in, and `m4a -> wav` gives a WAV as long as the one encoded.
   An ADTS stream has no way to say so: its decoders give the silence.
+- **Tags in ADTS.** An ADTS stream (`.aac`) starts with a frame and
+  carries no tags: those of the source (even only an encoder's name,
+  which ffmpeg writes into every file) are dropped and said as a loss.
+  Firefox refuses an ADTS stream that starts with an ID3 tag, in
+  `decodeAudioData` and `<audio>` alike. `adtsTags: true` (`"adts-tags"`)
+  writes them in an ID3 tag ahead of the frames anyway, for players
+  that read one; `stripMetadata` wins over it.
 - **The M4A file** has its index first (it plays while it arrives),
   keeps the tags and cover art of a converted file (`stripMetadata`
   leaves them out), and is written with `layout: "end"` or

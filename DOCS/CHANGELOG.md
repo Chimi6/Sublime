@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`.aac` (ADTS) output no longer starts with an ID3 tag**: Firefox refused such a stream in `decodeAudioData` and `<audio>`, and one was written whenever the source had any tag (even ffmpeg's encoder name). The tags are dropped and reported as a loss; `--adts-tags` (`adtsTags` in the module) writes them ahead of the frames as before.
+
 ## [1.6.0] - 2026-12-20
 
 ### Changed

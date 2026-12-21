@@ -32,7 +32,7 @@ use crate::io::isobmff::mux::Brand;
 use crate::media::{self, Audio, Data, Demuxer, Media, MediaError, Packet, Track, TrackKind};
 
 /// What a copy into ADTS keeps and loses.
-const INTO_ADTS: &str = "an AAC track (AAC-LC or HE-AAC; the first, or --audio-track's) is copied into ADTS frames access unit for access unit, not decoded: each behind a header that restates its setup (HE-AAC by its core, as the stream signals band replication itself), a program configuration put ahead of the first when the setup arranges the channels by one; the source's edit list (the encoder's priming and padding) is not kept, since ADTS cannot say it, so a decoder plays them; --start and --end cut at whole frames, from the frame before the one the start falls in (which the first frame asked for overlaps) to the one the end falls in; tags are kept in an ID3 tag; other tracks are left out; a track of another codec, or an AAC setup an ADTS header cannot state (another object type, a rate not listed, 960-sample frames), is decoded and encoded again";
+const INTO_ADTS: &str = "an AAC track (AAC-LC or HE-AAC; the first, or --audio-track's) is copied into ADTS frames access unit for access unit, not decoded: each behind a header that restates its setup (HE-AAC by its core, as the stream signals band replication itself), a program configuration put ahead of the first when the setup arranges the channels by one; the source's edit list (the encoder's priming and padding) is not kept, since ADTS cannot say it, so a decoder plays them; --start and --end cut at whole frames, from the frame before the one the start falls in (which the first frame asked for overlaps) to the one the end falls in; tags are dropped, as an ID3 tag ahead of the frames makes some players refuse the stream (--adts-tags writes one); other tracks are left out; a track of another codec, or an AAC setup an ADTS header cannot state (another object type, a rate not listed, 960-sample frames), is decoded and encoded again";
 
 /// What a copy of an ADTS stream into M4A keeps and loses.
 const INTO_M4A: &str = "the ADTS frames' access units are copied into the M4A file as they are, not decoded, their setup in the sample entry (a program configuration's, or with band replication restated as the first frame shows it); the frames' checksums are dropped; the stream does not say how much priming its encoder added, so the file has no edit list and a player plays the priming as the ADTS stream's does; the ID3 tag's tags are kept; a stream of frames of several raw data blocks is decoded and encoded again";
@@ -124,7 +124,7 @@ fn unused_settings(context: &mut Context<'_>) {
 }
 
 /// Copies the AAC track of the container file `reader` holds into ADTS
-/// frames, behind an ID3 tag of its tags.
+/// frames, behind an ID3 tag of its tags when asked (`adts_tags`).
 pub fn into_adts(
     reader: &mut dyn RewindableRead,
     name: &'static str,
@@ -173,7 +173,10 @@ pub fn into_adts(
                     let copied = left.replace("one audio track is decoded", "one is copied");
                     lose(context, copied);
                 }
-                if !context.options.copy.strip_metadata && !beside.metadata.is_empty() {
+                let tagged = !context.options.copy.strip_metadata && !beside.metadata.is_empty();
+                if tagged && !context.options.adts_tags {
+                    lose(context, crate::io::aacenc::TAGS_DROPPED.to_string());
+                } else if tagged {
                     let tag = write_id3(&beside.metadata);
                     if tag.len() > MAX_TAG_BYTES {
                         lose(

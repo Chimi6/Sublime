@@ -11,7 +11,7 @@ USAGE
                   [--width <px>] [--height <px>] [--fit <mode>] [--scale <factor>] [--sizes <list>]
                   [--no-audio] [--strip-metadata] [--start <time>] [--end <time>]
                   [--track <audio|video|n>] [--no-audio] [--no-video] [--audio-track <n>] [--drop-unsupported] [--strip-metadata] [--rotate <degrees>]
-                  [--start <time>] [--end <time>] [--layout <where>]
+                  [--start <time>] [--end <time>] [--layout <where>] [--adts-tags]
   sublime convert <inputs...> [out-dir/] --to <format> [--out-dir <dir>] [-r] [--jobs <n>] [--dry-run]
   sublime convert <images...> <output.pdf>
   sublime check <from> <to> [--strict]
@@ -65,6 +65,8 @@ FLAGS
   --layout <where>    MP4, MOV, M4A: faststart (the default: the index first, so the file plays as it
                       downloads), end (the index last), or fragmented (in pieces, for streaming).
                       With any of these a file converts to its own format too (clip.mp4 to cut.mp4).
+  --adts-tags         AAC (.aac): write the tags in an ID3 tag ahead of the frames. Off by default, the
+                      tags dropped (a loss): some players (Firefox) refuse a stream that starts with one.
   --delimiter <char>  CSV: the delimiter read and written (; | or tab). Read CSV finds its own (a semicolon export reads as one) when absent; written CSV uses commas.
   --out-dir <dir>     Batch: write outputs into this directory (created if needed), keeping each input's name with the new extension. A trailing positional ending in / does the same. Without it, outputs go beside their inputs.
   -r, --recursive     Batch: descend into directories given as inputs, mirroring their structure under --out-dir.
@@ -149,6 +151,8 @@ pub struct ConvertArgs {
     pub resize: Box<crate::image::size::ResizeOptions>,
     /// What a stream copy between media containers does on the way.
     pub copy: Box<crate::media::options::CopyOptions>,
+    /// Tags written in an ID3 tag ahead of ADTS frames.
+    pub adts_tags: bool,
     pub via: Option<String>,
     /// The inputs are images merged into `output`, a page each (the last
     /// of three or more positionals names a PDF).
@@ -369,6 +373,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
     let mut recursive = false;
     let mut dry_run = false;
     let mut strict = false;
+    let mut adts_tags = false;
     let mut iterator = rest.into_iter();
     while let Some(arg) = iterator.next() {
         match arg.as_str() {
@@ -452,6 +457,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
             "--no-video" => copy.no_video = true,
             "--strip-metadata" => copy.strip_metadata = true,
             "--drop-unsupported" => copy.drop_unsupported = true,
+            "--adts-tags" => adts_tags = true,
             "--audio-track" | "--rotate" | "--start" | "--end" | "--layout" => {
                 let flag = arg;
                 let value = take_value(&mut iterator, &flag)?;
@@ -537,6 +543,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
         font,
         resize: Box::new(resize),
         copy: Box::new(copy),
+        adts_tags,
     })
 }
 

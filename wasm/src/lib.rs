@@ -468,6 +468,16 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                     given.push(setting);
                 }
             }
+            "adts-tags" => {
+                options.adts_tags = match value {
+                    "true" | "1" | "" => true,
+                    "false" | "0" => false,
+                    _ => return Err(invalid("true or false")),
+                };
+                if options.adts_tags {
+                    given.push(Setting::AdtsTags);
+                }
+            }
             "audio-track" => {
                 let track = value
                     .parse::<u32>()
@@ -1958,7 +1968,11 @@ fn option_json(json: &mut String, option: &Setting) {
         Setting::Sheet | Setting::Delimiter | Setting::Font | Setting::Sizes => {
             json.push_str(",\"type\":\"text\"")
         }
-        Setting::NoAudio | Setting::NoVideo | Setting::StripMetadata | Setting::DropUnsupported => {
+        Setting::NoAudio
+        | Setting::NoVideo
+        | Setting::StripMetadata
+        | Setting::DropUnsupported
+        | Setting::AdtsTags => {
             json.push_str(",\"type\":\"boolean\",\"default\":false")
         }
         Setting::AudioTrack => json.push_str(",\"type\":\"integer\",\"min\":1"),
