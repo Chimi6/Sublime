@@ -72,6 +72,13 @@ The API (`sublime.js`):
 - `sublime.createMuxer(format, options)`: WebCodecs output into MP4,
   MOV, M4A, WebM or Matroska as it is encoded ("A muxer for WebCodecs");
   `sublime.remux` and `sublime.probe` for files too large to bring in.
+- `sublime.createAudioEncoder("aac", options)`: AAC packets a piece at a
+  time, for the muxer ("AAC packets for the muxer"); and
+  `sublime.estimateIndexBytes(counts)`, the room a fast-start MP4's index
+  takes.
+- `sublime.probeImage(bytes, from)`: an image's size as displayed and as
+  stored, and its Exif orientation, without converting it (see Image size
+  and orientation below).
 - `sublime.encodeRGBA(width, height, pixels, to, options)` and
   `sublime.encodeRGB(...)`: pixels you already hold (a canvas's
   `ImageData`) written as an image, with no file to parse; the result is
@@ -136,7 +143,7 @@ the resize options every image writer takes: `width`, `height`,
 `sizes` (see `DOCS/RESIZING.md`), and those of the media containers:
 `no-audio`, `no-video`, `audio-track`, `strip-metadata`, `rotate`,
 `start`, `end`, `layout` and `drop-unsupported` (see Video and audio
-files below). Two more
+files below), ADTS's `adts-tags` and M4A's `codec` (see AAC and M4A). Two more
 types come with them: `boolean`, and `time` (seconds as a number, or
 `[hours:]minutes:seconds` as text).
 For a conversion, offer the source format's `read_options` and the
@@ -158,6 +165,46 @@ does. Two of the command line's flags are not here because
 they mean nothing in the module: `--jobs` (the module has one thread)
 and `--font` (it names a file; the module takes fonts through `addFont`,
 and `font` as an option fails with a message saying so).
+
+## Image size and orientation: `probeImage`
+
+A photo's pixels are often stored on their side, with a note saying how
+to turn them: Exif's Orientation (JPEG, PNG's `eXIf`, TIFF) or HEIF's
+`irot` and `imir`. Browsers turn them (`image-orientation: from-image`,
+the default), and so does every conversion and resize here, the same
+way: a PNG tagged 6 converts and resizes upright, and `width`, `height`
+and `fit` measure the upright image. `probeImage` says what a file is
+without converting it, so a page can size a resize from what its preview
+shows:
+
+```js
+const info = sublime.probeImage(bytes, "png");
+// { format: "png", width: 3024, height: 4032,
+//   storedWidth: 4032, storedHeight: 3024, orientation: 6, color: "rgb" }
+const thumb = sublime.convert(bytes, "png", "jpeg", { width: 320, height: 427, fit: "cover" });
+```
+
+- **`width`, `height`**: the size as displayed, what `convert` writes and
+  a browser's `<img>` (its `naturalWidth` and `naturalHeight`) shows.
+- **`storedWidth`, `storedHeight`**: the pixels as the file stores them.
+- **`orientation`**: how they are turned to be shown, as Exif numbers it:
+  1 upright, 2 mirrored left to right, 3 half a turn, 4 mirrored top to
+  bottom, 5 transposed, 6 a quarter turn clockwise, 7 transverse, 8 a
+  quarter turn anticlockwise; 5 to 8 trade width and height. HEIF's
+  `irot` and `imir` are given in these terms. `null` when the file says
+  nothing that is applied, as with a WebP's `EXIF` orientation, which
+  Chromium and Firefox do not apply either, and a PNG `eXIf` after the
+  image data. The rule per format: `DOCS/formats/orientation.md`.
+- **`color`**: `"gray"`, `"gray+alpha"`, `"rgb"` or `"rgba"`.
+- **`from`** is any image format read in the module: `png`, `jpeg`,
+  `webp`, `heic`, `tiff`, `bmp`, `qoi`, `tga`, `ico`, `pdf` (its page
+  image), and the Netpbm formats. JPEG, PNG and TIFF are read no further
+  than their headers; WebP and HEIC are decoded to learn their size.
+- **Errors** throw an `Error` with the reason (a file that is not the
+  format, or a format that is not an image). The threaded loader's
+  `probeImage` is the same as a promise.
+- Exif written into the output (from JPEG and HEIC) says orientation 1:
+  the pixels are upright already, so nothing turns them twice.
 
 ## Pixels from a canvas
 
@@ -297,6 +344,27 @@ new Blob([out.bytes], { type: "audio/mpeg" });
 - **Other targets.** `encodeAudio(pcm, spec, "m4a")` and `"aac"` (see
   AAC and M4A below), `"flac"`, `"wav"` and `"aiff"` work the same way;
   an image format is `no-path`.
+- **Progress: `onProgress`.** A long encoding says how far it has come:
+  `onProgress(fraction)`, from 0 to 1, rising, once each whole percent
+  at most (a hundred calls however long the sound), the last with 1.
+  It is how much of the samples the encoder has taken; `convert` takes
+  it too, where it is how much of the input has been read.
+
+  ```js
+  const out = await sublime.encodeAudio(buffer, null, "m4a", {
+    onProgress: (fraction) => { bar.value = fraction; },
+  });
+  ```
+
+  The same in every loader. The plain one calls it during the call,
+  which holds the thread it runs on: a page sees it from a worker that
+  runs the module and posts the fraction on, or on the threaded loader,
+  where the encoding runs on a worker and each fraction comes to the
+  page as a message (between them the page's thread is free). A callback
+  that throws does not stop the encoding: the plain loader throws its
+  error when the call returns, the threaded one leaves it be. Not an
+  option of the format: it is not in `write_options`, and the module
+  never sees it.
 - **Speed.** Under node on a desktop, a song of 4 min 41 s at the default
   quality: 3.8 s in the fast module (about 75 times real time), 5.2 s in
   the small one, 1.1 s in the threaded module with eight threads, which
@@ -351,10 +419,38 @@ const m4a = sublime.convert(wavBytes, "wav", "m4a", { bitrate: 192 });
   cuts the first and keeps the second) and our own reader play exactly
   what went in, and `m4a -> wav` gives a WAV as long as the one encoded.
   An ADTS stream has no way to say so: its decoders give the silence.
+- **Tags in ADTS.** An ADTS stream (`.aac`) starts with a frame and
+  carries no tags: those of the source (even only an encoder's name,
+  which ffmpeg writes into every file) are dropped and said as a loss.
+  Firefox refuses an ADTS stream that starts with an ID3 tag, in
+  `decodeAudioData` and `<audio>` alike. `adtsTags: true` (`"adts-tags"`)
+  writes them in an ID3 tag ahead of the frames anyway, for players
+  that read one; `stripMetadata` wins over it.
 - **The M4A file** has its index first (it plays while it arrives),
   keeps the tags and cover art of a converted file (`stripMetadata`
   leaves them out), and is written with `layout: "end"` or
   `"fragmented"` when asked.
+- **The codec of an M4A file: `codec`.** Into `m4a`, `codec` says what
+  the sound is written as, so that a call does the same whichever
+  module runs it:
+
+  | `codec` | What is written |
+  |---|---|
+  | `"aac"` | AAC: the sound encoded (an ADTS stream's frames copied, as they are AAC already) |
+  | `"flac"` | FLAC in M4A, lossless: a FLAC file's frames copied as they are, other sound decoded and encoded as FLAC |
+  | `"copy"` | the source's stream as it is, never encoded: a FLAC file's frames, an ADTS stream's AAC; refused for anything else (WAV, AIFF, MP3) |
+  | `"auto"` (or absent) | the module's default, below |
+
+  The defaults, and what each module can do:
+
+  | Module | `convert` into `m4a`, `codec` absent | `remux` into `m4a`, `codec` absent | `codec: "aac"` | `codec: "flac"` |
+  |---|---|---|---|---|
+  | full modules (`sublime*.wasm`) and `sublime-audio` | AAC encoded (WAV, AIFF, FLAC, MP3), an ADTS stream's AAC copied | the FLAC frames of a FLAC file copied | `convert` encodes; `remux` is `no-path` (it never encodes) | FLAC: copied from a FLAC file (`convert` and `remux`), encoded from WAV, AIFF, MP3 or ADTS (`convert`) |
+  | `sublime-media` (no audio family) | the FLAC frames of a FLAC file copied | the same | `no-path`: this module has no AAC encoder (the message says so) | the FLAC frames of a FLAC file copied |
+
+  `codec` is honoured from the audio files (WAV, AIFF, FLAC, MP3, ADTS);
+  a container's tracks (MP4, Matroska, Ogg into M4A) are copied as they
+  are and `codec` comes back in `warnings` as having no effect.
 - **Speed and quality** against ffmpeg's encoder and libfdk_aac:
   `DOCS/benchmarks/wav-aac.md`. The threaded module encodes on one
   thread.
@@ -377,7 +473,11 @@ const info = await sublime.probeAudio(file);
 const decoding = sublime.decodeAudio(file, { start: 30, end: 90 });
 // What probeAudio says, as soon as the file's start is read: it settles
 // whether or not the loop below has begun.
-const { sampleRate, channels: count } = await decoding.info;
+const { sampleRate, channels: count, decodable, codec } = await decoding.info;
+if (!decodable) {
+  // Described, but no decoder here for `codec` (WMA in ASF, AC-3, ...):
+  // the loop below would reject with codec-unsupported. Check first.
+}
 for await (const { channels, frameOffset } of decoding) {
   // channels: a Float32Array a channel, full scale at 1.0; frameOffset: the
   // frame of the audio its first sample is (here from 30 * sampleRate on).
@@ -404,7 +504,10 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   | uncompressed | yes | yes | | |
 
   Anything else is described (`probeAudio`, `decodable: false`) and
-  refused by name: `AudioDecodeError` with `code: "codec-unsupported"`
+  refused by name; check `decodable` (in `probeAudio`'s answer, or
+  `await decoding.info`) before counting on the samples, since a file
+  whose header reads (an ASF file's, say) is described before its codec
+  is found to have no decoder here, and its decoding then rejects: `AudioDecodeError` with `code: "codec-unsupported"`
   and `codec` (`ac3`, `eac3`, ...). That includes files of a codec of
   their own there is no decoder for: MPEG audio Layer II and I (`.mp2`,
   `.mp1`; `codec` `mp2`, `mp1`, also in MPEG-TS) and ASF (`.wma`;
@@ -482,7 +585,20 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   draw of the same spectrum (a few hundredths of the signal).
 - **Chunks.** `chunkFrames` frames each (65,536 when not given), the
   last shorter. The chunk's buffer is the caller's: keep it, transfer it,
-  or let it go.
+  or let it go. A chunk's channels are views of one `ArrayBuffer`,
+  `chunk.buffer` (in every loader): to post a chunk to a worker, put
+  that buffer in the transfer list once. Listing each channel's
+  `.buffer` names the same buffer twice, and `postMessage` throws
+  `DataCloneError` ("duplicate transferable"):
+
+  ```js
+  for await (const chunk of sublime.decodeAudio(file)) {
+    // Not [chunk.channels[0].buffer, chunk.channels[1].buffer]: one buffer.
+    worker.postMessage({ channels: chunk.channels, frameOffset: chunk.frameOffset }, [chunk.buffer]);
+  }
+  ```
+
+  The channels arrive as views of the one buffer moved, as they were.
 - **Memory.** The module holds a slice of the file (1 MiB, two at most
   across a step) and a chunk, whatever the file's length; an MP4's
   sample tables beside them. `summary.read` and `summary.held` are the
@@ -514,8 +630,8 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   | `channels` | channels of what `decodeAudio` gives |
   | `bitDepth` | bits a sample of the source, for the codecs that keep them: PCM (as stored: 8 to 32 for integers, 32 or 64 for floats, a WAV's valid bits when it states fewer), FLAC and ALAC. `null` for every lossy codec (MP3, AAC, Vorbis, Opus, AC-3, ...), which has none: its samples are the decoder's floats |
   | `frames` | frames of audio at `sampleRate`. Exact where the file counts them (WAV, AIFF, FLAC with a length, MP3 with a Xing frame count, MP4, Ogg); otherwise `duration` at the rate, rounded. `null` exactly when `duration` is |
-  | `duration` | seconds: `frames` over the rate where the file counts frames; else what the container states (Matroska, ASF); else, for MPEG-TS, the audio's first and last times and the frames of its last PES packet; else, with `estimated`, what the file's size suggests (an MP3 without a frame count or a FLAC without a length at its first frame's bit rate or uncompressed, an ADTS or MPEG audio Layer II file at its first frame's size). `null` when nothing says (a live WebM) |
-  | `estimated` | `frames` and `duration` are worked out from the file's size, not stated: the decoding may give more or fewer frames |
+  | `duration` | seconds: `frames` over the rate where the file counts frames; else what the container states (Matroska, ASF); else, for MPEG-TS, the audio's first and last times and the frames of its last PES packet; else, with `estimated`, what the file's size suggests (an MP3 without a frame count or a FLAC without a length at its first frame's bit rate or uncompressed, an MPEG audio Layer II file at its first frame's size, an ADTS file at the average size of the frames in 64 KB at its start, middle and end; an ADTS file of 192 KB or less has its frames counted, exactly). `null` when nothing says (a live WebM) |
+  | `estimated` | `frames` and `duration` are worked out from the file's size, or (Matroska and WebM, but for FLAC, which states its length) from the segment's Duration, which is kept to a millisecond and counts the last block whole: the decoding may give more or fewer frames (an hour of ffmpeg's AAC in Matroska said 54 more than it decodes to) |
   | `decodable` | whether `decodeAudio` decodes the codec in this build |
   | `warnings` | `{ code, message }` for what the setup says will not be decoded as it was made (HE-AAC whose band replication keeps the core's rate); see **Warnings** |
   | `startOffsetUs` | where frame 0 sits on the file's own clock, in microseconds: 0 for a file that is audio alone; for MP4, MOV, M4A and 3GP the gaps the track's edit list starts with and a late first sample folded in, the same number `openDemuxer` gives the track as `startUs` (a phone's recording whose sound starts 200 ms after its picture says 200000); `null` for Matroska, WebM, Ogg and MPEG-TS, where only the packets' times would say |
@@ -910,7 +1026,7 @@ await sublime.remux(file, "opus", "m4a");                     // Ogg Opus into M
 await sublime.remux(file, "mp4", "mkv");                      // MP4 into Matroska
 await sublime.remux(file, "mov", "webm", { noAudio: true });  // a phone's VP9 into WebM
 await sublime.remux(file, "flac", "mkv");                     // a FLAC file into Matroska
-await sublime.remux(file, "flac", "m4a");                     // ... or into M4A
+await sublime.remux(file, "flac", "m4a");                     // ... or into M4A (the FLAC frames, in every module)
 ```
 
 An MP4, MOV, M4A or 3GP file is read by its index: its boxes where
@@ -920,8 +1036,25 @@ hold each track's next sample are kept, so a file whose sound is
 stored after its pictures is not read twice. Into Matroska or WebM a
 sample of 4 KB and more is a slice of the source in the new file and
 does not pass through the module (the slices read are for the smaller
-samples around it). A FLAC file is read through, and its frames
-are slices of the source in a Matroska, MP4 or M4A file.
+samples around it). A copy that leaves tracks out (`noVideo`, the
+pictures of a sound-only target such as `ogg` or `opus`, `noAudio`, an
+`audioTrack`) reads the kept tracks' samples alone, by the index: each
+read is a run of them, across what lies between when it is under 64 KB
+(a film's pictures are larger, and are not read). A FLAC file is read
+through, and its frames are slices of the source in a Matroska, MP4 or
+M4A file.
+
+A FLAC file cut into FLAC (`start`, `end`) is cut to the sample: the
+start is found as `decodeAudio` finds it (the seek table, then a
+bisection on frame headers), so only the frames of the span are read;
+the frames at its two edges are decoded and the samples kept encoded
+again, losslessly, at the stream's bits, rate and channels, and every
+frame between is copied with its audio as it is (each header numbered
+for the new stream, from zero). The stream description says the new
+length and the MD5 signature of the samples kept, and a warning says
+what was done (`the FLAC is cut to the sample, from 61.250000 s to
+62.500000 s ...`). A module without the audio family has no FLAC codec:
+there the cut keeps whole frames, and the warning says where they lie.
 
 From `mkv`, `webm`, `ogg`, `opus`, `ts`, `flac`, `mp4`, `mov`, `m4a`
 and `3gp`, into every container
@@ -1245,7 +1378,12 @@ handle.close();
 The muxer holds only the file's index: four bytes a chunk, and twelve
 more wherever the track changes (with video and audio taking turns,
 nearly every chunk), so a few megabytes an hour whatever the bit rate
-(two hours of video at 30 frames a second with its audio, 553,504 chunks: 14 MB while muxing, and 34 MB for the moment at `finish` when the 10 MB index is written). Chunks are passed on as they arrive and
+(two hours of video at 30 frames a second with its audio, 553,504 chunks: 14 MB while muxing, and 34 MB for the moment at `finish` when the 10 MB index is written). Measured in the module: 14.7 bytes a chunk held for video with B-frames
+and AAC taking turns chunk by chunk (4 of size, 12 a chunk, 8 a change
+of composition offset), and the module's memory grows by 26 bytes a
+chunk with its lists' spare room (half an hour, 138,374 chunks: 3.6 MB).
+It runs as well in a `Worker` (the example above is one), and with
+`onData` `finish()` returns `bytes: null`. Chunks are passed on as they arrive and
 never gathered, so memory does not grow with the media, and with the
 layouts that write chunks in arrival order (`end` and `faststart`) a
 chunk's bytes never enter the module at all: the module is told its size
@@ -1280,8 +1418,16 @@ differs for WebM and Matroska is said under "WebM and Matroska" below.
   given, about three quarters of an hour
   of video at 30 frames a second with its audio; `expectedDuration`
   reserves 64 KiB and 3 KiB a second, enough at 60 frames a second.
-  An index that outgrows the room is written at the end instead and
-  `finish` says so in `warnings`: the file is whole, but not fast-start.
+  `sublime.estimateIndexBytes({ videoSamples, audioSamples, keyframes,
+  chunks, reordered, variableFrameRate })` gives the most the index can
+  take for a file of so many samples (4 bytes a sample, 4 a key frame,
+  20 a chunk, 8 a video sample for each of `reordered` and
+  `variableFrameRate`, an eighth to spare; `keyframes` and `chunks`
+  default to every sample, the worst case): two hours at 30 frames a
+  second with AAC at 48 kHz taking turns chunk by chunk is 15.9 MB.
+  An index that outgrows the room is written at the end instead, never
+  an error: `finish` returns `layout: "end"` and says so in `warnings`;
+  the file is whole, but not fast-start.
   What is left of the room stays in the file as padding (a `free` box):
   a short recording written with the default is 4 MiB longer than its
   media. To have such a file without it, `remux` it into its own format,
@@ -1292,8 +1438,11 @@ differs for WebM and Matroska is said under "WebM and Matroska" below.
 - `tags`: `{ title: "...", artist: "..." }`.
 - `onData(bytes, position)`: called with each piece of the file and the
   position it belongs at. Positions only go up until `finish`, which
-  goes back over the start once or twice: to write the media's length
-  (`end`, `faststart`) and the index into its room (`faststart`). So the
+  goes back over the start exactly once: to write the media's length
+  (`end`), or the index into its room with the padding after it and the
+  media's length, in one piece (`faststart`; its size is the room and
+  16 bytes; with an index too large for it, the media's length alone,
+  and the index goes on at the end). So the
   sink must take a position: an OPFS sync access handle
   (`write(bytes, { at })`), a `FileSystemWritableFileStream`
   (`write({ type: "write", position, data })`), or a buffer.
@@ -1306,15 +1455,33 @@ The muxer:
 
 - `addVideoChunk(chunk, metadata)`, `addAudioChunk(chunk, metadata)`: an
   encoder's output callback, as it is.
-- `addTrack(config, { timescale, language, name, rotation })`: a track
-  from a decoder config; returns its number. Before the first chunk.
+- `addTrack(config, { timescale, language, name, rotation, encoderDelay,
+  padding, colorSpace, pixelAspect })`: a track from a decoder config;
+  returns its number. Before the first chunk. `encoderDelay` and
+  `padding` (samples of a channel, or a video track's ticks) are what
+  the encoder put before the first sample and after the last: the
+  track's edit list starts after the one and ends before the other, so
+  sound starts with picture (an AAC track also gets a `roll` sample
+  group of -1, as ffmpeg writes, whatever is given). `colorSpace` (the
+  config's own when not given: WebCodecs' names, `bt709`, `bt470bg`,
+  `smpte170m`, `bt2020`, `smpte432`; `bt709`, `smpte170m`, `linear`,
+  `iec61966-2-1`, `pq`, `hlg`; `rgb`, `bt709`, `bt470bg`, `smpte170m`,
+  `bt2020-ncl`; or H.273 numbers) is written as a `colr` box, `nclx` with
+  `fullRange` in MP4, `nclc` in MOV; `pixelAspect` (`{ num, den }`, or from
+  the config's `displayAspectWidth` and `displayAspectHeight`) as `pasp`
+  when it is not square. Every video track gets a `btrt` (its largest
+  sample, its highest bit rate over a second, its mean).
 - `addChunk(track, chunk, meta)`: `chunk` is an `EncodedVideoChunk` or
   `EncodedAudioChunk`, or its bytes (a typed array or `ArrayBuffer`) with
   `meta` `{ timestamp, duration, type }` in the chunk's own terms:
   microseconds, and `"key"` or `"delta"` (`key: true` is taken too).
   `meta.dts` is the decode time in microseconds, for reordered frames.
-- `finish()`: writes what is left and returns `{ size, warnings, bytes }`
-  (`bytes` null with `onData`). `close()` drops the muxer instead.
+- `finish()`: writes what is left and returns `{ size, warnings, bytes,
+  layout }` (`bytes` null with `onData`; `layout` where the index went:
+  `"faststart"`, `"end"` or `"fragmented"`). `close()` drops the muxer
+  instead.
+- `setPadding(track, padding)`: the padding of `addTrack`, given later:
+  any time before `finish` (a streaming encoder knows it at its end).
 - `size`: the bytes written so far.
 
 #### WebM and Matroska
@@ -1377,8 +1544,14 @@ await writable.close();
   millisecond WebM counts in; `meta.dts` is not used (Matroska stores
   when a frame is shown, in the order the frames are decoded: add them
   in that order). An Opus track is given a CodecDelay from its
-  `OpusHead`, so players drop the pre-skip and sound stays in step with
-  picture.
+  `OpusHead` (or from `encoderDelay`, which is then written as the
+  `OpusHead`'s pre-skip) and a SeekPreRoll of 80 ms, so players drop the
+  pre-skip and sound stays in step with picture. `padding`, `colorSpace`
+  and `pixelAspect` are not written in these files.
+- **Seeking and duration** come at `finish`, written back through
+  `onData` at their places (the three calls above): no room is reserved
+  at the front. A file whose sink went no further back plays from the
+  start, as a live recording does.
 - A file made this way converts on like any other:
   `sublime.convert(bytes, "webm", "mp4")`.
 
@@ -1402,20 +1575,38 @@ else is refused with a message naming it, when the track is added.
 
 Things to know:
 
-- **Order.** Chunks are written in the order they are given. Two
-  encoders running side by side interleave well enough; a muxer fed all
-  of one track and then all of the other writes a file that plays but
-  seeks badly over a network.
-- **Timestamps** are the chunks' own (microseconds) and may start
-  anywhere: the earliest track starts at zero and a track that starts
-  later keeps its delay. Video is counted in 90,000 ticks a second and
-  audio in its sample rate (`timescale` on `addTrack` overrides). A
-  chunk's `duration` may be missing: the next chunk's timestamp gives it.
+- **Order.** MP4, MOV and M4A: chunks are written in the order they are
+  given, never reordered by time; a run of adds to one track is one
+  chunk of the file (up to 1 MiB, then another), so a caller that
+  interleaves in runs of about half a second gets chunks of half a
+  second. Two encoders running side by side interleave well enough; a
+  muxer fed all of one track and then all of the other writes a file
+  that plays but seeks badly over a network. Nothing is held for a run,
+  however long (with `onData`, only its index). WebM and Matroska put
+  the chunks in order of time, through a queue of at most two seconds or
+  8 MiB a track. `fragmented` holds a piece until the next video key
+  frame after `fragmentDuration`, or 32 MiB. Chunks that come while a
+  track said to come (`video: true`) has not shown itself are held up
+  to 64 MiB; past that the call throws, naming the track.
+- **Timestamps** are the chunks' own (microseconds), when each is shown,
+  and may start anywhere: the track shown first starts at zero, and a
+  track whose first chunk is shown later starts with an empty edit of
+  that delay (not a gap in its samples). Video is counted in 90,000
+  ticks a second and audio in its sample rate (`timescale` on `addTrack`
+  overrides: `{ timescale: 30000 }` for 29.97 frames a second gives each
+  frame exactly 1001 ticks from microsecond timestamps). A sample lasts
+  until the next one's decode time; a chunk's `duration` may be missing,
+  and counts only for a track's last chunk.
+- **Large files.** Past 4 GiB the chunk offsets are 64-bit (`co64`; the
+  `mdat` box always has a 64-bit length), and a track or edit past
+  2^32 ticks gets version 1 headers (`mdhd`, `tkhd`, `mvhd`, `elst`).
 - **B-frames.** A chunk carries when it is shown, not when it is
   decoded. Without `meta.dts` each chunk is taken to be decoded when it
   is shown, and chunks must come in that order; an encoder that reorders
   frames needs `dts` given, or is refused ("time goes back"). Browsers'
-  encoders do not reorder unless asked to.
+  encoders do not reorder unless asked to. With `dts` the file has a
+  `ctts` (version 1 when a frame is shown before it is decoded) and the
+  track's edit starts at its first frame's shown time.
 - **Errors.** A chunk that is refused (an unknown track, time going
   back) throws, and the muxer stays failed: every later call throws the
   same. Nothing more is written.
@@ -1429,6 +1620,59 @@ Things to know:
 
 Both `sublime.js` and `sublime-threads.js` import `sublime-media.js`,
 which holds the muxer and the copy; ship it beside them.
+
+### AAC packets for the muxer: `createAudioEncoder`
+
+`encodeAudio(..., "aac")` writes a whole stream at once. For a mix that
+is rendered a piece at a time and muxed as it goes, the same encoder
+takes samples in pieces and hands out raw AAC packets as each is made:
+
+```js
+const encoder = await sublime.createAudioEncoder("aac", { sampleRate: 48000, channels: 2, quality: 80 });
+const track = mux.addTrack(encoder.config, { encoderDelay: encoder.encoderDelay });
+let at = 0;                                                // packets so far
+const add = (packets) => {
+  for (const packet of packets) {
+    mux.addChunk(track, packet, { timestamp: Math.round(at * 1024 / 48000 * 1e6), key: true });
+    at += 1;
+  }
+};
+for (const block of renderedBlocks) {                       // [left, right] Float32Arrays
+  add(await encoder.encode(block));
+}
+const { packets, padding } = await encoder.finish();
+add(packets);
+mux.setPadding(track, padding);                             // known only now
+```
+
+- `createAudioEncoder("aac", { sampleRate, channels, quality, bitrate,
+  effort })`: AAC-LC at 8 to 96 kHz in the standard's steps, 1, 2, 3, 5
+  or 6 channels; `quality` 1 to 100 (80 when neither is given) for a
+  variable rate, `bitrate` (kilobits a second) for a constant one,
+  `effort` `"fast"`, `"balanced"` or `"max"`: `encodeAudio`'s options.
+  A promise with the threaded loader (the encoder runs on its worker;
+  `encode` and `finish` return promises there, taken in order); the
+  encoder itself on the plain one. Comes with the audio family.
+- `config`: the `AudioDecoderConfig`: `codec` `"mp4a.40.2"`,
+  `sampleRate`, `numberOfChannels`, `description` (the
+  AudioSpecificConfig, two bytes). As `addTrack` takes it, or
+  `AudioDecoder.configure`.
+- `encoderDelay`: **1024**, the samples of a channel the stream starts
+  with that are the encoder's (a frame of silence), as in every
+  `encodeAudio` AAC stream (an `.aac` file decodes to them first; an
+  `.m4a` cuts them with its edit list). `frameSize`: 1024 samples a
+  packet.
+- `encode(planes)`: an array of `Float32Array`s, a channel each, as long
+  as each other (full scale at 1), or an `AudioData`. Returns the whole
+  packets made so far (`Uint8Array`s; none until 2048 samples are in,
+  then one for each 1024). Any length of piece; the module is handed 64
+  Ki frames at a time and holds at most three frames of samples.
+- `finish()`: `{ packets, padding }`: the last packets, and the samples
+  of a channel of silence after the last sample (0 to 1023) that end
+  the last packet. `close()` drops the encoder instead.
+- The packets are those of `encodeAudio(samples, spec, "aac", options)`
+  for the same samples, without their ADTS headers, however the samples
+  are cut (the tests hold them to it).
 
 ## The fast module
 
@@ -1779,6 +2023,9 @@ fallback is one worker. `sublime.close()` ends them all.
 - `await sublime.encodeAudio(pcm, spec, to, options)`: samples in hand
   written as an audio file, as on `Sublime` (see MP3 and samples from an
   AudioBuffer above); frames are analysed on the pool's threads.
+- `await sublime.probeImage(bytes, from)`: an image's size as displayed
+  and as stored, and its orientation, as on `Sublime` (see Image size and
+  orientation above); rejects with the reason.
 - `await sublime.encodeRGBA(width, height, pixels, to, options)` and
   `encodeRGB`: pixels in hand written as an image, as on `Sublime` (see
   Pixels from a canvas above): the same pixel format, the same holders
@@ -1970,5 +2217,9 @@ over the buffer it is given, which is how a font is held once). It calls the lib
 planner and converters directly; multi-step paths run one step at a time
 through in-memory buffers, since the browser offers no threads to the
 module. It is the one place in Sublime with `unsafe`: the lines that turn
-the host's pointer and length into a slice, and the one that reclaims a
-buffer, documented in place.
+the host's pointer and length into a slice, the one that reclaims a
+buffer, and the call of its one import, documented in place. The module
+imports one function, `sublime.progress(fraction)`, which a long call
+(`convert`, `encode_audio`) calls once each whole percent at most; the
+loaders define it (`Sublime.imports(host)`), and a page that
+instantiates the module itself gives it as `{ sublime: { progress() {} } }`.

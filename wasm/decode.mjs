@@ -292,6 +292,34 @@ for (const [path, codec] of [["containers/ac3-only.mka", "ac3"]]) {
   check(info.container === "wav" && info.codec === "pcm" && info.bitDepth === 24 && info.channels === 2 && !info.estimated, `probe wav: ${JSON.stringify(info)}`);
   const piped = await sublime.probeAudio(blob(fixture("flac/piped-unknown-length.flac")));
   check(piped.estimated && piped.duration > 0 && piped.frames === Math.round(piped.duration * piped.sampleRate), `probe piped flac: ${JSON.stringify(piped)}`);
+  // ADTS: a short stream's frames are counted, so its length is exact;
+  // a long one's is estimated from frames through the whole file, not
+  // the first alone (a quiet start made it far off).
+  for (const path of listing("aac", [".aac"])) {
+    const bytes = fixture(path);
+    const counted = await sublime.probeAudio(blob(bytes));
+    const decoded = await decodeAll(blob(bytes));
+    check(!counted.estimated && counted.frames === decoded.channels[0].length, `probe ${path}: ${JSON.stringify(counted)} decoded ${decoded.channels[0].length}`);
+  }
+  const rate = 22050;
+  const tone = new Float32Array(rate * 40);
+  let noise = 1;
+  for (let index = rate * 2; index < tone.length; index += 1) {
+    const time = index / rate;
+    noise = (Math.imul(noise, 1664525) + 1013904223) >>> 0;
+    tone[index] = 0.12 * [220, 331, 587, 1201, 3107].reduce((sum, pitch) => sum + Math.sin(time * pitch * 2 * Math.PI), 0) + (noise / 2 ** 32) * 0.2 - 0.1;
+  }
+  const long = await sublime.encodeAudio(tone, { sampleRate: rate, channels: 1 }, "aac");
+  let frames = 0;
+  for (let at = 0; at + 7 <= long.bytes.length; at += ((long.bytes[at + 3] & 3) << 11) | (long.bytes[at + 4] << 3) | (long.bytes[at + 5] >> 5)) {
+    frames += ((long.bytes[at + 6] & 3) + 1) * 1024;
+  }
+  // Matroska's Duration is not the packets' frames: an estimate.
+  const matroska = await sublime.probeAudio(blob(fixture("aac/ffmpeg-32-44-mono.mka")));
+  const matroskaFrames = (await decodeAll(blob(fixture("aac/ffmpeg-32-44-mono.mka")))).channels[0].length;
+  check(matroska.estimated && matroska.frames !== matroskaFrames && Math.abs(matroska.frames - matroskaFrames) <= 2048, `probe ffmpeg's AAC in Matroska: ${JSON.stringify(matroska)} decoded ${matroskaFrames}`);
+  const guessed = await sublime.probeAudio(blob(long.bytes));
+  check(long.bytes.length > 200000 && guessed.estimated && Math.abs(guessed.frames - frames) / frames < 0.03, `probe a long ADTS stream: ${JSON.stringify(guessed)} for ${frames} frames of ${long.bytes.length} bytes`);
 }
 
 // --- errors are named ---
@@ -352,6 +380,26 @@ for (const [path, codec] of [["containers/ac3-only.mka", "ac3"]]) {
   let handed = 0;
   const summary = await sublime.decodeAudio(blob(bytes), { onChunk(chunk) { handed += chunk.channels[0].length; } });
   check(handed === expected.channels[0].length && summary.frames === handed, `onChunk: ${handed}, ${JSON.stringify(summary)}`);
+  // A chunk's channels are views of one buffer, `chunk.buffer`: a
+  // transfer list names it once (each channel's would name it twice).
+  let moved = 0;
+  let duplicate = null;
+  for await (const chunk of sublime.decodeAudio(blob(bytes))) {
+    check(chunk.channels.length === 2 && chunk.channels.every((channel) => channel.buffer === chunk.buffer), "a chunk's channels are views of chunk.buffer");
+    if (!duplicate) {
+      try {
+        structuredClone(chunk.channels, { transfer: chunk.channels.map((channel) => channel.buffer) });
+        duplicate = "no error";
+      } catch (error) {
+        duplicate = error.name;
+      }
+    }
+    const frames = chunk.channels[0].length;
+    const sent = structuredClone({ channels: chunk.channels }, { transfer: [chunk.buffer] });
+    check(chunk.buffer.byteLength === 0 && sent.channels[1].length === frames && sent.channels[0].buffer === sent.channels[1].buffer, "a chunk moves with its buffer transferred once");
+    moved += frames;
+  }
+  check(duplicate === "DataCloneError" && moved === expected.channels[0].length, `chunk.buffer: ${duplicate}, ${moved} frames moved`);
 }
 
 // --- MPEG audio Layer II and WMA: refused by codec, not as no audio ---

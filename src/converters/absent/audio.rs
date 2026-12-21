@@ -37,3 +37,17 @@ pub fn encode_samples(
         crate::families::not_in_build_message(to),
     ))
 }
+
+/// `encode_samples`, telling a progress callback: which this build has
+/// nothing to tell of.
+pub fn encode_samples_reporting(
+    to: &'static Format,
+    sample_rate: u32,
+    channels: u16,
+    samples: &Samples<'_>,
+    output: &mut dyn Write,
+    context: &mut Context<'_>,
+    _progress: &mut dyn FnMut(f64),
+) -> Result<Fidelity, ConvertError> {
+    encode_samples(to, sample_rate, channels, samples, output, context)
+}

@@ -300,16 +300,44 @@ fn the_chosen_track_is_copied_and_tags_kept() {
         "{:?}",
         converted.losses
     );
-    // Tags go into an ID3 tag, unless asked not to.
+    // Tags are dropped, a loss: some players (Firefox) refuse an ADTS
+    // stream behind an ID3 tag. They go into one only when asked.
     let tagged = fixture("mp4/aac-tags-cover.m4a");
-    let kept = convert(&tagged, "m4a", "aac", &ConvertOptions::default());
+    let plain = convert(&tagged, "m4a", "aac", &ConvertOptions::default());
+    assert!(AdtsHeader::parse(&plain.bytes).is_some());
+    assert!(
+        plain
+            .losses
+            .iter()
+            .any(|loss| loss == sublime::io::aacenc::TAGS_DROPPED),
+        "{:?}",
+        plain.losses
+    );
+    let asked = ConvertOptions {
+        adts_tags: true,
+        ..ConvertOptions::default()
+    };
+    let kept = convert(&tagged, "m4a", "aac", &asked);
     assert!(kept.bytes.starts_with(b"ID3"));
+    assert!(
+        !kept
+            .losses
+            .iter()
+            .any(|loss| loss == sublime::io::aacenc::TAGS_DROPPED)
+    );
     let stripped = convert(&tagged, "m4a", "aac", &strip());
     assert!(!stripped.bytes.starts_with(b"ID3"));
+    assert!(
+        !stripped
+            .losses
+            .iter()
+            .any(|loss| loss == sublime::io::aacenc::TAGS_DROPPED)
+    );
     assert_eq!(
         units(&adts_frames(&kept.bytes)),
         units(&adts_frames(&stripped.bytes))
     );
+    assert_eq!(plain.bytes, stripped.bytes);
 }
 
 #[test]

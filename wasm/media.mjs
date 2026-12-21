@@ -698,6 +698,15 @@ if (formats.some((format) => format.id === "aac")) {
   check(intoM4a.status.startsWith("converted") && intoM4a.warnings.some((warning) => warning.includes("no edit list")), `aac -> m4a copies the frames: ${intoM4a.status} ${intoM4a.message}`);
   const back = await sublime.convert(intoM4a.bytes, "m4a", "aac");
   check(back.status.startsWith("converted") && same(back.bytes, intoAdts.bytes), `mp4 -> aac -> m4a -> aac is the same frames: ${back.status} ${back.message}`);
+  // Tags are dropped from ADTS by default (Firefox refuses a stream
+  // behind an ID3 tag), a loss; `adtsTags` writes them ahead.
+  const tagged = fixture("aac-tags-cover.m4a");
+  const untagged = await sublime.convert(tagged, "m4a", "aac");
+  check(untagged.bytes[0] === 0xff && untagged.losses.some((loss) => loss.includes("adts-tags")), `m4a -> aac drops the tags: ${untagged.bytes.subarray(0, 3)} ${JSON.stringify(untagged.losses)}`);
+  const withTags = await sublime.convert(tagged, "m4a", "aac", { adtsTags: true });
+  check(withTags.bytes[0] === 0x49 && withTags.bytes[1] === 0x44 && withTags.bytes[2] === 0x33 && same(adtsUnits(withTags.bytes).units.flatMap((unit) => [...unit]), adtsUnits(untagged.bytes).units.flatMap((unit) => [...unit])), `m4a -> aac with adtsTags writes an ID3 tag: ${withTags.status} ${withTags.message}`);
+  const aac = formats.find((format) => format.id === "aac");
+  check(aac.write_options.some((option) => option.name === "adts-tags" && option.type === "boolean"), `aac lists adts-tags: ${names(aac.write_options)}`);
   const notCopied = await sublime.remux(new Blob([clip]), "mp4", "aac");
   check(notCopied.status === "no-path" || notCopied.status === "failed", `remux leaves mp4 -> aac to convert: ${notCopied.status} ${notCopied.message}`);
 }

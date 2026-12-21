@@ -387,6 +387,9 @@ pub struct FlacStreamWriter<'a> {
     /// Where the stream description's body is in the output.
     info_at: u64,
     samples: u64,
+    /// The first sample of the stream the first frame written holds,
+    /// and the one after the last frame's, where the headers say.
+    span: Option<(u64, u64)>,
     notes: Notes,
 }
 
@@ -403,6 +406,7 @@ impl<'a> FlacStreamWriter<'a> {
             info: StreamInfo::default(),
             info_at: 8,
             samples: 0,
+            span: None,
             notes: Notes::default(),
         }
     }
@@ -480,6 +484,20 @@ impl MediaSink for FlacStreamWriter<'_> {
     fn packet(&mut self, packet: &Packet<'_>) -> io::Result<()> {
         if let Ok(frame) = parse_header(packet.data) {
             self.samples += frame.block_size as u64;
+            // Where the frame lies in the stream: its number is its
+            // first sample, or its index in a stream of one block size.
+            let info = &self.info;
+            let fixed = info.min_block_size == info.max_block_size && info.max_block_size > 0;
+            let first = match (frame.variable, fixed) {
+                (true, _) => Some(frame.number),
+                (false, true) => frame.number.checked_mul(u64::from(info.max_block_size)),
+                (false, false) => None,
+            };
+            if let Some(first) = first {
+                let end = first.saturating_add(frame.block_size as u64);
+                let start = self.span.map_or(first, |(start, _)| start);
+                self.span = Some((start, end));
+            }
         }
         self.output.write_all(packet.data)
     }
@@ -489,6 +507,17 @@ impl MediaSink for FlacStreamWriter<'_> {
     }
 
     fn notes(&mut self, notes: &mut Notes) {
+        // A cut keeps whole frames: where they lie, which is not where
+        // it was asked to be.
+        let cut = self.info.total_samples > 0 && self.samples != self.info.total_samples;
+        if cut && let Some((start, end)) = self.span {
+            let rate = f64::from(self.info.sample_rate.max(1));
+            self.notes.warn(format!(
+                "the FLAC is cut at whole frames, nothing encoded again: it runs from {:.6} s to {:.6} s of the stream",
+                start as f64 / rate,
+                end as f64 / rate
+            ));
+        }
         notes.append(std::mem::take(&mut self.notes));
     }
 }

@@ -111,11 +111,38 @@ export class Sublime {
       }
       bytes = await response.arrayBuffer();
     }
-    const { module, instance } = await WebAssembly.instantiate(bytes, {});
+    const host = { progress: null };
+    const { module, instance } = await WebAssembly.instantiate(bytes, Sublime.imports(host));
     // Only a module with the containers needs the media code.
     const media = hasMedia(module) ? await import("./sublime-media.js") : null;
     const decoding = hasDecode(module) ? await import("./sublime-decode.js") : null;
-    return new Sublime(instance, module, media, decoding);
+    return new Sublime(instance, module, media, decoding, host);
+  }
+
+  /**
+   * What the module imports: `sublime.progress(fraction)`, which a long
+   * call (`convert`, `encodeAudio`) calls as it goes, once each whole
+   * percent at most. `host.progress` is the callback of the call under
+   * way (its `onProgress`), or null.
+   */
+  static imports(host) {
+    return {
+      sublime: {
+        progress: (fraction) => {
+          const told = host.progress;
+          if (!told) {
+            return;
+          }
+          try {
+            told(fraction);
+          } catch (error) {
+            // Thrown into the module it would end the call as a crash:
+            // held and thrown when the call returns.
+            host.error ??= error;
+          }
+        },
+      },
+    };
   }
 
   /**
@@ -125,7 +152,8 @@ export class Sublime {
    * video and audio containers; `load` passes it. `decoding` is
    * `sublime-decode.js` likewise, for a module with the audio family.
    */
-  constructor(instance, module, media = null, decoding = null) {
+  constructor(instance, module, media = null, decoding = null, host = { progress: null }) {
+    this.#host = host;
     this.exports = instance.exports;
     this.module = module;
     this.restarting = null;
@@ -137,6 +165,30 @@ export class Sublime {
 
   #decodeCode = null;
   #hasDecode = false;
+  /** The callback of the call under way, for the module's progress import. */
+  #host = { progress: null };
+
+  /**
+   * Runs `call` with `onProgress` (when it is a function) as the
+   * callback the module's progress reaches; a callback that threw has
+   * its error thrown once the call is over.
+   */
+  #reporting(onProgress, call) {
+    this.#host.progress = typeof onProgress === "function" ? onProgress : null;
+    this.#host.error = undefined;
+    let result;
+    try {
+      result = call();
+    } finally {
+      this.#host.progress = null;
+    }
+    const thrown = this.#host.error;
+    this.#host.error = undefined;
+    if (thrown !== undefined) {
+      throw thrown;
+    }
+    return result;
+  }
 
   /** `sublime-decode.js`, or why `decodeAudio` and `probeAudio` are not to be had. */
   #decoding() {
@@ -202,9 +254,12 @@ export class Sublime {
    * (frames a chunk, 65,536 when not given; the last chunk may be
    * shorter), and `onChunk(chunk)`.
    *
-   * Each chunk is `{ channels, sampleRate, frameOffset }`: `channels` a
-   * `Float32Array` a channel (full scale at 1.0, not clipped), at the
-   * file's own `sampleRate`, never resampled; `frameOffset` the frame of
+   * Each chunk is `{ channels, buffer, sampleRate, frameOffset }`:
+   * `channels` a `Float32Array` a channel (full scale at 1.0, not
+   * clipped), at the file's own `sampleRate`, never resampled, every one
+   * a view of the one `ArrayBuffer` that is `buffer` (to post a chunk
+   * on, transfer `[chunk.buffer]`: the channels' buffers listed each
+   * would name it twice, which throws); `frameOffset` the frame of
    * the audio its first sample is. With `onChunk`, resolves once every
    * chunk was handed to it (awaited when it returns a promise) to the
    * summary: what `probeAudio` says, with `read` (bytes of the file read),
@@ -293,6 +348,11 @@ export class Sublime {
    * post it to another thread, which would clone the module's whole memory.
    */
   convert(input, from, to, options = {}) {
+    const { onProgress, ...rest } = options;
+    return this.#reporting(onProgress, () => this.#convert(input, from, to, rest));
+  }
+
+  #convert(input, from, to, options) {
     if (!this.exports) {
       return Sublime.#crashed("Sublime is reloading after a failed conversion; await ready() and retry");
     }
@@ -321,6 +381,44 @@ export class Sublime {
     this.exports.dealloc(toPtr, toBytes.length);
     this.exports.dealloc(fromPtr, fromBytes.length);
     return this.#result(code, copy);
+  }
+
+  /**
+   * Describes an image file without converting it: `{ format, width,
+   * height, storedWidth, storedHeight, orientation, color }`. `width` and
+   * `height` are the size as displayed: what `convert` writes, what a
+   * resize's `width`, `height` and `fit` are measured against, and what a
+   * browser's `<img>` shows. `storedWidth` and `storedHeight` are the
+   * pixels as the file stores them; `orientation` is how they are turned
+   * to be shown, as Exif numbers it (1 upright, 6 a quarter turn
+   * clockwise, 8 anticlockwise, 2 to 5 and 7 mirrored), or null when the
+   * file does not say. `color` is "gray", "gray+alpha", "rgb" or "rgba".
+   * `input` is as `convert`'s, `from` an image format id ("png",
+   * "jpeg", "webp", "heic", ...). Throws an Error with the reason when the
+   * file cannot be read as `from`.
+   */
+  probeImage(input, from) {
+    if (!this.exports) {
+      throw new Error("Sublime is reloading after a failed conversion; await ready() and retry");
+    }
+    const source = Sublime.#bytes(input, "the input");
+    const fromBytes = new TextEncoder().encode(from);
+    const fromPtr = this.#place(fromBytes);
+    const inputPtr = this.#place(source);
+    let code;
+    try {
+      code = this.exports.probe_image(fromPtr, fromBytes.length, inputPtr, source.length);
+    } catch (error) {
+      this.#restart();
+      throw new Error(`the probe crashed (${error.message}); Sublime was reloaded`);
+    }
+    this.exports.dealloc(inputPtr, source.length);
+    this.exports.dealloc(fromPtr, fromBytes.length);
+    const message = this.#message();
+    if (code !== 0) {
+      throw new Error(message);
+    }
+    return JSON.parse(message);
   }
 
   /**
@@ -369,8 +467,19 @@ export class Sublime {
    * `spec` is `{ sampleRate, channels }`, and `{ planar: true }` says a
    * single Float32Array holds a channel after another. Floats have full
    * scale at 1. The samples are copied into the module's memory once.
+   *
+   * `options.onProgress(fraction)`, when given, is called as the encoder
+   * takes the samples: 0 to 1, once each whole percent at most, the last
+   * with 1 (`convert` takes it too: how much of its input was read). It
+   * runs during the call, on this thread; an error it throws is thrown
+   * when the call returns.
    */
   encodeAudio(pcm, spec, to, options = {}) {
+    const { onProgress, ...rest } = options;
+    return this.#reporting(onProgress, () => this.#encodeAudio(pcm, spec, to, rest));
+  }
+
+  #encodeAudio(pcm, spec, to, options) {
     if (!this.exports) {
       return Sublime.#crashed("Sublime is reloading after a failed conversion; await ready() and retry");
     }
@@ -670,6 +779,36 @@ export class Sublime {
     return new Muxer(this.#media(), format, options);
   }
 
+  /**
+   * The most bytes a fast-start MP4's index takes for a file of so many
+   * samples: what to give `createMuxer`'s `reserve`. See
+   * `estimateIndexBytes` in `sublime-media.js`.
+   */
+  estimateIndexBytes(options) {
+    return this.#code().estimateIndexBytes(options);
+  }
+
+  /**
+   * A streaming audio encoder, for samples that come a piece at a time
+   * and packets that go to a muxer: `createAudioEncoder("aac", {
+   * sampleRate, channels, quality, bitrate, effort })` (AAC-LC). Its
+   * `config` is the `AudioDecoderConfig` (`description`: the
+   * AudioSpecificConfig), `encoderDelay` and `frameSize` are 1024
+   * samples; `encode(planes)` returns the whole packets made so far and
+   * `finish()` the rest and the `padding`. Comes with the audio family
+   * (`sublime-decode.js`). See `AacEncoder` there.
+   */
+  createAudioEncoder(codec, options = {}) {
+    const code = this.#decoding();
+    const backend = code.exportsEncodeBackend(() => {
+      if (!this.exports) {
+        throw new Error("Sublime was reloaded after a crash; start the encoder again");
+      }
+      return this.exports;
+    });
+    return code.createAudioEncoder(backend, codec, options);
+  }
+
   /** The module's media calls, on whichever instance is current. */
   #media() {
     return this.#code().exportsBackend(() => {
@@ -815,9 +954,9 @@ export class Sublime {
       return;
     }
     try {
-      this.exports = new WebAssembly.Instance(this.module, {}).exports;
+      this.exports = new WebAssembly.Instance(this.module, Sublime.imports(this.#host)).exports;
     } catch {
-      this.restarting = WebAssembly.instantiate(this.module, {}).then((instance) => {
+      this.restarting = WebAssembly.instantiate(this.module, Sublime.imports(this.#host)).then((instance) => {
         this.exports = instance.exports;
         this.restarting = null;
       });

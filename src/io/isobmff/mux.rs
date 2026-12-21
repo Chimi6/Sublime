@@ -182,6 +182,57 @@ impl SampleTables {
         self.add_time(1, duration);
     }
 
+    /// Bytes the tables hold (for the tests: what a muxer costs a
+    /// sample).
+    #[cfg(test)]
+    fn held(&self) -> usize {
+        4 * (self.sizes.len() + self.sync.len() + self.chunk_samples.len())
+            + 8 * (self.times.len() + self.offsets.len() + self.chunk_offsets.len())
+    }
+
+    /// The `btrt` payload of the samples taken: the largest sample, and
+    /// the highest bitrate over any second and the mean, in bits a
+    /// second, the track's `timescale` given.
+    fn bitrates(&self, timescale: u32) -> [u32; 3] {
+        let largest = self.sizes.iter().copied().max().unwrap_or(0);
+        let total: u64 = self.sizes.iter().map(|size| u64::from(*size)).sum();
+        let scale = u64::from(timescale.max(1));
+        let mean = (total * 8 * scale)
+            .checked_div(self.duration)
+            .unwrap_or(0)
+            .min(u64::from(u32::MAX)) as u32;
+        // A second's window, slid over the samples by their decode
+        // times; the times from their run-length form.
+        let mut starts = Vec::with_capacity(self.sizes.len());
+        let mut time = 0u64;
+        for (count, delta) in &self.times {
+            for _ in 0..*count {
+                starts.push(time);
+                time += u64::from(*delta);
+            }
+        }
+        let mut highest = 0u64;
+        let mut window = 0u64;
+        let mut first = 0usize;
+        for (index, size) in self.sizes.iter().enumerate() {
+            let Some(start) = starts.get(index) else {
+                break;
+            };
+            window += u64::from(*size);
+            while starts
+                .get(first)
+                .is_some_and(|earliest| *earliest + scale <= *start)
+            {
+                window -= u64::from(self.sizes[first]);
+                first += 1;
+            }
+            highest = highest.max(window);
+        }
+        // A track shorter than a second: its mean.
+        let highest = (highest * 8).max(u64::from(mean)).min(u64::from(u32::MAX)) as u32;
+        [largest, highest, mean]
+    }
+
     fn write(&self, writer: &mut BoxWriter, base: u64, wide: bool) {
         writer.open_full(b"stts", 0, 0);
         writer.u32(self.times.len() as u32);
@@ -656,6 +707,9 @@ pub struct Finished {
     /// Its chunk offsets already count its own length.
     pub insert: Option<Patch>,
     pub warnings: Vec<String>,
+    /// Whether the index went after the media: the `End` layout, or a
+    /// `Reserve` whose room was too small for it.
+    pub index_last: bool,
 }
 
 struct FragmentSample {
@@ -676,6 +730,17 @@ struct WriterTrack {
     /// it after the priming: an encoder's padding at the end is not
     /// (`set_length`).
     length: Option<i64>,
+    /// Ticks at the end of the track's media not presented: an
+    /// encoder's padding (`set_padding`).
+    padding: i64,
+    /// The roll distance of every sample, for a codec whose decoder
+    /// needs the frames before one to give it whole (AAC: -1), written
+    /// as a `roll` sample group (`set_roll`).
+    roll: Option<i16>,
+    /// Boxes to end the sample entry with (`colr`, `pasp`), and whether
+    /// a `btrt` is made for it at the end (`set_entry_boxes`).
+    entry_boxes: Vec<u8>,
+    bitrate_box: bool,
     /// The decode time of the packet taken last.
     last: Option<i64>,
     last_delta: u32,
@@ -688,6 +753,11 @@ struct WriterTrack {
 
 /// The most a chunk holds before the next begins.
 const CHUNK_BYTES: u64 = 1 << 20;
+
+/// The most bytes a fragmented file's piece gathers: past them it is
+/// written at the next packet, key frame or not, so a stream without key
+/// frames is not held whole.
+const FRAGMENT_BYTES: usize = 32 << 20;
 
 /// A muxer fed one packet at a time.
 pub struct Mp4Writer {
@@ -713,6 +783,12 @@ pub struct Mp4Writer {
     /// encoder's), so that where each track starts is said with an edit
     /// list made here.
     own_timeline: bool,
+    /// Whether a packet's `pts` is when it is shown on the movie's
+    /// clock (an encoder's timestamps), so that a late track is late by
+    /// its first shown time (`set_shown_times`). Otherwise by its first
+    /// decode time, its reordering cut by its edit's media time (a
+    /// demuxer's packets, whose first decode time is where they start).
+    shown_times: bool,
 }
 
 impl Mp4Writer {
@@ -783,6 +859,10 @@ impl Mp4Writer {
                 first: None,
                 priming: 0,
                 length: None,
+                padding: 0,
+                roll: None,
+                entry_boxes: Vec::new(),
+                bitrate_box: false,
                 last: None,
                 last_delta: 0,
                 fragment: Vec::new(),
@@ -804,6 +884,7 @@ impl Mp4Writer {
             meta,
             timescale: timescale.max(1),
             own_timeline: false,
+            shown_times: false,
         })
     }
 
@@ -823,6 +904,44 @@ impl Mp4Writer {
         if let Some(found) = self.tracks.get_mut(track) {
             found.length = Some(ticks.max(0));
         }
+    }
+
+    /// Says that the last `ticks` of a track's media are an encoder's
+    /// padding, not presented: the edit list a muxer on its own
+    /// timeline makes ends before them.
+    pub fn set_padding(&mut self, track: usize, ticks: i64) {
+        if let Some(found) = self.tracks.get_mut(track) {
+            found.padding = ticks.max(0);
+        }
+    }
+
+    /// Says that every sample of a track needs the `distance` before it
+    /// (negative) decoded first to be given whole: written as a `roll`
+    /// sample group, which tells a player starting or cutting there to
+    /// decode from that far back (AAC's is -1).
+    pub fn set_roll(&mut self, track: usize, distance: i16) {
+        if let Some(found) = self.tracks.get_mut(track) {
+            found.roll = Some(distance);
+        }
+    }
+
+    /// Boxes to add at the end of a track's sample entry (a video
+    /// track's `colr` and `pasp`), and whether to add a `btrt` with the
+    /// rates its samples turn out to have (not in a fragmented file,
+    /// whose index is written before them).
+    pub fn set_entry_boxes(&mut self, track: usize, boxes: Vec<u8>, bitrate_box: bool) {
+        if let Some(found) = self.tracks.get_mut(track) {
+            found.entry_boxes = boxes;
+            found.bitrate_box = bitrate_box;
+        }
+    }
+
+    /// Says that packets' `pts` are when each is shown on one clock for
+    /// all tracks (an encoder's timestamps, with decode times before
+    /// them for reordered frames): a track that starts late waits from
+    /// the first track's first shown packet to its own.
+    pub fn set_shown_times(&mut self) {
+        self.shown_times = true;
     }
 
     /// Sets the movie's timescale, which edit lists are counted in: a
@@ -1037,7 +1156,13 @@ impl Mp4Writer {
         let leads = !has_video || found.out.track.kind == TrackKind::Video;
         let elapsed = time.dts - found.fragment_start;
         let target = i64::from(millis) * i64::from(found.out.track.timescale) / 1000;
-        let full = !found.fragment.is_empty() && leads && time.keyframe && elapsed >= target;
+        let gathered: usize = self
+            .tracks
+            .iter()
+            .map(|track| track.fragment_data.len())
+            .sum();
+        let full = !found.fragment.is_empty()
+            && ((leads && time.keyframe && elapsed >= target) || gathered >= FRAGMENT_BYTES);
         let found = &mut self.tracks[track];
         let delta = found.note_time(&time)?;
         if let (Some(delta), Some(last)) = (delta, found.fragment.last_mut()) {
@@ -1075,12 +1200,15 @@ impl Mp4Writer {
     }
 
     /// The earliest first packet of any track, as ticks of a timescale.
-    fn earliest(&self) -> Option<(i64, u32)> {
+    /// By decode time, or with `shown` by the time the first packet is
+    /// shown.
+    fn earliest(&self, shown: bool) -> Option<(i64, u32)> {
         let mut earliest: Option<(i64, u32)> = None;
         for found in &self.tracks {
-            let Some((dts, _)) = found.first else {
+            let Some((decoded, presented)) = found.first else {
                 continue;
             };
+            let dts = if shown { presented } else { decoded };
             let scale = found.out.track.timescale;
             let sooner = earliest.is_none_or(|(other, other_scale)| {
                 crate::media::earlier(dts, scale, other, other_scale).is_lt()
@@ -1098,12 +1226,13 @@ impl Mp4Writer {
             // The first piece: the short index goes before it.
             self.check_described()?;
             self.origin = if self.own_timeline {
-                self.earliest()
+                self.earliest(false)
             } else {
                 Some((0, 1))
             };
             let own_timeline = self.own_timeline;
             for found in &mut self.tracks {
+                found.end_entry(false);
                 let offset = found.first.map_or(0, |(dts, pts)| pts - dts) + found.priming;
                 if offset != 0 && own_timeline {
                     found.out.track.edits = vec![Edit {
@@ -1198,7 +1327,12 @@ impl Mp4Writer {
         }
         // Tracks that start late, or whose first frame is shown after
         // it is decoded, say so in an edit list.
-        let earliest = self.earliest();
+        // A track that starts after the movie waits for its time (an
+        // empty edit): after the first track's first decode time, or
+        // with packets stamped with when they are shown (an encoder's),
+        // after the first shown.
+        let shown = self.shown_times;
+        let earliest = self.earliest(shown);
         let movie_scale = self.timescale;
         let own_timeline = self.own_timeline;
         for found in &mut self.tracks {
@@ -1206,9 +1340,17 @@ impl Mp4Writer {
                 continue;
             };
             let scale = found.out.track.timescale;
-            let late = dts - rescale(origin, origin_scale, scale);
+            let late = if shown { pts } else { dts } - rescale(origin, origin_scale, scale);
             let offset = pts - dts + found.priming;
-            if (late <= 0 && offset == 0 && found.length.is_none()) || !own_timeline {
+            if own_timeline {
+                found.end_entry(true);
+                if let Some(distance) = found.roll {
+                    found.out.tables.extra = roll_group(distance, found.out.tables.count);
+                }
+            }
+            if (late <= 0 && offset == 0 && found.length.is_none() && found.padding == 0)
+                || !own_timeline
+            {
                 continue;
             }
             let mut edits = Vec::new();
@@ -1218,7 +1360,8 @@ impl Mp4Writer {
                     media_time: None,
                 });
             }
-            let mut shown = (found.out.tables.duration as i64 - offset.max(0)).max(0);
+            let mut shown =
+                (found.out.tables.duration as i64 - offset.max(0) - found.padding).max(0);
             if let Some(length) = found.length {
                 shown = shown.min(length);
             }
@@ -1261,22 +1404,30 @@ impl Mp4Writer {
             // The index and, after it, a `free` box over what is left of
             // the room: nothing, or at least a box header.
             if length == room || length + 8 <= room {
+                // One write back: the index, a `free` box over what is
+                // left of the room, and the media's header with its
+                // length, which follows the room.
                 let mut bytes = moov;
                 if length < room {
                     bytes.extend_from_slice(&((room - length) as u32).to_be_bytes());
                     bytes.extend_from_slice(b"free");
+                    bytes.resize(room as usize, 0);
                 }
-                finished.patches.push(Patch {
+                bytes.extend_from_slice(&1u32.to_be_bytes());
+                bytes.extend_from_slice(b"mdat");
+                bytes.extend_from_slice(&(media_length).to_be_bytes());
+                finished.patches = vec![Patch {
                     offset: self.reserve_at,
                     bytes,
-                    what: "the index, in the room left for it at the start",
-                });
+                    what: "the index, in the room left for it at the start, and the length of the media",
+                }];
                 return Ok(finished);
             }
             finished.warnings.push(format!(
                 "the index needs {length} bytes and {room} were reserved, so it was written at the end: the file is whole but does not start fast"
             ));
         }
+        finished.index_last = true;
         self.emit(out, &moov)?;
         Ok(finished)
     }
@@ -1288,7 +1439,59 @@ fn composition(time: &PacketTime) -> Result<i32, MediaError> {
         .map_err(|_| MediaError::malformed("a packet shown too long after it is decoded"))
 }
 
+/// A `roll` sample group (ISO/IEC 14496-12, 10.1) putting all `count`
+/// samples at roll distance `distance`: the `sgpd` and `sbgp` boxes.
+fn roll_group(distance: i16, count: u64) -> Vec<u8> {
+    let mut writer = BoxWriter::new();
+    writer.open_full(b"sgpd", 1, 0);
+    writer.raw(b"roll");
+    writer.u32(2);
+    writer.u32(1);
+    writer.u16(distance as u16);
+    writer.close();
+    writer.open_full(b"sbgp", 0, 0);
+    writer.raw(b"roll");
+    let mut left = count;
+    let runs = count.div_ceil(u64::from(u32::MAX)).max(1);
+    writer.u32(runs as u32);
+    for _ in 0..runs {
+        let run = left.min(u64::from(u32::MAX));
+        writer.u32(run as u32);
+        writer.u32(1);
+        left -= run;
+    }
+    writer.close();
+    writer.finish()
+}
+
+/// `entry` with `boxes` added at its end, its size counting them.
+fn extended_entry(entry: &mut Vec<u8>, boxes: &[u8]) {
+    if entry.len() < 8 || boxes.is_empty() {
+        return;
+    }
+    entry.extend_from_slice(boxes);
+    let size = u32::try_from(entry.len()).unwrap_or(u32::MAX);
+    entry[..4].copy_from_slice(&size.to_be_bytes());
+}
+
 impl WriterTrack {
+    /// Ends the track's sample entry with the boxes asked for, once:
+    /// when the file is `whole`, a `btrt` too.
+    fn end_entry(&mut self, whole: bool) {
+        let mut boxes = std::mem::take(&mut self.entry_boxes);
+        if self.bitrate_box && whole && self.out.track.frame.is_none() {
+            let mut writer = BoxWriter::new();
+            writer.open(b"btrt");
+            for value in self.out.tables.bitrates(self.out.track.timescale) {
+                writer.u32(value);
+            }
+            writer.close();
+            boxes.extend_from_slice(&writer.finish());
+        }
+        self.bitrate_box = false;
+        extended_entry(&mut self.out.entry, &boxes);
+    }
+
     /// Records a packet's time; the true duration of the packet before
     /// it, when there was one.
     fn note_time(&mut self, time: &PacketTime) -> Result<Option<u32>, MediaError> {
@@ -1330,5 +1533,248 @@ impl PacketSink for WriterSink<'_> {
             keyframe: packet.keyframe,
         };
         self.writer.write(packet.track, time, data, self.out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::{Audio, Video};
+
+    fn video_track() -> Track {
+        let mut track = Track::new(1, TrackKind::Video, Codec::H264, 90_000);
+        track.config = vec![1, 100, 0, 31, 0xFF, 0xE0, 0];
+        track.video = Some(Video {
+            width: 64,
+            height: 64,
+            rotation: 0,
+        });
+        track
+    }
+
+    fn audio_track() -> Track {
+        let mut track = Track::new(2, TrackKind::Audio, Codec::Aac, 48_000);
+        track.config = vec![0x11, 0x90];
+        track.audio = Some(Audio {
+            sample_rate: 48_000,
+            channels: 2,
+            bits: 16,
+        });
+        track
+    }
+
+    fn options(layout: Layout) -> WriterOptions {
+        WriterOptions {
+            brand: Brand::Mp4,
+            layout,
+            metadata: Metadata::default(),
+        }
+    }
+
+    fn time(dts: i64, pts: i64, key: bool) -> PacketTime {
+        PacketTime {
+            dts,
+            pts,
+            duration: None,
+            keyframe: key,
+        }
+    }
+
+    /// Where the first box of `kind` in `bytes` starts (its size field).
+    fn find(bytes: &[u8], kind: &[u8; 4]) -> Option<usize> {
+        bytes
+            .windows(4)
+            .position(|window| window == kind)
+            .map(|at| at - 4)
+    }
+
+    fn word(bytes: &[u8], at: usize) -> u32 {
+        u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    }
+
+    fn wide_word(bytes: &[u8], at: usize) -> u64 {
+        (u64::from(word(bytes, at)) << 32) | u64::from(word(bytes, at + 4))
+    }
+
+    fn apply(out: &mut [u8], patches: &[Patch]) {
+        for patch in patches {
+            let start = patch.offset as usize;
+            out[start..start + patch.bytes.len()].copy_from_slice(&patch.bytes);
+        }
+    }
+
+    #[test]
+    fn a_file_past_4_gib_has_wide_offsets_and_a_wide_media_box() {
+        let mut writer = Mp4Writer::new(vec![video_track()], options(Layout::End)).unwrap();
+        let mut out = Vec::new();
+        // Five chunks of a gigabyte whose bytes the caller writes: only
+        // their sizes are given here.
+        for index in 0..5i64 {
+            let at = index * 3000;
+            writer
+                .account(0, time(at, at, index == 0), 1 << 30, &mut out)
+                .unwrap();
+        }
+        let head = out.len();
+        let finished = writer.finish(&mut out).unwrap();
+        let moov = &out[head..];
+        assert!(find(moov, b"co64").is_some() && find(moov, b"stco").is_none());
+        assert!(finished.index_last);
+        assert_eq!(finished.patches.len(), 1);
+        // `mdat` has size 1 and its 64-bit length after it.
+        let mdat = find(&out[..head], b"mdat").unwrap();
+        assert_eq!(word(&out, mdat), 1);
+        assert_eq!(finished.patches[0].offset, mdat as u64 + 8);
+        assert_eq!(wide_word(&finished.patches[0].bytes, 0), (5u64 << 30) + 16);
+        // Five chunks, each a gigabyte past the last.
+        let co64 = find(moov, b"co64").unwrap();
+        assert_eq!(word(moov, co64 + 12), 5);
+        let first = wide_word(moov, co64 + 16);
+        let last = wide_word(moov, co64 + 48);
+        assert_eq!(last - first, 4 << 30);
+    }
+
+    #[test]
+    fn a_track_past_2_32_ticks_has_wide_headers() {
+        let mut writer = Mp4Writer::new(vec![video_track()], options(Layout::End)).unwrap();
+        let mut out = Vec::new();
+        // 5,000 samples of 1,000,000 ticks: 5e9 ticks, 15 hours.
+        for index in 0..5000i64 {
+            let at = index * 1_000_000;
+            let data = [0, 0, 0, 1, 9];
+            writer
+                .write(0, time(at, at, index % 100 == 0), &data, &mut out)
+                .unwrap();
+        }
+        let head = out.len();
+        let finished = writer.finish(&mut out).unwrap();
+        apply(&mut out, &finished.patches);
+        let moov = &out[head..];
+        let mdhd = find(moov, b"mdhd").unwrap();
+        assert_eq!(moov[mdhd + 8], 1, "mdhd version 1");
+        // Two 64-bit times, the timescale, then a 64-bit duration.
+        assert_eq!(word(moov, mdhd + 28), 90_000);
+        assert_eq!(wide_word(moov, mdhd + 32), 5_000_000_000);
+        let mut source: &[u8] = &out;
+        let movie = super::super::demux::read(&mut source).unwrap();
+        assert_eq!(movie.tracks[0].samples.len(), 5000);
+    }
+
+    #[test]
+    fn fast_start_goes_back_once_and_a_short_room_puts_the_index_last() {
+        for (room, fits) in [(65_536u64, true), (64, false)] {
+            let layout = Layout::Reserve(room);
+            let mut writer = Mp4Writer::new(vec![video_track()], options(layout)).unwrap();
+            let mut out = Vec::new();
+            for index in 0..30i64 {
+                let at = index * 3000;
+                let data = [0, 0, 0, 2, 9, 9];
+                writer
+                    .write(0, time(at, at, index == 0), &data, &mut out)
+                    .unwrap();
+            }
+            let written = out.len();
+            let finished = writer.finish(&mut out).unwrap();
+            assert_eq!(finished.patches.len(), 1, "room {room}");
+            assert_eq!(finished.index_last, !fits);
+            assert_eq!(finished.warnings.len(), usize::from(!fits));
+            apply(&mut out, &finished.patches);
+            let moov = find(&out, b"moov").unwrap();
+            let mdat = find(&out, b"mdat").unwrap();
+            assert_eq!(moov < mdat, fits, "room {room}");
+            assert_eq!(out.len() > written, !fits);
+            let mut source: &[u8] = &out;
+            let movie = super::super::demux::read(&mut source).unwrap();
+            assert_eq!(movie.tracks[0].samples.len(), 30);
+        }
+    }
+
+    #[test]
+    fn priming_padding_roll_colour_and_rates_are_written() {
+        let tracks = vec![video_track(), audio_track()];
+        let mut writer = Mp4Writer::new(tracks, options(Layout::End)).unwrap();
+        writer.set_priming(1, 1024);
+        writer.set_padding(1, 500);
+        writer.set_roll(1, -1);
+        let mut colr = vec![0, 0, 0, 19];
+        colr.extend_from_slice(b"colrnclx");
+        colr.extend_from_slice(&[0, 1, 0, 1, 0, 1, 0x80]);
+        writer.set_entry_boxes(0, colr, true);
+        let mut out = Vec::new();
+        // Video starts a second late; its frames are 1,000 bytes each.
+        for index in 0..60i64 {
+            let at = 90_000 + index * 3000;
+            writer
+                .write(0, time(at, at, index % 30 == 0), &[7; 1000], &mut out)
+                .unwrap();
+        }
+        for index in 0..100i64 {
+            let at = index * 1024;
+            writer
+                .write(1, time(at, at, true), &[1; 10], &mut out)
+                .unwrap();
+        }
+        let head = out.len();
+        let finished = writer.finish(&mut out).unwrap();
+        apply(&mut out, &finished.patches);
+        let moov = &out[head..];
+        assert!(find(moov, b"colr").is_some());
+        let btrt = find(moov, b"btrt").unwrap();
+        let rates: Vec<u32> = (0..3)
+            .map(|field| word(moov, btrt + 8 + 4 * field))
+            .collect();
+        // 1,000 bytes 30 times a second: 240 kb/s, in any second too.
+        assert_eq!(rates, [1000, 240_000, 240_000]);
+        let sgpd = find(moov, b"sgpd").unwrap();
+        assert_eq!(&moov[sgpd + 12..sgpd + 16], b"roll");
+        assert_eq!(&moov[sgpd + 24..sgpd + 26], &(-1i16).to_be_bytes());
+        let sbgp = find(moov, b"sbgp").unwrap();
+        assert_eq!(word(moov, sbgp + 20), 100);
+        let mut source: &[u8] = &out;
+        let movie = super::super::demux::read(&mut source).unwrap();
+        // Video: an empty edit of a second, then the media.
+        let video = &movie.tracks[0].track.edits;
+        assert_eq!(video.len(), 2);
+        assert_eq!((video[0].duration, video[0].media_time), (1000, None));
+        // Audio: from after the priming, to before the padding.
+        let sound = &movie.tracks[1].track.edits;
+        assert_eq!(sound.len(), 1);
+        assert_eq!(sound[0].media_time, Some(1024));
+        let shown = f64::from(100 * 1024 - 1024 - 500) / 48.0;
+        assert_eq!(sound[0].duration, shown.round() as u64);
+    }
+
+    #[test]
+    fn the_index_holds_a_few_bytes_a_sample() {
+        // Video at 30 frames a second with B-frames, and AAC at 48 kHz,
+        // taking turns chunk by chunk: a minute.
+        let tracks = vec![video_track(), audio_track()];
+        let mut writer = Mp4Writer::new(tracks, options(Layout::End)).unwrap();
+        let mut sink = Vec::new();
+        let mut samples = 0usize;
+        for index in 0..1800i64 {
+            let dts = index * 3000;
+            let pts = dts + if index % 2 == 0 { 6000 } else { 0 };
+            writer
+                .account(0, time(dts, pts, index % 60 == 0), 5000, &mut sink)
+                .unwrap();
+            for step in 0..2 {
+                let at = (index * 2 + step) * 800;
+                writer
+                    .account(1, time(at, at, true), 300, &mut sink)
+                    .unwrap();
+            }
+            samples += 3;
+        }
+        let held: usize = writer
+            .tracks
+            .iter()
+            .map(|track| track.out.tables.held())
+            .sum();
+        let per_sample = held as f64 / samples as f64;
+        // 4 bytes of size each; 12 a chunk (every video frame starts one,
+        // and its two audio packets another); 8 a change of composition
+        // offset (every video frame, with B-frames).
+        assert!((14.0..16.0).contains(&per_sample), "{per_sample}");
     }
 }

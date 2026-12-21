@@ -55,6 +55,11 @@ node wasm/hostile.mjs "$fast_module"
 # through the plain loader on both modules and the threaded loader on its.
 node wasm/media.mjs "$module"
 node wasm/media.mjs "$fast_module"
+# The muxer as a video export uses it (in a worker, fast start, order,
+# timing, priming, colour, WebM's index) and the streaming AAC encoder
+# against encodeAudio; with ffprobe installed, every file is given to it.
+node wasm/muxer.mjs "$module"
+node wasm/muxer.mjs "$fast_module"
 # `remux` out of the containers without an index (Matroska, WebM, Ogg,
 # MPEG-TS), read through in slices: every fixture into every container with
 # every option against `convert`, on the same loaders and modules.
@@ -75,6 +80,7 @@ node wasm/demux.mjs "$fast_module"
 # its pool, its crashes and its fallback to the other two.
 node wasm/threads.mjs "$threads_module" "$fast_module" "$module"
 node wasm/media.mjs "$threads_module" threads
+node wasm/muxer.mjs "$threads_module" threads
 node wasm/remux.mjs "$threads_module" threads
 node wasm/decode.mjs "$threads_module" threads
 node wasm/demux.mjs "$threads_module" threads

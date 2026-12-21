@@ -1423,6 +1423,62 @@ impl Mp4Demuxer {
     }
 }
 
+impl Mp4Demuxer {
+    /// Where the run of samples from `offset` ends: the samples of the
+    /// tracks `kept` says yes of, each track's from the one at
+    /// `offset` or its next, that lie one after another in the file
+    /// from there, across gaps of no more than `gap` bytes (what other
+    /// tracks' samples fill) and to no more than `most` bytes past
+    /// `offset`. What a copy that leaves tracks out reads at once, and
+    /// no more.
+    pub fn run_end(&self, offset: u64, kept: &dyn Fn(usize) -> bool, gap: u64, most: u64) -> u64 {
+        let limit = offset.saturating_add(most);
+        // Each kept track's next sample not yet in the run.
+        let mut next: Vec<usize> = Vec::with_capacity(self.movie.tracks.len());
+        let mut end = offset;
+        for (track, (table, (at, _))) in self.movie.tracks.iter().zip(&self.cursors).enumerate() {
+            let mut index = *at;
+            if !kept(track) {
+                next.push(usize::MAX);
+                continue;
+            }
+            // The sample taken last may be the one that waits.
+            if let Some(sample) = index
+                .checked_sub(1)
+                .and_then(|last| table.samples.get(last))
+                && sample.offset == offset
+            {
+                end = end.max(offset.saturating_add(u64::from(sample.size)));
+                index = index.max(1);
+            }
+            next.push(index);
+        }
+        loop {
+            let mut grew = false;
+            for (track, table) in self.movie.tracks.iter().enumerate() {
+                let Some(index) = next.get_mut(track) else {
+                    continue;
+                };
+                while let Some(sample) = table.samples.get(*index) {
+                    let within = sample.offset >= offset
+                        && sample.offset <= end.saturating_add(gap)
+                        && sample.offset.saturating_add(u64::from(sample.size)) <= limit;
+                    if !within {
+                        break;
+                    }
+                    end = end.max(sample.offset.saturating_add(u64::from(sample.size)));
+                    *index += 1;
+                    grew = true;
+                }
+            }
+            if !grew || end >= limit {
+                break;
+            }
+        }
+        end
+    }
+}
+
 impl Demuxer for Mp4Demuxer {
     fn media(&self) -> &Media {
         &self.media

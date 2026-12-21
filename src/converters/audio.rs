@@ -179,7 +179,18 @@ impl AudioPair {
         let mut rewound = input.into_rewindable()?;
         match aac_copy::into_m4a(&mut rewound, self.name, output, context)? {
             Copied::Done => return Ok(()),
-            Copied::Declined(why) => aac_copy::declined(self.name, why, context),
+            Copied::Declined(why) => {
+                // `--codec copy` asks for no encoding.
+                let copy_only =
+                    context.options.copy.codec == Some(crate::media::options::AudioCodec::Copy);
+                if copy_only {
+                    let why = why.unwrap_or_else(|| "it is not AAC".to_string());
+                    return Err(ConvertError::Unsupported(format!(
+                        "codec copy: the ADTS stream is not copied into M4A as it is ({why}); codec aac encodes it"
+                    )));
+                }
+                aac_copy::declined(self.name, why, context)
+            }
         }
         crate::converter::RewindableRead::rewind(&mut rewound)?;
         self.transcode(Input::Rewindable(&mut rewound), output, context)
@@ -268,7 +279,8 @@ pub(crate) fn write_audio(
         }
         AudioFormat::Aac => {
             let options = aac_options(context);
-            fill(&mut AdtsWriter::new(output, options))?
+            let tags = context.options.adts_tags && !context.options.copy.strip_metadata;
+            fill(&mut AdtsWriter::new(output, options).with_tags(tags))?
         }
         #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
         AudioFormat::M4a => {
@@ -308,18 +320,31 @@ pub(crate) fn write_audio(
 /// The AAC encoder's options from the conversion's: a bitrate asks for
 /// a constant rate, a quality (or neither) for a variable one.
 pub(crate) fn aac_options(context: &mut Context<'_>) -> AacOptions {
-    let quality = context.options.quality.unwrap_or(AAC_QUALITY);
-    let rate = match context.options.bitrate {
-        Some(kilobits) => AacRate::Constant(kilobits),
-        None => AacRate::Variable(quality),
-    };
     if context.options.bitrate.is_some() && context.options.quality.is_some() {
         context
             .warning("a bitrate sets a constant rate; the quality is not used with it".to_string());
     }
+    aac_settings(
+        context.options.quality,
+        context.options.bitrate,
+        context.options.effort,
+    )
+}
+
+/// The AAC encoder's options from a quality, a bitrate (kilobits a
+/// second, which wins) and an effort, as a conversion reads them.
+pub fn aac_settings(
+    quality: Option<u8>,
+    bitrate: Option<u32>,
+    effort: Option<crate::format::Effort>,
+) -> AacOptions {
+    let rate = match bitrate {
+        Some(kilobits) => AacRate::Constant(kilobits),
+        None => AacRate::Variable(quality.unwrap_or(AAC_QUALITY)),
+    };
     AacOptions {
         rate,
-        effort: context.options.effort.unwrap_or_default(),
+        effort: effort.unwrap_or_default(),
     }
 }
 
@@ -373,6 +398,29 @@ pub fn encode_samples(
     output: &mut dyn Write,
     context: &mut Context<'_>,
 ) -> Result<Fidelity, ConvertError> {
+    encode_samples_reporting(
+        to,
+        sample_rate,
+        channels,
+        samples,
+        output,
+        context,
+        &mut |_| {},
+    )
+}
+
+/// `encode_samples`, telling `progress` how much of the samples the
+/// writer has taken (0 to 1) after each block of them: what a host shows
+/// of a long encoding.
+pub fn encode_samples_reporting(
+    to: &'static Format,
+    sample_rate: u32,
+    channels: u16,
+    samples: &Samples<'_>,
+    output: &mut dyn Write,
+    context: &mut Context<'_>,
+    progress: &mut dyn FnMut(f64),
+) -> Result<Fidelity, ConvertError> {
     let Some(codec) = CODECS.iter().find(|codec| codec.format.id == to.id) else {
         return Err(ConvertError::Unsupported(format!(
             "{} is not an audio format",
@@ -412,7 +460,7 @@ pub fn encode_samples(
     let mut fill = |writer: &mut dyn AudioSink| -> Result<Notes, ConvertError> {
         let mut fitted = Fitted::new(writer);
         let mut checked = Checked::new(&mut fitted);
-        let fed = feed(&spec, samples, &mut checked);
+        let fed = feed(&spec, samples, &mut checked, progress);
         if let Some(message) = checked.failure() {
             return Err(malformed(message));
         }
@@ -425,10 +473,25 @@ pub fn encode_samples(
     Ok(fidelity)
 }
 
-/// Hands `samples` to `sink` a block at a time.
-fn feed(spec: &Spec, samples: &Samples<'_>, sink: &mut dyn AudioSink) -> std::io::Result<()> {
+/// Hands `samples` to `sink` a block at a time, telling `progress` how
+/// much was handed after each.
+fn feed(
+    spec: &Spec,
+    samples: &Samples<'_>,
+    sink: &mut dyn AudioSink,
+    progress: &mut dyn FnMut(f64),
+) -> std::io::Result<()> {
     let width = usize::from(spec.channels);
     let block = crate::audio::BLOCK_FRAMES * width;
+    let total = match samples {
+        Samples::Int16(samples) => samples.len(),
+        Samples::Float32(samples) | Samples::Planar32(samples) => samples.len(),
+    };
+    let mut handed = 0usize;
+    let mut told = |count: usize| {
+        handed += count;
+        progress(handed as f64 / total.max(1) as f64);
+    };
     sink.start(spec, &Metadata::default())?;
     match samples {
         Samples::Int16(samples) => {
@@ -437,11 +500,13 @@ fn feed(spec: &Spec, samples: &Samples<'_>, sink: &mut dyn AudioSink) -> std::io
                 wide.clear();
                 wide.extend(part.iter().map(|sample| i32::from(*sample)));
                 sink.block(Block::Int(&wide))?;
+                told(part.len());
             }
         }
         Samples::Float32(samples) => {
             for part in samples.chunks(block) {
                 sink.block(Block::Float32(part))?;
+                told(part.len());
             }
         }
         Samples::Planar32(samples) => {
@@ -456,10 +521,13 @@ fn feed(spec: &Spec, samples: &Samples<'_>, sink: &mut dyn AudioSink) -> std::io
                     }
                 }
                 sink.block(Block::Float32(&woven))?;
+                told(woven.len());
             }
         }
     }
-    sink.finish()
+    sink.finish()?;
+    progress(1.0);
+    Ok(())
 }
 
 /// The quality an MP3 is written at when none is asked for: LAME's
@@ -586,7 +654,7 @@ static CODECS: &[Codec] = &[
 ];
 
 /// What writing AAC loses, in an ADTS stream or an M4A file.
-pub(crate) const AAC_WRITE: &str = "the audio is encoded as AAC-LC with loss: what the ear would not hear is left out, more of it the lower the quality or bitrate, and nothing above a cutoff (19 kHz at the default quality); 1, 2, 3, 5 or 6 channels at the standard's rates (8 to 96 kHz) only; tags and pictures are kept in an ID3 tag; the stream starts with the encoder's 1024 samples of priming, which ADTS has no way to say to cut";
+pub(crate) const AAC_WRITE: &str = "the audio is encoded as AAC-LC with loss: what the ear would not hear is left out, more of it the lower the quality or bitrate, and nothing above a cutoff (19 kHz at the default quality); 1, 2, 3, 5 or 6 channels at the standard's rates (8 to 96 kHz) only; tags and pictures are dropped, as an ID3 tag ahead of the frames makes some players refuse the stream (--adts-tags writes one); the stream starts with the encoder's 1024 samples of priming, which ADTS has no way to say to cut";
 
 /// What writing an M4A file loses.
 #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]

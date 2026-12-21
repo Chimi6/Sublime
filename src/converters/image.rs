@@ -99,13 +99,24 @@ impl Converter for ImagePair {
                     read_resized(read, &mut again, sink, name, context)
                 })
             }
-            // A JPEG goes onto a PDF page as it is, unless it is resized.
+            // A JPEG goes onto a PDF page as it is, unless it is resized
+            // or its Exif turns it (a PDF viewer would show it as stored).
             #[cfg(any(feature = "pdf", not(feature = "trimmed")))]
             (ImageFormat::Jpeg, ImageFormat::Pdf, false) => {
-                let effort = context.options.effort.unwrap_or_default();
-                let mut document = PdfDocument::new(output)?.with_effort(effort);
                 let mut jpeg = Vec::new();
                 input.read_to_end(&mut jpeg)?;
+                let turned = crate::io::jpeg::reader::exif_orientation_of(&jpeg)
+                    .is_some_and(|orientation| (2..=8).contains(&orientation));
+                if turned {
+                    let mut bytes = &jpeg[..];
+                    let mut again = Input::Stream(&mut bytes);
+                    let (read, name) = (self.read, self.name);
+                    return write_rows(self.write, output, context, &mut |sink, context| {
+                        read_resized(read, &mut again, sink, name, context)
+                    });
+                }
+                let effort = context.options.effort.unwrap_or_default();
+                let mut document = PdfDocument::new(output)?.with_effort(effort);
                 document
                     .jpeg_page(&jpeg)
                     .map_err(|failure| ConvertError::Malformed {
@@ -364,6 +375,83 @@ pub fn read_image(
     context: &mut Context<'_>,
 ) -> Result<(), ConvertError> {
     read_rows(format, input, sink, name, context)
+}
+
+/// What an image file is, as read by `probe_image`: its size as shown
+/// (what a conversion writes, and what a browser shows) and as stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageProbe {
+    /// The size as displayed: the stored size turned by the orientation.
+    pub width: u32,
+    pub height: u32,
+    /// The size of the pixels as the file stores them.
+    pub stored_width: u32,
+    pub stored_height: u32,
+    /// How the stored pixels are turned to be shown, as Exif names it
+    /// (1 to 8), when the file says (HEIF's `irot` and `imir` given in
+    /// these terms); `None` when it does not.
+    pub orientation: Option<u16>,
+    pub color: ColorType,
+}
+
+/// A sink that keeps what a reader says before the first row, then
+/// stops it.
+#[derive(Default)]
+struct Probe {
+    orientation: Option<u16>,
+    size: Option<(u32, u32, ColorType)>,
+}
+
+impl RowSink for Probe {
+    fn start(&mut self, width: u32, height: u32, color: ColorType) -> std::io::Result<()> {
+        self.size = Some((width, height, color));
+        Err(std::io::Error::other("probed"))
+    }
+
+    fn row(&mut self, _pixels: &[u8]) -> std::io::Result<()> {
+        Err(std::io::Error::other("probed"))
+    }
+
+    fn turned(&mut self, orientation: u16) {
+        self.orientation = Some(orientation);
+    }
+}
+
+/// Reads an image's size and orientation: the reader runs until it would
+/// hand over the first row (for JPEG and PNG, that is after the headers;
+/// a format decoded whole, as WebP and HEIC are, is decoded first).
+pub fn probe_image(
+    format: ImageFormat,
+    bytes: &[u8],
+    context: &mut Context<'_>,
+) -> Result<ImageProbe, ConvertError> {
+    let mut probe = Probe::default();
+    let mut source = bytes;
+    let mut input = Input::Stream(&mut source);
+    let read = read_unguarded(format, &mut input, &mut probe, "probe", context);
+    let Some((width, height, color)) = probe.size else {
+        read?;
+        return Err(ConvertError::Malformed {
+            location: Location::default(),
+            message: "the image has no pixels".to_string(),
+        });
+    };
+    let transposed = probe
+        .orientation
+        .is_some_and(|orientation| orientation >= 5);
+    let (stored_width, stored_height) = if transposed {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    Ok(ImageProbe {
+        width,
+        height,
+        stored_width,
+        stored_height,
+        orientation: probe.orientation,
+        color,
+    })
 }
 
 /// Reads `format` into `sink` as `read_rows` does, resized on the way
@@ -721,7 +809,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
         format: &formats::PNG,
         kind: ImageFormat::Png,
         read: Some(Fidelity::Conditional(
-            "16-bit samples stay 16-bit into PNG, TIFF, and Netpbm and become 8-bit elsewhere (and from interlaced files); metadata (gamma, color profile, text) is dropped",
+            "pixels turned upright by the orientation of an eXIf chunk before the image data; 16-bit samples stay 16-bit into PNG, TIFF, and Netpbm and become 8-bit elsewhere (and from interlaced files); metadata (gamma, color profile, text, Exif) is dropped",
         )),
         write: Some(Fidelity::Lossless),
     },
@@ -746,7 +834,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
         format: &formats::WEBP,
         kind: ImageFormat::Webp,
         read: Some(Fidelity::Conditional(
-            "pixels as decoded (a lossy WebP decodes exactly as libwebp does); an animation keeps its first frame; metadata (ICC, Exif, XMP) is dropped",
+            "pixels as decoded (a lossy WebP decodes exactly as libwebp does); an animation keeps its first frame; metadata (ICC, Exif, XMP) is dropped, and the Exif orientation is not applied, as browsers do not apply it",
         )),
         write: Some(Fidelity::Lossless),
     },
@@ -803,7 +891,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
         format: &formats::TIFF,
         kind: ImageFormat::Tiff,
         read: Some(Fidelity::Conditional(
-            "the first page is read; 16-bit gray and RGB stay 16-bit into PNG, TIFF, and Netpbm and become 8-bit elsewhere; CMYK becomes RGB, and metadata (resolution, EXIF, ICC, XMP) is dropped",
+            "the first page is read, turned upright by its Orientation tag; 16-bit gray and RGB stay 16-bit into PNG, TIFF, and Netpbm and become 8-bit elsewhere; CMYK becomes RGB, and metadata (resolution, EXIF, ICC, XMP) is dropped",
         )),
         write: Some(Fidelity::Lossless),
     },

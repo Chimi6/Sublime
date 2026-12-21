@@ -450,6 +450,10 @@ impl RowSink for Resized<'_> {
         self.sink.density(across, down);
     }
 
+    fn turned(&mut self, orientation: u16) {
+        self.sink.turned(orientation);
+    }
+
     fn icc_profile(&mut self, profile: &[u8]) -> bool {
         self.sink.icc_profile(profile)
     }

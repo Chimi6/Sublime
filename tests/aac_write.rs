@@ -290,6 +290,66 @@ fn what_aac_cannot_hold_is_refused() {
     assert!(refused.to_string().contains("kbps"), "{refused}");
 }
 
+/// A tagged source encoded into ADTS starts with a frame, its tags
+/// dropped and said as a loss (some players, Firefox's, refuse an ADTS
+/// stream behind an ID3 tag); `adts_tags` writes them ahead.
+#[test]
+fn adts_is_written_without_tags_unless_asked() {
+    use sublime::converter::Input;
+    use sublime::event::Event;
+    let bytes = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/mp3/lame/tagged.mp3"
+    ))
+    .expect("fixture");
+    let known = sublime::registry::all_formats();
+    let plan = sublime::registry::plan(&formats::MP3, &formats::AAC, &Default::default(), false)
+        .expect("a plan");
+    assert!(!known.is_empty());
+    let [hop] = plan.hops.as_slice() else {
+        panic!("mp3 -> aac is one pair");
+    };
+    let run = |options: &ConvertOptions| {
+        let mut sink = CollectingSink::new();
+        let mut context = Context::new(&mut sink, options);
+        let mut output = Vec::new();
+        let mut cursor = Cursor::new(bytes.clone());
+        hop.converter
+            .convert(Input::Rewindable(&mut cursor), &mut output, &mut context)
+            .expect("converts");
+        let losses: Vec<String> = sink
+            .events()
+            .iter()
+            .filter_map(|event| match event {
+                Event::LossDetected { description, .. } => Some(description.clone()),
+                _ => None,
+            })
+            .collect();
+        (output, losses)
+    };
+    let (plain, losses) = run(&ConvertOptions::default());
+    assert_eq!(&plain[..2], &[0xFF, 0xF1], "a frame first");
+    assert!(
+        losses
+            .iter()
+            .any(|loss| loss == sublime::io::aacenc::TAGS_DROPPED),
+        "{losses:?}"
+    );
+    let asked = ConvertOptions {
+        adts_tags: true,
+        ..ConvertOptions::default()
+    };
+    let (tagged, losses) = run(&asked);
+    assert!(tagged.starts_with(b"ID3"));
+    assert!(
+        !losses
+            .iter()
+            .any(|loss| loss.contains("ADTS stream has no place"))
+    );
+    let tag = sublime::io::id3::tag_length(&tagged).expect("a tag");
+    assert_eq!(&tagged[tag..], &plain[..]);
+}
+
 /// ffmpeg, where it is installed, reads both forms without a word, and
 /// cuts an M4A file's priming as its edit list says.
 #[test]

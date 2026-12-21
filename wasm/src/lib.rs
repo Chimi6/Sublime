@@ -51,6 +51,11 @@
 //!   result are `convert_with`'s (the resize options too). Each row goes
 //!   to the writer from the host's buffer; pixels opaque throughout are
 //!   written without alpha.
+//! - `probe_image(from, from_len, input, input_len)` describes an image
+//!   file without converting it: 0 and `{"format","width","height",
+//!   "storedWidth","storedHeight","orientation","color"}` in the message
+//!   buffer (`width` and `height` as displayed, the stored size turned by
+//!   `orientation`, Exif's 1 to 8 or `null`), or `convert`'s statuses.
 //! - `add_font(ptr, len, face)` gives the module a font file for the
 //!   scripts the standard PDF fonts lack: nothing is installed here, so
 //!   the host supplies what the command line finds on the machine. The
@@ -71,6 +76,9 @@
 //!   held (`decode_open`, `decode_feed`, `decode_advance`, the chunk's
 //!   `decode_chunk_*`, `decode_close`), in a build with the audio
 //!   family: `decode.rs`.
+//! - AAC is encoded a piece at a time into raw packets for a host that
+//!   muxes them itself (`aac_open`, `aac_encode`, `aac_finish`,
+//!   `aac_close`), in a build with the audio family: `encode.rs`.
 //!
 //! This is the one place in Sublime with `unsafe`: the lines that turn the
 //! host's pointers and lengths into slices, and the one that reclaims a
@@ -78,6 +86,8 @@
 
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 mod decode;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+mod encode;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 mod demux;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
@@ -470,6 +480,16 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                     given.push(setting);
                 }
             }
+            "adts-tags" => {
+                options.adts_tags = match value {
+                    "true" | "1" | "" => true,
+                    "false" | "0" => false,
+                    _ => return Err(invalid("true or false")),
+                };
+                if options.adts_tags {
+                    given.push(Setting::AdtsTags);
+                }
+            }
             "audio-track" => {
                 let track = value
                     .parse::<u32>()
@@ -495,6 +515,12 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                     options.copy.end = Some(time);
                     given.push(Setting::End);
                 }
+            }
+            "codec" => {
+                let codec = copy_options::AudioCodec::parse(value)
+                    .ok_or_else(|| invalid("auto, copy, aac, or flac"))?;
+                options.copy.codec = Some(codec);
+                given.push(Setting::Codec);
             }
             "layout" => {
                 let layout = copy_options::Layout::parse(value)
@@ -564,6 +590,79 @@ pub unsafe extern "C" fn encode_pixels(
     encode(width, height, channels, pixels, to, options)
 }
 
+/// Describes an image file without converting it (see the module notes):
+/// 0 and its size and orientation as JSON in the message buffer, or a
+/// status of `convert`'s and why not.
+///
+/// # Safety
+///
+/// Both pointer and length pairs must describe regions the host wrote
+/// into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn probe_image(
+    from_ptr: *const u8,
+    from_len: usize,
+    input_ptr: *const u8,
+    input_len: usize,
+) -> u32 {
+    // SAFETY: the caller upholds the contract above.
+    let (from, input) = unsafe {
+        (
+            std::slice::from_raw_parts(from_ptr, from_len),
+            std::slice::from_raw_parts(input_ptr, input_len),
+        )
+    };
+    probe(from, input)
+}
+
+/// `probe_image` past the pointers.
+fn probe(from: &[u8], input: &[u8]) -> u32 {
+    reset();
+    let known = registry::all_formats();
+    let Ok(from) = std::str::from_utf8(from) else {
+        set_message("format ids must be UTF-8");
+        return UNKNOWN_FORMAT;
+    };
+    let from = match find_by_id(from, &known) {
+        Ok(format) => format,
+        Err(error) => {
+            set_message(&error.to_string());
+            return UNKNOWN_FORMAT;
+        }
+    };
+    let Some(reader) = image::reader_for(from.id) else {
+        set_message(&format!(
+            "{} is not an image format that is read in this build",
+            from.id
+        ));
+        return NO_PATH;
+    };
+    let options = ConvertOptions::default();
+    let mut sink = Report::default();
+    let mut context = Context::new(&mut sink, &options);
+    match image::probe_image(reader, input, &mut context) {
+        Ok(found) => {
+            let orientation = found
+                .orientation
+                .map_or_else(|| "null".to_string(), |turn| turn.to_string());
+            let mut json = String::from("{\"format\":");
+            json_string(&mut json, from.id);
+            json.push_str(&format!(
+                ",\"width\":{},\"height\":{},\"storedWidth\":{},\"storedHeight\":{},\"orientation\":{},\"color\":",
+                found.width, found.height, found.stored_width, found.stored_height, orientation
+            ));
+            json_string(&mut json, found.color.label());
+            json.push('}');
+            set_message(&json);
+            CONVERTED
+        }
+        Err(error) => {
+            set_message(&error.to_string());
+            FAILED
+        }
+    }
+}
+
 /// Writes samples the host holds as an audio file (see the module
 /// notes).
 ///
@@ -593,6 +692,83 @@ pub unsafe extern "C" fn encode_audio(
         )
     };
     encode_samples(sample_rate, channels, kind, samples, to, options)
+}
+
+// The host's progress callback (`onProgress`): how much of a long call
+// is done, from 0 to 1. Every loader defines it.
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "sublime")]
+unsafe extern "C" {
+    #[link_name = "progress"]
+    fn host_progress(fraction: f64);
+}
+
+/// Tells the host how far a call has come, once each whole percent at
+/// most: a hundred calls to the host however long the work.
+struct Told {
+    percent: i32,
+}
+
+impl Told {
+    fn new() -> Told {
+        Told { percent: -1 }
+    }
+
+    fn tell(&mut self, fraction: f64) {
+        let percent = (fraction.clamp(0.0, 1.0) * 100.0).floor() as i32;
+        if percent <= self.percent {
+            return;
+        }
+        self.percent = percent;
+        #[cfg(target_arch = "wasm32")]
+        // SAFETY: the import takes a number and returns nothing; the
+        // loaders define it (a page's callback behind it, or nothing).
+        unsafe {
+            host_progress(fraction.clamp(0.0, 1.0));
+        }
+    }
+}
+
+/// The input of a conversion, which tells the host how much of it was
+/// read (`Told`): the bytes read so far over the input's, whatever the
+/// order (a reader that looks at the end first has read little).
+struct Reporting<'a> {
+    inner: std::io::Cursor<&'a [u8]>,
+    read: u64,
+    told: Told,
+}
+
+impl std::io::Read for Reporting<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = std::io::Read::read(&mut self.inner, buffer)?;
+        self.read = self.read.saturating_add(read as u64);
+        let length = self.inner.get_ref().len().max(1) as f64;
+        // The last byte read is not the end of the work: that is said
+        // when the conversion returns.
+        let fraction = self.read as f64 / length;
+        self.told.tell(fraction.min(0.99));
+        Ok(read)
+    }
+}
+
+impl sublime::converter::RewindableRead for Reporting<'_> {
+    fn rewind(&mut self) -> std::io::Result<()> {
+        self.inner.set_position(0);
+        Ok(())
+    }
+
+    fn seek_to(&mut self, position: u64) -> std::io::Result<()> {
+        self.inner.set_position(position);
+        Ok(())
+    }
+
+    fn length(&self) -> Option<u64> {
+        Some(self.inner.get_ref().len() as u64)
+    }
+
+    fn in_memory(&self) -> Option<&[u8]> {
+        Some(self.inner.get_ref())
+    }
 }
 
 fn encode_samples(
@@ -681,13 +857,15 @@ fn encode_samples(
     // The output is a buffer: the amendments are written below.
     context.output_rewindable = true;
     let mut result = Vec::new();
-    let outcome = audio::encode_samples(
+    let mut told = Told::new();
+    let outcome = audio::encode_samples_reporting(
         to,
         sample_rate,
         channels,
         &samples,
         &mut result,
         &mut context,
+        &mut |fraction| told.tell(fraction),
     );
     let amendments = std::mem::take(&mut context.amendments);
     sublime::event::amend_bytes(&mut result, &amendments);
@@ -855,14 +1033,16 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
             return FAILED;
         }
     };
-    let plan = match registry::plan(
+    let plan = match registry::plan_with(
         from,
         to,
         &plan_options,
         options.resize.is_set() || options.copy.is_set(),
+        &options.copy,
+        false,
     ) {
         Ok(plan) => plan,
-        Err(error @ PlanError::NoPath { .. }) => {
+        Err(error @ (PlanError::NoPath { .. } | PlanError::Refused(_))) => {
             set_message(&error.to_string());
             return NO_PATH;
         }
@@ -895,7 +1075,11 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
     // The host's bytes as a file in memory: a reader that goes back over
     // its input, or wants it whole, borrows them; as a stream each such
     // reader took a copy of the file first.
-    let mut source = std::io::Cursor::new(input);
+    let mut source = Reporting {
+        inner: std::io::Cursor::new(input),
+        read: 0,
+        told: Told::new(),
+    };
     let mut parts = sublime::converter::MemoryParts::default();
     let outcome = planner::execute_parts(
         &plan,
@@ -903,6 +1087,9 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
         &mut parts,
         &mut context,
     );
+    if outcome.is_ok() {
+        source.told.tell(1.0);
+    }
     // What the last converter asked to have written over its output (a
     // FLAC stream's signature): the output is a buffer, so it is.
     let amendments = std::mem::take(&mut context.amendments);
@@ -1423,9 +1610,10 @@ fn stream_start(
         }
     };
     let optioned = options.resize.is_set() || options.copy.is_set();
-    let plan = match registry::plan(from, to, &PlanOptions::default(), optioned) {
+    let copy = &options.copy;
+    let plan = match registry::plan_with(from, to, &PlanOptions::default(), optioned, copy, true) {
         Ok(plan) => plan,
-        Err(error @ PlanError::NoPath { .. }) => {
+        Err(error @ (PlanError::NoPath { .. } | PlanError::Refused(_))) => {
             set_message(&error.to_string());
             return Err(NO_PATH);
         }
@@ -1716,7 +1904,8 @@ pub unsafe extern "C" fn mux_chunk(
 /// `patch offset length` for bytes to write over the file from `offset`
 /// (the media's length, and with `reserve` the index), then with
 /// `layout=front` `insert offset length` for the index, to be put in at
-/// `offset` once the patches are written, moving what follows. Warnings are read
+/// `offset` once the patches are written, moving what follows, and
+/// `index last` when the index went after the media. Warnings are read
 /// as `convert_with`'s. The muxer is gone afterwards. Returns 0, or 1
 /// and why not.
 #[unsafe(no_mangle)]
@@ -1739,6 +1928,9 @@ pub extern "C" fn mux_finish(handle: u32) -> u32 {
         lines.push(format!("insert {} {}", insert.offset, insert.bytes.len()));
         output.extend_from_slice(&insert.bytes);
     }
+    if finished.index_last {
+        lines.push("index last".to_string());
+    }
     AUX.with(|aux| *aux.borrow_mut() = lines.join("\n").into_bytes());
     OUTPUT.with(|buffer| *buffer.borrow_mut() = output);
     let warnings: Vec<String> = finished
@@ -1748,6 +1940,23 @@ pub extern "C" fn mux_finish(handle: u32) -> u32 {
         .collect();
     WARNINGS.with(|buffer| *buffer.borrow_mut() = warnings.join("\n").into_bytes());
     0
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Gives track `track` of muxer `handle` its encoder's padding:
+/// `samples` of a channel (a video track's ticks) after the last that
+/// are not to be shown. Any time before `mux_finish`. 0, or 1 and why
+/// not.
+#[unsafe(no_mangle)]
+pub extern "C" fn mux_padding(handle: u32, track: u32, samples: f64) -> u32 {
+    let samples = if samples >= 0.0 { samples as u64 } else { 0 };
+    match media::mux_padding(handle as usize, track as usize, samples) {
+        Ok(()) => 0,
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
 }
 
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
@@ -1900,6 +2109,115 @@ pub extern "C" fn demux_ranges(handle: u32, track: u32, first: u32, count: u32) 
 #[unsafe(no_mangle)]
 pub extern "C" fn demux_close(handle: u32) {
     demux::close(handle as usize);
+}
+
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+/// Opens an AAC encoder of `channels` at `sample_rate` with `options`
+/// as `encode_audio` takes them (`quality`, `bitrate`, `effort`). Its
+/// number, with the AudioSpecificConfig in the output buffer and
+/// `delay frame` (samples of a channel) in the message buffer; or -1
+/// and why not.
+///
+/// # Safety
+///
+/// `options_ptr` and `options_len` must describe a region the host
+/// wrote into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aac_open(
+    sample_rate: u32,
+    channels: u32,
+    options_ptr: *const u8,
+    options_len: usize,
+) -> i32 {
+    reset();
+    // SAFETY: the caller upholds the contract above.
+    let options = unsafe { std::slice::from_raw_parts(options_ptr, options_len) };
+    let opened = parse_options(options).and_then(|(options, _)| {
+        encode::open(
+            sample_rate,
+            channels,
+            options.quality,
+            options.bitrate,
+            options.effort,
+        )
+    });
+    match opened {
+        Ok((handle, config)) => {
+            OUTPUT.with(|output| *output.borrow_mut() = config.to_vec());
+            set_message(&format!(
+                "{} {}",
+                sublime::io::aacenc::PRIMING,
+                sublime::io::aacenc::FRAME
+            ));
+            i32::try_from(handle).unwrap_or(-1)
+        }
+        Err(message) => {
+            set_message(&message);
+            -1
+        }
+    }
+}
+
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+/// Encodes `frames` samples of each channel with encoder `handle`: 32-bit
+/// floats, little-endian, a channel after another. The packets made go
+/// to the output buffer, each behind its length (four bytes,
+/// little-endian). 0, or 1 and why not.
+///
+/// # Safety
+///
+/// `samples_ptr` and `samples_len` must describe a region the host wrote
+/// into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aac_encode(
+    handle: u32,
+    samples_ptr: *const u8,
+    samples_len: usize,
+    frames: u32,
+) -> u32 {
+    reset();
+    // SAFETY: the caller upholds the contract above.
+    let samples = unsafe { std::slice::from_raw_parts(samples_ptr, samples_len) };
+    let mut output = Vec::new();
+    let result = encode::encode(handle as usize, samples, frames as usize, &mut output);
+    OUTPUT.with(|buffer| *buffer.borrow_mut() = output);
+    match result {
+        Ok(()) => 0,
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+/// Ends encoder `handle`'s stream: the last packets in the output
+/// buffer as `aac_encode` leaves them, the padding (samples of a channel
+/// at the end that are not the host's) in the message buffer. The
+/// encoder is gone afterwards. 0, or 1 and why not.
+#[unsafe(no_mangle)]
+pub extern "C" fn aac_finish(handle: u32) -> u32 {
+    reset();
+    let mut output = Vec::new();
+    let result = encode::finish(handle as usize, &mut output);
+    OUTPUT.with(|buffer| *buffer.borrow_mut() = output);
+    match result {
+        Ok(padding) => {
+            set_message(&padding.to_string());
+            0
+        }
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+/// Drops encoder `handle` without finishing its stream.
+#[unsafe(no_mangle)]
+pub extern "C" fn aac_close(handle: u32) {
+    encode::close(handle as usize);
 }
 
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
@@ -2107,7 +2425,11 @@ fn option_json(json: &mut String, option: &Setting) {
         Setting::Sheet | Setting::Delimiter | Setting::Font | Setting::Sizes => {
             json.push_str(",\"type\":\"text\"")
         }
-        Setting::NoAudio | Setting::NoVideo | Setting::StripMetadata | Setting::DropUnsupported => {
+        Setting::NoAudio
+        | Setting::NoVideo
+        | Setting::StripMetadata
+        | Setting::DropUnsupported
+        | Setting::AdtsTags => {
             json.push_str(",\"type\":\"boolean\",\"default\":false")
         }
         Setting::AudioTrack => json.push_str(",\"type\":\"integer\",\"min\":1"),
@@ -2125,6 +2447,17 @@ fn option_json(json: &mut String, option: &Setting) {
             }
             json.push_str("],\"default\":");
             json_string(json, copy_options::Layout::default().name());
+        }
+        Setting::Codec => {
+            json.push_str(",\"type\":\"choice\",\"values\":[");
+            for (index, codec) in copy_options::AudioCodec::ALL.iter().enumerate() {
+                if index > 0 {
+                    json.push(',');
+                }
+                json_string(json, codec.name());
+            }
+            json.push_str("],\"default\":");
+            json_string(json, copy_options::AudioCodec::default().name());
         }
     }
     json.push_str(",\"description\":");
