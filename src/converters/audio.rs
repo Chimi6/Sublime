@@ -385,6 +385,29 @@ pub fn encode_samples(
     output: &mut dyn Write,
     context: &mut Context<'_>,
 ) -> Result<Fidelity, ConvertError> {
+    encode_samples_reporting(
+        to,
+        sample_rate,
+        channels,
+        samples,
+        output,
+        context,
+        &mut |_| {},
+    )
+}
+
+/// `encode_samples`, telling `progress` how much of the samples the
+/// writer has taken (0 to 1) after each block of them: what a host shows
+/// of a long encoding.
+pub fn encode_samples_reporting(
+    to: &'static Format,
+    sample_rate: u32,
+    channels: u16,
+    samples: &Samples<'_>,
+    output: &mut dyn Write,
+    context: &mut Context<'_>,
+    progress: &mut dyn FnMut(f64),
+) -> Result<Fidelity, ConvertError> {
     let Some(codec) = CODECS.iter().find(|codec| codec.format.id == to.id) else {
         return Err(ConvertError::Unsupported(format!(
             "{} is not an audio format",
@@ -424,7 +447,7 @@ pub fn encode_samples(
     let mut fill = |writer: &mut dyn AudioSink| -> Result<Notes, ConvertError> {
         let mut fitted = Fitted::new(writer);
         let mut checked = Checked::new(&mut fitted);
-        let fed = feed(&spec, samples, &mut checked);
+        let fed = feed(&spec, samples, &mut checked, progress);
         if let Some(message) = checked.failure() {
             return Err(malformed(message));
         }
@@ -437,10 +460,25 @@ pub fn encode_samples(
     Ok(fidelity)
 }
 
-/// Hands `samples` to `sink` a block at a time.
-fn feed(spec: &Spec, samples: &Samples<'_>, sink: &mut dyn AudioSink) -> std::io::Result<()> {
+/// Hands `samples` to `sink` a block at a time, telling `progress` how
+/// much was handed after each.
+fn feed(
+    spec: &Spec,
+    samples: &Samples<'_>,
+    sink: &mut dyn AudioSink,
+    progress: &mut dyn FnMut(f64),
+) -> std::io::Result<()> {
     let width = usize::from(spec.channels);
     let block = crate::audio::BLOCK_FRAMES * width;
+    let total = match samples {
+        Samples::Int16(samples) => samples.len(),
+        Samples::Float32(samples) | Samples::Planar32(samples) => samples.len(),
+    };
+    let mut handed = 0usize;
+    let mut told = |count: usize| {
+        handed += count;
+        progress(handed as f64 / total.max(1) as f64);
+    };
     sink.start(spec, &Metadata::default())?;
     match samples {
         Samples::Int16(samples) => {
@@ -449,11 +487,13 @@ fn feed(spec: &Spec, samples: &Samples<'_>, sink: &mut dyn AudioSink) -> std::io
                 wide.clear();
                 wide.extend(part.iter().map(|sample| i32::from(*sample)));
                 sink.block(Block::Int(&wide))?;
+                told(part.len());
             }
         }
         Samples::Float32(samples) => {
             for part in samples.chunks(block) {
                 sink.block(Block::Float32(part))?;
+                told(part.len());
             }
         }
         Samples::Planar32(samples) => {
@@ -468,10 +508,13 @@ fn feed(spec: &Spec, samples: &Samples<'_>, sink: &mut dyn AudioSink) -> std::io
                     }
                 }
                 sink.block(Block::Float32(&woven))?;
+                told(woven.len());
             }
         }
     }
-    sink.finish()
+    sink.finish()?;
+    progress(1.0);
+    Ok(())
 }
 
 /// The quality an MP3 is written at when none is asked for: LAME's

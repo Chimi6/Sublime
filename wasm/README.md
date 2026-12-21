@@ -297,6 +297,27 @@ new Blob([out.bytes], { type: "audio/mpeg" });
 - **Other targets.** `encodeAudio(pcm, spec, "m4a")` and `"aac"` (see
   AAC and M4A below), `"flac"`, `"wav"` and `"aiff"` work the same way;
   an image format is `no-path`.
+- **Progress: `onProgress`.** A long encoding says how far it has come:
+  `onProgress(fraction)`, from 0 to 1, rising, once each whole percent
+  at most (a hundred calls however long the sound), the last with 1.
+  It is how much of the samples the encoder has taken; `convert` takes
+  it too, where it is how much of the input has been read.
+
+  ```js
+  const out = await sublime.encodeAudio(buffer, null, "m4a", {
+    onProgress: (fraction) => { bar.value = fraction; },
+  });
+  ```
+
+  The same in every loader. The plain one calls it during the call,
+  which holds the thread it runs on: a page sees it from a worker that
+  runs the module and posts the fraction on, or on the threaded loader,
+  where the encoding runs on a worker and each fraction comes to the
+  page as a message (between them the page's thread is free). A callback
+  that throws does not stop the encoding: the plain loader throws its
+  error when the call returns, the threaded one leaves it be. Not an
+  option of the format: it is not in `write_options`, and the module
+  never sees it.
 - **Speed.** Under node on a desktop, a song of 4 min 41 s at the default
   quality: 3.8 s in the fast module (about 75 times real time), 5.2 s in
   the small one, 1.1 s in the threaded module with eight threads, which
@@ -1833,5 +1854,9 @@ over the buffer it is given, which is how a font is held once). It calls the lib
 planner and converters directly; multi-step paths run one step at a time
 through in-memory buffers, since the browser offers no threads to the
 module. It is the one place in Sublime with `unsafe`: the lines that turn
-the host's pointer and length into a slice, and the one that reclaims a
-buffer, documented in place.
+the host's pointer and length into a slice, the one that reclaims a
+buffer, and the call of its one import, documented in place. The module
+imports one function, `sublime.progress(fraction)`, which a long call
+(`convert`, `encode_audio`) calls once each whole percent at most; the
+loaders define it (`Sublime.imports(host)`), and a page that
+instantiates the module itself gives it as `{ sublime: { progress() {} } }`.

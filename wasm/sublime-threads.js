@@ -317,6 +317,15 @@ export class SublimeThreads {
         this.#crashed(message.message);
       } else if (message.kind === "decode") {
         this.#streams.get(message.stream)?.(message);
+      } else if (message.kind === "progress") {
+        // The call under way, as it goes: not its answer.
+        if (this.#pending && this.#pending.id === message.id) {
+          try {
+            this.#pending.onProgress?.(message.fraction);
+          } catch {
+            // The page's callback is not the conversion's to fail.
+          }
+        }
       } else if (this.#pending && this.#pending.id === message.id) {
         const pending = this.#pending;
         this.#pending = null;
@@ -420,10 +429,10 @@ export class SublimeThreads {
   }
 
   /** One message to the conversion worker and its answer. Inside `#alone` only. */
-  #send(kind, fields = {}) {
+  #send(kind, fields = {}, onProgress = null) {
     const id = (this.#nextId += 1);
     return new Promise((resolve, reject) => {
-      this.#pending = { id, resolve, reject };
+      this.#pending = { id, resolve, reject, onProgress };
       // The call's name and number last: no field of a call can take their place.
       this.#converter.post({ ...fields, kind, id });
     });
@@ -490,7 +499,10 @@ export class SublimeThreads {
    * or one Float32Array or Int16Array of interleaved frames with
    * `spec = { sampleRate, channels }` (`planar: true` for a Float32Array
    * holding a channel after another). `to`, `options` and the result are
-   * `convert`'s.
+   * `convert`'s. `options.onProgress(fraction)` is called with how far the
+   * encoding has come, 0 to 1, once each whole percent at most, as a
+   * message from the worker that encodes (`convert` takes it too: how
+   * much of its input was read).
    */
   async encodeAudio(pcm, spec, to, options = {}) {
     const { bytes, kind, sampleRate, channels } = samplesOf(pcm, spec);
@@ -513,7 +525,8 @@ export class SublimeThreads {
   /** `convert` and the pixel encoders: bytes in, a result out. */
   async #converted(kind, input, fields, options) {
     // `copy` is `Sublime`'s; the result here is always a copy (see `convert`).
-    const { copy: _copy, ...flags } = options;
+    const { copy: _copy, onProgress, ...flags } = options;
+    const progress = typeof onProgress === "function" ? onProgress : null;
     // A name goes as it was given: the module reads `noAudio` and
     // `"no-audio"` as the command line's `--no-audio` (see `Sublime`).
     const optionText = Object.entries(flags).map(([key, value]) => `${key}=${value}`).join("\n");
@@ -525,8 +538,8 @@ export class SublimeThreads {
         const { pointer } = await this.#send("alloc", { length: input.length });
         new Uint8Array(this.#reaching(pointer + input.length), pointer, input.length).set(input);
         result = await this.#send(kind, {
-          ...fields, inputPointer: pointer, inputLength: input.length, options: optionText,
-        });
+          ...fields, inputPointer: pointer, inputLength: input.length, options: optionText, progress: Boolean(progress),
+        }, progress);
         if (result.outputLength !== undefined) {
           const end = result.outputPointer + result.outputLength;
           result.bytes = new Uint8Array(this.#reaching(end), result.outputPointer, result.outputLength).slice();
@@ -535,7 +548,7 @@ export class SublimeThreads {
         // A message clones the whole buffer under a view: send the view's
         // own bytes when it is a part of a larger buffer, or of a shared one.
         const whole = input.byteLength === input.buffer.byteLength && input.buffer instanceof ArrayBuffer;
-        result = await this.#send(kind, { ...fields, input: whole ? input : input.slice(), options: optionText });
+        result = await this.#send(kind, { ...fields, input: whole ? input : input.slice(), options: optionText, progress: Boolean(progress) }, progress);
       }
       return result;
     };

@@ -609,6 +609,83 @@ pub unsafe extern "C" fn encode_audio(
     encode_samples(sample_rate, channels, kind, samples, to, options)
 }
 
+// The host's progress callback (`onProgress`): how much of a long call
+// is done, from 0 to 1. Every loader defines it.
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "sublime")]
+unsafe extern "C" {
+    #[link_name = "progress"]
+    fn host_progress(fraction: f64);
+}
+
+/// Tells the host how far a call has come, once each whole percent at
+/// most: a hundred calls to the host however long the work.
+struct Told {
+    percent: i32,
+}
+
+impl Told {
+    fn new() -> Told {
+        Told { percent: -1 }
+    }
+
+    fn tell(&mut self, fraction: f64) {
+        let percent = (fraction.clamp(0.0, 1.0) * 100.0).floor() as i32;
+        if percent <= self.percent {
+            return;
+        }
+        self.percent = percent;
+        #[cfg(target_arch = "wasm32")]
+        // SAFETY: the import takes a number and returns nothing; the
+        // loaders define it (a page's callback behind it, or nothing).
+        unsafe {
+            host_progress(fraction.clamp(0.0, 1.0));
+        }
+    }
+}
+
+/// The input of a conversion, which tells the host how much of it was
+/// read (`Told`): the bytes read so far over the input's, whatever the
+/// order (a reader that looks at the end first has read little).
+struct Reporting<'a> {
+    inner: std::io::Cursor<&'a [u8]>,
+    read: u64,
+    told: Told,
+}
+
+impl std::io::Read for Reporting<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = std::io::Read::read(&mut self.inner, buffer)?;
+        self.read = self.read.saturating_add(read as u64);
+        let length = self.inner.get_ref().len().max(1) as f64;
+        // The last byte read is not the end of the work: that is said
+        // when the conversion returns.
+        let fraction = self.read as f64 / length;
+        self.told.tell(fraction.min(0.99));
+        Ok(read)
+    }
+}
+
+impl sublime::converter::RewindableRead for Reporting<'_> {
+    fn rewind(&mut self) -> std::io::Result<()> {
+        self.inner.set_position(0);
+        Ok(())
+    }
+
+    fn seek_to(&mut self, position: u64) -> std::io::Result<()> {
+        self.inner.set_position(position);
+        Ok(())
+    }
+
+    fn length(&self) -> Option<u64> {
+        Some(self.inner.get_ref().len() as u64)
+    }
+
+    fn in_memory(&self) -> Option<&[u8]> {
+        Some(self.inner.get_ref())
+    }
+}
+
 fn encode_samples(
     sample_rate: u32,
     channels: u32,
@@ -695,13 +772,15 @@ fn encode_samples(
     // The output is a buffer: the amendments are written below.
     context.output_rewindable = true;
     let mut result = Vec::new();
-    let outcome = audio::encode_samples(
+    let mut told = Told::new();
+    let outcome = audio::encode_samples_reporting(
         to,
         sample_rate,
         channels,
         &samples,
         &mut result,
         &mut context,
+        &mut |fraction| told.tell(fraction),
     );
     let amendments = std::mem::take(&mut context.amendments);
     sublime::event::amend_bytes(&mut result, &amendments);
@@ -911,7 +990,11 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
     // The host's bytes as a file in memory: a reader that goes back over
     // its input, or wants it whole, borrows them; as a stream each such
     // reader took a copy of the file first.
-    let mut source = std::io::Cursor::new(input);
+    let mut source = Reporting {
+        inner: std::io::Cursor::new(input),
+        read: 0,
+        told: Told::new(),
+    };
     let mut parts = sublime::converter::MemoryParts::default();
     let outcome = planner::execute_parts(
         &plan,
@@ -919,6 +1002,9 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
         &mut parts,
         &mut context,
     );
+    if outcome.is_ok() {
+        source.told.tell(1.0);
+    }
     // What the last converter asked to have written over its output (a
     // FLAC stream's signature): the output is a buffer, so it is.
     let amendments = std::mem::take(&mut context.amendments);
