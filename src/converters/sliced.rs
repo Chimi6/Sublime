@@ -54,6 +54,11 @@ const BATCH_PIECES: usize = 4096;
 /// until the index is whole.
 const INDEX_CHUNK: u64 = 64 << 10;
 
+/// A copy that leaves tracks out of an MP4 reads across what lies
+/// between the kept tracks' samples when it is this short: one read
+/// rather than two.
+const SPARSE_GAP: u64 = 64 << 10;
+
 /// How a copy is run.
 #[derive(Debug, Clone, Copy)]
 pub struct Settings {
@@ -304,6 +309,9 @@ struct Draining {
     blind: Option<u64>,
     /// The bytes asked for at a time once the index is read.
     chunk: u64,
+    /// Some tracks are left out: each read asks for the run of the kept
+    /// tracks' samples it starts, not for a chunk of the file.
+    sparse: bool,
 }
 
 /// A FLAC file cut into FLAC: `converters::flac_cut`, which reads
@@ -546,6 +554,7 @@ impl Sliced {
                     amendments,
                     blind,
                     chunk: settings.chunk,
+                    sparse: false,
                 };
                 (pair.name, Stage::Draining(Box::new(draining)))
             }
@@ -873,6 +882,13 @@ impl Sliced {
             }
             let filter = &draining.filter;
             drain.ignore(|track| filter.takes(track));
+            // Where tracks are left out, their samples are not read: a
+            // read asks for the samples it starts of the tracks kept.
+            let tracks = demuxer.media().tracks.len();
+            draining.sparse = (0..tracks).any(|track| !drain.reads(track, 0));
+            if draining.sparse {
+                self.window.borrow_mut().set_chunk(1);
+            }
             draining.demuxer = Some(demuxer);
             draining.drain = Some(drain);
         }
@@ -899,6 +915,13 @@ impl Sliced {
                             .collect();
                         places.extend(drain.waiting_at());
                         self.window.borrow_mut().mark(&places);
+                        if draining.sparse
+                            && let Some(at) = drain.waiting_at()
+                        {
+                            let reads = |track: usize| drain.reads(track, 0);
+                            let end = demuxer.run_end(at, &reads, SPARSE_GAP, draining.chunk);
+                            self.window.borrow_mut().reach_to(end);
+                        }
                         if let Some(need) = self.wanted(true).map_err(fail)? {
                             return Ok(need);
                         }

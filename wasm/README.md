@@ -963,8 +963,13 @@ hold each track's next sample are kept, so a file whose sound is
 stored after its pictures is not read twice. Into Matroska or WebM a
 sample of 4 KB and more is a slice of the source in the new file and
 does not pass through the module (the slices read are for the smaller
-samples around it). A FLAC file is read through, and its frames
-are slices of the source in a Matroska, MP4 or M4A file.
+samples around it). A copy that leaves tracks out (`noVideo`, the
+pictures of a sound-only target such as `ogg` or `opus`, `noAudio`, an
+`audioTrack`) reads the kept tracks' samples alone, by the index: each
+read is a run of them, across what lies between when it is under 64 KB
+(a film's pictures are larger, and are not read). A FLAC file is read
+through, and its frames are slices of the source in a Matroska, MP4 or
+M4A file.
 
 A FLAC file cut into FLAC (`start`, `end`) is cut to the sample: the
 start is found as `decodeAudio` finds it (the seek table, then a

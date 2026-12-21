@@ -508,6 +508,12 @@ fn frames_of_a_matroska_file_are_planned_as_ranges_and_the_rest_is_not() {
 /// A Matroska file of `repeats` times the packets of `vp8-opus.webm`,
 /// one after the other in time: long enough to be read in slices.
 fn long_file(repeats: i64) -> Vec<u8> {
+    long_file_of(repeats, 0)
+}
+
+/// `long_file`, each picture made `picture_bytes` long at least (its
+/// bytes after its own are zeros: nothing here decodes them).
+fn long_file_of(repeats: i64, picture_bytes: usize) -> Vec<u8> {
     let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     path.push("tests/fixtures/containers/vp8-opus.webm");
     let bytes = fs::read(path).expect("the fixture");
@@ -526,6 +532,10 @@ fn long_file(repeats: i64) -> Vec<u8> {
         for round in 0..repeats {
             for packet in &collect.packets {
                 let scale = i64::from(header.tracks[packet.track].timescale);
+                let mut data = packet.data.clone();
+                if header.tracks[packet.track].kind == sublime::media::stream::Kind::Video {
+                    data.resize(data.len().max(picture_bytes), 0);
+                }
                 writer
                     .packet(&Packet {
                         track: packet.track,
@@ -534,7 +544,7 @@ fn long_file(repeats: i64) -> Vec<u8> {
                         duration: packet.duration,
                         keyframe: packet.keyframe,
                         discard_end: 0,
-                        data: &packet.data,
+                        data: &data,
                         origin: None,
                     })
                     .expect("a packet");
@@ -908,6 +918,35 @@ fn a_long_mp4_is_read_by_its_index_then_its_samples_and_never_held() {
                 assert!(measured.ranges > 1000, "{what}: {measured:?}");
             }
         }
+    }
+}
+
+#[test]
+fn the_sound_alone_out_of_an_mp4_reads_only_the_sound() {
+    // Pictures of 70 KB between the sound's packets, as a film's are.
+    let matroska = long_file_of(8, 70_000);
+    let mp4 = whole(
+        &matroska,
+        format("mkv"),
+        format("mp4"),
+        &CopyOptions::default(),
+    )
+    .expect("an MP4")
+    .bytes;
+    assert!(mp4.len() > 10 << 20, "{} bytes", mp4.len());
+    let sound = CopyOptions {
+        no_video: true,
+        ..CopyOptions::default()
+    };
+    for target in ["ogg", "opus", "mkv"] {
+        let what = format!("a film's mp4 to {target}, the sound alone");
+        let measured = hold_long(&what, &mp4, "mp4", target, &sound);
+        // The index and the sound: a few hundred kilobytes of 14 MB.
+        assert!(
+            measured.fed < (mp4.len() / 20) as u64,
+            "{what}: {measured:?} of {} bytes",
+            mp4.len()
+        );
     }
 }
 

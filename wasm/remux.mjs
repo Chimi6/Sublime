@@ -454,6 +454,38 @@ for (const [name, to, options] of [
   }
 }
 
+// --- the sound alone out of an MP4 reads the sound, not the pictures ---
+// An MP4 of pictures of 70 KB and the sound's packets between them (made
+// by the push muxer: the pictures are never decoded), copied into Ogg,
+// Opus and Matroska without its picture: its index and its sound are
+// read, by the index, not the 14 MB between.
+{
+  const mux = sublime.createMuxer("mp4", { layout: "faststart" });
+  const video = mux.addTrack({ codec: "vp09.00.10.08", codedWidth: 64, codedHeight: 64 });
+  const sound = mux.addTrack({ codec: "opus", sampleRate: 48000, numberOfChannels: 1 });
+  for (let frame = 0; frame < 200; frame += 1) {
+    const picture = new Uint8Array(70_000);
+    picture.set([0x82, 0x49, 0x83, 0x42]);
+    await mux.addChunk(video, picture, { timestamp: frame * 40_000, type: frame % 25 === 0 ? "key" : "delta" });
+    for (let packet = 0; packet < 2; packet += 1) {
+      const data = new Uint8Array(100);
+      data[0] = 0xf8;
+      await mux.addChunk(sound, data, { timestamp: frame * 40_000 + packet * 20_000, type: "key" });
+    }
+  }
+  const film = (await mux.finish()).bytes;
+  for (const to of ["ogg", "opus", "mkv"]) {
+    const what = `a film's mp4 (${film.length} bytes) -> ${to}, the sound alone`;
+    const source = counting(film);
+    const out = await sublime.remux(source, "mp4", to, { noVideo: true });
+    const expected = await sublime.convert(film, "mp4", to, { noVideo: true });
+    const { all } = await written(out);
+    check(out.status === expected.status && same(all, expected.bytes), `${what}: remux ${out.status} (${out.message}), convert ${expected.status}`);
+    // The first pass: the index and 40 KB of sound, not the pictures.
+    check(out.read < film.length / 20, `${what}: ${out.read} bytes read`);
+  }
+}
+
 // --- two copies at once take turns ---
 {
   const first = fixtures.find((fixture) => fixture.name === "vp8-opus.webm");

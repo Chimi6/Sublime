@@ -204,6 +204,25 @@ impl Window {
         Ok(filled)
     }
 
+    /// Asks, for the read that waits, for the bytes up to `end` too
+    /// (not past the file, nor over what a later slice holds): a reader
+    /// that knows what it will read next (the run of samples of the
+    /// tracks a copy keeps) has it fed at once, and nothing else.
+    pub fn reach_to(&mut self, end: u64) {
+        let Some((first, wanted)) = self.missing.as_mut() else {
+            return;
+        };
+        // A read made to wait for what is here asks for nothing.
+        if *wanted == 0 {
+            return;
+        }
+        let mut reach = end.min(self.length).saturating_sub(*first);
+        if let Some((next, _)) = self.slices.range(*first..).next() {
+            reach = reach.min(next - *first);
+        }
+        *wanted = (*wanted).max(reach);
+    }
+
     /// The reader took a step: what was fed for it has done its work.
     pub fn progress(&mut self) {
         self.turn += 1;
