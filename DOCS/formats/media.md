@@ -240,6 +240,29 @@ are then packets as they are. `media::configs` makes the records an
 encoder leaves out: AV1's from the first key frame, VP9's from the codec
 string, AAC-LC's from the rate and channel count.
 
+An encoder's timestamps are when each chunk is shown, on one clock for
+every track, so the MP4 muxer is told so (`Mp4Writer::set_shown_times`):
+a track whose first chunk is shown after the first track's waits for it
+in an empty edit, and its reordering (decode times before the shown
+ones, `dts`) is cut by the media edit's start. Packets from a demuxer
+keep the older rule (late by the first decode time), since a demuxer's
+first decode time is where its track starts. What else an encoder states
+goes to the muxer beside the track: its delay and padding
+(`set_priming`, `set_padding`: the edit list starts after the one and
+ends before the other), AAC's `roll` group of -1 (`set_roll`), and a
+video track's `colr`, `pasp` and a `btrt` measured at the end
+(`set_entry_boxes`). A fast-start file (`Layout::Reserve`) goes back
+once: the index, the `free` box over the rest of the room and the
+media's length in one patch; an index too large for the room goes last
+and `Finished::index_last` says so.
+
+The AAC encoder as a stream of packets (`aacenc::PacketEncoder`): planar
+samples in, raw access units out as each is made, the ADTS stream's
+units for the same samples however they are cut. It holds at most a few
+frames of samples. The stream starts with 1024 samples of the encoder's
+own (`PRIMING`) and ends with silence to a whole frame (the padding
+`finish` returns).
+
 ## What a container module owes
 
 1. A demuxer over `Source` implementing `Demuxer`, with its index bounded

@@ -633,6 +633,36 @@ export class Sublime {
     return new Muxer(this.#media(), format, options);
   }
 
+  /**
+   * The most bytes a fast-start MP4's index takes for a file of so many
+   * samples: what to give `createMuxer`'s `reserve`. See
+   * `estimateIndexBytes` in `sublime-media.js`.
+   */
+  estimateIndexBytes(options) {
+    return this.#code().estimateIndexBytes(options);
+  }
+
+  /**
+   * A streaming audio encoder, for samples that come a piece at a time
+   * and packets that go to a muxer: `createAudioEncoder("aac", {
+   * sampleRate, channels, quality, bitrate, effort })` (AAC-LC). Its
+   * `config` is the `AudioDecoderConfig` (`description`: the
+   * AudioSpecificConfig), `encoderDelay` and `frameSize` are 1024
+   * samples; `encode(planes)` returns the whole packets made so far and
+   * `finish()` the rest and the `padding`. Comes with the audio family
+   * (`sublime-decode.js`). See `AacEncoder` there.
+   */
+  createAudioEncoder(codec, options = {}) {
+    const code = this.#decoding();
+    const backend = code.exportsEncodeBackend(() => {
+      if (!this.exports) {
+        throw new Error("Sublime was reloaded after a crash; start the encoder again");
+      }
+      return this.exports;
+    });
+    return code.createAudioEncoder(backend, codec, options);
+  }
+
   /** The module's media calls, on whichever instance is current. */
   #media() {
     return this.#code().exportsBackend(() => {

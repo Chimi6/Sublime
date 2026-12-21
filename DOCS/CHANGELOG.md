@@ -6,6 +6,20 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- **`createAudioEncoder("aac", { sampleRate, channels, quality | bitrate, effort })`** in the browser (both loaders; the threaded one encodes on its worker): AAC-LC a piece at a time, for a mix fed in chunks and muxed as it goes. `config` is the `AudioDecoderConfig` (`codec` `mp4a.40.2`, `description` the AudioSpecificConfig), `encoderDelay` and `frameSize` are 1024 samples, `encode(planes)` (an array of `Float32Array`s, or an `AudioData`) returns the whole raw packets made so far and `finish()` the rest and the `padding`. The packets are `encodeAudio(..., "aac")`'s for the same samples, without their ADTS headers, however the samples are cut; the encoder holds a few frames of samples. The AAC encoder's delay, here and in `encodeAudio`, is 1024 samples.
+- `createMuxer`: `addTrack(config, { encoderDelay, padding })` writes the edit list that cuts an encoder's priming and padding (MP4, MOV, M4A), and every AAC track gets a `roll` sample group of -1, so sound and picture start together; for Opus in WebM and Matroska `encoderDelay` is the pre-skip and the CodecDelay (SeekPreRoll is 80 ms, as before). A video track's `colorSpace` (the config's own, or given) is written as a `colr` box (`nclx` in MP4, `nclc` in MOV, H.273 code points with the range), `displayAspectWidth`/`displayAspectHeight` or `pixelAspect` as `pasp`, and its rates as `btrt`.
+- `estimateIndexBytes({ videoSamples, audioSamples, keyframes, chunks, reordered, variableFrameRate })` (on both loaders and as `Muxer.estimateIndexBytes`): the most bytes a fast-start MP4's index takes, for `reserve`.
+- `finish()` says where the index went: `layout` is `"faststart"`, `"end"` (asked for, or a `reserve` too small for it) or `"fragmented"`.
+
+### Changed
+
+- `createMuxer` with `layout: "faststart"` and `onData` goes back over the file once, not twice: the index, the padding after it and the media's length in one write.
+- `createMuxer`: a track that starts after another is late by when its first chunk is shown, not when it is decoded: a video track with B-frames (`dts` given) starting after the audio was shown a reorder delay early.
+- The `sublime-audio` and `sublime-media` bundles' size budgets are raised for the muxer's new boxes and edits and (audio) the streaming AAC encoder, each to about 1% over what is built: audio 1,354,000, 2,324,000 and 2,295,000 bytes (they are 1,339,776, 2,300,740 and 2,271,679), media 621,000, 1,012,000 and 956,000 (614,059, 1,001,544 and 945,744). The full modules grow by 10,474 (small), 22,195 (fast) and 22,152 (threaded) bytes and stay within their budgets.
+- `createMuxer`: a fragmented file's piece is written once it holds 32 MiB, key frame or not, so a stream without key frames is not held whole; and chunks held while a track said to come has not shown itself are refused past 64 MiB, with an error naming the track.
+
 ## [1.6.0] - 2026-12-20
 
 ### Changed

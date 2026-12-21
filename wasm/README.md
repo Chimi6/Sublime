@@ -72,6 +72,10 @@ The API (`sublime.js`):
 - `sublime.createMuxer(format, options)`: WebCodecs output into MP4,
   MOV, M4A, WebM or Matroska as it is encoded ("A muxer for WebCodecs");
   `sublime.remux` and `sublime.probe` for files too large to bring in.
+- `sublime.createAudioEncoder("aac", options)`: AAC packets a piece at a
+  time, for the muxer ("AAC packets for the muxer"); and
+  `sublime.estimateIndexBytes(counts)`, the room a fast-start MP4's index
+  takes.
 - `sublime.encodeRGBA(width, height, pixels, to, options)` and
   `sublime.encodeRGB(...)`: pixels you already hold (a canvas's
   `ImageData`) written as an image, with no file to parse; the result is
@@ -1043,7 +1047,12 @@ handle.close();
 The muxer holds only the file's index: four bytes a chunk, and twelve
 more wherever the track changes (with video and audio taking turns,
 nearly every chunk), so a few megabytes an hour whatever the bit rate
-(two hours of video at 30 frames a second with its audio, 553,504 chunks: 14 MB while muxing, and 34 MB for the moment at `finish` when the 10 MB index is written). Chunks are passed on as they arrive and
+(two hours of video at 30 frames a second with its audio, 553,504 chunks: 14 MB while muxing, and 34 MB for the moment at `finish` when the 10 MB index is written). Measured in the module: 14.7 bytes a chunk held for video with B-frames
+and AAC taking turns chunk by chunk (4 of size, 12 a chunk, 8 a change
+of composition offset), and the module's memory grows by 26 bytes a
+chunk with its lists' spare room (half an hour, 138,374 chunks: 3.6 MB).
+It runs as well in a `Worker` (the example above is one), and with
+`onData` `finish()` returns `bytes: null`. Chunks are passed on as they arrive and
 never gathered, so memory does not grow with the media, and with the
 layouts that write chunks in arrival order (`end` and `faststart`) a
 chunk's bytes never enter the module at all: the module is told its size
@@ -1078,8 +1087,16 @@ differs for WebM and Matroska is said under "WebM and Matroska" below.
   given, about three quarters of an hour
   of video at 30 frames a second with its audio; `expectedDuration`
   reserves 64 KiB and 3 KiB a second, enough at 60 frames a second.
-  An index that outgrows the room is written at the end instead and
-  `finish` says so in `warnings`: the file is whole, but not fast-start.
+  `sublime.estimateIndexBytes({ videoSamples, audioSamples, keyframes,
+  chunks, reordered, variableFrameRate })` gives the most the index can
+  take for a file of so many samples (4 bytes a sample, 4 a key frame,
+  20 a chunk, 8 a video sample for each of `reordered` and
+  `variableFrameRate`, an eighth to spare; `keyframes` and `chunks`
+  default to every sample, the worst case): two hours at 30 frames a
+  second with AAC at 48 kHz taking turns chunk by chunk is 15.9 MB.
+  An index that outgrows the room is written at the end instead, never
+  an error: `finish` returns `layout: "end"` and says so in `warnings`;
+  the file is whole, but not fast-start.
   What is left of the room stays in the file as padding (a `free` box):
   a short recording written with the default is 4 MiB longer than its
   media. To have such a file without it, `remux` it into its own format,
@@ -1090,8 +1107,11 @@ differs for WebM and Matroska is said under "WebM and Matroska" below.
 - `tags`: `{ title: "...", artist: "..." }`.
 - `onData(bytes, position)`: called with each piece of the file and the
   position it belongs at. Positions only go up until `finish`, which
-  goes back over the start once or twice: to write the media's length
-  (`end`, `faststart`) and the index into its room (`faststart`). So the
+  goes back over the start exactly once: to write the media's length
+  (`end`), or the index into its room with the padding after it and the
+  media's length, in one piece (`faststart`; its size is the room and
+  16 bytes; with an index too large for it, the media's length alone,
+  and the index goes on at the end). So the
   sink must take a position: an OPFS sync access handle
   (`write(bytes, { at })`), a `FileSystemWritableFileStream`
   (`write({ type: "write", position, data })`), or a buffer.
@@ -1104,15 +1124,33 @@ The muxer:
 
 - `addVideoChunk(chunk, metadata)`, `addAudioChunk(chunk, metadata)`: an
   encoder's output callback, as it is.
-- `addTrack(config, { timescale, language, name, rotation })`: a track
-  from a decoder config; returns its number. Before the first chunk.
+- `addTrack(config, { timescale, language, name, rotation, encoderDelay,
+  padding, colorSpace, pixelAspect })`: a track from a decoder config;
+  returns its number. Before the first chunk. `encoderDelay` and
+  `padding` (samples of a channel, or a video track's ticks) are what
+  the encoder put before the first sample and after the last: the
+  track's edit list starts after the one and ends before the other, so
+  sound starts with picture (an AAC track also gets a `roll` sample
+  group of -1, as ffmpeg writes, whatever is given). `colorSpace` (the
+  config's own when not given: WebCodecs' names, `bt709`, `bt470bg`,
+  `smpte170m`, `bt2020`, `smpte432`; `bt709`, `smpte170m`, `linear`,
+  `iec61966-2-1`, `pq`, `hlg`; `rgb`, `bt709`, `bt470bg`, `smpte170m`,
+  `bt2020-ncl`; or H.273 numbers) is written as a `colr` box, `nclx` with
+  `fullRange` in MP4, `nclc` in MOV; `pixelAspect` (`{ num, den }`, or from
+  the config's `displayAspectWidth` and `displayAspectHeight`) as `pasp`
+  when it is not square. Every video track gets a `btrt` (its largest
+  sample, its highest bit rate over a second, its mean).
 - `addChunk(track, chunk, meta)`: `chunk` is an `EncodedVideoChunk` or
   `EncodedAudioChunk`, or its bytes (a typed array or `ArrayBuffer`) with
   `meta` `{ timestamp, duration, type }` in the chunk's own terms:
   microseconds, and `"key"` or `"delta"` (`key: true` is taken too).
   `meta.dts` is the decode time in microseconds, for reordered frames.
-- `finish()`: writes what is left and returns `{ size, warnings, bytes }`
-  (`bytes` null with `onData`). `close()` drops the muxer instead.
+- `finish()`: writes what is left and returns `{ size, warnings, bytes,
+  layout }` (`bytes` null with `onData`; `layout` where the index went:
+  `"faststart"`, `"end"` or `"fragmented"`). `close()` drops the muxer
+  instead.
+- `setPadding(track, padding)`: the padding of `addTrack`, given later:
+  any time before `finish` (a streaming encoder knows it at its end).
 - `size`: the bytes written so far.
 
 #### WebM and Matroska
@@ -1175,8 +1213,14 @@ await writable.close();
   millisecond WebM counts in; `meta.dts` is not used (Matroska stores
   when a frame is shown, in the order the frames are decoded: add them
   in that order). An Opus track is given a CodecDelay from its
-  `OpusHead`, so players drop the pre-skip and sound stays in step with
-  picture.
+  `OpusHead` (or from `encoderDelay`, which is then written as the
+  `OpusHead`'s pre-skip) and a SeekPreRoll of 80 ms, so players drop the
+  pre-skip and sound stays in step with picture. `padding`, `colorSpace`
+  and `pixelAspect` are not written in these files.
+- **Seeking and duration** come at `finish`, written back through
+  `onData` at their places (the three calls above): no room is reserved
+  at the front. A file whose sink went no further back plays from the
+  start, as a live recording does.
 - A file made this way converts on like any other:
   `sublime.convert(bytes, "webm", "mp4")`.
 
@@ -1200,20 +1244,38 @@ else is refused with a message naming it, when the track is added.
 
 Things to know:
 
-- **Order.** Chunks are written in the order they are given. Two
-  encoders running side by side interleave well enough; a muxer fed all
-  of one track and then all of the other writes a file that plays but
-  seeks badly over a network.
-- **Timestamps** are the chunks' own (microseconds) and may start
-  anywhere: the earliest track starts at zero and a track that starts
-  later keeps its delay. Video is counted in 90,000 ticks a second and
-  audio in its sample rate (`timescale` on `addTrack` overrides). A
-  chunk's `duration` may be missing: the next chunk's timestamp gives it.
+- **Order.** MP4, MOV and M4A: chunks are written in the order they are
+  given, never reordered by time; a run of adds to one track is one
+  chunk of the file (up to 1 MiB, then another), so a caller that
+  interleaves in runs of about half a second gets chunks of half a
+  second. Two encoders running side by side interleave well enough; a
+  muxer fed all of one track and then all of the other writes a file
+  that plays but seeks badly over a network. Nothing is held for a run,
+  however long (with `onData`, only its index). WebM and Matroska put
+  the chunks in order of time, through a queue of at most two seconds or
+  8 MiB a track. `fragmented` holds a piece until the next video key
+  frame after `fragmentDuration`, or 32 MiB. Chunks that come while a
+  track said to come (`video: true`) has not shown itself are held up
+  to 64 MiB; past that the call throws, naming the track.
+- **Timestamps** are the chunks' own (microseconds), when each is shown,
+  and may start anywhere: the track shown first starts at zero, and a
+  track whose first chunk is shown later starts with an empty edit of
+  that delay (not a gap in its samples). Video is counted in 90,000
+  ticks a second and audio in its sample rate (`timescale` on `addTrack`
+  overrides: `{ timescale: 30000 }` for 29.97 frames a second gives each
+  frame exactly 1001 ticks from microsecond timestamps). A sample lasts
+  until the next one's decode time; a chunk's `duration` may be missing,
+  and counts only for a track's last chunk.
+- **Large files.** Past 4 GiB the chunk offsets are 64-bit (`co64`; the
+  `mdat` box always has a 64-bit length), and a track or edit past
+  2^32 ticks gets version 1 headers (`mdhd`, `tkhd`, `mvhd`, `elst`).
 - **B-frames.** A chunk carries when it is shown, not when it is
   decoded. Without `meta.dts` each chunk is taken to be decoded when it
   is shown, and chunks must come in that order; an encoder that reorders
   frames needs `dts` given, or is refused ("time goes back"). Browsers'
-  encoders do not reorder unless asked to.
+  encoders do not reorder unless asked to. With `dts` the file has a
+  `ctts` (version 1 when a frame is shown before it is decoded) and the
+  track's edit starts at its first frame's shown time.
 - **Errors.** A chunk that is refused (an unknown track, time going
   back) throws, and the muxer stays failed: every later call throws the
   same. Nothing more is written.
@@ -1227,6 +1289,59 @@ Things to know:
 
 Both `sublime.js` and `sublime-threads.js` import `sublime-media.js`,
 which holds the muxer and the copy; ship it beside them.
+
+### AAC packets for the muxer: `createAudioEncoder`
+
+`encodeAudio(..., "aac")` writes a whole stream at once. For a mix that
+is rendered a piece at a time and muxed as it goes, the same encoder
+takes samples in pieces and hands out raw AAC packets as each is made:
+
+```js
+const encoder = await sublime.createAudioEncoder("aac", { sampleRate: 48000, channels: 2, quality: 80 });
+const track = mux.addTrack(encoder.config, { encoderDelay: encoder.encoderDelay });
+let at = 0;                                                // packets so far
+const add = (packets) => {
+  for (const packet of packets) {
+    mux.addChunk(track, packet, { timestamp: Math.round(at * 1024 / 48000 * 1e6), key: true });
+    at += 1;
+  }
+};
+for (const block of renderedBlocks) {                       // [left, right] Float32Arrays
+  add(await encoder.encode(block));
+}
+const { packets, padding } = await encoder.finish();
+add(packets);
+mux.setPadding(track, padding);                             // known only now
+```
+
+- `createAudioEncoder("aac", { sampleRate, channels, quality, bitrate,
+  effort })`: AAC-LC at 8 to 96 kHz in the standard's steps, 1, 2, 3, 5
+  or 6 channels; `quality` 1 to 100 (80 when neither is given) for a
+  variable rate, `bitrate` (kilobits a second) for a constant one,
+  `effort` `"fast"`, `"balanced"` or `"max"`: `encodeAudio`'s options.
+  A promise with the threaded loader (the encoder runs on its worker;
+  `encode` and `finish` return promises there, taken in order); the
+  encoder itself on the plain one. Comes with the audio family.
+- `config`: the `AudioDecoderConfig`: `codec` `"mp4a.40.2"`,
+  `sampleRate`, `numberOfChannels`, `description` (the
+  AudioSpecificConfig, two bytes). As `addTrack` takes it, or
+  `AudioDecoder.configure`.
+- `encoderDelay`: **1024**, the samples of a channel the stream starts
+  with that are the encoder's (a frame of silence), as in every
+  `encodeAudio` AAC stream (an `.aac` file decodes to them first; an
+  `.m4a` cuts them with its edit list). `frameSize`: 1024 samples a
+  packet.
+- `encode(planes)`: an array of `Float32Array`s, a channel each, as long
+  as each other (full scale at 1), or an `AudioData`. Returns the whole
+  packets made so far (`Uint8Array`s; none until 2048 samples are in,
+  then one for each 1024). Any length of piece; the module is handed 64
+  Ki frames at a time and holds at most three frames of samples.
+- `finish()`: `{ packets, padding }`: the last packets, and the samples
+  of a channel of silence after the last sample (0 to 1023) that end
+  the last packet. `close()` drops the encoder instead.
+- The packets are those of `encodeAudio(samples, spec, "aac", options)`
+  for the same samples, without their ADTS headers, however the samples
+  are cut (the tests hold them to it).
 
 ## The fast module
 

@@ -421,3 +421,243 @@ export function exportsDecodeBackend(getExports) {
 }
 
 export { DONE, FAILED, NEED, INFO, CHUNK };
+
+/** `next` of a value, now or when it arrives: the unthreaded module answers at once, the threaded one by message. */
+function then(value, next) {
+  return value instanceof Promise ? value.then(next) : next(value);
+}
+
+/** Frames of each channel handed to the module a call: a piece of 64 Ki frames, so it holds no more. */
+const ENCODE_FRAMES = 1 << 16;
+
+/** The packets the module wrote, each behind its length (four bytes, little-endian). */
+function packetsOf(bytes) {
+  const packets = [];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let at = 0;
+  while (at + 4 <= bytes.length) {
+    const length = view.getUint32(at, true);
+    packets.push(bytes.slice(at + 4, at + 4 + length));
+    at += 4 + length;
+  }
+  return packets;
+}
+
+/**
+ * A streaming AAC-LC encoder: planar samples in, a piece at a time, raw
+ * AAC packets out as each is made, ready for `muxer.addChunk` (or an
+ * `EncodedAudioChunk`). Made by `sublime.createAudioEncoder("aac",
+ * options)`; see there. The packets are those of `encodeAudio(..., "aac")`
+ * for the same samples, without their ADTS headers, however the samples
+ * are cut.
+ */
+export class AacEncoder {
+  #backend;
+  #handle;
+  #channels;
+  #asynchronous;
+  #work = Promise.resolve();
+  #failure = null;
+  #finished = false;
+
+  constructor(backend, handle, config, delay, frame) {
+    this.#backend = backend;
+    this.#handle = handle;
+    this.#channels = config.numberOfChannels;
+    this.#asynchronous = Boolean(backend.asynchronous);
+    /** An `AudioDecoderConfig`: `description` is the AudioSpecificConfig. */
+    this.config = config;
+    /** Samples of a channel the stream starts with that are the encoder's (1024): give it to the muxer as `encoderDelay`. */
+    this.encoderDelay = delay;
+    /** Samples of a channel in a packet (1024). */
+    this.frameSize = frame;
+  }
+
+  /** Runs `work` in order: at once on the plain loader, after what came before on the threaded one. */
+  #step(work) {
+    if (!this.#asynchronous) {
+      if (this.#failure) {
+        throw this.#failure;
+      }
+      try {
+        return work();
+      } catch (error) {
+        this.#failure = error;
+        throw error;
+      }
+    }
+    const run = async () => {
+      if (this.#failure) {
+        throw this.#failure;
+      }
+      try {
+        return await work();
+      } catch (error) {
+        this.#failure = error;
+        throw error;
+      }
+    };
+    const result = this.#work.then(run, run);
+    this.#work = result.catch(() => {});
+    return result;
+  }
+
+  /** The planes of `input`: an array of `Float32Array`s (a channel each), or an `AudioData`. */
+  #planes(input) {
+    if (input && typeof input.copyTo === "function" && typeof input.numberOfFrames === "number") {
+      const planes = [];
+      for (let channel = 0; channel < input.numberOfChannels; channel += 1) {
+        const plane = new Float32Array(input.numberOfFrames);
+        input.copyTo(plane, { planeIndex: channel, format: "f32-planar" });
+        planes.push(plane);
+      }
+      return planes;
+    }
+    if (!Array.isArray(input) || !input.every((plane) => plane instanceof Float32Array)) {
+      throw new TypeError("encode takes an array of Float32Array, a channel each, or an AudioData");
+    }
+    return input;
+  }
+
+  /**
+   * Encodes samples: an array of `Float32Array`s, one a channel, all as
+   * long (full scale at one), or an `AudioData`. Returns the packets the
+   * samples complete (`Uint8Array`s, each a whole raw AAC access unit;
+   * the first comes once 2048 samples are in): a promise on the threaded
+   * loader, where calls are taken in order whether or not each is awaited.
+   */
+  encode(input) {
+    if (this.#finished) {
+      throw new Error("the encoder is finished");
+    }
+    const planes = this.#planes(input);
+    if (planes.length !== this.#channels) {
+      throw new Error(`the encoder takes ${this.#channels} channels, not ${planes.length}`);
+    }
+    const frames = planes[0].length;
+    if (!planes.every((plane) => plane.length === frames)) {
+      throw new Error("every channel must hold as many samples");
+    }
+    const pieces = [];
+    for (let start = 0; start < frames; start += ENCODE_FRAMES) {
+      const end = Math.min(start + ENCODE_FRAMES, frames);
+      const piece = new Float32Array((end - start) * planes.length);
+      planes.forEach((plane, channel) => piece.set(plane.subarray(start, end), channel * (end - start)));
+      pieces.push({ bytes: new Uint8Array(piece.buffer), frames: end - start });
+    }
+    return this.#step(() => {
+      const packets = [];
+      const next = (index) => {
+        if (index >= pieces.length) {
+          return packets;
+        }
+        const { bytes, frames: count } = pieces[index];
+        return then(this.#backend.aacEncode(this.#handle, bytes, count), (answer) => {
+          if (answer.code !== 0) {
+            throw new Error(`the samples were not encoded: ${answer.message}`);
+          }
+          packets.push(...packetsOf(answer.bytes));
+          return next(index + 1);
+        });
+      };
+      return next(0);
+    });
+  }
+
+  /**
+   * Ends the stream: `{ packets, padding }`, the last packets and the
+   * samples of a channel at the end that are silence of the encoder's (give
+   * it to the muxer as `padding`). A promise on the threaded loader.
+   */
+  finish() {
+    if (this.#finished) {
+      throw new Error("the encoder is finished");
+    }
+    this.#finished = true;
+    return this.#step(() => then(this.#backend.aacFinish(this.#handle), (answer) => {
+      if (answer.code !== 0) {
+        throw new Error(`the stream was not finished: ${answer.message}`);
+      }
+      return { packets: packetsOf(answer.bytes), padding: Number(answer.message) };
+    }));
+  }
+
+  /** Drops the encoder without finishing its stream. */
+  close() {
+    if (!this.#finished) {
+      this.#finished = true;
+      this.#backend.aacClose(this.#handle);
+    }
+  }
+}
+
+/**
+ * `sublime.createAudioEncoder(codec, { sampleRate, channels, quality,
+ * bitrate, effort })` on `backend`: an `AacEncoder`, or a promise of one
+ * on the threaded loader. `codec` is `"aac"` (AAC-LC). `quality` (1 to
+ * 100, default 80) asks for a variable rate, `bitrate` (kilobits a second)
+ * a constant one; `effort` is `"fast"`, `"balanced"` or `"max"`.
+ */
+export function createAudioEncoder(backend, codec, options = {}) {
+  if (codec !== "aac" && codec !== "mp4a.40.2") {
+    throw new Error(`the audio encoders are "aac", not "${codec}"`);
+  }
+  const { sampleRate, channels, numberOfChannels, quality, bitrate, effort } = options;
+  const count = channels ?? numberOfChannels;
+  if (!Number.isInteger(sampleRate) || sampleRate <= 0 || !Number.isInteger(count) || count <= 0) {
+    throw new Error("an audio encoder needs its sampleRate and channels");
+  }
+  const text = Object.entries({ quality, bitrate, effort })
+    .filter(([, value]) => value !== undefined && value !== null)
+    .map(([key, value]) => `${key}=${value}`)
+    .join("\n");
+  return then(backend.aacOpen(sampleRate, count, text), (opened) => {
+    if (opened.handle < 0) {
+      throw new Error(`the encoder was not made: ${opened.message}`);
+    }
+    const [delay, frame] = opened.message.split(" ").map(Number);
+    const config = { codec: "mp4a.40.2", sampleRate, numberOfChannels: count, description: opened.config };
+    return new AacEncoder(backend, opened.handle, config, delay, frame);
+  });
+}
+
+/** The AAC encoder's calls on a module's exports, for the plain loader. */
+export function exportsEncodeBackend(getExports) {
+  const message = () => {
+    const exports = getExports();
+    return new TextDecoder().decode(new Uint8Array(exports.memory.buffer, exports.message_ptr() >>> 0, exports.message_len() >>> 0));
+  };
+  const output = () => {
+    const exports = getExports();
+    return new Uint8Array(exports.memory.buffer, exports.output_ptr() >>> 0, exports.output_len() >>> 0).slice();
+  };
+  const place = (bytes) => {
+    const exports = getExports();
+    const pointer = exports.alloc(bytes.length) >>> 0;
+    new Uint8Array(exports.memory.buffer, pointer, bytes.length).set(bytes);
+    return pointer;
+  };
+  return {
+    asynchronous: false,
+    aacOpen: (sampleRate, channels, text) => {
+      const exports = getExports();
+      const bytes = new TextEncoder().encode(text);
+      const pointer = place(bytes);
+      const handle = exports.aac_open(sampleRate, channels, pointer, bytes.length);
+      exports.dealloc(pointer, bytes.length);
+      return { handle, message: message(), config: handle < 0 ? null : output() };
+    },
+    aacEncode: (handle, bytes, frames) => {
+      const exports = getExports();
+      const pointer = place(bytes);
+      const code = exports.aac_encode(handle, pointer, bytes.length, frames);
+      exports.dealloc(pointer, bytes.length);
+      return { code, message: code ? message() : "", bytes: output() };
+    },
+    aacFinish: (handle) => {
+      const code = getExports().aac_finish(handle);
+      return { code, message: message(), bytes: output() };
+    },
+    aacClose: (handle) => getExports().aac_close(handle),
+  };
+}

@@ -648,6 +648,37 @@
         exports.mux_close(handle);
         return {};
       },
+      muxPadding: ({ handle, track, padding }) => {
+        const code = exports.mux_padding(handle, track, padding);
+        return { code, message: code ? message() : "" };
+      },
+      // The streaming AAC encoder (`createAudioEncoder`): packets come
+      // back behind their lengths, as the module writes them.
+      aacOpen: ({ sampleRate, channels, options }) => {
+        const bytes = new TextEncoder().encode(options);
+        const pointer = place(bytes);
+        const handle = exports.aac_open(sampleRate, channels, pointer, bytes.length);
+        exports.dealloc(pointer, bytes.length);
+        return {
+          handle,
+          message: message(),
+          config: handle < 0 ? null : copy(exports.output_ptr(), exports.output_len()),
+        };
+      },
+      aacEncode: ({ handle, bytes, frames }) => {
+        const pointer = place(bytes);
+        const code = exports.aac_encode(handle, pointer, bytes.length, frames);
+        exports.dealloc(pointer, bytes.length);
+        return { code, message: code ? message() : "", bytes: copy(exports.output_ptr(), exports.output_len()) };
+      },
+      aacFinish: ({ handle }) => {
+        const code = exports.aac_finish(handle);
+        return { code, message: message(), bytes: copy(exports.output_ptr(), exports.output_len()) };
+      },
+      aacClose: ({ handle }) => {
+        exports.aac_close(handle);
+        return {};
+      },
       // For the tests: a real trap, on a thread (which this call then waits
       // for, as a conversion waits for its threads) or here.
       crash: ({ where }) => {

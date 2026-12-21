@@ -57,12 +57,109 @@ function chain(value, next) {
   return value instanceof Promise ? value.then(next) : next(value);
 }
 
+// WebCodecs' names for colours (`VideoColorSpaceInit`) as the H.273 code
+// points a `colr` box holds.
+const PRIMARIES = { bt709: 1, bt470bg: 5, smpte170m: 6, bt2020: 9, smpte432: 12 };
+const TRANSFERS = { bt709: 1, smpte170m: 6, linear: 8, "iec61966-2-1": 13, pq: 16, hlg: 18 };
+const MATRICES = { rgb: 0, bt709: 1, bt470bg: 5, smpte170m: 6, "bt2020-ncl": 9 };
+
+/** A colour space (WebCodecs' names, or H.273 numbers) as `p,t,m,f`, or nothing when it says nothing. */
+function colourLine(space) {
+  if (!space) {
+    return undefined;
+  }
+  const code = (value, names) => {
+    if (typeof value === "number" && Number.isInteger(value) && value >= 0 && value < 256) {
+      return value;
+    }
+    return names[value] ?? 2;
+  };
+  const codes = [code(space.primaries, PRIMARIES), code(space.transfer, TRANSFERS), code(space.matrix, MATRICES)];
+  if (codes.every((value) => value === 2) && space.fullRange == null) {
+    return undefined;
+  }
+  return `${codes.join(",")},${space.fullRange ? 1 : 0}`;
+}
+
+/** The pixel aspect ratio as `h:v`: given (`{ num, den }` or `[h, v]`), or from a display aspect; nothing when square. */
+function pixelAspectLine(config, given) {
+  let horizontal;
+  let vertical;
+  if (Array.isArray(given)) {
+    [horizontal, vertical] = given;
+  } else if (given && typeof given === "object") {
+    horizontal = given.num ?? given.horizontal;
+    vertical = given.den ?? given.vertical;
+  } else if (config.displayAspectWidth && config.displayAspectHeight && config.codedWidth && config.codedHeight) {
+    horizontal = config.displayAspectWidth * config.codedHeight;
+    vertical = config.displayAspectHeight * config.codedWidth;
+  } else {
+    return undefined;
+  }
+  if (!(Number.isInteger(horizontal) && Number.isInteger(vertical) && horizontal > 0 && vertical > 0)) {
+    throw new Error("a pixel aspect is two whole numbers above zero");
+  }
+  const divisor = (left, right) => (right === 0 ? left : divisor(right, left % right));
+  const common = divisor(horizontal, vertical);
+  horizontal /= common;
+  vertical /= common;
+  if (horizontal === vertical) {
+    return undefined;
+  }
+  if (horizontal > 0xFFFFFFFF || vertical > 0xFFFFFFFF) {
+    throw new Error("a pixel aspect does not fit in 32 bits");
+  }
+  return `${horizontal}:${vertical}`;
+}
+
+/**
+ * The bytes an MP4's index (`moov`) takes, at most, for a file of
+ * `videoSamples` and `audioSamples`: what to give `reserve` with
+ * `faststart`. The muxer's index is its fixed boxes and, a sample, 4
+ * bytes of size; 8 more for each change of duration (`variableFrameRate`)
+ * and of composition offset (`reordered`: B-frames); 4 a key frame
+ * (`keyframes`, every video sample when not given); and 20 a chunk (a run
+ * of adds to one track: `chunks`, every sample when not given, the worst
+ * case of tracks that take turns chunk by chunk). `tracks` and `tags`
+ * (bytes) are counted too. An upper bound, with an eighth to spare.
+ */
+export function estimateIndexBytes({
+  videoSamples = 0, audioSamples = 0, keyframes, chunks, reordered = false, variableFrameRate = false,
+  tracks, tags = 0,
+} = {}) {
+  const count = (value, what) => {
+    if (!(Number.isFinite(value) && value >= 0)) {
+      throw new TypeError(`${what} must be a count`);
+    }
+    return Math.ceil(value);
+  };
+  const video = count(videoSamples, "videoSamples");
+  const audio = count(audioSamples, "audioSamples");
+  const keys = keyframes === undefined ? video : Math.min(count(keyframes, "keyframes"), video);
+  const runs = chunks === undefined ? video + audio : count(chunks, "chunks");
+  const trackCount = tracks === undefined ? (video > 0) + (audio > 0) : count(tracks, "tracks");
+  let bytes = 1024 + count(tags, "tags") + 1024 * Math.max(trackCount, 1);
+  bytes += 4 * (video + audio) + 4 * keys + 20 * runs;
+  bytes += 8 * video * ((reordered ? 1 : 0) + (variableFrameRate ? 1 : 0));
+  // A roll group (AAC), an edit list and a few runs of durations a track.
+  bytes += 64 * Math.max(trackCount, 1);
+  return Math.ceil(bytes * 9 / 8);
+}
+
+/** The most bytes of chunks held while a track said to come has not shown itself. */
+const MOST_QUEUED_BYTES = 64 << 20;
+
 /**
  * A push muxer: encoded chunks in, an MP4, MOV, M4A, WebM or Matroska file
  * out, a piece at a time. Made by `sublime.createMuxer(format, options)`;
  * see there.
  */
 export class Muxer {
+  /** `estimateIndexBytes`, here too. */
+  static estimateIndexBytes(options) {
+    return estimateIndexBytes(options);
+  }
+
   #backend;
   #handle = null;
   #takesSizes = true;
@@ -73,6 +170,8 @@ export class Muxer {
   #awaited = { video: false, audio: false };
   #named = { video: null, audio: null };
   #queued = [];
+  #queuedBytes = 0;
+  #layout;
   #started = false;
   #finished = false;
   #batch = [];
@@ -98,6 +197,7 @@ export class Muxer {
       // index, then as long as it is, in before the media.
       how = this.#onData ? "reserve" : "front";
     }
+    this.#layout = how;
     // Room for the index: three kilobytes a second covers video at 60
     // frames a second taking turns with its sound, chunk by chunk; four
     // megabytes when no length is given.
@@ -174,7 +274,13 @@ export class Muxer {
    * `sampleRate`/`numberOfChannels` for audio. `extra` may give
    * `timescale` (ticks a second for the track's times), `language`
    * (`"eng"`), `name`, and for video `rotation` (0, 90, 180, 270: degrees
-   * clockwise a player turns the picture). Returns the track's number, for
+   * clockwise a player turns the picture), `encoderDelay` and `padding`
+   * (samples of a channel the encoder put before the first and after the
+   * last: an edit list leaves them out, so sound starts with picture; for
+   * Opus in WebM and Matroska the delay is its pre-skip and CodecDelay),
+   * `colorSpace` (the config's own is taken otherwise: a `colr` box) and
+   * `pixelAspect` (`{ num, den }`; otherwise from `displayAspectWidth` and
+   * `displayAspectHeight`: a `pasp` box). Returns the track's number, for
    * `addChunk`. Every track is added before the first chunk is written.
    */
   addTrack(config, extra = {}) {
@@ -193,6 +299,10 @@ export class Muxer {
       timescale: extra.timescale,
       language: extra.language,
       name: extra.name,
+      encoderDelay: extra.encoderDelay,
+      padding: extra.padding,
+      colour: colourLine(extra.colorSpace ?? config.colorSpace),
+      pixelAspect: pixelAspectLine(config, extra.pixelAspect),
     });
     const number = this.#tracks.length;
     // AV1 without a description: the module reads the configuration from
@@ -226,10 +336,22 @@ export class Muxer {
     }
     if (this.#queued.length > 0 || this.#awaited.video || this.#awaited.audio) {
       // Still waiting for a track's first chunk: held, in order.
-      this.#queued.push({ track, chunk: this.#detach(chunk, meta) });
+      this.#hold({ track, chunk: this.#detach(chunk, meta) });
       return this.#asynchronous ? this.#work : undefined;
     }
     return this.#take(track, this.#detach(chunk, meta));
+  }
+
+  /** Holds a chunk while a track is awaited: no more than `MOST_QUEUED_BYTES` of them. */
+  #hold(entry) {
+    this.#queuedBytes += entry.chunk.data.length;
+    if (this.#queuedBytes > MOST_QUEUED_BYTES) {
+      const missing = ["video", "audio"].filter((kind) => this.#awaited[kind]).join(" and ");
+      const error = new Error(`64 MiB of chunks came and the ${missing} track said to come has not: make the muxer with only the tracks that will come`);
+      this.#failure = error;
+      throw error;
+    }
+    this.#queued.push(entry);
   }
 
   /** A chunk as its bytes and times: nothing of the encoder's is kept. */
@@ -280,7 +402,7 @@ export class Muxer {
       // The tracks in the order video then audio, whichever came first.
       this.#named[kind] = { pending: config };
       this.#awaited[kind] = false;
-      this.#queued.push({ kind, chunk: this.#detach(chunk, {}) });
+      this.#hold({ kind, chunk: this.#detach(chunk, {}) });
       if (!this.#awaited.video && !this.#awaited.audio) {
         for (const each of ["video", "audio"]) {
           if (this.#named[each] && this.#named[each].pending) {
@@ -292,7 +414,7 @@ export class Muxer {
       return this.#asynchronous ? this.#work : undefined;
     }
     if (typeof this.#named[kind] !== "number") {
-      this.#queued.push({ kind, chunk: this.#detach(chunk, {}) });
+      this.#hold({ kind, chunk: this.#detach(chunk, {}) });
       return this.#asynchronous ? this.#work : undefined;
     }
     return this.addChunk(this.#named[kind], chunk);
@@ -302,6 +424,7 @@ export class Muxer {
   #release() {
     const queued = this.#queued;
     this.#queued = [];
+    this.#queuedBytes = 0;
     for (const entry of queued) {
       if (entry.kind) {
         entry.track = this.#named[entry.kind];
@@ -379,6 +502,27 @@ export class Muxer {
     this.#position += bytes.length;
   }
 
+  /**
+   * Gives track `track` the padding its encoder put after the last
+   * sample (samples of a channel; a video track's ticks), at any time
+   * before `finish`: what a streaming encoder's `finish` says
+   * (`createAudioEncoder`). MP4, MOV and M4A cut it with the edit list.
+   */
+  setPadding(track, padding) {
+    if (this.#finished) {
+      throw new Error("the muxer is finished");
+    }
+    if (!Number.isInteger(padding) || padding < 0) {
+      throw new TypeError("padding is a count of samples");
+    }
+    this.#send();
+    return this.#step(() => chain(this.#backend.muxPadding(this.#handle, track, padding), (answer) => {
+      if (answer.code !== 0) {
+        throw new Error(`the padding was not set: ${answer.message}`);
+      }
+    }));
+  }
+
   /** Bytes written so far. */
   get size() {
     return this.#position;
@@ -393,8 +537,10 @@ export class Muxer {
    * the file is no longer than its media and its index); for WebM and Matroska, to
    * state the file's size, where its seek index is and its duration: a
    * file left without them still plays, and seeks less well). Returns
-   * `{ size, warnings, bytes }`: `bytes` is the whole file when the muxer
-   * was made without `onData`, otherwise null. A promise with the
+   * `{ size, warnings, bytes, layout }`: `bytes` is the whole file when
+   * the muxer was made without `onData`, otherwise null; `layout` is where
+   * the index went: `"faststart"`, or `"end"` (asked for, or a `reserve`
+   * too small for it), or `"fragmented"`. A promise with the
    * threaded loader.
    */
   finish() {
@@ -423,6 +569,7 @@ export class Muxer {
         const rows = answer.aux.split("\n").map((row) => row.split(" "));
         let at = 0;
         const patches = [];
+        let indexLast = false;
         // The index of a file gathered here with `faststart`: it goes in
         // before the media, which moves on by its length.
         let inserted = null;
@@ -433,6 +580,8 @@ export class Muxer {
           } else if (kind === "patch") {
             patches.push({ offset: Number(first), bytes: answer.bytes.subarray(at, at + Number(second)) });
             at += Number(second);
+          } else if (kind === "index") {
+            indexLast = first === "last";
           } else if (kind === "insert") {
             inserted = { offset: Number(first), bytes: answer.bytes.subarray(at, at + Number(second)) };
             at += Number(second);
@@ -469,7 +618,9 @@ export class Muxer {
             this.#position += moved;
           }
         }
-        return { size: this.#position, warnings: answer.warnings ? answer.warnings.split("\n") : [], bytes };
+        const named = { end: "end", reserve: "faststart", front: "faststart", fragmented: "fragmented" };
+        const layout = indexLast ? "end" : (named[this.#layout] ?? "end");
+        return { size: this.#position, warnings: answer.warnings ? answer.warnings.split("\n") : [], bytes, layout };
       });
     });
   }
@@ -1070,6 +1221,10 @@ export function exportsBackend(getExports) {
         bytes: copy(exports.output_ptr(), exports.output_len()),
         warnings: text(exports.warnings_ptr(), exports.warnings_len()),
       };
+    },
+    muxPadding: (handle, track, padding) => {
+      const code = getExports().mux_padding(handle, track, padding);
+      return { code, message: code ? message() : "" };
     },
     muxClose: (handle) => getExports().mux_close(handle),
   };

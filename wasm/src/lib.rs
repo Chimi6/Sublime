@@ -71,6 +71,9 @@
 //!   held (`decode_open`, `decode_feed`, `decode_advance`, the chunk's
 //!   `decode_chunk_*`, `decode_close`), in a build with the audio
 //!   family: `decode.rs`.
+//! - AAC is encoded a piece at a time into raw packets for a host that
+//!   muxes them itself (`aac_open`, `aac_encode`, `aac_finish`,
+//!   `aac_close`), in a build with the audio family: `encode.rs`.
 //!
 //! This is the one place in Sublime with `unsafe`: the lines that turn the
 //! host's pointers and lengths into slices, and the one that reclaims a
@@ -78,6 +81,8 @@
 
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 mod decode;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+mod encode;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 mod media;
 
@@ -1714,7 +1719,8 @@ pub unsafe extern "C" fn mux_chunk(
 /// `patch offset length` for bytes to write over the file from `offset`
 /// (the media's length, and with `reserve` the index), then with
 /// `layout=front` `insert offset length` for the index, to be put in at
-/// `offset` once the patches are written, moving what follows. Warnings are read
+/// `offset` once the patches are written, moving what follows, and
+/// `index last` when the index went after the media. Warnings are read
 /// as `convert_with`'s. The muxer is gone afterwards. Returns 0, or 1
 /// and why not.
 #[unsafe(no_mangle)]
@@ -1737,6 +1743,9 @@ pub extern "C" fn mux_finish(handle: u32) -> u32 {
         lines.push(format!("insert {} {}", insert.offset, insert.bytes.len()));
         output.extend_from_slice(&insert.bytes);
     }
+    if finished.index_last {
+        lines.push("index last".to_string());
+    }
     AUX.with(|aux| *aux.borrow_mut() = lines.join("\n").into_bytes());
     OUTPUT.with(|buffer| *buffer.borrow_mut() = output);
     let warnings: Vec<String> = finished
@@ -1749,10 +1758,136 @@ pub extern "C" fn mux_finish(handle: u32) -> u32 {
 }
 
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Gives track `track` of muxer `handle` its encoder's padding:
+/// `samples` of a channel (a video track's ticks) after the last that
+/// are not to be shown. Any time before `mux_finish`. 0, or 1 and why
+/// not.
+#[unsafe(no_mangle)]
+pub extern "C" fn mux_padding(handle: u32, track: u32, samples: f64) -> u32 {
+    let samples = if samples >= 0.0 { samples as u64 } else { 0 };
+    match media::mux_padding(handle as usize, track as usize, samples) {
+        Ok(()) => 0,
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
 /// Drops muxer `handle` without finishing its file.
 #[unsafe(no_mangle)]
 pub extern "C" fn mux_close(handle: u32) {
     media::mux_close(handle as usize);
+}
+
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+/// Opens an AAC encoder of `channels` at `sample_rate` with `options`
+/// as `encode_audio` takes them (`quality`, `bitrate`, `effort`). Its
+/// number, with the AudioSpecificConfig in the output buffer and
+/// `delay frame` (samples of a channel) in the message buffer; or -1
+/// and why not.
+///
+/// # Safety
+///
+/// `options_ptr` and `options_len` must describe a region the host
+/// wrote into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aac_open(
+    sample_rate: u32,
+    channels: u32,
+    options_ptr: *const u8,
+    options_len: usize,
+) -> i32 {
+    reset();
+    // SAFETY: the caller upholds the contract above.
+    let options = unsafe { std::slice::from_raw_parts(options_ptr, options_len) };
+    let opened = parse_options(options).and_then(|(options, _)| {
+        encode::open(
+            sample_rate,
+            channels,
+            options.quality,
+            options.bitrate,
+            options.effort,
+        )
+    });
+    match opened {
+        Ok((handle, config)) => {
+            OUTPUT.with(|output| *output.borrow_mut() = config.to_vec());
+            set_message(&format!(
+                "{} {}",
+                sublime::io::aacenc::PRIMING,
+                sublime::io::aacenc::FRAME
+            ));
+            i32::try_from(handle).unwrap_or(-1)
+        }
+        Err(message) => {
+            set_message(&message);
+            -1
+        }
+    }
+}
+
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+/// Encodes `frames` samples of each channel with encoder `handle`: 32-bit
+/// floats, little-endian, a channel after another. The packets made go
+/// to the output buffer, each behind its length (four bytes,
+/// little-endian). 0, or 1 and why not.
+///
+/// # Safety
+///
+/// `samples_ptr` and `samples_len` must describe a region the host wrote
+/// into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aac_encode(
+    handle: u32,
+    samples_ptr: *const u8,
+    samples_len: usize,
+    frames: u32,
+) -> u32 {
+    reset();
+    // SAFETY: the caller upholds the contract above.
+    let samples = unsafe { std::slice::from_raw_parts(samples_ptr, samples_len) };
+    let mut output = Vec::new();
+    let result = encode::encode(handle as usize, samples, frames as usize, &mut output);
+    OUTPUT.with(|buffer| *buffer.borrow_mut() = output);
+    match result {
+        Ok(()) => 0,
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+/// Ends encoder `handle`'s stream: the last packets in the output
+/// buffer as `aac_encode` leaves them, the padding (samples of a channel
+/// at the end that are not the host's) in the message buffer. The
+/// encoder is gone afterwards. 0, or 1 and why not.
+#[unsafe(no_mangle)]
+pub extern "C" fn aac_finish(handle: u32) -> u32 {
+    reset();
+    let mut output = Vec::new();
+    let result = encode::finish(handle as usize, &mut output);
+    OUTPUT.with(|buffer| *buffer.borrow_mut() = output);
+    match result {
+        Ok(padding) => {
+            set_message(&padding.to_string());
+            0
+        }
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+/// Drops encoder `handle` without finishing its stream.
+#[unsafe(no_mangle)]
+pub extern "C" fn aac_close(handle: u32) {
+    encode::close(handle as usize);
 }
 
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
