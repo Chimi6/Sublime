@@ -306,10 +306,20 @@ struct Draining {
     chunk: u64,
 }
 
+/// A FLAC file cut into FLAC: `converters::flac_cut`, which reads
+/// the window itself.
+#[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+struct Cutting {
+    cut: crate::converters::flac_cut::FlacCut,
+    tape: Tape,
+}
+
 enum Stage {
     Passing(Box<Passing>),
     Crossing(Box<Crossing>),
     Draining(Box<Draining>),
+    #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+    Cutting(Box<Cutting>),
     Over,
 }
 
@@ -390,6 +400,36 @@ impl Sliced {
         }
         let window = Rc::new(RefCell::new(window));
         let recorder = Rc::new(RefCell::new(Recorder::new(settings.keep)));
+        // A FLAC file cut into FLAC is cut to the sample, its edges
+        // encoded again, where the build has the codec.
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        if let Route::Stream {
+            name,
+            read: Container::Flac,
+            write: Container::Flac,
+            ..
+        } = &route
+            && (copy.start.is_some() || copy.end.is_some())
+        {
+            let seconds = |microseconds: u64| microseconds as f64 / 1_000_000.0;
+            let cut = crate::converters::flac_cut::FlacCut::new(
+                window.clone(),
+                copy.start.map(seconds),
+                copy.end.map(seconds),
+                copy.strip_metadata,
+            );
+            let cutting = Cutting {
+                cut,
+                tape: Tape(recorder.clone()),
+            };
+            return Some(Sliced {
+                name,
+                window,
+                recorder,
+                stage: Stage::Cutting(Box::new(cutting)),
+                outcome: None,
+            });
+        }
         // A frame is planned as a range only when the plan is kept.
         let least = Some(settings.least).filter(|least| settings.keep && *least > 0);
         let (name, stage) = match route {
@@ -585,6 +625,11 @@ impl Sliced {
                 let result = self.drain(&mut draining);
                 (Stage::Draining(draining), result)
             }
+            #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+            Stage::Cutting(mut cutting) => {
+                let result = self.cutting(&mut cutting);
+                (Stage::Cutting(cutting), result)
+            }
             Stage::Over => (Stage::Over, Ok(Progress::Done)),
         };
         if matches!(result, Ok(Progress::Need { .. } | Progress::More)) {
@@ -759,6 +804,29 @@ impl Sliced {
 
     /// The refusal of a copy out of MP4 for tracks the filter turned
     /// down, if it did.
+    #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+    fn cutting(&mut self, cutting: &mut Cutting) -> Result<Progress, Failed> {
+        use crate::converters::flac_cut::CutStep;
+        if self.full() {
+            return Ok(Progress::More);
+        }
+        match cutting.cut.advance(&mut cutting.tape) {
+            Ok(CutStep::Need { offset, length }) => Ok(Progress::Need { offset, length }),
+            Ok(CutStep::Done) => {
+                let done = cutting.cut.done();
+                self.outcome = Some(Outcome {
+                    name: self.name,
+                    warnings: done.warnings,
+                    losses: done.losses,
+                    amendments: vec![done.amendment],
+                    size: self.recorder.borrow().position(),
+                });
+                Ok(Progress::Done)
+            }
+            Err(error) => Err(Failed::plain(error)),
+        }
+    }
+
     fn turned_down(draining: &mut Draining) -> Option<Failed> {
         let unheld = draining.filter.take_refused();
         if unheld.is_empty() {

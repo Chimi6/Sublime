@@ -432,6 +432,26 @@ for (const [name, to, options] of [
     check(to === "ogg" || to === "opus" || blobbed.rangeBytes > expected.bytes.length / 2, `${what}: ${blobbed.ranges} slices of ${blobbed.rangeBytes} bytes`);
     console.log(JSON.stringify({ long: from, to, bytes: bytes.length, output: out.size, read: firstPass, held: out.held, moduleGrew: memory() - before, slices: blobbed.ranges, sliceBytes: blobbed.rangeBytes }));
   }
+  // A FLAC file cut into FLAC: to the sample (the edges encoded again
+  // where the module has the codec, the frames between copied), read
+  // from the start found by the seek, not from the file's start.
+  {
+    const what = `a long flac (${flac.length} bytes) cut from 61.25 s to 62.5 s`;
+    const options = { start: 61.25, end: 62.5 };
+    const expected = await sublime.convert(flac, "flac", "flac", options);
+    const source = counting(flac);
+    const out = await sublime.remux(source, "flac", "flac", options);
+    const { all } = await written(out);
+    check(out.status === expected.status && same(all, expected.bytes), `${what}: remux ${out.status} (${out.message}), convert ${expected.status}`);
+    const probed = await sublime.probeAudio(new Blob([all]));
+    const decoded = audioFamily ? (await sublime.convert(all, "flac", "wav")).bytes : null;
+    if (audioFamily) {
+      check(probed.frames === Math.round(62.5 * rate) - Math.round(61.25 * rate) && decoded.length === 44 + probed.frames * 4, `${what}: ${probed.frames} frames`);
+      // What the module asked for (the loader reads a block ahead of it).
+      check(out.read < flac.length / 3, `${what}: ${out.read} bytes read of ${flac.length} (${source.readBytes} by the loader)`);
+      check(expected.warnings.some((warning) => warning.includes("cut to the sample")), `${what}: ${JSON.stringify(expected.warnings)}`);
+    }
+  }
 }
 
 // --- two copies at once take turns ---

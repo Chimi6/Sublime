@@ -966,6 +966,18 @@ does not pass through the module (the slices read are for the smaller
 samples around it). A FLAC file is read through, and its frames
 are slices of the source in a Matroska, MP4 or M4A file.
 
+A FLAC file cut into FLAC (`start`, `end`) is cut to the sample: the
+start is found as `decodeAudio` finds it (the seek table, then a
+bisection on frame headers), so only the frames of the span are read;
+the frames at its two edges are decoded and the samples kept encoded
+again, losslessly, at the stream's bits, rate and channels, and every
+frame between is copied with its audio as it is (each header numbered
+for the new stream, from zero). The stream description says the new
+length and the MD5 signature of the samples kept, and a warning says
+what was done (`the FLAC is cut to the sample, from 61.250000 s to
+62.500000 s ...`). A module without the audio family has no FLAC codec:
+there the cut keeps whole frames, and the warning says where they lie.
+
 From `mkv`, `webm`, `ogg`, `opus`, `ts`, `flac`, `mp4`, `mov`, `m4a`
 and `3gp`, into every container
 `convert` takes them to (`mkv`, `webm`, `ogg`, `opus`, `flac`, `mp4`,

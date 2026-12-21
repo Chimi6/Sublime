@@ -60,7 +60,8 @@ FLAGS
                       (where and on what it was recorded).
   --rotate <degrees>  MP4, MOV: turn the picture 90, 180 or 270 degrees clockwise; players turn it, nothing is re-encoded.
   --start <time>      Video and audio: keep from here: seconds (12.5) or [h:]m:s (1:30). Nothing is
-                      re-encoded, so the picture starts at the key frame before; Opus is cut to the sample.
+                      re-encoded, so the picture starts at the key frame before; Opus is cut to the sample,
+                      and FLAC into FLAC too (the frames at the edges encoded again, losslessly).
   --end <time>        Video and audio: keep up to here.
   --layout <where>    MP4, MOV, M4A: faststart (the default: the index first, so the file plays as it
                       downloads), end (the index last), or fragmented (in pieces, for streaming).
