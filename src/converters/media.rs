@@ -616,6 +616,10 @@ impl Converter for IntoIso {
             options.push(Setting::NoAudio);
             options.push(Setting::NoVideo);
         }
+        // A FLAC file's frames are what `--codec copy` and `flac` keep.
+        if self.brand == Brand::M4a && self.read == Container::Flac {
+            options.push(Setting::Codec);
+        }
         // The encoder's, for Vorbis encoded as AAC.
         #[cfg(any(feature = "audio", not(feature = "trimmed")))]
         if self.fidelity != INTO_ISO {
@@ -1091,6 +1095,21 @@ pub fn same_format(format: &'static Format, optioned: bool) -> Option<&'static E
         return None;
     }
     entries.iter().find(|entry| entry.from.id == format.id)
+}
+
+/// The pair that copies a FLAC file's frames into M4A, whatever else
+/// joins the two formats (with the audio family, the pair that encodes
+/// AAC): what `--codec copy` and `--codec flac` take.
+pub fn flac_into_m4a() -> Option<&'static Entry> {
+    static ENTRY: OnceLock<Option<Entry>> = OnceLock::new();
+    ENTRY
+        .get_or_init(|| {
+            let (into, _) = crossings();
+            into.iter()
+                .find(|pair| pair.from.id == formats::FLAC.id && pair.brand == Brand::M4a)
+                .map(IntoIso::entry)
+        })
+        .as_ref()
 }
 
 /// What one of this module's pairs is made of, for a copy that runs it

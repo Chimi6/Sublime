@@ -128,8 +128,9 @@ fn whole(
     to: &'static Format,
     copy: &CopyOptions,
 ) -> Result<Copied, String> {
-    let plan = sublime::registry::plan(from, to, &Default::default(), copy.is_set())
-        .map_err(|error| error.to_string())?;
+    let plan =
+        sublime::registry::plan_with(from, to, &Default::default(), copy.is_set(), copy, false)
+            .map_err(|error| error.to_string())?;
     let options = ConvertOptions {
         copy: copy.clone(),
         ..ConvertOptions::default()
@@ -803,12 +804,43 @@ fn what_is_not_copied_in_slices_is_not_opened() {
     assert!(!open("ts", "webm"));
     assert!(!open("flac", "webm"));
     // With the audio family M4A into FLAC is the audio pair's, which
-    // decodes, FLAC into M4A the one that encodes AAC, and Ogg into FLAC
-    // `converters::decode`'s, which decodes Vorbis and Opus and copies
-    // only a FLAC track: not this copy.
+    // decodes, and Ogg into FLAC `converters::decode`'s, which decodes
+    // Vorbis and Opus and copies only a FLAC track: not this copy.
     assert_eq!(open("m4a", "flac"), !audio);
-    assert_eq!(open("flac", "m4a"), !audio);
     assert_eq!(open("ogg", "flac"), !audio);
+    // FLAC into M4A is a copy in every build: the codec is kept unless
+    // AAC is asked for, which a copy never encodes.
+    assert!(open("flac", "m4a"));
+    let aac = CopyOptions {
+        codec: Some(sublime::media::options::AudioCodec::Aac),
+        ..CopyOptions::default()
+    };
+    assert!(Sliced::open(format("flac"), format("m4a"), &aac, 1000, WHOLE).is_none());
+}
+
+#[test]
+fn flac_into_m4a_in_slices_is_the_copy_convert_makes_with_codec_copy() {
+    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    path.push("tests/fixtures/containers/cover.flac");
+    let bytes = fs::read(path).expect("the fixture");
+    let copy = CopyOptions {
+        codec: Some(sublime::media::options::AudioCodec::Copy),
+        ..CopyOptions::default()
+    };
+    let (from, to) = (format("flac"), format("m4a"));
+    let expected = whole(&bytes, from, to, &copy);
+    let measured = hold(
+        "cover.flac to m4a, codec copy",
+        &bytes,
+        from,
+        to,
+        &copy,
+        &expected,
+    );
+    assert!(measured.is_some());
+    // And with nothing asked, the slices copy as well.
+    let (got, _) = sliced(&bytes, from, to, &CopyOptions::default(), WHOLE).expect("a copy");
+    assert!(got.bytes == expected.expect("converted").bytes);
 }
 
 /// What a long copy out of a file with an index or a FLAC file read and

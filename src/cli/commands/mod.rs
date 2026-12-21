@@ -91,6 +91,7 @@ pub(crate) fn copy_settings(
         (copy.end.is_some(), Setting::End),
         (copy.layout.is_some(), Setting::Layout),
         (copy.drop_unsupported, Setting::DropUnsupported),
+        (copy.codec.is_some(), Setting::Codec),
     ];
     given
         .into_iter()

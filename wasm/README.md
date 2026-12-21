@@ -136,7 +136,7 @@ the resize options every image writer takes: `width`, `height`,
 `sizes` (see `DOCS/RESIZING.md`), and those of the media containers:
 `no-audio`, `no-video`, `audio-track`, `strip-metadata`, `rotate`,
 `start`, `end`, `layout` and `drop-unsupported` (see Video and audio
-files below), and ADTS's `adts-tags` (see AAC and M4A). Two more
+files below), ADTS's `adts-tags` and M4A's `codec` (see AAC and M4A). Two more
 types come with them: `boolean`, and `time` (seconds as a number, or
 `[hours:]minutes:seconds` as text).
 For a conversion, offer the source format's `read_options` and the
@@ -362,6 +362,27 @@ const m4a = sublime.convert(wavBytes, "wav", "m4a", { bitrate: 192 });
   keeps the tags and cover art of a converted file (`stripMetadata`
   leaves them out), and is written with `layout: "end"` or
   `"fragmented"` when asked.
+- **The codec of an M4A file: `codec`.** Into `m4a`, `codec` says what
+  the sound is written as, so that a call does the same whichever
+  module runs it:
+
+  | `codec` | What is written |
+  |---|---|
+  | `"aac"` | AAC: the sound encoded (an ADTS stream's frames copied, as they are AAC already) |
+  | `"flac"` | FLAC in M4A, lossless: a FLAC file's frames copied as they are, other sound decoded and encoded as FLAC |
+  | `"copy"` | the source's stream as it is, never encoded: a FLAC file's frames, an ADTS stream's AAC; refused for anything else (WAV, AIFF, MP3) |
+  | `"auto"` (or absent) | the module's default, below |
+
+  The defaults, and what each module can do:
+
+  | Module | `convert` into `m4a`, `codec` absent | `remux` into `m4a`, `codec` absent | `codec: "aac"` | `codec: "flac"` |
+  |---|---|---|---|---|
+  | full modules (`sublime*.wasm`) and `sublime-audio` | AAC encoded (WAV, AIFF, FLAC, MP3), an ADTS stream's AAC copied | the FLAC frames of a FLAC file copied | `convert` encodes; `remux` is `no-path` (it never encodes) | FLAC: copied from a FLAC file (`convert` and `remux`), encoded from WAV, AIFF, MP3 or ADTS (`convert`) |
+  | `sublime-media` (no audio family) | the FLAC frames of a FLAC file copied | the same | `no-path`: this module has no AAC encoder (the message says so) | the FLAC frames of a FLAC file copied |
+
+  `codec` is honoured from the audio files (WAV, AIFF, FLAC, MP3, ADTS);
+  a container's tracks (MP4, Matroska, Ogg into M4A) are copied as they
+  are and `codec` comes back in `warnings` as having no effect.
 - **Speed and quality** against ffmpeg's encoder and libfdk_aac:
   `DOCS/benchmarks/wav-aac.md`. The threaded module encodes on one
   thread.
@@ -932,7 +953,7 @@ await sublime.remux(file, "opus", "m4a");                     // Ogg Opus into M
 await sublime.remux(file, "mp4", "mkv");                      // MP4 into Matroska
 await sublime.remux(file, "mov", "webm", { noAudio: true });  // a phone's VP9 into WebM
 await sublime.remux(file, "flac", "mkv");                     // a FLAC file into Matroska
-await sublime.remux(file, "flac", "m4a");                     // ... or into M4A
+await sublime.remux(file, "flac", "m4a");                     // ... or into M4A (the FLAC frames, in every module)
 ```
 
 An MP4, MOV, M4A or 3GP file is read by its index: its boxes where

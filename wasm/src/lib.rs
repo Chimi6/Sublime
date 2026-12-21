@@ -504,6 +504,12 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                     given.push(Setting::End);
                 }
             }
+            "codec" => {
+                let codec = copy_options::AudioCodec::parse(value)
+                    .ok_or_else(|| invalid("auto, copy, aac, or flac"))?;
+                options.copy.codec = Some(codec);
+                given.push(Setting::Codec);
+            }
             "layout" => {
                 let layout = copy_options::Layout::parse(value)
                     .ok_or_else(|| invalid("faststart, end, or fragmented"))?;
@@ -863,14 +869,16 @@ fn run(from: &[u8], to: &[u8], input: &[u8], options_text: &[u8]) -> u32 {
             return FAILED;
         }
     };
-    let plan = match registry::plan(
+    let plan = match registry::plan_with(
         from,
         to,
         &plan_options,
         options.resize.is_set() || options.copy.is_set(),
+        &options.copy,
+        false,
     ) {
         Ok(plan) => plan,
-        Err(error @ PlanError::NoPath { .. }) => {
+        Err(error @ (PlanError::NoPath { .. } | PlanError::Refused(_))) => {
             set_message(&error.to_string());
             return NO_PATH;
         }
@@ -1431,9 +1439,10 @@ fn stream_start(
         }
     };
     let optioned = options.resize.is_set() || options.copy.is_set();
-    let plan = match registry::plan(from, to, &PlanOptions::default(), optioned) {
+    let copy = &options.copy;
+    let plan = match registry::plan_with(from, to, &PlanOptions::default(), optioned, copy, true) {
         Ok(plan) => plan,
-        Err(error @ PlanError::NoPath { .. }) => {
+        Err(error @ (PlanError::NoPath { .. } | PlanError::Refused(_))) => {
             set_message(&error.to_string());
             return Err(NO_PATH);
         }
@@ -1990,6 +1999,17 @@ fn option_json(json: &mut String, option: &Setting) {
             }
             json.push_str("],\"default\":");
             json_string(json, copy_options::Layout::default().name());
+        }
+        Setting::Codec => {
+            json.push_str(",\"type\":\"choice\",\"values\":[");
+            for (index, codec) in copy_options::AudioCodec::ALL.iter().enumerate() {
+                if index > 0 {
+                    json.push(',');
+                }
+                json_string(json, codec.name());
+            }
+            json.push_str("],\"default\":");
+            json_string(json, copy_options::AudioCodec::default().name());
         }
     }
     json.push_str(",\"description\":");

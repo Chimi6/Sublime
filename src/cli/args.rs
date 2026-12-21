@@ -11,7 +11,7 @@ USAGE
                   [--width <px>] [--height <px>] [--fit <mode>] [--scale <factor>] [--sizes <list>]
                   [--no-audio] [--strip-metadata] [--start <time>] [--end <time>]
                   [--track <audio|video|n>] [--no-audio] [--no-video] [--audio-track <n>] [--drop-unsupported] [--strip-metadata] [--rotate <degrees>]
-                  [--start <time>] [--end <time>] [--layout <where>] [--adts-tags]
+                  [--start <time>] [--end <time>] [--layout <where>] [--codec <codec>] [--adts-tags]
   sublime convert <inputs...> [out-dir/] --to <format> [--out-dir <dir>] [-r] [--jobs <n>] [--dry-run]
   sublime convert <images...> <output.pdf>
   sublime check <from> <to> [--strict]
@@ -65,6 +65,9 @@ FLAGS
   --layout <where>    MP4, MOV, M4A: faststart (the default: the index first, so the file plays as it
                       downloads), end (the index last), or fragmented (in pieces, for streaming).
                       With any of these a file converts to its own format too (clip.mp4 to cut.mp4).
+  --codec <codec>     M4A: aac (encode AAC), flac (lossless: a FLAC file's frames copied, other sound
+                      encoded as FLAC), copy (the stream as it is, never encoded), or auto (the default:
+                      AAC encoded, or with only the media family a FLAC file's frames copied).
   --adts-tags         AAC (.aac): write the tags in an ID3 tag ahead of the frames. Off by default, the
                       tags dropped (a loss): some players (Firefox) refuse a stream that starts with one.
   --delimiter <char>  CSV: the delimiter read and written (; | or tab). Read CSV finds its own (a semicolon export reads as one) when absent; written CSV uses commas.
@@ -235,6 +238,7 @@ impl fmt::Display for ArgsError {
                     "--rotate" => "90, 180 or 270",
                     "--start" | "--end" => "seconds (12.5) or [hours:]minutes:seconds (1:30)",
                     "--layout" => "faststart, end, or fragmented",
+                    "--codec" => "auto, copy, aac, or flac",
                     "--width" | "--height" => "a whole number of pixels from 1 to 1048576",
                     "--fit" => "contain, cover, fill, or inside",
                     "--scale" => "a number above 0, such as 0.5",
@@ -458,7 +462,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
             "--strip-metadata" => copy.strip_metadata = true,
             "--drop-unsupported" => copy.drop_unsupported = true,
             "--adts-tags" => adts_tags = true,
-            "--audio-track" | "--rotate" | "--start" | "--end" | "--layout" => {
+            "--audio-track" | "--rotate" | "--start" | "--end" | "--layout" | "--codec" => {
                 let flag = arg;
                 let value = take_value(&mut iterator, &flag)?;
                 let parsed = parse_copy(&flag, &value, &mut copy);
@@ -563,6 +567,7 @@ fn parse_copy(
         "--rotate" => copy.rotate = Some(options::parse_rotate(value)?),
         "--start" => copy.start = Some(options::parse_time(value)?),
         "--end" => copy.end = Some(options::parse_time(value)?),
+        "--codec" => copy.codec = Some(options::AudioCodec::parse(value)?),
         _ => copy.layout = Some(options::Layout::parse(value)?),
     }
     Some(())

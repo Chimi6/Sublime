@@ -52,11 +52,13 @@ pub fn run(
         strict: args.strict,
         via,
     };
-    let plan = registry::plan(
+    let plan = registry::plan_with(
         from,
         to,
         &plan_options,
         args.resize.is_set() || args.copy.is_set(),
+        &args.copy,
+        false,
     )?;
 
     super::check_unused_options(

@@ -375,7 +375,11 @@ impl Sliced {
         // The pair a conversion runs, and no other: where two pairs
         // join the same formats (M4A into FLAC with the audio family),
         // the copy is made this way only when it is the one planned.
-        let planned = crate::registry::plan(from, to, &Default::default(), copy.is_set()).ok()?;
+        // A copy never encodes: the codec of a file into M4A is kept
+        // unless another is asked for.
+        let planned =
+            crate::registry::plan_with(from, to, &Default::default(), copy.is_set(), copy, true)
+                .ok()?;
         let [hop] = planned.hops.as_slice() else {
             return None;
         };

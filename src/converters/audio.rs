@@ -179,7 +179,18 @@ impl AudioPair {
         let mut rewound = input.into_rewindable()?;
         match aac_copy::into_m4a(&mut rewound, self.name, output, context)? {
             Copied::Done => return Ok(()),
-            Copied::Declined(why) => aac_copy::declined(self.name, why, context),
+            Copied::Declined(why) => {
+                // `--codec copy` asks for no encoding.
+                let copy_only =
+                    context.options.copy.codec == Some(crate::media::options::AudioCodec::Copy);
+                if copy_only {
+                    let why = why.unwrap_or_else(|| "it is not AAC".to_string());
+                    return Err(ConvertError::Unsupported(format!(
+                        "codec copy: the ADTS stream is not copied into M4A as it is ({why}); codec aac encodes it"
+                    )));
+                }
+                aac_copy::declined(self.name, why, context)
+            }
         }
         crate::converter::RewindableRead::rewind(&mut rewound)?;
         self.transcode(Input::Rewindable(&mut rewound), output, context)
