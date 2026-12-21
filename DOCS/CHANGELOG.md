@@ -21,6 +21,10 @@ section under a version heading.
 - wasm/README.md says to check `decodable` (in `probeAudio`'s answer or `await decoding.info`) before decoding: a file whose header reads (an ASF header) is described, `decodable: false`, and its decoding then rejects.
 - `encodeAudio` and `convert` take `onProgress(fraction)`: called as the encoder takes the samples (or the conversion reads its input), from 0 to 1, once each whole percent at most, in all three loaders (on the threaded one as messages from the worker that encodes). The module imports one function for it, `sublime.progress`, which the loaders define (`Sublime.imports(host)` for a page that instantiates the module itself).
 
+### Changed
+
+- The size budgets are raised for the FLAC cut, the progress callback, `--codec` and the ADTS estimate, each to about 1% over what is built: the binary to 7,855,000 bytes (`size-budget`; it is 7,777,072, +27,936 on 1.6.0), `sublime.wasm` to 4,296,000 (4,253,042, +21,861), `sublime-fast.wasm` to 7,160,000 (7,088,180, +30,261), `sublime-threads.wasm` to 6,791,000 (6,723,532, +32,528), and the `sublime-audio` bundles to 1,365,000, 2,332,000 and 2,305,000 (1,350,622, 2,308,767 and 2,281,813; +21,535, +30,221 and +32,380).
+
 ## [1.6.0] - 2026-12-20
 
 ### Changed
