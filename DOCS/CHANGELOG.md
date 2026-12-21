@@ -6,6 +6,8 @@ section under a version heading.
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-21
+
 ### Added
 
 - **`openDemuxer` in the browser: a video or audio file opened for its packets, to decode with WebCodecs, seek in and cut.** `await sublime.openDemuxer(file, { onIndexProgress })` reads only the index of an MP4, MOV, M4A or 3GP file, plain or fragmented (one index across the fragments), and resolves to a `Demuxer`: `tracks`, each described as a decoder is configured and an editor lays it out (the RFC 6381 `codecString` from the stream itself, `description`, sizes with the pixel's shape and clean aperture, rotation and flip, exact frame rate or `vfr`, profile, level, bit depth, chroma, colour as H.273 code points, `hdr` with the mastering display and light levels, `hasBFrames`, `closedGops`, the edit list, `startUs`, and for sound the rate, channels, encoder delay and padding); `index(trackId)`, the whole track as typed arrays (`offset`, `size`, `dts`, `ptsOffset`, `duration`, `flags`, `keyframes`, with `startTicks`, `presentedTicks`, `reorderDepth`); `read(trackId, first, count)`, packets in decode order in the form WebCodecs takes, each in a buffer of its own; and `close()`. In every build with the media family (the full modules and `sublime-media`, small, fast and threaded), on a page or in a worker. An hour of 1080p opens in about 10 ms from three reads and 3.5 MB of the file (0.2 to 0.3 s and 1,801 reads when it is in 1,800 fragments), the module holding 25 bytes a sample; packets are read at tens of thousands a second (`wasm/README.md`, "Packets for WebCodecs"; `DOCS/benchmarks/demux.md`). Matroska, WebM, Ogg, MPEG-TS and FLAC files are refused by name (`DemuxError`, `code: "container-unsupported"`): not opened yet.
