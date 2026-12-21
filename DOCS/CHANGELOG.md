@@ -9,6 +9,7 @@ section under a version heading.
 ### Fixed
 
 - **`.aac` (ADTS) output no longer starts with an ID3 tag**: Firefox refused such a stream in `decodeAudioData` and `<audio>`, and one was written whenever the source had any tag (even ffmpeg's encoder name). The tags are dropped and reported as a loss; `--adts-tags` (`adtsTags` in the module) writes them ahead of the frames as before.
+- `probeAudio` (and `decodeAudio`'s `info`) gives an ADTS stream's length within a few percent where it could be off by a third or more (a 2-minute file said 81.6 s): the estimate was the file's size over its first frame's, and a stream's first frames are often far smaller or larger than the rest. It is now the average of the frames in three stretches of the file (its start, middle and end, 64 KB each), and a file of 192 KB or less has its frames counted, its length exact (`estimated: false`).
 
 ## [1.6.0] - 2026-12-20
 
