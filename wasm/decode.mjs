@@ -314,6 +314,10 @@ for (const [path, codec] of [["containers/ac3-only.mka", "ac3"]]) {
   for (let at = 0; at + 7 <= long.bytes.length; at += ((long.bytes[at + 3] & 3) << 11) | (long.bytes[at + 4] << 3) | (long.bytes[at + 5] >> 5)) {
     frames += ((long.bytes[at + 6] & 3) + 1) * 1024;
   }
+  // Matroska's Duration is not the packets' frames: an estimate.
+  const matroska = await sublime.probeAudio(blob(fixture("aac/ffmpeg-32-44-mono.mka")));
+  const matroskaFrames = (await decodeAll(blob(fixture("aac/ffmpeg-32-44-mono.mka")))).channels[0].length;
+  check(matroska.estimated && matroska.frames !== matroskaFrames && Math.abs(matroska.frames - matroskaFrames) <= 2048, `probe ffmpeg's AAC in Matroska: ${JSON.stringify(matroska)} decoded ${matroskaFrames}`);
   const guessed = await sublime.probeAudio(blob(long.bytes));
   check(long.bytes.length > 200000 && guessed.estimated && Math.abs(guessed.frames - frames) / frames < 0.03, `probe a long ADTS stream: ${JSON.stringify(guessed)} for ${frames} frames of ${long.bytes.length} bytes`);
 }

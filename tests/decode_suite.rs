@@ -1237,6 +1237,38 @@ mod codecs {
         }
     }
 
+    /// A Matroska file's Duration (milliseconds, counting the last
+    /// block whole) times the rate is not the frames its packets decode
+    /// to: an hour of ffmpeg's AAC said 158,761,014 and decoded to
+    /// 158,760,960. The probe says so: its frames are an estimate.
+    #[test]
+    fn a_matroska_duration_is_an_estimate() {
+        for name in [
+            "aac/ffmpeg-32-44-mono.mka",
+            "containers/h264-aac-srt.mkv",
+            "containers/mp3-only.mka",
+            "containers/opus-only.webm",
+        ] {
+            let bytes = fixture(name);
+            let probed = decode::probe_slice(&bytes).expect("probe");
+            let decoded = decode(&bytes);
+            assert_eq!(probed.container, "matroska", "{name}");
+            assert!(probed.estimated, "{name}: {probed:?}");
+            let frames = decoded.channels[0].len() as u64;
+            let stated = probed.frames.expect("frames");
+            // Within a packet of what is decoded.
+            assert!(stated.abs_diff(frames) <= 2048, "{name}: {stated} {frames}");
+            assert!(decoded.info.estimated, "{name}");
+        }
+        // ffmpeg's: the Duration and the packets disagree.
+        let bytes = fixture("aac/ffmpeg-32-44-mono.mka");
+        let probed = decode::probe_slice(&bytes).expect("probe");
+        assert_ne!(probed.frames, Some(decode(&bytes).channels[0].len() as u64));
+        // A FLAC track states its length: exact.
+        let probed = decode::probe_slice(&fixture("containers/flac-only.mka")).expect("probe");
+        assert!(!probed.estimated);
+    }
+
     #[test]
     fn a_span_of_each_codec_is_those_frames_of_the_whole() {
         for (name, agreement) in [

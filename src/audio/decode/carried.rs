@@ -873,6 +873,12 @@ impl Packets for StreamPackets {
         self.coding = Some(coding.clone());
         self.delay = track.codec_delay;
         let mut duration = duration.map(|nanoseconds| nanoseconds as f64 / 1e9);
+        // A Matroska file's Duration is the segment's, in its timestamp
+        // scale (a millisecond as ffmpeg writes it) and counting the
+        // last block's whole length: the frames it makes are not what
+        // the packets decode to (an hour of AAC said 54 frames more), so
+        // they are said to be an estimate.
+        let estimated = frames.is_none() && duration.is_some() && self.container != "mpegts";
         if duration.is_none() && frames.is_none() && self.container == "mpegts" {
             duration = self.times_duration()?;
         }
@@ -886,7 +892,7 @@ impl Packets for StreamPackets {
             lead,
             frames,
             duration,
-            estimated: false,
+            estimated,
         })
     }
 

@@ -118,6 +118,11 @@ synth "$work/m4a.wav" 44100 2 0.5
 ffmpeg -v error -y -i "$work/m4a.wav" -c:a aac -b:a 96k -metadata title="A Title" "$aac/lc-96-44.m4a"
 ffmpeg -v error -y -i "$aac/lc-96-44.m4a" -f s16le "$aac/lc-96-44.m4a.pcm"
 
+# AAC in Matroska as ffmpeg writes it: a Duration in milliseconds that
+# counts the last block whole, so its frames are not the packets'.
+ffmpeg -v error -y -bitexact -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=3.3" \
+  -c:a aac -b:a 32k "$aac/ffmpeg-32-44-mono.mka"
+
 # make_alac <name> <rate> <channels> <sample format>: ALAC in M4A.
 make_alac() {
   local name="$1" rate="$2" channels="$3" format="$4"
