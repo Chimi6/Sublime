@@ -518,6 +518,11 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   | `estimated` | `frames` and `duration` are worked out from the file's size, not stated: the decoding may give more or fewer frames |
   | `decodable` | whether `decodeAudio` decodes the codec in this build |
   | `warnings` | `{ code, message }` for what the setup says will not be decoded as it was made (HE-AAC whose band replication keeps the core's rate); see **Warnings** |
+  | `startOffsetUs` | where frame 0 sits on the file's own clock, in microseconds: 0 for a file that is audio alone; for MP4, MOV, M4A and 3GP the gaps the track's edit list starts with and a late first sample folded in, the same number `openDemuxer` gives the track as `startUs` (a phone's recording whose sound starts 200 ms after its picture says 200000); `null` for Matroska, WebM, Ogg and MPEG-TS, where only the packets' times would say |
+- **Which track.** `decodeAudio(source, { track })` and
+  `probeAudio(source, { track })` take the audio track of a file that
+  has several by its place among the audio tracks, from 0 (the default:
+  the first); a place the file does not have is `range-invalid`.
 - **Errors.** `decodeAudio` and `probeAudio` reject (or the iterator
   throws) with an `AudioDecodeError`: `code` is `codec-unsupported`
   (with `codec`), `damaged`, `not-audio`, `range-invalid` (a start or

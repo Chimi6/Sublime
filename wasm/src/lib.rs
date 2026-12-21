@@ -1916,8 +1916,9 @@ const DECODE_CHUNK: u32 = 7;
 /// Opens the decoding of an audio file of `length` bytes that stays
 /// with the host, from `start` to `end` seconds of its audio (NaN: the
 /// start, the end), in chunks of `chunk_frames` frames (0: 65,536);
-/// with `probe`, the file is described and nothing decoded. A handle,
-/// or -1 and the error's JSON in the message buffer.
+/// with `probe`, the file is described and nothing decoded. `track` is
+/// the audio track of a file that has several, from one (0: the first).
+/// A handle, or -1 and the error's JSON in the message buffer.
 #[unsafe(no_mangle)]
 pub extern "C" fn decode_open(
     length: f64,
@@ -1925,8 +1926,9 @@ pub extern "C" fn decode_open(
     end: f64,
     chunk_frames: u32,
     probe: u32,
+    track: u32,
 ) -> i32 {
-    match decode::open(length, start, end, chunk_frames, probe != 0) {
+    match decode::open(length, start, end, chunk_frames, probe != 0, track) {
         Ok(handle) => i32::try_from(handle).unwrap_or(-1),
         Err(json) => {
             set_message(&json);

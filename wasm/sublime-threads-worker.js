@@ -323,7 +323,7 @@
         return bytes.subarray(0, length);
       };
     };
-    const decodeRun = async ({ stream: id, source, length, start, end, chunkFrames, probe, ahead }) => {
+    const decodeRun = async ({ stream: id, source, length, start, end, chunkFrames, probe, track = 0, ahead }) => {
       // `waiting`: bytes sent and not yet taken, `sizes` each chunk's.
       const state = { waiting: 0, sizes: [], stopped: false, wake: null, bytes: null };
       streams.set(id, state);
@@ -335,7 +335,7 @@
       });
       let handle = -1;
       try {
-        handle = exports.decode_open(length, start, end, chunkFrames, probe ? 1 : 0);
+        handle = exports.decode_open(length, start, end, chunkFrames, probe ? 1 : 0, track);
         if (handle < 0) {
           say({ type: "failed", message: message() });
           return;

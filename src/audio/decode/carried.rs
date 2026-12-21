@@ -272,6 +272,7 @@ impl Packets for IsoPackets {
             left_out: left,
         };
         let table = tracks.swap_remove(index);
+        let first = table.start;
         let samples = table.samples;
         let mut track = table.track;
         settle_iso(&mut self.bytes, &mut track, samples.first())?;
@@ -281,6 +282,7 @@ impl Packets for IsoPackets {
             movie.flavor,
             movie.timescale,
             track,
+            first,
             |coding, rate, scale| {
                 // Where each packet starts on the decode line: by the
                 // sample table, but for AAC, whose every packet decodes
@@ -410,6 +412,7 @@ fn describe_iso(
     flavor: demux::Flavor,
     movie_timescale: u32,
     track: media::Track,
+    first: i64,
     total: impl FnOnce(&Coding, u64, u64) -> u64,
 ) -> Described {
     let flavor = match flavor {
@@ -440,6 +443,26 @@ fn describe_iso(
     let edited = edit
         .filter(|edit| edit.duration > 0)
         .map(|edit| rescale(edit.duration, movie_scale, rate));
+    // Where the first frame given sits on the movie's clock: the gaps
+    // the edit list starts with, and how far the first sample lies past
+    // the media time the list plays from.
+    let gaps: u64 = track
+        .edits
+        .iter()
+        .take_while(|edit| edit.media_time.is_none())
+        .map(|edit| edit.duration)
+        .sum();
+    let gap = media::rescale(
+        i64::try_from(gaps).unwrap_or(i64::MAX),
+        movie_timescale,
+        1_000_000,
+    );
+    let from = edit.and_then(|edit| edit.media_time).unwrap_or(0);
+    let late = media::rescale(
+        first.saturating_sub(from).max(0),
+        track.timescale,
+        1_000_000,
+    );
     let left = total.saturating_sub(lead);
     let frames = flac_frames(&coding, &track.config)
         .filter(|_| edit.is_none())
@@ -455,6 +478,7 @@ fn describe_iso(
         frames: Some(frames),
         duration: None,
         estimated: false,
+        start_us: Some(gap.saturating_add(late)),
     }
 }
 
@@ -887,6 +911,7 @@ impl Packets for StreamPackets {
             frames,
             duration,
             estimated: false,
+            start_us: None,
         })
     }
 

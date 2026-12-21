@@ -318,6 +318,7 @@ impl Packets for FlacPackets {
             frames: known.then_some(info.total_samples),
             duration: (!known).then(estimate),
             estimated: !known,
+            start_us: Some(0),
         })
     }
 

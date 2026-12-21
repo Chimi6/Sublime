@@ -426,6 +426,11 @@ pub struct Described {
     /// states, or with `estimated` what the file's size suggests.
     pub duration: Option<f64>,
     pub estimated: bool,
+    /// Where the first frame given sits on the file's own clock, in
+    /// microseconds: zero for a file that is audio alone, an MP4's
+    /// edit list and late start folded in, and none where only the
+    /// packets' times would say (Matroska, Ogg, MPEG-TS).
+    pub start_us: Option<i64>,
 }
 
 /// One packet as a source hands it out.

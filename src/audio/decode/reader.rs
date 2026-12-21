@@ -106,6 +106,9 @@ pub struct Info {
     /// or dropped. What the description is given knows of; the reading
     /// adds what it finds as it decodes (`Reading::warnings`).
     pub warnings: Vec<String>,
+    /// Where the first frame sits on the file's own clock, in
+    /// microseconds (`Described::start_us`).
+    pub start_us: Option<i64>,
 }
 
 /// What `Reading::advance` came to.
@@ -476,6 +479,7 @@ impl Reading {
                     None => described.duration,
                 };
                 self.info = Some(Info {
+                    start_us: described.start_us,
                     container: described.container,
                     codec: described.coding.name().to_string(),
                     sample_rate,

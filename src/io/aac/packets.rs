@@ -278,6 +278,7 @@ impl Packets for AdtsPackets {
             frames: None,
             duration: Some(frames / rate),
             estimated: true,
+            start_us: Some(0),
         })
     }
 

@@ -237,8 +237,8 @@ export class Sublime {
    * each field. Rejects with an `AudioDecodeError` (`not-audio`,
    * `damaged`).
    */
-  async probeAudio(source) {
-    return this.#decoding().probeAudio(this.#decodeBackend(), source);
+  async probeAudio(source, options = {}) {
+    return this.#decoding().probeAudio(this.#decodeBackend(), source, options);
   }
 
   #mediaCode = null;

@@ -662,8 +662,8 @@ export class SublimeThreads {
   }
 
   /** What an audio file is, without decoding it; `Sublime.probeAudio`. */
-  async probeAudio(source) {
-    return this.#decoding().probeAudio(this.#decodeBackend(), source);
+  async probeAudio(source, options = {}) {
+    return this.#decoding().probeAudio(this.#decodeBackend(), source, options);
   }
 
   /** `sublime-decode.js`, or that the module has no audio family. */
@@ -690,7 +690,7 @@ export class SublimeThreads {
    * (`convert`, ...) run between its steps. Yields what `sublime-decode.js`'s
    * `run` yields.
    */
-  async *#decodeStream(code, source, { start: from, end, chunkFrames }, probe) {
+  async *#decodeStream(code, source, { start: from, end, chunkFrames, track }, probe) {
     if (this.#closed) {
       throw new Error("this Sublime was closed");
     }
@@ -708,7 +708,7 @@ export class SublimeThreads {
     let finished = false;
     converter.hold(true);
     try {
-      const opening = { kind: "decodeStart", stream: id, source: null, length: source.size, start: from, end, chunkFrames, probe, ahead: DECODE_AHEAD };
+      const opening = { kind: "decodeStart", stream: id, source: null, length: source.size, start: from, end, chunkFrames, probe, track, ahead: DECODE_AHEAD };
       let sent = false;
       if (typeof Blob !== "undefined" && source instanceof Blob) {
         try {

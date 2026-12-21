@@ -533,6 +533,7 @@ impl FragmentPackets {
             movie.flavor,
             movie.timescale,
             track,
+            origin,
             |coding, rate, scale| {
                 let Some((time, ticks, count)) = last else {
                     return 0;
