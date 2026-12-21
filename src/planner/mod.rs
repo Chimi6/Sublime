@@ -111,6 +111,10 @@ pub enum PlanError {
         to: &'static str,
         pruned: Vec<&'static str>,
     },
+    /// A path the options rule out, in words: what they ask for this
+    /// build cannot do (`--codec aac` with no AAC encoder), or a copy
+    /// cannot (`--codec copy` of samples).
+    Refused(String),
 }
 
 impl fmt::Display for PlanError {
@@ -141,6 +145,7 @@ impl fmt::Display for PlanError {
                     )
                 }
             }
+            PlanError::Refused(message) => formatter.write_str(message),
         }
     }
 }
@@ -412,6 +417,10 @@ fn dijkstra(
             Some(cost) => cost,
             None => break,
         };
+        let arrived_by = incoming[current].and_then(|(edge, _)| edges.get(edge));
+        if arrived_by.is_some_and(|converter| converter.converter.ends_plans()) {
+            continue;
+        }
         for (edge_index, converter) in edges.iter().enumerate() {
             if edge_source(converter) != (current_id, current_held) {
                 continue;

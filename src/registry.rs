@@ -564,6 +564,14 @@ pub fn all_converters() -> &'static [Entry] {
         }
         #[cfg(any(feature = "media", not(feature = "trimmed")))]
         for pair in media::pairs() {
+            // With both families, the sound of a container is decoded
+            // into the audio formats by `decode`'s pairs, the one into
+            // FLAC copying a FLAC track itself: the stream copy it
+            // stands in for is not listed beside it.
+            #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+            if decode::stands_in_for(pair.from, pair.to) {
+                continue;
+            }
             all.push(pair.entry());
         }
         // With both families, M4A's sound is decoded into the audio
@@ -571,9 +579,10 @@ pub fn all_converters() -> &'static [Entry] {
         // the stream copy it stands in for is not listed beside it.
         #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
         let crossings = media::crossing_entries().filter(|entry| {
-            !audio::pairs()
+            let decoded = audio::pairs()
                 .iter()
-                .any(|pair| pair.from.id == entry.from.id && pair.to.id == entry.to.id)
+                .any(|pair| pair.from.id == entry.from.id && pair.to.id == entry.to.id);
+            !decoded && !decode::stands_in_for(entry.from, entry.to)
         });
         #[cfg(all(feature = "media", feature = "trimmed", not(feature = "audio")))]
         let crossings = media::crossing_entries();
@@ -671,6 +680,99 @@ pub fn plan(
         return Ok(crate::planner::Plan { hops: vec![entry] });
     }
     crate::planner::plan(converters_for(from, to, options.via), from, to, options)
+}
+
+/// `plan`, with what a stream copy is asked (`copy`): into M4A, the
+/// codec asked for (`--codec`) chooses among the pairs that write it, so
+/// that the same options do the same in every build or refuse in words.
+/// `copying`: the plan is for a copy that never encodes (the module's
+/// `remux`), for which the build's own choice (`auto`) is to copy.
+pub fn plan_with(
+    from: &'static Format,
+    to: &'static Format,
+    options: &crate::planner::PlanOptions,
+    resizing: bool,
+    copy: &crate::media::options::CopyOptions,
+    copying: bool,
+) -> Result<crate::planner::Plan, crate::planner::PlanError> {
+    #[cfg(any(feature = "media", not(feature = "trimmed")))]
+    if to.id == crate::format::formats::M4A.id
+        && from.id != to.id
+        && let Some(plan) = codec_plan(from, options, copy.codec.unwrap_or_default(), copying)?
+    {
+        return Ok(plan);
+    }
+    #[cfg(not(any(feature = "media", not(feature = "trimmed"))))]
+    let _ = (copy, copying);
+    plan(from, to, options, resizing)
+}
+
+/// The plan into M4A that `codec` asks of a file of `from`, where it is
+/// not the planner's own; `None` where it is.
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+fn codec_plan(
+    from: &'static Format,
+    options: &crate::planner::PlanOptions,
+    codec: crate::media::options::AudioCodec,
+    copying: bool,
+) -> Result<Option<crate::planner::Plan>, crate::planner::PlanError> {
+    use crate::format::formats;
+    use crate::media::options::AudioCodec;
+    use crate::planner::{Plan, PlanError};
+    let refuse = |message: String| Err(PlanError::Refused(message));
+    let copies = match codec {
+        AudioCodec::Copy | AudioCodec::Flac => true,
+        AudioCodec::Auto => copying,
+        AudioCodec::Aac => false,
+    };
+    if from.id == formats::FLAC.id {
+        if copies && let Some(entry) = media::flac_into_m4a() {
+            return Ok(Some(Plan { hops: vec![entry] }));
+        }
+        if codec == AudioCodec::Aac && copying {
+            return refuse(
+                "codec aac encodes the FLAC as AAC, and a copy (remux) never encodes: convert does it, or codec flac or copy copies the FLAC frames into M4A".to_string(),
+            );
+        }
+        let encodes = cfg!(any(
+            all(feature = "audio", feature = "media"),
+            not(feature = "trimmed")
+        ));
+        if codec == AudioCodec::Aac && !encodes {
+            return refuse(format!(
+                "codec aac: this build has no AAC encoder (it has {}; the encoder comes with the audio family, in a full module or the sublime-audio bundle); codec flac or copy copies the FLAC frames into M4A",
+                crate::families::this_build()
+            ));
+        }
+        return Ok(None);
+    }
+    #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+    if audio::is_audio_format(from) {
+        match codec {
+            // The pair from ADTS copies its frames, and refuses rather
+            // than encode with `copy`.
+            AudioCodec::Copy if from.id == formats::AAC.id => {}
+            AudioCodec::Copy => {
+                return refuse(format!(
+                    "codec copy: a {} file holds samples, not a stream an M4A file holds as it is; codec aac or flac encodes them",
+                    from.id
+                ));
+            }
+            AudioCodec::Flac => {
+                // Encoded as FLAC, whose frames are then copied.
+                let Some(entry) = media::flac_into_m4a() else {
+                    return Ok(None);
+                };
+                let mut first = plan(from, &formats::FLAC, options, false)?;
+                first.hops.push(entry);
+                return Ok(Some(first));
+            }
+            AudioCodec::Aac | AudioCodec::Auto => {}
+        }
+    }
+    #[cfg(not(any(feature = "audio", not(feature = "trimmed"))))]
+    let _ = options;
+    Ok(None)
 }
 
 /// Every format referenced by a registered converter, unique, sorted by id.

@@ -11,6 +11,8 @@ pub mod errors;
 ))]
 pub mod input;
 
+#[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+pub mod aac_copy;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod audio;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
@@ -46,6 +48,8 @@ pub mod docx_to_text;
     not(feature = "trimmed")
 ))]
 pub mod epub;
+#[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+pub mod flac_cut;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub mod html_to_docx;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]

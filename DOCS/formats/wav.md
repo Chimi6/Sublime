@@ -57,9 +57,17 @@ effort; cut short anywhere or with bytes changed, none panics.
 - Tags before the samples: an `INFO` list of the fields it has names
   for, and, when anything is left over (another field, a second value,
   a picture), an `id3 ` chunk holding everything.
-- A stream of unknown length (a FLAC that did not state one) is held in
-  memory until it ends, within the hub's 2 GiB budget, since the header
-  states every size.
+- A stream of unknown length (a FLAC that did not state one, a decoded
+  Ogg or Opus file) is written as it arrives, its sizes (`RIFF`, `data`,
+  and `fact` for floats) written as unknown, `0xFFFFFFFF`, as ffmpeg
+  writes a WAV to a pipe; readers (ours, ffmpeg, sox, libsndfile) take
+  such a data chunk as running to the end of the file. When the output
+  can be rewound (a file, the module's buffer: `Context::output_rewindable`)
+  the sizes are amended at the end, so the file is byte for byte the
+  one a stream of known length gives; to a pipe they stay unknown, the
+  odd data chunk gets no padding byte, and a warning says so. A file of
+  unknown length that passes 4 GiB keeps its sizes unknown too (the
+  header has no room for the `ds64` chunk), with a warning.
 
 ## Not done
 

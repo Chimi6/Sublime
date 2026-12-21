@@ -4,7 +4,7 @@
 //! filter pair, then interpolated by a 12-phase FIR filter. Part of the
 //! decoder's normative output, so it is the reference's to the bit.
 
-use super::fixed::{mla_bb, mla_wb, mul_bb, mul_wb, saturate_16, shift_round};
+use super::fixed::{mla_wb, mul_wb, saturate_16, shift_round};
 use crate::io::opus::tables::{SILK_FRAC_FIR_12, SILK_UP2_HQ_0, SILK_UP2_HQ_1};
 
 /// The taps of the interpolating filter.
@@ -13,6 +13,23 @@ const FIR_ORDER: usize = 8;
 const OUTPUT_KHZ: usize = 48;
 /// The most input samples taken at once: 10 ms at 16 kHz.
 const MAX_BATCH: usize = 160;
+
+/// The interpolating filter's twelve phases whole: each phase's half
+/// and then the mirrored phase's half reversed, as the taps meet them.
+const FIR_PHASES: [[i16; FIR_ORDER]; 12] = {
+    let mut phases = [[0i16; FIR_ORDER]; 12];
+    let mut phase = 0;
+    while phase < 12 {
+        let mut tap = 0;
+        while tap < 4 {
+            phases[phase][tap] = SILK_FRAC_FIR_12[4 * phase + tap];
+            phases[phase][FIR_ORDER - 1 - tap] = SILK_FRAC_FIR_12[4 * (11 - phase) + tap];
+            tap += 1;
+        }
+        phase += 1;
+    }
+    phases
+};
 
 #[derive(Clone, Default)]
 pub struct Resampler {
@@ -93,17 +110,14 @@ impl Resampler {
             while index_q16 < end_q16 {
                 let phase = mul_wb(index_q16 & 0xFFFF, 12) as usize;
                 let at = (index_q16 >> 16) as usize;
-                let taps = &buffer[at..at + FIR_ORDER];
-                let forward = &SILK_FRAC_FIR_12[4 * phase..4 * phase + 4];
-                let mirrored = &SILK_FRAC_FIR_12[4 * (11 - phase)..4 * (11 - phase) + 4];
-                let mut sum = mul_bb(i32::from(taps[0]), i32::from(forward[0]));
-                sum = mla_bb(sum, i32::from(taps[1]), i32::from(forward[1]));
-                sum = mla_bb(sum, i32::from(taps[2]), i32::from(forward[2]));
-                sum = mla_bb(sum, i32::from(taps[3]), i32::from(forward[3]));
-                sum = mla_bb(sum, i32::from(taps[4]), i32::from(mirrored[3]));
-                sum = mla_bb(sum, i32::from(taps[5]), i32::from(mirrored[2]));
-                sum = mla_bb(sum, i32::from(taps[6]), i32::from(mirrored[1]));
-                sum = mla_bb(sum, i32::from(taps[7]), i32::from(mirrored[0]));
+                let taps = buffer.get(at..at + FIR_ORDER).unwrap_or(&[]);
+                let weights = &FIR_PHASES[phase.min(11)];
+                // The products of 16-bit values, summed as the reference
+                // sums them (wrapping, so in any order).
+                let mut sum = 0i32;
+                for (tap, weight) in taps.iter().zip(weights) {
+                    sum = sum.wrapping_add(i32::from(*tap) * i32::from(*weight));
+                }
                 if let Some(slot) = output.get_mut(written) {
                     *slot = saturate_16(shift_round(sum, 15)) as i16;
                 }

@@ -1,11 +1,18 @@
-//! A stream copy out of Matroska, WebM, Ogg or MPEG-TS for a host that
-//! holds neither the file read nor the file written: a browser copying
-//! a `File` of a gigabyte. The pairs are `converters::media`'s, and so
+//! A stream copy out of Matroska, WebM, Ogg, MPEG-TS or a FLAC file,
+//! and out of MP4, MOV, M4A or 3GP into those, for a host that holds
+//! neither the file read nor the file written: a browser copying a
+//! `File` of a gigabyte. The pairs are `converters::media`'s, and so
 //! is every byte written: the same demuxer, filter and muxer run, a
 //! step at a time, over `media::stream::slices` (a `Window` of the
 //! source fed slice by slice, a `Recorder` that hands the output over
 //! as pieces: bytes made here, and ranges of the source for the frames
 //! that are runs of it).
+//!
+//! An MP4 is read by its index: the boxes are read where they lie (the
+//! index may be at the end), a few kilobytes at a time, then the
+//! samples by their offsets, the slices that hold each track's next
+//! sample kept in hand (`Window::mark`). Into Matroska a sample that
+//! will be a range of the source is not read at all (`Drain::blind`).
 //!
 //! `Sliced::advance` runs until the source has to be fed (`Need`), the
 //! pieces made so far should be taken (`More`), or the file is whole
@@ -21,17 +28,18 @@ use std::rc::Rc;
 use crate::audio::Source;
 use crate::converter::ConvertError;
 use crate::converters::container::{self, NotStarted};
-use crate::converters::media::{self as pairs, Container, Route};
+use crate::converters::media::{self as pairs, Container, FromIso, Route};
 use crate::format::Format;
-use crate::io::flac::stream::FlacStreamWriter;
+use crate::io::flac::stream::{FlacPacketReader, FlacStreamWriter};
+use crate::io::isobmff::demux::Mp4Demuxer;
 use crate::io::isobmff::mux::{Brand, Mp4Writer, PacketTime};
 use crate::io::matroska::{MatroskaMuxer, MatroskaReader};
 use crate::io::mpegts::MpegTsReader;
 use crate::io::ogg::{OggReader, OggWriter};
 use crate::media::options::{CopyOptions, Layout, StreamsUnsupported};
-use crate::media::stream::bridge::Pull;
+use crate::media::stream::bridge::{Drain, Pull};
 use crate::media::stream::filter::{Filter, MediaOptions};
-use crate::media::stream::slices::{Front, Piece, Recorder, Tape, Window};
+use crate::media::stream::slices::{Front, Piece, Reach, Recorder, Tape, Window};
 use crate::media::stream::{Header, MediaError, MediaSink, Notes, Packet, Steps, Track, awaits};
 use crate::media::{self, Data, Demuxer};
 
@@ -40,6 +48,16 @@ const BATCH_BYTES: usize = 4 << 20;
 
 /// And when this many pieces wait.
 const BATCH_PIECES: usize = 4096;
+
+/// The most bytes asked for at a time while an MP4's index is read:
+/// its boxes are read where they lie, and what is fed for them is held
+/// until the index is whole.
+const INDEX_CHUNK: u64 = 64 << 10;
+
+/// A copy that leaves tracks out of an MP4 reads across what lies
+/// between the kept tracks' samples when it is this short: one read
+/// rather than two.
+const SPARSE_GAP: u64 = 64 << 10;
 
 /// How a copy is run.
 #[derive(Debug, Clone, Copy)]
@@ -274,9 +292,42 @@ struct Crossing {
     writing: Option<Writing>,
 }
 
+/// A copy out of MP4, MOV, M4A or 3GP: `converters::media::FromIso`,
+/// a packet at a time.
+struct Draining {
+    pair: &'static FromIso,
+    options: MediaOptions,
+    reach: Reach,
+    /// The file's index, once it is read.
+    demuxer: Option<Mp4Demuxer>,
+    drain: Option<Drain>,
+    filter: Filter<'static>,
+    amendments: Amendments,
+    /// Packets of at least this many bytes are handed on unread
+    /// (`Drain::blind`): the muxer names them as ranges or only counts
+    /// them.
+    blind: Option<u64>,
+    /// The bytes asked for at a time once the index is read.
+    chunk: u64,
+    /// Some tracks are left out: each read asks for the run of the kept
+    /// tracks' samples it starts, not for a chunk of the file.
+    sparse: bool,
+}
+
+/// A FLAC file cut into FLAC: `converters::flac_cut`, which reads
+/// the window itself.
+#[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+struct Cutting {
+    cut: crate::converters::flac_cut::FlacCut,
+    tape: Tape,
+}
+
 enum Stage {
     Passing(Box<Passing>),
     Crossing(Box<Crossing>),
+    Draining(Box<Draining>),
+    #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+    Cutting(Box<Cutting>),
     Over,
 }
 
@@ -290,13 +341,34 @@ pub struct Sliced {
 }
 
 /// A stepping demuxer of a file of `container` that keeps its source.
-/// `None` for a FLAC file, whose reader cannot take a step again.
-fn reader(container: Container, source: Source<'static>) -> Option<Box<dyn Steps>> {
-    Some(match container {
+fn reader(container: Container, source: Source<'static>) -> Box<dyn Steps> {
+    match container {
         Container::Matroska | Container::WebM => Box::new(MatroskaReader::owning(source)),
         Container::Ogg | Container::Opus => Box::new(OggReader::owning(source)),
         Container::MpegTs => Box::new(MpegTsReader::owning(source)),
-        Container::Flac => return None,
+        Container::Flac => Box::new(FlacPacketReader::owning(source)),
+    }
+}
+
+/// The muxer at the end of a copy into `write`, planning frames of
+/// `least` bytes and more as ranges of the source when it can. `None`
+/// for MPEG-TS, which is not written.
+fn tail(write: Container, recorder: &Rc<RefCell<Recorder>>, least: Option<usize>) -> Option<Tail> {
+    let tape = || Tape(recorder.clone());
+    Some(match write {
+        Container::Matroska | Container::WebM => {
+            let mut muxer = MatroskaMuxer::new(write == Container::WebM);
+            if let Some(least) = least {
+                muxer.plan(recorder.borrow().claim(), least);
+            }
+            Tail::Matroska {
+                muxer,
+                tape: tape(),
+            }
+        }
+        Container::Ogg | Container::Opus => Tail::Ogg(OggWriter::owning(Box::new(tape()))),
+        Container::Flac => Tail::Flac(FlacStreamWriter::owning(Box::new(tape()))),
+        Container::MpegTs => return None,
     })
 }
 
@@ -307,24 +379,65 @@ fn waits(error: &media::MediaError) -> bool {
 impl Sliced {
     /// The copy of a file of `length` bytes of `from` into `to` with
     /// `copy`'s options, when it is one of those run this way: out of
-    /// Matroska, WebM, Ogg, an Opus file or MPEG-TS, into any container
-    /// their pairs write. Nothing is read yet.
+    /// Matroska, WebM, Ogg, an Opus file, MPEG-TS or a FLAC file into
+    /// any container their pairs write, and out of MP4, MOV, M4A or 3GP
+    /// into those; `None` when the pair the registry plans for the two
+    /// formats is another. Nothing is read yet.
     pub fn open(
-        from: &Format,
-        to: &Format,
+        from: &'static Format,
+        to: &'static Format,
         copy: &CopyOptions,
         length: u64,
         settings: Settings,
     ) -> Option<Sliced> {
-        let route = pairs::route(from, to)?;
+        // The pair a conversion runs, and no other: where two pairs
+        // join the same formats (M4A into FLAC with the audio family),
+        // the copy is made this way only when it is the one planned.
+        // A copy never encodes: the codec of a file into M4A is kept
+        // unless another is asked for.
+        let planned =
+            crate::registry::plan_with(from, to, &Default::default(), copy.is_set(), copy, true)
+                .ok()?;
+        let [hop] = planned.hops.as_slice() else {
+            return None;
+        };
+        let route = pairs::route(hop)?;
         let mut window = Window::new(length, settings.chunk);
         if settings.reluctant {
             window.reluctant();
         }
         let window = Rc::new(RefCell::new(window));
         let recorder = Rc::new(RefCell::new(Recorder::new(settings.keep)));
-        let source = Source::owned(Box::new(Front::new(window.clone())));
-        let tape = || Tape(recorder.clone());
+        // A FLAC file cut into FLAC is cut to the sample, its edges
+        // encoded again, where the build has the codec.
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        if let Route::Stream {
+            name,
+            read: Container::Flac,
+            write: Container::Flac,
+            ..
+        } = &route
+            && (copy.start.is_some() || copy.end.is_some())
+        {
+            let seconds = |microseconds: u64| microseconds as f64 / 1_000_000.0;
+            let cut = crate::converters::flac_cut::FlacCut::new(
+                window.clone(),
+                copy.start.map(seconds),
+                copy.end.map(seconds),
+                copy.strip_metadata,
+            );
+            let cutting = Cutting {
+                cut,
+                tape: Tape(recorder.clone()),
+            };
+            return Some(Sliced {
+                name,
+                window,
+                recorder,
+                stage: Stage::Cutting(Box::new(cutting)),
+                outcome: None,
+            });
+        }
         // A frame is planned as a range only when the plan is kept.
         let least = Some(settings.least).filter(|least| settings.keep && *least > 0);
         let (name, stage) = match route {
@@ -337,27 +450,12 @@ impl Sliced {
                 id,
                 sound_only,
             } => {
+                let source = Source::owned(Box::new(Front::new(window.clone())));
                 let reader = Stepped {
-                    reader: reader(read, source)?,
+                    reader: reader(read, source),
                     window: window.clone(),
                 };
-                let tail = match write {
-                    Container::Matroska | Container::WebM => {
-                        let mut muxer = MatroskaMuxer::new(write == Container::WebM);
-                        if let Some(least) = least {
-                            muxer.plan(recorder.borrow().claim(), least);
-                        }
-                        Tail::Matroska {
-                            muxer,
-                            tape: tape(),
-                        }
-                    }
-                    Container::Ogg | Container::Opus => {
-                        Tail::Ogg(OggWriter::owning(Box::new(tape())))
-                    }
-                    Container::Flac => Tail::Flac(FlacStreamWriter::owning(Box::new(tape()))),
-                    Container::MpegTs => return None,
-                };
+                let tail = tail(write, &recorder, least)?;
                 let amendments = Rc::new(RefCell::new(Vec::new()));
                 let ending = Ending {
                     tail,
@@ -382,8 +480,9 @@ impl Sliced {
                 (name, Stage::Passing(Box::new(passing)))
             }
             Route::Iso { name, read, brand } => {
+                let source = Source::owned(Box::new(Front::new(window.clone())));
                 let reader = Stepped {
-                    reader: reader(read, source)?,
+                    reader: reader(read, source),
                     window: window.clone(),
                 };
                 let mut pull = Pull::over(Box::new(reader));
@@ -412,6 +511,52 @@ impl Sliced {
                     writing: None,
                 };
                 (name, Stage::Crossing(Box::new(crossing)))
+            }
+            Route::FromIso {
+                pair,
+                write,
+                target,
+                most,
+                sound_only,
+            } => {
+                let amendments = Rc::new(RefCell::new(Vec::new()));
+                let ending = Ending {
+                    tail: tail(write, &recorder, least)?,
+                    amendments: amendments.clone(),
+                };
+                let options = MediaOptions::from_copy(copy);
+                // Out of the MP4 family: what the file says of itself
+                // stays.
+                let filter =
+                    Filter::owning(Box::new(ending), options, accepts(write), target, most)
+                        .foreign(true)
+                        .target(pair.to.id, sound_only);
+                // Matroska writes a frame it plans as a range, and one it
+                // only counts, without its bytes; the other muxers read
+                // what they write (a page's checksum, a frame's header).
+                let matroska = matches!(write, Container::Matroska | Container::WebM);
+                let blind = match (least, settings.keep) {
+                    _ if !matroska => None,
+                    (Some(least), _) => Some(least as u64),
+                    (None, false) => Some(1),
+                    (None, true) => None,
+                };
+                window
+                    .borrow_mut()
+                    .set_chunk(settings.chunk.min(INDEX_CHUNK));
+                let draining = Draining {
+                    pair,
+                    options,
+                    reach: Reach::new(window.clone()),
+                    demuxer: None,
+                    drain: None,
+                    filter,
+                    amendments,
+                    blind,
+                    chunk: settings.chunk,
+                    sparse: false,
+                };
+                (pair.name, Stage::Draining(Box::new(draining)))
             }
         };
         Some(Sliced {
@@ -484,6 +629,15 @@ impl Sliced {
             Stage::Crossing(mut crossing) => {
                 let result = self.cross(&mut crossing);
                 (Stage::Crossing(crossing), result)
+            }
+            Stage::Draining(mut draining) => {
+                let result = self.drain(&mut draining);
+                (Stage::Draining(draining), result)
+            }
+            #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+            Stage::Cutting(mut cutting) => {
+                let result = self.cutting(&mut cutting);
+                (Stage::Cutting(cutting), result)
             }
             Stage::Over => (Stage::Over, Ok(Progress::Done)),
         };
@@ -652,6 +806,146 @@ impl Sliced {
                 .into_iter()
                 .map(|patch| (patch.offset, patch.bytes))
                 .collect(),
+            size: self.recorder.borrow().position(),
+        });
+        Ok(Progress::Done)
+    }
+
+    /// The refusal of a copy out of MP4 for tracks the filter turned
+    /// down, if it did.
+    #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+    fn cutting(&mut self, cutting: &mut Cutting) -> Result<Progress, Failed> {
+        use crate::converters::flac_cut::CutStep;
+        if self.full() {
+            return Ok(Progress::More);
+        }
+        match cutting.cut.advance(&mut cutting.tape) {
+            Ok(CutStep::Need { offset, length }) => Ok(Progress::Need { offset, length }),
+            Ok(CutStep::Done) => {
+                let done = cutting.cut.done();
+                self.outcome = Some(Outcome {
+                    name: self.name,
+                    warnings: done.warnings,
+                    losses: done.losses,
+                    amendments: vec![done.amendment],
+                    size: self.recorder.borrow().position(),
+                });
+                Ok(Progress::Done)
+            }
+            Err(error) => Err(Failed::plain(error)),
+        }
+    }
+
+    fn turned_down(draining: &mut Draining) -> Option<Failed> {
+        let unheld = draining.filter.take_refused();
+        if unheld.is_empty() {
+            return None;
+        }
+        let nothing_left = draining.filter.left_nothing();
+        let refusal = pairs::stream_refusal(draining.pair.to.id, &unheld, nothing_left);
+        Some(Failed::refused(refusal))
+    }
+
+    fn drain(&mut self, draining: &mut Draining) -> Result<Progress, Failed> {
+        let fail = Failed::plain;
+        if draining.demuxer.is_none() {
+            // The index is read over from the start until every box it
+            // wants is in: a read that waited, even one the reader
+            // passed over, is fed and the read taken again.
+            let opened = Mp4Demuxer::open(&mut draining.reach);
+            let waited = self.window.borrow().waits();
+            if waited && let Some(need) = self.wanted(true).map_err(fail)? {
+                return Ok(need);
+            }
+            let demuxer = opened.map_err(|error| fail(error.into()))?;
+            {
+                let mut window = self.window.borrow_mut();
+                window.progress();
+                window.set_chunk(draining.chunk);
+            }
+            let unheld = draining.pair.unheld(demuxer.media(), draining.options);
+            if !unheld.is_empty() {
+                let flavor = Some(draining.pair.flavor());
+                let refusal = pairs::refusal(draining.pair.to.id, &unheld, flavor);
+                return Err(Failed::refused(refusal));
+            }
+            let started = Drain::start(demuxer.media(), &mut draining.filter);
+            let mut drain = match started {
+                Ok(drain) => drain,
+                Err(error) => {
+                    let failed = Self::turned_down(draining);
+                    return Err(failed.unwrap_or_else(|| fail(error.into())));
+                }
+            };
+            if let Some(least) = draining.blind {
+                drain.blind(least);
+            }
+            let filter = &draining.filter;
+            drain.ignore(|track| filter.takes(track));
+            // Where tracks are left out, their samples are not read: a
+            // read asks for the samples it starts of the tracks kept.
+            let tracks = demuxer.media().tracks.len();
+            draining.sparse = (0..tracks).any(|track| !drain.reads(track, 0));
+            if draining.sparse {
+                self.window.borrow_mut().set_chunk(1);
+            }
+            draining.demuxer = Some(demuxer);
+            draining.drain = Some(drain);
+        }
+        loop {
+            if self.full() {
+                return Ok(Progress::More);
+            }
+            let (Some(demuxer), Some(drain)) = (&mut draining.demuxer, &mut draining.drain) else {
+                return Ok(Progress::Done);
+            };
+            let stepped = drain.step(demuxer, &mut draining.reach, &mut draining.filter);
+            match stepped {
+                Ok(true) => self.window.borrow_mut().progress(),
+                Ok(false) => break,
+                Err(error) => {
+                    if awaits(&error) {
+                        // Each track's next sample to be read stays in
+                        // hand, wherever it lies.
+                        let mut places: Vec<u64> = demuxer
+                            .next_samples()
+                            .into_iter()
+                            .filter(|(track, _, length)| drain.reads(*track, *length))
+                            .map(|(_, offset, _)| offset)
+                            .collect();
+                        places.extend(drain.waiting_at());
+                        self.window.borrow_mut().mark(&places);
+                        if draining.sparse
+                            && let Some(at) = drain.waiting_at()
+                        {
+                            let reads = |track: usize| drain.reads(track, 0);
+                            let end = demuxer.run_end(at, &reads, SPARSE_GAP, draining.chunk);
+                            self.window.borrow_mut().reach_to(end);
+                        }
+                        if let Some(need) = self.wanted(true).map_err(fail)? {
+                            return Ok(need);
+                        }
+                    }
+                    let failed = Self::turned_down(draining);
+                    return Err(failed.unwrap_or_else(|| fail(error.into())));
+                }
+            }
+        }
+        let Some(drain) = draining.drain.take() else {
+            return Ok(Progress::Done);
+        };
+        let finished = drain.finish(&mut draining.filter);
+        if let Some(failed) = Self::turned_down(draining) {
+            return Err(failed);
+        }
+        let mut notes = finished.map_err(|error| fail(error.into()))?;
+        // As `converters::media::write_through` asks it, after `drain`.
+        draining.filter.notes(&mut notes);
+        self.outcome = Some(Outcome {
+            name: self.name,
+            warnings: notes.warnings,
+            losses: notes.losses,
+            amendments: std::mem::take(&mut draining.amendments.borrow_mut()),
             size: self.recorder.borrow().position(),
         });
         Ok(Progress::Done)

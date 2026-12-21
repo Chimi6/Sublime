@@ -30,7 +30,7 @@ export class AudioDecodeError extends Error {
   }
 }
 
-function failure(message) {
+export function failure(message) {
   let fields;
   try {
     fields = JSON.parse(message);
@@ -55,13 +55,38 @@ function view(data) {
 }
 
 /**
- * A reader of `source`: a `Blob` (a `File`), whose reads all go into one
- * buffer, good until the next read (the module copies each at once), or
- * `{ size, read(offset, length) }` whose `read` returns the bytes or a
- * promise of them. Reading a `Blob` a slice at a time into a new buffer
- * each would leave a file's length of garbage behind it.
+ * Bytes of a `Blob` read at once while a file is read through from one
+ * range to the next: the module asks for a megabyte at a time, and each
+ * read of a `Blob` costs a turn of the event loop or more (in Chrome, a
+ * round trip to the browser's process), which on a busy machine is
+ * milliseconds whatever its length.
  */
-function reader(source) {
+const BLOCK = 4 << 20;
+
+/**
+ * Reads of a `Blob`'s slices, each into a buffer of its own
+ * (`arrayBuffer()`). Not a BYOB reader into one buffer used again, as
+ * 1.4.1 read: in Chrome 158 a BYOB read of a `Blob`'s stream was seen to
+ * never settle, at random, some hundreds of reads into a file, on a page
+ * and in a worker alike, and the decoding with it. A block's buffer is
+ * garbage once the next is read: 160 of them for an hour's WAV.
+ */
+function slices(blob) {
+  return async (offset, length) => new Uint8Array(await blob.slice(offset, offset + length).arrayBuffer());
+}
+
+/**
+ * A reader of `source`: a `Blob` (a `File`), or `{ size, read(offset,
+ * length) }` whose `read` returns the bytes or a promise of them. What a
+ * read returns is good until the next read (the module copies it at
+ * once).
+ *
+ * A `Blob` is read as asked until two reads follow one another; from
+ * then on a block of `BLOCK` bytes at a time, the next block read while
+ * the module decodes the one before. In a worker the blocks are read
+ * with `FileReaderSync`, which takes no turn of the event loop.
+ */
+export function reader(source) {
   const isBlob = typeof Blob !== "undefined" && source instanceof Blob;
   if (!isBlob) {
     if (!source || typeof source.read !== "function" || !(source.size >= 0)) {
@@ -69,43 +94,44 @@ function reader(source) {
     }
     return async (offset, length) => view(await source.read(offset, length));
   }
-  let buffer = null;
-  let byob = typeof source.stream === "function";
+  const size = source.size;
+  const sync = typeof FileReaderSync === "function" ? new FileReaderSync() : null;
+  const read = slices(source);
+  /** The bytes last read, `{ start, bytes }`, and the block being read after them. */
+  let block = null;
+  let ahead = null;
+  /** Where the last read asked for ended. */
+  let end = -1;
   return async (offset, length) => {
-    const slice = source.slice(offset, offset + length);
-    let stream = null;
-    if (byob) {
-      try {
-        stream = slice.stream().getReader({ mode: "byob" });
-      } catch {
-        byob = false;
-      }
+    if (block && offset >= block.start && offset + length <= block.start + block.bytes.length) {
+      end = offset + length;
+      return block.bytes.subarray(offset - block.start, offset - block.start + length);
     }
-    if (!stream) {
-      return new Uint8Array(await slice.arrayBuffer());
+    const onward = offset === end;
+    end = offset + length;
+    const wanted = onward ? Math.max(length, Math.min(BLOCK, size - offset)) : length;
+    if (sync) {
+      block = { start: offset, bytes: new Uint8Array(sync.readAsArrayBuffer(source.slice(offset, offset + wanted))) };
+      return block.bytes.subarray(0, length);
     }
-    if (!buffer || buffer.byteLength < length) {
-      buffer = new ArrayBuffer(length);
+    let reading;
+    if (ahead && ahead.start === offset && ahead.length >= length) {
+      reading = ahead.reading;
+    } else {
+      // Not where the block ahead starts: that one is dropped, and this
+      // range read on its own.
+      reading = read(offset, wanted);
     }
-    let filled = 0;
-    try {
-      while (filled < length) {
-        const { value, done } = await stream.read(new Uint8Array(buffer, filled, length - filled));
-        if (value) {
-          buffer = value.buffer;
-          filled += value.byteLength;
-        }
-        if (done) {
-          break;
-        }
-      }
-    } catch (error) {
-      buffer = null;
-      throw error;
-    } finally {
-      stream.releaseLock();
+    ahead = null;
+    block = { start: offset, bytes: await reading };
+    const next = offset + block.bytes.length;
+    if (onward && next < size) {
+      const nextLength = Math.min(BLOCK, size - next);
+      ahead = { start: next, length: nextLength, reading: read(next, nextLength) };
+      // Met when it is taken, or not at all.
+      ahead.reading.catch(() => {});
     }
-    return new Uint8Array(buffer, 0, filled);
+    return block.bytes.subarray(0, length);
   };
 }
 
@@ -122,17 +148,36 @@ function seconds(value, what) {
 }
 
 /**
- * Runs one reading: opens it, feeds what it asks for, and yields each
- * answer that is not a request for bytes (`{ info }`, `{ chunk }`), then
- * `{ done }`. Closes the reading however it ends.
+ * What a reading is asked for, checked: `{ start, end, chunkFrames }`
+ * (seconds, NaN for none; frames a chunk).
  */
-async function* run(backend, source, { start, end, chunkFrames, probe }) {
-  const read = reader(source);
+function settings({ start, end, chunkFrames } = {}) {
   const frames = chunkFrames === undefined ? CHUNK_FRAMES : Math.floor(Number(chunkFrames));
   if (!(frames >= 1 && frames <= 0xFFFFFFFF)) {
     throw new RangeError("chunkFrames must be a whole number of frames, 1 or more");
   }
-  const opened = await backend.decodeOpen(source.size, seconds(start, "start"), seconds(end, "end"), frames, probe);
+  return { start: seconds(start, "start"), end: seconds(end, "end"), chunkFrames: frames };
+}
+
+/** The warnings in what the module says when a span is decoded. */
+export function warningsOf(message) {
+  try {
+    return JSON.parse(message).warnings ?? [];
+  } catch {
+    // A module that says nothing at the end.
+    return [];
+  }
+}
+
+/**
+ * Runs one reading on the module's calls: opens it, feeds what it asks
+ * for, and yields each answer that is not a request for bytes
+ * (`{ info }`, `{ chunk }`), then `{ done }`. Closes the reading however
+ * it ends.
+ */
+async function* run(backend, source, { start, end, chunkFrames }, probe) {
+  const read = reader(source);
+  const opened = await backend.decodeOpen(source.size, start, end, chunkFrames, probe);
   if (opened.handle < 0) {
     throw failure(opened.message);
   }
@@ -156,15 +201,11 @@ async function* run(backend, source, { start, end, chunkFrames, probe }) {
         sampleRate = info.sampleRate;
         yield { info };
       } else if (answer.code === CHUNK) {
-        yield { chunk: { channels: answer.channels, sampleRate, frameOffset: answer.at } };
+        // The channels are views of one buffer, which `buffer` is: what
+        // a transfer list names, once.
+        yield { chunk: { channels: answer.channels, buffer: answer.channels[0]?.buffer ?? new ArrayBuffer(0), sampleRate, frameOffset: answer.at } };
       } else if (answer.code === DONE) {
-        let warnings = [];
-        try {
-          warnings = JSON.parse(answer.message).warnings ?? [];
-        } catch {
-          // A module that says nothing at the end.
-        }
-        yield { done: { read: answer.read, held: answer.held, warnings } };
+        yield { done: { read: answer.read, held: answer.held, warnings: warningsOf(answer.message) } };
         return;
       } else {
         throw failure(answer.message);
@@ -176,14 +217,34 @@ async function* run(backend, source, { start, end, chunkFrames, probe }) {
 }
 
 /**
+ * The answers of one reading, the same wherever it runs: on the module's
+ * calls here (the plain loader), or as a stream from where the module is
+ * (`backend.stream(source, settings, probe)`: the threaded loader's
+ * conversion worker, which reads a `Blob` itself).
+ */
+function answersOf(backend, source, options, probe) {
+  const isBlob = typeof Blob !== "undefined" && source instanceof Blob;
+  if (!isBlob && (!source || typeof source.read !== "function" || !(source.size >= 0))) {
+    throw new TypeError("the source must be a Blob, a File, or { size, read(offset, length) }");
+  }
+  const checked = settings(options);
+  return backend.stream ? backend.stream(source, checked, probe) : run(backend, source, checked, probe);
+}
+
+/**
  * What an audio file is, read from its start (and for Ogg its last page)
  * without decoding it; see `Sublime.probeAudio`.
  */
 export async function probeAudio(backend, source) {
-  for await (const answer of run(backend, source, { probe: true })) {
-    if (answer.info) {
-      return answer.info;
+  const answers = answersOf(backend, source, {}, true);
+  try {
+    for await (const answer of answers) {
+      if (answer.info) {
+        return answer.info;
+      }
     }
+  } finally {
+    await answers.return();
   }
   throw new AudioDecodeError({ code: "failed", message: "the file was not described" });
 }
@@ -194,6 +255,11 @@ export async function probeAudio(backend, source) {
  * it (and awaited, when it returns a promise); without, an async iterator
  * of the chunks, with `info` (a promise of the description) and the
  * summary as `summary` once it is done.
+ *
+ * The reading starts at once and runs up to the description, so `info`
+ * settles whether or not the iterator is ever stepped; nothing is
+ * decoded until it is. A reading neither run to its end nor left
+ * (`break`, `return()`) stays open.
  */
 export function decodeAudio(backend, source, options = {}) {
   const { onChunk } = options;
@@ -205,24 +271,63 @@ export function decodeAudio(backend, source, options = {}) {
   });
   // Nobody may ask for it: its rejection is not unhandled.
   info.catch(() => {});
-  const answers = run(backend, source, options);
+  let answers;
+  try {
+    answers = answersOf(backend, source, options, false);
+  } catch (error) {
+    // Refused before it started: `info` and the first step say why.
+    answers = (async function* refused() {
+      throw error;
+    })();
+  }
+  /** One answer of the reading: a chunk for the caller, or null to go on. */
+  const take = async (value) => {
+    if (value.info) {
+      described(value.info);
+    } else if (value.chunk) {
+      return value.chunk;
+    } else if (value.done) {
+      const description = await info;
+      decoding.summary = { ...description, ...value.done };
+    }
+    return null;
+  };
+  // The first answer at once: the description, or why there is none.
+  let head = answers.next().then(async (step) => {
+    if (!step.done && step.value.info) {
+      await take(step.value);
+      return null;
+    }
+    return step;
+  });
+  head.catch(failed);
   const decoding = {
     info,
     summary: null,
     async next() {
       try {
+        if (head) {
+          const first = head;
+          head = null;
+          const step = await first;
+          if (step) {
+            if (step.done) {
+              return { value: undefined, done: true };
+            }
+            const chunk = await take(step.value);
+            if (chunk) {
+              return { value: chunk, done: false };
+            }
+          }
+        }
         for (;;) {
           const { value, done } = await answers.next();
           if (done) {
             return { value: undefined, done: true };
           }
-          if (value.info) {
-            described(value.info);
-          } else if (value.chunk) {
-            return { value: value.chunk, done: false };
-          } else if (value.done) {
-            const description = await info;
-            decoding.summary = { ...description, ...value.done };
+          const chunk = await take(value);
+          if (chunk) {
+            return { value: chunk, done: false };
           }
         }
       } catch (error) {
@@ -231,6 +336,10 @@ export function decodeAudio(backend, source, options = {}) {
       }
     },
     async return(value) {
+      // After the first answer: a generator that is running is not
+      // returned from, so wait for it to stop where it is.
+      await head?.catch(() => {});
+      head = null;
       await answers.return();
       failed(new AudioDecodeError({ code: "failed", message: "the decoding was stopped" }));
       return { value, done: true };

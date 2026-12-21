@@ -161,53 +161,71 @@ impl Movie {
     }
 }
 
-struct TopBox {
-    kind: [u8; 4],
+/// A top-level box, as its header says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TopBox {
+    pub kind: [u8; 4],
     /// Where the payload starts and how long it is.
-    start: u64,
-    length: u64,
+    pub start: u64,
+    pub length: u64,
     /// Where the box itself starts.
-    at: u64,
+    pub at: u64,
+}
+
+impl TopBox {
+    /// Where the box after it starts.
+    pub fn end(&self) -> u64 {
+        self.start.saturating_add(self.length)
+    }
+}
+
+/// The top-level box whose header starts at `at`, reading only its
+/// header; `None` past the last.
+pub fn box_at(source: &mut dyn Source, at: u64) -> Result<Option<TopBox>, MediaError> {
+    let length = source.length();
+    if length.saturating_sub(at) < 8 {
+        return Ok(None);
+    }
+    let mut header = [0u8; 16];
+    source.read_at(at, &mut header[..8])?;
+    let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    let kind = [header[4], header[5], header[6], header[7]];
+    let (header_length, size) = match size32 {
+        0 => (8, length - at),
+        1 => {
+            if length - at < 16 {
+                return Ok(None);
+            }
+            source.read_at(at + 8, &mut header[8..16])?;
+            let large = u64::from_be_bytes(header[8..16].try_into().unwrap_or([0; 8]));
+            (16, large)
+        }
+        size => (8, u64::from(size)),
+    };
+    if size < header_length {
+        return Err(MediaError::malformed("a box smaller than its own header"));
+    }
+    // A last box cut short (a download that stopped) is still walked:
+    // its samples are checked against the file's end one by one.
+    let size = size.min(length - at);
+    Ok(Some(TopBox {
+        kind,
+        start: at + header_length,
+        length: size - header_length,
+        at,
+    }))
 }
 
 /// Walks the file's top-level boxes, reading only their headers.
 fn top_boxes(source: &mut dyn Source) -> Result<Vec<TopBox>, MediaError> {
-    let length = source.length();
     let mut found = Vec::new();
     let mut at = 0u64;
-    while length - at >= 8 {
-        let mut header = [0u8; 16];
-        source.read_at(at, &mut header[..8])?;
-        let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-        let kind = [header[4], header[5], header[6], header[7]];
-        let (header_length, size) = match size32 {
-            0 => (8, length - at),
-            1 => {
-                if length - at < 16 {
-                    break;
-                }
-                source.read_at(at + 8, &mut header[8..16])?;
-                let large = u64::from_be_bytes(header[8..16].try_into().unwrap_or([0; 8]));
-                (16, large)
-            }
-            size => (8, u64::from(size)),
-        };
-        if size < header_length {
-            return Err(MediaError::malformed("a box smaller than its own header"));
-        }
-        // A last box cut short (a download that stopped) is still walked:
-        // its samples are checked against the file's end one by one.
-        let size = size.min(length - at);
+    while let Some(top) = box_at(source, at)? {
         if found.len() >= MAX_TOP_BOXES {
             return Err(MediaError::malformed("the file has too many boxes to walk"));
         }
-        found.push(TopBox {
-            kind,
-            start: at + header_length,
-            length: size - header_length,
-            at,
-        });
-        at += size;
+        at = top.end();
+        found.push(top);
     }
     Ok(found)
 }
@@ -242,6 +260,264 @@ pub fn index_ranges(source: &mut dyn Source) -> Result<Vec<(u64, u64)>, MediaErr
 /// Reads the description and index of the file in `source`.
 pub fn read(source: &mut dyn Source) -> Result<Movie, MediaError> {
     let top = top_boxes(source)?;
+    let (mut movie, defaults, mut budget) = read_description(source, &top)?;
+    let fragments: Vec<&TopBox> = top.iter().filter(|found| &found.kind == b"moof").collect();
+    if !fragments.is_empty() {
+        movie.fragmented = true;
+        let mut ends: Vec<Option<i64>> = vec![None; movie.tracks.len()];
+        for fragment in fragments {
+            let bytes = read_box(source, fragment)?;
+            read_moof(
+                &bytes,
+                fragment.at,
+                &mut movie,
+                &defaults,
+                &mut ends,
+                &mut budget,
+            )?;
+        }
+        let length = source.length();
+        for index in 0..movie.tracks.len() {
+            drop_past_end(&mut movie, index, length);
+            let table = &mut movie.tracks[index];
+            let total: u64 = table
+                .samples
+                .iter()
+                .map(|sample| u64::from(sample.duration))
+                .sum();
+            table.track.duration = Some(total);
+        }
+        // A fragmented file's header states no length: the longest track's.
+        let timescale = movie.timescale;
+        let longest = movie.tracks.iter().map(|table| {
+            let ticks = table.track.duration.unwrap_or(0) as i64;
+            crate::media::rescale(ticks, table.track.timescale, timescale) as u64
+        });
+        movie.duration = longest.max().unwrap_or(0).max(movie.duration);
+    }
+    if movie.tracks.is_empty() {
+        return Err(MediaError::malformed("the file has no tracks"));
+    }
+    Ok(movie)
+}
+
+/// The most top-level boxes walked before the `moov` of a fragmented
+/// file: past `ftyp`, `styp`, `sidx`, `free` and the like.
+const MAX_HEAD_BOXES: usize = 64;
+
+/// A fragmented file's description, its fragments not read: what a
+/// reader that takes the fragments one at a time, as it comes to them,
+/// starts from (`read_head`).
+#[derive(Debug, Clone)]
+pub struct Fragments {
+    /// The description, each track holding the samples `moov` itself
+    /// indexes (none, as a rule).
+    pub movie: Movie,
+    /// The description with no samples: what each fragment is read
+    /// against.
+    bare: Movie,
+    defaults: Vec<FragmentDefaults>,
+    /// Where the boxes after `moov` start.
+    pub after: u64,
+}
+
+/// Reads the description of a file indexed by movie fragments, walking
+/// the top-level boxes only as far as its `moov`; `None` for a file
+/// whose `moov` does not lie among its first boxes or that has no
+/// fragments (`mvex`), which `read` reads whole.
+pub fn read_head(source: &mut dyn Source) -> Result<Option<Fragments>, MediaError> {
+    let mut top = Vec::new();
+    let mut at = 0u64;
+    loop {
+        if top.len() >= MAX_HEAD_BOXES {
+            return Ok(None);
+        }
+        let Some(found) = box_at(source, at)? else {
+            return Ok(None);
+        };
+        at = found.end();
+        let moov = &found.kind == b"moov";
+        top.push(found);
+        if moov {
+            break;
+        }
+    }
+    let (mut movie, defaults, _) = read_description(source, &top)?;
+    if defaults.is_empty() || movie.tracks.is_empty() {
+        return Ok(None);
+    }
+    movie.fragmented = true;
+    let mut bare = movie.clone();
+    for table in &mut bare.tracks {
+        table.samples = Vec::new();
+    }
+    Ok(Some(Fragments {
+        movie,
+        bare,
+        defaults,
+        after: at,
+    }))
+}
+
+impl Fragments {
+    /// The samples of track `index` that the `moof` box whose payload
+    /// is `moof` (the box starting at `at`) holds, and the decode time
+    /// it states for the first.
+    pub fn samples(
+        &self,
+        index: usize,
+        moof: &[u8],
+        at: u64,
+    ) -> Result<(Option<i64>, Vec<Sample>), MediaError> {
+        let mut movie = self.bare.clone();
+        for table in &mut movie.tracks {
+            table.start = i64::MIN;
+        }
+        let mut ends = vec![None; movie.tracks.len()];
+        let mut budget = MAX_SAMPLES;
+        read_moof(moof, at, &mut movie, &self.defaults, &mut ends, &mut budget)?;
+        let Some(table) = movie.tracks.get_mut(index) else {
+            return Ok((None, Vec::new()));
+        };
+        let time = (table.start != i64::MIN).then_some(table.start);
+        Ok((time, std::mem::take(&mut table.samples)))
+    }
+}
+
+/// The largest `mfra` read.
+const MAX_RANDOM_ACCESS_BYTES: u64 = 16 << 20;
+
+/// The fragments of track `track_id` a file's random access index
+/// (`mfra` at its end, found by its `mfro`) lists: each one's decode
+/// time and where its `moof` starts, in order of time. `None` when the
+/// file has no such index or it names no fragment of the track.
+pub fn random_access(
+    source: &mut dyn Source,
+    track_id: u32,
+) -> Result<Option<Vec<(u64, u64)>>, MediaError> {
+    let length = source.length();
+    if length < 16 {
+        return Ok(None);
+    }
+    let mut mfro = [0u8; 16];
+    source.read_at(length - 16, &mut mfro)?;
+    if &mfro[4..8] != b"mfro" {
+        return Ok(None);
+    }
+    let size = u64::from(u32::from_be_bytes([mfro[12], mfro[13], mfro[14], mfro[15]]));
+    if !(16..=MAX_RANDOM_ACCESS_BYTES).contains(&size) || size > length {
+        return Ok(None);
+    }
+    let mut mfra = vec![0u8; size as usize];
+    source.read_at(length - size, &mut mfra)?;
+    let Ok(outer) = boxes(&mfra) else {
+        return Ok(None);
+    };
+    let Some(outer) = outer.first().filter(|found| &found.kind == b"mfra") else {
+        return Ok(None);
+    };
+    let Ok(inner) = boxes(outer.payload) else {
+        return Ok(None);
+    };
+    for tfra in inner.iter().filter(|found| &found.kind == b"tfra") {
+        let mut reader = Reader::new(tfra.payload);
+        let (version, _) = reader.full_box()?;
+        if reader.u32()? != track_id {
+            continue;
+        }
+        let sizes = reader.u32()?;
+        let count = reader.u32()? as usize;
+        let numbers: usize = [(sizes >> 4) & 3, (sizes >> 2) & 3, sizes & 3]
+            .iter()
+            .map(|size| *size as usize + 1)
+            .sum();
+        let each = if version == 1 { 16 } else { 8 } + numbers;
+        let count = count.min(reader.left() / each);
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (time, offset) = if version == 1 {
+                (reader.u64()?, reader.u64()?)
+            } else {
+                (u64::from(reader.u32()?), u64::from(reader.u32()?))
+            };
+            reader.skip(numbers)?;
+            entries.push((time, offset));
+        }
+        // In order of time; a fragment listed twice (for two of its
+        // sync samples) once.
+        entries.sort_unstable();
+        entries.dedup_by_key(|(_, offset)| *offset);
+        return Ok((!entries.is_empty()).then_some(entries));
+    }
+    Ok(None)
+}
+
+/// The first `moof` box that starts in `bytes` and lies whole in them
+/// with a fragment of track `track_id` that states its decode time:
+/// where the box starts, and the time. Bytes inside media data that
+/// look like one are told from one by its `mfhd` and its fragment
+/// header.
+pub fn find_fragment(bytes: &[u8], track_id: u32) -> Option<(usize, u64)> {
+    let mut from = 4;
+    while let Some(found) = bytes
+        .get(from..)
+        .and_then(|rest| rest.windows(4).position(|window| window == b"moof"))
+    {
+        let kind_at = from + found;
+        from = kind_at + 1;
+        let at = kind_at - 4;
+        let Some(size) = bytes
+            .get(at..kind_at)
+            .and_then(|field| field.try_into().ok())
+            .map(|field: [u8; 4]| u32::from_be_bytes(field) as usize)
+        else {
+            continue;
+        };
+        let Some(payload) = bytes.get(kind_at + 4..at.saturating_add(size)) else {
+            continue;
+        };
+        if size < 16 || payload.get(4..8) != Some(&b"mfhd"[..]) {
+            continue;
+        }
+        let Ok(children) = boxes(payload) else {
+            continue;
+        };
+        let time = children
+            .iter()
+            .filter(|child| &child.kind == b"traf")
+            .find_map(|traf| fragment_time(traf.payload, track_id));
+        if let Some(time) = time {
+            return Some((at, time));
+        }
+    }
+    None
+}
+
+/// The decode time a track fragment of track `track_id` states.
+fn fragment_time(traf: &[u8], track_id: u32) -> Option<u64> {
+    let children = boxes(traf).ok()?;
+    let tfhd = children.iter().find(|child| &child.kind == b"tfhd")?;
+    let mut reader = Reader::new(tfhd.payload);
+    reader.full_box().ok()?;
+    if reader.u32().ok()? != track_id {
+        return None;
+    }
+    let tfdt = children.iter().find(|child| &child.kind == b"tfdt")?;
+    let mut reader = Reader::new(tfdt.payload);
+    let (version, _) = reader.full_box().ok()?;
+    if version == 1 {
+        reader.u64().ok()
+    } else {
+        reader.u32().ok().map(u64::from)
+    }
+}
+
+/// The description in a file's `moov`, the defaults its fragments are
+/// read with, and what is left of the budget of samples.
+fn read_description(
+    source: &mut dyn Source,
+    top: &[TopBox],
+) -> Result<(Movie, Vec<FragmentDefaults>, usize), MediaError> {
     let Some(first) = top.first() else {
         return Err(MediaError::malformed("the file is empty"));
     };
@@ -286,7 +562,7 @@ pub fn read(source: &mut dyn Source) -> Result<Movie, MediaError> {
         loose: Vec::new(),
         warnings: Vec::new(),
     };
-    for found in &top {
+    for found in top {
         if matches!(&found.kind, b"uuid" | b"meta") && !movie.loose.contains(&found.kind) {
             movie.loose.push(found.kind);
         }
@@ -326,44 +602,7 @@ pub fn read(source: &mut dyn Source) -> Result<Movie, MediaError> {
         }
     }
     drop(moov);
-    let fragments: Vec<&TopBox> = top.iter().filter(|found| &found.kind == b"moof").collect();
-    if !fragments.is_empty() {
-        movie.fragmented = true;
-        let mut ends: Vec<Option<i64>> = vec![None; movie.tracks.len()];
-        for fragment in fragments {
-            let bytes = read_box(source, fragment)?;
-            read_moof(
-                &bytes,
-                fragment.at,
-                &mut movie,
-                &defaults,
-                &mut ends,
-                &mut budget,
-            )?;
-        }
-        let length = source.length();
-        for index in 0..movie.tracks.len() {
-            drop_past_end(&mut movie, index, length);
-            let table = &mut movie.tracks[index];
-            let total: u64 = table
-                .samples
-                .iter()
-                .map(|sample| u64::from(sample.duration))
-                .sum();
-            table.track.duration = Some(total);
-        }
-        // A fragmented file's header states no length: the longest track's.
-        let timescale = movie.timescale;
-        let longest = movie.tracks.iter().map(|table| {
-            let ticks = table.track.duration.unwrap_or(0) as i64;
-            crate::media::rescale(ticks, table.track.timescale, timescale) as u64
-        });
-        movie.duration = longest.max().unwrap_or(0).max(movie.duration);
-    }
-    if movie.tracks.is_empty() {
-        return Err(MediaError::malformed("the file has no tracks"));
-    }
-    Ok(movie)
+    Ok((movie, defaults, budget))
 }
 
 fn read_times(reader: &mut Reader<'_>, version: u8) -> Result<(u64, u64), BoxError> {
@@ -920,6 +1159,7 @@ fn read_samples(
     Ok(())
 }
 
+#[derive(Debug, Clone)]
 struct FragmentDefaults {
     track: u32,
     _description: u32,
@@ -1111,6 +1351,79 @@ impl Mp4Demuxer {
 
     pub fn movie(&self) -> &Movie {
         &self.movie
+    }
+
+    /// The next sample of each track that has one: the track, where
+    /// the sample lies and its bytes. What a reader of the file in
+    /// slices keeps in hand, since the tracks' samples need not be
+    /// stored together.
+    pub fn next_samples(&self) -> Vec<(usize, u64, u64)> {
+        self.movie
+            .tracks
+            .iter()
+            .zip(&self.cursors)
+            .enumerate()
+            .filter_map(|(track, (table, (at, _)))| {
+                let sample = table.samples.get(*at)?;
+                Some((track, sample.offset, u64::from(sample.size)))
+            })
+            .collect()
+    }
+}
+
+impl Mp4Demuxer {
+    /// Where the run of samples from `offset` ends: the samples of the
+    /// tracks `kept` says yes of, each track's from the one at
+    /// `offset` or its next, that lie one after another in the file
+    /// from there, across gaps of no more than `gap` bytes (what other
+    /// tracks' samples fill) and to no more than `most` bytes past
+    /// `offset`. What a copy that leaves tracks out reads at once, and
+    /// no more.
+    pub fn run_end(&self, offset: u64, kept: &dyn Fn(usize) -> bool, gap: u64, most: u64) -> u64 {
+        let limit = offset.saturating_add(most);
+        // Each kept track's next sample not yet in the run.
+        let mut next: Vec<usize> = Vec::with_capacity(self.movie.tracks.len());
+        let mut end = offset;
+        for (track, (table, (at, _))) in self.movie.tracks.iter().zip(&self.cursors).enumerate() {
+            let mut index = *at;
+            if !kept(track) {
+                next.push(usize::MAX);
+                continue;
+            }
+            // The sample taken last may be the one that waits.
+            if let Some(sample) = index
+                .checked_sub(1)
+                .and_then(|last| table.samples.get(last))
+                && sample.offset == offset
+            {
+                end = end.max(offset.saturating_add(u64::from(sample.size)));
+                index = index.max(1);
+            }
+            next.push(index);
+        }
+        loop {
+            let mut grew = false;
+            for (track, table) in self.movie.tracks.iter().enumerate() {
+                let Some(index) = next.get_mut(track) else {
+                    continue;
+                };
+                while let Some(sample) = table.samples.get(*index) {
+                    let within = sample.offset >= offset
+                        && sample.offset <= end.saturating_add(gap)
+                        && sample.offset.saturating_add(u64::from(sample.size)) <= limit;
+                    if !within {
+                        break;
+                    }
+                    end = end.max(sample.offset.saturating_add(u64::from(sample.size)));
+                    *index += 1;
+                    grew = true;
+                }
+            }
+            if !grew || end >= limit {
+                break;
+            }
+        }
+        end
     }
 }
 

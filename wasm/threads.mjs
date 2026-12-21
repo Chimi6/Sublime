@@ -136,6 +136,14 @@ check(lossless.status === "converted" && utf8(lossless.bytes.subarray(0, 4)) ===
 const losslessBack = await sublime.convert(lossless.bytes, "flac", "wav");
 check(losslessBack.status === "converted" && sameBytes(new Uint8Array(toneFrames16.buffer), losslessBack.bytes.subarray(losslessBack.bytes.length - toneFrames16.byteLength)), "encodeAudio -> flac holds the samples given");
 check((await sublime.encodeAudio(toneFrames16, { sampleRate: 96000, channels: 2 }, "mp3")).status === "failed", "encodeAudio refuses a rate MP3 does not have");
+const aacM4a = await sublime.encodeAudio([toneLeft, toneRight], { sampleRate: 44100 }, "m4a", { quality: 80 });
+check(aacM4a.status === "converted-with-loss" && utf8(aacM4a.bytes.subarray(4, 8)) === "ftyp", `encodeAudio -> m4a: ${aacM4a.status} ${aacM4a.message}`);
+check(sameBytes((await sublime.encodeAudio(toneBuffer, null, "m4a", { quality: 80 })).bytes, aacM4a.bytes), "encodeAudio -> m4a takes an AudioBuffer");
+const aacBack = await sublime.convert(aacM4a.bytes, "m4a", "wav");
+check(aacBack.status.startsWith("converted") && aacBack.bytes.length === 44 + toneFrames16.byteLength, `encodeAudio -> m4a decodes as long as it went in: ${aacBack.bytes.length}`);
+const adts = await sublime.encodeAudio(toneFrames16, { sampleRate: 44100, channels: 2 }, "aac", { bitrate: 128 });
+check(adts.status === "converted-with-loss" && adts.bytes[0] === 0xff, `encodeAudio -> aac: ${adts.status} ${adts.message}`);
+check((await sublime.encodeAudio(toneFrames16, { sampleRate: 44000, channels: 2 }, "m4a")).status === "failed", "encodeAudio refuses a rate AAC does not have");
 check((await sublime.encodeAudio(toneFrames16, { sampleRate: 44100, channels: 2 }, "png")).status === "no-path", "encodeAudio refuses an image format");
 
 // The status is this file's: 8-bit PPM to PNG may lose something of other
@@ -237,10 +245,42 @@ const grown = await narrow.convert(png.bytes, "png", "jpeg");
 check(grown.status.startsWith("converted") && narrow.workers > 2, `a pool of one grows: ${grown.status} ${grown.message}, ${narrow.workers} workers`);
 narrow.close();
 check(await narrow.formats().then(() => false, () => true), "a closed Sublime rejects");
+
+// --- onProgress: a long encodeAudio or convert says how far it has come ---
+{
+  const seconds = 20;
+  const long = Float32Array.from({ length: 44100 * seconds }, (_, frame) => 0.3 * Math.sin(2 * Math.PI * 440 * frame / 44100));
+  const heard = [];
+  const encoded = await sublime.encodeAudio(long, { sampleRate: 44100, channels: 1 }, "mp3", { onProgress: (fraction) => heard.push(fraction) });
+  const rising = (list) => list.every((fraction, index) => index === 0 || fraction > list[index - 1]);
+  check(encoded.status === "converted-with-loss" && !encoded.warnings.some((warning) => warning.includes("onProgress")), `encodeAudio with onProgress: ${encoded.status} ${JSON.stringify(encoded.warnings)}`);
+  check(heard.length >= 20 && heard.length <= 101 && rising(heard) && heard[heard.length - 1] === 1 && heard[0] < 0.2, `encodeAudio's progress: ${heard.length} calls, ${heard.slice(0, 3)} ... ${heard.slice(-2)}`);
+  const quiet = await sublime.encodeAudio(long, { sampleRate: 44100, channels: 1 }, "mp3");
+  check(quiet.bytes.length === encoded.bytes.length, "onProgress changes nothing of what is written");
+  // A conversion says how much of its input it has read: a minute of
+  // stereo, read a slice at a time.
+  const minute = Float32Array.from({ length: 44100 * 60 * 2 }, (_, index) => 0.3 * Math.sin(index / 7));
+  const wav = (await sublime.encodeAudio(minute, { sampleRate: 44100, channels: 2 }, "wav")).bytes;
+  const told = [];
+  const converted = await sublime.convert(wav, "wav", "flac", { onProgress: (fraction) => told.push(fraction) });
+  check(converted.status.startsWith("converted") && told.length >= 5 && rising(told) && told[told.length - 1] === 1, `convert's progress: ${converted.status}, ${told.length} calls, ${told.slice(-2)}`);
+  // A callback that throws does not stop the work, and its error is
+  // the caller's (thrown, or the promise rejected, once it is done).
+  let thrown = null;
+  try {
+    await sublime.encodeAudio(long, { sampleRate: 44100, channels: 1 }, "wav", { onProgress: () => { throw new Error("from the page"); } });
+  } catch (error) {
+    thrown = error;
+  }
+  check(thrown === null || thrown.message === "from the page", `a throwing onProgress: ${thrown?.message}`);
+  check((await sublime.convert(wav, "wav", "flac")).status.startsWith("converted"), "the module works on after a throwing onProgress");
+}
+
 sublime.close();
 
 // --- The fallback: no shared memory (a page that is not cross-origin isolated) ---
 // (`sublime2`: a threaded one kept for comparison, loaded while threads are still to be had.)
+
 const sublime2 = await SublimeThreads.load(read(threadedPath), { threads: 2 });
 globalThis.crossOriginIsolated = false;
 check(!SublimeThreads.supported(), "threads are not supported without isolation");
@@ -257,6 +297,9 @@ for (const [path, name] of [[fastPath, "sublime-fast.wasm"], [smallPath, "sublim
   const viaMessageAudio = await single.encodeAudio([toneLeft, toneRight], { sampleRate: 44100 }, "mp3", { quality: 80 });
   check(viaMessageAudio.status === "converted-with-loss" && sameBytes(viaMessageAudio.bytes, sung.bytes), `${name} as the fallback encodes samples to the same MP3: ${viaMessageAudio.status} ${viaMessageAudio.message}`);
   check(sameBytes((await single.encodeAudio(toneFrames16, { sampleRate: 44100, channels: 2 }, "flac")).bytes, lossless.bytes), `${name} as the fallback encodes samples to the same FLAC`);
+  const fallbackHeard = [];
+  await single.encodeAudio(toneFrames16, { sampleRate: 44100, channels: 2 }, "mp3", { onProgress: (fraction) => fallbackHeard.push(fraction) });
+  check(fallbackHeard.length > 0 && fallbackHeard[fallbackHeard.length - 1] === 1, `${name} as the fallback says its progress: ${fallbackHeard}`);
   const trapped = await single.crash("converter");
   check(trapped.length > 0 && (await single.convert(csv, "csv", "json")).status === "converted", `${name} as the fallback recovers from a trap`);
   single.close();

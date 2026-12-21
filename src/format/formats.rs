@@ -604,7 +604,14 @@ pub static M4A: Format = Format {
         Setting::End,
         Setting::DropUnsupported,
     ],
-    write_options: &[Setting::StripMetadata, Setting::Layout],
+    write_options: &[
+        Setting::Quality { default: 80 },
+        Setting::Bitrate,
+        Setting::Effort,
+        Setting::StripMetadata,
+        Setting::Layout,
+        Setting::Codec,
+    ],
 };
 
 /// 3GPP and 3GPP2: MP4 as phones wrote it. Read only.
@@ -630,7 +637,12 @@ pub static AAC: Format = Format {
     category: Category::Audio,
     also_pictures: false,
     read_options: &[],
-    write_options: &[],
+    write_options: &[
+        Setting::Quality { default: 80 },
+        Setting::Bitrate,
+        Setting::Effort,
+        Setting::AdtsTags,
+    ],
 };
 
 /// MPEG audio Layer III. A file starts with a frame or with an ID3 tag,

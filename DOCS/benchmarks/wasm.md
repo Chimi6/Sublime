@@ -704,6 +704,8 @@ to 11.
 | `h2v1_fancy` (4:2:2 files, written by cjpeg) | JPEG to PAM 121 to 115 (4.4%, 27 runs; a first sitting 2.4%) | Under 5% |
 | RGB to all three of Y, Cb, Cr (quality 90 and over, where chroma is not halved) | PAM to JPEG at quality 95: 3.7%, 4.0%, 5.3%, 10.2% (48, 48, 64 and 120 runs) | On the line, mostly under it |
 | The forward DCT without the centring of samples | PAM to JPEG 3% by the fastest run, 7.6% by a disturbed median of 16 | Replaced by `fdct_samples` |
+| MP3's synthesis window (2026-12-20, `perf/mp3-decode`): the sixteen outputs `j` and `32 - j` of a step as four vectors each, held over the eight pairs of steps | `decodeAudio` of an hour of MP3 under node: 2.16 and 2.09 s without, 2.10 and 2.11 s with (two rounds each, alternated) | Nothing to take: the scalar loop, written over rows of 16 that lie side by side, is what the vectoriser makes of it already |
+| MP3's 32-point cosine transform, its last three halvings (8 points) four lanes at a time with every value in a vector (`perf/mp3-decode`) | the same: 2.10 and 2.13 s without, 2.10 and 2.12 s with | The same: the scalar code holds the eight values of a lane in locals over 36 lanes side by side, and is vectorised as it stands |
 
 Not written, because the profile bounds what they could give: Adler-32
 (7 ms of 571 in JPEG to PNG, 1.2% if it cost nothing), CRC-32 (5 of
@@ -871,6 +873,67 @@ with no dependency added, and what was found on the way.
    once, 5 threads) failed in each of 34 runs before the fix, on 24
    threads and pinned to 4 and to 2 cores, and takes 6 s (23 s on 4
    cores) now that it passes. What is not covered is in `DOCS/STATE.md`.
+
+7. **The same thread, inside the C library (1.6.0).** `threads stress`
+   failed in CI on `feat/audio-1.6` ("heic -> png: memory access out of
+   bounds"), and once on this machine under load (heic -> jpeg). With
+   names kept, the trap was a `memory.fill` (`fc 0b 00`) inside the C
+   library's `calloc`, called for `vec![0; n]` by `hevc::Samples::new`.
+   `calloc` is `dlmalloc` and then a fill of the block, inline; `realloc`
+   is the same with a `memory.copy` when it moves the block. A thread
+   that waited in `dlmalloc` for the lock while another grew the memory
+   comes back with a block in the new pages, and the fill or copy runs
+   before the module's allocator gets the block back and `seen` can
+   bring the thread up to date. The fix of item 6 covered the blocks
+   `calloc` and `realloc` return, not what they do to them first.
+
+   The HEIC conversions meet it too rarely to measure here: none in
+   6,000 first conversions of each of 1.5.0, the 1.6 branch and the fix
+   (16 at once, 5 threads, 8 cores with 4 busy loops each). So the
+   module's test has a call that meets it often: `stress_memory` (the full
+   threaded module only, `sublime.stressMemory(threads, rounds)`), eight
+   threads each asking 256 times for a cleared block of 33 to 49 KiB,
+   past what the module's allocator keeps, while the memory grows.
+   On a new instance, 60 instances six at once, 24 threads unpinned:
+
+   | Build | Instances crashed |
+   |---|---|
+   | 1.5.0 with the call | 45 of 180 (19, 15, 11) |
+   | `feat/audio-1.6` with the call, the same runs | 51 of 180 (13, 20, 18) |
+   | `feat/audio-1.6` with the call, other runs | 234 of 480 (15 to 39 in 60) |
+   | `calloc` fixed, `realloc` not | 0 of 300; with vectors grown by `reserve_exact`, 1 of 180, in `realloc` |
+   | the fix | 0 of 600 (both shapes); the module as built for release, 0 of 600 with 12 busy loops beside it |
+
+   Where the stacks were kept, every crash was in `calloc`, but two in
+   `realloc` with vectors grown by `reserve_exact` (one on 1.5.0, one with
+   only `calloc` fixed).
+
+   So 1.5.0 had the bug as much as the 1.6 branch: no merge of the
+   branch made it likelier, and the branch's failures in CI were the
+   rare event of item 6's old test coming up twice. The fix: the
+   module's allocator asks the C library only for `malloc` and `free`
+   (and for `realloc` to shrink a block, which it does where the block
+   is), and clears and moves blocks itself, after `seen`; the block a
+   vector is moved out of is passed through `seen` too, for a vector
+   another thread made. `calloc` cleared every block anyway (the C
+   library has no pages it knows to be new), so clearing here costs
+   nothing; what `realloc` could grow in place is now copied. HEIC to
+   PNG and to JPEG, PNG to JPEG and to HEIC, JPEG to PNG on a 4032-pixel
+   picture, 8 threads: within the run-to-run spread of the machine
+   (HEIC to PNG 103 to 124 ms before, 102 to 114 after). The module is
+   2,572 bytes smaller.
+
+   Left: the C library's own thread start (`__pthread_create`) takes a
+   block with `malloc` and clears part of it inline, as `calloc` did; a
+   thread starting while another grows the memory could still trap
+   there. It was not seen in any run; only the engine can end it.
+
+   Separately, CI on `feat/he-aac` ended with node's own fatal error
+   (`Check failed: jit_page_->allocations_.erase(addr) == 1` in
+   `ThreadIsolation::UnregisterWasmAllocation`, exit code 133) during
+   the same test: V8's bookkeeping of compiled code as instances are
+   dropped, not a memory access of the module. It was not seen here
+   (node 26.14) and is not addressed.
 
 What it costs a site: the two headers (`Cross-Origin-Opener-Policy:
 same-origin`, `Cross-Origin-Embedder-Policy: require-corp`) on the page

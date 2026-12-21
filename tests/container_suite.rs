@@ -1293,8 +1293,11 @@ fn two_stream_copies_are_never_planned_in_a_row() {
     // could carry only what all three containers hold.
     assert!(!plans("ts", "webm"));
     assert!(!plans("3gp", "webm"));
-    assert!(!plans("3gp", "ogg"));
-    assert!(!plans("ts", "ogg"));
+    // With the audio family, their sound is decoded and written as
+    // FLAC, which Ogg holds: no copy follows another.
+    let decodes = cfg!(any(feature = "audio", not(feature = "trimmed")));
+    assert_eq!(plans("3gp", "ogg"), decodes);
+    assert_eq!(plans("ts", "ogg"), decodes);
     for (from, to) in [
         ("mkv", "mp4"),
         ("webm", "mp4"),
@@ -1958,8 +1961,14 @@ fn a_stream_the_target_cannot_hold_is_refused_unless_dropping_is_asked_for() {
     assert_eq!(losses, ["the video track (mkv:V_THEORA) was left out"]);
     let (_, refusal) = refused(&mkv, "mkv", "ogg", plain());
     assert_eq!(listed(&refusal), ["1 audio aac: mkv mp4 mov m4a"]);
-    let (_, refusal) = refused(&mkv, "mkv", "flac", plain());
-    assert_eq!(listed(&refusal), ["1 audio aac: mkv mp4 mov m4a"]);
+    // With the audio family the AAC is decoded into FLAC instead
+    // (`converters::decode`, `tests/decode_suite.rs`); a copy alone
+    // refuses it.
+    #[cfg(not(any(feature = "audio", not(feature = "trimmed"))))]
+    {
+        let (_, refusal) = refused(&mkv, "mkv", "flac", plain());
+        assert_eq!(listed(&refusal), ["1 audio aac: mkv mp4 mov m4a"]);
+    }
     let (_, refusal) = refused(&transport, "ts", "m4a", plain());
     assert_eq!(listed(&refusal), ["1 audio mkv:A_MPEG/L2: mkv"]);
 

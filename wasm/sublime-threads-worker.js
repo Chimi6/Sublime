@@ -78,10 +78,23 @@
   /** What the module wrote to standard output and error: a panic's message. */
   let said = "";
 
+  /** The progress callback of the call under way, if it asked for one. */
+  let progressHook = null;
+
+  /**
+   * The module's own import: a long call's progress (`sublime.progress`,
+   * once each whole percent at most), posted to the page for the call
+   * that asked for it.
+   */
+  function progressImport() {
+    return { progress: (fraction) => progressHook?.(fraction) };
+  }
+
   /**
    * The imports of the threaded module: the fourteen functions the Rust
-   * standard library and its C library ask of a WASI host, and the memory.
-   * Nothing here reaches a file, the network, or the page.
+   * standard library and its C library ask of a WASI host, the memory, and
+   * the progress import. Nothing here reaches a file, the network, or the
+   * page but that progress.
    */
   function imports(memory, control, slots, post) {
     // A view for the `length` bytes at `pointer`, and those bytes.
@@ -90,6 +103,7 @@
     const encoded = ENVIRONMENT.map((entry) => new TextEncoder().encode(`${entry}\0`));
     return {
       env: { memory },
+      sublime: progressImport(),
       wasi: {
         // The one import threads need: run `wasi_thread_start(id, argument)`
         // on another thread, and return the id (or a negative error). The
@@ -258,7 +272,7 @@
   /** The conversion worker: answers the page's calls on the first instance. */
   function converter(post, listen, { module, memory, controlBuffer, slots, threads }) {
     const shared = Boolean(memory);
-    const given = shared ? imports(memory, new Int32Array(controlBuffer), slots, post) : {};
+    const given = shared ? imports(memory, new Int32Array(controlBuffer), slots, post) : { sublime: progressImport() };
     let exports;
     const buffer = (end) => (shared ? reaching(memory, end) : exports.memory.buffer);
     // Addresses are unsigned; past 2 GiB the i32 an export returns is not.
@@ -291,6 +305,163 @@
         answer.bytes = copy(exports.output_ptr(), exports.output_len());
       }
       return answer;
+    };
+    // Audio decoded a chunk at a time (`sublime-decode.js` on the page),
+    // each decoding run here from start to end as a stream of messages:
+    // the page starts it, the steps run here, a `Blob` is read here, and
+    // every chunk goes to the page in a buffer of its own, transferred.
+    // At most `ahead` bytes of chunks are sent before the page has taken
+    // them; then the decoding waits (`decodeTaken`). Other calls run
+    // between its steps. A trap is a crash, as in a call.
+    const streams = new Map();
+    /**
+     * A reader of a Blob, as `sublime-decode.js` reads one: as asked until
+     * two reads follow one another, then 4 MiB at a time (a read costs a
+     * round trip to the browser's process, whatever its length), with
+     * `FileReaderSync` where a worker has it (no turn of the event loop).
+     */
+    const blobReader = (blob) => {
+      const sync = typeof FileReaderSync === "function" ? new FileReaderSync() : null;
+      let block = null;
+      let end = -1;
+      return async (offset, length) => {
+        if (block && offset >= block.start && offset + length <= block.start + block.bytes.length) {
+          end = offset + length;
+          return block.bytes.subarray(offset - block.start, offset - block.start + length);
+        }
+        const wanted = offset === end ? Math.max(length, Math.min(4 << 20, blob.size - offset)) : length;
+        end = offset + length;
+        const slice = blob.slice(offset, offset + wanted);
+        const bytes = new Uint8Array(sync ? sync.readAsArrayBuffer(slice) : await slice.arrayBuffer());
+        block = { start: offset, bytes };
+        return bytes.subarray(0, length);
+      };
+    };
+    const decodeRun = async ({ stream: id, source, length, start, end, chunkFrames, probe, ahead }) => {
+      // `waiting`: bytes sent and not yet taken, `sizes` each chunk's.
+      const state = { waiting: 0, sizes: [], stopped: false, wake: null, bytes: null };
+      streams.set(id, state);
+      const readBlob = source ? blobReader(source) : null;
+      const say = (fields, transfer = []) => post({ kind: "decode", stream: id, ...fields }, transfer);
+      const failed = (code, text) => say({ type: "failed", message: JSON.stringify({ code, message: text }) });
+      const waitFor = () => new Promise((resolve) => {
+        state.wake = resolve;
+      });
+      let handle = -1;
+      try {
+        handle = exports.decode_open(length, start, end, chunkFrames, probe ? 1 : 0);
+        if (handle < 0) {
+          say({ type: "failed", message: message() });
+          return;
+        }
+        let channels = 0;
+        for (;;) {
+          while (!state.stopped && state.waiting >= ahead) {
+            await waitFor();
+          }
+          if (state.stopped) {
+            return;
+          }
+          const code = exports.decode_advance(handle);
+          if (code === 5) {
+            const offset = exports.decode_need_offset(handle);
+            const wanted = exports.decode_need_length(handle);
+            let bytes;
+            if (source) {
+              try {
+                bytes = await readBlob(offset, wanted);
+              } catch (error) {
+                failed("failed", `the file could not be read: ${error && error.message ? error.message : error}`);
+                return;
+              }
+            } else {
+              state.bytes = null;
+              say({ type: "need", offset, length: wanted });
+              while (!state.stopped && state.bytes === null) {
+                await waitFor();
+              }
+              bytes = state.bytes;
+              state.bytes = null;
+            }
+            if (state.stopped || !bytes) {
+              return;
+            }
+            if (bytes.length !== wanted) {
+              failed("failed", `the source gave ${bytes.length} bytes at ${offset}, not the ${wanted} asked for`);
+              return;
+            }
+            // The module takes the buffer over.
+            if (exports.decode_feed(handle, offset, place(bytes), bytes.length) !== 0) {
+              failed("failed", message());
+              return;
+            }
+          } else if (code === 6) {
+            const text = message();
+            channels = JSON.parse(text).channels;
+            say({ type: "info", message: text });
+          } else if (code === 7) {
+            const frames = exports.decode_chunk_frames(handle) >>> 0;
+            // The channels end to end, out of the module's memory.
+            const all = new Float32Array(frames * channels);
+            for (let channel = 0; channel < channels; channel += 1) {
+              const pointer = exports.decode_chunk_ptr(handle, channel) >>> 0;
+              all.set(new Float32Array(buffer(pointer + frames * 4), pointer, frames), channel * frames);
+            }
+            state.waiting += all.byteLength;
+            state.sizes.push(all.byteLength);
+            say({ type: "chunk", at: exports.decode_chunk_at(handle), frames, buffer: all.buffer }, [all.buffer]);
+          } else if (code === 0) {
+            say({ type: "done", read: exports.decode_read(handle), held: exports.decode_held(handle), message: message() });
+            return;
+          } else {
+            say({ type: "failed", message: message() });
+            return;
+          }
+        }
+      } catch (error) {
+        if (!(error instanceof WebAssembly.RuntimeError)) {
+          failed("failed", String(error && error.message ? error.message : error));
+          return;
+        }
+        // A trap: the memory is not to be trusted. The page ends every worker.
+        handle = -1;
+        post({ kind: "crashed", message: reason(error) });
+      } finally {
+        streams.delete(id);
+        if (handle >= 0) {
+          exports.decode_close(handle);
+        }
+      }
+    };
+    const streaming = {
+      decodeStart: (call) => {
+        decodeRun(call);
+      },
+      decodeTaken: ({ stream }) => {
+        const state = streams.get(stream);
+        if (state) {
+          state.waiting -= state.sizes.shift() ?? 0;
+          state.wake?.();
+        }
+      },
+      decodeBytes: ({ stream, bytes }) => {
+        const state = streams.get(stream);
+        if (state) {
+          if (bytes) {
+            state.bytes = bytes;
+          } else {
+            state.stopped = true;
+          }
+          state.wake?.();
+        }
+      },
+      decodeStop: ({ stream }) => {
+        const state = streams.get(stream);
+        if (state) {
+          state.stopped = true;
+          state.wake?.();
+        }
+      },
     };
     const calls = {
       // Room for the page to write an input into the shared memory itself.
@@ -501,41 +672,6 @@
         exports.mux_close(handle);
         return {};
       },
-      // Audio decoded a chunk at a time (`sublime-decode.js` on the page):
-      // the module's decode exports, a call a message. A chunk's channels
-      // come back end to end in one buffer, which is transferred.
-      decodeOpen: ({ length, start, end, chunkFrames, probe }) => {
-        const handle = exports.decode_open(length, start, end, chunkFrames, probe ? 1 : 0);
-        return { handle, message: handle < 0 ? message() : "" };
-      },
-      decodeFeed: ({ handle, offset, bytes }) => {
-        // The module takes the buffer over.
-        const code = exports.decode_feed(handle, offset, place(bytes), bytes.length);
-        return { code, message: code ? message() : "" };
-      },
-      decodeStep: ({ handle, count }) => {
-        const code = exports.decode_advance(handle);
-        if (code === 5) {
-          return { code, need: { offset: exports.decode_need_offset(handle), length: exports.decode_need_length(handle) } };
-        }
-        if (code === 7) {
-          const frames = exports.decode_chunk_frames(handle) >>> 0;
-          const all = new Float32Array(frames * count);
-          for (let channel = 0; channel < count; channel += 1) {
-            const pointer = exports.decode_chunk_ptr(handle, channel) >>> 0;
-            all.set(new Float32Array(buffer(pointer + frames * 4), pointer, frames), channel * frames);
-          }
-          return { code, at: exports.decode_chunk_at(handle), frames, bytes: new Uint8Array(all.buffer) };
-        }
-        if (code === 0) {
-          return { code, read: exports.decode_read(handle), held: exports.decode_held(handle), message: message() };
-        }
-        return { code, message: message() };
-      },
-      decodeClose: ({ handle }) => {
-        exports.decode_close(handle);
-        return {};
-      },
       // For the tests: a real trap, on a thread (which this call then waits
       // for, as a conversion waits for its threads) or here.
       crash: ({ where }) => {
@@ -550,6 +686,13 @@
         exports.convert_with(from, 3, to, 4, 0xfffffff0, 64, 0, 0);
         return {};
       },
+      // For the tests: threads asking for memory while it grows.
+      stressMemory: ({ threads, rounds }) => {
+        if (!exports.stress_memory) {
+          throw new Error("this module has no stress_memory (the full threaded module has)");
+        }
+        return { set: exports.stress_memory(threads, rounds) };
+      },
       // How many pool workers were busy at once at most, for sizing the pool.
       peak: () => ({ peak: shared ? Atomics.load(new Int32Array(controlBuffer), 2) : 0 }),
     };
@@ -561,12 +704,21 @@
         exports.set_threads(threads);
       }
       listen((call) => {
+        if (Object.hasOwn(streaming, call.kind)) {
+          // A decoding's messages: no answer, the stream says what it says.
+          streaming[call.kind](call);
+          return;
+        }
         let answer;
+        // A call that asked for its progress has it posted as it goes.
+        progressHook = call.progress ? (fraction) => post({ kind: "progress", id: call.id, fraction }) : null;
         try {
           answer = calls[call.kind](call);
         } catch (error) {
           post({ kind: "crashed", id: call.id, message: reason(error) });
           return;
+        } finally {
+          progressHook = null;
         }
         answer.kind = "done";
         answer.id = call.id;

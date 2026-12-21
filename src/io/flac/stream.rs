@@ -10,9 +10,10 @@ use super::crc::crc16_update;
 use super::header::{FrameError, MAX_HEADER_BYTES, parse_header};
 use super::meta::{self, StreamInfo};
 use crate::audio::Source;
-use crate::media::stream::buffer::Buffered;
+use crate::media::stream::buffer::{Buffered, Held};
 use crate::media::stream::{
-    Audio, Codec, Header, Kind, MediaError, MediaSink, Notes, Packet, Steps, Track, cannot_hold,
+    Audio, Codec, Header, Kind, MediaError, MediaSink, Notes, Packet, Steps, Track, awaits,
+    cannot_hold,
 };
 
 /// The most bytes one frame may take: the largest block (65,535
@@ -30,16 +31,29 @@ pub fn read_flac_packets(
 
 /// Where a `FlacPacketReader` is in its file.
 enum Stage<'s, 'a> {
-    /// Before the marker and the metadata blocks.
-    Head(&'s mut Source<'a>),
+    /// Before the marker and the metadata blocks, and among them.
+    Head(Box<Opening<'s, 'a>>),
     /// Among the frames.
     Frames(Buffered<'s, 'a>),
     /// Past the last frame it will hand out.
     Over,
 }
 
+/// What is read of a FLAC file's start: the marker, then the metadata
+/// blocks one at a time, so that a read that waits for bytes takes up
+/// the marker or the block it stopped in, not all of them again.
+struct Opening<'s, 'a> {
+    held: Held<'s, 'a>,
+    marked: bool,
+    blocks: meta::Blocks,
+    last: bool,
+}
+
 /// A FLAC file being read as packets: its description on the first
-/// step, then a frame a step.
+/// step, then a frame a step. A step stopped for want of bytes (a file
+/// read a slice at a time, `media::stream::slices`) is taken again: the
+/// marker or the metadata block it stopped in is read over from its
+/// start, and a frame goes on from what was read of it.
 pub struct FlacPacketReader<'s, 'a> {
     stage: Stage<'s, 'a>,
     notes: Notes,
@@ -56,8 +70,23 @@ pub struct FlacPacketReader<'s, 'a> {
 
 impl<'s, 'a> FlacPacketReader<'s, 'a> {
     pub fn new(source: &'s mut Source<'a>) -> FlacPacketReader<'s, 'a> {
+        FlacPacketReader::over(Held::Lent(source))
+    }
+
+    /// A reader that keeps its source: one stepped as slices of the
+    /// file arrive.
+    pub fn owning(source: Source<'a>) -> FlacPacketReader<'s, 'a> {
+        FlacPacketReader::over(Held::Owned(Box::new(source)))
+    }
+
+    fn over(source: Held<'s, 'a>) -> FlacPacketReader<'s, 'a> {
         FlacPacketReader {
-            stage: Stage::Head(source),
+            stage: Stage::Head(Box::new(Opening {
+                held: source,
+                marked: false,
+                blocks: meta::Blocks::default(),
+                last: false,
+            })),
             notes: Notes::default(),
             window: Vec::new(),
             searched: 0,
@@ -68,29 +97,78 @@ impl<'s, 'a> FlacPacketReader<'s, 'a> {
         }
     }
 
-    /// Reads the marker and the metadata blocks and starts the sink.
+    /// Reads the marker or the next metadata block (`whole`: all of
+    /// them), and starts the sink after the last; a read that waits for
+    /// bytes leaves the source where the piece began, to be read over.
+    /// A step a block, so that a reader fed in slices lets each go.
     fn head(
         &mut self,
-        source: &'s mut Source<'a>,
+        mut opening: Box<Opening<'s, 'a>>,
         sink: &mut dyn MediaSink,
+        whole: bool,
     ) -> Result<(), MediaError> {
-        let mut marker = [0u8; 4];
-        let got = source.fill(&mut marker)?;
-        if got == 4 && &marker[..3] == b"ID3" {
-            let mut rest = [0u8; 6];
-            source.read_exact(&mut rest)?;
-            let size = rest[2..]
-                .iter()
-                .fold(0u64, |size, byte| (size << 7) | u64::from(byte & 0x7F));
-            source.skip(size)?;
-            self.notes
-                .warn("an ID3 tag before the FLAC stream is dropped");
-            source.read_exact(&mut marker)?;
+        let header = match self.description(&mut opening, whole) {
+            Ok(Some(header)) => header,
+            Ok(None) => {
+                self.stage = Stage::Head(opening);
+                return Ok(());
+            }
+            Err(error) => {
+                if awaits(&error) {
+                    self.stage = Stage::Head(opening);
+                }
+                return Err(error);
+            }
+        };
+        sink.start(&header)?;
+        self.stage = Stage::Frames(Buffered::over(opening.held));
+        Ok(())
+    }
+
+    /// Takes one piece of the start (`read`): what it said is kept when
+    /// it is read whole or fails, and when it waits, the source goes
+    /// back to where the piece began, to be read over.
+    fn piece<T>(
+        &mut self,
+        source: &mut Source<'a>,
+        read: impl FnOnce(&mut Source<'a>, &mut Notes) -> Result<T, MediaError>,
+    ) -> Result<T, MediaError> {
+        let start = source.position();
+        let mut notes = Notes::default();
+        let result = read(source, &mut notes);
+        if result.as_ref().is_err_and(awaits) {
+            source.seek_to(start)?;
+        } else {
+            self.notes.append(notes);
         }
-        if got < 4 || &marker != b"fLaC" {
-            return Err(MediaError::malformed("not a FLAC file"));
+        result
+    }
+
+    /// The marker and the metadata blocks as the stream's header, once
+    /// the last block is read; one piece of them at a time unless
+    /// `whole`.
+    fn description(
+        &mut self,
+        opening: &mut Opening<'s, 'a>,
+        whole: bool,
+    ) -> Result<Option<Header>, MediaError> {
+        if !opening.marked {
+            self.piece(opening.held.get(), Self::marker)?;
+            opening.marked = true;
+            if !whole {
+                return Ok(None);
+            }
         }
-        let (info, metadata, _) = meta::read_blocks(source, &mut self.notes)?;
+        while !opening.last {
+            let blocks = &mut opening.blocks;
+            opening.last = self.piece(opening.held.get(), |source, notes| {
+                blocks.next(source, notes)
+            })?;
+            if !whole && !opening.last {
+                return Ok(None);
+            }
+        }
+        let (info, metadata, _) = std::mem::take(&mut opening.blocks).finish()?;
         if info.sample_rate == 0 {
             return Err(MediaError::malformed(
                 "the FLAC states a sample rate of zero",
@@ -106,14 +184,31 @@ impl<'s, 'a> FlacPacketReader<'s, 'a> {
         let duration = (info.total_samples > 0).then(|| {
             (u128::from(info.total_samples) * 1_000_000_000 / u128::from(info.sample_rate)) as u64
         });
-        let header = Header {
+        Ok(Some(Header {
             tracks: vec![track],
             metadata,
             duration,
             ..Header::default()
-        };
-        sink.start(&header)?;
-        self.stage = Stage::Frames(Buffered::new(source));
+        }))
+    }
+
+    /// The `fLaC` marker, after an ID3 tag if one is there.
+    fn marker(source: &mut Source<'a>, notes: &mut Notes) -> Result<(), MediaError> {
+        let mut marker = [0u8; 4];
+        let got = source.fill(&mut marker)?;
+        if got == 4 && &marker[..3] == b"ID3" {
+            let mut rest = [0u8; 6];
+            source.read_exact(&mut rest)?;
+            let size = rest[2..]
+                .iter()
+                .fold(0u64, |size, byte| (size << 7) | u64::from(byte & 0x7F));
+            source.skip(size)?;
+            notes.warn("an ID3 tag before the FLAC stream is dropped");
+            source.read_exact(&mut marker)?;
+        }
+        if got < 4 || &marker != b"fLaC" {
+            return Err(MediaError::malformed("not a FLAC file"));
+        }
         Ok(())
     }
 
@@ -196,6 +291,9 @@ impl<'s, 'a> FlacPacketReader<'s, 'a> {
             return Ok(false);
         }
         let frame = &self.window[..end];
+        // The frame is a run of the file: the window holds what was
+        // read from its start on.
+        let origin = input.position().checked_sub(self.window.len() as u64);
         match parse_header(frame) {
             Ok(frame_header) => {
                 if frame_end.is_none() {
@@ -220,7 +318,7 @@ impl<'s, 'a> FlacPacketReader<'s, 'a> {
                     keyframe: true,
                     discard_end: 0,
                     data: frame,
-                    origin: None,
+                    origin,
                 })?;
                 self.position += samples as i64;
             }
@@ -252,15 +350,17 @@ impl Steps for FlacPacketReader<'_, '_> {
     fn step(&mut self, sink: &mut dyn MediaSink) -> Result<bool, MediaError> {
         match std::mem::replace(&mut self.stage, Stage::Over) {
             Stage::Head(source) => {
-                self.head(source, sink)?;
+                self.head(source, sink, false)?;
                 Ok(true)
             }
             Stage::Frames(mut input) => {
-                let more = self.frame(&mut input, sink)?;
-                if more {
+                let framed = self.frame(&mut input, sink);
+                // What was read of a frame before a wait stays in the
+                // window; the step goes on from there.
+                if framed.as_ref().is_err_and(awaits) || framed.as_ref().is_ok_and(|more| *more) {
                     self.stage = Stage::Frames(input);
                 }
-                Ok(more)
+                framed
             }
             Stage::Over => Ok(false),
         }
@@ -268,7 +368,7 @@ impl Steps for FlacPacketReader<'_, '_> {
 
     fn end(&mut self, sink: &mut dyn MediaSink) -> Result<(), MediaError> {
         if let Stage::Head(source) = std::mem::replace(&mut self.stage, Stage::Over) {
-            self.head(source, sink)?;
+            self.head(source, sink, true)?;
         }
         self.stage = Stage::Over;
         sink.finish()?;
@@ -287,6 +387,9 @@ pub struct FlacStreamWriter<'a> {
     /// Where the stream description's body is in the output.
     info_at: u64,
     samples: u64,
+    /// The first sample of the stream the first frame written holds,
+    /// and the one after the last frame's, where the headers say.
+    span: Option<(u64, u64)>,
     notes: Notes,
 }
 
@@ -303,6 +406,7 @@ impl<'a> FlacStreamWriter<'a> {
             info: StreamInfo::default(),
             info_at: 8,
             samples: 0,
+            span: None,
             notes: Notes::default(),
         }
     }
@@ -380,6 +484,20 @@ impl MediaSink for FlacStreamWriter<'_> {
     fn packet(&mut self, packet: &Packet<'_>) -> io::Result<()> {
         if let Ok(frame) = parse_header(packet.data) {
             self.samples += frame.block_size as u64;
+            // Where the frame lies in the stream: its number is its
+            // first sample, or its index in a stream of one block size.
+            let info = &self.info;
+            let fixed = info.min_block_size == info.max_block_size && info.max_block_size > 0;
+            let first = match (frame.variable, fixed) {
+                (true, _) => Some(frame.number),
+                (false, true) => frame.number.checked_mul(u64::from(info.max_block_size)),
+                (false, false) => None,
+            };
+            if let Some(first) = first {
+                let end = first.saturating_add(frame.block_size as u64);
+                let start = self.span.map_or(first, |(start, _)| start);
+                self.span = Some((start, end));
+            }
         }
         self.output.write_all(packet.data)
     }
@@ -389,6 +507,17 @@ impl MediaSink for FlacStreamWriter<'_> {
     }
 
     fn notes(&mut self, notes: &mut Notes) {
+        // A cut keeps whole frames: where they lie, which is not where
+        // it was asked to be.
+        let cut = self.info.total_samples > 0 && self.samples != self.info.total_samples;
+        if cut && let Some((start, end)) = self.span {
+            let rate = f64::from(self.info.sample_rate.max(1));
+            self.notes.warn(format!(
+                "the FLAC is cut at whole frames, nothing encoded again: it runs from {:.6} s to {:.6} s of the stream",
+                start as f64 / rate,
+                end as f64 / rate
+            ));
+        }
         notes.append(std::mem::take(&mut self.notes));
     }
 }

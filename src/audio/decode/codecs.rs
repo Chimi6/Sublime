@@ -7,7 +7,7 @@
 use super::{Coding, DecodeError, PacketDecoder, PcmLayout, Planar, Setup, full_scale};
 use crate::audio::AudioError;
 use crate::audio::pcm::{self, Packing};
-use crate::audio::{MAX_CHANNELS, SampleFormat};
+use crate::audio::{Layout, MAX_CHANNELS, SampleFormat};
 use crate::io::aac::{self, AdtsHeader};
 use crate::io::alac;
 use crate::io::flac::decode::{Decoder as FlacFrames, FrameError, parse_header};
@@ -231,10 +231,21 @@ impl PacketDecoder for Mp3Decoder {
             let length = header.frame_bytes().unwrap_or(left).min(left);
             let frame = &packet[at..at + length];
             at += length.max(1);
-            self.samples.clear();
-            self.frames.decode(&header, frame, &mut self.samples);
             let coded = header.channels();
             let wanted = usize::from(self.channels);
+            if coded == wanted && out.channels.len() == coded {
+                // Straight into the planes, then to full scale at 1.0.
+                let start = out.frames();
+                self.frames.decode_planar(&header, frame, &mut out.channels);
+                for channel in &mut out.channels {
+                    for sample in channel.iter_mut().skip(start) {
+                        *sample *= MP3_SCALE;
+                    }
+                }
+                continue;
+            }
+            self.samples.clear();
+            self.frames.decode(&header, frame, &mut self.samples);
             if coded == wanted {
                 out.spread(&self.samples, |sample| sample * MP3_SCALE);
             } else if coded == 1 {
@@ -277,9 +288,16 @@ impl PacketDecoder for Mp3Decoder {
 /// for the transform's overlap and the window shape, one more to spare.
 const AAC_WARMUP: u32 = 2;
 
-/// AAC-LC, and the LC core of HE-AAC at half the stated rate, with a
-/// note that band replication is left out. A packet that cannot be
-/// decoded is silence of its length, as the conversion makes it.
+/// With band replication: its filterbanks, envelopes, chirp factors
+/// and parametric stereo's delays and smoothing settle over a few
+/// frames more.
+const HE_AAC_WARMUP: u32 = 6;
+
+/// AAC-LC and HE-AAC (band replication and parametric stereo, at twice
+/// the core's rate), the setup settled by the stream's first packet
+/// where it leaves that to the stream (`aac_settled`, which the packet
+/// sources run). A packet that cannot be decoded is silence of its
+/// length, as the conversion makes it.
 pub struct AacDecoder {
     decoder: aac::Decoder,
     adts: bool,
@@ -332,7 +350,7 @@ impl PacketDecoder for AacDecoder {
             }
             Err(_) => {
                 self.damaged += 1;
-                let frames = aac::FRAME * blocks;
+                let frames = self.decoder.max_frames() * blocks;
                 for plane in &mut self.planes {
                     plane.clear();
                     plane.resize(frames, 0.0);
@@ -352,7 +370,7 @@ impl PacketDecoder for AacDecoder {
         } else {
             1
         };
-        u32::try_from(aac::FRAME * blocks).ok()
+        u32::try_from(self.decoder.max_frames() * blocks).ok()
     }
 
     fn reset(&mut self) {
@@ -360,7 +378,19 @@ impl PacketDecoder for AacDecoder {
     }
 
     fn warmup(&self) -> u32 {
-        AAC_WARMUP
+        if self.decoder.config().replicated() {
+            HE_AAC_WARMUP
+        } else {
+            AAC_WARMUP
+        }
+    }
+
+    fn primes(&self) -> bool {
+        self.decoder.config().replicated()
+    }
+
+    fn layout(&self) -> Layout {
+        self.decoder.layout()
     }
 
     fn notes(&self) -> Vec<String> {
@@ -418,6 +448,10 @@ impl PacketDecoder for AlacDecoder {
 
     fn reset(&mut self) {
         self.decoder.reset();
+    }
+
+    fn layout(&self) -> Layout {
+        self.decoder.layout()
     }
 }
 
@@ -619,6 +653,16 @@ impl PacketDecoder for OpusDecoder {
         OPUS_WARMUP
     }
 
+    /// Mapping families 0 and 1 are put in WAV's order; another family's
+    /// channels mean what the stream says, which WAV cannot.
+    fn layout(&self) -> Layout {
+        if self.decoder.head().mapping_family <= 1 {
+            Layout::implied(self.decoder.channels() as u16)
+        } else {
+            Layout::UNSPECIFIED
+        }
+    }
+
     fn notes(&self) -> Vec<String> {
         let mut notes = dropped_note(self.dropped);
         let concealed = self.decoder.concealed();
@@ -631,15 +675,43 @@ impl PacketDecoder for OpusDecoder {
     }
 }
 
+/// Whether an AAC setup leaves band replication or parametric stereo
+/// to the stream's first packet (`aac_settled`): a packet source looks
+/// at that packet before it describes the stream.
+pub fn aac_unsettled(private: &[u8]) -> bool {
+    aac::Config::parse(private).is_ok_and(|config| config.unsettled())
+}
+
+/// An AAC setup settled by the stream's first packet (an ADTS frame,
+/// header and all, with `adts`), restated to say what the packet showed.
+pub fn aac_settled(private: &[u8], packet: &[u8], adts: bool) -> Vec<u8> {
+    let block = if adts {
+        let payload = AdtsHeader::parse(packet).and_then(|header| {
+            let end = header.frame_bytes.min(packet.len());
+            packet.get(header.payload_start()..end)
+        });
+        payload.unwrap_or(&[])
+    } else {
+        packet
+    };
+    aac::Config::settled(private, block)
+}
+
+/// The frames an AAC raw data block decodes to: 1024, or 2048 with band
+/// replication.
+pub fn aac_block_frames(private: &[u8]) -> u64 {
+    aac::Config::parse(private).map_or(aac::FRAME as u64, |config| config.frames_per_block() as u64)
+}
+
 /// The rate a stream of `coding` decodes at where a container may state
-/// another: Opus's 48 kHz, an HE-AAC stream's core rate, an ALAC
-/// cookie's. `None` to go by the container.
+/// another: Opus's 48 kHz, an HE-AAC stream's output rate (twice its
+/// core's), an ALAC cookie's. `None` to go by the container.
 pub fn decoded_rate(coding: &Coding, private: &[u8]) -> Option<u32> {
     match coding {
         Coding::Opus => Some(opus::SAMPLE_RATE),
         Coding::Aac { .. } => aac::Config::parse(private)
             .ok()
-            .map(|config| config.sample_rate),
+            .map(|config| config.output_rate()),
         Coding::Alac => alac::Cookie::parse(private)
             .ok()
             .map(|cookie| cookie.sample_rate)

@@ -197,14 +197,25 @@ once (`any(all(feature = "audio", feature = "media"), not(feature =
 "trimmed"))`), since they need a container's demuxer and an audio
 decoder: `converters::m4a`, the pairs from `m4a` to `wav`, `aiff`,
 `flac` and `mp3` (the `M4a` arm of `converters::audio`), the sound
-decoded by `io::aac` or `io::alac`; and `converters::decode`, whose pairs
-read a container (`ogg`, `opus`, `mkv`, `webm`) and write an audio
-format, the sound decoded by `io::vorbis` or `io::opus`. The decoders
-are `audio`'s, compiled without `media` but used by nothing there. With
-both, the pair from `m4a` into FLAC stands in for the stream copy of the
-same name and copies a FLAC track itself, and the stream copy's pairs
-into `flac` from `ogg` and `mkv` hand a Vorbis or Opus stream to
-`converters::decode`, under the same gate inside `converters::media`.
+decoded by `io::aac` or `io::alac` (and, for Opus and uncompressed
+samples, by `converters::decode`), and the pairs into `m4a` (the same
+arm's writer, `io::aacenc::m4a`: the AAC encoder's units through the
+MP4 muxer); and `converters::decode`, whose pairs
+read a container (`ogg`, `opus`, `mkv`, `webm`, `ts`, `mp4`, `mov`,
+`3gp`) and write an audio format but M4A, the sound decoded by
+`audio::decode`, the streaming decoder the browser's `decodeAudio`
+runs, so the two decode a file alike. The decoders are `audio`'s,
+compiled without `media` but used by nothing there but `.aac` files.
+With both, the pairs from `m4a` and from those containers into FLAC
+stand in for the stream copies of the same names (the registry leaves
+the copies out) and hand a FLAC track to the copy, which they look up
+in `converters::media`. The stream copy's pairs into `m4a` from `ogg`,
+`mkv` and `webm` hand a file whose sound is Vorbis alone, which M4A
+cannot hold, to `converters::decode` under the same gate inside
+`converters::media`: decoded, and encoded as AAC. The audio pairs into
+`m4a` say they copy streams (`Converter::copies_streams`), so that no
+copy follows one: an AAC track could go nowhere an M4A file's cannot go
+directly.
 Tests are: a test of the container suites that decodes
 (`tests/container_suite.rs`, the FLAC read back as samples) has that part
 under the audio gate inside a file under the media gate, so it runs in

@@ -13,9 +13,9 @@ use crate::io::ogg::codecs::{self, VorbisModes};
 use crate::limits::{Depth, EBML_HELD};
 use crate::media::stream::buffer::{Buffered, Held};
 use crate::media::stream::{
-    Attachment, Audio, Chapter, Codec, Colour, Header, Kind, MAX_ENTRIES, MAX_PACKET_BYTES,
-    MAX_PRIVATE_BYTES, MAX_TRACKS, MediaError, MediaSink, Notes, Packet, Steps, Tag, TagKey, Track,
-    Video, awaits, rescale, xiph,
+    Attachment, Audio, Chapter, Codec, Colour, Header, Kind, Landmarks, MAX_ENTRIES,
+    MAX_PACKET_BYTES, MAX_PRIVATE_BYTES, MAX_TRACKS, MediaError, MediaSink, Notes, Packet, Steps,
+    Tag, TagKey, Track, Video, awaits, rescale, xiph,
 };
 
 /// The most bytes passed over looking for a cluster after damage.
@@ -96,6 +96,8 @@ pub struct MatroskaReader<'s, 'a> {
     /// Where each held element already parsed starts.
     parsed: Vec<u64>,
     started: bool,
+    /// Where the first cluster's header starts, once it is met.
+    first_cluster: Option<u64>,
     cluster_time: u64,
     block: Vec<u8>,
     scratch: Vec<u8>,
@@ -126,6 +128,7 @@ impl<'s, 'a> MatroskaReader<'s, 'a> {
             seeks: Vec::new(),
             parsed: Vec::new(),
             started: false,
+            first_cluster: None,
             cluster_time: 0,
             block: Vec::new(),
             scratch: Vec::new(),
@@ -154,6 +157,32 @@ impl Steps for MatroskaReader<'_, '_> {
 
     fn take_notes(&mut self) -> Notes {
         std::mem::take(&mut self.notes)
+    }
+
+    fn landmarks(&self) -> Option<Landmarks> {
+        let first_unit = self.first_cluster.filter(|_| self.started)?;
+        let cues = self
+            .seeks
+            .iter()
+            .find(|(id, _)| *id == ids::CUES)
+            .map(|(_, position)| *position);
+        Some(Landmarks {
+            first_unit,
+            stride: 0,
+            segment: self.segment_start.unwrap_or(0),
+            cues,
+            scale: self.scale,
+        })
+    }
+
+    /// Goes on from the cluster whose header starts at `offset`.
+    fn jump(&mut self, offset: u64) -> Result<bool, MediaError> {
+        if !self.started || !self.input.can_seek() {
+            return Ok(false);
+        }
+        self.input.seek_to(offset)?;
+        self.cluster_time = 0;
+        Ok(true)
     }
 }
 
@@ -197,6 +226,7 @@ impl MatroskaReader<'_, '_> {
                 }
                 if !self.started {
                     self.begin(sink)?;
+                    self.first_cluster = Some(position);
                 }
                 self.cluster_time = 0;
             }

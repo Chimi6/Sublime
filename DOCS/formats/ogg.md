@@ -21,13 +21,10 @@ of one Opus stream; `.ogg`, `.oga` and `.ogv` are `ogg`.
 - Theora is read (identified, timed, carried into Matroska) and not
   written.
 - Decoded, with both the audio and the media family: `ogg` and `opus`
-  to `wav`, `aiff` and `mp3` (`converters::decode`: the first Vorbis,
-  Opus or FLAC stream, through `io::vorbis`, `io::opus` or `io::flac`),
-  and `opus` to `flac`. `ogg` to `flac` stays the stream copy, which
-  copies a FLAC stream and decodes a Vorbis or Opus one when the input
-  is a file (`DOCS/formats/vorbis.md`, `DOCS/formats/opus.md`). A
-  chained file's links reach the decoder joined into one stream, as the
-  reader gives them.
+  to `wav`, `aiff`, `flac` and `mp3` (`converters::decode`, through
+  `audio::decode` as `decodeAudio` decodes it); a FLAC stream into
+  `flac` is copied as it is (`DOCS/formats/vorbis.md`,
+  `DOCS/formats/opus.md`). A chained file is decoded link by link.
 - Benchmarks: `DOCS/benchmarks/ogg-remux.md`.
 
 Oracles (`tests/container_suite.rs`): fixtures from ffmpeg, opusenc and
@@ -70,7 +67,11 @@ apart by serial number, at most `limits::OGG_STREAMS` (64).
   (Vorbis: the same identification and setup headers) continues that
   track where it ended; its tags are dropped, and the few milliseconds
   each link marks to skip are played (warned). A link with different
-  settings ends the reading, reported as a loss.
+  settings ends the reading, reported as a loss. A sink that decodes
+  (`MediaSink::link` answers true: `audio::decode`'s) is told where each
+  later link starts and with which headers, and takes a link of other
+  settings too, so long as its codec, rate and channels are the first's:
+  it makes its decoder again there and cuts the link's own start.
 - **Theora.** One frame a packet, timed by counting at the stream's
   frame rate; a key frame is a packet whose second bit is clear.
 

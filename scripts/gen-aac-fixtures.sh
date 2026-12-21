@@ -12,14 +12,20 @@
 # to short windows and shape noise in time (TNS), the noise at low
 # bitrates is coded as noise (PNS), and the channels' likeness makes
 # them code bands as mid and side or by intensity.
+#
+# `scripts/gen-aac-fixtures.sh he` makes the HE-AAC fixtures alone: those
+# not there yet, and every one's reference again; the rest is untouched.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 aac=tests/fixtures/aac
 alac=tests/fixtures/alac
+mode="${1:-all}"
 mkdir -p "$aac" "$alac"
-rm -f "$aac"/* "$alac"/*
+if [ "$mode" != he ]; then
+  rm -f "$aac"/* "$alac"/*
+fi
 
 # synth <file> <rate> <channels> <seconds>
 synth() {
@@ -55,24 +61,67 @@ make_aac() {
   ffmpeg -v error -y -i "$aac/$name.aac" -f s16le "$aac/$name.pcm"
 }
 
-make_aac lc-128-44-stereo 44100 2 -c:a aac -b:a 128k
-make_aac lc-64-48-mono 48000 1 -c:a aac -b:a 64k
-make_aac lc-40-44-stereo-low 44100 2 -c:a aac -b:a 40k
-make_aac lc-96-32-stereo 32000 2 -c:a aac -b:a 96k
-make_aac lc-48-22-mono 22050 1 -c:a aac -b:a 48k
-make_aac lc-320-48-surround 48000 6 -c:a aac -b:a 320k
-make_aac fdk-96-44-stereo 44100 2 -c:a libfdk_aac -b:a 96k
-make_aac fdk-24-16-mono 16000 1 -c:a libfdk_aac -b:a 24k
 
-# HE-AAC: only its core is decoded, so there is no reference to hold it to.
-synth "$work/he.wav" 44100 2 0.6
-ffmpeg -v error -y -i "$work/he.wav" -c:a libfdk_aac -profile:a aac_he -b:a 48k -f adts "$aac/he-48-44-stereo.aac"
-ffmpeg -v error -y -i "$work/he.wav" -c:a libfdk_aac -profile:a aac_he_v2 -b:a 32k "$aac/he2-32-44.m4a"
+# make_he <name> <seconds> <rate> <channels> <profile> <bitrate> <ext>:
+# HE-AAC from libfdk_aac, in ADTS (whose header cannot say the stream has
+# band replication, so the decoder finds it in the first frame) or M4A
+# (whose setup says so), beside ffmpeg's own decoder's output (-c:a aac:
+# not libfdk_aac's). ffmpeg gives a single channel's HE-AAC as two equal
+# channels; the reference keeps the first. In `he` mode a stream already
+# there is kept and only its reference made again.
+make_he() {
+  local name="$1" seconds="$2" rate="$3" channels="$4" profile="$5" bitrate="$6" ext="$7"
+  local file="$aac/$name.$ext"
+  if [ ! -f "$file" ]; then
+    synth "$work/$name.wav" "$rate" "$channels" "$seconds"
+    local format=()
+    if [ "$ext" = aac ]; then format=(-f adts); fi
+    ffmpeg -v error -y -i "$work/$name.wav" -c:a libfdk_aac -profile:a "$profile" -b:a "$bitrate" "${format[@]}" "$file"
+  fi
+  local reference="$aac/$name.pcm"
+  if [ "$ext" = m4a ]; then reference="$aac/$name.m4a.pcm"; fi
+  local mix=()
+  if [ "$channels" = 1 ] && [ "$profile" = aac_he ]; then mix=(-af "pan=mono|c0=c0"); fi
+  ffmpeg -v error -y -c:a aac -i "$file" "${mix[@]}" -f s16le "$reference"
+}
+
+if [ "$mode" != he ]; then
+  make_aac lc-128-44-stereo 44100 2 -c:a aac -b:a 128k
+  make_aac lc-64-48-mono 48000 1 -c:a aac -b:a 64k
+  make_aac lc-40-44-stereo-low 44100 2 -c:a aac -b:a 40k
+  make_aac lc-96-32-stereo 32000 2 -c:a aac -b:a 96k
+  make_aac lc-48-22-mono 22050 1 -c:a aac -b:a 48k
+  make_aac lc-320-48-surround 48000 6 -c:a aac -b:a 320k
+  make_aac fdk-96-44-stereo 44100 2 -c:a libfdk_aac -b:a 96k
+  make_aac fdk-24-16-mono 16000 1 -c:a libfdk_aac -b:a 24k
+fi
+
+# HE-AAC: v1 (band replication) mono and stereo, v2 (parametric stereo),
+# at 32 to 48 kHz and 24 to 64 kb/s.
+make_he he-48-44-stereo 0.6 44100 2 aac_he 48k aac
+make_he he2-32-44 0.6 44100 2 aac_he_v2 32k m4a
+make_he he-24-32-mono 0.6 32000 1 aac_he 24k aac
+make_he he2-24-48 0.6 48000 2 aac_he_v2 24k aac
+make_he he-64-48-stereo 0.5 48000 2 aac_he 64k m4a
+# The v2 ADTS stream copied into MPEG-TS, whose setup says AAC-LC too.
+if [ ! -f "$aac/he2-24-48.ts" ]; then
+  ffmpeg -v error -y -i "$aac/he2-24-48.aac" -c copy -f mpegts "$aac/he2-24-48.ts"
+fi
+
+if [ "$mode" = he ]; then
+  ls -la "$aac"/he*
+  exit 0
+fi
 
 # AAC in M4A: the edit list cuts the encoder's priming.
 synth "$work/m4a.wav" 44100 2 0.5
 ffmpeg -v error -y -i "$work/m4a.wav" -c:a aac -b:a 96k -metadata title="A Title" "$aac/lc-96-44.m4a"
 ffmpeg -v error -y -i "$aac/lc-96-44.m4a" -f s16le "$aac/lc-96-44.m4a.pcm"
+
+# AAC in Matroska as ffmpeg writes it: a Duration in milliseconds that
+# counts the last block whole, so its frames are not the packets'.
+ffmpeg -v error -y -bitexact -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=3.3" \
+  -c:a aac -b:a 32k "$aac/ffmpeg-32-44-mono.mka"
 
 # make_alac <name> <rate> <channels> <sample format>: ALAC in M4A.
 make_alac() {

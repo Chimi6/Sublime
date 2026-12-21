@@ -340,6 +340,10 @@ pub struct ConvertOptions {
     /// What a stream copy between media containers does on the way:
     /// tracks left out, tags removed, the picture turned, a stretch cut.
     pub copy: crate::media::options::CopyOptions,
+    /// Write the tags in an ID3 tag ahead of an ADTS stream's frames
+    /// (`--adts-tags`); dropped, a loss, when false: some players refuse
+    /// an ADTS stream that does not start with a frame.
+    pub adts_tags: bool,
 }
 
 impl ConvertOptions {
@@ -451,6 +455,16 @@ pub trait Converter: Sync {
     /// when there is such a codec. A constant; it runs none of the
     /// conversion.
     fn copies_streams(&self) -> bool {
+        false
+    }
+
+    /// Whether a plan ends with this converter: nothing is put after it.
+    /// For a pair whose output only feeds pairs its own input already
+    /// has, which would carry what it copied (an AAC track into ADTS
+    /// frames) less well than decoding the source directly (an edit list
+    /// that ADTS cannot say, played). A constant; it runs none of the
+    /// conversion.
+    fn ends_plans(&self) -> bool {
         false
     }
 

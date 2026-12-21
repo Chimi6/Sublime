@@ -43,6 +43,9 @@ pub struct Window {
     /// The reads made to wait once though their bytes were there
     /// (`reluctant`), since the reader's last step.
     refused: Option<Vec<(u64, u64)>>,
+    /// Places the reader will come back to (`mark`): a slice that
+    /// holds one is kept.
+    marks: Vec<u64>,
 }
 
 impl Window {
@@ -60,7 +63,18 @@ impl Window {
             fed: 0,
             peak: 0,
             refused: None,
+            marks: Vec::new(),
         }
+    }
+
+    /// Names the places the reader will read next, wherever they lie
+    /// (the next sample of each track of a file with an index, which
+    /// need not be stored in order): the slices that hold them are kept
+    /// beside the one the reader is in, so that a reader going back
+    /// and forth between two places does not have each fed again.
+    pub fn mark(&mut self, places: &[u64]) {
+        self.marks.clear();
+        self.marks.extend_from_slice(places);
     }
 
     /// Makes every read wait once before it is given what is already
@@ -81,6 +95,11 @@ impl Window {
     /// one that reads on asks for more.
     pub fn set_chunk(&mut self, chunk: u64) {
         self.chunk = chunk.max(1);
+    }
+
+    /// What is asked for at a time when a read wants less.
+    pub fn chunk(&self) -> u64 {
+        self.chunk
     }
 
     /// Where the reader is.
@@ -185,6 +204,25 @@ impl Window {
         Ok(filled)
     }
 
+    /// Asks, for the read that waits, for the bytes up to `end` too
+    /// (not past the file, nor over what a later slice holds): a reader
+    /// that knows what it will read next (the run of samples of the
+    /// tracks a copy keeps) has it fed at once, and nothing else.
+    pub fn reach_to(&mut self, end: u64) {
+        let Some((first, wanted)) = self.missing.as_mut() else {
+            return;
+        };
+        // A read made to wait for what is here asks for nothing.
+        if *wanted == 0 {
+            return;
+        }
+        let mut reach = end.min(self.length).saturating_sub(*first);
+        if let Some((next, _)) = self.slices.range(*first..).next() {
+            reach = reach.min(next - *first);
+        }
+        *wanted = (*wanted).max(reach);
+    }
+
     /// The reader took a step: what was fed for it has done its work.
     pub fn progress(&mut self) {
         self.turn += 1;
@@ -216,10 +254,12 @@ impl Window {
             reach = end;
         }
         let turn = self.turn;
+        let marks = &self.marks;
         let mut held = 0u64;
         self.slices.retain(|start, slice| {
             let end = start + slice.bytes.len() as u64;
-            let keep = slice.turn == turn || (end > position && *start <= reach);
+            let marked = marks.iter().any(|mark| (*start..end).contains(mark));
+            let keep = marked || slice.turn == turn || (end > position && *start <= reach);
             if keep {
                 held += slice.bytes.len() as u64;
             }

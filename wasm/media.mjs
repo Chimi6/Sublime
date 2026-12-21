@@ -166,9 +166,11 @@ check(through.blob && same(new Uint8Array(await through.blob.arrayBuffer()), who
   check(joined.ranges === 51 && slicesMade === 51, `250 ranges, 200 of them one run, are 51 slices of the source: ${joined.ranges} reported, ${slicesMade} made`);
 }
 // Out of MP4 there is an index, and the copy into Matroska is not one
-// planned from it: that one converts whole.
+// planned from it: it is read through, by the index and then the
+// samples (`remux.mjs`), and comes out as convert writes it.
 const unplanned = await sublime.remux(new Blob([clip]), "mp4", "mkv");
-check(unplanned.status === "no-path" && unplanned.message.includes("convert"), `mp4 -> mkv is not planned: ${unplanned.status} ${unplanned.message}`);
+const unplannedWanted = await sublime.convert(clip, "mp4", "mkv");
+check(unplanned.status === unplannedWanted.status && unplanned.pieces.length === 0 && unplanned.blob && same(new Uint8Array(await unplanned.blob.arrayBuffer()), unplannedWanted.bytes), `mp4 -> mkv is read through: ${unplanned.status} ${unplanned.message}`);
 const fromWhole = await sublime.probe(new Blob([whole.bytes]));
 check(fromWhole.tracks.length === 2 && fromWhole.tracks[0].samples === 50 && fromWhole.tracks[1].samples === 95, `the MP4 made from it holds its packets: ${JSON.stringify(fromWhole.tracks)}`);
 const backAgain = await sublime.convert(whole.bytes, "mp4", "webm");
@@ -667,6 +669,46 @@ check(await rejects(async () => {
   if (pixelsCamel.status !== "unknown-format") {
     check(pixelsCamel.status === "converted" && pixelsCamel.warnings.some((warning) => warning.startsWith("strip-metadata has no effect")), `encodeRGBA takes a name in camel case: ${pixelsCamel.status} ${pixelsCamel.message} ${JSON.stringify(pixelsCamel.warnings)}`);
   }
+}
+
+// --- AAC into ADTS and back: copied, as the command line copies it ---
+// A container's AAC track into `.aac` is its access units behind ADTS
+// headers, never decoded and encoded again; an ADTS stream into M4A and
+// back is the same frames. `remux` copies only between containers and
+// leaves these to `convert`.
+if (formats.some((format) => format.id === "aac")) {
+  const adtsUnits = (bytes) => {
+    let at = 0;
+    if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+      at = 10 + ((bytes[6] << 21) | (bytes[7] << 14) | (bytes[8] << 7) | bytes[9]);
+    }
+    const units = [];
+    while (at + 7 <= bytes.length && bytes[at] === 0xff) {
+      const length = ((bytes[at + 3] & 3) << 11) | (bytes[at + 4] << 3) | (bytes[at + 5] >> 5);
+      const header = bytes[at + 1] & 1 ? 7 : 9;
+      units.push(bytes.subarray(at + header, at + length));
+      at += length;
+    }
+    return { units, whole: at === bytes.length };
+  };
+  const intoAdts = await sublime.convert(clip, "mp4", "aac", { stripMetadata: true });
+  const copied = adtsUnits(intoAdts.bytes);
+  check(intoAdts.status === "converted-with-loss" && copied.whole && copied.units.length === 23 && intoAdts.losses.some((loss) => loss.includes("edit list")), `mp4 -> aac copies the AAC track: ${intoAdts.status} ${intoAdts.message} ${JSON.stringify(intoAdts.losses)}`);
+  const intoM4a = await sublime.convert(intoAdts.bytes, "aac", "m4a");
+  check(intoM4a.status.startsWith("converted") && intoM4a.warnings.some((warning) => warning.includes("no edit list")), `aac -> m4a copies the frames: ${intoM4a.status} ${intoM4a.message}`);
+  const back = await sublime.convert(intoM4a.bytes, "m4a", "aac");
+  check(back.status.startsWith("converted") && same(back.bytes, intoAdts.bytes), `mp4 -> aac -> m4a -> aac is the same frames: ${back.status} ${back.message}`);
+  // Tags are dropped from ADTS by default (Firefox refuses a stream
+  // behind an ID3 tag), a loss; `adtsTags` writes them ahead.
+  const tagged = fixture("aac-tags-cover.m4a");
+  const untagged = await sublime.convert(tagged, "m4a", "aac");
+  check(untagged.bytes[0] === 0xff && untagged.losses.some((loss) => loss.includes("adts-tags")), `m4a -> aac drops the tags: ${untagged.bytes.subarray(0, 3)} ${JSON.stringify(untagged.losses)}`);
+  const withTags = await sublime.convert(tagged, "m4a", "aac", { adtsTags: true });
+  check(withTags.bytes[0] === 0x49 && withTags.bytes[1] === 0x44 && withTags.bytes[2] === 0x33 && same(adtsUnits(withTags.bytes).units.flatMap((unit) => [...unit]), adtsUnits(untagged.bytes).units.flatMap((unit) => [...unit])), `m4a -> aac with adtsTags writes an ID3 tag: ${withTags.status} ${withTags.message}`);
+  const aac = formats.find((format) => format.id === "aac");
+  check(aac.write_options.some((option) => option.name === "adts-tags" && option.type === "boolean"), `aac lists adts-tags: ${names(aac.write_options)}`);
+  const notCopied = await sublime.remux(new Blob([clip]), "mp4", "aac");
+  check(notCopied.status === "no-path" || notCopied.status === "failed", `remux leaves mp4 -> aac to convert: ${notCopied.status} ${notCopied.message}`);
 }
 
 if (threaded) {

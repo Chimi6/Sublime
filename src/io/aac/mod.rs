@@ -9,20 +9,27 @@
 //! (block switching, both window shapes, temporal noise shaping,
 //! mid/side and intensity stereo, perceptual noise substitution, pulse
 //! data), one to eight channels in the numbered arrangements or a
-//! program configuration's. HE-AAC's spectral band replication and
-//! parametric stereo are not decoded: such a stream gives its AAC-LC
-//! core at half the rate, and `Decoder::notes` says so for the caller
-//! to report as a loss. Not decoded either: the Main, SSR and LTP profiles,
-//! the error resilient and low delay object types, xHE-AAC, frames of
-//! 960 samples, and coupling channels (read and left out, with a note).
+//! program configuration's; and HE-AAC, the LC core with spectral band
+//! replication (`sbr`, v1) and parametric stereo (`ps`, v2), given at
+//! twice the core's rate. Whether a stream has them its setup says, or
+//! only its first frame does (implicit signalling): `Config::settle`
+//! looks at that frame before the decoder is made. Not decoded: the
+//! Main, SSR and LTP profiles, the error resilient and low delay object
+//! types, xHE-AAC, frames of 960 samples, band replication that keeps
+//! the core's rate (with a note) and coupling channels (read and left
+//! out, with a note).
 
+pub mod adts;
 pub mod config;
 mod decode;
 mod huffman;
 mod ics;
 pub mod packets;
+mod ps;
 mod reader;
-mod tables;
+mod sbr;
+mod settle;
+pub(crate) mod tables;
 pub mod transform;
 
 pub use config::{AdtsHeader, Config};

@@ -135,11 +135,13 @@ pub fn run(args: &ConvertArgs, renderer: &mut dyn Sink) -> Result<ExitCode, CliE
                 input.display()
             )));
         }
-        let plan = registry::plan(
+        let plan = registry::plan_with(
             from,
             to,
             &plan_options,
             args.resize.is_set() || args.copy.is_set(),
+            &args.copy,
+            false,
         )?;
         jobs.push(Job {
             input,
@@ -362,7 +364,10 @@ pub fn write_via_part(
     context: &mut Context<'_>,
 ) -> Result<(), CliError> {
     let mut parts = FileParts::new(output);
+    // A file of one part takes the amendments (`FileParts::amend`).
+    context.output_rewindable = true;
     let executed = planner::execute_parts(plan, input, &mut parts, context);
+    context.output_rewindable = false;
     match executed {
         Ok(()) => {
             if let Err(error) = parts.amend(context) {
@@ -517,6 +522,9 @@ impl FileParts {
     }
 }
 
+/// The buffer between a converter and its output file.
+const OUTPUT_BUFFER: usize = 256 * 1024;
+
 impl crate::converter::Parts for FileParts {
     fn part(&mut self, name: &str) -> std::io::Result<&mut dyn Write> {
         if let Some(mut writer) = self.current.take() {
@@ -525,7 +533,12 @@ impl crate::converter::Parts for FileParts {
         let temporary = self.temporary(self.written.len());
         let file = File::create(&temporary)?;
         self.written.push((name.to_string(), temporary));
-        Ok(self.current.insert(BufWriter::new(file)))
+        // Writes of a few hundred kilobytes: a stream written a block at
+        // a time (decoded audio) would otherwise be a call to the system
+        // every 8 KB.
+        Ok(self
+            .current
+            .insert(BufWriter::with_capacity(OUTPUT_BUFFER, file)))
     }
 
     fn current(&mut self) -> std::io::Result<&mut dyn Write> {

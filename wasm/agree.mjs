@@ -102,6 +102,10 @@ await same("apple-photo", jpeg, "jpeg", "png", { effort: "fast" });
     ["16-bit frames", sixteen, { sampleRate: 48000, channels: 2 }, "flac", {}],
     ["a channel each", channels, { sampleRate: 48000 }, "flac", { effort: "fast" }],
     ["16-bit frames", sixteen, { sampleRate: 48000, channels: 2 }, "wav", {}],
+    ["a channel each", channels, { sampleRate: 48000 }, "m4a", { quality: 80 }],
+    ["float frames", interleaved, { sampleRate: 48000, channels: 2 }, "m4a", { bitrate: 96, effort: "fast" }],
+    ["16-bit frames", sixteen, { sampleRate: 48000, channels: 2 }, "aac", { bitrate: 128 }],
+    ["16-bit frames", sixteen, { sampleRate: 48000, channels: 2 }, "aac", { quality: 30, effort: "max" }],
   ];
   for (const [form, pcm, spec, to, options] of cases) {
     const one = small.encodeAudio(pcm, spec, to, options);
@@ -197,6 +201,17 @@ for (const options of [{}, { quality: 50, effort: "fast" }, { bitrate: 128 }, { 
   if (decoded.length !== wav.length) {
     failures.push(`tones wav -> mp3 ${JSON.stringify(options)} -> wav is ${decoded.length} bytes of ${wav.length}`);
   }
+}
+
+// AAC: in an M4A file (whose edit list cuts the priming and padding, so
+// it decodes as long as the WAV) and as ADTS, the same from every module.
+for (const options of [{}, { bitrate: 128 }, { quality: 40, effort: "fast" }]) {
+  const m4a = await same("tones", wav, "wav", "m4a", options);
+  const decoded = await same("tones", m4a, "m4a", "wav");
+  if (decoded.length !== wav.length) {
+    failures.push(`tones wav -> m4a ${JSON.stringify(options)} -> wav is ${decoded.length} bytes of ${wav.length}`);
+  }
+  await same("tones", wav, "wav", "aac", options);
 }
 
 // Media containers: a copy and its index, written the same by each.

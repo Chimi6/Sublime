@@ -21,6 +21,7 @@ mod packets;
 mod pes;
 mod psi;
 mod reader;
+pub mod seek;
 #[cfg(test)]
 mod tests;
 mod video;

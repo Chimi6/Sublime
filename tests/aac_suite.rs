@@ -4,7 +4,10 @@
 //! channel counts) beside what ffmpeg's decoder makes of it, rounded to
 //! 16 bits (`<name>.pcm`). Both decoders compute in single precision, so
 //! a sample may land on the other side of a rounding step: one step
-//! apart is the same decoding.
+//! apart is the same decoding. HE-AAC (`he-*`, `he2-*`, from
+//! libfdk_aac) is held to a ratio and a few steps instead: band
+//! replication's predictor is ill-conditioned in places, and there the
+//! last bits of the two QMF analyses move it (`DOCS/formats/aac.md`).
 //!
 //! The one place the two part ways on purpose is noise substitution in a
 //! band a channel pair codes as mid and side: the standard (ISO/IEC
@@ -91,19 +94,67 @@ fn every_lc_stream_decodes_as_ffmpeg_does() {
     }
 }
 
+/// HE-AAC in ADTS, whose header says AAC-LC at the core's rate: the
+/// first frame shows band replication (and parametric stereo), and the
+/// stream decodes at twice the rate. Against ffmpeg's decoder, rounding
+/// apart, but for where band replication's predictor is ill-conditioned
+/// and the last bits of the two QMF analyses move it (a few steps, in
+/// the replicated band: `DOCS/formats/aac.md`). ffmpeg gives a single
+/// channel's HE-AAC as two equal channels; the reference is the first.
 #[test]
-fn he_aac_decodes_its_core_with_a_loss() {
-    let (collect, notes) = decode(&fixture("he-48-44-stereo.aac"));
-    let spec = collect.spec.expect("a stream");
-    // The core runs at half the stream's 44.1 kHz.
-    assert_eq!(spec.sample_rate, 22050);
-    assert_eq!(spec.channels, 2);
-    assert!(!collect.ints.is_empty());
-    assert!(
-        notes.losses.iter().any(|loss| loss.contains("HE-AAC")),
-        "{:?}",
-        notes.losses
-    );
+fn every_he_stream_decodes_as_ffmpeg_does() {
+    let streams = [
+        ("he-48-44-stereo", 44100, 2),
+        ("he-24-32-mono", 32000, 1),
+        ("he2-24-48", 48000, 2),
+    ];
+    for (name, rate, channels) in streams {
+        let (collect, notes) = decode(&fixture(&format!("{name}.aac")));
+        let spec = collect.spec.expect("a stream");
+        assert_eq!(spec.sample_rate, rate, "{name}");
+        assert_eq!(usize::from(spec.channels), channels, "{name}");
+        assert!(notes.losses.is_empty(), "{name}: {:?}", notes.losses);
+        let theirs = reference(&format!("{name}.pcm"));
+        assert_eq!(collect.ints.len(), theirs.len(), "{name}: the length");
+        let worst = worst(&collect.ints, &theirs, channels);
+        let mut signal = 0f64;
+        let mut noise = 0f64;
+        for (one, other) in collect.ints.iter().zip(&theirs) {
+            signal += f64::from(*other).powi(2);
+            noise += f64::from(one - other).powi(2);
+        }
+        let ratio = 10.0 * (signal / noise.max(1.0)).log10();
+        println!("{name}: {ratio:.1} dB, at most {worst:?} steps apart");
+        assert!(ratio > 80.0, "{name}: {ratio:.1} dB");
+        assert!(worst.iter().all(|apart| *apart <= 8), "{name}: {worst:?}");
+    }
+}
+
+/// What the setup leaves to the stream is settled by the first frame.
+#[test]
+fn the_first_frame_settles_band_replication() {
+    for (name, parametric) in [("he-48-44-stereo.aac", false), ("he2-24-48.aac", true)] {
+        let bytes = fixture(name);
+        let header = AdtsHeader::parse(&bytes).expect("a frame");
+        let mut config = Config::parse(&Config::from_adts(&header)).expect("a setup");
+        assert!(config.unsettled());
+        let payload = &bytes[header.payload_start()..header.frame_bytes];
+        config.settle(payload);
+        assert!(config.replicated(), "{name}");
+        assert_eq!(config.parametric(), parametric, "{name}");
+        // Restated, the setup says so without the stream.
+        let explicit = config.explicit().expect("a numbered arrangement");
+        let restated = Config::parse(&explicit).expect("the restated setup");
+        assert!(!restated.unsettled());
+        assert_eq!(restated.output_rate(), config.output_rate());
+        assert_eq!(restated.parametric(), parametric);
+    }
+    // An AAC-LC stream settles as AAC-LC.
+    let bytes = fixture("lc-64-48-mono.aac");
+    let header = AdtsHeader::parse(&bytes).expect("a frame");
+    let mut config = Config::parse(&Config::from_adts(&header)).expect("a setup");
+    config.settle(&bytes[header.payload_start()..header.frame_bytes]);
+    assert!(!config.replicated() && !config.unsettled());
 }
 
 /// A file is counted before it is decoded, so its length is stated;
@@ -126,6 +177,9 @@ fn a_stream_decodes_as_a_file_does() {
 /// never a panic.
 #[test]
 fn damaged_streams_never_panic() {
+    for name in ["he-48-44-stereo.aac", "he2-24-48.aac", "he-24-32-mono.aac"] {
+        damage(&fixture(name), 0x7F4A_7C15);
+    }
     let bytes = fixture("lc-40-44-stereo-low.aac");
     for end in (0..bytes.len()).step_by(97) {
         let mut collect = Collect::default();
@@ -160,6 +214,32 @@ fn damaged_streams_never_panic() {
     }
 }
 
+/// Cuts `bytes` short at many places and changes a few bytes of it many
+/// times, decoding each: an error or audio, never a panic.
+fn damage(bytes: &[u8], seed: u32) {
+    for end in (0..bytes.len()).step_by(61) {
+        let mut collect = Collect::default();
+        let mut cursor = Cursor::new(&bytes[..end]);
+        let mut source = Source::seekable(&mut cursor);
+        let _ = read_audio(AudioFormat::Aac, &mut source, &mut collect);
+    }
+    let mut state = seed;
+    for _ in 0..300 {
+        let mut damaged = bytes.to_vec();
+        for _ in 0..3 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            // Past the first frame's header, so that most frames decode
+            // and band replication's data is what is damaged.
+            let place = 7 + state as usize % (damaged.len() - 7);
+            damaged[place] ^= (state >> 24) as u8 | 1;
+        }
+        let mut collect = Collect::default();
+        let mut cursor = Cursor::new(&damaged[..]);
+        let mut source = Source::seekable(&mut cursor);
+        let _ = read_audio(AudioFormat::Aac, &mut source, &mut collect);
+    }
+}
+
 /// Decodes the ADTS file `SUBLIME_AAC_IN` names to interleaved 32-bit
 /// floats at `SUBLIME_AAC_OUT`: how `scripts/aac-compare.sh` measures
 /// the decoder against ffmpeg's floats, before any rounding.
@@ -180,8 +260,11 @@ fn dump_floats() {
     while let Some(header) = AdtsHeader::parse(&bytes[at..]) {
         let frame = &bytes[at..at + header.frame_bytes];
         let payload = &frame[header.payload_start()..];
-        let decoder = decoder
-            .get_or_insert_with(|| Decoder::new(&Config::from_adts(&header)).expect("a decoder"));
+        let decoder = decoder.get_or_insert_with(|| {
+            let mut config = Config::parse(&Config::from_adts(&header)).expect("a setup");
+            config.settle(payload);
+            Decoder::with_config(config).expect("a decoder")
+        });
         let frames = decoder
             .decode_blocks(payload, header.blocks, &mut planes)
             .expect("a frame");

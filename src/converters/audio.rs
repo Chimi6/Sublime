@@ -21,6 +21,7 @@ use crate::format::Format;
 use crate::format::Setting;
 use crate::format::formats;
 use crate::io::aac::read_aac;
+use crate::io::aacenc::{AdtsWriter, Options as AacOptions, Rate as AacRate};
 use crate::io::aiff::{AiffWriter, read_aiff};
 use crate::io::flac::{FlacWriter, read_flac};
 use crate::io::mp3::{Mp3Writer, Options as Mp3Options, Rate, read_mp3};
@@ -57,9 +58,70 @@ impl Converter for AudioPair {
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
         #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        if self.read == AudioFormat::M4a && self.write == AudioFormat::Aac {
+            return self.m4a_into_adts(input, output, context);
+        }
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
         if self.read == AudioFormat::M4a {
             return crate::converters::m4a::convert(self.name, self.write, input, output, context);
         }
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        if self.read == AudioFormat::Aac && self.write == AudioFormat::M4a {
+            return self.adts_into_m4a(input, output, context);
+        }
+        self.transcode(input, output, context)
+    }
+
+    /// The pairs out of M4A read the codec an earlier stream copy may
+    /// have carried in, which they may not decode (Opus out of an Opus
+    /// file): the planner takes them as it takes a copy, and puts none
+    /// after another. So are the pairs into M4A, which write AAC: a copy
+    /// after one could carry it nowhere an M4A file's AAC cannot go
+    /// directly (an AAC track into WebM or Opus would be refused).
+    fn copies_streams(&self) -> bool {
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        let touches_m4a = self.read == AudioFormat::M4a || self.write == AudioFormat::M4a;
+        #[cfg(not(any(all(feature = "audio", feature = "media"), not(feature = "trimmed"))))]
+        let touches_m4a = false;
+        touches_m4a
+    }
+
+    /// M4A into ADTS copies an AAC track and leaves its edit list
+    /// behind: as the containers' pairs into ADTS, it ends a plan.
+    fn ends_plans(&self) -> bool {
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        let copies_aac = self.read == AudioFormat::M4a && self.write == AudioFormat::Aac;
+        #[cfg(not(any(all(feature = "audio", feature = "media"), not(feature = "trimmed"))))]
+        let copies_aac = false;
+        copies_aac
+    }
+
+    /// An M4A file's track is chosen with `--audio-track`; a cut or
+    /// leaving the tags out is a stream copy's: a FLAC track's into
+    /// FLAC, and an AAC track's into ADTS (whose other tracks are
+    /// decoded as the containers' are).
+    fn options(&self, from: &'static Format, to: &'static Format) -> Vec<Setting> {
+        let mut options = from.read_options.to_vec();
+        if from.id == formats::M4A.id {
+            options = vec![Setting::AudioTrack];
+            if to.id == formats::FLAC.id || to.id == formats::AAC.id {
+                options.extend([Setting::Start, Setting::End, Setting::StripMetadata]);
+            }
+        }
+        options.extend_from_slice(to.write_options);
+        options
+    }
+}
+
+impl AudioPair {
+    /// Reads the input as its format and writes it as the pair's, the
+    /// samples between: what every pair does that is not a copy.
+    fn transcode(
+        &self,
+        input: Input<'_>,
+        output: &mut dyn Write,
+        context: &mut Context<'_>,
+    ) -> Result<(), ConvertError> {
         // Every pair streams: the reader hands blocks of frames to the
         // writer and no more than a block is held, whatever the length.
         let read = self.read;
@@ -79,31 +141,59 @@ impl Converter for AudioPair {
         write_audio(self.write, self.name, output, context, &mut fill)
     }
 
-    /// The pairs out of M4A read the codec an earlier stream copy may
-    /// have carried in, which they may not decode (Opus out of an Opus
-    /// file): the planner takes them as it takes a copy, and puts none
-    /// after another.
-    fn copies_streams(&self) -> bool {
-        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
-        let reads_m4a = self.read == AudioFormat::M4a;
-        #[cfg(not(any(all(feature = "audio", feature = "media"), not(feature = "trimmed"))))]
-        let reads_m4a = false;
-        reads_m4a
+    /// An M4A file's AAC track copied into ADTS frames; any other track
+    /// decoded and encoded, as the containers' tracks are.
+    #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+    fn m4a_into_adts(
+        &self,
+        input: Input<'_>,
+        output: &mut dyn Write,
+        context: &mut Context<'_>,
+    ) -> Result<(), ConvertError> {
+        use crate::converters::aac_copy::{self, Copied};
+        let mut rewound = input.into_rewindable()?;
+        match aac_copy::into_adts(&mut rewound, self.name, output, context)? {
+            Copied::Done => return Ok(()),
+            Copied::Declined(why) => aac_copy::declined(self.name, why, context),
+        }
+        crate::converter::RewindableRead::rewind(&mut rewound)?;
+        crate::converters::decode::decode_into(
+            &mut rewound,
+            AudioFormat::Aac,
+            self.name,
+            output,
+            context,
+        )
     }
 
-    /// An M4A file's track is chosen with `--audio-track`; a cut or
-    /// leaving the tags out is a stream copy's, and so only a FLAC
-    /// track's into FLAC.
-    fn options(&self, from: &'static Format, to: &'static Format) -> Vec<Setting> {
-        let mut options = from.read_options.to_vec();
-        if from.id == formats::M4A.id {
-            options = vec![Setting::AudioTrack];
-            if to.id == formats::FLAC.id {
-                options.extend([Setting::Start, Setting::End, Setting::StripMetadata]);
+    /// An ADTS stream's frames copied into an M4A file; a stream the
+    /// copy declines decoded and encoded.
+    #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+    fn adts_into_m4a(
+        &self,
+        input: Input<'_>,
+        output: &mut dyn Write,
+        context: &mut Context<'_>,
+    ) -> Result<(), ConvertError> {
+        use crate::converters::aac_copy::{self, Copied};
+        let mut rewound = input.into_rewindable()?;
+        match aac_copy::into_m4a(&mut rewound, self.name, output, context)? {
+            Copied::Done => return Ok(()),
+            Copied::Declined(why) => {
+                // `--codec copy` asks for no encoding.
+                let copy_only =
+                    context.options.copy.codec == Some(crate::media::options::AudioCodec::Copy);
+                if copy_only {
+                    let why = why.unwrap_or_else(|| "it is not AAC".to_string());
+                    return Err(ConvertError::Unsupported(format!(
+                        "codec copy: the ADTS stream is not copied into M4A as it is ({why}); codec aac encodes it"
+                    )));
+                }
+                aac_copy::declined(self.name, why, context)
             }
         }
-        options.extend_from_slice(to.write_options);
-        options
+        crate::converter::RewindableRead::rewind(&mut rewound)?;
+        self.transcode(Input::Rewindable(&mut rewound), output, context)
     }
 }
 
@@ -117,8 +207,31 @@ pub(crate) fn write_audio(
     fill: &mut dyn FnMut(&mut dyn AudioSink) -> Result<Notes, ConvertError>,
 ) -> Result<(), ConvertError> {
     let notes = match format {
-        AudioFormat::Wav => fill(&mut WavWriter::new(output))?,
-        AudioFormat::Aiff => fill(&mut AiffWriter::new(output))?,
+        AudioFormat::Wav => {
+            let mut writer = if context.output_rewindable {
+                WavWriter::rewindable(output)
+            } else {
+                WavWriter::new(output)
+            };
+            let notes = fill(&mut writer)?;
+            // The sizes of a stream of unknown length, known only now.
+            if let Some((offset, bytes)) = writer.amendment() {
+                context.amend(offset, bytes, "the WAV's sizes");
+            }
+            notes
+        }
+        AudioFormat::Aiff => {
+            let mut writer = if context.output_rewindable {
+                AiffWriter::rewindable(output)
+            } else {
+                AiffWriter::new(output)
+            };
+            let notes = fill(&mut writer)?;
+            if let Some((offset, bytes)) = writer.amendment() {
+                context.amend(offset, bytes, "the AIFF's sizes");
+            }
+            notes
+        }
         AudioFormat::Flac => {
             let effort = context.options.effort.unwrap_or_default();
             let mut writer = FlacWriter::new(output, effort);
@@ -165,15 +278,34 @@ pub(crate) fn write_audio(
             notes
         }
         AudioFormat::Aac => {
-            return Err(ConvertError::Unsupported(
-                "AAC is read, not written".to_string(),
-            ));
+            let options = aac_options(context);
+            let tags = context.options.adts_tags && !context.options.copy.strip_metadata;
+            fill(&mut AdtsWriter::new(output, options).with_tags(tags))?
         }
         #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
         AudioFormat::M4a => {
-            return Err(ConvertError::Unsupported(
-                "M4A is written by a stream copy, not through the audio hub".to_string(),
-            ));
+            use crate::io::aacenc::{M4aWriter, Placement};
+            use crate::media::options::Layout;
+            let options = aac_options(context);
+            let placement = match context.options.copy.layout {
+                Some(Layout::End) => Placement::End,
+                Some(Layout::Fragmented) => Placement::Fragmented(2000),
+                Some(Layout::FastStart) | None => Placement::FastStart,
+            };
+            let mut writer = M4aWriter::new(output, options, placement);
+            let mut notes = if context.options.copy.strip_metadata {
+                let mut stripped = StripTags { sink: &mut writer };
+                fill(&mut stripped)?
+            } else {
+                fill(&mut writer)?
+            };
+            for (offset, bytes, what) in writer.amendments() {
+                context.amend(*offset, bytes.clone(), what);
+            }
+            let mut own = Notes::default();
+            writer.notes(&mut own);
+            notes.append(own);
+            notes
         }
     };
     for warning in notes.warnings {
@@ -183,6 +315,52 @@ pub(crate) fn write_audio(
         context.loss(name, Location::default(), loss);
     }
     Ok(())
+}
+
+/// The AAC encoder's options from the conversion's: a bitrate asks for
+/// a constant rate, a quality (or neither) for a variable one.
+pub(crate) fn aac_options(context: &mut Context<'_>) -> AacOptions {
+    let quality = context.options.quality.unwrap_or(AAC_QUALITY);
+    let rate = match context.options.bitrate {
+        Some(kilobits) => AacRate::Constant(kilobits),
+        None => AacRate::Variable(quality),
+    };
+    if context.options.bitrate.is_some() && context.options.quality.is_some() {
+        context
+            .warning("a bitrate sets a constant rate; the quality is not used with it".to_string());
+    }
+    AacOptions {
+        rate,
+        effort: context.options.effort.unwrap_or_default(),
+    }
+}
+
+/// The quality AAC is written at when none is asked for.
+pub const AAC_QUALITY: u8 = 80;
+
+/// A sink that passes everything on but the tags (`--strip-metadata`).
+#[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+struct StripTags<'a> {
+    sink: &'a mut dyn AudioSink,
+}
+
+#[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+impl AudioSink for StripTags<'_> {
+    fn start(&mut self, spec: &Spec, _metadata: &Metadata) -> std::io::Result<()> {
+        self.sink.start(spec, &Metadata::default())
+    }
+
+    fn block(&mut self, block: Block<'_>) -> std::io::Result<()> {
+        self.sink.block(block)
+    }
+
+    fn finish(&mut self) -> std::io::Result<()> {
+        self.sink.finish()
+    }
+
+    fn notes(&mut self, notes: &mut Notes) {
+        self.sink.notes(notes);
+    }
 }
 
 /// Samples a caller holds, with no file around them.
@@ -206,6 +384,29 @@ pub fn encode_samples(
     samples: &Samples<'_>,
     output: &mut dyn Write,
     context: &mut Context<'_>,
+) -> Result<Fidelity, ConvertError> {
+    encode_samples_reporting(
+        to,
+        sample_rate,
+        channels,
+        samples,
+        output,
+        context,
+        &mut |_| {},
+    )
+}
+
+/// `encode_samples`, telling `progress` how much of the samples the
+/// writer has taken (0 to 1) after each block of them: what a host shows
+/// of a long encoding.
+pub fn encode_samples_reporting(
+    to: &'static Format,
+    sample_rate: u32,
+    channels: u16,
+    samples: &Samples<'_>,
+    output: &mut dyn Write,
+    context: &mut Context<'_>,
+    progress: &mut dyn FnMut(f64),
 ) -> Result<Fidelity, ConvertError> {
     let Some(codec) = CODECS.iter().find(|codec| codec.format.id == to.id) else {
         return Err(ConvertError::Unsupported(format!(
@@ -246,7 +447,7 @@ pub fn encode_samples(
     let mut fill = |writer: &mut dyn AudioSink| -> Result<Notes, ConvertError> {
         let mut fitted = Fitted::new(writer);
         let mut checked = Checked::new(&mut fitted);
-        let fed = feed(&spec, samples, &mut checked);
+        let fed = feed(&spec, samples, &mut checked, progress);
         if let Some(message) = checked.failure() {
             return Err(malformed(message));
         }
@@ -259,10 +460,25 @@ pub fn encode_samples(
     Ok(fidelity)
 }
 
-/// Hands `samples` to `sink` a block at a time.
-fn feed(spec: &Spec, samples: &Samples<'_>, sink: &mut dyn AudioSink) -> std::io::Result<()> {
+/// Hands `samples` to `sink` a block at a time, telling `progress` how
+/// much was handed after each.
+fn feed(
+    spec: &Spec,
+    samples: &Samples<'_>,
+    sink: &mut dyn AudioSink,
+    progress: &mut dyn FnMut(f64),
+) -> std::io::Result<()> {
     let width = usize::from(spec.channels);
     let block = crate::audio::BLOCK_FRAMES * width;
+    let total = match samples {
+        Samples::Int16(samples) => samples.len(),
+        Samples::Float32(samples) | Samples::Planar32(samples) => samples.len(),
+    };
+    let mut handed = 0usize;
+    let mut told = |count: usize| {
+        handed += count;
+        progress(handed as f64 / total.max(1) as f64);
+    };
     sink.start(spec, &Metadata::default())?;
     match samples {
         Samples::Int16(samples) => {
@@ -271,11 +487,13 @@ fn feed(spec: &Spec, samples: &Samples<'_>, sink: &mut dyn AudioSink) -> std::io
                 wide.clear();
                 wide.extend(part.iter().map(|sample| i32::from(*sample)));
                 sink.block(Block::Int(&wide))?;
+                told(part.len());
             }
         }
         Samples::Float32(samples) => {
             for part in samples.chunks(block) {
                 sink.block(Block::Float32(part))?;
+                told(part.len());
             }
         }
         Samples::Planar32(samples) => {
@@ -290,10 +508,13 @@ fn feed(spec: &Spec, samples: &Samples<'_>, sink: &mut dyn AudioSink) -> std::io
                     }
                 }
                 sink.block(Block::Float32(&woven))?;
+                told(woven.len());
             }
         }
     }
-    sink.finish()
+    sink.finish()?;
+    progress(1.0);
+    Ok(())
 }
 
 /// The quality an MP3 is written at when none is asked for: LAME's
@@ -404,20 +625,27 @@ static CODECS: &[Codec] = &[
         format: &formats::AAC,
         kind: AudioFormat::Aac,
         read: Some(Fidelity::Conditional(
-            "AAC-LC is decoded to 16-bit samples, the encoder's priming at the start kept (an ADTS stream does not say how long it is); HE-AAC is decoded as its AAC-LC core alone, at half the rate, without band replication or parametric stereo (a loss); an ID3 tag is kept; damaged frames become silence",
+            "AAC-LC and HE-AAC (band replication and parametric stereo, at twice the core's rate) are decoded to 16-bit samples, the encoder's priming at the start kept (an ADTS stream does not say how long it is); band replication that first appears after the first frame, or keeps the core's rate, is left out (a loss); an ID3 tag is kept; damaged frames become silence",
         )),
-        write: None,
+        write: Some(Fidelity::Lossy(AAC_WRITE)),
     },
     #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
     Codec {
         format: &formats::M4A,
         kind: AudioFormat::M4a,
         read: Some(Fidelity::Conditional(
-            "one audio track is decoded (the first, or --audio-track's) and other tracks are left out; AAC-LC is decoded to 16-bit samples with the encoder's priming cut as the edit list says, and HE-AAC as its AAC-LC core alone, at half the rate (a loss); ALAC and FLAC are decoded bit for bit and MP3 as an MP3 file is, and a FLAC track into FLAC is copied as it is; tags and cover art are kept; Opus and other codecs are refused",
+            "one audio track is decoded (the first, or --audio-track's) and other tracks are left out; AAC-LC and HE-AAC (band replication and parametric stereo, at twice the core's rate) are decoded to 16-bit samples with the encoder's priming cut as the edit list says (band replication that first appears after the first frame, or keeps the core's rate, is left out, a loss); ALAC and FLAC are decoded bit for bit and MP3 as an MP3 file is, and a FLAC track into FLAC is copied as it is; tags and cover art are kept; Opus and other codecs are refused",
         )),
-        write: None,
+        write: Some(Fidelity::Lossy(M4A_WRITE)),
     },
 ];
+
+/// What writing AAC loses, in an ADTS stream or an M4A file.
+pub(crate) const AAC_WRITE: &str = "the audio is encoded as AAC-LC with loss: what the ear would not hear is left out, more of it the lower the quality or bitrate, and nothing above a cutoff (19 kHz at the default quality); 1, 2, 3, 5 or 6 channels at the standard's rates (8 to 96 kHz) only; tags and pictures are dropped, as an ID3 tag ahead of the frames makes some players refuse the stream (--adts-tags writes one); the stream starts with the encoder's 1024 samples of priming, which ADTS has no way to say to cut";
+
+/// What writing an M4A file loses.
+#[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+pub(crate) const M4A_WRITE: &str = "the audio is encoded as AAC-LC with loss: what the ear would not hear is left out, more of it the lower the quality or bitrate, and nothing above a cutoff (19 kHz at the default quality); 1, 2, 3, 5 or 6 channels at the standard's rates (8 to 96 kHz) only; the encoder's priming and padding are cut by the edit list; tags and cover art are kept";
 
 /// The worse of two fidelities, carrying both texts when both lose.
 pub(crate) fn combine(read: &Fidelity, write: &Fidelity) -> Fidelity {
@@ -440,6 +668,23 @@ pub(crate) fn combine(read: &Fidelity, write: &Fidelity) -> Fidelity {
     }
 }
 
+/// The fidelity of a pair that copies AAC when it can: M4A into ADTS
+/// and ADTS into M4A.
+#[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+fn copied(read: AudioFormat, write: AudioFormat) -> Option<Fidelity> {
+    use crate::converters::aac_copy;
+    match (read, write) {
+        (AudioFormat::M4a, AudioFormat::Aac) => Some(aac_copy::into_adts_fidelity()),
+        (AudioFormat::Aac, AudioFormat::M4a) => Some(aac_copy::into_m4a_fidelity()),
+        _ => None,
+    }
+}
+
+#[cfg(not(any(all(feature = "audio", feature = "media"), not(feature = "trimmed"))))]
+fn copied(_read: AudioFormat, _write: AudioFormat) -> Option<Fidelity> {
+    None
+}
+
 /// Every pair between two codecs, built once.
 pub fn pairs() -> &'static [AudioPair] {
     static PAIRS: OnceLock<Vec<AudioPair>> = OnceLock::new();
@@ -457,13 +702,14 @@ pub fn pairs() -> &'static [AudioPair] {
                     continue;
                 }
                 let name = format!("{}-to-{}", from.format.id, to.format.id);
+                let fidelity = copied(from.kind, to.kind).unwrap_or_else(|| combine(read, write));
                 pairs.push(AudioPair {
                     name: Box::leak(name.into_boxed_str()),
                     from: from.format,
                     to: to.format,
                     read: from.kind,
                     write: to.kind,
-                    fidelity: combine(read, write),
+                    fidelity,
                 });
             }
         }

@@ -30,6 +30,7 @@ pub(super) fn run_chain(
 ) -> Result<(), ConvertError> {
     let hop_count = plan.hops.len();
     let options = context.options.clone();
+    let rewindable = context.output_rewindable;
 
     let mut outcomes: Vec<HopOutcome> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(hop_count - 1);
@@ -59,7 +60,13 @@ pub(super) fn run_chain(
         } else {
             options.clone()
         };
-        let final_outcome = run_hop_collecting(last_converter, next_source, output, &last_options);
+        let final_outcome = run_hop_collecting(
+            last_converter,
+            next_source,
+            output,
+            &last_options,
+            rewindable,
+        );
 
         let mut collected = Vec::with_capacity(hop_count);
         for handle in handles {
@@ -98,7 +105,7 @@ fn run_hop_into_pipe(
     options: &ConvertOptions,
 ) -> HopOutcome {
     let mut buffered = BufWriter::with_capacity(PIPE_CHUNK_SIZE, pipe_writer);
-    let mut outcome = run_hop_collecting(converter, source, &mut buffered, options);
+    let mut outcome = run_hop_collecting(converter, source, &mut buffered, options, false);
     let flush_result = buffered.flush();
     drop(buffered);
     if outcome.result.is_ok() {
@@ -114,10 +121,12 @@ fn run_hop_collecting(
     source: HopSource<'_>,
     output: &mut dyn Write,
     options: &ConvertOptions,
+    rewindable: bool,
 ) -> HopOutcome {
     let mut sink = CollectingSink::new();
     let (result, amendments) = {
         let mut context = Context::new(&mut sink, options);
+        context.output_rewindable = rewindable;
         let result = match source {
             HopSource::Original(input) => run_hop(converter, input, output, &mut context),
             HopSource::Pipe(mut reader) => {
