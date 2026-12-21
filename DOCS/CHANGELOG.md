@@ -6,6 +6,8 @@ section under a version heading.
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-21
+
 ### Fixed
 
 - A PNG whose `eXIf` chunk says how to turn it (Exif orientation 2 to 8, before the image data, where browsers read it) converts and resizes upright, as browsers show it, where it came out as stored: a phone photo tagged 6 was sideways, and stretched when the resize box followed the browser preview's shape. A resize measures the upright image. TIFF's Orientation tag is applied the same way. A JPEG whose Exif turns it is no longer copied onto a PDF page as stored (PDF viewers ignore Exif); it is decoded and drawn upright. A WebP's `EXIF` orientation stays unapplied, as Chromium and Firefox leave it. The rule for every format: `DOCS/formats/orientation.md`.
