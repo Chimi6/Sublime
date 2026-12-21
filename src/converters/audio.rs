@@ -320,18 +320,31 @@ pub(crate) fn write_audio(
 /// The AAC encoder's options from the conversion's: a bitrate asks for
 /// a constant rate, a quality (or neither) for a variable one.
 pub(crate) fn aac_options(context: &mut Context<'_>) -> AacOptions {
-    let quality = context.options.quality.unwrap_or(AAC_QUALITY);
-    let rate = match context.options.bitrate {
-        Some(kilobits) => AacRate::Constant(kilobits),
-        None => AacRate::Variable(quality),
-    };
     if context.options.bitrate.is_some() && context.options.quality.is_some() {
         context
             .warning("a bitrate sets a constant rate; the quality is not used with it".to_string());
     }
+    aac_settings(
+        context.options.quality,
+        context.options.bitrate,
+        context.options.effort,
+    )
+}
+
+/// The AAC encoder's options from a quality, a bitrate (kilobits a
+/// second, which wins) and an effort, as a conversion reads them.
+pub fn aac_settings(
+    quality: Option<u8>,
+    bitrate: Option<u32>,
+    effort: Option<crate::format::Effort>,
+) -> AacOptions {
+    let rate = match bitrate {
+        Some(kilobits) => AacRate::Constant(kilobits),
+        None => AacRate::Variable(quality.unwrap_or(AAC_QUALITY)),
+    };
     AacOptions {
         rate,
-        effort: context.options.effort.unwrap_or_default(),
+        effort: effort.unwrap_or_default(),
     }
 }
 

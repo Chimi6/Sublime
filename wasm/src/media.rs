@@ -24,6 +24,7 @@ use sublime::converters::container;
 use sublime::converters::media::Container;
 use sublime::converters::sliced::{Failed, Outcome, Progress, Settings, Sliced};
 use sublime::format::Format;
+use sublime::io::isobmff::boxes::BoxWriter;
 use sublime::io::isobmff::demux;
 use sublime::io::isobmff::mux::{
     Brand, Finished, Layout, Mp4Writer, PacketTime, Patch, WriterOptions,
@@ -35,7 +36,7 @@ use sublime::media::Demuxer;
 use sublime::media::options::CopyOptions;
 use sublime::media::stream::slices::Piece;
 use sublime::media::webcodecs::{self, DecoderConfig};
-use sublime::media::{Codec, MediaError, Source, Track, configs};
+use sublime::media::{Codec, MediaError, Source, Track, configs, rescale};
 
 /// A file of which only the ranges fed so far are here. A read of
 /// anything else fails, and the range it wanted is noted for the host.
@@ -601,6 +602,19 @@ struct Waiting {
     data: Vec<u8>,
 }
 
+/// What a track asks of the file beside the model's `Track`.
+#[derive(Default, Clone, Copy)]
+struct Extras {
+    /// The encoder's delay and padding, in samples (audio) or the
+    /// track's ticks (video).
+    encoder_delay: Option<u64>,
+    padding: Option<u64>,
+    /// H.273 colour primaries, transfer, matrix and full range.
+    colour: Option<[u16; 4]>,
+    /// The pixel aspect ratio, horizontal to vertical spacing.
+    pixel_aspect: Option<(u32, u32)>,
+}
+
 /// A push muxer the host holds by number.
 struct Muxer {
     target: Target,
@@ -608,6 +622,9 @@ struct Muxer {
     metadata: Metadata,
     /// The tracks, until the first chunk makes the writer of them.
     tracks: Vec<Track>,
+    extras: Vec<Extras>,
+    /// Each audio track's sample rate, which its padding is counted in.
+    rates: Vec<Option<u32>>,
     writer: Option<Mp4Writer>,
     /// The Matroska or WebM file once it has started: its header names
     /// every track's configuration, so it starts when each has one.
@@ -635,7 +652,16 @@ impl Muxer {
     fn start_pusher(&mut self, webm: bool) -> Result<(), String> {
         let mut tracks = Vec::with_capacity(self.tracks.len());
         for (index, track) in self.tracks.iter().enumerate() {
-            tracks.push(push::track_from(track, index as u32 + 1, webm)?);
+            let mut made = push::track_from(track, index as u32 + 1, webm)?;
+            if let Some(delay) = self
+                .extras
+                .get(index)
+                .and_then(|extras| extras.encoder_delay)
+            {
+                let at_48k = rescale(delay as i64, 48_000, track.timescale.max(1));
+                push::set_pre_skip(&mut made, at_48k.clamp(0, i64::from(u16::MAX)) as u16);
+            }
+            tracks.push(made);
         }
         let metadata = std::mem::take(&mut self.metadata);
         let mut pusher =
@@ -798,6 +824,8 @@ pub fn mux_open(text: &str) -> Result<usize, String> {
         layout,
         metadata,
         tracks: Vec::new(),
+        extras: Vec::new(),
+        rates: Vec::new(),
         writer: None,
         pusher: None,
         waiting: Vec::new(),
@@ -849,6 +877,7 @@ pub fn mux_track(handle: usize, text: &str, description: &[u8]) -> Result<usize,
         let mut timescale = None;
         let mut language = None;
         let mut name = None;
+        let mut extras = Extras::default();
         for line in lines(text) {
             let (key, value) = line?;
             let option = crate::option_name(key);
@@ -864,6 +893,28 @@ pub fn mux_track(handle: usize, text: &str, description: &[u8]) -> Result<usize,
                 }
                 "language" => language = Some(value),
                 "name" => name = Some(value),
+                "encoder-delay" => extras.encoder_delay = Some(number(key, value)?),
+                "padding" => extras.padding = Some(number(key, value)?),
+                "colour" | "color" => {
+                    let mut codes = [0u16; 4];
+                    let mut parts = value.split(',');
+                    for code in &mut codes {
+                        let part = parts.next().unwrap_or("");
+                        *code = number::<u8>(key, part.trim())?.into();
+                    }
+                    extras.colour = Some(codes);
+                }
+                "pixel-aspect" => {
+                    let (horizontal, vertical) = value
+                        .split_once(':')
+                        .ok_or_else(|| format!("'{value}' is not a pixel aspect (h:v)"))?;
+                    let horizontal: u32 = number(key, horizontal)?;
+                    let vertical: u32 = number(key, vertical)?;
+                    if horizontal == 0 || vertical == 0 {
+                        return Err(format!("'{value}' is not a pixel aspect (h:v)"));
+                    }
+                    extras.pixel_aspect = Some((horizontal, vertical));
+                }
                 _ => return Err(format!("unknown track option '{key}'")),
             }
         }
@@ -883,8 +934,39 @@ pub fn mux_track(handle: usize, text: &str, description: &[u8]) -> Result<usize,
             // its first key frame.
             push::track_from(&track, muxer.tracks.len() as u32 + 1, webm)?;
         }
+        muxer.rates.push(track.audio.map(|audio| audio.sample_rate));
         muxer.tracks.push(track);
+        muxer.extras.push(extras);
         Ok(muxer.tracks.len() - 1)
+    })
+}
+
+/// Gives track `track` the padding its encoder put after its last
+/// sample (`samples` of a channel, or a video track's ticks), at any
+/// time before `finish`: an encoder that streams knows it only at its
+/// end. WebM and Matroska do not write it.
+pub fn mux_padding(handle: usize, track: usize, samples: u64) -> Result<(), String> {
+    with_muxer(handle, |muxer| {
+        match muxer.writer.as_mut() {
+            Some(writer) => {
+                let Some(scale) = writer.timescale(track) else {
+                    return Err(format!("there is no track {track}"));
+                };
+                let rate = muxer.rates.get(track).copied().flatten();
+                let ticks = match rate {
+                    Some(rate) => rescale(samples as i64, scale, rate.max(1)),
+                    None => samples as i64,
+                };
+                writer.set_padding(track, ticks);
+            }
+            None => {
+                let Some(extras) = muxer.extras.get_mut(track) else {
+                    return Err(format!("there is no track {track}"));
+                };
+                extras.padding = Some(samples);
+            }
+        }
+        Ok(())
     })
 }
 
@@ -895,6 +977,72 @@ pub struct ChunkTime {
     pub decode: f64,
     pub duration: f64,
     pub key: bool,
+}
+
+/// The MP4, MOV or M4A writer of a muxer's tracks, with what each
+/// asked for beside them.
+fn make_writer(muxer: &mut Muxer, brand: Brand) -> Result<Mp4Writer, String> {
+    let options = WriterOptions {
+        brand,
+        layout: muxer.layout,
+        metadata: std::mem::take(&mut muxer.metadata),
+    };
+    let tracks = std::mem::take(&mut muxer.tracks);
+    let shapes: Vec<(Codec, bool, u32)> = tracks
+        .iter()
+        .map(|track| {
+            let rate = track
+                .audio
+                .map_or(track.timescale, |audio| audio.sample_rate);
+            (track.codec.clone(), track.video.is_some(), rate)
+        })
+        .collect();
+    let mut writer = Mp4Writer::new(tracks, options).map_err(|error| error.to_string())?;
+    // A chunk's timestamp is when it is shown.
+    writer.set_shown_times();
+    let quicktime = brand == Brand::Mov;
+    for (index, ((codec, video, rate), extras)) in shapes.iter().zip(&muxer.extras).enumerate() {
+        let scale = writer.timescale(index).unwrap_or(1);
+        // Audio's delay and padding are samples; video's are ticks.
+        let ticks = |samples: u64| {
+            if *video {
+                samples as i64
+            } else {
+                rescale(samples as i64, scale, (*rate).max(1))
+            }
+        };
+        if let Some(delay) = extras.encoder_delay {
+            writer.set_priming(index, ticks(delay));
+        }
+        if let Some(padding) = extras.padding {
+            writer.set_padding(index, ticks(padding));
+        }
+        if *codec == Codec::Aac {
+            writer.set_roll(index, -1);
+        }
+        if *video {
+            let mut boxes = BoxWriter::new();
+            if let Some([primaries, transfer, matrix, full]) = extras.colour {
+                boxes.open(b"colr");
+                boxes.raw(if quicktime { b"nclc" } else { b"nclx" });
+                boxes.u16(primaries);
+                boxes.u16(transfer);
+                boxes.u16(matrix);
+                if !quicktime {
+                    boxes.u8(if full != 0 { 0x80 } else { 0 });
+                }
+                boxes.close();
+            }
+            if let Some((horizontal, vertical)) = extras.pixel_aspect {
+                boxes.open(b"pasp");
+                boxes.u32(horizontal);
+                boxes.u32(vertical);
+                boxes.close();
+            }
+            writer.set_entry_boxes(index, boxes.finish(), true);
+        }
+    }
+    Ok(writer)
 }
 
 /// Takes a chunk: its bytes (`data`), or for a layout that writes chunks
@@ -922,14 +1070,7 @@ pub fn mux_chunk(
             }
         };
         if muxer.writer.is_none() {
-            let options = WriterOptions {
-                brand,
-                layout: muxer.layout,
-                metadata: std::mem::take(&mut muxer.metadata),
-            };
-            let tracks = std::mem::take(&mut muxer.tracks);
-            muxer.writer =
-                Some(Mp4Writer::new(tracks, options).map_err(|error| error.to_string())?);
+            muxer.writer = Some(make_writer(muxer, brand)?);
         }
         let Some(writer) = muxer.writer.as_mut() else {
             return Err("the muxer could not start".to_string());
@@ -1028,14 +1169,7 @@ pub fn mux_finish(handle: usize, out: &mut Vec<u8>) -> Result<Finished, String> 
     };
     let mut writer = match muxer.writer.take() {
         Some(writer) => writer,
-        None => {
-            let options = WriterOptions {
-                brand,
-                layout: muxer.layout,
-                metadata: muxer.metadata,
-            };
-            Mp4Writer::new(muxer.tracks, options).map_err(|error| error.to_string())?
-        }
+        None => make_writer(&mut muxer, brand)?,
     };
     writer.finish(out).map_err(|error| error.to_string())
 }

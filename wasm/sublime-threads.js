@@ -669,6 +669,31 @@ export class SublimeThreads {
     return this.#decoding().probeAudio(this.#decodeBackend(), source);
   }
 
+  /** The most bytes a fast-start MP4's index takes; `Sublime.estimateIndexBytes`. */
+  estimateIndexBytes(options) {
+    return this.#code().estimateIndexBytes(options);
+  }
+
+  /**
+   * A streaming audio encoder, on the conversion worker;
+   * `Sublime.createAudioEncoder`. Returns a promise of the encoder, whose
+   * `encode` and `finish` return promises (taken in order whether or not
+   * each is awaited).
+   */
+  createAudioEncoder(codec, options = {}) {
+    const call = (kind, fields) => this.#call(kind, fields);
+    const backend = {
+      asynchronous: true,
+      aacOpen: (sampleRate, channels, options) => call("aacOpen", { sampleRate, channels, options }),
+      aacEncode: (handle, bytes, frames) => call("aacEncode", { handle, bytes, frames }),
+      aacFinish: (handle) => call("aacFinish", { handle }),
+      aacClose: (handle) => {
+        call("aacClose", { handle }).catch(() => {});
+      },
+    };
+    return Promise.resolve().then(() => this.#decoding().createAudioEncoder(backend, codec, options));
+  }
+
   /** `sublime-decode.js`, or that the module has no audio family. */
   #decoding() {
     if (!this.#decodeCode) {
@@ -813,6 +838,7 @@ export class SublimeThreads {
         return { code: answer.code, message: answer.message, outputs };
       },
       muxFinish: (handle) => call("muxFinish", { handle }),
+      muxPadding: (handle, track, padding) => call("muxPadding", { handle, track, padding }),
       muxClose: (handle) => {
         call("muxClose", { handle }).catch(() => {});
       },

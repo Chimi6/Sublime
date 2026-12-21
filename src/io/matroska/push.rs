@@ -91,6 +91,18 @@ pub fn track_from(shared: &crate::media::Track, number: u32, webm: bool) -> Resu
     Ok(track)
 }
 
+/// Gives an Opus track an encoder's delay of `samples` (at 48 kHz): its
+/// `OpusHead` states it as the pre-skip, and its CodecDelay is set to
+/// it, so players drop it and sound starts with picture. Nothing for
+/// another codec.
+pub fn set_pre_skip(track: &mut Track, samples: u16) {
+    if track.codec != Codec::Opus || track.private.len() < 12 {
+        return;
+    }
+    track.private[10..12].copy_from_slice(&samples.to_le_bytes());
+    track.codec_delay = rescale(i64::from(samples), 1_000_000_000, 48_000) as u64;
+}
+
 /// The identification header of an Opus stream of up to two channels
 /// that states no pre-skip: what an encoder that gives no description
 /// implies.
