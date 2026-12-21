@@ -136,7 +136,7 @@ the resize options every image writer takes: `width`, `height`,
 `sizes` (see `DOCS/RESIZING.md`), and those of the media containers:
 `no-audio`, `no-video`, `audio-track`, `strip-metadata`, `rotate`,
 `start`, `end`, `layout` and `drop-unsupported` (see Video and audio
-files below). Two more
+files below), ADTS's `adts-tags` and M4A's `codec` (see AAC and M4A). Two more
 types come with them: `boolean`, and `time` (seconds as a number, or
 `[hours:]minutes:seconds` as text).
 For a conversion, offer the source format's `read_options` and the
@@ -297,6 +297,27 @@ new Blob([out.bytes], { type: "audio/mpeg" });
 - **Other targets.** `encodeAudio(pcm, spec, "m4a")` and `"aac"` (see
   AAC and M4A below), `"flac"`, `"wav"` and `"aiff"` work the same way;
   an image format is `no-path`.
+- **Progress: `onProgress`.** A long encoding says how far it has come:
+  `onProgress(fraction)`, from 0 to 1, rising, once each whole percent
+  at most (a hundred calls however long the sound), the last with 1.
+  It is how much of the samples the encoder has taken; `convert` takes
+  it too, where it is how much of the input has been read.
+
+  ```js
+  const out = await sublime.encodeAudio(buffer, null, "m4a", {
+    onProgress: (fraction) => { bar.value = fraction; },
+  });
+  ```
+
+  The same in every loader. The plain one calls it during the call,
+  which holds the thread it runs on: a page sees it from a worker that
+  runs the module and posts the fraction on, or on the threaded loader,
+  where the encoding runs on a worker and each fraction comes to the
+  page as a message (between them the page's thread is free). A callback
+  that throws does not stop the encoding: the plain loader throws its
+  error when the call returns, the threaded one leaves it be. Not an
+  option of the format: it is not in `write_options`, and the module
+  never sees it.
 - **Speed.** Under node on a desktop, a song of 4 min 41 s at the default
   quality: 3.8 s in the fast module (about 75 times real time), 5.2 s in
   the small one, 1.1 s in the threaded module with eight threads, which
@@ -351,10 +372,38 @@ const m4a = sublime.convert(wavBytes, "wav", "m4a", { bitrate: 192 });
   cuts the first and keeps the second) and our own reader play exactly
   what went in, and `m4a -> wav` gives a WAV as long as the one encoded.
   An ADTS stream has no way to say so: its decoders give the silence.
+- **Tags in ADTS.** An ADTS stream (`.aac`) starts with a frame and
+  carries no tags: those of the source (even only an encoder's name,
+  which ffmpeg writes into every file) are dropped and said as a loss.
+  Firefox refuses an ADTS stream that starts with an ID3 tag, in
+  `decodeAudioData` and `<audio>` alike. `adtsTags: true` (`"adts-tags"`)
+  writes them in an ID3 tag ahead of the frames anyway, for players
+  that read one; `stripMetadata` wins over it.
 - **The M4A file** has its index first (it plays while it arrives),
   keeps the tags and cover art of a converted file (`stripMetadata`
   leaves them out), and is written with `layout: "end"` or
   `"fragmented"` when asked.
+- **The codec of an M4A file: `codec`.** Into `m4a`, `codec` says what
+  the sound is written as, so that a call does the same whichever
+  module runs it:
+
+  | `codec` | What is written |
+  |---|---|
+  | `"aac"` | AAC: the sound encoded (an ADTS stream's frames copied, as they are AAC already) |
+  | `"flac"` | FLAC in M4A, lossless: a FLAC file's frames copied as they are, other sound decoded and encoded as FLAC |
+  | `"copy"` | the source's stream as it is, never encoded: a FLAC file's frames, an ADTS stream's AAC; refused for anything else (WAV, AIFF, MP3) |
+  | `"auto"` (or absent) | the module's default, below |
+
+  The defaults, and what each module can do:
+
+  | Module | `convert` into `m4a`, `codec` absent | `remux` into `m4a`, `codec` absent | `codec: "aac"` | `codec: "flac"` |
+  |---|---|---|---|---|
+  | full modules (`sublime*.wasm`) and `sublime-audio` | AAC encoded (WAV, AIFF, FLAC, MP3), an ADTS stream's AAC copied | the FLAC frames of a FLAC file copied | `convert` encodes; `remux` is `no-path` (it never encodes) | FLAC: copied from a FLAC file (`convert` and `remux`), encoded from WAV, AIFF, MP3 or ADTS (`convert`) |
+  | `sublime-media` (no audio family) | the FLAC frames of a FLAC file copied | the same | `no-path`: this module has no AAC encoder (the message says so) | the FLAC frames of a FLAC file copied |
+
+  `codec` is honoured from the audio files (WAV, AIFF, FLAC, MP3, ADTS);
+  a container's tracks (MP4, Matroska, Ogg into M4A) are copied as they
+  are and `codec` comes back in `warnings` as having no effect.
 - **Speed and quality** against ffmpeg's encoder and libfdk_aac:
   `DOCS/benchmarks/wav-aac.md`. The threaded module encodes on one
   thread.
@@ -377,7 +426,11 @@ const info = await sublime.probeAudio(file);
 const decoding = sublime.decodeAudio(file, { start: 30, end: 90 });
 // What probeAudio says, as soon as the file's start is read: it settles
 // whether or not the loop below has begun.
-const { sampleRate, channels: count } = await decoding.info;
+const { sampleRate, channels: count, decodable, codec } = await decoding.info;
+if (!decodable) {
+  // Described, but no decoder here for `codec` (WMA in ASF, AC-3, ...):
+  // the loop below would reject with codec-unsupported. Check first.
+}
 for await (const { channels, frameOffset } of decoding) {
   // channels: a Float32Array a channel, full scale at 1.0; frameOffset: the
   // frame of the audio its first sample is (here from 30 * sampleRate on).
@@ -404,7 +457,10 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   | uncompressed | yes | yes | | |
 
   Anything else is described (`probeAudio`, `decodable: false`) and
-  refused by name: `AudioDecodeError` with `code: "codec-unsupported"`
+  refused by name; check `decodable` (in `probeAudio`'s answer, or
+  `await decoding.info`) before counting on the samples, since a file
+  whose header reads (an ASF file's, say) is described before its codec
+  is found to have no decoder here, and its decoding then rejects: `AudioDecodeError` with `code: "codec-unsupported"`
   and `codec` (`ac3`, `eac3`, ...). That includes files of a codec of
   their own there is no decoder for: MPEG audio Layer II and I (`.mp2`,
   `.mp1`; `codec` `mp2`, `mp1`, also in MPEG-TS) and ASF (`.wma`;
@@ -482,7 +538,20 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   draw of the same spectrum (a few hundredths of the signal).
 - **Chunks.** `chunkFrames` frames each (65,536 when not given), the
   last shorter. The chunk's buffer is the caller's: keep it, transfer it,
-  or let it go.
+  or let it go. A chunk's channels are views of one `ArrayBuffer`,
+  `chunk.buffer` (in every loader): to post a chunk to a worker, put
+  that buffer in the transfer list once. Listing each channel's
+  `.buffer` names the same buffer twice, and `postMessage` throws
+  `DataCloneError` ("duplicate transferable"):
+
+  ```js
+  for await (const chunk of sublime.decodeAudio(file)) {
+    // Not [chunk.channels[0].buffer, chunk.channels[1].buffer]: one buffer.
+    worker.postMessage({ channels: chunk.channels, frameOffset: chunk.frameOffset }, [chunk.buffer]);
+  }
+  ```
+
+  The channels arrive as views of the one buffer moved, as they were.
 - **Memory.** The module holds a slice of the file (1 MiB, two at most
   across a step) and a chunk, whatever the file's length; an MP4's
   sample tables beside them. `summary.read` and `summary.held` are the
@@ -514,8 +583,8 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   | `channels` | channels of what `decodeAudio` gives |
   | `bitDepth` | bits a sample of the source, for the codecs that keep them: PCM (as stored: 8 to 32 for integers, 32 or 64 for floats, a WAV's valid bits when it states fewer), FLAC and ALAC. `null` for every lossy codec (MP3, AAC, Vorbis, Opus, AC-3, ...), which has none: its samples are the decoder's floats |
   | `frames` | frames of audio at `sampleRate`. Exact where the file counts them (WAV, AIFF, FLAC with a length, MP3 with a Xing frame count, MP4, Ogg); otherwise `duration` at the rate, rounded. `null` exactly when `duration` is |
-  | `duration` | seconds: `frames` over the rate where the file counts frames; else what the container states (Matroska, ASF); else, for MPEG-TS, the audio's first and last times and the frames of its last PES packet; else, with `estimated`, what the file's size suggests (an MP3 without a frame count or a FLAC without a length at its first frame's bit rate or uncompressed, an ADTS or MPEG audio Layer II file at its first frame's size). `null` when nothing says (a live WebM) |
-  | `estimated` | `frames` and `duration` are worked out from the file's size, not stated: the decoding may give more or fewer frames |
+  | `duration` | seconds: `frames` over the rate where the file counts frames; else what the container states (Matroska, ASF); else, for MPEG-TS, the audio's first and last times and the frames of its last PES packet; else, with `estimated`, what the file's size suggests (an MP3 without a frame count or a FLAC without a length at its first frame's bit rate or uncompressed, an MPEG audio Layer II file at its first frame's size, an ADTS file at the average size of the frames in 64 KB at its start, middle and end; an ADTS file of 192 KB or less has its frames counted, exactly). `null` when nothing says (a live WebM) |
+  | `estimated` | `frames` and `duration` are worked out from the file's size, or (Matroska and WebM, but for FLAC, which states its length) from the segment's Duration, which is kept to a millisecond and counts the last block whole: the decoding may give more or fewer frames (an hour of ffmpeg's AAC in Matroska said 54 more than it decodes to) |
   | `decodable` | whether `decodeAudio` decodes the codec in this build |
   | `warnings` | `{ code, message }` for what the setup says will not be decoded as it was made (HE-AAC whose band replication keeps the core's rate); see **Warnings** |
 - **Errors.** `decodeAudio` and `probeAudio` reject (or the iterator
@@ -905,7 +974,7 @@ await sublime.remux(file, "opus", "m4a");                     // Ogg Opus into M
 await sublime.remux(file, "mp4", "mkv");                      // MP4 into Matroska
 await sublime.remux(file, "mov", "webm", { noAudio: true });  // a phone's VP9 into WebM
 await sublime.remux(file, "flac", "mkv");                     // a FLAC file into Matroska
-await sublime.remux(file, "flac", "m4a");                     // ... or into M4A
+await sublime.remux(file, "flac", "m4a");                     // ... or into M4A (the FLAC frames, in every module)
 ```
 
 An MP4, MOV, M4A or 3GP file is read by its index: its boxes where
@@ -915,8 +984,25 @@ hold each track's next sample are kept, so a file whose sound is
 stored after its pictures is not read twice. Into Matroska or WebM a
 sample of 4 KB and more is a slice of the source in the new file and
 does not pass through the module (the slices read are for the smaller
-samples around it). A FLAC file is read through, and its frames
-are slices of the source in a Matroska, MP4 or M4A file.
+samples around it). A copy that leaves tracks out (`noVideo`, the
+pictures of a sound-only target such as `ogg` or `opus`, `noAudio`, an
+`audioTrack`) reads the kept tracks' samples alone, by the index: each
+read is a run of them, across what lies between when it is under 64 KB
+(a film's pictures are larger, and are not read). A FLAC file is read
+through, and its frames are slices of the source in a Matroska, MP4 or
+M4A file.
+
+A FLAC file cut into FLAC (`start`, `end`) is cut to the sample: the
+start is found as `decodeAudio` finds it (the seek table, then a
+bisection on frame headers), so only the frames of the span are read;
+the frames at its two edges are decoded and the samples kept encoded
+again, losslessly, at the stream's bits, rate and channels, and every
+frame between is copied with its audio as it is (each header numbered
+for the new stream, from zero). The stream description says the new
+length and the MD5 signature of the samples kept, and a warning says
+what was done (`the FLAC is cut to the sample, from 61.250000 s to
+62.500000 s ...`). A module without the audio family has no FLAC codec:
+there the cut keeps whole frames, and the warning says where they lie.
 
 From `mkv`, `webm`, `ogg`, `opus`, `ts`, `flac`, `mp4`, `mov`, `m4a`
 and `3gp`, into every container
@@ -1768,5 +1854,9 @@ over the buffer it is given, which is how a font is held once). It calls the lib
 planner and converters directly; multi-step paths run one step at a time
 through in-memory buffers, since the browser offers no threads to the
 module. It is the one place in Sublime with `unsafe`: the lines that turn
-the host's pointer and length into a slice, and the one that reclaims a
-buffer, documented in place.
+the host's pointer and length into a slice, the one that reclaims a
+buffer, and the call of its one import, documented in place. The module
+imports one function, `sublime.progress(fraction)`, which a long call
+(`convert`, `encode_audio`) calls once each whole percent at most; the
+loaders define it (`Sublime.imports(host)`), and a page that
+instantiates the module itself gives it as `{ sublime: { progress() {} } }`.

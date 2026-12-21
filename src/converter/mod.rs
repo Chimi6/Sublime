@@ -340,6 +340,10 @@ pub struct ConvertOptions {
     /// What a stream copy between media containers does on the way:
     /// tracks left out, tags removed, the picture turned, a stretch cut.
     pub copy: crate::media::options::CopyOptions,
+    /// Write the tags in an ID3 tag ahead of an ADTS stream's frames
+    /// (`--adts-tags`); dropped, a loss, when false: some players refuse
+    /// an ADTS stream that does not start with a frame.
+    pub adts_tags: bool,
 }
 
 impl ConvertOptions {

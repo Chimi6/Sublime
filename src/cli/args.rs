@@ -11,7 +11,7 @@ USAGE
                   [--width <px>] [--height <px>] [--fit <mode>] [--scale <factor>] [--sizes <list>]
                   [--no-audio] [--strip-metadata] [--start <time>] [--end <time>]
                   [--track <audio|video|n>] [--no-audio] [--no-video] [--audio-track <n>] [--drop-unsupported] [--strip-metadata] [--rotate <degrees>]
-                  [--start <time>] [--end <time>] [--layout <where>]
+                  [--start <time>] [--end <time>] [--layout <where>] [--codec <codec>] [--adts-tags]
   sublime convert <inputs...> [out-dir/] --to <format> [--out-dir <dir>] [-r] [--jobs <n>] [--dry-run]
   sublime convert <images...> <output.pdf>
   sublime check <from> <to> [--strict]
@@ -60,11 +60,17 @@ FLAGS
                       (where and on what it was recorded).
   --rotate <degrees>  MP4, MOV: turn the picture 90, 180 or 270 degrees clockwise; players turn it, nothing is re-encoded.
   --start <time>      Video and audio: keep from here: seconds (12.5) or [h:]m:s (1:30). Nothing is
-                      re-encoded, so the picture starts at the key frame before; Opus is cut to the sample.
+                      re-encoded, so the picture starts at the key frame before; Opus is cut to the sample,
+                      and FLAC into FLAC too (the frames at the edges encoded again, losslessly).
   --end <time>        Video and audio: keep up to here.
   --layout <where>    MP4, MOV, M4A: faststart (the default: the index first, so the file plays as it
                       downloads), end (the index last), or fragmented (in pieces, for streaming).
                       With any of these a file converts to its own format too (clip.mp4 to cut.mp4).
+  --codec <codec>     M4A: aac (encode AAC), flac (lossless: a FLAC file's frames copied, other sound
+                      encoded as FLAC), copy (the stream as it is, never encoded), or auto (the default:
+                      AAC encoded, or with only the media family a FLAC file's frames copied).
+  --adts-tags         AAC (.aac): write the tags in an ID3 tag ahead of the frames. Off by default, the
+                      tags dropped (a loss): some players (Firefox) refuse a stream that starts with one.
   --delimiter <char>  CSV: the delimiter read and written (; | or tab). Read CSV finds its own (a semicolon export reads as one) when absent; written CSV uses commas.
   --out-dir <dir>     Batch: write outputs into this directory (created if needed), keeping each input's name with the new extension. A trailing positional ending in / does the same. Without it, outputs go beside their inputs.
   -r, --recursive     Batch: descend into directories given as inputs, mirroring their structure under --out-dir.
@@ -149,6 +155,8 @@ pub struct ConvertArgs {
     pub resize: Box<crate::image::size::ResizeOptions>,
     /// What a stream copy between media containers does on the way.
     pub copy: Box<crate::media::options::CopyOptions>,
+    /// Tags written in an ID3 tag ahead of ADTS frames.
+    pub adts_tags: bool,
     pub via: Option<String>,
     /// The inputs are images merged into `output`, a page each (the last
     /// of three or more positionals names a PDF).
@@ -231,6 +239,7 @@ impl fmt::Display for ArgsError {
                     "--rotate" => "90, 180 or 270",
                     "--start" | "--end" => "seconds (12.5) or [hours:]minutes:seconds (1:30)",
                     "--layout" => "faststart, end, or fragmented",
+                    "--codec" => "auto, copy, aac, or flac",
                     "--width" | "--height" => "a whole number of pixels from 1 to 1048576",
                     "--fit" => "contain, cover, fill, or inside",
                     "--scale" => "a number above 0, such as 0.5",
@@ -369,6 +378,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
     let mut recursive = false;
     let mut dry_run = false;
     let mut strict = false;
+    let mut adts_tags = false;
     let mut iterator = rest.into_iter();
     while let Some(arg) = iterator.next() {
         match arg.as_str() {
@@ -452,7 +462,8 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
             "--no-video" => copy.no_video = true,
             "--strip-metadata" => copy.strip_metadata = true,
             "--drop-unsupported" => copy.drop_unsupported = true,
-            "--audio-track" | "--rotate" | "--start" | "--end" | "--layout" => {
+            "--adts-tags" => adts_tags = true,
+            "--audio-track" | "--rotate" | "--start" | "--end" | "--layout" | "--codec" => {
                 let flag = arg;
                 let value = take_value(&mut iterator, &flag)?;
                 let parsed = parse_copy(&flag, &value, &mut copy);
@@ -537,6 +548,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
         font,
         resize: Box::new(resize),
         copy: Box::new(copy),
+        adts_tags,
     })
 }
 
@@ -556,6 +568,7 @@ fn parse_copy(
         "--rotate" => copy.rotate = Some(options::parse_rotate(value)?),
         "--start" => copy.start = Some(options::parse_time(value)?),
         "--end" => copy.end = Some(options::parse_time(value)?),
+        "--codec" => copy.codec = Some(options::AudioCodec::parse(value)?),
         _ => copy.layout = Some(options::Layout::parse(value)?),
     }
     Some(())

@@ -129,6 +129,12 @@ const FIDELITY: Fidelity = Fidelity::Conditional(
     "streams are copied bit for bit, never re-encoded; a file with a video, audio or subtitle track the target container does not hold is refused unless the track is left out or --drop-unsupported drops it (a loss), and a target that is sound alone leaves pictures and subtitles out; what the target has no place for is dropped (attachments and chapters outside Matroska, tags of single chapters), as is data added to blocks; times are kept to the target's precision (a millisecond in Matroska and WebM)",
 );
 
+/// What a FLAC file into FLAC keeps: everything but a cut is the
+/// frames as they are.
+const FLAC_CUT: Fidelity = Fidelity::Conditional(
+    "the frames are copied as they are; a cut (--start, --end) is to the sample, the frames at its two edges decoded and encoded again without loss and every frame's header numbered for the stream cut, the stream description restating its length and MD5 signature; the seek table, cue sheet and application blocks are dropped from a cut",
+);
+
 pub struct MediaPair {
     pub name: &'static str,
     pub from: &'static Format,
@@ -616,6 +622,10 @@ impl Converter for IntoIso {
             options.push(Setting::NoAudio);
             options.push(Setting::NoVideo);
         }
+        // A FLAC file's frames are what `--codec copy` and `flac` keep.
+        if self.brand == Brand::M4a && self.read == Container::Flac {
+            options.push(Setting::Codec);
+        }
         // The encoder's, for Vorbis encoded as AAC.
         #[cfg(any(feature = "audio", not(feature = "trimmed")))]
         if self.fidelity != INTO_ISO {
@@ -883,6 +893,21 @@ impl Converter for MediaPair {
         output: &mut dyn Write,
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
+        // A FLAC file cut into FLAC: to the sample, the edges encoded
+        // again, where the build has the codec.
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        if self.read == Container::Flac && self.write.container == Container::Flac {
+            let copy = &context.options.copy;
+            if copy.start.is_some() || copy.end.is_some() {
+                let mut rewound = input.into_rewindable()?;
+                return crate::converters::flac_cut::cut_file(
+                    &mut rewound,
+                    self.name,
+                    output,
+                    context,
+                );
+            }
+        }
         let options = MediaOptions::from_copy(&context.options.copy);
         let write = self.write.container;
         let remuxed = match input {
@@ -1051,13 +1076,24 @@ fn every_pair() -> &'static [MediaPair] {
                     continue;
                 }
                 let name = format!("{}-to-{}", from.format.id, to.format.id);
+                // A FLAC file cut into FLAC has its edges encoded again,
+                // where the build has the codec.
+                let cut_to_the_sample = cfg!(any(
+                    all(feature = "audio", feature = "media"),
+                    not(feature = "trimmed")
+                )) && from.container == Container::Flac
+                    && to.container == Container::Flac;
                 pairs.push(MediaPair {
                     name: Box::leak(name.into_boxed_str()),
                     from: from.format,
                     to: to.format,
                     read: from.container,
                     write: to,
-                    fidelity: FIDELITY,
+                    fidelity: if cut_to_the_sample {
+                        FLAC_CUT
+                    } else {
+                        FIDELITY
+                    },
                 });
             }
         }
@@ -1091,6 +1127,21 @@ pub fn same_format(format: &'static Format, optioned: bool) -> Option<&'static E
         return None;
     }
     entries.iter().find(|entry| entry.from.id == format.id)
+}
+
+/// The pair that copies a FLAC file's frames into M4A, whatever else
+/// joins the two formats (with the audio family, the pair that encodes
+/// AAC): what `--codec copy` and `--codec flac` take.
+pub fn flac_into_m4a() -> Option<&'static Entry> {
+    static ENTRY: OnceLock<Option<Entry>> = OnceLock::new();
+    ENTRY
+        .get_or_init(|| {
+            let (into, _) = crossings();
+            into.iter()
+                .find(|pair| pair.from.id == formats::FLAC.id && pair.brand == Brand::M4a)
+                .map(IntoIso::entry)
+        })
+        .as_ref()
 }
 
 /// What one of this module's pairs is made of, for a copy that runs it

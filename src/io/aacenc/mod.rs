@@ -15,7 +15,7 @@ mod mdct;
 mod psycho;
 mod quantize;
 
-pub use adts::{AdtsWriter, adts_header};
+pub use adts::{AdtsWriter, TAGS_DROPPED, adts_header};
 pub use encoder::{Encoder, FRAME, Options, PRIMING, Rate};
 #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
 pub use m4a::{M4aWriter, Placement};

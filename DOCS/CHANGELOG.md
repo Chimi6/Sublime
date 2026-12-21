@@ -6,6 +6,25 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`.aac` (ADTS) output no longer starts with an ID3 tag**: Firefox refused such a stream in `decodeAudioData` and `<audio>`, and one was written whenever the source had any tag (even ffmpeg's encoder name). The tags are dropped and reported as a loss; `--adts-tags` (`adtsTags` in the module) writes them ahead of the frames as before.
+- `probeAudio` (and `decodeAudio`'s `info`) gives an ADTS stream's length within a few percent where it could be off by a third or more (a 2-minute file said 81.6 s): the estimate was the file's size over its first frame's, and a stream's first frames are often far smaller or larger than the rest. It is now the average of the frames in three stretches of the file (its start, middle and end, 64 KB each), and a file of 192 KB or less has its frames counted, its length exact (`estimated: false`).
+- `probeAudio` says `estimated: true` for audio in Matroska and WebM (but FLAC, which states its length): the frames it gave from the segment's Duration, kept to a millisecond and counting the last block whole, were not those the packets decode to (an hour of ffmpeg's AAC said 158,761,014 and decoded to 158,760,960) yet were said to be exact.
+- **A FLAC file cut into FLAC (`--start`, `--end`) is exact to the sample and reads only the span**: the cut kept whole frames (1.5 s asked, 1.486 s given) while its loss said the times asked, and read the file from its start up to the end (218 MB for a minute at 30:00). The start is now found as `decodeAudio` finds it (the seek table, then a bisection on frame headers), the frames at the two edges are decoded and their kept samples encoded again losslessly at the stream's bits, rate and channels, the frames between are copied with their audio byte for byte, every header is numbered for the stream cut, and the stream description gives the new length and the MD5 signature of the samples kept (`flac -t` passes). A warning says what was done; the loss gives the times kept. In `remux` too; a module without the audio family (`sublime-media`) still keeps whole frames, and says where they lie.
+- `remux` of an MP4, MOV, M4A or 3GP file that leaves tracks out (`noVideo`, or the pictures a sound-only target drops: into `ogg`, `opus`) reads only the kept tracks' samples, by the index, a run of them at a time: an MP4 of 14 MB of pictures and 40 KB of sound into Ogg reads 0.1 MB where it read all 14. What lies between samples kept is read across when it is under 64 KB.
+
+### Added
+
+- `--codec` (`codec` in the module) says what the sound of an M4A file is written as, so the same call does the same in every module or is refused in words: `aac` (encoded; an ADTS stream's AAC copied), `flac` (lossless: a FLAC file's frames copied, other sound encoded as FLAC and its frames copied), `copy` (the source's stream as it is, never encoded) or `auto` (the build's own choice). `remux` of a FLAC file into M4A now copies its frames in every module (it was `no-path` in a module with the audio family, whose `convert` encodes AAC); `codec: "aac"` in a module without the AAC encoder (`sublime-media`) is `no-path` with a message saying so, where it copied. wasm/README.md has each module's defaults.
+- `decodeAudio`'s chunks carry `buffer`, the one `ArrayBuffer` all of a chunk's channels are views of, in every loader: a transfer list names it once (`[chunk.buffer]`), where listing each channel's `.buffer` named it twice and `postMessage` threw "duplicate transferable". wasm/README.md shows it.
+- wasm/README.md says to check `decodable` (in `probeAudio`'s answer or `await decoding.info`) before decoding: a file whose header reads (an ASF header) is described, `decodable: false`, and its decoding then rejects.
+- `encodeAudio` and `convert` take `onProgress(fraction)`: called as the encoder takes the samples (or the conversion reads its input), from 0 to 1, once each whole percent at most, in all three loaders (on the threaded one as messages from the worker that encodes). The module imports one function for it, `sublime.progress`, which the loaders define (`Sublime.imports(host)` for a page that instantiates the module itself).
+
+### Changed
+
+- The size budgets are raised for the FLAC cut, the progress callback, `--codec` and the ADTS estimate, each to about 1% over what is built: the binary to 7,855,000 bytes (`size-budget`; it is 7,777,072, +27,936 on 1.6.0), `sublime.wasm` to 4,296,000 (4,253,042, +21,861), `sublime-fast.wasm` to 7,160,000 (7,088,180, +30,261), `sublime-threads.wasm` to 6,791,000 (6,723,532, +32,528), and the `sublime-audio` bundles to 1,365,000, 2,332,000 and 2,305,000 (1,350,622, 2,308,767 and 2,281,813; +21,535, +30,221 and +32,380).
+
 ## [1.6.0] - 2026-12-20
 
 ### Changed

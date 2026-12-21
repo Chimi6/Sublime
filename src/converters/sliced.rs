@@ -54,6 +54,11 @@ const BATCH_PIECES: usize = 4096;
 /// until the index is whole.
 const INDEX_CHUNK: u64 = 64 << 10;
 
+/// A copy that leaves tracks out of an MP4 reads across what lies
+/// between the kept tracks' samples when it is this short: one read
+/// rather than two.
+const SPARSE_GAP: u64 = 64 << 10;
+
 /// How a copy is run.
 #[derive(Debug, Clone, Copy)]
 pub struct Settings {
@@ -304,12 +309,25 @@ struct Draining {
     blind: Option<u64>,
     /// The bytes asked for at a time once the index is read.
     chunk: u64,
+    /// Some tracks are left out: each read asks for the run of the kept
+    /// tracks' samples it starts, not for a chunk of the file.
+    sparse: bool,
+}
+
+/// A FLAC file cut into FLAC: `converters::flac_cut`, which reads
+/// the window itself.
+#[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+struct Cutting {
+    cut: crate::converters::flac_cut::FlacCut,
+    tape: Tape,
 }
 
 enum Stage {
     Passing(Box<Passing>),
     Crossing(Box<Crossing>),
     Draining(Box<Draining>),
+    #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+    Cutting(Box<Cutting>),
     Over,
 }
 
@@ -375,7 +393,11 @@ impl Sliced {
         // The pair a conversion runs, and no other: where two pairs
         // join the same formats (M4A into FLAC with the audio family),
         // the copy is made this way only when it is the one planned.
-        let planned = crate::registry::plan(from, to, &Default::default(), copy.is_set()).ok()?;
+        // A copy never encodes: the codec of a file into M4A is kept
+        // unless another is asked for.
+        let planned =
+            crate::registry::plan_with(from, to, &Default::default(), copy.is_set(), copy, true)
+                .ok()?;
         let [hop] = planned.hops.as_slice() else {
             return None;
         };
@@ -386,6 +408,36 @@ impl Sliced {
         }
         let window = Rc::new(RefCell::new(window));
         let recorder = Rc::new(RefCell::new(Recorder::new(settings.keep)));
+        // A FLAC file cut into FLAC is cut to the sample, its edges
+        // encoded again, where the build has the codec.
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        if let Route::Stream {
+            name,
+            read: Container::Flac,
+            write: Container::Flac,
+            ..
+        } = &route
+            && (copy.start.is_some() || copy.end.is_some())
+        {
+            let seconds = |microseconds: u64| microseconds as f64 / 1_000_000.0;
+            let cut = crate::converters::flac_cut::FlacCut::new(
+                window.clone(),
+                copy.start.map(seconds),
+                copy.end.map(seconds),
+                copy.strip_metadata,
+            );
+            let cutting = Cutting {
+                cut,
+                tape: Tape(recorder.clone()),
+            };
+            return Some(Sliced {
+                name,
+                window,
+                recorder,
+                stage: Stage::Cutting(Box::new(cutting)),
+                outcome: None,
+            });
+        }
         // A frame is planned as a range only when the plan is kept.
         let least = Some(settings.least).filter(|least| settings.keep && *least > 0);
         let (name, stage) = match route {
@@ -502,6 +554,7 @@ impl Sliced {
                     amendments,
                     blind,
                     chunk: settings.chunk,
+                    sparse: false,
                 };
                 (pair.name, Stage::Draining(Box::new(draining)))
             }
@@ -580,6 +633,11 @@ impl Sliced {
             Stage::Draining(mut draining) => {
                 let result = self.drain(&mut draining);
                 (Stage::Draining(draining), result)
+            }
+            #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+            Stage::Cutting(mut cutting) => {
+                let result = self.cutting(&mut cutting);
+                (Stage::Cutting(cutting), result)
             }
             Stage::Over => (Stage::Over, Ok(Progress::Done)),
         };
@@ -755,6 +813,29 @@ impl Sliced {
 
     /// The refusal of a copy out of MP4 for tracks the filter turned
     /// down, if it did.
+    #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+    fn cutting(&mut self, cutting: &mut Cutting) -> Result<Progress, Failed> {
+        use crate::converters::flac_cut::CutStep;
+        if self.full() {
+            return Ok(Progress::More);
+        }
+        match cutting.cut.advance(&mut cutting.tape) {
+            Ok(CutStep::Need { offset, length }) => Ok(Progress::Need { offset, length }),
+            Ok(CutStep::Done) => {
+                let done = cutting.cut.done();
+                self.outcome = Some(Outcome {
+                    name: self.name,
+                    warnings: done.warnings,
+                    losses: done.losses,
+                    amendments: vec![done.amendment],
+                    size: self.recorder.borrow().position(),
+                });
+                Ok(Progress::Done)
+            }
+            Err(error) => Err(Failed::plain(error)),
+        }
+    }
+
     fn turned_down(draining: &mut Draining) -> Option<Failed> {
         let unheld = draining.filter.take_refused();
         if unheld.is_empty() {
@@ -801,6 +882,13 @@ impl Sliced {
             }
             let filter = &draining.filter;
             drain.ignore(|track| filter.takes(track));
+            // Where tracks are left out, their samples are not read: a
+            // read asks for the samples it starts of the tracks kept.
+            let tracks = demuxer.media().tracks.len();
+            draining.sparse = (0..tracks).any(|track| !drain.reads(track, 0));
+            if draining.sparse {
+                self.window.borrow_mut().set_chunk(1);
+            }
             draining.demuxer = Some(demuxer);
             draining.drain = Some(drain);
         }
@@ -827,6 +915,13 @@ impl Sliced {
                             .collect();
                         places.extend(drain.waiting_at());
                         self.window.borrow_mut().mark(&places);
+                        if draining.sparse
+                            && let Some(at) = drain.waiting_at()
+                        {
+                            let reads = |track: usize| drain.reads(track, 0);
+                            let end = demuxer.run_end(at, &reads, SPARSE_GAP, draining.chunk);
+                            self.window.borrow_mut().reach_to(end);
+                        }
                         if let Some(need) = self.wanted(true).map_err(fail)? {
                             return Ok(need);
                         }

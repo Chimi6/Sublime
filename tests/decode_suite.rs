@@ -194,6 +194,75 @@ fn every_lossless_fixture_decodes_to_what_the_conversion_reads() {
     }
 }
 
+/// A long ADTS stream's length is estimated from frames spread through
+/// it, not from its first frame alone: a stream that starts quiet (its
+/// first frames a few bytes) was guessed far off. A short
+/// one's frames are counted.
+#[test]
+fn an_adts_length_is_estimated_from_its_whole_stretch() {
+    use sublime::converter::ConvertOptions;
+    use sublime::converters::audio::{Samples, encode_samples};
+    use sublime::event::{CollectingSink, Context};
+    let rate = 22_050u32;
+    let seconds = 40usize;
+    // Two seconds of silence, then a chord with a little noise: the
+    // first frames are a few bytes, the rest a few hundred.
+    let mut noise = 1u32;
+    let samples: Vec<f32> = (0..rate as usize * seconds)
+        .map(|index| {
+            if index < rate as usize * 2 {
+                return 0.0;
+            }
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let time = index as f32 / rate as f32;
+            let tones = [220.0f32, 331.0, 587.0, 1201.0, 3107.0]
+                .iter()
+                .map(|pitch| (time * pitch * std::f32::consts::TAU).sin())
+                .sum::<f32>();
+            tones * 0.12 + (noise >> 8) as f32 / (1u32 << 24) as f32 * 0.2 - 0.1
+        })
+        .collect();
+    let options = ConvertOptions::default();
+    let mut sink = CollectingSink::new();
+    let mut context = Context::new(&mut sink, &options);
+    let mut bytes = Vec::new();
+    let aac = sublime::format::find_by_id("aac", &sublime::registry::all_formats()).expect("aac");
+    encode_samples(
+        aac,
+        rate,
+        1,
+        &Samples::Float32(&samples),
+        &mut bytes,
+        &mut context,
+    )
+    .expect("encodes");
+    assert!(bytes.len() > 300_000, "{}", bytes.len());
+    // The frames the stream decodes to: 1024 a frame's header says.
+    let mut at = 0;
+    let mut frames = 0u64;
+    while let Some(header) = sublime::io::aac::AdtsHeader::parse(&bytes[at..]) {
+        frames += header.blocks as u64 * 1024;
+        at += header.frame_bytes;
+    }
+    assert_eq!(at, bytes.len());
+    let first = sublime::io::aac::AdtsHeader::parse(&bytes).expect("a frame");
+    let from_first = bytes.len() as f64 / first.frame_bytes as f64 * 1024.0;
+    // The first frame alone says something far off.
+    let first_off = (from_first - frames as f64).abs() / frames as f64;
+    assert!(first_off > 0.5, "{first_off}");
+    let info = decode::probe_slice(&bytes).expect("probe");
+    assert!(info.estimated);
+    let estimate = info.frames.expect("an estimate") as f64;
+    let off = (estimate - frames as f64).abs() / frames as f64;
+    assert!(off < 0.03, "{estimate} for {frames}: {off}");
+    // Counted where the file is short: the first half second.
+    let short = &bytes[..60_000];
+    let info = decode::probe_slice(short).expect("probe");
+    let decoded = decode(short);
+    assert!(!info.estimated);
+    assert_eq!(info.frames, Some(decoded.channels[0].len() as u64));
+}
+
 #[test]
 fn a_probe_describes_without_decoding() {
     let info = decode::probe_slice(&fixture("wav/pcm24-stereo.wav")).expect("probe");
@@ -928,7 +997,11 @@ mod codecs {
                 assert_eq!(decoded.info.codec, "aac", "{name}");
                 assert_eq!(decoded.info.channels, spec.channels, "{name}");
                 assert_eq!(decoded.info.sample_rate, spec.sample_rate, "{name}");
-                assert!(decoded.info.estimated, "{name}");
+                // A short file's frames are counted: its length is
+                // exact, what the decoding gives.
+                assert!(!decoded.info.estimated, "{name}");
+                let length = decoded.channels[0].len() as u64;
+                assert_eq!(decoded.info.frames, Some(length), "{name}");
                 assert_eq!(sixteen(&decoded.channels), collect.ints, "{name}");
             }
         }
@@ -1162,6 +1235,38 @@ mod codecs {
             same_bits(&decoded.channels, &whole.channels, name);
             spans_agree(name, &bytes, Agreement::Noise(0.1));
         }
+    }
+
+    /// A Matroska file's Duration (milliseconds, counting the last
+    /// block whole) times the rate is not the frames its packets decode
+    /// to: an hour of ffmpeg's AAC said 158,761,014 and decoded to
+    /// 158,760,960. The probe says so: its frames are an estimate.
+    #[test]
+    fn a_matroska_duration_is_an_estimate() {
+        for name in [
+            "aac/ffmpeg-32-44-mono.mka",
+            "containers/h264-aac-srt.mkv",
+            "containers/mp3-only.mka",
+            "containers/opus-only.webm",
+        ] {
+            let bytes = fixture(name);
+            let probed = decode::probe_slice(&bytes).expect("probe");
+            let decoded = decode(&bytes);
+            assert_eq!(probed.container, "matroska", "{name}");
+            assert!(probed.estimated, "{name}: {probed:?}");
+            let frames = decoded.channels[0].len() as u64;
+            let stated = probed.frames.expect("frames");
+            // Within a packet of what is decoded.
+            assert!(stated.abs_diff(frames) <= 2048, "{name}: {stated} {frames}");
+            assert!(decoded.info.estimated, "{name}");
+        }
+        // ffmpeg's: the Duration and the packets disagree.
+        let bytes = fixture("aac/ffmpeg-32-44-mono.mka");
+        let probed = decode::probe_slice(&bytes).expect("probe");
+        assert_ne!(probed.frames, Some(decode(&bytes).channels[0].len() as u64));
+        // A FLAC track states its length: exact.
+        let probed = decode::probe_slice(&fixture("containers/flac-only.mka")).expect("probe");
+        assert!(!probed.estimated);
     }
 
     #[test]

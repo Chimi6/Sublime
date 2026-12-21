@@ -78,10 +78,23 @@
   /** What the module wrote to standard output and error: a panic's message. */
   let said = "";
 
+  /** The progress callback of the call under way, if it asked for one. */
+  let progressHook = null;
+
+  /**
+   * The module's own import: a long call's progress (`sublime.progress`,
+   * once each whole percent at most), posted to the page for the call
+   * that asked for it.
+   */
+  function progressImport() {
+    return { progress: (fraction) => progressHook?.(fraction) };
+  }
+
   /**
    * The imports of the threaded module: the fourteen functions the Rust
-   * standard library and its C library ask of a WASI host, and the memory.
-   * Nothing here reaches a file, the network, or the page.
+   * standard library and its C library ask of a WASI host, the memory, and
+   * the progress import. Nothing here reaches a file, the network, or the
+   * page but that progress.
    */
   function imports(memory, control, slots, post) {
     // A view for the `length` bytes at `pointer`, and those bytes.
@@ -90,6 +103,7 @@
     const encoded = ENVIRONMENT.map((entry) => new TextEncoder().encode(`${entry}\0`));
     return {
       env: { memory },
+      sublime: progressImport(),
       wasi: {
         // The one import threads need: run `wasi_thread_start(id, argument)`
         // on another thread, and return the id (or a negative error). The
@@ -258,7 +272,7 @@
   /** The conversion worker: answers the page's calls on the first instance. */
   function converter(post, listen, { module, memory, controlBuffer, slots, threads }) {
     const shared = Boolean(memory);
-    const given = shared ? imports(memory, new Int32Array(controlBuffer), slots, post) : {};
+    const given = shared ? imports(memory, new Int32Array(controlBuffer), slots, post) : { sublime: progressImport() };
     let exports;
     const buffer = (end) => (shared ? reaching(memory, end) : exports.memory.buffer);
     // Addresses are unsigned; past 2 GiB the i32 an export returns is not.
@@ -686,11 +700,15 @@
           return;
         }
         let answer;
+        // A call that asked for its progress has it posted as it goes.
+        progressHook = call.progress ? (fraction) => post({ kind: "progress", id: call.id, fraction }) : null;
         try {
           answer = calls[call.kind](call);
         } catch (error) {
           post({ kind: "crashed", id: call.id, message: reason(error) });
           return;
+        } finally {
+          progressHook = null;
         }
         answer.kind = "done";
         answer.id = call.id;
