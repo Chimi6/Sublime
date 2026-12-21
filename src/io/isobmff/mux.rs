@@ -182,6 +182,30 @@ impl SampleTables {
         self.add_time(1, duration);
     }
 
+    /// Replaces every sample's duration and composition offset, in
+    /// decoding order: times worked out only once all samples are in
+    /// (`derive_times`).
+    fn set_times(&mut self, samples: &[(u32, i32)]) {
+        self.times.clear();
+        self.offsets.clear();
+        self.duration = 0;
+        self.any_offset = false;
+        for (duration, composition) in samples {
+            self.add_time(1, *duration);
+            self.any_offset |= *composition != 0;
+            match self.offsets.last_mut() {
+                Some((run, last)) if *last == *composition => *run += 1,
+                _ => self.offsets.push((1, *composition)),
+            }
+        }
+        self.first_offset = samples.first().map_or(0, |(_, composition)| *composition);
+    }
+
+    /// The duration of the sample pushed last.
+    fn last_duration(&self) -> u32 {
+        self.times.last().map_or(0, |(_, delta)| *delta)
+    }
+
     /// Bytes the tables hold (for the tests: what a muxer costs a
     /// sample).
     #[cfg(test)]
@@ -749,6 +773,23 @@ struct WriterTrack {
     fragment: Vec<FragmentSample>,
     fragment_data: Vec<u8>,
     fragment_start: i64,
+    /// The earliest and the latest time a packet is shown at.
+    least_shown: Option<i64>,
+    latest_shown: Option<i64>,
+    /// Whether the packets come without decode times, in decoding
+    /// order with only the time each is shown (an encoder's B-frames):
+    /// their decode times are worked out from those (`derive_times`).
+    derive: bool,
+    /// With `derive`: each packet's shown time, in decoding order (all
+    /// of them, or a fragmented file's piece's), the delay of decoding
+    /// before showing once fixed, and the last packet's own duration.
+    shown: Vec<i64>,
+    delay: Option<i64>,
+    last_given: Option<u32>,
+    /// A fragmented file's: how long after the start of the movie the
+    /// track's first packet is decoded, in its ticks, fixed with its
+    /// first piece.
+    late: Option<i64>,
 }
 
 /// The most a chunk holds before the next begins.
@@ -868,6 +909,13 @@ impl Mp4Writer {
                 fragment: Vec::new(),
                 fragment_data: Vec::new(),
                 fragment_start: 0,
+                least_shown: None,
+                latest_shown: None,
+                derive: false,
+                shown: Vec::new(),
+                delay: None,
+                last_given: None,
+                late: None,
             });
         }
         Ok(Mp4Writer {
@@ -936,6 +984,22 @@ impl Mp4Writer {
         }
     }
 
+    /// Says that a track's packets come without decode times: in
+    /// decoding order, each stamped only with when it is shown, as a
+    /// browser's encoder hands out B-frames (their `dts` is ignored).
+    /// The decode times are worked out from the shown ones
+    /// (`derive_times`), so that the first frame is still shown at its
+    /// time and every frame kept. Before the track's first packet; not
+    /// for a track of constant frames.
+    pub fn derive_decode_times(&mut self, track: usize) {
+        if let Some(found) = self.tracks.get_mut(track)
+            && found.first.is_none()
+            && found.out.track.frame.is_none()
+        {
+            found.derive = true;
+        }
+    }
+
     /// Says that packets' `pts` are when each is shown on one clock for
     /// all tracks (an encoder's timestamps, with decode times before
     /// them for reordered frames): a track that starts late waits from
@@ -958,6 +1022,10 @@ impl Mp4Writer {
         self.tracks
             .get(track)
             .map(|found| found.out.track.timescale)
+    }
+
+    pub fn kind(&self, track: usize) -> Option<TrackKind> {
+        self.tracks.get(track).map(|found| found.out.track.kind)
     }
 
     pub fn codec(&self, track: usize) -> Option<&Codec> {
@@ -1063,7 +1131,8 @@ impl Mp4Writer {
         if time.dts.abs() > limit || time.pts.abs() > limit {
             return Err(MediaError::malformed("a packet's time is out of range"));
         }
-        if let Some(last) = found.last
+        if !found.derive
+            && let Some(last) = found.last
             && time.dts < last
         {
             return Err(MediaError::malformed(format!(
@@ -1110,6 +1179,7 @@ impl Mp4Writer {
         if let Some((_, bytes)) = &mut self.chunk {
             *bytes += length;
         }
+        found.note_shown(&time);
         let provisional = found.provisional(&time);
         match found.out.track.frame {
             Some(frame) => {
@@ -1175,6 +1245,7 @@ impl Mp4Writer {
         if found.fragment.is_empty() {
             found.fragment_start = time.dts;
         }
+        found.note_shown(&time);
         let provisional = found.provisional(&time);
         found.fragment.push(FragmentSample {
             size,
@@ -1208,7 +1279,11 @@ impl Mp4Writer {
             let Some((decoded, presented)) = found.first else {
                 continue;
             };
-            let dts = if shown { presented } else { decoded };
+            let dts = if shown {
+                found.least_shown.unwrap_or(presented)
+            } else {
+                decoded
+            };
             let scale = found.out.track.timescale;
             let sooner = earliest.is_none_or(|(other, other_scale)| {
                 crate::media::earlier(dts, scale, other, other_scale).is_lt()
@@ -1222,18 +1297,28 @@ impl Mp4Writer {
 
     /// Writes the piece gathered so far: its index and its media.
     fn flush(&mut self, out: &mut dyn Write) -> Result<(), MediaError> {
+        for found in &mut self.tracks {
+            if let Some((first, samples)) = found.derive()? {
+                found.fragment_start = first;
+                for (sample, (duration, composition)) in found.fragment.iter_mut().zip(samples) {
+                    sample.duration = duration;
+                    sample.composition = composition;
+                }
+            }
+        }
+        let own_timeline = self.own_timeline;
+        let shown = self.shown_times;
         if self.origin.is_none() {
             // The first piece: the short index goes before it.
             self.check_described()?;
-            self.origin = if self.own_timeline {
-                self.earliest(false)
+            self.origin = if own_timeline {
+                self.earliest(shown)
             } else {
                 Some((0, 1))
             };
-            let own_timeline = self.own_timeline;
             for found in &mut self.tracks {
                 found.end_entry(false);
-                let offset = found.first.map_or(0, |(dts, pts)| pts - dts) + found.priming;
+                let offset = found.media_start();
                 if offset != 0 && own_timeline {
                     found.out.track.edits = vec![Edit {
                         duration: 0,
@@ -1255,12 +1340,32 @@ impl Mp4Writer {
         writer.u32(self.sequence);
         writer.close();
         let mut offset_fields = Vec::new();
-        for found in &self.tracks {
+        for found in &mut self.tracks {
             if found.fragment.is_empty() {
                 continue;
             }
             let scale = found.out.track.timescale;
-            let start = found.fragment_start - rescale(origin, origin_scale, scale);
+            let origin = rescale(origin, origin_scale, scale);
+            // A track's media is decoded from its first packet's decode
+            // time, which is as late after the movie's start as its first
+            // shown packet is (or, without shown times, its first decoded
+            // one): with the edit's media time, each packet is then shown
+            // at its time, whatever its decode time (below zero, for
+            // B-frames).
+            let start = match found.first {
+                Some((first, _)) if own_timeline => {
+                    let late = match found.late {
+                        Some(late) => late,
+                        None => {
+                            let late = (found.lead(shown) - origin).max(0);
+                            found.late = Some(late);
+                            late
+                        }
+                    };
+                    found.fragment_start - first + late
+                }
+                _ => found.fragment_start - origin,
+            };
             writer.open(b"traf");
             writer.open_full(b"tfhd", 0, 0x02_0000);
             writer.u32(found.out.track.id);
@@ -1325,6 +1430,11 @@ impl Mp4Writer {
             }
             return Ok(finished);
         }
+        for found in &mut self.tracks {
+            if let Some((_, samples)) = found.derive()? {
+                found.out.tables.set_times(&samples);
+            }
+        }
         // Tracks that start late, or whose first frame is shown after
         // it is decoded, say so in an edit list.
         // A track that starts after the movie waits for its time (an
@@ -1340,8 +1450,9 @@ impl Mp4Writer {
                 continue;
             };
             let scale = found.out.track.timescale;
-            let late = if shown { pts } else { dts } - rescale(origin, origin_scale, scale);
-            let offset = pts - dts + found.priming;
+            let least = found.least_shown.unwrap_or(pts);
+            let late = found.lead(shown) - rescale(origin, origin_scale, scale);
+            let offset = found.media_start();
             if own_timeline {
                 found.end_entry(true);
                 if let Some(distance) = found.roll {
@@ -1360,8 +1471,16 @@ impl Mp4Writer {
                     media_time: None,
                 });
             }
-            let mut shown =
-                (found.out.tables.duration as i64 - offset.max(0) - found.padding).max(0);
+            // Shown until the end of the frame shown last, which with
+            // B-frames is after the end of the one decoded last.
+            let media_end = dts + found.out.tables.duration as i64;
+            let shown_end = found
+                .latest_shown
+                .map_or(media_end, |latest| {
+                    latest + i64::from(found.out.tables.last_duration())
+                })
+                .max(media_end);
+            let mut shown = (shown_end - least - found.priming - found.padding).max(0);
             if let Some(length) = found.length {
                 shown = shown.min(length);
             }
@@ -1433,6 +1552,55 @@ impl Mp4Writer {
     }
 }
 
+/// Each sample's duration and composition offset, in decoding order.
+type SampleTimes = Vec<(u32, i32)>;
+
+/// Decode times for packets that came in decoding order stamped only
+/// with when each is shown (a browser's encoder's B-frames): the shown
+/// times, sorted, are the decode times, all moved back by `delay`, or
+/// when none is fixed yet by the least that decodes no packet after it
+/// is shown. Each packet lasts until the next decode time (the last as
+/// it says, or as the one before it), and waits its composition offset
+/// to be shown. The first decode time, the delay, and each packet's
+/// duration and offset; times that do not fit are refused.
+fn derive_times(
+    shown: &[i64],
+    delay: Option<i64>,
+    last: Option<u32>,
+) -> Result<(i64, i64, SampleTimes), MediaError> {
+    let mut sorted = shown.to_vec();
+    sorted.sort_unstable();
+    let delay = delay.unwrap_or_else(|| {
+        shown
+            .iter()
+            .zip(&sorted)
+            .map(|(presented, decoded)| decoded.saturating_sub(*presented))
+            .max()
+            .unwrap_or(0)
+            .max(0)
+    });
+    let mut samples = Vec::with_capacity(shown.len());
+    let mut gap = 0u32;
+    for (index, (presented, decoded)) in shown.iter().zip(&sorted).enumerate() {
+        let duration = match sorted.get(index + 1) {
+            Some(next) => {
+                gap = u32::try_from(next.saturating_sub(*decoded))
+                    .map_err(|_| MediaError::malformed("two packets too far apart in time"))?;
+                gap
+            }
+            None => last.unwrap_or(gap),
+        };
+        let wait = presented.saturating_sub(decoded.saturating_sub(delay));
+        let composition = i32::try_from(wait)
+            .map_err(|_| MediaError::malformed("a packet shown too long after it is decoded"))?;
+        samples.push((duration, composition));
+    }
+    let first = sorted
+        .first()
+        .map_or(0, |first| first.saturating_sub(delay));
+    Ok((first, delay, samples))
+}
+
 /// A packet's composition offset.
 fn composition(time: &PacketTime) -> Result<i32, MediaError> {
     i32::try_from(time.pts - time.dts)
@@ -1492,11 +1660,70 @@ impl WriterTrack {
         extended_entry(&mut self.out.entry, &boxes);
     }
 
-    /// Records a packet's time; the true duration of the packet before
-    /// it, when there was one.
-    fn note_time(&mut self, time: &PacketTime) -> Result<Option<u32>, MediaError> {
+    /// Records when a packet is shown, as it joins the track's media.
+    fn note_shown(&mut self, time: &PacketTime) {
         if self.first.is_none() {
+            // With derived decode times, a stand-in until they are.
             self.first = Some((time.dts, time.pts));
+        }
+        self.least_shown = Some(
+            self.least_shown
+                .map_or(time.pts, |least| least.min(time.pts)),
+        );
+        self.latest_shown = Some(
+            self.latest_shown
+                .map_or(time.pts, |latest| latest.max(time.pts)),
+        );
+        if self.derive {
+            self.shown.push(time.pts);
+            self.last_given = time.duration;
+        }
+    }
+
+    /// Works out the decode times of the packets taken since the last
+    /// time (`derive_decode_times`): the first, and each packet's
+    /// duration and composition offset. The delay is fixed the first
+    /// time, and with it the track's first decode time.
+    fn derive(&mut self) -> Result<Option<(i64, SampleTimes)>, MediaError> {
+        if !self.derive || self.shown.is_empty() {
+            return Ok(None);
+        }
+        let (first, delay, samples) = derive_times(&self.shown, self.delay, self.last_given)?;
+        if self.delay.is_none() {
+            self.delay = Some(delay);
+            self.first = Some((first, self.shown[0]));
+        }
+        self.shown.clear();
+        Ok(Some((first, samples)))
+    }
+
+    /// Where the track's presentation starts in its media, past its
+    /// first decode time: its reordering (the earliest shown time's
+    /// wait to be shown) and its priming.
+    fn media_start(&self) -> i64 {
+        let reordering = match (self.first, self.least_shown) {
+            (Some((dts, _)), Some(least)) => least - dts,
+            (Some((dts, pts)), None) => pts - dts,
+            _ => 0,
+        };
+        reordering + self.priming
+    }
+
+    /// The time the track starts at on the movie's clock: its earliest
+    /// shown time, or (not `shown`) its first decode time.
+    fn lead(&self, shown: bool) -> i64 {
+        match self.first {
+            Some((_, pts)) if shown => self.least_shown.unwrap_or(pts),
+            Some((dts, _)) => dts,
+            None => 0,
+        }
+    }
+
+    /// Records a packet's decode time; the true duration of the packet
+    /// before it, when there was one.
+    fn note_time(&mut self, time: &PacketTime) -> Result<Option<u32>, MediaError> {
+        if self.derive {
+            return Ok(None);
         }
         let delta = match self.last {
             Some(last) => {
@@ -1776,5 +2003,129 @@ mod tests {
         // and its two audio packets another); 8 a change of composition
         // offset (every video frame, with B-frames).
         assert!((14.0..16.0).contains(&per_sample), "{per_sample}");
+    }
+
+    /// When each sample of a track read back is shown on the movie's
+    /// clock, in the track's ticks, in decoding order: its decode time
+    /// and composition offset through the edit list (an empty edit,
+    /// then the media from its media time).
+    fn shown_on_movie(movie: &super::super::demux::Movie, track: usize) -> Vec<i64> {
+        let table = &movie.tracks[track];
+        let scale = table.track.timescale;
+        let mut wait = 0i64;
+        let mut media_time = 0i64;
+        for edit in &table.track.edits {
+            match edit.media_time {
+                None => wait += rescale(edit.duration as i64, movie.timescale, scale),
+                Some(time) => media_time = time,
+            }
+        }
+        let mut decode = table.start;
+        let mut shown = Vec::new();
+        for sample in &table.samples {
+            shown.push(decode + i64::from(sample.composition) - media_time + wait);
+            decode += i64::from(sample.duration);
+        }
+        shown
+    }
+
+    /// Four groups of seven frames as an encoder with two B-frames
+    /// hands them out, in decoding order (I0 P3 B1 B2 P6 B4 B5): when
+    /// each is shown, in frames.
+    fn reordered_frames() -> Vec<i64> {
+        let mut frames = Vec::new();
+        for group in 0..4 {
+            for frame in [0, 3, 1, 2, 6, 4, 5] {
+                frames.push(group * 7 + frame);
+            }
+        }
+        frames
+    }
+
+    #[test]
+    fn b_frames_decoded_before_zero_keep_every_frame_and_the_sound_in_step() {
+        let frames = reordered_frames();
+        for layout in [Layout::End, Layout::Front, Layout::Fragmented(300)] {
+            // Decode times given, from two frames before zero; and none
+            // given, as a browser's encoder hands them out.
+            for derived in [false, true] {
+                let what = format!("{layout:?}, derived {derived}");
+                let tracks = vec![video_track(), audio_track()];
+                let mut writer = Mp4Writer::new(tracks, options(layout)).unwrap();
+                writer.set_shown_times();
+                writer.set_priming(1, 1024);
+                if derived {
+                    writer.derive_decode_times(0);
+                }
+                let mut out = Vec::new();
+                let mut sound = 0i64;
+                for (index, frame) in frames.iter().enumerate() {
+                    let pts = frame * 3000;
+                    let dts = if derived {
+                        pts
+                    } else {
+                        (index as i64 - 2) * 3000
+                    };
+                    let key = index % 7 == 0;
+                    writer
+                        .write(0, time(dts, pts, key), &[index as u8; 40], &mut out)
+                        .unwrap();
+                    // The sound up to this frame's decode time, a frame
+                    // of 1,024 samples at 48 kHz at a time.
+                    while sound * 1024 * 90_000 <= (index as i64) * 3000 * 48_000 {
+                        let at = sound * 1024;
+                        writer
+                            .write(1, time(at, at, true), &[9; 10], &mut out)
+                            .unwrap();
+                        sound += 1;
+                    }
+                }
+                let finished = writer.finish(&mut out).unwrap();
+                apply(&mut out, &finished.patches);
+                if let Some(insert) = finished.insert {
+                    let at = insert.offset as usize;
+                    out.splice(at..at, insert.bytes);
+                }
+                let mut source: &[u8] = &out;
+                let movie = super::super::demux::read(&mut source).unwrap();
+                let video = shown_on_movie(&movie, 0);
+                let expected: Vec<i64> = frames.iter().map(|frame| frame * 3000).collect();
+                assert_eq!(video, expected, "{what}: every frame, shown at its time");
+                let audio = shown_on_movie(&movie, 1);
+                let expected: Vec<i64> = (0..sound).map(|at| at * 1024 - 1024).collect();
+                assert_eq!(audio, expected, "{what}: the sound, less its priming");
+                if derived {
+                    // A B-frame is shown before the frame decoded before
+                    // it: a frame's delay.
+                    let media_time = movie.tracks[0].track.edits.last().unwrap().media_time;
+                    assert_eq!(media_time, Some(3000), "{what}");
+                }
+                // No composition offset below zero: version 0 `ctts`.
+                if let Some(ctts) = find(&out, b"ctts") {
+                    assert_eq!(out[ctts + 8], 0, "{what}");
+                }
+                if !matches!(layout, Layout::Fragmented(_)) {
+                    // The edit shows every frame, the last ones too.
+                    let edit = movie.tracks[0].track.edits.last().unwrap();
+                    assert_eq!(edit.duration, 28 * 3000 / 90, "{what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn derived_decode_times_are_the_shown_times_sorted_and_delayed() {
+        let shown = [0, 3, 1, 2, 6, 4, 5];
+        let (first, delay, samples) = derive_times(&shown, None, Some(1)).unwrap();
+        assert_eq!((first, delay), (-1, 1));
+        let compositions: Vec<i32> = samples.iter().map(|(_, offset)| *offset).collect();
+        assert_eq!(compositions, [1, 3, 0, 0, 3, 0, 0]);
+        assert!(samples.iter().all(|(duration, _)| *duration == 1));
+        // Times in order: no delay, no offsets.
+        let (first, delay, samples) = derive_times(&[5, 6, 7], None, None).unwrap();
+        assert_eq!((first, delay), (5, 0));
+        assert!(samples.iter().all(|sample| *sample == (1, 0)));
+        // Times too far apart are refused, not wrapped.
+        assert!(derive_times(&[0, 1 << 40], None, None).is_err());
     }
 }

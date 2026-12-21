@@ -36,7 +36,7 @@ use sublime::media::Demuxer;
 use sublime::media::options::CopyOptions;
 use sublime::media::stream::slices::Piece;
 use sublime::media::webcodecs::{self, DecoderConfig};
-use sublime::media::{Codec, MediaError, Source, Track, configs, rescale};
+use sublime::media::{Codec, MediaError, Source, Track, TrackKind, configs, rescale};
 
 /// A file of which only the ranges fed so far are here. A read of
 /// anything else fails, and the range it wanted is noted for the host.
@@ -1081,6 +1081,13 @@ pub fn mux_chunk(
         let bad_time = || "a chunk's timestamp is not a number".to_string();
         let pts = webcodecs::ticks(time.timestamp, scale).ok_or_else(bad_time)?;
         let dts = if time.decode.is_nan() {
+            // A browser's encoder states no decode times: its chunks
+            // come in decoding order, B-frames shown before frames
+            // decoded ahead of them, and the decode times are worked out
+            // from the shown ones.
+            if writer.kind(track) == Some(TrackKind::Video) {
+                writer.derive_decode_times(track);
+            }
             pts
         } else {
             webcodecs::ticks(time.decode, scale).ok_or_else(bad_time)?

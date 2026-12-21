@@ -445,6 +445,122 @@ if (!threaded) {
   check(!probed || (probed.errors === "" && Math.abs(Number(probed.format.duration) - 1) < 0.1), `WebM: ffprobe: ${JSON.stringify(probed)}`);
 }
 
+// --- 8. B-frames decoded before zero: every frame kept, sound in step ---
+// The fixture's frames as an encoder with B-frames hands them out
+// (Firefox's H.264 one): in decoding order, the first decoded two frames
+// before the first shown. Its sound as an AAC encoder hands it out:
+// timestamps from zero, the 1,024 samples of delay said with
+// `encoderDelay`. Decode times given (below zero), and not given (worked
+// out from the timestamps); each layout, and the tracks waited for.
+{
+  /** Each stream's packets as ffprobe lists them, in file order: pts in seconds. */
+  const probePackets = (name, bytes) => {
+    if (!hasProbe) {
+      return null;
+    }
+    const path = `${scratch}/${name}`;
+    writeFileSync(path, bytes);
+    const run = spawnSync("ffprobe", ["-v", "error", "-show_entries", "packet=stream_index,pts_time", "-of", "json", path]);
+    const listed = JSON.parse(run.stdout.toString() || "{}").packets ?? [];
+    return [0, 1].map((stream) => listed.filter((packet) => packet.stream_index === stream).map((packet) => Number(packet.pts_time)));
+  };
+  const videoTimes = video.map((packet) => Math.round(packet.pts * 1e6 / packet.scale));
+  const audioTimes = sound.map((packet) => Math.round((packet.pts + 1024) * 1e6 / packet.scale));
+  // Taking turns by decode time, as encoders running side by side do;
+  // when the tracks are waited for, the sound's encoder half a second
+  // behind, so that frames are held (and put in order) before it comes.
+  const order = (late) => h264.map((packet, index) => ({ packet, index, at: packet.dts / packet.scale + (packet.stream === 1 ? late : 0) }))
+    .sort((left, right) => left.at - right.at || left.index - right.index);
+  const audioConfig = { codec: "mp4a.40.2", sampleRate: 22050, numberOfChannels: 1 };
+  const cases = [];
+  for (const format of ["mp4", "mov"]) {
+    for (const layout of ["end", "faststart", "fragmented"]) {
+      for (const given of [true, false]) {
+        cases.push({ format, layout, given, waited: false });
+      }
+    }
+  }
+  cases.push({ format: "mp4", layout: "faststart", given: false, waited: true });
+  cases.push({ format: "mp4", layout: "fragmented", given: false, waited: true });
+  cases.push({ format: "mkv", layout: "end", given: false, waited: false });
+  cases.push({ format: "mkv", layout: "end", given: false, waited: true });
+  const run = async ({ format, layout, given, waited }, what) => {
+    const written = sink();
+    const mux = sublime.createMuxer(format, {
+      layout, fragmentDuration: 0.2, onData: written.onData, video: waited || undefined, audio: waited || undefined,
+    });
+    let v = 0;
+    let a = 1;
+    if (!waited) {
+      v = mux.addTrack(videoConfig);
+      a = mux.addTrack(audioConfig, { encoderDelay: 1024 });
+    }
+    let videoIndex = 0;
+    let audioIndex = 0;
+    for (const { packet } of order(waited ? 0.5 : 0)) {
+      const micros = (ticks) => Math.round(ticks * 1e6 / packet.scale);
+      if (packet.stream === 0) {
+        const meta = { timestamp: videoTimes[videoIndex], duration: micros(packet.duration), type: packet.key === 1 ? "key" : "delta" };
+        if (given) {
+          meta.dts = micros(packet.dts);
+        }
+        if (waited) {
+          // As a VideoEncoder's output callback is called: the chunk's
+          // own timestamp, the config with the first.
+          const chunk = { ...meta, byteLength: packet.data.length, copyTo: (target) => target.set(packet.data) };
+          mux.addVideoChunk(chunk, videoIndex === 0 ? { decoderConfig: videoConfig } : {});
+        } else {
+          mux.addChunk(v, packet.data, meta);
+        }
+        videoIndex += 1;
+      } else {
+        const meta = { timestamp: audioTimes[audioIndex], duration: micros(packet.duration), type: "key" };
+        if (waited) {
+          const chunk = { ...meta, byteLength: packet.data.length, copyTo: (target) => target.set(packet.data) };
+          mux.addAudioChunk(chunk, audioIndex === 0 ? { decoderConfig: audioConfig } : {});
+        } else {
+          mux.addChunk(a, packet.data, meta);
+        }
+        audioIndex += 1;
+      }
+    }
+    const finished = await mux.finish();
+    const file = written.file();
+    check(finished.warnings.length === 0, `${what}: ${finished.warnings}`);
+    const info = await sublime.probe(new Blob([file]));
+    const samples = info.tracks.map((track) => track.samples);
+    check(format === "mkv" || (samples[0] === video.length && samples[1] === sound.length), `${what}: every chunk is in the file: ${JSON.stringify(samples)}`);
+    if (format !== "mkv") {
+      const ctts = boxAt(file, "ctts");
+      check(ctts === null || file[ctts.at + 8] === 0, `${what}: no composition offset below zero (ctts version 0)`);
+    }
+    const name = `b-frames-${format}-${layout}-${given ? "dts" : "derived"}${waited ? "-waited" : ""}.${format}`;
+    const probed = ffprobe(name, file);
+    if (probed) {
+      const [videoStream, audioStream] = probed.streams;
+      check(probed.errors === "", `${what}: ffmpeg decodes it cleanly: ${probed.errors}`);
+      check(Number(videoStream.nb_frames ?? video.length) === video.length, `${what}: ffprobe counts every frame: ${videoStream.nb_frames}`);
+      check(Math.abs(Number(videoStream.start_time)) < 0.001, `${what}: the picture starts at zero: ${videoStream.start_time}`);
+      // The sound's first sample after the encoder's delay is at zero,
+      // with the picture (Matroska does not cut AAC's delay, and tracks
+      // waited for are given none: there the first packet is at zero).
+      check(Math.abs(Number(audioStream.start_time)) < 0.001, `${what}: the sound starts with the picture: ${audioStream.start_time}`);
+      const [shown, heard] = probePackets(name, file);
+      const delay = format === "mkv" || waited ? 0 : 1024 / 22050;
+      check(shown.length === video.length && shown.every((time, index) => Math.abs(time - videoTimes[index] / 1e6) < 0.001), `${what}: each frame is shown at its timestamp, in decoding order: ${shown}`);
+      check(heard.length === sound.length && heard.every((time, index) => Math.abs(time - (audioTimes[index] / 1e6 - delay)) < 0.001), `${what}: each sound packet at its timestamp less the delay: ${heard}`);
+    }
+  };
+  for (const each of cases) {
+    const what = `B-frames (${each.format}, ${each.layout}, ${each.given ? "dts given" : "no dts"}${each.waited ? ", tracks waited for" : ""})`;
+    try {
+      await run(each, what);
+    } catch (error) {
+      check(false, `${what}: ${error.message}`);
+    }
+  }
+}
+
 if (threaded) {
   sublime.close();
 }

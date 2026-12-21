@@ -323,8 +323,11 @@ export class Muxer {
    * its bytes (a typed array or ArrayBuffer) with `meta`
    * `{ timestamp, duration, type }` in the chunk's own terms: microseconds,
    * and `"key"` or `"delta"` (`key: true` is taken too). `meta.dts` is the
-   * decode time when frames are reordered (B-frames); without it a chunk
-   * is decoded when it is shown, and chunks must come in that order.
+   * decode time when frames are reordered (B-frames), and may be below
+   * zero. Without it, chunks come in decoding order as an encoder hands
+   * them out: a video track's decode times are worked out from the
+   * timestamps (B-frames from Firefox's encoder included), and another
+   * track's chunks are decoded when they are shown.
    * A chunk's duration may be left out: the next chunk's time gives it.
    *
    * With the threaded loader this returns a promise; it need not be
@@ -430,10 +433,19 @@ export class Muxer {
         entry.track = this.#named[entry.kind];
       }
     }
-    // Stable: each track's chunks keep their order.
-    queued.sort((left, right) => left.chunk.timestamp - right.chunk.timestamp);
+    // By time, each track's chunks kept in the order they came: that is
+    // their decoding order, in which a B-frame comes after a frame shown
+    // later than it. So each chunk is placed by the latest time of its
+    // track so far, which never goes back, and the sort is stable.
+    const latest = new Map();
+    const keyed = queued.map((entry) => {
+      const time = Math.max(latest.get(entry.track) ?? -Infinity, entry.chunk.timestamp);
+      latest.set(entry.track, time);
+      return { entry, time };
+    });
+    keyed.sort((left, right) => left.time - right.time);
     let last;
-    for (const entry of queued) {
+    for (const { entry } of keyed) {
       last = this.#take(entry.track, entry.chunk);
     }
     return last;
