@@ -52,3 +52,8 @@ Fast is the same as balanced (deflate's default is near the fast end already: a 
   floating-point predictor, BigTIFF, tiled or planar data under 8 bits,
   old-style LZW.
 - Only the first page is read; multi-page output is not written.
+
+## Orientation
+
+The first page's Orientation tag (274) turns the pixels upright. The
+rule for every format: [orientation.md](orientation.md).

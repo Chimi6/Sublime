@@ -232,3 +232,8 @@ times faster and 12 to 17% larger.
   4:2:0 with flat chroma), no lossless mode, no SAO, and one picture,
   not a grid, up to 16384 pixels a side (macOS reads 12000 wide; older
   hardware decoders may want a grid).
+
+## Orientation
+
+`irot` and `imir` turn the pixels; the Exif orientation is ignored and
+written as 1. The rule for every format: [orientation.md](orientation.md).

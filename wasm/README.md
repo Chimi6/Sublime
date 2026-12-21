@@ -72,6 +72,9 @@ The API (`sublime.js`):
 - `sublime.createMuxer(format, options)`: WebCodecs output into MP4,
   MOV, M4A, WebM or Matroska as it is encoded ("A muxer for WebCodecs");
   `sublime.remux` and `sublime.probe` for files too large to bring in.
+- `sublime.probeImage(bytes, from)`: an image's size as displayed and as
+  stored, and its Exif orientation, without converting it (see Image size
+  and orientation below).
 - `sublime.encodeRGBA(width, height, pixels, to, options)` and
   `sublime.encodeRGB(...)`: pixels you already hold (a canvas's
   `ImageData`) written as an image, with no file to parse; the result is
@@ -158,6 +161,46 @@ does. Two of the command line's flags are not here because
 they mean nothing in the module: `--jobs` (the module has one thread)
 and `--font` (it names a file; the module takes fonts through `addFont`,
 and `font` as an option fails with a message saying so).
+
+## Image size and orientation: `probeImage`
+
+A photo's pixels are often stored on their side, with a note saying how
+to turn them: Exif's Orientation (JPEG, PNG's `eXIf`, TIFF) or HEIF's
+`irot` and `imir`. Browsers turn them (`image-orientation: from-image`,
+the default), and so does every conversion and resize here, the same
+way: a PNG tagged 6 converts and resizes upright, and `width`, `height`
+and `fit` measure the upright image. `probeImage` says what a file is
+without converting it, so a page can size a resize from what its preview
+shows:
+
+```js
+const info = sublime.probeImage(bytes, "png");
+// { format: "png", width: 3024, height: 4032,
+//   storedWidth: 4032, storedHeight: 3024, orientation: 6, color: "rgb" }
+const thumb = sublime.convert(bytes, "png", "jpeg", { width: 320, height: 427, fit: "cover" });
+```
+
+- **`width`, `height`**: the size as displayed, what `convert` writes and
+  a browser's `<img>` (its `naturalWidth` and `naturalHeight`) shows.
+- **`storedWidth`, `storedHeight`**: the pixels as the file stores them.
+- **`orientation`**: how they are turned to be shown, as Exif numbers it:
+  1 upright, 2 mirrored left to right, 3 half a turn, 4 mirrored top to
+  bottom, 5 transposed, 6 a quarter turn clockwise, 7 transverse, 8 a
+  quarter turn anticlockwise; 5 to 8 trade width and height. HEIF's
+  `irot` and `imir` are given in these terms. `null` when the file says
+  nothing that is applied, as with a WebP's `EXIF` orientation, which
+  Chromium and Firefox do not apply either, and a PNG `eXIf` after the
+  image data. The rule per format: `DOCS/formats/orientation.md`.
+- **`color`**: `"gray"`, `"gray+alpha"`, `"rgb"` or `"rgba"`.
+- **`from`** is any image format read in the module: `png`, `jpeg`,
+  `webp`, `heic`, `tiff`, `bmp`, `qoi`, `tga`, `ico`, `pdf` (its page
+  image), and the Netpbm formats. JPEG, PNG and TIFF are read no further
+  than their headers; WebP and HEIC are decoded to learn their size.
+- **Errors** throw an `Error` with the reason (a file that is not the
+  format, or a format that is not an image). The threaded loader's
+  `probeImage` is the same as a promise.
+- Exif written into the output (from JPEG and HEIC) says orientation 1:
+  the pixels are upright already, so nothing turns them twice.
 
 ## Pixels from a canvas
 
@@ -1663,6 +1706,9 @@ fallback is one worker. `sublime.close()` ends them all.
 - `await sublime.encodeAudio(pcm, spec, to, options)`: samples in hand
   written as an audio file, as on `Sublime` (see MP3 and samples from an
   AudioBuffer above); frames are analysed on the pool's threads.
+- `await sublime.probeImage(bytes, from)`: an image's size as displayed
+  and as stored, and its orientation, as on `Sublime` (see Image size and
+  orientation above); rejects with the reason.
 - `await sublime.encodeRGBA(width, height, pixels, to, options)` and
   `encodeRGB`: pixels in hand written as an image, as on `Sublime` (see
   Pixels from a canvas above): the same pixel format, the same holders

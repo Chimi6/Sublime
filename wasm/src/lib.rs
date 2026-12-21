@@ -51,6 +51,11 @@
 //!   result are `convert_with`'s (the resize options too). Each row goes
 //!   to the writer from the host's buffer; pixels opaque throughout are
 //!   written without alpha.
+//! - `probe_image(from, from_len, input, input_len)` describes an image
+//!   file without converting it: 0 and `{"format","width","height",
+//!   "storedWidth","storedHeight","orientation","color"}` in the message
+//!   buffer (`width` and `height` as displayed, the stored size turned by
+//!   `orientation`, Exif's 1 to 8 or `null`), or `convert`'s statuses.
 //! - `add_font(ptr, len, face)` gives the module a font file for the
 //!   scripts the standard PDF fonts lack: nothing is installed here, so
 //!   the host supplies what the command line finds on the machine. The
@@ -576,6 +581,79 @@ pub unsafe extern "C" fn encode_pixels(
         )
     };
     encode(width, height, channels, pixels, to, options)
+}
+
+/// Describes an image file without converting it (see the module notes):
+/// 0 and its size and orientation as JSON in the message buffer, or a
+/// status of `convert`'s and why not.
+///
+/// # Safety
+///
+/// Both pointer and length pairs must describe regions the host wrote
+/// into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn probe_image(
+    from_ptr: *const u8,
+    from_len: usize,
+    input_ptr: *const u8,
+    input_len: usize,
+) -> u32 {
+    // SAFETY: the caller upholds the contract above.
+    let (from, input) = unsafe {
+        (
+            std::slice::from_raw_parts(from_ptr, from_len),
+            std::slice::from_raw_parts(input_ptr, input_len),
+        )
+    };
+    probe(from, input)
+}
+
+/// `probe_image` past the pointers.
+fn probe(from: &[u8], input: &[u8]) -> u32 {
+    reset();
+    let known = registry::all_formats();
+    let Ok(from) = std::str::from_utf8(from) else {
+        set_message("format ids must be UTF-8");
+        return UNKNOWN_FORMAT;
+    };
+    let from = match find_by_id(from, &known) {
+        Ok(format) => format,
+        Err(error) => {
+            set_message(&error.to_string());
+            return UNKNOWN_FORMAT;
+        }
+    };
+    let Some(reader) = image::reader_for(from.id) else {
+        set_message(&format!(
+            "{} is not an image format that is read in this build",
+            from.id
+        ));
+        return NO_PATH;
+    };
+    let options = ConvertOptions::default();
+    let mut sink = Report::default();
+    let mut context = Context::new(&mut sink, &options);
+    match image::probe_image(reader, input, &mut context) {
+        Ok(found) => {
+            let orientation = found
+                .orientation
+                .map_or_else(|| "null".to_string(), |turn| turn.to_string());
+            let mut json = String::from("{\"format\":");
+            json_string(&mut json, from.id);
+            json.push_str(&format!(
+                ",\"width\":{},\"height\":{},\"storedWidth\":{},\"storedHeight\":{},\"orientation\":{},\"color\":",
+                found.width, found.height, found.stored_width, found.stored_height, orientation
+            ));
+            json_string(&mut json, found.color.label());
+            json.push('}');
+            set_message(&json);
+            CONVERTED
+        }
+        Err(error) => {
+            set_message(&error.to_string());
+            FAILED
+        }
+    }
 }
 
 /// Writes samples the host holds as an audio file (see the module

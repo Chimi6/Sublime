@@ -28,6 +28,16 @@ const docx = await sublime.convert(pages, "pages", "docx");
 check(docx.status === "converted" && docx.losses.length === 0 && docx.message.includes("carry over") && docx.bytes[0] === 0x50 && docx.bytes[1] === 0x4b && docx.bytes.length > 2000, `pages -> docx: ${docx.status} ${docx.message}`);
 check(!(docx.bytes.buffer instanceof SharedArrayBuffer), "the result is the caller's own bytes, not the shared memory");
 check(utf8((await sublime.convert(pages, "pages", "markdown")).bytes).startsWith("# Text Styles"), "pages -> markdown starts with the title");
+
+// probeImage: an eXIf orientation of 6 shows the 48 by 32 stored pixels 32 by 48.
+const turnedPng = read("tests/fixtures/orientation/orientation-6.png");
+const turnedInfo = await sublime.probeImage(turnedPng, "png");
+check(turnedInfo.width === 32 && turnedInfo.height === 48 && turnedInfo.storedWidth === 48 && turnedInfo.storedHeight === 32 && turnedInfo.orientation === 6, `probeImage: ${JSON.stringify(turnedInfo)}`);
+const turnedPpm = utf8((await sublime.convert(turnedPng, "png", "ppm", { width: 16 })).bytes.subarray(0, 12));
+check(turnedPpm.startsWith("P6\n16 24"), `a turned png resizes upright: ${JSON.stringify(turnedPpm)}`);
+let threadProbeRefused = "";
+try { await sublime.probeImage(new Uint8Array([1, 2, 3]), "png"); } catch (error) { threadProbeRefused = error.message; }
+check(threadProbeRefused.length > 0, `probeImage rejects a broken file: ${threadProbeRefused}`);
 const events = await sublime.convert(pages, "pages", "markdown-json");
 check(events.status.startsWith("converted") && events.bytes.length > 100, `pages -> markdown-json (two hops): ${events.status} ${events.message}`);
 

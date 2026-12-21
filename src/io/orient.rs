@@ -1,6 +1,12 @@
 //! Exif orientation (TIFF tag 274): the eight ways a camera's stored
 //! pixels are turned or mirrored for display, applied to rows on their way
 //! to a sink, and set back to 1 in the Exif carried beside them.
+//!
+//! Every reader whose file can say how to show its pixels turns them
+//! upright as browsers do (CSS `image-orientation: from-image`, the
+//! default): JPEG, PNG (`eXIf` before the image data), WebP (`EXIF`) and
+//! TIFF by this tag, HEIF by its own `irot` and `imir` properties. The
+//! rule, once: DOCS/formats/orientation.md.
 
 use crate::image::ColorType;
 use crate::io::png::RowSink;
@@ -10,7 +16,13 @@ use crate::io::png::RowSink;
 /// handed on upright; orientation 1 passes them straight through.
 pub struct Oriented<'a> {
     sink: &'a mut dyn RowSink,
+    /// The file's orientation, when it gives one from 1 to 8.
+    tagged: Option<u16>,
     orientation: u16,
+    started: bool,
+    /// A resolution given before `start`, handed on at `start` once the
+    /// orientation is settled (a PNG's `pHYs` can come before its `eXIf`).
+    density: Option<(f64, f64)>,
     width: usize,
     height: usize,
     /// Bytes a pixel: channels, twice over for 16-bit rows.
@@ -20,19 +32,43 @@ pub struct Oriented<'a> {
 }
 
 impl<'a> Oriented<'a> {
-    pub fn new(sink: &'a mut dyn RowSink, orientation: u16) -> Oriented<'a> {
-        Oriented {
+    /// `orientation` is the file's tag, if it has one; a value outside 1
+    /// to 8 is read as no tag (upright), as browsers read it.
+    pub fn new(sink: &'a mut dyn RowSink, orientation: Option<u16>) -> Oriented<'a> {
+        let mut oriented = Oriented {
             sink,
-            orientation: if (1..=8).contains(&orientation) {
-                orientation
-            } else {
-                1
-            },
+            tagged: None,
+            orientation: 1,
+            started: false,
+            density: None,
             width: 0,
             height: 0,
             channels: 0,
             deep: false,
             pixels: Vec::new(),
+        };
+        if let Some(orientation) = orientation {
+            oriented.set_orientation(orientation);
+        }
+        oriented
+    }
+
+    /// Sets the orientation, for a reader that learns it after making the
+    /// sink (a PNG's `eXIf` chunk). Ignored once the image has started.
+    pub fn set_orientation(&mut self, orientation: u16) {
+        if self.started {
+            return;
+        }
+        let valid = (1..=8).contains(&orientation);
+        self.tagged = valid.then_some(orientation);
+        self.orientation = if valid { orientation } else { 1 };
+    }
+
+    fn hand_on_density(&mut self, across: f64, down: f64) {
+        if self.transposed() {
+            self.sink.density(down, across);
+        } else {
+            self.sink.density(across, down);
         }
     }
 
@@ -80,6 +116,13 @@ impl<'a> Oriented<'a> {
 
 impl RowSink for Oriented<'_> {
     fn start(&mut self, width: u32, height: u32, color: ColorType) -> std::io::Result<()> {
+        self.started = true;
+        if let Some(orientation) = self.tagged {
+            self.sink.turned(orientation);
+        }
+        if let Some((across, down)) = self.density.take() {
+            self.hand_on_density(across, down);
+        }
         self.width = width as usize;
         self.height = height as usize;
         self.channels = color.channels() * if self.deep { 2 } else { 1 };
@@ -105,10 +148,10 @@ impl RowSink for Oriented<'_> {
     }
 
     fn density(&mut self, across: f64, down: f64) {
-        if self.transposed() {
-            self.sink.density(down, across);
+        if self.started {
+            self.hand_on_density(across, down);
         } else {
-            self.sink.density(across, down);
+            self.density = Some((across, down));
         }
     }
 
@@ -136,6 +179,29 @@ pub fn exif_orientation(tiff: &[u8]) -> Option<u16> {
     } else {
         u16::from_le_bytes(bytes)
     })
+}
+
+/// The orientation in Exif as PNG's `eXIf` and WebP's `EXIF` chunks hold
+/// it: a TIFF structure, or one behind JPEG's `Exif\0\0` mark (which
+/// some writers leave in).
+pub fn exif_chunk_orientation(chunk: &[u8]) -> Option<u16> {
+    exif_orientation(chunk.strip_prefix(b"Exif\0\0").unwrap_or(chunk))
+}
+
+/// The Exif orientation that shows an image the way a transform does:
+/// `x_from` and `y_from` say which stored column and row the displayed
+/// pixel (x, y) comes from, as multiples (-1, 0 or 1) of x and y.
+pub fn orientation_of(x_from: [i64; 2], y_from: [i64; 2]) -> u16 {
+    match (x_from, y_from) {
+        ([-1, 0], [0, 1]) => 2,
+        ([-1, 0], [0, -1]) => 3,
+        ([1, 0], [0, -1]) => 4,
+        ([0, 1], [1, 0]) => 5,
+        ([0, 1], [-1, 0]) => 6,
+        ([0, -1], [-1, 0]) => 7,
+        ([0, -1], [1, 0]) => 8,
+        _ => 1,
+    }
 }
 
 /// Sets an Exif TIFF structure's orientation, if it has one, to 1: the
@@ -187,7 +253,7 @@ mod tests {
     /// A 3 by 2 image whose pixels count 0 to 5, through an orientation.
     fn oriented(orientation: u16) -> (u32, u32, Vec<u8>) {
         let mut collect = Collect::default();
-        let mut sink = Oriented::new(&mut collect, orientation);
+        let mut sink = Oriented::new(&mut collect, Some(orientation));
         sink.start(3, 2, ColorType::Gray).unwrap();
         sink.row(&[0, 1, 2]).unwrap();
         sink.row(&[3, 4, 5]).unwrap();

@@ -384,6 +384,44 @@ export class Sublime {
   }
 
   /**
+   * Describes an image file without converting it: `{ format, width,
+   * height, storedWidth, storedHeight, orientation, color }`. `width` and
+   * `height` are the size as displayed: what `convert` writes, what a
+   * resize's `width`, `height` and `fit` are measured against, and what a
+   * browser's `<img>` shows. `storedWidth` and `storedHeight` are the
+   * pixels as the file stores them; `orientation` is how they are turned
+   * to be shown, as Exif numbers it (1 upright, 6 a quarter turn
+   * clockwise, 8 anticlockwise, 2 to 5 and 7 mirrored), or null when the
+   * file does not say. `color` is "gray", "gray+alpha", "rgb" or "rgba".
+   * `input` is as `convert`'s, `from` an image format id ("png",
+   * "jpeg", "webp", "heic", ...). Throws an Error with the reason when the
+   * file cannot be read as `from`.
+   */
+  probeImage(input, from) {
+    if (!this.exports) {
+      throw new Error("Sublime is reloading after a failed conversion; await ready() and retry");
+    }
+    const source = Sublime.#bytes(input, "the input");
+    const fromBytes = new TextEncoder().encode(from);
+    const fromPtr = this.#place(fromBytes);
+    const inputPtr = this.#place(source);
+    let code;
+    try {
+      code = this.exports.probe_image(fromPtr, fromBytes.length, inputPtr, source.length);
+    } catch (error) {
+      this.#restart();
+      throw new Error(`the probe crashed (${error.message}); Sublime was reloaded`);
+    }
+    this.exports.dealloc(inputPtr, source.length);
+    this.exports.dealloc(fromPtr, fromBytes.length);
+    const message = this.#message();
+    if (code !== 0) {
+      throw new Error(message);
+    }
+    return JSON.parse(message);
+  }
+
+  /**
    * Writes pixels already in hand as an image, with no file format in
    * between: `sublime.encodeRGBA(img.width, img.height, img.data, "png")`
    * for a canvas's `ImageData`. `to` is any image format that is written

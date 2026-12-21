@@ -6,6 +6,8 @@ describes.
 
 ## Now
 
+- 2026-12-20: Image orientation as browsers show it (branch `fix/image-orientation`, from LimeKit: a PNG tagged 6 came out sideways from a resize). PNG (`eXIf` before `IDAT`) and TIFF (tag 274) are now turned upright as JPEG was; HEIF already followed `irot`/`imir`; WebP's `EXIF` orientation is deliberately not applied (Chromium's and Firefox's WebP decoders do not read it). A JPEG turned by its Exif is no longer copied onto a PDF page as stored. `RowSink::turned` tells a sink the turn before `start`; `converters::image::probe_image` and the browser's `probeImage` report the displayed and stored sizes and the orientation. The rule, once: `DOCS/formats/orientation.md`. Open: HEIF's `imir` axis follows libheif (0 flips top to bottom); ISO/IEC 23008-12's wording and libavif read axis 0 as a vertical axis (left to right). Our fixtures are libheif's, so they agree with us; no Apple file with `imir` has been seen. A PDF page's embedded JPEG is extracted (`pdf -> jpeg`) with its Exif as is.
+
 - 2026-12-21: What LimeKit (a site on the modules) reported against 1.6.0, fixed for 1.6.1 (branch `fix/limekit-1.6.1`).
   - **ADTS without ID3.** `.aac` is written without an ID3 tag (Firefox refuses a stream behind one); `--adts-tags` (`adtsTags`) is the way back.
   - **Lengths that say what they are.** An ADTS stream's length is counted (192 KB or less) or estimated from frames at its start, middle and end; a Matroska Duration's frames are `estimated`.
