@@ -251,6 +251,7 @@ impl Refused {
                 frames: None,
                 duration: Some(frames as f64 / f64::from(sample_rate.max(1))),
                 estimated: true,
+                start_us: None,
             },
         })
     }
@@ -288,6 +289,7 @@ impl Refused {
                 frames: None,
                 duration: audio.seconds,
                 estimated: false,
+                start_us: None,
             },
         }
     }

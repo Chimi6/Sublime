@@ -98,6 +98,7 @@ impl<L: Locate> Packets for PcmFile<L> {
             frames: Some(located.bytes / frame_bytes),
             duration: None,
             estimated: false,
+            start_us: Some(0),
         })
     }
 

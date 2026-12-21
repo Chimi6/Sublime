@@ -347,6 +347,7 @@ impl Packets for Mp3Packets {
             frames,
             duration: frames.is_none().then(estimate),
             estimated: frames.is_none(),
+            start_us: Some(0),
         })
     }
 

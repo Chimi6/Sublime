@@ -1112,6 +1112,294 @@ export async function remux(backend, source, from, to, options = {}, turn = (wor
   return result;
 }
 
+/** An error the demuxer named: `code` is `damaged`, `not-video`, `container-unsupported` (with `container`), `codec-unsupported` (with `codec`) or `failed`. */
+export class DemuxError extends Error {
+  constructor({ code = "failed", message = "the file could not be opened for its packets", codec, container } = {}) {
+    super(message);
+    this.name = "DemuxError";
+    this.code = code;
+    if (codec !== undefined) {
+      this.codec = codec;
+    }
+    if (container !== undefined) {
+      this.container = container;
+    }
+  }
+}
+
+function demuxFailure(message) {
+  let fields;
+  try {
+    fields = JSON.parse(message);
+  } catch {
+    fields = { code: "failed", message };
+  }
+  return new DemuxError(fields);
+}
+
+/** How far a track's flags are checked against its samples, as the module numbers it. */
+const FLAG_LEVELS = { container: 0, keys: 1, all: 2 };
+
+/**
+ * Samples of one track that lie this close together in the file are read
+ * with one read of the source (a track's samples take turns with the
+ * other tracks' in a file, so there are gaps between them), up to this
+ * many bytes at once.
+ */
+const PACKET_GAP = 64 << 10;
+const PACKET_RUN = 16 << 20;
+
+/** Runs `ask` on demuxer `handle` until it stops asking for ranges of the source, feeding each. */
+async function demuxRounds(backend, handle, read, ask, reached) {
+  for (let round = 0; ; round += 1) {
+    const answer = await ask();
+    if (answer.code === 0) {
+      return answer;
+    }
+    if (answer.code !== NEED) {
+      throw demuxFailure(answer.message);
+    }
+    if (round > 16_000_000) {
+      throw new DemuxError({ message: "the file's index could not be gathered" });
+    }
+    for (const row of answer.aux.split("\n")) {
+      const [offset, length] = row.split(" ").map(Number);
+      const bytes = await read(offset, length);
+      if (bytes.length !== length) {
+        throw new DemuxError({ message: `the source gave ${bytes.length} bytes at ${offset}, not the ${length} asked for` });
+      }
+      const fed = await backend.demuxFeed(handle, offset, bytes);
+      if (fed.code !== 0) {
+        throw new DemuxError({ message: fed.message });
+      }
+      reached?.(offset + length);
+    }
+  }
+}
+
+function bytesOfHex(text) {
+  const bytes = new Uint8Array(text.length / 2);
+  for (let at = 0; at < bytes.length; at += 1) {
+    bytes[at] = Number.parseInt(text.slice(at * 2, at * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+/**
+ * A media file opened for its packets: what `sublime.openDemuxer` resolves
+ * to; see there and `wasm/README.md`.
+ */
+export class Demuxer {
+  #backend;
+  #handle;
+  #read;
+  #packets;
+  #fresh;
+  #places = new Map();
+  #indexes = new Map();
+  #work = Promise.resolve();
+  #closed = false;
+
+  constructor(backend, handle, source, read, described) {
+    this.#backend = backend;
+    this.#handle = handle;
+    this.#read = read;
+    const isBlob = typeof Blob !== "undefined" && source instanceof Blob;
+    const sync = isBlob && typeof FileReaderSync === "function" ? new FileReaderSync() : null;
+    // A read of a `Blob` is a buffer of its own; what `read` of another
+    // source returns may be a view of something it keeps.
+    this.#fresh = isBlob;
+    this.#packets = !isBlob
+      ? async (offset, length) => view(await source.read(offset, length), "what read returns")
+      : sync
+        ? async (offset, length) => new Uint8Array(sync.readAsArrayBuffer(source.slice(offset, offset + length)))
+        : async (offset, length) => new Uint8Array(await source.slice(offset, offset + length).arrayBuffer());
+    const { tracks, creationTime, ...facts } = described;
+    Object.assign(this, facts);
+    /** When the file says it was made (ISO 8601), or null. */
+    this.creationTime = creationTime === null ? null : new Date(creationTime * 1000).toISOString();
+    this.tracks = tracks.map(({ index, description, ...track }) => {
+      this.#places.set(track.id, index);
+      return { ...track, description: description === null ? null : bytesOfHex(description) };
+    });
+  }
+
+  #place(trackId) {
+    if (this.#closed) {
+      throw new DemuxError({ message: "the demuxer is closed" });
+    }
+    const place = this.#places.get(trackId);
+    if (place === undefined) {
+      throw new RangeError(`the file has no track ${trackId}`);
+    }
+    return place;
+  }
+
+  /**
+   * The whole sample index of track `trackId` (a track's `id`), in decode
+   * order. `flags` says how far the flags are checked against the samples:
+   * `"container"` (what the file's index says and its times show; nothing
+   * is read), `"keys"` (the default: the first bytes of every sample the
+   * file calls a key are read, some hundreds of bytes each), `"all"` (of
+   * every sample). The same object is given again for the same track
+   * until more is asked of the flags; its arrays are the caller's.
+   */
+  index(trackId, { flags = "keys" } = {}) {
+    if (!(flags in FLAG_LEVELS)) {
+      return Promise.reject(new TypeError('flags must be "container", "keys" or "all"'));
+    }
+    let place;
+    try {
+      place = this.#place(trackId);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const run = this.#work.then(() => this.#index(place, flags));
+    this.#work = run.catch(() => {});
+    return run;
+  }
+
+  async #index(place, flags) {
+    const held = this.#indexes.get(place);
+    const detached = held && held.count > 0 && held.size.buffer.byteLength === 0;
+    if (held && !detached && FLAG_LEVELS[held.flagsFrom] >= FLAG_LEVELS[flags]) {
+      return held;
+    }
+    if (this.#closed) {
+      throw new DemuxError({ message: "the demuxer is closed" });
+    }
+    const backend = this.#backend;
+    const handle = this.#handle;
+    await demuxRounds(backend, handle, this.#read, () => backend.demuxVerify(handle, place, FLAG_LEVELS[flags]));
+    const answer = await backend.demuxIndex(handle, place);
+    if (answer.code !== 0) {
+      throw new DemuxError({ message: answer.message });
+    }
+    const { count, timescale, startTicks, presentedTicks, reorderDepth, flagsFrom } = JSON.parse(answer.message);
+    // Each column a buffer of its own, so any of them can be transferred.
+    const bytes = answer.bytes;
+    let at = bytes.byteOffset;
+    const column = (Kind, width) => {
+      const values = new Kind(bytes.buffer.slice(at, at + count * width));
+      at += count * width;
+      return values;
+    };
+    const index = {
+      count,
+      timescale,
+      offset: column(Float64Array, 8),
+      dts: column(Float64Array, 8),
+      size: column(Uint32Array, 4),
+      ptsOffset: column(Int32Array, 4),
+      duration: column(Uint32Array, 4),
+      flags: column(Uint8Array, 1),
+      keyframes: null,
+      startTicks,
+      presentedTicks,
+      reorderDepth,
+      flagsFrom,
+    };
+    let keys = 0;
+    for (let sample = 0; sample < count; sample += 1) {
+      keys += index.flags[sample] & 1;
+    }
+    index.keyframes = new Uint32Array(keys);
+    for (let sample = 0, next = 0; sample < count; sample += 1) {
+      if (index.flags[sample] & 1) {
+        index.keyframes[next] = sample;
+        next += 1;
+      }
+    }
+    this.#indexes.set(place, index);
+    return index;
+  }
+
+  /**
+   * Packets `first` to `first + count - 1` of track `trackId` in decode
+   * order, fewer where the track ends: `{ sample, data }` each, `data` a
+   * Uint8Array with a buffer of its own. Nothing but these is held.
+   */
+  async read(trackId, first, count) {
+    const place = this.#place(trackId);
+    if (!Number.isInteger(first) || !Number.isInteger(count) || first < 0 || count < 0) {
+      throw new RangeError("first and count must be whole numbers, not negative");
+    }
+    const answer = await this.#backend.demuxRanges(this.#handle, place, first, count);
+    const table = new DataView(answer.bytes.buffer, answer.bytes.byteOffset, answer.bytes.byteLength);
+    const found = Math.floor(answer.bytes.byteLength / 12);
+    const packets = [];
+    for (let at = 0; at < found; ) {
+      // A run of samples that lie close together: one read.
+      const start = table.getFloat64(at * 12, true);
+      let end = start + table.getUint32(at * 12 + 8, true);
+      let last = at + 1;
+      while (last < found) {
+        const offset = table.getFloat64(last * 12, true);
+        const next = offset + table.getUint32(last * 12 + 8, true);
+        if (offset < end || offset - end > PACKET_GAP || next - start > PACKET_RUN) {
+          break;
+        }
+        end = next;
+        last += 1;
+      }
+      const bytes = await this.#packets(start, end - start);
+      if (bytes.length !== end - start) {
+        throw new DemuxError({ message: `the source gave ${bytes.length} bytes at ${start}, not the ${end - start} asked for` });
+      }
+      const whole = this.#fresh && last === at + 1 && bytes.byteOffset === 0 && bytes.buffer.byteLength === bytes.length;
+      for (; at < last; at += 1) {
+        const offset = table.getFloat64(at * 12, true) - start;
+        const size = table.getUint32(at * 12 + 8, true);
+        packets.push({ sample: first + at, data: whole ? bytes : bytes.slice(offset, offset + size) });
+      }
+    }
+    return packets;
+  }
+
+  /** Lets the module's copy of the index go. The indexes and packets already given stay the caller's. */
+  close() {
+    if (!this.#closed) {
+      this.#closed = true;
+      const closing = this.#backend.demuxClose(this.#handle);
+      if (closing instanceof Promise) {
+        closing.catch(() => {});
+      }
+    }
+  }
+}
+
+/** Opens a media file for its packets; see `Sublime.openDemuxer`. */
+export async function openDemuxer(backend, source, options = {}) {
+  const isBlob = typeof Blob !== "undefined" && source instanceof Blob;
+  if (!isBlob && (!source || typeof source.read !== "function" || !(source.size >= 0))) {
+    throw new TypeError("the source must be a Blob, a File, or { size, read(offset, length) }");
+  }
+  const { onIndexProgress } = options;
+  const size = source.size;
+  const read = readingAhead(source);
+  const opened = await backend.demuxOpen(size);
+  if (opened.handle < 0) {
+    throw demuxFailure(opened.message);
+  }
+  let described;
+  try {
+    let furthest = 0;
+    const reached = onIndexProgress
+      ? (end) => {
+        furthest = Math.max(furthest, Math.min(end, size));
+        onIndexProgress(furthest, size);
+      }
+      : null;
+    const answer = await demuxRounds(backend, opened.handle, read, () => backend.demuxAdvance(opened.handle), reached);
+    described = JSON.parse(answer.message);
+  } catch (error) {
+    await backend.demuxClose(opened.handle);
+    throw error;
+  }
+  onIndexProgress?.(size, size);
+  return new Demuxer(backend, opened.handle, source, read, described);
+}
+
 const MIME = {
   mp4: "video/mp4",
   mov: "video/quicktime",
@@ -1239,5 +1527,35 @@ export function exportsBackend(getExports) {
       return { code, message: code ? message() : "" };
     },
     muxClose: (handle) => getExports().mux_close(handle),
+    demuxOpen: (length) => {
+      const handle = getExports().demux_open(length);
+      return { handle, message: handle < 0 ? message() : "" };
+    },
+    demuxFeed: (handle, offset, bytes) => {
+      // The module takes the buffer over.
+      const code = getExports().demux_feed(handle, offset, place(bytes), bytes.length);
+      return { code, message: code ? message() : "" };
+    },
+    demuxAdvance: (handle) => {
+      const exports = getExports();
+      const code = exports.demux_advance(handle);
+      return { code, message: message(), aux: code === NEED ? text(exports.aux_ptr(), exports.aux_len()) : "" };
+    },
+    demuxVerify: (handle, track, level) => {
+      const exports = getExports();
+      const code = exports.demux_verify(handle, track, level);
+      return { code, message: message(), aux: code === NEED ? text(exports.aux_ptr(), exports.aux_len()) : "" };
+    },
+    demuxIndex: (handle, track) => {
+      const exports = getExports();
+      const code = exports.demux_index(handle, track);
+      return { code, message: message(), bytes: code ? new Uint8Array(0) : copy(exports.output_ptr(), exports.output_len()) };
+    },
+    demuxRanges: (handle, track, first, count) => {
+      const exports = getExports();
+      const found = exports.demux_ranges(handle, track, first, count) >>> 0;
+      return { bytes: copy(exports.output_ptr(), found * 12) };
+    },
+    demuxClose: (handle) => getExports().demux_close(handle),
   };
 }
