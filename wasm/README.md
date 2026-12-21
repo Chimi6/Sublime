@@ -384,7 +384,11 @@ const info = await sublime.probeAudio(file);
 const decoding = sublime.decodeAudio(file, { start: 30, end: 90 });
 // What probeAudio says, as soon as the file's start is read: it settles
 // whether or not the loop below has begun.
-const { sampleRate, channels: count } = await decoding.info;
+const { sampleRate, channels: count, decodable, codec } = await decoding.info;
+if (!decodable) {
+  // Described, but no decoder here for `codec` (WMA in ASF, AC-3, ...):
+  // the loop below would reject with codec-unsupported. Check first.
+}
 for await (const { channels, frameOffset } of decoding) {
   // channels: a Float32Array a channel, full scale at 1.0; frameOffset: the
   // frame of the audio its first sample is (here from 30 * sampleRate on).
@@ -411,7 +415,10 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   | uncompressed | yes | yes | | |
 
   Anything else is described (`probeAudio`, `decodable: false`) and
-  refused by name: `AudioDecodeError` with `code: "codec-unsupported"`
+  refused by name; check `decodable` (in `probeAudio`'s answer, or
+  `await decoding.info`) before counting on the samples, since a file
+  whose header reads (an ASF file's, say) is described before its codec
+  is found to have no decoder here, and its decoding then rejects: `AudioDecodeError` with `code: "codec-unsupported"`
   and `codec` (`ac3`, `eac3`, ...). That includes files of a codec of
   their own there is no decoder for: MPEG audio Layer II and I (`.mp2`,
   `.mp1`; `codec` `mp2`, `mp1`, also in MPEG-TS) and ASF (`.wma`;

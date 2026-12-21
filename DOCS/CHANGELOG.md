@@ -12,6 +12,10 @@ section under a version heading.
 - `probeAudio` (and `decodeAudio`'s `info`) gives an ADTS stream's length within a few percent where it could be off by a third or more (a 2-minute file said 81.6 s): the estimate was the file's size over its first frame's, and a stream's first frames are often far smaller or larger than the rest. It is now the average of the frames in three stretches of the file (its start, middle and end, 64 KB each), and a file of 192 KB or less has its frames counted, its length exact (`estimated: false`).
 - `probeAudio` says `estimated: true` for audio in Matroska and WebM (but FLAC, which states its length): the frames it gave from the segment's Duration, kept to a millisecond and counting the last block whole, were not those the packets decode to (an hour of ffmpeg's AAC said 158,761,014 and decoded to 158,760,960) yet were said to be exact.
 
+### Added
+
+- wasm/README.md says to check `decodable` (in `probeAudio`'s answer or `await decoding.info`) before decoding: a file whose header reads (an ASF header) is described, `decodable: false`, and its decoding then rejects.
+
 ## [1.6.0] - 2026-12-20
 
 ### Changed
