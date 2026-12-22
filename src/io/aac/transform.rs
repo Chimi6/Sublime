@@ -3,6 +3,23 @@
 
 use std::f64::consts::PI;
 
+/// Complex values, their real and their imaginary parts apart, so that
+/// the passes over them are loops the compiler makes vectors of.
+#[derive(Clone)]
+pub struct Parts {
+    pub re: Vec<f32>,
+    pub im: Vec<f32>,
+}
+
+impl Parts {
+    pub fn new(size: usize) -> Parts {
+        Parts {
+            re: vec![0.0; size],
+            im: vec![0.0; size],
+        }
+    }
+}
+
 /// A complex FFT of a power-of-two size, forward (`exp(-2πi jk/n)`),
 /// unscaled, in place.
 pub struct Fft {
@@ -13,7 +30,7 @@ pub struct Fft {
     /// other: the pass of half-size h (4, 8, ... n/2) takes
     /// `exp(-2πi k/(2h))` for k under h, from h - 4 on, so that it reads
     /// them in order.
-    twiddles: Vec<[f32; 2]>,
+    twiddles: Parts,
 }
 
 impl Fft {
@@ -23,17 +40,15 @@ impl Fft {
         let reversed = (0..size)
             .map(|index| ((index as u32).reverse_bits() >> (32 - bits)) as u16)
             .collect();
-        let whole: Vec<[f32; 2]> = (0..size / 2)
-            .map(|index| {
-                let angle = -2.0 * PI * index as f64 / size as f64;
-                [angle.cos() as f32, angle.sin() as f32]
-            })
-            .collect();
-        let mut twiddles = Vec::with_capacity(size);
+        let mut twiddles = Parts::new(0);
         let mut half = 4;
         while half < size {
             let stride = size / (2 * half);
-            twiddles.extend((0..half).map(|index| whole[index * stride]));
+            for index in 0..half {
+                let angle = -2.0 * PI * (index * stride) as f64 / size as f64;
+                twiddles.re.push(angle.cos() as f32);
+                twiddles.im.push(angle.sin() as f32);
+            }
             half *= 2;
         }
         Fft {
@@ -43,59 +58,160 @@ impl Fft {
         }
     }
 
-    pub fn size(&self) -> usize {
-        self.size
-    }
-
     /// Transforms `input` into `output`, both of the transform's size.
-    pub fn process(&self, input: &[[f32; 2]], output: &mut [[f32; 2]]) {
+    pub fn process(&self, input: &Parts, output: &mut Parts) {
         let size = self.size;
-        if input.len() < size || output.len() < size {
+        let (Some(input_re), Some(input_im), Some(re), Some(im)) = (
+            input.re.get(..size),
+            input.im.get(..size),
+            output.re.get_mut(..size),
+            output.im.get_mut(..size),
+        ) else {
             return;
-        }
-        let output = &mut output[..size];
+        };
         // The first two passes at once, on inputs taken in bit-reversed
         // order: four points with no multiplication.
-        for (quad, places) in output
-            .chunks_exact_mut(4)
-            .zip(self.reversed.chunks_exact(4))
-        {
-            let first = input[usize::from(places[0])];
-            let second = input[usize::from(places[1])];
-            let third = input[usize::from(places[2])];
-            let fourth = input[usize::from(places[3])];
+        let quads = re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4));
+        for ((quad_re, quad_im), places) in quads.zip(self.reversed.chunks_exact(4)) {
+            let point = |at: usize| {
+                let place = usize::from(places[at]);
+                [input_re[place], input_im[place]]
+            };
+            let (first, second, third, fourth) = (point(0), point(1), point(2), point(3));
             let sum_low = [first[0] + second[0], first[1] + second[1]];
             let difference_low = [first[0] - second[0], first[1] - second[1]];
             let sum_high = [third[0] + fourth[0], third[1] + fourth[1]];
             let difference_high = [third[0] - fourth[0], third[1] - fourth[1]];
-            quad[0] = [sum_low[0] + sum_high[0], sum_low[1] + sum_high[1]];
-            quad[2] = [sum_low[0] - sum_high[0], sum_low[1] - sum_high[1]];
             // Times -i: (re, im) becomes (im, -re).
-            quad[1] = [
+            quad_re.copy_from_slice(&[
+                sum_low[0] + sum_high[0],
                 difference_low[0] + difference_high[1],
-                difference_low[1] - difference_high[0],
-            ];
-            quad[3] = [
+                sum_low[0] - sum_high[0],
                 difference_low[0] - difference_high[1],
+            ]);
+            quad_im.copy_from_slice(&[
+                sum_low[1] + sum_high[1],
+                difference_low[1] - difference_high[0],
+                sum_low[1] - sum_high[1],
                 difference_low[1] + difference_high[0],
-            ];
+            ]);
         }
+        // The rest two at a time, each pair's values read and written
+        // once, and the last alone where their number is odd.
         let mut half = 4;
-        while half < size {
-            let Some(twiddles) = self.twiddles.get(half - 4..2 * half - 4) else {
+        while 4 * half <= size {
+            let (Some(near), Some(far)) = (self.pass(half), self.pass(2 * half)) else {
                 return;
             };
-            for block in output.chunks_exact_mut(2 * half) {
-                let (low, high) = block.split_at_mut(half);
-                for ((low, high), twiddle) in low.iter_mut().zip(high.iter_mut()).zip(twiddles) {
-                    let real = high[0] * twiddle[0] - high[1] * twiddle[1];
-                    let imaginary = high[0] * twiddle[1] + high[1] * twiddle[0];
-                    *high = [low[0] - real, low[1] - imaginary];
-                    *low = [low[0] + real, low[1] + imaginary];
-                }
+            let blocks = re.chunks_exact_mut(4 * half);
+            for (block_re, block_im) in blocks.zip(im.chunks_exact_mut(4 * half)) {
+                let (first_re, second_re) = block_re.split_at_mut(2 * half);
+                let (first_im, second_im) = block_im.split_at_mut(2 * half);
+                two_passes([first_re, second_re], [first_im, second_im], near, far);
             }
-            half *= 2;
+            half *= 4;
         }
+        if half < size {
+            let Some(twiddles) = self.pass(half) else {
+                return;
+            };
+            let (low_re, high_re) = re.split_at_mut(half);
+            let (low_im, high_im) = im.split_at_mut(half);
+            last_pass((low_re, low_im), (high_re, high_im), twiddles);
+        }
+    }
+
+    /// The twiddles of the pass of half-size `half`.
+    fn pass(&self, half: usize) -> Option<(&[f32], &[f32])> {
+        let range = half - 4..2 * half - 4;
+        let re = self.twiddles.re.get(range.clone())?;
+        Some((re, self.twiddles.im.get(range)?))
+    }
+}
+
+/// A value and another times a twiddle: their sum and their difference.
+#[inline(always)]
+fn butterfly(low: [f32; 2], high: [f32; 2], twiddle: [f32; 2]) -> [[f32; 2]; 2] {
+    let real = high[0] * twiddle[0] - high[1] * twiddle[1];
+    let imaginary = high[0] * twiddle[1] + high[1] * twiddle[0];
+    [
+        [low[0] + real, low[1] + imaginary],
+        [low[0] - real, low[1] - imaginary],
+    ]
+}
+
+/// One block of the pass whose twiddles are `near` and of the one after
+/// it, with `far`: the block's halves of real and of imaginary parts.
+#[inline]
+fn two_passes(
+    re: [&mut [f32]; 2],
+    im: [&mut [f32]; 2],
+    near: (&[f32], &[f32]),
+    far: (&[f32], &[f32]),
+) {
+    let half = near.0.len();
+    let [first_re, second_re] = re;
+    let [first_im, second_im] = im;
+    let (a_re, b_re) = first_re.split_at_mut(half);
+    let (a_im, b_im) = first_im.split_at_mut(half);
+    let (c_re, d_re) = second_re.split_at_mut(half);
+    let (c_im, d_im) = second_im.split_at_mut(half);
+    quarters(a_re, a_im, b_re, b_im, c_re, c_im, d_re, d_im, near, far);
+}
+
+/// The two passes over a block's quarters, all of one length.
+// Each quarter an argument of its own: so the compiler knows that they
+// lie apart, and need not find it out before every block.
+#[allow(clippy::too_many_arguments)]
+fn quarters(
+    a_re: &mut [f32],
+    a_im: &mut [f32],
+    b_re: &mut [f32],
+    b_im: &mut [f32],
+    c_re: &mut [f32],
+    c_im: &mut [f32],
+    d_re: &mut [f32],
+    d_im: &mut [f32],
+    near: (&[f32], &[f32]),
+    far: (&[f32], &[f32]),
+) {
+    let half = a_re.len();
+    let (a_im, b_re, b_im) = (&mut a_im[..half], &mut b_re[..half], &mut b_im[..half]);
+    let (c_re, c_im) = (&mut c_re[..half], &mut c_im[..half]);
+    let (d_re, d_im) = (&mut d_re[..half], &mut d_im[..half]);
+    let near = (&near.0[..half], &near.1[..half]);
+    let further = (&far.0[half..2 * half], &far.1[half..2 * half]);
+    let far = (&far.0[..half], &far.1[..half]);
+    for at in 0..half {
+        let twiddle = [near.0[at], near.1[at]];
+        let [first, second] = butterfly([a_re[at], a_im[at]], [b_re[at], b_im[at]], twiddle);
+        let [third, fourth] = butterfly([c_re[at], c_im[at]], [d_re[at], d_im[at]], twiddle);
+        let [low, high] = butterfly(first, third, [far.0[at], far.1[at]]);
+        [a_re[at], a_im[at]] = low;
+        [c_re[at], c_im[at]] = high;
+        let [low, high] = butterfly(second, fourth, [further.0[at], further.1[at]]);
+        [b_re[at], b_im[at]] = low;
+        [d_re[at], d_im[at]] = high;
+    }
+}
+
+/// A pass whose block is the whole transform.
+fn last_pass(
+    low: (&mut [f32], &mut [f32]),
+    high: (&mut [f32], &mut [f32]),
+    twiddles: (&[f32], &[f32]),
+) {
+    let low = low.0.iter_mut().zip(low.1);
+    let high = high.0.iter_mut().zip(high.1);
+    let twiddles = twiddles.0.iter().zip(twiddles.1);
+    for ((low, high), twiddle) in low.zip(high).zip(twiddles) {
+        let [sum, difference] = butterfly(
+            [*low.0, *low.1],
+            [*high.0, *high.1],
+            [*twiddle.0, *twiddle.1],
+        );
+        [*low.0, *low.1] = sum;
+        [*high.0, *high.1] = difference;
     }
 }
 
@@ -106,35 +222,33 @@ pub struct Imdct {
     lines: usize,
     fft: Fft,
     /// `scale * exp(-iπ(4j + 1)/(4M))`, applied before the FFT.
-    before: Vec<[f32; 2]>,
+    before: Parts,
     /// `exp(-iπ j/M)`, applied after it.
-    after: Vec<[f32; 2]>,
-    folded: Vec<[f32; 2]>,
-    turned: Vec<[f32; 2]>,
+    after: Parts,
+    folded: Parts,
+    turned: Parts,
 }
 
 impl Imdct {
     pub fn new(lines: usize, scale: f64) -> Imdct {
         let half = lines / 2;
-        let before = (0..half)
-            .map(|index| {
-                let angle = -PI * (4 * index + 1) as f64 / (4 * lines) as f64;
-                [(scale * angle.cos()) as f32, (scale * angle.sin()) as f32]
-            })
-            .collect();
-        let after = (0..half)
-            .map(|index| {
-                let angle = -PI * index as f64 / lines as f64;
-                [angle.cos() as f32, angle.sin() as f32]
-            })
-            .collect();
+        let mut before = Parts::new(half);
+        let mut after = Parts::new(half);
+        for index in 0..half {
+            let angle = -PI * (4 * index + 1) as f64 / (4 * lines) as f64;
+            before.re[index] = (scale * angle.cos()) as f32;
+            before.im[index] = (scale * angle.sin()) as f32;
+            let angle = -PI * index as f64 / lines as f64;
+            after.re[index] = angle.cos() as f32;
+            after.im[index] = angle.sin() as f32;
+        }
         Imdct {
             lines,
             fft: Fft::new(half),
             before,
             after,
-            folded: vec![[0.0; 2]; half],
-            turned: vec![[0.0; 2]; half],
+            folded: Parts::new(half),
+            turned: Parts::new(half),
         }
     }
 
@@ -144,26 +258,34 @@ impl Imdct {
     /// `y[n] = y[3M - 1 - n]` in the second.
     pub fn middle(&mut self, spectrum: &[f32], middle: &mut [f32]) {
         let lines = self.lines;
-        if spectrum.len() < lines || middle.len() < lines {
+        let (Some(spectrum), Some(middle)) = (spectrum.get(..lines), middle.get_mut(..lines))
+        else {
             return;
-        }
-        let half = lines / 2;
-        for (index, (folded, twiddle)) in self.folded.iter_mut().zip(&self.before).enumerate() {
-            let real = spectrum[lines - 1 - 2 * index];
-            let imaginary = -spectrum[2 * index];
-            *folded = [
-                real * twiddle[0] - imaginary * twiddle[1],
-                real * twiddle[1] + imaginary * twiddle[0],
-            ];
+        };
+        // Pairs from the front give the imaginary parts, pairs from the
+        // back the real ones.
+        let pairs = spectrum.chunks_exact(2).zip(spectrum.rchunks_exact(2));
+        let folded = self.folded.re.iter_mut().zip(&mut self.folded.im);
+        let twiddles = self.before.re.iter().zip(&self.before.im);
+        for ((folded, twiddle), (front, back)) in folded.zip(twiddles).zip(pairs) {
+            let real = back[1];
+            let imaginary = -front[0];
+            *folded.0 = real * twiddle.0 - imaginary * twiddle.1;
+            *folded.1 = real * twiddle.1 + imaginary * twiddle.0;
         }
         self.fft.process(&self.folded, &mut self.turned);
-        for (index, (turned, twiddle)) in self.turned.iter().zip(&self.after).enumerate() {
-            let real = turned[0] * twiddle[0] - turned[1] * twiddle[1];
-            let imaginary = turned[0] * twiddle[1] + turned[1] * twiddle[0];
-            middle[2 * index] = real;
-            middle[lines - 1 - 2 * index] = imaginary;
+        // The real parts go to the even places from the front, the
+        // imaginary ones to the odd places from the back: the pair at
+        // `index` takes the real part of `index` and the imaginary one
+        // of its mirror.
+        let real = self.turned.re.iter().zip(&self.turned.im);
+        let real = real.zip(self.after.re.iter().zip(&self.after.im));
+        for ((turned, twiddle), pair) in real.clone().zip(middle.chunks_exact_mut(2)) {
+            pair[0] = turned.0 * twiddle.0 - turned.1 * twiddle.1;
         }
-        debug_assert_eq!(half * 2, lines);
+        for ((turned, twiddle), pair) in real.zip(middle.rchunks_exact_mut(2)) {
+            pair[1] = turned.0 * twiddle.1 + turned.1 * twiddle.0;
+        }
     }
 }
 
@@ -228,25 +350,29 @@ mod tests {
 
     #[test]
     fn the_fft_is_the_sum_it_stands_for() {
-        for size in [4usize, 8, 64, 512] {
+        for size in [4usize, 8, 16, 32, 64, 512] {
             let values = noise(2 * size);
-            let input: Vec<[f32; 2]> = values.chunks(2).map(|pair| [pair[0], pair[1]]).collect();
-            let mut output = vec![[0.0f32; 2]; size];
+            let mut input = Parts::new(size);
+            for (index, pair) in values.chunks(2).enumerate() {
+                input.re[index] = pair[0];
+                input.im[index] = pair[1];
+            }
+            let mut output = Parts::new(size);
             Fft::new(size).process(&input, &mut output);
             for bin in [0, 1, size / 2 - 1, size - 1] {
                 let mut real = 0.0f64;
                 let mut imaginary = 0.0f64;
-                for (index, value) in input.iter().enumerate() {
+                for (index, value) in values.chunks(2).enumerate() {
                     let angle = -2.0 * PI * (index * bin) as f64 / size as f64;
                     real += f64::from(value[0]) * angle.cos() - f64::from(value[1]) * angle.sin();
                     imaginary +=
                         f64::from(value[0]) * angle.sin() + f64::from(value[1]) * angle.cos();
                 }
                 assert!(
-                    (f64::from(output[bin][0]) - real).abs() < 1e-3,
+                    (f64::from(output.re[bin]) - real).abs() < 1e-3,
                     "{size} {bin}"
                 );
-                assert!((f64::from(output[bin][1]) - imaginary).abs() < 1e-3);
+                assert!((f64::from(output.im[bin]) - imaginary).abs() < 1e-3);
             }
         }
     }
