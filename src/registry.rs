@@ -872,8 +872,8 @@ mod tests {
                 }
                 let planned = plan(all_converters(), from, to, &options);
                 let either_is_pdf = *from == &PDF || *to == &PDF;
-                // Nothing reads a cursor back out, PDF included.
-                let writable = to.id != "cur";
+                // Nothing is written as a cursor or a drawing, from PDF included.
+                let writable = to.id != "cur" && to.id != "svg";
                 let tables_from_pdf = *from == &PDF && to.category == Category::Data;
                 let expected = writable
                     && !tables_from_pdf
@@ -1012,8 +1012,8 @@ mod tests {
                 "ppm",
                 "qoi",
                 "rtf",
-                "text",
                 "svg",
+                "text",
                 "tga",
                 "tiff",
                 "toml",
