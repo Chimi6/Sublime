@@ -642,11 +642,15 @@ fn read_unguarded(
 }
 
 /// A picture inside a drawing, held whole: refused at its header when it
-/// has more pixels than the drawing may still hold.
+/// has more pixels than the drawing may still hold. Kept as RGBA, the form
+/// it is drawn from, so that no second copy is made of it.
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
 #[derive(Default)]
 struct Held {
     most: u64,
+    /// Whether that is why it was not read.
+    is_too_large: bool,
+    channels: usize,
     collect: Collect,
 }
 
@@ -654,13 +658,27 @@ struct Held {
 impl RowSink for Held {
     fn start(&mut self, width: u32, height: u32, color: ColorType) -> std::io::Result<()> {
         if u64::from(width) * u64::from(height) > self.most {
+            self.is_too_large = true;
             return Err(crate::limits::LimitError::TooLarge.into());
         }
-        self.collect.start(width, height, color)
+        self.channels = color.channels();
+        self.collect.start(width, height, ColorType::Rgba)
     }
 
     fn row(&mut self, pixels: &[u8]) -> std::io::Result<()> {
-        self.collect.row(pixels)
+        if self.channels == 4 {
+            return self.collect.row(pixels);
+        }
+        let held = &mut self.collect.image.pixels;
+        for pixel in pixels.chunks_exact(self.channels) {
+            held.extend_from_slice(&match pixel {
+                [gray] => [*gray, *gray, *gray, 255],
+                [gray, alpha] => [*gray, *gray, *gray, *alpha],
+                [red, green, blue, ..] => [*red, *green, *blue, 255],
+                [] => [0; 4],
+            });
+        }
+        Ok(())
     }
 }
 
@@ -691,8 +709,11 @@ fn draw_svg(
             most,
             ..Held::default()
         };
-        decode_image(bytes, &mut held).ok()?;
-        Some(held.collect.image)
+        let read = decode_image(bytes, &mut held);
+        if held.is_too_large {
+            return Err(crate::limits::LimitError::TooLarge);
+        }
+        Ok(read.ok().map(|()| held.collect.image))
     };
     let mut fonts = Vec::new();
     if let Some(font) = &context.options.font {

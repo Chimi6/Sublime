@@ -6,9 +6,10 @@
 
 use std::rc::Rc;
 
-use super::geom::{Path, Point, Rect, Segment, Transform};
+use super::geom::{Path, Point, Polyline, Rect, Segment, Transform};
 use super::raster::Edges;
 use super::stroke::{LineCap, LineJoin, StrokeStyle, stroke};
+use crate::limits::DRAW_POINTS;
 
 /// How far a flattened curve may stray from the true one, in device pixels.
 pub const TOLERANCE: f64 = 0.1;
@@ -95,12 +96,17 @@ impl Shape {
         Shape::polygon(corners)
     }
 
-    /// The shape's edges, written into `edges` (whose memory is reused).
-    pub fn edges_into(&self, edges: &mut Edges) {
+    /// The shape's edges, written into `edges` (whose memory is reused);
+    /// false when there are more than `limits::DRAW_POINTS`, and what is
+    /// written is only some of them.
+    pub fn edges_into(&self, edges: &mut Edges) -> bool {
         edges.clear();
+        let mut is_whole = true;
         match &self.geometry {
             Geometry::Fill { path, transform } => {
-                for line in path.flatten(transform, TOLERANCE) {
+                let lines = path.flatten(transform, TOLERANCE);
+                is_whole = is_within(&lines);
+                for line in lines {
                     edges.add_polygon(line.points.into_iter());
                 }
             }
@@ -111,13 +117,16 @@ impl Shape {
             } => {
                 let tolerance = TOLERANCE / transform.max_scale().max(1e-9);
                 let lines = path.flatten(&Transform::IDENTITY, tolerance);
-                for polygon in stroke(&lines, style, tolerance) {
+                let polygons = stroke(&lines, style, tolerance);
+                is_whole = is_within(&lines) && polygons.is_some();
+                for polygon in polygons.unwrap_or_default() {
                     edges.add_polygon(polygon.iter().map(|point| transform.apply(*point)));
                 }
             }
             Geometry::Polygon(points) => edges.add_polygon(points.iter().copied()),
         }
         edges.finish();
+        is_whole
     }
 
     /// The shape's bounds as drawn, exactly (it is flattened to find them).
@@ -126,6 +135,12 @@ impl Shape {
         self.edges_into(&mut edges);
         edges.bounds()
     }
+}
+
+/// Whether a flattened path was not cut short.
+fn is_within(lines: &[Polyline]) -> bool {
+    let points: usize = lines.iter().map(|line| line.points.len()).sum();
+    points < DRAW_POINTS
 }
 
 /// The bounds of a path's points and control points once mapped.

@@ -835,7 +835,8 @@ impl Builder<'_, '_> {
                     to_user = to_user.then(&Transform::skew_x(14.0));
                 }
                 let outline = face.outline(glyph.glyph);
-                self.spend(outline.segments.len() as u64);
+                // They are held until drawn.
+                self.spend(outline.segments.len() as u64 * 4);
                 if style.text.weight >= 600
                     && face.description.weight + 150 <= style.text.weight.min(700)
                 {
@@ -1023,7 +1024,7 @@ fn emboldened(path: &Path, width: f64) -> Path {
     // Which way round the letter's outsides go: the stroke must wind the
     // same way, or it would cut into them.
     let own: f64 = lines.iter().map(|line| area(&line.points)).sum();
-    let polygons = stroke(&lines, &style, width / 50.0);
+    let polygons = stroke(&lines, &style, width / 50.0).unwrap_or_default();
     let around: f64 = polygons.iter().map(|polygon| area(polygon)).sum();
     for mut polygon in polygons {
         if own * around < 0.0 {

@@ -137,6 +137,9 @@ impl Sheet {
         // A rule several of whose selectors match counts once, with the
         // most specific: the later of its places overrides alike.
         found.sort_unstable();
+        for (_, rule) in &found {
+            budget.take(self.rules[*rule].declarations.len() as u64)?;
+        }
         Ok(found
             .iter()
             .flat_map(|(_, rule)| self.rules[*rule].declarations.iter().cloned())

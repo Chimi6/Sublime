@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use super::document::Node;
-use super::scene::Builder;
+use super::scene::{Builder, TOO_MANY_PIXELS, TOO_MUCH};
 use super::style::{Axis, Context, view_box_transform};
 use super::values;
 use crate::draw::geom::{Rect, Transform};
@@ -58,10 +58,13 @@ impl Builder<'_, '_> {
                     }
                     return;
                 }
-                let image = (self.sources.decode)(&bytes, self.picture_pixels).map(to_rgba);
+                let left = self.sources.ledger.borrow().pictures.left();
+                let Ok(image) = (self.sources.decode)(&bytes, left) else {
+                    self.fail(TOO_MANY_PIXELS);
+                    return;
+                };
                 if let Some(image) = &image {
-                    let pixels = u64::from(image.width) * u64::from(image.height);
-                    self.picture_pixels = self.picture_pixels.saturating_sub(pixels);
+                    self.hold(image);
                 }
                 let image = image.map(Rc::new);
                 self.pictures.insert(index, image.clone());
@@ -72,6 +75,42 @@ impl Builder<'_, '_> {
             Some(image) => self.raster_picture(index, area, image, context, out),
             None => self.notes.add(UNREADABLE),
         }
+    }
+
+    /// Counts a picture held against what all of them may hold.
+    fn hold(&mut self, image: &Image) {
+        let pixels = u64::from(image.width) * u64::from(image.height);
+        let held = self.sources.ledger.borrow_mut().pictures.take(pixels);
+        if held.is_err() {
+            self.fail(TOO_MANY_PIXELS);
+        }
+    }
+
+    /// An element's picture halved so many times across and down, made
+    /// once however often it is drawn.
+    fn shrunk(&mut self, index: usize, image: Rc<Image>, across: u32, down: u32) -> Rc<Image> {
+        if across == 0 && down == 0 {
+            return image;
+        }
+        let key = (index, across, down);
+        if let Some(made) = self.halved.get(&key) {
+            return Rc::clone(made);
+        }
+        let pixels = u64::from(image.width) * u64::from(image.height);
+        let worked = self.sources.ledger.borrow_mut().draw.take(2 * pixels);
+        if worked.is_err() {
+            self.fail(TOO_MUCH);
+        }
+        if self.failed() {
+            return image;
+        }
+        let mut image = image;
+        for step in 0..across.max(down) {
+            image = Rc::new(halved(&image, step < across, step < down));
+        }
+        self.hold(&image);
+        self.halved.insert(key, Rc::clone(&image));
+        image
     }
 
     fn raster_picture(
@@ -105,16 +144,19 @@ impl Builder<'_, '_> {
         if context.style.smooth_images {
             let width_scale = to_device.a.hypot(to_device.b);
             let height_scale = to_device.c.hypot(to_device.d);
-            loop {
-                let halve_x = image.width > 1 && width_scale * shrunk.a <= 0.5;
-                let halve_y = image.height > 1 && height_scale * shrunk.d <= 0.5;
-                if !halve_x && !halve_y {
-                    break;
-                }
-                let step = |halve: bool| if halve { 2.0 } else { 1.0 };
-                shrunk = shrunk.then(&Transform::scale(step(halve_x), step(halve_y)));
-                image = Rc::new(halved(&image, halve_x, halve_y));
+            let (mut across, mut down) = (0, 0);
+            let mut size = (image.width, image.height);
+            while size.0 > 1 && width_scale * shrunk.a <= 0.5 {
+                size.0 = size.0.div_ceil(2);
+                shrunk.a *= 2.0;
+                across += 1;
             }
+            while size.1 > 1 && height_scale * shrunk.d <= 0.5 {
+                size.1 = size.1.div_ceil(2);
+                shrunk.d *= 2.0;
+                down += 1;
+            }
+            image = self.shrunk(index, image, across, down);
         }
         let Some(inverse) = to_device.then(&shrunk).invert() else {
             return;
@@ -207,28 +249,6 @@ fn looks_like_svg(bytes: &[u8]) -> bool {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let bytes = bytes.trim_ascii_start();
     bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") || bytes.starts_with(b"<!")
-}
-
-/// Any image as straight RGBA.
-fn to_rgba(image: Image) -> Image {
-    if image.color == ColorType::Rgba {
-        return image;
-    }
-    let mut pixels = Vec::with_capacity(image.pixels.len() / image.color.channels() * 4);
-    for pixel in image.pixels.chunks_exact(image.color.channels()) {
-        pixels.extend_from_slice(&match pixel {
-            [gray] => [*gray, *gray, *gray, 255],
-            [gray, alpha] => [*gray, *gray, *gray, *alpha],
-            [red, green, blue, ..] => [*red, *green, *blue, 255],
-            [] => [0; 4],
-        });
-    }
-    Image {
-        width: image.width,
-        height: image.height,
-        color: ColorType::Rgba,
-        pixels,
-    }
 }
 
 /// A picture at half its width, half its height, or both: each pixel the

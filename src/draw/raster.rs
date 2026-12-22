@@ -196,12 +196,14 @@ impl Rasterizer {
     /// Writes the coverage of `edges` over `region` into `coverage`, one
     /// value from 0 to 1 per pixel, rows of `region.width`, and into
     /// `spans` the part of each row that is not zero (its first pixel and
-    /// the one past its last). Returns how many lines were drawn.
+    /// the one past its last). Returns about how many pixels the lines
+    /// cross, and stops short once they are more than `most`.
     pub fn fill(
         &mut self,
         edges: &Edges,
         rule: FillRule,
         region: Region,
+        most: u64,
         coverage: &mut Vec<f32>,
         spans: &mut Vec<(usize, usize)>,
     ) -> usize {
@@ -230,9 +232,16 @@ impl Rasterizer {
         let band_bottom = region.bottom() as f32;
         let band_top = region.top as f32;
         let end = edges.tops.partition_point(|top| *top < band_bottom);
+        let mut crossed = 0.0f64;
         for line in &edges.lines[..end] {
             if line.from[1].max(line.to[1]) <= band_top {
                 continue;
+            }
+            let across = (line.to[0] - line.from[0]).abs().min(band.width);
+            let down = (line.to[1] - line.from[1]).abs().min(band.height);
+            crossed += f64::from(across + down);
+            if crossed > most as f64 {
+                break;
             }
             band.add(
                 [line.from[0] - offset_x, line.from[1] - offset_y],
@@ -274,7 +283,7 @@ impl Rasterizer {
             };
             spans[row] = (first.min(end), end);
         }
-        end
+        crossed as usize
     }
 }
 
@@ -436,7 +445,7 @@ mod tests {
     fn cover(polygons: &[Vec<Point>], rule: FillRule, region: Region) -> Vec<f32> {
         let edges = Edges::from_polygons(polygons);
         let mut out = Vec::new();
-        Rasterizer::default().fill(&edges, rule, region, &mut out, &mut Vec::new());
+        Rasterizer::default().fill(&edges, rule, region, u64::MAX, &mut out, &mut Vec::new());
         out
     }
 

@@ -10,6 +10,7 @@ use super::style::{
     view_box_transform,
 };
 use super::values::{self, Length, Unit};
+use crate::draw::compose::{DrawError, render_items};
 use crate::draw::geom::{Point, Rect, Transform};
 use crate::draw::list::{Clip, Group, Item, bounds_of};
 use crate::draw::paint::{
@@ -411,7 +412,13 @@ impl Builder<'_, '_> {
         if self.failed() {
             return None;
         }
-        let pixels = match crate::draw::compose::render_items(&items, width, height) {
+        let drawn = {
+            let mut ledger = self.sources.ledger.borrow_mut();
+            let held = ledger.tiles.take((width * height) as u64);
+            held.map_err(|_| DrawError::TooMuch)
+                .and_then(|()| render_items(&items, width, height, &mut ledger.draw))
+        };
+        let pixels = match drawn {
             Ok(pixels) => pixels,
             Err(_) => {
                 self.fail(super::scene::TOO_MUCH);

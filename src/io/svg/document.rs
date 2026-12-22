@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use super::css::{self, Declaration, Element, Sheet};
 use crate::io::xml::{XmlEvent, XmlReader};
-use crate::limits::{Budget, LimitError, NESTING};
+use crate::limits::{Budget, DRAW_ELEMENTS, LimitError, NESTING};
 
 #[derive(Debug, Clone, Default)]
 pub struct Node<'a> {
@@ -26,6 +26,8 @@ pub struct Node<'a> {
 
 /// The name of a node that holds the text between two tags.
 pub const TEXT_NODE: &str = "#text";
+
+const TOO_MANY: &str = "the drawing has more than the 250,000 elements read";
 
 impl Node<'_> {
     pub fn attribute(&self, name: &str) -> Option<&str> {
@@ -75,6 +77,8 @@ pub struct Document<'a> {
     pub font_faces: Vec<Vec<Declaration>>,
     /// Whether the sheet asks for another by `@import`.
     pub imports: bool,
+    /// What applying the stylesheets took, in selectors tried.
+    pub cascade_work: u64,
 }
 
 /// The most work matching a stylesheet to the elements may take, in
@@ -116,6 +120,9 @@ impl<'a> Document<'a> {
                     }
                     if stack.len() as u32 >= NESTING {
                         return Err(DocumentError(LimitError::TooDeep.message()));
+                    }
+                    if nodes.len() >= DRAW_ELEMENTS {
+                        return Err(DocumentError(TOO_MANY));
                     }
                     let index = nodes.len();
                     let parent = stack.last().copied();
@@ -196,6 +203,7 @@ impl<'a> Document<'a> {
             root,
             font_faces: Vec::new(),
             imports: false,
+            cascade_work: 0,
         };
         document.cascade()?;
         Ok(document)
@@ -317,6 +325,7 @@ impl<'a> Document<'a> {
             }
             self.nodes[index].styles = styles;
         }
+        self.cascade_work = CASCADE_WORK - budget.left();
         self.font_faces = sheet.font_faces;
         self.imports = sheet.imports;
         Ok(())

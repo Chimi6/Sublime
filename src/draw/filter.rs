@@ -206,6 +206,50 @@ fn convert(pixels: &mut [f32], curve: &Curve) {
 /// A result and whether it is in linear light.
 type Picture = (Rc<Vec<f32>>, bool);
 
+/// The last step that reads each step's result: 0 when none does.
+fn last_uses(steps: &[Step]) -> Vec<usize> {
+    let mut last_use = vec![0; steps.len()];
+    // From the end, so that what only an unread step reads is unread too.
+    for (index, step) in steps.iter().enumerate().rev() {
+        if last_use[index] == 0 && index + 1 != steps.len() {
+            continue;
+        }
+        for input in &step.inputs {
+            if let Input::Step(read) = input {
+                last_use[*read] = last_use[*read].max(index);
+            }
+        }
+    }
+    last_use
+}
+
+/// The steps that are worked out: the last, and those it draws on.
+pub fn steps_read(steps: &[Step]) -> impl Iterator<Item = &Step> {
+    let last_use = last_uses(steps);
+    steps
+        .iter()
+        .enumerate()
+        .filter(move |(index, _)| last_use[*index] > 0 || index + 1 == steps.len())
+        .map(|(_, step)| step)
+}
+
+/// The most results held at once while `steps` run.
+pub fn most_kept(steps: &[Step]) -> usize {
+    let last_use = last_uses(steps);
+    let mut ending = vec![0usize; steps.len()];
+    let mut held = 0;
+    let mut most = 0;
+    for (index, last) in last_use.iter().enumerate() {
+        held -= ending[index];
+        if *last > index {
+            held += 1;
+            ending[*last] += 1;
+        }
+        most = most.max(held);
+    }
+    most
+}
+
 /// Runs `steps` over `source`, a layer laid out as `region`; `draw` turns
 /// items into such a layer. The last step's result, in sRGB.
 pub fn run(
@@ -221,16 +265,14 @@ pub fn run(
         linear: Curve::new(to_linear),
         srgb: Curve::new(to_srgb),
     };
-    // A result is let go after the last step that reads it.
-    let mut last_use = vec![0; steps.len()];
+    // A result is let go after the last step that reads it, and one that
+    // nothing reads is not worked out.
+    let last_use = last_uses(steps);
     for (index, step) in steps.iter().enumerate() {
-        for input in &step.inputs {
-            if let Input::Step(read) = input {
-                last_use[*read] = index;
-            }
+        if last_use[index] == 0 && index + 1 != steps.len() {
+            runner.results.push(None);
+            continue;
         }
-    }
-    for (index, step) in steps.iter().enumerate() {
         let mut pixels = match &step.effect {
             Effect::Drawing(items) => {
                 let mut pixels = draw(items);

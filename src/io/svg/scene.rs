@@ -29,23 +29,16 @@ use crate::draw::stroke::StrokeStyle;
 use crate::image::Image;
 use crate::image::size::ResizeOptions;
 use crate::io::font::script::Uncovered;
-use crate::limits::{Budget, Depth, LimitError, SIDE};
+use crate::limits::{self, Budget, Depth, LimitError, SIDE};
 
-/// The work building a drawing may take beyond going once over the file:
-/// elements drawn again (`use`, clips, masks, patterns), and the bytes of
-/// path data and text read again for them.
-const BUILD_WORK: u64 = 1 << 27;
-
-/// What one element drawn takes of it.
+/// What one element drawn takes of the work of building.
 const ELEMENT_WORK: u64 = 256;
-
-/// The pixels of all the raster pictures in a drawing.
-const PICTURE_PIXELS: u64 = 1 << 28;
 
 /// The largest canvas drawn.
 const MAX_CANVAS: f64 = 400_000_000.0;
 
 pub const TOO_MUCH: &str = "the drawing asks for more work than any real one does";
+pub const TOO_MANY_PIXELS: &str = "the pictures in the drawing hold more than 64 megapixels";
 
 /// What the drawing left out or drew otherwise, for the conversion's
 /// report: each by name, with how many times.
@@ -90,9 +83,53 @@ pub struct Scene {
     pub notes: Notes,
 }
 
-/// Decodes a raster picture's bytes (PNG, JPEG, ...) into an image of at
-/// most so many pixels.
-pub type Decoder<'a> = &'a dyn Fn(&[u8], u64) -> Option<Image>;
+/// Decodes a raster picture's bytes (PNG, JPEG, ...) into an RGBA image of
+/// at most so many pixels: an error when it has more, `None` when it
+/// cannot be read.
+pub type Decoder<'a> = &'a dyn Fn(&[u8], u64) -> Result<Option<Image>, LimitError>;
+
+/// What is left of a drawing's limits, shared with the SVG pictures in it
+/// and its pattern tiles: a file cannot start again with each of them.
+pub struct Ledger {
+    /// For building the display list.
+    pub build: Budget,
+    /// For drawing it, tiles included.
+    pub draw: Budget,
+    /// The pixels of pattern tiles, and of raster pictures.
+    pub tiles: Budget,
+    pub pictures: Budget,
+}
+
+impl Ledger {
+    /// For a drawing whose own elements take `own_work` to go over.
+    pub fn new(own_work: u64) -> Ledger {
+        Ledger {
+            build: Budget::new(limits::DRAW_BUILD.saturating_add(own_work)),
+            draw: Budget::new(limits::DRAW_WORK),
+            tiles: Budget::new(limits::DRAW_TILES),
+            pictures: Budget::new(limits::DRAW_PICTURES),
+        }
+    }
+
+    /// Sets what depends on the canvas, now that its size is known.
+    fn size(&mut self, width: u32, height: u32) {
+        let pixels = u64::from(width) * u64::from(height);
+        self.draw = Budget::new(limits::DRAW_WORK + limits::DRAW_WORK_PER_PIXEL * pixels);
+        self.tiles = Budget::new(limits::DRAW_TILES + limits::DRAW_TILES_PER_PIXEL * pixels);
+    }
+}
+
+/// The work of going over a document's elements: each is met a few times
+/// (drawn, measured for a paint, a clip, and a mask).
+pub fn own_work(document: &Document<'_>) -> u64 {
+    let written: usize = document
+        .nodes
+        .iter()
+        .flat_map(|node| &node.attributes)
+        .map(|(_, value)| value.len())
+        .sum();
+    4 * (document.nodes.len() as u64 * ELEMENT_WORK + written as u64)
+}
 
 /// What a drawing may draw on besides its own text: a decoder for raster
 /// pictures, the fonts, and how deep in pictures within pictures it is.
@@ -101,6 +138,7 @@ pub type Decoder<'a> = &'a dyn Fn(&[u8], u64) -> Option<Image>;
 pub struct Sources<'a> {
     pub decode: Decoder<'a>,
     pub fonts: &'a RefCell<FontBook>,
+    pub ledger: &'a RefCell<Ledger>,
     pub depth: usize,
 }
 
@@ -132,11 +170,11 @@ pub struct Builder<'d, 'a> {
     pub canvas: Rect,
     /// Raster pictures decoded so far, by element.
     pub pictures: BTreeMap<usize, Option<Rc<Image>>>,
-    pub picture_pixels: u64,
+    /// Those drawn small, by element and how often each side was halved.
+    pub halved: BTreeMap<(usize, u32, u32), Rc<Image>>,
     /// The fonts already noted as set in another's place.
     pub substitutions: std::collections::BTreeSet<(String, String)>,
     depth: Depth,
-    budget: Budget,
     failure: Option<String>,
 }
 
@@ -263,6 +301,7 @@ pub fn build(
     // Measuring notes the same things as drawing: those are not kept.
     let natural = natural_size(document, sources, &mut Notes::default())?;
     let ((width, height), placement) = canvas_of(natural, resize)?;
+    sources.ledger.borrow_mut().size(width, height);
     let canvas = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
     let items = root_items(document, sources, natural, &placement, canvas, &mut notes)?;
     Ok(Scene {
@@ -341,15 +380,6 @@ impl<'d, 'a> Builder<'d, 'a> {
                     .is_some_and(|value| value.starts_with("context-"))
             })
         });
-        // Every element is met a few times over: drawn, measured for a
-        // paint, a clip, and a mask.
-        let written: usize = document
-            .nodes
-            .iter()
-            .flat_map(|node| &node.attributes)
-            .map(|(_, value)| value.len())
-            .sum();
-        let own_work = 4 * (document.nodes.len() as u64 * ELEMENT_WORK + written as u64);
         Builder {
             document,
             sources,
@@ -361,10 +391,9 @@ impl<'d, 'a> Builder<'d, 'a> {
             tables: std::collections::HashMap::new(),
             canvas,
             pictures: BTreeMap::new(),
-            picture_pixels: PICTURE_PIXELS,
+            halved: BTreeMap::new(),
             substitutions: Default::default(),
             depth: Depth::default(),
-            budget: Budget::new(BUILD_WORK + own_work),
             failure: None,
         }
     }
@@ -390,7 +419,8 @@ impl<'d, 'a> Builder<'d, 'a> {
 
     /// Takes `work` from the budget, giving up when there is none left.
     pub fn spend(&mut self, work: u64) {
-        if self.budget.take(work).is_err() {
+        let taken = self.sources.ledger.borrow_mut().build.take(work);
+        if taken.is_err() {
             self.fail(TOO_MUCH);
         }
     }
@@ -1175,6 +1205,8 @@ impl<'d, 'a> Builder<'d, 'a> {
     }
 
     fn build_mask(&mut self, mask_index: usize, element: usize, context: &Context) -> Option<Mask> {
+        // A mask is a layer of its own to hold.
+        self.spend(2 * ELEMENT_WORK);
         let node = self.node(mask_index);
         let in_box = node.attribute("maskUnits") != Some("userSpaceOnUse");
         let content_in_box = node.attribute("maskContentUnits") == Some("objectBoundingBox");
@@ -1243,6 +1275,10 @@ impl<'d, 'a> Builder<'d, 'a> {
         let text = String::from_utf8_lossy(&bytes);
         let text = super::document::expand_entities(&text).map_err(|error| error.0)?;
         let document = Document::parse(&text).map_err(|error| error.0)?;
+        self.spend(document.cascade_work);
+        if self.failed() {
+            return Ok(());
+        }
         let sources = Sources {
             depth: self.sources.depth + 1,
             ..self.sources
@@ -1269,7 +1305,15 @@ impl<'d, 'a> Builder<'d, 'a> {
             &placement,
             self.canvas,
             &mut self.notes,
-        )?;
+        );
+        // Given up for its cost, not for being unreadable: so is this.
+        let items = match items {
+            Ok(items) => items,
+            Err(why) => {
+                self.fail(&why);
+                return Ok(());
+            }
+        };
         let clip = Clip::to_shape(Shape::rect(area, &context.transform), FillRule::NonZero);
         out.extend(Group::clipped(items, clip).map(Item::Group));
         Ok(())

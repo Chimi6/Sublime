@@ -172,6 +172,10 @@ impl Gradient {
         }
     }
 
+    pub fn is_linear(&self) -> bool {
+        matches!(self.shape, Ramp::Linear { .. })
+    }
+
     /// The colour at the centre of device pixel `(x, y)`.
     pub fn at(&self, x: f32, y: f32) -> Rgba {
         self.row(x, y).next_color()

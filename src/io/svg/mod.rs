@@ -96,7 +96,9 @@ fn draw(
     let document = document::Document::parse(&text).map_err(|error| error.0.to_string())?;
     let mut book = fonts::FontBook::new(options.fonts, options.installed_fonts);
     let unused = book.embed(&document.font_faces);
+    let ledger = RefCell::new(scene::Ledger::new(scene::own_work(&document)));
     let sources = scene::Sources {
+        ledger: &ledger,
         decode: options.decode,
         fonts: &RefCell::new(book),
         depth: 0,
@@ -112,12 +114,13 @@ fn draw(
             .notes
             .add("a font the file links to, or embeds as WOFF2, is not read");
     }
-    compose::render(&scene.items, (scene.width, scene.height), sink).map_err(
-        |error| match error {
+    let budget = ledger.borrow().draw;
+    compose::render(&scene.items, (scene.width, scene.height), budget, sink).map_err(|error| {
+        match error {
             DrawError::Io(error) => Failure::Io(error),
             DrawError::TooMuch => Failure::Drawing(scene::TOO_MUCH.to_string()),
-        },
-    )?;
+        }
+    })?;
     Ok(scene.notes)
 }
 
@@ -213,7 +216,7 @@ mod tests {
     fn options(resize: &ResizeOptions) -> SvgOptions<'_> {
         SvgOptions {
             resize,
-            decode: &|_, _| None,
+            decode: &|_, _| Ok(None),
             fonts: Vec::new(),
             installed_fonts: false,
         }
@@ -298,6 +301,50 @@ mod tests {
         );
         assert_eq!(pixel(&pixels, 5, 5), [0, 0, 255, 255]);
         assert_eq!(pixel(&pixels, 1, 1)[3], 0);
+    }
+
+    /// Why a 512 by 512 drawing of `content` is refused.
+    fn refusal(content: &str) -> String {
+        let mut sink = Pixels {
+            width: 0,
+            color: ColorType::Gray,
+            rows: Vec::new(),
+        };
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512">{content}</svg>"##
+        );
+        let resize = ResizeOptions::default();
+        match read_svg_rows(&mut svg.as_bytes(), &mut sink, options(&resize)) {
+            Err(RowsError::Png(error)) => error.0,
+            Err(RowsError::Io(error)) => error.to_string(),
+            Ok(_) => "drawn".to_string(),
+        }
+    }
+
+    #[test]
+    fn work_without_end_is_an_error_and_not_half_a_drawing() {
+        let full = r##"<rect width="512" height="512" fill="url(#p)" filter="url(#f)"/>"##;
+        let noise =
+            r##"<filter id="f"><feTurbulence baseFrequency=".3" numOctaves="9"/></filter>"##;
+        let filters = format!("{noise}{}", full.repeat(500));
+        assert_eq!(refusal(&filters), scene::TOO_MUCH);
+        // Every tile draws on the same budget.
+        let layer = r##"<rect width="80" height="80" opacity=".5"/>"##.repeat(200);
+        let tile = format!(
+            r##"<pattern id="p" patternUnits="userSpaceOnUse" width="80" height="80">{layer}</pattern>"##
+        );
+        let patterns = format!("{tile}{}", full.repeat(2000));
+        assert_eq!(refusal(&patterns), scene::TOO_MUCH);
+        let elements = "<g/>".repeat(crate::limits::DRAW_ELEMENTS);
+        assert!(refusal(&elements).contains("250,000 elements"));
+    }
+
+    #[test]
+    fn a_filter_result_nothing_reads_costs_nothing() {
+        let unread = r##"<feTurbulence baseFrequency=".3" numOctaves="9"/>"##.repeat(200);
+        let filter = format!(r##"<filter id="f">{unread}<feFlood/></filter>"##);
+        let rect = r##"<rect width="512" height="512" filter="url(#f)"/>"##;
+        assert_eq!(refusal(&format!("{filter}{rect}")), "drawn");
     }
 
     #[test]

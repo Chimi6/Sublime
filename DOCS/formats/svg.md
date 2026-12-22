@@ -89,11 +89,26 @@ format can use it.
 
 ## Limits
 
-Refused with an error, never a hang or a crash: elements nested over 256
-deep, entities that expand past four times the file, canvases over 400
-megapixels or 2^20 on a side, and drawings that ask for more work than any
-real one (`use` that multiplies, layers on layers, dashes without number):
-building and drawing each have a budget. Embedded pictures share a quarter of a gigapixel; layers a gigabyte. Reference cycles are cut where they close.
+Refused with an error, never a hang, a crash or part of a drawing. All are
+counted, not timed, so a file is refused on every machine or on none
+(`src/limits.rs`, `DRAW_*`):
+
+- elements nested over 256 deep, or more than 250,000 of them; entities that
+  expand past four times the file; canvases over 400 megapixels or 2^20 on a
+  side;
+- drawing: about a billion pixels painted, and 64 more for each pixel of the
+  canvas. A gradient, a picture, a blend mode, a stroke's outline and each
+  filter effect count for what they cost beside a plain fill. Pattern tiles
+  and SVG pictures inside the file draw on the same budget;
+- building: elements drawn again (`use`, clips, masks, patterns), 262,144 of
+  them beyond going over the file itself, fewer when their paths are long;
+- one outline: 1.5 million points, curves flattened and dashes cut;
+- memory: 64 megapixels of embedded pictures (with the smaller copies made of
+  them); layers and running filters 64 MB and 128 bytes a canvas pixel, a
+  gigabyte at most; pattern tiles 4 megapixels and two for each of the canvas.
+
+Reference cycles are cut where they close. A filter step nothing reads is not
+worked out.
 
 ## Checked against
 

@@ -9,6 +9,7 @@
 use std::f64::consts::{PI, TAU};
 
 use super::geom::{Point, Polyline};
+use crate::limits::DRAW_POINTS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineCap {
@@ -40,13 +41,14 @@ pub struct StrokeStyle {
 /// The stroke of `lines` as polygons to fill with the nonzero rule;
 /// `tolerance` is how far a round join or cap may stray from the true
 /// arc, in the lines' units.
-pub fn stroke(lines: &[Polyline], style: &StrokeStyle, tolerance: f64) -> Vec<Vec<Point>> {
+pub fn stroke(lines: &[Polyline], style: &StrokeStyle, tolerance: f64) -> Option<Vec<Vec<Point>>> {
     let mut polygons = Vec::new();
     if style.width.is_nan() || style.width <= 0.0 || !style.width.is_finite() {
-        return polygons;
+        return Some(polygons);
     }
     let half = style.width / 2.0;
     let mut pieces = Vec::new();
+    let mut points = 0;
     for line in lines {
         pieces.clear();
         if style.dashes.is_empty() {
@@ -55,10 +57,15 @@ pub fn stroke(lines: &[Polyline], style: &StrokeStyle, tolerance: f64) -> Vec<Ve
             dash(line, &style.dashes, style.dash_offset, &mut pieces);
         }
         for piece in &pieces {
+            let made = polygons.len();
             stroke_polyline(piece, style, half, tolerance, &mut polygons);
+            points += polygons[made..].iter().map(Vec::len).sum::<usize>();
+            if points > DRAW_POINTS {
+                return None;
+            }
         }
     }
-    polygons
+    Some(polygons)
 }
 
 /// The outline of one run, its repeated points dropped.
@@ -469,7 +476,8 @@ mod tests {
             &[line(&[(0.0, 0.0), (10.0, 0.0)], false)],
             &style(2.0, LineCap::Butt, LineJoin::Miter),
             0.1,
-        );
+        )
+        .unwrap();
         assert_eq!(polygons.len(), 1);
         assert!((covered(&polygons) - 20.0).abs() < 1e-3);
     }
@@ -482,7 +490,8 @@ mod tests {
             &[line(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)], false)],
             &style(2.0, LineCap::Butt, LineJoin::Miter),
             0.1,
-        );
+        )
+        .unwrap();
         assert!(
             (covered(&polygons) - 40.0).abs() < 1e-3,
             "{}",
@@ -492,7 +501,8 @@ mod tests {
             &[line(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)], false)],
             &style(2.0, LineCap::Butt, LineJoin::Bevel),
             0.1,
-        );
+        )
+        .unwrap();
         assert!((covered(&bevel) - 39.5).abs() < 1e-3, "{}", covered(&bevel));
     }
 
@@ -502,12 +512,14 @@ mod tests {
             &[line(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)], false)],
             &style(2.0, LineCap::Square, LineJoin::Round),
             0.01,
-        );
+        )
+        .unwrap();
         let left = stroke(
             &[line(&[(0.0, 10.0), (10.0, 10.0), (10.0, 0.0)], false)],
             &style(2.0, LineCap::Square, LineJoin::Round),
             0.01,
-        );
+        )
+        .unwrap();
         // Two arms with square caps, a round outer corner.
         let expected = 20.0 + 20.0 - 1.0 + std::f32::consts::PI / 4.0 + 2.0 + 2.0;
         assert!(
@@ -531,7 +543,8 @@ mod tests {
             )],
             &style(2.0, LineCap::Butt, LineJoin::Miter),
             0.1,
-        );
+        )
+        .unwrap();
         assert_eq!(polygons.len(), 2);
         // 12 by 12 outside less 8 by 8 inside.
         assert!(
@@ -551,7 +564,8 @@ mod tests {
             )],
             &style(2.0, LineCap::Butt, LineJoin::Miter),
             0.1,
-        );
+        )
+        .unwrap();
         let edges = Edges::from_polygons(&polygons);
         let region = Region {
             left: 4,
@@ -599,7 +613,8 @@ mod tests {
             &[line(&[(5.0, 5.0), (5.0, 5.0)], false)],
             &style(4.0, LineCap::Round, LineJoin::Miter),
             0.01,
-        );
+        )
+        .unwrap();
         assert_eq!(polygons.len(), 1);
         let area = signed_area(&polygons[0]).abs();
         assert!((area - std::f64::consts::PI * 4.0).abs() < 1e-9);

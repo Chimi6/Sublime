@@ -60,6 +60,43 @@ pub const OGG_PACKET: u64 = 256 << 20;
 /// element (`EBML_HELD`), and the slice read ahead behind it.
 pub const SLICE_WINDOW: u64 = 320 << 20;
 
+/// The work one vector drawing may take, in pixels painted (or what
+/// costs as much): this much whatever its size, and as much again for
+/// every pixel of its canvas. A thousand full layers over a megapixel
+/// fit. Counted, not timed, so a file is refused on every machine or on
+/// none.
+pub const DRAW_WORK: u64 = 1 << 30;
+pub const DRAW_WORK_PER_PIXEL: u64 = 64;
+
+/// The floats a drawing's nested layers and running filters may hold:
+/// this many (64 MB), as many again for every pixel of the canvas, and
+/// never past the last (1 GB).
+pub const DRAW_HELD: usize = 1 << 24;
+pub const DRAW_HELD_PER_PIXEL: usize = 32;
+pub const DRAW_HELD_MOST: usize = 1 << 28;
+
+/// The work building a drawing's display list may take beyond going once
+/// over the file: elements drawn again (`use`, clips, masks, patterns),
+/// and the bytes of path data and text read again for them.
+pub const DRAW_BUILD: u64 = 1 << 26;
+
+/// The most elements of a drawing read into a tree (each takes about a
+/// kilobyte by the time it is drawn).
+pub const DRAW_ELEMENTS: usize = 250_000;
+
+/// The most points one shape's outline may have, its curves flattened
+/// and its dashes cut.
+pub const DRAW_POINTS: usize = 1_500_000;
+
+/// The pixels of all the raster pictures a drawing embeds, with the
+/// smaller copies made of those drawn small (256 MB of them).
+pub const DRAW_PICTURES: u64 = 1 << 26;
+
+/// The pixels a drawing's pattern tiles may hold: this many, and as many
+/// again for every pixel of the canvas.
+pub const DRAW_TILES: u64 = 1 << 22;
+pub const DRAW_TILES_PER_PIXEL: u64 = 2;
+
 /// Why a guard refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LimitError {

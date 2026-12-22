@@ -5,32 +5,26 @@
 
 use std::rc::Rc;
 
-use super::blend::blend;
+use super::blend::{Blend, blend};
 use super::filter::{self, Effect, Filtered, to_linear};
 use super::geom::Point;
 use super::list::{Clip, Group, Item, Mask, Picture};
 use super::paint::{Paint, Rgba};
 use super::raster::{Edges, FillRule, Rasterizer, Region};
-use super::shape::Shape;
+use super::shape::{Geometry, Shape};
 use crate::image::ColorType;
 use crate::io::png::RowSink;
-use crate::limits::Budget;
+use crate::limits::{self, Budget};
 
 /// About how many floats a band holds (four a pixel): 4 MB of them.
 const BAND_FLOATS: usize = 1 << 20;
 
-/// The most work a drawing may take, in pixels painted (or lines drawn):
-/// this much whatever its size, and as much again for every so many of its
-/// pixels. A picture of a thousand full layers is within it; one made to
-/// never finish is not.
-const WORK: u64 = 1 << 33;
-const WORK_PER_PIXEL: u64 = 16;
-
-/// The most floats nested layers may hold (1 GB), and the most kept in
-/// filter results between bands (256 MB): past that a result is worked out
-/// again for the next band.
-const MAX_HELD: usize = 1 << 28;
-const MAX_KEPT: usize = 1 << 26;
+/// The most floats kept in filter results between bands: this many, as
+/// many again for every pixel, and never past the last (256 MB). Past
+/// that a result is worked out again for the next band.
+const KEPT: usize = 1 << 23;
+const KEPT_PER_PIXEL: usize = 8;
+const KEPT_MOST: usize = 1 << 26;
 
 /// Why a drawing was not finished.
 #[derive(Debug)]
@@ -47,8 +41,14 @@ impl From<std::io::Error> for DrawError {
 }
 
 /// Draws `items` into a transparent premultiplied buffer `width` by
-/// `height` (a pattern's tile).
-pub fn render_items(items: &[Item], width: usize, height: usize) -> Result<Vec<f32>, DrawError> {
+/// `height` (a pattern's tile). The work comes out of `budget`, which the
+/// whole drawing shares.
+pub fn render_items(
+    items: &[Item],
+    width: usize,
+    height: usize,
+    budget: &mut Budget,
+) -> Result<Vec<f32>, DrawError> {
     let frame = Region {
         left: 0,
         top: 0,
@@ -56,23 +56,26 @@ pub fn render_items(items: &[Item], width: usize, height: usize) -> Result<Vec<f
         height,
     };
     let mut pixels = vec![0.0f32; width * height * 4];
-    let mut composer = Composer::new(width * height);
+    let mut composer = Composer::new(width * height, *budget);
     composer.draw(items, &mut pixels, frame, frame);
+    *budget = composer.budget;
     composer.finished()?;
     Ok(pixels)
 }
 
-/// Draws `items` on a canvas `width` by `height` pixels into `sink`.
+/// Draws `items` on a canvas `width` by `height` pixels into `sink`,
+/// within `budget`.
 pub fn render(
     items: &[Item],
     (canvas_width, canvas_height): (u32, u32),
+    budget: Budget,
     sink: &mut dyn RowSink,
 ) -> Result<(), DrawError> {
     let width = canvas_width as usize;
     let height = canvas_height as usize;
     sink.start(canvas_width, canvas_height, ColorType::Rgba)?;
     let rows = (BAND_FLOATS / (width * 4).max(1)).clamp(1, height.max(1));
-    let mut composer = Composer::new(width.saturating_mul(height));
+    let mut composer = Composer::new(width.saturating_mul(height), budget);
     let mut canvas = vec![0.0f32; width * rows * 4];
     let mut out = vec![0u8; width * 4];
     let mut top = 0;
@@ -124,6 +127,23 @@ struct Coverage {
     spans: Vec<(usize, usize)>,
 }
 
+impl Coverage {
+    /// How many pixels are covered, wholly or in part.
+    fn painted(&self) -> usize {
+        self.spans.iter().map(|(first, past)| past - first).sum()
+    }
+}
+
+/// What a pixel of a paint costs beyond one of a solid colour.
+fn paint_cost(paint: &Paint) -> usize {
+    match paint {
+        Paint::Solid(_) => 0,
+        Paint::Gradient(gradient) if gradient.is_linear() => 1,
+        Paint::Gradient(_) => 3,
+        Paint::Pattern(_) => 4,
+    }
+}
+
 struct Composer {
     rasterizer: Rasterizer,
     /// The edges of the shape being drawn, rebuilt for each.
@@ -138,19 +158,30 @@ struct Composer {
     /// The floats in layers in use, and in filter results being kept.
     held: usize,
     kept: usize,
+    /// The most of each.
+    most_held: usize,
+    most_kept: usize,
 }
 
 impl Composer {
-    fn new(pixels: usize) -> Composer {
+    fn new(pixels: usize, budget: Budget) -> Composer {
         Composer {
             rasterizer: Rasterizer::default(),
             edges: Edges::default(),
             spare_coverage: Vec::new(),
             spare_layers: Vec::new(),
-            budget: Budget::new(WORK.saturating_add(WORK_PER_PIXEL.saturating_mul(pixels as u64))),
+            budget,
             exhausted: false,
             held: 0,
             kept: 0,
+            most_held: pixels
+                .saturating_mul(limits::DRAW_HELD_PER_PIXEL)
+                .saturating_add(limits::DRAW_HELD)
+                .min(limits::DRAW_HELD_MOST),
+            most_kept: pixels
+                .saturating_mul(KEPT_PER_PIXEL)
+                .saturating_add(KEPT)
+                .min(KEPT_MOST),
         }
     }
 
@@ -178,12 +209,24 @@ impl Composer {
             coverage.spans.resize(region.height, (0, 0));
             return;
         }
-        shape.edges_into(&mut self.edges);
+        // Outlines are made anew for every band: a stroke's costs more.
+        self.exhausted |= !shape.edges_into(&mut self.edges);
+        let line_cost = match shape.geometry {
+            Geometry::Stroke { .. } => 16,
+            _ => 4,
+        };
+        let lines = self.edges.line_count() * line_cost;
+        if !self.work(lines) {
+            self.edges.clear();
+        }
         let Coverage { values, spans } = coverage;
-        self.rasterizer
-            .fill(&self.edges, rule, region, values, spans);
-        let painted: usize = spans.iter().map(|(first, past)| past - first).sum();
-        self.work(painted + self.edges.line_count() * 4);
+        let left = self.budget.left();
+        let crossed = self
+            .rasterizer
+            .fill(&self.edges, rule, region, left, values, spans);
+        self.work(crossed);
+        let painted = coverage.painted();
+        self.work(painted);
     }
 
     fn coverage_buffer(&mut self) -> Coverage {
@@ -194,7 +237,7 @@ impl Composer {
     /// when the layers in use already hold more than any drawing needs.
     fn layer(&mut self, frame: Region) -> Option<Vec<f32>> {
         let size = frame.width * frame.height * 4;
-        self.exhausted |= self.held + size > MAX_HELD;
+        self.exhausted |= self.held + size > self.most_held;
         if self.exhausted {
             return None;
         }
@@ -237,13 +280,21 @@ impl Composer {
                 Item::Fill(fill) => {
                     let mut coverage = self.coverage_buffer();
                     self.cover(&fill.shape, fill.rule, region, &mut coverage);
+                    if self.exhausted {
+                        return;
+                    }
+                    self.work(coverage.painted() * paint_cost(&fill.paint));
                     paint_region(&fill.paint, &coverage, target, frame, region);
                     self.spare_coverage.push(coverage);
                 }
                 Item::Picture(picture) => {
                     let mut coverage = self.coverage_buffer();
                     self.cover(&picture.area, FillRule::NonZero, region, &mut coverage);
-                    self.work(region.width * region.height * 8);
+                    // Sixteen texels are mixed for each smooth pixel.
+                    let cost = if picture.smooth { 40 } else { 8 };
+                    if !self.work(coverage.painted() * cost) {
+                        return;
+                    }
                     draw_picture(picture, &coverage, target, frame, region);
                     self.spare_coverage.push(coverage);
                 }
@@ -269,7 +320,7 @@ impl Composer {
                 Some(pixels) => pixels,
                 None => {
                     let pixels = self.run_filter(filtered);
-                    if self.kept + pixels.len() <= MAX_KEPT {
+                    if self.kept + pixels.len() <= self.most_kept {
                         self.kept += pixels.len();
                         *filtered.result.borrow_mut() = Some(Rc::clone(&pixels));
                     }
@@ -321,19 +372,18 @@ impl Composer {
     fn run_filter(&mut self, filtered: &Filtered) -> Rc<Vec<f32>> {
         let region = filtered.region;
         let area = region.width * region.height;
-        let effort: usize = filtered
-            .steps
-            .iter()
+        let effort: usize = filter::steps_read(&filtered.steps)
             .map(|step| match &step.effect {
                 Effect::Convolve { kernel, .. } => 4 + kernel.len(),
                 Effect::Turbulence { octaves, .. } => 16 * (1 + *octaves as usize),
-                Effect::Blur(..) | Effect::Lighting { .. } => 16,
+                Effect::Blur(..) | Effect::Lighting { .. } | Effect::Morphology { .. } => 16,
                 _ => 4 + step.inputs.len(),
             })
             .sum();
-        // Three layers beside the source: a step's inputs and its result.
-        let held = 4 * 4 * area;
-        self.exhausted |= self.held + held > MAX_HELD;
+        // The source, a step's result and a working copy or two, and the
+        // results later steps still read.
+        let held = (4 + filter::most_kept(&filtered.steps)) * 4 * area;
+        self.exhausted |= self.held + held > self.most_held;
         if self.exhausted || !self.work(area.saturating_mul(effort)) {
             return Rc::new(vec![0.0; area * 4]);
         }
@@ -351,7 +401,8 @@ impl Composer {
 
     fn group(&mut self, group: &Group, target: &mut [f32], frame: Region, region: Region) {
         // The layer covers only the group's part of the band.
-        self.work(region.width * region.height * 2);
+        let cost = if group.blend == Blend::Normal { 2 } else { 10 };
+        self.work(region.width * region.height * cost);
         let Some(mut layer) = self.layer(region) else {
             return;
         };

@@ -1,6 +1,8 @@
 //! Geometry: points, affine transforms, paths of lines and Bézier curves,
 //! and flattening curves into polylines within a tolerance.
 
+use crate::limits::DRAW_POINTS;
+
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Point {
     pub x: f64,
@@ -370,7 +372,8 @@ impl Path {
     }
 
     /// The path flattened into polylines under `transform`, every curve
-    /// within `tolerance` of the true one in the mapped space.
+    /// within `tolerance` of the true one in the mapped space. Cut short
+    /// once it has `limits::DRAW_POINTS` points.
     pub fn flatten(&self, transform: &Transform, tolerance: f64) -> Vec<Polyline> {
         let mut lines: Vec<Polyline> = Vec::new();
         let mut current = Polyline::default();
@@ -385,9 +388,14 @@ impl Path {
                 current.closed = false;
             }
         };
+        let mut finished = 0;
         for segment in &self.segments {
+            if finished + current.points.len() >= DRAW_POINTS {
+                break;
+            }
             match *segment {
                 Segment::Move(point) => {
+                    finished += current.points.len();
                     finish(&mut current, &mut lines);
                     start = point;
                     last = point;
@@ -430,6 +438,7 @@ impl Path {
                         current.points.push(transform.apply(start));
                     }
                     current.closed = true;
+                    finished += current.points.len();
                     finish(&mut current, &mut lines);
                     last = start;
                 }
