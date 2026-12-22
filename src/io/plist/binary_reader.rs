@@ -4,7 +4,7 @@
 
 use crate::io::plist::{BINARY_MAGIC, EPOCH_2001, Parsed, UID_KEY};
 use crate::limits::{Budget, Depth};
-use crate::value::binary::{BinaryError, Cursor, big_endian, key_text};
+use crate::value::binary::{BinaryError, Cursor, KEY_TEXT, big_endian, budgeted_key};
 use crate::value::{Data, Span, Tree, note_once, time};
 
 const TRAILER: usize = 32;
@@ -23,6 +23,7 @@ struct Reader<'a> {
     notes: Vec<String>,
     depth: Depth,
     budget: Budget,
+    keys: Budget,
 }
 
 pub fn parse(bytes: &[u8]) -> Result<Parsed, BinaryError> {
@@ -67,6 +68,7 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, BinaryError> {
         notes: Vec::new(),
         depth: Depth::default(),
         budget: Budget::new(budget),
+        keys: Budget::new(KEY_TEXT),
     };
     let root = reader.object(top)?;
     reader.tree.root = root;
@@ -271,7 +273,8 @@ impl<'a> Reader<'a> {
                 Data::Text(span) => span,
                 _ => {
                     note_once(&mut self.notes, "keys that are not strings became strings");
-                    let text = key_text(&self.tree, key);
+                    let text = budgeted_key(&self.tree, key, &mut self.keys)
+                        .map_err(|error| cursor.error(error.message()))?;
                     self.tree.intern(&text)
                 }
             };

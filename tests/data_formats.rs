@@ -323,3 +323,16 @@ fn plist_truncated_anywhere_is_refused() {
         );
     }
 }
+
+#[test]
+fn keys_that_are_maps_cannot_expand_without_end() {
+    // {{{... {"\"": 1} ...: 1}: 1}: each level quotes the one inside again.
+    let nested = |open: u8, depth: usize, inner: &[u8]| {
+        let mut file = vec![open; depth];
+        file.extend_from_slice(inner);
+        file.extend(std::iter::repeat_n(0x01, depth));
+        file
+    };
+    assert!(convert(&hub::MSGPACK_TO_JSON, &nested(0x81, 200, &[0xa1, b'"'])).is_err());
+    assert!(convert(&hub::CBOR_TO_JSON, &nested(0xa1, 200, &[0x61, b'"'])).is_err());
+}

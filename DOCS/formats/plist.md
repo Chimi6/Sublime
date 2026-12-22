@@ -32,6 +32,10 @@ times a larger file). The XML reader is the Office formats' lenient one with
 the structure checked: it does not reject every file a strict XML parser
 would.
 
+Keys that are not strings may spell 16 MiB of JSON text in one file; past
+that it is refused (a map as a key of a map doubles its quoting at every
+level).
+
 ## Writing
 
 XML is laid out as `plistlib` writes it (tabs, `<data>` wrapped at 76

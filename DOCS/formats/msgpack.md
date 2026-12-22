@@ -26,6 +26,10 @@ after the value, a length past the end of the file, the marker `0xc1`, a
 timestamp of a wrong length or with a billion nanoseconds, and nesting
 past 256.
 
+Keys that are not strings may spell 16 MiB of JSON text in one file; past
+that it is refused (a map as a key of a map doubles its quoting at every
+level).
+
 ## Writing
 
 Each value takes its shortest form; floats are always float 64. Binary is

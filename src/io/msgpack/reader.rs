@@ -2,8 +2,8 @@
 //! read; what the hub cannot hold (an extension type, a key that is not a
 //! string, an integer past 64-bit signed) is reshaped and noted.
 
-use crate::limits::Depth;
-use crate::value::binary::{BinaryError, Cursor, big_endian, key_text};
+use crate::limits::{Budget, Depth};
+use crate::value::binary::{BinaryError, Cursor, KEY_TEXT, big_endian, budgeted_key};
 use crate::value::{Data, Span, Tree, note_once, time};
 
 #[derive(Debug)]
@@ -19,6 +19,7 @@ struct Reader<'a> {
     tree: Tree,
     notes: Vec<String>,
     depth: Depth,
+    keys: Budget,
 }
 
 /// Parses one value, which must be the whole input.
@@ -28,6 +29,7 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, BinaryError> {
         tree: Tree::with_capacity(bytes.len()),
         notes: Vec::new(),
         depth: Depth::default(),
+        keys: Budget::new(KEY_TEXT),
     };
     let root = reader.value()?;
     if !reader.cursor.done() {
@@ -194,7 +196,8 @@ impl Reader<'_> {
             let span = match self.tree.data(key) {
                 Data::Text(span) => span,
                 _ => {
-                    let text = key_text(&self.tree, key);
+                    let text = budgeted_key(&self.tree, key, &mut self.keys)
+                        .map_err(|error| self.cursor.error(error.message()))?;
                     self.tree.intern(&text)
                 }
             };

@@ -30,6 +30,10 @@ out of place, an indefinite integer or tag, a chunk of another type,
 data after the item), a length past the end of the file, a text string that
 is not UTF-8, and arrays, maps, and tags nested past 256.
 
+Keys that are not strings may spell 16 MiB of JSON text in one file; past
+that it is refused (a map as a key of a map doubles its quoting at every
+level).
+
 ## Writing
 
 The preferred serialisation of section 4.1: definite lengths, the shortest

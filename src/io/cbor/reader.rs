@@ -2,8 +2,8 @@
 //! date tags become dates and the bignum tags numbers; any other tag is
 //! dropped and its value kept.
 
-use crate::limits::Depth;
-use crate::value::binary::{BinaryError, Cursor, key_text};
+use crate::limits::{Budget, Depth};
+use crate::value::binary::{BinaryError, Cursor, KEY_TEXT, budgeted_key};
 use crate::value::{Data, Span, Tree, note_once, time};
 
 #[derive(Debug)]
@@ -15,6 +15,8 @@ pub struct Parsed {
 }
 
 const BREAK: u8 = 0xff;
+/// The most notes before tags stop being named one by one.
+const NAMED_NOTES: usize = 16;
 /// Marks "what follows is a CBOR file"; it says nothing about the value.
 const SELF_DESCRIBED: u64 = 55_799;
 
@@ -24,6 +26,7 @@ struct Reader<'a> {
     notes: Vec<String>,
     /// Containers and tags the value being read sits in.
     depth: Depth,
+    keys: Budget,
 }
 
 /// Parses one data item, which must be the whole input.
@@ -33,6 +36,7 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, BinaryError> {
         tree: Tree::with_capacity(bytes.len()),
         notes: Vec::new(),
         depth: Depth::default(),
+        keys: Budget::new(KEY_TEXT),
     };
     let root = reader.value()?;
     if !reader.cursor.done() {
@@ -209,7 +213,8 @@ impl<'a> Reader<'a> {
                 Data::Text(span) => span,
                 _ => {
                     note_once(&mut self.notes, "keys that are not strings became strings");
-                    let text = key_text(&self.tree, key);
+                    let text = budgeted_key(&self.tree, key, &mut self.keys)
+                        .map_err(|error| self.cursor.error(error.message()))?;
                     self.tree.intern(&text)
                 }
             };
@@ -244,7 +249,11 @@ impl<'a> Reader<'a> {
         };
         match replaced {
             Some(data) => self.tree.nodes[node as usize].data = data,
-            None => note_once(&mut self.notes, &format!("tag {tag} dropped")),
+            // A file of many different tags names the first few.
+            None if self.notes.len() < NAMED_NOTES => {
+                note_once(&mut self.notes, &format!("tag {tag} dropped"));
+            }
+            None => note_once(&mut self.notes, "further tags dropped"),
         }
         Ok(node)
     }
