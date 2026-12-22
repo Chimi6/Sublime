@@ -63,9 +63,13 @@ case: a cluster ends where the next element that is not a cluster's
 begins. Every other master element (SeekHead, Info, Tracks, Tags,
 Chapters, Attachments) is read whole, capped at `limits::EBML_HELD`
 (64 MiB; attachments at 256 MiB), and parsed from memory with nesting
-capped at `limits::EBML_NESTING`. Cues are passed over: nothing here
-seeks by them. One block is held at a time (capped at 256 MiB), in a
-buffer that is reused.
+capped at `limits::EBML_NESTING`. Cues are passed over by the reader;
+a seek in a decoded file and a file opened for its packets read them
+on their own (`io::matroska::cues`). One block is held at a time
+(capped at 256 MiB), in a buffer that is reused. At each cluster the
+reader tells its sink where the cluster starts (`MediaSink::unit`), for
+a sink that keeps an index (`media::scan`) to come back to it by
+`jump`.
 
 - **What comes after the clusters.** Writers put Tags, Chapters,
   Attachments or even Tracks at the end. When the input can be rewound,
@@ -105,7 +109,10 @@ buffer that is reused.
   string); editions, nested atoms' structure and flags are not kept.
 - **Damage.** Bytes that are not an element are passed over to the next
   Cluster id, with a warning; a file cut inside a block ends there, with
-  a warning.
+  a warning, and so does one cut inside any other element once its
+  first packet has been read (a cluster's time, the tags after the
+  clusters). An element the seek head names past the clusters that the
+  file ends inside is left out, with a warning.
 
 ## Writing
 

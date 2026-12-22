@@ -22,6 +22,12 @@ the packets waiting for it.
   finds nothing in 1 MiB ends the reading there with a warning: what was
   read is kept. A file that ends inside a packet loses the piece, with a
   warning.
+- Before the packets an access unit or audio frame begins in, the
+  reader tells its sink where the transport packet lies that its PES
+  packet starts in (`MediaSink::unit`; for an audio frame cut across
+  PES packets, the one its first byte is in): going on from there
+  (`jump`) hands the same packets over again, which is how a file
+  opened for its packets reads them (`media::scan`).
 - A packet marked by its sender as damaged (`transport_error_indicator`)
   is dropped, and with it the PES packet or section it was part of. A
   packet whose adaptation field claims more than the packet holds is

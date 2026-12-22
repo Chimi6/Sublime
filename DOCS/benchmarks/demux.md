@@ -1,6 +1,8 @@
 # Opening a file for its packets in the module
 
-**Latest** (2026-12-21, `feat/demuxer`, one round on a machine in use): `openDemuxer` opens an hour of 1080p H.264 with AAC (2.2 GB) in 13 ms under node and 21 ms in Chrome from three reads and 3.5 MB of the file; the same hour in 1,800 fragments in 0.16 to 0.36 s under node and 0.6 to 2.8 s in Chrome, from 1,801 reads and 7 MB. The video track's index (108,000 samples) is 3.0 MB of typed arrays and takes 5 ms with the container's flags, 0.03 to 0.43 s with its 1,800 key samples read (1.4 s on a page's main thread in Chrome), 0.6 to 2 s with every sample read (the file read through). Packets are read at 40,000 (Chrome) to 130,000 (node) a second, 0.8 to 2.5 GB/s. The module holds 16 MB after opening and 31 MB at most.
+**Latest** (2026-12-21, `feat/demuxer-mkv-ts`, one round on a very busy machine): an hour of 1080p in Matroska (2.1 GB) opens lazily in 1.5 ms under node and 9 to 90 ms in Chrome, with its 1,800 key times from the Cues and a key frame from its middle in 2 ms (node) to 52 to 332 ms (Chrome); read through for its whole index in 1.5 s by the module itself (node, `{ size, read }`; a transport stream of the same hour in 3.6 s) and in 6.6 to 31 s in Chrome, where the `Blob` alone took 5 to 19 s to read that day. The module holds 20 MB after the pass, 28 MB at most.
+
+**Before** (2026-12-21, `feat/demuxer`, one round on a machine in use): `openDemuxer` opens an hour of 1080p H.264 with AAC (2.2 GB) in 13 ms under node and 21 ms in Chrome from three reads and 3.5 MB of the file; the same hour in 1,800 fragments in 0.16 to 0.36 s under node and 0.6 to 2.8 s in Chrome, from 1,801 reads and 7 MB. The video track's index (108,000 samples) is 3.0 MB of typed arrays and takes 5 ms with the container's flags, 0.03 to 0.43 s with its 1,800 key samples read (1.4 s on a page's main thread in Chrome), 0.6 to 2 s with every sample read (the file read through). Packets are read at 40,000 (Chrome) to 130,000 (node) a second, 0.8 to 2.5 GB/s. The module holds 16 MB after opening and 31 MB at most.
 
 ## Purpose
 
@@ -74,6 +76,89 @@ file lists as a sync sample) Chrome answers "Decoding error", as the
 flag says it may. Chrome on Linux has no HEVC decoder
 (`isConfigSupported` is false for `hvc1.2.4.L30.90`), so HEVC's packets
 were held to ffmpeg's trace only.
+
+## Matroska and MPEG-TS: a file read through for its index
+
+2026-12-21, `feat/demuxer-mkv-ts` (from main at 1.7.1).
+
+The same streams as `hour.mp4` (one minute of them encoded as above and
+copied sixty times over with `ffmpeg -stream_loop 59 -c copy`) in
+Matroska (`hour.mkv`, 2,144,068,199 bytes, a cue at every key picture,
+1,800 of them) and in a transport stream (`hour.ts`,
+2,220,632,124 bytes): 108,000 pictures and 168,781 AAC frames each.
+These containers keep no index of their samples, so `openDemuxer` reads
+the file through once (the "pass"), or, opened with `index: "lazy"`,
+reads the header and a Matroska file's Cues and the rest as it is asked.
+
+Run as above, the fast module. Chrome's run also reads the whole `Blob`
+4 MiB at a time with nothing done to the bytes ("the Blob alone"): what
+a pass cannot beat. **The machine was far busier than for the tables
+above** (a load average of 40 to 53 on 24 threads, from other builds):
+Chrome read the `Blob` at 90 to 420 MB/s where the run above saw
+1.1 GB/s, and node's own `Blob` took 7 to 15 s to read alone. So the
+lines to go by are node's `{ size, read }`, which is the module's own
+cost, and each pass against the `Blob` alone beside it.
+
+| `hour.mkv` | node, `{ size, read }` | node, `Blob` | Chrome, worker | Chrome, page |
+|---|---|---|---|---|
+| the `Blob` alone | | 7 to 15 s | 18.6 s | 5.0 s |
+| lazy: open | 1.5 ms (4 reads, 1.0 MB) | 14 ms | 62 to 90 ms | 9 ms |
+| lazy: 1,800 key times from the Cues | 0.1 ms | 0.1 ms | 0.5 to 3 ms | 0.7 ms |
+| lazy: 30 packets from the middle key (`readAt`) | 1.9 ms (4 reads, 1.0 MB) | 19 ms | 71 to 332 ms | 52 ms |
+| lazy: the first 60 packets (`read`) | 1.0 ms (2 reads, 2.1 MB) | 11 ms | 25 to 75 ms | 8 ms |
+| open with the whole index (the pass) | 1,455 ms (2,048 reads, 2,044.8 MB) | 10.6 s | 20.4 to 31.3 s | 6.6 s |
+| an index, any flags, once open | 9 to 14 ms | 15 to 49 ms | 12 to 24 ms | 14 to 22 ms |
+| video packets a second (MB/s) | 64,271 (1,184) | 9,966 (184) | 5,557 to 5,795 (102 to 107) | 8,047 (148) |
+| audio packets a second | 230,563 | 18,097 | 5,466 to 7,700 | 14,421 |
+
+| `hour.ts` | node, `{ size, read }` | node, `Blob` | Chrome, worker | Chrome, page |
+|---|---|---|---|---|
+| the `Blob` alone | | 7 to 15 s | 18.9 s | 23.6 s |
+| lazy: open | 1.9 ms (2 reads, 1.0 MB) | 2.8 ms | 72 ms | 25 ms |
+| lazy: the first 60 packets (`read`) | 49 ms (6 reads, 2.3 MB) | 71 ms | 28 ms | 386 ms |
+| open with the whole index (the pass) | 3,561 ms (2,119 reads, 2,117.8 MB) | 10.4 s | 21.7 s | 35.2 s |
+| an index, any flags, once open | 11 to 98 ms | 16 to 46 ms | 12 to 213 ms | 9 to 66 ms |
+| video packets a second (MB/s), put together by the module | 19,508 (359); 392 MB of the file read for 368 MB of packets | 7,318 (135) | 3,098 (57) | 2,464 (45) |
+| audio packets a second, put together by the module | 48,212; 251 MB of the file read for 20,000 packets (6.5 MB: seven minutes of the stream, with its pictures between them) | 10,626 | 6,853 | 4,841 |
+
+Memory, either file: the module holds 19 to 20 MB when the pass ends
+(it starts at 1.8 MB; the index is 29 bytes a packet, 8.0 MB for
+276,781, in vectors that grow by doubling, and the slice of the file
+being read, 1 MiB at a time) and 27 to 28 MB at most, with an index
+being handed over. The typed arrays are as above: 3.0 MB and 5.3 MB.
+Node's process ends 5 MB over where it started with `{ size, read }`.
+
+The small module's pass over `hour.mkv` took 2,440 ms with
+`{ size, read }` (the fast one's 1,455 ms).
+
+In Chrome every packet of the eleven Matroska, WebM and MPEG-TS fixtures
+was decoded with WebCodecs from what the demuxer gives (the small, fast
+and threaded loaders, in a worker and on the page, 66 runs that agree):
+H.264 (from Matroska, from a Matroska track stored with header
+stripping or deflated, and from a transport stream, converted to
+length-prefixed units with an `avcC`), AV1 and VP9 (its codec string
+read from the first key frame) give every frame, in order, from the
+start and from each sync sample; AAC (from Matroska and from ADTS in a
+transport stream), Opus, and MP3 and PCM out of laced blocks give every
+packet's samples. Starting at a flag-2 sample of the open-GOP H.264
+files is "Decoding error", as for MP4. HEVC is not decoded by Chrome on
+Linux: its packets, from Matroska and from a transport stream, are held
+to ffmpeg's copy and trace only.
+
+- The pass is the file read once: 0.7 s a gigabyte of Matroska and
+  1.7 s a gigabyte of transport stream in the module itself (node,
+  `{ size, read }`), and otherwise what the `Blob` takes to read, to
+  which the pass added 0.1 to 0.7 of its time here. A transport stream
+  costs more than Matroska because every 188 bytes are a packet to
+  parse and every access unit is copied out of them.
+- Opened lazily, a Matroska file with Cues is ready in the time of an
+  MP4 file, and a key frame anywhere in it is two or three reads away.
+  A transport stream has no Cues: lazily it can only be played from
+  its start, and anything else waits for the pass.
+- A transport stream's packets cost a pass through the module (20,000
+  pictures a second in node against Matroska's 64,000 read straight
+  from the file), and sound read alone drags the pictures between its
+  packets through with it.
 
 ## What the numbers do and do not show
 

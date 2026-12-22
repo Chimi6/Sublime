@@ -546,3 +546,106 @@ fn a_stream_without_tables_is_refused() {
     let (result, _) = demux(&mapless.bytes);
     assert!(matches!(result, Err(MediaError::Malformed(_))));
 }
+
+/// A sink that keeps each packet with the unit it was said to begin
+/// in.
+#[derive(Default)]
+struct Placed {
+    unit: u64,
+    /// The unit, the track, the time and the bytes of each packet.
+    packets: Vec<(u64, usize, i64, Vec<u8>)>,
+    /// Stop after this many packets.
+    most: Option<usize>,
+}
+
+impl MediaSink for Placed {
+    fn start(&mut self, _header: &Header) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn packet(&mut self, packet: &Packet<'_>) -> io::Result<()> {
+        self.packets
+            .push((self.unit, packet.track, packet.pts, packet.data.to_vec()));
+        Ok(())
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn done(&self) -> bool {
+        self.most.is_some_and(|most| self.packets.len() >= most)
+    }
+
+    fn unit(&mut self, offset: u64) {
+        self.unit = offset;
+    }
+}
+
+#[test]
+fn a_packet_is_read_again_from_the_unit_it_is_said_to_begin_in() {
+    use crate::media::stream::Steps;
+    // Audio frames cut across PES packets (the third PES packet holds
+    // no frame's start at all), and pictures between them.
+    let frames: Vec<Vec<u8>> = (0..9u8)
+        .map(|number| adts(3, &vec![number + 1; 30 + usize::from(number) * 7]))
+        .collect();
+    let stream = frames.concat();
+    let cuts = [0, 50, 135, 185, 290, stream.len()];
+    let mut mux = Mux::default();
+    mux.tables(&[(TYPE_H264, VIDEO_PID, &[]), (TYPE_AAC, AUDIO_PID, &[])]);
+    for (number, pair) in cuts.windows(2).enumerate() {
+        let time = 900_000 + number as u64 * 3600;
+        let units: &[&[u8]] = if number == 0 {
+            &[&DELIMITER, &SPS_320X240, &PPS, &KEY_SLICE]
+        } else {
+            &[&DELIMITER, &SLICE]
+        };
+        mux.video(time, None, units);
+        mux.audio(time, &stream[pair[0]..pair[1]]);
+    }
+    let read = |jump: Option<u64>, most: Option<usize>| {
+        let mut cursor = Cursor::new(&mux.bytes[..]);
+        let mut source = Source::seekable(&mut cursor);
+        let mut reader = super::MpegTsReader::new(&mut source);
+        let mut sink = Placed::default();
+        if let Some(offset) = jump {
+            // To the header first, as a reader that has it goes on.
+            while reader.landmarks().is_none() {
+                assert!(reader.step(&mut sink).unwrap());
+            }
+            sink.packets.clear();
+            assert!(reader.jump(offset).unwrap());
+        }
+        sink.most = most;
+        while !sink.done() && reader.step(&mut sink).unwrap() {}
+        if !sink.done() {
+            reader.end(&mut sink).unwrap();
+        }
+        sink.packets
+    };
+    let all = read(None, None);
+    let sound: Vec<_> = all.iter().filter(|packet| packet.1 == 1).collect();
+    assert_eq!(sound.len(), frames.len());
+    for (frame, packet) in frames.iter().zip(&sound) {
+        assert_eq!(packet.3, frame[7..], "a frame without its header");
+    }
+    // Every packet's unit is the start of a transport packet, and
+    // reading on from it gives the track's packets from that one on.
+    for (at, (unit, track, pts, data)) in all.iter().enumerate() {
+        assert_eq!(unit % PACKET_BYTES as u64, 0);
+        let before = all[..at]
+            .iter()
+            .filter(|other| other.0 == *unit && other.1 == *track)
+            .count();
+        let again = read(Some(*unit), None);
+        let own: Vec<_> = again.iter().filter(|other| other.1 == *track).collect();
+        let found = own.get(before).expect("the packet, read again");
+        assert_eq!((found.2, &found.3), (*pts, data), "packet {at}");
+    }
+    // The frames cut across two PES packets begin in the earlier one.
+    let units: Vec<u64> = sound.iter().map(|packet| packet.0).collect();
+    let distinct = units.windows(2).filter(|pair| pair[0] != pair[1]).count();
+    assert_eq!(distinct, 3, "{units:?}");
+    assert!(units.windows(2).all(|pair| pair[0] <= pair[1]));
+}

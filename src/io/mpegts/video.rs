@@ -177,6 +177,7 @@ impl Parser {
             dts,
             duration: None,
             keyframe,
+            carried: false,
         });
     }
 }

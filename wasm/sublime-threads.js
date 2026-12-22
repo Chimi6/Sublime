@@ -873,6 +873,10 @@ export class SublimeThreads {
       demuxVerify: (handle, track, level) => call("demuxVerify", { handle, track, level }),
       demuxIndex: (handle, track) => call("demuxIndex", { handle, track }),
       demuxRanges: (handle, track, first, count) => call("demuxRanges", { handle, track, first, count }),
+      demuxScan: (handle, track, samples) => call("demuxScan", { handle, track, samples }),
+      demuxFetch: (handle, track, first, count) => call("demuxFetch", { handle, track, first, count }),
+      demuxFetchFrom: (handle, track, ticks, count) => call("demuxFetch", { handle, track, first: 0, count, ticks }),
+      demuxCues: (handle, track) => call("demuxCues", { handle, track }),
       demuxClose: (handle) => call("demuxClose", { handle }),
     };
   }

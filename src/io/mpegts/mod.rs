@@ -54,6 +54,9 @@ struct Frame {
     dts: Option<i64>,
     duration: Option<u64>,
     keyframe: bool,
+    /// The frame began in a PES packet before the one that ended it
+    /// (an audio frame cut across two).
+    carried: bool,
 }
 
 /// What an elementary stream's parser made of one PES packet: reused
