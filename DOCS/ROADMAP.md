@@ -128,7 +128,7 @@ formats.
 | Java properties | properties | [ ] | B | S | Escapes and continuations; properties <-> JSON. |
 | .env | env | [ ] | B | S | Shell-quoted key values. |
 | JSON5, HJSON | json5, hjson | [ ] | B | S | Comments and trailing commas; one-way to JSON, or JSON pretty variants out. |
-| MessagePack | msgpack | [ ] | A | S | Binary JSON; exact JSON round trip. |
+| MessagePack | msgpack, mpk | [x] | — | — | Shipped both ways: MessagePack <-> JSON through the value hub, every type, timestamps and extensions. Notes in `formats/msgpack.md`. |
 | CBOR | cbor | [ ] | A | S | Same shape as MessagePack; used in COSE, WebAuthn. |
 | BSON | bson | [ ] | B | S | MongoDB dumps; BSON <-> JSON with extended JSON for dates and ids. |
 | UBJSON, Smile | ubj | [ ] | D | S | Rare. |

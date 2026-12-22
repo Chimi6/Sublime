@@ -72,6 +72,8 @@ pub mod matroska;
 pub mod mp3;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod mpegts;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod msgpack;
 #[cfg(any(feature = "game", not(feature = "trimmed")))]
 pub mod n64;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]

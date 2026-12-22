@@ -106,6 +106,10 @@ fn write_line(
     let value = match tree.data(node) {
         Data::Null => None,
         Data::Text(span) => Some(tree.str(span)),
+        Data::Binary(span) => {
+            note_once(losses, "binary data becomes base64 text");
+            Some(tree.str(span))
+        }
         Data::Bool(flag) => {
             note_once(losses, "booleans become text");
             Some(if flag { "true" } else { "false" })

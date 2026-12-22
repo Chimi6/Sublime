@@ -4,7 +4,7 @@
 //! the reader's and writer's conditions add up to. No pair has a reader or
 //! writer of its own, so what one target reads every target reads.
 
-use std::io::Write;
+use std::io::{Read, Write};
 
 use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Location, Tier};
 use crate::converters::input::{decoded_input, read_text_document};
@@ -12,7 +12,8 @@ use crate::event::Context;
 use crate::format::Format;
 use crate::format::formats;
 use crate::io::json::{self, JsonWriter, from_tree};
-use crate::io::{ini, toml, xml, yaml};
+use crate::io::{ini, msgpack, toml, xml, yaml};
+use crate::limits;
 use crate::value::{ChunkedText, Data, Span, Tree};
 
 #[derive(Clone, Copy)]
@@ -22,6 +23,7 @@ pub enum HubFormat {
     Yaml,
     Xml,
     Ini,
+    Msgpack,
 }
 
 pub struct HubPair {
@@ -80,6 +82,13 @@ fn read(
             }
             let root = parsed.tree.root;
             Ok((parsed.tree, root))
+        }
+        HubFormat::Msgpack => {
+            let parsed = msgpack::parse(&read_binary_document(&mut input)?)?;
+            for note in parsed.notes {
+                context.loss(name, Location::default(), note);
+            }
+            Ok((parsed.tree, parsed.root))
         }
         HubFormat::Toml => {
             let text = read_text_document(&mut input)?;
@@ -173,6 +182,12 @@ fn write(
             }
             Ok(())
         }
+        HubFormat::Msgpack => {
+            let mut bytes = Vec::new();
+            let mut losses = Vec::new();
+            msgpack::write_document(tree, node, &mut bytes, &mut losses);
+            write_binary_document(&bytes, losses, output, name, context)
+        }
         HubFormat::Yaml => {
             let mut text = ChunkedText::new(output);
             yaml::write_document(tree, node, &mut text);
@@ -193,6 +208,31 @@ fn write(
             Ok(())
         }
     }
+}
+
+/// Reads a binary document whole, within the budget every reader keeps.
+fn read_binary_document(input: &mut Input<'_>) -> Result<Vec<u8>, ConvertError> {
+    let mut bytes = Vec::new();
+    input.take(limits::BUDGET + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limits::BUDGET {
+        return Err(std::io::Error::from(limits::LimitError::OverBudget).into());
+    }
+    Ok(bytes)
+}
+
+fn write_binary_document(
+    bytes: &[u8],
+    losses: Vec<String>,
+    output: &mut dyn Write,
+    name: &'static str,
+    context: &mut Context<'_>,
+) -> Result<(), ConvertError> {
+    output.write_all(bytes)?;
+    output.flush()?;
+    for loss in losses {
+        context.loss(name, Location::default(), loss);
+    }
+    Ok(())
 }
 
 fn not_a_table(what: &str) -> ConvertError {
@@ -344,15 +384,38 @@ pub static JSON_TO_INI: HubPair = HubPair {
     ),
 };
 
+pub static MSGPACK_TO_JSON: HubPair = HubPair {
+    name: "msgpack-to-json",
+    from: &formats::MSGPACK,
+    to: &formats::JSON,
+    read: HubFormat::Msgpack,
+    write: HubFormat::Json,
+    fidelity: Fidelity::Conditional(
+        "binary becomes base64 strings, timestamps, infinities, and NaN become strings, extension types are dropped, keys become strings, integers beyond 64-bit signed become floats",
+    ),
+};
+
+/// MessagePack holds every JSON value.
+pub static JSON_TO_MSGPACK: HubPair = HubPair {
+    name: "json-to-msgpack",
+    from: &formats::JSON,
+    to: &formats::MSGPACK,
+    read: HubFormat::Json,
+    write: HubFormat::Msgpack,
+    fidelity: Fidelity::Lossless,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Every pair is named for its two formats, and only JSON to YAML,
-    /// which loses nothing, declares itself lossless.
+    /// Every pair is named for its two formats, and only those from JSON
+    /// that lose nothing declare themselves lossless.
     #[test]
     fn pairs_declare_their_contracts() {
-        let pairs: [&HubPair; 14] = [
+        let pairs: [&HubPair; 16] = [
+            &MSGPACK_TO_JSON,
+            &JSON_TO_MSGPACK,
             &INI_TO_JSON,
             &JSON_TO_INI,
             &TOML_TO_JSON,
@@ -371,7 +434,7 @@ mod tests {
         for pair in pairs {
             let entry = pair.entry();
             assert_eq!(entry.name, format!("{}-to-{}", entry.from.id, entry.to.id));
-            if entry.name == "json-to-yaml" {
+            if ["json-to-yaml", "json-to-msgpack"].contains(&entry.name) {
                 assert_eq!(entry.fidelity, Fidelity::Lossless);
             } else {
                 assert!(matches!(entry.fidelity, Fidelity::Conditional(_)));

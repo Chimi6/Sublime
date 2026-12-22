@@ -338,6 +338,17 @@ pub static INI: Format = Format {
     write_options: &[],
 };
 
+pub static MSGPACK: Format = Format {
+    id: "msgpack",
+    display_name: "MessagePack",
+    extensions: &["msgpack", "mpk"],
+    magic: None,
+    category: Category::Data,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[],
+};
+
 pub static XML: Format = Format {
     id: "xml",
     display_name: "XML",

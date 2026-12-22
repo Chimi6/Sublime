@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use sublime::converter::{ConvertError, ConvertOptions, Converter, Input};
 use sublime::converters::hub;
 use sublime::event::{CollectingSink, Context, Event};
+use sublime::io::msgpack;
 
 fn fixture(path: &str) -> Vec<u8> {
     let full = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -67,4 +68,75 @@ fn survives_truncation(converter: &dyn Converter, bytes: &[u8]) {
 #[test]
 fn ini_truncated_anywhere_ends_cleanly() {
     survives_truncation(&hub::INI_TO_JSON, &fixture("ini/python.ini"));
+}
+
+/// The bytes a hex string spells.
+fn hex(text: &str) -> Vec<u8> {
+    (0..text.len() / 2)
+        .map(|at| u8::from_str_radix(&text[at * 2..at * 2 + 2], 16).expect("hex"))
+        .collect()
+}
+
+/// `(bytes, json, same)` for every line of a vector file.
+fn vectors(path: &str) -> Vec<(Vec<u8>, String, bool)> {
+    let text = String::from_utf8(fixture(path)).expect("utf-8");
+    text.lines()
+        .filter(|line| !line.starts_with('#') && !line.is_empty())
+        .map(|line| {
+            let (bytes, rest) = line.split_once(' ').expect("hex");
+            let (json, same) = rest.rsplit_once(' ').expect("flag");
+            (hex(bytes), json.to_string(), same == "same")
+        })
+        .collect()
+}
+
+#[test]
+fn msgpack_reads_every_format_of_the_specification() {
+    for (bytes, expected, same) in vectors("msgpack/types.txt") {
+        assert_eq!(
+            text(&hub::MSGPACK_TO_JSON, &bytes),
+            expected,
+            "{bytes:02x?}"
+        );
+        if same {
+            let parsed = msgpack::parse(&bytes).expect("parses");
+            let mut written = Vec::new();
+            msgpack::write_document(&parsed.tree, parsed.root, &mut written, &mut Vec::new());
+            assert_eq!(written, bytes, "{expected}");
+        }
+    }
+}
+
+#[test]
+fn msgpack_refuses_what_is_not_one_value() {
+    for bytes in [
+        "",
+        "c1",
+        "0000",
+        "d4ff00",
+        "d7ffffffffff00000000",
+        "ddffffffff",
+        "dbffffffff",
+        "dfffffffff",
+        "c6ffffffff",
+        "c9ffffffff01",
+    ] {
+        assert!(
+            convert(&hub::MSGPACK_TO_JSON, &hex(bytes)).is_err(),
+            "{bytes}"
+        );
+    }
+    let mut deep = vec![0x91; 100_000];
+    deep.push(0);
+    assert!(convert(&hub::MSGPACK_TO_JSON, &deep).is_err());
+}
+
+#[test]
+fn msgpack_truncated_anywhere_ends_cleanly() {
+    let json = br#"{"a":[1,-200,70000,1.5,"text",true,null],"b":{"c":"a string longer than thirty-one bytes, so str 8"}}"#;
+    let (packed, _) = convert(&hub::JSON_TO_MSGPACK, json).expect("packs");
+    assert_eq!(text(&hub::MSGPACK_TO_JSON, &packed).as_bytes(), json);
+    for length in 0..packed.len() {
+        assert!(convert(&hub::MSGPACK_TO_JSON, &packed[..length]).is_err());
+    }
 }

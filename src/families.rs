@@ -41,6 +41,7 @@ pub static FAMILIES: [Family; 10] = [
             &formats::TOML,
             &formats::XML,
             &formats::INI,
+            &formats::MSGPACK,
         ],
         carries: &[],
         present: cfg!(any(feature = "data", not(feature = "trimmed"))),

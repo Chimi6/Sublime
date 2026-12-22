@@ -2,6 +2,10 @@
 //! JSON) read into and write from, as an arena (`tree`), the push-mode
 //! sink readers stream into, and the small text helpers the writers share.
 
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod binary;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod time;
 pub mod tree;
 
 use std::fmt;
