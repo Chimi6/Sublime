@@ -1,8 +1,8 @@
 //! Our own format readers and writers. Zero dependencies.
 
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "audio", feature = "media", not(feature = "trimmed")))]
 pub mod aac;
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "audio", feature = "media", not(feature = "trimmed")))]
 pub mod aacenc;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod aiff;
@@ -66,7 +66,7 @@ pub mod lzw;
 pub mod markdown;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod matroska;
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "audio", feature = "media", not(feature = "trimmed")))]
 pub mod mp3;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod mpegts;

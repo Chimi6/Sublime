@@ -78,7 +78,8 @@
 //!   family: `decode.rs`.
 //! - AAC is encoded a piece at a time into raw packets for a host that
 //!   muxes them itself (`aac_open`, `aac_encode`, `aac_finish`,
-//!   `aac_close`), in a build with the audio family: `encode.rs`.
+//!   `aac_close`), in a build with the audio or the media family:
+//!   `encode.rs`.
 //!
 //! This is the one place in Sublime with `unsafe`: the lines that turn the
 //! host's pointers and lengths into slices, and the one that reclaims a
@@ -86,10 +87,10 @@
 
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 mod decode;
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
-mod encode;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 mod demux;
+#[cfg(any(feature = "audio", feature = "media", not(feature = "trimmed")))]
+mod encode;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 mod media;
 
@@ -2111,7 +2112,7 @@ pub extern "C" fn demux_close(handle: u32) {
     demux::close(handle as usize);
 }
 
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "audio", feature = "media", not(feature = "trimmed")))]
 /// Opens an AAC encoder of `channels` at `sample_rate` with `options`
 /// as `encode_audio` takes them (`quality`, `bitrate`, `effort`). Its
 /// number, with the AudioSpecificConfig in the output buffer and
@@ -2158,7 +2159,7 @@ pub unsafe extern "C" fn aac_open(
     }
 }
 
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "audio", feature = "media", not(feature = "trimmed")))]
 /// Encodes `frames` samples of each channel with encoder `handle`: 32-bit
 /// floats, little-endian, a channel after another. The packets made go
 /// to the output buffer, each behind its length (four bytes,
@@ -2190,7 +2191,7 @@ pub unsafe extern "C" fn aac_encode(
     }
 }
 
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "audio", feature = "media", not(feature = "trimmed")))]
 /// Ends encoder `handle`'s stream: the last packets in the output
 /// buffer as `aac_encode` leaves them, the padding (samples of a channel
 /// at the end that are not the host's) in the message buffer. The
@@ -2213,7 +2214,7 @@ pub extern "C" fn aac_finish(handle: u32) -> u32 {
     }
 }
 
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "audio", feature = "media", not(feature = "trimmed")))]
 /// Drops encoder `handle` without finishing its stream.
 #[unsafe(no_mangle)]
 pub extern "C" fn aac_close(handle: u32) {
@@ -2429,9 +2430,7 @@ fn option_json(json: &mut String, option: &Setting) {
         | Setting::NoVideo
         | Setting::StripMetadata
         | Setting::DropUnsupported
-        | Setting::AdtsTags => {
-            json.push_str(",\"type\":\"boolean\",\"default\":false")
-        }
+        | Setting::AdtsTags => json.push_str(",\"type\":\"boolean\",\"default\":false"),
         Setting::AudioTrack => json.push_str(",\"type\":\"integer\",\"min\":1"),
         Setting::Rotate => {
             json.push_str(",\"type\":\"choice\",\"values\":[\"90\",\"180\",\"270\"]")

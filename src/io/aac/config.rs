@@ -5,10 +5,7 @@
 use crate::audio::AudioError;
 use crate::io::mp3::bits::{BitReader, BitWriter};
 
-/// The sampling frequencies an index names.
-pub const SAMPLE_RATES: [u32; 13] = [
-    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
-];
+pub use super::SAMPLE_RATES;
 
 /// The object types this module names.
 pub const OBJECT_MAIN: u8 = 1;

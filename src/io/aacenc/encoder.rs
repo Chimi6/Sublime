@@ -51,7 +51,7 @@ use super::mdct::{Mdct, sine_window};
 use super::psycho::{self, Bands, Masking};
 use super::quantize::{UNIT, estimate_factor, lowest_factor, noise_at, quantise};
 use crate::format::Effort;
-use crate::io::aac::config::SAMPLE_RATES;
+use crate::io::aac::SAMPLE_RATES;
 use crate::io::aac::tables::{SWB_OFFSET_128, SWB_OFFSET_1024};
 use crate::io::mp3::bits::BitWriter;
 
@@ -86,6 +86,22 @@ pub enum Rate {
     /// Constant (on average, through the bit reservoir), in kilobits a
     /// second.
     Constant(u32),
+}
+
+/// The quality AAC is written at when none is asked for.
+pub const QUALITY: u8 = 80;
+
+/// The encoder's options from a quality, a bitrate (kilobits a second,
+/// which wins) and an effort, as a conversion reads them.
+pub fn settings(quality: Option<u8>, bitrate: Option<u32>, effort: Option<Effort>) -> Options {
+    let rate = match bitrate {
+        Some(kilobits) => Rate::Constant(kilobits),
+        None => Rate::Variable(quality.unwrap_or(QUALITY)),
+    };
+    Options {
+        rate,
+        effort: effort.unwrap_or_default(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

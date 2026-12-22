@@ -5,7 +5,12 @@
 //! same units as they are made; `AdtsWriter` is an `AudioSink` that writes them as an ADTS stream
 //! (`.aac`), and `M4aWriter` (with the media family) one that writes
 //! them in an M4A file.
+//!
+//! The encoder and `PacketEncoder` are in a build with the audio or the
+//! media family (a page that exports video encodes its sound with them);
+//! `AdtsWriter` comes with audio, `M4aWriter` with both.
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 mod adts;
 mod encoder;
 mod huffman;
@@ -17,8 +22,9 @@ mod packets;
 mod psycho;
 mod quantize;
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub use adts::{AdtsWriter, TAGS_DROPPED, adts_header};
-pub use encoder::{Encoder, FRAME, Options, PRIMING, Rate};
+pub use encoder::{Encoder, FRAME, Options, PRIMING, QUALITY, Rate, settings};
 #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
 pub use m4a::{M4aWriter, Placement};
 pub use packets::PacketEncoder;

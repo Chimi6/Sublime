@@ -740,7 +740,7 @@ fn codec_plan(
         ));
         if codec == AudioCodec::Aac && !encodes {
             return refuse(format!(
-                "codec aac: this build has no AAC encoder (it has {}; the encoder comes with the audio family, in a full module or the sublime-audio bundle); codec flac or copy copies the FLAC frames into M4A",
+                "codec aac: this build has no AAC encoder for files (it has {}; the encoder comes with the audio family, in a full module or the sublime-audio bundle); codec flac or copy copies the FLAC frames into M4A",
                 crate::families::this_build()
             ));
         }
