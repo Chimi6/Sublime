@@ -9,8 +9,11 @@ for byte as before. First run, `feat/aac-alac-decode`: 0.89x from M4A,
 
 **HE-AAC, now** (2026-12-22, `perf/he-aac`: user cycles for ten minutes
 to WAV, 2.49 G against ffmpeg's 3.34 for v1 (1.34x; 4.58 before) and 2.37
-against 3.76 for v2 (1.58x; 4.43 before). The machine was too loaded for
-wall times to rank them.)
+against 3.76 for v2 (1.58x; 4.43 before). Wall times, the same day on the
+branch as merged into the 1.8.0 batch: ten minutes of music in M4A to WAV
+on one core, medians of 11 alternated runs at a load of 8 to 10, against
+ffmpeg with one thread: v1 0.41 s against 0.59 (1.43x), v2 0.32 against
+0.62 (1.90x), AAC-LC at 128 kb/s 0.27 against 0.50 (1.85x). PASS.)
 
 **HE-AAC, first run** (2026-12-19, `feat/he-aac`, before `perf/audio-decode` was merged with it: ten minutes of HE-AAC to WAV in
 0.72 s against ffmpeg's 0.56 (0.78x) for v1 at 64 kb/s, from M4A and
