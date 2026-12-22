@@ -633,6 +633,25 @@
         const found = exports.demux_ranges(handle, track, first, count) >>> 0;
         return { bytes: copy(exports.output_ptr(), found * 12) };
       },
+      demuxScan: ({ handle, track, samples }) => {
+        const code = exports.demux_scan(handle, track, samples);
+        return { code, message: message(), aux: code === 5 ? text(exports.aux_ptr(), exports.aux_len()) : "" };
+      },
+      demuxFetch: ({ handle, track, first, count, ticks }) => {
+        const code = ticks === undefined
+          ? exports.demux_fetch(handle, track, first, count)
+          : exports.demux_fetch_from(handle, track, ticks, count);
+        return {
+          code,
+          message: message(),
+          aux: code === 5 ? text(exports.aux_ptr(), exports.aux_len()) : "",
+          bytes: code ? new Uint8Array(0) : copy(exports.output_ptr(), exports.output_len()),
+        };
+      },
+      demuxCues: ({ handle, track }) => {
+        const found = exports.demux_cues(handle, track) >>> 0;
+        return { bytes: copy(exports.output_ptr(), found * 8) };
+      },
       demuxClose: ({ handle }) => {
         exports.demux_close(handle);
         return {};

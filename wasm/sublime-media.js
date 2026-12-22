@@ -1281,6 +1281,27 @@ function bytesOfHex(text) {
   return bytes;
 }
 
+/** Packets the module put together, as `demux.rs`'s `packets_out` lays them out: `{ pts, duration, flags, data }` each, `data` a buffer of its own. */
+function fetchedPackets(bytes) {
+  const table = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const count = bytes.byteLength >= 4 ? table.getUint32(0, true) : 0;
+  const packets = [];
+  let at = bytes.byteOffset + 4 + count * 20;
+  for (let number = 0; number < count; number += 1) {
+    const row = 4 + number * 20;
+    const duration = table.getUint32(row + 8, true);
+    const size = table.getUint32(row + 12, true);
+    packets.push({
+      pts: table.getFloat64(row, true),
+      duration: duration === 0xffffffff ? null : duration,
+      flags: table.getUint32(row + 16, true),
+      data: new Uint8Array(bytes.buffer.slice(at, at + size)),
+    });
+    at += size;
+  }
+  return packets;
+}
+
 /**
  * A media file opened for its packets: what `sublime.openDemuxer` resolves
  * to; see there and `wasm/README.md`.
@@ -1289,17 +1310,26 @@ export class Demuxer {
   #backend;
   #handle;
   #read;
+  #again;
   #packets;
   #fresh;
+  #progress;
+  #size;
   #places = new Map();
+  #direct = new Map();
   #indexes = new Map();
   #work = Promise.resolve();
   #closed = false;
 
-  constructor(backend, handle, source, read, described) {
+  constructor(backend, handle, source, read, described, onIndexProgress) {
     this.#backend = backend;
     this.#handle = handle;
     this.#read = read;
+    this.#progress = onIndexProgress;
+    this.#size = source.size;
+    // Packets the module puts together are read apart from the pass
+    // that makes the index: each reads on from where it was.
+    this.#again = readingAhead(source);
     const isBlob = typeof Blob !== "undefined" && source instanceof Blob;
     const sync = isBlob && typeof FileReaderSync === "function" ? new FileReaderSync() : null;
     // A read of a `Blob` is a buffer of its own; what `read` of another
@@ -1310,14 +1340,27 @@ export class Demuxer {
       : sync
         ? async (offset, length) => new Uint8Array(sync.readAsArrayBuffer(source.slice(offset, offset + length)))
         : async (offset, length) => new Uint8Array(await source.slice(offset, offset + length).arrayBuffer());
+    this.tracks = [];
+    this.#describe(described);
+  }
+
+  /** Takes the module's description of the file: again once a file read through is read to its end, into the same track objects. */
+  #describe(described) {
     const { tracks, creationTime, ...facts } = described;
     Object.assign(this, facts);
     /** When the file says it was made (ISO 8601), or null. */
     this.creationTime = creationTime === null ? null : new Date(creationTime * 1000).toISOString();
-    this.tracks = tracks.map(({ index, description, ...track }) => {
+    for (const { index, direct, description, ...track } of tracks) {
       this.#places.set(track.id, index);
-      return { ...track, description: description === null ? null : bytesOfHex(description) };
-    });
+      this.#direct.set(index, direct);
+      const fields = { ...track, description: description === null ? null : bytesOfHex(description) };
+      const known = this.tracks.find((held) => held.id === track.id);
+      if (known) {
+        Object.assign(known, fields);
+      } else {
+        this.tracks.push(fields);
+      }
+    }
   }
 
   #place(trackId) {
@@ -1331,6 +1374,51 @@ export class Demuxer {
     return place;
   }
 
+  /** Runs `work` after everything asked of the module before it: one file's reads of the source take turns. */
+  #queue(work) {
+    const run = this.#work.then(work);
+    this.#work = run.catch(() => {});
+    return run;
+  }
+
+  /**
+   * Reads a file without an index of its own on (Matroska, WebM,
+   * MPEG-TS): to its end, or until `samples` samples of the track at
+   * `place` are indexed. At the end the tracks say what only the whole
+   * file says.
+   */
+  async #scan(place = -1, samples = 0) {
+    if (this.indexComplete) {
+      return;
+    }
+    if (this.#closed) {
+      throw new DemuxError({ message: "the demuxer is closed" });
+    }
+    const backend = this.#backend;
+    const handle = this.#handle;
+    const progress = this.#progress;
+    const size = this.#size;
+    let furthest = 0;
+    const reached = progress
+      ? (end) => {
+        furthest = Math.max(furthest, Math.min(end, size));
+        progress(furthest, size);
+      }
+      : null;
+    const answer = await demuxRounds(backend, handle, this.#read, () => backend.demuxScan(handle, place, samples), reached);
+    const described = JSON.parse(answer.message);
+    if (described.indexComplete) {
+      this.#describe(described);
+      progress?.(size, size);
+    } else {
+      // Whether a track's packets are runs of the file is known from
+      // its first packet on.
+      for (const { index, direct } of described.tracks) {
+        this.#direct.set(index, direct);
+      }
+    }
+  }
+
   /**
    * The whole sample index of track `trackId` (a track's `id`), in decode
    * order. `flags` says how far the flags are checked against the samples:
@@ -1338,7 +1426,10 @@ export class Demuxer {
    * is read), `"keys"` (the default: the first bytes of every sample the
    * file calls a key are read, some hundreds of bytes each), `"all"` (of
    * every sample). The same object is given again for the same track
-   * until more is asked of the flags; its arrays are the caller's.
+   * until more is asked of the flags; its arrays are the caller's. A
+   * Matroska, WebM or MPEG-TS file opened with `index: "lazy"` is read
+   * through first (`onIndexProgress`); its flags are always from every
+   * sample.
    */
   index(trackId, { flags = "keys" } = {}) {
     if (!(flags in FLAG_LEVELS)) {
@@ -1350,9 +1441,7 @@ export class Demuxer {
     } catch (error) {
       return Promise.reject(error);
     }
-    const run = this.#work.then(() => this.#index(place, flags));
-    this.#work = run.catch(() => {});
-    return run;
+    return this.#queue(() => this.#index(place, flags));
   }
 
   async #index(place, flags) {
@@ -1364,6 +1453,7 @@ export class Demuxer {
     if (this.#closed) {
       throw new DemuxError({ message: "the demuxer is closed" });
     }
+    await this.#scan();
     const backend = this.#backend;
     const handle = this.#handle;
     await demuxRounds(backend, handle, this.#read, () => backend.demuxVerify(handle, place, FLAG_LEVELS[flags]));
@@ -1413,13 +1503,46 @@ export class Demuxer {
   /**
    * Packets `first` to `first + count - 1` of track `trackId` in decode
    * order, fewer where the track ends: `{ sample, data }` each, `data` a
-   * Uint8Array with a buffer of its own. Nothing but these is held.
+   * Uint8Array with a buffer of its own. Nothing but these is held. Of a
+   * file opened with `index: "lazy"` and not read through yet, the file
+   * is read on as far as the last packet asked for.
    */
   async read(trackId, first, count) {
     const place = this.#place(trackId);
     if (!Number.isInteger(first) || !Number.isInteger(count) || first < 0 || count < 0) {
       throw new RangeError("first and count must be whole numbers, not negative");
     }
+    if (this.indexComplete && this.#direct.get(place)) {
+      return this.#ranged(place, first, count);
+    }
+    return this.#queue(async () => {
+      await this.#scan(place, first + count);
+      if (this.#direct.get(place)) {
+        return this.#ranged(place, first, count);
+      }
+      // Put together by the module from the ranges it asks for, 32 MiB
+      // of packets a call at most.
+      const backend = this.#backend;
+      const handle = this.#handle;
+      const packets = [];
+      while (packets.length < count) {
+        const from = first + packets.length;
+        const answer = await demuxRounds(backend, handle, this.#again,
+          () => backend.demuxFetch(handle, place, from, count - packets.length));
+        const fetched = fetchedPackets(answer.bytes);
+        if (fetched.length === 0) {
+          break;
+        }
+        for (const { data } of fetched) {
+          packets.push({ sample: first + packets.length, data });
+        }
+      }
+      return packets;
+    });
+  }
+
+  /** Packets that are runs of the file, read from the source by where the module says they lie. */
+  async #ranged(place, first, count) {
     const answer = await this.#backend.demuxRanges(this.#handle, place, first, count);
     const table = new DataView(answer.bytes.buffer, answer.bytes.byteOffset, answer.bytes.byteLength);
     const found = Math.floor(answer.bytes.byteLength / 12);
@@ -1452,6 +1575,93 @@ export class Demuxer {
     return packets;
   }
 
+  /**
+   * When the key frames of track `trackId` are shown, as far as is known
+   * without reading the file through: `{ timescale, pts, complete }`,
+   * `pts` a Float64Array in the track's timescale, rising. With the
+   * index in hand (always, for the MP4 family) these are its sync
+   * samples and `complete` is true; of a Matroska or WebM file opened
+   * with `index: "lazy"`, what its Cues name, at once; of a file without
+   * Cues and of a transport stream, nothing until `index` has read it.
+   */
+  keyTimes(trackId) {
+    let place;
+    try {
+      place = this.#place(trackId);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return this.#queue(async () => {
+      const track = this.tracks.find((held) => held.id === trackId);
+      if (!this.indexComplete) {
+        const answer = await this.#backend.demuxCues(this.#handle, place);
+        const bytes = answer.bytes;
+        const pts = new Float64Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+        return { timescale: track.timescale, pts, complete: false };
+      }
+      const index = await this.#index(place, "keys");
+      const pts = Float64Array.from(index.keyframes, (sample) => index.dts[sample] + index.ptsOffset[sample]);
+      return { timescale: index.timescale, pts: pts.sort(), complete: true };
+    });
+  }
+
+  /**
+   * Packets of track `trackId` from the key frame shown last at or before
+   * `ticks` (the track's timescale; the first key frame where none is),
+   * at most `count`, in decode order: `{ sample, pts, duration, flags,
+   * data }` each. A Matroska or WebM file opened with `index: "lazy"`
+   * whose Cues name key frames of the track is read from the cluster
+   * they point at, without the index: `sample` is then `null`, `flags`
+   * what the packet alone says, and `duration` `null` where its block
+   * states none. Any other file is read by its index (`index` first).
+   */
+  readAt(trackId, ticks, count) {
+    let place;
+    try {
+      place = this.#place(trackId);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    if (!Number.isFinite(ticks) || !Number.isInteger(count) || count < 0) {
+      return Promise.reject(new RangeError("ticks must be a number and count a whole number, not negative"));
+    }
+    return this.#queue(async () => {
+      const backend = this.#backend;
+      const handle = this.#handle;
+      const cued = !this.indexComplete && (await backend.demuxCues(handle, place)).bytes.byteLength > 0;
+      if (cued) {
+        const packets = [];
+        const answer = await demuxRounds(backend, handle, this.#again,
+          () => backend.demuxFetchFrom(handle, place, ticks, count));
+        for (const packet of fetchedPackets(answer.bytes)) {
+          packets.push({ sample: null, ...packet });
+        }
+        return packets;
+      }
+      const index = await this.#index(place, "keys");
+      let from = index.keyframes.length ? index.keyframes[0] : 0;
+      for (const sample of index.keyframes) {
+        if (index.dts[sample] + index.ptsOffset[sample] <= ticks) {
+          from = sample;
+        }
+      }
+      return { index, from };
+    }).then(async (found) => {
+      if (Array.isArray(found)) {
+        return found;
+      }
+      const { index, from } = found;
+      const packets = await this.read(trackId, from, count);
+      return packets.map(({ sample, data }) => ({
+        sample,
+        pts: index.dts[sample] + index.ptsOffset[sample],
+        duration: index.duration[sample],
+        flags: index.flags[sample],
+        data,
+      }));
+    });
+  }
+
   /** Lets the module's copy of the index go. The indexes and packets already given stay the caller's. */
   close() {
     if (!this.#closed) {
@@ -1470,7 +1680,10 @@ export async function openDemuxer(backend, source, options = {}) {
   if (!isBlob && (!source || typeof source.read !== "function" || !(source.size >= 0))) {
     throw new TypeError("the source must be a Blob, a File, or { size, read(offset, length) }");
   }
-  const { onIndexProgress } = options;
+  const { onIndexProgress, index = "full" } = options;
+  if (index !== "full" && index !== "lazy") {
+    throw new TypeError('index must be "full" or "lazy"');
+  }
   const size = source.size;
   const read = readingAhead(source);
   const opened = await backend.demuxOpen(size);
@@ -1486,14 +1699,22 @@ export async function openDemuxer(backend, source, options = {}) {
         onIndexProgress(furthest, size);
       }
       : null;
-    const answer = await demuxRounds(backend, opened.handle, read, () => backend.demuxAdvance(opened.handle), reached);
+    const handle = opened.handle;
+    let answer = await demuxRounds(backend, handle, read, () => backend.demuxAdvance(handle), reached);
     described = JSON.parse(answer.message);
+    if (!described.indexComplete && index === "full") {
+      // A file without an index of its own: read through, once.
+      answer = await demuxRounds(backend, handle, read, () => backend.demuxScan(handle, -1, 0), reached);
+      described = JSON.parse(answer.message);
+    }
   } catch (error) {
     await backend.demuxClose(opened.handle);
     throw error;
   }
-  onIndexProgress?.(size, size);
-  return new Demuxer(backend, opened.handle, source, read, described);
+  if (described.indexComplete) {
+    onIndexProgress?.(size, size);
+  }
+  return new Demuxer(backend, opened.handle, source, read, described, onIndexProgress);
 }
 
 const MIME = {
@@ -1651,6 +1872,36 @@ export function exportsBackend(getExports) {
       const exports = getExports();
       const found = exports.demux_ranges(handle, track, first, count) >>> 0;
       return { bytes: copy(exports.output_ptr(), found * 12) };
+    },
+    demuxScan: (handle, track, samples) => {
+      const exports = getExports();
+      const code = exports.demux_scan(handle, track, samples);
+      return { code, message: message(), aux: code === NEED ? text(exports.aux_ptr(), exports.aux_len()) : "" };
+    },
+    demuxFetch: (handle, track, first, count) => {
+      const exports = getExports();
+      const code = exports.demux_fetch(handle, track, first, count);
+      return {
+        code,
+        message: message(),
+        aux: code === NEED ? text(exports.aux_ptr(), exports.aux_len()) : "",
+        bytes: code ? new Uint8Array(0) : copy(exports.output_ptr(), exports.output_len()),
+      };
+    },
+    demuxFetchFrom: (handle, track, ticks, count) => {
+      const exports = getExports();
+      const code = exports.demux_fetch_from(handle, track, ticks, count);
+      return {
+        code,
+        message: message(),
+        aux: code === NEED ? text(exports.aux_ptr(), exports.aux_len()) : "",
+        bytes: code ? new Uint8Array(0) : copy(exports.output_ptr(), exports.output_len()),
+      };
+    },
+    demuxCues: (handle, track) => {
+      const exports = getExports();
+      const found = exports.demux_cues(handle, track) >>> 0;
+      return { bytes: copy(exports.output_ptr(), found * 8) };
     },
     demuxClose: (handle) => getExports().demux_close(handle),
   };

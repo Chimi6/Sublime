@@ -98,6 +98,10 @@ pub struct MatroskaReader<'s, 'a> {
     started: bool,
     /// Where the first cluster's header starts, once it is met.
     first_cluster: Option<u64>,
+    /// The document type is `webm`.
+    webm: bool,
+    /// The file ended inside an element that was being held.
+    cut: bool,
     cluster_time: u64,
     block: Vec<u8>,
     scratch: Vec<u8>,
@@ -129,6 +133,8 @@ impl<'s, 'a> MatroskaReader<'s, 'a> {
             parsed: Vec::new(),
             started: false,
             first_cluster: None,
+            webm: false,
+            cut: false,
             cluster_time: 0,
             block: Vec::new(),
             scratch: Vec::new(),
@@ -145,7 +151,17 @@ impl Steps for MatroskaReader<'_, '_> {
     /// on or kept, and the step is taken again whole.
     fn step(&mut self, sink: &mut dyn MediaSink) -> Result<bool, MediaError> {
         let began = self.input.position();
-        let stepped = self.element(sink);
+        let stepped = match self.element(sink) {
+            // Once packets have gone out, a file that ends inside an
+            // element is one cut short: what was read stands.
+            Err(_) if self.cut && self.started => {
+                self.notes
+                    .warn("the file ends inside an element: it is cut short");
+                Ok(false)
+            }
+            stepped => stepped,
+        };
+        self.cut = false;
         self.again(began, stepped)
     }
 
@@ -172,6 +188,7 @@ impl Steps for MatroskaReader<'_, '_> {
             segment: self.segment_start.unwrap_or(0),
             cues,
             scale: self.scale,
+            webm: self.webm,
         })
     }
 
@@ -229,6 +246,7 @@ impl MatroskaReader<'_, '_> {
                     self.first_cluster = Some(position);
                 }
                 self.cluster_time = 0;
+                sink.unit(position);
             }
             ids::TIMESTAMP if size <= 8 => {
                 let body = self.hold(size, 8)?;
@@ -410,6 +428,7 @@ impl MatroskaReader<'_, '_> {
         let mut body = Vec::new();
         let read = self.input.read_into(&mut body, size as usize)?;
         if (read as u64) < size {
+            self.cut = true;
             return Err(MediaError::malformed("the file ends inside an element"));
         }
         Ok(body)
@@ -429,6 +448,7 @@ impl MatroskaReader<'_, '_> {
         for (id, value) in Elements::new(body) {
             if id == ids::DOC_TYPE {
                 let name = ebml::text(value);
+                self.webm = name == "webm";
                 if name != "matroska" && name != "webm" {
                     self.notes.warn(format!(
                         "the file's document type is `{name}`, neither matroska nor webm: it is read as Matroska"
@@ -800,6 +820,14 @@ impl MatroskaReader<'_, '_> {
                 } else {
                     EBML_HELD
                 };
+                if size != UNKNOWN && self.input.position().saturating_add(size) > length {
+                    // The file was cut short inside what it keeps after
+                    // its clusters: the packets before are still read.
+                    self.notes.warn(
+                        "an element the file keeps after its clusters is cut short: it is left out",
+                    );
+                    continue;
+                }
                 let body = self.hold(size, most)?;
                 self.level_one(id, &body, position)?;
             }

@@ -285,9 +285,55 @@ again). `wasm/README.md` ("Packets for WebCodecs") has what a page sees
 and what each level of flags costs; `tests/demux_suite.rs` holds every
 sample of the fixtures to ffprobe's packets and to the picture kinds in
 ffmpeg's trace of their headers (`scripts/gen-demux-fixtures.sh`,
-`scripts/demux-expected.py`). Matroska, WebM and MPEG-TS are not filled
-in yet: theirs is an index made by reading the file through, with
-packets that are not always one run of bytes.
+`scripts/demux-expected.py`).
+
+Matroska, WebM and MPEG-TS keep no index of their samples, and
+`media::scan::Scanned` makes one by reading the file through with the
+reader a conversion uses (`io::matroska`, `io::mpegts`), whose packets
+go to a sink that keeps each one's place, size, times and kind (read
+from the packet as it passes, so the flags are `Level::All`) and lets
+the bytes go. What it adds to the stream model for that is small:
+`MediaSink::unit`, by which a reader that can `Steps::jump` says where
+the unit starts that the packets now coming begin in (a Matroska
+cluster; the transport packet a PES packet starts in, and for an audio
+frame cut across two PES packets the earlier one), and
+`io::matroska::cues`, the Cues' points, which the audio decoder's seek
+reads too.
+
+- `open` steps the reader to the file's header and reads a Matroska
+  file's Cues where the seek head names them; `scan(until)` reads on, to
+  a sample count of one track or to the end; `index`, `ranges`, `tracks`
+  and `facts` say what is known so far, whole once `complete()`.
+- A packet that is a run of the file (`Packet::origin`: a Matroska
+  frame stored plainly, laced or not) is given as that range. The others
+  are read again (`fetch`): the reader jumps to the unit the packet
+  begins in, the packets of the track before it in that unit are passed
+  over, and those handed out are held to the index's size and time. The
+  pass's own reader does this once the pass has ended, a second one
+  before. `fetch_from` reads from the cluster a cue names, by time, for a
+  file whose index is not whole.
+- The file is a `Window` fed by the host (`Step::Need`), as the stream
+  copies read: the index and a slice of the file are all that is held.
+  The Cues are read through a window of their own.
+- **What the containers do not state** is derived and said so in
+  `wasm/README.md` ("Files without an index"), never guessed in silence:
+  Matroska's decode times (`decode_times`: the presentation times in
+  rising order, each sample given the one `reorder_depth` places before
+  its own), the durations of blocks that state none (the gap to the next
+  sample shown), a transport stream's picture durations (the gap to the
+  next decode time), and VP9's description in WebM (its first key
+  frame's header, `params::vp9::describe_key`). Times are the file's own
+  ticks: Matroska's `TimestampScale` (the codec delay is `start_ticks`,
+  not taken off every time as the stream reader's packets have it), a
+  transport stream's 90 kHz from the earliest stream's first time.
+- A Matroska file that ends inside an element, after its first packet,
+  is one cut short: the reader stops with a warning where it used to
+  fail, for a conversion as for the index.
+
+`tests/demux_stream_suite.rs` holds every packet of eleven files from
+ffmpeg and mkvmerge to ffprobe's times and sizes, to the bytes ffmpeg
+copies out of the stream, and to the picture kinds in its trace
+(`scripts/gen-demux-stream-fixtures.sh`).
 An encoder's timestamps are when each chunk is shown, on one clock for
 every track, so the MP4 muxer is told so (`Mp4Writer::set_shown_times`):
 a track whose first chunk is shown after the first track's waits for it

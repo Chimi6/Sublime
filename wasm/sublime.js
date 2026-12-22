@@ -703,10 +703,17 @@ export class Sublime {
    * - `close()`.
    *
    * `options.onIndexProgress(read, total)` is called as the index is
-   * gathered (a fragmented file's is spread over the file). Rejects with
-   * a `DemuxError`: `code` is `damaged`, `not-video` (not a file told
-   * apart here), `container-unsupported` with `container` (Matroska,
-   * WebM, Ogg, MPEG-TS and FLAC files are not opened yet) or `failed`.
+   * gathered (a fragmented file's is spread over the file). A Matroska,
+   * WebM or MPEG-TS file keeps no index: it is read through once for
+   * one, before this resolves, or, with `options.index: "lazy"`, as far
+   * as `read` asks and to its end when `index` is called; until then
+   * `indexComplete` is false, the tracks' counts are null,
+   * `keyTimes(trackId)` gives a Matroska file's Cues and
+   * `readAt(trackId, ticks, count)` reads from one (`wasm/README.md`,
+   * "Files without an index"). Rejects with a `DemuxError`: `code` is
+   * `damaged`, `not-video` (not a file told apart here),
+   * `container-unsupported` with `container` (Ogg and FLAC files are
+   * not opened) or `failed`.
    */
   async openDemuxer(source, options = {}) {
     return this.#code().openDemuxer(this.#media(), source, options);

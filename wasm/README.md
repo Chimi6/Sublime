@@ -1171,16 +1171,20 @@ demuxer.close();
 ```
 
 - **What is opened.** MP4, MOV, M4A and 3GP, plain and fragmented (one
-  index across the fragments). Matroska, WebM, Ogg, MPEG-TS and FLAC
-  files are not opened yet: `DemuxError` with `code:
-  "container-unsupported"` and `container`. `source` is a `Blob` (a
-  `File`) or `{ size, read(offset, length) }`, as `remux` takes it.
+  index across the fragments); Matroska, WebM and MPEG-TS (`.ts`, and
+  `.m2ts`'s 192-byte packets), which keep no index of their samples and
+  are read through for one ("Files without an index", below: the same
+  calls, and what differs). Ogg and FLAC files are not opened:
+  `DemuxError` with `code: "container-unsupported"` and `container`.
+  `source` is a `Blob` (a `File`) or `{ size, read(offset, length) }`,
+  as `remux` takes it.
 - **Where.** In every build with the media family: the full modules,
   their fast and threaded builds, and the `sublime-media` bundles, on a
   page or in a dedicated worker (where a `Blob` is read with
   `FileReaderSync`). The threaded loader keeps the index on its
   conversion worker, a call a message; packets are read from the source
-  on the thread that asked and never go through the module at all.
+  on the thread that asked and never go through the module at all
+  (those of a transport stream do: the module puts them together).
 - **What is read.** The index: `moov` wherever it lies, and for a
   fragmented file every `moof` (the top-level boxes are walked by their
   headers, the media passed over: one read a fragment, about 4 KB). An
@@ -1194,8 +1198,9 @@ The demuxer itself:
 
 | Field | What it is |
 |---|---|
-| `container` | `"mp4"` (MP4, M4A, 3GP) or `"mov"` |
-| `brand` | the file's major brand (`isom`, `qt`, `mp42`, ...) |
+| `container` | `"mp4"` (MP4, M4A, 3GP), `"mov"`, `"matroska"`, `"webm"` or `"mpegts"` |
+| `brand` | the file's major brand (`isom`, `qt`, `mp42`, ...); Matroska's document type; `""` for a transport stream |
+| `indexComplete` | the whole index is in hand: always, but for a Matroska, WebM or MPEG-TS file opened with `index: "lazy"` and not read through yet |
 | `fragmented` | the samples are indexed by movie fragments |
 | `duration`, `timescale`, `durationTicks` | the movie's length in seconds, and its own clock and length in it |
 | `creationTime` | when the file says it was made, ISO 8601, or `null` |
@@ -1254,7 +1259,7 @@ decode order (`SampleIndex`):
 | Field | What it is |
 |---|---|
 | `count`, `timescale` | samples, and the ticks a second of the times |
-| `offset` | `Float64Array`: where each sample's bytes start in the file (exact below 2^53); -1 for a sample that is not one run of bytes (none in these containers) |
+| `offset` | `Float64Array`: where each sample's bytes start in the file (exact below 2^53); -1 for a sample that is not one run of bytes (every sample of a transport stream; a Matroska track whose frames are stored stripped of their first bytes or deflated) |
 | `size` | `Uint32Array`: its bytes. `offset` and `size` are the sample exactly: a group read with one `Blob.slice` is its packets end to end where they are stored so |
 | `dts` | `Float64Array`: decode times, rising |
 | `ptsOffset` | `Int32Array`: presentation time less decode time |
@@ -1329,14 +1334,138 @@ read of the source and cut apart.
   module's copy go.
 - **Errors.** `openDemuxer`, `index` and `read` reject with a
   `DemuxError`: `code` is `damaged` (the file is not what it says: no
-  index, boxes that do not add up), `not-video` (not a file told apart
-  here), `container-unsupported` (with `container`: `matroska`, `ogg`,
-  `mpegts`, `flac`) or `failed` (an encrypted file, a reference movie, a
-  track whose samples change description part way, a demuxer that is
-  closed). `codec-unsupported` is not raised here: a track of any codec
+  index, boxes that do not add up, a Matroska file without tracks, a
+  transport stream without a program), `not-video` (not a file told
+  apart here), `container-unsupported` (with `container`: `ogg`,
+  `flac`) or `failed` (an encrypted file, a reference movie, a
+  track whose samples change description part way, a file none of whose
+  tracks can be read, a demuxer that is closed). `codec-unsupported` is not raised here: a track of any codec
   is handed out as it is stored, and `VideoDecoder.isConfigSupported`
   says what the browser decodes. A track id the file does not have and a
   `first` or `count` that is not a whole number are `RangeError`s.
+
+#### Files without an index: Matroska, WebM, MPEG-TS
+
+A Matroska or WebM file lists at most its key frames (the Cues); a
+transport stream lists nothing. Their index is made by reading the file
+through once, front to back, 1 MiB at a time, and keeping 29 bytes a
+packet. Nothing else differs for a caller that does not ask:
+
+```js
+const demuxer = await sublime.openDemuxer(file, { onIndexProgress });   // the pass, with progress
+// tracks, index(), read(): as for an MP4 file
+```
+
+`openDemuxer` resolves when the pass is done. The pass is the file read
+once: for an hour of 1080p (2.1 GB) the module's own work is 1.5 s for
+Matroska and 3.6 s for a transport stream, and the rest is what the
+`Blob` takes to read (`DOCS/benchmarks/demux.md`: 6.6 to 31 s in Chrome
+on a day its `Blob` alone took 5 to 19 s). A caller that wants the file
+open at once asks for that:
+
+```js
+const demuxer = await sublime.openDemuxer(file, { index: "lazy", onIndexProgress });
+demuxer.indexComplete;                                   // false
+const keys = await demuxer.keyTimes(video.id);           // from the Cues, nothing else read
+const poster = await demuxer.readAt(video.id, keys.pts[keys.pts.length >> 1], 1);
+const first = await demuxer.read(video.id, 0, 60);       // reads the file as far as packet 59
+const index = await demuxer.index(video.id);             // reads the rest; indexComplete is true
+```
+
+- **`index: "lazy"`** (an option of `openDemuxer`; `"full"` is the
+  default, and the MP4 family ignores it). The file's header is read
+  (in a transport stream, the first packets of each stream; in
+  Matroska, the tracks and the Cues where the seek head names them),
+  and `tracks` say what that says. What only the whole file says is
+  `null` until the pass has ended: `sampleCount`, `keyframeCount`,
+  `bitrate`, `durationTicks`, `startUs`, `frameRate`, `vfr`,
+  `minFrameTicks`, `maxFrameTicks`, `hasBFrames`, `closedGops`,
+  `padding`. Then the same track objects are filled in and
+  `indexComplete` is true.
+- **`read(trackId, first, count)`** on a lazy file reads the file on as
+  far as packet `first + count - 1` and no further: a player that starts
+  at the beginning plays while the rest is unread.
+- **`index(trackId)`** reads the rest of the file (every track's index
+  comes of the one pass), calling `onIndexProgress` as it goes.
+- **`await demuxer.keyTimes(trackId)`** is `{ timescale, pts,
+  complete }`: when the track's key frames are shown, a `Float64Array`
+  in the track's timescale, rising. With the index in hand (always, for
+  the MP4 family) these are its sync samples and `complete` is true.
+  Before that, a Matroska or WebM file gives what its Cues name
+  (ffmpeg and mkvmerge cue every key frame of the video, and not the
+  sound); a file without Cues and a transport stream give none.
+- **`await demuxer.readAt(trackId, ticks, count)`** is the packets from
+  the key frame shown last at or before `ticks`, in decode order: `{
+  sample, pts, duration, flags, data }`. Where the Cues name key frames
+  of the track and the index is not whole, the packets are read from
+  the cluster the Cues point at, without the index: `sample` is `null`,
+  `flags` are what the packet alone says (1, 2, 8, 16), and `duration`
+  is `null` where the block states none. Otherwise it is `index` and
+  `read`, with the index's numbers.
+
+What each container states, and what is made of the rest:
+
+| | MP4, MOV, M4A, 3GP | Matroska, WebM | MPEG-TS |
+|---|---|---|---|
+| The index | read from `moov` and `moof`; the media is not touched | one pass over the file (`"lazy"`: as far as asked; key times from the Cues at once) | one pass over the file |
+| `timescale` | the track's own | what `TimestampScale` makes a tick: 1000 as a rule (1e9 when the scale does not divide a second), the same for every track | 90000 |
+| `id` | the track id | the track number | the PID |
+| `dts` | stated | **not stated: derived.** Matroska stores presentation times only. Where nothing is reordered `dts` is `pts`; else the track's presentation times in rising order, each sample given the one `reorderDepth` places before its own, so `dts <= pts` always and the first samples' are before the first `pts`. The same pictures in an MP4 file may state a larger delay | stated (the PES header's; `pts` where it gives one time), with the 33-bit wrap counted through |
+| times start at | the media's own; `startTicks` is the edit list's start | the file's; `startTicks` is the track's `CodecDelay` in ticks, rounded (6.5 ms of Opus pre-skip is 7 at a millisecond a tick; `encoderDelay` is exact, in samples) | 0 at the earliest first time of the file's streams (the stream's own start is arbitrary); `startTicks` is 0, and a track that starts later says so in `startUs` |
+| `duration` | stated | **stated for few blocks:** a picture lasts until the next one shown, a sound packet until the next unless that differs from what its block states or its codec counts (Opus, Vorbis, FLAC) by more than a tick; the last packet what it states, else 0. So `dts[n] + duration[n]` is not `dts[n + 1]` where pictures are reordered | sound: counted from the frames' samples, exact over time (4180, 4179, ... for 1,024 samples at 22.05 kHz). Pictures: **not stated;** the gap to the next decode time, and the last picture's the one before it |
+| `frameRate`, `vfr` | from the durations | the stated `DefaultDuration` where the times keep to it within a tick (`30000/1001` from 33,366,667 ns); without one, exact only if every gap is the same number of ticks, else `null` and `vfr: true`, though the pictures may be evenly spaced | from the decode times |
+| `flags` | as far as `flags` asks | read from every packet as it passes: always `flagsFrom: "all"`, whatever is asked | the same |
+| `keyframeCount` | sync samples | blocks marked key | access units with an IDR picture, a recovery point or a random access picture |
+| `offset` | every sample's | every sample's (a laced frame's own bytes too), or -1 for a whole track that is stripped or deflated | -1 |
+| `description`, packets | as stored | as stored (`CodecPrivate`); VP9 has none (`null`), and its `codecString`, bit depth, chroma and size are read from the first key frame, with the least level its picture's size allows | **converted:** see below |
+| `edits`, `rotation`, `matrix`, `creationTime`, `name` of a handler | stated | `edits` is empty, `rotation` 0, `creationTime` `null`: not read (Matroska's projection and date) | not stated |
+| `encoderDelay`, `padding` | edit list, `iTunSMPB` | `CodecDelay`, and the last block's `DiscardPadding`; else Opus's pre-skip | 0: not stated |
+| `colour`, `hdr` | `colr`, `mdcv`, `clli`, else the stream | Matroska's `Colour` code points, else the stream; mastering display and light levels from the stream's first key picture | the stream |
+| cut short | the index stops at the last whole sample, with a `truncated` warning | the same | the last PES packet is taken as it is |
+
+**A transport stream's packets are converted, not passed as stored.**
+H.264 and HEVC lie in a transport stream as Annex B: start codes, and
+the parameter sets inside the stream. WebCodecs takes that form when a
+decoder is configured without a `description`, but an MP4 or Matroska
+muxer does not, and a caller would have to tell the two apart. So a
+transport stream's access units come out as every other container's do:
+NAL units with four-byte lengths before them, the access unit delimiter
+left out, and a `description` (`avcC`, `hvcC`) made of the first
+parameter sets the stream shows. The parameter sets stay in the packets
+too, so a stream that changes them part way still decodes (as `avc3`
+and `hev1` streams do). Pictures before the first parameter sets are
+left out: nothing can decode them. AAC in ADTS comes out as raw frames,
+the header taken off, with the AudioSpecificConfig the first header
+states (two bytes: object type, rate, channels) as the `description`;
+MPEG audio and AC-3 as their frames. One PES packet is taken for one
+access unit of video, as every broadcast and ffmpeg write them.
+
+- **How packets are read.** Those that are runs of the file (Matroska,
+  as a rule) are read by the caller's thread from the source, as an MP4
+  file's are. The others are put together in the module: it goes back
+  to the unit the packet begins in (the transport packet its PES packet
+  starts in, the Matroska cluster), asks for the file from there 256 KiB
+  at a time, and hands the packets over as the pass did, each checked
+  against the index's size and time; at most 32 MiB of packets a round.
+  Pictures cost little more than their own bytes (392 MB of an hour's
+  transport stream read for 368 MB of them); sound read alone drags the
+  pictures between its packets through the module with it.
+- **Memory.** The module holds 29 bytes a packet (8 MB for an hour of
+  30 pictures a second with its sound; 20 MB of module memory in all
+  after the pass, 28 MB at most) and the slice of the file it is
+  reading: 1 MiB during the pass, the packets asked for while they are
+  put together. A Matroska file's Cues are held too (24 bytes a point).
+  At most 16.7 million packets are indexed; a file with more is
+  refused (`failed`).
+- **What is checked.** Eleven fixtures written by ffmpeg and mkvmerge
+  (`scripts/gen-demux-stream-fixtures.sh`): every packet's times, size,
+  flags and bytes against ffprobe, ffmpeg's copy of the stream and its
+  trace of the headers, for H.264 with B-frames and open groups, HEVC
+  (10-bit HDR10), VP9, AV1, Opus, AAC, MP3 and PCM; SimpleBlocks and
+  BlockGroups; EBML, Xiph and fixed-size lacing; header stripping and
+  deflated frames; a live WebM without Cues or sizes; a transport stream
+  whose time stamps wrap; every file cut short every 211 bytes and
+  damaged at every byte of its first 1,200.
 
 ### A muxer for WebCodecs
 

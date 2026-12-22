@@ -320,6 +320,10 @@ pub(super) struct Framer {
     /// Where in `carry` the newest PES packet's payload starts, and its
     /// time: the time of the first frame that starts at or after there.
     fresh: Option<(usize, i64)>,
+    /// Where in `carry` the newest PES packet's payload starts, with or
+    /// without a time: a frame that starts before it began in an
+    /// earlier packet.
+    joined: usize,
     /// The time samples are counted from, and the samples since.
     anchor: Option<i64>,
     samples: u64,
@@ -337,6 +341,7 @@ impl Framer {
             family,
             carry: Vec::new(),
             fresh: None,
+            joined: 0,
             anchor: None,
             samples: 0,
             synced: false,
@@ -359,8 +364,15 @@ impl Framer {
     pub(super) fn reset(&mut self) {
         self.carry.clear();
         self.fresh = None;
+        self.joined = 0;
         self.anchor = None;
         self.synced = false;
+    }
+
+    /// Whether what is held of the stream starts in the PES packet
+    /// last taken (or nothing is held), not in one before it.
+    pub(super) fn holds_newest_only(&self) -> bool {
+        self.joined == 0
     }
 
     /// One PES packet's payload, whose first frame is heard at `pts`.
@@ -372,14 +384,17 @@ impl Framer {
         notes: &mut Notes,
     ) {
         self.fresh = pts.map(|pts| (self.carry.len(), pts));
+        self.joined = self.carry.len();
         self.carry.extend_from_slice(payload);
         self.run(false, output, notes);
     }
 
     /// The end of the stream: what is held is all there will be.
     pub(super) fn flush(&mut self, output: &mut Output, notes: &mut Notes) {
+        self.joined = self.carry.len();
         self.run(true, output, notes);
         self.carry.clear();
+        self.joined = 0;
     }
 
     /// Where the frame at `at` ends, with the frames attached to it;
@@ -466,6 +481,7 @@ impl Framer {
         // What is left starts a frame that is not whole yet.
         let kept = at.min(self.carry.len());
         self.carry.drain(..kept);
+        self.joined = self.joined.saturating_sub(kept);
         if let Some((boundary, _)) = &mut self.fresh {
             *boundary = boundary.saturating_sub(kept);
         }
@@ -543,6 +559,7 @@ impl Framer {
             dts: None,
             duration: Some((ends - starts).max(0) as u64),
             keyframe: true,
+            carried: at < self.joined,
         });
     }
 }

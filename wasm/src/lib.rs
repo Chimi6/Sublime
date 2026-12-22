@@ -2105,6 +2105,75 @@ pub extern "C" fn demux_ranges(handle: u32, track: u32, first: u32, count: u32) 
 }
 
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Reads file `handle`, a Matroska, WebM or MPEG-TS file, on for its
+/// index: to its end when `track` is negative, else until `samples`
+/// samples of track `track` are indexed. Answers as `demux_answer`
+/// says, with the file described as far as it is read once done (as
+/// `demux_advance` describes it). A file of the MP4 family is done at
+/// once.
+#[unsafe(no_mangle)]
+pub extern "C" fn demux_scan(handle: u32, track: i32, samples: u32) -> u32 {
+    let until = usize::try_from(track)
+        .ok()
+        .map(|track| (track, samples as usize));
+    demux_answer(demux::scan(handle as usize, until))
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Reads packets `first` to `first + count - 1` of track `track` of
+/// file `handle` that are not runs of the file (`demux.rs`'s `fetch`).
+/// Answers as `demux_answer` says: once done `{"count"}`, and the
+/// packets in the output buffer (`demux.rs`'s `packets_out` lays them
+/// out), fewer than asked where they pass 32 MiB.
+#[unsafe(no_mangle)]
+pub extern "C" fn demux_fetch(handle: u32, track: u32, first: u32, count: u32) -> u32 {
+    let mut output = Vec::new();
+    let answer = demux::fetch(
+        handle as usize,
+        track as usize,
+        first as usize,
+        count as usize,
+        None,
+        &mut output,
+    );
+    OUTPUT.with(|buffer| *buffer.borrow_mut() = output);
+    demux_answer(answer)
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// As `demux_fetch`, but from the key frame the file's Cues name last
+/// at or before `ticks` (the track's timescale), for a file whose index
+/// is not read yet.
+#[unsafe(no_mangle)]
+pub extern "C" fn demux_fetch_from(handle: u32, track: u32, ticks: f64, count: u32) -> u32 {
+    let mut output = Vec::new();
+    let ticks = if ticks.is_finite() { ticks as i64 } else { 0 };
+    let answer = demux::fetch(
+        handle as usize,
+        track as usize,
+        0,
+        count as usize,
+        Some(ticks),
+        &mut output,
+    );
+    OUTPUT.with(|buffer| *buffer.borrow_mut() = output);
+    demux_answer(answer)
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// When the key frames of track `track` of file `handle` are shown, as
+/// a Matroska file's Cues say: 64-bit floats in the output buffer,
+/// little-endian, in the track's timescale. Returns how many there are.
+#[unsafe(no_mangle)]
+pub extern "C" fn demux_cues(handle: u32, track: u32) -> u32 {
+    let mut output = Vec::new();
+    demux::cues(handle as usize, track as usize, &mut output);
+    let found = output.len() / 8;
+    OUTPUT.with(|buffer| *buffer.borrow_mut() = output);
+    u32::try_from(found).unwrap_or(u32::MAX)
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
 /// Drops file `handle`.
 #[unsafe(no_mangle)]
 pub extern "C" fn demux_close(handle: u32) {

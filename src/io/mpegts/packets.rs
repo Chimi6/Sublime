@@ -66,6 +66,10 @@ fn detect(held: &[u8]) -> Option<(usize, usize)> {
 pub(super) struct PacketReader {
     /// Where the first packet's sync byte lies in the file.
     first: u64,
+    /// Where the window's first byte lies in the file, and where the
+    /// packet last handed out starts.
+    base: u64,
+    last: u64,
     window: Vec<u8>,
     start: usize,
     end: usize,
@@ -83,6 +87,8 @@ impl PacketReader {
         let began = source.position();
         let mut reader = PacketReader {
             first: began,
+            base: began,
+            last: began,
             window: vec![0; WINDOW_BYTES],
             start: 0,
             end: 0,
@@ -113,8 +119,15 @@ impl PacketReader {
         self.stride
     }
 
-    /// Forgets what is held: the source was moved to a packet's start.
-    pub(super) fn restart(&mut self) {
+    /// Where the packet `next` last handed out starts in the file.
+    pub(super) fn last(&self) -> u64 {
+        self.last
+    }
+
+    /// Forgets what is held: the source was moved to a packet's start,
+    /// at `position`.
+    pub(super) fn restart(&mut self, position: u64) {
+        self.base = position;
         self.start = 0;
         self.end = 0;
         self.at_end = false;
@@ -133,6 +146,7 @@ impl PacketReader {
         }
         self.window.copy_within(self.start..self.end, 0);
         self.end -= self.start;
+        self.base += self.start as u64;
         self.start = 0;
         let read = source.fill(&mut self.window[self.end..])?;
         self.at_end = self.end + read < self.window.len();
@@ -182,7 +196,9 @@ impl PacketReader {
             if self.aligned() {
                 let mut packet = [0u8; PACKET_BYTES];
                 packet.copy_from_slice(bytes);
-                self.start += self.stride.min(held.len());
+                let passed = self.stride.min(held.len());
+                self.last = self.base + self.start as u64;
+                self.start += passed;
                 self.locked = true;
                 return Ok(Some(packet));
             }

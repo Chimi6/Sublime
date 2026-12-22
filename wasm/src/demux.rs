@@ -1,16 +1,26 @@
-//! A file opened for its packets (`sublime::io::isobmff::index`): the
-//! host says how long the file is and feeds the ranges asked for (the
-//! index; then, where the flags of a track are checked, the first bytes
-//! of its samples), and takes the description as JSON, a track's sample
-//! index as columns of numbers, and where samples lie. The samples
-//! themselves never come here: the host reads them from the file by the
-//! index. Several files may be open at once, each by its handle.
+//! A file opened for its packets: the host says how long the file is
+//! and feeds the ranges asked for, and takes the description as JSON, a
+//! track's sample index as columns of numbers, and where samples lie.
+//! Several files may be open at once, each by its handle.
+//!
+//! An MP4, MOV, M4A or 3GP file (`sublime::io::isobmff::index`) is
+//! opened by its index, and then, where the flags of a track are
+//! checked, the first bytes of its samples; the samples themselves
+//! never come here: the host reads them from the file by the index.
+//!
+//! A Matroska, WebM or MPEG-TS file (`sublime::media::scan`) keeps no
+//! index of its samples: it is read through once (`scan`), as far as
+//! asked. Its packets that are runs of the file are read by the host
+//! as an MP4 file's are; the others (a transport stream's, a Matroska
+//! track whose frames are stripped or deflated) are put together here
+//! from the ranges the host feeds (`fetch`).
 
 use std::cell::RefCell;
 
 use sublime::io::isobmff::demux;
 use sublime::io::isobmff::index::Indexed;
-use sublime::media::index::{Level, TrackInfo, VideoInfo};
+use sublime::media::index::{Facts, Level, TrackInfo, VideoInfo};
+use sublime::media::scan::{Container, Fetched, Scanned, Step};
 use sublime::media::{MediaError, TrackKind};
 
 use crate::media::{Sparse, json_text, stream_family, tags_json};
@@ -32,6 +42,9 @@ thread_local! {
 
 struct Opened {
     file: Sparse,
+    /// A file read through for its index, once its first bytes have
+    /// shown it to be one: everything goes to it from then on.
+    scanned: Option<Scanned>,
     indexed: Option<Indexed>,
     /// Whether the samples the description needs have been read.
     refined: bool,
@@ -83,6 +96,7 @@ fn failed(error: &MediaError) -> String {
 pub fn open(length: u64) -> Result<usize, String> {
     let opened = Opened {
         file: Sparse::new(length),
+        scanned: None,
         indexed: None,
         refined: false,
         asked: (usize::MAX, 0, 0),
@@ -114,7 +128,11 @@ fn with<T>(handle: usize, work: impl FnOnce(&mut Opened) -> T) -> Option<T> {
 
 /// Takes the file's bytes at `offset`.
 pub fn feed(handle: usize, offset: u64, bytes: Vec<u8>) -> Result<(), String> {
-    match with(handle, |opened| opened.file.feed(offset, bytes)) {
+    let fed = with(handle, |opened| match opened.scanned.as_mut() {
+        Some(scanned) => scanned.feed(offset, bytes).map_err(str::to_string),
+        None => opened.file.feed(offset, bytes),
+    });
+    match fed {
         Some(result) => result,
         None => Err("no such file is open".to_string()),
     }
@@ -137,17 +155,40 @@ fn gone() -> Answer {
 /// feed first, or the description (`describe`).
 pub fn advance(handle: usize) -> Answer {
     with(handle, |opened| {
+        if let Some(scanned) = opened.scanned.as_mut() {
+            return match scanned.open() {
+                Ok(Step::Need(offset, length)) => Answer::Need(vec![(offset, length)]),
+                Ok(Step::Ready) => Answer::Ready(describe_scanned(scanned)),
+                Err(error) => Answer::Failed(scan_failed(&error)),
+            };
+        }
         if opened.indexed.is_none() {
             // The first bytes say which family the file is of.
             let start = opened.file.window();
             let Some(first) = opened.file.covers(0, start) else {
                 return Answer::Need(vec![(0, start)]);
             };
-            if let Some(name) = stream_family(first) {
+            let family = stream_family(first);
+            let container = match family {
+                Some("matroska") => Some(Container::Matroska),
+                Some("mpegts") => Some(Container::MpegTs),
+                _ => None,
+            };
+            if let Some(container) = container {
+                let length = opened.file.length();
+                opened.file.clear();
+                let scanned = opened.scanned.insert(Scanned::new(container, length));
+                return match scanned.open() {
+                    Ok(Step::Need(offset, length)) => Answer::Need(vec![(offset, length)]),
+                    Ok(Step::Ready) => Answer::Ready(describe_scanned(scanned)),
+                    Err(error) => Answer::Failed(scan_failed(&error)),
+                };
+            }
+            if let Some(name) = family {
                 return Answer::Failed(error_json(
                     "container-unsupported",
                     &format!(
-                        "{name} files are not opened for their packets yet: MP4, MOV, M4A and 3GP are"
+                        "{name} files are not opened for their packets: MP4, MOV, M4A, 3GP, Matroska, WebM and MPEG-TS are"
                     ),
                     Some(("container", name)),
                 ));
@@ -210,6 +251,11 @@ pub fn verify(handle: usize, track: usize, level: &str) -> Answer {
         ));
     };
     with(handle, |opened| {
+        if opened.scanned.is_some() {
+            // Every packet passed through the reader: its kind was
+            // read then.
+            return Answer::Ready("{\"flagsFrom\":\"all\"}".to_string());
+        }
         let Some(indexed) = opened.indexed.as_mut() else {
             return gone();
         };
@@ -262,7 +308,10 @@ pub fn verify(handle: usize, track: usize, level: &str) -> Answer {
 /// samples there are and what is counted once.
 pub fn index(handle: usize, track: usize, out: &mut Vec<u8>) -> Result<String, String> {
     let found = with(handle, |opened| {
-        let index = opened.indexed.as_ref()?.index(track)?;
+        let index = match opened.scanned.as_ref() {
+            Some(scanned) => scanned.index(track)?,
+            None => opened.indexed.as_ref()?.index(track)?,
+        };
         let count = index.offset.len();
         out.reserve_exact(count * 29);
         for offset in &index.offset {
@@ -300,12 +349,115 @@ pub fn index(handle: usize, track: usize, out: &mut Vec<u8>) -> Result<String, S
 /// bits), little-endian. Fewer where the track ends first.
 pub fn ranges(handle: usize, track: usize, first: usize, count: usize, out: &mut Vec<u8>) {
     with(handle, |opened| {
-        let Some(indexed) = opened.indexed.as_ref() else {
-            return;
+        let found = match (opened.scanned.as_ref(), opened.indexed.as_ref()) {
+            (Some(scanned), _) => scanned.ranges(track, first, count),
+            (None, Some(indexed)) => indexed.ranges(track, first, count),
+            (None, None) => Vec::new(),
         };
-        for (offset, size) in indexed.ranges(track, first, count) {
+        for (offset, size) in found {
             out.extend_from_slice(&(offset as f64).to_le_bytes());
             out.extend_from_slice(&size.to_le_bytes());
+        }
+    });
+}
+
+/// A reader's error for a file read through, as `failed` names the
+/// MP4 family's: `damaged`, `not-video`, or `failed` (a file none of
+/// whose tracks can be read: encrypted, scrambled).
+fn scan_failed(error: &MediaError) -> String {
+    let message = error.to_string();
+    let code = match error {
+        MediaError::Malformed(text) if text.starts_with("not a") => "not-video",
+        MediaError::Malformed(_) => "damaged",
+        _ => "failed",
+    };
+    error_json(code, &message, None)
+}
+
+/// Reads a Matroska, WebM or MPEG-TS file on: to its end, or (`until`:
+/// a track's place and a count) until so many samples of a track are
+/// indexed. The range to feed next, or the file described as far as it
+/// is read.
+pub fn scan(handle: usize, until: Option<(usize, usize)>) -> Answer {
+    with(handle, |opened| {
+        let Some(scanned) = opened.scanned.as_mut() else {
+            return match opened.indexed.as_ref() {
+                Some(indexed) => Answer::Ready(describe(indexed)),
+                None => gone(),
+            };
+        };
+        match scanned.scan(until) {
+            Ok(Step::Need(offset, length)) => Answer::Need(vec![(offset, length)]),
+            Ok(Step::Ready) => Answer::Ready(describe_scanned(scanned)),
+            Err(error) => Answer::Failed(scan_failed(&error)),
+        }
+    })
+    .unwrap_or_else(gone)
+}
+
+/// Packets read again into `out`: how many (32 bits), then for each
+/// its presentation time (a 64-bit float), its duration (32 bits, all
+/// ones for none stated), its size (32 bits) and its flags (32 bits),
+/// little-endian, then every packet's bytes end to end.
+fn packets_out(packets: &[Fetched], out: &mut Vec<u8>) {
+    let bytes: usize = packets.iter().map(|packet| packet.data.len()).sum();
+    out.reserve_exact(4 + packets.len() * 20 + bytes);
+    out.extend_from_slice(&(packets.len() as u32).to_le_bytes());
+    for packet in packets {
+        out.extend_from_slice(&(packet.pts as f64).to_le_bytes());
+        out.extend_from_slice(&packet.duration.unwrap_or(u32::MAX).to_le_bytes());
+        out.extend_from_slice(&(packet.data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&u32::from(packet.flags).to_le_bytes());
+    }
+    for packet in packets {
+        out.extend_from_slice(&packet.data);
+    }
+}
+
+/// Reads packets of a track that are not runs of the file: `first` on,
+/// at most `count`; or, with `from`, from the key frame the file's Cues
+/// name last at or before that time. The range to feed next, or the
+/// packets in `out` (`packets_out`): fewer than asked where they pass
+/// 32 MiB, and the host asks again.
+pub fn fetch(
+    handle: usize,
+    track: usize,
+    first: usize,
+    count: usize,
+    from: Option<i64>,
+    out: &mut Vec<u8>,
+) -> Answer {
+    with(handle, |opened| {
+        let Some(scanned) = opened.scanned.as_mut() else {
+            return gone();
+        };
+        let fetched = match from {
+            Some(ticks) => scanned.fetch_from(track, ticks, count),
+            None => scanned.fetch(track, first, count),
+        };
+        match fetched {
+            Ok(Ok(packets)) => {
+                packets_out(&packets, out);
+                Answer::Ready(format!("{{\"count\":{}}}", packets.len()))
+            }
+            Ok(Err(Step::Need(offset, length))) => Answer::Need(vec![(offset, length)]),
+            Ok(Err(Step::Ready)) => Answer::Ready("{\"count\":0}".to_string()),
+            Err(error) => Answer::Failed(scan_failed(&error)),
+        }
+    })
+    .unwrap_or_else(gone)
+}
+
+/// When the key frames of track `track` are shown as a Matroska file's
+/// Cues say, in `out`: 64-bit floats, little-endian, in the track's
+/// timescale. Nothing for a file without Cues, or of another family.
+pub fn cues(handle: usize, track: usize, out: &mut Vec<u8>) {
+    with(handle, |opened| {
+        let Some(scanned) = opened.scanned.as_ref() else {
+            return;
+        };
+        for time in scanned.cue_times(track) {
+            out.extend_from_slice(&(time as f64).to_le_bytes());
         }
     });
 }
@@ -327,7 +479,17 @@ fn real(value: f64) -> String {
     }
 }
 
-fn video_json(json: &mut String, video: &VideoInfo) {
+/// `value`, or `null` for what only the whole index says while the
+/// file is not read through.
+fn known(whole: bool, value: impl ToString) -> String {
+    if whole {
+        value.to_string()
+    } else {
+        "null".to_string()
+    }
+}
+
+fn video_json(json: &mut String, video: &VideoInfo, whole: bool) {
     json.push_str(&format!(
         ",\"codedWidth\":{},\"codedHeight\":{},\"displayWidth\":{},\"displayHeight\":{},\"pixelAspect\":[{},{}],\"rotation\":{},\"flip\":{}",
         video.coded_width,
@@ -343,7 +505,7 @@ fn video_json(json: &mut String, video: &VideoInfo) {
         let values: Vec<String> = matrix.iter().map(|value| real(*value)).collect();
         json.push_str(&format!(",\"matrix\":[{}]", values.join(",")));
     }
-    match video.frame_rate {
+    match video.frame_rate.filter(|_| whole) {
         Some((num, den)) => {
             json.push_str(&format!(",\"frameRate\":{{\"num\":{num},\"den\":{den}}}"))
         }
@@ -351,7 +513,9 @@ fn video_json(json: &mut String, video: &VideoInfo) {
     }
     json.push_str(&format!(
         ",\"vfr\":{},\"minFrameTicks\":{},\"maxFrameTicks\":{},\"profile\":",
-        video.variable, video.min_frame_ticks, video.max_frame_ticks
+        known(whole, video.variable),
+        known(whole, video.min_frame_ticks),
+        known(whole, video.max_frame_ticks)
     ));
     let stream = &video.stream;
     json_text(json, &stream.profile);
@@ -409,12 +573,19 @@ fn video_json(json: &mut String, video: &VideoInfo) {
     }
     json.push_str(&format!(
         ",\"hasBFrames\":{},\"closedGops\":{}",
-        video.has_b_frames, video.closed_groups
+        known(whole, video.has_b_frames),
+        known(whole, video.closed_groups)
     ));
 }
 
-fn track_json(json: &mut String, at: usize, track: &TrackInfo) {
-    json.push_str(&format!("{{\"id\":{},\"index\":{at},\"kind\":", track.id));
+/// A track for a page. `direct`: its packets are runs of the file,
+/// which the host reads itself. `whole`: the file's index is all here;
+/// otherwise what only the whole of it says is `null`.
+fn track_json(json: &mut String, at: usize, track: &TrackInfo, direct: bool, whole: bool) {
+    json.push_str(&format!(
+        "{{\"id\":{},\"index\":{at},\"direct\":{direct},\"kind\":",
+        track.id
+    ));
     json_text(json, track.kind.name());
     json.push_str(",\"codec\":");
     json_text(json, track.codec.name());
@@ -428,12 +599,15 @@ fn track_json(json: &mut String, at: usize, track: &TrackInfo) {
     json.push_str(&format!(
         ",\"timescale\":{},\"sampleCount\":{},\"keyframeCount\":{},\"bitrate\":{},\"durationTicks\":{},\"enabled\":{},\"startUs\":{}",
         track.timescale,
-        track.sample_count,
-        track.keyframe_count,
-        track.bitrate.map_or("null".to_string(), |bitrate| bitrate.to_string()),
-        track.duration_ticks,
+        known(whole, track.sample_count),
+        known(whole, track.keyframe_count),
+        track
+            .bitrate
+            .filter(|_| whole)
+            .map_or("null".to_string(), |bitrate| bitrate.to_string()),
+        known(whole, track.duration_ticks),
         track.enabled,
-        track.start_us
+        known(whole, track.start_us)
     ));
     if track.language != "und" && !track.language.is_empty() {
         json.push_str(",\"language\":");
@@ -457,12 +631,15 @@ fn track_json(json: &mut String, at: usize, track: &TrackInfo) {
     }
     json.push(']');
     if let Some(video) = &track.video {
-        video_json(json, video);
+        video_json(json, video, whole);
     }
     if let Some(audio) = track.audio {
         json.push_str(&format!(
             ",\"sampleRate\":{},\"channels\":{},\"encoderDelay\":{},\"padding\":{}",
-            audio.sample_rate, audio.channels, audio.encoder_delay, audio.padding
+            audio.sample_rate,
+            audio.channels,
+            audio.encoder_delay,
+            known(whole, audio.padding)
         ));
     }
     json.push('}');
@@ -470,16 +647,22 @@ fn track_json(json: &mut String, at: usize, track: &TrackInfo) {
 
 /// A file as JSON for a page: `{"container","brand","fragmented",
 /// "duration" (seconds),"timescale","durationTicks","creationTime"
-/// (seconds from 1970, or null),"indexAtFront","warnings":[{"code",
-/// "message"}],"tracks":[...],"tags":{...},"pictures":n}`. A track has
-/// what `wasm/README.md` lists under `openDemuxer`; its `description`
-/// is in hexadecimal here.
-fn describe(indexed: &Indexed) -> String {
-    let facts = &indexed.facts;
+/// (seconds from 1970, or null),"indexAtFront","indexComplete",
+/// "warnings":[{"code","message"}],"tracks":[...],"tags":{...},
+/// "pictures":n}`. A track has what `wasm/README.md` lists under
+/// `openDemuxer`, and `index` and `direct` for the loader; its
+/// `description` is in hexadecimal here.
+fn file_json(
+    facts: &Facts,
+    warnings: &[(&'static str, String)],
+    tracks: &[TrackInfo],
+    direct: &dyn Fn(usize) -> bool,
+    whole: bool,
+) -> String {
     let mut json = format!("{{\"container\":\"{}\",\"brand\":", facts.container);
     json_text(&mut json, &facts.brand);
     json.push_str(&format!(
-        ",\"fragmented\":{},\"duration\":{},\"timescale\":{},\"durationTicks\":{},\"creationTime\":{},\"indexAtFront\":{},\"warnings\":[",
+        ",\"fragmented\":{},\"duration\":{},\"timescale\":{},\"durationTicks\":{},\"creationTime\":{},\"indexAtFront\":{},\"indexComplete\":{whole},\"warnings\":[",
         facts.fragmented,
         real(facts.duration as f64 / f64::from(facts.timescale.max(1))),
         facts.timescale,
@@ -487,7 +670,7 @@ fn describe(indexed: &Indexed) -> String {
         facts.created.map_or("null".to_string(), |seconds| seconds.to_string()),
         facts.index_first
     ));
-    for (number, (code, message)) in indexed.warnings.iter().enumerate() {
+    for (number, (code, message)) in warnings.iter().enumerate() {
         if number > 0 {
             json.push(',');
         }
@@ -496,8 +679,7 @@ fn describe(indexed: &Indexed) -> String {
         json.push('}');
     }
     json.push_str("],\"tracks\":[");
-    let listed = indexed
-        .tracks
+    let listed = tracks
         .iter()
         .enumerate()
         .filter(|(_, track)| track.kind != TrackKind::Other);
@@ -505,9 +687,36 @@ fn describe(indexed: &Indexed) -> String {
         if number > 0 {
             json.push(',');
         }
-        track_json(&mut json, at, track);
+        track_json(&mut json, at, track, direct(at), whole);
     }
     json.push_str("],");
+    json
+}
+
+fn describe(indexed: &Indexed) -> String {
+    let mut json = file_json(
+        &indexed.facts,
+        &indexed.warnings,
+        &indexed.tracks,
+        &|_| true,
+        true,
+    );
     tags_json(&mut json, &indexed.movie.media().metadata);
+    json
+}
+
+/// A file read through, as far as it is read.
+fn describe_scanned(scanned: &Scanned) -> String {
+    let mut json = file_json(
+        &scanned.facts,
+        &scanned.warnings,
+        &scanned.tracks,
+        &|track| scanned.direct(track),
+        scanned.complete(),
+    );
+    match scanned.metadata() {
+        Some(metadata) => tags_json(&mut json, metadata),
+        None => json.push_str("\"tags\":{},\"pictures\":0}"),
+    }
     json
 }
