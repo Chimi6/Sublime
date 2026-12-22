@@ -1165,7 +1165,8 @@ export class Muxer {
    * `pixelAspect` (`{ num, den }`; otherwise from `displayAspectWidth` and
    * `displayAspectHeight`: a `pasp` box). `sampleEntry: "avc3"` (H.264)
    * or `"hev1"` (HEVC) keeps the parameter sets in band: every key chunk
-   * is written with the sets of its description before it, so chunks of
+   * is written with the sets of its description before it (an `avc3.*`
+   * codec string means the same; `sampleEntry: "avc1"` overrides it), so chunks of
    * several encoders follow one another (`addDescription`, `copySamples`).
    * Returns the track's number, for `addChunk`. Every track is added
    * before the first chunk is written.
@@ -1176,7 +1177,10 @@ export class Muxer {
     }
     extra = checked(extra, TRACK_OPTIONS, "addTrack");
     const description = config.description ? view(config.description, "the description").slice() : new Uint8Array(0);
-    const sampleEntry = extra.sampleEntry ?? config.sampleEntry;
+    // An `avc3` codec string asks for that entry. HEVC's `hev1` does not:
+    // encoders name it whatever they give, and it is written as `hvc1`.
+    const sampleEntry = extra.sampleEntry ?? config.sampleEntry
+      ?? (/^\s*avc3\b/i.test(config.codec ?? "") ? "avc3" : undefined);
     const entries = SAMPLE_ENTRIES[codecName(config.codec)] ?? [];
     if (sampleEntry !== undefined && sampleEntry !== null && !entries.includes(sampleEntry)) {
       throw new TypeError(`sampleEntry "${sampleEntry}" is not one of ${config.codec}'s (${entries.length > 0 ? entries.join(", ") : "it takes none"})`);

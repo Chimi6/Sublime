@@ -23,7 +23,7 @@ section under a version heading.
 
 - A Matroska or WebM file that ends inside an element after its first packet (a download cut short, a recording that was killed) is read as far as it goes, with a warning, by `convert`, `remux`, `decodeAudio` and `openDemuxer` alike; it was refused ("the file ends inside an element"). A file cut inside what it keeps after its clusters (tags, attachments the seek head names) is read without them.
 - Size budgets raised to about 1% over what is built, for all of the above: the modules to 4,437,000, 7,426,000 and 7,029,000 bytes (they are 4,392,656, 7,352,879 and 6,959,011), `sublime-media` to 811,000, 1,357,000 and 1,271,000 (802,576, 1,343,657 and 1,258,063), `sublime-audio` to 1,503,000, 2,598,000 and 2,542,000 (1,487,639, 2,572,160 and 2,517,287).
-- An option `createMuxer`, `addTrack`, `addDescription`, `copySamples` or `addChunk`'s `meta` does not know is refused by name, and so is a `sampleEntry` that is not one of the codec's; they were passed over in silence (1.7.0 wrote `avc3` as `avc1`). An option whose value is `undefined` counts as not given, and decoder configs are not checked.
+- An option `createMuxer`, `addTrack`, `addDescription`, `copySamples` or `addChunk`'s `meta` does not know is refused by name, and so is a `sampleEntry` that is not one of the codec's; they were passed over in silence. A track whose codec string is `avc3.*` is written as `avc3`, its parameter sets before every key frame; it was written as `avc1` without a word (`sampleEntry: "avc1"` still does that). An option whose value is `undefined` counts as not given, and decoder configs are not checked.
 
 ### Fixed
 

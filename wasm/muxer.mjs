@@ -1087,6 +1087,15 @@ for (const timescale of [24_000, 96_000, 1_000_000]) {
   await refused(/addDescription has no option "sampleEntry"/, () => mux.addDescription(track, videoConfig, { sampleEntry: "avc3" }));
   await refused(/copySamples has no option "at"/, () => mux.copySamples(track, null, 1, 0, 1, { at: 0 }));
   await refused(/addChunk has no option "pts"/, () => mux.addChunk(track, video[0].data, { pts: 0, key: true }));
+  // An avc3 codec string is not written as avc1 without a word (1.7.0).
+  for (const [extra, entry] of [[{}, "avc3"], [{ sampleEntry: "avc3" }, "avc3"], [{ sampleEntry: "avc1" }, "avc1"]]) {
+    const named = sublime.createMuxer("mp4");
+    named.addTrack({ ...videoConfig, codec: videoConfig.codec.replace("avc1", "avc3") }, extra);
+    await named.addChunk(0, video[0].data, { timestamp: 0, key: true });
+    const { bytes } = await named.finish();
+    const other = entry === "avc3" ? "avc1" : "avc3";
+    check(Buffer.from(box(bytes, "stsd")).includes(entry) && !Buffer.from(box(bytes, "stsd")).includes(other), `an avc3 codec string with ${JSON.stringify(extra)} is written as ${entry}`);
+  }
   // What README documents, and what WebCodecs hands over, all at once.
   await mux.addChunk(track, video[0].data, { timestamp: 0, dts: 0, duration: 1, type: "key", key: true, description: 0, decoderConfig: videoConfig, svc: {}, alphaSideData: undefined });
   check((await mux.finish()).warnings.length === 0, "refused options leave the muxer usable");
