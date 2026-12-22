@@ -14,6 +14,10 @@ section under a version heading.
 - `bench/pairs/smart-render`: a smart render made and checked by hand, in ffmpeg (every picture, its time, and the sound against the source) and in headless Chrome or Firefox (played through and 60 seeks).
 - The library: `Mp4Writer` writes several sample descriptions a track (`add_description`, `use_description`), `avc3` and `hev1` entries (`set_in_band`) and chapters (`set_chapters`, `io::isobmff::chapters`); `PushMuxer::with_chapters`; `media::params` reads reference frames, picture order type, entropy coder and parameter set numbers; `io::mpegts::record_of` makes a configuration record from an Annex B key frame.
 
+### Changed
+
+- Size budgets raised to about 1% over what is built, for the copy beside encoded chunks, the config parser and the chapters (27 KB in the small modules, 55 KB in the fast, 49 KB in the threaded): the modules to 4,398,000, 7,355,000 and 6,966,000 bytes (they are 4,354,458, 7,281,973 and 6,896,922), `sublime-media` to 715,000, 1,193,000 and 1,117,000 (707,802, 1,181,110 and 1,106,069), `sublime-audio` to 1,463,000, 2,526,000 and 2,480,000 (1,448,598, 2,501,411 and 2,455,179).
+
 ## [1.7.1] - 2026-12-21
 
 ### Fixed
