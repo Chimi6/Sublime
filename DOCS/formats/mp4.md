@@ -185,6 +185,53 @@ back by the least delay that leaves no frame decoded after it is shown.
 For a fragmented file the delay is fixed by the first piece, and a later
 piece that needs more gets negative offsets (`trun` version 1).
 
+### Two streams in one track
+
+A smart render copies whole groups of pictures from a source and encodes
+only the pieces around its cuts, so one track holds two encoders'
+streams. `Mp4Writer` writes both forms the standard has:
+
+- `set_in_band(track)`: the sample entry is `avc3` or `hev1`, and the key
+  frames bring their parameter sets (the browser's muxer puts them in,
+  before every key frame of either stream, so a seek to any of them finds
+  the right ones).
+- `add_description(track, ...)` and `use_description(track, number)`: a
+  sample entry for each stream, which `stsc` (a fragment's `tfhd`) names.
+  A chunk, and a fragment, holds samples of one description.
+
+`expect_reordering(track, frames)` has a fragmented file's first piece
+leave room for a later stream that reorders more than it does: ffmpeg
+shifts the picture against the sound when offsets go below zero.
+
+What plays them, tried with `bench/pairs/smart-render` on 2026-12-21: a
+10 s H.264 source (x264, High, CABAC, 4 references, B-frames, groups of 60)
+cut from frame 39 to frame 231, frames 60 to 179 copied, the rest encoded
+by x264 with other settings (CAVLC, one reference) and by OpenH264.
+
+| | `avc3` | several `avc1` |
+|---|---|---|
+| ffmpeg, from the start | MP4, MOV, fragmented, Matroska: no error; 192 frames, the 120 copied ones bit-identical to the source's, one frame apart; the sound the source's to within 1 of 32768 | MP4 and MOV the same; fragmented **fails** (72 of 192 frames: `tfhd`'s description is not followed) |
+| ffmpeg, after a seek | no error | **fails** (decoding errors) |
+| Chrome 158, `<video>` | plays through; 60 of 60 seeks right | **stops at the first join** (decoding error) |
+| Chrome 158, Media Source Extensions | the same | plays, 60 of 60 seeks right |
+| Chrome 158 and Firefox 162, `openDemuxer` into `VideoDecoder` | 192 of 192 frames | not opened by our reader |
+| Firefox 162, `<video>` | plays through; after some dozens of quick seeks with one to a few frames before a join, **the picture can freeze** (no error; also with ffmpeg's own `avc3` file, not with the source) | **stops at the first join** (x264's edges) **or shows wrong frames** (OpenH264's) |
+| GStreamer (`qtdemux`, `avdec_h264`) | 192 frames | 192 frames |
+
+So the browser's muxer warns of several descriptions, and `avc3` is the
+form to use. HEVC joined from two x265 encodes decodes bit-identically in
+ffmpeg both ways; no browser here decodes HEVC. Not tried: Safari,
+QuickTime, hardware decoders, televisions.
+
+### Chapters
+
+`set_chapters` writes both forms (`io::isobmff::chapters`): Nero's `chpl`
+in the movie's `udta` (times in 100 ns, at most 255), and QuickTime's text
+track, turned off, which every other track refers to with `tref`/`chap`;
+the titles are the last of the media. A first chapter after zero is an
+empty edit of the text track. A fragmented file has `chpl` alone. ffprobe
+reads both back.
+
 ## Limits and what is not done
 
 - 16,777,216 samples a file (155 hours of video at 30 frames a second),
@@ -193,7 +240,8 @@ piece that needs more gets negative offsets (`trun` version 1).
   track there, with a warning.
 - Encrypted tracks (`encv`, `enca`) are refused. A reference movie
   (media in another file) is refused. A track whose samples use more
-  than one sample description is refused.
+  than one sample description is refused by the reader, though the push
+  muxer writes such files.
 - Between QuickTime and ISO: subtitle, timecode and timed-metadata
   tracks are left out (a loss); a codec with no description in the
   other family is refused (ProRes into MP4); QuickTime holds no cover
