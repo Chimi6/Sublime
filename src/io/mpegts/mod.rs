@@ -27,6 +27,7 @@ mod tests;
 mod video;
 
 pub use reader::{MpegTsReader, read_mpegts};
+pub use video::record_of;
 
 use crate::media::stream::{Audio, Codec, Video};
 

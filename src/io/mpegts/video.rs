@@ -60,6 +60,34 @@ enum Unit {
     Stray,
 }
 
+/// The configuration record (`avcC`, or `hvcC` when `hevc`) of the stream
+/// whose key frame `frame` is, in the byte stream form (NAL units behind
+/// start codes) with its parameter sets in it, as an encoder hands one
+/// out that was not asked for a record.
+pub fn record_of(hevc: bool, frame: &[u8]) -> Result<Vec<u8>, String> {
+    let standard = if hevc { Standard::Hevc } else { Standard::Avc };
+    let mut parser = Parser::new(standard);
+    for unit in AnnexB::new(frame) {
+        match parser.classify(unit) {
+            Unit::VideoSet => keep(&mut parser.sets.video, unit),
+            Unit::SequenceSet => keep(&mut parser.sets.sequence, unit),
+            Unit::PictureSet => keep(&mut parser.sets.picture, unit),
+            _ => {}
+        }
+    }
+    if !parser.has_sets() {
+        return Err(format!(
+            "the {} frame does not hold its parameter sets behind start codes (Annex B): give the stream's first key frame",
+            standard.name()
+        ));
+    }
+    let config = match standard {
+        Standard::Avc => avc::configuration(&parser.sets),
+        Standard::Hevc => hevc::configuration(&parser.sets),
+    }?;
+    Ok(config.private)
+}
+
 /// Turns one stream's access units into packets.
 pub(super) struct Parser {
     standard: Standard,
@@ -287,6 +315,26 @@ mod tests {
         output.clear();
         parser.unit(&annex_b(&[&trailing]), 2, None, &mut output, &mut notes);
         assert!(!output.frames[0].keyframe);
+    }
+
+    #[test]
+    fn a_record_comes_from_a_key_frame_or_not_at_all() {
+        let mp4 = include_bytes!("../../../tests/fixtures/mp4/h264-aac.mp4");
+        let at = mp4.windows(4).position(|kind| kind == b"avcC").unwrap();
+        let size = u32::from_be_bytes(mp4[at - 4..at].try_into().unwrap()) as usize;
+        let expected = &mp4[at + 4..at - 4 + size];
+        let sequence_length = usize::from(expected[7]);
+        let sequence = &expected[8..8 + sequence_length];
+        let picture_length = usize::from(expected[10 + sequence_length]);
+        let picture = &expected[11 + sequence_length..11 + sequence_length + picture_length];
+        let frame = annex_b(&[&[9, 0xF0], sequence, picture, &[0x65, 0x88, 0x80]]);
+        assert_eq!(record_of(false, &frame).unwrap(), expected);
+        assert!(record_of(false, &annex_b(&[&[0x65, 0x88]])).is_err());
+        assert!(record_of(true, &frame).is_err());
+        for end in 0..frame.len() {
+            let _ = record_of(false, &frame[..end]);
+            let _ = record_of(true, &frame[..end]);
+        }
     }
 
     #[test]

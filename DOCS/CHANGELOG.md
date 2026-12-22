@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- The library: `Mp4Writer` writes several sample descriptions a track (`add_description`, `use_description`), `avc3` and `hev1` entries (`set_in_band`) and chapters (`set_chapters`, `io::isobmff::chapters`); `PushMuxer::with_chapters`; `media::params` reads reference frames, picture order type, entropy coder and parameter set numbers; `io::mpegts::record_of` makes a configuration record from an Annex B key frame.
+
 ### Fixed
 
 - `createMuxer`: `encoderDelay` given on a video track is ignored, and `finish` says so in `warnings`: it was written as an edit skipping that many ticks, which hid the first frame (the picture started a frame late). A video encoder primes nothing; its first chunk is shown at its timestamp.
