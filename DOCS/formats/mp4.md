@@ -165,7 +165,12 @@ stated duration matters for the last. Packets must come in decode order
 interleaves. Timestamps may start anywhere: the earliest track starts at
 zero, a track that starts later gets a leading gap in its edit list, and
 video whose first frame is shown after it is decoded gets the edit that
-puts it at zero.
+puts it at zero. `count_edits_in_samples` has the movie count in the
+sound's rate (the least multiple of several), so that priming and padding
+are cut to the sample; a fragmented file's edit list goes out before the
+length is known, so there the padding comes off the last samples'
+durations, which our own reader takes for it (ffmpeg plays an MP4's
+padding in every layout).
 
 B-frames and decode times below zero. A track's media starts at its
 first decode time, however far below its first shown time that is, and
@@ -185,6 +190,80 @@ back by the least delay that leaves no frame decoded after it is shown.
 For a fragmented file the delay is fixed by the first piece, and a later
 piece that needs more gets negative offsets (`trun` version 1).
 
+### Two streams in one track
+
+A smart render copies whole groups of pictures from a source and encodes
+only the pieces around its cuts, so one track holds two encoders'
+streams. `Mp4Writer` writes both forms the standard has:
+
+- `set_in_band(track)`: the sample entry is `avc3` or `hev1`, and the key
+  frames bring their parameter sets (the browser's muxer puts them in,
+  before every key frame of either stream, so a seek to any of them finds
+  the right ones).
+- `add_description(track, ...)` and `use_description(track, number)`: a
+  sample entry for each stream, which `stsc` (a fragment's `tfhd`) names.
+  A chunk, and a fragment, holds samples of one description.
+
+`expect_reordering(track, frames)` has a fragmented file's first piece
+leave room for a later stream that reorders more than it does: ffmpeg
+shifts the picture against the sound when offsets go below zero.
+
+A third form needs nothing of the muxer: one plain `avc1` description
+that holds both streams' parameter sets, the re-encoded stream's under
+other ids, its slices renamed to them (`joinDescriptions` and
+`bitstream.renumberPps` in `wasm/sublime-media.js`, H.264 only). Only
+`pic_parameter_set_id` changes in a slice, and the new id's Exp-Golomb
+code is as long as the old one's or whole bytes longer or shorter: codes
+of 1, 9 and 17 bits (ids 0; 15 to 30; 255), 3 and 11 (1 and 2; 31 to 62),
+5 and 13 (3 to 6; 63 to 126), 7 and 15 (7 to 14; 127 to 254) stand for one
+another. So the rest of the header is not parsed and CABAC's data keeps
+its place in its bytes; emulation prevention is done again over the
+slice, with the last 03 of a slice that ends in zero words. Ids stay below
+57; an id with no free partner there is refused. The copied samples are
+not touched.
+
+What plays them, tried with `bench/pairs/smart-render` on 2026-12-21 and
+22: a 10 s H.264 source (x264, High, CABAC, 4 references, B-frames, groups
+of 60) cut from frame 39 to frame 231, frames 60 to 179 copied, the rest
+encoded by x264 with other settings (CAVLC, one reference) and by
+OpenH264.
+
+| | `avc3` | one joined `avc1` | several `avc1` |
+|---|---|---|---|
+| ffmpeg, from the start | MP4, MOV, fragmented, Matroska: no error; 192 frames, the 120 copied ones bit-identical to the source's, one frame apart; the sound the source's to within 1 of 32768 | the same, in the same four | MP4 and MOV the same; fragmented **fails** (72 of 192 frames: `tfhd`'s description is not followed) |
+| ffmpeg, after a seek | no error | no error | **fails** (decoding errors) |
+| Chrome 158, `<video>` | plays through; 60 of 60 seeks right | the same | **stops at the first join** (decoding error) |
+| Chrome 158, Media Source Extensions | the same | the same | plays, 60 of 60 seeks right |
+| Chrome 158 and Firefox 162, `openDemuxer` into `VideoDecoder` | 192 of 192 frames | 192 of 192 frames | not opened by our reader |
+| Firefox 162, `<video>` | plays through; seeks right (below) | plays through; seeks right (below) | **stops at the first join** (x264's edges) **or shows wrong frames** (OpenH264's) |
+| GStreamer (`qtdemux`, `avdec_h264`) | 192 frames | not tried | 192 frames |
+
+Quick seeks in Firefox 162 (headless, software codecs, the frame's number
+read off the picture), LimeKit's measurement of 2026-12-22: 0 wrong frames
+of 12,960 on a single `avc1` join, 0 of 12,960 on an `avc3` join, 0 of
+8,160 on a control encoded whole, 0 of 6,480 on the source. On very busy
+machines its picture has stopped following the seeks: in our runs on
+`avc3` files, and in an earlier pass of LimeKit's on the control, which
+has no join (17 of 480 seeks, 3 of 6 runs). So the stall is not tied to
+joins or to a way of joining; it looks like Firefox under load, the cause
+unknown. Both the single `avc1` and `avc3` play correctly in desktop
+Firefox and Chrome.
+
+The browser's muxer warns of several descriptions. HEVC joined from two
+x265 encodes decodes bit-identically in ffmpeg as `hev1` and as several
+descriptions; no browser here decodes HEVC, and `joinDescriptions` does
+not take it. Not tried: Safari, QuickTime, phones, hardware
+decoders, televisions.
+
+### Chapters
+
+`set_chapters` writes both forms (`io::isobmff::chapters`): Nero's `chpl`
+in the movie's `udta` (times in 100 ns, at most 255), and QuickTime's text
+track, turned off, which every other track refers to with `tref`/`chap`;
+the titles are the last of the media. A first chapter after zero is an
+empty edit of the text track. A fragmented file has `chpl` alone. ffprobe
+reads both back.
+
 ## Limits and what is not done
 
 - 16,777,216 samples a file (155 hours of video at 30 frames a second),
@@ -193,7 +272,8 @@ piece that needs more gets negative offsets (`trun` version 1).
   track there, with a warning.
 - Encrypted tracks (`encv`, `enca`) are refused. A reference movie
   (media in another file) is refused. A track whose samples use more
-  than one sample description is refused.
+  than one sample description is refused by the reader, though the push
+  muxer writes such files.
 - Between QuickTime and ISO: subtitle, timecode and timed-metadata
   tracks are left out (a loss); a codec with no description in the
   other family is refused (ProRes into MP4); QuickTime holds no cover

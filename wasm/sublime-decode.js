@@ -166,13 +166,14 @@ function settings({ start, end, chunkFrames, track } = {}) {
   return { start: seconds(start, "start"), end: seconds(end, "end"), chunkFrames: frames, track: wanted };
 }
 
-/** The warnings in what the module says when a span is decoded. */
-export function warningsOf(message) {
+/** The warnings and notes in what the module says when a span is decoded. */
+export function saidOf(message) {
   try {
-    return JSON.parse(message).warnings ?? [];
+    const { warnings = [], notes = [] } = JSON.parse(message);
+    return { warnings, notes };
   } catch {
     // A module that says nothing at the end.
-    return [];
+    return { warnings: [], notes: [] };
   }
 }
 
@@ -212,7 +213,7 @@ async function* run(backend, source, { start, end, chunkFrames, track }, probe) 
         // a transfer list names, once.
         yield { chunk: { channels: answer.channels, buffer: answer.channels[0]?.buffer ?? new ArrayBuffer(0), sampleRate, frameOffset: answer.at } };
       } else if (answer.code === DONE) {
-        yield { done: { read: answer.read, held: answer.held, warnings: warningsOf(answer.message) } };
+        yield { done: { read: answer.read, held: answer.held, ...saidOf(answer.message) } };
         return;
       } else {
         throw failure(answer.message);

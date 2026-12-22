@@ -8,7 +8,8 @@
 // of them must write what the small bundle wrote. A bundle with the media
 // family has the video and audio containers: `createMuxer`, `remux` and
 // `probe`, in every build of it, and with media alone no audio codec (a
-// WAV is not in that build, and a FLAC file is copied, never decoded). A
+// WAV is not in that build, and a FLAC file is copied, never decoded) but
+// the streaming AAC encoder, whose packets must be the full module's. A
 // bundle without it has none of the media calls and never asks for
 // `sublime-media.js`: its loaders are run from a directory without that
 // file. Run from the repository root:
@@ -50,14 +51,20 @@ if (process.argv[2] === "--manifest") {
     return all;
   };
   // What a loader imports only for a module that has these calls.
-  const onlyFor = { "sublime-media.js": "media", "sublime-decode.js": "decodeAudio" };
+  const onlyFor = {
+    "sublime-media.js": (bundle) => bundle.media,
+    "sublime-decode.js": (bundle) => bundle.decodeAudio || bundle.audioEncoders.length > 0,
+  };
   const listedFiles = new Set(bundles.map((bundle) => bundle.file));
   for (const bundle of bundles) {
-    const wanted = [...reached(bundle.loader)].filter((script) => !onlyFor[script] || bundle[onlyFor[script]]);
+    const wanted = [...reached(bundle.loader)].filter((script) => !onlyFor[script] || onlyFor[script](bundle));
     const files = bundle.files ?? [];
     check(files[0] === bundle.loader, `${bundle.file}: files start with ${files[0]}, not its loader ${bundle.loader}`);
     for (const script of wanted) check(files.includes(script), `${bundle.file}: ${bundle.loader} brings in ${script}, which files leaves out`);
     for (const script of files) check(wanted.includes(script), `${bundle.file}: files lists ${script}, which ${bundle.loader} does not bring in`);
+    // `createAudioEncoder` comes with the audio or the media family.
+    const encodes = bundle.families.some((family) => family === "audio" || family === "media") ? "aac" : "";
+    check((bundle.audioEncoders ?? []).join() === encodes, `${bundle.file}: audioEncoders is ${JSON.stringify(bundle.audioEncoders)}`);
     check(new Set(files).size === files.length, `${bundle.file}: files lists one twice`);
     if (bundle.variant === "threads") {
       check(Array.isArray(bundle.fallback) && bundle.fallback.length > 0, `${bundle.file}: no fallback`);
@@ -225,6 +232,7 @@ if (has("audio")) {
 const MEDIA_EXPORTS = [
   "file_begin", "file_feed", "file_end", "file_plan", "file_stream", "file_info", "aux_ptr", "aux_len",
   "mux_open", "mux_track", "mux_takes_sizes", "mux_chunk", "mux_finish", "mux_close",
+  "mux_description", "mux_use", "mux_cover", "video_config", "video_description",
 ];
 // The decoder's exports, in a build with the audio family and in no
 // other; the loaders import `sublime-decode.js` for a module with
@@ -233,6 +241,9 @@ const DECODE_EXPORTS = [
   "decode_open", "decode_feed", "decode_advance", "decode_need_offset", "decode_need_length",
   "decode_chunk_frames", "decode_chunk_at", "decode_chunk_ptr", "decode_read", "decode_held", "decode_close",
 ];
+// The streaming AAC encoder's exports, in a build with the audio or the
+// media family.
+const ENCODER_EXPORTS = ["aac_open", "aac_encode", "aac_finish", "aac_close"];
 const exported = (path) => WebAssembly.Module.exports(new WebAssembly.Module(readFileSync(path))).map((entry) => entry.name);
 const refusal = async (run) => {
   try {
@@ -310,7 +321,50 @@ for (const [what, path] of [["small", smallPath], ["fast", fastPath], ["threaded
   for (const name of DECODE_EXPORTS) {
     check(names.includes(name) === has("audio"), `the ${what} build ${has("audio") ? "lacks" : "has"} the decode export ${name}`);
   }
+  const encodes = has("audio") || has("media");
+  for (const name of ENCODER_EXPORTS) {
+    check(names.includes(name) === encodes, `the ${what} build ${encodes ? "lacks" : "has"} the encoder export ${name}`);
+  }
 }
+/** `createAudioEncoder` on `module` for a second and a bit of a tone: its packets, config and padding. */
+const RATE = 48000;
+const SOUNDING = RATE + 777;
+const encoded = async (module) => {
+  const planes = [440, 554].map((pitch) => Float32Array.from({ length: SOUNDING }, (_, index) => Math.sin(index / RATE * pitch * 2 * Math.PI) * 0.5));
+  const encoder = await module.createAudioEncoder("aac", { sampleRate: RATE, channels: 2, quality: 70 });
+  const packets = [];
+  for (let start = 0; start < SOUNDING; start += 5000) {
+    packets.push(...await encoder.encode(planes.map((plane) => plane.subarray(start, start + 5000))));
+  }
+  const { packets: last, padding } = await encoder.finish();
+  packets.push(...last);
+  return { encoder, packets, padding };
+};
+// With containers, a page that exports video encodes its sound with this
+// bundle alone: the full module's packets to the byte, and an MP4 of them
+// that states their priming and padding to the sample.
+const encodesAsFull = async (module, what) => {
+  if (!has("media")) {
+    return;
+  }
+  const { Sublime: Full } = await import("./sublime.js");
+  const full = await Full.load(readFileSync("wasm/target/wasm32-unknown-unknown/release/sublime_wasm.wasm"));
+  const theirs = await encoded(full);
+  const { encoder, packets, padding } = await encoded(module);
+  check(packets.length === theirs.packets.length && packets.every((packet, index) => same(packet, theirs.packets[index])) && padding === theirs.padding, `${what}: createAudioEncoder writes the full module's packets: ${packets.length} and ${theirs.packets.length}`);
+  check(same(new Uint8Array(encoder.config.description), new Uint8Array(theirs.encoder.config.description)), `${what}: the encoder's config is the full module's`);
+  const mux = module.createMuxer("mp4");
+  const track = mux.addTrack(encoder.config, { encoderDelay: encoder.encoderDelay });
+  for (const [index, packet] of packets.entries()) {
+    await mux.addChunk(track, packet, { timestamp: Math.round(index * 1024 / RATE * 1e6), key: true });
+  }
+  await mux.setPadding(track, padding);
+  const { bytes } = await mux.finish();
+  const demuxer = await module.openDemuxer(new Blob([bytes]));
+  const [sound] = demuxer.tracks;
+  check(sound.codec === "aac" && sound.encoderDelay === 1024 && sound.padding === padding && packets.length * 1024 === 1024 + SOUNDING + padding, `${what}: the MP4's priming and padding: ${sound.encoderDelay}, ${sound.padding} (${padding})`);
+  demuxer.close();
+};
 /** Decodes a FLAC in Ogg on `sublime` (`decodeAudio`), or checks that the build says it does not decode. */
 const decoded = async (sublime, what) => {
   const file = new Blob([read("containers/tone-flac.oga")]);
@@ -392,6 +446,10 @@ if (has("media", "audio")) {
   const ogg = convert("pcm16-stereo", wave, "wav", "ogg");
   check(decode(ogg.slice(0, 4)) === "OggS", "wav -> ogg is an Ogg file");
   check(same(convert("pcm16-stereo", ogg, "ogg", "wav"), wave), "wav -> ogg -> wav gives the WAV back");
+}
+await encodesAsFull(small, "small");
+if (fast) {
+  await encodesAsFull(fast, "fast");
 }
 const muxed = await media(small, "small");
 const sounds = await decoded(small, "small");
@@ -504,6 +562,7 @@ if (threadedPath) {
   check(samplesM4a.status === sungM4a.status && same(samplesM4a.bytes, sungM4a.bytes), `threaded encodeAudio -> m4a writes what the small bundle wrote: ${samplesM4a.status} ${samplesM4a.message}`);
   const threadedSounds = await decoded(threaded, "threaded");
   check(!sounds || threadedSounds.every((sample, index) => Object.is(sample, sounds[index])), "the threaded build decodes what the small one does");
+  await encodesAsFull(threaded, "threaded");
   const other = await media(threaded, "threaded");
   check(!muxed || same(other, muxed), "the threaded build's muxer writes what the small bundle's wrote");
   threaded.close();

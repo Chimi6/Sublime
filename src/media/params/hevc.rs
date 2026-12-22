@@ -101,6 +101,10 @@ pub fn describe(config: &[u8], entry: &[u8; 4]) -> Stream {
             33 if stream.width == 0 => {
                 let _ = read_sps(unit, &mut stream);
             }
+            34 if stream.pps_id.is_none() => {
+                let start = unit.get(2..unit.len().min(24)).unwrap_or_default();
+                stream.pps_id = Bits::new(&rbsp(start)).ue_within(63).ok();
+            }
             39 => {
                 if let Some(payload) = unit.get(2..) {
                     read_light(&rbsp(payload), &mut stream);
@@ -194,7 +198,7 @@ pub fn read_sps(unit: &[u8], stream: &mut Stream) -> Result<(), Short> {
     }
     bits.skip(1)?;
     skip_profile(&mut bits, sub_layers)?;
-    bits.ue_within(15)?;
+    stream.sps_id = Some(bits.ue_within(15)?);
     let chroma = bits.ue_within(3)?;
     if chroma == 3 {
         bits.skip(1)?;
@@ -216,12 +220,12 @@ pub fn read_sps(unit: &[u8], stream: &mut Stream) -> Result<(), Short> {
     stream.width = width.saturating_sub(unit_x * (crop[0] + crop[1]));
     stream.height = height.saturating_sub(unit_y * (crop[2] + crop[3]));
     stream.bit_depth = 8 + bits.ue_within(8)? as u8;
-    bits.ue_within(8)?;
+    stream.chroma_depth = 8 + bits.ue_within(8)? as u8;
     let order_bits = bits.ue_within(12)? + 4;
     let every = bits.bit()?;
     let first = if every { 0 } else { sub_layers };
     for _ in first..=sub_layers {
-        bits.ue()?;
+        stream.reference_frames = Some(bits.ue()?.saturating_add(1));
         stream.reorder = Some(bits.ue_within(16)?);
         bits.ue()?;
     }

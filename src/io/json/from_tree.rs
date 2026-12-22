@@ -99,6 +99,14 @@ fn walk(
                 "dates and times written as strings".to_string(),
             );
         }
+        Data::Binary(span) => {
+            writer.string(tree.str(span))?;
+            report(
+                state,
+                context.as_deref_mut(),
+                "binary data written as a base64 string".to_string(),
+            );
+        }
         Data::Array(_) => {
             writer.begin_array()?;
             let path_length = state.path.len();

@@ -273,6 +273,13 @@ pub trait MediaSink {
     fn link(&mut self, _track: usize, _private: &[u8]) -> io::Result<bool> {
         Ok(false)
     }
+
+    /// The packets handed over from here on begin in the unit of the
+    /// file that starts at `offset` (a Matroska cluster, the transport
+    /// packet a PES packet starts in): a place `Steps::jump` goes on
+    /// from to hand them over again. Said by the readers that can jump,
+    /// for a sink that keeps an index of the file.
+    fn unit(&mut self, _offset: u64) {}
 }
 
 impl<S: MediaSink + ?Sized> MediaSink for &mut S {
@@ -298,6 +305,10 @@ impl<S: MediaSink + ?Sized> MediaSink for &mut S {
 
     fn link(&mut self, track: usize, private: &[u8]) -> io::Result<bool> {
         (**self).link(track, private)
+    }
+
+    fn unit(&mut self, offset: u64) {
+        (**self).unit(offset);
     }
 }
 
@@ -333,10 +344,17 @@ pub trait Steps {
         None
     }
 
+    /// The pages of `track` in an Ogg file, for a seek to find: `None`
+    /// from any other demuxer, before the header is out, and once the
+    /// track's first link is over.
+    fn pages(&self, _track: usize) -> Option<Pages> {
+        None
+    }
+
     /// Goes on from `offset`, the start of a unit (a Matroska cluster,
-    /// a transport packet), dropping what was held of the units before
-    /// it: a seek. False from a demuxer that cannot, or before the
-    /// header is out.
+    /// a transport packet, an Ogg page), dropping what was held of the
+    /// units before it: a seek. False from a demuxer that cannot, or
+    /// before the header is out.
     fn jump(&mut self, _offset: u64) -> Result<bool, MediaError> {
         Ok(false)
     }
@@ -357,6 +375,22 @@ pub struct Landmarks {
     pub segment: u64,
     pub cues: Option<u64>,
     pub scale: u64,
+    /// Matroska: the document type is `webm`.
+    pub webm: bool,
+}
+
+/// The pages of one track of an Ogg file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pages {
+    /// The serial number of the track's stream.
+    pub serial: u32,
+    /// The serial numbers of every stream that begins the file: a page
+    /// of any other is of a later link.
+    pub serials: Vec<u32>,
+    /// Where the next page read starts.
+    pub next: u64,
+    /// The number the next page of the track's stream must have.
+    pub sequence: u32,
 }
 
 /// Runs `demuxer` into `sink` until the input ends or the sink wants no

@@ -159,6 +159,18 @@ pub struct Stream {
     pub reorder: Option<u32>,
     pub mastering: Option<Mastering>,
     pub light: Option<Light>,
+    /// The bits of a chroma sample (H.264, HEVC), when read.
+    pub chroma_depth: u8,
+    /// The most reference pictures held (H.264's `max_num_ref_frames`,
+    /// HEVC's picture buffer).
+    pub reference_frames: Option<u32>,
+    /// H.264's `pic_order_cnt_type`.
+    pub order_type: Option<u8>,
+    /// The numbers of the first sequence and picture parameter sets.
+    pub sps_id: Option<u32>,
+    pub pps_id: Option<u32>,
+    /// H.264: whether slices are coded with CABAC (else CAVLC).
+    pub cabac: Option<bool>,
     /// The bytes of a NAL unit's length in a sample (H.264, HEVC).
     pub length_size: u8,
     /// The highest temporal sub-layer (HEVC).
@@ -264,4 +276,37 @@ pub fn classify(
 /// Whether `classify` reads the samples of `codec`.
 pub fn classifies(codec: &Codec) -> bool {
     matches!(codec, Codec::H264 | Codec::Hevc | Codec::Av1 | Codec::Vp9)
+}
+
+/// The high dynamic range messages before the first slice of a sample
+/// of length-prefixed NAL units (`head`: its first bytes).
+pub fn read_unit_light(head: &[u8], hevc: bool, stream: &mut Stream) {
+    let prefix = usize::from(stream.length_size.clamp(1, 4));
+    let mut at = 0usize;
+    while let Some(length) = head.get(at..at + prefix) {
+        let length = length
+            .iter()
+            .fold(0usize, |sum, byte| sum << 8 | usize::from(*byte));
+        let body = at + prefix;
+        let Some(unit) = head.get(body..body.saturating_add(length)) else {
+            break;
+        };
+        let Some(&first) = unit.first() else {
+            break;
+        };
+        let (message, slice, header) = if hevc {
+            let kind = (first >> 1) & 0x3F;
+            (kind == 39, kind < 32, 2)
+        } else {
+            let kind = first & 31;
+            (kind == 6, (1..=5).contains(&kind), 1)
+        };
+        if slice {
+            break;
+        }
+        if message && let Some(payload) = unit.get(header..) {
+            h264::read_light(&bits::rbsp(payload), stream);
+        }
+        at = body + length;
+    }
 }

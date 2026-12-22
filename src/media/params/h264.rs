@@ -117,21 +117,50 @@ pub fn describe(config: &[u8], entry: &[u8; 4]) -> Stream {
     stream.profile = profile_name(header[1], header[2]);
     stream.level_tenths = u16::from(header[3]);
     stream.length_size = (header[4] & 3) + 1;
-    let count = usize::from(header[5] & 31);
+    // The sequence parameter sets, then the picture parameter sets: the
+    // first of each is read.
     let mut at = 6usize;
-    for _ in 0..count.min(1) {
-        let Some(length) = config.get(at..at + 2) else {
-            break;
-        };
+    let mut unit = |config: &[u8]| -> Option<std::ops::Range<usize>> {
+        let length = config.get(at..at + 2)?;
         let length = usize::from(u16::from_be_bytes([length[0], length[1]]));
-        at += 2;
-        let Some(unit) = config.get(at..at + length) else {
+        let start = at + 2;
+        at = start + length;
+        (at <= config.len()).then_some(start..at)
+    };
+    let mut first = None;
+    for index in 0..header[5] & 31 {
+        let Some(range) = unit(config) else {
             break;
         };
-        // A set cut short keeps what the record's own bytes said.
-        let _ = read_sps(unit, &mut stream);
+        if index == 0 {
+            // A set cut short keeps what the record's own bytes said.
+            let _ = read_sps(&config[range.clone()], &mut stream);
+        }
+        first = Some(range.end);
+    }
+    let pictures = first.and_then(|end| config.get(end)).copied().unwrap_or(0);
+    if pictures > 0
+        && let Some(end) = first
+        && let Some(length) = config.get(end + 1..end + 3)
+        && let length = usize::from(u16::from_be_bytes([length[0], length[1]]))
+        && let Some(set) = config.get(end + 3..end + 3 + length)
+    {
+        let _ = read_pps(set, &mut stream);
     }
     stream
+}
+
+/// Reads the first fields of a picture parameter set NAL unit into
+/// `stream`: its number and which entropy coder slices use.
+pub fn read_pps(unit: &[u8], stream: &mut Stream) -> Result<(), Short> {
+    let start = unit.get(1..unit.len().min(24)).ok_or(Short)?;
+    let data = rbsp(start);
+    let mut bits = Bits::new(&data);
+    let number = bits.ue_within(255)?;
+    bits.ue_within(31)?;
+    stream.cabac = Some(bits.bit()?);
+    stream.pps_id = Some(number);
+    Ok(())
 }
 
 fn skip_scaling_list(bits: &mut Bits<'_>, size: usize) -> Result<(), Short> {
@@ -170,7 +199,7 @@ pub fn read_sps(unit: &[u8], stream: &mut Stream) -> Result<(), Short> {
     bits.skip(8)?;
     let level = bits.bits(8)?;
     stream.level_tenths = level as u16;
-    bits.ue_within(31)?;
+    stream.sps_id = Some(bits.ue_within(31)?);
     let mut chroma = 1;
     let mut separate = false;
     let high = [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135];
@@ -180,7 +209,7 @@ pub fn read_sps(unit: &[u8], stream: &mut Stream) -> Result<(), Short> {
             separate = bits.bit()?;
         }
         stream.bit_depth = 8 + bits.ue_within(6)? as u8;
-        bits.ue_within(6)?;
+        stream.chroma_depth = 8 + bits.ue_within(6)? as u8;
         bits.skip(1)?;
         if bits.bit()? {
             let lists = if chroma == 3 { 12 } else { 8 };
@@ -194,6 +223,7 @@ pub fn read_sps(unit: &[u8], stream: &mut Stream) -> Result<(), Short> {
     stream.chroma = Chroma::from_idc(chroma);
     bits.ue_within(12)?;
     let order_type = bits.ue_within(2)?;
+    stream.order_type = Some(order_type as u8);
     if order_type == 0 {
         bits.ue_within(12)?;
     } else if order_type == 1 {
@@ -205,7 +235,7 @@ pub fn read_sps(unit: &[u8], stream: &mut Stream) -> Result<(), Short> {
             bits.se()?;
         }
     }
-    bits.ue()?;
+    stream.reference_frames = Some(bits.ue()?);
     bits.skip(1)?;
     let width_blocks = bits.ue_within(1 << 16)? + 1;
     let height_units = bits.ue_within(1 << 16)? + 1;
@@ -380,6 +410,10 @@ mod tests {
         assert_eq!(stream.pixel_aspect, Some((1, 1)));
         assert_eq!(stream.reorder, Some(2));
         assert_eq!(stream.length_size, 4);
+        assert_eq!((stream.sps_id, stream.pps_id), (Some(0), Some(0)));
+        assert_eq!(stream.cabac, Some(true));
+        assert_eq!(stream.order_type, Some(0));
+        assert_eq!(stream.reference_frames, Some(4));
         assert_eq!(describe(&AVCC, b"avc3").codec_string, "avc3.64000a");
         assert_eq!(describe(&AVCC[..5], b"avc1").codec_string, "avc1");
     }

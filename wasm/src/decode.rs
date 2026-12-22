@@ -223,6 +223,8 @@ pub fn advance(handle: usize) -> Answer {
         Ok(Step::Done) => {
             let mut json = String::from("{\"warnings\":");
             warnings_json(&mut json, open.reading.warnings());
+            json.push_str(",\"notes\":");
+            warnings_json(&mut json, open.reading.remarks());
             json.push('}');
             Answer::Done(json)
         }

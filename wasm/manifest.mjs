@@ -1,7 +1,7 @@
 // Writes bundles.json, the list of every module in the release with what
 // each converts, so that a page can pick the smallest that covers its
 // formats (wasm/README.md, Bundles), whether it decodes audio, what
-// `encodeAudio` writes, and the scripts to ship beside it. Run by
+// `encodeAudio` writes and `createAudioEncoder` makes, and the scripts to ship beside it. Run by
 // scripts/check-bundles.sh:
 //   node wasm/manifest.mjs <bundles.json> <path>:<file>:<families>:<variant> ...
 // <families> is comma separated, or `all` for the full modules; <variant>
@@ -51,6 +51,8 @@ const bundles = parsed.map(({ path, file, families, variant }) => {
   // calls (the media family; `sublime-media.js`).
   const decodeAudio = exported.includes("decode_open");
   const media = exported.includes("mux_open");
+  // What `createAudioEncoder` takes (the audio or the media family).
+  const audioEncoders = exported.includes("aac_open") ? ["aac"] : [];
   const loader = threads ? "sublime-threads.js" : "sublime.js";
   return {
     file,
@@ -64,7 +66,7 @@ const bundles = parsed.map(({ path, file, families, variant }) => {
       loader,
       ...(threads ? ["sublime-threads-worker.js"] : []),
       ...(media ? ["sublime-media.js"] : []),
-      ...(decodeAudio ? ["sublime-decode.js"] : []),
+      ...(decodeAudio || audioEncoders.length ? ["sublime-decode.js"] : []),
     ],
     // The modules a threaded one falls back to on a page that is not
     // cross-origin isolated, from beside it (`fallbackNames`).
@@ -74,6 +76,8 @@ const bundles = parsed.map(({ path, file, families, variant }) => {
     media,
     // The audio formats `encodeAudio` writes (`m4a` and `aac` for AAC).
     encodeAudio: encodesOf.get(families),
+    // The codecs `createAudioEncoder` makes packets of.
+    audioEncoders,
     bytes: bytes.length,
     brotli: brotli(bytes),
   };

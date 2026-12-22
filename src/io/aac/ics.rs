@@ -559,8 +559,10 @@ impl Stream {
                         for (line, value) in lines.iter_mut().zip(quantised) {
                             let magnitude =
                                 tools.power[usize::from(value.unsigned_abs()).min(POWERS - 1)];
-                            let signed = if *value < 0 { -magnitude } else { magnitude };
-                            *line = signed * factor;
+                            // The sign by its bit: as good as random, it
+                            // would be a branch guessed wrong half the time.
+                            let sign = u32::from(*value < 0) << 31;
+                            *line = f32::from_bits(magnitude.to_bits() | sign) * factor;
                         }
                     }
                 }
@@ -627,6 +629,33 @@ impl Stream {
     }
 }
 
+/// The sign bits after a codeword, one for each of its values that is
+/// not zero. Taken without a branch: a sign is as good as random.
+struct Signs {
+    bits: u64,
+    taken: u32,
+}
+
+impl Signs {
+    #[inline]
+    fn ahead(reader: &BitReader<'_>) -> Signs {
+        Signs {
+            bits: reader.window(),
+            taken: 0,
+        }
+    }
+
+    /// The value with its sign, when it has one.
+    #[inline]
+    fn give(&mut self, value: i16) -> i16 {
+        let present = u32::from(value != 0);
+        let negative = (self.bits >> 63) as i16 & present as i16;
+        self.bits <<= present;
+        self.taken += present;
+        (value ^ -negative) + negative
+    }
+}
+
 /// Reads the codewords of one band of one window.
 #[inline]
 fn read_band(
@@ -648,14 +677,11 @@ fn read_band(
         3 | 4 => {
             for quad in lines.chunks_exact_mut(4) {
                 let symbol = table.read(reader).ok_or_else(bad_code)?;
+                let mut signs = Signs::ahead(reader);
                 for (place, line) in quad.iter_mut().enumerate() {
-                    let value = ((symbol >> (6 - 2 * place)) & 3) as i16;
-                    *line = if value != 0 && reader.read_bool() {
-                        -value
-                    } else {
-                        value
-                    };
+                    *line = signs.give(((symbol >> (6 - 2 * place)) & 3) as i16);
                 }
+                reader.skip(signs.taken as usize);
             }
         }
         5 | 6 => {
@@ -668,18 +694,10 @@ fn read_band(
         7..=10 => {
             for pair in lines.chunks_exact_mut(2) {
                 let symbol = table.read(reader).ok_or_else(bad_code)?;
-                let first = ((symbol >> 5) & 31) as i16;
-                let second = (symbol & 31) as i16;
-                pair[0] = if first != 0 && reader.read_bool() {
-                    -first
-                } else {
-                    first
-                };
-                pair[1] = if second != 0 && reader.read_bool() {
-                    -second
-                } else {
-                    second
-                };
+                let mut signs = Signs::ahead(reader);
+                pair[0] = signs.give(((symbol >> 5) & 31) as i16);
+                pair[1] = signs.give((symbol & 31) as i16);
+                reader.skip(signs.taken as usize);
             }
         }
         _ => {

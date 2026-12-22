@@ -74,7 +74,9 @@
 //   const info = await sublime.probeAudio(file);  // { codec, sampleRate, channels, duration, ... }
 //
 // That is in `sublime-decode.js`, which `load` imports for a module with
-// the audio family: ship it beside this file with those.
+// the audio family, and for one with the media family alone, whose AAC
+// encoder (`createAudioEncoder`) is there too: ship it beside this file
+// with those.
 //
 // A conversion that traps (the engine's stack or memory ran out) leaves the
 // module's state broken, so the instance is dropped and a fresh one made
@@ -96,6 +98,13 @@ function hasDecode(module) {
 
 const NO_DECODE = "audio is not decoded in this build: decodeAudio and probeAudio come with the audio family";
 
+/** Whether a compiled module has the streaming AAC encoder: audio or media. */
+function hasEncoder(module) {
+  return WebAssembly.Module.exports(module).some((entry) => entry.name === "aac_open");
+}
+
+const NO_ENCODER = "there is no AAC encoder in this build: createAudioEncoder comes with the audio or the media family";
+
 const STATUS = ["converted", "failed", "converted-with-loss", "no-path", "unknown-format"];
 
 export class Sublime {
@@ -115,7 +124,7 @@ export class Sublime {
     const { module, instance } = await WebAssembly.instantiate(bytes, Sublime.imports(host));
     // Only a module with the containers needs the media code.
     const media = hasMedia(module) ? await import("./sublime-media.js") : null;
-    const decoding = hasDecode(module) ? await import("./sublime-decode.js") : null;
+    const decoding = hasDecode(module) || hasEncoder(module) ? await import("./sublime-decode.js") : null;
     return new Sublime(instance, module, media, decoding, host);
   }
 
@@ -150,7 +159,8 @@ export class Sublime {
    * be replaced. `media` is `sublime-media.js` as imported
    * (`await import("./sublime-media.js")`), for a module that has the
    * video and audio containers; `load` passes it. `decoding` is
-   * `sublime-decode.js` likewise, for a module with the audio family.
+   * `sublime-decode.js` likewise, for a module with the audio or the
+   * media family.
    */
   constructor(instance, module, media = null, decoding = null, host = { progress: null }) {
     this.#host = host;
@@ -161,10 +171,12 @@ export class Sublime {
     this.#hasMedia = "mux_open" in instance.exports;
     this.#decodeCode = decoding;
     this.#hasDecode = "decode_open" in instance.exports;
+    this.#hasEncoder = "aac_open" in instance.exports;
   }
 
   #decodeCode = null;
   #hasDecode = false;
+  #hasEncoder = false;
   /** The callback of the call under way, for the module's progress import. */
   #host = { progress: null };
 
@@ -195,6 +207,11 @@ export class Sublime {
     if (!this.#hasDecode) {
       throw new Error(NO_DECODE);
     }
+    return this.#audioCode();
+  }
+
+  /** `sublime-decode.js` as loaded: the decoding and the encoder. */
+  #audioCode() {
     if (!this.#decodeCode) {
       throw new Error("sublime-decode.js is not loaded: use Sublime.load, or pass it to the constructor");
     }
@@ -703,10 +720,17 @@ export class Sublime {
    * - `close()`.
    *
    * `options.onIndexProgress(read, total)` is called as the index is
-   * gathered (a fragmented file's is spread over the file). Rejects with
-   * a `DemuxError`: `code` is `damaged`, `not-video` (not a file told
-   * apart here), `container-unsupported` with `container` (Matroska,
-   * WebM, Ogg, MPEG-TS and FLAC files are not opened yet) or `failed`.
+   * gathered (a fragmented file's is spread over the file). A Matroska,
+   * WebM or MPEG-TS file keeps no index: it is read through once for
+   * one, before this resolves, or, with `options.index: "lazy"`, as far
+   * as `read` asks and to its end when `index` is called; until then
+   * `indexComplete` is false, the tracks' counts are null,
+   * `keyTimes(trackId)` gives a Matroska file's Cues and
+   * `readAt(trackId, ticks, count)` reads from one (`wasm/README.md`,
+   * "Files without an index"). Rejects with a `DemuxError`: `code` is
+   * `damaged`, `not-video` (not a file told apart here),
+   * `container-unsupported` with `container` (Ogg and FLAC files are
+   * not opened) or `failed`.
    */
   async openDemuxer(source, options = {}) {
     return this.#code().openDemuxer(this.#media(), source, options);
@@ -760,13 +784,23 @@ export class Sublime {
    *   and neither option means anything.
    * - `fragmentDuration` (seconds, default 2): a fragmented file's piece.
    * - `tags`: `{ title: "...", artist: "..." }`.
+   * - `chapters`: `[{ atUs, title }]`, microseconds from the start of the
+   *   file: in MP4 and MOV a list (`chpl`) and the text track QuickTime
+   *   reads, in Matroska and WebM their Chapters.
+   * - `cover`: `{ bytes }`, a JPEG or a PNG, in MP4, M4A and Matroska.
    * - `onData(bytes, position)`: called with each piece of the file and
    *   where it belongs. Positions go up, except at `finish`, which goes
    *   back to write the media's length (and with `faststart` the index)
-   *   over the start; `fragmented` never goes back. Without `onData` the
+   *   over the start; `fragmented` never goes back. It may return a
+   *   promise: the next piece waits for it, a rejected one fails the
+   *   muxer with its error, and the calls that write then return
+   *   promises to `await` (`addChunk`, `finish` and the rest) on this
+   *   loader too. Without `onData` the
    *   file is gathered in memory and `finish()` returns it.
    *
    * See `Muxer` in `sublime-media.js` for `addTrack`, `addChunk`,
+   * `addDescription` and `copySamples` (a source's samples as they are,
+   * which come to `onData` as `{ blob, start, end, position }`),
    * `addVideoChunk`, `addAudioChunk`, `finish` and `close`. Chunks are
    * written in the order they are given: interleave the tracks by time
    * (encoders running side by side do).
@@ -777,6 +811,60 @@ export class Sublime {
     }
     const { Muxer } = this.#code();
     return new Muxer(this.#media(), format, options);
+  }
+
+  /**
+   * What a video decoder config says of its stream: its codec string and
+   * `description` (`avcC`, `hvcC`, `av1C`; a demuxer track's or an
+   * encoder's `decoderConfig`'s) as `{ codec, codecString, profile, level,
+   * bitDepth, chromaBitDepth, chroma, width, height, pixelAspect, colour,
+   * interlaced, refFrames, reorderFrames, entropy, pocType, spsId, ppsId,
+   * lengthSize }`, null where the codec or the description does not say.
+   * Throws for a description that cannot be read. `compatible` compares two.
+   */
+  parseVideoConfig(codec, description) {
+    return this.#code().parseVideoConfig(this.#media(), codec, description);
+  }
+
+  /**
+   * The `description` of the stream whose first key frame is `keyFrame`,
+   * for an encoder that gives none: H.264 and HEVC in the Annex B form
+   * with their parameter sets, or AV1. A Uint8Array.
+   */
+  videoDescription(codec, keyFrame) {
+    return this.#code().videoDescription(this.#media(), codec, keyFrame);
+  }
+
+  /**
+   * Whether two streams' pictures can follow one another in one track,
+   * from what `parseVideoConfig` says of each: `{ same, differences,
+   * notes }`, the differences in words. See `compatible` in
+   * `sublime-media.js`.
+   */
+  compatible(first, second) {
+    return this.#code().compatible(first, second);
+  }
+
+  /**
+   * One description for two H.264 streams in one track: `source`'s
+   * parameter sets and `encoder`'s beside them under free ids. Returns
+   * `{ codec, description, ppsIds, lengthSize, encoderLengthSize }`; the
+   * encoder's access units go through `bitstream.renumberPps(unit,
+   * ppsIds)`. See `joinDescriptions` in `sublime-media.js`.
+   */
+  joinDescriptions(source, encoder) {
+    return this.#code().joinDescriptions(source, encoder);
+  }
+
+  /**
+   * Plain functions on H.264 and HEVC access units, none of which calls
+   * the module: `annexBToLengthPrefixed`, `lengthPrefixedToAnnexB`,
+   * `parameterSets`, `insertParameterSets`, `stripUnits` and `renumberPps`; see
+   * `sublime-media.js`.
+   */
+  get bitstream() {
+    const { annexBToLengthPrefixed, lengthPrefixedToAnnexB, parameterSets, insertParameterSets, stripUnits, renumberPps } = this.#code();
+    return { annexBToLengthPrefixed, lengthPrefixedToAnnexB, parameterSets, insertParameterSets, stripUnits, renumberPps };
   }
 
   /**
@@ -795,11 +883,14 @@ export class Sublime {
    * `config` is the `AudioDecoderConfig` (`description`: the
    * AudioSpecificConfig), `encoderDelay` and `frameSize` are 1024
    * samples; `encode(planes)` returns the whole packets made so far and
-   * `finish()` the rest and the `padding`. Comes with the audio family
-   * (`sublime-decode.js`). See `AacEncoder` there.
+   * `finish()` the rest and the `padding`. Comes with the audio or
+   * the media family (`sublime-decode.js`). See `AacEncoder` there.
    */
   createAudioEncoder(codec, options = {}) {
-    const code = this.#decoding();
+    if (!this.#hasEncoder) {
+      throw new Error(NO_ENCODER);
+    }
+    const code = this.#audioCode();
     const backend = code.exportsEncodeBackend(() => {
       if (!this.exports) {
         throw new Error("Sublime was reloaded after a crash; start the encoder again");

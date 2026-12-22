@@ -98,9 +98,45 @@ async function decodeAudio(demuxer, track, index) {
 /** Times opening a file, its index at each level of flags, and reading its packets; nothing is decoded. */
 async function time(sublime, blob) {
   const memory = () => (sublime.exports ? Math.round(sublime.exports.memory.buffer.byteLength / (1 << 20)) : null);
+  // What reading the whole `Blob` costs here, 4 MiB at a time, with
+  // nothing done to the bytes: what a pass over the file cannot beat.
   let started = performance.now();
+  const sync = typeof FileReaderSync === "function" ? new FileReaderSync() : null;
+  for (let at = 0; at < blob.size; at += 4 << 20) {
+    const slice = blob.slice(at, at + (4 << 20));
+    if (sync) {
+      sync.readAsArrayBuffer(slice);
+    } else {
+      await slice.arrayBuffer();
+    }
+  }
+  const blobReadMs = performance.now() - started;
+  started = performance.now();
+  // A file without an index of its own (Matroska, WebM, MPEG-TS) opened
+  // without reading it through: its key times from the Cues and a key
+  // frame read by time, before the pass that `openDemuxer` otherwise makes.
+  const lazy = await sublime.openDemuxer(blob, { index: "lazy" });
+  const early = { blobReadMs, lazyOpenMs: performance.now() - started, lazy: !lazy.indexComplete };
+  const picture = lazy.tracks.find((track) => track.kind === "video");
+  if (early.lazy && picture) {
+    started = performance.now();
+    const keys = await lazy.keyTimes(picture.id);
+    early.cues = keys.pts.length;
+    early.keyTimesMs = performance.now() - started;
+    if (keys.pts.length > 0) {
+      started = performance.now();
+      const packets = await lazy.readAt(picture.id, keys.pts[keys.pts.length >> 1], 30);
+      early.readAtMs = performance.now() - started;
+      early.readAtPackets = packets.length;
+    }
+    started = performance.now();
+    early.firstPackets = (await lazy.read(picture.id, 0, 60)).length;
+    early.firstPacketsMs = performance.now() - started;
+  }
+  lazy.close();
+  started = performance.now();
   const demuxer = await sublime.openDemuxer(blob);
-  const said = { bytes: blob.size, openMs: performance.now() - started, moduleMB: memory(), tracks: [] };
+  const said = { bytes: blob.size, ...early, openMs: performance.now() - started, moduleMB: memory(), tracks: [] };
   for (const track of demuxer.tracks) {
     const timed = { id: track.id, codec: track.codec };
     let index;
@@ -144,7 +180,10 @@ export async function run({ name, loader, mode }) {
     const began = performance.now();
     const index = await demuxer.index(track.id);
     const said = { id: track.id, codec: track.codecString, samples: index.count, indexMs: performance.now() - began, flagsFrom: index.flagsFrom };
-    if (track.kind === "video") {
+    if (!track.codecString) {
+      // A codec WebCodecs has no name for.
+      said.supported = false;
+    } else if (track.kind === "video") {
       const config = { codec: track.codecString, codedWidth: track.codedWidth, codedHeight: track.codedHeight, description: track.description ?? undefined };
       said.supported = (await VideoDecoder.isConfigSupported(config)).supported;
       if (said.supported) {

@@ -108,7 +108,7 @@ switch the code reads.
 
 | Family | Formats |
 |---|---|
-| `data` | CSV, TSV, JSON, JSON Lines, YAML, TOML, XML |
+| `data` | CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists (XML and binary) |
 | `spreadsheets` | Excel (xlsx), OpenDocument spreadsheet (ods) |
 | `documents` | Markdown, Markdown events (markdown-json), HTML, text, Word (docx), OpenDocument text (odt), RTF, EPUB |
 | `pdf` | PDF (and the fonts it is set in) |
@@ -148,7 +148,7 @@ import `sublime-media.js` only for a module that has them.
 ### Audio and media
 
 The containers copy streams and decode nothing, so `media` alone builds
-with no audio codec: no sample hub, no WAV, AIFF, FLAC or MP3 reader or
+with no audio codec but the AAC encoder (below): no sample hub, no WAV, AIFF, FLAC or MP3 reader or
 writer. What the two families share is small, and is compiled when
 either is in the build (`any(feature = "audio", feature = "media",
 not(feature = "trimmed"))`):
@@ -166,13 +166,18 @@ not(feature = "trimmed"))`):
   packets).
 - `converters::source` (`File`, a converter's input as a `Source`, and
   `AudioError` as a `ConvertError`).
+- The AAC encoder, for `createAudioEncoder` on a page that exports video:
+  `io::aacenc` but for `AdtsWriter` and `M4aWriter`, and what it reads,
+  `io::aac::tables`, `io::aac::SAMPLE_RATES` and `io::mp3::bits`. No
+  converter of a media-only build uses it: it adds no `convert`, `remux`
+  or `encodeAudio` route.
 
 Audio only (`any(feature = "audio", not(feature = "trimmed"))`), and so
 not in a media-only build: `audio::{samples, checked, fit, pcm}` (`Spec`,
 `Block`, `AudioSink`, `Collect`, the adapters, PCM packing),
 `io::flac::{bits, decode, encode, lpc, rice, sign, reader, writer}`
-(`read_flac`, `FlacWriter`), `io::{wav, aiff, id3, mp3, aac, alac}` (MP3 reads and
-writes ID3, which no container does here), `converters::audio`; without
+(`read_flac`, `FlacWriter`), `io::{wav, aiff, id3, mp3, aac, alac}` but for what the AAC
+encoder reads (MP3 reads and writes ID3, which no container does here), `converters::audio`; without
 it `converters/absent/audio.rs` stands in for the last, with what the
 WebAssembly module asks before it encodes samples.
 Media only (`any(feature = "media", not(feature = "trimmed"))`), and so

@@ -18,8 +18,13 @@
 //!
 //! The order of operations follows FFmpeg's decoder, which is what the
 //! output is held to; the QMF banks are computed by small FFTs rather
-//! than by FFmpeg's transforms, and the covariances summed four at a
-//! time, so samples differ in their last bits.
+//! than by FFmpeg's transforms, and the covariances and energies summed
+//! four at a time, so samples differ in their last bits.
+//!
+//! Between the banks everything is held band by band: a band's values
+//! over the frame's slots are a row (`Row`), real and imaginary parts
+//! apart (`Split`), so that the work on a band is loops over its slots
+//! that the compiler turns into vector operations.
 
 mod adjust;
 mod bands;
@@ -28,10 +33,10 @@ mod qmf;
 pub mod tables;
 
 use self::bands::{Bands, Spectrum};
-use self::qmf::{ANALYSIS_HISTORY, SYNTHESIS_BUFFER, SYNTHESIS_HISTORY, banks};
+use self::qmf::{Analysis, Room, Synthesis, banks};
 use super::ps::Ps;
 
-pub use self::qmf::Complex;
+pub use self::qmf::{Complex, columns_of, rows_of};
 
 /// The samples a frame of the core gives a channel, and what band
 /// replication makes of them.
@@ -46,12 +51,47 @@ const LOW_SLOTS: usize = 40;
 /// The slots of a frame's output assembled ahead of synthesis: the
 /// frame's 32 and 6 more the envelopes of the next may reach into.
 const OUT_SLOTS: usize = 38;
+/// The slots of the frame before.
+const OLD_SLOTS: usize = LOW_SLOTS - SLOTS;
 /// The slots the high band lags the core's (t_HFAdj).
 const ADJUST_OFFSET: usize = 2;
+/// The slots gains are held for: four of the frame before's, and those
+/// a frame's envelopes may reach.
+const GAIN_SLOTS: usize = 42;
 /// The most envelopes a frame has.
 const MAX_ENVELOPES: usize = 5;
 /// The most bands the high band has.
 const HIGH_BANDS: usize = 48;
+
+/// One band's values over the slots of a frame and those around it.
+pub type Row = [f32; LOW_SLOTS];
+
+/// One band's values over the slots of a frame.
+pub type Lane = [f32; SLOTS];
+
+/// The first slots of `values`, a frame of them; silence when there are
+/// fewer, which no caller has.
+#[inline(always)]
+pub fn lane(values: &[f32]) -> &Lane {
+    values.first_chunk().unwrap_or(&[0.0; SLOTS])
+}
+
+/// Bands of complex values: the rows of their real parts and of their
+/// imaginary ones.
+#[derive(Clone)]
+pub struct Split<const BANDS: usize> {
+    pub re: [Row; BANDS],
+    pub im: [Row; BANDS],
+}
+
+impl<const BANDS: usize> Split<BANDS> {
+    pub fn new() -> Box<Split<BANDS>> {
+        Box::new(Split {
+            re: [[0.0; LOW_SLOTS]; BANDS],
+            im: [[0.0; LOW_SLOTS]; BANDS],
+        })
+    }
+}
 
 /// How a frame's envelopes are laid out in time (4.6.18.3.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,17 +153,18 @@ pub(crate) struct ChannelData {
     e_a: [i32; 2],
     /// The chirp factors of each noise band.
     bw: [f32; 5],
-    analysis: Vec<f32>,
-    synthesis: Vec<f32>,
-    synthesis_offset: usize,
-    /// The analysis's QMF samples, this frame's and the last's.
-    w_now: Box<[[Complex; 32]; SLOTS]>,
-    w_last: Box<[[Complex; 32]; SLOTS]>,
-    /// The adjusted high band, this frame's and the last's.
-    y_now: Box<[[Complex; 64]; OUT_SLOTS]>,
-    y_last: Box<[[Complex; 64]; OUT_SLOTS]>,
-    g_temp: Box<[[f32; HIGH_BANDS]; 42]>,
-    q_temp: Box<[[f32; HIGH_BANDS]; 42]>,
+    analysis: Box<Analysis>,
+    synthesis: Box<Synthesis>,
+    /// The analysis's last slots of the last frame, real and imaginary.
+    low_last: Box<[[[f32; OLD_SLOTS]; 32]; 2]>,
+    /// The adjusted high band from its first band (kx) on, this frame's
+    /// and the last's.
+    y_now: Box<Split<HIGH_BANDS>>,
+    y_last: Box<Split<HIGH_BANDS>>,
+    /// The gains and noise levels of each band over the slots, the
+    /// smoothing filter's reach ahead of them.
+    g_temp: Box<[[f32; GAIN_SLOTS]; HIGH_BANDS]>,
+    q_temp: Box<[[f32; GAIN_SLOTS]; HIGH_BANDS]>,
     s_index: [[bool; HIGH_BANDS]; 9],
     noise_index: usize,
     sine_index: usize,
@@ -151,15 +192,13 @@ impl ChannelData {
             noise: [[0.0; 5]; 3],
             e_a: [0, -1],
             bw: [0.0; 5],
-            analysis: vec![0.0; ANALYSIS_HISTORY + CORE_FRAME],
-            synthesis: vec![0.0; SYNTHESIS_BUFFER],
-            synthesis_offset: SYNTHESIS_BUFFER - SYNTHESIS_HISTORY,
-            w_now: Box::new([[[0.0; 2]; 32]; SLOTS]),
-            w_last: Box::new([[[0.0; 2]; 32]; SLOTS]),
-            y_now: Box::new([[[0.0; 2]; 64]; OUT_SLOTS]),
-            y_last: Box::new([[[0.0; 2]; 64]; OUT_SLOTS]),
-            g_temp: Box::new([[0.0; HIGH_BANDS]; 42]),
-            q_temp: Box::new([[0.0; HIGH_BANDS]; 42]),
+            analysis: Analysis::new(),
+            synthesis: Synthesis::new(),
+            low_last: Box::new([[[0.0; OLD_SLOTS]; 32]; 2]),
+            y_now: Split::new(),
+            y_last: Split::new(),
+            g_temp: Box::new([[0.0; GAIN_SLOTS]; HIGH_BANDS]),
+            q_temp: Box::new([[0.0; GAIN_SLOTS]; HIGH_BANDS]),
             s_index: [[false; HIGH_BANDS]; 9],
             noise_index: 0,
             sine_index: 0,
@@ -167,14 +206,15 @@ impl ChannelData {
     }
 }
 
-/// A channel's QMF samples ahead of synthesis: real and imaginary
-/// planes of 38 slots of 64 bands, as parametric stereo takes them.
-pub type Planes = [[[f32; 64]; OUT_SLOTS]; 2];
+/// A channel's QMF samples ahead of synthesis: 38 slots of 64 bands, as
+/// parametric stereo takes them.
+pub type Planes = Split<64>;
 
 /// Room shared by an element's channels while a frame is worked out.
 struct Scratch {
-    x_low: Box<[[Complex; LOW_SLOTS]; 32]>,
-    x_high: Box<[[Complex; LOW_SLOTS]; 64]>,
+    room: Box<Room>,
+    x_low: Box<Split<32>>,
+    x_high: Box<Split<64>>,
     x: [Box<Planes>; 2],
     alpha0: [Complex; 64],
     alpha1: [Complex; 64],
@@ -190,12 +230,10 @@ struct Scratch {
 impl Scratch {
     fn new() -> Box<Scratch> {
         Box::new(Scratch {
-            x_low: Box::new([[[0.0; 2]; LOW_SLOTS]; 32]),
-            x_high: Box::new([[[0.0; 2]; LOW_SLOTS]; 64]),
-            x: [
-                Box::new([[[0.0; 64]; OUT_SLOTS]; 2]),
-                Box::new([[[0.0; 64]; OUT_SLOTS]; 2]),
-            ],
+            room: Room::new(),
+            x_low: Split::new(),
+            x_high: Split::new(),
+            x: [Split::new(), Split::new()],
             alpha0: [[0.0; 2]; 64],
             alpha1: [[0.0; 2]; 64],
             e_orig: [[0.0; HIGH_BANDS]; MAX_ENVELOPES],
@@ -350,16 +388,15 @@ impl Element {
         let banks = banks();
         for channel in 0..channels {
             let input = if channel == 0 { left } else { right };
-            {
-                let data = &mut self.data[channel];
-                let fresh = &mut data.analysis[ANALYSIS_HISTORY..];
-                let count = fresh.len().min(input.len());
-                fresh[..count].copy_from_slice(&input[..count]);
-                fresh[count..].fill(0.0);
-                std::mem::swap(&mut data.w_now, &mut data.w_last);
-                banks.analyse(&mut data.analysis, &mut data.w_now);
-                std::mem::swap(&mut data.y_now, &mut data.y_last);
-            }
+            let data = &mut self.data[channel];
+            banks.analyse(
+                &mut data.analysis,
+                &mut self.scratch.room,
+                input,
+                &mut self.scratch.x_low,
+                OLD_SLOTS,
+            );
+            std::mem::swap(&mut data.y_now, &mut data.y_last);
             self.low_band(channel);
             if self.start {
                 self.generate(channel);
@@ -370,25 +407,19 @@ impl Element {
         if stereo && !self.pair {
             let [first, second] = &mut self.scratch.x;
             match self.ps.as_mut().filter(|ps| ps.started()) {
-                Some(ps) => ps.apply(first, second, self.kx[1] + self.m[1]),
-                None => **second = **first,
+                Some(ps) => {
+                    let before = self.kx[0] + self.m[0];
+                    ps.apply(first, second, self.kx[1] + self.m[1], before);
+                }
+                None => second.clone_from(first),
             }
             outputs = 2;
         }
         for channel in 0..outputs {
             let data = &mut self.data[channel];
-            let planes = &self.scratch.x[channel];
             let output = &mut self.output[channel];
-            for slot in 0..SLOTS {
-                let samples = &mut output[slot * 64..slot * 64 + 64];
-                banks.synthesise(
-                    &planes[0][slot],
-                    &planes[1][slot],
-                    &mut data.synthesis,
-                    &mut data.synthesis_offset,
-                    samples,
-                );
-            }
+            let Scratch { room, x, .. } = &mut *self.scratch;
+            banks.synthesise(&x[channel], &mut data.synthesis, room, output);
         }
     }
 

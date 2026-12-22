@@ -11,7 +11,9 @@
 // configuration the demuxer gives, how many frames came out of decoding
 // every packet, and for a video track the same from each later key.
 // With the mode `time` nothing is decoded and the opening, the index and
-// the reading of packets are timed (a file of any size).
+// the reading of packets are timed (a file of any size); a Matroska, WebM
+// or MPEG-TS file is opened lazily first (its Cues, a key frame by time,
+// its first packets), then read through.
 // The modules are those scripts/check-wasm.sh builds.
 import { spawn, execFileSync } from "node:child_process";
 import { createServer } from "node:http";
@@ -24,7 +26,7 @@ const extra = separator < 0 ? [] : process.argv.slice(separator + 1);
 const [directory, filesText, loadersText = "small", wheresText = "worker", mode = "decode"] = args;
 const root = resolve(new URL("../../..", import.meta.url).pathname);
 const here = resolve(new URL(".", import.meta.url).pathname);
-const files = filesText ? filesText.split(",") : readdirSync(directory).filter((name) => /\.(mp4|mov|m4a|3gp)$/.test(name)).sort();
+const files = filesText ? filesText.split(",") : readdirSync(directory).filter((name) => /\.(mp4|mov|m4a|3gp|mkv|webm|ts)$/.test(name)).sort();
 const modules = {
   "sublime-fast.wasm": join(root, "wasm/target/wasm32-unknown-unknown/fast/sublime_wasm.wasm"),
   "sublime.wasm": join(root, "wasm/target/wasm32-unknown-unknown/release/sublime_wasm.wasm"),
