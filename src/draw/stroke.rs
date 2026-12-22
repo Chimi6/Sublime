@@ -464,6 +464,7 @@ mod tests {
             &edges,
             FillRule::NonZero,
             region,
+            u64::MAX,
             &mut coverage,
             &mut Vec::new(),
         );
@@ -578,6 +579,7 @@ mod tests {
             &edges,
             FillRule::NonZero,
             region,
+            u64::MAX,
             &mut coverage,
             &mut Vec::new(),
         );

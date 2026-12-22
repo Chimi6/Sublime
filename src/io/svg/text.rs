@@ -1308,6 +1308,7 @@ mod tests {
                 &edges,
                 crate::draw::raster::FillRule::NonZero,
                 region,
+                u64::MAX,
                 &mut coverage,
                 &mut Vec::new(),
             );

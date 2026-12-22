@@ -558,6 +558,7 @@ mod tests {
                 width: 8,
                 height: 2,
             },
+            u64::MAX,
             &mut out,
             &mut Vec::new(),
         );
@@ -571,6 +572,7 @@ mod tests {
                 width: 8,
                 height: 2,
             },
+            u64::MAX,
             &mut out,
             &mut Vec::new(),
         );
