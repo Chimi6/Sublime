@@ -873,14 +873,122 @@ mod ogg {
         );
     }
 
+    /// `pages` as a stream numbered `serial`.
+    fn renumbered(pages: &[Vec<u8>], serial: u32) -> Vec<u8> {
+        let mut pages = pages.to_vec();
+        for page in &mut pages {
+            page[14..18].copy_from_slice(&serial.to_le_bytes());
+            let checksum = page::page_crc(page);
+            page[22..26].copy_from_slice(&checksum.to_le_bytes());
+        }
+        pages.concat()
+    }
+
     /// Links that share a serial number, as files of one writer put end
-    /// to end do: the second's positions are not taken for the first's.
+    /// to end may: the second's positions are not taken for the first's,
+    /// whichever is the longer, however little there is of the shorter.
     #[test]
     fn links_of_one_serial_number_are_told_apart() {
-        let coded = vorbis();
-        let mut bytes = coded.file(Some(16));
-        bytes.extend(coded.file(Some(13)));
-        spans_are_exact("one serial", &bytes, coded.rate, &[100, 400, 600, 750, 950]);
+        let places = [100, 600, 950];
+        let joined = |name: &str, long: &[u8], short: &[u8], rate: f64| {
+            let name = format!("{name}, {} and {}", long.len(), short.len());
+            let first = [short, long].concat();
+            spans_are_exact(&format!("{name}, short first"), &first, rate, &places);
+            let last = [long, short].concat();
+            spans_are_exact(&format!("{name}, long first"), &last, rate, &places);
+        };
+        for (name, coded, fixture) in [
+            ("vorbis", vorbis(), "vorbis/stereo-48k-q9.ogg"),
+            ("opus", opus(), "opus/celt-stereo.opus"),
+        ] {
+            let long = coded.file(Some(16));
+            // Pages of the same size, of a third and of all they hold.
+            for (bytes, each) in [
+                (20 << 10, Some(16)),
+                (150 << 10, Some(5)),
+                (400 << 10, None),
+                (1 << 20, Some(5)),
+            ] {
+                let short = lengthened(fixture, bytes);
+                joined(name, &long, &short.file(each), coded.rate);
+            }
+        }
+        let flac = super::containers::copied("ogg", &ConvertOptions::default());
+        let long = renumbered(&split(&flac), 7);
+        for seconds in [1, 5, 30] {
+            let mut options = ConvertOptions::default();
+            options.copy.end = Some(seconds * 1_000_000);
+            let short = super::containers::copied("ogg", &options);
+            joined("flac", &long, &renumbered(&split(&short), 7), 44_100.0);
+        }
+    }
+
+    /// The files our writer makes carry serial numbers of their own, and
+    /// the same input gives the same file.
+    #[test]
+    fn written_streams_are_numbered_by_what_they_hold() {
+        let serial = |bytes: &[u8]| page::parse_header(bytes).expect("a page").serial;
+        let options = |start: u64| {
+            let mut options = ConvertOptions::default();
+            options.copy.start = Some(start * 1_000_000);
+            options
+        };
+        let first = super::containers::copied("ogg", &options(10));
+        let again = super::containers::copied("ogg", &options(10));
+        let other = super::containers::copied("ogg", &options(20));
+        assert!(first == again);
+        assert_ne!(serial(&first), serial(&other));
+    }
+
+    /// A page lost where the way to the landing is looked at is seen,
+    /// and one lost between is said to be possible.
+    #[test]
+    fn a_page_lost_before_the_landing_is_seen_or_said() {
+        for coded in [vorbis(), opus()] {
+            let pages = coded.pages(7, Some(16));
+            let count = pages.len();
+            let target = count * 3 / 4;
+            let mut seen = 0;
+            let near = [3, 5, 12];
+            let far = (1..5).map(|part| target * part / 5);
+            let late = [target - 9, target - 2, target + 1];
+            for lost in near.into_iter().chain(far).chain(late) {
+                let mut fewer = pages.clone();
+                fewer.remove(lost);
+                let bytes = fewer.concat();
+                let all = whole(&bytes);
+                let from = position(&pages[target]) as usize;
+                let (part, notes) = noted(&bytes, from, from + 9_000, coded.rate);
+                let exact = part == cut(&all, from, from + 9_000);
+                let said = notes
+                    .iter()
+                    .any(|note| note.contains("without reading all"));
+                assert!(exact || said, "page {lost} of {count}");
+                if near.contains(&lost) {
+                    assert!(exact, "page {lost} of {count}");
+                }
+                seen += usize::from(exact);
+            }
+            println!("{seen} of 10 lost pages gave the whole decode's span");
+        }
+    }
+
+    /// `span`, and what the reading says.
+    fn noted(bytes: &[u8], from: usize, to: usize, rate: f64) -> (Vec<Vec<f32>>, Vec<String>) {
+        let mut channels: Vec<Vec<f32>> = Vec::new();
+        let options = Options {
+            start: Some(from as f64 / rate),
+            end: Some(to as f64 / rate),
+            ..Options::default()
+        };
+        let info = decode::decode_slice(bytes, options, &mut |chunk: &Planar, _| {
+            channels.resize(chunk.channels.len(), Vec::new());
+            for (all, part) in channels.iter_mut().zip(&chunk.channels) {
+                all.extend_from_slice(part);
+            }
+        })
+        .expect("decodes");
+        (channels, info.warnings)
     }
 
     #[test]

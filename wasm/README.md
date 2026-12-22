@@ -529,6 +529,7 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   | `packets-dropped` | Vorbis or Opus packets whose framing is damaged, dropped |
   | `opus-concealed` | Opus frames the reference decoder would conceal, silence or started cold here |
   | `ogg-links-dropped` | a later link of a chained Ogg file coded otherwise than the first (another codec, rate or channels): it and the links after it |
+  | `ogg-start-by-position` | nothing: a span of an Ogg file was jumped to, and a page missing in the part not read (rare: a damaged file) would put it later than in a whole decode |
   | `decoder-note` | anything else a decoder says (read `message`) |
 
   `he-aac-core-only` is in `probeAudio`'s answer when the setup states
@@ -575,7 +576,8 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   codec's step (MP3's 1,152 or 576 frames, AAC's 1,024, Opus's 120)
   makes exact, or from a FLAC frame's own number; a jump the packets
   there do not bear out (their times disagree with their lengths) is
-  undone, in Ogg too, as is any for PCM and Vorbis in Matroska and
+  undone, in Ogg too (whose jumps carry a warning in `warnings`, as a
+  page lost in the part not read cannot be seen), as is any for PCM and Vorbis in Matroska and
   WebM. What is read from the start passes the packets before the span
   without decoding them (Vorbis is the exception: a packet's length
   depends on the one before, so there a Vorbis span is decoded from the

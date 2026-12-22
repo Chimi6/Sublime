@@ -22,17 +22,27 @@
 //! is met (positions missing or wrong, pages lost or damaged where the
 //! jump lands), the file is read from its start, as before.
 //!
-//! What lies between the pages looked at is not seen. A page lost there
-//! moves what a whole decode gives after it, which joins what is left; a
-//! jump goes by the positions, which still count it.
+//! Before the jump, the way back from the page to land on to the pages
+//! read at the start is looked at too: at half the page's number, at
+//! half of that and so on, and page by page over the last stretch. When
+//! links share a serial number their numbers and positions start again,
+//! so the way leads to where the later link begins, and there a page
+//! of the start's numbers, a first page or one out of order shows it.
+//! In every stretch read each page's number must follow the last's, so
+//! a page lost there is seen.
+//!
+//! What lies between the stretches is not seen. A page lost there moves
+//! what a whole decode gives after it, which joins what is left; a jump
+//! goes by the positions, which still count it. Only reading the whole
+//! way would show it, so every jump says so in a note.
 
 use super::{Catch, StreamPackets, demuxer};
 use crate::audio::decode::{DecodeError, PacketDecoder};
 use crate::io::ogg::page;
 use crate::media::stream::Pages;
 
-/// The bytes read at each point of the bisection, and those read there
-/// when they hold no page of the audio (pictures lie between).
+/// The bytes that show a page of a file of one stream, and those read
+/// when they hold none of the audio's (pictures lie between).
 const PROBE_BYTES: u64 = 64 << 10;
 const FAR_PROBE_BYTES: u64 = 1 << 20;
 
@@ -53,6 +63,32 @@ const MAX_CHECK_STEPS: u32 = 1 << 12;
 /// up: bytes that only look like pages are not summed without end.
 const MAX_FALSE_PAGES: u32 = 64;
 
+/// The bytes read at each point, the least that shows a page. Every page
+/// takes less than the third.
+const REACHES: [u64; 6] = [
+    16 << 10,
+    32 << 10,
+    PROBE_BYTES,
+    128 << 10,
+    256 << 10,
+    FAR_PROBE_BYTES,
+];
+
+/// The start of the file that is looked at page by page before a jump:
+/// what a demuxer's first read has anyway.
+const HEAD_BYTES: u64 = 256 << 10;
+
+/// The last stretch of the way back, looked at page by page too.
+const WALKED_BYTES: u64 = PROBE_BYTES * 2;
+
+/// The most points looked at on the way back from the landing: each
+/// about halves the page number, so a file in order needs far fewer.
+const MAX_WAY_STEPS: u32 = 40;
+
+/// What a decoding that jumped says.
+const JUMPED: &str = "the start was found by the Ogg pages' positions without reading all before \
+it: if pages are missing there, what is given lies later than in a whole decode";
+
 /// How far a jump has come. Every stage reads before it changes
 /// anything, so a read that waits has it taken again from where it was.
 #[derive(Default)]
@@ -64,6 +100,11 @@ pub(super) struct Paging {
     /// read.
     gave: u32,
     steps: u32,
+    /// The last page of the file's start, up to which every page was
+    /// looked at.
+    head: Place,
+    /// The page of the audio nearest the start the bisection met.
+    met: Option<Place>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -77,17 +118,26 @@ enum Stage {
         low: Place,
         high: Place,
     },
+    /// Looking at the way back from the page to land on: from `upper`
+    /// on it is in order.
+    Proving {
+        landing: Place,
+        upper: Place,
+        steps: u32,
+    },
     /// Moved to a page: its packets are to be placed.
     Jumped,
     Done,
 }
 
 /// A page of the audio: where it starts, its position and its number.
-#[derive(Clone, Copy)]
+#[derive(Default, Clone, Copy)]
 struct Place {
     offset: u64,
     granule: u64,
     sequence: u32,
+    /// The bytes of the file to a page of the audio about there.
+    spacing: u64,
 }
 
 /// What a stretch of the file shows of a position's place.
@@ -99,8 +149,14 @@ struct Found {
     /// A page past it, or of a later link: its offset, and its position
     /// and number when it is the audio's.
     after: Option<(usize, Option<(u64, u32)>)>,
-    /// The audio's pages are not in order.
+    /// The audio's pages are not in order, or one is missing.
     disordered: bool,
+    /// The first page of the audio that states a position.
+    first: Option<(usize, u64, u32)>,
+    /// The offsets and numbers of the audio's first and last pages,
+    /// positions or none, and the bytes of the last.
+    ends: Option<((usize, u32), (usize, u32))>,
+    last_length: usize,
 }
 
 impl Found {
@@ -108,6 +164,38 @@ impl Found {
     /// follow it.
     fn landing(&self) -> Option<(usize, u64, u32)> {
         self.before.iter().rev().find_map(|page| *page)
+    }
+
+    /// The bytes of the file to a page of the audio.
+    fn spacing(&self) -> u64 {
+        match self.ends {
+            Some(((from, first), (to, last))) if last > first => {
+                (to - from) as u64 / u64::from(last - first)
+            }
+            _ => self.last_length as u64,
+        }
+    }
+
+    /// Whether the stretch holds the audio's pages from number `from` up
+    /// to the one before `to`, and nothing of another link.
+    fn holds_all(&self, from: &Place, to: &Place) -> bool {
+        if self.disordered || self.after.is_some() {
+            return false;
+        }
+        let numbered = match self.ends {
+            Some(((_, first), (_, last))) => {
+                first == from.sequence && last.checked_add(1) == Some(to.sequence)
+            }
+            None => from.sequence == to.sequence,
+        };
+        numbered && self.lies_between(from, to)
+    }
+
+    /// Whether the positions stated lie between those of two pages.
+    fn lies_between(&self, from: &Place, to: &Place) -> bool {
+        self.first
+            .is_none_or(|(_, granule, _)| granule >= from.granule)
+            && self.before[0].is_none_or(|(_, granule, _)| granule <= to.granule)
     }
 }
 
@@ -148,14 +236,26 @@ fn look(held: &[u8], pages: &Pages, aim: u64) -> Found {
             found.after = Some((at, None));
             break;
         }
-        if header.serial == pages.serial && header.granule != page::NO_GRANULE {
-            let backwards = |(_, granule, sequence): (usize, u64, u32)| {
-                granule > header.granule || sequence >= header.sequence
+        if header.serial == pages.serial {
+            let here = (at, header.sequence);
+            let follows = |(_, (_, last)): ((usize, u32), (usize, u32))| {
+                last.checked_add(1) == Some(header.sequence)
             };
-            if found.before[0].is_some_and(backwards) {
+            if !found.ends.is_none_or(follows) {
                 found.disordered = true;
                 break;
             }
+            found.ends = Some((found.ends.map_or(here, |(first, _)| first), here));
+            found.last_length = length;
+        }
+        if header.serial == pages.serial && header.granule != page::NO_GRANULE {
+            if found.before[0].is_some_and(|(_, granule, _)| granule > header.granule) {
+                found.disordered = true;
+                break;
+            }
+            found
+                .first
+                .get_or_insert((at, header.granule, header.sequence));
             if header.granule > aim {
                 found.after = Some((at, Some((header.granule, header.sequence))));
                 break;
@@ -185,6 +285,13 @@ impl StreamPackets {
                 Stage::Bisecting { low, high } => {
                     self.paging.stage = self.halve(low, high, frame, decoder)?;
                 }
+                Stage::Proving {
+                    landing,
+                    upper,
+                    steps,
+                } => {
+                    self.paging.stage = self.prove(landing, upper, steps)?;
+                }
                 Stage::Jumped => {
                     let place = match self.gather_pages(decoder.warmup() as usize) {
                         Ok(()) => self
@@ -195,7 +302,10 @@ impl StreamPackets {
                         Err(_) => None,
                     };
                     match place {
-                        Some(place) => self.passed = place,
+                        Some(place) => {
+                            self.passed = place;
+                            self.notes.push(JUMPED.to_string());
+                        }
                         None => self.start_over(),
                     }
                     self.paging.stage = Stage::Done;
@@ -357,12 +467,19 @@ impl StreamPackets {
         let low = Place {
             offset: pages.next,
             granule: u64::try_from(last.min(aim)).unwrap_or(0),
-            sequence: 0,
+            sequence: pages.sequence,
+            spacing: 0,
         };
+        let Some(head) = self.walked_head(low, &pages)? else {
+            return Ok(Stage::Done);
+        };
+        self.paging.head = head;
+        self.paging.met = None;
         let high = Place {
             offset: length,
             granule,
             sequence: u32::MAX,
+            spacing: 0,
         };
         Ok(Stage::Bisecting { low, high })
     }
@@ -384,23 +501,10 @@ impl StreamPackets {
             return Ok(Stage::Done);
         };
         if high.offset.saturating_sub(low.offset) <= PROBE_BYTES * 2 {
-            return self.go_to_page(low, &pages);
+            return Ok(self.way_to(low, &pages));
         }
         let middle = low.offset + (high.offset - low.offset) / 2;
-        let mut found = Found::default();
-        for reach in [PROBE_BYTES, FAR_PROBE_BYTES] {
-            let wanted = (high.offset - middle).min(reach);
-            let mut held = vec![0u8; wanted as usize];
-            self.bytes.sparing(Some(PROBE_BYTES));
-            let read = self.bytes.read_at(middle, &mut held);
-            self.bytes.sparing(None);
-            held.truncate(read?);
-            found = look(&held, &pages, aim);
-            if found != Found::default() || wanted < reach {
-                break;
-            }
-        }
-        self.bytes.progress();
+        let found = self.look_from(middle, high.offset, &REACHES, &pages, aim)?;
         // Every page between two others lies between them in position and
         // number, and a file of one stream has room for no fewer pages
         // before this one than their greatest size allows: another link
@@ -428,11 +532,25 @@ impl StreamPackets {
             offset: middle + offset as u64,
             granule,
             sequence,
+            spacing: found.spacing(),
         });
+        if let Some((offset, granule, sequence)) = found.first
+            && self
+                .paging
+                .met
+                .is_none_or(|met| middle + (offset as u64) < met.offset)
+        {
+            self.paging.met = Some(Place {
+                offset: middle + offset as u64,
+                granule,
+                sequence,
+                spacing: found.spacing(),
+            });
+        }
         // Too few pages before a later link to check: earlier ones.
         let scant = found.before.contains(&None) && matches!(found.after, Some((_, None)));
         Ok(match below.filter(|_| !scant) {
-            Some(below) if found.after.is_some() => return self.go_to_page(below, &pages),
+            Some(below) if found.after.is_some() => return Ok(self.way_to(below, &pages)),
             Some(below) => Stage::Bisecting { low: below, high },
             // Past the position, a later link, or no page of the
             // audio's: the range is narrowed from above.
@@ -445,15 +563,174 @@ impl StreamPackets {
                     offset: middle,
                     granule,
                     sequence,
+                    spacing: 0,
                 };
                 Stage::Bisecting { low, high }
             }
         })
     }
 
-    /// Jumps to the page at `place` unless it is where the reading is.
-    fn go_to_page(&mut self, place: Place, pages: &Pages) -> Result<Stage, DecodeError> {
-        if place.offset <= pages.next || !self.reader.jump(place.offset)? {
+    /// Looks for pages from `offset` on, as many bytes as the first of
+    /// `reaches` that shows any, and none from `end` on.
+    fn look_from(
+        &mut self,
+        offset: u64,
+        end: u64,
+        reaches: &[u64],
+        pages: &Pages,
+        aim: u64,
+    ) -> Result<Found, DecodeError> {
+        let mut found = Found::default();
+        for reach in reaches {
+            let wanted = end.saturating_sub(offset).min(*reach);
+            let mut held = vec![0u8; wanted as usize];
+            self.bytes.sparing(Some(REACHES[0]));
+            let read = self.bytes.read_at(offset, &mut held);
+            self.bytes.sparing(None);
+            held.truncate(read?);
+            found = look(&held, pages, aim);
+            if found != Found::default() || wanted < *reach {
+                break;
+            }
+        }
+        self.bytes.progress();
+        Ok(found)
+    }
+
+    /// The last page of the file's start, when from `next` on to there
+    /// no page is missing and no link begins.
+    fn walked_head(&mut self, next: Place, pages: &Pages) -> Result<Option<Place>, DecodeError> {
+        let bytes = HEAD_BYTES.saturating_sub(next.offset);
+        let found = self.look_from(
+            next.offset,
+            self.bytes.length(),
+            &[bytes],
+            pages,
+            page::NO_GRANULE,
+        )?;
+        let Some(((_, first), _)) = found.ends else {
+            return Ok(found.after.is_none().then_some(next));
+        };
+        if found.disordered || found.after.is_some() || first != next.sequence {
+            return Ok(None);
+        }
+        Ok(Some(found.before[0].map_or(
+            next,
+            |(offset, granule, sequence)| Place {
+                offset: next.offset + offset as u64,
+                granule,
+                sequence,
+                spacing: 0,
+            },
+        )))
+    }
+
+    /// The way back from the page at `place`, unless the reading is
+    /// there already. The bisection was on it where it met a page
+    /// before that one.
+    fn way_to(&self, place: Place, pages: &Pages) -> Stage {
+        if place.offset <= pages.next {
+            return Stage::Done;
+        }
+        let met = self.paging.met.filter(|met| {
+            met.offset < place.offset
+                && met.sequence < place.sequence
+                && met.granule <= place.granule
+        });
+        Stage::Proving {
+            landing: place,
+            upper: met.unwrap_or(place),
+            steps: 0,
+        }
+    }
+
+    /// One step of the way back from `landing`: a page of about half
+    /// `upper`'s number, or the last stretch and the jump. No jump when
+    /// what is met does not lie in order between the start and `upper`.
+    fn prove(&mut self, landing: Place, upper: Place, steps: u32) -> Result<Stage, DecodeError> {
+        let head = self.paging.head;
+        let Some(pages) = self.catch.track.and_then(|track| self.reader.pages(track)) else {
+            return Ok(Stage::Done);
+        };
+        if landing.offset <= head.offset {
+            return self.go_to_page(landing);
+        }
+        let (Some(gap), Some(between)) = (
+            upper.offset.checked_sub(head.offset),
+            upper.sequence.checked_sub(head.sequence),
+        ) else {
+            return Ok(Stage::Done);
+        };
+        let no_aim = page::NO_GRANULE;
+        if gap <= WALKED_BYTES {
+            let found =
+                self.look_from(head.offset, upper.offset, &[WALKED_BYTES], &pages, no_aim)?;
+            if !found.holds_all(&head, &upper) {
+                return Ok(Stage::Done);
+            }
+            return self.go_to_page(landing);
+        }
+        let between = u64::from(between);
+        let crowded =
+            pages.serials.len() == 1 && between.saturating_mul(page::MAX_PAGE_BYTES as u64) < gap;
+        if between == 0 || crowded || steps >= MAX_WAY_STEPS {
+            return Ok(Stage::Done);
+        }
+        // By the pages' own size where that is less than the average up
+        // to here, which a link before this one would swell. Among other
+        // streams' pages the few in one stretch do not tell.
+        let average = gap / between;
+        let spacing = if pages.serials.len() > 1 {
+            average
+        } else {
+            upper.spacing.min(average)
+        };
+        let back = (between / 2)
+            .saturating_mul(spacing)
+            // A little before where a page starts, by their size.
+            .saturating_add(spacing / 8)
+            .clamp(PROBE_BYTES, gap);
+        let from = upper.offset - back;
+        let found = self.look_from(from, upper.offset, &REACHES, &pages, no_aim)?;
+        if found == Found::default() {
+            // Other streams' pages only: on from before them.
+            return Ok(Stage::Proving {
+                landing,
+                upper: Place {
+                    offset: from,
+                    ..upper
+                },
+                steps: steps + 1,
+            });
+        }
+        let (Some((offset, granule, sequence)), Some(((_, first), (_, last)))) =
+            (found.first, found.ends)
+        else {
+            return Ok(Stage::Done);
+        };
+        if found.disordered
+            || found.after.is_some()
+            || first < head.sequence
+            || last >= upper.sequence
+            || !found.lies_between(&head, &upper)
+        {
+            return Ok(Stage::Done);
+        }
+        Ok(Stage::Proving {
+            landing,
+            upper: Place {
+                offset: from + offset as u64,
+                granule,
+                sequence,
+                spacing: found.spacing(),
+            },
+            steps: steps + 1,
+        })
+    }
+
+    /// Jumps to the page at `place`.
+    fn go_to_page(&mut self, place: Place) -> Result<Stage, DecodeError> {
+        if !self.reader.jump(place.offset)? {
             return Ok(Stage::Done);
         }
         self.catch.queue.clear();

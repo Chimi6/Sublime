@@ -78,7 +78,7 @@ apart by serial number, at most `limits::OGG_STREAMS` (64).
 ## Seeking
 
 A span that is decoded (`audio::decode::carried::pages`) is jumped to.
-The file is bisected in probes of 64 KB on the positions of the audio
+The file is bisected in probes of 16 KB (more where that shows no page) on the positions of the audio
 stream's pages (its serial number, the checksum of each page that lies
 whole in the probe), to the third page from the last that ends at or
 before the start less the decoder's warm-up and a margin. There the
@@ -96,11 +96,27 @@ A page of a stream that did not begin the file is a later link of a
 chain: it lies past every position of the first link, so a span in a
 later link is reached by reading on from the end of the first.
 
-Pages between those looked at are not seen. If one was lost there, a jump
-goes by the positions, which still count it, where a whole decode joins
-what is left and runs early by as much. Links that share a serial number,
-which RFC 3533 forbids, are told apart by pages out of order; a short
-link before a much longer one of the same number is not.
+Before the jump the way back from the landing to the pages read at the
+start is looked at (`prove`): at about half the page's number, half of
+that and so on, by the pages' own size, and page by page over the last
+128 KB and the file's first 256 KB. The file is read from its start when a stretch shows
+
+- **a page number that does not follow the last's** in the stretch: a page
+  lost or damaged there, or a link that begins there;
+- **a number or position below the start's or above the landing's**: a
+  link that shares the serial number, whose numbers and positions start
+  again (the way back leads to its first pages, whichever link is longer);
+- **a first page (its flag), or a serial number that does not begin the
+  file**: another link;
+- **more bytes than the pages counted can take**: the same.
+
+What cannot be known without reading the whole way: a page lost between
+the stretches. A jump goes by the positions, which still count it, where a
+whole decode joins what is left and runs early by as much. Links of one
+serial number whose pages change in size so sharply that the way back
+steps over the later link's beginning, onto pages that happen to be in
+order, are missed too. So every span jumped to carries a warning that says
+how the start was found.
 
 ## Writing
 
@@ -113,7 +129,10 @@ comment header is built from the hub's tags (a Vorbis stream keeps its
 vendor string; an Opus and a FLAC stream get ours), pictures as
 `METADATA_BLOCK_PICTURE` (Opus, Vorbis) or picture blocks (FLAC). The
 last page carries the end-of-stream flag and the trimmed position.
-Serial numbers are fixed, so the same input writes the same bytes.
+Serial numbers are a checksum of the header packets and the first audio
+packets (512, or 32 KiB of them; nothing is written until they are here),
+counting on from stream to stream: they differ from file to file, so files
+can be put end to end, and the same input writes the same bytes.
 
 ## Cutting Opus
 

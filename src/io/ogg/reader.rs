@@ -162,6 +162,7 @@ impl Steps for OggReader<'_, '_> {
             serial: stream.serial,
             serials: self.streams.iter().map(|stream| stream.serial).collect(),
             next: self.input.position(),
+            sequence: stream.next_sequence?,
         })
     }
 

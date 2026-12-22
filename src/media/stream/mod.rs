@@ -376,6 +376,8 @@ pub struct Pages {
     pub serials: Vec<u32>,
     /// Where the next page read starts.
     pub next: u64,
+    /// The number the next page of the track's stream must have.
+    pub sequence: u32,
 }
 
 /// Runs `demuxer` into `sink` until the input ends or the sink wants no
