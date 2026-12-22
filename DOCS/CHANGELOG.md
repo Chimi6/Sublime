@@ -6,6 +6,11 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Changed
+
+- Reading compressed data is faster: PNG, ZIP, Word, Excel, ODF and EPUB inflate short-match streams with 30 to 52% fewer processor cycles (a photograph's PNG to PPM takes a third fewer in all). A file's output is the same. Very small compressed streams, under about 3 KB, take about a microsecond longer.
+- The `sublime-images` bundles' size budgets are raised for the inflater, each to about 1% over what is built: 558,000, 800,000 and 789,000 bytes (they are 552,365, 792,627 and 781,055); so are those of the small `sublime-audio` and `sublime-media` bundles: 1,439,000 and 691,000 (1,425,032 and 683,853), and of the fast `sublime-data`: 911,000 (901,812).
+
 ## [1.7.1] - 2026-12-21
 
 ### Fixed
