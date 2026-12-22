@@ -847,6 +847,40 @@ mod ogg {
         spans_are_exact("flac in ogg", &bytes, 44_100.0, &[10, 480, 999]);
     }
 
+    /// A healthy file's jump is noted, and is neither a warning nor, on
+    /// the command line, a loss.
+    #[test]
+    fn a_jump_is_noted_and_warns_of_nothing() {
+        let coded = vorbis();
+        let bytes = coded.file(Some(16));
+        let options = Options {
+            start: Some(60.0),
+            end: Some(61.0),
+            source_chunk: 64 << 10,
+            ..Options::default()
+        };
+        let mut reading = Reading::new(bytes.len() as u64, options);
+        loop {
+            match reading.advance().expect("decodes") {
+                Step::Need { offset, length } => {
+                    let end = (offset + length).min(bytes.len() as u64) as usize;
+                    reading
+                        .feed(offset, bytes[offset as usize..end].to_vec())
+                        .expect("feed");
+                }
+                Step::Done => break,
+                _ => {}
+            }
+        }
+        assert_eq!(reading.warnings(), &[] as &[String]);
+        let codes: Vec<_> = reading
+            .remarks()
+            .iter()
+            .map(|remark| decode::warning_code(remark))
+            .collect();
+        assert_eq!(codes, ["ogg-start-by-position"]);
+    }
+
     /// A chain: a span in its first link is jumped to, and one in the
     /// next is reached from the first link's end.
     #[test]
@@ -988,7 +1022,7 @@ mod ogg {
             }
         })
         .expect("decodes");
-        (channels, info.warnings)
+        (channels, [info.warnings, info.remarks].concat())
     }
 
     #[test]

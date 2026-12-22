@@ -308,6 +308,9 @@ pub(crate) fn write_audio(
             notes
         }
     };
+    for remark in notes.remarks {
+        context.debug(remark);
+    }
     for warning in notes.warnings {
         context.warning(warning);
     }

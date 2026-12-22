@@ -471,6 +471,7 @@ fn decode_file(
     for warning in reading.warnings() {
         notes.lose(warning.clone());
     }
+    notes.remarks.extend_from_slice(reading.remarks());
     if clipped > 0 {
         notes.warn(format!("{clipped} samples beyond full scale were clipped"));
     }

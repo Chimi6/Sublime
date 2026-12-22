@@ -417,6 +417,13 @@ pub fn warning_code(message: &str) -> &'static str {
     }
 }
 
+/// Whether a note says how the work was done and not that anything is
+/// wrong with it. A healthy file's jump is no loss, and a warning said of
+/// every file is read by nobody.
+pub fn is_remark(message: &str) -> bool {
+    warning_code(message) == "ogg-start-by-position"
+}
+
 /// What a packet source says of its stream, settled before the first
 /// packet.
 #[derive(Debug, Clone, PartialEq)]

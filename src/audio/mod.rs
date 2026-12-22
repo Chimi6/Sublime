@@ -97,6 +97,9 @@ impl Layout {
 pub struct Notes {
     pub warnings: Vec<String>,
     pub losses: Vec<String>,
+    /// How the work was done, with nothing known to be wrong: for the
+    /// debug log.
+    pub remarks: Vec<String>,
 }
 
 impl Notes {
@@ -121,6 +124,7 @@ impl Notes {
         for loss in other.losses {
             self.lose(loss);
         }
+        self.remarks.extend(other.remarks);
     }
 }
 

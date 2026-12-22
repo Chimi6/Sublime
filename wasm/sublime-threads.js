@@ -831,7 +831,7 @@ export class SublimeThreads {
           yield { chunk };
         } else if (message.type === "done") {
           finished = true;
-          yield { done: { read: message.read, held: message.held, warnings: code.warningsOf(message.message) } };
+          yield { done: { read: message.read, held: message.held, ...code.saidOf(message.message) } };
           return;
         } else if (message.type === "failed") {
           finished = true;

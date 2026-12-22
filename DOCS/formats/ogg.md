@@ -115,8 +115,10 @@ the stretches. A jump goes by the positions, which still count it, where a
 whole decode joins what is left and runs early by as much. Links of one
 serial number whose pages change in size so sharply that the way back
 steps over the later link's beginning, onto pages that happen to be in
-order, are missed too. So every span jumped to carries a warning that says
-how the start was found.
+order, are missed too. So every span jumped to says how its start was
+found: in `notes` of `decodeAudio`'s summary and in the command line's
+debug log. It is no warning and no loss, since a healthy file's jump has
+nothing wrong with it.
 
 ## Writing
 

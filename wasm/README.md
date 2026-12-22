@@ -531,8 +531,13 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   | `packets-dropped` | Vorbis or Opus packets whose framing is damaged, dropped |
   | `opus-concealed` | Opus frames the reference decoder would conceal, silence or started cold here |
   | `ogg-links-dropped` | a later link of a chained Ogg file coded otherwise than the first (another codec, rate or channels): it and the links after it |
-  | `ogg-start-by-position` | nothing: a span of an Ogg file was jumped to, and a page missing in the part not read (rare: a damaged file) would put it later than in a whole decode |
   | `decoder-note` | anything else a decoder says (read `message`) |
+
+  `notes`, in the summary only, has the same shape and says how the
+  work was done when nothing is known to be wrong. One code so far:
+  `ogg-start-by-position`, a span of an Ogg file was jumped to. If the
+  file is damaged and a page is missing in the part not read (rare),
+  the span lies later than in a whole decode.
 
   `he-aac-core-only` is in `probeAudio`'s answer when the setup states
   band replication at the core's rate; in the summary when it first

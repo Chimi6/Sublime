@@ -203,6 +203,9 @@ pub fn into_adts(
             Step::Done => break,
         }
     }
+    for remark in reading.remarks() {
+        context.debug(remark.clone());
+    }
     for warning in reading.warnings().iter().skip(said_already) {
         lose(context, warning.clone());
     }
