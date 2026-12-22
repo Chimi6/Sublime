@@ -98,7 +98,11 @@ without branches (the same instructions, fewer cycles) and its FFT on
 real and imaginary parts apart, 1.47 to 1.41 and 1.15 to 1.12. The
 rounding to 16 bits, alone on ten minutes: 0.78 to 0.26 G instructions.
 
-The WebAssembly modules were not measured.
+The fast WebAssembly module under node (`bench/pairs/decode-audio-wasm.mjs`,
+the same files, five rounds beside 1.7.1's released module, core 6, load
+47 to 73; user cycles of the whole process): v1 8.00 to 5.44 G, v2 7.52
+to 5.14, AAC-LC 3.97 to 3.42. The small and the threaded modules were not
+measured.
 
 ### 2026-12-19, `feat/he-aac`, HE-AAC
 

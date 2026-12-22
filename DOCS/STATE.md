@@ -9,7 +9,7 @@ describes.
 - 2026-12-22: HE-AAC past ffmpeg in cycles (branch `perf/he-aac`; `DOCS/benchmarks/aac-wav.md`).
   - **How.** `sbr` and `ps` hold a band's values over the slots as a row, real and imaginary apart, and loop over slots; the QMF banks are 4 x 8-point FFTs over 32 slots at once; the all-pass links run four bands side by side.
   - **What did not work.** Loops that sum two products a lane (the covariances): the compiler shuffles more than it computes, so the products are made first and summed after. `&mut` slices inside tuples or arrays: it checks for overlap before every block (`transform::quarters` takes each as an argument).
-  - **Owed.** Wall times on a quiet machine; the WebAssembly modules measured in node against 1.7.1's. The unfinished checks are in the pull request.
+  - **Owed.** Wall times on a quiet machine; the small and threaded WebAssembly modules measured (the fast one takes a third fewer cycles in node). The unfinished checks are in the pull request.
   - **Untried.** The 4 x 4 transposes and `soften` are not all vectors yet; bands above the highest replicated one are still transformed though they are zero; `gains` is scalar in part.
 
 - 2026-12-21: A packet demuxer with a sample index for WebCodecs (branch `feat/demuxer`, from main at 1.6.0; LimeKit's Video Studio plan, items S1 and S2: its pictures are decoded and encoded by WebCodecs in a worker, and Sublime demuxes and muxes).
