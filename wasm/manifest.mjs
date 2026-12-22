@@ -43,7 +43,7 @@ for (const { path, families, variant } of parsed) {
 const bundles = parsed.map(({ path, file, families, variant }) => {
   const bytes = readFileSync(path);
   const named = families === "all" ? Object.keys(FAMILIES) : families.split(",");
-  if (named.includes("heic") && !named.includes("images")) named.push("images");
+  if ((named.includes("heic") || named.includes("svg")) && !named.includes("images")) named.push("images");
   const exported = WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map((entry) => entry.name);
   const threads = variant === "threads";
   // Whether `decodeAudio` and `probeAudio` are to be had (the audio

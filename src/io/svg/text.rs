@@ -384,11 +384,9 @@ impl Builder<'_, '_> {
     fn baseline_shift(&mut self, index: usize, context: &Context) -> f64 {
         let node = self.node(index);
         let size = context.style.font_size;
-        // It moves a span within its line: the line itself stays.
         let own = node
             .property("baseline-shift")
-            .or_else(|| node.css_property("vertical-align"))
-            .filter(|_| node.name != "text");
+            .or_else(|| node.css_property("vertical-align"));
         let shift = match own {
             None | Some("baseline" | "inherit") => 0.0,
             Some("sub") => -0.2 * size,
@@ -721,7 +719,7 @@ impl Builder<'_, '_> {
             if span.path.is_none() {
                 y = first.y.unwrap_or(y);
             }
-            let start = x;
+            let start = x + first.dx;
             let right_to_left = span.context.style.text.right_to_left;
             into_visual_order(&mut glyphs[from..to], &gathered.characters, right_to_left);
             for glyph in &mut glyphs[from..to] {
@@ -734,11 +732,19 @@ impl Builder<'_, '_> {
                 glyph.y = y;
                 x += glyph.advance;
             }
-            let width = x - start - glyphs[to - 1].spacing;
+            // The chunk's ends, wherever `dx` has put its letters, and the
+            // place it is anchored to, its first letter's own shift
+            // included (SVG 2's algorithm).
+            let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+            for glyph in &glyphs[from..to] {
+                let end = glyph.x + glyph.advance - glyph.spacing;
+                low = low.min(glyph.x.min(end));
+                high = high.max(glyph.x.max(end));
+            }
             let moved = match (span.context.style.text.anchor, right_to_left) {
-                (Anchor::Start, false) | (Anchor::End, true) => 0.0,
-                (Anchor::Middle, _) => -width / 2.0,
-                (Anchor::End, false) | (Anchor::Start, true) => -width,
+                (Anchor::Start, false) | (Anchor::End, true) => start - low,
+                (Anchor::Middle, _) => start - (low + high) / 2.0,
+                (Anchor::End, false) | (Anchor::Start, true) => start - high,
             };
             for glyph in &mut glyphs[from..to] {
                 glyph.x += moved;

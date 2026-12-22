@@ -476,7 +476,8 @@ impl Builder<'_, '_> {
                 let blur = state.lengths(x.max(0.0), y.max(0.0));
                 let color = self.effect_color(index, "flood-color", Color::BLACK);
                 let region = state.region_of(node, &inputs, chain);
-                let shadow = chain.drop_shadow(first, offset, blur, color, region, linear);
+                let shown = region.intersect(&whole);
+                let shadow = chain.drop_shadow(first, offset, blur, color, shown, linear);
                 state.finish(node, shadow, region);
                 return;
             }
@@ -542,8 +543,7 @@ impl Builder<'_, '_> {
             }
             "feMorphology" => {
                 let (x, y) = pair("radius", 0.0);
-                // A radius of nothing one way turns it all off.
-                let (x, y) = if x > 0.0 && y > 0.0 { (x, y) } else { (0.0, 0.0) };
+                let (x, y) = (x.max(0.0), y.max(0.0));
                 let (radius_x, radius_y) = state.lengths(x, y);
                 let radius_x = radius_x.min(FAR);
                 let radius_y = radius_y.min(FAR);
@@ -650,7 +650,7 @@ impl Builder<'_, '_> {
             }
         };
         let region = state.region_of(node, &inputs, chain);
-        let made = chain.push(effect, inputs, region, linear);
+        let made = chain.push(effect, inputs, region.intersect(&whole), linear);
         state.finish(node, made, region);
     }
 
@@ -906,13 +906,13 @@ impl Primitives<'_> {
         )
     }
 
-    /// A primitive's region in pixels. A side it does not give is that of
+    /// A primitive's region in pixels, not cut to the filter's: a tile
+    /// repeats what lies outside it too. A side it does not give is that of
     /// what it reads: the filter's own for the source, for a tile, and for
     /// a step that reads nothing.
     fn region_of(&self, node: &Node<'_>, inputs: &[Input], chain: &Chain) -> Region {
-        let whole = self.grid.region(self.filter_region);
         let given = |name: &str| node.attribute(name).and_then(values::length).is_some();
-        let own = self.grid.region(self.rect_of(node)).intersect(&whole);
+        let own = self.grid.region(self.rect_of(node));
         if inputs.is_empty() || node.name == "feTile" {
             return own;
         }
@@ -934,7 +934,7 @@ impl Primitives<'_> {
             (_, true) => own.bottom,
             (false, false) => read.bottom,
         };
-        Region::around(left, top, right, bottom).intersect(&whole)
+        Region::around(left, top, right, bottom)
     }
 
     /// The region the picture `input` was made in.

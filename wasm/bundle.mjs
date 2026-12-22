@@ -82,7 +82,9 @@ const [threadedPath, fullThreadedPath] = threadsAt >= 0 ? args.slice(threadsAt +
 const [familyList, smallPath, fastArgument] = threadsAt >= 0 ? args.slice(0, threadsAt) : args;
 const fastPath = fastArgument && fastArgument !== "-" ? fastArgument : null;
 const families = familyList.split(",");
-if (families.includes("heic") && !families.includes("images")) families.push("images");
+for (const family of ["heic", "svg"]) {
+  if (families.includes(family) && !families.includes("images")) families.push("images");
+}
 for (const family of families) {
   if (!FAMILIES[family]) throw new Error(`no family ${family}`);
 }
@@ -195,6 +197,14 @@ if (has("heic")) {
   convert("apple-photo", heic, "heic", "jpeg");
   const again = convert("apple-photo", png, "png", "heic", { quality: 60, effort: "fast" });
   check(decode(again.slice(4, 12)) === "ftypheic", "png -> heic is a HEIC");
+}
+if (has("svg")) {
+  const drawing = encode('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 10"><circle cx="5" cy="5" r="4" fill="#f00"/></svg>');
+  const png = convert("circle", drawing, "svg", "png", { width: 200 });
+  const width = new DataView(png.buffer, png.byteOffset).getUint32(16);
+  check(width === 200, `svg -> png at 200 wide is ${width} wide`);
+  convert("circle", drawing, "svg", "webp", { scale: 3 });
+  convert("circle", drawing, "svg", "ico");
 }
 if (has("images", "pdf")) {
   const pdf = convert("basn6a08", read("png/basn6a08.png"), "png", "pdf");

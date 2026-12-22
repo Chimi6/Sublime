@@ -741,8 +741,12 @@ impl<'d, 'a> Builder<'d, 'a> {
         let Some(path) = self.outline(index, context) else {
             return;
         };
-        // SVG 2 has markers on every shape.
-        let marked = context.style.markers.iter().any(Option::is_some);
+        // SVG 2 would have markers on every shape; no browser draws them.
+        let has_vertices = matches!(
+            self.node(index).name.as_ref(),
+            "path" | "line" | "polyline" | "polygon"
+        );
+        let marked = has_vertices && context.style.markers.iter().any(Option::is_some);
         // Dashes are measured as the author measures the path.
         let mut scaled;
         let mut context = context;
