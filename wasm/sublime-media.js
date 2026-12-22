@@ -657,6 +657,7 @@ export class Muxer {
   #range = null;
   #started = false;
   #finished = false;
+  #closed = false;
   #batch = [];
   #batchLimit;
   #work = Promise.resolve();
@@ -731,23 +732,39 @@ export class Muxer {
   /**
    * Runs `work`: at once on the unthreaded module (and what it throws is
    * thrown here), after everything before it on the threaded one (a
-   * promise). A failure stays: every later call fails with it.
+   * promise). A failure stays: every later call fails with it. From the
+   * first promise `onData` returns on, every muxer is as the threaded
+   * module's: what is asked next waits for it.
    */
   #step(work) {
     if (!this.#asynchronous) {
       if (this.#failure) {
         throw this.#failure;
       }
+      let result;
       try {
-        return work();
+        result = work();
       } catch (error) {
         this.#failure = error;
         throw error;
       }
+      if (!(result instanceof Promise)) {
+        return result;
+      }
+      this.#asynchronous = true;
+      const waited = result.catch((error) => {
+        this.#failure = error;
+        throw error;
+      });
+      this.#work = waited.catch(() => {});
+      return waited;
     }
     const run = async () => {
       if (this.#failure) {
         throw this.#failure;
+      }
+      if (this.#closed) {
+        throw new Error("the muxer was closed");
       }
       try {
         return await work();
@@ -1156,8 +1173,10 @@ export class Muxer {
    * `meta.description` is the description the chunk is coded as, of those
    * `addDescription` gave (the track's own, 0, when left out).
    *
-   * With the threaded loader this returns a promise; it need not be
-   * awaited (calls are taken in order), and a failure also rejects `finish`.
+   * With the threaded loader, and once `onData` has returned a promise,
+   * this returns a promise. It need not be awaited (calls are taken in
+   * order, and a failure also rejects `finish`), but chunks not awaited
+   * wait in memory while `onData` is slower than they come.
    */
   addChunk(track, chunk, meta = {}) {
     if (this.#finished) {
@@ -1352,32 +1371,61 @@ export class Muxer {
       // What the module wrote for a chunk (the file's start, a finished
       // piece) goes first, then the chunk itself when the module took
       // only its size.
+      const gone = [];
       for (let index = 0; index < answer.outputs.length; index += 1) {
-        this.#write(answer.outputs[index]);
+        this.#write(answer.outputs[index], gone);
         if (!batch[index].withBytes && (answer.code === 0 || index + 1 < answer.outputs.length)) {
           for (const piece of batch[index].chunk.pieces) {
-            this.#write(piece);
+            this.#write(piece, gone);
           }
         }
       }
-      this.#endRange();
-      if (answer.code !== 0) {
-        throw new Error(`the chunk was not added: ${answer.message}`);
-      }
+      this.#endRange(gone);
+      return this.#deliver(gone, () => {
+        if (answer.code !== 0) {
+          throw new Error(`the chunk was not added: ${answer.message}`);
+        }
+      });
     }));
   }
 
-  /** Hands `onData` the range gathered, if there is one. */
-  #endRange() {
+  /**
+   * Gives `onData` the pieces `gone`, `[data, position]` each, one after
+   * another, then runs `next`: at once as long as `onData` returns no
+   * promise, and from the first one on each piece once the one before it
+   * is taken. A rejected one is the mux's failure.
+   */
+  #deliver(gone, next) {
+    for (let index = 0; index < gone.length; index += 1) {
+      const taken = this.#onData(...gone[index]);
+      if (typeof taken?.then === "function") {
+        const rest = async () => {
+          await taken;
+          for (const piece of gone.slice(index + 1)) {
+            if (this.#closed) {
+              throw new Error("the muxer was closed");
+            }
+            await this.#onData(...piece);
+          }
+          return next();
+        };
+        return rest();
+      }
+    }
+    return next();
+  }
+
+  /** Puts the range gathered among the pieces for `onData`, if there is one. */
+  #endRange(gone) {
     const range = this.#range;
     this.#range = null;
     if (range) {
-      this.#onData(range, range.position);
+      gone.push([range, range.position]);
     }
   }
 
-  /** Writes bytes, or a range of a source (`{ blob, start, end }`). */
-  #write(bytes) {
+  /** Writes bytes, or a range of a source (`{ blob, start, end }`): to the file gathered, or among the pieces `gone` to `onData`. */
+  #write(bytes, gone) {
     if (!(bytes instanceof Uint8Array)) {
       const { blob, start, end } = bytes;
       if (end <= start) {
@@ -1388,7 +1436,7 @@ export class Muxer {
       } else if (this.#range && this.#range.blob === blob && this.#range.end === start) {
         this.#range.end = end;
       } else {
-        this.#endRange();
+        this.#endRange(gone);
         this.#range = { blob, start, end, position: this.#position };
       }
       this.#position += end - start;
@@ -1397,9 +1445,9 @@ export class Muxer {
     if (bytes.length === 0) {
       return;
     }
-    this.#endRange();
+    this.#endRange(gone);
     if (this.#onData) {
-      this.#onData(bytes, this.#position);
+      gone.push([bytes, this.#position]);
     } else {
       this.#gathered.add(bytes);
     }
@@ -1476,13 +1524,14 @@ export class Muxer {
         const rows = answer.aux.split("\n").map((row) => row.split(" "));
         let at = 0;
         const patches = [];
+        const gone = [];
         let indexLast = false;
         // The index of a file gathered here with `faststart`: it goes in
         // before the media, which moves on by its length.
         let inserted = null;
         for (const [kind, first, second] of rows) {
           if (kind === "tail") {
-            this.#write(answer.bytes.subarray(at, at + Number(first)));
+            this.#write(answer.bytes.subarray(at, at + Number(first)), gone);
             at += Number(first);
           } else if (kind === "patch") {
             patches.push({ offset: Number(first), bytes: answer.bytes.subarray(at, at + Number(second)) });
@@ -1498,7 +1547,7 @@ export class Muxer {
         let blob = null;
         if (this.#onData) {
           for (const patch of patches) {
-            this.#onData(patch.bytes, patch.offset);
+            gone.push([patch.bytes, patch.offset]);
           }
         } else if (this.#gathered.copies.length > 0) {
           blob = this.#gathered.assemble(patches, inserted, MIME[this.#format] ?? "");
@@ -1537,7 +1586,8 @@ export class Muxer {
         }
         const named = { end: "end", reserve: "faststart", front: "faststart", fragmented: "fragmented" };
         const layout = indexLast ? "end" : (named[this.#layout] ?? "end");
-        return { size: this.#position, warnings: answer.warnings ? answer.warnings.split("\n") : [], bytes, blob, layout };
+        const made = { size: this.#position, warnings: answer.warnings ? answer.warnings.split("\n") : [], bytes, blob, layout };
+        return this.#deliver(gone, () => made);
       });
     });
   }
@@ -1545,6 +1595,7 @@ export class Muxer {
   /** Drops the muxer without finishing its file. */
   close() {
     this.#finished = true;
+    this.#closed = true;
     this.#batch = [];
     this.#queued = [];
     const handle = this.#handle;

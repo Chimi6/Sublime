@@ -791,7 +791,11 @@ export class Sublime {
    * - `onData(bytes, position)`: called with each piece of the file and
    *   where it belongs. Positions go up, except at `finish`, which goes
    *   back to write the media's length (and with `faststart` the index)
-   *   over the start; `fragmented` never goes back. Without `onData` the
+   *   over the start; `fragmented` never goes back. It may return a
+   *   promise: the next piece waits for it, a rejected one fails the
+   *   muxer with its error, and the calls that write then return
+   *   promises to `await` (`addChunk`, `finish` and the rest) on this
+   *   loader too. Without `onData` the
    *   file is gathered in memory and `finish()` returns it.
    *
    * See `Muxer` in `sublime-media.js` for `addTrack`, `addChunk`,

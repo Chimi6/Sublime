@@ -16,6 +16,7 @@ section under a version heading.
 - `bench/pairs/smart-render`: a smart render made and checked by hand, in ffmpeg (every picture, its time, and the sound against the source) and in headless Chrome or Firefox (played through and 60 seeks).
 - The library: `Mp4Writer` writes several sample descriptions a track (`add_description`, `use_description`), `avc3` and `hev1` entries (`set_in_band`) and chapters (`set_chapters`, `io::isobmff::chapters`); `PushMuxer::with_chapters`; `media::params` reads reference frames, picture order type, entropy coder and parameter set numbers; `io::mpegts::record_of` makes a configuration record from an Annex B key frame.
 - `copySamples` takes `dtsAtTicks`, the first sample's decode time beside `atTicks`, its presentation time, so that one reorder delay spans all the parts of a track, and returns `dtsEndTicks`. A copy that would decode a sample after it is shown, or before the track's last one, is refused with the time that would do. Each time is rounded once from the run's first sample: never more than half a tick off, however long the copy.
+- `createMuxer`'s `onData` may return a promise: the next piece, copied ranges and what `finish` writes back included, waits for it, in every layout, so a copy of gigabytes does not outrun the disk. A rejected one fails the muxer with its own error. From the first promise on, `addChunk`, `addVideoChunk`, `addAudioChunk`, `setPadding` and `finish` return promises on the plain loader too: `await` them.
 
 ### Changed
 

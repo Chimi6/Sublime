@@ -1004,6 +1004,73 @@ for (const timescale of [24_000, 96_000, 1_000_000]) {
   demuxer.close();
 }
 
+// --- 16. onData that returns a promise ---
+{
+  const demuxer = await sublime.openDemuxer(new Blob([grouped]));
+  const [picture] = demuxer.tracks;
+  const config = { codec: picture.codecString, description: picture.description, codedWidth: 64, codedHeight: 64 };
+  const wait = () => new Promise((done) => { setTimeout(done, 1); });
+  const write = async (format, layout, slow, awaited) => {
+    let open = 0;
+    let most = 0;
+    const pieces = [];
+    const mux = sublime.createMuxer(format, { layout, fragmentDuration: 0.2, reserve: layout === "faststart" ? 1 << 16 : undefined, onData: (data, position) => {
+      pieces.push([data, position]);
+      if (!slow) {
+        return undefined;
+      }
+      open += 1;
+      most = Math.max(most, open);
+      return wait().then(() => { open -= 1; });
+    } });
+    const track = mux.addTrack(config, { timescale: groupedIndex.timescale });
+    for (const { sample: at, data } of await demuxer.read(picture.id, 0, 12)) {
+      const micros = (ticks) => ticks * 1e6 / groupedIndex.timescale;
+      const added = mux.addChunk(track, data, { timestamp: micros(groupedIndex.dts[at] + groupedIndex.ptsOffset[at] - groupedIndex.ptsOffset[0] - groupedIndex.dts[0]), key: at === 0 });
+      if (awaited) {
+        await added;
+      }
+    }
+    await mux.copySamples(track, demuxer, picture.id, 12, 12, { atTicks: 12 * sample });
+    const { size } = await mux.finish();
+    check(open === 0 && most <= 1, `onData (${format}, ${layout}): ${most} pieces at once, ${open} open after finish`);
+    const file = new Uint8Array(size);
+    for (const [data, position] of pieces) {
+      file.set(data instanceof Uint8Array ? data : new Uint8Array(await data.blob.slice(data.start, data.end).arrayBuffer()), position);
+    }
+    return file;
+  };
+  for (const [format, layout] of [["mp4", "end"], ["mp4", "faststart"], ["mp4", "fragmented"], ["mkv", undefined]]) {
+    const plain = await write(format, layout, false, true);
+    check(same(plain, await write(format, layout, true, true)), `onData (${format}, ${layout}): awaited, the same file`);
+    check(same(plain, await write(format, layout, true, false)), `onData (${format}, ${layout}): calls not awaited keep their order`);
+    // The write that fails, whichever it is, is the mux's error.
+    for (const failing of [1, 2, 4]) {
+      const full = new Error("the disk is full");
+      let calls = 0;
+      const mux = sublime.createMuxer(format, { layout, onData: async () => {
+        calls += 1;
+        if (calls === failing) {
+          throw full;
+        }
+      } });
+      let caught = null;
+      try {
+        const track = mux.addTrack(config, { timescale: groupedIndex.timescale });
+        await mux.copySamples(track, demuxer, picture.id, 0, 12, { atTicks: 0 });
+        await mux.copySamples(track, demuxer, picture.id, 12, 12, { atTicks: 12 * sample });
+        await mux.finish();
+      } catch (error) {
+        caught = error;
+      }
+      check(caught === full || (caught === null && calls < failing), `onData (${format}, ${layout}): a failed write ${failing} of ${calls} fails the mux with its error: ${caught}`);
+      check(calls <= failing || caught === null, `onData (${format}, ${layout}): nothing is written after a failed write`);
+      mux.close();
+    }
+  }
+  demuxer.close();
+}
+
 if (threaded) {
   sublime.close();
 }

@@ -1588,6 +1588,18 @@ differs for WebM and Matroska is said under "WebM and Matroska" below.
   (`write(bytes, { at })`), a `FileSystemWritableFileStream`
   (`write({ type: "write", position, data })`), or a buffer.
   `fragmented` never goes back, and suits an upload or a `SourceBuffer`.
+  **It may return a promise**: the next piece is not made or handed over
+  until it settles, in every layout, for copied ranges and for what
+  `finish` writes back, so a sink slower than the muxer is never more
+  than one piece behind. From the first promise on, the calls that write
+  return promises on the plain loader too: `await` each `addChunk`,
+  `addVideoChunk`, `addAudioChunk`, `setPadding` and `finish`
+  (`copySamples` is always awaited). Calls that are not awaited still run
+  in order, but their chunks wait in memory. An encoder's output callback
+  cannot wait: hold its encoder back by `encodeQueueSize` and by the
+  promise of the last chunk added. A rejected promise fails the muxer:
+  the call it belongs to, every later one and `finish` reject with that
+  very error, and nothing more is written.
   The bytes are yours (a chunk's are a copy made for the call). Without
   `onData` the file is gathered in memory and `finish()` returns it as
   `bytes`: in one resizable `ArrayBuffer` that grows in place, so the
