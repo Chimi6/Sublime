@@ -1775,6 +1775,7 @@ and `sublime-<bundle>-threads.wasm`:
 | `sublime` | every one | 3,695,287, 1,587,983, 1,257,416 | 6,045,007, 2,222,868, 1,673,327 | 5,731,348, 2,232,978, 1,688,539 |
 | `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 537,110, 236,554, 199,941 | 770,800, 300,806, 242,966 | 764,801, 312,496, 254,299 |
 | `sublime-images-heic` | images and heic: the same and HEIC | 843,865, 361,246, 298,099 | 1,313,673, 489,162, 385,380 | 1,399,345, 544,582, 424,781 |
+| `sublime-images-svg` | images and svg: the raster formats and SVG drawn into them | to be measured | to be measured | to be measured |
 | `sublime-audio` | audio and media: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 826,616, 379,187, 317,352 | 1,352,399, 515,742, 404,652 | 1,370,233, 552,286, 433,921 |
 | `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (no audio codec) | 593,502, 279,208, 235,509 | 963,757, 374,135, 297,156 | 899,583, 374,429, 299,591 |
 | `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, Excel, OpenDocument spreadsheet | 568,033, 249,053, 207,179 | 882,086, 336,944, 265,428 | none |
