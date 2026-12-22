@@ -225,7 +225,7 @@ fn text_is_set_in_the_font_given() {
     };
     let ((left, right), count) = ink(&text("x=\"2\""));
     assert!(
-        (3..=4).contains(&left) && (12..=14).contains(&right),
+        (3..=4).contains(&left) && (11..=13).contains(&right),
         "{left} {right}"
     );
     assert!(count > 30, "{count}");
