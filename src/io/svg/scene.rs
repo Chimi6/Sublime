@@ -101,11 +101,10 @@ pub struct Sources<'a> {
     pub depth: usize,
 }
 
-/// The fill and stroke of an element others are drawn for, with where it
+/// The fill or stroke of an element others are drawn for, with where it
 /// stands: a gradient or pattern spans that element, not the one drawn.
-pub struct ContextPaints {
-    pub fill: PaintSpec,
-    pub stroke: PaintSpec,
+pub struct ContextPaint {
+    pub spec: PaintSpec,
     pub bounds: Rect,
     pub context: Context,
 }
@@ -121,7 +120,7 @@ pub struct Builder<'d, 'a> {
     active_clips: Vec<usize>,
     /// The fill and stroke a marker's or `use`'s `context-fill` and
     /// `context-stroke` take, innermost last.
-    pub context_paints: Vec<Rc<ContextPaints>>,
+    pub context_paints: Vec<[Rc<ContextPaint>; 2]>,
     /// Whether the document paints with those at all.
     has_context_paints: bool,
     /// Gradient colour tables made so far, by gradient and opacity.
@@ -702,23 +701,25 @@ impl<'d, 'a> Builder<'d, 'a> {
     }
 
     /// Makes an element's paints the ones `context-fill` and
-    /// `context-stroke` stand for. Its own, when it paints with those
-    /// itself, are the ones around it.
+    /// `context-stroke` stand for. One that is itself such a paint is the
+    /// one it stands for.
     fn push_context_paints(&mut self, bounds: Rect, context: &Context) {
         let outer = self.context_paints.last().cloned();
-        let is_context = |spec: &PaintSpec| {
-            matches!(spec, PaintSpec::ContextFill | PaintSpec::ContextStroke)
+        let own = |spec: &PaintSpec| {
+            let stands_for = match (spec, &outer) {
+                (PaintSpec::ContextFill, Some([fill, _])) => Some(fill),
+                (PaintSpec::ContextStroke, Some([_, stroke])) => Some(stroke),
+                _ => None,
+            };
+            stands_for.cloned().unwrap_or_else(|| {
+                Rc::new(ContextPaint {
+                    spec: spec.clone(),
+                    bounds,
+                    context: context.clone(),
+                })
+            })
         };
-        let (fill, stroke) = (&context.style.fill, &context.style.stroke);
-        let paints = match outer {
-            Some(outer) if is_context(fill) || is_context(stroke) => outer,
-            _ => Rc::new(ContextPaints {
-                fill: fill.clone(),
-                stroke: stroke.clone(),
-                bounds,
-                context: context.clone(),
-            }),
-        };
+        let paints = [own(&context.style.fill), own(&context.style.stroke)];
         self.context_paints.push(paints);
     }
 
@@ -740,11 +741,8 @@ impl<'d, 'a> Builder<'d, 'a> {
         let Some(path) = self.outline(index, context) else {
             return;
         };
-        let has_vertices = matches!(
-            self.node(index).name.as_ref(),
-            "path" | "line" | "polyline" | "polygon"
-        );
-        let marked = has_vertices && context.style.markers.iter().any(Option::is_some);
+        // SVG 2 has markers on every shape.
+        let marked = context.style.markers.iter().any(Option::is_some);
         // Dashes are measured as the author measures the path.
         let mut scaled;
         let mut context = context;
@@ -838,19 +836,17 @@ impl<'d, 'a> Builder<'d, 'a> {
             return;
         }
         // Another element's paint is painted as it would be there.
-        if let Some(paints) = self.context_paints.last().cloned() {
-            let spec = match spec {
-                PaintSpec::ContextFill => Some(&paints.fill),
-                PaintSpec::ContextStroke => Some(&paints.stroke),
-                _ => None,
-            };
-            if let Some(spec) = spec {
-                let outer = self.context_paints.pop();
-                let (bounds, context) = (paints.bounds, &paints.context);
-                self.paint_shape(spec, opacity, shape, rule, bounds, context, out);
-                self.context_paints.extend(outer);
-                return;
-            }
+        let stands_for = match (spec, self.context_paints.last()) {
+            (PaintSpec::ContextFill, Some([fill, _])) => Some(Rc::clone(fill)),
+            (PaintSpec::ContextStroke, Some([_, stroke])) => Some(Rc::clone(stroke)),
+            _ => None,
+        };
+        if let Some(paint) = stands_for {
+            let outer = std::mem::take(&mut self.context_paints);
+            let (bounds, context) = (paint.bounds, &paint.context);
+            self.paint_shape(&paint.spec, opacity, shape, rule, bounds, context, out);
+            self.context_paints = outer;
+            return;
         }
         if let Some(pattern) = self.pattern_of(spec) {
             match self.pattern(pattern, opacity, bounds, shape.bounds, context) {
@@ -1086,7 +1082,7 @@ impl<'d, 'a> Builder<'d, 'a> {
         let mut base = context.moved(&transform_of(clip_node, context, Point::default()));
         if clip_node.attribute("clipPathUnits") == Some("objectBoundingBox") {
             let bounds = self.object_bounds(element, context, &Transform::IDENTITY);
-            if bounds.is_empty() {
+            if bounds.is_flat() {
                 return;
             }
             base = base.moved(&bounds.unit_square());
@@ -1187,7 +1183,7 @@ impl<'d, 'a> Builder<'d, 'a> {
         let mut bounds = Rect::EMPTY;
         if in_box || content_in_box {
             bounds = self.object_bounds(element, context, &Transform::IDENTITY);
-            if bounds.is_empty() {
+            if bounds.is_flat() {
                 return None;
             }
         }

@@ -262,6 +262,10 @@ fn radial_t(
     let a = toward.dot(toward) - growth * growth;
     let b = from_focal.dot(toward) + focal_radius * growth;
     let c = from_focal.dot(from_focal) - focal_radius * focal_radius;
+    if growth == 0.0 && toward == Point::default() {
+        // Two circles in one: before the first, and past the last.
+        return Some(if c < 0.0 { 0.0 } else { 1.0 });
+    }
     let grown = |t: &f64| focal_radius + t * growth >= 0.0;
     if a.abs() < 1e-9 * (radius * radius) {
         // The focal point lies on the outer circle.

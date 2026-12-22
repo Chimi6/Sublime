@@ -383,7 +383,7 @@ impl Builder<'_, '_> {
         };
         let in_box = attribute("filterUnits") != Some("userSpaceOnUse");
         let steps_in_box = attribute("primitiveUnits") == Some("objectBoundingBox");
-        if (in_box || steps_in_box) && bounds.is_empty() {
+        if (in_box || steps_in_box) && bounds.is_flat() {
             return None;
         }
         let lookup = |name: &str| attribute(name).and_then(values::length);
@@ -761,7 +761,6 @@ impl Builder<'_, '_> {
         let length = |text: &str| {
             values::length(text)
                 .filter(|length| length.unit != Unit::Percent)
-                .filter(|length| length.unit != Unit::None || length.value == 0.0)
                 .map(|length| context.resolve(length, Axis::Diagonal))
         };
         let diagonal = |factor: f32, shift: f32| {
@@ -921,16 +920,19 @@ impl Primitives<'_> {
             read.union(&region_rect(self.region_made_by(*input, chain)))
         });
         let own = region_rect(own);
-        let pick = |given: bool, own: f64, read: f64| if given { own } else { read };
-        let left = pick(given("x"), own.left, read.left);
-        let top = pick(given("y"), own.top, read.top);
-        let right = match (given("width"), given("x")) {
-            (true, _) => left + own.width(),
-            (false, _) => read.right,
+        // A side given moves the far one with it.
+        let (moves_x, moves_y) = (given("x"), given("y"));
+        let left = if moves_x { own.left } else { read.left };
+        let top = if moves_y { own.top } else { read.top };
+        let right = match (given("width"), moves_x) {
+            (true, false) => left + own.width(),
+            (_, true) => own.right,
+            (false, false) => read.right,
         };
-        let bottom = match (given("height"), given("y")) {
-            (true, _) => top + own.height(),
-            (false, _) => read.bottom,
+        let bottom = match (given("height"), moves_y) {
+            (true, false) => top + own.height(),
+            (_, true) => own.bottom,
+            (false, false) => read.bottom,
         };
         Region::around(left, top, right, bottom).intersect(&whole)
     }

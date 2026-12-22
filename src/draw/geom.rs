@@ -266,6 +266,14 @@ impl Rect {
         ]
     }
 
+    /// Whether there is no box to measure in: a line's, whatever rounding
+    /// made of it.
+    pub fn is_flat(&self) -> bool {
+        let (width, height) = (self.width(), self.height());
+        let least = 1e-9 * (self.left.abs() + self.top.abs() + width + height);
+        !(width > least && height > least)
+    }
+
     pub fn is_finite(&self) -> bool {
         self.left.is_finite()
             && self.top.is_finite()

@@ -1,6 +1,7 @@
 //! OpenType layout, the part drawing text needs: glyphs put in place of
 //! others (GSUB single, multiple and ligature substitution) and pairs moved closer
-//! (GPOS pair adjustment, or the older `kern` table). Contextual lookups
+//! (GPOS pair adjustment, or the older `kern` table), and
+//! marks set on their letters (GPOS). Contextual lookups
 //! are not followed.
 
 use super::{Font, i16_at, u16_at, u32_at};
@@ -208,6 +209,30 @@ fn pair_in(table: &[u8], at: usize, left: u16, right: u16) -> Option<i32> {
     }
 }
 
+/// How far a mark goes from the glyph it is set on: from the origin of one
+/// to the origin of the other, across and up.
+fn attachment_in(table: &[u8], at: usize, base: u16, mark: u16) -> Option<(i32, i32)> {
+    let mark_place = covered(table, at + offset(table, at + 2)?, mark)?;
+    let base_place = covered(table, at + offset(table, at + 4)?, base)?;
+    let classes = offset(table, at + 6)?;
+    let marks = at + offset(table, at + 8)?;
+    let bases = at + offset(table, at + 10)?;
+    let record = marks + 2 + 4 * mark_place;
+    let class = offset(table, record)?;
+    if class >= classes {
+        return None;
+    }
+    let anchor = |at: usize| -> Option<(i32, i32)> {
+        let x = i16_at(table, at + 2).ok()?;
+        let y = i16_at(table, at + 4).ok()?;
+        Some((i32::from(x), i32::from(y)))
+    };
+    let own = anchor(marks + offset(table, record + 2)?)?;
+    let place = offset(table, bases + 2 + 2 * (base_place * classes + class))?;
+    let target = anchor(bases + place).filter(|_| place != 0)?;
+    Some((target.0 - own.0, target.1 - own.1))
+}
+
 /// The glyph a single substitution subtable gives.
 fn single_in(table: &[u8], at: usize, glyph: u16) -> Option<u16> {
     let place = covered(table, at + offset(table, at + 2)?, glyph)?;
@@ -258,6 +283,30 @@ impl Font {
     /// The pair adjustments of a script (`kern`).
     pub fn pair_adjustments(&self, script: &[u8; 4]) -> Lookups {
         Lookups::read(self.layout_table(b"GPOS"), script, &[b"kern"], 9)
+    }
+
+    /// The attachments of marks to letters and to each other.
+    pub fn mark_attachments(&self, script: &[u8; 4]) -> Lookups {
+        Lookups::read(self.layout_table(b"GPOS"), script, &[b"mark", b"mkmk"], 9)
+    }
+
+    /// Where a mark goes from the origin of the letter (or, `on_mark`, the
+    /// mark) it is set on, across and up in font units.
+    pub fn attachment(
+        &self,
+        attachments: &Lookups,
+        base: u16,
+        mark: u16,
+        on_mark: bool,
+    ) -> Option<(i32, i32)> {
+        let table = self.layout_table(b"GPOS");
+        let kind = if on_mark { 6 } else { 4 };
+        attachments
+            .0
+            .iter()
+            .filter(|lookup| lookup.kind == kind)
+            .flat_map(|lookup| &lookup.subtables)
+            .find_map(|subtable| attachment_in(table, *subtable, base, mark))
     }
 
     /// Puts other glyphs in place of these as `lookups` say, each lookup

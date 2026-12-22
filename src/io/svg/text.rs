@@ -101,6 +101,12 @@ struct Glyph {
     x: f64,
     y: f64,
     advance: f64,
+    /// What of the advance is letter spacing: none is due after the last
+    /// letter of a line.
+    spacing: f64,
+    /// For a mark: the character whose glyph it is set on, and where from
+    /// there, across and up.
+    attached: Option<(usize, f64, f64)>,
     rotate: f64,
     /// How much wider than drawn (`lengthAdjust`).
     widen: f64,
@@ -221,6 +227,12 @@ impl Builder<'_, '_> {
                 .map(|length| context.resolve(length, axis))
                 .collect()
         };
+        let rotations = node.attribute("rotate").and_then(|text| {
+            text.split(|ch: char| ch == ',' || ch.is_ascii_whitespace())
+                .filter(|part| !part.is_empty())
+                .map(|part| part.parse::<f64>().ok().filter(|angle| angle.is_finite()))
+                .collect::<Option<Vec<f64>>>()
+        });
         positions.push((
             start,
             Positions {
@@ -228,9 +240,15 @@ impl Builder<'_, '_> {
                 y: list("y", Axis::Y),
                 dx: list("dx", Axis::X),
                 dy: list("dy", Axis::Y),
-                rotate: node.attribute("rotate").map(values::numbers).unwrap_or_default(),
+                rotate: rotations.unwrap_or_default(),
             },
         ));
+        // A path has no positions to give: only its text's spans do.
+        if node.name == "textPath"
+            && let Some((_, own)) = positions.last_mut()
+        {
+            *own = Positions::default();
+        }
         gathered.elements.push(index);
         let span = gathered.spans.len();
         let mut lines = lines.to_vec();
@@ -575,32 +593,49 @@ impl Builder<'_, '_> {
             if text.letter_spacing == 0.0 || run_script == *b"arab" {
                 face.substitute(run_script, Purpose::Ligatures, &mut shaped);
             }
-            let kerning = face.lookups(run_script, Purpose::Kerning);
+            let marks = face.lookups(run_script, Purpose::Marks);
             let scale = size_of(style, small) / f64::from(face.font.units_per_em);
             let mut at = from;
-            for (position, part) in shaped.iter().enumerate() {
-                let mut advance = f64::from(face.font.advance(part.glyph));
-                if text.kerning
-                    && let Some(next) = shaped.get(position + 1)
-                {
-                    advance += f64::from(face.font.kerning(&kerning, part.glyph, next.glyph));
-                }
-                let mut advance = advance * scale;
-                let own = if part.characters == 0 { at - 1 } else { at };
-                if part.characters > 0 {
-                    advance += text.letter_spacing;
-                }
-                if part.characters > 0 && characters[own].char == ' ' {
-                    advance += text.word_spacing;
+            // The letter and the mark before, for a mark to be set on.
+            let mut letter = None;
+            let mut mark: Option<(u16, usize)> = None;
+            for part in &shaped {
+                let follows = part.characters == 0;
+                let own = if follows { at - 1 } else { at };
+                let mut advance = f64::from(face.font.advance(part.glyph)) * scale;
+                let mut spacing = 0.0;
+                let mut attached = None;
+                if is_mark(characters[own].char) {
+                    let set_on = |base: Option<(u16, usize)>, on_mark: bool| {
+                        let (base, place) = base?;
+                        let (dx, dy) = face.font.attachment(&marks, base, part.glyph, on_mark)?;
+                        Some((place, f64::from(dx) * scale, f64::from(dy) * scale))
+                    };
+                    attached = set_on(mark, true).or_else(|| set_on(letter, false));
+                    if attached.is_some() {
+                        advance = 0.0;
+                    }
+                    mark = Some((part.glyph, own));
+                } else {
+                    letter = Some((part.glyph, own));
+                    mark = None;
+                    if !follows {
+                        spacing = text.letter_spacing;
+                    }
+                    if characters[own].char == ' ' {
+                        advance += text.word_spacing;
+                    }
                 }
                 glyphs.push(Glyph {
                     face: Some(found),
                     glyph: part.glyph,
                     first: own,
-                    follows: part.characters == 0,
+                    follows,
                     x: 0.0,
                     y: 0.0,
-                    advance,
+                    advance: advance + spacing,
+                    spacing,
+                    attached,
                     rotate: characters[own].rotate,
                     widen: 1.0,
                     small,
@@ -608,6 +643,29 @@ impl Builder<'_, '_> {
                 at += part.characters;
             }
             from = to;
+        }
+        // Letters are kerned even where one span ends and the next begins.
+        for at in 1..glyphs.len() {
+            let (before, after) = glyphs.split_at_mut(at);
+            let (left, right) = (&mut before[at - 1], &after[0]);
+            let style_of = |glyph: &Glyph| {
+                &gathered.spans[characters[glyph.first].span].context.style
+            };
+            let (style, next_style) = (style_of(left), style_of(right));
+            if !style.text.kerning
+                || left.face != right.face
+                || size_of(style, left.small) != size_of(next_style, right.small)
+            {
+                continue;
+            }
+            if let Some(found) = left.face {
+                let face = book.face(found.face);
+                let script = layout_script(characters[left.first].char);
+                let lookups = face.lookups(script, Purpose::Kerning);
+                let closer = face.font.kerning(&lookups, left.glyph, right.glyph);
+                left.advance += f64::from(closer) * size_of(style, left.small)
+                    / f64::from(face.font.units_per_em);
+            }
         }
         glyphs
     }
@@ -676,7 +734,7 @@ impl Builder<'_, '_> {
                 glyph.y = y;
                 x += glyph.advance;
             }
-            let width = x - start;
+            let width = x - start - glyphs[to - 1].spacing;
             let moved = match (span.context.style.text.anchor, right_to_left) {
                 (Anchor::Start, false) | (Anchor::End, true) => 0.0,
                 (Anchor::Middle, _) => -width / 2.0,
@@ -687,6 +745,22 @@ impl Builder<'_, '_> {
             }
             x += moved;
             from = to;
+        }
+        // Marks go where the letters they are set on went.
+        if glyphs.iter().any(|glyph| glyph.attached.is_some()) {
+            let mut order: Vec<usize> = (0..glyphs.len()).collect();
+            order.sort_by_key(|at| glyphs[*at].first);
+            let mut places = std::collections::HashMap::new();
+            for at in order {
+                let glyph = &mut glyphs[at];
+                if let Some((base, dx, dy)) = glyph.attached
+                    && let Some((x, y)) = places.get(&base)
+                {
+                    glyph.x = x + dx;
+                    glyph.y = y - dy;
+                }
+                places.entry(glyph.first).or_insert((glyph.x, glyph.y));
+            }
         }
     }
 
@@ -717,7 +791,7 @@ impl Builder<'_, '_> {
             for (line, owner) in &span.lines {
                 let owner = &gathered.spans[*owner];
                 let painted = Painted {
-                    path: self.line_path(&mut book, gathered, &glyphs[from..to], *line, owner),
+                    path: line_path(&mut book, gathered, &glyphs[from..to], *line, span),
                     style: owner.context.style.clone(),
                 };
                 match line {
@@ -747,7 +821,8 @@ impl Builder<'_, '_> {
                     f64::from(face.font.ascent) * scale,
                     f64::from(face.font.descent) * scale,
                 );
-                let cell = Rect::new(0.0, -ascent, glyph.advance.max(0.0), ascent - descent);
+                let width = (glyph.advance - glyph.spacing).max(0.0);
+                let cell = Rect::new(0.0, -ascent, width, ascent - descent);
                 laid.bounds = laid.bounds.union(&cell.transformed(&placed));
                 let mut to_user = placed.then(&Transform::scale(scale * glyph.widen, -scale));
                 if style.text.italic && !face.description.italic {
@@ -810,67 +885,6 @@ impl Builder<'_, '_> {
             });
         }
     }
-
-    /// A line along some glyphs, as one rectangle for each stretch of them
-    /// that is level.
-    fn line_path(
-        &self,
-        book: &mut super::fonts::FontBook,
-        gathered: &Gathered,
-        glyphs: &[Glyph],
-        line: Line,
-        owner: &Span,
-    ) -> Path {
-        let mut path = Path::default();
-        let style = &owner.context.style;
-        let mut pending: Option<(Transform, f64)> = None;
-        let found = book.face_for('x', &style.text);
-        let (position, thickness) = match found {
-            Some(found) => {
-                let font = &book.face(found.face).font;
-                let scale = style.font_size / f64::from(font.units_per_em);
-                let (position, thickness) = match line {
-                    Line::Under => font.underline(),
-                    Line::Through => font.strikeout(),
-                    Line::Over => (f64::from(font.ascent), font.underline().1),
-                };
-                (position * scale, thickness * scale)
-            }
-            None => return path,
-        };
-        let mut finish = |(placed, width): (Transform, f64)| {
-            let corners = Rect::new(0.0, -position - thickness / 2.0, width, thickness).corners();
-            for (index, corner) in corners.iter().enumerate() {
-                let corner = placed.apply(*corner);
-                match index {
-                    0 => path.move_to(corner),
-                    _ => path.line_to(corner),
-                }
-            }
-            path.close();
-        };
-        for glyph in glyphs {
-            let span = &gathered.spans[gathered.characters[glyph.first].span];
-            let Some(placed) = placed(gathered, span, glyph) else {
-                continue;
-            };
-            if let Some((start, width)) = &mut pending {
-                let end = start.apply(Point::new(*width, 0.0));
-                let here = placed.apply(Point::default());
-                let is_level = placed.b == start.b && placed.a == start.a;
-                if is_level && end.minus(here).length() < 1e-6 * (1.0 + here.length()) {
-                    *width += glyph.advance;
-                    continue;
-                }
-                finish((*start, *width));
-            }
-            pending = Some((placed, glyph.advance));
-        }
-        if let Some(last) = pending {
-            finish(last);
-        }
-        path
-    }
 }
 
 impl Glyph {
@@ -883,6 +897,8 @@ impl Glyph {
             x: 0.0,
             y: 0.0,
             advance: 0.0,
+            spacing: 0.0,
+            attached: None,
             rotate,
             widen: 1.0,
             small: false,
@@ -892,6 +908,66 @@ impl Glyph {
 
 fn size_of(style: &Style, small: bool) -> f64 {
     style.font_size * if small { 0.8 } else { 1.0 }
+}
+
+/// A line along some glyphs, as one rectangle for each stretch of them
+/// that is level.
+fn line_path(
+    book: &mut super::fonts::FontBook,
+    gathered: &Gathered,
+    glyphs: &[Glyph],
+    line: Line,
+    span: &Span,
+) -> Path {
+    let mut path = Path::default();
+    let style = &span.context.style;
+    let mut pending: Option<(Transform, f64)> = None;
+    let found = book.face_for('x', &style.text);
+    let (position, thickness) = match found {
+        Some(found) => {
+            let font = &book.face(found.face).font;
+            let scale = style.font_size / f64::from(font.units_per_em);
+            let (position, thickness) = match line {
+                Line::Under => font.underline(),
+                Line::Through => font.strikeout(),
+                Line::Over => (f64::from(font.ascent), font.underline().1),
+            };
+            (position * scale, thickness * scale)
+        }
+        None => return path,
+    };
+    let mut finish = |(placed, width): (Transform, f64)| {
+        let corners = Rect::new(0.0, -position - thickness / 2.0, width, thickness).corners();
+        for (index, corner) in corners.iter().enumerate() {
+            let corner = placed.apply(*corner);
+            match index {
+                0 => path.move_to(corner),
+                _ => path.line_to(corner),
+            }
+        }
+        path.close();
+    };
+    for glyph in glyphs {
+        let span = &gathered.spans[gathered.characters[glyph.first].span];
+        let Some(placed) = placed(gathered, span, glyph) else {
+            continue;
+        };
+        if let Some((start, width)) = &mut pending {
+            let end = start.apply(Point::new(*width, 0.0));
+            let here = placed.apply(Point::default());
+            let is_level = placed.b == start.b && placed.a == start.a;
+            if is_level && end.minus(here).length() < 1e-6 * (1.0 + here.length()) {
+                *width += glyph.advance;
+                continue;
+            }
+            finish((*start, *width));
+        }
+        pending = Some((placed, glyph.advance));
+    }
+    if let Some(last) = pending {
+        finish(last);
+    }
+    path
 }
 
 /// From a glyph's own place (its origin on the baseline, y down) to user

@@ -40,6 +40,7 @@ pub enum Purpose {
     Medial,
     Final,
     Kerning,
+    Marks,
 }
 
 impl Face {
@@ -81,6 +82,7 @@ impl Face {
         let found = self.lookups.entry((script, purpose)).or_insert_with(|| {
             let features: &[&[u8; 4]] = match purpose {
                 Purpose::Kerning => return Rc::new(font.pair_adjustments(&script)),
+                Purpose::Marks => return Rc::new(font.mark_attachments(&script)),
                 Purpose::Compose => &[b"ccmp", b"locl"],
                 Purpose::Ligatures => &[b"liga", b"clig", b"rlig"],
                 Purpose::SmallCaps => &[b"smcp"],

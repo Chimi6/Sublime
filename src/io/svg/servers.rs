@@ -227,7 +227,7 @@ impl Builder<'_, '_> {
         let base = if user_space {
             Transform::IDENTITY
         } else {
-            if bounds.is_empty() {
+            if bounds.is_flat() {
                 return None;
             }
             bounds.unit_square()
@@ -442,7 +442,7 @@ impl Builder<'_, '_> {
         let in_box = attribute("patternUnits") != Some("userSpaceOnUse");
         let content_in_box = attribute("patternContentUnits") == Some("objectBoundingBox");
         let fitted = chain.iter().find_map(|link| view_box(self.node(*link)));
-        if (in_box || content_in_box) && bounds.is_empty() {
+        if (in_box || content_in_box) && bounds.is_flat() {
             return None;
         }
         let part = |name: &str, axis: Axis| -> f64 {

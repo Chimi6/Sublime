@@ -91,7 +91,7 @@ fn draw(
     options: SvgOptions<'_>,
 ) -> Result<SvgNotes, Failure> {
     let bytes = inflated(bytes)?;
-    let text = decoded(&bytes);
+    let (text, is_guess) = decoded(&bytes);
     let text = document::expand_entities(&text).map_err(|error| error.0.to_string())?;
     let document = document::Document::parse(&text).map_err(|error| error.0.to_string())?;
     let mut book = fonts::FontBook::new(options.fonts, options.installed_fonts);
@@ -102,6 +102,11 @@ fn draw(
         depth: 0,
     };
     let mut scene = scene::build(&document, options.resize, sources)?;
+    if is_guess {
+        scene
+            .notes
+            .add("text in the encoding the file declares is read as Latin-1");
+    }
     if unused > 0 {
         scene
             .notes
@@ -116,34 +121,34 @@ fn draw(
     Ok(scene.notes)
 }
 
-/// The file's text: UTF-8, or UTF-16 with its mark. A byte that is not
-/// UTF-8 is read as Latin-1's, the one other encoding SVGs are found in.
-fn decoded(bytes: &[u8]) -> Cow<'_, str> {
+/// The file's text: UTF-8, UTF-16 with its mark, or, in a file that
+/// declares another encoding, Latin-1; and whether that is only a guess.
+fn decoded(bytes: &[u8]) -> (Cow<'_, str>, bool) {
     let wide = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
         let units = rest.chunks_exact(2).map(|pair| unit([pair[0], pair[1]]));
-        char::decode_utf16(units)
+        let text = char::decode_utf16(units)
             .map(|char| char.unwrap_or(char::REPLACEMENT_CHARACTER))
-            .collect::<String>()
+            .collect::<String>();
+        (Cow::Owned(text), false)
     };
     if let Some(rest) = bytes.strip_prefix(b"\xFF\xFE") {
-        return Cow::Owned(wide(rest, u16::from_le_bytes));
+        return wide(rest, u16::from_le_bytes);
     }
     if let Some(rest) = bytes.strip_prefix(b"\xFE\xFF") {
-        return Cow::Owned(wide(rest, u16::from_be_bytes));
+        return wide(rest, u16::from_be_bytes);
     }
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    match std::str::from_utf8(bytes) {
-        Ok(text) => Cow::Borrowed(text),
-        Err(_) => {
-            let head = &bytes[..bytes.len().min(200)];
-            let head = String::from_utf8_lossy(head).to_ascii_lowercase();
-            if head.contains("utf-8") || !head.contains("encoding") {
-                String::from_utf8_lossy(bytes)
-            } else {
-                Cow::Owned(bytes.iter().map(|byte| char::from(*byte)).collect())
-            }
-        }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return (Cow::Borrowed(text), false);
     }
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]);
+    let declaration = head.split("?>").next().unwrap_or("").to_ascii_lowercase();
+    if declaration.contains("utf-8") || !declaration.contains("encoding") {
+        return (String::from_utf8_lossy(bytes), false);
+    }
+    let is_latin = declaration.contains("8859-1\"") || declaration.contains("8859-1'");
+    let text = bytes.iter().map(|byte| char::from(*byte)).collect();
+    (Cow::Owned(text), !is_latin)
 }
 
 /// The bytes, inflated when they are gzip's (an SVGZ).
