@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- `createAudioEncoder("aac", ...)` works in the `sublime-media` bundles (small, fast, threaded), with the full module's packets byte for byte: a page that exports video no longer loads a second module for its sound. Ship `sublime-decode.js` beside them (`bundles.json` lists it in their `files`, and says `audioEncoders: ["aac"]`). Nothing else of the audio family comes with it: `convert`, `remux` and `encodeAudio` do in these bundles what they did. The encoder adds 55 KB to the small bundle (680,170 to 735,426 bytes), 90 KB to the fast one and 88 KB to the threaded one; their budgets are 743,000, 1,229,000 and 1,157,000.
+
 ## [1.7.1] - 2026-12-21
 
 ### Fixed

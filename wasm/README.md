@@ -446,7 +446,9 @@ const m4a = sublime.convert(wavBytes, "wav", "m4a", { bitrate: 192 });
   | Module | `convert` into `m4a`, `codec` absent | `remux` into `m4a`, `codec` absent | `codec: "aac"` | `codec: "flac"` |
   |---|---|---|---|---|
   | full modules (`sublime*.wasm`) and `sublime-audio` | AAC encoded (WAV, AIFF, FLAC, MP3), an ADTS stream's AAC copied | the FLAC frames of a FLAC file copied | `convert` encodes; `remux` is `no-path` (it never encodes) | FLAC: copied from a FLAC file (`convert` and `remux`), encoded from WAV, AIFF, MP3 or ADTS (`convert`) |
-  | `sublime-media` (no audio family) | the FLAC frames of a FLAC file copied | the same | `no-path`: this module has no AAC encoder (the message says so) | the FLAC frames of a FLAC file copied |
+  | `sublime-media` (no audio family) | the FLAC frames of a FLAC file copied | the same | `no-path`: this module converts nothing into AAC (the message says so; `createAudioEncoder` is what encodes there) | the FLAC frames of a FLAC file copied |
+
+  A FLAC cut (`start`, `end`) on the media module keeps whole frames, while the audio module cuts exactly to the sample.
 
   `codec` is honoured from the audio files (WAV, AIFF, FLAC, MP3, ADTS);
   a container's tracks (MP4, Matroska, Ogg into M4A) are copied as they
@@ -1675,7 +1677,10 @@ mux.setPadding(track, padding);                             // known only now
   `effort` `"fast"`, `"balanced"` or `"max"`: `encodeAudio`'s options.
   A promise with the threaded loader (the encoder runs on its worker;
   `encode` and `finish` return promises there, taken in order); the
-  encoder itself on the plain one. Comes with the audio family.
+  encoder itself on the plain one. Comes with the audio or the media
+  family: `sublime-media*.wasm` has it, with the same packets, so a page
+  exporting video needs no second module for its sound (ship
+  `sublime-decode.js` beside it, where the encoder's JavaScript is).
 - `config`: the `AudioDecoderConfig`: `codec` `"mp4a.40.2"`,
   `sampleRate`, `numberOfChannels`, `description` (the
   AudioSpecificConfig, two bytes). As `addTrack` takes it, or
@@ -1759,7 +1764,7 @@ and `sublime-<bundle>-threads.wasm`:
 | `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 537,110, 236,554, 199,941 | 770,800, 300,806, 242,966 | 764,801, 312,496, 254,299 |
 | `sublime-images-heic` | images and heic: the same and HEIC | 843,865, 361,246, 298,099 | 1,313,673, 489,162, 385,380 | 1,399,345, 544,582, 424,781 |
 | `sublime-audio` | audio and media: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 826,616, 379,187, 317,352 | 1,352,399, 515,742, 404,652 | 1,370,233, 552,286, 433,921 |
-| `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (no audio codec) | 593,502, 279,208, 235,509 | 963,757, 374,135, 297,156 | 899,583, 374,429, 299,591 |
+| `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (of the audio codecs, only `createAudioEncoder`'s AAC encoder) | 735,426, 341,202, 287,408 | 1,216,036, 468,384, 370,047 | 1,145,268, 471,884, 374,523 |
 | `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, Excel, OpenDocument spreadsheet | 568,033, 249,053, 207,179 | 882,086, 336,944, 265,428 | none |
 | `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,633,275, 1,139,365, 909,351 | 4,136,100, 1,545,043, 1,177,339 | none |
 
@@ -1802,7 +1807,10 @@ ships beside them. `sublime-media.wasm` is `media` alone, for a page
 that works on video: it changes a file's container, takes its sound out,
 mutes it, strips its tags, turns it and cuts it (`convert` and `remux`),
 describes it (`probe`) and writes WebCodecs output (`createMuxer`), all
-by copying streams, and it has no audio codec: a FLAC file's frames are
+by copying streams. It encodes AAC a piece at a time for that muxer
+(`createAudioEncoder("aac", ...)`, the full module's packets), and that is
+its one audio codec: nothing is decoded, `convert`, `remux` and
+`encodeAudio` encode nothing, a FLAC file's frames are
 copied into and out of Ogg, Matroska and MP4, and `wav`, `aiff` and
 `mp3` are not in that build (`wav -> flac` comes back `unknown-format`, "it comes
 with the audio family"). The other bundles have none of the media
@@ -1834,6 +1842,7 @@ for a page that picks the smallest module covering a conversion:
       "decodeAudio": false,
       "media": false,
       "encodeAudio": [],
+      "audioEncoders": [],
       "bytes": 1399345,
       "brotli": 424781
     }
@@ -1852,7 +1861,8 @@ for a page that picks the smallest module covering a conversion:
 - `files`: every script to ship beside the module, the loader first:
   for `sublime-threads.js` its worker, `sublime-threads-worker.js`;
   `sublime-media.js` for a module with the media family, and
-  `sublime-decode.js` for one with the audio family (the loaders import
+  `sublime-decode.js` for one with the audio or the media family (it
+  holds `decodeAudio`'s and `createAudioEncoder`'s code; the loaders import
   each only for a module that has it). An updater that installs the
   module and these has all the module needs; `wasm/bundle.mjs
   --manifest` holds the list to the loaders' own imports.
@@ -1872,6 +1882,9 @@ for a page that picks the smallest module covering a conversion:
 - `encodeAudio`: the audio formats `encodeAudio` writes in the module:
   `wav`, `aiff`, `flac`, `mp3` and `aac` with the audio family, and
   `m4a` (AAC in an M4A file) with media too; empty without audio.
+- `audioEncoders`: the codecs `createAudioEncoder` makes packets of:
+  `["aac"]` with the audio or the media family (`sublime-media*.wasm`
+  too, whose `files` then name `sublime-decode.js`); empty otherwise.
 
 To pick: keep the entries of the variant the page can run whose
 `formats` hold both ends of the conversion, and take the smallest

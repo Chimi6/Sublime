@@ -21,7 +21,7 @@ use crate::format::Format;
 use crate::format::Setting;
 use crate::format::formats;
 use crate::io::aac::read_aac;
-use crate::io::aacenc::{AdtsWriter, Options as AacOptions, Rate as AacRate};
+use crate::io::aacenc::{AdtsWriter, Options as AacOptions};
 use crate::io::aiff::{AiffWriter, read_aiff};
 use crate::io::flac::{FlacWriter, read_flac};
 use crate::io::mp3::{Mp3Writer, Options as Mp3Options, Rate, read_mp3};
@@ -331,25 +331,7 @@ pub(crate) fn aac_options(context: &mut Context<'_>) -> AacOptions {
     )
 }
 
-/// The AAC encoder's options from a quality, a bitrate (kilobits a
-/// second, which wins) and an effort, as a conversion reads them.
-pub fn aac_settings(
-    quality: Option<u8>,
-    bitrate: Option<u32>,
-    effort: Option<crate::format::Effort>,
-) -> AacOptions {
-    let rate = match bitrate {
-        Some(kilobits) => AacRate::Constant(kilobits),
-        None => AacRate::Variable(quality.unwrap_or(AAC_QUALITY)),
-    };
-    AacOptions {
-        rate,
-        effort: effort.unwrap_or_default(),
-    }
-}
-
-/// The quality AAC is written at when none is asked for.
-pub const AAC_QUALITY: u8 = 80;
+pub use crate::io::aacenc::{QUALITY as AAC_QUALITY, settings as aac_settings};
 
 /// A sink that passes everything on but the tags (`--strip-metadata`).
 #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]

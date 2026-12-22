@@ -65,6 +65,7 @@
 
 const NO_MEDIA = "video and audio containers are not in this build: remux, probe, openDemuxer and createMuxer come with the media family";
 const NO_DECODE = "audio is not decoded in this build: decodeAudio and probeAudio come with the audio family";
+const NO_ENCODER = "there is no AAC encoder in this build: createAudioEncoder comes with the audio or the media family";
 
 const MODULE_NAMES = ["sublime-threads.wasm", "sublime-fast.wasm", "sublime.wasm"];
 
@@ -154,6 +155,8 @@ export class SublimeThreads {
   #compiled = null;
   #mediaCode = null;
   #decodeCode = null;
+  #hasDecode = false;
+  #hasEncoder = false;
   #remuxing = Promise.resolve();
   #limits = null;
   #maximumMemory = 0;
@@ -198,8 +201,12 @@ export class SublimeThreads {
     if (WebAssembly.Module.exports(this.#compiled).some((entry) => entry.name === "mux_open")) {
       this.#mediaCode = await import("./sublime-media.js");
     }
-    // `sublime-decode.js`, only for a module with the audio family.
-    if (WebAssembly.Module.exports(this.#compiled).some((entry) => entry.name === "decode_open")) {
+    // `sublime-decode.js`, for a module with the audio family (decoding)
+    // or the media family (the AAC encoder).
+    const exported = WebAssembly.Module.exports(this.#compiled).map((entry) => entry.name);
+    this.#hasDecode = exported.includes("decode_open");
+    this.#hasEncoder = exported.includes("aac_open");
+    if (this.#hasDecode || this.#hasEncoder) {
       this.#decodeCode = await import("./sublime-decode.js");
     }
     this.#starting = this.#start();
@@ -701,12 +708,17 @@ export class SublimeThreads {
         call("aacClose", { handle }).catch(() => {});
       },
     };
-    return Promise.resolve().then(() => this.#decoding().createAudioEncoder(backend, codec, options));
+    return Promise.resolve().then(() => {
+      if (!this.#hasEncoder) {
+        throw new Error(NO_ENCODER);
+      }
+      return this.#decodeCode.createAudioEncoder(backend, codec, options);
+    });
   }
 
   /** `sublime-decode.js`, or that the module has no audio family. */
   #decoding() {
-    if (!this.#decodeCode) {
+    if (!this.#hasDecode) {
       throw new Error(NO_DECODE);
     }
     return this.#decodeCode;

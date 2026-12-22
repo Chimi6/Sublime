@@ -74,7 +74,9 @@
 //   const info = await sublime.probeAudio(file);  // { codec, sampleRate, channels, duration, ... }
 //
 // That is in `sublime-decode.js`, which `load` imports for a module with
-// the audio family: ship it beside this file with those.
+// the audio family, and for one with the media family alone, whose AAC
+// encoder (`createAudioEncoder`) is there too: ship it beside this file
+// with those.
 //
 // A conversion that traps (the engine's stack or memory ran out) leaves the
 // module's state broken, so the instance is dropped and a fresh one made
@@ -96,6 +98,13 @@ function hasDecode(module) {
 
 const NO_DECODE = "audio is not decoded in this build: decodeAudio and probeAudio come with the audio family";
 
+/** Whether a compiled module has the streaming AAC encoder: audio or media. */
+function hasEncoder(module) {
+  return WebAssembly.Module.exports(module).some((entry) => entry.name === "aac_open");
+}
+
+const NO_ENCODER = "there is no AAC encoder in this build: createAudioEncoder comes with the audio or the media family";
+
 const STATUS = ["converted", "failed", "converted-with-loss", "no-path", "unknown-format"];
 
 export class Sublime {
@@ -115,7 +124,7 @@ export class Sublime {
     const { module, instance } = await WebAssembly.instantiate(bytes, Sublime.imports(host));
     // Only a module with the containers needs the media code.
     const media = hasMedia(module) ? await import("./sublime-media.js") : null;
-    const decoding = hasDecode(module) ? await import("./sublime-decode.js") : null;
+    const decoding = hasDecode(module) || hasEncoder(module) ? await import("./sublime-decode.js") : null;
     return new Sublime(instance, module, media, decoding, host);
   }
 
@@ -150,7 +159,8 @@ export class Sublime {
    * be replaced. `media` is `sublime-media.js` as imported
    * (`await import("./sublime-media.js")`), for a module that has the
    * video and audio containers; `load` passes it. `decoding` is
-   * `sublime-decode.js` likewise, for a module with the audio family.
+   * `sublime-decode.js` likewise, for a module with the audio or the
+   * media family.
    */
   constructor(instance, module, media = null, decoding = null, host = { progress: null }) {
     this.#host = host;
@@ -161,10 +171,12 @@ export class Sublime {
     this.#hasMedia = "mux_open" in instance.exports;
     this.#decodeCode = decoding;
     this.#hasDecode = "decode_open" in instance.exports;
+    this.#hasEncoder = "aac_open" in instance.exports;
   }
 
   #decodeCode = null;
   #hasDecode = false;
+  #hasEncoder = false;
   /** The callback of the call under way, for the module's progress import. */
   #host = { progress: null };
 
@@ -195,6 +207,11 @@ export class Sublime {
     if (!this.#hasDecode) {
       throw new Error(NO_DECODE);
     }
+    return this.#audioCode();
+  }
+
+  /** `sublime-decode.js` as loaded: the decoding and the encoder. */
+  #audioCode() {
     if (!this.#decodeCode) {
       throw new Error("sublime-decode.js is not loaded: use Sublime.load, or pass it to the constructor");
     }
@@ -795,11 +812,14 @@ export class Sublime {
    * `config` is the `AudioDecoderConfig` (`description`: the
    * AudioSpecificConfig), `encoderDelay` and `frameSize` are 1024
    * samples; `encode(planes)` returns the whole packets made so far and
-   * `finish()` the rest and the `padding`. Comes with the audio family
-   * (`sublime-decode.js`). See `AacEncoder` there.
+   * `finish()` the rest and the `padding`. Comes with the audio or
+   * the media family (`sublime-decode.js`). See `AacEncoder` there.
    */
   createAudioEncoder(codec, options = {}) {
-    const code = this.#decoding();
+    if (!this.#hasEncoder) {
+      throw new Error(NO_ENCODER);
+    }
+    const code = this.#audioCode();
     const backend = code.exportsEncodeBackend(() => {
       if (!this.exports) {
         throw new Error("Sublime was reloaded after a crash; start the encoder again");

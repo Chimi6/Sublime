@@ -91,7 +91,8 @@ impl PacketEncoder {
     }
 }
 
-#[cfg(test)]
+// Held to the ADTS writer, which comes with the audio family.
+#[cfg(all(test, any(feature = "audio", not(feature = "trimmed"))))]
 mod tests {
     use super::*;
     use crate::audio::{AudioSink, Block, Metadata, SampleFormat, Spec};
