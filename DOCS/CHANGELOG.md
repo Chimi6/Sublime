@@ -6,6 +6,8 @@ section under a version heading.
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-21
+
 ### Fixed
 
 - `createMuxer`: `encoderDelay` given on a video track is ignored, and `finish` says so in `warnings`: it was written as an edit skipping that many ticks, which hid the first frame (the picture started a frame late). A video encoder primes nothing; its first chunk is shown at its timestamp.
