@@ -18,20 +18,47 @@
 //! types, xHE-AAC, frames of 960 samples, band replication that keeps
 //! the core's rate (with a note) and coupling channels (read and left
 //! out, with a note).
+//!
+//! A media-only build has the encoder (`io::aacenc`) and no decoder: of
+//! this module only `tables` and `SAMPLE_RATES`, which both read.
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod adts;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod config;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 mod decode;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 mod huffman;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 mod ics;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod packets;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 mod ps;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 mod reader;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 mod sbr;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 mod settle;
+// The decoder's own tables among them are read by nothing without it.
+#[cfg_attr(
+    not(any(feature = "audio", not(feature = "trimmed"))),
+    allow(dead_code)
+)]
 pub(crate) mod tables;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod transform;
 
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub use config::{AdtsHeader, Config};
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub use decode::{Decoder, FRAME};
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub use reader::{Pcm16, read_aac};
+
+/// The sampling frequencies an index names.
+pub const SAMPLE_RATES: [u32; 13] = [
+    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
+];

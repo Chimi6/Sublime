@@ -6,8 +6,7 @@
 
 use std::cell::RefCell;
 
-use sublime::converters::audio::aac_settings;
-use sublime::io::aacenc::PacketEncoder;
+use sublime::io::aacenc::{PacketEncoder, settings};
 
 thread_local! {
     static ENCODERS: RefCell<Vec<Option<PacketEncoder>>> = const { RefCell::new(Vec::new()) };
@@ -26,7 +25,7 @@ pub fn open(
     bitrate: Option<u32>,
     effort: Option<sublime::format::Effort>,
 ) -> Result<(usize, [u8; 2]), String> {
-    let options = aac_settings(quality, bitrate, effort);
+    let options = settings(quality, bitrate, effort);
     let channels = usize::try_from(channels).map_err(|_| "too many channels".to_string())?;
     let encoder = PacketEncoder::new(sample_rate, channels, &options)?;
     let config = encoder.config();

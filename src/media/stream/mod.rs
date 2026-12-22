@@ -273,6 +273,13 @@ pub trait MediaSink {
     fn link(&mut self, _track: usize, _private: &[u8]) -> io::Result<bool> {
         Ok(false)
     }
+
+    /// The packets handed over from here on begin in the unit of the
+    /// file that starts at `offset` (a Matroska cluster, the transport
+    /// packet a PES packet starts in): a place `Steps::jump` goes on
+    /// from to hand them over again. Said by the readers that can jump,
+    /// for a sink that keeps an index of the file.
+    fn unit(&mut self, _offset: u64) {}
 }
 
 impl<S: MediaSink + ?Sized> MediaSink for &mut S {
@@ -298,6 +305,10 @@ impl<S: MediaSink + ?Sized> MediaSink for &mut S {
 
     fn link(&mut self, track: usize, private: &[u8]) -> io::Result<bool> {
         (**self).link(track, private)
+    }
+
+    fn unit(&mut self, offset: u64) {
+        (**self).unit(offset);
     }
 }
 
@@ -357,6 +368,8 @@ pub struct Landmarks {
     pub segment: u64,
     pub cues: Option<u64>,
     pub scale: u64,
+    /// Matroska: the document type is `webm`.
+    pub webm: bool,
 }
 
 /// Runs `demuxer` into `sink` until the input ends or the sink wants no

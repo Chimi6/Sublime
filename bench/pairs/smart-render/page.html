@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>Smart renders in a player</title></head>
+<body>
+<video id="video" muted playsinline></video>
+<script type="module">
+// One case a load: `?file=<name>&how=file|mse|webcodecs`, its result posted
+// to /result. render.mjs draws every frame's number in its top rows (eight
+// blocks, the least bit first), so a frame on the screen says which it is:
+// frame n of a joined file must be the source's 39 + n.
+//
+// `file`: the file in a <video>, played through (each frame presented is
+// checked against its own time), then sought to the middle of 60 frames,
+// the joins' among them, back and forth; and its sound decoded, where the
+// first click must be. `mse`: the same through Media Source Extensions (a
+// fragmented file). `webcodecs`: every packet read with openDemuxer and
+// decoded with VideoDecoder.
+const params = new URLSearchParams(location.search);
+const name = params.get("file");
+const how = params.get("how");
+// The source itself (`source.mp4`) starts at its frame 0.
+const IN = name === "source.mp4" ? 0 : 39;
+const COUNT = 192;
+const RATE = 30;
+const video = document.getElementById("video");
+const canvas = new OffscreenCanvas(320, 20);
+const context = canvas.getContext("2d", { willReadFrequently: true });
+const numberOf = (picture) => {
+  context.drawImage(picture, 0, 0, 320, 20, 0, 0, 320, 20);
+  const { data } = context.getImageData(0, 0, 320, 20);
+  let number = 0;
+  for (let bit = 0; bit < 8; bit += 1) {
+    number |= (data[(10 * 320 + bit * 40 + 20) * 4 + 1] > 128 ? 1 : 0) << bit;
+  }
+  return number;
+};
+const event = (target, wanted) => new Promise((done, failed) => {
+  target.addEventListener(wanted, done, { once: true });
+  video.addEventListener("error", () => failed(new Error(`video error ${video.error?.code}: ${video.error?.message}`)), { once: true });
+  setTimeout(() => failed(new Error(`no ${wanted} in 20 s (at ${video.currentTime})`)), 20_000);
+});
+
+async function play(result) {
+  result.duration = video.duration;
+  const seen = new Map();
+  const wrong = [];
+  // Firefox gives such a picture no time: the callback's is taken.
+  const timed = !navigator.userAgent.includes("Firefox");
+  const watch = (now, { mediaTime }) => {
+    // The frame on the screen may be a later one than the callback was
+    // called for: its own time says which it is.
+    const picture = new VideoFrame(video);
+    const frame = Math.round(timed ? picture.timestamp * RATE / 1e6 : mediaTime * RATE);
+    const number = numberOf(picture);
+    picture.close();
+    seen.set(frame, number);
+    if (number !== ((IN + frame) & 255)) {
+      wrong.push([frame, number - IN]);
+    }
+    video.requestVideoFrameCallback(watch);
+  };
+  video.requestVideoFrameCallback(watch);
+  const ended = event(video, "ended");
+  await video.play();
+  await ended;
+  result.played = { presented: seen.size, wrong: wrong.slice(0, 8), wrongCount: wrong.length, endedAt: video.currentTime };
+  // Seeks: around the joins (frames 21 and 141), then all over.
+  const targets = [140, 141, 142, 20, 21, 22, 0, 191, 80, 81, 150, 25, 139];
+  for (let step = 0; targets.length < 60; step += 1) {
+    targets.push((step * 77 + 13) % COUNT);
+  }
+  const missed = [];
+  if (params.get("seeks")) {
+    targets.splice(0, targets.length, ...params.get("seeks").split(".").map(Number));
+  }
+  for (const target of targets) {
+    const sought = event(video, "seeked");
+    video.currentTime = (target + 0.5) / RATE;
+    await sought;
+    // Headless, the picture may come a moment after the event.
+    let number = numberOf(video) - IN;
+    for (let wait = 0; number !== target && wait < 20; wait += 1) {
+      await new Promise((done) => setTimeout(done, 25));
+      number = numberOf(video) - IN;
+    }
+    if (number !== target) {
+      missed.push([target, number, video.readyState, video.seeking, video.error?.message ?? null]);
+    }
+  }
+  if (missed.length > 0) {
+    // Whether a picture that stopped following the seeks comes back by playing.
+    video.currentTime = 1.5;
+    await event(video, "seeked");
+    await video.play();
+    await new Promise((done) => setTimeout(done, 1500));
+    video.pause();
+    await new Promise((done) => setTimeout(done, 300));
+    result.afterPlaying = { frame: Math.floor(video.currentTime * RATE), shown: numberOf(video) - IN };
+  }
+  result.sought = { seeks: targets.length, wrong: missed.slice(0, 8), wrongCount: missed.length };
+}
+
+async function run() {
+  const result = {};
+  const bytes = await (await fetch(`/files/${name}`)).arrayBuffer();
+  if (how === "file") {
+    video.src = URL.createObjectURL(new Blob([bytes], { type: name.endsWith("mkv") ? "video/x-matroska" : "video/mp4" }));
+    await event(video, "loadeddata");
+    await play(result);
+    const sound = await new OfflineAudioContext(1, 48_000, 48_000).decodeAudioData(bytes.slice(0));
+    const samples = sound.getChannelData(0);
+    // The source clicks at 2 s: 0.7 s into the cut.
+    result.firstClick = samples.findIndex((sample) => Math.abs(sample) > 0.5) / sound.sampleRate;
+  } else if (how === "mse") {
+    const codec = params.get("codec");
+    result.supported = MediaSource.isTypeSupported(codec);
+    const media = new MediaSource();
+    video.src = URL.createObjectURL(media);
+    await event(media, "sourceopen");
+    const buffer = media.addSourceBuffer(codec);
+    const updated = event(buffer, "updateend");
+    buffer.addEventListener("error", () => { result.bufferError = true; });
+    buffer.appendBuffer(bytes);
+    await updated;
+    media.endOfStream();
+    if (video.readyState < 2) {
+      await event(video, "loadeddata");
+    }
+    await play(result);
+  } else {
+    const { Sublime } = await import("/wasm/sublime.js");
+    const sublime = await Sublime.load("/module/sublime.wasm");
+    const demuxer = await sublime.openDemuxer(new Blob([bytes]));
+    const [track] = demuxer.tracks;
+    const index = await demuxer.index(track.id);
+    const config = { codec: track.codecString, description: track.description, codedWidth: track.codedWidth, codedHeight: track.codedHeight };
+    result.supported = (await VideoDecoder.isConfigSupported(config)).supported;
+    const frames = [];
+    let failure = null;
+    const decoder = new VideoDecoder({
+      output: (frame) => { frames.push([frame.timestamp, numberOf(frame)]); frame.close(); },
+      error: (error) => { failure = String(error); },
+    });
+    decoder.configure(config);
+    for (const { sample, data } of await demuxer.read(track.id, 0, index.count)) {
+      const shown = index.dts[sample] + index.ptsOffset[sample] - index.startTicks;
+      decoder.decode(new EncodedVideoChunk({ type: index.flags[sample] & 1 ? "key" : "delta", timestamp: Math.round(shown * 1e6 / index.timescale), data }));
+    }
+    await decoder.flush().catch((error) => { failure ??= String(error); });
+    const wrong = frames.filter(([, number], place) => number !== IN + place);
+    result.decoded = { frames: frames.length, wrongCount: wrong.length, failure };
+  }
+  return result;
+}
+let result;
+try {
+  result = await run();
+} catch (error) {
+  result = { error: `${error.name}: ${error.message}` };
+}
+await fetch("/result", { method: "POST", body: JSON.stringify({ file: name, how, ...result }) });
+</script>
+</body>
+</html>

@@ -65,6 +65,7 @@
 
 const NO_MEDIA = "video and audio containers are not in this build: remux, probe, openDemuxer and createMuxer come with the media family";
 const NO_DECODE = "audio is not decoded in this build: decodeAudio and probeAudio come with the audio family";
+const NO_ENCODER = "there is no AAC encoder in this build: createAudioEncoder comes with the audio or the media family";
 
 const MODULE_NAMES = ["sublime-threads.wasm", "sublime-fast.wasm", "sublime.wasm"];
 
@@ -154,6 +155,8 @@ export class SublimeThreads {
   #compiled = null;
   #mediaCode = null;
   #decodeCode = null;
+  #hasDecode = false;
+  #hasEncoder = false;
   #remuxing = Promise.resolve();
   #limits = null;
   #maximumMemory = 0;
@@ -198,8 +201,12 @@ export class SublimeThreads {
     if (WebAssembly.Module.exports(this.#compiled).some((entry) => entry.name === "mux_open")) {
       this.#mediaCode = await import("./sublime-media.js");
     }
-    // `sublime-decode.js`, only for a module with the audio family.
-    if (WebAssembly.Module.exports(this.#compiled).some((entry) => entry.name === "decode_open")) {
+    // `sublime-decode.js`, for a module with the audio family (decoding)
+    // or the media family (the AAC encoder).
+    const exported = WebAssembly.Module.exports(this.#compiled).map((entry) => entry.name);
+    this.#hasDecode = exported.includes("decode_open");
+    this.#hasEncoder = exported.includes("aac_open");
+    if (this.#hasDecode || this.#hasEncoder) {
       this.#decodeCode = await import("./sublime-decode.js");
     }
     this.#starting = this.#start();
@@ -679,6 +686,32 @@ export class SublimeThreads {
     return this.#decoding().probeAudio(this.#decodeBackend(), source, options);
   }
 
+  /** What a video decoder config says of its stream; `Sublime.parseVideoConfig`, as a promise. */
+  async parseVideoConfig(codec, description) {
+    return this.#code().parseVideoConfig(this.#media(), codec, description);
+  }
+
+  /** The `description` a stream's first key frame implies; `Sublime.videoDescription`, as a promise. */
+  async videoDescription(codec, keyFrame) {
+    return this.#code().videoDescription(this.#media(), codec, keyFrame);
+  }
+
+  /** Whether two streams go in one track, from their parsed configs; `Sublime.compatible`. */
+  compatible(first, second) {
+    return this.#code().compatible(first, second);
+  }
+
+  /** One `avcC` for two H.264 streams; `Sublime.joinDescriptions`. */
+  joinDescriptions(source, encoder) {
+    return this.#code().joinDescriptions(source, encoder);
+  }
+
+  /** The NAL unit helpers, as plain functions; `Sublime.bitstream`. */
+  get bitstream() {
+    const { annexBToLengthPrefixed, lengthPrefixedToAnnexB, parameterSets, insertParameterSets, stripUnits, renumberPps } = this.#code();
+    return { annexBToLengthPrefixed, lengthPrefixedToAnnexB, parameterSets, insertParameterSets, stripUnits, renumberPps };
+  }
+
   /** The most bytes a fast-start MP4's index takes; `Sublime.estimateIndexBytes`. */
   estimateIndexBytes(options) {
     return this.#code().estimateIndexBytes(options);
@@ -701,12 +734,17 @@ export class SublimeThreads {
         call("aacClose", { handle }).catch(() => {});
       },
     };
-    return Promise.resolve().then(() => this.#decoding().createAudioEncoder(backend, codec, options));
+    return Promise.resolve().then(() => {
+      if (!this.#hasEncoder) {
+        throw new Error(NO_ENCODER);
+      }
+      return this.#decodeCode.createAudioEncoder(backend, codec, options);
+    });
   }
 
   /** `sublime-decode.js`, or that the module has no audio family. */
   #decoding() {
-    if (!this.#decodeCode) {
+    if (!this.#hasDecode) {
       throw new Error(NO_DECODE);
     }
     return this.#decodeCode;
@@ -849,6 +887,10 @@ export class SublimeThreads {
       },
       muxFinish: (handle) => call("muxFinish", { handle }),
       muxPadding: (handle, track, padding) => call("muxPadding", { handle, track, padding }),
+      muxDescription: (handle, track, options, description) => call("muxDescription", { handle, track, options, description }),
+      muxCover: (handle, bytes) => call("muxCover", { handle, bytes }),
+      videoConfig: (codec, bytes) => call("videoConfig", { codec, bytes }),
+      videoDescription: (codec, bytes) => call("videoDescription", { codec, bytes }),
       muxClose: (handle) => {
         call("muxClose", { handle }).catch(() => {});
       },
@@ -861,6 +903,10 @@ export class SublimeThreads {
       demuxVerify: (handle, track, level) => call("demuxVerify", { handle, track, level }),
       demuxIndex: (handle, track) => call("demuxIndex", { handle, track }),
       demuxRanges: (handle, track, first, count) => call("demuxRanges", { handle, track, first, count }),
+      demuxScan: (handle, track, samples) => call("demuxScan", { handle, track, samples }),
+      demuxFetch: (handle, track, first, count) => call("demuxFetch", { handle, track, first, count }),
+      demuxFetchFrom: (handle, track, ticks, count) => call("demuxFetch", { handle, track, first: 0, count, ticks }),
+      demuxCues: (handle, track) => call("demuxCues", { handle, track }),
       demuxClose: (handle) => call("demuxClose", { handle }),
     };
   }

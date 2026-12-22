@@ -27,6 +27,7 @@ mod tests;
 mod video;
 
 pub use reader::{MpegTsReader, read_mpegts};
+pub use video::record_of;
 
 use crate::media::stream::{Audio, Codec, Video};
 
@@ -54,6 +55,9 @@ struct Frame {
     dts: Option<i64>,
     duration: Option<u64>,
     keyframe: bool,
+    /// The frame began in a PES packet before the one that ended it
+    /// (an audio frame cut across two).
+    carried: bool,
 }
 
 /// What an elementary stream's parser made of one PES packet: reused

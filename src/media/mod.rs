@@ -16,6 +16,7 @@ pub mod index;
 pub mod options;
 pub mod params;
 pub mod said;
+pub mod scan;
 pub mod stream;
 pub mod webcodecs;
 

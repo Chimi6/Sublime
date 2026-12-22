@@ -77,6 +77,12 @@ ff -f lavfi -i "testsrc=size=64x64:rate=12:duration=3" -vf "select='lt(n,5)+not(
 ff -f lavfi -i "testsrc=size=64x64:rate=12:duration=1" -vf "setsar=4/3" \
   -c:v libx264 -preset veryfast -crf 38 -pix_fmt yuv420p -x264-params "keyint=12:bframes=0" \
   "${bit[@]}" "$out/h264-wide-pixel.mp4"
+# Eight frames as another encoder would code them (CAVLC, one reference,
+# one B-frame): the piece around a cut that wasm/muxer.mjs joins to groups
+# copied out of h264-fragmented.mp4, whose parameter sets differ.
+ff -f lavfi -i "testsrc=size=64x64:rate=12" -frames:v 8 \
+  -c:v libx264 -preset veryfast -crf 38 -pix_fmt yuv420p \
+  -x264-params "cabac=0:ref=1:bframes=1:keyint=12:scenecut=0" "${bit[@]}" "$out/h264-edge.mp4"
 
 for file in "$out"/*.mp4 "$out"/*.mov; do
   python3 scripts/demux-expected.py "$file" > "${file%.*}.expected"

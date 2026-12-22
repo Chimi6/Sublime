@@ -25,9 +25,9 @@
 
 use super::StreamPackets;
 use crate::audio::decode::{Coding, DecodeError, PacketDecoder};
-use crate::io::ebml::{self, Elements, UNKNOWN};
+use crate::io::ebml::{self, UNKNOWN};
 use crate::io::flac::decode::parse_header;
-use crate::io::matroska::ids;
+use crate::io::matroska::{cues, ids};
 use crate::io::mpegts::seek as ts;
 use crate::media::stream::Landmarks;
 
@@ -267,10 +267,7 @@ impl StreamPackets {
         let read = self.bytes.read_at(cues, &mut head[..wanted]);
         self.bytes.sparing(None);
         let read = read?;
-        let parsed = ebml::read_id(&head[..read]).and_then(|(id, id_length)| {
-            let (size, size_length) = ebml::read_size(head.get(id_length..read)?)?;
-            Some((id, size, id_length + size_length))
-        });
+        let parsed = cues::element_head(&head[..read]);
         let Some((ids::CUES, size, header)) = parsed else {
             return Ok(None);
         };
@@ -287,34 +284,11 @@ impl StreamPackets {
         }
         // Each point's time and cluster, and whether it is the audio
         // track's.
-        let mut points: Vec<(u64, u64, bool)> = Vec::new();
-        for (id, point) in Elements::new(&body) {
-            if id != ids::CUE_POINT || points.len() >= MAX_CUE_POINTS {
-                continue;
-            }
-            let mut time = None;
-            for (field, value) in Elements::new(point) {
-                match field {
-                    ids::CUE_TIME => time = Some(ebml::uint(value)),
-                    ids::CUE_TRACK_POSITIONS => {
-                        let mut track = 0;
-                        let mut cluster = None;
-                        for (inner, value) in Elements::new(value) {
-                            match inner {
-                                ids::CUE_TRACK => track = ebml::uint(value),
-                                ids::CUE_CLUSTER_POSITION => cluster = Some(ebml::uint(value)),
-                                _ => {}
-                            }
-                        }
-                        if let (Some(time), Some(cluster)) = (time, cluster) {
-                            let at = landmarks.segment.saturating_add(cluster);
-                            points.push((time, at, track == u64::from(self.track_id)));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let track = u64::from(self.track_id);
+        let points: Vec<(u64, u64, bool)> = cues::points(&body, landmarks.segment, MAX_CUE_POINTS)
+            .iter()
+            .map(|point| (point.time, point.cluster, point.track == track))
+            .collect();
         let own = points.iter().any(|(_, _, own)| *own);
         let before = points
             .iter()

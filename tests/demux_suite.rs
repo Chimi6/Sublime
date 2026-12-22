@@ -107,7 +107,7 @@ fn open(name: &str) -> (Vec<u8>, Indexed) {
 #[test]
 fn every_sample_is_where_and_when_ffprobe_says() {
     let all = names();
-    assert_eq!(all.len(), 8, "the fixtures are all here");
+    assert_eq!(all.len(), 9, "the fixtures are all here");
     for name in all {
         let (bytes, indexed) = open(&name);
         let streams = expected(&name);
