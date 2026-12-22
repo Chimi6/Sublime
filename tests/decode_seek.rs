@@ -2,7 +2,7 @@
 //! of reading from the start: a constant-rate MP3 by arithmetic,
 //! Matroska and WebM by their cues or cluster headers, MPEG-TS by its
 //! times, a fragmented MP4 by its fragment index or its fragments'
-//! times. Each reads a small part of a long file for a span 75% in,
+//! times, an Ogg file by its pages' positions. Each reads a small part of a long file for a span 75% in,
 //! and the span is the frames the whole decode gives there, bit for
 //! bit.
 #![cfg(any(feature = "audio", not(feature = "trimmed")))]
@@ -350,7 +350,7 @@ mod containers {
 
     /// Two minutes of FLAC copied into `target` by the stream copy,
     /// with `options`.
-    fn copied(target: &str, options: &ConvertOptions) -> Vec<u8> {
+    pub fn copied(target: &str, options: &ConvertOptions) -> Vec<u8> {
         use std::io::Cursor;
         use sublime::converter::Input;
         use sublime::event::{CollectingSink, Context, amend_bytes};
@@ -652,5 +652,553 @@ mod containers {
             .map(|(left, right)| (left - right).abs())
             .fold(0f32, f32::max);
         assert!(worst < 1e-3, "{worst}");
+    }
+}
+
+/// Ogg: Vorbis, Opus and FLAC sought by the positions of their pages.
+/// The streams are the fixtures' packets over and over, no round
+/// starting at the packet the one before did, paged here.
+#[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+mod ogg {
+    use super::*;
+    use sublime::io::ogg::codecs::{VorbisModes, opus_samples};
+    use sublime::io::ogg::page::{self, PageWriter};
+    use sublime::media::stream::xiph::split_headers;
+    use sublime::media::stream::{Codec, Collect};
+
+    /// The most of any file here a span may read: what is asked for at
+    /// the start and where the jump lands (256 KB each), the last page's
+    /// 64 KB, and the bisection's probes.
+    const MOST: u64 = 1200 << 10;
+
+    /// A stream's headers, and its audio packets each with the position
+    /// it ends at.
+    #[derive(Clone)]
+    struct Coded {
+        headers: Vec<Vec<u8>>,
+        packets: Vec<(Vec<u8>, u64)>,
+        rate: f64,
+    }
+
+    /// The fixture `name`'s stream made `bytes` long.
+    fn lengthened(name: &str, bytes: usize) -> Coded {
+        let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        let file = std::fs::read(path).expect("fixture");
+        let mut collect = Collect::default();
+        let mut cursor = std::io::Cursor::new(file);
+        let mut source = sublime::audio::Source::seekable(&mut cursor);
+        sublime::io::ogg::read_ogg(&mut source, &mut collect).expect("reads");
+        let track = &collect.header.tracks[0];
+        let vorbis = track.codec == Codec::Vorbis;
+        let headers: Vec<Vec<u8>> = if vorbis {
+            let headers = split_headers(&track.private).expect("laced");
+            headers.iter().map(|header| header.to_vec()).collect()
+        } else {
+            vec![track.private.clone(), b"OpusTags\0\0\0\0\0\0\0\0".to_vec()]
+        };
+        let mut modes =
+            vorbis.then(|| VorbisModes::parse(&headers[0], &headers[2]).expect("modes"));
+        let rate = track.audio.expect("audio").sample_rate;
+        let mut packets = Vec::new();
+        let (mut held, mut position, mut round) = (0, 0u64, 0usize);
+        while held < bytes {
+            for packet in collect.packets.iter().skip(round % 11) {
+                position += u64::from(match &mut modes {
+                    Some(modes) => modes.samples(&packet.data),
+                    None => opus_samples(&packet.data),
+                });
+                held += packet.data.len();
+                packets.push((packet.data.clone(), position));
+            }
+            round += 1;
+        }
+        Coded {
+            headers,
+            packets,
+            rate,
+        }
+    }
+
+    fn vorbis() -> &'static Coded {
+        static CODED: std::sync::OnceLock<Coded> = std::sync::OnceLock::new();
+        CODED.get_or_init(|| lengthened("vorbis/stereo-48k-q9.ogg", 4 << 20))
+    }
+
+    fn opus() -> &'static Coded {
+        static CODED: std::sync::OnceLock<Coded> = std::sync::OnceLock::new();
+        CODED.get_or_init(|| lengthened("opus/celt-stereo.opus", 4 << 20))
+    }
+
+    impl Coded {
+        /// The stream's pages: `each` packets to a page, or with none as
+        /// many as fit, packets running on from page to page.
+        fn pages(&self, serial: u32, each: Option<usize>) -> Vec<Vec<u8>> {
+            let mut out = Vec::new();
+            let mut writer = PageWriter::new(serial);
+            for (index, header) in self.headers.iter().enumerate() {
+                writer.packet(&mut out, header, 0).expect("pages");
+                if index == 0 || index + 1 == self.headers.len() {
+                    writer.flush(&mut out, false).expect("pages");
+                }
+            }
+            for (index, (packet, granule)) in self.packets.iter().enumerate() {
+                writer.packet(&mut out, packet, *granule).expect("pages");
+                let last = index + 1 == self.packets.len();
+                if last || each.is_some_and(|each| (index + 1) % each == 0) {
+                    writer.flush(&mut out, last).expect("pages");
+                }
+            }
+            split(&out)
+        }
+
+        fn file(&self, each: Option<usize>) -> Vec<u8> {
+            self.pages(7, each).concat()
+        }
+    }
+
+    fn split(bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut pages = Vec::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            let header = page::parse_header(&bytes[at..]).expect("a page");
+            let table = &bytes[at + 27..at + 27 + header.segments];
+            let body: usize = table.iter().map(|size| usize::from(*size)).sum();
+            let end = at + 27 + header.segments + body;
+            pages.push(bytes[at..end].to_vec());
+            at = end;
+        }
+        pages
+    }
+
+    fn position(page: &[u8]) -> u64 {
+        u64::from_le_bytes(page[6..14].try_into().expect("eight"))
+    }
+
+    fn set_position(page: &mut [u8], position: u64) {
+        page[6..14].copy_from_slice(&position.to_le_bytes());
+        let checksum = page::page_crc(page);
+        page[22..26].copy_from_slice(&checksum.to_le_bytes());
+    }
+
+    /// The span 75% in is the whole decode's, whatever is read for it.
+    fn deep_span_is_exact(name: &str, bytes: &[u8], rate: f64) {
+        deep_span_is_cheap_and_exact(name, bytes, rate, 3 * bytes.len() as u64 + MOST);
+    }
+
+    /// Spans at each of `places`, in thousandths of the whole.
+    fn spans_are_exact(name: &str, bytes: &[u8], rate: f64, places: &[usize]) {
+        let all = whole(bytes);
+        for place in places {
+            let from = all[0].len() * place / 1000;
+            let to = (from + 5_000).min(all[0].len());
+            let (part, read) = span(bytes, from, to, rate);
+            println!("{name} at {place}: {read} of {}", bytes.len());
+            same_bits(&part, &cut(&all, from, to), &format!("{name} at {place}"));
+        }
+    }
+
+    #[test]
+    fn vorbis_is_sought_by_its_pages_and_exact() {
+        let coded = vorbis();
+        // Blocks of both sizes: a packet's length hangs on the one before.
+        let lengths: std::collections::BTreeSet<u64> = coded
+            .packets
+            .windows(2)
+            .map(|pair| pair[1].1 - pair[0].1)
+            .collect();
+        assert!(lengths.len() >= 3, "{lengths:?}");
+        for each in [Some(1), Some(16), None] {
+            let bytes = coded.file(each);
+            let name = format!("vorbis in ogg, {each:?} a page");
+            deep_span_is_cheap_and_exact(&name, &bytes, coded.rate, MOST);
+        }
+        let places = [0, 1, 20, 100, 333, 500, 612, 900, 985, 999];
+        spans_are_exact("vorbis", &coded.file(Some(16)), coded.rate, &places);
+    }
+
+    /// Opus is run in on the 64 packets before the span, as a seek that
+    /// reads from the start does: the whole decode bit for bit here.
+    #[test]
+    fn opus_is_sought_by_its_pages() {
+        let coded = opus();
+        for each in [Some(1), Some(50), None] {
+            let bytes = coded.file(each);
+            let all = whole(&bytes);
+            for place in [30, 400, 750, 990] {
+                let from = all[0].len() * place / 1000;
+                let to = (from + 24_000).min(all[0].len());
+                let (part, read) = span(&bytes, from, to, coded.rate);
+                // Its warm-up is a second and a half more.
+                let most = MOST + (400 << 10);
+                assert!(read <= most, "{read} of {}", bytes.len());
+                let (awkward, _) = span_with(&bytes, from, to, coded.rate, 4 << 10, true);
+                same_bits(&part, &awkward, "opus, every read waiting");
+                let there = cut(&all, from, to);
+                same_bits(&part, &there, "opus in ogg");
+            }
+        }
+    }
+
+    #[test]
+    fn flac_in_ogg_is_sought_by_its_pages() {
+        let bytes = super::containers::copied("ogg", &ConvertOptions::default());
+        assert!(bytes.len() > 8 << 20, "{}", bytes.len());
+        deep_span_is_cheap_and_exact("flac in ogg", &bytes, 44_100.0, MOST);
+        spans_are_exact("flac in ogg", &bytes, 44_100.0, &[10, 480, 999]);
+    }
+
+    /// A chain: a span in its first link is jumped to, and one in the
+    /// next is reached from the first link's end.
+    #[test]
+    fn a_chain_is_sought_in_its_first_link_and_read_on_from_there() {
+        let coded = vorbis();
+        let mut bytes = coded.file(Some(16));
+        let second = lengthened("vorbis/stereo-48k-q9.ogg", 1 << 20);
+        bytes.extend(second.pages(8, Some(9)).concat());
+        let all = whole(&bytes);
+        let from = all[0].len() / 2;
+        let (part, read) = span(&bytes, from, from + 9_000, coded.rate);
+        same_bits(&part, &cut(&all, from, from + 9_000), "a first link");
+        assert!(read <= MOST, "{read}");
+        // The first link is 4 MB: passed over but for its last pages.
+        let from = all[0].len() - 30_000;
+        let (part, read) = span(&bytes, from, from + 9_000, coded.rate);
+        same_bits(&part, &cut(&all, from, from + 9_000), "a second link");
+        assert!(read <= (1 << 20) + MOST, "{read}");
+        spans_are_exact(
+            "a chain",
+            &bytes,
+            coded.rate,
+            &[780, 790, 799, 801, 805, 810],
+        );
+    }
+
+    /// `pages` as a stream numbered `serial`.
+    fn renumbered(pages: &[Vec<u8>], serial: u32) -> Vec<u8> {
+        let mut pages = pages.to_vec();
+        for page in &mut pages {
+            page[14..18].copy_from_slice(&serial.to_le_bytes());
+            let checksum = page::page_crc(page);
+            page[22..26].copy_from_slice(&checksum.to_le_bytes());
+        }
+        pages.concat()
+    }
+
+    /// Links that share a serial number, as files of one writer put end
+    /// to end may: the second's positions are not taken for the first's,
+    /// whichever is the longer, however little there is of the shorter.
+    #[test]
+    fn links_of_one_serial_number_are_told_apart() {
+        let places = [100, 600, 950];
+        let joined = |name: &str, long: &[u8], short: &[u8], rate: f64| {
+            let name = format!("{name}, {} and {}", long.len(), short.len());
+            let first = [short, long].concat();
+            spans_are_exact(&format!("{name}, short first"), &first, rate, &places);
+            let last = [long, short].concat();
+            spans_are_exact(&format!("{name}, long first"), &last, rate, &places);
+        };
+        for (name, coded, fixture) in [
+            ("vorbis", vorbis(), "vorbis/stereo-48k-q9.ogg"),
+            ("opus", opus(), "opus/celt-stereo.opus"),
+        ] {
+            let long = coded.file(Some(16));
+            // Pages of the same size, of a third and of all they hold.
+            for (bytes, each) in [
+                (20 << 10, Some(16)),
+                (150 << 10, Some(5)),
+                (400 << 10, None),
+                (1 << 20, Some(5)),
+            ] {
+                let short = lengthened(fixture, bytes);
+                joined(name, &long, &short.file(each), coded.rate);
+            }
+        }
+        let flac = super::containers::copied("ogg", &ConvertOptions::default());
+        let long = renumbered(&split(&flac), 7);
+        for seconds in [1, 5, 30] {
+            let mut options = ConvertOptions::default();
+            options.copy.end = Some(seconds * 1_000_000);
+            let short = super::containers::copied("ogg", &options);
+            joined("flac", &long, &renumbered(&split(&short), 7), 44_100.0);
+        }
+    }
+
+    /// The files our writer makes carry serial numbers of their own, and
+    /// the same input gives the same file.
+    #[test]
+    fn written_streams_are_numbered_by_what_they_hold() {
+        let serial = |bytes: &[u8]| page::parse_header(bytes).expect("a page").serial;
+        let options = |start: u64| {
+            let mut options = ConvertOptions::default();
+            options.copy.start = Some(start * 1_000_000);
+            options
+        };
+        let first = super::containers::copied("ogg", &options(10));
+        let again = super::containers::copied("ogg", &options(10));
+        let other = super::containers::copied("ogg", &options(20));
+        assert!(first == again);
+        assert_ne!(serial(&first), serial(&other));
+    }
+
+    /// A page lost where the way to the landing is looked at is seen,
+    /// and one lost between is said to be possible.
+    #[test]
+    fn a_page_lost_before_the_landing_is_seen_or_said() {
+        for coded in [vorbis(), opus()] {
+            let pages = coded.pages(7, Some(16));
+            let count = pages.len();
+            let target = count * 3 / 4;
+            let mut seen = 0;
+            let near = [3, 5, 12];
+            let far = (1..5).map(|part| target * part / 5);
+            let late = [target - 9, target - 2, target + 1];
+            for lost in near.into_iter().chain(far).chain(late) {
+                let mut fewer = pages.clone();
+                fewer.remove(lost);
+                let bytes = fewer.concat();
+                let all = whole(&bytes);
+                let from = position(&pages[target]) as usize;
+                let (part, notes) = noted(&bytes, from, from + 9_000, coded.rate);
+                let exact = part == cut(&all, from, from + 9_000);
+                let said = notes
+                    .iter()
+                    .any(|note| note.contains("without reading all"));
+                assert!(exact || said, "page {lost} of {count}");
+                if near.contains(&lost) {
+                    assert!(exact, "page {lost} of {count}");
+                }
+                seen += usize::from(exact);
+            }
+            println!("{seen} of 10 lost pages gave the whole decode's span");
+        }
+    }
+
+    /// `span`, and what the reading says.
+    fn noted(bytes: &[u8], from: usize, to: usize, rate: f64) -> (Vec<Vec<f32>>, Vec<String>) {
+        let mut channels: Vec<Vec<f32>> = Vec::new();
+        let options = Options {
+            start: Some(from as f64 / rate),
+            end: Some(to as f64 / rate),
+            ..Options::default()
+        };
+        let info = decode::decode_slice(bytes, options, &mut |chunk: &Planar, _| {
+            channels.resize(chunk.channels.len(), Vec::new());
+            for (all, part) in channels.iter_mut().zip(&chunk.channels) {
+                all.extend_from_slice(part);
+            }
+        })
+        .expect("decodes");
+        (channels, info.warnings)
+    }
+
+    #[test]
+    fn a_stream_cut_at_its_start_or_end_is_sought_exactly() {
+        let coded = vorbis();
+        let pages = coded.pages(7, Some(16));
+        // The first data page is the third.
+        let mut late = pages.clone();
+        late.drain(2..90);
+        let late = late.concat();
+        deep_span_is_cheap_and_exact("a late start", &late, coded.rate, MOST);
+        let mut short = pages.concat();
+        short.truncate(short.len() - 100_003);
+        deep_span_is_cheap_and_exact("a cut end", &short, coded.rate, MOST);
+        // Every position 100 less: the start is cut by as many frames.
+        let mut early = pages.clone();
+        for page in &mut early[2..] {
+            let at = position(page) - 100;
+            set_position(page, at);
+        }
+        deep_span_is_cheap_and_exact("a start cut", &early.concat(), coded.rate, MOST);
+        // The last page ends inside its last packet.
+        let mut trimmed = pages;
+        let last = trimmed.last_mut().expect("pages");
+        let at = position(last) - 77;
+        set_position(last, at);
+        let bytes = trimmed.concat();
+        spans_are_exact("an end trimmed", &bytes, coded.rate, &[750, 995, 999]);
+    }
+
+    #[test]
+    fn positions_missing_or_wrong_are_not_trusted() {
+        let coded = vorbis();
+        let pages = coded.pages(7, Some(16));
+        let changed = |change: &dyn Fn(usize, u64) -> u64| {
+            let mut pages = pages.clone();
+            let count = pages.len();
+            for (index, page) in pages.iter_mut().enumerate().take(count - 1).skip(2) {
+                let at = change(index, position(page));
+                set_position(page, at);
+            }
+            pages.concat()
+        };
+        let cases: [(&str, Vec<u8>); 7] = [
+            ("missing", changed(&|_, _| page::NO_GRANULE)),
+            (
+                "missing on every other page",
+                changed(&|index, at| if index % 2 == 0 { at } else { page::NO_GRANULE }),
+            ),
+            ("all zero", changed(&|_, _| 0)),
+            ("huge", changed(&|_, at| at | 1 << 63)),
+            ("half", changed(&|_, at| at / 2)),
+            (
+                "off by a frame here and there",
+                changed(&|index, at| at + (index % 2) as u64),
+            ),
+            ("backwards", changed(&|_, at| 9_000_000 - at)),
+        ];
+        for (name, bytes) in cases {
+            deep_span_is_exact(name, &bytes, coded.rate);
+        }
+    }
+
+    /// Pages lost or damaged where the jump lands and after it.
+    #[test]
+    fn damage_where_a_jump_lands_is_met_as_a_whole_decode_meets_it() {
+        let coded = vorbis();
+        let pages = coded.pages(7, Some(16));
+        let count = pages.len();
+        // The frame 75% in lies near the page 75% in: every page from a
+        // second before it on is lost in turn.
+        for lost in (count * 3 / 4 - 12..count * 3 / 4 + 4).step_by(3) {
+            let mut fewer = pages.clone();
+            fewer.remove(lost);
+            let bytes = fewer.concat();
+            let all = whole(&bytes);
+            let from = position(&pages[count * 3 / 4]) as usize;
+            let (part, _) = span(&bytes, from, from + 9_000, coded.rate);
+            // A page lost before the pages landed on is not seen; the
+            // positions go on counting it.
+            let gap = (position(&pages[lost]) - position(&pages[lost - 1])) as usize;
+            let there = cut(&all, from, from + 9_000);
+            let later = cut(&all, from - gap, from - gap + 9_000);
+            assert!(part == there || part == later, "page {lost} of {count}");
+        }
+    }
+
+    /// Two sounds and a picture stream that takes most of the file, page
+    /// by page: each sound is sought by its own pages.
+    #[test]
+    fn streams_multiplexed_are_sought_by_their_own_pages() {
+        let small = lengthened("vorbis/stereo-48k-q9.ogg", 1 << 20);
+        let first = small.pages(7, Some(16));
+        let second = lengthened("vorbis/stereo-44k-q5.ogg", 1 << 20).pages(9, None);
+        let mut theora = [0u8; 42];
+        theora[..10].copy_from_slice(b"\x80theora\x03\x02\x01");
+        theora[25] = 25;
+        theora[29] = 1;
+        let mut pictures = Vec::new();
+        let mut writer = PageWriter::new(11);
+        for header in [&theora[..], b"\x81theora", b"\x82theora"] {
+            writer.packet(&mut pictures, header, 0).expect("pages");
+            writer.flush(&mut pictures, false).expect("pages");
+        }
+        for frame in 0..60u64 {
+            let picture = vec![frame as u8 & 0x3F; 60_000];
+            writer
+                .packet(&mut pictures, &picture, frame)
+                .expect("pages");
+            writer.flush(&mut pictures, frame == 59).expect("pages");
+        }
+        let pictures = split(&pictures);
+        let mut bytes = Vec::new();
+        for stream in [&first, &second, &pictures] {
+            bytes.extend_from_slice(&stream[0]);
+        }
+        for stream in [&first, &second] {
+            bytes.extend_from_slice(&stream[1]);
+        }
+        bytes.extend(pictures[1..3].concat());
+        let rest = [&first[2..], &second[2..], &pictures[3..]];
+        for step in 0..1000 {
+            for stream in rest {
+                let from = stream.len() * step / 1000;
+                let to = stream.len() * (step + 1) / 1000;
+                bytes.extend(stream[from..to].concat());
+            }
+        }
+        deep_span_is_cheap_and_exact("vorbis beside theora", &bytes, 48_000.0, 2 * MOST);
+        let options = |start: Option<f64>, end: Option<f64>| Options {
+            start,
+            end,
+            track: Some(2),
+            ..Options::default()
+        };
+        let decoded = |options: Options| {
+            let mut channels: Vec<Vec<f32>> = vec![Vec::new(); 2];
+            decode::decode_slice(&bytes, options, &mut |chunk: &Planar, _| {
+                for (all, part) in channels.iter_mut().zip(&chunk.channels) {
+                    all.extend_from_slice(part);
+                }
+            })
+            .expect("decodes");
+            channels
+        };
+        let all = decoded(options(None, None));
+        let from = all[0].len() * 3 / 4;
+        let seconds = |frame: usize| Some(frame as f64 / 44_100.0);
+        let part = decoded(options(seconds(from), seconds(from + 9_000)));
+        same_bits(&part, &cut(&all, from, from + 9_000), "the second sound");
+    }
+
+    /// Files damaged at random, and files that are one lie over and
+    /// over: every seek ends, having read each byte a few times at most.
+    #[test]
+    fn hostile_files_end_and_are_not_read_without_bound() {
+        let coded = lengthened("vorbis/stereo-48k-q9.ogg", 1 << 20);
+        let sound = coded.file(Some(16));
+        let mut seed = 9u32;
+        let mut random = move |below: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize % below
+        };
+        let mut files = Vec::new();
+        for round in 0..12 {
+            let mut bytes = sound.clone();
+            for _ in 0..1 << round {
+                let at = 6_000 + random(bytes.len() - 6_000);
+                bytes[at] = random(256) as u8;
+            }
+            files.push(bytes);
+        }
+        let head = coded.pages(7, Some(16))[..8].concat();
+        // Page headers whose pages overlap, none with a true checksum.
+        let mut lie = b"OggS\0\0".to_vec();
+        lie.extend_from_slice(&90_000u64.to_le_bytes());
+        lie.extend_from_slice(&7u32.to_le_bytes());
+        lie.extend_from_slice(&[9, 0, 0, 0, 1, 2, 3, 4, 255]);
+        files.push([head.clone(), lie.repeat(60_000)].concat());
+        files.push([head.clone(), b"OggS".repeat(400_000)].concat());
+        files.push([head, vec![0; 3 << 20]].concat());
+        for (index, bytes) in files.iter().enumerate() {
+            let options = Options {
+                start: Some(7.0),
+                end: Some(7.1),
+                source_chunk: 64 << 10,
+                ..Options::default()
+            };
+            let mut reading = Reading::new(bytes.len() as u64, options);
+            let mut steps = 0u64;
+            while let Ok(step) = reading.advance() {
+                steps += 1;
+                assert!(steps < 100_000, "file {index} does not end");
+                match step {
+                    Step::Need { offset, length } => {
+                        let end = (offset + length).min(bytes.len() as u64) as usize;
+                        reading
+                            .feed(offset, bytes[offset as usize..end].to_vec())
+                            .expect("feed");
+                    }
+                    Step::Done => break,
+                    _ => {}
+                }
+            }
+            let read = reading.read().0;
+            assert!(
+                read <= 3 * bytes.len() as u64 + MOST,
+                "file {index}: {read} of {}",
+                bytes.len()
+            );
+        }
     }
 }

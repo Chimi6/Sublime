@@ -12,7 +12,8 @@
 //! decoding from the start would be; in Matroska, WebM and MPEG-TS it
 //! first jumps to a unit shortly before the frame, found by the file's
 //! index or its times, when the packets there say where on the decode
-//! line they lie (`jump`).
+//! line they lie (`jump`), and in Ogg to a page shortly before it,
+//! found by the pages' positions (`pages`).
 
 use std::collections::VecDeque;
 use std::io;
@@ -34,6 +35,7 @@ use crate::media::{self, Codec as SharedCodec};
 
 mod fragments;
 mod jump;
+mod pages;
 
 /// The most packets of the audio track held ahead of the decoder: a
 /// unit of a container (a Matroska block group, an Ogg page) holds a
@@ -579,16 +581,23 @@ struct StreamPackets {
     delay: u64,
     /// How far a seek's jump has come.
     landing: jump::Landing,
+    /// The same in an Ogg file.
+    paging: pages::Paging,
+}
+
+/// The demuxer of a file of `container`, at the file's start.
+fn demuxer(container: &str, bytes: &Bytes) -> Box<dyn Steps> {
+    let source = ByteSource::owned(Box::new(Front::new(bytes.window())));
+    match container {
+        "ogg" => Box::new(OggReader::owning(source)),
+        "mpegts" => Box::new(MpegTsReader::owning(source)),
+        _ => Box::new(MatroskaReader::owning(source)),
+    }
 }
 
 impl StreamPackets {
     fn new(container: &'static str, bytes: Bytes, wanted: Option<u32>) -> StreamPackets {
-        let source = ByteSource::owned(Box::new(Front::new(bytes.window())));
-        let reader: Box<dyn Steps> = match container {
-            "ogg" => Box::new(OggReader::owning(source)),
-            "mpegts" => Box::new(MpegTsReader::owning(source)),
-            _ => Box::new(MatroskaReader::owning(source)),
-        };
+        let reader = demuxer(container, &bytes);
         StreamPackets {
             container,
             coding: None,
@@ -611,6 +620,7 @@ impl StreamPackets {
             track_id: 0,
             delay: 0,
             landing: jump::Landing::default(),
+            paging: pages::Paging::default(),
         }
     }
 
@@ -922,7 +932,11 @@ impl Packets for StreamPackets {
     }
 
     fn seek(&mut self, frame: u64, decoder: &dyn PacketDecoder) -> Result<u64, DecodeError> {
-        self.land(frame, decoder)?;
+        if self.container == "ogg" {
+            self.land_on_page(frame, decoder)?;
+        } else {
+            self.land(frame, decoder)?;
+        }
         // Packets are passed over while the one after the warm-up ones
         // still ends before the frame asked for.
         let warmup = decoder.warmup() as usize;

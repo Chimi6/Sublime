@@ -321,6 +321,19 @@ pub trait PacketDecoder {
     /// packet does not say.
     fn frames_in(&self, packet: &[u8]) -> Option<u32>;
 
+    /// The frames `packet` decodes to when it follows `before`: for a
+    /// codec whose packets' lengths hang on the packet before (Vorbis),
+    /// which `frames_in` cannot say. `None` when the two do not say.
+    fn frames_after(&self, _before: &[u8], packet: &[u8]) -> Option<u32> {
+        self.frames_in(packet)
+    }
+
+    /// Whether the first packet after a `reset` decodes to nothing, only
+    /// starting the overlap the next is finished with.
+    fn starts_empty(&self) -> bool {
+        false
+    }
+
     /// Forgets everything carried from packet to packet: the next
     /// packet does not follow the last.
     fn reset(&mut self);
@@ -377,7 +390,7 @@ pub fn decoder_for(setup: &Setup<'_>) -> Result<Box<dyn PacketDecoder>, DecodeEr
 /// and the reading's warnings): `he-aac-core-only`, `he-aac-ps-left-out`,
 /// `aac-channel-left-out`, `aac-coupling-left-out`,
 /// `aac-damaged-silence`, `packets-dropped`, `opus-concealed`,
-/// `ogg-links-dropped`, and
+/// `ogg-links-dropped`, `ogg-start-by-position`, and
 /// `decoder-note` for any other. The words stay the decoders'; a new
 /// note gets its name here (`tests::every_note_has_a_name`).
 pub fn warning_code(message: &str) -> &'static str {
@@ -397,6 +410,8 @@ pub fn warning_code(message: &str) -> &'static str {
         "packets-dropped"
     } else if message.contains("Opus frames were empty or switched modes") {
         "opus-concealed"
+    } else if message.starts_with("the start was found by the Ogg pages' positions") {
+        "ogg-start-by-position"
     } else {
         "decoder-note"
     }
@@ -602,6 +617,10 @@ mod tests {
             (
                 "4 Opus frames were empty or switched modes without a redundant frame; libopus conceals them, here they are silence or start cold",
                 "opus-concealed",
+            ),
+            (
+                "the start was found by the Ogg pages' positions without reading all before it: if pages are missing there, what is given lies later than in a whole decode",
+                "ogg-start-by-position",
             ),
             ("anything else", "decoder-note"),
         ];

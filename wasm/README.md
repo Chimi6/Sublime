@@ -531,6 +531,7 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   | `packets-dropped` | Vorbis or Opus packets whose framing is damaged, dropped |
   | `opus-concealed` | Opus frames the reference decoder would conceal, silence or started cold here |
   | `ogg-links-dropped` | a later link of a chained Ogg file coded otherwise than the first (another codec, rate or channels): it and the links after it |
+  | `ogg-start-by-position` | nothing: a span of an Ogg file was jumped to, and a page missing in the part not read (rare: a damaged file) would put it later than in a whole decode |
   | `decoder-note` | anything else a decoder says (read `message`) |
 
   `he-aac-core-only` is in `probeAudio`'s answer when the setup states
@@ -570,16 +571,19 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   WebM jump to the cluster before the start that the Cues name (read
   alone, where the seek head says they lie) or, without cues, that the
   cluster headers say (read one after another, each passed by its
-  size); MPEG-TS bisects the file on its audio's PES times. Where the
+  size); MPEG-TS bisects the file on its audio's PES times, and Ogg on
+  its pages' positions, which place the packets there exactly (Vorbis
+  too). In Matroska, WebM and MPEG-TS, where the
   packets after such a jump lie is read from their times, which the
   codec's step (MP3's 1,152 or 576 frames, AAC's 1,024, Opus's 120)
   makes exact, or from a FLAC frame's own number; a jump the packets
   there do not bear out (their times disagree with their lengths) is
-  undone, as is any for PCM and Vorbis. What is read from the start,
-  Ogg among it, passes the packets before the span without decoding
-  them (Vorbis is the exception: a packet's
-  length depends on the one before, so a Vorbis span is decoded from
-  the start and cut). Before the start an AAC decoder is run through
+  undone, in Ogg too (whose jumps carry a warning in `warnings`, as a
+  page lost in the part not read cannot be seen), as is any for PCM and Vorbis in Matroska and
+  WebM. What is read from the start passes the packets before the span
+  without decoding them (Vorbis is the exception: a packet's length
+  depends on the one before, so there a Vorbis span is decoded from the
+  start and cut). Before the start an AAC decoder is run through
   two packets and an Opus decoder through 64, after which their output
   is that of decoding from the start, bit for bit, but for AAC's
   perceptual noise substitution: its noise generator runs through the

@@ -117,6 +117,13 @@ impl Decoder {
         self.identification.blocksizes
     }
 
+    /// The size of the block `packet` holds, from its first bits;
+    /// `None` for a packet `decode` passes over.
+    pub fn block_size(&self, packet: &[u8]) -> Option<usize> {
+        let shape = self.start(&mut BitReader::new(packet))?;
+        Some(self.identification.blocksizes[usize::from(shape.long)])
+    }
+
     /// Forgets the block before: the next packet yields no frames, as
     /// the first did. For a seek, after which the packets no longer
     /// follow one another.
