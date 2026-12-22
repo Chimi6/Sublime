@@ -511,7 +511,8 @@ pub fn vorbis(_setup: &Setup<'_>) -> Result<Box<dyn PacketDecoder>, DecodeError>
 /// Vorbis: the first packet after the start or a seek decodes to
 /// nothing, each after to a quarter of its block and of the one before.
 /// How long a packet is depends on the one before, so a seek does not
-/// count packets: the reading decodes from the start and cuts.
+/// count packets: the reading decodes from the start, or from where an
+/// Ogg file's pages say a packet lies, and cuts.
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub struct VorbisDecoder {
     decoder: crate::io::vorbis::Decoder,
@@ -564,6 +565,16 @@ impl PacketDecoder for VorbisDecoder {
 
     fn frames_in(&self, _packet: &[u8]) -> Option<u32> {
         None
+    }
+
+    fn frames_after(&self, before: &[u8], packet: &[u8]) -> Option<u32> {
+        let before = self.decoder.block_size(before)?;
+        let size = self.decoder.block_size(packet)?;
+        u32::try_from(before / 4 + size / 4).ok()
+    }
+
+    fn starts_empty(&self) -> bool {
+        true
     }
 
     fn reset(&mut self) {

@@ -333,10 +333,17 @@ pub trait Steps {
         None
     }
 
+    /// The pages of `track` in an Ogg file, for a seek to find: `None`
+    /// from any other demuxer, before the header is out, and once the
+    /// track's first link is over.
+    fn pages(&self, _track: usize) -> Option<Pages> {
+        None
+    }
+
     /// Goes on from `offset`, the start of a unit (a Matroska cluster,
-    /// a transport packet), dropping what was held of the units before
-    /// it: a seek. False from a demuxer that cannot, or before the
-    /// header is out.
+    /// a transport packet, an Ogg page), dropping what was held of the
+    /// units before it: a seek. False from a demuxer that cannot, or
+    /// before the header is out.
     fn jump(&mut self, _offset: u64) -> Result<bool, MediaError> {
         Ok(false)
     }
@@ -357,6 +364,18 @@ pub struct Landmarks {
     pub segment: u64,
     pub cues: Option<u64>,
     pub scale: u64,
+}
+
+/// The pages of one track of an Ogg file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pages {
+    /// The serial number of the track's stream.
+    pub serial: u32,
+    /// The serial numbers of every stream that begins the file: a page
+    /// of any other is of a later link.
+    pub serials: Vec<u32>,
+    /// Where the next page read starts.
+    pub next: u64,
 }
 
 /// Runs `demuxer` into `sink` until the input ends or the sink wants no

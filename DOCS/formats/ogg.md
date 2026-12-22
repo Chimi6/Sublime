@@ -75,6 +75,33 @@ apart by serial number, at most `limits::OGG_STREAMS` (64).
 - **Theora.** One frame a packet, timed by counting at the stream's
   frame rate; a key frame is a packet whose second bit is clear.
 
+## Seeking
+
+A span that is decoded (`audio::decode::carried::pages`) is jumped to.
+The file is bisected in probes of 64 KB on the positions of the audio
+stream's pages (its serial number, the checksum of each page that lies
+whole in the probe), to the third page from the last that ends at or
+before the start less the decoder's warm-up and a margin. There the
+reader starts as after a lost page: the end of a packet begun earlier is
+dropped, and the first page's position less what its packets hold says
+where they lie. A Vorbis packet's length hangs on the block before it, so
+the first whole packet counts as nothing and decodes to nothing, and the
+next one's frames, the first given, are the whole decode's bit for bit.
+
+The jump is believed when, on the first three pages of the file and on
+the three landed on, every packet starts where the one before ends by the
+lengths the decoder gives, and the pages seen on the way are in order of
+position and sequence number. Otherwise the file is read from its start.
+A page of a stream that did not begin the file is a later link of a
+chain: it lies past every position of the first link, so a span in a
+later link is reached by reading on from the end of the first.
+
+Pages between those looked at are not seen. If one was lost there, a jump
+goes by the positions, which still count it, where a whole decode joins
+what is left and runs early by as much. Links that share a serial number,
+which RFC 3533 forbids, are told apart by pages out of order; a short
+link before a much longer one of the same number is not.
+
 ## Writing
 
 Each track is a logical stream; first pages of all streams, then the
@@ -110,7 +137,8 @@ description.
 ## Not done
 
 - Vorbis, Opus and Theora are not decoded; Theora is not written.
-- Seeking: a cut reads from the start.
+- A copy's cut (`--start` into another container) reads from the start;
+  a decoding's jumps (above).
 - Opus channel mapping families are carried, never interpreted; R128
   gain tags are tags like any other.
 - A chained file is not written as a chain, and multiplexed streams are

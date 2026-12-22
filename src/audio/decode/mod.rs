@@ -321,6 +321,19 @@ pub trait PacketDecoder {
     /// packet does not say.
     fn frames_in(&self, packet: &[u8]) -> Option<u32>;
 
+    /// The frames `packet` decodes to when it follows `before`: for a
+    /// codec whose packets' lengths hang on the packet before (Vorbis),
+    /// which `frames_in` cannot say. `None` when the two do not say.
+    fn frames_after(&self, _before: &[u8], packet: &[u8]) -> Option<u32> {
+        self.frames_in(packet)
+    }
+
+    /// Whether the first packet after a `reset` decodes to nothing, only
+    /// starting the overlap the next is finished with.
+    fn starts_empty(&self) -> bool {
+        false
+    }
+
     /// Forgets everything carried from packet to packet: the next
     /// packet does not follow the last.
     fn reset(&mut self);

@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Changed
+
+- `decodeAudio(source, { start, end })`, and `--start`/`--end` where the command line decodes, jump to a span in an Ogg file (Vorbis, Opus or FLAC) instead of reading the file from its start: the file is bisected on its pages' positions, and the packets there are placed by the position of the page they end on. A second at 45:00 of an hour's file reads 2.8 to 2.9 MB (39 MB of Vorbis, 47 to 49 MB of Opus and 136 MB of FLAC before), and an hour's Vorbis is no longer decoded up to the span (8 s, now 0.02 s). The samples are those of a whole decode, bit for bit. Where the pages' positions are missing or do not agree with the packets, the file is read from its start as before.
+
 ## [1.7.1] - 2026-12-21
 
 ### Fixed
