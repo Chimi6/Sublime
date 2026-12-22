@@ -7,7 +7,7 @@
 use std::io::{self, Write};
 
 use super::codecs::{self, VorbisModes};
-use super::page::PageWriter;
+use super::page::{self, PageWriter};
 use super::reader::PICTURE_FIELD;
 use crate::io::flac::meta::{
     BLOCK_PICTURE, BLOCK_VORBIS_COMMENT, StreamInfo, write_comments, write_picture,
@@ -31,6 +31,51 @@ pub fn holds(track: &Track, opus_only: bool) -> bool {
         return track.codec == Codec::Opus;
     }
     matches!(track.codec, Codec::Opus | Codec::Vorbis | Codec::Flac)
+}
+
+/// The packets that go into the streams' serial numbers, and are held
+/// for it, at most; and at most `PAGE_BYTES` of them.
+const NUMBERED_PACKETS: usize = 512;
+
+/// Ogg wants streams' serial numbers to differ, so that files can be
+/// put end to end, and the same input must give the same file: the
+/// numbers are a checksum of the headers and of the first packets.
+/// Nothing is written until those are here.
+#[derive(Default)]
+struct Waiting {
+    /// Each stream's first header packet, and the others.
+    headers: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
+    packets: Vec<Early>,
+    bytes: usize,
+}
+
+/// A packet held until the serial numbers are known.
+struct Early {
+    track: usize,
+    pts: i64,
+    discard_end: u64,
+    data: Vec<u8>,
+}
+
+impl Waiting {
+    /// The first stream's serial number; the others' count on from it.
+    fn serial(&self) -> u32 {
+        let mut sum = u32::MAX;
+        let mut add = |bytes: &[u8]| {
+            sum = page::crc_update(sum, &(bytes.len() as u64).to_le_bytes());
+            sum = page::crc_update(sum, bytes);
+        };
+        for (first, rest) in &self.headers {
+            add(first);
+            for packet in rest {
+                add(packet);
+            }
+        }
+        for packet in &self.packets {
+            add(&packet.data);
+        }
+        sum
+    }
 }
 
 enum Counting {
@@ -58,6 +103,8 @@ struct Stream {
 pub struct OggWriter<'a> {
     output: Box<dyn Write + 'a>,
     streams: Vec<Stream>,
+    /// What is held until the streams have their serial numbers.
+    waiting: Option<Waiting>,
     notes: Notes,
 }
 
@@ -72,8 +119,78 @@ impl<'a> OggWriter<'a> {
         OggWriter {
             output,
             streams: Vec::new(),
+            waiting: None,
             notes: Notes::default(),
         }
+    }
+
+    /// Gives the streams their serial numbers and writes what was held.
+    fn release(&mut self) -> io::Result<()> {
+        let Some(waiting) = self.waiting.take() else {
+            return Ok(());
+        };
+        let serial = waiting.serial();
+        // Every stream's first page comes before any other page.
+        for (index, (stream, (first, _))) in
+            self.streams.iter_mut().zip(&waiting.headers).enumerate()
+        {
+            stream.pages = PageWriter::new(serial.wrapping_add(index as u32));
+            stream.pages.packet(&mut self.output, first, 0)?;
+            stream.pages.flush(&mut self.output, false)?;
+        }
+        for (stream, (_, rest)) in self.streams.iter_mut().zip(&waiting.headers) {
+            for packet in rest {
+                stream.pages.packet(&mut self.output, packet, 0)?;
+            }
+            // Data starts on a fresh page.
+            stream.pages.flush(&mut self.output, false)?;
+        }
+        for early in &waiting.packets {
+            self.write(early.track, early.pts, early.discard_end, &early.data)?;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, track: usize, pts: i64, discard_end: u64, data: &[u8]) -> io::Result<()> {
+        let Some(stream) = self.streams.get_mut(track) else {
+            return Ok(());
+        };
+        let samples = match &mut stream.counting {
+            Counting::Opus => codecs::opus_samples(data),
+            Counting::Vorbis(modes) => modes.samples(data),
+            Counting::Flac => codecs::flac_samples(data),
+        };
+        if !stream.started {
+            stream.started = true;
+            // A stream that does not start at zero says so in its
+            // first page's position.
+            let start = rescale(pts, u64::from(stream.rate), u64::from(stream.timescale));
+            let position = start.saturating_add(stream.pre_skip);
+            // The first Vorbis packet decodes to nothing, so a Vorbis
+            // stream that starts on time has its second packet at zero.
+            if position > 0 {
+                stream.position = position;
+                stream.page_start = position;
+            }
+        }
+        let page_full = stream.position.saturating_sub(stream.page_start) >= i64::from(stream.rate)
+            || stream.pages.held_bytes() >= PAGE_BYTES
+            || stream.pages.free_segments() < data.len() / 255 + 1;
+        if page_full && !stream.pages.is_empty() {
+            stream.pages.flush(&mut self.output, false)?;
+            stream.page_start = stream.position;
+        }
+        stream.position = stream.position.saturating_add(i64::from(samples));
+        let discard = rescale(
+            discard_end.min(i64::MAX as u64) as i64,
+            u64::from(stream.rate),
+            u64::from(stream.timescale),
+        );
+        let kept = stream
+            .position
+            .saturating_sub(discard.clamp(0, i64::from(samples)));
+        let granule = kept.max(0) as u64;
+        stream.pages.packet(&mut self.output, data, granule)
     }
 }
 
@@ -121,8 +238,7 @@ impl MediaSink for OggWriter<'_> {
             self.notes
                 .lose("attachments are dropped: Ogg does not hold them");
         }
-        // Every stream's first page comes before any other page.
-        let mut later: Vec<Vec<Vec<u8>>> = Vec::new();
+        let mut waiting = Waiting::default();
         for (index, track) in header.tracks.iter().enumerate() {
             if !holds(track, false) {
                 return Err(cannot_hold(format!(
@@ -133,7 +249,6 @@ impl MediaSink for OggWriter<'_> {
             // The file's tags go in the first stream's comments.
             let empty = Metadata::default();
             let metadata = if index == 0 { &header.metadata } else { &empty };
-            let mut pages = PageWriter::new(0x5375_626C_u32.wrapping_add(index as u32));
             let damaged = || {
                 cannot_hold(format!(
                     "{}: its configuration is damaged",
@@ -230,11 +345,9 @@ impl MediaSink for OggWriter<'_> {
             if rate == 0 {
                 return Err(damaged());
             }
-            pages.packet(&mut self.output, &first, 0)?;
-            pages.flush(&mut self.output, false)?;
-            later.push(rest);
+            waiting.headers.push((first, rest));
             self.streams.push(Stream {
-                pages,
+                pages: PageWriter::new(0),
                 counting,
                 rate,
                 timescale: track.timescale,
@@ -244,63 +357,29 @@ impl MediaSink for OggWriter<'_> {
                 started: false,
             });
         }
-        for (stream, packets) in self.streams.iter_mut().zip(later) {
-            for packet in packets {
-                stream.pages.packet(&mut self.output, &packet, 0)?;
-            }
-            // Data starts on a fresh page.
-            stream.pages.flush(&mut self.output, false)?;
-        }
+        self.waiting = Some(waiting);
         Ok(())
     }
 
     fn packet(&mut self, packet: &Packet<'_>) -> io::Result<()> {
-        let Some(stream) = self.streams.get_mut(packet.track) else {
-            return Ok(());
+        let Some(waiting) = &mut self.waiting else {
+            return self.write(packet.track, packet.pts, packet.discard_end, packet.data);
         };
-        let samples = match &mut stream.counting {
-            Counting::Opus => codecs::opus_samples(packet.data),
-            Counting::Vorbis(modes) => modes.samples(packet.data),
-            Counting::Flac => codecs::flac_samples(packet.data),
-        };
-        if !stream.started {
-            stream.started = true;
-            // A stream that does not start at zero says so in its
-            // first page's position.
-            let start = rescale(
-                packet.pts,
-                u64::from(stream.rate),
-                u64::from(stream.timescale),
-            );
-            let position = start.saturating_add(stream.pre_skip);
-            // The first Vorbis packet decodes to nothing, so a Vorbis
-            // stream that starts on time has its second packet at zero.
-            if position > 0 {
-                stream.position = position;
-                stream.page_start = position;
-            }
+        waiting.bytes += packet.data.len();
+        waiting.packets.push(Early {
+            track: packet.track,
+            pts: packet.pts,
+            discard_end: packet.discard_end,
+            data: packet.data.to_vec(),
+        });
+        if waiting.bytes >= PAGE_BYTES || waiting.packets.len() >= NUMBERED_PACKETS {
+            self.release()?;
         }
-        let page_full = stream.position.saturating_sub(stream.page_start) >= i64::from(stream.rate)
-            || stream.pages.held_bytes() >= PAGE_BYTES
-            || stream.pages.free_segments() < packet.data.len() / 255 + 1;
-        if page_full && !stream.pages.is_empty() {
-            stream.pages.flush(&mut self.output, false)?;
-            stream.page_start = stream.position;
-        }
-        stream.position = stream.position.saturating_add(i64::from(samples));
-        let discard = rescale(
-            packet.discard_end.min(i64::MAX as u64) as i64,
-            u64::from(stream.rate),
-            u64::from(stream.timescale),
-        );
-        let kept = stream
-            .position
-            .saturating_sub(discard.clamp(0, i64::from(samples)));
-        let granule = kept.max(0) as u64;
-        stream.pages.packet(&mut self.output, packet.data, granule)
+        Ok(())
     }
 
     fn finish(&mut self) -> io::Result<()> {
+        self.release()?;
         for stream in &mut self.streams {
             stream.pages.flush(&mut self.output, true)?;
         }
