@@ -277,7 +277,8 @@ export class Muxer {
    * clockwise a player turns the picture), `encoderDelay` and `padding`
    * (samples of a channel the encoder put before the first and after the
    * last: an edit list leaves them out, so sound starts with picture; for
-   * Opus in WebM and Matroska the delay is its pre-skip and CodecDelay),
+   * Opus in WebM and Matroska the delay is its pre-skip and CodecDelay;
+   * a video track's `encoderDelay` is ignored, with a warning at `finish`),
    * `colorSpace` (the config's own is taken otherwise: a `colr` box) and
    * `pixelAspect` (`{ num, den }`; otherwise from `displayAspectWidth` and
    * `displayAspectHeight`: a `pasp` box). Returns the track's number, for

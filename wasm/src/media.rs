@@ -705,6 +705,8 @@ struct Muxer {
     /// its configuration is read.
     waiting: Vec<Waiting>,
     waiting_bytes: usize,
+    /// What `finish` says beside the writer's own warnings.
+    warnings: Vec<String>,
 }
 
 /// The most bytes of chunks held while an AV1 track's first key frame
@@ -902,6 +904,7 @@ pub fn mux_open(text: &str) -> Result<usize, String> {
         pusher: None,
         waiting: Vec::new(),
         waiting_bytes: 0,
+        warnings: Vec::new(),
     };
     MUXERS.with(|muxers| {
         let mut muxers = muxers.borrow_mut();
@@ -1005,6 +1008,15 @@ pub fn mux_track(handle: usize, text: &str, description: &[u8]) -> Result<usize,
             // anything is written. An AV1 track's record may come with
             // its first key frame.
             push::track_from(&track, muxer.tracks.len() as u32 + 1, webm)?;
+        }
+        if track.kind == TrackKind::Video && extras.encoder_delay.take().is_some() {
+            // A video encoder primes nothing: its first chunk's
+            // timestamp is when the first frame is shown. An edit list
+            // skipping ticks would only hide that frame.
+            muxer.warnings.push(format!(
+                "track {}: encoderDelay is for audio and was ignored on this video track (its first frame is shown at its timestamp)",
+                muxer.tracks.len()
+            ));
         }
         muxer.rates.push(track.audio.map(|audio| audio.sample_rate));
         muxer.tracks.push(track);
@@ -1242,6 +1254,7 @@ pub fn mux_finish(handle: usize, out: &mut Vec<u8>) -> Result<Finished, String> 
                 .collect();
             return Ok(Finished {
                 patches,
+                warnings: muxer.warnings,
                 ..Finished::default()
             });
         }
@@ -1250,7 +1263,11 @@ pub fn mux_finish(handle: usize, out: &mut Vec<u8>) -> Result<Finished, String> 
         Some(writer) => writer,
         None => make_writer(&mut muxer, brand)?,
     };
-    writer.finish(out).map_err(|error| error.to_string())
+    let mut finished = writer.finish(out).map_err(|error| error.to_string())?;
+    let mut warnings = std::mem::take(&mut muxer.warnings);
+    warnings.append(&mut finished.warnings);
+    finished.warnings = warnings;
+    Ok(finished)
 }
 
 /// Drops a muxer without finishing its file.

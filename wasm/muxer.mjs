@@ -561,6 +561,31 @@ if (!threaded) {
   }
 }
 
+// --- 9. encoderDelay on a video track: ignored, with a warning ---
+// A video encoder primes nothing; an edit skipping the delay hid the
+// first frame (the picture started a frame late).
+for (const format of ["mp4", "mkv"]) {
+  const written = sink();
+  const mux = sublime.createMuxer(format, { onData: written.onData });
+  const v = mux.addTrack(videoConfig, { encoderDelay: 1024 });
+  for (const packet of video) {
+    const micros = (ticks) => Math.round(ticks * 1e6 / packet.scale);
+    mux.addChunk(v, packet.data, { timestamp: micros(packet.pts), dts: micros(packet.dts), duration: micros(packet.duration), key: packet.key === 1 });
+  }
+  const finished = await mux.finish();
+  const file = written.file();
+  check(finished.warnings.length === 1 && /encoderDelay/.test(finished.warnings[0]), `video encoderDelay (${format}): a warning says it was ignored: ${finished.warnings}`);
+  const probed = ffprobe(`video-encoder-delay.${format}`, file);
+  check(!probed || (probed.errors === "" && Math.abs(Number(probed.streams[0].start_time)) < 0.001), `video encoderDelay (${format}): the first frame is shown at zero: ${JSON.stringify(probed)}`);
+  if (format === "mp4") {
+    const elst = box(file, "elst");
+    // The edit's media time is the reordering alone: two frames.
+    const mdhd = box(file, "mdhd");
+    const scale = u32(mdhd, 12);
+    check(elst && i32(elst, 12) === Math.round(2 * 1024 / 12288 * scale), `video encoderDelay: the edit skips only the reordering: ${elst && Buffer.from(elst).toString("hex")}`);
+  }
+}
+
 if (threaded) {
   sublime.close();
 }

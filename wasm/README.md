@@ -1464,7 +1464,11 @@ The muxer:
   the encoder put before the first sample and after the last: the
   track's edit list starts after the one and ends before the other, so
   sound starts with picture (an AAC track also gets a `roll` sample
-  group of -1, as ffmpeg writes, whatever is given). `colorSpace` (the
+  group of -1, as ffmpeg writes, whatever is given). `encoderDelay` is
+  for audio: a video encoder primes nothing (its first chunk is shown at
+  its timestamp), so on a video track it is ignored, and `finish` says
+  so in `warnings`; an edit skipping it would only hide the first frame.
+  `colorSpace` (the
   config's own when not given: WebCodecs' names, `bt709`, `bt470bg`,
   `smpte170m`, `bt2020`, `smpte432`; `bt709`, `smpte170m`, `linear`,
   `iec61966-2-1`, `pq`, `hlg`; `rgb`, `bt709`, `bt470bg`, `smpte170m`,
