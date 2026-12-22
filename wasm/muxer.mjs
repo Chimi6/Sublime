@@ -1071,6 +1071,32 @@ for (const timescale of [24_000, 96_000, 1_000_000]) {
   demuxer.close();
 }
 
+// --- 17. Options no one knows ---
+{
+  const refused = async (wanted, run) => {
+    const said = await throws(run);
+    check(wanted.test(said), `an unknown option is named: ${wanted}, said "${said}"`);
+  };
+  const mux = sublime.createMuxer("mp4");
+  await refused(/createMuxer has no option "fastStart"/, () => sublime.createMuxer("mp4", { fastStart: true }));
+  await refused(/addTrack has no option "encoder"/, () => mux.addTrack(videoConfig, { encoder: 1 }));
+  await refused(/sampleEntry "avc4" is not one of/, () => mux.addTrack(videoConfig, { sampleEntry: "avc4" }));
+  await refused(/sampleEntry "hev1" is not one of/, () => mux.addTrack(videoConfig, { sampleEntry: "hev1" }));
+  await refused(/sampleEntry "avc3" is not one of vp09/, () => mux.addTrack({ codec: "vp09.00.10.08", codedWidth: 64, codedHeight: 64 }, { sampleEntry: "avc3" }));
+  const track = mux.addTrack(videoConfig, { "sample-entry": "avc1", name: "Picture", language: undefined, whatever: undefined });
+  await refused(/addDescription has no option "sampleEntry"/, () => mux.addDescription(track, videoConfig, { sampleEntry: "avc3" }));
+  await refused(/copySamples has no option "at"/, () => mux.copySamples(track, null, 1, 0, 1, { at: 0 }));
+  await refused(/addChunk has no option "pts"/, () => mux.addChunk(track, video[0].data, { pts: 0, key: true }));
+  // What README documents, and what WebCodecs hands over, all at once.
+  await mux.addChunk(track, video[0].data, { timestamp: 0, dts: 0, duration: 1, type: "key", key: true, description: 0, decoderConfig: videoConfig, svc: {}, alphaSideData: undefined });
+  check((await mux.finish()).warnings.length === 0, "refused options leave the muxer usable");
+  const all = sublime.createMuxer("mp4", {
+    layout: "faststart", faststart: true, fragmented: false, reserve: 4096, expectedDuration: 1, fragmentDuration: 1, tags: {}, onData: () => {},
+    video: true, audio: false, tracks: [], chapters: [], cover: undefined,
+  });
+  all.close();
+}
+
 if (threaded) {
   sublime.close();
 }

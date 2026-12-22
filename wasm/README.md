@@ -1610,6 +1610,14 @@ differs for WebM and Matroska is said under "WebM and Matroska" below.
   An engine without resizable buffers gathers the pieces and joins them
   at the end, as before.
 
+An option none of these calls knows is refused by name (`createMuxer has
+no option "fastStart"`), in `createMuxer`, `addTrack`, `addDescription`,
+`copySamples` and `addChunk`'s `meta`; so is a `sampleEntry` that is not
+one of the codec's. One whose value is `undefined` counts as not given.
+Decoder configs are WebCodecs' own and are not checked, and `addChunk`
+takes the metadata an encoder hands over (`decoderConfig`, `svc`,
+`alphaSideData`) and passes over it.
+
 The muxer:
 
 - `addVideoChunk(chunk, metadata)`, `addAudioChunk(chunk, metadata)`: an

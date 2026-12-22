@@ -22,6 +22,7 @@ section under a version heading.
 
 - A Matroska or WebM file that ends inside an element after its first packet (a download cut short, a recording that was killed) is read as far as it goes, with a warning, by `convert`, `remux`, `decodeAudio` and `openDemuxer` alike; it was refused ("the file ends inside an element"). A file cut inside what it keeps after its clusters (tags, attachments the seek head names) is read without them.
 - Size budgets raised to about 1% over what is built, for the copy beside encoded chunks, the config parser and the chapters (27 KB in the small modules, 55 KB in the fast, 49 KB in the threaded): the modules to 4,398,000, 7,355,000 and 6,966,000 bytes (they are 4,354,458, 7,281,973 and 6,896,922), `sublime-media` to 715,000, 1,193,000 and 1,117,000 (707,802, 1,181,110 and 1,106,069), `sublime-audio` to 1,463,000, 2,526,000 and 2,480,000 (1,448,598, 2,501,411 and 2,455,179).
+- An option `createMuxer`, `addTrack`, `addDescription`, `copySamples` or `addChunk`'s `meta` does not know is refused by name, and so is a `sampleEntry` that is not one of the codec's; they were passed over in silence (1.7.0 wrote `avc3` as `avc1`). An option whose value is `undefined` counts as not given, and decoder configs are not checked.
 
 ### Fixed
 

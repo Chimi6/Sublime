@@ -52,6 +52,35 @@ function named(options) {
   ]));
 }
 
+/**
+ * `named`, with only the names in `known` let through: a name this
+ * version does not know is refused rather than passed over, so that a
+ * page asking for something newer hears of it. One whose value is
+ * `undefined` was not given.
+ */
+function checked(options, known, what) {
+  const given = named(options ?? {});
+  for (const [key, value] of Object.entries(given)) {
+    if (value !== undefined && !known.includes(key)) {
+      throw new TypeError(`${what} has no option "${key}" (it takes ${known.join(", ")})`);
+    }
+  }
+  return given;
+}
+
+const MUXER_OPTIONS = [
+  "layout", "faststart", "fragmented", "reserve", "expectedDuration", "fragmentDuration", "tags", "onData",
+  "video", "audio", "tracks", "chapters", "cover",
+];
+const TRACK_OPTIONS = [
+  "timescale", "language", "name", "rotation", "encoderDelay", "padding", "colorSpace", "pixelAspect", "sampleEntry",
+];
+const DESCRIPTION_OPTIONS = ["colorSpace", "pixelAspect"];
+const COPY_OPTIONS = ["atTicks", "dtsAtTicks"];
+/** A chunk's `meta`: its own, and what WebCodecs hands an output callback beside a chunk. */
+const CHUNK_OPTIONS = ["timestamp", "duration", "type", "key", "dts", "description", "decoderConfig", "svc", "alphaSideData"];
+const SAMPLE_ENTRIES = { h264: ["avc1", "avc3"], hevc: ["hvc1", "hev1"] };
+
 /** `next` of a value, now or when it arrives: the unthreaded module answers at once, the threaded one by message. */
 function chain(value, next) {
   return value instanceof Promise ? value.then(next) : next(value);
@@ -668,7 +697,7 @@ export class Muxer {
     const {
       layout, faststart, fragmented, reserve, expectedDuration, fragmentDuration, tags = {}, onData,
       video, audio, tracks = [], chapters, cover,
-    } = named(options);
+    } = checked(options, MUXER_OPTIONS, "createMuxer");
     const picture = cover ? view(cover.bytes ?? cover, "the cover").slice() : null;
     const marks = chapterLines(chapters);
     this.#backend = backend;
@@ -806,9 +835,13 @@ export class Muxer {
     if (this.#started) {
       throw new Error("tracks are added before the first chunk is written");
     }
-    extra = named(extra);
+    extra = checked(extra, TRACK_OPTIONS, "addTrack");
     const description = config.description ? view(config.description, "the description").slice() : new Uint8Array(0);
     const sampleEntry = extra.sampleEntry ?? config.sampleEntry;
+    const entries = SAMPLE_ENTRIES[codecName(config.codec)] ?? [];
+    if (sampleEntry !== undefined && sampleEntry !== null && !entries.includes(sampleEntry)) {
+      throw new TypeError(`sampleEntry "${sampleEntry}" is not one of ${config.codec}'s (${entries.length > 0 ? entries.join(", ") : "it takes none"})`);
+    }
     const inBand = sampleEntry === "avc3" || sampleEntry === "hev1";
     const own = this.#described(config.codec, description, inBand);
     const codec = codecName(config.codec);
@@ -878,6 +911,7 @@ export class Muxer {
    * file, unless the sets are in band.
    */
   addDescription(track, config, extra = {}) {
+    extra = checked(extra, DESCRIPTION_OPTIONS, "addDescription");
     if (this.#finished) {
       throw new Error("the muxer is finished");
     }
@@ -909,7 +943,6 @@ export class Muxer {
       return state.descriptions.push(described) - 1;
     }
     // In band too the module is told of it: how far the stream reorders.
-    extra = named(extra);
     const text = lines({
       codec: config.codec,
       width: config.codedWidth ?? config.width,
@@ -956,7 +989,7 @@ export class Muxer {
    * chunks too (`meta.dts`): they are worked out across the joins.
    */
   async copySamples(track, demuxer, sourceTrackId, first, count, options = {}) {
-    const { atTicks, dtsAtTicks } = named(options);
+    const { atTicks, dtsAtTicks } = checked(options, COPY_OPTIONS, "copySamples");
     const state = this.#tracks[track];
     if (!state) {
       throw new Error(`there is no track ${track}`);
@@ -1179,6 +1212,7 @@ export class Muxer {
    * wait in memory while `onData` is slower than they come.
    */
   addChunk(track, chunk, meta = {}) {
+    meta = checked(meta, CHUNK_OPTIONS, "addChunk");
     if (this.#finished) {
       throw new Error("the muxer is finished");
     }
