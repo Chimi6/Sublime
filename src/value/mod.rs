@@ -31,6 +31,14 @@ pub trait ValueSink {
     fn scalar(&mut self, scalar: Scalar<'_>) -> io::Result<()>;
 }
 
+/// Keeps each distinct note once: a reader or writer says what it lost the
+/// first time it loses it.
+pub fn note_once(notes: &mut Vec<String>, note: &str) {
+    if !notes.iter().any(|seen| seen == note) {
+        notes.push(note.to_string());
+    }
+}
+
 /// Appends a finite float in the shortest form that reads back exactly:
 /// exponent form past 1e21 or under 1e-6 (the JavaScript rule), otherwise
 /// plain, always with a fraction or exponent so no format reads it as an

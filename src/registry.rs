@@ -367,6 +367,10 @@ static CONVERTERS: &[Entry] = &[
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
     hub::XML_TO_YAML.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::INI_TO_JSON.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::JSON_TO_INI.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
     csv_to_json::TSV_TO_JSON.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
     csv_to_json::CSV_TO_JSONL.entry(),
@@ -986,6 +990,7 @@ mod tests {
                 "heic",
                 "html",
                 "ico",
+                "ini",
                 "jpeg",
                 "json",
                 "jsonl",

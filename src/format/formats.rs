@@ -327,6 +327,17 @@ pub static YAML: Format = Format {
     write_options: &[],
 };
 
+pub static INI: Format = Format {
+    id: "ini",
+    display_name: "INI",
+    extensions: &["ini", "cfg", "conf"],
+    magic: None,
+    category: Category::Data,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[],
+};
+
 pub static XML: Format = Format {
     id: "xml",
     display_name: "XML",

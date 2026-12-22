@@ -12,7 +12,7 @@ use crate::event::Context;
 use crate::format::Format;
 use crate::format::formats;
 use crate::io::json::{self, JsonWriter, from_tree};
-use crate::io::{toml, xml, yaml};
+use crate::io::{ini, toml, xml, yaml};
 use crate::value::{ChunkedText, Data, Span, Tree};
 
 #[derive(Clone, Copy)]
@@ -21,6 +21,7 @@ pub enum HubFormat {
     Toml,
     Yaml,
     Xml,
+    Ini,
 }
 
 pub struct HubPair {
@@ -70,6 +71,15 @@ fn read(
             let tree = json::parse(input)?;
             let root = tree.root;
             Ok((tree, root))
+        }
+        HubFormat::Ini => {
+            let text = read_text_document(&mut input)?;
+            let parsed = ini::parse(&text)?;
+            for note in parsed.notes {
+                context.loss(name, Location::default(), note);
+            }
+            let root = parsed.tree.root;
+            Ok((parsed.tree, root))
         }
         HubFormat::Toml => {
             let text = read_text_document(&mut input)?;
@@ -145,6 +155,21 @@ fn write(
                     Location::default(),
                     format!("{path}: null has no TOML form, dropped"),
                 );
+            }
+            Ok(())
+        }
+        HubFormat::Ini => {
+            if !tree.data(node).is_table() {
+                return Err(ConvertError::Unsupported(
+                    "an INI file is a table; the input is not an object".to_string(),
+                ));
+            }
+            let mut losses = Vec::new();
+            let mut text = ChunkedText::new(output);
+            ini::write_document(tree, node, &mut text, &mut losses);
+            text.finish()?;
+            for loss in losses {
+                context.loss(name, Location::default(), loss);
             }
             Ok(())
         }
@@ -299,6 +324,26 @@ pub static XML_TO_YAML: HubPair = HubPair {
     fidelity: Fidelity::Conditional(XML_READ),
 };
 
+pub static INI_TO_JSON: HubPair = HubPair {
+    name: "ini-to-json",
+    from: &formats::INI,
+    to: &formats::JSON,
+    read: HubFormat::Ini,
+    write: HubFormat::Json,
+    fidelity: Fidelity::Conditional("comments are dropped"),
+};
+
+pub static JSON_TO_INI: HubPair = HubPair {
+    name: "json-to-ini",
+    from: &formats::JSON,
+    to: &formats::INI,
+    read: HubFormat::Json,
+    write: HubFormat::Ini,
+    fidelity: Fidelity::Conditional(
+        "the root must be an object; numbers, booleans, and dates become text; nested tables become dotted sections; arrays become repeated keys (empty and one-item arrays are not kept); arrays and tables inside arrays become JSON text",
+    ),
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,7 +352,9 @@ mod tests {
     /// which loses nothing, declares itself lossless.
     #[test]
     fn pairs_declare_their_contracts() {
-        let pairs: [&HubPair; 12] = [
+        let pairs: [&HubPair; 14] = [
+            &INI_TO_JSON,
+            &JSON_TO_INI,
             &TOML_TO_JSON,
             &JSON_TO_TOML,
             &YAML_TO_JSON,

@@ -2,6 +2,8 @@
 
 use crate::converter::{ConvertError, Location};
 use crate::io::csv::CsvError;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+use crate::io::ini::IniError;
 use crate::io::json::JsonError;
 use crate::io::toml::TomlError;
 use crate::io::xml::XmlError;
@@ -34,6 +36,16 @@ impl From<JsonError> for ConvertError {
                 location,
                 message: "invalid UTF-8 in string".to_string(),
             },
+        }
+    }
+}
+
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+impl From<IniError> for ConvertError {
+    fn from(error: IniError) -> Self {
+        ConvertError::Malformed {
+            location: error.location,
+            message: error.message,
         }
     }
 }

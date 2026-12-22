@@ -124,7 +124,7 @@ formats.
 | YAML | yaml, yml | [x] | — | — | Shipped both ways (0.12.0): YAML 1.2 core schema, anchors, merge keys, multi-document, through the value hub. Notes in `formats/yaml.md`. |
 | TOML | toml | [x] | — | — | Shipped both ways (0.11.0): TOML <-> JSON through the value hub. Notes in `formats/toml.md`. |
 | XML | xml | [x] | — | — | Shipped both ways (0.13.0): XML <-> JSON under the xmltodict mapping, declared conditional. Notes in `formats/xml.md`. |
-| INI | ini, cfg | [ ] | A | S | Trivial reader; INI <-> JSON/TOML. |
+| INI | ini, cfg, conf | [x] | — | — | Shipped both ways: INI <-> JSON through the value hub. Notes in `formats/ini.md`. |
 | Java properties | properties | [ ] | B | S | Escapes and continuations; properties <-> JSON. |
 | .env | env | [ ] | B | S | Shell-quoted key values. |
 | JSON5, HJSON | json5, hjson | [ ] | B | S | Comments and trailing commas; one-way to JSON, or JSON pretty variants out. |

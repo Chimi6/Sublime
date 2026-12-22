@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- INI (`.ini`, `.cfg`, `.conf`) to and from JSON: sections, comments, quoted values, indented continuation lines, and repeated keys as arrays. Every value reads as a string; the dialect is in `formats/ini.md`.
+
 ## [1.7.1] - 2026-12-21
 
 ### Fixed

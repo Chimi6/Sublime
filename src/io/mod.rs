@@ -49,6 +49,8 @@ pub mod html;
 pub mod ico;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod id3;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod ini;
 #[cfg(any(feature = "media", feature = "heic", not(feature = "trimmed")))]
 pub mod isobmff;
 #[cfg(any(

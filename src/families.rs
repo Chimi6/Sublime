@@ -40,6 +40,7 @@ pub static FAMILIES: [Family; 10] = [
             &formats::YAML,
             &formats::TOML,
             &formats::XML,
+            &formats::INI,
         ],
         carries: &[],
         present: cfg!(any(feature = "data", not(feature = "trimmed"))),
