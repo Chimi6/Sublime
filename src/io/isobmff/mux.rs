@@ -20,6 +20,7 @@
 use std::io::Write;
 
 use crate::audio::Metadata;
+use crate::media::index::gcd;
 use crate::media::stream::Chapter;
 use crate::media::{Codec, Edit, MediaError, Packet, PacketSink, Track, TrackKind, rescale};
 
@@ -837,6 +838,10 @@ const CHUNK_BYTES: u64 = 1 << 20;
 /// frames is not held whole.
 const FRAGMENT_BYTES: usize = 32 << 20;
 
+/// The most ticks a second a movie counts in for its edit lists to be
+/// exact in tracks of several rates (44.1 and 48 kHz share 7,056,000).
+const MOST_MOVIE_TIMESCALE: u32 = 10_000_000;
+
 /// The most descriptions a track takes beside its first.
 const MOST_DESCRIPTIONS: usize = 255;
 
@@ -1155,6 +1160,30 @@ impl Mp4Writer {
     pub fn set_movie_timescale(&mut self, timescale: u32) {
         if !self.started {
             self.timescale = timescale.max(1);
+        }
+    }
+
+    /// Has edit lists counted finely enough to cut each audio track to
+    /// the sample: the movie's timescale is the least multiple of the
+    /// tracks' (their sampling rates). Rates with none below
+    /// `MOST_MOVIE_TIMESCALE` get the first track's; a file without
+    /// sound keeps its own. Before the first packet only.
+    pub fn count_edits_in_samples(&mut self) {
+        let mut scale = None;
+        for found in &self.tracks {
+            if found.out.track.kind != TrackKind::Audio {
+                continue;
+            }
+            let own = found.out.track.timescale.max(1);
+            let current = scale.unwrap_or(own);
+            let shared = u64::from(current / gcd(current, own)) * u64::from(own);
+            scale = Some(match u32::try_from(shared) {
+                Ok(shared) if shared <= MOST_MOVIE_TIMESCALE => shared,
+                _ => current,
+            });
+        }
+        if let Some(scale) = scale {
+            self.set_movie_timescale(scale);
         }
     }
 
@@ -1572,6 +1601,31 @@ impl Mp4Writer {
         Ok(())
     }
 
+    /// Takes the encoders' padding off the durations of the samples not
+    /// written yet, the last ones: a fragmented file's edit list went out
+    /// with its first piece, before the length was known, so where the
+    /// sound ends is said by how long its last samples last. What was
+    /// written already cannot be cut: a warning each.
+    fn cut_last_fragment(&mut self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for (index, found) in self.tracks.iter_mut().enumerate() {
+            let mut left = found.padding;
+            if found.out.track.kind == TrackKind::Audio {
+                for sample in found.fragment.iter_mut().rev() {
+                    let cut = left.min(i64::from(sample.duration));
+                    sample.duration -= cut as u32;
+                    left -= cut;
+                }
+            }
+            if left > 0 {
+                warnings.push(format!(
+                    "track {index}: {left} ticks of padding at the end are played: they lie in a piece of the fragmented file already written"
+                ));
+            }
+        }
+        warnings
+    }
+
     /// Ends the file: writes what is left of it and says what must be
     /// written back over its start.
     pub fn finish(&mut self, out: &mut dyn Write) -> Result<Finished, MediaError> {
@@ -1579,6 +1633,7 @@ impl Mp4Writer {
         self.check_described()?;
         self.start(out)?;
         if matches!(self.options.layout, Layout::Fragmented(_)) {
+            finished.warnings = self.cut_last_fragment();
             self.flush(out)?;
             if self.origin.is_none() {
                 self.origin = Some((0, 1));
@@ -2339,6 +2394,86 @@ mod tests {
         assert_eq!(sound[0].media_time, Some(1024));
         let shown = f64::from(100 * 1024 - 1024 - 500) / 48.0;
         assert_eq!(sound[0].duration, shown.round() as u64);
+    }
+
+    /// Forty AAC packets of 1,024 samples at `rate`, the first priming
+    /// and the last `padding` samples the encoder's own.
+    fn padded(layout: Layout, rate: u32, padding: i64) -> (Vec<u8>, Finished) {
+        let mut audio = audio_track();
+        audio.timescale = rate;
+        audio.config = match rate {
+            48_000 => vec![0x11, 0x88],
+            44_100 => vec![0x12, 0x08],
+            _ => vec![0x13, 0x88],
+        };
+        if let Some(info) = &mut audio.audio {
+            info.sample_rate = rate;
+        }
+        let mut writer = Mp4Writer::new(vec![audio], options(layout)).unwrap();
+        writer.set_shown_times();
+        writer.count_edits_in_samples();
+        writer.set_priming(0, 1024);
+        let mut out = Vec::new();
+        for index in 0..40i64 {
+            let at = time(index * 1024, index * 1024, true);
+            writer.write(0, at, &[index as u8; 16], &mut out).unwrap();
+        }
+        writer.set_padding(0, padding);
+        let finished = writer.finish(&mut out).unwrap();
+        apply(&mut out, &finished.patches);
+        if let Some(insert) = &finished.insert {
+            let at = insert.offset as usize;
+            out.splice(at..at, insert.bytes.iter().copied());
+        }
+        (out, finished)
+    }
+
+    #[test]
+    fn padding_is_exact_to_the_sample_in_every_layout() {
+        let layouts = [
+            Layout::End,
+            Layout::Front,
+            Layout::Reserve(4096),
+            Layout::Fragmented(300),
+        ];
+        for layout in layouts {
+            for rate in [48_000, 44_100, 22_050] {
+                for padding in [0, 1, 375, 1023, 1024, 1500] {
+                    let (file, finished) = padded(layout, rate, padding);
+                    // Padding past the last piece's only packet was
+                    // written with the piece before, which is said.
+                    if !finished.warnings.is_empty() {
+                        let fragmented = matches!(layout, Layout::Fragmented(_));
+                        assert!(fragmented && padding > 1024, "{layout:?}, {padding}");
+                        assert!(finished.warnings[0].contains("476 ticks of padding"));
+                        continue;
+                    }
+                    let mut source = file.as_slice();
+                    let opened = super::super::index::Indexed::open(&mut source).unwrap();
+                    let audio = opened.tracks[0].audio.clone().unwrap();
+                    assert_eq!(
+                        (audio.encoder_delay, i64::from(audio.padding)),
+                        (1024, padding),
+                        "{layout:?} at {rate}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tracks_of_two_rates_share_a_movie_timescale() {
+        let mut slow = audio_track();
+        slow.timescale = 44_100;
+        let mut fast = audio_track();
+        fast.timescale = 48_000;
+        let mut writer =
+            Mp4Writer::new(vec![video_track(), slow, fast], options(Layout::End)).unwrap();
+        writer.count_edits_in_samples();
+        assert_eq!(writer.timescale, 7_056_000);
+        let mut silent = Mp4Writer::new(vec![video_track()], options(Layout::End)).unwrap();
+        silent.count_edits_in_samples();
+        assert_eq!(silent.timescale, 1000);
     }
 
     #[test]

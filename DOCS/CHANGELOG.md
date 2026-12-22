@@ -21,6 +21,10 @@ section under a version heading.
 - A Matroska or WebM file that ends inside an element after its first packet (a download cut short, a recording that was killed) is read as far as it goes, with a warning, by `convert`, `remux`, `decodeAudio` and `openDemuxer` alike; it was refused ("the file ends inside an element"). A file cut inside what it keeps after its clusters (tags, attachments the seek head names) is read without them.
 - Size budgets raised to about 1% over what is built, for the copy beside encoded chunks, the config parser and the chapters (27 KB in the small modules, 55 KB in the fast, 49 KB in the threaded): the modules to 4,398,000, 7,355,000 and 6,966,000 bytes (they are 4,354,458, 7,281,973 and 6,896,922), `sublime-media` to 715,000, 1,193,000 and 1,117,000 (707,802, 1,181,110 and 1,106,069), `sublime-audio` to 1,463,000, 2,526,000 and 2,480,000 (1,448,598, 2,501,411 and 2,455,179).
 
+### Fixed
+
+- `createMuxer` cuts an encoder's priming and padding to the sample in MP4, MOV and M4A, as `encodeAudio`'s M4A does: a file with sound counts its edit list in the sound's rate (the least multiple of several), where it was milliseconds (375 samples of padding read back as 384). A fragmented file, whose edit list is written first, takes the padding off its last samples' durations; `openDemuxer` and `decodeAudio` read it from there (such a file's sound now ends where its last fragment says, not at the last packet's 1,024th sample). `encoderDelay` and `padding` are right too on a sound track whose `timescale` is not its sample rate.
+
 ## [1.7.1] - 2026-12-21
 
 ### Fixed

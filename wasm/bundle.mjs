@@ -342,8 +342,7 @@ const encoded = async (module) => {
 };
 // With containers, a page that exports video encodes its sound with this
 // bundle alone: the full module's packets to the byte, and an MP4 of them
-// that states their priming and padding (the edit list counts in the
-// movie's milliseconds, so the padding to the nearest).
+// that states their priming and padding to the sample.
 const encodesAsFull = async (module, what) => {
   if (!has("media")) {
     return;
@@ -363,7 +362,7 @@ const encodesAsFull = async (module, what) => {
   const { bytes } = await mux.finish();
   const demuxer = await module.openDemuxer(new Blob([bytes]));
   const [sound] = demuxer.tracks;
-  check(sound.codec === "aac" && sound.encoderDelay === 1024 && Math.abs(sound.padding - padding) <= RATE / 1000 && packets.length * 1024 === 1024 + SOUNDING + padding, `${what}: the MP4's priming and padding: ${sound.encoderDelay}, ${sound.padding} (${padding})`);
+  check(sound.codec === "aac" && sound.encoderDelay === 1024 && sound.padding === padding && packets.length * 1024 === 1024 + SOUNDING + padding, `${what}: the MP4's priming and padding: ${sound.encoderDelay}, ${sound.padding} (${padding})`);
   demuxer.close();
 };
 /** Decodes a FLAC in Ogg on `sublime` (`decodeAudio`), or checks that the build says it does not decode. */

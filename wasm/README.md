@@ -1608,7 +1608,11 @@ The muxer:
   returns its number. Before the first chunk. `encoderDelay` and
   `padding` (samples of a channel, or a video track's ticks) are what
   the encoder put before the first sample and after the last: the
-  track's edit list starts after the one and ends before the other, so
+  track's edit list starts after the one and ends before the other, to
+  the sample (a file with sound counts its edits in the sound's rate; a
+  fragmented file, whose edit list is written first, has the last
+  samples of its last piece last that much less, and `finish` warns of
+  what lies in a piece before it), so
   sound starts with picture (an AAC track also gets a `roll` sample
   group of -1, as ffmpeg writes, whatever is given). `encoderDelay` is
   for audio: a video encoder primes nothing (its first chunk is shown at

@@ -323,6 +323,21 @@ fn gapless(movie: &Movie) -> Option<(u32, u32)> {
     None
 }
 
+/// How much less than the track's first sample its last ones last, in
+/// ticks: what a fragmented file's muxer took off for the padding.
+fn shortfall(table: &TrackTable) -> i64 {
+    let Some(whole) = table.samples.first().map(|sample| sample.duration) else {
+        return 0;
+    };
+    table
+        .samples
+        .iter()
+        .rev()
+        .take_while(|sample| sample.duration < whole)
+        .map(|sample| i64::from(whole - sample.duration))
+        .sum()
+}
+
 /// Where a track's first presented sample sits on the movie's clock,
 /// in microseconds: the gaps its edit list starts with, and how far
 /// its first sample lies past the media time the list plays from.
@@ -522,11 +537,21 @@ fn describe_audio(table: &TrackTable, movie: &Movie, total: u64) -> AudioInfo {
             track.timescale,
         );
         let left = i64::try_from(total).unwrap_or(i64::MAX) - from - played;
-        // A movie's clock is coarser than the track's: less than one of
-        // its ticks left over is rounding, not padding.
-        let tick = rescale(1, movie.timescale, track.timescale);
+        // A movie's clock may be coarser than the track's: less than one
+        // of its ticks left over is rounding, not padding. One that
+        // counts the track's own ticks is exact.
+        let exact = movie.timescale.is_multiple_of(track.timescale.max(1));
+        let tick = if exact {
+            0
+        } else {
+            rescale(1, movie.timescale, track.timescale)
+        };
         if edit.duration > 0 && left > tick {
             info.padding = samples(left);
+        } else if edit.duration == 0 && movie.fragmented && track.codec == Codec::Aac {
+            // Its index went out before its length was known: the last
+            // samples last as much less as they are padding.
+            info.padding = samples(shortfall(table));
         }
     } else if let Some((delay, padding)) = gapless(movie) {
         info.encoder_delay = delay;

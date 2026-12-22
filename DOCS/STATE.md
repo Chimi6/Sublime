@@ -6,6 +6,8 @@ describes.
 
 ## Now
 
+- 2026-12-22: Video 1.8 (branch `feat/video-1.8`, from main at 1.7.1): `feat/media-aac-encoder`, `feat/demuxer-mkv-ts` and `feat/smart-render` merged in that order (PRs #219, #220 and #222, whose entries follow), then what they needed together and what LimeKit asked of `copySamples`.
+  - **Padding exact to the sample.** `Mp4Writer::count_edits_in_samples` (the browser's muxer calls it) has the movie's timescale the least multiple of the sound tracks' rates, up to 10,000,000; a file without sound stays at 1000. Fragmented: `cut_last_fragment`, and `finish` warns when the samples were written already.
 - 2026-12-21: Smart rendering in the browser's muxer, chapters and a cover (branch `feat/smart-render`, from main at 1.7.1; LimeKit's Video Studio plan, items S5 and S6).
   - **What a page gets.** `muxer.copySamples` (a source's samples between an encoder's chunks, as ranges of its `Blob`, re-timed), `addDescription`, `sampleEntry: "avc3" | "hev1"`, `sublime.parseVideoConfig`, `compatible`, `videoDescription`, `bitstream`, and `createMuxer`'s `chapters` and `cover` (`wasm/README.md`, "Samples copied beside encoded ones").
   - **Which form plays.** Both were built and tried (`DOCS/formats/mp4.md`, "Two streams in one track"; `bench/pairs/smart-render`). Parameter sets in band play in Chrome, ffmpeg and GStreamer, and play through in Firefox, whose picture can freeze after quick seeks near a join (its own fault: ffmpeg's `avc3` file does it too). Several sample descriptions stop Chrome's and Firefox's `<video>` at the join; `finish` warns of them.

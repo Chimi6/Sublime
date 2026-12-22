@@ -355,8 +355,7 @@ if (!threaded) {
     await mux.finish();
     const file = written.file();
     const elst = box(file, "elst");
-    const shown = Math.round(frames * 1000 / sampleRate);
-    check(elst && u32(elst, 4) === 1 && i32(elst, 12) === 1024 && Math.abs(u32(elst, 8) - shown) <= 1, `${format}: the priming and padding are cut: ${elst && Buffer.from(elst).toString("hex")}`);
+    check(elst && u32(elst, 4) === 1 && i32(elst, 12) === 1024 && u32(elst, 8) === frames && u32(box(file, "mvhd"), 12) === sampleRate, `${format}: the priming and padding are cut: ${elst && Buffer.from(elst).toString("hex")}`);
     const sgpd = box(file, "sgpd");
     check(sgpd && Buffer.from(sgpd.subarray(4, 8)).toString() === "roll" && u16(sgpd, 16) === 0xFFFF, `${format}: an AAC track has a roll group of -1`);
     const probed = ffprobe(`aac-primed.${format}`, file);
@@ -832,6 +831,28 @@ groupedDemuxer.close();
     await mux.finish();
   });
   check(/JPEG or a PNG/.test(said), `a cover that is no picture is refused: ${said}`);
+}
+
+const tone = async (sampleRate, frames) => {
+  const encoder = await sublime.createAudioEncoder("aac", { sampleRate, channels: 1, quality: 70 });
+  const made = await encoder.encode([Float32Array.from({ length: frames }, (_, index) => Math.sin(index / sampleRate * 440 * 2 * Math.PI) * 0.5)]);
+  const { packets: last, padding } = await encoder.finish();
+  return { encoder, packets: [...made, ...last], padding };
+};
+// The delay and the padding are samples, whatever the track counts in.
+for (const timescale of [24_000, 96_000, 1_000_000]) {
+  const { encoder, packets: spoken, padding } = await tone(48_000, 48_000);
+  const mux = sublime.createMuxer("mp4");
+  const track = mux.addTrack(encoder.config, { timescale, encoderDelay: encoder.encoderDelay });
+  for (const [at, packet] of spoken.entries()) {
+    await mux.addChunk(track, packet, { timestamp: at * 1024 / 48_000 * 1e6, key: true });
+  }
+  await mux.setPadding(track, padding);
+  const { bytes } = await mux.finish();
+  const demuxer = await sublime.openDemuxer(new Blob([bytes]));
+  const [heard] = demuxer.tracks;
+  check(heard.timescale === timescale && heard.encoderDelay === 1024 && Math.abs(heard.padding - padding) <= 1, `AAC counted at ${timescale}: ${heard.encoderDelay}, ${heard.padding} (${padding})`);
+  demuxer.close();
 }
 
 if (threaded) {

@@ -1234,7 +1234,7 @@ pub fn mux_padding(handle: usize, track: usize, samples: u64) -> Result<(), Stri
                 };
                 let rate = muxer.rates.get(track).copied().flatten();
                 let ticks = match rate {
-                    Some(rate) => rescale(samples as i64, scale, rate.max(1)),
+                    Some(rate) => rescale(samples as i64, rate, scale),
                     None => samples as i64,
                 };
                 writer.set_padding(track, ticks);
@@ -1288,6 +1288,7 @@ fn make_writer(muxer: &mut Muxer, brand: Brand) -> Result<Mp4Writer, String> {
     let mut writer = Mp4Writer::new(tracks, options).map_err(|error| error.to_string())?;
     // A chunk's timestamp is when it is shown.
     writer.set_shown_times();
+    writer.count_edits_in_samples();
     let quicktime = brand == Brand::Mov;
     for (index, ((codec, video, rate), extras)) in shapes.iter().zip(&muxer.extras).enumerate() {
         let scale = writer.timescale(index).unwrap_or(1);
@@ -1296,7 +1297,7 @@ fn make_writer(muxer: &mut Muxer, brand: Brand) -> Result<Mp4Writer, String> {
             if *video {
                 samples as i64
             } else {
-                rescale(samples as i64, scale, (*rate).max(1))
+                rescale(samples as i64, *rate, scale)
             }
         };
         if let Some(delay) = extras.encoder_delay {

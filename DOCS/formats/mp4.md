@@ -165,7 +165,12 @@ stated duration matters for the last. Packets must come in decode order
 interleaves. Timestamps may start anywhere: the earliest track starts at
 zero, a track that starts later gets a leading gap in its edit list, and
 video whose first frame is shown after it is decoded gets the edit that
-puts it at zero.
+puts it at zero. `count_edits_in_samples` has the movie count in the
+sound's rate (the least multiple of several), so that priming and padding
+are cut to the sample; a fragmented file's edit list goes out before the
+length is known, so there the padding comes off the last samples'
+durations, which our own reader takes for it (ffmpeg plays an MP4's
+padding in every layout).
 
 B-frames and decode times below zero. A track's media starts at its
 first decode time, however far below its first shown time that is, and
