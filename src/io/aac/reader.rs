@@ -60,13 +60,20 @@ impl Pcm16 {
             && let (Some(left), Some(right)) = (left.get(dropped..end), right.get(dropped..end))
         {
             // A pair in one pass, with no stride to get in the way.
-            let pairs = self.pending.chunks_exact_mut(2);
-            for ((pair, left), right) in pairs.zip(left).zip(right) {
-                let (first, first_clipped) = to_16_bits(*left);
-                let (second, second_clipped) = to_16_bits(*right);
-                pair[0] = first;
-                pair[1] = second;
-                clipped += u64::from(first_clipped) + u64::from(second_clipped);
+            // The clipped are counted in 32 bits over a run of it.
+            const RUN: usize = 1024;
+            let runs = self.pending.chunks_mut(2 * RUN);
+            for ((pairs, left), right) in runs.zip(left.chunks(RUN)).zip(right.chunks(RUN)) {
+                let mut run_clipped = 0u32;
+                let pairs = pairs.chunks_exact_mut(2);
+                for ((pair, left), right) in pairs.zip(left).zip(right) {
+                    let (first, first_clipped) = to_16_bits(*left);
+                    let (second, second_clipped) = to_16_bits(*right);
+                    pair[0] = first;
+                    pair[1] = second;
+                    run_clipped += first_clipped + second_clipped;
+                }
+                clipped += u64::from(run_clipped);
             }
         } else {
             for (channel, plane) in planes.iter().enumerate() {
@@ -367,25 +374,56 @@ pub fn read_aac(source: &mut Source<'_>, sink: &mut dyn AudioSink) -> Result<Not
 }
 
 /// A sample at full scale 1.0 as a 16-bit integer, rounded half to
-/// even, and whether it had to be clipped (not-a-number is silence, and
-/// clipped). As `(sample * 32768.0).round_ties_even()` clamped and cast,
-/// with no call and no conversion: x86-64's baseline has no instruction
-/// for the rounding, and the call was a tenth of decoding. Within 2^22,
-/// adding 1.5 * 2^23 leaves the integer, rounded ties to even (the
-/// default rounding), in the low bits of the float's mantissa; beyond, the
-/// value is held at 2^22, which is clipped all the same.
+/// even, and one where it had to be clipped, zero where not
+/// (not-a-number is silence, and clipped). As `(sample *
+/// 32768.0).round_ties_even()` clamped and cast, with no call, no
+/// conversion and no branch: x86-64's baseline has no instruction for the
+/// rounding, and the call was a tenth of decoding. Held to 16 bits'
+/// range first, adding 1.5 * 2^23 leaves the integer, rounded ties to
+/// even (the default rounding), in the low bits of the float's mantissa.
+/// Written as comparisons that are one instruction each, which
+/// `f32::clamp` and `f32::max` are not.
 #[inline]
-fn to_16_bits(sample: f32) -> (i32, bool) {
+fn to_16_bits(sample: f32) -> (i32, u32) {
     const SHIFT: f32 = 12_582_912.0;
-    const REACH: f32 = 4_194_304.0;
+    const LEAST: f32 = -32768.0;
+    const MOST: f32 = 32767.0;
     let scaled = sample * 32768.0;
-    let missing = scaled.is_nan();
-    let held = if missing {
-        0.0
-    } else {
-        scaled.clamp(-REACH, REACH)
-    };
+    // What rounds to a value in range; -32768.5 does, to even.
+    let fits = (LEAST - 0.5..MOST + 0.5).contains(&scaled);
+    let held = if scaled.is_nan() { 0.0 } else { scaled };
+    let held = if held > LEAST { held } else { LEAST };
+    let held = if held < MOST { held } else { MOST };
     let rounded = ((held + SHIFT).to_bits() as i32).wrapping_sub(SHIFT.to_bits() as i32);
-    let clipped = rounded.clamp(-32768, 32767);
-    (clipped, missing || clipped != rounded)
+    (rounded, u32::from(!fits))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn samples_round_half_to_even_and_clip() {
+        let step = 1.0 / 32768.0;
+        let ends = [0.0f32, 1.0, -1.0, 32766.5 * step, 32767.5 * step];
+        let ends = ends
+            .into_iter()
+            .chain([-32767.5 * step, -32768.5 * step, -32769.0 * step]);
+        let far = [2.0f32, -2.0, 1e30, -1e30, f32::INFINITY, f32::NEG_INFINITY];
+        // Every sixteenth of a step around zero, for the ties.
+        let near = (-400..400).map(|at| at as f32 * step / 16.0);
+        for sample in ends.chain(far).chain(near) {
+            for sample in [
+                sample,
+                sample * (1.0 + f32::EPSILON),
+                sample * (1.0 - f32::EPSILON),
+            ] {
+                let rounded = (sample * 32768.0).round_ties_even();
+                let held = rounded.clamp(-32768.0, 32767.0);
+                let expected = (held as i32, u32::from(held != rounded));
+                assert_eq!(to_16_bits(sample), expected, "{sample}");
+            }
+        }
+        assert_eq!(to_16_bits(f32::NAN), (0, 1));
+    }
 }
