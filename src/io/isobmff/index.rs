@@ -540,7 +540,7 @@ fn describe_audio(table: &TrackTable, movie: &Movie, total: u64) -> AudioInfo {
         // A movie's clock may be coarser than the track's: less than one
         // of its ticks left over is rounding, not padding. One that
         // counts the track's own ticks is exact.
-        let exact = movie.timescale.is_multiple_of(track.timescale.max(1));
+        let exact = movie.timescale % track.timescale.max(1) == 0;
         let tick = if exact {
             0
         } else {

@@ -2450,7 +2450,7 @@ mod tests {
                     }
                     let mut source = file.as_slice();
                     let opened = super::super::index::Indexed::open(&mut source).unwrap();
-                    let audio = opened.tracks[0].audio.clone().unwrap();
+                    let audio = opened.tracks[0].audio.unwrap();
                     assert_eq!(
                         (audio.encoder_delay, i64::from(audio.padding)),
                         (1024, padding),
