@@ -303,7 +303,7 @@ mod tests {
         assert_eq!(pixel(&pixels, 1, 1)[3], 0);
     }
 
-    /// Why a 512 by 512 drawing of `content` is refused.
+    /// Why a 1024 by 1024 drawing of `content` is refused.
     fn refusal(content: &str) -> String {
         let mut sink = Pixels {
             width: 0,
@@ -311,7 +311,7 @@ mod tests {
             rows: Vec::new(),
         };
         let svg = format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512">{content}</svg>"##
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024">{content}</svg>"##
         );
         let resize = ResizeOptions::default();
         match read_svg_rows(&mut svg.as_bytes(), &mut sink, options(&resize)) {
@@ -323,18 +323,12 @@ mod tests {
 
     #[test]
     fn work_without_end_is_an_error_and_not_half_a_drawing() {
-        let full = r##"<rect width="512" height="512" fill="url(#p)" filter="url(#f)"/>"##;
-        let noise =
-            r##"<filter id="f"><feTurbulence baseFrequency=".3" numOctaves="9"/></filter>"##;
-        let filters = format!("{noise}{}", full.repeat(500));
-        assert_eq!(refusal(&filters), scene::TOO_MUCH);
-        // Every tile draws on the same budget.
-        let layer = r##"<rect width="80" height="80" opacity=".5"/>"##.repeat(200);
-        let tile = format!(
-            r##"<pattern id="p" patternUnits="userSpaceOnUse" width="80" height="80">{layer}</pattern>"##
+        // Refused before any of it is worked out.
+        let blurs = r##"<feGaussianBlur stdDeviation="9"/>"##.repeat(250);
+        let filter = format!(
+            r##"<filter id="f">{blurs}</filter><rect width="1024" height="1024" filter="url(#f)"/>"##
         );
-        let patterns = format!("{tile}{}", full.repeat(2000));
-        assert_eq!(refusal(&patterns), scene::TOO_MUCH);
+        assert_eq!(refusal(&filter), scene::TOO_MUCH);
         let elements = "<g/>".repeat(crate::limits::DRAW_ELEMENTS);
         assert!(refusal(&elements).contains("250,000 elements"));
     }

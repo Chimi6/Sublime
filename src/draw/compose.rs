@@ -715,3 +715,26 @@ fn mitchell_weights(fraction: f32) -> [f32; 4] {
         kernel(2.0 - fraction),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::geom::{Rect, Transform};
+    use super::super::list::Fill;
+    use super::*;
+
+    #[test]
+    fn tiles_draw_on_one_budget_until_it_is_spent() {
+        let items = [Item::Fill(Fill {
+            shape: Shape::rect(Rect::new(0.0, 0.0, 10.0, 10.0), &Transform::IDENTITY),
+            rule: FillRule::NonZero,
+            paint: Paint::Solid([0.0, 0.0, 0.0, 1.0]),
+        })];
+        let mut budget = Budget::new(300);
+        assert!(render_items(&items, 10, 10, &mut budget).is_ok());
+        assert!(budget.left() < 200);
+        assert!(matches!(
+            render_items(&items, 10, 10, &mut budget),
+            Err(DrawError::TooMuch)
+        ));
+    }
+}
