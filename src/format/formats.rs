@@ -349,6 +349,17 @@ pub static MSGPACK: Format = Format {
     write_options: &[],
 };
 
+pub static CBOR: Format = Format {
+    id: "cbor",
+    display_name: "CBOR",
+    extensions: &["cbor"],
+    magic: None,
+    category: Category::Data,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[],
+};
+
 pub static XML: Format = Format {
     id: "xml",
     display_name: "XML",

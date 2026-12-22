@@ -11,6 +11,8 @@ pub mod alac;
 pub mod base64;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod bmp;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod cbor;
 #[cfg(any(
     feature = "data",
     feature = "spreadsheets",

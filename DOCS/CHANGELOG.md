@@ -8,6 +8,7 @@ section under a version heading.
 
 ### Added
 
+- CBOR (`.cbor`, RFC 8949) to and from JSON and MessagePack: definite and indefinite lengths, tags (dates and big numbers understood), half floats, and binary. Notes in `formats/cbor.md`.
 - MessagePack (`.msgpack`, `.mpk`) to and from JSON: every type of the specification, integers to 64 bits, binary (base64 in JSON), extension types, and timestamps. Notes in `formats/msgpack.md`.
 - INI (`.ini`, `.cfg`, `.conf`) to and from JSON: sections, comments, quoted values, indented continuation lines, and repeated keys as arrays. Every value reads as a string; the dialect is in `formats/ini.md`.
 

@@ -129,7 +129,7 @@ formats.
 | .env | env | [ ] | B | S | Shell-quoted key values. |
 | JSON5, HJSON | json5, hjson | [ ] | B | S | Comments and trailing commas; one-way to JSON, or JSON pretty variants out. |
 | MessagePack | msgpack, mpk | [x] | — | — | Shipped both ways: MessagePack <-> JSON through the value hub, every type, timestamps and extensions. Notes in `formats/msgpack.md`. |
-| CBOR | cbor | [ ] | A | S | Same shape as MessagePack; used in COSE, WebAuthn. |
+| CBOR | cbor | [x] | — | — | Shipped both ways: CBOR <-> JSON and MessagePack through the value hub, RFC 8949. Notes in `formats/cbor.md`. |
 | BSON | bson | [ ] | B | S | MongoDB dumps; BSON <-> JSON with extended JSON for dates and ids. |
 | UBJSON, Smile | ubj | [ ] | D | S | Rare. |
 | Apple plist | plist (XML and binary) | [ ] | A | S | macOS everywhere; binary bplist <-> XML plist <-> JSON is a real daily need. |

@@ -375,6 +375,14 @@ static CONVERTERS: &[Entry] = &[
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
     hub::JSON_TO_MSGPACK.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::CBOR_TO_JSON.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::JSON_TO_CBOR.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::CBOR_TO_MSGPACK.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::MSGPACK_TO_CBOR.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
     csv_to_json::TSV_TO_JSON.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
     csv_to_json::CSV_TO_JSONL.entry(),
@@ -986,6 +994,7 @@ mod tests {
                 "aac",
                 "aiff",
                 "bmp",
+                "cbor",
                 "csv",
                 "cur",
                 "docx",

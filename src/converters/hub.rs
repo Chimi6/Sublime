@@ -12,7 +12,7 @@ use crate::event::Context;
 use crate::format::Format;
 use crate::format::formats;
 use crate::io::json::{self, JsonWriter, from_tree};
-use crate::io::{ini, msgpack, toml, xml, yaml};
+use crate::io::{cbor, ini, msgpack, toml, xml, yaml};
 use crate::limits;
 use crate::value::{ChunkedText, Data, Span, Tree};
 
@@ -24,6 +24,7 @@ pub enum HubFormat {
     Xml,
     Ini,
     Msgpack,
+    Cbor,
 }
 
 pub struct HubPair {
@@ -85,6 +86,13 @@ fn read(
         }
         HubFormat::Msgpack => {
             let parsed = msgpack::parse(&read_binary_document(&mut input)?)?;
+            for note in parsed.notes {
+                context.loss(name, Location::default(), note);
+            }
+            Ok((parsed.tree, parsed.root))
+        }
+        HubFormat::Cbor => {
+            let parsed = cbor::parse(&read_binary_document(&mut input)?)?;
             for note in parsed.notes {
                 context.loss(name, Location::default(), note);
             }
@@ -186,6 +194,12 @@ fn write(
             let mut bytes = Vec::new();
             let mut losses = Vec::new();
             msgpack::write_document(tree, node, &mut bytes, &mut losses);
+            write_binary_document(&bytes, losses, output, name, context)
+        }
+        HubFormat::Cbor => {
+            let mut bytes = Vec::new();
+            let mut losses = Vec::new();
+            cbor::write_document(tree, node, &mut bytes, &mut losses);
             write_binary_document(&bytes, losses, output, name, context)
         }
         HubFormat::Yaml => {
@@ -405,6 +419,49 @@ pub static JSON_TO_MSGPACK: HubPair = HubPair {
     fidelity: Fidelity::Lossless,
 };
 
+pub static CBOR_TO_JSON: HubPair = HubPair {
+    name: "cbor-to-json",
+    from: &formats::CBOR,
+    to: &formats::JSON,
+    read: HubFormat::Cbor,
+    write: HubFormat::Json,
+    fidelity: Fidelity::Conditional(
+        "byte strings become base64 strings, dates, infinities, and NaN become strings, other tags are dropped, undefined becomes null, keys become strings, integers beyond 64-bit signed become floats",
+    ),
+};
+
+/// CBOR holds every JSON value.
+pub static JSON_TO_CBOR: HubPair = HubPair {
+    name: "json-to-cbor",
+    from: &formats::JSON,
+    to: &formats::CBOR,
+    read: HubFormat::Json,
+    write: HubFormat::Cbor,
+    fidelity: Fidelity::Lossless,
+};
+
+pub static CBOR_TO_MSGPACK: HubPair = HubPair {
+    name: "cbor-to-msgpack",
+    from: &formats::CBOR,
+    to: &formats::MSGPACK,
+    read: HubFormat::Cbor,
+    write: HubFormat::Msgpack,
+    fidelity: Fidelity::Conditional(
+        "tags other than dates and big numbers are dropped, undefined becomes null, keys become strings, a date's offset is not kept, a date without a time becomes a string, integers beyond 64-bit signed become floats",
+    ),
+};
+
+pub static MSGPACK_TO_CBOR: HubPair = HubPair {
+    name: "msgpack-to-cbor",
+    from: &formats::MSGPACK,
+    to: &formats::CBOR,
+    read: HubFormat::Msgpack,
+    write: HubFormat::Cbor,
+    fidelity: Fidelity::Conditional(
+        "extension types are dropped, keys become strings, integers beyond 64-bit signed become floats",
+    ),
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,7 +470,11 @@ mod tests {
     /// that lose nothing declare themselves lossless.
     #[test]
     fn pairs_declare_their_contracts() {
-        let pairs: [&HubPair; 16] = [
+        let pairs: [&HubPair; 20] = [
+            &CBOR_TO_JSON,
+            &JSON_TO_CBOR,
+            &CBOR_TO_MSGPACK,
+            &MSGPACK_TO_CBOR,
             &MSGPACK_TO_JSON,
             &JSON_TO_MSGPACK,
             &INI_TO_JSON,
@@ -434,7 +495,7 @@ mod tests {
         for pair in pairs {
             let entry = pair.entry();
             assert_eq!(entry.name, format!("{}-to-{}", entry.from.id, entry.to.id));
-            if ["json-to-yaml", "json-to-msgpack"].contains(&entry.name) {
+            if ["json-to-yaml", "json-to-msgpack", "json-to-cbor"].contains(&entry.name) {
                 assert_eq!(entry.fidelity, Fidelity::Lossless);
             } else {
                 assert!(matches!(entry.fidelity, Fidelity::Conditional(_)));
