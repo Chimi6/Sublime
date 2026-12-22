@@ -167,6 +167,24 @@ zero, a track that starts later gets a leading gap in its edit list, and
 video whose first frame is shown after it is decoded gets the edit that
 puts it at zero.
 
+B-frames and decode times below zero. A track's media starts at its
+first decode time, however far below its first shown time that is, and
+every composition offset stays positive (`ctts` version 0); the edit's
+`media_time` is the earliest shown time less the first decode time (plus
+any priming), and the edit lasts to the end of the frame shown last, not
+the one decoded last. This is what ffmpeg writes (it plays the same in
+Chrome, Firefox, Safari and QuickTime, which all honour `elst`); a
+negative `ctts` version 1 with no edit is the alternative, and older
+players mishandle it. A fragmented file says the same: each piece's
+`tfdt` is its decode time on the track's own clock, put as late after
+the movie's start as the track's first shown frame, with the edit in the
+short index. `derive_decode_times(track)` is for packets that come in
+decode order with only their shown times (a browser's WebCodecs encoder
+gives no `dts`): the shown times, sorted, become the decode times, moved
+back by the least delay that leaves no frame decoded after it is shown.
+For a fragmented file the delay is fixed by the first piece, and a later
+piece that needs more gets negative offsets (`trun` version 1).
+
 ## Limits and what is not done
 
 - 16,777,216 samples a file (155 hours of video at 30 frames a second),

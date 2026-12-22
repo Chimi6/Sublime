@@ -1380,8 +1380,10 @@ more wherever the track changes (with video and audio taking turns,
 nearly every chunk), so a few megabytes an hour whatever the bit rate
 (two hours of video at 30 frames a second with its audio, 553,504 chunks: 14 MB while muxing, and 34 MB for the moment at `finish` when the 10 MB index is written). Measured in the module: 14.7 bytes a chunk held for video with B-frames
 and AAC taking turns chunk by chunk (4 of size, 12 a chunk, 8 a change
-of composition offset), and the module's memory grows by 26 bytes a
-chunk with its lists' spare room (half an hour, 138,374 chunks: 3.6 MB).
+of composition offset), and the module's memory grows by 27.5 bytes a
+chunk with its lists' spare room (half an hour, 138,374 chunks: 3.8 MB;
+a video track given no `dts` keeps each frame's timestamp, 8 bytes, to
+work out its decode times at the end).
 It runs as well in a `Worker` (the example above is one), and with
 `onData` `finish()` returns `bytes: null`. Chunks are passed on as they arrive and
 never gathered, so memory does not grow with the media, and with the
@@ -1449,7 +1451,13 @@ differs for WebM and Matroska is said under "WebM and Matroska" below.
   `fragmented` never goes back, and suits an upload or a `SourceBuffer`.
   The bytes are yours (a chunk's are a copy made for the call). Without
   `onData` the file is gathered in memory and `finish()` returns it as
-  `bytes`.
+  `bytes`: in one resizable `ArrayBuffer` that grows in place, so the
+  file is held once, finishing it (the index put in before the media)
+  included, and handed over with `transferToFixedLength` (a `Blob` can
+  take it). An hour at 4.8 Mb/s peaks at the file's size where it peaked
+  at twice it; with `onData` the page holds only the chunk being added.
+  An engine without resizable buffers gathers the pieces and joins them
+  at the end, as before.
 
 The muxer:
 
@@ -1462,7 +1470,11 @@ The muxer:
   the encoder put before the first sample and after the last: the
   track's edit list starts after the one and ends before the other, so
   sound starts with picture (an AAC track also gets a `roll` sample
-  group of -1, as ffmpeg writes, whatever is given). `colorSpace` (the
+  group of -1, as ffmpeg writes, whatever is given). `encoderDelay` is
+  for audio: a video encoder primes nothing (its first chunk is shown at
+  its timestamp), so on a video track it is ignored, and `finish` says
+  so in `warnings`; an edit skipping it would only hide the first frame.
+  `colorSpace` (the
   config's own when not given: WebCodecs' names, `bt709`, `bt470bg`,
   `smpte170m`, `bt2020`, `smpte432`; `bt709`, `smpte170m`, `linear`,
   `iec61966-2-1`, `pq`, `hlg`; `rgb`, `bt709`, `bt470bg`, `smpte170m`,
@@ -1475,7 +1487,8 @@ The muxer:
   `EncodedAudioChunk`, or its bytes (a typed array or `ArrayBuffer`) with
   `meta` `{ timestamp, duration, type }` in the chunk's own terms:
   microseconds, and `"key"` or `"delta"` (`key: true` is taken too).
-  `meta.dts` is the decode time in microseconds, for reordered frames.
+  `meta.dts` is the decode time in microseconds, for reordered frames
+  (optional: see B-frames).
 - `finish()`: writes what is left and returns `{ size, warnings, bytes,
   layout }` (`bytes` null with `onData`; `layout` where the index went:
   `"faststart"`, `"end"` or `"fragmented"`). `close()` drops the muxer
@@ -1601,12 +1614,22 @@ Things to know:
   `mdat` box always has a 64-bit length), and a track or edit past
   2^32 ticks gets version 1 headers (`mdhd`, `tkhd`, `mvhd`, `elst`).
 - **B-frames.** A chunk carries when it is shown, not when it is
-  decoded. Without `meta.dts` each chunk is taken to be decoded when it
-  is shown, and chunks must come in that order; an encoder that reorders
-  frames needs `dts` given, or is refused ("time goes back"). Browsers'
-  encoders do not reorder unless asked to. With `dts` the file has a
-  `ctts` (version 1 when a frame is shown before it is decoded) and the
-  track's edit starts at its first frame's shown time.
+  decoded, and an encoder that reorders frames (Firefox's H.264 encoder
+  does) hands them out in decoding order with timestamps that go back.
+  Without `meta.dts` a video track's decode times are worked out as
+  ffmpeg does: the timestamps sorted, moved back by the least delay that
+  decodes no frame after it is shown, so the first decode time is below
+  the first timestamp. With `meta.dts` (which may be below zero) those
+  are used, and must not go back. Either way every frame is kept, its
+  `ctts` offset is positive (version 1 only for a `dts` given after its
+  timestamp), and the track's edit list starts its media at the
+  earliest shown frame (`media_time` = the delay, as ffmpeg writes it):
+  the picture starts at its first timestamp, in step with the sound and
+  its own edit for the encoder's delay. A fragmented file says the same
+  with each piece's `tfdt` and `trun` offsets. Another track's chunks
+  without `dts` are decoded when they are shown and come in that order.
+  WebM and Matroska time each block by its timestamp in the order the
+  chunks came (`dts` is not used).
 - **Errors.** A chunk that is refused (an unknown track, time going
   back) throws, and the muxer stays failed: every later call throws the
   same. Nothing more is written.

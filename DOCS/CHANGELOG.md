@@ -6,6 +6,13 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- `createMuxer`: `encoderDelay` given on a video track is ignored, and `finish` says so in `warnings`: it was written as an edit skipping that many ticks, which hid the first frame (the picture started a frame late). A video encoder primes nothing; its first chunk is shown at its timestamp.
+- `createMuxer` without `onData` holds the file once: it is gathered in one resizable `ArrayBuffer` that grows in place, the index is put in before the media within it, and it is handed over with `transferToFixedLength`. It was gathered in pieces and joined into a second copy at `finish`, so an hour's export peaked at twice its size (a 287 MB file, 643 MB; now 292 MB). Engines without resizable buffers join the pieces as before.
+- A test holds the muxer to LimeKit's two cases: a video track that starts after the sound with decode times before its timestamps waits exactly until its first shown frame, and its edit ends at the end of the frame shown last (1.7.0 cut the last frames).
+- `createMuxer` keeps every frame and the sound in step when video has B-frames whose decode times go below zero (Firefox's H.264 WebCodecs encoder): chunks without `dts` were refused in MP4 and MOV ("decode time is before the last one's"), and a video track's decode times are now worked out from the timestamps as ffmpeg does; with `dts` given, the edit list cut the last frames (as many as the reorder delay) and a fragmented file put the sound that much late. The track's media now starts at its first decode time with positive `ctts` offsets and an edit whose `media_time` is the delay, and a fragmented file's `tfdt` start every track at its first shown time. Chunks held while `{ video: true, audio: true }` waited for a track were sorted by timestamp, which put B-frames out of decoding order (in WebM and Matroska too, where ffmpeg then failed to decode them); each track's chunks now keep their order. Checked with 90 frames from Firefox 162's encoder (timestamps going back 36 times): ffprobe gives start time 0 for picture and sound, every frame decoded, each packet at its timestamp, in MP4, MOV, fragmented MP4 and Matroska.
+
 ## [1.7.0] - 2026-12-21
 
 ### Added
@@ -29,6 +36,7 @@ section under a version heading.
 - `createMuxer`: a track that starts after another is late by when its first chunk is shown, not when it is decoded: a video track with B-frames (`dts` given) starting after the audio was shown a reorder delay early.
 - The `sublime-audio` and `sublime-media` bundles' size budgets are raised for the muxer's new boxes and edits and (audio) the streaming AAC encoder, each to about 1% over what is built: audio 1,354,000, 2,324,000 and 2,295,000 bytes (they are 1,339,776, 2,300,740 and 2,271,679), media 621,000, 1,012,000 and 956,000 (614,059, 1,001,544 and 945,744). The full modules grow by 10,474 (small), 22,195 (fast) and 22,152 (threaded) bytes and stay within their budgets.
 - `createMuxer`: a fragmented file's piece is written once it holds 32 MiB, key frame or not, so a stream without key frames is not held whole; and chunks held while a track said to come has not shown itself are refused past 64 MiB, with an error naming the track.
+
 
 ## [1.6.1] - 2026-12-21
 
