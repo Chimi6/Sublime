@@ -447,10 +447,16 @@ if (has("documents", "pdf")) {
   check(added.family === "Droid Sans", `addFont reads a font: ${JSON.stringify(added)}`);
   small.clearFonts();
 }
-if (!has("pdf")) {
+if (has("svg")) {
+  // A drawing's text is set in the fonts added.
+  const added = small.addFont(read("fonts/DroidSans.ttf"));
+  check(added.family === "Droid Sans", `addFont for SVG reads a font: ${JSON.stringify(added)}`);
+  small.clearFonts();
+}
+if (!has("pdf") && !has("svg")) {
   let refused = "";
   try { small.addFont(read("fonts/DroidSans.ttf")); } catch (error) { refused = error.message; }
-  check(refused.includes("not in this build"), `addFont without PDF: ${refused}`);
+  check(refused.includes("not in this build"), `addFont without PDF or SVG: ${refused}`);
   check(small.uncovered("Привет").characters === 0, "uncovered without PDF finds nothing");
 }
 if (has("documents", "iwork")) {
