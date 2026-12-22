@@ -6,6 +6,8 @@ section under a version heading.
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-22
+
 ### Changed
 
 - Size budgets raised for SVG, each to about 1% over what is built: the binary to 8,648,000 bytes (it is 8,562,992), the modules to 4,853,000, 8,178,000 and 7,715,000 (4,804,625, 8,096,989 and 7,637,966); the new `sublime-images-svg` bundles have 1,009,000, 1,548,000 and 1,484,000 (998,500, 1,531,869 and 1,468,490).
