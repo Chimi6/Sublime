@@ -5,15 +5,16 @@
 //! the added sinusoids; and around them the dequantisation of what was
 //! read and the gathering of one frame's QMF samples for synthesis.
 
+use std::ops::Range;
+use std::sync::OnceLock;
+
 use super::bands::Bands;
+use super::qmf::rows_of;
 use super::tables::NOISE;
 use super::{
-    ADJUST_OFFSET, ChannelData, Complex, Element, HIGH_BANDS, Header, LOW_SLOTS, MAX_ENVELOPES,
-    OUT_SLOTS, SLOTS, Scratch,
+    ADJUST_OFFSET, ChannelData, Element, GAIN_SLOTS, HIGH_BANDS, Header, LOW_SLOTS, MAX_ENVELOPES,
+    OLD_SLOTS, OUT_SLOTS, Row, SLOTS, Scratch,
 };
-
-/// The slot the high band's generator starts the frame at (t_HFGen).
-const GENERATOR_OFFSET: usize = 8;
 
 /// The noise floors' offset (NOISE_FLOOR_OFFSET).
 const NOISE_OFFSET: i32 = 6;
@@ -43,18 +44,31 @@ fn exp2_half(value: i32, offset: i32) -> f32 {
     }
 }
 
-/// The sum of squares of `values`, in the reference decoder's order:
-/// two running sums, of the real and of the imaginary parts.
-fn sum_squares(values: &[Complex]) -> f32 {
-    let mut real = 0.0f32;
-    let mut imaginary = 0.0f32;
-    for pair in values.chunks(2) {
-        for value in pair {
-            real += value[0] * value[0];
-            imaginary += value[1] * value[1];
+/// The energy of a run of complex values: the sum of their squares,
+/// four running sums of the real parts and four of the imaginary ones.
+fn energy(real: &[f32], imaginary: &[f32]) -> f32 {
+    let mut real_sums = [0.0f32; 4];
+    let mut imaginary_sums = [0.0f32; 4];
+    let real_runs = real.chunks_exact(4);
+    let imaginary_runs = imaginary.chunks_exact(4);
+    let rest = real_runs
+        .remainder()
+        .iter()
+        .chain(imaginary_runs.remainder());
+    let rest: f32 = rest.map(|value| value * value).sum();
+    for (real, imaginary) in real_runs.zip(imaginary_runs) {
+        for lane in 0..4 {
+            real_sums[lane] += real[lane] * real[lane];
+            imaginary_sums[lane] += imaginary[lane] * imaginary[lane];
         }
     }
-    real + imaginary
+    total(&real_sums) + total(&imaginary_sums) + rest
+}
+
+/// Four running sums as one.
+#[inline]
+fn total(sums: &[f32; 4]) -> f32 {
+    (sums[0] + sums[1]) + (sums[2] + sums[3])
 }
 
 impl Element {
@@ -123,23 +137,23 @@ impl Element {
     }
 
     /// The low band of one channel for the generator: this frame's 32
-    /// slots after 8 of the last frame's (each below its frame's kx).
+    /// slots, which the analysis has put there, after 8 of the last
+    /// frame's (each below its frame's kx).
     pub(super) fn low_band(&mut self, channel: usize) {
-        let data = &self.data[channel];
+        let last = &mut self.data[channel].low_last;
         let low = &mut self.scratch.x_low;
-        for band in low.iter_mut() {
-            band.fill([0.0; 2]);
-        }
-        let now = self.kx[1].min(32);
-        for (band, slots) in low.iter_mut().enumerate().take(now) {
-            for (slot, target) in slots[GENERATOR_OFFSET..].iter_mut().enumerate() {
-                *target = data.w_now[slot][band];
-            }
-        }
-        let before = self.kx[0].min(32);
-        for (band, slots) in low.iter_mut().enumerate().take(before) {
-            for (slot, target) in slots[..GENERATOR_OFFSET].iter_mut().enumerate() {
-                *target = data.w_last[slot + SLOTS - GENERATOR_OFFSET][band];
+        for (rows, last) in [&mut low.re, &mut low.im].into_iter().zip(last.iter_mut()) {
+            for (band, (row, last)) in rows.iter_mut().zip(last).enumerate() {
+                let (old, now) = row.split_at_mut(OLD_SLOTS);
+                if band < self.kx[0] {
+                    old.copy_from_slice(last);
+                } else {
+                    old.fill(0.0);
+                }
+                last.copy_from_slice(&now[SLOTS - OLD_SLOTS..]);
+                if band >= self.kx[1] {
+                    now.fill(0.0);
+                }
             }
         }
     }
@@ -150,96 +164,123 @@ impl Element {
     pub(super) fn gather(&mut self, channel: usize) {
         let data = &self.data[channel];
         let scratch = &mut self.scratch;
-        let planes = &mut scratch.x[channel];
         let carried = (2 * data.t_env_old)
             .saturating_sub(SLOTS)
             .min(OUT_SLOTS - SLOTS);
-        let [real, imaginary] = &mut **planes;
-        let low = &scratch.x_low;
         let (kx_last, m_last) = (self.kx[0].min(32), self.m[0]);
         let (kx_now, m_now) = (self.kx[1].min(32), self.m[1]);
-        // Each slot's bands from the low band, from the high band, and
-        // past both nothing.
-        for slot in 0..OUT_SLOTS {
-            let (kx, high_end) = if slot < carried {
-                (kx_last, (kx_last + m_last).min(64))
-            } else if slot < SLOTS {
-                (kx_now, (kx_now + m_now).min(64))
-            } else {
-                (kx_now, kx_now)
-            };
-            let high = if slot < carried {
-                &data.y_last[slot + SLOTS]
-            } else {
-                &data.y_now[slot.min(OUT_SLOTS - 1)]
-            };
-            let (row_re, row_im) = (&mut real[slot], &mut imaginary[slot]);
-            for band in kx..high_end {
-                row_re[band] = high[band][0];
-                row_im[band] = high[band][1];
+        let out = &mut scratch.x[channel];
+        let low = &scratch.x_low;
+        let (now, last) = (&data.y_now, &data.y_last);
+        gather_rows(
+            &mut out.re,
+            &low.re,
+            [&last.re, &now.re],
+            [(kx_last, m_last), (kx_now, m_now)],
+            carried,
+        );
+        gather_rows(
+            &mut out.im,
+            &low.im,
+            [&last.im, &now.im],
+            [(kx_last, m_last), (kx_now, m_now)],
+            carried,
+        );
+    }
+}
+
+/// One part, real or imaginary, of a frame's QMF samples for synthesis.
+/// `spans` has kx and M of the last frame, for the `carried` slots, and
+/// of this one: each slot's bands are from the low band below kx, from
+/// the high one for M more, and past both nothing.
+fn gather_rows(
+    out: &mut [Row; 64],
+    low: &[Row; 32],
+    high: [&[Row; HIGH_BANDS]; 2],
+    spans: [(usize, usize); 2],
+    carried: usize,
+) {
+    let [last, now] = high;
+    let [(kx_last, m_last), (kx_now, m_now)] = spans;
+    for (band, out) in out.iter_mut().enumerate() {
+        let (first, rest) = out[..OUT_SLOTS].split_at_mut(carried);
+        match (low.get(band), band.checked_sub(kx_last)) {
+            (Some(row), None) => first.copy_from_slice(&row[ADJUST_OFFSET..][..carried]),
+            (_, Some(at)) if at < m_last.min(HIGH_BANDS) => {
+                first.copy_from_slice(&last[at][SLOTS..][..carried]);
             }
-            row_re[high_end..].fill(0.0);
-            row_im[high_end..].fill(0.0);
+            _ => first.fill(0.0),
         }
-        for (band, values) in low.iter().enumerate() {
-            let from = if band < kx_now { carried } else { OUT_SLOTS };
-            let to = if band < kx_last { carried } else { 0 };
-            for slot in 0..to {
-                real[slot][band] = values[slot + ADJUST_OFFSET][0];
-                imaginary[slot][band] = values[slot + ADJUST_OFFSET][1];
+        match (low.get(band), band.checked_sub(kx_now)) {
+            (Some(row), None) => {
+                rest.copy_from_slice(&row[ADJUST_OFFSET + carried..ADJUST_OFFSET + OUT_SLOTS]);
             }
-            for slot in from..OUT_SLOTS {
-                real[slot][band] = values[slot + ADJUST_OFFSET][0];
-                imaginary[slot][band] = values[slot + ADJUST_OFFSET][1];
+            (_, Some(at)) if at < m_now.min(HIGH_BANDS) => {
+                let (frame, ahead) = rest.split_at_mut(SLOTS - carried);
+                frame.copy_from_slice(&now[at][carried..SLOTS]);
+                ahead.fill(0.0);
             }
+            _ => rest.fill(0.0),
         }
     }
+}
+
+/// The sums a band's predictor is made from, over slots 1 to 37: of
+/// each value with itself, and with the conjugate of the one a slot and
+/// of the one two slots before it (real and imaginary parts).
+fn covariances(re: &Row, im: &Row) -> [f32; 5] {
+    const COUNT: usize = LOW_SLOTS - 3;
+    // The products first and then their sums: a loop that does both the
+    // compiler does not make vectors of.
+    let mut products = [[0.0f32; COUNT]; 5];
+    let [energy, near_re, near_im, far_re, far_im] = &mut products;
+    for at in 0..COUNT {
+        let (here_re, here_im) = (re[at + 1], im[at + 1]);
+        let (next_re, next_im) = (re[at + 2], im[at + 2]);
+        let (after_re, after_im) = (re[at + 3], im[at + 3]);
+        energy[at] = here_re * here_re + here_im * here_im;
+        near_re[at] = here_re * next_re + here_im * next_im;
+        near_im[at] = here_re * next_im - here_im * next_re;
+        far_re[at] = here_re * after_re + here_im * after_im;
+        far_im[at] = here_re * after_im - here_im * after_re;
+    }
+    products.map(|products| {
+        // Four running sums, the slots taken in turn.
+        let mut sums = [0.0f32; 4];
+        let fours = products.chunks_exact(4);
+        let last = fours.remainder().first().copied().unwrap_or(0.0);
+        for four in fours {
+            for lane in 0..4 {
+                sums[lane] += four[lane];
+            }
+        }
+        sums[0] += last;
+        total(&sums)
+    })
 }
 
 /// The linear predictor of each low band (4.6.18.6.2): its two
 /// coefficients from the band's covariances.
 pub(super) fn inverse_filter(scratch: &mut Scratch, k0: usize) {
     for band in 0..k0.min(32) {
-        let x = &scratch.x_low[band];
-        // The sums over slots 1 to 37, in four running sums each (the
-        // slots taken in turn), so that they do not wait on each other.
-        let mut lanes = [[0.0f32; 4]; 5];
-        let mut accumulate = |index: usize, lane: usize| {
-            let here = x[index];
-            let next = x[index + 1];
-            let after = x[index + 2];
-            lanes[0][lane] += here[0] * here[0] + here[1] * here[1];
-            lanes[1][lane] += here[0] * next[0] + here[1] * next[1];
-            lanes[2][lane] += here[0] * next[1] - here[1] * next[0];
-            lanes[3][lane] += here[0] * after[0] + here[1] * after[1];
-            lanes[4][lane] += here[0] * after[1] - here[1] * after[0];
-        };
-        // Slots 1 to 36 four at a time, then slot 37.
-        for base in (1..LOW_SLOTS - 3).step_by(4) {
-            accumulate(base, 0);
-            accumulate(base + 1, 1);
-            accumulate(base + 2, 2);
-            accumulate(base + 3, 3);
-        }
-        accumulate(LOW_SLOTS - 3, 0);
-        let total = |sums: &[f32; 4]| (sums[0] + sums[1]) + (sums[2] + sums[3]);
-        let real_sum0 = total(&lanes[0]);
-        let real_sum1 = total(&lanes[1]);
-        let imag_sum1 = total(&lanes[2]);
-        let real_sum2 = x[0][0] * x[2][0] + x[0][1] * x[2][1] + total(&lanes[3]);
-        let imag_sum2 = x[0][0] * x[2][1] - x[0][1] * x[2][0] + total(&lanes[4]);
+        let (re, im) = (&scratch.x_low.re[band], &scratch.x_low.im[band]);
+        let x = |slot: usize| [re[slot], im[slot]];
+        let [real_sum0, real_sum1, imag_sum1, real_sum2, imag_sum2] = covariances(re, im);
+        let (x0, x1, x2, x38, x39) = (x(0), x(1), x(2), x(38), x(39));
+        let real_sum2 = x0[0] * x2[0] + x0[1] * x2[1] + real_sum2;
+        let imag_sum2 = x0[0] * x2[1] - x0[1] * x2[0] + imag_sum2;
         // phi[i][j] of the standard, by the reference decoder's names:
         // phi_0_1 = phi(0, 1) etc.
         let phi_2_0 = [real_sum2, imag_sum2];
-        let phi_1_1_real = real_sum0 + x[0][0] * x[0][0] + x[0][1] * x[0][1];
-        let phi_0_0_real = real_sum0 + x[38][0] * x[38][0] + x[38][1] * x[38][1];
+        let phi_1_1_real = real_sum0 + x0[0] * x0[0] + x0[1] * x0[1];
+        let phi_0_0_real = real_sum0 + x38[0] * x38[0] + x38[1] * x38[1];
         let phi_1_0 = [
-            real_sum1 + x[0][0] * x[1][0] + x[0][1] * x[1][1],
-            imag_sum1 + x[0][0] * x[1][1] - x[0][1] * x[1][0],
+            real_sum1 + x0[0] * x1[0] + x0[1] * x1[1],
+            imag_sum1 + x0[0] * x1[1] - x0[1] * x1[0],
         ];
         let phi_0_1 = [
-            real_sum1 + x[38][0] * x[39][0] + x[38][1] * x[39][1],
-            imag_sum1 + x[38][0] * x[39][1] - x[38][1] * x[39][0],
+            real_sum1 + x38[0] * x39[0] + x38[1] * x39[1],
+            imag_sum1 + x38[0] * x39[1] - x38[1] * x39[0],
         ];
         let determinant = phi_1_1_real * phi_0_0_real
             - (phi_1_0[0] * phi_1_0[0] + phi_1_0[1] * phi_1_0[1]) / 1.000001;
@@ -321,28 +362,51 @@ pub(super) fn generate(
                 a0[0] * chirp,
                 a0[1] * chirp,
             ];
-            let low = &scratch.x_low[source];
-            let high = &mut scratch.x_high[band];
-            for slot in start.max(2)..end {
-                let two = low[slot - 2];
-                let one = low[slot - 1];
-                let now = low[slot];
-                high[slot] = [
-                    two[0] * coefficients[0] - two[1] * coefficients[1] + one[0] * coefficients[2]
-                        - one[1] * coefficients[3]
-                        + now[0],
-                    two[1] * coefficients[0]
-                        + two[0] * coefficients[1]
-                        + one[1] * coefficients[2]
-                        + one[0] * coefficients[3]
-                        + now[1],
-                ];
-            }
+            let (low, high) = (&scratch.x_low, &mut scratch.x_high);
+            let slots = start.max(2)..end;
+            whiten(
+                (&low.re[source], &low.im[source]),
+                coefficients,
+                (&mut high.re[band], &mut high.im[band]),
+                slots,
+            );
             band += 1;
         }
     }
-    for rest in scratch.x_high.iter_mut().take((kx + m).min(64)).skip(band) {
-        rest.fill([0.0; 2]);
+    for rest in band..(kx + m).min(64) {
+        scratch.x_high.re[rest].fill(0.0);
+        scratch.x_high.im[rest].fill(0.0);
+    }
+}
+
+/// A low band through its two-tap predictor, over `slots`, none of them
+/// under 2.
+fn whiten(
+    low: (&Row, &Row),
+    coefficients: [f32; 4],
+    high: (&mut Row, &mut Row),
+    slots: Range<usize>,
+) {
+    let (start, end) = (slots.start, slots.end.min(LOW_SLOTS));
+    if start < 2 || start >= end {
+        return;
+    }
+    let (low_re, low_im) = low;
+    let (two_re, two_im) = (&low_re[start - 2..end - 2], &low_im[start - 2..end - 2]);
+    let (one_re, one_im) = (&low_re[start - 1..end - 1], &low_im[start - 1..end - 1]);
+    let (now_re, now_im) = (&low_re[start..end], &low_im[start..end]);
+    let (high_re, high_im) = (&mut high.0[start..end], &mut high.1[start..end]);
+    let count = end - start;
+    for slot in 0..count {
+        high_re[slot] = two_re[slot] * coefficients[0] - two_im[slot] * coefficients[1]
+            + one_re[slot] * coefficients[2]
+            - one_im[slot] * coefficients[3]
+            + now_re[slot];
+        high_im[slot] = two_im[slot] * coefficients[0]
+            + two_re[slot] * coefficients[1]
+            + one_im[slot] * coefficients[2]
+            + one_re[slot] * coefficients[3]
+            + now_im[slot];
     }
 }
 
@@ -425,8 +489,9 @@ pub(super) fn estimate(
         if header.interpolate {
             let scale = 0.5 / (data.t_env[envelope + 1] - data.t_env[envelope]) as f32;
             for band in 0..m.min(HIGH_BANDS) {
-                let values = &scratch.x_high[band + kx][from..to];
-                scratch.e_curr[envelope][band] = sum_squares(values) * scale;
+                let real = &scratch.x_high.re[band + kx][from..to];
+                let imaginary = &scratch.x_high.im[band + kx][from..to];
+                scratch.e_curr[envelope][band] = energy(real, imaginary) * scale;
             }
         } else {
             let size = 2 * (data.t_env[envelope + 1] - data.t_env[envelope]);
@@ -434,7 +499,8 @@ pub(super) fn estimate(
             for edges in table.windows(2) {
                 let mut sum = 0.0f32;
                 for qmf in edges[0]..edges[1].min(64) {
-                    sum += sum_squares(&scratch.x_high[qmf][from..to]);
+                    let real = &scratch.x_high.re[qmf][from..to];
+                    sum += energy(real, &scratch.x_high.im[qmf][from..to]);
                 }
                 let denominator = (size * (edges[1] - edges[0])) as f32;
                 sum /= denominator;
@@ -541,119 +607,177 @@ pub(super) fn assemble(
     kx: usize,
     m: usize,
 ) {
-    const SMOOTH: [f32; 5] = [
+    let smoothing_length = if header.smoothing { 0 } else { 4 };
+    let m = m.min(HIGH_BANDS);
+    let num_env = data.num_env.min(MAX_ENVELOPES);
+    // Each envelope's slots, and whether it holds a transient (its gains
+    // are not smoothed, and it has no noise).
+    let mut envelopes = [(0usize, 0usize, false); MAX_ENVELOPES];
+    for (envelope, target) in envelopes.iter_mut().enumerate().take(num_env) {
+        let e = envelope as i32;
+        let start = (2 * data.t_env[envelope]).min(OUT_SLOTS);
+        let end = (2 * data.t_env[envelope + 1]).clamp(start, OUT_SLOTS);
+        *target = (start, end, e == data.e_a[0] || e == data.e_a[1]);
+    }
+    let envelopes = &envelopes[..num_env];
+    let first_slot = 2 * data.t_env[0];
+    for band in 0..m {
+        for (rows, levels) in [
+            (&mut data.g_temp, &scratch.gain),
+            (&mut data.q_temp, &scratch.q_m),
+        ] {
+            let row = &mut rows[band];
+            for index in 0..smoothing_length {
+                let to = (index + first_slot).min(GAIN_SLOTS - 1);
+                let from = (index + 2 * data.t_env_old).min(GAIN_SLOTS - 1);
+                row[to] = if reset { levels[0][band] } else { row[from] };
+            }
+            for ((start, end, _), levels) in envelopes.iter().zip(levels) {
+                row[smoothing_length + start..smoothing_length + end].fill(levels[band]);
+            }
+        }
+    }
+    // Where each slot starts in the noise table, and the sinusoids' sign
+    // in it: the real part's, and the imaginary one's, which turns over
+    // from band to band.
+    let mut noise_starts = [0usize; LOW_SLOTS];
+    let mut signs = [[0.0f32; LOW_SLOTS]; 2];
+    let odd = if kx & 1 == 1 { -1.0 } else { 1.0 };
+    for (start, end, _) in envelopes {
+        for slot in *start..*end {
+            noise_starts[slot] = data.noise_index + 1;
+            match data.sine_index {
+                0 => signs[0][slot] = 1.0,
+                1 => signs[1][slot] = odd,
+                2 => signs[0][slot] = -1.0,
+                _ => signs[1][slot] = -odd,
+            }
+            data.noise_index = (data.noise_index + m) & 0x1FF;
+            data.sine_index = (data.sine_index + 1) & 3;
+        }
+    }
+    let table = noise_table();
+    let mut noise = [[[0.0f32; LOW_SLOTS]; 4]; 2];
+    for band in 0..m {
+        if band % 4 == 0 {
+            for (rows, table) in noise.iter_mut().zip(table) {
+                noise_rows(table, &noise_starts, band, rows);
+            }
+        }
+        let mut gains = [0.0f32; LOW_SLOTS];
+        let mut levels = [0.0f32; LOW_SLOTS];
+        for (envelope, (start, end, transient)) in envelopes.iter().enumerate() {
+            let slots = *start..*end;
+            let (gain_row, level_row) = (&data.g_temp[band], &data.q_temp[band]);
+            if smoothing_length > 0 && !transient {
+                smooth(gain_row, &mut gains, slots.clone());
+                smooth(level_row, &mut levels, slots.clone());
+            } else {
+                gains[slots.clone()].copy_from_slice(&gain_row[smoothing_length..][slots.clone()]);
+                levels[slots.clone()].copy_from_slice(&level_row[slots.clone()]);
+            }
+            // No noise in a transient's envelope, nor under a sinusoid.
+            if *transient || scratch.s_m[envelope][band] != 0.0 {
+                levels[slots].fill(0.0);
+            }
+        }
+        let (Some(real), Some(imaginary)) = (
+            scratch.x_high.re.get(kx + band),
+            scratch.x_high.im.get(kx + band),
+        ) else {
+            break;
+        };
+        let slots = envelopes.first().map_or(0, |(start, ..)| *start)
+            ..envelopes.last().map_or(0, |(_, end, _)| *end);
+        adjust_row(
+            real,
+            &gains,
+            &levels,
+            &noise[0][band % 4],
+            &mut data.y_now.re[band],
+            slots.clone(),
+        );
+        adjust_row(
+            imaginary,
+            &gains,
+            &levels,
+            &noise[1][band % 4],
+            &mut data.y_now.im[band],
+            slots,
+        );
+        let turned = if band % 2 == 0 { 1.0 } else { -1.0 };
+        for (envelope, (start, end, _)) in envelopes.iter().enumerate() {
+            let sine = scratch.s_m[envelope][band];
+            if sine == 0.0 {
+                continue;
+            }
+            for slot in *start..*end {
+                data.y_now.re[band][slot] += sine * signs[0][slot];
+                data.y_now.im[band][slot] += sine * turned * signs[1][slot];
+            }
+        }
+    }
+}
+
+/// A row of gains or noise levels smoothed over the four slots before
+/// each (4.6.18.7.6). `values` starts four slots ahead of `out`.
+fn smooth(values: &[f32; GAIN_SLOTS], out: &mut Row, slots: Range<usize>) {
+    const WEIGHTS: [f32; 5] = [
         0.333_333_33,
         0.301_502_83,
         0.218_169_5,
         0.115_163_83,
         0.031_830_5,
     ];
-    let smoothing_length = if header.smoothing { 0 } else { 4 };
-    let m = m.min(HIGH_BANDS);
-    let first_slot = 2 * data.t_env[0];
-    if reset {
-        for index in 0..smoothing_length {
-            let row = (index + first_slot).min(41);
-            data.g_temp[row][..m].copy_from_slice(&scratch.gain[0][..m]);
-            data.q_temp[row][..m].copy_from_slice(&scratch.q_m[0][..m]);
-        }
-    } else if smoothing_length > 0 {
-        for index in 0..4 {
-            let to = (index + first_slot).min(41);
-            let from = (index + 2 * data.t_env_old).min(41);
-            data.g_temp[to] = data.g_temp[from];
-            data.q_temp[to] = data.q_temp[from];
+    for slot in slots.start..slots.end.min(OUT_SLOTS) {
+        out[slot] = values[slot + 4] * WEIGHTS[0]
+            + values[slot + 3] * WEIGHTS[1]
+            + values[slot + 2] * WEIGHTS[2]
+            + values[slot + 1] * WEIGHTS[3]
+            + values[slot] * WEIGHTS[4];
+    }
+}
+
+/// One part of a band's generated values times their gains, with noise
+/// at its level.
+fn adjust_row(
+    values: &Row,
+    gains: &Row,
+    levels: &Row,
+    noise: &Row,
+    out: &mut Row,
+    slots: Range<usize>,
+) {
+    for slot in slots.start..slots.end.min(LOW_SLOTS - ADJUST_OFFSET) {
+        out[slot] = values[slot + ADJUST_OFFSET] * gains[slot] + levels[slot] * noise[slot];
+    }
+}
+
+/// What a run of bands may take from the noise table: it starts at any
+/// of 512 places and wraps around.
+const NOISE_RUN: usize = 512 + 1 + HIGH_BANDS;
+
+/// The noise table's real and imaginary parts, its start again after its
+/// end.
+fn noise_table() -> &'static [[f32; NOISE_RUN]; 2] {
+    static TABLE: OnceLock<[[f32; NOISE_RUN]; 2]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|part| std::array::from_fn(|at| NOISE[2 * (at & 0x1FF) + part]))
+    })
+}
+
+/// The noise of four bands from `band` on, over the slots.
+fn noise_rows(
+    table: &[f32; NOISE_RUN],
+    starts: &[usize; LOW_SLOTS],
+    band: usize,
+    rows: &mut [Row; 4],
+) {
+    let mut fours = [[0.0f32; 4]; LOW_SLOTS];
+    for (four, start) in fours.iter_mut().zip(starts) {
+        if let Some(run) = table.get(start + band..).and_then(|run| run.first_chunk()) {
+            *four = *run;
         }
     }
-    let num_env = data.num_env.min(MAX_ENVELOPES);
-    for envelope in 0..num_env {
-        for slot in 2 * data.t_env[envelope]..2 * data.t_env[envelope + 1] {
-            let row = (smoothing_length + slot).min(41);
-            data.g_temp[row][..m].copy_from_slice(&scratch.gain[envelope][..m]);
-            data.q_temp[row][..m].copy_from_slice(&scratch.q_m[envelope][..m]);
-        }
-    }
-    let mut noise_index = data.noise_index;
-    let mut sine_index = data.sine_index;
-    let mut g_filtered = [0.0f32; HIGH_BANDS];
-    let mut q_filtered = [0.0f32; HIGH_BANDS];
-    for envelope in 0..num_env {
-        let e = envelope as i32;
-        let transient = e == data.e_a[0] || e == data.e_a[1];
-        for slot in 2 * data.t_env[envelope]..2 * data.t_env[envelope + 1] {
-            if slot >= OUT_SLOTS {
-                break;
-            }
-            if smoothing_length > 0 && !transient {
-                let newest = slot + smoothing_length;
-                for band in 0..m {
-                    let mut gain = 0.0f32;
-                    let mut noise = 0.0f32;
-                    for (back, weight) in SMOOTH.iter().enumerate().take(smoothing_length + 1) {
-                        let row = (newest - back).min(41);
-                        gain += data.g_temp[row][band] * weight;
-                        noise += data.q_temp[row][band] * weight;
-                    }
-                    g_filtered[band] = gain;
-                    q_filtered[band] = noise;
-                }
-            } else {
-                let row = (slot + smoothing_length).min(41);
-                g_filtered[..m].copy_from_slice(&data.g_temp[row][..m]);
-                q_filtered[..m].copy_from_slice(&data.q_temp[slot.min(41)][..m]);
-            }
-            let out = &mut data.y_now[slot];
-            for (band, gain) in g_filtered.iter().enumerate().take(m) {
-                let Some(value) = scratch
-                    .x_high
-                    .get(kx + band)
-                    .map(|row| row[slot + ADJUST_OFFSET])
-                else {
-                    break;
-                };
-                if let Some(target) = out.get_mut(kx + band) {
-                    *target = [value[0] * gain, value[1] * gain];
-                }
-            }
-            let sines = &scratch.s_m[envelope];
-            if !transient {
-                let (sign_re, mut sign_im) = match sine_index {
-                    0 => (1.0f32, 0.0f32),
-                    1 => (0.0, if kx & 1 == 1 { -1.0 } else { 1.0 }),
-                    2 => (-1.0, 0.0),
-                    _ => (0.0, if kx & 1 == 1 { 1.0 } else { -1.0 }),
-                };
-                let mut index = noise_index;
-                for band in 0..m {
-                    index = (index + 1) & 0x1FF;
-                    let Some(target) = out.get_mut(kx + band) else {
-                        break;
-                    };
-                    if sines[band] != 0.0 {
-                        target[0] += sines[band] * sign_re;
-                        target[1] += sines[band] * sign_im;
-                    } else {
-                        target[0] += q_filtered[band] * NOISE[2 * index];
-                        target[1] += q_filtered[band] * NOISE[2 * index + 1];
-                    }
-                    // Only the imaginary part alternates with the band.
-                    sign_im = -sign_im;
-                }
-            } else {
-                let part = sine_index & 1;
-                let a = 1.0 - (((sine_index + (kx & 1)) & 2) as f32);
-                let b = if part == 1 { -a } else { a };
-                for (band, sine) in sines.iter().enumerate().take(m) {
-                    let sign = if band % 2 == 0 { a } else { b };
-                    if let Some(target) = out.get_mut(kx + band) {
-                        target[part] += sine * sign;
-                    }
-                }
-            }
-            noise_index = (noise_index + m) & 0x1FF;
-            sine_index = (sine_index + 1) & 3;
-        }
-    }
-    data.noise_index = noise_index;
-    data.sine_index = sine_index;
+    rows_of(&fours, rows);
 }

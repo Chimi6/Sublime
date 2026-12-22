@@ -7,7 +7,12 @@ against 0.48 (1.30x); 6.7 MB of memory against ffmpeg's 70. Output byte
 for byte as before. First run, `feat/aac-alac-decode`: 0.89x from M4A,
 0.92x from ADTS, 1.00x on libfdk_aac, ALAC 0.98x.)
 
-**HE-AAC** (2026-12-19, `feat/he-aac`, before `perf/audio-decode` was merged with it: ten minutes of HE-AAC to WAV in
+**HE-AAC, now** (2026-12-22, `perf/he-aac`: user cycles for ten minutes
+to WAV, 2.49 G against ffmpeg's 3.34 for v1 (1.34x; 4.58 before) and 2.37
+against 3.76 for v2 (1.58x; 4.43 before). The machine was too loaded for
+wall times to rank them.)
+
+**HE-AAC, first run** (2026-12-19, `feat/he-aac`, before `perf/audio-decode` was merged with it: ten minutes of HE-AAC to WAV in
 0.72 s against ffmpeg's 0.56 (0.78x) for v1 at 64 kb/s, from M4A and
 from ADTS alike, and 0.68 against 0.61 (0.90x) for v2 at 32 kb/s; 7 MB
 of memory against 72. The samples are ffmpeg's to 84 dB and more.)
@@ -62,6 +67,38 @@ the 105.8 MB WAV to the same tmpfs.
 - Whole-process times: writing the WAV is part of both.
 
 ## Results
+
+### 2026-12-22, `perf/he-aac`
+
+Machine: Intel Core i7-13700K, Linux, rustc 1.100.1, ffmpeg 8.1.3, on
+8968b915 (1.7.1) with this branch's changes. `bench/pairs/aac-wav.bash`:
+inputs made again by its recipe, seven rounds of the three decoders in
+turn, core 2, medians of user-space counters. Load average 49 before and
+16 after, the machine swapping.
+
+| Input | 1.7.1: instructions, cycles | Now | ffmpeg | Cycles against ffmpeg |
+|---|---|---|---|---|
+| HE-AAC v1, 64 kb/s | 13.46 G, 4.58 G | 7.24 G, 2.49 G | 6.44 G, 3.34 G | 1.34x (0.73x before) |
+| HE-AAC v2, 32 kb/s | 12.73 G, 4.43 G | 5.79 G, 2.37 G | 7.57 G, 3.76 G | 1.58x (0.85x before) |
+| AAC-LC, 128 kb/s | 5.37 G, 2.09 G | 3.99 G, 1.38 G | 3.43 G, 2.30 G | 1.67x (1.11x before) |
+
+**Wall time is not settled.** The medians were 2.15 s before, 1.49 now and
+2.50 for ffmpeg (v1), 1.92, 1.22 and 2.10 (v2), but single runs of one
+command differ threefold. A second run, stopped after four whole rounds
+(core 6, load 38 to 40), gave the same cycles (v1 4.79, 2.53, 3.25; v2
+4.62, 2.38, 3.47) and v1 wall medians in another order (1.59, 1.72, 1.21).
+To be timed again on a quiet machine. The table's binary differs from
+the branch's last in how one comparison is written; the second run is of
+the last.
+
+What changed, with the instructions of the decoder alone on two minutes
+(v1, v2): band replication and parametric stereo band by band over a
+frame's 32 slots, 2.50 to 1.47 G and 2.36 to 1.15 G; the core's signs
+without branches (the same instructions, fewer cycles) and its FFT on
+real and imaginary parts apart, 1.47 to 1.41 and 1.15 to 1.12. The
+rounding to 16 bits, alone on ten minutes: 0.78 to 0.26 G instructions.
+
+The WebAssembly modules were not measured.
 
 ### 2026-12-19, `feat/he-aac`, HE-AAC
 

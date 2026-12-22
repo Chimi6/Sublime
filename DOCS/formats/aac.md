@@ -153,12 +153,22 @@ rounding (`scripts/aac-compare.sh`, ADTS), signal to difference:
 
 Where nothing is ill-conditioned (below) a channel is FFmpeg's to
 130 dB and more, as close as the AAC-LC core is: the order of
-operations (but for the QMF banks' transforms, and the covariances,
-summed four at a time), the tables and the noise are FFmpeg's. Rounded to 16 bits
+operations (but for the QMF banks' transforms, and the covariances and
+energies, summed four at a time), the tables and the noise are FFmpeg's. Rounded to 16 bits
 the 18 files of the matrix (the ADTS and M4A ones, by `sublime
 convert`) are 85 to 106 dB from FFmpeg's, at most 1 to 4 steps apart;
 the fixtures (`tests/aac_suite.rs`, `tests/m4a_suite.rs`) are held to
 80 dB and 8 steps.
+
+Since `perf/he-aac` (2026-12-22) the banks' FFTs are others and the
+energies are summed four at a time, so samples round otherwise: against
+the decoder before, 116 to 138 dB before rounding to 16 bits, and after
+it 0.2 to 0.3% of the samples of ten minutes one step apart, none more.
+Held to ffmpeg beside each other, on files made as the table's (pink and
+brown noise; sweeps, clicks and noise at three rates, v1 stereo and
+mono, v2), old and new are within 1.3 dB of each other on every channel,
+as often nearer as further (133.3 and 133.4 on pink noise, 108.7 and
+110.0 on the worst sweep). AAC-LC's output is the same to the bit.
 
 What is left is one thing, and it is precision, not a different
 reading. The high band's generator whitens each low band with a

@@ -6,6 +6,11 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Changed
+
+- HE-AAC decodes in about half the processor cycles: ten minutes to WAV in 2.49 G against ffmpeg's 3.34 for v1 (4.58 before) and 2.37 against 3.76 for v2 (4.43 before) on one core (`DOCS/benchmarks/aac-wav.md`). Band replication and parametric stereo work on a frame's 32 time slots side by side, which the compiler turns into vector operations. About 0.3% of the 16-bit samples move by one step, none by more; as close to ffmpeg's as before.
+- AAC-LC decodes in a third fewer cycles (2.09 to 1.38 G for ten minutes), its output the same to the bit: signs are read without branches, the FFT holds real and imaginary parts apart, and the rounding to 16 bits is vector operations.
+
 ## [1.7.1] - 2026-12-21
 
 ### Fixed
