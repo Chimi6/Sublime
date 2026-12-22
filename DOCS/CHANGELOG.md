@@ -8,6 +8,7 @@ section under a version heading.
 
 ### Fixed
 
+- A test holds the muxer to LimeKit's two cases: a video track that starts after the sound with decode times before its timestamps waits exactly until its first shown frame, and its edit ends at the end of the frame shown last (1.7.0 cut the last frames).
 - `createMuxer` keeps every frame and the sound in step when video has B-frames whose decode times go below zero (Firefox's H.264 WebCodecs encoder): chunks without `dts` were refused in MP4 and MOV ("decode time is before the last one's"), and a video track's decode times are now worked out from the timestamps as ffmpeg does; with `dts` given, the edit list cut the last frames (as many as the reorder delay) and a fragmented file put the sound that much late. The track's media now starts at its first decode time with positive `ctts` offsets and an edit whose `media_time` is the delay, and a fragmented file's `tfdt` start every track at its first shown time. Chunks held while `{ video: true, audio: true }` waited for a track were sorted by timestamp, which put B-frames out of decoding order (in WebM and Matroska too, where ffmpeg then failed to decode them); each track's chunks now keep their order. Checked with 90 frames from Firefox 162's encoder (timestamps going back 36 times): ffprobe gives start time 0 for picture and sound, every frame decoded, each packet at its timestamp, in MP4, MOV, fragmented MP4 and Matroska.
 
 ## [1.7.0] - 2026-12-21

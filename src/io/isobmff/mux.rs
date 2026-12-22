@@ -2114,6 +2114,54 @@ mod tests {
     }
 
     #[test]
+    fn a_late_track_decoded_before_its_start_waits_for_its_first_shown_frame() {
+        // LimeKit's two cases: the sound starts at zero and the picture
+        // a second later, its decode times two frames (67 ms) before its
+        // timestamps. The empty edit is the second exactly, and the
+        // media's edit ends at the last shown frame's end, not the last
+        // decoded one's (1.7.0 cut the last two frames: 867 ms of 933).
+        let frames = reordered_frames();
+        for derived in [false, true] {
+            let tracks = vec![video_track(), audio_track()];
+            let mut writer = Mp4Writer::new(tracks, options(Layout::End)).unwrap();
+            writer.set_shown_times();
+            if derived {
+                writer.derive_decode_times(0);
+            }
+            let mut out = Vec::new();
+            for at in 0..20i64 {
+                let at = at * 1024;
+                writer
+                    .write(1, time(at, at, true), &[9; 10], &mut out)
+                    .unwrap();
+            }
+            for (index, frame) in frames.iter().enumerate() {
+                let pts = 90_000 + frame * 3000;
+                let dts = if derived {
+                    pts
+                } else {
+                    90_000 + (index as i64 - 2) * 3000
+                };
+                let mut packet = time(dts, pts, index % 7 == 0);
+                packet.duration = Some(3000);
+                writer.write(0, packet, &[1; 40], &mut out).unwrap();
+            }
+            let finished = writer.finish(&mut out).unwrap();
+            apply(&mut out, &finished.patches);
+            let mut source: &[u8] = &out;
+            let movie = super::super::demux::read(&mut source).unwrap();
+            let edits = &movie.tracks[0].track.edits;
+            assert_eq!(edits.len(), 2, "derived {derived}");
+            assert_eq!((edits[0].duration, edits[0].media_time), (1000, None));
+            // 28 frames of 33.3 ms: to the end of frame 27, shown last.
+            assert_eq!(edits[1].duration, 28 * 3000 / 90, "derived {derived}");
+            let shown = shown_on_movie(&movie, 0);
+            let expected: Vec<i64> = frames.iter().map(|frame| 90_000 + frame * 3000).collect();
+            assert_eq!(shown, expected, "derived {derived}");
+        }
+    }
+
+    #[test]
     fn derived_decode_times_are_the_shown_times_sorted_and_delayed() {
         let shown = [0, 3, 1, 2, 6, 4, 5];
         let (first, delay, samples) = derive_times(&shown, None, Some(1)).unwrap();
