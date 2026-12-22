@@ -9,7 +9,7 @@ section under a version heading.
 ### Added
 
 - **SVG to every image format** (`sublime convert logo.svg logo.png --width 2000`), with a renderer of our own: shapes, strokes, gradients, patterns, markers, clips, masks, blend modes, the filter effects, CSS, and text in the file's own fonts, given ones or the machine's. It is drawn from the vectors at the size `--width`, `--height`, `--fit` or `--scale` asks for, never drawn once and resized, and into ICO at the icon's largest size. What is not drawn is reported by name (scripts, animation, HTML inside, vertical text, colour emoji); nothing a file links to is opened or fetched; and a file made to never finish is refused. `.svgz` is read too. See `DOCS/formats/svg.md`.
-- In the browser: `convert(svg, "svg", "png", { width: 2000 })` in the full modules, text in the fonts added with `addFont` (none is installed there, and text without one is reported). SVG is a family of its own (`svg`), with the bundle `sublime-images-svg` (small, fast and threaded); the `sublime-images` bundles are not changed by it.
+- In the browser: `convert(svg, "svg", "png", { width: 2000 })` in the full modules, text in the fonts added with `addFont` (none is installed there, and text without one is reported). SVG is a family of its own (`svg`), with the bundle `sublime-images-svg` (small, fast and threaded); the `sublime-images` bundles do not carry it.
 
 ### Fixed
 
