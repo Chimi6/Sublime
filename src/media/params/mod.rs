@@ -159,6 +159,18 @@ pub struct Stream {
     pub reorder: Option<u32>,
     pub mastering: Option<Mastering>,
     pub light: Option<Light>,
+    /// The bits of a chroma sample (H.264, HEVC), when read.
+    pub chroma_depth: u8,
+    /// The most reference pictures held (H.264's `max_num_ref_frames`,
+    /// HEVC's picture buffer).
+    pub reference_frames: Option<u32>,
+    /// H.264's `pic_order_cnt_type`.
+    pub order_type: Option<u8>,
+    /// The numbers of the first sequence and picture parameter sets.
+    pub sps_id: Option<u32>,
+    pub pps_id: Option<u32>,
+    /// H.264: whether slices are coded with CABAC (else CAVLC).
+    pub cabac: Option<bool>,
     /// The bytes of a NAL unit's length in a sample (H.264, HEVC).
     pub length_size: u8,
     /// The highest temporal sub-layer (HEVC).

@@ -1552,7 +1552,7 @@ differs for WebM and Matroska is said under "WebM and Matroska" below.
   of video at 30 frames a second with its audio; `expectedDuration`
   reserves 64 KiB and 3 KiB a second, enough at 60 frames a second.
   `sublime.estimateIndexBytes({ videoSamples, audioSamples, keyframes,
-  chunks, reordered, variableFrameRate })` gives the most the index can
+  chunks, reordered, variableFrameRate, descriptions, chapters })` gives the most the index can
   take for a file of so many samples (4 bytes a sample, 4 a key frame,
   20 a chunk, 8 a video sample for each of `reordered` and
   `variableFrameRate`, an eighth to spare; `keyframes` and `chunks`
@@ -1569,6 +1569,14 @@ differs for WebM and Matroska is said under "WebM and Matroska" below.
   file's pieces; each starts at a video key frame, so encode one at least
   that often.
 - `tags`: `{ title: "...", artist: "..." }`.
+- `chapters`: `[{ atUs, title }]`, each time in microseconds from the
+  start of the file. MP4, M4A and MOV get both forms players read: the
+  `chpl` list (its first 255) and QuickTime's text track, which the other
+  tracks refer to; a fragmented file has the list alone, and `finish`
+  says so. Matroska and WebM get Chapters.
+- `cover`: `{ bytes }`, a JPEG or a PNG of up to 32 MiB: `covr` in MP4
+  and M4A, an attachment in Matroska. MOV and WebM have no place for
+  one: `finish` says it was left out.
 - `onData(bytes, position)`: called with each piece of the file and the
   position it belongs at. Positions only go up until `finish`, which
   goes back over the start exactly once: to write the media's length
@@ -1595,7 +1603,8 @@ The muxer:
 - `addVideoChunk(chunk, metadata)`, `addAudioChunk(chunk, metadata)`: an
   encoder's output callback, as it is.
 - `addTrack(config, { timescale, language, name, rotation, encoderDelay,
-  padding, colorSpace, pixelAspect })`: a track from a decoder config;
+  padding, colorSpace, pixelAspect, sampleEntry })`: a track from a decoder
+  config;
   returns its number. Before the first chunk. `encoderDelay` and
   `padding` (samples of a channel, or a video track's ticks) are what
   the encoder put before the first sample and after the last: the
@@ -1614,6 +1623,9 @@ The muxer:
   the config's `displayAspectWidth` and `displayAspectHeight`) as `pasp`
   when it is not square. Every video track gets a `btrt` (its largest
   sample, its highest bit rate over a second, its mean).
+- `addDescription(track, config, { colorSpace, pixelAspect })` and
+  `copySamples(track, demuxer, sourceTrackId, first, count, { atTicks })`:
+  see "Samples copied beside encoded ones".
 - `addChunk(track, chunk, meta)`: `chunk` is an `EncodedVideoChunk` or
   `EncodedAudioChunk`, or its bytes (a typed array or `ArrayBuffer`) with
   `meta` `{ timestamp, duration, type }` in the chunk's own terms:
@@ -1621,12 +1633,97 @@ The muxer:
   `meta.dts` is the decode time in microseconds, for reordered frames
   (optional: see B-frames).
 - `finish()`: writes what is left and returns `{ size, warnings, bytes,
-  layout }` (`bytes` null with `onData`; `layout` where the index went:
+  blob, layout }` (`bytes` null with `onData`; `blob` the file instead of
+  `bytes` when samples of a `Blob` were copied into it; `layout` where the index went:
   `"faststart"`, `"end"` or `"fragmented"`). `close()` drops the muxer
   instead.
 - `setPadding(track, padding)`: the padding of `addTrack`, given later:
   any time before `finish` (a streaming encoder knows it at its end).
 - `size`: the bytes written so far.
+
+#### Samples copied beside encoded ones
+
+A cut in the middle of a group of pictures needs new pictures only until
+the next key frame. `copySamples` puts a source's samples into the file
+as they are, between chunks an encoder made: nothing is decoded, and from
+a `File` the bytes are not even read.
+
+```js
+const demuxer = await sublime.openDemuxer(file);
+const source = demuxer.tracks.find((track) => track.kind === "video");
+const index = await demuxer.index(source.id);
+
+const own = sublime.parseVideoConfig(source.codecString, source.description);
+const mux = sublime.createMuxer("mp4", {
+  onData: (data, position) => data instanceof Uint8Array ? write(data, position) : writeSlice(data.blob, data.start, data.end, position),
+});
+let video;                                     // made from the encoder's first output
+const encoded = (chunk, metadata) => {        // a VideoEncoder's output callback
+  if (metadata.decoderConfig) {
+    const { same, differences } = sublime.compatible(own, sublime.parseVideoConfig(metadata.decoderConfig.codec, metadata.decoderConfig.description));
+    if (!same) throw new Error(differences.join("; "));     // encode the whole file instead
+    video ??= mux.addTrack(metadata.decoderConfig, { timescale: source.timescale, sampleEntry: "avc3" });
+  }
+  mux.addChunk(video, chunk);
+};
+// ... the pictures from the cut to the first key frame `from` (a sample flagged 1), flushed ...
+const { endTicks } = await mux.copySamples(video, demuxer, source.id, from, count, { atTicks });
+// ... the pictures from endTicks on, encoded from a key frame ...
+```
+
+- **`await copySamples(track, demuxer, sourceTrackId, first, count,
+  { atTicks })`** copies samples `first` to `first + count - 1` (decode
+  order). The first is shown at `atTicks`, in the track's ticks (give
+  `addTrack` the source's `timescale` and no time is rounded), the others
+  as far after it as in the source; decode times are worked out over the
+  whole track, so leave `dts` out of its chunks. Resolves to
+  `{ endTicks, bytes }`: where the last frame ends, and the bytes copied.
+  A video run starts at a sample flagged 1; end it where a group ends (at
+  the next sample flagged 1 or 2). It throws, and the muxer goes on, for a
+  start in an open group, a time the track has a frame at already, another
+  codec, or sound that is set up differently. Await it before the track's
+  next chunk and before `finish`; copy a second or two at a time and let
+  the sound take turns. Sound is copied the same way: take the packet
+  before the cut too, and give `encoderDelay` the samples to skip.
+- **Where the bytes go.** `onData` is given `{ blob, start, end, position }`
+  for a stretch of the source, and `position` again as its second
+  argument. Without `onData`, `finish` returns the file as `blob`, made of
+  slices of the source. A fragmented, WebM or Matroska file, and a source
+  that is not a `Blob`, have the bytes read, 8 MiB at a time. An hour of
+  30 frames a second (108,000 samples) is copied in 0.2 to 1.4 s.
+- **Two encoders' parameter sets in one track.** With `sampleEntry:
+  "avc3"` (H.264) or `"hev1"` (HEVC) every key frame, copied or encoded,
+  is written with its own stream's parameter sets before it. Without it
+  the file has a sample description for each stream (`avc1`, `hvc1`),
+  which is as valid and **which browsers do not play**: Chrome 158 and
+  Firefox 162 stop with a decoding error at the first change, and ffmpeg
+  decodes such a file from its start but not after a seek. `finish` warns
+  of it. Use `sampleEntry` whenever two streams meet. Firefox plays such
+  a file through, but after quick seeks to just before a join its picture
+  can freeze, whoever wrote the file. `DOCS/formats/mp4.md` ("Two streams
+  in one track") has what was tried.
+- **`addDescription(track, config)`** gives a track another encoder's
+  config for `addChunk(track, chunk, { description })`; it returns the
+  index (0 is the track's own; one the track has already is found again).
+  `copySamples` does it by itself.
+- **`sublime.parseVideoConfig(codec, description)`** reads a decoder
+  config: `{ codec, codecString, profile, level, bitDepth, chromaBitDepth,
+  chroma, width, height, pixelAspect, colour, interlaced, refFrames,
+  reorderFrames, entropy, pocType, spsId, ppsId, lengthSize }`, `null` for
+  what is not stated. **`sublime.compatible(a, b)`** compares two:
+  `{ same, differences, notes }`, in words (`"size: 1920x1080 and
+  1280x720"`). `same` needs the codec, profile, bit depth, chroma, size,
+  pixel aspect, colour and scan to agree; `notes` has what each stream's
+  own parameter sets take care of (level, reference frames, entropy coder).
+- **`sublime.videoDescription(codec, keyFrame)`** makes the `description`
+  an encoder did not give (Annex B H.264 and HEVC, AV1) from its first key
+  frame. With the threaded loader this and `parseVideoConfig` are promises.
+- **`sublime.bitstream`** has plain functions on H.264 and HEVC access
+  units, each returning new bytes: `annexBToLengthPrefixed(unit)`,
+  `lengthPrefixedToAnnexB(unit, { lengthSize })`,
+  `insertParameterSets(codec, unit, description)` (after the delimiter,
+  if there is one), `parameterSets(codec, description)`, and
+  `stripUnits(codec, unit, { sei, aud, parameterSets, lengthSize })`.
 
 #### WebM and Matroska
 

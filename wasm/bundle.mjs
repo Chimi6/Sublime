@@ -232,6 +232,7 @@ if (has("audio")) {
 const MEDIA_EXPORTS = [
   "file_begin", "file_feed", "file_end", "file_plan", "file_stream", "file_info", "aux_ptr", "aux_len",
   "mux_open", "mux_track", "mux_takes_sizes", "mux_chunk", "mux_finish", "mux_close",
+  "mux_description", "mux_use", "mux_cover", "video_config", "video_description",
 ];
 // The decoder's exports, in a build with the audio family and in no
 // other; the loaders import `sublime-decode.js` for a module with

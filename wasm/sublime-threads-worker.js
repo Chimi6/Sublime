@@ -284,6 +284,16 @@
       new Uint8Array(buffer(pointer + bytes.length), pointer, bytes.length).set(bytes);
       return pointer;
     };
+    // Calls export `name` with a text and bytes.
+    const paired = (name, string, bytes) => {
+      const given = new TextEncoder().encode(string);
+      const pointer = place(given);
+      const bytesPointer = place(bytes);
+      const code = exports[name](pointer, given.length, bytesPointer, bytes.length);
+      exports.dealloc(bytesPointer, bytes.length);
+      exports.dealloc(pointer, given.length);
+      return code;
+    };
     // What a conversion left in the module, for the page.
     const result = (code) => {
       const status = STATUS[code] ?? "failed";
@@ -672,6 +682,26 @@
         exports.dealloc(pointer, bytes.length);
         return { track, message: track < 0 ? message() : "" };
       },
+      muxDescription: ({ handle, track, options, description }) => {
+        const bytes = new TextEncoder().encode(options);
+        const pointer = place(bytes);
+        const descriptionPointer = place(description);
+        const number = exports.mux_description(handle, track, pointer, bytes.length, descriptionPointer, description.length);
+        exports.dealloc(descriptionPointer, description.length);
+        exports.dealloc(pointer, bytes.length);
+        return { number, message: number < 0 ? message() : "" };
+      },
+      muxCover: ({ handle, bytes }) => {
+        const pointer = place(bytes);
+        const code = exports.mux_cover(handle, pointer, bytes.length);
+        exports.dealloc(pointer, bytes.length);
+        return { code, message: code ? message() : "" };
+      },
+      videoConfig: ({ codec, bytes }) => ({ code: paired("video_config", codec, bytes), message: message() }),
+      videoDescription: ({ codec, bytes }) => {
+        const code = paired("video_description", codec, bytes);
+        return { code, message: code ? message() : "", bytes: code ? null : copy(exports.output_ptr(), exports.output_len()) };
+      },
       // Many chunks a message: their times, and their bytes only where
       // the module needs them. What the module wrote for each comes back
       // end to end, with each one's length.
@@ -681,6 +711,13 @@
         let code = 0;
         let said = "";
         for (const chunk of chunks) {
+          if (chunk.use !== undefined) {
+            code = exports.mux_use(handle, chunk.track, chunk.use);
+            if (code !== 0) {
+              said = message();
+              break;
+            }
+          }
           const pointer = chunk.data ? place(chunk.data) : 0;
           const length = chunk.data ? chunk.data.length : 0;
           code = exports.mux_chunk(

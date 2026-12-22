@@ -70,8 +70,11 @@
 //! - Media files too large to bring in are copied by plan (`file_begin`,
 //!   `file_feed`, `file_plan`) and written by the push muxer (`mux_open`,
 //!   `mux_track`, `mux_chunk`, `mux_finish`: MP4, MOV and M4A, and WebM
-//!   and Matroska); `media.rs` says how, and each export below what it
-//!   takes and leaves.
+//!   and Matroska; `mux_description` and `mux_use` for a track of several
+//!   encoders' chunks, `mux_cover`); `media.rs` says how, and each export
+//!   below what it takes and leaves. `video_config` and
+//!   `video_description` read a video codec's configuration
+//!   (`bitstream.rs`).
 //! - Audio files are decoded to samples a chunk at a time without being
 //!   held (`decode_open`, `decode_feed`, `decode_advance`, the chunk's
 //!   `decode_chunk_*`, `decode_close`), in a build with the audio
@@ -85,6 +88,8 @@
 //! host's pointers and lengths into slices, and the one that reclaims a
 //! buffer the host was given. Everything past them is safe library code.
 
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+mod bitstream;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 mod decode;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
@@ -1784,6 +1789,19 @@ fn handle_or_message(result: Result<usize, String>) -> i32 {
 }
 
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// 0 for a media call that did what it was asked, or 1 with the reason
+/// in the message buffer.
+fn done_or_message(result: Result<(), String>) -> u32 {
+    match result {
+        Ok(()) => 0,
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
 /// Opens a push muxer: lines of `format=mp4|mov|m4a`,
 /// `layout=end|reserve|fragmented`, `reserve=<bytes>` (the room for the
 /// index, for `reserve`), `fragment=<milliseconds>` (a piece's length,
@@ -1951,13 +1969,121 @@ pub extern "C" fn mux_finish(handle: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn mux_padding(handle: u32, track: u32, samples: f64) -> u32 {
     let samples = if samples >= 0.0 { samples as u64 } else { 0 };
-    match media::mux_padding(handle as usize, track as usize, samples) {
-        Ok(()) => 0,
-        Err(message) => {
-            set_message(&message);
-            FAILED
-        }
-    }
+    done_or_message(media::mux_padding(handle as usize, track as usize, samples))
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Adds a sample description to track `track` of muxer `handle` beside
+/// its own, for chunks another encoder made: the lines and the
+/// `description` bytes `mux_track` takes. Returns its number, from 1 (the
+/// track's own), or -1 and why not.
+///
+/// # Safety
+///
+/// Both pointer and length pairs must describe regions the host wrote
+/// into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mux_description(
+    handle: u32,
+    track: u32,
+    options_ptr: *const u8,
+    options_len: usize,
+    description_ptr: *const u8,
+    description_len: usize,
+) -> i32 {
+    // SAFETY: the caller upholds the contract above.
+    let (text, description) = unsafe {
+        (
+            host_text(options_ptr, options_len),
+            std::slice::from_raw_parts(description_ptr, description_len),
+        )
+    };
+    handle_or_message(text.and_then(|text| {
+        media::mux_description(handle as usize, track as usize, text, description)
+    }))
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Says which description (from 1) the chunks of track `track` to come
+/// are coded as. 0, or 1 and why not.
+#[unsafe(no_mangle)]
+pub extern "C" fn mux_use(handle: u32, track: u32, number: u32) -> u32 {
+    done_or_message(media::mux_use(handle as usize, track as usize, number))
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Gives muxer `handle` a cover picture (the bytes of a JPEG or a PNG),
+/// before the first chunk. 0, or 1 and why not.
+///
+/// # Safety
+///
+/// `ptr` and `len` must describe a region the host wrote into memory
+/// from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mux_cover(handle: u32, ptr: *const u8, len: usize) -> u32 {
+    // SAFETY: the caller upholds the contract above.
+    let data = unsafe { std::slice::from_raw_parts(ptr, len) };
+    done_or_message(media::mux_cover(handle as usize, data))
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// What a video codec's configuration says (`bitstream.rs`'s `describe`):
+/// the codec string and the `description` bytes in, JSON in the message
+/// buffer out. 0, or 1 and why not.
+///
+/// # Safety
+///
+/// Both pointer and length pairs must describe regions the host wrote
+/// into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn video_config(
+    codec_ptr: *const u8,
+    codec_len: usize,
+    description_ptr: *const u8,
+    description_len: usize,
+) -> u32 {
+    // SAFETY: the caller upholds the contract above.
+    let (codec, description) = unsafe {
+        (
+            host_text(codec_ptr, codec_len),
+            std::slice::from_raw_parts(description_ptr, description_len),
+        )
+    };
+    done_or_message(
+        codec
+            .and_then(|codec| bitstream::describe(codec, description))
+            .map(|json| set_message(&json)),
+    )
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// The `description` of the stream whose first key frame is given
+/// (`bitstream.rs`'s `record`), in the output buffer. 0, or 1 and why
+/// not.
+///
+/// # Safety
+///
+/// Both pointer and length pairs must describe regions the host wrote
+/// into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn video_description(
+    codec_ptr: *const u8,
+    codec_len: usize,
+    frame_ptr: *const u8,
+    frame_len: usize,
+) -> u32 {
+    // SAFETY: the caller upholds the contract above.
+    let (codec, frame) = unsafe {
+        (
+            host_text(codec_ptr, codec_len),
+            std::slice::from_raw_parts(frame_ptr, frame_len),
+        )
+    };
+    done_or_message(
+        codec
+            .and_then(|codec| bitstream::record(codec, frame))
+            .map(|record| OUTPUT.with(|buffer| *buffer.borrow_mut() = record)),
+    )
 }
 
 #[cfg(any(feature = "media", not(feature = "trimmed")))]

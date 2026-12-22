@@ -353,6 +353,51 @@ fn dops(head: &[u8], channels: u16) -> Vec<u8> {
     out
 }
 
+/// Makes an `avc1` entry `avc3`, or an `hvc1` one `hev1`: the samples may
+/// carry parameter sets of their own, beside the ones in the entry or in
+/// their place. An `hvcC` record's arrays then no longer claim to hold
+/// every set there is. False for an entry of another kind.
+pub fn set_in_band(entry: &mut [u8]) -> bool {
+    let Some(kind) = entry.get_mut(4..8) else {
+        return false;
+    };
+    match &*kind {
+        b"avc1" | b"avc3" => {
+            kind.copy_from_slice(b"avc3");
+            true
+        }
+        b"hvc1" | b"hev1" => {
+            kind.copy_from_slice(b"hev1");
+            // The record is the entry's first box: past the entry's
+            // header and fixed fields, and its own header.
+            let Some(record) = entry.get_mut(ENTRY_FIELDS + 8..) else {
+                return true;
+            };
+            let mut at = 23usize;
+            for _ in 0..record.get(22).copied().unwrap_or(0) {
+                let Some(head) = record.get_mut(at..at + 3) else {
+                    break;
+                };
+                head[0] &= 0x7F;
+                let units = u16::from_be_bytes([head[1], head[2]]);
+                at += 3;
+                for _ in 0..units {
+                    let Some(length) = record.get(at..at + 2) else {
+                        return true;
+                    };
+                    at += 2 + usize::from(u16::from_be_bytes([length[0], length[1]]));
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The bytes of a visual sample entry before its boxes: its header and
+/// its fixed fields.
+const ENTRY_FIELDS: usize = 86;
+
 /// The sample entry for `track` in a file of `flavor`. A track that came
 /// from a file of this family brings its entry (`Track::native`), copied
 /// as it is where the two files describe the codec alike (`same_flavor`,
@@ -594,5 +639,38 @@ mod tests {
             1000,
         );
         assert!(write(&theora, Flavor::Iso, false).is_err());
+    }
+
+    #[test]
+    fn an_entry_takes_parameter_sets_in_band() {
+        let mut track = Track::new(1, TrackKind::Video, Codec::H264, 90_000);
+        track.config = vec![1, 100, 0, 31, 0xFF, 0xE0, 0];
+        let mut entry = write(&track, Flavor::Iso, false).unwrap();
+        assert!(set_in_band(&mut entry));
+        assert_eq!(entry[4..8], *b"avc3");
+        track.codec = Codec::Hevc;
+        track.config = vec![0; 22];
+        // Two arrays that claim to be complete, of two units and one.
+        track.config.extend_from_slice(&[2, 0xA0, 0, 2, 0, 1, 9, 0]);
+        track
+            .config
+            .extend_from_slice(&[2, 8, 8, 0xA1, 0, 1, 0, 1, 7]);
+        let record = track.config.len();
+        for cut in 0..record {
+            let mut short = track.clone();
+            short.config.truncate(cut);
+            if let Ok(mut entry) = write(&short, Flavor::Iso, false) {
+                assert!(set_in_band(&mut entry));
+            }
+        }
+        let mut entry = write(&track, Flavor::Iso, false).unwrap();
+        assert!(set_in_band(&mut entry));
+        assert_eq!(entry[4..8], *b"hev1");
+        let config = &entry[entry.len() - record..];
+        assert_eq!((config[23], config[33]), (0x20, 0x21));
+        track.codec = Codec::Vp8;
+        let mut entry = write(&track, Flavor::Iso, false).unwrap();
+        assert!(!set_in_band(&mut entry));
+        assert!(!set_in_band(&mut []));
     }
 }

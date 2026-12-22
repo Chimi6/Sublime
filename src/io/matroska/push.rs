@@ -14,7 +14,7 @@ use std::io;
 use super::MatroskaMuxer;
 use crate::audio::Metadata;
 use crate::media::stream::bridge;
-use crate::media::stream::{Codec, Header, Packet, Track, cannot_hold, rescale};
+use crate::media::stream::{Chapter, Codec, Header, Packet, Track, cannot_hold, rescale};
 
 /// Chunk times are microseconds, as WebCodecs counts them.
 const TIMESCALE: u32 = 1_000_000;
@@ -145,6 +145,16 @@ impl PushMuxer {
     /// Starts a file of `tracks` with `metadata` for its tags: the
     /// header is written at once.
     pub fn new(webm: bool, tracks: Vec<Track>, metadata: Metadata) -> io::Result<PushMuxer> {
+        PushMuxer::with_chapters(webm, tracks, metadata, Vec::new())
+    }
+
+    /// `new`, with named points of the file, which the header holds.
+    pub fn with_chapters(
+        webm: bool,
+        tracks: Vec<Track>,
+        metadata: Metadata,
+        chapters: Vec<Chapter>,
+    ) -> io::Result<PushMuxer> {
         let shifts = tracks
             .iter()
             .map(|track| -rescale(track.codec_delay as i64, 1_000_000, 1_000_000_000))
@@ -152,6 +162,7 @@ impl PushMuxer {
         let header = Header {
             tracks,
             metadata,
+            chapters,
             ..Header::default()
         };
         let mut muxer = MatroskaMuxer::new(webm);

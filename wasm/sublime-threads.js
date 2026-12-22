@@ -686,6 +686,27 @@ export class SublimeThreads {
     return this.#decoding().probeAudio(this.#decodeBackend(), source, options);
   }
 
+  /** What a video decoder config says of its stream; `Sublime.parseVideoConfig`, as a promise. */
+  async parseVideoConfig(codec, description) {
+    return this.#code().parseVideoConfig(this.#media(), codec, description);
+  }
+
+  /** The `description` a stream's first key frame implies; `Sublime.videoDescription`, as a promise. */
+  async videoDescription(codec, keyFrame) {
+    return this.#code().videoDescription(this.#media(), codec, keyFrame);
+  }
+
+  /** Whether two streams go in one track, from their parsed configs; `Sublime.compatible`. */
+  compatible(first, second) {
+    return this.#code().compatible(first, second);
+  }
+
+  /** The NAL unit helpers, as plain functions; `Sublime.bitstream`. */
+  get bitstream() {
+    const { annexBToLengthPrefixed, lengthPrefixedToAnnexB, parameterSets, insertParameterSets, stripUnits } = this.#code();
+    return { annexBToLengthPrefixed, lengthPrefixedToAnnexB, parameterSets, insertParameterSets, stripUnits };
+  }
+
   /** The most bytes a fast-start MP4's index takes; `Sublime.estimateIndexBytes`. */
   estimateIndexBytes(options) {
     return this.#code().estimateIndexBytes(options);
@@ -861,6 +882,10 @@ export class SublimeThreads {
       },
       muxFinish: (handle) => call("muxFinish", { handle }),
       muxPadding: (handle, track, padding) => call("muxPadding", { handle, track, padding }),
+      muxDescription: (handle, track, options, description) => call("muxDescription", { handle, track, options, description }),
+      muxCover: (handle, bytes) => call("muxCover", { handle, bytes }),
+      videoConfig: (codec, bytes) => call("videoConfig", { codec, bytes }),
+      videoDescription: (codec, bytes) => call("videoDescription", { codec, bytes }),
       muxClose: (handle) => {
         call("muxClose", { handle }).catch(() => {});
       },
