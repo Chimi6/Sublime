@@ -163,6 +163,20 @@ check(viaOption.status === "failed" && viaOption.message.includes("addFont"), `t
 sublime.clearFonts();
 check(sublime.fonts().length === 0 && textOf(sublime.convert(mixed, "markdown", "pdf").bytes) === "Héllo ?????? ???", "clearFonts drops them");
 
+// SVG: drawn from its vectors at the size asked for, its text in the fonts
+// added and, with none, left out by name.
+const drawing = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 20"><rect width="10" height="20" fill="#f00"/><text x="20" y="15" font-family="Droid Sans">Hi</text><image href="https://example.com/a.png" width="5" height="5"/></svg>');
+const pngWidth = (png) => new DataView(png.buffer, png.byteOffset).getUint32(16);
+const unset = sublime.convert(drawing, "svg", "png", { width: 600 });
+check(unset.status === "converted-with-loss" && pngWidth(unset.bytes) === 600, `svg -> png at 600 wide: ${unset.status} ${unset.message}`);
+check(unset.uncovered?.characters === 2 && unset.uncovered.scripts[0].script === "Latin", `svg text with no font is named: ${JSON.stringify(unset.uncovered)}`);
+check(unset.losses.some((loss) => loss.includes("linked by file name or address")), `a linked picture is not fetched: ${JSON.stringify(unset.losses)}`);
+sublime.addFont(droid);
+const set = sublime.convert(drawing, "svg", "png", { width: 600 });
+check(set.uncovered === null && set.losses.length === 1 && set.bytes.length !== unset.bytes.length, `svg text with its font: ${JSON.stringify(set.losses)}`);
+sublime.clearFonts();
+check(!optionNames("svg", "read_options").split(",").includes("font"), `svg read options leave font out: ${optionNames("svg", "read_options")}`);
+
 // Resizing: the same option names as the command line's flags.
 const width = formats.find(f => f.id === "png").write_options.find(option => option.name === "width");
 check(width && width.type === "integer" && width.min === 1 && width.max > 1000, `png width option: ${JSON.stringify(width)}`);

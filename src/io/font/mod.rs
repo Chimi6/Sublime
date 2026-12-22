@@ -10,6 +10,10 @@
 //! and coverage only.
 
 pub mod cff;
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+pub mod layout;
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+pub mod outline;
 pub mod script;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod system;
@@ -572,6 +576,19 @@ fn write_sfnt(tables: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
     out
 }
 
+/// A string of the `name` table.
+fn name_text(platform: u16, bytes: &[u8]) -> String {
+    if platform == 3 || platform == 0 {
+        let units: Vec<u16> = bytes
+            .chunks(2)
+            .map(|pair| u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        bytes.iter().map(|byte| *byte as char).collect()
+    }
+}
+
 /// The family name from a `name` table: the typographic family (16) when
 /// present, else the family (1), preferring Windows Unicode records.
 fn family_name(name: &[u8]) -> Option<String> {
@@ -588,15 +605,7 @@ fn family_name(name: &[u8]) -> Option<String> {
             continue;
         }
         let bytes = name.get(strings + offset..strings + offset + length)?;
-        let text = if platform == 3 || platform == 0 {
-            let units: Vec<u16> = bytes
-                .chunks(2)
-                .map(|pair| u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]))
-                .collect();
-            String::from_utf16_lossy(&units)
-        } else {
-            bytes.iter().map(|byte| *byte as char).collect()
-        };
+        let text = name_text(platform, bytes);
         let rank = u8::from(name_id == 16) * 2 + u8::from(platform == 3);
         if best.as_ref().is_none_or(|(known, _)| rank > *known) {
             best = Some((rank, text));

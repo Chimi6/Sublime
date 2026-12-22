@@ -32,7 +32,7 @@ impl Font {
     /// Refuses every font: there is no PDF to set text in.
     pub fn parse(_data: Arc<Vec<u8>>, _face: u32) -> Result<Font, FontError> {
         Err(FontError(
-            "fonts are for writing PDF, which is not in this build".to_string(),
+            "fonts are for writing PDF and drawing SVG, which are not in this build".to_string(),
         ))
     }
 

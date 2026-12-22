@@ -166,6 +166,23 @@ they mean nothing in the module: `--jobs` (the module has one thread)
 and `--font` (it names a file; the module takes fonts through `addFont`,
 and `font` as an option fails with a message saying so).
 
+## Drawing SVG
+
+`convert(svg, "svg", to, options)` draws an SVG (or an `.svgz`) into any
+image format, at its own size or the one `width`, `height`, `fit` or
+`scale` asks for: it is drawn at that size from the vectors, so
+`{ width: 4000 }` is as sharp as the drawing. `DOCS/formats/svg.md` says
+what is drawn.
+
+Nothing the file links to is fetched, and scripts in it do not run. Text
+needs a font: none is installed in a browser, so give the module the ones
+you want with `addFont` (below), and text in a family you gave is set in
+it, other text in the first font you gave that has its characters. Text no
+font covers is left out, a loss, and `result.uncovered` says in which
+scripts, as for a PDF, so a page can fetch a font and convert again. Fonts
+the file itself embeds (`@font-face` with a `data:` URL; TrueType, OpenType
+or WOFF) are used without asking.
+
 ## Image size and orientation: `probeImage`
 
 A photo's pixels are often stored on their side, with a note saying how
@@ -2079,7 +2096,7 @@ has the measurements.
 ## Bundles
 
 A page that converts one kind of file can load a module with only those
-formats. The zip holds six bundles beside the full modules, each small
+formats. The zip holds seven bundles beside the full modules, each small
 and fast like them, and threaded where threads pay (the image and audio
 writers run on threads; the data and document converters barely do) and
 for media, so that a page on the threaded loader has one (a stream copy
@@ -2092,6 +2109,7 @@ and `sublime-<bundle>-threads.wasm`:
 | `sublime` | every one | 3,695,287, 1,587,983, 1,257,416 | 6,045,007, 2,222,868, 1,673,327 | 5,731,348, 2,232,978, 1,688,539 |
 | `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 537,110, 236,554, 199,941 | 770,800, 300,806, 242,966 | 764,801, 312,496, 254,299 |
 | `sublime-images-heic` | images and heic: the same and HEIC | 843,865, 361,246, 298,099 | 1,313,673, 489,162, 385,380 | 1,399,345, 544,582, 424,781 |
+| `sublime-images-svg` | images and svg: the raster formats and SVG drawn into them | 998,500, 434,988, 356,046 | 1,531,869, 588,328, 460,895 | 1,468,490, 591,312, 466,973 |
 | `sublime-audio` | audio and media: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 826,616, 379,187, 317,352 | 1,352,399, 515,742, 404,652 | 1,370,233, 552,286, 433,921 |
 | `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (of the audio codecs, only `createAudioEncoder`'s AAC encoder) | 735,426, 341,202, 287,408 | 1,216,036, 468,384, 370,047 | 1,145,268, 471,884, 374,523 |
 | `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists, Excel, OpenDocument spreadsheet | 568,033, 249,053, 207,179 | 882,086, 336,944, 265,428 | none |
@@ -2125,9 +2143,9 @@ back `unknown-format` with a message naming the bundle's families:
 `'heic' (HEIC image) is not in this build: it comes with the heic family,
 and this build has the images family`. `encodeRGBA` and `encodeRGB` in a
 bundle without images (`audio`, `media`, `data`) come back the same way for any
-image format. A bundle without PDF (`images`, `images-heic`, `audio`,
+image format. A bundle with neither PDF nor SVG (`images`, `images-heic`, `audio`,
 `media`, `data`) has no fonts to take: `addFont` throws "fonts are for writing
-PDF, which is not in this build" and `uncovered(text)` finds nothing.
+PDF and drawing SVG, which are not in this build" and `uncovered(text)` finds nothing.
 The video and audio containers are the `media` family, which
 `sublime-audio.wasm` is built with beside `audio`: it, its fast and its
 threaded build have `remux`, `probe` and `createMuxer` as the full
@@ -2180,7 +2198,7 @@ for a page that picks the smallest module covering a conversion:
 ```
 
 - `version`: the release's.
-- `bundles`: the full modules (`sublime`, families all ten) and each
+- `bundles`: the full modules (`sublime`, families all eleven) and each
   bundle, one entry per file.
 - `file`: the file's name in the zip. `families`: the Cargo features
   it was built with (`DOCS/CONTRIBUTING.md` lists their formats).

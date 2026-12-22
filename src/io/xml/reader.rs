@@ -84,7 +84,7 @@ impl<'a> Iterator for XmlReader<'a> {
                     continue;
                 }
                 // A tag cut short is no tag: the events end with the input.
-                let Some(end) = find_byte(rest, b'>') else {
+                let Some(end) = tag_end(rest) else {
                     self.position = self.text.len();
                     return None;
                 };
@@ -107,6 +107,32 @@ impl<'a> Iterator for XmlReader<'a> {
             self.position += end;
             return Some(XmlEvent::Text(decode_entities(text)));
         }
+    }
+}
+
+/// Where the tag that opens `rest` closes: its first `>` that is not in a
+/// quoted value (`<g id="a>b">`).
+fn tag_end(rest: &str) -> Option<usize> {
+    let first = find_byte(rest, b'>')?;
+    let bytes = rest.as_bytes();
+    let mut end = first;
+    let mut at = 1;
+    loop {
+        // Skips the values that open before `end`.
+        while at < end {
+            match bytes[at] {
+                quote @ (b'"' | b'\'') => match find_byte(&rest[at + 1..], quote) {
+                    Some(close) => at += close + 2,
+                    // No closing quote: the first `>` is as good as any.
+                    None => return Some(first),
+                },
+                _ => at += 1,
+            }
+        }
+        if at <= end {
+            return Some(end);
+        }
+        end = at + find_byte(&rest[at..], b'>')?;
     }
 }
 
@@ -210,6 +236,17 @@ pub fn decode_entities(text: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quoted_value_may_hold_a_closing_bracket() {
+        let events: Vec<XmlEvent> = XmlReader::new(r#"<a b="x>y" c='>'/><d e="open>t"#).collect();
+        let XmlEvent::Start { attributes, .. } = &events[0] else {
+            panic!("a start tag");
+        };
+        assert_eq!(attributes[0].1, "x>y");
+        assert_eq!(attributes[1].1, ">");
+        assert!(matches!(&events[1], XmlEvent::Start { name: "d", .. }));
+    }
 
     #[test]
     fn reads_tags_text_and_entities() {

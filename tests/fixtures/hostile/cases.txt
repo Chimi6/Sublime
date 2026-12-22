@@ -225,3 +225,10 @@ decode-flac-seektable-lies.flac wav ok
 decode-mp3-id3-past-end.mp3 wav error
 decode-wav-data-without-format.wav flac error
 decode-wav-fmt-4gib.wav flac error
+svg-use-bomb.svg png error
+svg-clip-bomb.svg png error
+svg-entities.svg png error
+svg-deep-250.svg png ok
+svg-deep-400.svg png error
+svg-mask-cycle.svg png ok
+svg-patterns.svg png ok

@@ -35,7 +35,7 @@ pub mod ebml;
 pub mod epub;
 #[cfg(any(feature = "audio", feature = "media", not(feature = "trimmed")))]
 pub mod flac;
-#[cfg(any(feature = "pdf", not(feature = "trimmed")))]
+#[cfg(any(feature = "pdf", feature = "svg", not(feature = "trimmed")))]
 pub mod font;
 #[cfg(any(feature = "heic", not(feature = "trimmed")))]
 pub mod heif;
@@ -132,6 +132,8 @@ pub mod scan;
     not(feature = "trimmed")
 ))]
 pub mod snappy;
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+pub mod svg;
 #[cfg(any(
     feature = "data",
     feature = "spreadsheets",
@@ -166,7 +168,7 @@ pub mod zip;
 // Without the pdf family, what stands in for its font and PDF modules: the
 // few items the conversion options and the WebAssembly module name, which
 // refuse fonts and find no text without one.
-#[cfg(not(any(feature = "pdf", not(feature = "trimmed"))))]
+#[cfg(not(any(feature = "pdf", feature = "svg", not(feature = "trimmed"))))]
 #[path = "absent/font.rs"]
 pub mod font;
 #[cfg(not(any(feature = "pdf", not(feature = "trimmed"))))]

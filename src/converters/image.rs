@@ -14,8 +14,11 @@ use crate::format::Format;
 use crate::format::formats;
 use crate::image::checked::Checked;
 use crate::image::resample::Resized;
+use crate::image::size::ResizeOptions;
 use crate::image::{ColorType, Image};
 use crate::io::bmp::{BmpError, BmpRows, BmpRowsError, read_bmp_rows, read_bmp_rows_seekable};
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+use crate::io::font::Font;
 #[cfg(any(feature = "heic", not(feature = "trimmed")))]
 use crate::io::heif::{HeifNotes, HeifRowsError, read_heif_rows, read_heif_rows_from};
 use crate::io::ico::{IcoNotes, IcoRows, read_ico_rows};
@@ -23,8 +26,12 @@ use crate::io::jpeg::{DEFAULT_QUALITY, JpegError, JpegNotes, JpegRows, read_jpeg
 use crate::io::netpbm::{Kind, NetpbmNotes, NetpbmRows, read_netpbm_rows};
 #[cfg(any(feature = "pdf", not(feature = "trimmed")))]
 use crate::io::pdf::{PdfDocument, PdfNotes, page_jpeg, read_pdf_rows};
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+use crate::io::png::Collect;
 use crate::io::png::{PngError, PngNotes, PngRows, RowSink, RowsError, read_png_rows};
 use crate::io::qoi::{QoiRows, read_qoi_rows};
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+use crate::io::svg::{SvgOptions, read_svg_rows};
 use crate::io::tga::{TgaRows, read_tga_rows};
 use crate::io::tiff::{TiffNotes, TiffRows, read_tiff_rows};
 use crate::io::webp::{WebpNotes, WebpRows, read_webp_bytes_rows, read_webp_rows};
@@ -42,6 +49,7 @@ pub enum ImageFormat {
     Tiff,
     Pdf,
     Heic,
+    Svg,
 }
 
 pub struct ImagePair {
@@ -125,6 +133,24 @@ impl Converter for ImagePair {
                     })?;
                 document.finish()?;
                 Ok(())
+            }
+            // An icon holds several sizes and is scaled down to them: a
+            // drawing is drawn as large as the largest, not at its own size.
+            #[cfg(any(feature = "svg", not(feature = "trimmed")))]
+            (ImageFormat::Svg, ImageFormat::Ico, false) => {
+                let sizes = context.options.resize.sizes.as_ref();
+                let largest = sizes.and_then(|sizes| sizes.last()).copied();
+                let side = Some(largest.unwrap_or(256));
+                let resize = ResizeOptions {
+                    width: side,
+                    height: side,
+                    ..ResizeOptions::default()
+                };
+                let name = self.name;
+                write_rows(self.write, output, context, &mut |sink, context| {
+                    let mut checked = Checked::new(sink);
+                    draw_svg(&mut input, &mut checked, &resize, name, context)
+                })
             }
             _ => {
                 let (read, name) = (self.read, self.name);
@@ -214,6 +240,10 @@ fn write_rows(
                 crate::io::heif::write::HeicRows::new(output, quality).with_effort(effort);
             feed(&mut rows, context)
         }
+        // No pair writes SVG: the codec table gives it no writer.
+        ImageFormat::Svg => Err(ConvertError::Unsupported(
+            "SVG is read, not written".to_string(),
+        )),
     }
 }
 
@@ -464,7 +494,8 @@ fn read_resized(
     context: &mut Context<'_>,
 ) -> Result<(), ConvertError> {
     let options = context.options;
-    if !options.resize.resizes() {
+    // A drawing is drawn at the size asked for: no pixels to resize.
+    if !options.resize.resizes() || format == ImageFormat::Svg {
         return read_rows(format, input, sink, name, context);
     }
     let mut resized = Resized::new(sink, &options.resize);
@@ -598,6 +629,130 @@ fn read_unguarded(
             })?;
             report_heif_notes(notes, name, context);
         }
+        #[cfg(not(any(feature = "svg", not(feature = "trimmed"))))]
+        ImageFormat::Svg => {
+            return Err(ConvertError::Unsupported(
+                "SVG is not in this build".to_string(),
+            ));
+        }
+        #[cfg(any(feature = "svg", not(feature = "trimmed")))]
+        ImageFormat::Svg => read_svg(input, sink, name, context)?,
+    }
+    Ok(())
+}
+
+/// A picture inside a drawing, held whole: refused at its header when it
+/// has more pixels than the drawing may still hold. Kept as RGBA, the form
+/// it is drawn from, so that no second copy is made of it.
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+#[derive(Default)]
+struct Held {
+    most: u64,
+    /// Whether that is why it was not read.
+    is_too_large: bool,
+    channels: usize,
+    collect: Collect,
+}
+
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+impl RowSink for Held {
+    fn start(&mut self, width: u32, height: u32, color: ColorType) -> std::io::Result<()> {
+        if u64::from(width) * u64::from(height) > self.most {
+            self.is_too_large = true;
+            return Err(crate::limits::LimitError::TooLarge.into());
+        }
+        self.channels = color.channels();
+        self.collect.start(width, height, ColorType::Rgba)
+    }
+
+    fn row(&mut self, pixels: &[u8]) -> std::io::Result<()> {
+        if self.channels == 4 {
+            return self.collect.row(pixels);
+        }
+        let held = &mut self.collect.image.pixels;
+        for pixel in pixels.chunks_exact(self.channels) {
+            held.extend_from_slice(&match pixel {
+                [gray] => [*gray, *gray, *gray, 255],
+                [gray, alpha] => [*gray, *gray, *gray, *alpha],
+                [red, green, blue, ..] => [*red, *green, *blue, 255],
+                [] => [0; 4],
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Draws an SVG at its own size or the one the options ask for.
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+fn read_svg(
+    input: &mut dyn Read,
+    sink: &mut dyn RowSink,
+    name: &'static str,
+    context: &mut Context<'_>,
+) -> Result<(), ConvertError> {
+    let options = context.options;
+    draw_svg(input, sink, &options.resize, name, context)
+}
+
+/// Draws an SVG at the size `resize` asks for and reports what it left out.
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+fn draw_svg(
+    input: &mut dyn Read,
+    sink: &mut dyn RowSink,
+    resize: &ResizeOptions,
+    name: &'static str,
+    context: &mut Context<'_>,
+) -> Result<(), ConvertError> {
+    // Raster pictures inside the drawing are read by the codecs here.
+    let decode = |bytes: &[u8], most: u64| {
+        let mut held = Held {
+            most,
+            ..Held::default()
+        };
+        let read = decode_image(bytes, &mut held);
+        if held.is_too_large {
+            return Err(crate::limits::LimitError::TooLarge);
+        }
+        Ok(read.ok().map(|()| held.collect.image))
+    };
+    let mut fonts = Vec::new();
+    if let Some(font) = &context.options.font {
+        let font = Font::parse(std::sync::Arc::clone(font), 0)
+            .map_err(|error| ConvertError::Unsupported(format!("the font given: {error}")))?;
+        fonts.push(std::sync::Arc::new(font));
+    }
+    fonts.extend(context.options.fonts.iter().cloned());
+    let options = SvgOptions {
+        resize,
+        decode: &decode,
+        fonts,
+        installed_fonts: cfg!(not(target_arch = "wasm32")),
+    };
+    let notes = read_svg_rows(input, sink, options).map_err(rows_error)?;
+    if notes.unset.count > 0 {
+        let source = if cfg!(target_arch = "wasm32") {
+            "supplied"
+        } else {
+            "installed"
+        };
+        context.loss(
+            name,
+            Location::default(),
+            format!(
+                "{} characters no {source} font covers are not drawn: {}",
+                notes.unset.count,
+                notes.unset.describe()
+            ),
+        );
+        context.emit(crate::event::Event::UncoveredCharacters {
+            converter: name,
+            characters: notes.unset.count,
+            scripts: notes.unset.ranked(),
+            sample: notes.unset.sample.clone(),
+        });
+    }
+    for loss in notes.losses() {
+        context.loss(name, Location::default(), loss);
     }
     Ok(())
 }
@@ -785,6 +940,9 @@ struct Codec {
     write: Option<Fidelity>,
 }
 
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+const SVG_LOSS: &str = "the drawing becomes pixels, drawn at its own size or the one --width, --height or --scale asks for, transparent where nothing is drawn; text is set in the fonts named when they are embedded, given or installed and in others when not; animation, scripts, and foreign (HTML) content are left out, and nothing is fetched: linked pictures are not drawn; each is reported when found";
+
 const JPEG_LOSS: &str = "JPEG is lossy: the image is re-encoded at the quality given (85 by default, 4:2:0 chroma below 90) and alpha is flattened onto white";
 
 /// How many codecs the build has: the image family's thirteen, PDF, and
@@ -798,6 +956,10 @@ const CODEC_COUNT: usize = if cfg!(any(feature = "images", not(feature = "trimme
 } else {
     0
 } + if cfg!(any(feature = "heic", not(feature = "trimmed"))) {
+    1
+} else {
+    0
+} + if cfg!(any(feature = "svg", not(feature = "trimmed"))) {
     1
 } else {
     0
@@ -925,6 +1087,13 @@ static CODECS: [Codec; CODEC_COUNT] = [
         write: Some(Fidelity::Lossy(
             "HEIC is lossy: the image is coded with HEVC at the quality given (50 by default, as heif-enc), 4:2:0 chroma, 16-bit samples at 10 bits; the color profile and Exif are carried",
         )),
+    },
+    #[cfg(any(feature = "svg", not(feature = "trimmed")))]
+    Codec {
+        format: &formats::SVG,
+        kind: ImageFormat::Svg,
+        read: Some(Fidelity::Lossy(SVG_LOSS)),
+        write: None,
     },
     #[cfg(any(feature = "images", not(feature = "trimmed")))]
     Codec {

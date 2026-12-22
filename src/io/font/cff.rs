@@ -383,6 +383,343 @@ pub fn registry_ordering(cff: &[u8]) -> Option<(String, String, i32)> {
     ))
 }
 
+/// What drawing a CFF font's glyphs needs, read once: where each
+/// charstring and subroutine lies.
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+pub struct Charstrings {
+    glyphs: Vec<std::ops::Range<usize>>,
+    global: Vec<std::ops::Range<usize>>,
+    /// The local subroutines of each font DICT (one, in a font that is
+    /// not CID-keyed).
+    local: Vec<Vec<std::ops::Range<usize>>>,
+    /// Where FDSelect lies, in a CID-keyed font.
+    select: Option<usize>,
+}
+
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+impl Charstrings {
+    pub fn read(cff: &[u8]) -> Result<Charstrings, FontError> {
+        let header_size = usize::from(*cff.get(2).ok_or_else(|| fail("CFF cut short"))?);
+        let names = read_index(cff, header_size)?;
+        let tops = read_index(cff, names.end)?;
+        let strings = read_index(cff, tops.end)?;
+        let global = read_index(cff, strings.end)?;
+        let top = tops
+            .items
+            .first()
+            .ok_or_else(|| fail("CFF has no Top DICT"))?;
+        let top = read_dict(&cff[top.clone()])?;
+        let offset_of = |operator: u16| -> Option<usize> {
+            let operand = get(&top, operator)?.last()?.integer()?;
+            usize::try_from(operand).ok()
+        };
+        let glyphs = offset_of(CHAR_STRINGS).ok_or_else(|| fail("CFF has no glyphs"))?;
+        // A Private DICT's subroutines; a font may have none.
+        let subroutines = |dict: &Dict| -> Vec<std::ops::Range<usize>> {
+            let read = || {
+                let operands = get(dict, PRIVATE)?;
+                let size = usize::try_from(operands.first()?.integer()?).ok()?;
+                let offset = usize::try_from(operands.get(1)?.integer()?).ok()?;
+                let private = read_dict(cff.get(offset..offset.checked_add(size)?)?).ok()?;
+                let relative = get(&private, SUBRS)?.first()?.integer()?;
+                let at = offset.checked_add(usize::try_from(relative).ok()?)?;
+                Some(read_index(cff, at).ok()?.items)
+            };
+            read().unwrap_or_default()
+        };
+        let mut local = Vec::new();
+        if let Some(array) = offset_of(FD_ARRAY) {
+            for range in read_index(cff, array)?.items {
+                local.push(subroutines(&read_dict(&cff[range])?));
+            }
+        } else {
+            local.push(subroutines(&top));
+        }
+        Ok(Charstrings {
+            glyphs: read_index(cff, glyphs)?.items,
+            global: global.items,
+            local,
+            select: offset_of(FD_SELECT),
+        })
+    }
+
+    /// Which font DICT a glyph is of.
+    fn font_of(&self, cff: &[u8], glyph: usize) -> Option<usize> {
+        let Some(at) = self.select else {
+            return Some(0);
+        };
+        let two = |at: usize| {
+            let pair = cff.get(at..at + 2)?;
+            Some(usize::from(u16::from_be_bytes([pair[0], pair[1]])))
+        };
+        match cff.get(at)? {
+            0 => cff.get(at + 1 + glyph).map(|font| usize::from(*font)),
+            3 => {
+                let count = two(at + 1)?;
+                (0..count)
+                    .rev()
+                    .map(|range| at + 3 + 3 * range)
+                    .find(|range| two(*range).is_some_and(|first| first <= glyph))
+                    .and_then(|range| cff.get(range + 2))
+                    .map(|font| usize::from(*font))
+            }
+            _ => None,
+        }
+    }
+
+    /// The outline of a glyph in font units, y up.
+    pub fn outline(&self, cff: &[u8], glyph: u16) -> Option<crate::draw::geom::Path> {
+        let glyph = usize::from(glyph);
+        let range = self.glyphs.get(glyph)?.clone();
+        let none = Vec::new();
+        let mut pen = Pen {
+            data: cff,
+            global: &self.global,
+            local: self.local.get(self.font_of(cff, glyph)?).unwrap_or(&none),
+            path: Default::default(),
+            stack: Vec::with_capacity(48),
+            at: Default::default(),
+            stems: 0,
+            is_open: false,
+            is_done: false,
+            steps: 0,
+        };
+        pen.run(range, 0)?;
+        pen.close();
+        Some(pen.path)
+    }
+}
+
+/// Draws a Type 2 charstring.
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+struct Pen<'a> {
+    data: &'a [u8],
+    global: &'a [std::ops::Range<usize>],
+    local: &'a [std::ops::Range<usize>],
+    path: crate::draw::geom::Path,
+    stack: Vec<f64>,
+    at: crate::draw::geom::Point,
+    stems: usize,
+    is_open: bool,
+    is_done: bool,
+    /// Operators and numbers read, bounded: subroutines can multiply.
+    steps: usize,
+}
+
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+impl Pen<'_> {
+    fn close(&mut self) {
+        if self.is_open {
+            self.path.close();
+            self.is_open = false;
+        }
+    }
+
+    fn move_by(&mut self, dx: f64, dy: f64) {
+        self.close();
+        self.at.x += dx;
+        self.at.y += dy;
+        self.path.move_to(self.at);
+        self.is_open = true;
+        self.stack.clear();
+    }
+
+    fn line_by(&mut self, dx: f64, dy: f64) {
+        self.at.x += dx;
+        self.at.y += dy;
+        self.path.line_to(self.at);
+    }
+
+    fn curve_by(&mut self, deltas: [f64; 6]) {
+        let step = |from: crate::draw::geom::Point, dx: f64, dy: f64| {
+            crate::draw::geom::Point::new(from.x + dx, from.y + dy)
+        };
+        let first = step(self.at, deltas[0], deltas[1]);
+        let second = step(first, deltas[2], deltas[3]);
+        self.at = step(second, deltas[4], deltas[5]);
+        self.path.cubic_to(first, second, self.at);
+    }
+
+    /// Curves that start along one axis and end along the other, taking
+    /// turns (`hvcurveto` and `vhcurveto`).
+    fn alternating_curves(&mut self, mut across: bool) {
+        let stack = std::mem::take(&mut self.stack);
+        let groups = stack.len() / 4;
+        for (index, group) in stack.chunks_exact(4).enumerate() {
+            let last = if index + 1 == groups && stack.len() % 4 == 1 {
+                stack[stack.len() - 1]
+            } else {
+                0.0
+            };
+            self.curve_by(if across {
+                [group[0], 0.0, group[1], group[2], last, group[3]]
+            } else {
+                [0.0, group[0], group[1], group[2], group[3], last]
+            });
+            across = !across;
+        }
+    }
+
+    fn run(&mut self, range: std::ops::Range<usize>, depth: usize) -> Option<()> {
+        if depth > 10 {
+            return None;
+        }
+        let code = self.data.get(range)?;
+        let mut at = 0;
+        while at < code.len() && !self.is_done {
+            self.steps += 1;
+            if self.steps > 200_000 || self.stack.len() > 513 {
+                return None;
+            }
+            let byte = code[at];
+            at += 1;
+            let next = |ahead: usize| code.get(at + ahead).copied().unwrap_or(0);
+            match byte {
+                32..=246 => self.stack.push(f64::from(byte) - 139.0),
+                247..=250 => {
+                    let high = (f64::from(byte) - 247.0) * 256.0;
+                    self.stack.push(high + f64::from(next(0)) + 108.0);
+                    at += 1;
+                }
+                251..=254 => {
+                    let high = -(f64::from(byte) - 251.0) * 256.0;
+                    self.stack.push(high - f64::from(next(0)) - 108.0);
+                    at += 1;
+                }
+                28 => {
+                    let value = i16::from_be_bytes([next(0), next(1)]);
+                    self.stack.push(f64::from(value));
+                    at += 2;
+                }
+                255 => {
+                    let value = i32::from_be_bytes([next(0), next(1), next(2), next(3)]);
+                    self.stack.push(f64::from(value) / 65536.0);
+                    at += 4;
+                }
+                1 | 3 | 18 | 23 => {
+                    self.stems += self.stack.len() / 2;
+                    self.stack.clear();
+                }
+                19 | 20 => {
+                    self.stems += self.stack.len() / 2;
+                    self.stack.clear();
+                    at += self.stems.div_ceil(8);
+                }
+                // A move's operands are its last: the width may come first.
+                21 => {
+                    let dy = self.stack.pop()?;
+                    let dx = self.stack.pop()?;
+                    self.move_by(dx, dy);
+                }
+                22 => {
+                    let dx = self.stack.pop()?;
+                    self.move_by(dx, 0.0);
+                }
+                4 => {
+                    let dy = self.stack.pop()?;
+                    self.move_by(0.0, dy);
+                }
+                5 => {
+                    for pair in std::mem::take(&mut self.stack).chunks_exact(2) {
+                        self.line_by(pair[0], pair[1]);
+                    }
+                }
+                6 | 7 => {
+                    let mut across = byte == 6;
+                    for delta in std::mem::take(&mut self.stack) {
+                        if across {
+                            self.line_by(delta, 0.0);
+                        } else {
+                            self.line_by(0.0, delta);
+                        }
+                        across = !across;
+                    }
+                }
+                8 | 24 | 25 => {
+                    let stack = std::mem::take(&mut self.stack);
+                    // Lines before the curve (25), or a line after them (24).
+                    let lines = if byte == 25 {
+                        stack.len().checked_sub(6)?
+                    } else {
+                        0
+                    };
+                    for pair in stack[..lines].chunks_exact(2) {
+                        self.line_by(pair[0], pair[1]);
+                    }
+                    let curves = stack[lines..].chunks_exact(6);
+                    let rest = curves.remainder().to_vec();
+                    for curve in curves {
+                        self.curve_by([curve[0], curve[1], curve[2], curve[3], curve[4], curve[5]]);
+                    }
+                    if let (24, [dx, dy]) = (byte, &rest[..]) {
+                        self.line_by(*dx, *dy);
+                    }
+                }
+                26 | 27 => {
+                    let stack = std::mem::take(&mut self.stack);
+                    let extra = stack.len() % 4;
+                    let mut first = if extra == 1 { stack[0] } else { 0.0 };
+                    for curve in stack[extra.min(1)..].chunks_exact(4) {
+                        self.curve_by(if byte == 26 {
+                            [first, curve[0], curve[1], curve[2], 0.0, curve[3]]
+                        } else {
+                            [curve[0], first, curve[1], curve[2], curve[3], 0.0]
+                        });
+                        first = 0.0;
+                    }
+                }
+                30 => self.alternating_curves(false),
+                31 => self.alternating_curves(true),
+                10 | 29 => {
+                    let subroutines = if byte == 10 { self.local } else { self.global };
+                    let number = self.stack.pop()? as i32 + bias(subroutines.len());
+                    let subroutine = subroutines.get(usize::try_from(number).ok()?)?;
+                    self.run(subroutine.clone(), depth + 1)?;
+                }
+                11 => return Some(()),
+                14 => self.is_done = true,
+                12 => {
+                    let operator = next(0);
+                    at += 1;
+                    self.flex(operator);
+                }
+                _ => self.stack.clear(),
+            }
+        }
+        Some(())
+    }
+
+    /// The flex operators: two curves meeting in a shallow bend.
+    fn flex(&mut self, operator: u8) {
+        let stack = std::mem::take(&mut self.stack);
+        let start = self.at;
+        match (operator, &stack[..]) {
+            (35, [a, b, c, d, e, f, g, h, i, j, k, l, ..]) => {
+                self.curve_by([*a, *b, *c, *d, *e, *f]);
+                self.curve_by([*g, *h, *i, *j, *k, *l]);
+            }
+            (34, [a, b, c, d, e, f, g, ..]) => {
+                self.curve_by([*a, 0.0, *b, *c, *d, 0.0]);
+                self.curve_by([*e, 0.0, *f, -c, *g, 0.0]);
+            }
+            (36, [a, b, c, d, e, f, g, h, i, ..]) => {
+                self.curve_by([*a, *b, *c, *d, *e, 0.0]);
+                self.curve_by([*f, 0.0, *g, *h, *i, -(b + d + h)]);
+            }
+            (37, [a, b, c, d, e, f, g, h, i, j, last, ..]) => {
+                self.curve_by([*a, *b, *c, *d, *e, *f]);
+                let (dx, dy) = (a + c + e + g + i, b + d + f + h + j);
+                self.curve_by(if dx.abs() > dy.abs() {
+                    [*g, *h, *i, *j, *last, start.y - self.at.y - h - j]
+                } else {
+                    [*g, *h, *i, *j, start.x - self.at.x - g - i, *last]
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The CFF table of a CID-keyed font holding only `glyphs` (and glyph 0),
 /// every glyph's CID set to its glyph id.
 pub fn subset(cff: &[u8], glyphs: &BTreeSet<u16>) -> Result<Vec<u8>, FontError> {

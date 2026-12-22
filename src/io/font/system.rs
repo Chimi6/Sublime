@@ -149,20 +149,37 @@ fn font_files(directory: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Reads the character map of a font file's first face.
-fn probe(path: &Path) -> Option<Coverage> {
+/// Opens a font file and reads its first kilobytes, where the directory of
+/// its tables is.
+fn open(path: &Path) -> Option<(File, Vec<u8>)> {
     let mut file = File::open(path).ok()?;
-    let mut head = vec![0u8; 64 * 1024];
+    let mut head = vec![0u8; HEAD];
     let read = file.read(&mut head).ok()?;
     head.truncate(read);
+    Some((file, head))
+}
+
+const HEAD: usize = 64 * 1024;
+
+/// A table's bytes, from the ones read already when they hold it.
+fn read_table(file: &mut File, head: &[u8], offset: usize, length: usize) -> Option<Vec<u8>> {
+    if length > 16 * 1024 * 1024 {
+        return None;
+    }
+    if let Some(held) = head.get(offset..offset.checked_add(length)?) {
+        return Some(held.to_vec());
+    }
+    let mut table = vec![0u8; length];
+    file.seek(SeekFrom::Start(offset as u64)).ok()?;
+    file.read_exact(&mut table).ok()?;
+    Some(table)
+}
+
+/// Reads the character map of a font file's first face.
+fn probe(path: &Path) -> Option<Coverage> {
+    let (mut file, head) = open(path)?;
     Coverage::probe(&head, 0, &mut |offset, length| {
-        if length > 16 * 1024 * 1024 {
-            return None;
-        }
-        let mut table = vec![0u8; length];
-        file.seek(SeekFrom::Start(offset as u64)).ok()?;
-        file.read_exact(&mut table).ok()?;
-        Some(table)
+        read_table(&mut file, &head, offset, length)
     })
     .ok()
 }
@@ -217,4 +234,37 @@ impl SystemFonts {
         }
         None
     }
+}
+
+/// A face installed on the machine: its file, its place in it, and how it
+/// is asked for.
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+pub struct Installed {
+    pub path: PathBuf,
+    pub face: u32,
+    pub description: super::outline::Description,
+}
+
+/// Every face installed, preferred files first; only names are read.
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+pub fn installed() -> Vec<Installed> {
+    let mut faces = Vec::new();
+    for path in SystemFonts::default().files() {
+        let Some((mut file, head)) = open(path) else {
+            continue;
+        };
+        for face in 0..super::outline::face_count(&head) {
+            let described = super::outline::describe(&head, face, &mut |offset, length| {
+                read_table(&mut file, &head, offset, length)
+            });
+            if let Ok(description) = described {
+                faces.push(Installed {
+                    path: path.clone(),
+                    face,
+                    description,
+                });
+            }
+        }
+    }
+    faces
 }

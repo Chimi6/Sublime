@@ -11,6 +11,8 @@ pub mod cli;
 pub mod converter;
 pub mod converters;
 pub mod document;
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+pub mod draw;
 pub mod event;
 pub mod families;
 pub mod format;
