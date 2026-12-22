@@ -28,14 +28,16 @@ use crate::draw::shape::Shape;
 use crate::draw::stroke::StrokeStyle;
 use crate::image::Image;
 use crate::image::size::ResizeOptions;
+use crate::io::font::script::Uncovered;
 use crate::limits::{Budget, Depth, LimitError, SIDE};
 
-/// The work building a drawing may take: elements drawn (each time `use`
-/// repeats one), and bytes of path data and text read for them.
-const BUILD_WORK: u64 = 1 << 28;
+/// The work building a drawing may take beyond going once over the file:
+/// elements drawn again (`use`, clips, masks, patterns), and the bytes of
+/// path data and text read again for them.
+const BUILD_WORK: u64 = 1 << 27;
 
 /// What one element drawn takes of it.
-const ELEMENT_WORK: u64 = 64;
+const ELEMENT_WORK: u64 = 256;
 
 /// The pixels of all the raster pictures in a drawing.
 const PICTURE_PIXELS: u64 = 1 << 28;
@@ -48,32 +50,33 @@ pub const TOO_MUCH: &str = "the drawing asks for more work than any real one doe
 /// What the drawing left out or drew otherwise, for the conversion's
 /// report: each by name, with how many times.
 #[derive(Debug, Default, Clone, PartialEq)]
-pub struct Notes(BTreeMap<String, usize>);
+pub struct Notes {
+    counts: BTreeMap<String, usize>,
+    /// The characters no font had.
+    pub unset: Uncovered,
+}
 
 impl Notes {
     pub fn add(&mut self, what: &str) {
-        let known = self.0.len();
-        if let Some(count) = self.0.get_mut(what) {
+        let known = self.counts.len();
+        if let Some(count) = self.counts.get_mut(what) {
             *count += 1;
         } else if known < 100 {
             // A hostile file does not get to name a million things.
-            self.0.insert(what.to_string(), 1);
+            self.counts.insert(what.to_string(), 1);
         }
     }
 
     pub fn merge(&mut self, other: Notes) {
-        for (what, count) in other.0 {
-            *self.0.entry(what).or_default() += count;
+        for (what, count) in other.counts {
+            *self.counts.entry(what).or_default() += count;
         }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.unset.merge(other.unset);
     }
 
     /// Each loss in words.
     pub fn losses(self) -> impl Iterator<Item = String> {
-        self.0.into_iter().map(|(what, count)| match count {
+        self.counts.into_iter().map(|(what, count)| match count {
             1 => what,
             _ => format!("{what} ({count} times)"),
         })
@@ -159,11 +162,9 @@ fn natural_size(
         let mut items = Vec::new();
         measure.children(document.root, &context, &mut items);
         measure.result(notes)?;
-        let bounds = items
-            .iter()
-            .fold(Rect::EMPTY, |bounds, item| {
-                bounds.union(&item.exact_bounds())
-            });
+        let bounds = items.iter().fold(Rect::EMPTY, |bounds, item| {
+            bounds.union(&item.exact_bounds())
+        });
         if bounds.is_empty() || bounds.right <= 0.0 || bounds.bottom <= 0.0 {
             (100.0, 100.0)
         } else {
@@ -319,9 +320,14 @@ fn root_items(
                 paint: Paint::Solid(crate::draw::paint::premultiply(color, 1.0)),
             }));
         }
-        builder.wrapped(document.root, &context, &mut items, |builder, context, out| {
-            builder.children(document.root, context, out);
-        });
+        builder.wrapped(
+            document.root,
+            &context,
+            &mut items,
+            |builder, context, out| {
+                builder.children(document.root, context, out);
+            },
+        );
     }
     builder.result(notes)?;
     Ok(items)
@@ -335,6 +341,15 @@ impl<'d, 'a> Builder<'d, 'a> {
                     .is_some_and(|value| value.starts_with("context-"))
             })
         });
+        // Every element is met a few times over: drawn, measured for a
+        // paint, a clip, and a mask.
+        let written: usize = document
+            .nodes
+            .iter()
+            .flat_map(|node| &node.attributes)
+            .map(|(_, value)| value.len())
+            .sum();
+        let own_work = 4 * (document.nodes.len() as u64 * ELEMENT_WORK + written as u64);
         Builder {
             document,
             sources,
@@ -349,7 +364,7 @@ impl<'d, 'a> Builder<'d, 'a> {
             picture_pixels: PICTURE_PIXELS,
             substitutions: Default::default(),
             depth: Depth::default(),
-            budget: Budget::new(BUILD_WORK),
+            budget: Budget::new(BUILD_WORK + own_work),
             failure: None,
         }
     }
@@ -805,19 +820,10 @@ impl<'d, 'a> Builder<'d, 'a> {
                         dashes: style.dashes.as_deref().unwrap_or_default().to_vec(),
                         dash_offset: style.dash_offset,
                     };
-                    let shape =
-                        Shape::stroke(Rc::clone(&path), context.transform, Rc::new(stroke));
+                    let shape = Shape::stroke(Rc::clone(&path), context.transform, Rc::new(stroke));
                     let opacity = style.stroke_opacity;
                     let rule = FillRule::NonZero;
-                    self.paint_shape(
-                        &style.stroke,
-                        opacity,
-                        shape,
-                        rule,
-                        bounds,
-                        context,
-                        out,
-                    );
+                    self.paint_shape(&style.stroke, opacity, shape, rule, bounds, context, out);
                 }
                 Layer::Markers if marked => self.markers(&path, bounds, context, out),
                 _ => {}
@@ -971,13 +977,7 @@ impl<'d, 'a> Builder<'d, 'a> {
         let mut items = Vec::new();
         self.children(index, &inner, &mut items);
         self.active.pop();
-        self.within(
-            node,
-            Rect::new(0.0, 0.0, width, height),
-            &base,
-            items,
-            out,
-        );
+        self.within(node, Rect::new(0.0, 0.0, width, height), &base, items, out);
     }
 
     /// The element's bounds in its own coordinates (for `objectBoundingBox`).
@@ -996,18 +996,19 @@ impl<'d, 'a> Builder<'d, 'a> {
             return Rect::EMPTY;
         }
         // The bounds of `child`, placed in this element by its transform.
-        let of_child = |builder: &mut Self, child: usize, context: &Context, transform: &Transform| {
-            let node = builder.node(child);
-            if !is_drawable(&node.name) && node.name != "symbol" {
-                return Rect::EMPTY;
-            }
-            let inner = Context {
-                style: compute_style(node, context),
-                ..context.clone()
+        let of_child =
+            |builder: &mut Self, child: usize, context: &Context, transform: &Transform| {
+                let node = builder.node(child);
+                if !is_drawable(&node.name) && node.name != "symbol" {
+                    return Rect::EMPTY;
+                }
+                let inner = Context {
+                    style: compute_style(node, context),
+                    ..context.clone()
+                };
+                let placed = transform.then(&transform_of(node, context, Point::default()));
+                builder.object_bounds(child, &inner, &placed)
             };
-            let placed = transform.then(&transform_of(node, context, Point::default()));
-            builder.object_bounds(child, &inner, &placed)
-        };
         let bounds = match node.name.as_ref() {
             "text" => self.text_bounds(index, context, transform),
             "g" | "a" | "switch" | "svg" | "symbol" => {
@@ -1070,18 +1071,11 @@ impl<'d, 'a> Builder<'d, 'a> {
     /// The clip path `node` is cut by, unless it is being built already.
     fn clip_of(&self, node: &Node<'_>) -> Option<usize> {
         let target = self.document.reference(node.property("clip-path")?)?;
-        let is_clip =
-            self.node(target).name == "clipPath" && !self.active_clips.contains(&target);
+        let is_clip = self.node(target).name == "clipPath" && !self.active_clips.contains(&target);
         is_clip.then_some(target)
     }
 
-    fn fill_clip(
-        &mut self,
-        clip: &mut Clip,
-        clip_index: usize,
-        element: usize,
-        context: &Context,
-    ) {
+    fn fill_clip(&mut self, clip: &mut Clip, clip_index: usize, element: usize, context: &Context) {
         let clip_node = self.node(clip_index);
         let mut base = context.moved(&transform_of(clip_node, context, Point::default()));
         if clip_node.attribute("clipPathUnits") == Some("objectBoundingBox") {

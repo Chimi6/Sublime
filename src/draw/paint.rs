@@ -174,28 +174,36 @@ impl Gradient {
 
     /// The colour at the centre of device pixel `(x, y)`.
     pub fn at(&self, x: f32, y: f32) -> Rgba {
+        self.row(x, y).next_color()
+    }
+
+    /// The colours from a pixel's centre on, along its row.
+    pub fn row(&self, x: f32, y: f32) -> GradientRow<'_> {
         let point = self.inverse.apply(Point::new(f64::from(x), f64::from(y)));
-        let t = match self.shape {
+        let step = Point::new(self.inverse.a, self.inverse.b);
+        let place = match self.shape {
             Ramp::Linear { start, end } => {
                 let direction = end.minus(start);
                 let length = direction.dot(direction);
-                if length <= 0.0 {
-                    1.0
+                // With no length, all of it is past the end.
+                if length > 0.0 {
+                    Place::Along {
+                        at: point.minus(start).dot(direction) / length,
+                        step: step.dot(direction) / length,
+                    }
                 } else {
-                    point.minus(start).dot(direction) / length
+                    Place::Along { at: 1.0, step: 0.0 }
                 }
             }
-            Ramp::Radial {
-                center,
-                radius,
-                focal,
-                focal_radius,
-            } => match radial_t(point, center, radius, focal, focal_radius) {
-                Some(t) => t,
-                // Outside the cone the circles sweep nothing is painted.
-                None => return [0.0; 4],
-            },
+            Ramp::Radial { .. } => Place::Around { at: point, step },
         };
+        GradientRow {
+            gradient: self,
+            place,
+        }
+    }
+
+    fn color(&self, t: f64) -> Rgba {
         let t = match self.spread {
             Spread::Pad => t.clamp(0.0, 1.0),
             Spread::Repeat => t.rem_euclid(1.0),
@@ -204,12 +212,55 @@ impl Gradient {
                 if folded > 1.0 { 2.0 - folded } else { folded }
             }
         };
-        let index = if t.is_finite() {
-            (t * 255.0).round() as usize
-        } else {
-            255
-        };
-        self.table[index.min(255)]
+        if !t.is_finite() {
+            return self.table[255];
+        }
+        // t is not below 0: half more and a cast round it.
+        self.table[((t * 255.0 + 0.5) as usize).min(255)]
+    }
+}
+
+/// Where a row of pixels is in a gradient: a linear one's t itself moves
+/// evenly along it, a radial one's point does.
+enum Place {
+    Along { at: f64, step: f64 },
+    Around { at: Point, step: Point },
+}
+
+/// A gradient's colours along a row, pixel by pixel.
+pub struct GradientRow<'a> {
+    gradient: &'a Gradient,
+    place: Place,
+}
+
+impl GradientRow<'_> {
+    #[inline]
+    pub fn next_color(&mut self) -> Rgba {
+        match &mut self.place {
+            Place::Along { at, step } => {
+                let t = *at;
+                *at += *step;
+                self.gradient.color(t)
+            }
+            Place::Around { at, step } => {
+                let point = *at;
+                *at = at.plus(*step);
+                let Ramp::Radial {
+                    center,
+                    radius,
+                    focal,
+                    focal_radius,
+                } = self.gradient.shape
+                else {
+                    return [0.0; 4];
+                };
+                match radial_t(point, center, radius, focal, focal_radius) {
+                    Some(t) => self.gradient.color(t),
+                    // Outside the cone the circles sweep nothing is painted.
+                    None => [0.0; 4],
+                }
+            }
+        }
     }
 }
 

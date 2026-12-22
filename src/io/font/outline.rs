@@ -287,7 +287,11 @@ fn simple_glyph(
         };
         path.move_to(start);
         let from = start_index.map_or(0, |index| index + 1);
-        let steps = if start_index.is_some() { size - 1 } else { size };
+        let steps = if start_index.is_some() {
+            size - 1
+        } else {
+            size
+        };
         let mut control: Option<Point> = None;
         for index in from..from + steps {
             let here = point(index);

@@ -323,7 +323,7 @@ pub struct ConvertOptions {
     /// other scripts, when absent.
     pub font: Option<std::sync::Arc<Vec<u8>>>,
     /// Fonts the caller supplies for the characters the standard fonts
-    /// lack (PDF), searched in this order before the machine's own: how a
+    /// lack (PDF), and to set a drawing's text in (SVG), searched in this order before the machine's own: how a
     /// host with no installed fonts (the WebAssembly module) sets other
     /// scripts. Each is parsed once and shared, not copied.
     pub fonts: Vec<std::sync::Arc<crate::io::font::Font>>,

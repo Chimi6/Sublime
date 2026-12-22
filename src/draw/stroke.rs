@@ -453,7 +453,13 @@ mod tests {
             height: 60,
         };
         let mut coverage = Vec::new();
-        Rasterizer::default().fill(&edges, FillRule::NonZero, region, &mut coverage, &mut Vec::new());
+        Rasterizer::default().fill(
+            &edges,
+            FillRule::NonZero,
+            region,
+            &mut coverage,
+            &mut Vec::new(),
+        );
         coverage.iter().sum()
     }
 
@@ -554,7 +560,13 @@ mod tests {
             height: 2,
         };
         let mut coverage = Vec::new();
-        Rasterizer::default().fill(&edges, FillRule::NonZero, region, &mut coverage, &mut Vec::new());
+        Rasterizer::default().fill(
+            &edges,
+            FillRule::NonZero,
+            region,
+            &mut coverage,
+            &mut Vec::new(),
+        );
         assert!(coverage.iter().all(|value| *value > 0.99), "{coverage:?}");
     }
 

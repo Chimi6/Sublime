@@ -124,6 +124,74 @@ pub fn script(char: char) -> &'static str {
     }
 }
 
+/// Characters no font covers: how many, in which scripts, and the first
+/// few of them, so a report can say what font the document wanted.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Uncovered {
+    pub count: usize,
+    /// Each script met and its characters, in the order first met.
+    pub scripts: Vec<(&'static str, usize)>,
+    /// The first distinct characters, up to `SAMPLE_CHARACTERS`.
+    pub sample: String,
+}
+
+/// How many distinct characters an `Uncovered` keeps to show.
+const SAMPLE_CHARACTERS: usize = 12;
+
+impl Uncovered {
+    pub fn add(&mut self, char: char) {
+        self.count += 1;
+        let name = script(char);
+        match self.scripts.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, count)) => *count += 1,
+            None => self.scripts.push((name, 1)),
+        }
+        if self.sample.chars().count() < SAMPLE_CHARACTERS && !self.sample.contains(char) {
+            self.sample.push(char);
+        }
+    }
+
+    /// Counts what another account has too.
+    pub fn merge(&mut self, other: Uncovered) {
+        for char in other.sample.chars() {
+            self.add(char);
+        }
+        // The sample was counted as it was added: the rest without it.
+        let sampled = other.sample.chars().count();
+        self.count += other.count - sampled;
+        for (name, count) in other.scripts {
+            let in_sample = other
+                .sample
+                .chars()
+                .filter(|char| script(*char) == name)
+                .count();
+            if let Some((_, known)) = self.scripts.iter_mut().find(|(known, _)| *known == name) {
+                *known += count - in_sample;
+            } else {
+                self.scripts.push((name, count));
+            }
+        }
+    }
+
+    /// The scripts with the most characters first (ties as first met).
+    pub fn ranked(&self) -> Vec<(&'static str, usize)> {
+        let mut scripts = self.scripts.clone();
+        scripts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        scripts
+    }
+
+    /// The scripts and their counts, largest first, and the sample:
+    /// `Cyrillic 6, Han 2, Kana 1 (Привет日本語)`.
+    pub fn describe(&self) -> String {
+        let listed: Vec<String> = self
+            .ranked()
+            .iter()
+            .map(|(name, count)| format!("{name} {count}"))
+            .collect();
+        format!("{} ({})", listed.join(", "), self.sample)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

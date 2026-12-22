@@ -87,33 +87,9 @@ pub struct ComposeNotes {
     pub html: usize,
 }
 
-/// Characters no font covers: how many, in which scripts, and the first
-/// few of them, so a report can say what font the document wanted.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Uncovered {
-    pub count: usize,
-    /// Each script met and its characters, in the order first met.
-    pub scripts: Vec<(&'static str, usize)>,
-    /// The first distinct characters, up to `SAMPLE_CHARACTERS`.
-    pub sample: String,
-}
-
-/// How many distinct characters an `Uncovered` keeps to show.
-const SAMPLE_CHARACTERS: usize = 12;
+pub use crate::io::font::script::Uncovered;
 
 impl Uncovered {
-    fn add(&mut self, char: char) {
-        self.count += 1;
-        let name = crate::io::font::script::script(char);
-        match self.scripts.iter_mut().find(|(known, _)| *known == name) {
-            Some((_, count)) => *count += 1,
-            None => self.scripts.push((name, 1)),
-        }
-        if self.sample.chars().count() < SAMPLE_CHARACTERS && !self.sample.contains(char) {
-            self.sample.push(char);
-        }
-    }
-
     /// The characters of `text` that would be set as `?` with `fonts`
     /// supplied and no others to search: those outside WinAnsi (what the
     /// standard fonts hold) that none of `fonts` has. White space and
@@ -134,24 +110,6 @@ impl Uncovered {
             }
         }
         uncovered
-    }
-
-    /// The scripts with the most characters first (ties as first met).
-    pub fn ranked(&self) -> Vec<(&'static str, usize)> {
-        let mut scripts = self.scripts.clone();
-        scripts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
-        scripts
-    }
-
-    /// The scripts and their counts, largest first, and the sample:
-    /// `Cyrillic 6, Han 2, Kana 1 (Привет日本語)`.
-    pub fn describe(&self) -> String {
-        let listed: Vec<String> = self
-            .ranked()
-            .iter()
-            .map(|(name, count)| format!("{name} {count}"))
-            .collect();
-        format!("{} ({})", listed.join(", "), self.sample)
     }
 }
 

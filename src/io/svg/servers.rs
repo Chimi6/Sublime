@@ -217,7 +217,9 @@ impl Builder<'_, '_> {
         let user_space = attribute("gradientUnits") == Some("userSpaceOnUse");
         let owner = chain.iter().copied().find(|link| {
             let children = &self.node(*link).children;
-            children.iter().any(|child| self.node(*child).name == "stop")
+            children
+                .iter()
+                .any(|child| self.node(*child).name == "stop")
         })?;
         let stops = self.stops(owner);
         let last = stops.last()?;
@@ -392,17 +394,10 @@ impl Builder<'_, '_> {
         items
     }
 
-    fn pattern_pixels(
-        &mut self,
-        tiles: &Tiles,
-        opacity: f32,
-        context: &Context,
-    ) -> Option<Paint> {
+    fn pattern_pixels(&mut self, tiles: &Tiles, opacity: f32, context: &Context) -> Option<Paint> {
         let tile = tiles.tile;
         // The tile's size in device pixels, rounded up to whole ones.
-        let side = |x: f64, y: f64, size: f64| {
-            (size * x.hypot(y)).ceil().clamp(1.0, MAX_TILE_SIDE)
-        };
+        let side = |x: f64, y: f64, size: f64| (size * x.hypot(y)).ceil().clamp(1.0, MAX_TILE_SIDE);
         let to_device = &tiles.to_device;
         let wide = side(to_device.a, to_device.b, tile.width());
         let high = side(to_device.c, to_device.d, tile.height());

@@ -17,6 +17,8 @@ use crate::image::resample::Resized;
 use crate::image::size::ResizeOptions;
 use crate::image::{ColorType, Image};
 use crate::io::bmp::{BmpError, BmpRows, BmpRowsError, read_bmp_rows, read_bmp_rows_seekable};
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+use crate::io::font::Font;
 #[cfg(any(feature = "heic", not(feature = "trimmed")))]
 use crate::io::heif::{HeifNotes, HeifRowsError, read_heif_rows, read_heif_rows_from};
 use crate::io::ico::{IcoNotes, IcoRows, read_ico_rows};
@@ -24,12 +26,10 @@ use crate::io::jpeg::{DEFAULT_QUALITY, JpegError, JpegNotes, JpegRows, read_jpeg
 use crate::io::netpbm::{Kind, NetpbmNotes, NetpbmRows, read_netpbm_rows};
 #[cfg(any(feature = "pdf", not(feature = "trimmed")))]
 use crate::io::pdf::{PdfDocument, PdfNotes, page_jpeg, read_pdf_rows};
-use crate::io::png::{PngError, PngNotes, PngRows, RowSink, RowsError, read_png_rows};
-use crate::io::qoi::{QoiRows, read_qoi_rows};
-#[cfg(any(feature = "svg", not(feature = "trimmed")))]
-use crate::io::font::Font;
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
 use crate::io::png::Collect;
+use crate::io::png::{PngError, PngNotes, PngRows, RowSink, RowsError, read_png_rows};
+use crate::io::qoi::{QoiRows, read_qoi_rows};
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
 use crate::io::svg::{SvgOptions, read_svg_rows};
 use crate::io::tga::{TgaRows, read_tga_rows};
@@ -133,6 +133,24 @@ impl Converter for ImagePair {
                     })?;
                 document.finish()?;
                 Ok(())
+            }
+            // An icon holds several sizes and is scaled down to them: a
+            // drawing is drawn as large as the largest, not at its own size.
+            #[cfg(any(feature = "svg", not(feature = "trimmed")))]
+            (ImageFormat::Svg, ImageFormat::Ico, false) => {
+                let sizes = context.options.resize.sizes.as_ref();
+                let largest = sizes.and_then(|sizes| sizes.last()).copied();
+                let side = Some(largest.unwrap_or(256));
+                let resize = ResizeOptions {
+                    width: side,
+                    height: side,
+                    ..ResizeOptions::default()
+                };
+                let name = self.name;
+                write_rows(self.write, output, context, &mut |sink, context| {
+                    let mut checked = Checked::new(sink);
+                    draw_svg(&mut input, &mut checked, &resize, name, context)
+                })
             }
             _ => {
                 let (read, name) = (self.read, self.name);
@@ -690,6 +708,28 @@ fn draw_svg(
         installed_fonts: cfg!(not(target_arch = "wasm32")),
     };
     let notes = read_svg_rows(input, sink, options).map_err(rows_error)?;
+    if notes.unset.count > 0 {
+        let source = if cfg!(target_arch = "wasm32") {
+            "supplied"
+        } else {
+            "installed"
+        };
+        context.loss(
+            name,
+            Location::default(),
+            format!(
+                "{} characters no {source} font covers are not drawn: {}",
+                notes.unset.count,
+                notes.unset.describe()
+            ),
+        );
+        context.emit(crate::event::Event::UncoveredCharacters {
+            converter: name,
+            characters: notes.unset.count,
+            scripts: notes.unset.ranked(),
+            sample: notes.unset.sample.clone(),
+        });
+    }
     for loss in notes.losses() {
         context.loss(name, Location::default(), loss);
     }

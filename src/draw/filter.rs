@@ -188,12 +188,7 @@ fn on_straight(pixels: &mut [f32], change: impl Fn([f32; 4]) -> [f32; 4]) {
     for pixel in pixels.chunks_exact_mut(4) {
         let alpha = pixel[3];
         let straight = if alpha > 0.0 {
-            [
-                pixel[0] / alpha,
-                pixel[1] / alpha,
-                pixel[2] / alpha,
-                alpha,
-            ]
+            [pixel[0] / alpha, pixel[1] / alpha, pixel[2] / alpha, alpha]
         } else {
             [0.0; 4]
         };
@@ -394,8 +389,7 @@ impl Runner {
                         let place = value.clamp(0.0, 1.0) * 255.0;
                         let low = place as usize;
                         let high = (low + 1).min(255);
-                        *value =
-                            curve[low] + (curve[high] - curve[low]) * (place - low as f32);
+                        *value = curve[low] + (curve[high] - curve[low]) * (place - low as f32);
                     }
                     out
                 });
@@ -629,9 +623,8 @@ impl Runner {
                 (self.region.top as i64 + y) as f32,
                 surface_scale * alpha_at(x, y),
             ];
-            let from = |at: [f32; 3]| {
-                normalized([at[0] - here[0], at[1] - here[1], at[2] - here[2]])
-            };
+            let from =
+                |at: [f32; 3]| normalized([at[0] - here[0], at[1] - here[1], at[2] - here[2]]);
             let (toward_light, strength) = match light {
                 Light::Distant(direction) => (*direction, 1.0),
                 Light::Point(at) => (from(*at), 1.0),
@@ -657,11 +650,8 @@ impl Runner {
                 Some(exponent) => {
                     // Halfway between the light and the eye, which looks
                     // straight down.
-                    let half = normalized([
-                        toward_light[0],
-                        toward_light[1],
-                        toward_light[2] + 1.0,
-                    ]);
+                    let half =
+                        normalized([toward_light[0], toward_light[1], toward_light[2] + 1.0]);
                     constant * dot(normal, half).max(0.0).powf(exponent)
                 }
             };
@@ -799,7 +789,11 @@ fn gauss(
     for (at, weight) in kernel.iter().enumerate() {
         let shift = at as i64 - reach;
         for row in 0..height {
-            let from_row = if vertical { row as i64 + shift } else { row as i64 };
+            let from_row = if vertical {
+                row as i64 + shift
+            } else {
+                row as i64
+            };
             if !(0..height as i64).contains(&from_row) {
                 continue;
             }

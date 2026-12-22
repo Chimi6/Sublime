@@ -8,9 +8,9 @@ use std::rc::Rc;
 use super::blend::blend;
 use super::filter::{self, Effect, Filtered, to_linear};
 use super::geom::Point;
+use super::list::{Clip, Group, Item, Mask, Picture};
 use super::paint::{Paint, Rgba};
 use super::raster::{Edges, FillRule, Rasterizer, Region};
-use super::list::{Clip, Group, Item, Mask, Picture};
 use super::shape::Shape;
 use crate::image::ColorType;
 use crate::io::png::RowSink;
@@ -23,8 +23,8 @@ const BAND_FLOATS: usize = 1 << 20;
 /// this much whatever its size, and as much again for every so many of its
 /// pixels. A picture of a thousand full layers is within it; one made to
 /// never finish is not.
-const WORK: u64 = 1 << 34;
-const WORK_PER_PIXEL: u64 = 64;
+const WORK: u64 = 1 << 33;
+const WORK_PER_PIXEL: u64 = 16;
 
 /// The most floats nested layers may hold (1 GB), and the most kept in
 /// filter results between bands (256 MB): past that a result is worked out
@@ -89,9 +89,7 @@ pub fn render(
         composer.draw(items, pixels, frame, frame);
         composer.finished()?;
         for source in pixels.chunks_exact(width * 4) {
-            for (pixel, bytes) in source.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
-                bytes.copy_from_slice(&unpremultiply(pixel));
-            }
+            unpremultiply(source, &mut out);
             sink.row(&out)?;
         }
         top += band_rows;
@@ -99,19 +97,24 @@ pub fn render(
     Ok(())
 }
 
-fn unpremultiply(pixel: &[f32]) -> [u8; 4] {
-    let alpha = pixel[3].clamp(0.0, 1.0);
-    let alpha_byte = (alpha * 255.0).round();
-    if alpha_byte <= 0.0 {
-        return [0, 0, 0, 0];
+/// A row of premultiplied floats as straight eight-bit RGBA.
+fn unpremultiply(source: &[f32], out: &mut [u8]) {
+    // Every channel is within 0 and 1, so adding a half and casting rounds.
+    for (pixel, bytes) in source.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+        let alpha = pixel[3];
+        let scale = if alpha >= 1.0 {
+            255.0
+        } else if alpha < 0.5 / 255.0 {
+            bytes.fill(0);
+            continue;
+        } else {
+            255.0 / alpha
+        };
+        bytes[0] = (pixel[0] * scale + 0.5) as u8;
+        bytes[1] = (pixel[1] * scale + 0.5) as u8;
+        bytes[2] = (pixel[2] * scale + 0.5) as u8;
+        bytes[3] = (alpha * 255.0 + 0.5) as u8;
     }
-    let channel = |value: f32| ((value / alpha).clamp(0.0, 1.0) * 255.0).round() as u8;
-    [
-        channel(pixel[0]),
-        channel(pixel[1]),
-        channel(pixel[2]),
-        alpha_byte as u8,
-    ]
 }
 
 /// A shape's coverage over a region, and where each row of it is not zero.
@@ -447,9 +450,8 @@ impl Composer {
             let pixels = &layer[row * region.width * 4..(row + 1) * region.width * 4];
             for (column, pixel) in pixels.chunks_exact(4).enumerate() {
                 // Premultiplied, so the luminance is already times alpha.
-                let light = |red: f32, green: f32, blue: f32| {
-                    0.2125 * red + 0.7154 * green + 0.0721 * blue
-                };
+                let light =
+                    |red: f32, green: f32, blue: f32| 0.2125 * red + 0.7154 * green + 0.0721 * blue;
                 let value = if !mask.luminance {
                     pixel[3]
                 } else if mask.linear && pixel[3] > 0.0 {
@@ -500,15 +502,26 @@ fn paint_region(
         let center_y = (region.top + row as i32) as f32 + 0.5;
         let start_x = (region.left + first as i32) as f32 + 0.5;
         match paint {
+            Paint::Solid(color) if color[3] >= 1.0 => {
+                for (dst, cover) in pixels {
+                    // Most of a large shape is its solid inside.
+                    if *cover >= 1.0 {
+                        dst.copy_from_slice(color);
+                    } else {
+                        paint_over(dst, color, *cover);
+                    }
+                }
+            }
             Paint::Solid(color) => {
                 for (dst, cover) in pixels {
                     paint_over(dst, color, *cover);
                 }
             }
             Paint::Gradient(gradient) => {
-                for (column, (dst, cover)) in pixels.enumerate() {
+                let mut row = gradient.row(start_x, center_y);
+                for (dst, cover) in pixels {
+                    let color = row.next_color();
                     if *cover > 0.0 {
-                        let color = gradient.at(start_x + column as f32, center_y);
                         paint_over(dst, &color, *cover);
                     }
                 }
@@ -539,8 +552,7 @@ fn between(pixels: &[f32], frame: Region, point: Point) -> Rgba {
     for (dy, weight_y) in [(0, 1.0 - down), (1, down)] {
         for (dx, weight_x) in [(0, 1.0 - across), (1, across)] {
             let (column, row) = (left as i64 + dx, top as i64 + dy);
-            if column < 0 || row < 0 || column >= frame.width as i64 || row >= frame.height as i64
-            {
+            if column < 0 || row < 0 || column >= frame.width as i64 || row >= frame.height as i64 {
                 continue;
             }
             let at = (row as usize * frame.width + column as usize) * 4;

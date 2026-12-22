@@ -1,8 +1,8 @@
 //! Attribute values: numbers, lengths, path data, transform lists, and
 //! colours, each parsed as the SVG specification and CSS write them.
 
-use crate::draw::paint::Color;
 use crate::draw::geom::{Path, Point, Transform, arc_to};
+use crate::draw::paint::Color;
 
 /// A cursor over an attribute's text that reads SVG's compact number
 /// syntax: `10-5.5.5` is three numbers, separators optional.
@@ -239,7 +239,8 @@ pub fn path_data(text: &str) -> Path {
             b'Q' => match (pair(&mut scanner), pair(&mut scanner)) {
                 (Some(control), Some(end)) => {
                     let (control, end) = (control.plus(base), end.plus(base));
-                    path.segments.push(crate::draw::geom::Segment::Quad(control, end));
+                    path.segments
+                        .push(crate::draw::geom::Segment::Quad(control, end));
                     quad_control = Some(control);
                     current = end;
                     true
@@ -253,7 +254,8 @@ pub fn path_data(text: &str) -> Path {
                         None => current,
                     };
                     let end = end.plus(base);
-                    path.segments.push(crate::draw::geom::Segment::Quad(control, end));
+                    path.segments
+                        .push(crate::draw::geom::Segment::Quad(control, end));
                     quad_control = Some(control);
                     current = end;
                     true
@@ -713,7 +715,7 @@ const NAMED: [(&str, [u8; 3]); 148] = [
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::svg::geom::Segment;
+    use crate::draw::geom::Segment;
 
     #[test]
     fn named_colors_are_sorted() {

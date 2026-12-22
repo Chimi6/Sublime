@@ -432,7 +432,10 @@ pub fn compute_style(node: &Node<'_>, context: &Context) -> Style {
     }
     // `marker` (CSS only) sets all three.
     let marker = |value: &str| (value != "none").then(|| Rc::from(value));
-    if let Some(value) = node.css_property("marker").filter(|value| *value != "inherit") {
+    if let Some(value) = node
+        .css_property("marker")
+        .filter(|value| *value != "inherit")
+    {
         let reference: Option<Rc<str>> = marker(value);
         style.markers = [reference.clone(), reference.clone(), reference];
     }

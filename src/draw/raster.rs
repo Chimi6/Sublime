@@ -250,7 +250,10 @@ impl Rasterizer {
             let covered = |sum: f32| match rule {
                 FillRule::NonZero => sum.abs().min(1.0),
                 FillRule::EvenOdd => {
-                    let folded = sum.abs() % 2.0;
+                    // Pairs of windings taken off: a remainder by whole
+                    // numbers, which `%` would call the C library for.
+                    let turns = sum.abs() * 0.5;
+                    let folded = (turns - turns as u32 as f32) * 2.0;
                     if folded > 1.0 { 2.0 - folded } else { folded }
                 }
             };
@@ -377,10 +380,12 @@ impl Band<'_> {
             let delta = dy * direction;
             let (x0, x1) = if x < x_next { (x, x_next) } else { (x_next, x) };
             let start = row * self.stride;
-            let x0_floor = x0.floor();
-            let x0_index = x0_floor as usize;
-            let x1_ceil = x1.ceil();
-            let x1_index = x1_ceil as usize;
+            // Neither is below 0, so a cast rounds down (and `floor` would
+            // be a call on processors without the instruction).
+            let x0_index = x0 as usize;
+            let x0_floor = x0_index as f32;
+            let x1_index = x1 as usize + usize::from(x1 > x1 as usize as f32);
+            let x1_ceil = x1_index as f32;
             let cells = &mut self.cells[start..start + self.stride];
             let touched = &mut self.touched[row];
             touched.0 = touched.0.min(x0_index);

@@ -166,6 +166,23 @@ they mean nothing in the module: `--jobs` (the module has one thread)
 and `--font` (it names a file; the module takes fonts through `addFont`,
 and `font` as an option fails with a message saying so).
 
+## Drawing SVG
+
+`convert(svg, "svg", to, options)` draws an SVG (or an `.svgz`) into any
+image format, at its own size or the one `width`, `height`, `fit` or
+`scale` asks for: it is drawn at that size from the vectors, so
+`{ width: 4000 }` is as sharp as the drawing. `DOCS/formats/svg.md` says
+what is drawn.
+
+Nothing the file links to is fetched, and scripts in it do not run. Text
+needs a font: none is installed in a browser, so give the module the ones
+you want with `addFont` (below), and text in a family you gave is set in
+it, other text in the first font you gave that has its characters. Text no
+font covers is left out, a loss, and `result.uncovered` says in which
+scripts, as for a PDF, so a page can fetch a font and convert again. Fonts
+the file itself embeds (`@font-face` with a `data:` URL; TrueType, OpenType
+or WOFF) are used without asking.
+
 ## Image size and orientation: `probeImage`
 
 A photo's pixels are often stored on their side, with a note saying how
@@ -1745,7 +1762,7 @@ has the measurements.
 ## Bundles
 
 A page that converts one kind of file can load a module with only those
-formats. The zip holds six bundles beside the full modules, each small
+formats. The zip holds seven bundles beside the full modules, each small
 and fast like them, and threaded where threads pay (the image and audio
 writers run on threads; the data and document converters barely do) and
 for media, so that a page on the threaded loader has one (a stream copy
@@ -1791,9 +1808,9 @@ back `unknown-format` with a message naming the bundle's families:
 `'heic' (HEIC image) is not in this build: it comes with the heic family,
 and this build has the images family`. `encodeRGBA` and `encodeRGB` in a
 bundle without images (`audio`, `media`, `data`) come back the same way for any
-image format. A bundle without PDF (`images`, `images-heic`, `audio`,
+image format. A bundle with neither PDF nor SVG (`images`, `images-heic`, `audio`,
 `media`, `data`) has no fonts to take: `addFont` throws "fonts are for writing
-PDF, which is not in this build" and `uncovered(text)` finds nothing.
+PDF and drawing SVG, which are not in this build" and `uncovered(text)` finds nothing.
 The video and audio containers are the `media` family, which
 `sublime-audio.wasm` is built with beside `audio`: it, its fast and its
 threaded build have `remux`, `probe` and `createMuxer` as the full
@@ -1842,7 +1859,7 @@ for a page that picks the smallest module covering a conversion:
 ```
 
 - `version`: the release's.
-- `bundles`: the full modules (`sublime`, families all ten) and each
+- `bundles`: the full modules (`sublime`, families all eleven) and each
   bundle, one entry per file.
 - `file`: the file's name in the zip. `families`: the Cargo features
   it was built with (`DOCS/CONTRIBUTING.md` lists their formats).

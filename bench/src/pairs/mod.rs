@@ -31,6 +31,7 @@ pub mod png_bmp;
 pub mod ppm_png;
 pub mod qoi_png;
 pub mod resize;
+pub mod svg_png;
 pub mod wav_aiff;
 pub mod wav_flac;
 pub mod wav_mp3;
@@ -73,6 +74,7 @@ pub const NAMES: &[&str] = &[
     "png-bmp",
     "webp-png",
     "qoi-png",
+    "svg-png",
     "wav-aiff",
     "wav-flac",
     "mp4-remux",
@@ -125,6 +127,7 @@ pub fn run(pair: &str, mode: &str, args: &[String]) -> Result<(), String> {
         "png-bmp" => png_bmp::run(mode, args),
         "webp-png" => webp_png::run(mode, args),
         "qoi-png" => qoi_png::run(mode, args),
+        "svg-png" => svg_png::run(mode, args),
         "wav-aiff" => wav_aiff::run(mode, args),
         "mp4-remux" => mp4_remux::run(mode, args),
         "wav-flac" => wav_flac::run(mode, args),

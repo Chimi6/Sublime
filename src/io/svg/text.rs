@@ -313,9 +313,9 @@ impl Builder<'_, '_> {
         let length = context.optional_length(node, "textLength", Axis::X);
         // One inside another counts, and the outer one does not.
         let holds_another = gathered.stretches.iter().any(|inner| inner.from >= start);
-        if let Some(length) = length.filter(|length| {
-            *length > 0.0 && length.is_finite() && !holds_another
-        }) {
+        if let Some(length) =
+            length.filter(|length| *length > 0.0 && length.is_finite() && !holds_another)
+        {
             gathered.stretches.push(Stretch {
                 from: start,
                 to: gathered.characters.len(),
@@ -392,9 +392,7 @@ impl Builder<'_, '_> {
             Some("sub") => -0.2 * size,
             Some("super") => 0.4 * size,
             Some(value) => match values::length(value) {
-                Some(length) if length.unit == values::Unit::Percent => {
-                    length.value / 100.0 * size
-                }
+                Some(length) if length.unit == values::Unit::Percent => length.value / 100.0 * size,
                 Some(length) => context.resolve(length, Axis::Y),
                 None => 0.0,
             },
@@ -542,7 +540,11 @@ impl Builder<'_, '_> {
             let small = text.small_caps && first.char.is_lowercase();
             let shown = |character: &Character| {
                 if text.small_caps && character.char.is_lowercase() {
-                    character.char.to_uppercase().next().unwrap_or(character.char)
+                    character
+                        .char
+                        .to_uppercase()
+                        .next()
+                        .unwrap_or(character.char)
                 } else {
                     character.char
                 }
@@ -646,9 +648,8 @@ impl Builder<'_, '_> {
         for at in 1..glyphs.len() {
             let (before, after) = glyphs.split_at_mut(at);
             let (left, right) = (&mut before[at - 1], &after[0]);
-            let style_of = |glyph: &Glyph| {
-                &gathered.spans[characters[glyph.first].span].context.style
-            };
+            let style_of =
+                |glyph: &Glyph| &gathered.spans[characters[glyph.first].span].context.style;
             let (style, next_style) = (style_of(left), style_of(right));
             if !style.text.kerning
                 || left.face != right.face
@@ -669,7 +670,7 @@ impl Builder<'_, '_> {
     }
 
     /// Puts the glyphs in their places on the line.
-    fn place(&mut self, gathered: &Gathered, glyphs: &mut Vec<Glyph>) {
+    fn place(&mut self, gathered: &Gathered, glyphs: &mut [Glyph]) {
         for stretch in &gathered.stretches {
             let within = |glyph: &Glyph| glyph.first >= stretch.from && glyph.first < stretch.to;
             let count = glyphs.iter().filter(|glyph| within(glyph)).count();
@@ -782,9 +783,7 @@ impl Builder<'_, '_> {
         while from < glyphs.len() {
             let span_index = gathered.characters[glyphs[from].first].span;
             let mut to = from + 1;
-            while to < glyphs.len()
-                && gathered.characters[glyphs[to].first].span == span_index
-            {
+            while to < glyphs.len() && gathered.characters[glyphs[to].first].span == span_index {
                 to += 1;
             }
             let span = &gathered.spans[span_index];
@@ -809,7 +808,7 @@ impl Builder<'_, '_> {
                 let character = &gathered.characters[glyph.first];
                 let Some(found) = glyph.face else {
                     if report && !character.char.is_whitespace() {
-                        self.note_missing(character.char);
+                        self.notes.unset.add(character.char);
                     }
                     continue;
                 };
@@ -837,7 +836,8 @@ impl Builder<'_, '_> {
                 }
                 let outline = face.outline(glyph.glyph);
                 self.spend(outline.segments.len() as u64);
-                if style.text.weight >= 600 && face.description.weight + 150 <= style.text.weight.min(700)
+                if style.text.weight >= 600
+                    && face.description.weight + 150 <= style.text.weight.min(700)
                 {
                     path.append(&emboldened(&outline, em / 24.0), &to_user);
                 } else {
@@ -854,26 +854,8 @@ impl Builder<'_, '_> {
         laid
     }
 
-    fn note_missing(&mut self, char: char) {
-        let source = if cfg!(target_arch = "wasm32") {
-            "supplied (addFont)"
-        } else {
-            "installed or given (--font)"
-        };
-        self.notes.add(&format!(
-            "{} text is not drawn: no font {source} has its characters",
-            script(char)
-        ));
-    }
-
     /// Notes a font used in another's place, once for the pair.
-    fn note_face(
-        &mut self,
-        face: &super::fonts::Face,
-        found: Found,
-        char: char,
-        style: &Style,
-    ) {
+    fn note_face(&mut self, face: &super::fonts::Face, found: Found, char: char, style: &Style) {
         if face.font.has_color_glyphs() && script(char) == "Emoji" {
             self.notes
                 .add("an emoji is drawn in one colour or not at all: colour fonts are not read");
@@ -1116,12 +1098,36 @@ fn joins(char: char) -> (bool, bool) {
         // Joined on both sides whatever they are.
         0x0640 | 0x200D => (true, true),
         // Alef, dal, reh, waw and their kin join only the letter before.
-        0x0622..=0x0625 | 0x0627 | 0x0629 | 0x062F..=0x0632 | 0x0648 | 0x0671..=0x0673
-        | 0x0675..=0x0677 | 0x0688..=0x0699 | 0x06C0 | 0x06C3..=0x06CB | 0x06CD | 0x06CF
-        | 0x06D2 | 0x06D3 | 0x06D5 => (false, true),
-        0x0620 | 0x0626 | 0x0628 | 0x062A..=0x062E | 0x0633..=0x063F | 0x0641..=0x0647
-        | 0x0649..=0x064A | 0x066E..=0x066F | 0x0678..=0x0687 | 0x069A..=0x06BF
-        | 0x06C1..=0x06C2 | 0x06CC | 0x06CE | 0x06D0..=0x06D1 | 0x06FA..=0x06FC
+        0x0622..=0x0625
+        | 0x0627
+        | 0x0629
+        | 0x062F..=0x0632
+        | 0x0648
+        | 0x0671..=0x0673
+        | 0x0675..=0x0677
+        | 0x0688..=0x0699
+        | 0x06C0
+        | 0x06C3..=0x06CB
+        | 0x06CD
+        | 0x06CF
+        | 0x06D2
+        | 0x06D3
+        | 0x06D5 => (false, true),
+        0x0620
+        | 0x0626
+        | 0x0628
+        | 0x062A..=0x062E
+        | 0x0633..=0x063F
+        | 0x0641..=0x0647
+        | 0x0649..=0x064A
+        | 0x066E..=0x066F
+        | 0x0678..=0x0687
+        | 0x069A..=0x06BF
+        | 0x06C1..=0x06C2
+        | 0x06CC
+        | 0x06CE
+        | 0x06D0..=0x06D1
+        | 0x06FA..=0x06FC
         | 0x0750..=0x077F => (true, true),
         _ => (false, false),
     }

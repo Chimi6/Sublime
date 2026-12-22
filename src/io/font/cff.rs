@@ -649,9 +649,7 @@ impl Pen<'_> {
                     let curves = stack[lines..].chunks_exact(6);
                     let rest = curves.remainder().to_vec();
                     for curve in curves {
-                        self.curve_by([
-                            curve[0], curve[1], curve[2], curve[3], curve[4], curve[5],
-                        ]);
+                        self.curve_by([curve[0], curve[1], curve[2], curve[3], curve[4], curve[5]]);
                     }
                     if let (24, [dx, dy]) = (byte, &rest[..]) {
                         self.line_by(*dx, *dy);

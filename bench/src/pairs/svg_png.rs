@@ -1,6 +1,7 @@
 //! SVG -> PNG against the `resvg` crate (its own `tiny-skia` rasterizer
-//! and PNG encoder), text support off as ours has none. The dense input
-//! is generated here; the icons are Noto Emoji's SVGs.
+//! and PNG encoder), with the machine's fonts for both. The inputs are
+//! generated here: a dense drawing of curves, and a page of cards with
+//! shadows and text.
 
 use std::fs;
 use std::io::Write;
@@ -10,13 +11,18 @@ pub fn run(mode: &str, args: &[String]) -> Result<(), String> {
         ("crates", [input, output]) => render_with_resvg(input, output),
         ("crates-list", [list, output_dir]) => render_list(list, output_dir),
         ("gen-dense", [shapes, output]) => generate_dense(shapes, output),
-        _ => Err("svg-png modes: crates <in.svg> <out.png>, crates-list <list> <out-dir>, gen-dense <shapes> <out.svg>".to_string()),
+        ("gen-cards", [cards, output]) => generate_cards(cards, output),
+        _ => Err("svg-png modes: crates <in.svg> <out.png>, crates-list <list> <out-dir>, gen-dense <shapes> <out.svg>, gen-cards <cards> <out.svg>".to_string()),
     }
 }
 
 fn render_with_resvg(input: &str, output: &str) -> Result<(), String> {
     let data = fs::read(input).map_err(|error| error.to_string())?;
-    let options = resvg::usvg::Options::default();
+    let mut options = resvg::usvg::Options::default();
+    // As ours does, look for fonts only when there is text to set.
+    if data.windows(5).any(|window| window == b"<text") {
+        options.fontdb_mut().load_system_fonts();
+    }
     let tree = resvg::usvg::Tree::from_data(&data, &options).map_err(|error| error.to_string())?;
     let size = tree.size().to_int_size();
     let mut pixmap = resvg::tiny_skia::Pixmap::new(size.width(), size.height())
@@ -98,4 +104,26 @@ fn generate_dense(shapes: &str, output: &str) -> Result<(), String> {
     svg.push_str("</svg>\n");
     let mut file = fs::File::create(output).map_err(|error| error.to_string())?;
     file.write_all(svg.as_bytes()).map_err(|error| error.to_string())
+}
+
+/// A page of `cards`, forty to a screen of 1600 by 1200: each a rounded
+/// rectangle with a blurred shadow, a gradient band, and three lines of
+/// text, what a design tool exports.
+fn generate_cards(cards: &str, output: &str) -> Result<(), String> {
+    let count: usize = cards.parse().map_err(|_| "cards must be a number".to_string())?;
+    let rows = count.div_ceil(8);
+    let mut svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="{}"><defs><filter id="s" x="-20%" y="-20%" width="140%" height="150%"><feDropShadow dx="0" dy="6" stdDeviation="8" flood-opacity="0.35"/></filter><linearGradient id="g"><stop stop-color="#4060ff"/><stop offset="1" stop-color="#a040ff"/></linearGradient></defs><rect width="100%" height="100%" fill="#f4f5f8"/>"##,
+        rows * 240
+    );
+    for index in 0..count {
+        let (x, y) = (index % 8 * 200 + 15, index / 8 * 240 + 15);
+        svg.push_str(&format!(
+            r##"<g transform="translate({x} {y})"><rect width="170" height="205" rx="12" fill="#fff" filter="url(#s)"/><path d="M0 12a12 12 0 0 1 12-12h146a12 12 0 0 1 12 12v58H0z" fill="url(#g)"/><g font-family="sans-serif"><text x="12" y="100" font-size="17" font-weight="bold">Card {index}</text><text x="12" y="126" font-size="12" fill="#667">Total of {} orders</text><text x="158" y="186" font-size="22" text-anchor="end">{}%</text></g></g>"##,
+            index * 37 % 991,
+            index * 13 % 101,
+        ));
+    }
+    svg.push_str("</svg>\n");
+    fs::write(output, svg).map_err(|error| error.to_string())
 }

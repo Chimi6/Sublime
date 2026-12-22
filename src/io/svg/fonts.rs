@@ -125,6 +125,9 @@ pub struct Found {
     pub is_substitute: bool,
 }
 
+/// What a face was asked for by: the family list, weight, slant and width.
+type Asked = (Rc<str>, u16, bool, u16);
+
 #[derive(Default)]
 pub struct FontBook {
     /// The file's own fonts, then those given, then those installed.
@@ -133,7 +136,7 @@ pub struct FontBook {
     /// Whether the machine's fonts are still to be listed.
     unlisted: bool,
     /// Faces found so far, by what was asked.
-    found: HashMap<(Rc<str>, u16, bool, u16), Rc<Vec<Found>>>,
+    found: HashMap<Asked, Rc<Vec<Found>>>,
     #[cfg(not(target_arch = "wasm32"))]
     installed: crate::io::font::system::SystemFonts,
     /// The face that took a character none of those asked for has.
@@ -381,7 +384,11 @@ impl FontBook {
 /// weight, a weight on the asked side of normal being nearer (CSS Fonts).
 fn distance(face: &Description, style: &TextStyle) -> u32 {
     let stretch = u32::from(face.stretch.abs_diff(style.stretch)) * 10_000;
-    let slant = if face.italic == style.italic { 0 } else { 5_000 };
+    let slant = if face.italic == style.italic {
+        0
+    } else {
+        5_000
+    };
     let wants_heavy = style.weight > 500;
     let is_heavier = face.weight >= style.weight;
     let wrong_side = if wants_heavy != is_heavier && face.weight != style.weight {
@@ -402,7 +409,13 @@ pub fn families(list: &str) -> impl Iterator<Item = &str> {
 fn is_generic(family: &str) -> bool {
     matches!(
         family,
-        "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui" | "ui-sans-serif"
+        "serif"
+            | "sans-serif"
+            | "monospace"
+            | "cursive"
+            | "fantasy"
+            | "system-ui"
+            | "ui-sans-serif"
     )
 }
 

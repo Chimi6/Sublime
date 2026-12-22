@@ -264,8 +264,7 @@ fn ligature_in(table: &[u8], at: usize, glyphs: &[Shaped]) -> Option<(u16, usize
             && count <= glyphs.len()
             && (1..count).all(|part| {
                 let next = glyphs[part];
-                !next.is_placed
-                    && u16_at(table, ligature + 2 + 2 * part).ok() == Some(next.glyph)
+                !next.is_placed && u16_at(table, ligature + 2 + 2 * part).ok() == Some(next.glyph)
             });
         if matches {
             return Some((u16_at(table, ligature).ok()?, count));

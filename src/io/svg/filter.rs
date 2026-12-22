@@ -86,12 +86,7 @@ impl Chain {
             region,
             linear,
         );
-        let blurred = self.push(
-            Effect::Blur(blur_x, blur_y),
-            vec![shadow],
-            region,
-            linear,
-        );
+        let blurred = self.push(Effect::Blur(blur_x, blur_y), vec![shadow], region, linear);
         let moved = self.push(Effect::Offset(dx, dy), vec![blurred], region, linear);
         self.reach += 3.0 * blur_x.max(blur_y) + dx.abs().max(dy.abs()) + 2.0;
         self.push(Effect::Merge, vec![moved, input], region, linear)
@@ -148,10 +143,8 @@ impl Grid {
     /// The device's own grid when `transform` is upright; one at its scale
     /// otherwise. `shrink` makes it coarser.
     fn of(transform: &Transform, shrink: f64) -> Option<Grid> {
-        let is_upright = transform.b == 0.0
-            && transform.c == 0.0
-            && transform.a > 0.0
-            && transform.d > 0.0;
+        let is_upright =
+            transform.b == 0.0 && transform.c == 0.0 && transform.a > 0.0 && transform.d > 0.0;
         if is_upright && shrink == 1.0 {
             return Some(Grid {
                 transform: *transform,
@@ -449,7 +442,10 @@ impl Builder<'_, '_> {
         };
         // One number for both directions, or one for each.
         let pair = |name: &str, default: f64| {
-            let numbers = node.attribute(name).map(values::numbers).unwrap_or_default();
+            let numbers = node
+                .attribute(name)
+                .map(values::numbers)
+                .unwrap_or_default();
             match numbers.as_slice() {
                 [both] => (*both, *both),
                 [x, y] => (*x, *y),
@@ -461,7 +457,11 @@ impl Builder<'_, '_> {
                 let (x, y) = pair("stdDeviation", 0.0);
                 let (x, y) = state.lengths(x, y);
                 // A negative deviation turns the whole blur off.
-                let (x, y) = if x < 0.0 || y < 0.0 { (0.0, 0.0) } else { (x, y) };
+                let (x, y) = if x < 0.0 || y < 0.0 {
+                    (0.0, 0.0)
+                } else {
+                    (x, y)
+                };
                 chain.reach += 3.0 * x.max(y) + 2.0;
                 Effect::Blur(x, y)
             }
@@ -561,8 +561,7 @@ impl Builder<'_, '_> {
             "feTurbulence" => {
                 inputs.clear();
                 let (x, y) = pair("baseFrequency", 0.0);
-                let Some(inverse) = grid.transform.invert().filter(|_| x >= 0.0 && y >= 0.0)
-                else {
+                let Some(inverse) = grid.transform.invert().filter(|_| x >= 0.0 && y >= 0.0) else {
                     return;
                 };
                 let stitches = node.attribute("stitchTiles") == Some("stitch");
@@ -628,15 +627,13 @@ impl Builder<'_, '_> {
                 };
                 let exponent = number("specularExponent", 1.0);
                 match light {
-                    Some(light) if (0.0..=128.0).contains(&exponent) => {
-                        Effect::Lighting {
-                            light,
-                            surface_scale: (number("surfaceScale", 1.0) * grid.depth()) as f32,
-                            constant: constant.max(0.0) as f32,
-                            exponent: is_specular.then_some(exponent as f32),
-                            color: [color.red, color.green, color.blue],
-                        }
-                    }
+                    Some(light) if (0.0..=128.0).contains(&exponent) => Effect::Lighting {
+                        light,
+                        surface_scale: (number("surfaceScale", 1.0) * grid.depth()) as f32,
+                        constant: constant.max(0.0) as f32,
+                        exponent: is_specular.then_some(exponent as f32),
+                        color: [color.red, color.green, color.blue],
+                    },
                     _ => {
                         inputs.clear();
                         Effect::Merge
@@ -965,9 +962,9 @@ impl Primitives<'_> {
             None | Some("") => before,
             Some("SourceGraphic") => chain.source,
             Some("SourceAlpha") => chain.source_alpha(region),
-            Some(
-                name @ ("BackgroundImage" | "BackgroundAlpha" | "FillPaint" | "StrokePaint"),
-            ) if !self.named.contains_key(name) => {
+            Some(name @ ("BackgroundImage" | "BackgroundAlpha" | "FillPaint" | "StrokePaint"))
+                if !self.named.contains_key(name) =>
+            {
                 builder
                     .notes
                     .add(&format!("a filter's {name} input is taken as empty"));
@@ -1123,7 +1120,10 @@ fn convolution(node: &Node<'_>, number: &dyn Fn(&str, f64) -> f64) -> Option<Eff
     Some(Effect::Convolve {
         columns,
         rows,
-        kernel: kernel.iter().map(|value| (value / divisor) as f32).collect(),
+        kernel: kernel
+            .iter()
+            .map(|value| (value / divisor) as f32)
+            .collect(),
         bias: number("bias", 0.0) as f32,
         target: (target("targetX", columns)?, target("targetY", rows)?),
         edges: match node.attribute("edgeMode") {

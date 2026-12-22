@@ -451,7 +451,10 @@ impl Path {
                     _ => 0.0,
                 };
                 let sides = line.points.windows(2);
-                closing + sides.map(|pair| pair[1].minus(pair[0]).length()).sum::<f64>()
+                closing
+                    + sides
+                        .map(|pair| pair[1].minus(pair[0]).length())
+                        .sum::<f64>()
             })
             .sum()
     }

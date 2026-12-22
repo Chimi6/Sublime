@@ -79,7 +79,7 @@ pub struct Document<'a> {
 
 /// The most work matching a stylesheet to the elements may take, in
 /// selectors tried: a real file's sheet costs a few per element.
-const CASCADE_WORK: u64 = 100_000_000;
+const CASCADE_WORK: u64 = 20_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocumentError(pub &'static str);
