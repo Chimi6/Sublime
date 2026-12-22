@@ -561,6 +561,23 @@ if (!threaded) {
   }
 }
 
+// --- 8b. Gathered without onData: one buffer, handed over whole ---
+for (const layout of ["faststart", "end"]) {
+  const mux = sublime.createMuxer("mp4", { layout });
+  const v = mux.addTrack(videoConfig);
+  for (const packet of video) {
+    const micros = (ticks) => Math.round(ticks * 1e6 / packet.scale);
+    mux.addChunk(v, packet.data, { timestamp: micros(packet.pts), dts: micros(packet.dts), key: packet.key === 1 });
+  }
+  const finished = await mux.finish();
+  const { bytes } = finished;
+  check(bytes.byteLength === finished.size && bytes.buffer.byteLength === finished.size && !bytes.buffer.resizable, `gathered (${layout}): the file is the whole of a fixed buffer: ${bytes.byteLength}, ${bytes.buffer.byteLength}, ${finished.size}`);
+  const info = await sublime.probe(new Blob([bytes]));
+  check(info.tracks[0].samples === video.length, `gathered (${layout}): every frame: ${JSON.stringify(info.tracks)}`);
+  const probed = ffprobe(`gathered-${layout}.mp4`, bytes);
+  check(!probed || probed.errors === "", `gathered (${layout}): ffprobe: ${JSON.stringify(probed)}`);
+}
+
 // --- 9. encoderDelay on a video track: ignored, with a warning ---
 // A video encoder primes nothing; an edit skipping the delay hid the
 // first frame (the picture started a frame late).

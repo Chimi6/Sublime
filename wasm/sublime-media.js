@@ -146,6 +146,95 @@ export function estimateIndexBytes({
   return Math.ceil(bytes * 9 / 8);
 }
 
+/**
+ * The file a muxer without `onData` gathers. Where the engine has
+ * resizable ArrayBuffers, one buffer that grows in place, so that
+ * finishing the file (the index put in before the media, the patches
+ * written over it) needs no second copy of it: an hour's export peaks
+ * at the file's size, not twice it. Elsewhere the pieces, joined at the
+ * end.
+ */
+class Gathered {
+  #buffer = null;
+  #view = null;
+  #length = 0;
+  pieces = null;
+
+  constructor() {
+    // The most the buffer may grow to: address space set aside, not
+    // memory taken.
+    for (const most of [2 ** 35, 2 ** 33, 2 ** 32, 2 ** 31]) {
+      try {
+        const buffer = new ArrayBuffer(0, { maxByteLength: most });
+        if (buffer.resizable && typeof buffer.resize === "function") {
+          this.#buffer = buffer;
+          this.#view = new Uint8Array(buffer);
+        }
+        break;
+      } catch {
+        // A smaller one.
+      }
+    }
+    if (!this.#buffer) {
+      this.pieces = [];
+    }
+  }
+
+  get growing() {
+    return this.#buffer !== null;
+  }
+
+  add(bytes) {
+    if (!this.#buffer) {
+      this.pieces.push(bytes);
+      return;
+    }
+    this.#reserve(this.#length + bytes.length);
+    this.#view.set(bytes, this.#length);
+    this.#length += bytes.length;
+  }
+
+  #reserve(needed) {
+    const buffer = this.#buffer;
+    if (needed <= buffer.byteLength) {
+      return;
+    }
+    if (needed > buffer.maxByteLength) {
+      throw new Error(`the file passes the ${buffer.maxByteLength} bytes this browser lets one buffer hold: give onData to write it as it comes`);
+    }
+    // A quarter more each time: few resizes, and little room unused.
+    buffer.resize(Math.min(buffer.maxByteLength, Math.max(needed, Math.ceil(buffer.byteLength * 1.25), 1 << 20)));
+  }
+
+  /**
+   * The file: `patches` written over it where they were written, then
+   * `inserted` put in at its offset, what follows moved on. The buffer
+   * is handed over (`transferToFixedLength`, no copy where the engine
+   * can), so the bytes can go to a Blob.
+   */
+  finish(patches, inserted) {
+    for (const patch of patches) {
+      this.#view.set(patch.bytes, patch.offset);
+    }
+    let length = this.#length;
+    if (inserted) {
+      const moved = inserted.bytes.length;
+      this.#reserve(length + moved);
+      this.#view.copyWithin(inserted.offset + moved, inserted.offset, length);
+      this.#view.set(inserted.bytes, inserted.offset);
+      length += moved;
+    }
+    const buffer = this.#buffer;
+    this.#buffer = null;
+    this.#view = null;
+    buffer.resize(length);
+    if (typeof buffer.transferToFixedLength === "function") {
+      return new Uint8Array(buffer.transferToFixedLength());
+    }
+    return new Uint8Array(buffer).slice();
+  }
+}
+
 /** The most bytes of chunks held while a track said to come has not shown itself. */
 const MOST_QUEUED_BYTES = 64 << 20;
 
@@ -164,7 +253,7 @@ export class Muxer {
   #handle = null;
   #takesSizes = true;
   #onData;
-  #held = [];
+  #gathered = null;
   #position = 0;
   #tracks = [];
   #awaited = { video: false, audio: false };
@@ -189,6 +278,7 @@ export class Muxer {
     this.#asynchronous = Boolean(backend.asynchronous);
     this.#batchLimit = this.#asynchronous ? 256 : 1;
     this.#onData = onData ?? null;
+    this.#gathered = this.#onData ? null : new Gathered();
     let how = layout ?? (fragmented ? "fragmented" : faststart ? "faststart" : "end");
     if (how === "faststart") {
       // Room for the index has to be left before the media when the
@@ -510,7 +600,7 @@ export class Muxer {
     if (this.#onData) {
       this.#onData(bytes, this.#position);
     } else {
-      this.#held.push(bytes);
+      this.#gathered.add(bytes);
     }
     this.#position += bytes.length;
   }
@@ -605,12 +695,17 @@ export class Muxer {
           for (const patch of patches) {
             this.#onData(patch.bytes, patch.offset);
           }
+        } else if (this.#gathered.growing) {
+          bytes = this.#gathered.finish(patches, inserted);
+          if (inserted) {
+            this.#position += inserted.bytes.length;
+          }
         } else {
           const moved = inserted ? inserted.bytes.length : 0;
           const moves = (offset) => (inserted && offset >= inserted.offset ? moved : 0);
           bytes = new Uint8Array(this.#position + moved);
           let offset = 0;
-          for (const piece of this.#held) {
+          for (const piece of this.#gathered.pieces) {
             if (inserted && offset < inserted.offset && offset + piece.length > inserted.offset) {
               // The index falls inside this piece: its two parts.
               const before = inserted.offset - offset;
@@ -621,7 +716,7 @@ export class Muxer {
             }
             offset += piece.length;
           }
-          this.#held = [];
+          this.#gathered = null;
           for (const patch of patches) {
             // A patch is placed in the file as it was written.
             bytes.set(patch.bytes, patch.offset + moves(patch.offset));

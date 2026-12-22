@@ -1451,7 +1451,13 @@ differs for WebM and Matroska is said under "WebM and Matroska" below.
   `fragmented` never goes back, and suits an upload or a `SourceBuffer`.
   The bytes are yours (a chunk's are a copy made for the call). Without
   `onData` the file is gathered in memory and `finish()` returns it as
-  `bytes`.
+  `bytes`: in one resizable `ArrayBuffer` that grows in place, so the
+  file is held once, finishing it (the index put in before the media)
+  included, and handed over with `transferToFixedLength` (a `Blob` can
+  take it). An hour at 4.8 Mb/s peaks at the file's size where it peaked
+  at twice it; with `onData` the page holds only the chunk being added.
+  An engine without resizable buffers gathers the pieces and joins them
+  at the end, as before.
 
 The muxer:
 
