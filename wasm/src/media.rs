@@ -769,13 +769,19 @@ impl Muxer {
         let mut tracks = Vec::with_capacity(self.tracks.len());
         for (index, track) in self.tracks.iter().enumerate() {
             let mut made = push::track_from(track, index as u32 + 1, webm)?;
-            if let Some(delay) = self
-                .extras
-                .get(index)
-                .and_then(|extras| extras.encoder_delay)
-            {
-                let at_48k = rescale(delay as i64, 48_000, track.timescale.max(1));
-                push::set_pre_skip(&mut made, at_48k.clamp(0, i64::from(u16::MAX)) as u16);
+            let delay = self.extras.get(index).and_then(|own| own.encoder_delay);
+            let rate = self.rates.get(index).copied().flatten();
+            if let (Some(delay), Some(rate)) = (delay, rate) {
+                push::set_delay(&mut made, delay, rate);
+                if delay > 0 && track.codec != Codec::Opus {
+                    // Measured: ffmpeg cuts it to the sample and Chrome
+                    // 158 within one; Firefox 162 passes over it.
+                    self.warnings.push(format!(
+                        "track {index}: Firefox plays this sound {} ms late: it cuts no codec delay from {} in Matroska (Chrome and ffmpeg do); MP4 is in step in all three",
+                        rescale(delay.min(1 << 40) as i64, rate, 1000),
+                        track.codec.name()
+                    ));
+                }
             }
             tracks.push(made);
         }
@@ -1224,7 +1230,7 @@ fn read_track(text: &str, description: &[u8]) -> Result<(Track, Extras), String>
 /// Gives track `track` the padding its encoder put after its last
 /// sample (`samples` of a channel, or a video track's ticks), at any
 /// time before `finish`: an encoder that streams knows it only at its
-/// end. WebM and Matroska do not write it.
+/// end.
 pub fn mux_padding(handle: usize, track: usize, samples: u64) -> Result<(), String> {
     with_muxer(handle, |muxer| {
         match muxer.writer.as_mut() {
@@ -1457,6 +1463,19 @@ pub fn mux_finish(handle: usize, out: &mut Vec<u8>) -> Result<Finished, String> 
             let Some(mut pusher) = muxer.pusher.take() else {
                 return Err("the muxer could not start".to_string());
             };
+            for (index, extras) in muxer.extras.iter().enumerate() {
+                let rate = muxer.rates.get(index).copied().flatten();
+                let (Some(padding @ 1..), Some(rate)) = (extras.padding, rate) else {
+                    continue;
+                };
+                let samples = i64::try_from(padding).unwrap_or(i64::MAX);
+                let micros = rescale(samples, rate, 1_000_000).max(0) as u64;
+                if !pusher.cut_end(index, micros) {
+                    muxer.warnings.push(format!(
+                        "track {index}: its {padding} samples of padding at the end are played: the chunks they lie in were written before the padding was known (the other tracks went on for seconds after it)"
+                    ));
+                }
+            }
             let amendments = pusher.finish().map_err(|error| error.to_string())?;
             out.extend_from_slice(&pusher.take().1);
             let patches = amendments

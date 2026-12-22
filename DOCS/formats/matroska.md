@@ -158,6 +158,25 @@ Opus track's chunks are stamped from zero by the encoder and include
 its pre-skip: the track gets CodecDelay from its `OpusHead` and blocks
 are written at the chunk's time. `wasm/README.md` has the host's side.
 
+Any other codec's delay (`set_delay`) is a CodecDelay as well, and
+`cut_end` makes an encoder's padding DiscardPadding on the last block;
+each sound track's last two chunks are held back for it, since padding is
+known only at the encoder's end. What players make of an AAC track that
+has them, measured on 2026-12-22 with a click every second beside the
+same file in MP4 (AAC from ffmpeg, 1,024 samples of delay at 48 kHz):
+
+| | delay stated | not stated | the delay's packet left out |
+|---|---|---|---|
+| ffmpeg | exact | 1,024 samples late | in step, but the first 1,024 samples are spoilt (they overlap the packet left out) |
+| Chrome 158, `<video>` | 0.3 ms late | 21.3 ms late | not tried |
+| Chrome 158, `decodeAudioData` | 16 samples late (the block times' milliseconds) | 1,024 late | not tried |
+| Firefox 162, `<video>` and `decodeAudioData` | 1,024 samples late | the same | not tried |
+
+A delay of 5,000 samples behaves the same way: Chrome within 8 samples of
+the MP4, Firefox late by all of it. So the delay is stated: never worse
+than leaving it out, and right in all but Firefox, of which the browser's
+muxer warns.
+
 ## Not done
 
 - Seeking by Cues: a cut reads from the start and discards.

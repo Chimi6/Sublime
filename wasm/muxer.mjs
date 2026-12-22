@@ -527,7 +527,9 @@ if (!threaded) {
     }
     const finished = await mux.finish();
     const file = written.file();
-    check(finished.warnings.length === 0, `${what}: ${finished.warnings}`);
+    // A delay AAC has in Matroska is one Firefox does not cut: said.
+    const late = format === "mkv" && !waited;
+    check(finished.warnings.length === (late ? 1 : 0) && (!late || /Firefox plays this sound 46 ms late/.test(finished.warnings[0])), `${what}: ${finished.warnings}`);
     const info = await sublime.probe(new Blob([file]));
     const samples = info.tracks.map((track) => track.samples);
     check(format === "mkv" || (samples[0] === video.length && samples[1] === sound.length), `${what}: every chunk is in the file: ${JSON.stringify(samples)}`);
@@ -543,11 +545,11 @@ if (!threaded) {
       check(Number(videoStream.nb_frames ?? video.length) === video.length, `${what}: ffprobe counts every frame: ${videoStream.nb_frames}`);
       check(Math.abs(Number(videoStream.start_time)) < 0.001, `${what}: the picture starts at zero: ${videoStream.start_time}`);
       // The sound's first sample after the encoder's delay is at zero,
-      // with the picture (Matroska does not cut AAC's delay, and tracks
-      // waited for are given none: there the first packet is at zero).
+      // with the picture (tracks waited for are given no delay: there
+      // the first packet is at zero).
       check(Math.abs(Number(audioStream.start_time)) < 0.001, `${what}: the sound starts with the picture: ${audioStream.start_time}`);
       const [shown, heard] = probePackets(name, file);
-      const delay = format === "mkv" || waited ? 0 : 1024 / 22050;
+      const delay = waited ? 0 : 1024 / 22050;
       check(shown.length === video.length && shown.every((time, index) => Math.abs(time - videoTimes[index] / 1e6) < 0.001), `${what}: each frame is shown at its timestamp, in decoding order: ${shown}`);
       check(heard.length === sound.length && heard.every((time, index) => Math.abs(time - (audioTimes[index] / 1e6 - delay)) < 0.001), `${what}: each sound packet at its timestamp less the delay: ${heard}`);
     }
@@ -853,6 +855,48 @@ for (const timescale of [24_000, 96_000, 1_000_000]) {
   const [heard] = demuxer.tracks;
   check(heard.timescale === timescale && heard.encoderDelay === 1024 && Math.abs(heard.padding - padding) <= 1, `AAC counted at ${timescale}: ${heard.encoderDelay}, ${heard.padding} (${padding})`);
   demuxer.close();
+}
+
+// --- 14. AAC in Matroska: the delay and the padding ---
+// CodecDelay and DiscardPadding, as Opus's: the sound starts with the
+// picture and ends to the sample, in the demuxer's words and ffmpeg's
+// (and Chrome's; Firefox passes over both, and finish says so).
+{
+  const [sampleRate, frames] = [48_000, 48_000 + 300];
+  const { encoder, packets: spoken, padding } = await tone(sampleRate, frames);
+  for (const extra of [0, 1024]) {
+    const written = sink();
+    const mux = sublime.createMuxer("mkv", { onData: written.onData });
+    const track = mux.addTrack(encoder.config, { encoderDelay: encoder.encoderDelay });
+    for (const [at, packet] of [...spoken, ...(extra ? [spoken.at(-1)] : [])].entries()) {
+      await mux.addChunk(track, packet, { timestamp: Math.round(at * 1024 / sampleRate * 1e6), key: true });
+    }
+    await mux.setPadding(track, padding + extra);
+    const { warnings } = await mux.finish();
+    const file = written.file();
+    const demuxer = await sublime.openDemuxer(new Blob([file]));
+    const [heard] = demuxer.tracks;
+    const { count } = await demuxer.index(heard.id);
+    check(warnings.length === 1 && /Firefox/.test(warnings[0]) && count === spoken.length && heard.encoderDelay === 1024 && heard.padding === padding, `AAC in Matroska (${extra}): ${count} packets of ${spoken.length}, ${heard.encoderDelay}, ${heard.padding} (${padding}) ${warnings}`);
+    demuxer.close();
+    const probed = ffprobe(`aac-delay-${extra}.mkv`, file);
+    if (probed) {
+      const pcm = spawnSync("ffmpeg", ["-v", "error", "-i", `${scratch}/aac-delay-${extra}.mkv`, "-f", "s16le", "-"], { maxBuffer: 1 << 24 }).stdout;
+      check(probed.errors === "" && pcm.length === frames * 2, `AAC in Matroska (${extra}): ffmpeg decodes ${pcm.length / 2} samples of ${frames}: ${probed.errors}`);
+    }
+  }
+  // The picture going on for long after the sound: the chunks the padding
+  // lies in are written before it is known, and finish says so.
+  const mux = sublime.createMuxer("mkv", {});
+  const track = mux.addTrack(videoConfig);
+  const audio = mux.addTrack(encoder.config, { encoderDelay: encoder.encoderDelay });
+  await mux.addChunk(audio, spoken[0], { timestamp: 0, key: true });
+  for (let second = 0; second < 5; second += 1) {
+    await mux.addChunk(track, video[0].data, { timestamp: second * 1e6, key: true });
+  }
+  await mux.setPadding(audio, padding);
+  const { warnings } = await mux.finish();
+  check(warnings.length === 2 && /samples of padding at the end are played/.test(warnings[1]), `AAC in Matroska: padding known too late is reported: ${warnings}`);
 }
 
 if (threaded) {

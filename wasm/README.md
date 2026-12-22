@@ -1791,8 +1791,18 @@ await writable.close();
   in that order). An Opus track is given a CodecDelay from its
   `OpusHead` (or from `encoderDelay`, which is then written as the
   `OpusHead`'s pre-skip) and a SeekPreRoll of 80 ms, so players drop the
-  pre-skip and sound stays in step with picture. `padding`, `colorSpace`
-  and `pixelAspect` are not written in these files.
+  pre-skip and sound stays in step with picture. AAC's `encoderDelay` (and
+  any other sound's) is written as the CodecDelay too, and `padding` as
+  the last block's DiscardPadding; chunks that are nothing but padding
+  are left out. **Firefox 162 passes over both for AAC**: its sound starts
+  late by the delay (21 ms for 1,024 samples at 48 kHz), as it does
+  without them, while ffmpeg cuts the delay to the sample and Chrome 158
+  within one of them; `finish` warns of it. MP4 is in step in all three.
+  Leaving the delay's chunks out instead would spoil the first 21 ms,
+  which are decoded with them. Padding given when the other tracks have
+  gone on for more than two seconds after the sound's last chunks comes
+  too late to be written: `finish` says so. `colorSpace` and
+  `pixelAspect` are not written in these files.
 - **Seeking and duration** come at `finish`, written back through
   `onData` at their places (the three calls above): no room is reserved
   at the front. A file whose sink went no further back plays from the
