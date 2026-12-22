@@ -64,7 +64,11 @@ impl Builder<'_, '_> {
                     return;
                 };
                 if let Some(image) = &image {
-                    self.hold(image);
+                    let pixels = u64::from(image.width) * u64::from(image.height);
+                    let held = self.sources.ledger.borrow_mut().pictures.take(pixels);
+                    if held.is_err() {
+                        self.fail(TOO_MANY_PIXELS);
+                    }
                 }
                 let image = image.map(Rc::new);
                 self.pictures.insert(index, image.clone());
@@ -74,15 +78,6 @@ impl Builder<'_, '_> {
         match image {
             Some(image) => self.raster_picture(index, area, image, context, out),
             None => self.notes.add(UNREADABLE),
-        }
-    }
-
-    /// Counts a picture held against what all of them may hold.
-    fn hold(&mut self, image: &Image) {
-        let pixels = u64::from(image.width) * u64::from(image.height);
-        let held = self.sources.ledger.borrow_mut().pictures.take(pixels);
-        if held.is_err() {
-            self.fail(TOO_MANY_PIXELS);
         }
     }
 
@@ -108,7 +103,10 @@ impl Builder<'_, '_> {
         for step in 0..across.max(down) {
             image = Rc::new(halved(&image, step < across, step < down));
         }
-        self.hold(&image);
+        let held = u64::from(image.width) * u64::from(image.height);
+        if self.sources.ledger.borrow_mut().copies.take(held).is_err() {
+            self.fail(TOO_MANY_PIXELS);
+        }
         self.halved.insert(key, Rc::clone(&image));
         image
     }

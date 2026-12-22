@@ -22,7 +22,7 @@ use super::values::{self, Length, Unit};
 use crate::draw::blend::Blend;
 use crate::draw::geom::{Path, Point, Rect, Transform, Vertex};
 use crate::draw::list::{Clip, ClipShape, Fill, Group, Item, Mask, bounds_of};
-use crate::draw::paint::{Paint, Rgba};
+use crate::draw::paint::{Paint, Rgba, Stop};
 use crate::draw::raster::FillRule;
 use crate::draw::shape::Shape;
 use crate::draw::stroke::StrokeStyle;
@@ -34,11 +34,15 @@ use crate::limits::{self, Budget, Depth, LimitError, SIDE};
 /// What one element drawn takes of the work of building.
 const ELEMENT_WORK: u64 = 256;
 
+/// And one piece of a path. Both are held until drawn, in about as many
+/// floats.
+pub const SEGMENT_WORK: u64 = 16;
+
 /// The largest canvas drawn.
 const MAX_CANVAS: f64 = 400_000_000.0;
 
 pub const TOO_MUCH: &str = "the drawing asks for more work than any real one does";
-pub const TOO_MANY_PIXELS: &str = "the pictures in the drawing hold more than 64 megapixels";
+pub const TOO_MANY_PIXELS: &str = "the pictures in the drawing hold more than 50 megapixels";
 
 /// What the drawing left out or drew otherwise, for the conversion's
 /// report: each by name, with how many times.
@@ -91,30 +95,48 @@ pub type Decoder<'a> = &'a dyn Fn(&[u8], u64) -> Result<Option<Image>, LimitErro
 /// What is left of a drawing's limits, shared with the SVG pictures in it
 /// and its pattern tiles: a file cannot start again with each of them.
 pub struct Ledger {
-    /// For building the display list.
+    /// For building the display list, and how much there was.
     pub build: Budget,
+    built_from: u64,
+    /// What of it only goes over the file.
+    own_work: u64,
     /// For drawing it, tiles included.
     pub draw: Budget,
     /// The pixels of pattern tiles, and of raster pictures.
     pub tiles: Budget,
     pub pictures: Budget,
+    /// The pixels of pictures' smaller copies.
+    pub copies: Budget,
 }
 
 impl Ledger {
     /// For a drawing whose own elements take `own_work` to go over.
     pub fn new(own_work: u64) -> Ledger {
+        let build = limits::DRAW_BUILD.saturating_add(own_work);
         Ledger {
-            build: Budget::new(limits::DRAW_BUILD.saturating_add(own_work)),
+            build: Budget::new(build),
+            built_from: build,
+            own_work,
             draw: Budget::new(limits::DRAW_WORK),
             tiles: Budget::new(limits::DRAW_TILES),
             pictures: Budget::new(limits::DRAW_PICTURES),
+            copies: Budget::new(limits::DRAW_COPIES),
         }
     }
 
-    /// Sets what depends on the canvas, now that its size is known.
-    fn size(&mut self, width: u32, height: u32) {
+    /// The floats layers and filters may hold beside the display list.
+    pub fn floats(&self) -> usize {
+        let listed = (self.built_from - self.build.left()).saturating_sub(self.own_work);
+        limits::DRAW_HELD.saturating_sub(listed as usize)
+    }
+
+    /// Sets what depends on the canvas, now that its size is known, and
+    /// whether it is the file's own.
+    fn size(&mut self, width: u32, height: u32, is_own: bool) {
         let pixels = u64::from(width) * u64::from(height);
-        self.draw = Budget::new(limits::DRAW_WORK + limits::DRAW_WORK_PER_PIXEL * pixels);
+        let work = limits::DRAW_WORK + limits::DRAW_WORK_PER_PIXEL * pixels;
+        let most = if is_own { limits::DRAW_WORK_MOST } else { work };
+        self.draw = Budget::new(work.min(most));
         self.tiles = Budget::new(limits::DRAW_TILES + limits::DRAW_TILES_PER_PIXEL * pixels);
     }
 }
@@ -174,6 +196,10 @@ pub struct Builder<'d, 'a> {
     pub halved: BTreeMap<(usize, u32, u32), Rc<Image>>,
     /// The fonts already noted as set in another's place.
     pub substitutions: std::collections::BTreeSet<(String, String)>,
+    /// How many filters what is being built is inside of.
+    pub filters_open: usize,
+    /// The gradients' stops read so far, by the element that holds them.
+    pub stops: BTreeMap<usize, Rc<Vec<Stop>>>,
     depth: Depth,
     failure: Option<String>,
 }
@@ -301,7 +327,10 @@ pub fn build(
     // Measuring notes the same things as drawing: those are not kept.
     let natural = natural_size(document, sources, &mut Notes::default())?;
     let ((width, height), placement) = canvas_of(natural, resize)?;
-    sources.ledger.borrow_mut().size(width, height);
+    sources
+        .ledger
+        .borrow_mut()
+        .size(width, height, !resize.is_set());
     let canvas = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
     let items = root_items(document, sources, natural, &placement, canvas, &mut notes)?;
     Ok(Scene {
@@ -393,6 +422,8 @@ impl<'d, 'a> Builder<'d, 'a> {
             pictures: BTreeMap::new(),
             halved: BTreeMap::new(),
             substitutions: Default::default(),
+            filters_open: 0,
+            stops: BTreeMap::new(),
             depth: Depth::default(),
             failure: None,
         }
@@ -776,7 +807,9 @@ impl<'d, 'a> Builder<'d, 'a> {
         if self.failed() {
             return None;
         }
-        shape_path(node, context).filter(|path| !path.is_empty())
+        let path = shape_path(node, context).filter(|path| !path.is_empty())?;
+        self.spend(path.segments.len() as u64 * SEGMENT_WORK);
+        Some(path)
     }
 
     fn shape(&mut self, index: usize, context: &Context, out: &mut Vec<Item>) {

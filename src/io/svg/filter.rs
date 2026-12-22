@@ -10,18 +10,26 @@ use super::style::{Axis, Context, angle_of, fraction, in_units, region_of};
 use super::values::{self, Length, Unit};
 use crate::draw::blend::Blend;
 use crate::draw::filter::{
-    EdgeMode, Effect, Filtered, Input, Light, MAX_PIXELS, Operator, Step, normalized, to_linear,
+    EdgeMode, Effect, Filtered, Input, Light, Operator, Step, layers, normalized, simplify,
+    to_linear,
 };
 use crate::draw::geom::{Point, Rect, Transform};
 use crate::draw::list::{Item, bounds_of};
 use crate::draw::paint::{Color, premultiply};
 use crate::draw::raster::Region;
+use crate::limits::DRAW_FILTER;
 
 /// The most steps one element's filters may have.
 const MAX_STEPS: usize = 256;
 
 /// The largest region worked out exactly, in device pixels.
 const FAR: f64 = 1e6;
+
+/// The deviation, in pixels, of a blur worked out at a lower resolution
+/// when it is a filter's last step: nothing finer is left to see. And the
+/// most times lower, for the edges the filter's region cuts.
+const BLUR_KEPT: f64 = 10.0;
+const BLUR_COARSEST: f64 = 0.25;
 
 /// The steps being put together.
 struct Chain {
@@ -53,6 +61,24 @@ impl Chain {
             linear,
         });
         Input::Step(self.steps.len() - 1)
+    }
+
+    /// The floats it takes to run on `region`, as few rows at a time as
+    /// is worth while.
+    fn floats(&self, region: Region) -> f64 {
+        let mut rows = region.height as f64;
+        if !self.unbounded {
+            rows = rows.min(4.0 * self.reach + 64.0);
+        }
+        rows * region.width as f64 * 4.0 * layers(&self.steps) as f64
+    }
+
+    /// How much coarser it may be without a change that shows.
+    fn needless_detail(&self) -> f64 {
+        match self.steps.last().map(|step| &step.effect) {
+            Some(Effect::Blur(x, y)) => (BLUR_KEPT / x.min(*y)).clamp(BLUR_COARSEST, 1.0),
+            _ => 1.0,
+        }
     }
 
     /// The source's alpha alone, as black.
@@ -209,6 +235,20 @@ impl Builder<'_, '_> {
         context: &Context,
         content: impl FnOnce(&mut Self, &Context, &mut Vec<Item>),
     ) -> Vec<Item> {
+        self.filters_open += 1;
+        let items = self.filtered_inside(value, index, context, content);
+        self.filters_open -= 1;
+        items
+    }
+
+    fn filtered_inside(
+        &mut self,
+        value: &str,
+        index: usize,
+        context: &Context,
+        content: impl FnOnce(&mut Self, &Context, &mut Vec<Item>),
+    ) -> Vec<Item> {
+        let allowance = DRAW_FILTER >> (self.filters_open - 1).min(16);
         let mut parts = functions(value);
         let mut missing = false;
         parts.retain(|(name, argument)| {
@@ -245,16 +285,22 @@ impl Builder<'_, '_> {
             return items;
         };
         let mut plan = self.plan(&parts, bounds, context, &grid);
-        for _ in 0..2 {
-            let Some((_, region)) = &plan else {
+        for _ in 0..3 {
+            let Some((chain, region)) = &plan else {
                 return items;
             };
-            let area = region.width as f64 * region.height as f64;
-            if area <= MAX_PIXELS {
+            let floats = chain.floats(*region);
+            let needless = chain.needless_detail();
+            let is_too_large = floats * needless * needless > allowance as f64;
+            if !is_too_large && needless > 0.8 {
                 break;
             }
-            // Too large to work on whole: coarser, and scaled up after.
-            let shrink = (MAX_PIXELS / area).sqrt() * 0.99;
+            // Coarser, and scaled up after.
+            let shrink = if is_too_large {
+                (allowance as f64 / floats).sqrt() * 0.95
+            } else {
+                needless
+            };
             let Some(coarser) = Grid::of(&grid.transform, shrink) else {
                 return items;
             };
@@ -265,8 +311,10 @@ impl Builder<'_, '_> {
                     (outer, inner) => outer.or(inner),
                 },
             };
-            self.notes
-                .add("a filter over a very large area is worked out at a lower resolution");
+            if is_too_large {
+                self.notes
+                    .add("a filter over a very large area is worked out at a lower resolution");
+            }
             plan = self.plan(&parts, bounds, context, &grid);
         }
         let Some((chain, mut region)) = plan else {
@@ -304,6 +352,8 @@ impl Builder<'_, '_> {
             region,
             placement: grid.placement,
             bounds,
+            reach: (!chain.unbounded).then_some(chain.reach.ceil() as usize + 1),
+            allowance,
             result: Default::default(),
         }))]
     }
@@ -345,6 +395,7 @@ impl Builder<'_, '_> {
             }
         }
         let region = Region::around(whole.left, whole.top, whole.right, whole.bottom);
+        simplify(&mut chain.steps, region);
         (!region.is_empty()).then_some((chain, region))
     }
 

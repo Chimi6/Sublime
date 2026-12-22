@@ -12,7 +12,7 @@
 use std::rc::Rc;
 
 use super::fonts::{Found, Purpose};
-use super::scene::Builder;
+use super::scene::{Builder, SEGMENT_WORK};
 use super::shapes::{path_length, shape_path};
 use super::style::{Anchor, Axis, Context, Style, compute_style, conditions_pass, transform_of};
 use super::values;
@@ -835,8 +835,7 @@ impl Builder<'_, '_> {
                     to_user = to_user.then(&Transform::skew_x(14.0));
                 }
                 let outline = face.outline(glyph.glyph);
-                // They are held until drawn.
-                self.spend(outline.segments.len() as u64 * 4);
+                self.spend(outline.segments.len() as u64 * SEGMENT_WORK);
                 if style.text.weight >= 600
                     && face.description.weight + 150 <= style.text.weight.min(700)
                 {
@@ -845,6 +844,7 @@ impl Builder<'_, '_> {
                     path.append(&outline, &to_user);
                 }
             }
+            path.segments.shrink_to_fit();
             laid.painted.append(&mut below);
             let mut style = style.clone();
             style.fill_rule = crate::draw::raster::FillRule::NonZero;

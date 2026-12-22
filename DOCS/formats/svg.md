@@ -80,10 +80,13 @@ format can use it.
   canvas is never held whole. Coverage is by exact area (`draw::raster`),
   colours are premultiplied floats, and the rows leave as straight
   eight-bit RGBA.
-- A filter needs its pixels whole. Its region is cut to what can reach the
-  canvas, worked out on an upright grid at the drawing's scale (then turned
-  or skewed into place), and over 8 megapixels at a lower resolution, which
-  is reported.
+- A filter's region is cut to what can reach the canvas, worked out on an
+  upright grid at the drawing's scale (then turned or skewed into place). One
+  too large to hold (80 MB, less inside another filter) is worked out some rows
+  at a time with the rows around them that show in them, or, where that is not
+  enough, at a lower resolution, which is reported. A filter that ends in a
+  wide blur is always worked out at a lower one: nothing finer is left in it.
+  The steps design tools write that change nothing are passed over.
 - A pattern a few of whose tiles show is drawn as copies of its content; more
   are drawn once as pixels and repeated.
 
@@ -96,16 +99,16 @@ counted, not timed, so a file is refused on every machine or on none
 - elements nested over 256 deep, or more than 250,000 of them; entities that
   expand past four times the file; canvases over 400 megapixels or 2^20 on a
   side;
-- drawing: about a billion pixels painted, and 64 more for each pixel of the
-  canvas. A gradient, a picture, a blend mode, a stroke's outline and each
+- drawing: 1.6 billion pixels painted, and 64 more for each pixel of the
+  canvas (3.2 billion at most when the canvas is the file's own size, not one
+  asked for). A gradient, a picture, a blend mode, a stroke's outline and each
   filter effect count for what they cost beside a plain fill. Pattern tiles
   and SVG pictures inside the file draw on the same budget;
-- building: elements drawn again (`use`, clips, masks, patterns), 262,144 of
+- building: elements drawn again (`use`, clips, masks, patterns), about 196,000 of
   them beyond going over the file itself, fewer when their paths are long;
 - one outline: 1.5 million points, curves flattened and dashes cut;
-- memory: 64 megapixels of embedded pictures (with the smaller copies made of
-  them); layers and running filters 64 MB and 128 bytes a canvas pixel, a
-  gigabyte at most; pattern tiles 4 megapixels and two for each of the canvas.
+- memory: 50 megapixels of embedded pictures; layers, running filters and kept
+  filter results 224 MB, less what the list of what to draw holds; pattern tiles 4 megapixels and two for each of the canvas.
 
 Reference cycles are cut where they close. A filter step nothing reads is not
 worked out.

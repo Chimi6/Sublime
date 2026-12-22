@@ -13,10 +13,6 @@ use super::list::Item;
 use super::paint::Rgba;
 use super::raster::Region;
 
-/// The most pixels a filter works on: larger regions are for the caller
-/// to draw smaller and scale up (`Filtered::placement`).
-pub const MAX_PIXELS: f64 = (1u64 << 23) as f64;
-
 /// A drawing put through a filter.
 pub struct Filtered {
     pub items: Vec<Item>,
@@ -28,9 +24,112 @@ pub struct Filtered {
     pub placement: Option<Transform>,
     /// Where the result lies on the device.
     pub bounds: Rect,
-    /// The result, kept from the first band of rows that shows it to the
-    /// last.
-    pub result: RefCell<Option<Rc<Vec<f32>>>>,
+    /// How many rows away a pixel of the source can still show, so that
+    /// some rows are worked out without the rest; `None` when any can.
+    pub reach: Option<usize>,
+    /// The floats it may hold while it runs. The caller has made the
+    /// region coarse enough for them.
+    pub allowance: usize,
+    /// The rows last worked out, kept until past the last band that
+    /// shows the result.
+    pub result: RefCell<Option<Worked>>,
+}
+
+/// Rows of a filter's result, and where they are. Premultiplied, sixteen
+/// bits a channel: half the memory of floats, and far finer than what is
+/// written.
+pub struct Worked {
+    pub region: Region,
+    pub pixels: Vec<u16>,
+}
+
+impl Worked {
+    pub fn new(region: Region, pixels: &[f32]) -> Worked {
+        let narrow = |value: &f32| (value.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+        Worked {
+            region,
+            pixels: pixels.iter().map(narrow).collect(),
+        }
+    }
+
+    /// What it holds, in floats.
+    pub fn floats(&self) -> usize {
+        self.pixels.len() / 2
+    }
+
+    /// A channel's value back as a float.
+    #[inline]
+    pub fn wide(value: u16) -> f32 {
+        f32::from(value) * (1.0 / 65535.0)
+    }
+}
+
+impl Filtered {
+    /// The part of the region to work out when `rows` of the result (the
+    /// first, and the one past the last) are asked for, and the part of
+    /// that which is then right: all of it when it may be held, or as many
+    /// rows as may be, with those around them that show in them.
+    pub fn part(&self, rows: (i32, i32)) -> (Region, Region) {
+        let whole = self.region;
+        let row_floats = (whole.width * 4 * layers(&self.steps)).max(1);
+        let most_rows = self.allowance / row_floats;
+        let Some(reach) = self.reach.filter(|_| whole.height > most_rows) else {
+            return (whole, whole);
+        };
+        let first = rows.0.max(whole.top);
+        let asked = (rows.1 - first).max(1) as usize;
+        let right = asked.max(most_rows.saturating_sub(2 * reach));
+        let around = |rows: usize| {
+            Region {
+                top: first - rows as i32,
+                height: right + 2 * rows,
+                ..whole
+            }
+            .intersect(&whole)
+        };
+        (around(reach), around(0))
+    }
+}
+
+/// How many layers the size of the region are held while `steps` run: the
+/// source, a step's input, result and working copy, and the results later
+/// steps still read.
+pub fn layers(steps: &[Step]) -> usize {
+    4 + most_kept(steps)
+}
+
+/// Passes over the steps that only hand on a picture: a transparent flood,
+/// and a blend with nothing (design tools begin every filter with both).
+/// `region` is what is worked on.
+pub fn simplify(steps: &mut [Step], region: Region) {
+    // What each step's result is, when it is another's.
+    let mut same: Vec<Input> = Vec::with_capacity(steps.len());
+    for index in 0..steps.len() {
+        for at in 0..steps[index].inputs.len() {
+            if let Input::Step(read) = steps[index].inputs[at] {
+                steps[index].inputs[at] = same[read];
+            }
+        }
+        let step = &steps[index];
+        let shown = step.region.intersect(&region);
+        let holds = |input: Input| match input {
+            Input::Step(read) => {
+                let made = steps[read].region.intersect(&region);
+                made.intersect(&shown) == made
+            }
+            Input::Nothing => true,
+            Input::Source | Input::SourceAlpha => shown == region,
+        };
+        let only = match (&step.effect, step.inputs.as_slice()) {
+            (Effect::Flood(color), _) if color[3] <= 0.0 => Some(Input::Nothing),
+            (Effect::Blend(_), [Input::Nothing, other] | [other, Input::Nothing]) => Some(*other),
+            _ => None,
+        };
+        same.push(
+            only.filter(|input| holds(*input))
+                .unwrap_or(Input::Step(index)),
+        );
+    }
 }
 
 /// Where a step reads from.
@@ -223,18 +322,46 @@ fn last_uses(steps: &[Step]) -> Vec<usize> {
     last_use
 }
 
-/// The steps that are worked out: the last, and those it draws on.
-pub fn steps_read(steps: &[Step]) -> impl Iterator<Item = &Step> {
+/// What a pixel of the result takes, in pixels painted: the steps that
+/// are worked out, as each was timed.
+pub fn effort(steps: &[Step]) -> usize {
     let last_use = last_uses(steps);
-    steps
-        .iter()
-        .enumerate()
-        .filter(move |(index, _)| last_use[*index] > 0 || index + 1 == steps.len())
-        .map(|(_, step)| step)
+    let mut total = 0;
+    for (index, step) in steps.iter().enumerate() {
+        if last_use[index] == 0 && index + 1 != steps.len() {
+            continue;
+        }
+        let taps = |deviation: f64| match deviation {
+            small if small < BOX_FROM => 2 * (small * 3.0).ceil() as usize + 1,
+            _ => 5,
+        };
+        total += match &step.effect {
+            Effect::Blur(across, down) => 1 + taps(*across) + taps(*down),
+            Effect::Offset(..) | Effect::Flood(_) | Effect::Drawing(_) => 2,
+            Effect::Merge => 2 + 2 * step.inputs.len(),
+            Effect::Blend(Blend::Normal) | Effect::Composite(_) | Effect::ColorMatrix(_) => 4,
+            Effect::Blend(_) => 10,
+            Effect::Displace { .. } => 6,
+            Effect::Transfer(_) | Effect::Morphology { .. } | Effect::Tile(_) => 17,
+            Effect::Lighting { exponent, .. } => 22 + 14 * usize::from(exponent.is_some()),
+            Effect::Convolve { kernel, .. } => 4 + kernel.len() * 3 / 2,
+            Effect::Turbulence { octaves, .. } => 14 + 20 * *octaves as usize,
+        };
+        // An input in the other light is converted.
+        for input in &step.inputs {
+            let is_linear = match input {
+                Input::Step(read) => steps[*read].linear,
+                Input::Source => false,
+                Input::SourceAlpha | Input::Nothing => step.linear,
+            };
+            total += 7 * usize::from(is_linear != step.linear);
+        }
+    }
+    total
 }
 
-/// The most results held at once while `steps` run.
-pub fn most_kept(steps: &[Step]) -> usize {
+/// The most results kept for later steps while `steps` run.
+fn most_kept(steps: &[Step]) -> usize {
     let last_use = last_uses(steps);
     let mut ending = vec![0usize; steps.len()];
     let mut held = 0;
@@ -1180,6 +1307,33 @@ mod tests {
             linear: false,
         };
         run(&[step], REGION, dot_source(), &mut |_| Vec::new())
+    }
+
+    #[test]
+    fn a_transparent_flood_and_a_blend_with_it_are_passed_over() {
+        let region = Region {
+            left: 0,
+            top: 0,
+            width: 4,
+            height: 4,
+        };
+        let step = |effect, inputs| Step {
+            effect,
+            inputs,
+            region,
+            linear: false,
+        };
+        let mut steps = [
+            step(Effect::Flood([0.0; 4]), vec![]),
+            step(
+                Effect::Blend(Blend::Normal),
+                vec![Input::Source, Input::Step(0)],
+            ),
+            step(Effect::Offset(1.0, 0.0), vec![Input::Step(1)]),
+        ];
+        simplify(&mut steps, region);
+        assert_eq!(steps[2].inputs, [Input::Source]);
+        assert_eq!(effort(&steps), 2);
     }
 
     #[test]

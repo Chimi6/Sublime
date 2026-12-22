@@ -3,28 +3,23 @@
 //! rasterized again for each band it touches. Colours are premultiplied
 //! floats while drawing and straight eight-bit RGBA when written.
 
-use std::rc::Rc;
-
 use super::blend::{Blend, blend};
-use super::filter::{self, Effect, Filtered, to_linear};
-use super::geom::Point;
+use super::filter::{self, Filtered, Worked, to_linear};
+use super::geom::{Point, Rect, Transform};
 use super::list::{Clip, Group, Item, Mask, Picture};
 use super::paint::{Paint, Rgba};
 use super::raster::{Edges, FillRule, Rasterizer, Region};
 use super::shape::{Geometry, Shape};
 use crate::image::ColorType;
 use crate::io::png::RowSink;
-use crate::limits::{self, Budget};
+use crate::limits::Budget;
 
 /// About how many floats a band holds (four a pixel): 4 MB of them.
 const BAND_FLOATS: usize = 1 << 20;
 
-/// The most floats kept in filter results between bands: this many, as
-/// many again for every pixel, and never past the last (256 MB). Past
+/// The most filter results kept between bands, in floats (96 MB). Past
 /// that a result is worked out again for the next band.
-const KEPT: usize = 1 << 23;
-const KEPT_PER_PIXEL: usize = 8;
-const KEPT_MOST: usize = 1 << 26;
+const KEPT: usize = 24 << 20;
 
 /// Why a drawing was not finished.
 #[derive(Debug)]
@@ -42,12 +37,13 @@ impl From<std::io::Error> for DrawError {
 
 /// Draws `items` into a transparent premultiplied buffer `width` by
 /// `height` (a pattern's tile). The work comes out of `budget`, which the
-/// whole drawing shares.
+/// whole drawing shares; its layers hold at most `floats`.
 pub fn render_items(
     items: &[Item],
     width: usize,
     height: usize,
     budget: &mut Budget,
+    floats: usize,
 ) -> Result<Vec<f32>, DrawError> {
     let frame = Region {
         left: 0,
@@ -56,7 +52,7 @@ pub fn render_items(
         height,
     };
     let mut pixels = vec![0.0f32; width * height * 4];
-    let mut composer = Composer::new(width * height, *budget);
+    let mut composer = Composer::new(*budget, floats);
     composer.draw(items, &mut pixels, frame, frame);
     *budget = composer.budget;
     composer.finished()?;
@@ -64,18 +60,19 @@ pub fn render_items(
 }
 
 /// Draws `items` on a canvas `width` by `height` pixels into `sink`,
-/// within `budget`.
+/// within `budget`, its layers and filters holding at most `floats`.
 pub fn render(
     items: &[Item],
     (canvas_width, canvas_height): (u32, u32),
     budget: Budget,
+    floats: usize,
     sink: &mut dyn RowSink,
 ) -> Result<(), DrawError> {
     let width = canvas_width as usize;
     let height = canvas_height as usize;
     sink.start(canvas_width, canvas_height, ColorType::Rgba)?;
     let rows = (BAND_FLOATS / (width * 4).max(1)).clamp(1, height.max(1));
-    let mut composer = Composer::new(width.saturating_mul(height), budget);
+    let mut composer = Composer::new(budget, floats);
     let mut canvas = vec![0.0f32; width * rows * 4];
     let mut out = vec![0u8; width * 4];
     let mut top = 0;
@@ -140,7 +137,7 @@ fn paint_cost(paint: &Paint) -> usize {
         Paint::Solid(_) => 0,
         Paint::Gradient(gradient) if gradient.is_linear() => 1,
         Paint::Gradient(_) => 3,
-        Paint::Pattern(_) => 4,
+        Paint::Pattern(_) => 8,
     }
 }
 
@@ -158,13 +155,12 @@ struct Composer {
     /// The floats in layers in use, and in filter results being kept.
     held: usize,
     kept: usize,
-    /// The most of each.
-    most_held: usize,
-    most_kept: usize,
+    /// The most of both together.
+    most: usize,
 }
 
 impl Composer {
-    fn new(pixels: usize, budget: Budget) -> Composer {
+    fn new(budget: Budget, most: usize) -> Composer {
         Composer {
             rasterizer: Rasterizer::default(),
             edges: Edges::default(),
@@ -174,14 +170,7 @@ impl Composer {
             exhausted: false,
             held: 0,
             kept: 0,
-            most_held: pixels
-                .saturating_mul(limits::DRAW_HELD_PER_PIXEL)
-                .saturating_add(limits::DRAW_HELD)
-                .min(limits::DRAW_HELD_MOST),
-            most_kept: pixels
-                .saturating_mul(KEPT_PER_PIXEL)
-                .saturating_add(KEPT)
-                .min(KEPT_MOST),
+            most,
         }
     }
 
@@ -237,15 +226,22 @@ impl Composer {
     /// when the layers in use already hold more than any drawing needs.
     fn layer(&mut self, frame: Region) -> Option<Vec<f32>> {
         let size = frame.width * frame.height * 4;
-        self.exhausted |= self.held + size > self.most_held;
-        if self.exhausted {
+        if !self.hold(size) {
             return None;
         }
-        self.held += size;
         let mut layer = self.spare_layers.pop().unwrap_or_default();
         layer.clear();
         layer.resize(size, 0.0);
         Some(layer)
+    }
+
+    /// Counts `floats` more as held; false when they are too many.
+    fn hold(&mut self, floats: usize) -> bool {
+        self.exhausted |= self.held + self.kept + floats > self.most;
+        if !self.exhausted {
+            self.held += floats;
+        }
+        !self.exhausted
     }
 
     fn let_go(&mut self, layer: Vec<f32>) {
@@ -315,21 +311,31 @@ impl Composer {
         limit: Region,
     ) {
         if !region.is_empty() {
-            let kept = filtered.result.borrow().clone();
-            let pixels = match kept {
-                Some(pixels) => pixels,
-                None => {
-                    let pixels = self.run_filter(filtered);
-                    if self.kept + pixels.len() <= self.most_kept {
-                        self.kept += pixels.len();
-                        *filtered.result.borrow_mut() = Some(Rc::clone(&pixels));
-                    }
-                    pixels
+            let inverse = filtered.placement.and_then(|placed| placed.invert());
+            let rows = rows_read(region, inverse.as_ref(), filtered.region);
+            let kept = filtered.result.borrow_mut().take();
+            let has_rows = |made: &Worked| {
+                rows.0 >= made.region.top.min(rows.1) && rows.1 <= made.region.bottom()
+            };
+            let made = match kept {
+                Some(made) if has_rows(&made) => made,
+                old => {
+                    self.kept -= old.map_or(0, |old| old.floats());
+                    let made = self.run_filter(filtered, rows);
+                    self.kept += made.floats();
+                    made
                 }
             };
-            self.work(region.width * region.height);
-            let source = filtered.region;
-            match filtered.placement.and_then(|placed| placed.invert()) {
+            // One that is scaled or turned is mixed from four pixels.
+            let cost = match &inverse {
+                None => 1,
+                Some(inverse) if inverse.b == 0.0 && inverse.c == 0.0 => 3,
+                Some(_) => 12,
+            };
+            self.work(region.width * region.height * cost);
+            let source = made.region;
+            let pixels = &made.pixels;
+            match inverse {
                 None => {
                     let region = region.intersect(&source);
                     for row in 0..region.height {
@@ -342,9 +348,13 @@ impl Composer {
                             .chunks_exact_mut(4)
                             .zip(line.chunks_exact(4))
                         {
-                            paint_over(dst, &[src[0], src[1], src[2], src[3]], 1.0);
+                            let color = std::array::from_fn(|at| Worked::wide(src[at]));
+                            paint_over(dst, &color, 1.0);
                         }
                     }
+                }
+                Some(inverse) if inverse.b == 0.0 && inverse.c == 0.0 => {
+                    enlarge(pixels, source, &inverse, target, frame, region);
                 }
                 Some(inverse) => {
                     for row in 0..region.height {
@@ -355,39 +365,38 @@ impl Composer {
                         {
                             let x = f64::from(region.left + column as i32) + 0.5;
                             let point = inverse.apply(Point::new(x, y));
-                            let color = between(&pixels, source, point);
+                            let color = between(pixels, source, point);
                             paint_over(dst, &color, 1.0);
                         }
                     }
                 }
             }
+            if self.kept <= KEPT {
+                *filtered.result.borrow_mut() = Some(made);
+            } else {
+                self.kept -= made.floats();
+            }
         }
         if filtered.bounds.bottom <= f64::from(limit.bottom())
-            && let Some(pixels) = filtered.result.borrow_mut().take()
+            && let Some(made) = filtered.result.borrow_mut().take()
         {
-            self.kept = self.kept.saturating_sub(pixels.len());
+            self.kept -= made.floats();
         }
     }
 
-    fn run_filter(&mut self, filtered: &Filtered) -> Rc<Vec<f32>> {
-        let region = filtered.region;
+    /// Works out a filter's result: at least `rows` of it.
+    fn run_filter(&mut self, filtered: &Filtered, rows: (i32, i32)) -> Worked {
+        let (region, right) = filtered.part(rows);
         let area = region.width * region.height;
-        let effort: usize = filter::steps_read(&filtered.steps)
-            .map(|step| match &step.effect {
-                Effect::Convolve { kernel, .. } => 4 + kernel.len(),
-                Effect::Turbulence { octaves, .. } => 16 * (1 + *octaves as usize),
-                Effect::Blur(..) | Effect::Lighting { .. } | Effect::Morphology { .. } => 16,
-                _ => 4 + step.inputs.len(),
-            })
-            .sum();
-        // The source, a step's result and a working copy or two, and the
-        // results later steps still read.
-        let held = (4 + filter::most_kept(&filtered.steps)) * 4 * area;
-        self.exhausted |= self.held + held > self.most_held;
-        if self.exhausted || !self.work(area.saturating_mul(effort)) {
-            return Rc::new(vec![0.0; area * 4]);
+        let effort = filter::effort(&filtered.steps);
+        let held = filter::layers(&filtered.steps) * 4 * area;
+        if !self.work(area.saturating_mul(effort)) || !self.hold(held) {
+            // Nothing is drawn of it: the drawing is given up.
+            return Worked {
+                region: Region { height: 0, ..right },
+                pixels: Vec::new(),
+            };
         }
-        self.held += held;
         let mut layer = vec![0.0; area * 4];
         self.draw(&filtered.items, &mut layer, region, region);
         let pixels = filter::run(&filtered.steps, region, layer, &mut |items| {
@@ -396,7 +405,9 @@ impl Composer {
             layer
         });
         self.held -= held;
-        pixels
+        let row = region.width * 4;
+        let skip = (right.top - region.top) as usize * row;
+        Worked::new(right, &pixels[skip..skip + right.height * row])
     }
 
     fn group(&mut self, group: &Group, target: &mut [f32], frame: Region, region: Region) {
@@ -528,6 +539,28 @@ impl Composer {
     }
 }
 
+/// The rows of a filter's result, laid out as `source`, that drawing
+/// `region` reads (the first, and the one past the last) when `inverse`
+/// maps the device to them.
+fn rows_read(region: Region, inverse: Option<&Transform>, source: Region) -> (i32, i32) {
+    let (first, past) = match inverse {
+        None => (region.top, region.bottom()),
+        Some(inverse) => {
+            let area = Rect::new(
+                f64::from(region.left),
+                f64::from(region.top),
+                region.width as f64,
+                region.height as f64,
+            );
+            let area = area.transformed(inverse);
+            // A pixel is mixed from those either side of its centre.
+            (area.top.floor() as i32 - 1, area.bottom.ceil() as i32 + 1)
+        }
+    };
+    let first = first.clamp(source.top, source.bottom());
+    (first, past.clamp(first, source.bottom()))
+}
+
 /// The pixels of `region`'s row `row` in a buffer laid out as `frame`.
 fn row_of(target: &mut [f32], frame: Region, region: Region, row: usize) -> &mut [f32] {
     let y = (region.top + row as i32 - frame.top) as usize;
@@ -589,9 +622,60 @@ fn paint_region(
     }
 }
 
+/// Paints a layer laid out as `source` over `region` of `target` (laid
+/// out as `frame`), scaled and moved as `inverse` maps the device to it:
+/// `between` for every pixel, a row at a time.
+fn enlarge(
+    pixels: &[u16],
+    source: Region,
+    inverse: &Transform,
+    target: &mut [f32],
+    frame: Region,
+    region: Region,
+) {
+    // A transparent pixel at each end stands for all beyond.
+    let mut line = vec![0.0f32; (source.width + 2) * 4];
+    let last = source.width as f64;
+    let columns: Vec<(usize, f32)> = (0..region.width)
+        .map(|column| {
+            let x = f64::from(region.left + column as i32) + 0.5;
+            let x = x * inverse.a + inverse.e - f64::from(source.left) - 0.5;
+            let x = x.clamp(-1.0, last);
+            let left = x.floor().min(last - 1.0);
+            (((left + 1.0) as usize) * 4, (x - left) as f32)
+        })
+        .collect();
+    let row_of_source = |row: f64| -> Option<&[u16]> {
+        let is_inside = row >= 0.0 && row < source.height as f64;
+        let start = is_inside.then_some(row as usize * source.width * 4)?;
+        pixels.get(start..start + source.width * 4)
+    };
+    for row in 0..region.height {
+        let y = f64::from(region.top + row as i32) + 0.5;
+        let y = y * inverse.d + inverse.f - f64::from(source.top) - 0.5;
+        let down = (y - y.floor()) as f32;
+        let inner = &mut line[4..(source.width + 1) * 4];
+        inner.fill(0.0);
+        for (from, weight) in [(y.floor(), 1.0 - down), (y.floor() + 1.0, down)] {
+            if let Some(from) = row_of_source(from) {
+                for (total, value) in inner.iter_mut().zip(from) {
+                    *total += Worked::wide(*value) * weight;
+                }
+            }
+        }
+        let destination = row_of(target, frame, region, row).chunks_exact_mut(4);
+        for (dst, (at, across)) in destination.zip(&columns) {
+            let mixed = &line[*at..*at + 8];
+            let color: Rgba =
+                std::array::from_fn(|at| mixed[at] + (mixed[at + 4] - mixed[at]) * across);
+            paint_over(dst, &color, 1.0);
+        }
+    }
+}
+
 /// The colour at `point` in a layer laid out as `frame`, between its
 /// pixels' centres; transparent beyond it.
-fn between(pixels: &[f32], frame: Region, point: Point) -> Rgba {
+fn between(pixels: &[u16], frame: Region, point: Point) -> Rgba {
     let x = point.x - f64::from(frame.left) - 0.5;
     let y = point.y - f64::from(frame.top) - 0.5;
     let mut mixed = [0.0f32; 4];
@@ -608,7 +692,7 @@ fn between(pixels: &[f32], frame: Region, point: Point) -> Rgba {
             }
             let at = (row as usize * frame.width + column as usize) * 4;
             for (total, value) in mixed.iter_mut().zip(&pixels[at..at + 4]) {
-                *total += value * weight_x * weight_y;
+                *total += Worked::wide(*value) * weight_x * weight_y;
             }
         }
     }
@@ -714,4 +798,26 @@ fn mitchell_weights(fraction: f32) -> [f32; 4] {
         kernel(1.0 - fraction),
         kernel(2.0 - fraction),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::list::Fill;
+    use super::*;
+
+    #[test]
+    fn tiles_draw_on_one_budget_until_it_is_spent() {
+        let items = [Item::Fill(Fill {
+            shape: Shape::rect(Rect::new(0.0, 0.0, 10.0, 10.0), &Transform::IDENTITY),
+            rule: FillRule::NonZero,
+            paint: Paint::Solid([0.0, 0.0, 0.0, 1.0]),
+        })];
+        let mut budget = Budget::new(300);
+        assert!(render_items(&items, 10, 10, &mut budget, 0).is_ok());
+        assert!(budget.left() < 200);
+        assert!(matches!(
+            render_items(&items, 10, 10, &mut budget, 0),
+            Err(DrawError::TooMuch)
+        ));
+    }
 }

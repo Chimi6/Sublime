@@ -283,7 +283,7 @@ impl Rasterizer {
             };
             spans[row] = (first.min(end), end);
         }
-        crossed as usize
+        crossed.ceil() as usize
     }
 }
 

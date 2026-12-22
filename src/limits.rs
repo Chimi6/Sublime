@@ -63,22 +63,26 @@ pub const SLICE_WINDOW: u64 = 320 << 20;
 /// The work one vector drawing may take, in pixels painted (or what
 /// costs as much): this much whatever its size, and as much again for
 /// every pixel of its canvas. A thousand full layers over a megapixel
-/// fit. Counted, not timed, so a file is refused on every machine or on
-/// none.
-pub const DRAW_WORK: u64 = 1 << 30;
+/// fit. A canvas as large as the file itself asks for brings no more than
+/// the last; one of a size given for it does. Counted, not timed, so a
+/// file is refused on every machine or on none.
+pub const DRAW_WORK: u64 = 3 << 29;
 pub const DRAW_WORK_PER_PIXEL: u64 = 64;
+pub const DRAW_WORK_MOST: u64 = 3 << 30;
 
-/// The floats a drawing's nested layers and running filters may hold:
-/// this many (64 MB), as many again for every pixel of the canvas, and
-/// never past the last (1 GB).
-pub const DRAW_HELD: usize = 1 << 24;
-pub const DRAW_HELD_PER_PIXEL: usize = 32;
-pub const DRAW_HELD_MOST: usize = 1 << 28;
+/// The floats a drawing's nested layers, running filters and kept filter
+/// results may hold (224 MB).
+pub const DRAW_HELD: usize = 56 << 20;
+
+/// The floats of it one filter may (80 MB), half of that for one inside
+/// it, and so on: a larger one is worked out some rows at a time, or at a
+/// lower resolution.
+pub const DRAW_FILTER: usize = 20 << 20;
 
 /// The work building a drawing's display list may take beyond going once
 /// over the file: elements drawn again (`use`, clips, masks, patterns),
 /// and the bytes of path data and text read again for them.
-pub const DRAW_BUILD: u64 = 1 << 26;
+pub const DRAW_BUILD: u64 = 48 << 20;
 
 /// The most elements of a drawing read into a tree (each takes about a
 /// kilobyte by the time it is drawn).
@@ -88,9 +92,11 @@ pub const DRAW_ELEMENTS: usize = 250_000;
 /// and its dashes cut.
 pub const DRAW_POINTS: usize = 1_500_000;
 
-/// The pixels of all the raster pictures a drawing embeds, with the
-/// smaller copies made of those drawn small (256 MB of them).
-pub const DRAW_PICTURES: u64 = 1 << 26;
+/// The pixels of all the raster pictures a drawing embeds (200 MB of
+/// them: the largest photo of a 48 megapixel camera fits), and of the
+/// smaller copies made of those drawn small.
+pub const DRAW_PICTURES: u64 = 50_000_000;
+pub const DRAW_COPIES: u64 = DRAW_PICTURES / 4;
 
 /// The pixels a drawing's pattern tiles may hold: this many, and as many
 /// again for every pixel of the canvas.

@@ -177,7 +177,17 @@ impl Builder<'_, '_> {
         Color::BLACK
     }
 
-    fn stops(&self, owner: usize) -> Vec<Stop> {
+    /// The stops `owner` holds, read once however many shapes they paint.
+    fn stops(&mut self, owner: usize) -> Rc<Vec<Stop>> {
+        if let Some(stops) = self.stops.get(&owner) {
+            return Rc::clone(stops);
+        }
+        let stops = Rc::new(self.read_stops(owner));
+        self.stops.insert(owner, Rc::clone(&stops));
+        stops
+    }
+
+    fn read_stops(&self, owner: usize) -> Vec<Stop> {
         let mut stops: Vec<Stop> = Vec::new();
         for child in &self.node(owner).children {
             let stop = self.node(*child);
@@ -204,6 +214,7 @@ impl Builder<'_, '_> {
         context: &Context,
     ) -> Option<Paint> {
         let chain = self.templates(index, |name| name.ends_with("Gradient"));
+        let document = self.document;
         let kind = self.node(index).name.as_ref();
         // A template of the other kind lends only what both kinds have.
         let shared =
@@ -211,7 +222,7 @@ impl Builder<'_, '_> {
         let attribute = |name: &str| -> Option<&str> {
             chain
                 .iter()
-                .map(|link| self.node(*link))
+                .map(|link| &document.nodes[*link])
                 .filter(|link| link.name == kind || shared(name))
                 .find_map(|link| link.attribute(name))
         };
@@ -253,7 +264,7 @@ impl Builder<'_, '_> {
         let given = |name: &str, axis: Axis| -> Option<f64> {
             let length = chain
                 .iter()
-                .map(|link| self.node(*link))
+                .map(|link| &document.nodes[*link])
                 .filter(|link| link.name == kind)
                 .find_map(|link| link.attribute(name).and_then(values::length))?;
             Some(match length.unit {
@@ -307,6 +318,10 @@ impl Builder<'_, '_> {
             .find_map(|at| self.node(at).property("color-interpolation"))
             .is_some_and(|value| value.eq_ignore_ascii_case("linearRGB"));
         // Every element a gradient paints at one opacity shares its table.
+        if !self.tables.contains_key(&(index, opacity.to_bits())) {
+            // Each of its colours is looked for among the stops.
+            self.spend(32 * stops.len() as u64);
+        }
         let table = Rc::clone(
             self.tables
                 .entry((index, opacity.to_bits()))
@@ -415,8 +430,9 @@ impl Builder<'_, '_> {
         let drawn = {
             let mut ledger = self.sources.ledger.borrow_mut();
             let held = ledger.tiles.take((width * height) as u64);
+            let floats = ledger.floats();
             held.map_err(|_| DrawError::TooMuch)
-                .and_then(|()| render_items(&items, width, height, &mut ledger.draw))
+                .and_then(|()| render_items(&items, width, height, &mut ledger.draw, floats))
         };
         let pixels = match drawn {
             Ok(pixels) => pixels,
