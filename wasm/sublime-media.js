@@ -112,6 +112,348 @@ function pixelAspectLine(config, given) {
   return `${horizontal}:${vertical}`;
 }
 
+// The NAL units H.264 and HEVC streams are made of, by the names the
+// helpers below take: where a unit's type is in its header, and the types
+// that are not the picture itself.
+const AVC = { name: "h264", kind: (unit) => unit[0] & 31, delimiter: 9, information: [6], sets: [7, 8, 13, 15] };
+const HEVC = { name: "hevc", kind: (unit) => (unit[0] >> 1) & 63, delimiter: 35, information: [39, 40], sets: [32, 33, 34] };
+
+/** The model's name of a codec string's codec (`avc1.64001f` is `h264`): what a demuxer's track calls it. */
+function codecName(codec) {
+  const text = String(codec ?? "").trim().toLowerCase();
+  if (text === "mp4a.69" || text === "mp4a.6b") {
+    return "mp3";
+  }
+  const names = {
+    avc1: "h264", avc3: "h264", hvc1: "hevc", hev1: "hevc", av01: "av1", vp09: "vp9", vp08: "vp8", mp4a: "aac",
+    "ac-3": "ac3", "ec-3": "eac3",
+  };
+  const family = text.split(".")[0];
+  return names[family] ?? family;
+}
+
+/** The unit types of a codec with NAL units (a codec string, or `h264` and `hevc`), or null for another. */
+function unitTypes(codec) {
+  return { h264: AVC, hevc: HEVC }[codecName(codec)] ?? null;
+}
+
+function needsUnits(codec) {
+  const types = unitTypes(codec);
+  if (!types) {
+    throw new TypeError(`${codec} has no NAL units: H.264 and HEVC have`);
+  }
+  return types;
+}
+
+/** The NAL units of a sample whose lengths take `lengthSize` bytes, as views. Throws when they do not add up. */
+function prefixedUnits(sample, lengthSize) {
+  const units = [];
+  for (let at = 0; at < sample.length;) {
+    let length = 0;
+    for (let byte = 0; byte < lengthSize; byte += 1) {
+      length = length * 256 + (sample[at + byte] ?? NaN);
+    }
+    const start = at + lengthSize;
+    if (!(length > 0 && start + length <= sample.length)) {
+      throw new Error("the access unit's NAL lengths do not add up: it is damaged, or in the Annex B form");
+    }
+    units.push(sample.subarray(start, start + length));
+    at = start + length;
+  }
+  return units;
+}
+
+/** NAL units behind lengths of `lengthSize` bytes, end to end. */
+function joinPrefixed(units, lengthSize) {
+  const bytes = new Uint8Array(units.reduce((sum, unit) => sum + lengthSize + unit.length, 0));
+  let at = 0;
+  for (const unit of units) {
+    if (unit.length >= 2 ** (8 * lengthSize)) {
+      throw new Error(`a NAL unit of ${unit.length} bytes does not fit a length of ${lengthSize} bytes`);
+    }
+    for (let byte = lengthSize - 1, left = unit.length; byte >= 0; byte -= 1) {
+      bytes[at + byte] = left & 255;
+      left = Math.floor(left / 256);
+    }
+    bytes.set(unit, at + lengthSize);
+    at += lengthSize + unit.length;
+  }
+  return bytes;
+}
+
+function checkedLengthSize(lengthSize) {
+  if (![1, 2, 3, 4].includes(lengthSize)) {
+    throw new TypeError("lengthSize is 1, 2, 3 or 4");
+  }
+  return lengthSize;
+}
+
+/**
+ * An H.264 or HEVC access unit in the Annex B form (NAL units behind start
+ * codes, as an encoder set to `annexb` gives it) in the form files hold:
+ * each unit behind its length in four bytes. A new Uint8Array.
+ */
+export function annexBToLengthPrefixed(accessUnit) {
+  const bytes = view(accessUnit, "the access unit");
+  const units = [];
+  let start = -1;
+  const close = (end) => {
+    // Zeros after a unit are not part of it.
+    while (end > start && bytes[end - 1] === 0) {
+      end -= 1;
+    }
+    if (start >= 0 && end > start) {
+      units.push(bytes.subarray(start, end));
+    }
+  };
+  for (let at = 0; at + 2 < bytes.length;) {
+    if (bytes[at + 2] > 1) {
+      at += 3;
+    } else if (bytes[at] === 0 && bytes[at + 1] === 0 && bytes[at + 2] === 1) {
+      close(at);
+      start = at + 3;
+      at += 3;
+    } else {
+      at += 1;
+    }
+  }
+  close(bytes.length);
+  if (units.length === 0 && bytes.length > 0) {
+    throw new Error("the access unit has no start code: it is not in the Annex B form");
+  }
+  return joinPrefixed(units, 4);
+}
+
+/** The reverse of `annexBToLengthPrefixed`: every NAL unit behind the start code `00 00 00 01`. */
+export function lengthPrefixedToAnnexB(accessUnit, { lengthSize = 4 } = {}) {
+  const units = prefixedUnits(view(accessUnit, "the access unit"), checkedLengthSize(lengthSize));
+  const bytes = new Uint8Array(units.reduce((sum, unit) => sum + 4 + unit.length, 0));
+  let at = 0;
+  for (const unit of units) {
+    bytes[at + 3] = 1;
+    bytes.set(unit, at + 4);
+    at += 4 + unit.length;
+  }
+  return bytes;
+}
+
+/**
+ * The parameter sets a decoder config's `description` (`avcC`, `hvcC`)
+ * holds, as NAL units, and the bytes a NAL unit's length takes in the
+ * stream's samples: `{ units, lengthSize }`.
+ */
+export function parameterSets(codec, description) {
+  const types = needsUnits(codec);
+  const record = view(description, "the description");
+  const units = [];
+  const damaged = () => new Error(`the ${types.name} description is damaged`);
+  const word = (at) => {
+    if (at + 2 > record.length) {
+      throw damaged();
+    }
+    return record[at] * 256 + record[at + 1];
+  };
+  let at;
+  const take = (count) => {
+    for (let index = 0; index < count; index += 1) {
+      const length = word(at);
+      if (length === 0 || at + 2 + length > record.length) {
+        throw damaged();
+      }
+      units.push(record.slice(at + 2, at + 2 + length));
+      at += 2 + length;
+    }
+  };
+  if (types === AVC) {
+    if (record.length < 7) {
+      throw damaged();
+    }
+    at = 6;
+    take(record[5] & 31);
+    const pictures = record[at];
+    at += 1;
+    take(pictures);
+    return { units, lengthSize: (record[4] & 3) + 1 };
+  }
+  if (record.length < 23) {
+    throw damaged();
+  }
+  at = 23;
+  for (let array = 0; array < record[22]; array += 1) {
+    const kind = record[at] & 63;
+    const before = units.length;
+    const count = word(at + 1);
+    at += 3;
+    take(count);
+    if (!types.sets.includes(kind)) {
+      // SEI messages for the whole stream: not parameter sets.
+      units.length = before;
+    }
+  }
+  return { units, lengthSize: (record[21] & 3) + 1 };
+}
+
+/**
+ * Where in an access unit's first bytes parameter sets go: after its
+ * delimiter, when it starts with one. `own`: it carries sets already.
+ */
+function setsPlace(types, head, lengthSize) {
+  let at = 0;
+  let own = false;
+  for (let unit = 0; unit < 2 && at + lengthSize < head.length; unit += 1) {
+    const kind = types.kind(head.subarray(at + lengthSize));
+    if (kind !== types.delimiter) {
+      own = types.sets.includes(kind);
+      break;
+    }
+    let length = 0;
+    for (let byte = 0; byte < lengthSize; byte += 1) {
+      length = length * 256 + head[at + byte];
+    }
+    at += lengthSize + length;
+  }
+  return { at, own };
+}
+
+/**
+ * A length-prefixed H.264 or HEVC access unit with the parameter sets of
+ * `description` (`avcC`, `hvcC`) put in before it (after its delimiter,
+ * when it has one), so that decoding can start there whatever sets came
+ * before. The lengths are of the size the description says.
+ */
+export function insertParameterSets(codec, accessUnit, description) {
+  const types = needsUnits(codec);
+  const bytes = view(accessUnit, "the access unit");
+  const { units, lengthSize } = parameterSets(codec, description);
+  prefixedUnits(bytes, lengthSize);
+  const { at } = setsPlace(types, bytes, lengthSize);
+  return joined([bytes.subarray(0, at), joinPrefixed(units, lengthSize), bytes.subarray(at)]);
+}
+
+/** Byte arrays end to end, in a new one. */
+function joined(parts) {
+  const bytes = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+  let at = 0;
+  for (const part of parts) {
+    bytes.set(part, at);
+    at += part.length;
+  }
+  return bytes;
+}
+
+/**
+ * A length-prefixed H.264 or HEVC access unit without the NAL units that
+ * are not the picture: SEI messages (`sei`) and access unit delimiters
+ * (`aud`), both unless told otherwise, and with `parameterSets: true` its
+ * parameter sets.
+ */
+export function stripUnits(codec, accessUnit, { sei = true, aud = true, parameterSets: sets = false, lengthSize = 4 } = {}) {
+  const types = needsUnits(codec);
+  const kept = prefixedUnits(view(accessUnit, "the access unit"), checkedLengthSize(lengthSize)).filter((unit) => {
+    const kind = types.kind(unit);
+    return !((sei && types.information.includes(kind)) || (aud && kind === types.delimiter) || (sets && types.sets.includes(kind)));
+  });
+  return joinPrefixed(kept, lengthSize);
+}
+
+/** A colour description in words: names where WebCodecs has them, H.273's numbers otherwise. */
+function colourWords(colour) {
+  if (!colour || (colour.primaries === 2 && colour.transfer === 2 && colour.matrix === 2 && !colour.fullRange)) {
+    return "not stated";
+  }
+  const name = (code, names) => Object.keys(names).find((key) => names[key] === code) ?? (code === 2 ? "not stated" : `code ${code}`);
+  const parts = [name(colour.primaries, PRIMARIES), name(colour.transfer, TRANSFERS), name(colour.matrix, MATRICES)];
+  return `${parts.every((part) => part === parts[0]) ? parts[0] : parts.join("/")}, ${colour.fullRange ? "full" : "limited"} range`;
+}
+
+/**
+ * Whether the pictures of two streams can follow one another in one
+ * track, from what `parseVideoConfig` says of each. `same` when what a
+ * player sets up once agrees: codec, profile, bit depth, chroma, size,
+ * pixel aspect, colour and interlacing; `differences` names each that
+ * does not, in words (`"size: 1920x1080 and 1280x720"`; the word before
+ * the colon is fixed). `notes` names what differs and is no obstacle,
+ * because each stretch brings its own parameter sets: the level,
+ * reference frames, the entropy coder and the like. What a description
+ * does not state (a VP9 or AV1 stream's size) is not compared.
+ */
+export function compatible(first, second) {
+  const compare = (fields) => fields.flatMap(([name, words]) => {
+    const [left, right] = [words(first), words(second)];
+    return left === null || right === null || left === right ? [] : [`${name}: ${left} and ${right}`];
+  });
+  const plain = (key) => (config) => (config[key] === null || config[key] === undefined ? null : String(config[key]));
+  const differences = compare([
+    ["codec", plain("codec")],
+    ["profile", plain("profile")],
+    ["bit depth", plain("bitDepth")],
+    ["chroma", plain("chroma")],
+    ["size", (config) => (config.width && config.height ? `${config.width}x${config.height}` : null)],
+    ["pixel aspect", (config) => (config.pixelAspect ? config.pixelAspect.join(":") : null)],
+    ["colour", (config) => colourWords(config.colour)],
+    ["scan", (config) => (config.interlaced ? "interlaced" : "progressive")],
+  ]);
+  const notes = compare([
+    ["level", plain("level")],
+    ["reference frames", plain("refFrames")],
+    ["reordered frames", plain("reorderFrames")],
+    ["entropy coder", plain("entropy")],
+    ["picture order", plain("pocType")],
+    ["length size", plain("lengthSize")],
+  ]);
+  return { same: differences.length === 0, differences, notes };
+}
+
+/** What a video decoder config says of its stream; see `Sublime.parseVideoConfig`. */
+export function parseVideoConfig(backend, codec, description) {
+  const bytes = description ? view(description, "the description").slice() : new Uint8Array(0);
+  return chain(backend.videoConfig(String(codec), bytes), (answer) => {
+    if (answer.code !== 0) {
+      throw new Error(answer.message);
+    }
+    return JSON.parse(answer.message);
+  });
+}
+
+/** The `description` a stream's first key frame implies; see `Sublime.videoDescription`. */
+export function videoDescription(backend, codec, keyFrame) {
+  return chain(backend.videoDescription(String(codec), view(keyFrame, "the key frame").slice()), (answer) => {
+    if (answer.code !== 0) {
+      throw new Error(answer.message);
+    }
+    return answer.bytes;
+  });
+}
+
+/** Whether two byte arrays hold the same. */
+function sameBytes(left, right) {
+  return left.length === right.length && left.every((byte, index) => byte === right[index]);
+}
+
+/** Whether a copied sound's configuration is the track's own, as far as a decoder goes. */
+function sameSound(codec, own, other) {
+  if (own.length === 0 || other.length === 0) {
+    return true;
+  }
+  if (codec === "opus") {
+    // The channels and how they are mapped, not the pre-skip or the gain.
+    return own[9] === other[9] && own[18] === other[18];
+  }
+  // An AudioSpecificConfig may end by saying there is no band replication.
+  const core = (bytes) => (codec === "aac" && sameBytes(bytes.slice(-3), Uint8Array.of(0x56, 0xE5, 0x00)) ? bytes.slice(0, -3) : bytes);
+  return sameBytes(core(own), core(other));
+}
+
+/** A muxer's chapters, `{ atUs, title }` each, as the module's option lines. */
+function chapterLines(chapters) {
+  return (chapters ?? []).map(({ atUs, title = "" }) => {
+    if (!(Number.isFinite(atUs) && atUs >= 0)) {
+      throw new TypeError("a chapter's atUs is its time in microseconds from the start of the file");
+    }
+    return `chapter=${Math.round(atUs)} ${String(title).replace(/[\r\n]+/g, " ")}`;
+  });
+}
+
 /**
  * The bytes an MP4's index (`moov`) takes, at most, for a file of
  * `videoSamples` and `audioSamples`: what to give `reserve` with
@@ -120,12 +462,14 @@ function pixelAspectLine(config, given) {
  * and of composition offset (`reordered`: B-frames); 4 a key frame
  * (`keyframes`, every video sample when not given); and 20 a chunk (a run
  * of adds to one track: `chunks`, every sample when not given, the worst
- * case of tracks that take turns chunk by chunk). `tracks` and `tags`
- * (bytes) are counted too. An upper bound, with an eighth to spare.
+ * case of tracks that take turns chunk by chunk). `tracks`, `tags`
+ * (bytes; a cover's too), `descriptions` (`addDescription`) and
+ * `chapters` (how many) are counted too. An upper bound, with an eighth
+ * to spare.
  */
 export function estimateIndexBytes({
   videoSamples = 0, audioSamples = 0, keyframes, chunks, reordered = false, variableFrameRate = false,
-  tracks, tags = 0,
+  tracks, tags = 0, descriptions = 0, chapters = 0,
 } = {}) {
   const count = (value, what) => {
     if (!(Number.isFinite(value) && value >= 0)) {
@@ -143,6 +487,10 @@ export function estimateIndexBytes({
   bytes += 8 * video * ((reordered ? 1 : 0) + (variableFrameRate ? 1 : 0));
   // A roll group (AAC), an edit list and a few runs of durations a track.
   bytes += 64 * Math.max(trackCount, 1);
+  bytes += 1024 * count(descriptions, "descriptions");
+  // A time and a title in the list, a sample in the text track.
+  const named = count(chapters, "chapters");
+  bytes += named > 0 ? 1024 + 32 * named + 255 * Math.min(named, 255) : 0;
   return Math.ceil(bytes * 9 / 8);
 }
 
@@ -152,13 +500,16 @@ export function estimateIndexBytes({
  * finishing the file (the index put in before the media, the patches
  * written over it) needs no second copy of it: an hour's export peaks
  * at the file's size, not twice it. Elsewhere the pieces, joined at the
- * end.
+ * end. Ranges of a source copied into the file (`copy`) are kept as they
+ * are, and the file is then a Blob of them and the bytes between.
  */
 class Gathered {
   #buffer = null;
   #view = null;
   #length = 0;
   pieces = null;
+  /** The ranges copied: `{ at, blob, start, end }`, `at` of the bytes before each. */
+  copies = [];
 
   constructor() {
     // The most the buffer may grow to: address space set aside, not
@@ -187,11 +538,50 @@ class Gathered {
   add(bytes) {
     if (!this.#buffer) {
       this.pieces.push(bytes);
+      this.#length += bytes.length;
       return;
     }
     this.#reserve(this.#length + bytes.length);
     this.#view.set(bytes, this.#length);
     this.#length += bytes.length;
+  }
+
+  /** Bytes `start` to `end` of `blob`, next in the file. */
+  copy(blob, start, end) {
+    const last = this.copies.at(-1);
+    if (last && last.at === this.#length && last.blob === blob && last.end === start) {
+      last.end = end;
+    } else {
+      this.copies.push({ at: this.#length, blob, start, end });
+    }
+  }
+
+  /**
+   * The file with ranges in it, as a Blob: `patches` and `inserted` as
+   * `finish` takes them. Both lie before the first range (the file's
+   * start is written before any media), where the bytes gathered and the
+   * file agree on where they are.
+   */
+  assemble(patches, inserted, type) {
+    const made = this.#buffer ? this.#view.slice(0, this.#length) : joined(this.pieces);
+    this.#buffer = null;
+    this.#view = null;
+    this.pieces = null;
+    for (const patch of patches) {
+      made.set(patch.bytes, patch.offset);
+    }
+    const parts = [];
+    let from = 0;
+    if (inserted) {
+      parts.push(made.subarray(0, inserted.offset), inserted.bytes);
+      from = inserted.offset;
+    }
+    for (const { at, blob, start, end } of this.copies) {
+      parts.push(made.subarray(from, at), blob.slice(start, end));
+      from = at;
+    }
+    parts.push(made.subarray(from));
+    return new Blob(parts, { type });
   }
 
   #reserve(needed) {
@@ -261,6 +651,10 @@ export class Muxer {
   #queued = [];
   #queuedBytes = 0;
   #layout;
+  #format;
+  #clustered;
+  /** The range being written, for `onData`: runs that go on are one. */
+  #range = null;
   #started = false;
   #finished = false;
   #batch = [];
@@ -272,8 +666,10 @@ export class Muxer {
   constructor(backend, format, options = {}) {
     const {
       layout, faststart, fragmented, reserve, expectedDuration, fragmentDuration, tags = {}, onData,
-      video, audio, tracks = [],
+      video, audio, tracks = [], chapters, cover,
     } = named(options);
+    const picture = cover ? view(cover.bytes ?? cover, "the cover").slice() : null;
+    const marks = chapterLines(chapters);
     this.#backend = backend;
     this.#asynchronous = Boolean(backend.asynchronous);
     this.#batchLimit = this.#asynchronous ? 256 : 1;
@@ -291,24 +687,35 @@ export class Muxer {
     // Room for the index: three kilobytes a second covers video at 60
     // frames a second taking turns with its sound, chunk by chunk; four
     // megabytes when no length is given.
-    const room = reserve ?? (expectedDuration ? 65536 + Math.ceil(expectedDuration) * 3072 : undefined);
-    const text = lines({
+    const beside = (picture?.length ?? 0) + marks.reduce((sum, mark) => sum + 4 * mark.length + 64, 0);
+    const room = reserve ?? (expectedDuration || beside > 0
+      ? beside + (expectedDuration ? 65536 + Math.ceil(expectedDuration) * 3072 : 4 << 20)
+      : undefined);
+    const text = [lines({
       format,
       layout: how,
       reserve: how === "reserve" ? room : undefined,
       fragment: fragmentDuration ? Math.round(fragmentDuration * 1000) : undefined,
       ...Object.fromEntries(Object.entries(tags).map(([name, value]) => [`tag.${name}`, value])),
-    });
+    }), ...marks].join("\n");
     // WebM and Matroska put a header before every chunk inside a
     // cluster: the module takes the bytes and hands back the clusters.
-    const clustered = format === "webm" || format === "mkv";
-    this.#takesSizes = how !== "fragmented" && !clustered;
+    this.#format = format;
+    this.#clustered = format === "webm" || format === "mkv";
+    this.#takesSizes = how !== "fragmented" && !this.#clustered;
     this.#step(() => chain(backend.muxOpen(text), (opened) => {
       if (opened.handle < 0) {
         throw new Error(`the muxer was not made: ${opened.message}`);
       }
       this.#handle = opened.handle;
     }));
+    if (picture) {
+      this.#step(() => chain(backend.muxCover(this.#handle, picture), (answer) => {
+        if (answer.code !== 0) {
+          throw new Error(`the cover was not taken: ${answer.message}`);
+        }
+      }));
+    }
     for (const [kind, given] of [["video", video], ["audio", audio]]) {
       if (given && typeof given === "object") {
         this.#named[kind] = this.addTrack(given);
@@ -371,8 +778,12 @@ export class Muxer {
    * a video track's `encoderDelay` is ignored, with a warning at `finish`),
    * `colorSpace` (the config's own is taken otherwise: a `colr` box) and
    * `pixelAspect` (`{ num, den }`; otherwise from `displayAspectWidth` and
-   * `displayAspectHeight`: a `pasp` box). Returns the track's number, for
-   * `addChunk`. Every track is added before the first chunk is written.
+   * `displayAspectHeight`: a `pasp` box). `sampleEntry: "avc3"` (H.264)
+   * or `"hev1"` (HEVC) keeps the parameter sets in band: every key chunk
+   * is written with the sets of its description before it, so chunks of
+   * several encoders follow one another (`addDescription`, `copySamples`).
+   * Returns the track's number, for `addChunk`. Every track is added
+   * before the first chunk is written.
    */
   addTrack(config, extra = {}) {
     if (this.#started) {
@@ -380,8 +791,14 @@ export class Muxer {
     }
     extra = named(extra);
     const description = config.description ? view(config.description, "the description").slice() : new Uint8Array(0);
+    const sampleEntry = extra.sampleEntry ?? config.sampleEntry;
+    const inBand = sampleEntry === "avc3" || sampleEntry === "hev1";
+    const own = this.#described(config.codec, description, inBand);
+    const codec = codecName(config.codec);
+    const isVideo = ["h264", "hevc", "av1", "vp9", "vp8"].includes(codec);
     const text = lines({
       codec: config.codec,
+      sampleEntry,
       width: config.codedWidth ?? config.width,
       height: config.codedHeight ?? config.height,
       rotation: extra.rotation ?? config.rotation,
@@ -399,13 +816,280 @@ export class Muxer {
     // AV1 without a description: the module reads the configuration from
     // the first key chunk's bytes.
     const needsBytes = /^av01/i.test(config.codec ?? "") && description.length === 0;
-    this.#tracks.push({ needsBytes });
+    this.#tracks.push({
+      needsBytes, codec, isVideo, inBand,
+      /** Ticks a second of the track's times, as the module picks them. */
+      timescale: extra.timescale || (isVideo ? 90_000 : codec === "opus" ? 48_000 : config.sampleRate),
+      /** What its chunks are coded as: its own description, then those added. */
+      descriptions: [own],
+      using: 0,
+      /** The latest time given, and the latest of a copied sample (microseconds). */
+      latest: -Infinity,
+      copied: -Infinity,
+      /** Whether the track's chunks come with decode times (its first says). */
+      decoded: null,
+      copying: false,
+    });
     this.#step(() => chain(this.#backend.muxTrack(this.#handle, text, description), (answer) => {
       if (answer.track < 0) {
         throw new Error(`the track was not added: ${answer.message}`);
       }
     }));
     return number;
+  }
+
+  /** A description's bytes, and for a track with sets in band the sets and the size of its lengths. */
+  #described(codec, bytes, inBand) {
+    if (!inBand || !unitTypes(codec) || bytes.length === 0) {
+      return { bytes };
+    }
+    const { units, lengthSize } = parameterSets(codec, bytes);
+    return { bytes, lengthSize, sets: joinPrefixed(units, lengthSize) };
+  }
+
+  /**
+   * Adds a description to video track `track`, for chunks another encoder
+   * made than the track's own: a decoder config as `addTrack` takes it,
+   * with its `colorSpace` and `extra.pixelAspect`. Returns its index for
+   * `addChunk`'s `meta.description`; 0 is the track's own, and a
+   * description the track has already gives the index it has. In a track
+   * with parameter sets in band (`sampleEntry`) its sets go before its key
+   * chunks; otherwise the file has a sample entry for each (MP4 and MOV).
+   * At any time before `finish`; before the first piece of a fragmented
+   * file, unless the sets are in band.
+   */
+  addDescription(track, config, extra = {}) {
+    if (this.#finished) {
+      throw new Error("the muxer is finished");
+    }
+    const state = this.#tracks[track];
+    if (!state) {
+      throw new Error(`there is no track ${track}`);
+    }
+    if (!state.isVideo || codecName(config.codec) !== state.codec) {
+      throw new Error(`track ${track} is ${state.codec}: a description of ${codecName(config.codec)} does not go with it`);
+    }
+    if (!config.description) {
+      throw new Error("the config has no description: videoDescription makes one from the first key frame");
+    }
+    const bytes = view(config.description, "the description").slice();
+    const known = state.descriptions.findIndex((held) => sameBytes(held.bytes, bytes));
+    if (known >= 0) {
+      return known;
+    }
+    const described = this.#described(config.codec, bytes, state.inBand);
+    if (state.inBand) {
+      const { lengthSize } = state.descriptions[0];
+      if (described.lengthSize !== lengthSize) {
+        throw new Error(`the stream's NAL units have lengths of ${described.lengthSize} bytes and the track's of ${lengthSize}: they do not go in one track with its parameter sets in band`);
+      }
+    } else if (this.#clustered) {
+      throw new Error('a WebM or Matroska track has one configuration: make the track with sampleEntry "avc3" (H.264) or "hev1" (HEVC), so that other parameter sets go into its key frames');
+    }
+    if (this.#clustered) {
+      return state.descriptions.push(described) - 1;
+    }
+    // In band too the module is told of it: how far the stream reorders.
+    extra = named(extra);
+    const text = lines({
+      codec: config.codec,
+      width: config.codedWidth ?? config.width,
+      height: config.codedHeight ?? config.height,
+      colour: colourLine(extra.colorSpace ?? config.colorSpace),
+      pixelAspect: pixelAspectLine(config, extra.pixelAspect),
+    });
+    // The chunks before it go first: a fragmented file may be under way.
+    this.#send();
+    this.#step(() => chain(this.#backend.muxDescription(this.#handle, track, text, bytes), (answer) => {
+      if (answer.number < 0) {
+        throw new Error(`the description was not added: ${answer.message}`);
+      }
+    }));
+    return state.descriptions.push(described) - 1;
+  }
+
+  /**
+   * Adds `count` samples of a file opened with `openDemuxer`, from
+   * `first` in decode order, to track `track` as they are: nothing is
+   * decoded or encoded, and from a `Blob` source their bytes are not read
+   * either. The first is shown at `atTicks` (in the track's own ticks: give
+   * `addTrack` the source's `timescale` and no time is rounded), the rest
+   * as far after it as in the source. A video run starts at a sample
+   * flagged 1 (a closed group's key frame) and is made to end where a
+   * group does; its description is added to the track as
+   * `addDescription` does, or its parameter sets go in band.
+   *
+   * With `onData` the samples come to it as ranges,
+   * `onData({ blob, start, end, position }, position)`, one for each
+   * stretch of the source; without it the file `finish` gives is `blob`.
+   * A fragmented, WebM or Matroska file, and a source that is not a
+   * `Blob`, have the bytes read, a few megabytes at a time.
+   *
+   * Resolves to `{ endTicks, bytes }`: where the last frame ends, which is
+   * where the next stretch starts, and the bytes copied. Await it before
+   * anything else is added to the track, and before `finish`. Leave decode
+   * times out of a track's other chunks (`meta.dts`): they are worked out
+   * across the joins.
+   */
+  async copySamples(track, demuxer, sourceTrackId, first, count, options = {}) {
+    const { atTicks } = named(options);
+    const state = this.#tracks[track];
+    if (!state) {
+      throw new Error(`there is no track ${track}`);
+    }
+    if (!Number.isSafeInteger(atTicks)) {
+      throw new TypeError("atTicks is the time the first sample is shown at, a whole number of the track's ticks");
+    }
+    if (!Number.isInteger(first) || !Number.isInteger(count) || first < 0 || count < 1) {
+      throw new RangeError("first and count must be whole numbers, count at least 1");
+    }
+    const source = demuxer.tracks.find((each) => each.id === sourceTrackId);
+    if (!source) {
+      throw new RangeError(`the source has no track ${sourceTrackId}`);
+    }
+    if (source.codec !== state.codec) {
+      throw new Error(`track ${track} is ${state.codec} and the source's is ${source.codec}: samples are copied, not converted`);
+    }
+    this.#checkFree(state, track);
+    if (this.#queued.length > 0 || this.#awaited.video || this.#awaited.audio) {
+      throw new Error("a track said to come has not: samples are copied once every track is there");
+    }
+    state.copying = true;
+    try {
+      const index = await demuxer.index(sourceTrackId);
+      return await this.#copy(track, state, demuxer, source, index, first, count, atTicks);
+    } finally {
+      state.copying = false;
+    }
+  }
+
+  #checkFree(state, track) {
+    if (this.#finished) {
+      throw new Error("the muxer is finished");
+    }
+    if (state.copying) {
+      throw new Error(`samples are being copied into track ${track}: await copySamples first`);
+    }
+  }
+
+  async #copy(track, state, demuxer, source, index, first, count, atTicks) {
+    const end = first + count;
+    if (end > index.count) {
+      throw new RangeError(`the source's track has ${index.count} samples, not ${end}`);
+    }
+    const shown = (sample) => index.dts[sample] + index.ptsOffset[sample];
+    const start = shown(first);
+    if (state.isVideo && !(index.flags[first] & 1)) {
+      throw new Error(`sample ${first} does not start a closed group of pictures (its flags have no 1): copying starts at one that does`);
+    }
+    for (let sample = first; sample < end; sample += 1) {
+      if (index.offset[sample] < 0 || index.flags[sample] & 16) {
+        throw new Error(`sample ${sample} of the source is damaged or not in one piece`);
+      }
+      if (shown(sample) < start) {
+        throw new Error(`sample ${sample} is shown before sample ${first}: the group is not closed`);
+      }
+    }
+    const { timescale } = state;
+    const ticks = (time) => atTicks + Math.round((time - start) * timescale / index.timescale);
+    const micros = (time) => time * 1e6 / timescale;
+    if (micros(atTicks) - state.latest < 1) {
+      throw new Error(`the copy starts at ${Math.round(micros(atTicks))} µs and track ${track} already has a chunk at ${Math.round(state.latest)} µs`);
+    }
+    const types = unitTypes(state.codec);
+    let which = 0;
+    if (state.isVideo && types && source.description) {
+      if (!state.inBand && /^(avc3|hev1)/.test(source.codecString)) {
+        throw new Error(`the source keeps parameter sets in its samples (${source.codecString}): make the track with sampleEntry "${types === AVC ? "avc3" : "hev1"}"`);
+      }
+      which = this.addDescription(track, {
+        codec: source.codecString,
+        description: source.description,
+        codedWidth: source.codedWidth,
+        codedHeight: source.codedHeight,
+        colorSpace: source.colour,
+      }, { pixelAspect: source.pixelAspect });
+    } else if (!state.isVideo && !sameSound(state.codec, state.descriptions[0].bytes, source.description ?? new Uint8Array(0))) {
+      throw new Error(`the source's ${state.codec} is set up differently from track ${track}'s (their descriptions differ): it has to be encoded again`);
+    }
+    const described = state.descriptions[which];
+    const wantsSets = state.inBand && types !== null;
+    const blob = demuxer.source;
+    const ranged = this.#takesSizes && typeof Blob !== "undefined" && blob instanceof Blob;
+    let latest = atTicks;
+    let endTicks = atTicks;
+    let bytes = 0;
+    const entry = (sample, pieces) => {
+      const time = ticks(shown(sample));
+      const after = ticks(shown(sample) + index.duration[sample]);
+      latest = Math.max(latest, time);
+      endTicks = Math.max(endTicks, after);
+      bytes += index.size[sample];
+      return {
+        size: pieces.reduce((sum, piece) => sum + (piece instanceof Uint8Array ? piece.length : piece.end - piece.start), 0),
+        pieces,
+        timestamp: micros(time),
+        decode: state.decoded ? micros(ticks(index.dts[sample])) : NaN,
+        duration: micros(after - time),
+        key: state.isVideo ? index.flags[sample] & 1 : 1,
+        description: which,
+      };
+    };
+    // A sample decoding can start at, open groups' too, gets the sets.
+    const starts = (sample) => wantsSets && (index.flags[sample] & 3) !== 0;
+    const withSets = (head, whole) => {
+      const { at, own } = setsPlace(types, head, described.lengthSize);
+      return own ? [whole(0)] : [...(at > 0 ? [whole(0, at)] : []), described.sets, whole(at)];
+    };
+    for (let next = first; next < end;) {
+      const entries = [];
+      if (ranged) {
+        const until = Math.min(end, next + COPY_SAMPLES);
+        // Where the sets go is in the first bytes of a key sample.
+        const keys = [];
+        for (let sample = next; sample < until; sample += 1) {
+          if (starts(sample)) {
+            keys.push(sample);
+          }
+        }
+        const heads = new Map();
+        for (let at = 0; at < keys.length; at += 64) {
+          await Promise.all(keys.slice(at, at + 64).map(async (sample) => {
+            const offset = index.offset[sample];
+            const head = blob.slice(offset, offset + Math.min(COPY_HEAD, index.size[sample]));
+            heads.set(sample, new Uint8Array(await head.arrayBuffer()));
+          }));
+        }
+        for (; next < until; next += 1) {
+          const offset = index.offset[next];
+          const size = index.size[next];
+          const whole = (from, to = size) => ({ blob, start: offset + from, end: offset + to });
+          const head = heads.get(next);
+          entries.push(entry(next, head ? withSets(head, whole) : [whole(0)]));
+        }
+      } else {
+        // Some megabytes of samples at a time.
+        let until = next;
+        for (let held = 0; until < end && until - next < COPY_SAMPLES && (until === next || held + index.size[until] <= COPY_BYTES); until += 1) {
+          held += index.size[until];
+        }
+        for (const { sample, data } of await demuxer.read(source.id, next, until - next)) {
+          const whole = (from, to = data.length) => data.subarray(from, to);
+          entries.push(entry(sample, starts(sample) ? withSets(data.subarray(0, COPY_HEAD), whole) : [data]));
+        }
+        next = until;
+      }
+      if (this.#finished) {
+        throw new Error("the muxer was closed while samples were copied");
+      }
+      for (const chunk of entries) {
+        this.#push(track, state, chunk);
+      }
+      await this.#send();
+    }
+    state.latest = Math.max(state.latest, micros(latest));
+    state.copied = state.latest;
+    return { endTicks, bytes };
   }
 
   /**
@@ -420,6 +1104,8 @@ export class Muxer {
    * timestamps (B-frames from Firefox's encoder included), and another
    * track's chunks are decoded when they are shown.
    * A chunk's duration may be left out: the next chunk's time gives it.
+   * `meta.description` is the description the chunk is coded as, of those
+   * `addDescription` gave (the track's own, 0, when left out).
    *
    * With the threaded loader this returns a promise; it need not be
    * awaited (calls are taken in order), and a failure also rejects `finish`.
@@ -436,9 +1122,27 @@ export class Muxer {
     return this.#take(track, this.#detach(chunk, meta));
   }
 
+  /** Queues a chunk for the module, saying first which description it is coded as when that changes. */
+  #push(track, state, chunk) {
+    this.#started = true;
+    state.decoded ??= !Number.isNaN(chunk.decode);
+    // The module needs the bytes when it gathers pieces, and once for a
+    // track whose configuration is in its first key chunk.
+    const withBytes = !this.#takesSizes || (state.needsBytes && chunk.key === 1);
+    if (withBytes) {
+      state.needsBytes = false;
+    }
+    let use;
+    if (!state.inBand && chunk.description !== state.using) {
+      use = chunk.description + 1;
+      state.using = chunk.description;
+    }
+    this.#batch.push({ track, chunk, withBytes, use });
+  }
+
   /** Holds a chunk while a track is awaited: no more than `MOST_QUEUED_BYTES` of them. */
   #hold(entry) {
-    this.#queuedBytes += entry.chunk.data.length;
+    this.#queuedBytes += entry.chunk.size;
     if (this.#queuedBytes > MOST_QUEUED_BYTES) {
       const missing = ["video", "audio"].filter((kind) => this.#awaited[kind]).join(" and ");
       const error = new Error(`64 MiB of chunks came and the ${missing} track said to come has not: make the muxer with only the tracks that will come`);
@@ -460,7 +1164,9 @@ export class Muxer {
     }
     const type = meta.type ?? chunk.type ?? (meta.key ? "key" : "delta");
     return {
-      data,
+      size: data.length,
+      pieces: [data],
+      description: meta.description ?? 0,
       timestamp: meta.timestamp ?? chunk.timestamp,
       decode: meta.dts ?? NaN,
       duration: meta.duration ?? chunk.duration ?? NaN,
@@ -543,18 +1249,30 @@ export class Muxer {
   }
 
   #take(track, chunk) {
-    this.#started = true;
     const state = this.#tracks[track];
     if (!state) {
       throw new Error(`there is no track ${track}`);
     }
-    // The module needs the bytes when it gathers pieces, and once for a
-    // track whose configuration is in its first key chunk.
-    const withBytes = !this.#takesSizes || (state.needsBytes && chunk.key === 1);
-    if (withBytes) {
-      state.needsBytes = false;
+    this.#checkFree(state, track);
+    const described = state.descriptions[chunk.description];
+    if (!described) {
+      throw new Error(`track ${track} has no description ${chunk.description}: addDescription gives its number`);
     }
-    this.#batch.push({ track, chunk, withBytes });
+    if (chunk.timestamp <= state.copied) {
+      throw new Error(`a chunk at ${chunk.timestamp} µs comes after samples copied up to ${Math.round(state.copied)} µs: it would be shown among them`);
+    }
+    if (state.inBand && chunk.key === 1 && described.sets) {
+      const [data] = chunk.pieces;
+      const { at, own } = setsPlace(unitTypes(state.codec), data, described.lengthSize);
+      if (!own) {
+        chunk.pieces = [joined([data.subarray(0, at), described.sets, data.subarray(at)])];
+        chunk.size = chunk.pieces[0].length;
+      }
+    }
+    if (chunk.timestamp > state.latest) {
+      state.latest = chunk.timestamp;
+    }
+    this.#push(track, state, chunk);
     if (this.#batch.length >= this.#batchLimit) {
       return this.#send();
     }
@@ -568,10 +1286,11 @@ export class Muxer {
     if (batch.length === 0) {
       return this.#asynchronous ? this.#work : undefined;
     }
-    const chunks = batch.map(({ track, chunk, withBytes }) => ({
+    const chunks = batch.map(({ track, chunk, withBytes, use }) => ({
       track,
-      data: withBytes ? chunk.data : null,
-      size: chunk.data.length,
+      use,
+      data: !withBytes ? null : chunk.pieces.length === 1 ? chunk.pieces[0] : joined(chunk.pieces),
+      size: chunk.size,
       timestamp: chunk.timestamp,
       decode: chunk.decode,
       duration: chunk.duration,
@@ -584,19 +1303,49 @@ export class Muxer {
       for (let index = 0; index < answer.outputs.length; index += 1) {
         this.#write(answer.outputs[index]);
         if (!batch[index].withBytes && (answer.code === 0 || index + 1 < answer.outputs.length)) {
-          this.#write(batch[index].chunk.data);
+          for (const piece of batch[index].chunk.pieces) {
+            this.#write(piece);
+          }
         }
       }
+      this.#endRange();
       if (answer.code !== 0) {
         throw new Error(`the chunk was not added: ${answer.message}`);
       }
     }));
   }
 
+  /** Hands `onData` the range gathered, if there is one. */
+  #endRange() {
+    const range = this.#range;
+    this.#range = null;
+    if (range) {
+      this.#onData(range, range.position);
+    }
+  }
+
+  /** Writes bytes, or a range of a source (`{ blob, start, end }`). */
   #write(bytes) {
+    if (!(bytes instanceof Uint8Array)) {
+      const { blob, start, end } = bytes;
+      if (end <= start) {
+        return;
+      }
+      if (!this.#onData) {
+        this.#gathered.copy(blob, start, end);
+      } else if (this.#range && this.#range.blob === blob && this.#range.end === start) {
+        this.#range.end = end;
+      } else {
+        this.#endRange();
+        this.#range = { blob, start, end, position: this.#position };
+      }
+      this.#position += end - start;
+      return;
+    }
     if (bytes.length === 0) {
       return;
     }
+    this.#endRange();
     if (this.#onData) {
       this.#onData(bytes, this.#position);
     } else {
@@ -640,8 +1389,10 @@ export class Muxer {
    * the file is no longer than its media and its index); for WebM and Matroska, to
    * state the file's size, where its seek index is and its duration: a
    * file left without them still plays, and seeks less well). Returns
-   * `{ size, warnings, bytes, layout }`: `bytes` is the whole file when
-   * the muxer was made without `onData`, otherwise null; `layout` is where
+   * `{ size, warnings, bytes, blob, layout }`: `bytes` is the whole file
+   * when the muxer was made without `onData`, otherwise null; when samples
+   * of a `Blob` were copied into it, `blob` is the file instead (slices of
+   * the source and what lies between) and `bytes` null; `layout` is where
    * the index went: `"faststart"`, or `"end"` (asked for, or a `reserve`
    * too small for it), or `"fragmented"`. A promise with the
    * threaded loader.
@@ -650,6 +1401,7 @@ export class Muxer {
     if (this.#finished) {
       throw new Error("the muxer is finished");
     }
+    this.#tracks.forEach((state, track) => this.#checkFree(state, track));
     if (this.#queued.length > 0 || this.#awaited.video || this.#awaited.audio) {
       // A track that never came: write what did.
       for (const kind of ["video", "audio"]) {
@@ -691,10 +1443,15 @@ export class Muxer {
           }
         }
         let bytes = null;
+        let blob = null;
         if (this.#onData) {
           for (const patch of patches) {
             this.#onData(patch.bytes, patch.offset);
           }
+        } else if (this.#gathered.copies.length > 0) {
+          blob = this.#gathered.assemble(patches, inserted, MIME[this.#format] ?? "");
+          this.#gathered = null;
+          this.#position = blob.size;
         } else if (this.#gathered.growing) {
           bytes = this.#gathered.finish(patches, inserted);
           if (inserted) {
@@ -728,7 +1485,7 @@ export class Muxer {
         }
         const named = { end: "end", reserve: "faststart", front: "faststart", fragmented: "fragmented" };
         const layout = indexLast ? "end" : (named[this.#layout] ?? "end");
-        return { size: this.#position, warnings: answer.warnings ? answer.warnings.split("\n") : [], bytes, layout };
+        return { size: this.#position, warnings: answer.warnings ? answer.warnings.split("\n") : [], bytes, blob, layout };
       });
     });
   }
@@ -745,6 +1502,11 @@ export class Muxer {
     }
   }
 }
+
+/** Samples copied at once, the most bytes of them when they are read, and what is read of one to see where parameter sets go. */
+const COPY_SAMPLES = 4096;
+const COPY_BYTES = 8 << 20;
+const COPY_HEAD = 64;
 
 /**
  * A reader of `source`: a `Blob`, or `{ size, read(offset, length) }`.
@@ -1297,6 +2059,8 @@ export class Demuxer {
   #closed = false;
 
   constructor(backend, handle, source, read, described) {
+    /** The file as it was given, for what copies from it (`Muxer.copySamples`). */
+    Object.defineProperty(this, "source", { value: source });
     this.#backend = backend;
     this.#handle = handle;
     this.#read = read;
@@ -1521,6 +2285,17 @@ export function exportsBackend(getExports) {
   };
   const message = () => text(getExports().message_ptr(), getExports().message_len());
   const encode = (string) => new TextEncoder().encode(string);
+  /** Calls export `name` with a text and bytes. */
+  const paired = (name, string, bytes) => {
+    const exports = getExports();
+    const given = encode(string);
+    const pointer = place(given);
+    const bytesPointer = place(bytes);
+    const code = exports[name](pointer, given.length, bytesPointer, bytes.length);
+    exports.dealloc(bytesPointer, bytes.length);
+    exports.dealloc(pointer, given.length);
+    return code;
+  };
   return {
     asynchronous: false,
     planBegin: (length) => getExports().file_begin(length),
@@ -1591,6 +2366,9 @@ export function exportsBackend(getExports) {
       const exports = getExports();
       const outputs = [];
       for (const chunk of chunks) {
+        if (chunk.use !== undefined && exports.mux_use(handle, chunk.track, chunk.use) !== 0) {
+          return { code: 1, message: message(), outputs };
+        }
         const pointer = chunk.data ? place(chunk.data) : 0;
         const length = chunk.data ? chunk.data.length : 0;
         const code = exports.mux_chunk(
@@ -1606,6 +2384,29 @@ export function exportsBackend(getExports) {
         }
       }
       return { code: 0, message: "", outputs };
+    },
+    muxDescription: (handle, track, optionText, description) => {
+      const exports = getExports();
+      const bytes = encode(optionText);
+      const pointer = place(bytes);
+      const descriptionPointer = place(description);
+      const number = exports.mux_description(handle, track, pointer, bytes.length, descriptionPointer, description.length);
+      exports.dealloc(descriptionPointer, description.length);
+      exports.dealloc(pointer, bytes.length);
+      return { number, message: number < 0 ? message() : "" };
+    },
+    muxCover: (handle, bytes) => {
+      const exports = getExports();
+      const pointer = place(bytes);
+      const code = exports.mux_cover(handle, pointer, bytes.length);
+      exports.dealloc(pointer, bytes.length);
+      return { code, message: code ? message() : "" };
+    },
+    videoConfig: (codec, description) => ({ code: paired("video_config", codec, description), message: message() }),
+    videoDescription: (codec, frame) => {
+      const exports = getExports();
+      const code = paired("video_description", codec, frame);
+      return { code, message: code ? message() : "", bytes: code ? null : copy(exports.output_ptr(), exports.output_len()) };
     },
     muxFinish: (handle) => {
       const exports = getExports();

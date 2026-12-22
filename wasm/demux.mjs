@@ -64,7 +64,7 @@ const expectedOf = (name) => {
 };
 
 const names = readdirSync(directory).filter((name) => /\.(mp4|mov)$/.test(name)).sort();
-check(names.length === 8, `the fixtures are all here (${names.length})`);
+check(names.length === 9, `the fixtures are all here (${names.length})`);
 for (const name of names) {
   const bytes = new Uint8Array(readFileSync(`${directory}/${name}`));
   const streams = expectedOf(name);

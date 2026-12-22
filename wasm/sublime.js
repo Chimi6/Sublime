@@ -760,6 +760,10 @@ export class Sublime {
    *   and neither option means anything.
    * - `fragmentDuration` (seconds, default 2): a fragmented file's piece.
    * - `tags`: `{ title: "...", artist: "..." }`.
+   * - `chapters`: `[{ atUs, title }]`, microseconds from the start of the
+   *   file: in MP4 and MOV a list (`chpl`) and the text track QuickTime
+   *   reads, in Matroska and WebM their Chapters.
+   * - `cover`: `{ bytes }`, a JPEG or a PNG, in MP4, M4A and Matroska.
    * - `onData(bytes, position)`: called with each piece of the file and
    *   where it belongs. Positions go up, except at `finish`, which goes
    *   back to write the media's length (and with `faststart` the index)
@@ -767,6 +771,8 @@ export class Sublime {
    *   file is gathered in memory and `finish()` returns it.
    *
    * See `Muxer` in `sublime-media.js` for `addTrack`, `addChunk`,
+   * `addDescription` and `copySamples` (a source's samples as they are,
+   * which come to `onData` as `{ blob, start, end, position }`),
    * `addVideoChunk`, `addAudioChunk`, `finish` and `close`. Chunks are
    * written in the order they are given: interleave the tracks by time
    * (encoders running side by side do).
@@ -777,6 +783,49 @@ export class Sublime {
     }
     const { Muxer } = this.#code();
     return new Muxer(this.#media(), format, options);
+  }
+
+  /**
+   * What a video decoder config says of its stream: its codec string and
+   * `description` (`avcC`, `hvcC`, `av1C`; a demuxer track's or an
+   * encoder's `decoderConfig`'s) as `{ codec, codecString, profile, level,
+   * bitDepth, chromaBitDepth, chroma, width, height, pixelAspect, colour,
+   * interlaced, refFrames, reorderFrames, entropy, pocType, spsId, ppsId,
+   * lengthSize }`, null where the codec or the description does not say.
+   * Throws for a description that cannot be read. `compatible` compares two.
+   */
+  parseVideoConfig(codec, description) {
+    return this.#code().parseVideoConfig(this.#media(), codec, description);
+  }
+
+  /**
+   * The `description` of the stream whose first key frame is `keyFrame`,
+   * for an encoder that gives none: H.264 and HEVC in the Annex B form
+   * with their parameter sets, or AV1. A Uint8Array.
+   */
+  videoDescription(codec, keyFrame) {
+    return this.#code().videoDescription(this.#media(), codec, keyFrame);
+  }
+
+  /**
+   * Whether two streams' pictures can follow one another in one track,
+   * from what `parseVideoConfig` says of each: `{ same, differences,
+   * notes }`, the differences in words. See `compatible` in
+   * `sublime-media.js`.
+   */
+  compatible(first, second) {
+    return this.#code().compatible(first, second);
+  }
+
+  /**
+   * Plain functions on H.264 and HEVC access units, none of which calls
+   * the module: `annexBToLengthPrefixed`, `lengthPrefixedToAnnexB`,
+   * `parameterSets`, `insertParameterSets` and `stripUnits`; see
+   * `sublime-media.js`.
+   */
+  get bitstream() {
+    const { annexBToLengthPrefixed, lengthPrefixedToAnnexB, parameterSets, insertParameterSets, stripUnits } = this.#code();
+    return { annexBToLengthPrefixed, lengthPrefixedToAnnexB, parameterSets, insertParameterSets, stripUnits };
   }
 
   /**

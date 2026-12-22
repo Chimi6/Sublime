@@ -19,12 +19,14 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use sublime::audio::{Metadata, TagKey};
+use sublime::audio::metadata::sniff_mime;
+use sublime::audio::{Metadata, Picture, TagKey};
 use sublime::converters::container;
 use sublime::converters::media::Container;
 use sublime::converters::sliced::{Failed, Outcome, Progress, Settings, Sliced};
 use sublime::format::Format;
 use sublime::io::isobmff::boxes::BoxWriter;
+use sublime::io::isobmff::chapters;
 use sublime::io::isobmff::demux;
 use sublime::io::isobmff::mux::{
     Brand, Finished, Layout, Mp4Writer, PacketTime, Patch, WriterOptions,
@@ -34,6 +36,8 @@ use sublime::io::matroska::push::{self, PushMuxer};
 use sublime::limits;
 use sublime::media::Demuxer;
 use sublime::media::options::CopyOptions;
+use sublime::media::params;
+use sublime::media::stream::Chapter;
 use sublime::media::stream::slices::Piece;
 use sublime::media::webcodecs::{self, DecoderConfig};
 use sublime::media::{Codec, MediaError, Source, Track, TrackKind, configs, rescale};
@@ -685,6 +689,35 @@ struct Extras {
     colour: Option<[u16; 4]>,
     /// The pixel aspect ratio, horizontal to vertical spacing.
     pixel_aspect: Option<(u32, u32)>,
+    /// Whether the samples carry parameter sets of their own (an `avc3`
+    /// or `hev1` sample entry).
+    in_band: bool,
+}
+
+impl Extras {
+    /// The boxes a video track's sample entry ends with: `colr` and
+    /// `pasp`.
+    fn entry_boxes(&self, quicktime: bool) -> Vec<u8> {
+        let mut boxes = BoxWriter::new();
+        if let Some([primaries, transfer, matrix, full]) = self.colour {
+            boxes.open(b"colr");
+            boxes.raw(if quicktime { b"nclc" } else { b"nclx" });
+            boxes.u16(primaries);
+            boxes.u16(transfer);
+            boxes.u16(matrix);
+            if !quicktime {
+                boxes.u8(if full != 0 { 0x80 } else { 0 });
+            }
+            boxes.close();
+        }
+        if let Some((horizontal, vertical)) = self.pixel_aspect {
+            boxes.open(b"pasp");
+            boxes.u32(horizontal);
+            boxes.u32(vertical);
+            boxes.close();
+        }
+        boxes.finish()
+    }
 }
 
 /// A push muxer the host holds by number.
@@ -705,6 +738,11 @@ struct Muxer {
     /// its configuration is read.
     waiting: Vec<Waiting>,
     waiting_bytes: usize,
+    /// Descriptions added to a track beside its own, until the writer
+    /// is made, and how many each track has with it.
+    descriptions: Vec<(usize, Track, Extras)>,
+    described: Vec<usize>,
+    chapters: Vec<Chapter>,
     /// What `finish` says beside the writer's own warnings.
     warnings: Vec<String>,
 }
@@ -712,6 +750,10 @@ struct Muxer {
 /// The most bytes of chunks held while an AV1 track's first key frame
 /// has not come.
 const MOST_WAITING_BYTES: usize = 32 << 20;
+
+/// The most bytes of a cover picture, and the most chapters.
+const MOST_COVER_BYTES: usize = 32 << 20;
+const MOST_CHAPTERS: usize = 10_000;
 
 impl Muxer {
     /// Whether every AV1 track has its configuration.
@@ -738,8 +780,9 @@ impl Muxer {
             tracks.push(made);
         }
         let metadata = std::mem::take(&mut self.metadata);
-        let mut pusher =
-            PushMuxer::new(webm, tracks, metadata).map_err(|error| error.to_string())?;
+        let chapters = std::mem::take(&mut self.chapters);
+        let mut pusher = PushMuxer::with_chapters(webm, tracks, metadata, chapters)
+            .map_err(|error| error.to_string())?;
         self.waiting_bytes = 0;
         for chunk in std::mem::take(&mut self.waiting) {
             pusher
@@ -838,8 +881,8 @@ fn number<T: std::str::FromStr>(key: &str, value: &str) -> Result<T, String> {
 /// Opens a muxer from `format=` (`mp4`, `mov`, `m4a`, `webm`, `mkv`),
 /// `layout=` (`end`, `reserve`, `front`: the index handed back at the
 /// end to be put in before the media, for a host that still holds the
-/// file; `fragmented`), `reserve=`, `fragment=` and `tag.NAME=` lines; its
-/// number. WebM and Matroska have one layout (`end`: clusters as they
+/// file; `fragmented`), `reserve=`, `fragment=`, `tag.NAME=` and
+/// `chapter=` (microseconds, a space, the title) lines; its number. WebM and Matroska have one layout (`end`: clusters as they
 /// fill, the seek index last).
 pub fn mux_open(text: &str) -> Result<usize, String> {
     let mut target = Target::Iso(Brand::Mp4);
@@ -847,11 +890,25 @@ pub fn mux_open(text: &str) -> Result<usize, String> {
     let mut reserve = DEFAULT_RESERVE;
     let mut fragment = 2000u32;
     let mut metadata = Metadata::default();
+    let mut chapters = Vec::new();
     for line in lines(text) {
         let (key, value) = line?;
         // A tag's name is the caller's own: it is not an option's.
         if let Some(tag) = key.strip_prefix("tag.") {
             metadata.add(TagKey::from_name(tag), value);
+            continue;
+        }
+        if key == "chapter" {
+            let (micros, title) = value.split_once(' ').unwrap_or((value, ""));
+            let micros: u64 = number("chapter time", micros)?;
+            if chapters.len() >= MOST_CHAPTERS {
+                return Err(format!("a file takes at most {MOST_CHAPTERS} chapters"));
+            }
+            chapters.push(Chapter {
+                start: micros.saturating_mul(1000).min(i64::MAX as u64),
+                title: title.trim().to_string(),
+                ..Chapter::default()
+            });
             continue;
         }
         let name = crate::option_name(key);
@@ -876,6 +933,7 @@ pub fn mux_open(text: &str) -> Result<usize, String> {
             _ => return Err(format!("unknown muxer option '{key}'")),
         }
     }
+    chapters.sort_by_key(|chapter| chapter.start);
     let layout = match layout {
         "end" => Layout::End,
         "reserve" => Layout::Reserve(reserve),
@@ -904,6 +962,9 @@ pub fn mux_open(text: &str) -> Result<usize, String> {
         pusher: None,
         waiting: Vec::new(),
         waiting_bytes: 0,
+        descriptions: Vec::new(),
+        described: Vec::new(),
+        chapters,
         warnings: Vec::new(),
     };
     MUXERS.with(|muxers| {
@@ -940,66 +1001,15 @@ fn with_muxer<T>(
 /// `width=`, `height=`, `rotation=`, `sampleRate=` or `sample-rate=`,
 /// `channels=`, `timescale=`, `language=`, `name=`) and its
 /// `description`; the track's number.
+///
+/// `sample-entry=` (`avc1`, `avc3`, `hvc1`, `hev1`) says whether the
+/// samples carry parameter sets of their own.
 pub fn mux_track(handle: usize, text: &str, description: &[u8]) -> Result<usize, String> {
     with_muxer(handle, |muxer| {
         if muxer.writer.is_some() || muxer.pusher.is_some() || !muxer.waiting.is_empty() {
             return Err("tracks are added before the first chunk".to_string());
         }
-        let mut config = DecoderConfig {
-            description,
-            ..DecoderConfig::default()
-        };
-        let mut timescale = None;
-        let mut language = None;
-        let mut name = None;
-        let mut extras = Extras::default();
-        for line in lines(text) {
-            let (key, value) = line?;
-            let option = crate::option_name(key);
-            match option.as_str() {
-                "codec" => config.codec = value,
-                "width" => config.width = number(key, value)?,
-                "height" => config.height = number(key, value)?,
-                "rotation" => config.rotation = number(key, value)?,
-                "sample-rate" => config.sample_rate = number(key, value)?,
-                "channels" => config.channels = number(key, value)?,
-                "timescale" => {
-                    timescale = Some(number::<u32>(key, value)?).filter(|scale| *scale > 0)
-                }
-                "language" => language = Some(value),
-                "name" => name = Some(value),
-                "encoder-delay" => extras.encoder_delay = Some(number(key, value)?),
-                "padding" => extras.padding = Some(number(key, value)?),
-                "colour" | "color" => {
-                    let mut codes = [0u16; 4];
-                    let mut parts = value.split(',');
-                    for code in &mut codes {
-                        let part = parts.next().unwrap_or("");
-                        *code = number::<u8>(key, part.trim())?.into();
-                    }
-                    extras.colour = Some(codes);
-                }
-                "pixel-aspect" => {
-                    let (horizontal, vertical) = value
-                        .split_once(':')
-                        .ok_or_else(|| format!("'{value}' is not a pixel aspect (h:v)"))?;
-                    let horizontal: u32 = number(key, horizontal)?;
-                    let vertical: u32 = number(key, vertical)?;
-                    if horizontal == 0 || vertical == 0 {
-                        return Err(format!("'{value}' is not a pixel aspect (h:v)"));
-                    }
-                    extras.pixel_aspect = Some((horizontal, vertical));
-                }
-                _ => return Err(format!("unknown track option '{key}'")),
-            }
-        }
-        let mut track = webcodecs::track(&config, timescale).map_err(|error| error.to_string())?;
-        if let Some(language) = language {
-            track.language = language.to_string();
-        }
-        if let Some(name) = name {
-            track.name = name.to_string();
-        }
+        let (track, mut extras) = read_track(text, description)?;
         if muxer.tracks.len() >= 32 {
             return Err("a muxer holds at most 32 tracks".to_string());
         }
@@ -1021,8 +1031,194 @@ pub fn mux_track(handle: usize, text: &str, description: &[u8]) -> Result<usize,
         muxer.rates.push(track.audio.map(|audio| audio.sample_rate));
         muxer.tracks.push(track);
         muxer.extras.push(extras);
+        muxer.described.push(1);
         Ok(muxer.tracks.len() - 1)
     })
+}
+
+/// Adds a description to track `track` beside its own, from the lines
+/// and the record `mux_track` takes: its number, from 1 (the track's
+/// own), for `mux_use`. MP4 and MOV only. A track whose parameter sets
+/// are in band gets no entry for it: only how far it reorders is noted.
+pub fn mux_description(
+    handle: usize,
+    track: usize,
+    text: &str,
+    description: &[u8],
+) -> Result<usize, String> {
+    with_muxer(handle, |muxer| {
+        let Target::Iso(brand) = muxer.target else {
+            return Err(
+                "a WebM or Matroska track has one configuration: give the track sampleEntry \"avc3\" (or \"hev1\"), so that other parameter sets go into its key frames"
+                    .to_string(),
+            );
+        };
+        let (described, extras) = read_track(text, description)?;
+        let in_band = muxer.extras.get(track).is_some_and(|own| own.in_band);
+        if !in_band {
+            let warning = format!(
+                "track {track} has several sample descriptions: Chrome and Firefox stop at the first change of one, and ffmpeg loses it when seeking or in a fragmented file; with sampleEntry \"avc3\" (\"hev1\" for HEVC) the file plays in each"
+            );
+            if !muxer.warnings.contains(&warning) {
+                muxer.warnings.push(warning);
+            }
+        }
+        let Some(count) = muxer.described.get_mut(track) else {
+            return Err(format!("there is no track {track}"));
+        };
+        match muxer.writer.as_mut() {
+            Some(writer) if in_band => writer.expect_reordering(track, reordering(&described)),
+            Some(writer) => {
+                writer.expect_reordering(track, reordering(&described));
+                writer
+                    .add_description(track, &described, extras.entry_boxes(brand == Brand::Mov))
+                    .map_err(|error| error.to_string())?;
+            }
+            None => {
+                let same = muxer.tracks.get(track).is_some_and(|own| {
+                    own.codec == described.codec && own.kind == TrackKind::Video
+                });
+                if !same {
+                    return Err(format!(
+                        "track {track} is not {}: a description is of the track's own codec",
+                        described.codec.name()
+                    ));
+                }
+                if *count >= 256 {
+                    return Err("a track takes at most 256 descriptions".to_string());
+                }
+                muxer.descriptions.push((track, described, extras));
+            }
+        }
+        *count += 1;
+        Ok(*count)
+    })
+}
+
+/// Says which of its descriptions (from 1) the chunks of track `track`
+/// to come are coded as.
+pub fn mux_use(handle: usize, track: usize, number: u32) -> Result<(), String> {
+    with_muxer(handle, |muxer| {
+        let Target::Iso(brand) = muxer.target else {
+            return Err("a WebM or Matroska track has one configuration".to_string());
+        };
+        if muxer.writer.is_none() {
+            muxer.writer = Some(make_writer(muxer, brand)?);
+        }
+        match muxer.writer.as_mut() {
+            Some(writer) => writer
+                .use_description(track, number)
+                .map_err(|error| error.to_string()),
+            None => Err("the muxer could not start".to_string()),
+        }
+    })
+}
+
+/// Gives the file a cover picture, a JPEG or a PNG, before its first
+/// chunk. A MOV or WebM file has no place for one: a warning at the end
+/// says so.
+pub fn mux_cover(handle: usize, data: &[u8]) -> Result<(), String> {
+    with_muxer(handle, |muxer| {
+        if muxer.writer.is_some() || muxer.pusher.is_some() {
+            return Err("a cover is given before the first chunk".to_string());
+        }
+        let mime = sniff_mime(data);
+        if !matches!(mime, "image/jpeg" | "image/png") {
+            return Err("a cover is a JPEG or a PNG".to_string());
+        }
+        if data.len() > MOST_COVER_BYTES {
+            return Err(format!(
+                "a cover of {} bytes is more than the {MOST_COVER_BYTES} taken",
+                data.len()
+            ));
+        }
+        match muxer.target {
+            Target::Iso(Brand::Mov) => muxer
+                .warnings
+                .push("the cover was left out: a MOV file has no place for one".to_string()),
+            Target::Matroska { webm: true } => muxer
+                .warnings
+                .push("the cover was left out: a WebM file has no place for one".to_string()),
+            _ => muxer.metadata.pictures.push(Picture {
+                kind: Picture::FRONT_COVER,
+                mime: mime.to_string(),
+                data: data.to_vec(),
+                ..Picture::default()
+            }),
+        }
+        Ok(())
+    })
+}
+
+/// The track a decoder config's lines and record describe, and what it
+/// asks of the file beside.
+fn read_track(text: &str, description: &[u8]) -> Result<(Track, Extras), String> {
+    let mut config = DecoderConfig {
+        description,
+        ..DecoderConfig::default()
+    };
+    let mut timescale = None;
+    let mut language = None;
+    let mut name = None;
+    let mut extras = Extras::default();
+    let mut entry_kind = None;
+    for line in lines(text) {
+        let (key, value) = line?;
+        let option = crate::option_name(key);
+        match option.as_str() {
+            "codec" => config.codec = value,
+            "width" => config.width = number(key, value)?,
+            "height" => config.height = number(key, value)?,
+            "rotation" => config.rotation = number(key, value)?,
+            "sample-rate" => config.sample_rate = number(key, value)?,
+            "channels" => config.channels = number(key, value)?,
+            "timescale" => timescale = Some(number::<u32>(key, value)?).filter(|scale| *scale > 0),
+            "language" => language = Some(value),
+            "name" => name = Some(value),
+            "encoder-delay" => extras.encoder_delay = Some(number(key, value)?),
+            "padding" => extras.padding = Some(number(key, value)?),
+            "colour" | "color" => {
+                let mut codes = [0u16; 4];
+                let mut parts = value.split(',');
+                for code in &mut codes {
+                    let part = parts.next().unwrap_or("");
+                    *code = number::<u8>(key, part.trim())?.into();
+                }
+                extras.colour = Some(codes);
+            }
+            "pixel-aspect" => {
+                let (horizontal, vertical) = value
+                    .split_once(':')
+                    .ok_or_else(|| format!("'{value}' is not a pixel aspect (h:v)"))?;
+                let horizontal: u32 = number(key, horizontal)?;
+                let vertical: u32 = number(key, vertical)?;
+                if horizontal == 0 || vertical == 0 {
+                    return Err(format!("'{value}' is not a pixel aspect (h:v)"));
+                }
+                extras.pixel_aspect = Some((horizontal, vertical));
+            }
+            "sample-entry" => entry_kind = Some(value),
+            _ => return Err(format!("unknown track option '{key}'")),
+        }
+    }
+    let mut track = webcodecs::track(&config, timescale).map_err(|error| error.to_string())?;
+    if let Some(language) = language {
+        track.language = language.to_string();
+    }
+    if let Some(name) = name {
+        track.name = name.to_string();
+    }
+    extras.in_band = match (entry_kind, &track.codec) {
+        (None, _) | (Some("avc1"), Codec::H264) | (Some("hvc1"), Codec::Hevc) => false,
+        (Some("avc3"), Codec::H264) | (Some("hev1"), Codec::Hevc) => true,
+        (Some(kind), codec) => {
+            return Err(format!(
+                "'{kind}' is not a sample entry of {} (H.264 has avc1 and avc3, HEVC hvc1 and hev1)",
+                codec.name()
+            ));
+        }
+    };
+    Ok((track, extras))
 }
 
 /// Gives track `track` the padding its encoder put after its last
@@ -1063,6 +1259,13 @@ pub struct ChunkTime {
     pub key: bool,
 }
 
+/// The most frames a video stream's configuration says it reorders.
+fn reordering(track: &Track) -> u32 {
+    params::describe(&track.codec, &track.config, b"    ")
+        .reorder
+        .unwrap_or(0)
+}
+
 /// The MP4, MOV or M4A writer of a muxer's tracks, with what each
 /// asked for beside them.
 fn make_writer(muxer: &mut Muxer, brand: Brand) -> Result<Mp4Writer, String> {
@@ -1072,6 +1275,7 @@ fn make_writer(muxer: &mut Muxer, brand: Brand) -> Result<Mp4Writer, String> {
         metadata: std::mem::take(&mut muxer.metadata),
     };
     let tracks = std::mem::take(&mut muxer.tracks);
+    let reorders: Vec<u32> = tracks.iter().map(reordering).collect();
     let shapes: Vec<(Codec, bool, u32)> = tracks
         .iter()
         .map(|track| {
@@ -1105,26 +1309,36 @@ fn make_writer(muxer: &mut Muxer, brand: Brand) -> Result<Mp4Writer, String> {
             writer.set_roll(index, -1);
         }
         if *video {
-            let mut boxes = BoxWriter::new();
-            if let Some([primaries, transfer, matrix, full]) = extras.colour {
-                boxes.open(b"colr");
-                boxes.raw(if quicktime { b"nclc" } else { b"nclx" });
-                boxes.u16(primaries);
-                boxes.u16(transfer);
-                boxes.u16(matrix);
-                if !quicktime {
-                    boxes.u8(if full != 0 { 0x80 } else { 0 });
-                }
-                boxes.close();
-            }
-            if let Some((horizontal, vertical)) = extras.pixel_aspect {
-                boxes.open(b"pasp");
-                boxes.u32(horizontal);
-                boxes.u32(vertical);
-                boxes.close();
-            }
-            writer.set_entry_boxes(index, boxes.finish(), true);
+            writer.set_entry_boxes(index, extras.entry_boxes(quicktime), true);
         }
+        if extras.in_band {
+            writer.set_in_band(index);
+        }
+        writer.expect_reordering(index, reorders.get(index).copied().unwrap_or(0));
+    }
+    for (track, described, extras) in std::mem::take(&mut muxer.descriptions) {
+        writer.expect_reordering(track, reordering(&described));
+        if muxer.extras.get(track).is_some_and(|own| own.in_band) {
+            continue;
+        }
+        writer
+            .add_description(track, &described, extras.entry_boxes(quicktime))
+            .map_err(|error| error.to_string())?;
+    }
+    if !muxer.chapters.is_empty() {
+        if matches!(muxer.layout, Layout::Fragmented(_)) {
+            muxer.warnings.push(
+                "a fragmented file has its chapters as a list only (chpl), without the text track QuickTime reads"
+                    .to_string(),
+            );
+        } else if muxer.chapters.len() > chapters::MOST_LISTED {
+            muxer.warnings.push(format!(
+                "the chapter list (chpl) holds the first {} of {} chapters; the text track holds them all",
+                chapters::MOST_LISTED,
+                muxer.chapters.len()
+            ));
+        }
+        writer.set_chapters(std::mem::take(&mut muxer.chapters));
     }
     Ok(writer)
 }

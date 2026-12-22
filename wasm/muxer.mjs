@@ -6,7 +6,9 @@
 // Each part names what it holds the muxer to: in a worker, the bytes it
 // keeps, fast start going back once, the order chunks are written in,
 // timescales and decode times, priming and padding, colour and shape,
-// WebM's index, and createAudioEncoder against encodeAudio. Where ffprobe
+// WebM's index, samples copied from a file beside an encoder's
+// (copySamples), chapters and a cover, and createAudioEncoder against
+// encodeAudio. Where ffprobe
 // is installed, every file is also given to it (no errors, start times);
 // SUBLIME_MEDIA_DUMP=<dir> leaves the files there.
 import { spawnSync } from "node:child_process";
@@ -601,6 +603,235 @@ for (const format of ["mp4", "mkv"]) {
     const scale = u32(mdhd, 12);
     check(elst && i32(elst, 12) === Math.round(2 * 1024 / 12288 * scale), `video encoderDelay: the edit skips only the reordering: ${elst && Buffer.from(elst).toString("hex")}`);
   }
+}
+
+// --- 10. Samples copied from a file, joined to an encoder's chunks ---
+// The source is 36 frames in closed groups of 12 with B-frames; the first
+// eight frames before its second group come from another encode. Each
+// joined file is held to the bytes of what went in, frame by frame, and
+// ffmpeg decodes it. (bench/pairs/smart-render does the same with every
+// decoded picture compared, and in browsers.)
+const grouped = new Uint8Array(readFileSync("tests/fixtures/demux/h264-fragmented.mp4"));
+const groupedDemuxer = await sublime.openDemuxer(new Blob([grouped]));
+const [groupedVideo, groupedSound] = groupedDemuxer.tracks;
+const groupedIndex = await groupedDemuxer.index(groupedVideo.id);
+const headDemuxer = await sublime.openDemuxer(new Blob([readFileSync("tests/fixtures/demux/h264-edge.mp4")]));
+const [headVideo] = headDemuxer.tracks;
+const headIndex = await headDemuxer.index(headVideo.id);
+const headPackets = await headDemuxer.read(headVideo.id, 0, headIndex.count);
+const headConfig = { codec: headVideo.codecString, codedWidth: 64, codedHeight: 64, description: headVideo.description };
+const whole = headPackets.length;
+headDemuxer.close();
+const throws = async (run) => {
+  try {
+    await run();
+    return "";
+  } catch (error) {
+    return error.message;
+  }
+};
+/** Adds the other encode's frames, their decode times left out, at the source's pace. */
+const addHead = async (mux, track) => {
+  for (const { sample: at, data } of headPackets) {
+    const frame = (headIndex.dts[at] + headIndex.ptsOffset[at] - headIndex.startTicks) / headIndex.duration[0];
+    await mux.addChunk(track, data, { timestamp: Math.round(frame * 1e6 / 12), duration: Math.round(1e6 / 12), key: (headIndex.flags[at] & 1) === 1 });
+  }
+};
+const sample = groupedIndex.duration[0];
+const own = sublime.bitstream.parameterSets("avc1", groupedVideo.description).units;
+const headSets = sublime.bitstream.parameterSets("avc1", headConfig.description).units;
+/** The NAL units of a sample. */
+const unitsOf = (bytes) => {
+  const units = [];
+  for (let at = 0; at < bytes.length; at += 4 + u32(bytes, at)) {
+    units.push(bytes.subarray(at + 4, at + 4 + u32(bytes, at)));
+  }
+  return units;
+};
+for (const [format, sampleEntry, layout, streamed] of [
+  ["mp4", "avc3", "faststart", false], ["mp4", "avc3", "end", true], ["mp4", "avc3", "fragmented", true],
+  ["mov", "avc3", "faststart", false], ["mkv", "avc3", undefined, true],
+  ["mp4", undefined, "faststart", false], ["mp4", undefined, "end", true],
+]) {
+  const name = `copied (${format}, ${sampleEntry ?? "avc1"}, ${layout ?? "clusters"})`;
+  const pieces = [];
+  const mux = sublime.createMuxer(format, {
+    ...(layout ? { layout } : {}),
+    ...(streamed ? { onData: (data, position) => pieces.push([data, position]) } : {}),
+  });
+  const track = mux.addTrack(headConfig, { timescale: groupedIndex.timescale, sampleEntry });
+  const audio = mux.addTrack({ codec: groupedSound.codecString, description: groupedSound.description, sampleRate: groupedSound.sampleRate, numberOfChannels: groupedSound.channels });
+  await addHead(mux, track);
+  const first = await mux.copySamples(track, groupedDemuxer, groupedVideo.id, 12, 12, { atTicks: whole * sample });
+  check(first.endTicks === (whole + 12) * sample, `${name}: the copy ends where its last frame does: ${first.endTicks}`);
+  await mux.copySamples(track, groupedDemuxer, groupedVideo.id, 24, 12, { atTicks: first.endTicks });
+  const soundIndex = await groupedDemuxer.index(groupedSound.id);
+  await mux.copySamples(audio, groupedDemuxer, groupedSound.id, 0, soundIndex.count, { atTicks: 0 });
+  const finished = await mux.finish();
+  let file;
+  const ranges = pieces.filter(([data]) => !(data instanceof Uint8Array));
+  if (streamed) {
+    file = new Uint8Array(finished.size);
+    for (const [data, position] of pieces) {
+      file.set(data instanceof Uint8Array ? data : new Uint8Array(await data.blob.slice(data.start, data.end).arrayBuffer()), position);
+    }
+    check(finished.bytes === null && finished.blob === null, `${name}: with onData finish gives no file`);
+    check(ranges.every(([data, position]) => data.position === position), `${name}: a range says where it belongs`);
+    check(layout === "end" ? ranges.length > 0 : ranges.length === 0, `${name}: ${ranges.length} ranges of the source`);
+  } else {
+    check(finished.bytes === null && finished.blob instanceof Blob && finished.blob.size === finished.size, `${name}: the file is a Blob: ${finished.blob?.size} of ${finished.size}`);
+    file = new Uint8Array(await finished.blob.arrayBuffer());
+  }
+  check(finished.warnings.some((said) => said.includes("several sample descriptions")) === !sampleEntry, `${name}: warnings: ${finished.warnings}`);
+  const probed = ffprobe(`copied-${sampleEntry ?? "avc1"}-${layout ?? "clusters"}.${format}`, file);
+  check(!probed || probed.errors === "" || (!sampleEntry && layout === "fragmented"), `${name}: ffprobe: ${JSON.stringify(probed)}`);
+  if (sampleEntry && format !== "mkv") {
+    const joined = await sublime.openDemuxer(new Blob([file]));
+    const [out] = joined.tracks;
+    const index = await joined.index(out.id);
+    check(out.codecString.startsWith("avc3.") && index.count === whole + 24, `${name}: ${out.codecString}, ${index.count} samples`);
+    const shown = [...index.dts].map((dts, at) => (dts + index.ptsOffset[at] - index.startTicks) / sample).sort((left, right) => left - right);
+    check(shown.every((time, at) => time === at), `${name}: every frame at its time: ${shown}`);
+    const packetsOut = await joined.read(out.id, 0, index.count);
+    const packetsIn = await groupedDemuxer.read(groupedVideo.id, 12, 24);
+    for (const { sample: at, data } of packetsOut) {
+      const from = at < whole ? headPackets[at].data : packetsIn[at - whole].data;
+      const sets = index.flags[at] & 1 ? (at < whole ? headSets : own) : [];
+      const units = unitsOf(data);
+      const expected = [...sets, ...unitsOf(from)];
+      check(units.length === expected.length && units.every((unit, place) => same(unit, expected[place])), `${name}: sample ${at} is the one given${sets.length ? ", its parameter sets before it" : ""}`);
+    }
+    joined.close();
+  } else if (!sampleEntry) {
+    const stsd = box(file, "stsd");
+    const stsc = box(file, "stsc");
+    const rows = Array.from({ length: u32(stsc, 4) }, (_, row) => u32(stsc, 8 + row * 12 + 8));
+    check(u32(stsd, 4) === 2 && rows[0] === 1 && rows.at(-1) === 2, `${name}: two descriptions, the copied samples on the second: ${u32(stsd, 4)}, ${rows}`);
+  }
+}
+{
+  // A source that is not a Blob: its samples are read, and the file is bytes.
+  const source = { size: grouped.length, read: (offset, length) => grouped.subarray(offset, offset + length) };
+  const demuxer = await sublime.openDemuxer(source);
+  const mux = sublime.createMuxer("mp4", { faststart: true });
+  const track = mux.addTrack({ codec: groupedVideo.codecString, description: groupedVideo.description, codedWidth: 64, codedHeight: 64 });
+  await mux.copySamples(track, demuxer, groupedVideo.id, 0, 12, { atTicks: 0 });
+  const finished = await mux.finish();
+  check(finished.bytes instanceof Uint8Array && finished.blob === null && finished.warnings.length === 0, `copied from a reader: the file is bytes: ${finished.warnings}`);
+  const probed = ffprobe("copied-reader.mp4", finished.bytes);
+  check(!probed || (probed.errors === "" && Number(probed.streams[0].nb_frames) === 12), `copied from a reader: ${JSON.stringify(probed)}`);
+  demuxer.close();
+}
+{
+  // What a copy refuses, by name, and leaves the muxer usable after.
+  const openGroups = await sublime.openDemuxer(new Blob([readFileSync("tests/fixtures/demux/h264-open.mp4")]));
+  const [openVideo] = openGroups.tracks;
+  const mux = sublime.createMuxer("mp4");
+  const track = mux.addTrack(headConfig, { timescale: groupedIndex.timescale, sampleEntry: "avc3" });
+  const copy = (...given) => throws(() => mux.copySamples(track, ...given));
+  const refusals = [
+    [/closed group/, await copy(openGroups, openVideo.id, 12, 12, { atTicks: 0 })],
+    [/closed group/, await copy(groupedDemuxer, groupedVideo.id, 13, 2, { atTicks: 0 })],
+    [/whole number/, await copy(groupedDemuxer, groupedVideo.id, 12, 12)],
+    [/no track/, await copy(groupedDemuxer, 99, 12, 12, { atTicks: 0 })],
+    [/not converted/, await copy(groupedDemuxer, groupedSound.id, 0, 1, { atTicks: 0 })],
+    [/36 samples/, await copy(groupedDemuxer, groupedVideo.id, 24, 13, { atTicks: 0 })],
+    [/count at least/, await copy(groupedDemuxer, groupedVideo.id, 24, 0, { atTicks: 0 })],
+  ];
+  await addHead(mux, track);
+  refusals.push([/already has a chunk/, await copy(groupedDemuxer, groupedVideo.id, 12, 12, { atTicks: sample })]);
+  const copying = mux.copySamples(track, groupedDemuxer, groupedVideo.id, 12, 12, { atTicks: whole * sample });
+  refusals.push([/await copySamples/, await throws(() => mux.finish())]);
+  refusals.push([/await copySamples/, await throws(() => mux.addChunk(track, headPackets[0].data, { timestamp: 9e6, key: true }))]);
+  await copying;
+  refusals.push([/shown among them/, await throws(() => mux.addChunk(track, headPackets[0].data, { timestamp: 1e6, key: true }))]);
+  refusals.push([/no description 7/, await throws(() => mux.addChunk(track, headPackets[0].data, { timestamp: 9e6, key: true, description: 7 }))]);
+  const webm = sublime.createMuxer("mkv", { video: headConfig });
+  refusals.push([/one configuration/, await throws(() => webm.addDescription(0, { ...headConfig, description: groupedVideo.description }))]);
+  webm.close();
+  for (const [wanted, said] of refusals) {
+    check(wanted.test(said), `copySamples refuses: ${wanted}, said "${said}"`);
+  }
+  const finished = await mux.finish();
+  const info = await sublime.probe(finished.blob);
+  check(info.tracks[0].samples === whole + 12, `after refusals the file is whole: ${JSON.stringify(info.tracks)}`);
+  openGroups.close();
+}
+groupedDemuxer.close();
+
+// --- 11. What a config says, two compared, and the bitstream helpers ---
+{
+  const { annexBToLengthPrefixed, lengthPrefixedToAnnexB, insertParameterSets, stripUnits } = sublime.bitstream;
+  const parsed = await sublime.parseVideoConfig(videoConfig.codec, videoConfig.description);
+  const wanted = { codec: "h264", profile: "High", level: 1, bitDepth: 8, chroma: "420", width: 64, height: 64, pixelAspect: [1, 1], interlaced: false, entropy: "cabac", pocType: 0, spsId: 0, ppsId: 0, lengthSize: 4 };
+  for (const [key, value] of Object.entries(wanted)) {
+    check(JSON.stringify(parsed[key]) === JSON.stringify(value), `parseVideoConfig: ${key} is ${JSON.stringify(parsed[key])}`);
+  }
+  for (const [file, codec] of [["hevc-hdr10", "hevc"], ["av1", "av1"], ["vp9", "vp9"]]) {
+    const demuxer = await sublime.openDemuxer(new Blob([readFileSync(`tests/fixtures/demux/${file}.mp4`)]));
+    const [track] = demuxer.tracks;
+    const config = await sublime.parseVideoConfig(track.codecString, track.description);
+    check(config.codec === codec && config.bitDepth === track.bitDepth && config.codecString === track.codecString, `parseVideoConfig: ${file}: ${JSON.stringify(config)}`);
+    const verdict = sublime.compatible(parsed, config);
+    check(!verdict.same && verdict.differences.some((said) => said === `codec: h264 and ${codec}`), `compatible: ${JSON.stringify(verdict)}`);
+    for (let end = 1; end < track.description.length; end += 1) {
+      const said = await throws(() => sublime.parseVideoConfig(track.codecString, track.description.slice(0, end)));
+      check(!/unreachable|out of bounds/.test(said), `parseVideoConfig: ${file} cut to ${end}: ${said}`);
+    }
+    demuxer.close();
+  }
+  check(sublime.compatible(parsed, { ...parsed, level: 4, refFrames: 1 }).same, "compatible: a level is no obstacle");
+  const wide = sublime.compatible(parsed, { ...parsed, width: 128, colour: { primaries: 1, transfer: 1, matrix: 1, fullRange: false } });
+  check(wide.differences.join("; ") === "size: 64x64 and 128x64; colour: not stated and bt709, limited range", `compatible: ${wide.differences.join("; ")}`);
+  for (const [codec, description] of [["avc1.64000a", videoConfig.description.slice(0, 9)], ["avc1.64000a", undefined], ["opus", videoConfig.description]]) {
+    check(await throws(() => sublime.parseVideoConfig(codec, description)) !== "", `parseVideoConfig refuses ${codec} with ${description?.length} bytes`);
+  }
+
+  const key = video[0].data;
+  check(same(annexBToLengthPrefixed(lengthPrefixedToAnnexB(key)), key), "Annex B and back is the same access unit");
+  const delimiter = Uint8Array.of(0, 0, 0, 2, 9, 0xF0);
+  const delimited = new Uint8Array([...delimiter, ...key]);
+  const carrying = insertParameterSets("avc1", delimited, videoConfig.description);
+  check(unitsOf(carrying).slice(0, 3).map((unit) => unit[0] & 31).join() === "9,7,8", "parameter sets go after the delimiter");
+  const bare = stripUnits("avc1", carrying, { parameterSets: true });
+  check(unitsOf(bare).every((unit) => [1, 5].includes(unit[0] & 31)), "stripUnits leaves the picture");
+  check(same(bare, stripUnits("h264", key)), "stripUnits leaves the picture as it was");
+  const implied = await sublime.videoDescription("avc1.64000a", lengthPrefixedToAnnexB(carrying));
+  check(same(implied, videoConfig.description), "videoDescription makes the record the file has");
+  for (let end = 0; end < 80; end += 1) {
+    // Cut anywhere: an error or an answer, never a hang.
+    await throws(() => stripUnits("avc1", carrying.subarray(0, end)));
+    await throws(() => insertParameterSets("hvc1", carrying, carrying.subarray(0, end)));
+    await throws(() => insertParameterSets("avc1", carrying, videoConfig.description.subarray(0, end)));
+    await throws(() => sublime.videoDescription("hvc1", carrying.subarray(0, end)));
+  }
+  check(await throws(() => annexBToLengthPrefixed(Uint8Array.of(1, 2, 3))) !== "", "bytes without a start code are refused");
+}
+
+// --- 12. Chapters and a cover ---
+{
+  const cover = new Uint8Array(readFileSync("tests/fixtures/png/basn2c08.png"));
+  const chapters = [{ atUs: 0, title: "Opening" }, { atUs: 250_000, title: "Zwölf\nUhr" }];
+  for (const [format, layout] of [["mp4", "faststart"], ["mp4", "fragmented"], ["mov", "end"], ["mkv"]]) {
+    const name = `chapters (${format}, ${layout ?? "clusters"})`;
+    const mux = sublime.createMuxer(format, { ...(layout ? { layout } : {}), chapters, cover: { bytes: cover, mime: "image/png" }, video: headConfig });
+    await addHead(mux, 0);
+    const { bytes, warnings } = await mux.finish();
+    check(warnings.some((said) => said.includes("cover")) === (format === "mov"), `${name}: warnings: ${warnings}`);
+    check(format === "mov" || Buffer.from(bytes).includes(Buffer.from(cover)), `${name}: the cover is in the file`);
+    const probed = ffprobe(`chapters-${layout ?? "clusters"}.${format}`, bytes);
+    check(!probed || probed.errors === "", `${name}: ffprobe: ${JSON.stringify(probed)}`);
+    if (probed) {
+      const run = spawnSync("ffprobe", ["-v", "error", "-show_chapters", "-of", "json", `${scratch}/chapters-${layout ?? "clusters"}.${format}`]);
+      const said = JSON.parse(run.stdout.toString()).chapters.map((chapter) => `${Number(chapter.start_time)} ${chapter.tags.title}`);
+      check(said.join("|") === "0 Opening|0.25 Zwölf Uhr", `${name}: ffprobe reads ${said.join("|")}`);
+    }
+  }
+  const said = await throws(async () => {
+    const mux = sublime.createMuxer("mp4", { cover: { bytes: Uint8Array.of(1, 2, 3) }, video: headConfig });
+    await mux.finish();
+  });
+  check(/JPEG or a PNG/.test(said), `a cover that is no picture is refused: ${said}`);
 }
 
 if (threaded) {
