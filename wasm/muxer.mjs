@@ -961,6 +961,49 @@ for (const timescale of [24_000, 96_000, 1_000_000]) {
   check(warnings.length === 2 && /samples of padding at the end are played/.test(warnings[1]), `AAC in Matroska: padding known too late is reported: ${warnings}`);
 }
 
+// --- 15. Where a copy is decoded ---
+{
+  const demuxer = await sublime.openDemuxer(new Blob([grouped]));
+  const [picture] = demuxer.tracks;
+  const index = await demuxer.index(picture.id);
+  // Three runs with one delay of decoding before showing over all of
+  // them, wider than the source's own.
+  const delay = 5 * sample;
+  for (const timescale of [index.timescale, 1000, 30_000]) {
+    const mux = sublime.createMuxer("mp4");
+    const track = mux.addTrack({ codec: picture.codecString, description: picture.description, codedWidth: 64, codedHeight: 64 }, { timescale });
+    let at = 0;
+    for (const first of [0, 12, 24]) {
+      const wait = Math.round(delay * timescale / index.timescale);
+      const run = await mux.copySamples(track, demuxer, picture.id, first, 12, { atTicks: at, dtsAtTicks: at - wait });
+      check(Math.abs(run.dtsEndTicks - (run.endTicks - wait)) <= 1, `dtsAtTicks (${timescale}): decoded to ${run.dtsEndTicks}, shown to ${run.endTicks}`);
+      at = run.endTicks;
+    }
+    const { blob, warnings } = await mux.finish();
+    const joined = await sublime.openDemuxer(blob);
+    const made = await joined.index(joined.tracks[0].id);
+    const rising = made.dts.every((dts, place) => place === 0 || dts > made.dts[place - 1]);
+    const close = made.dts.every((dts, place) => Math.abs((dts - made.dts[0]) / timescale - (index.dts[place] - index.dts[0]) / index.timescale) <= 1.5 / timescale);
+    check(warnings.length === 0 && rising && close && Math.abs(made.ptsOffset[0] - Math.round(delay * timescale / index.timescale)) <= 1, `dtsAtTicks (${timescale}): ${made.dts} with ${made.ptsOffset}`);
+    joined.close();
+  }
+  const mux = sublime.createMuxer("mp4");
+  const track = mux.addTrack({ codec: picture.codecString, description: picture.description, codedWidth: 64, codedHeight: 64 }, { timescale: index.timescale });
+  const copy = (first, times) => throws(() => mux.copySamples(track, demuxer, picture.id, first, 12, times));
+  check(/after it is shown: give -?\d+ or less/.test(await copy(0, { atTicks: 0, dtsAtTicks: 0 })), "dtsAtTicks too late for B-frames is refused");
+  check(/whole number/.test(await copy(0, { atTicks: 0, dtsAtTicks: 0.5 })), "dtsAtTicks between ticks is refused");
+  check(await copy(0, { atTicks: 0, dtsAtTicks: -delay }) === "", "a decode time below zero is taken");
+  check(/before the track's last one/.test(await copy(12, { atTicks: 12 * sample, dtsAtTicks: 0 })), "a copy decoded before what the track has is refused");
+  mux.close();
+  // Chunks without decode times, then a copy with one: named, not guessed.
+  const mixed = sublime.createMuxer("mp4");
+  const mixedTrack = mixed.addTrack(headConfig, { timescale: index.timescale, sampleEntry: "avc3" });
+  await addHead(mixed, mixedTrack);
+  check(/without decode times/.test(await throws(() => mixed.copySamples(mixedTrack, demuxer, picture.id, 12, 12, { atTicks: whole * sample, dtsAtTicks: 0 }))), "dtsAtTicks after chunks without dts is refused");
+  mixed.close();
+  demuxer.close();
+}
+
 if (threaded) {
   sublime.close();
 }

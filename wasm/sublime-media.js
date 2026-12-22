@@ -828,6 +828,8 @@ export class Muxer {
       copied: -Infinity,
       /** Whether the track's chunks come with decode times (its first says). */
       decoded: null,
+      /** The latest decode time given (microseconds). */
+      latestDecode: -Infinity,
       copying: false,
     });
     this.#step(() => chain(this.#backend.muxTrack(this.#handle, text, description), (answer) => {
@@ -912,9 +914,13 @@ export class Muxer {
    * Adds `count` samples of a file opened with `openDemuxer`, from
    * `first` in decode order, to track `track` as they are: nothing is
    * decoded or encoded, and from a `Blob` source their bytes are not read
-   * either. The first is shown at `atTicks` (in the track's own ticks: give
-   * `addTrack` the source's `timescale` and no time is rounded), the rest
-   * as far after it as in the source. A video run starts at a sample
+   * either. The first is shown at `atTicks`, its presentation time (in the
+   * track's own ticks: give `addTrack` the source's `timescale` and no time
+   * is rounded; otherwise each is rounded once, to the nearest), the rest
+   * as far after it as in the source. `dtsAtTicks`, when given, is the
+   * first one's decode time, the rest decoded as far after it as in the
+   * source: one delay for all the parts of a track, whose other chunks
+   * then come with `meta.dts`. A video run starts at a sample
    * flagged 1 (a closed group's key frame) and is made to end where a
    * group does; its description is added to the track as
    * `addDescription` does, or its parameter sets go in band.
@@ -925,20 +931,24 @@ export class Muxer {
    * A fragmented, WebM or Matroska file, and a source that is not a
    * `Blob`, have the bytes read, a few megabytes at a time.
    *
-   * Resolves to `{ endTicks, bytes }`: where the last frame ends, which is
-   * where the next stretch starts, and the bytes copied. Await it before
-   * anything else is added to the track, and before `finish`. Leave decode
-   * times out of a track's other chunks (`meta.dts`): they are worked out
-   * across the joins.
+   * Resolves to `{ endTicks, dtsEndTicks, bytes }`: where the last frame
+   * ends, which is where the next stretch starts, the same of the last one
+   * decoded (null without decode times), and the bytes copied. Await it
+   * before anything else is added to the track, and before `finish`.
+   * Without `dtsAtTicks` leave decode times out of the track's other
+   * chunks too (`meta.dts`): they are worked out across the joins.
    */
   async copySamples(track, demuxer, sourceTrackId, first, count, options = {}) {
-    const { atTicks } = named(options);
+    const { atTicks, dtsAtTicks } = named(options);
     const state = this.#tracks[track];
     if (!state) {
       throw new Error(`there is no track ${track}`);
     }
     if (!Number.isSafeInteger(atTicks)) {
       throw new TypeError("atTicks is the time the first sample is shown at, a whole number of the track's ticks");
+    }
+    if (dtsAtTicks !== undefined && !Number.isSafeInteger(dtsAtTicks)) {
+      throw new TypeError("dtsAtTicks is the time the first sample is decoded at, a whole number of the track's ticks (below zero is taken)");
     }
     if (!Number.isInteger(first) || !Number.isInteger(count) || first < 0 || count < 1) {
       throw new RangeError("first and count must be whole numbers, count at least 1");
@@ -957,7 +967,7 @@ export class Muxer {
     state.copying = true;
     try {
       const index = await demuxer.index(sourceTrackId);
-      return await this.#copy(track, state, demuxer, source, index, first, count, atTicks);
+      return await this.#copy(track, state, demuxer, source, index, first, count, atTicks, dtsAtTicks);
     } finally {
       state.copying = false;
     }
@@ -972,7 +982,7 @@ export class Muxer {
     }
   }
 
-  async #copy(track, state, demuxer, source, index, first, count, atTicks) {
+  async #copy(track, state, demuxer, source, index, first, count, atTicks, dtsAtTicks) {
     const end = first + count;
     if (end > index.count) {
       throw new RangeError(`the source's track has ${index.count} samples, not ${end}`);
@@ -991,7 +1001,31 @@ export class Muxer {
       }
     }
     const { timescale } = state;
-    const ticks = (time) => atTicks + Math.round((time - start) * timescale / index.timescale);
+    // Every time is worked out from the run's first sample, never from
+    // the one before it: each is rounded once, to the nearest tick, so
+    // none is off by more than half of one however long the run, and
+    // rising times stay rising.
+    const scaled = (time) => Math.round(time * timescale / index.timescale);
+    const ticks = (time) => atTicks + scaled(time - start);
+    const stated = dtsAtTicks !== undefined;
+    if (stated && state.decoded === false) {
+      throw new Error(`track ${track}'s chunks came without decode times (meta.dts): give dtsAtTicks to every copy and dts to every chunk of a track, or to none`);
+    }
+    const firstDecoded = stated ? dtsAtTicks : atTicks - scaled(start - index.dts[first]);
+    const decodedAt = (time) => firstDecoded + scaled(time - index.dts[first]);
+    const withDecode = stated || state.decoded === true;
+    if (withDecode) {
+      if (firstDecoded * 1e6 / timescale < state.latestDecode - 0.5) {
+        throw new Error(`the copy's first sample is decoded at tick ${firstDecoded}, before the track's last one (tick ${Math.round(state.latestDecode * timescale / 1e6)})`);
+      }
+      let early = 0;
+      for (let sample = first; sample < end; sample += 1) {
+        early = Math.max(early, decodedAt(index.dts[sample]) - ticks(shown(sample)));
+      }
+      if (early > 0) {
+        throw new Error(`with dtsAtTicks ${firstDecoded} a sample is decoded ${early} ticks after it is shown: give ${firstDecoded - early} or less`);
+      }
+    }
     const micros = (time) => time * 1e6 / timescale;
     if (micros(atTicks) - state.latest < 1) {
       throw new Error(`the copy starts at ${Math.round(micros(atTicks))} µs and track ${track} already has a chunk at ${Math.round(state.latest)} µs`);
@@ -1041,7 +1075,7 @@ export class Muxer {
         size: pieces.reduce((sum, piece) => sum + (piece instanceof Uint8Array ? piece.length : piece.end - piece.start), 0),
         pieces,
         timestamp: micros(time),
-        decode: state.decoded ? micros(ticks(index.dts[sample])) : NaN,
+        decode: withDecode ? micros(decodedAt(index.dts[sample])) : NaN,
         duration: micros(after - time),
         key: state.isVideo ? index.flags[sample] & 1 : 1,
         description: which,
@@ -1103,7 +1137,8 @@ export class Muxer {
     }
     state.latest = Math.max(state.latest, micros(latest));
     state.copied = state.latest;
-    return { endTicks, bytes };
+    const dtsEndTicks = decodedAt(index.dts[end - 1] + lasts(end - 1));
+    return { endTicks, dtsEndTicks: withDecode ? dtsEndTicks : null, bytes };
   }
 
   /**
@@ -1140,6 +1175,9 @@ export class Muxer {
   #push(track, state, chunk) {
     this.#started = true;
     state.decoded ??= !Number.isNaN(chunk.decode);
+    if (chunk.decode > state.latestDecode) {
+      state.latestDecode = chunk.decode;
+    }
     // The module needs the bytes when it gathers pieces, and once for a
     // track whose configuration is in its first key chunk.
     const withBytes = !this.#takesSizes || (state.needsBytes && chunk.key === 1);

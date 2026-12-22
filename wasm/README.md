@@ -1628,7 +1628,7 @@ The muxer:
   when it is not square. Every video track gets a `btrt` (its largest
   sample, its highest bit rate over a second, its mean).
 - `addDescription(track, config, { colorSpace, pixelAspect })` and
-  `copySamples(track, demuxer, sourceTrackId, first, count, { atTicks })`:
+  `copySamples(track, demuxer, sourceTrackId, first, count, { atTicks, dtsAtTicks })`:
   see "Samples copied beside encoded ones".
 - `addChunk(track, chunk, meta)`: `chunk` is an `EncodedVideoChunk` or
   `EncodedAudioChunk`, or its bytes (a typed array or `ArrayBuffer`) with
@@ -1676,12 +1676,13 @@ const { endTicks } = await mux.copySamples(video, demuxer, source.id, from, coun
 ```
 
 - **`await copySamples(track, demuxer, sourceTrackId, first, count,
-  { atTicks })`** copies samples `first` to `first + count - 1` (decode
-  order). The first is shown at `atTicks`, in the track's ticks (give
-  `addTrack` the source's `timescale` and no time is rounded), the others
-  as far after it as in the source; decode times are worked out over the
-  whole track, so leave `dts` out of its chunks. Resolves to
-  `{ endTicks, bytes }`: where the last frame ends, and the bytes copied.
+  { atTicks, dtsAtTicks })`** copies samples `first` to
+  `first + count - 1` (decode order). `atTicks` is the first one's
+  **presentation** time, when it is shown, in the track's ticks; the
+  others are shown as far after it as in the source. Resolves to
+  `{ endTicks, dtsEndTicks, bytes }`: where the last frame shown ends (the
+  next run's `atTicks`), where the last one decoded does (`null` without
+  decode times), and the bytes copied.
   A video run starts at a sample flagged 1; end it where a group ends (at
   the next sample flagged 1 or 2). It throws, and the muxer goes on, for a
   start in an open group, a time the track has a frame at already, another
@@ -1689,6 +1690,33 @@ const { endTicks } = await mux.copySamples(video, demuxer, source.id, from, coun
   next chunk and before `finish`; copy a second or two at a time and let
   the sound take turns. Sound is copied the same way: take the packet
   before the cut too, and give `encoderDelay` the samples to skip.
+- **Decode times, one of two ways a track.** Left out everywhere (no
+  `dtsAtTicks`, no `meta.dts` on the track's chunks), they are worked out
+  over the whole track, across the joins, with one delay. Or give them
+  everywhere: `dtsAtTicks` is the first sample's **decode** time, the
+  others are decoded as far after it as in the source, and every other
+  chunk of the track comes with `meta.dts`. So the caller sets one
+  reorder delay for all the parts: `dtsAtTicks = atTicks - delay`, the
+  delay being the largest any part needs. It may be below zero. A copy
+  that would decode a sample after it is shown is refused, with the time
+  that would do; so is one decoded before the track's last sample, and
+  `dtsAtTicks` in a track whose chunks came without `dts`. Copied into a
+  track whose chunks have `dts`, a run without `dtsAtTicks` keeps the
+  source's own delay. Matroska and WebM store no decode times.
+- **Rounding.** Give `addTrack` the source's `timescale` and nothing is
+  rounded. Otherwise each time is the source's distance from the run's
+  first sample, multiplied out exactly and rounded once to the nearest
+  tick: never more than half a tick off, however long the run (nothing is
+  added up), and decode times never go back (two may meet when the
+  track's ticks are longer than a frame). `endTicks` is rounded the same
+  way, so placing many runs end to end by it can add half a tick a join:
+  over many joins, work `atTicks` out from the source's times instead.
+- **Any container `openDemuxer` reads** can be the source: Matroska, WebM
+  and MPEG-TS too. Samples that are no run of the file (a transport
+  stream's, a Matroska track's stored stripped or deflated) are read
+  through the module and handed on as bytes; a transport stream's are
+  length-prefixed already. A Matroska file's times are whole milliseconds
+  as a rule, and stay so.
 - **Where the bytes go.** `onData` is given `{ blob, start, end, position }`
   for a stretch of the source, and `position` again as its second
   argument. Without `onData`, `finish` returns the file as `blob`, made of

@@ -15,6 +15,7 @@ section under a version heading.
 - `createMuxer` takes `chapters` (`[{ atUs, title }]`: `chpl` and QuickTime's text track in MP4 and MOV, Chapters in Matroska and WebM) and `cover` (a JPEG or PNG: `covr` in MP4 and M4A, an attachment in Matroska).
 - `bench/pairs/smart-render`: a smart render made and checked by hand, in ffmpeg (every picture, its time, and the sound against the source) and in headless Chrome or Firefox (played through and 60 seeks).
 - The library: `Mp4Writer` writes several sample descriptions a track (`add_description`, `use_description`), `avc3` and `hev1` entries (`set_in_band`) and chapters (`set_chapters`, `io::isobmff::chapters`); `PushMuxer::with_chapters`; `media::params` reads reference frames, picture order type, entropy coder and parameter set numbers; `io::mpegts::record_of` makes a configuration record from an Annex B key frame.
+- `copySamples` takes `dtsAtTicks`, the first sample's decode time beside `atTicks`, its presentation time, so that one reorder delay spans all the parts of a track, and returns `dtsEndTicks`. A copy that would decode a sample after it is shown, or before the track's last one, is refused with the time that would do. Each time is rounded once from the run's first sample: never more than half a tick off, however long the copy.
 
 ### Changed
 
