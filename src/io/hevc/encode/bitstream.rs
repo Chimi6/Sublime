@@ -13,6 +13,7 @@ pub struct Rbsp {
 }
 
 impl Rbsp {
+    #[inline(never)]
     pub fn bits(&mut self, value: u32, count: u32) {
         for index in (0..count).rev() {
             self.current = (self.current << 1) | ((value >> index) & 1);

@@ -74,6 +74,8 @@ pub enum Setting {
     Quality { default: u8 },
     /// `--effort`: the work a writer spends on size (`Effort`).
     Effort,
+    /// `--bitrate`: the constant bitrate a lossy audio writer keeps to.
+    Bitrate,
     /// `--sheet`: the worksheet read, or the name of the one written.
     Sheet,
     /// `--page`: the page read.
@@ -82,8 +84,39 @@ pub enum Setting {
     Font,
     /// `--delimiter`: the field delimiter read and written.
     Delimiter,
-    /// `--width`: the width in pixels a vector image is drawn at.
+    /// `--width`: the width an image is resized to.
     Width,
+    /// `--height`: the height an image is resized to.
+    Height,
+    /// `--fit`: how an image meets a box of both `--width` and `--height`.
+    Fit,
+    /// `--scale`: the factor an image is resized by.
+    Scale,
+    /// `--sizes`: the sizes an icon holds.
+    Sizes,
+    /// `--no-audio`: leave the audio tracks out of a copied file.
+    NoAudio,
+    /// `--no-video`: leave the video tracks out.
+    NoVideo,
+    /// `--audio-track`: the one audio track kept.
+    AudioTrack,
+    /// `--strip-metadata`: leave out tags, dates and timed metadata.
+    StripMetadata,
+    /// `--rotate`: turn the picture by a quarter turn or two.
+    Rotate,
+    /// `--start`: where the stretch kept begins.
+    Start,
+    /// `--end`: where the stretch kept ends.
+    End,
+    /// `--layout`: where a written file's index goes.
+    Layout,
+    /// `--drop-unsupported`: drop a stream the target cannot hold.
+    DropUnsupported,
+    /// `--adts-tags`: write the tags in an ID3 tag ahead of an ADTS
+    /// stream's frames.
+    AdtsTags,
+    /// `--codec`: what the sound of an M4A file is written as.
+    Codec,
 }
 
 impl Setting {
@@ -91,11 +124,106 @@ impl Setting {
         match self {
             Setting::Quality { .. } => "--quality",
             Setting::Effort => "--effort",
+            Setting::Bitrate => "--bitrate",
             Setting::Sheet => "--sheet",
             Setting::Page => "--page",
             Setting::Font => "--font",
             Setting::Delimiter => "--delimiter",
             Setting::Width => "--width",
+            Setting::Height => "--height",
+            Setting::Fit => "--fit",
+            Setting::Scale => "--scale",
+            Setting::Sizes => "--sizes",
+            Setting::NoAudio => "--no-audio",
+            Setting::NoVideo => "--no-video",
+            Setting::AudioTrack => "--audio-track",
+            Setting::StripMetadata => "--strip-metadata",
+            Setting::Rotate => "--rotate",
+            Setting::Start => "--start",
+            Setting::End => "--end",
+            Setting::Layout => "--layout",
+            Setting::DropUnsupported => "--drop-unsupported",
+            Setting::AdtsTags => "--adts-tags",
+            Setting::Codec => "--codec",
+        }
+    }
+
+    /// The option's name without the dashes: its key where options are
+    /// given as data (the WebAssembly module's `convert`).
+    pub fn name(&self) -> &'static str {
+        self.flag().trim_start_matches('-')
+    }
+
+    /// What the option does, in a line.
+    pub fn description(&self) -> &'static str {
+        match self {
+            Setting::Quality { .. } => {
+                "How much of the picture or the sound a lossy writer keeps: 1 (smallest) to 100 (best)."
+            }
+            Setting::Effort => {
+                "How much work goes into a smaller file: fast, balanced, or max. The content is the same."
+            }
+            Setting::Bitrate => {
+                "A constant bitrate in kilobits a second (MP3: 128, 192, 320 and the format's others; AAC: any from 8 a channel), in place of a quality."
+            }
+            Setting::Sheet => {
+                "The worksheet to read, by name or number from 1, or the name of the one written."
+            }
+            Setting::Page => "The page to read from a paged document, from 1.",
+            Setting::Font => {
+                "A font file to set the body text in (the standard fonts when absent)."
+            }
+            Setting::Delimiter => {
+                "The character between fields: one character, or tab. Read input's own is detected and a comma is written when absent."
+            }
+            Setting::Width => {
+                "The width to resize to, in pixels; with no height, the height keeps the aspect ratio."
+            }
+            Setting::Height => {
+                "The height to resize to, in pixels; with no width, the width keeps the aspect ratio."
+            }
+            Setting::Fit => {
+                "How the image meets both a width and a height: contain (inside, aspect kept), cover (fills, centre cropped), fill (stretched), or inside (as contain, never enlarged)."
+            }
+            Setting::Scale => {
+                "A factor to resize by (0.5 is half the size); not with width or height."
+            }
+            Setting::Sizes => {
+                "The icon sizes to write, from 1 to 256 between commas (16,32,48); the standard sizes that fit the image when absent."
+            }
+            Setting::NoAudio => {
+                "Leave the audio out (mute): the other tracks are copied as they are."
+            }
+            Setting::NoVideo => {
+                "Leave the video out: the audio is copied as it is (what writing M4A does by itself)."
+            }
+            Setting::AudioTrack => {
+                "The one audio track to keep, from 1; every audio track is kept when absent."
+            }
+            Setting::StripMetadata => {
+                "Leave out tags, cover art, creation dates, track names and timed metadata tracks: where and on what a recording was made."
+            }
+            Setting::Rotate => {
+                "Turn the picture 90, 180 or 270 degrees clockwise, on top of any turn it has. The frames are not re-encoded: players turn them."
+            }
+            Setting::Start => {
+                "Where the stretch kept begins: seconds (12.5) or [hours:]minutes:seconds (1:30). Nothing is re-encoded, so the picture starts at the key frame before."
+            }
+            Setting::End => {
+                "Where the stretch kept ends: seconds (90) or [hours:]minutes:seconds (1:30)."
+            }
+            Setting::Layout => {
+                "Where the index goes: faststart (before the media, so the file plays while it downloads), end (after it), or fragmented (in pieces through the file, as streaming wants)."
+            }
+            Setting::DropUnsupported => {
+                "Drop each video, audio or subtitle track the target container cannot hold, reporting it as a loss; without this such a copy is refused."
+            }
+            Setting::AdtsTags => {
+                "Write the tags in an ID3 tag ahead of the ADTS frames. Off by default: some players (Firefox) refuse an ADTS stream that starts with one, so the tags are dropped (a loss)."
+            }
+            Setting::Codec => {
+                "What the sound of an M4A file is: aac (encoded; an ADTS stream's AAC copied), flac (lossless: a FLAC file's frames copied, other sound encoded as FLAC), copy (the source's stream as it is, never encoded), or auto (AAC encoded where the build has the encoder, else a FLAC file's frames copied)."
+            }
         }
     }
 
@@ -104,8 +232,16 @@ impl Setting {
         match self {
             Setting::Quality { default } => format!("--quality (default {default})"),
             Setting::Effort => "--effort (default balanced)".to_string(),
+            Setting::Fit => "--fit (default contain)".to_string(),
+            Setting::Layout => "--layout (default faststart)".to_string(),
+            Setting::Codec => "--codec (default auto)".to_string(),
             other => other.flag().to_string(),
         }
+    }
+
+    /// Whether the option resizes an image (`RESIZE` and `--sizes`).
+    pub fn resizes(&self) -> bool {
+        RESIZE.contains(self) || *self == Setting::Sizes
     }
 
     /// Whether `self` is the same option as `other`, whatever its default.
@@ -113,6 +249,15 @@ impl Setting {
         std::mem::discriminant(self) == std::mem::discriminant(other)
     }
 }
+
+/// The options that resize an image written: every raster writer's (and
+/// PDF's, for a page made from an image).
+pub const RESIZE: [Setting; 4] = [
+    Setting::Width,
+    Setting::Height,
+    Setting::Fit,
+    Setting::Scale,
+];
 
 /// A file format. Declared once as a `static`, referenced by pointer.
 #[derive(Debug)]
@@ -122,6 +267,12 @@ pub struct Format {
     pub extensions: &'static [&'static str],
     pub magic: Option<&'static [u8]>,
     pub category: Category,
+    /// Whether a file of this format can also be nothing but pictures on
+    /// pages, whatever its category says (PDF: a scan, or an image set on
+    /// a page). The planner keeps the two apart: a path never takes such a
+    /// format in as pictures and out as writing, or the other way round
+    /// (`planner::Holding`).
+    pub also_pictures: bool,
     /// The options that mean something when this format is read.
     pub read_options: &'static [Setting],
     /// The options that mean something when this format is written.
@@ -163,12 +314,20 @@ impl fmt::Display for FormatError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             FormatError::UnknownId(id) => {
+                #[cfg(feature = "trimmed")]
+                if let Some(format) = crate::families::not_in_build(id, false) {
+                    return formatter.write_str(&crate::families::not_in_build_message(format));
+                }
                 write!(
                     formatter,
                     "unknown format '{id}'; run `sublime formats` to list known formats"
                 )
             }
             FormatError::UnknownExtension(extension) => {
+                #[cfg(feature = "trimmed")]
+                if let Some(format) = crate::families::not_in_build(extension, true) {
+                    return formatter.write_str(&crate::families::not_in_build_message(format));
+                }
                 write!(
                     formatter,
                     "no known format uses the extension '.{extension}'; use --from or --to"
@@ -293,6 +452,7 @@ mod tests {
         extensions: &["pngish", "pgi"],
         magic: Some(&[0x89, b'P', b'N', b'G']),
         category: Category::Image,
+        also_pictures: false,
         read_options: &[],
         write_options: &[],
     };
@@ -392,6 +552,7 @@ mod tests {
             extensions: &[],
             magic: None,
             category: Category::Document,
+            also_pictures: false,
             read_options: &[],
             write_options: &[],
         };

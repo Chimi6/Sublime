@@ -3,6 +3,7 @@
 //! same HTML (the reader is a fixed point of the writer, up to what HTML
 //! itself does not carry); and a page of tag soup reads to the Markdown
 //! a person would expect, frozen here.
+#![cfg(any(feature = "documents", not(feature = "trimmed")))]
 
 use std::path::PathBuf;
 

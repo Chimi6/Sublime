@@ -2,18 +2,21 @@
 //! any entry on demand. Handles stored and deflated entries and the ZIP64
 //! extensions for sizes and offsets.
 
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::fmt;
 
 use super::crc32::crc32;
 use crate::io::deflate::{InflateError, inflate};
+use crate::limits::{Budget, LimitError};
 
 const EOCD_SIGNATURE: u32 = 0x0605_4B50;
 const EOCD64_LOCATOR_SIGNATURE: u32 = 0x0706_4B50;
 const EOCD64_SIGNATURE: u32 = 0x0606_4B50;
 const CENTRAL_SIGNATURE: u32 = 0x0201_4B50;
-const LOCAL_SIGNATURE: u32 = 0x0403_4B50;
-const METHOD_STORED: u16 = 0;
-const METHOD_DEFLATE: u16 = 8;
+pub(super) const LOCAL_SIGNATURE: u32 = 0x0403_4B50;
+pub(super) const METHOD_STORED: u16 = 0;
+pub(super) const METHOD_DEFLATE: u16 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ZipError {
@@ -41,6 +44,10 @@ pub enum ZipError {
     BadData {
         name: String,
     },
+    /// The archive's entries together inflate past the budget.
+    TooLarge {
+        name: String,
+    },
     Inflate {
         name: String,
         error: InflateError,
@@ -66,6 +73,9 @@ impl fmt::Display for ZipError {
                 write!(formatter, "ZIP entry {name:?} failed its checksum")
             }
             ZipError::Inflate { name, error } => write!(formatter, "ZIP entry {name:?}: {error}"),
+            ZipError::TooLarge { name } => {
+                write!(formatter, "ZIP entry {name:?}: {}", LimitError::OverBudget)
+            }
         }
     }
 }
@@ -80,7 +90,7 @@ pub struct Entry {
     pub uncompressed_size: u64,
     pub crc32: u32,
     pub flags: u16,
-    local_header_offset: u64,
+    pub(super) local_header_offset: u64,
 }
 
 impl Entry {
@@ -92,70 +102,35 @@ impl Entry {
 pub struct ZipArchive<'a> {
     bytes: &'a [u8],
     entries: Vec<Entry>,
+    /// What the entries read may still inflate to, all together: a
+    /// package of bombs, or one entry read many times, stops here.
+    budget: Cell<Budget>,
 }
 
 impl<'a> ZipArchive<'a> {
     /// Parses the central directory of an archive held in `bytes`.
     pub fn parse(bytes: &'a [u8]) -> Result<ZipArchive<'a>, ZipError> {
-        let eocd = find_eocd(bytes)?;
-        let mut entry_count = u64::from(read_u16(bytes, eocd + 10)?);
-        let mut directory_offset = u64::from(read_u32(bytes, eocd + 16)?);
-        let needs_zip64 = entry_count == 0xFFFF || directory_offset == 0xFFFF_FFFF;
-        if needs_zip64 && eocd >= 20 && read_u32(bytes, eocd - 20)? == EOCD64_LOCATOR_SIGNATURE {
-            let eocd64 = read_u64(bytes, eocd - 20 + 8)? as usize;
-            if read_u32(bytes, eocd64)? != EOCD64_SIGNATURE {
-                return Err(ZipError::BadSignature {
-                    what: "ZIP64 end of central directory",
-                    offset: eocd64,
-                });
-            }
-            entry_count = read_u64(bytes, eocd64 + 32)?;
-            directory_offset = read_u64(bytes, eocd64 + 48)?;
+        let mut record = |at: u64| {
+            let at = usize::try_from(at).unwrap_or(usize::MAX);
+            slice(bytes, at, 56, "record").map(<[u8]>::to_vec)
+        };
+        let (_, directory_offset, entry_count) = locate_directory(bytes, &mut record)?;
+        let entries = parse_directory(bytes, directory_offset as usize, entry_count)?;
+        Ok(ZipArchive {
+            bytes,
+            entries,
+            budget: Cell::new(Budget::default()),
+        })
+    }
+
+    /// The archive with `budget` in place of the default, so a test can
+    /// tell how many times an entry was read.
+    #[cfg(test)]
+    pub(crate) fn with_budget(self, budget: Budget) -> ZipArchive<'a> {
+        ZipArchive {
+            budget: Cell::new(budget),
+            ..self
         }
-        let mut entries = Vec::with_capacity(entry_count.min(1 << 16) as usize);
-        let mut offset = directory_offset as usize;
-        for _ in 0..entry_count {
-            if read_u32(bytes, offset)? != CENTRAL_SIGNATURE {
-                return Err(ZipError::BadSignature {
-                    what: "central directory entry",
-                    offset,
-                });
-            }
-            let flags = read_u16(bytes, offset + 8)?;
-            let method = read_u16(bytes, offset + 10)?;
-            let crc = read_u32(bytes, offset + 16)?;
-            let mut compressed_size = u64::from(read_u32(bytes, offset + 20)?);
-            let mut uncompressed_size = u64::from(read_u32(bytes, offset + 24)?);
-            let name_length = usize::from(read_u16(bytes, offset + 28)?);
-            let extra_length = usize::from(read_u16(bytes, offset + 30)?);
-            let comment_length = usize::from(read_u16(bytes, offset + 32)?);
-            let mut local_header_offset = u64::from(read_u32(bytes, offset + 42)?);
-            let name_start = offset + 46;
-            let name_bytes = slice(bytes, name_start, name_length, "entry name")?;
-            let extra = slice(
-                bytes,
-                name_start + name_length,
-                extra_length,
-                "entry extra field",
-            )?;
-            zip64_extra(
-                extra,
-                &mut uncompressed_size,
-                &mut compressed_size,
-                &mut local_header_offset,
-            )?;
-            entries.push(Entry {
-                name: String::from_utf8_lossy(name_bytes).into_owned(),
-                method,
-                compressed_size,
-                uncompressed_size,
-                crc32: crc,
-                flags,
-                local_header_offset,
-            });
-            offset = name_start + name_length + extra_length + comment_length;
-        }
-        Ok(ZipArchive { bytes, entries })
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -170,27 +145,8 @@ impl<'a> ZipArchive<'a> {
     /// verifying its checksum at the end, so a large part is never held
     /// whole.
     pub fn stream(&self, entry: &Entry) -> Result<EntryStream<'a>, ZipError> {
-        if entry.flags & 1 != 0 {
-            return Err(ZipError::Encrypted {
-                name: entry.name.clone(),
-            });
-        }
-        let header = entry.local_header_offset as usize;
-        if read_u32(self.bytes, header)? != LOCAL_SIGNATURE {
-            return Err(ZipError::BadSignature {
-                what: "local file header",
-                offset: header,
-            });
-        }
-        let name_length = usize::from(read_u16(self.bytes, header + 26)?);
-        let extra_length = usize::from(read_u16(self.bytes, header + 28)?);
-        let data_start = header + 30 + name_length + extra_length;
-        let data = slice(
-            self.bytes,
-            data_start,
-            entry.compressed_size as usize,
-            "entry data",
-        )?;
+        let data = self.data(entry)?;
+        self.spend(entry)?;
         let inflater = match entry.method {
             METHOD_STORED => None,
             METHOD_DEFLATE => Some(crate::io::deflate::Inflater::new()),
@@ -214,8 +170,21 @@ impl<'a> ZipArchive<'a> {
         })
     }
 
-    /// Decompresses `entry` into `out` and verifies its checksum.
-    pub fn read(&self, entry: &Entry, out: &mut Vec<u8>) -> Result<(), ZipError> {
+    /// Charges the size `entry` declares (and must inflate to) to the
+    /// archive's budget.
+    fn spend(&self, entry: &Entry) -> Result<(), ZipError> {
+        let mut budget = self.budget.get();
+        budget
+            .take(entry.uncompressed_size)
+            .map_err(|_| ZipError::TooLarge {
+                name: entry.name.clone(),
+            })?;
+        self.budget.set(budget);
+        Ok(())
+    }
+
+    /// The bytes `entry` holds in the archive, still compressed.
+    fn data(&self, entry: &Entry) -> Result<&'a [u8], ZipError> {
         if entry.flags & 1 != 0 {
             return Err(ZipError::Encrypted {
                 name: entry.name.clone(),
@@ -231,12 +200,37 @@ impl<'a> ZipArchive<'a> {
         let name_length = usize::from(read_u16(self.bytes, header + 26)?);
         let extra_length = usize::from(read_u16(self.bytes, header + 28)?);
         let data_start = header + 30 + name_length + extra_length;
-        let data = slice(
+        slice(
             self.bytes,
             data_start,
             entry.compressed_size as usize,
             "entry data",
-        )?;
+        )
+    }
+
+    /// The contents of `entry`, checksum verified and charged to the
+    /// budget once: a stored entry as the archive's own bytes, with no
+    /// copy, and a deflated one inflated.
+    pub fn contents(&self, entry: &Entry) -> Result<Cow<'a, [u8]>, ZipError> {
+        if entry.method != METHOD_STORED {
+            let mut inflated = Vec::new();
+            self.read(entry, &mut inflated)?;
+            return Ok(Cow::Owned(inflated));
+        }
+        let data = self.data(entry)?;
+        self.spend(entry)?;
+        if data.len() as u64 != entry.uncompressed_size || crc32(data) != entry.crc32 {
+            return Err(ZipError::BadData {
+                name: entry.name.clone(),
+            });
+        }
+        Ok(Cow::Borrowed(data))
+    }
+
+    /// Decompresses `entry` into `out` and verifies its checksum.
+    pub fn read(&self, entry: &Entry, out: &mut Vec<u8>) -> Result<(), ZipError> {
+        let data = self.data(entry)?;
+        self.spend(entry)?;
         let start = out.len();
         match entry.method {
             METHOD_STORED => out.extend_from_slice(data),
@@ -337,6 +331,87 @@ impl EntryStream<'_> {
     }
 }
 
+/// Where the central directory starts and how many entries it has, from
+/// the archive's last bytes (`tail`, which holds the end record and what
+/// precedes it) and `record`, which reads the 56 bytes of a ZIP64 end
+/// record at an offset in the archive; and where in `tail` the end record
+/// is.
+pub(super) fn locate_directory(
+    tail: &[u8],
+    record: &mut dyn FnMut(u64) -> Result<Vec<u8>, ZipError>,
+) -> Result<(usize, u64, u64), ZipError> {
+    let eocd = find_eocd(tail)?;
+    let mut entry_count = u64::from(read_u16(tail, eocd + 10)?);
+    let mut directory_offset = u64::from(read_u32(tail, eocd + 16)?);
+    let needs_zip64 = entry_count == 0xFFFF || directory_offset == 0xFFFF_FFFF;
+    if needs_zip64 && eocd >= 20 && read_u32(tail, eocd - 20)? == EOCD64_LOCATOR_SIGNATURE {
+        let eocd64 = read_u64(tail, eocd - 20 + 8)?;
+        let record = record(eocd64)?;
+        if read_u32(&record, 0)? != EOCD64_SIGNATURE {
+            return Err(ZipError::BadSignature {
+                what: "ZIP64 end of central directory",
+                offset: eocd64 as usize,
+            });
+        }
+        entry_count = read_u64(&record, 32)?;
+        directory_offset = read_u64(&record, 48)?;
+    }
+    Ok((eocd, directory_offset, entry_count))
+}
+
+/// The `entry_count` entries of a central directory that starts at
+/// `offset` in `bytes`.
+pub(super) fn parse_directory(
+    bytes: &[u8],
+    offset: usize,
+    entry_count: u64,
+) -> Result<Vec<Entry>, ZipError> {
+    let mut entries = Vec::with_capacity(entry_count.min(1 << 16) as usize);
+    let mut offset = offset;
+    for _ in 0..entry_count {
+        if read_u32(bytes, offset)? != CENTRAL_SIGNATURE {
+            return Err(ZipError::BadSignature {
+                what: "central directory entry",
+                offset,
+            });
+        }
+        let flags = read_u16(bytes, offset + 8)?;
+        let method = read_u16(bytes, offset + 10)?;
+        let crc = read_u32(bytes, offset + 16)?;
+        let mut compressed_size = u64::from(read_u32(bytes, offset + 20)?);
+        let mut uncompressed_size = u64::from(read_u32(bytes, offset + 24)?);
+        let name_length = usize::from(read_u16(bytes, offset + 28)?);
+        let extra_length = usize::from(read_u16(bytes, offset + 30)?);
+        let comment_length = usize::from(read_u16(bytes, offset + 32)?);
+        let mut local_header_offset = u64::from(read_u32(bytes, offset + 42)?);
+        let name_start = offset + 46;
+        let name_bytes = slice(bytes, name_start, name_length, "entry name")?;
+        let extra = slice(
+            bytes,
+            name_start + name_length,
+            extra_length,
+            "entry extra field",
+        )?;
+        zip64_extra(
+            extra,
+            &mut uncompressed_size,
+            &mut compressed_size,
+            &mut local_header_offset,
+        )?;
+        entries.push(Entry {
+            name: String::from_utf8_lossy(name_bytes).into_owned(),
+            method,
+            compressed_size,
+            uncompressed_size,
+            crc32: crc,
+            flags,
+            local_header_offset,
+        });
+        offset = name_start + name_length + extra_length + comment_length;
+    }
+    Ok(entries)
+}
+
 /// The end-of-central-directory record sits in the last 64 KiB plus its
 /// own size; this scans backwards for it.
 fn find_eocd(bytes: &[u8]) -> Result<usize, ZipError> {
@@ -398,12 +473,12 @@ fn slice<'a>(
     bytes.get(start..end).ok_or(ZipError::Truncated { what })
 }
 
-fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, ZipError> {
+pub(super) fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, ZipError> {
     let slice = slice(bytes, offset, 2, "record")?;
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
-fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, ZipError> {
+pub(super) fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, ZipError> {
     let slice = slice(bytes, offset, 4, "record")?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
@@ -479,6 +554,39 @@ mod tests {
         let mut out = Vec::new();
         assert!(matches!(
             archive.read(entry, &mut out),
+            Err(ZipError::BadData { .. })
+        ));
+    }
+
+    #[test]
+    fn contents_of_a_stored_entry_are_the_archive_bytes() {
+        let bytes = stored_archive();
+        let archive = ZipArchive::parse(&bytes).unwrap();
+        let entry = archive.find("a.txt").unwrap();
+        let contents = archive.contents(entry).unwrap();
+        assert!(matches!(contents, Cow::Borrowed(b"hello")));
+    }
+
+    #[test]
+    fn contents_spend_the_budget_and_fail_the_checksum() {
+        let mut bytes = stored_archive();
+        let archive = ZipArchive::parse(&bytes).unwrap();
+        let archive = archive.with_budget(Budget::new(9));
+        let entry = archive.find("a.txt").unwrap();
+        archive.contents(entry).unwrap();
+        assert!(matches!(
+            archive.contents(entry),
+            Err(ZipError::TooLarge { .. })
+        ));
+        let position = bytes
+            .windows(5)
+            .position(|window| window == b"hello")
+            .unwrap();
+        bytes[position] = b'j';
+        let archive = ZipArchive::parse(&bytes).unwrap();
+        let entry = archive.find("a.txt").unwrap();
+        assert!(matches!(
+            archive.contents(entry),
             Err(ZipError::BadData { .. })
         ));
     }

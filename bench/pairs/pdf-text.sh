@@ -8,7 +8,7 @@
 # (lopdf underneath). Throughput counts the PDF's bytes.
 
 run_pair() {
-  if [ ! -f "$data/xstory.pdf" ] || [ ! -f "$data/xbase14.pdf" ]; then
+  if stale "$data/xstory.pdf" fitz-story 300 || stale "$data/xbase14.pdf" fitz-base14 300; then
     echo "== generating the PDFs" >&2
     python3 - "$data" <<'PY' || { echo "python3 with PyMuPDF (fitz) is needed to generate the inputs" >&2; return 1; }
 import sys, fitz
@@ -41,10 +41,13 @@ for number in range(300):
         y += 14
 doc.save(f"{data}/xbase14.pdf", garbage=3, deflate=True)
 PY
+    made "$data/xstory.pdf" fitz-story 300
+    made "$data/xbase14.pdf" fitz-base14 300
   fi
-  if [ ! -f "$data/xgs.pdf" ]; then
+  if stale "$data/xgs.pdf" gs-pdfwrite "$data/xstory.pdf"; then
     gs -q -dNOPAUSE -dBATCH -sDEVICE=pdfwrite -sOutputFile="$data/xgs.pdf" "$data/xstory.pdf" \
       || { echo "Ghostscript is needed for the rewritten input" >&2; return 1; }
+    made "$data/xgs.pdf" gs-pdfwrite "$data/xstory.pdf"
   fi
 
   echo "== running" >&2

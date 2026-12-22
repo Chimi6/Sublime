@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>openDemuxer into WebCodecs</title></head>
+<body>
+<pre id="log"></pre>
+<script type="module">
+// One case a load: `?file=<name>&loader=small|fast|threads&where=worker|page`,
+// its result posted to /result: the file opened with openDemuxer, every
+// track configured in WebCodecs from what the demuxer says and every
+// packet decoded (worker.js). With `&mode=time` nothing is decoded: the
+// file's opening, its index at each level of flags and the reading of its
+// packets are timed.
+const params = new URLSearchParams(location.search);
+const name = params.get("file");
+const loader = params.get("loader") ?? "small";
+const where = params.get("where") ?? "worker";
+const mode = params.get("mode") ?? "decode";
+const post = (result) => fetch("/result", { method: "POST", body: JSON.stringify({ file: name, loader, where, ...result }) });
+try {
+  let result;
+  if (where === "worker") {
+    const worker = new Worker("/worker.js", { type: "module" });
+    result = await new Promise((done, failed) => {
+      worker.onmessage = ({ data }) => done(data.result);
+      worker.onerror = (event) => failed(new Error(event.message));
+      worker.postMessage({ name, loader, mode });
+    });
+  } else {
+    const { run } = await import("/worker.js");
+    result = await run({ name, loader, mode });
+  }
+  document.getElementById("log").textContent = JSON.stringify(result, null, 1);
+  await post(result);
+} catch (error) {
+  await post({ error: `${error.name}: ${error.message}` });
+}
+</script>
+</body>
+</html>

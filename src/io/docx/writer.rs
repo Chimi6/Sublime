@@ -7,6 +7,7 @@
 //! Units: the model's points become twentieths of a point for spacing and
 //! indents, half-points for font sizes, and EMUs for drawings.
 
+use crate::io::scan::AsciiSearch;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io;
@@ -1998,7 +1999,7 @@ fn split_for_style(merged: RunProperties) -> (RunProperties, RunProperties) {
 /// user knows it. The style after the hyphen and the `PSMT`/`MT` tails are
 /// dropped, and words run together are split at their capitals.
 fn font_family(postscript_name: &str) -> String {
-    if postscript_name.contains(' ') {
+    if postscript_name.contains_ascii(b' ') {
         return postscript_name.to_string();
     }
     let base = postscript_name.split('-').next().unwrap_or(postscript_name);

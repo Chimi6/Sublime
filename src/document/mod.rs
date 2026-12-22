@@ -12,6 +12,7 @@
 //!
 //! Units: points for lengths and font sizes, sRGB bytes for colors.
 
+use crate::io::digits::Digits;
 use std::collections::HashMap;
 
 pub mod from_events;
@@ -263,7 +264,7 @@ impl StyleTable {
 pub fn heading_number(name: &str) -> Option<u8> {
     let lower = name.trim().to_ascii_lowercase();
     let rest = lower.strip_prefix("heading")?.trim();
-    let level: u8 = rest.parse().ok()?;
+    let level: u8 = rest.unsigned()?;
     (1..=9).contains(&level).then_some(level)
 }
 
@@ -335,8 +336,18 @@ impl NumberFormat {
 
 impl NumberKind {
     /// `number` in this style: 4, d, D, iv, IV. Letters run a..z, then aa..zz
-    /// as Word counts them.
+    /// as Word counts them. Past what each style can write in reason (780,
+    /// thirty `z`s; 3,999, `mmmcmxcix`) a number is decimal, as in Word, so
+    /// a start value from the file cannot make a label of millions.
     pub fn format(self, number: u32) -> String {
+        let too_long = match self {
+            NumberKind::Decimal => false,
+            NumberKind::LowerLetter | NumberKind::UpperLetter => number > 780,
+            NumberKind::LowerRoman | NumberKind::UpperRoman => number > 3999,
+        };
+        if too_long {
+            return number.to_string();
+        }
         match self {
             NumberKind::Decimal => number.to_string(),
             NumberKind::LowerLetter | NumberKind::UpperLetter => {

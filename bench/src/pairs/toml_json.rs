@@ -8,8 +8,7 @@
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 
-use sublime::converters::json_to_toml::JsonToToml;
-use sublime::converters::toml_to_json::TomlToJson;
+use sublime::converters::hub;
 
 use crate::common::{parse_rows, run_ours};
 
@@ -19,8 +18,8 @@ pub fn run(mode: &str, args: &[String]) -> Result<(), String> {
         ("gen-toml-prose", [units, path]) => generate_toml_prose(units, path),
         ("gen-json", [units, path]) => generate_json(units, path),
         ("gen-json-prose", [units, path]) => generate_json_prose(units, path),
-        ("ours-toml-json", [input, output]) => run_ours(&TomlToJson, input, output),
-        ("ours-json-toml", [input, output]) => run_ours(&JsonToToml, input, output),
+        ("ours-toml-json", [input, output]) => run_ours(&hub::TOML_TO_JSON, input, output),
+        ("ours-json-toml", [input, output]) => run_ours(&hub::JSON_TO_TOML, input, output),
         ("crates-toml-json", [input, output]) => crates_toml_to_json(input, output),
         ("crates-json-toml", [input, output]) => crates_json_to_toml(input, output),
         _ => Err(

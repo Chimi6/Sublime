@@ -5,6 +5,7 @@
 //! font file, each read only as far as its character map. Only fonts
 //! with TrueType outlines are chosen, since only those are subset.
 
+use crate::io::scan::AsciiSearch;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -35,6 +36,22 @@ const SYMBOLS: &[&str] = &[
 ];
 
 /// Fonts that cover whole large scripts (CJK), tried last of the known.
+/// Japanese fonts, preferred for Japanese text over the broad fallbacks:
+/// the Mac's Hiragino (whose files are named in Japanese), Noto Sans CJK
+/// and Source Han Sans, and Windows' Yu Gothic, Meiryo, and MS Gothic.
+const JAPANESE: &[&str] = &[
+    "ヒラギノ角ゴシック w3",
+    "hiraginosans-w3",
+    "notosanscjk-regular",
+    "notosanscjkjp-regular",
+    "notosansjp-regular",
+    "sourcehansans-regular",
+    "sourcehansansjp-regular",
+    "yugothr",
+    "meiryo",
+    "msgothic",
+];
+
 const FALLBACKS: &[&str] = &[
     "arialuni",
     "arial unicode",
@@ -54,6 +71,14 @@ fn rank(path: &Path) -> (usize, usize) {
     if let Some(index) = BROAD.iter().position(|name| *name == stem) {
         return (0, index);
     }
+    if let Some(index) = JAPANESE.iter().position(|name| *name == stem) {
+        return (1, index);
+    }
+    // Hiragino Kaku Gothic W3 by its file's Japanese name, matched on the
+    // parts no Unicode normalization changes (ギ may be stored decomposed).
+    if stem.starts_with("ヒラ") && stem.contains('角') && stem.ends_with("w3") {
+        return (1, 0);
+    }
     if let Some(index) = SYMBOLS.iter().position(|name| *name == stem) {
         return (2, index);
     }
@@ -63,9 +88,9 @@ fn rank(path: &Path) -> (usize, usize) {
     let script_sans = (stem.starts_with("notosans")
         || stem.starts_with("notonaskh")
         || stem.starts_with("droidsans"))
-        && (stem.ends_with("-regular") || !stem.contains('-'));
+        && (stem.ends_with("-regular") || !stem.contains_ascii(b'-'));
     if script_sans {
-        return (1, 0);
+        return (1, JAPANESE.len());
     }
     (4, 0)
 }
@@ -106,7 +131,7 @@ fn font_files(directory: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .collect();
-    entries.sort();
+    crate::order::sort(&mut entries);
     for path in entries {
         if path.is_dir() {
             if depth > 0 {
@@ -124,20 +149,37 @@ fn font_files(directory: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Reads the character map of a font file's first face.
-fn probe(path: &Path) -> Option<Coverage> {
+/// Opens a font file and reads its first kilobytes, where the directory of
+/// its tables is.
+fn open(path: &Path) -> Option<(File, Vec<u8>)> {
     let mut file = File::open(path).ok()?;
-    let mut head = vec![0u8; 64 * 1024];
+    let mut head = vec![0u8; HEAD];
     let read = file.read(&mut head).ok()?;
     head.truncate(read);
+    Some((file, head))
+}
+
+const HEAD: usize = 64 * 1024;
+
+/// A table's bytes, from the ones read already when they hold it.
+fn read_table(file: &mut File, head: &[u8], offset: usize, length: usize) -> Option<Vec<u8>> {
+    if length > 16 * 1024 * 1024 {
+        return None;
+    }
+    if let Some(held) = head.get(offset..offset.checked_add(length)?) {
+        return Some(held.to_vec());
+    }
+    let mut table = vec![0u8; length];
+    file.seek(SeekFrom::Start(offset as u64)).ok()?;
+    file.read_exact(&mut table).ok()?;
+    Some(table)
+}
+
+/// Reads the character map of a font file's first face.
+fn probe(path: &Path) -> Option<Coverage> {
+    let (mut file, head) = open(path)?;
     Coverage::probe(&head, 0, &mut |offset, length| {
-        if length > 16 * 1024 * 1024 {
-            return None;
-        }
-        let mut table = vec![0u8; length];
-        file.seek(SeekFrom::Start(offset as u64)).ok()?;
-        file.read_exact(&mut table).ok()?;
-        Some(table)
+        read_table(&mut file, &head, offset, length)
     })
     .ok()
 }
@@ -160,19 +202,19 @@ impl SystemFonts {
             for directory in font_directories() {
                 font_files(&directory, 4, &mut all);
             }
-            all.sort_by_key(|path| rank(path));
+            crate::order::sort_by_key(&mut all, |path| rank(path));
             all
         })
     }
 
     /// A loaded font that covers `char`, the first found in preference
-    /// order; `None` when no installed font with TrueType outlines does.
+    /// order; `None` when no installed font that can be embedded does.
     pub fn font_for(&mut self, char: char) -> Option<(PathBuf, Arc<Font>)> {
         let count = self.files().len();
         for index in 0..count {
             if index == self.probed.len() {
                 let path = self.files()[index].clone();
-                let coverage = probe(&path).filter(|coverage| coverage.glyf);
+                let coverage = probe(&path).filter(|coverage| coverage.glyf || coverage.cid_cff);
                 self.probed.push(coverage);
             }
             let covers = self.probed[index]
@@ -192,4 +234,37 @@ impl SystemFonts {
         }
         None
     }
+}
+
+/// A face installed on the machine: its file, its place in it, and how it
+/// is asked for.
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+pub struct Installed {
+    pub path: PathBuf,
+    pub face: u32,
+    pub description: super::outline::Description,
+}
+
+/// Every face installed, preferred files first; only names are read.
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+pub fn installed() -> Vec<Installed> {
+    let mut faces = Vec::new();
+    for path in SystemFonts::default().files() {
+        let Some((mut file, head)) = open(path) else {
+            continue;
+        };
+        for face in 0..super::outline::face_count(&head) {
+            let described = super::outline::describe(&head, face, &mut |offset, length| {
+                read_table(&mut file, &head, offset, length)
+            });
+            if let Ok(description) = described {
+                faces.push(Installed {
+                    path: path.clone(),
+                    face,
+                    description,
+                });
+            }
+        }
+    }
+    faces
 }

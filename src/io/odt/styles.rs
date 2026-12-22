@@ -4,6 +4,8 @@
 //! 20). Properties map onto the document model's; names are the
 //! escaped `style:name`s (`Heading_20_1`), shown by `style:display-name`.
 
+use crate::io::digits::Digits;
+use crate::io::scan::AsciiSearch;
 use std::collections::HashMap;
 
 use crate::document::{
@@ -16,7 +18,25 @@ use crate::io::xml::{XmlEvent, XmlReader};
 /// An attribute list as the XML reader hands it.
 pub(super) type Attributes<'a> = [(&'a str, std::borrow::Cow<'a, str>)];
 
+/// The value of the attribute `name`. Kept out of line: inlined, the search
+/// is unrolled with the name's comparison in every arm, 400 bytes a call,
+/// which was 24 KB of this reader for lookups that run a few times a
+/// document. The lookups that run for every run or paragraph use
+/// `hot_attribute`.
+#[inline(never)]
 pub(super) fn attribute<'e>(attributes: &'e Attributes<'_>, name: &str) -> Option<&'e str> {
+    attributes
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value.as_ref())
+}
+
+/// `attribute`, inlined: for the lookups a document makes once a run or a
+/// paragraph (measured on the benchmark documents), where a call and a
+/// comparison against a name not known at compile time cost about 1% of a
+/// conversion.
+#[inline]
+pub(super) fn hot_attribute<'e>(attributes: &'e Attributes<'_>, name: &str) -> Option<&'e str> {
     attributes
         .iter()
         .find(|(key, _)| *key == name)
@@ -357,11 +377,11 @@ pub(super) fn list_level(
     attributes: &Attributes<'_>,
 ) -> (usize, ListLevel, u32) {
     let level = attribute(attributes, "text:level")
-        .and_then(|level| level.parse::<usize>().ok())
+        .and_then(|level| level.unsigned::<usize>())
         .unwrap_or(1)
         .saturating_sub(1);
     let start = attribute(attributes, "text:start-value")
-        .and_then(|value| value.parse().ok())
+        .and_then(|value| value.unsigned())
         .unwrap_or(1);
     let label = if element == "text:list-level-style-bullet" {
         let bullet = attribute(attributes, "text:bullet-char").unwrap_or("•");
@@ -380,7 +400,7 @@ pub(super) fn list_level(
                 let prefix = attribute(attributes, "style:num-prefix").unwrap_or("");
                 let suffix = attribute(attributes, "style:num-suffix").unwrap_or("");
                 let shown = attribute(attributes, "text:display-levels")
-                    .and_then(|levels| levels.parse::<u32>().ok())
+                    .and_then(|levels| levels.unsigned::<u32>())
                     .unwrap_or(1);
                 ListLabel::Number(NumberFormat {
                     kind,
@@ -528,7 +548,7 @@ pub(super) fn page_layout(reader: &mut XmlReader<'_>) -> PageLayout {
                 page.margin_right =
                     get("fo:margin-right").or(all).unwrap_or(page.margin_right) + inside("right");
                 if let Some(first) = attribute(&attributes, "style:first-page-number")
-                    .and_then(|value| value.parse().ok())
+                    .and_then(|value| value.unsigned())
                 {
                     page.page_number_start = Some(first);
                 }
@@ -546,7 +566,7 @@ pub(super) fn page_layout(reader: &mut XmlReader<'_>) -> PageLayout {
                 ..
             } => {
                 layout.columns = attribute(&attributes, "fo:column-count")
-                    .and_then(|count| count.parse().ok())
+                    .and_then(|count| count.unsigned())
                     .unwrap_or(1)
                     .max(1);
                 layout.column_gap = attribute(&attributes, "fo:column-gap").and_then(length);
@@ -624,10 +644,10 @@ pub(super) fn display_name(attributes: &Attributes<'_>, name: &str) -> String {
 pub(super) fn unescape_name(name: &str) -> String {
     let mut out = String::new();
     let mut rest = name;
-    while let Some(start) = rest.find('_') {
+    while let Some(start) = rest.find_ascii(b'_') {
         out.push_str(&rest[..start]);
         let after = &rest[start + 1..];
-        match after.find('_') {
+        match after.find_ascii(b'_') {
             Some(end)
                 if end > 0
                     && end <= 6

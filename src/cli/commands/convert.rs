@@ -52,11 +52,13 @@ pub fn run(
         strict: args.strict,
         via,
     };
-    let plan = planner::plan(
-        registry::converters_for(from, to, plan_options.via),
+    let plan = registry::plan_with(
         from,
         to,
         &plan_options,
+        args.resize.is_set() || args.copy.is_set(),
+        &args.copy,
+        false,
     )?;
 
     super::check_unused_options(
@@ -225,6 +227,7 @@ fn convert_to_stdout(
         rest: io::sink(),
     };
     planner::execute_parts(plan, input, &mut parts, context)?;
+    context.abandon_amendments();
     let names = parts.names;
     if names.len() > 1
         && let Some(last) = plan.hops.last()
@@ -260,6 +263,14 @@ impl crate::converter::Parts for StdoutParts<'_> {
             Ok(&mut *self.writer)
         } else {
             Ok(&mut self.rest)
+        }
+    }
+
+    fn current(&mut self) -> io::Result<&mut dyn Write> {
+        match self.names.len() {
+            0 => Err(crate::converter::no_part_started()),
+            1 => Ok(&mut *self.writer),
+            _ => Ok(&mut self.rest),
         }
     }
 }

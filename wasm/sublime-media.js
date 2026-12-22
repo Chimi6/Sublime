@@ -1,0 +1,1657 @@
+// Media for Sublime in the browser: the push muxer and the planned stream
+// copy, shared by `sublime.js` and `sublime-threads.js` (which hand this
+// file a `backend`: the module's media exports, called directly or through
+// the conversion worker). Neither ever holds the media: a muxer keeps a
+// file's index and passes the chunks on, and a copy is planned from the
+// source's index and carried out with `Blob` slices, or, for a container
+// without an index (Matroska, WebM, Ogg, MPEG-TS), made by reading the
+// source through a few megabytes at a time.
+
+const STATUS = ["converted", "failed", "converted-with-loss", "no-path", "unknown-format"];
+const NO_PATH = 3;
+const NEED = 5;
+
+// The least bytes of a frame that a copy read through takes as a slice of
+// the source instead of copying it (`sliceBytes`). Every slice is a `Blob`
+// of its own to the browser, and every byte not in one is copied into the
+// new file's `Blob`: at 4 KB the pictures of a film are slices (36,000 of
+// them, 98% of a gigabyte at 6.5 Mb/s; 74,000 and half of one at 1 Mb/s)
+// and its sound goes through the module, a few megabytes at a time.
+const SLICE_LEAST = 4 << 10;
+
+/** The bytes of whatever holds them, as a view. */
+function view(data, what) {
+  if (data instanceof Uint8Array) {
+    return data;
+  }
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  if (data instanceof ArrayBuffer || (typeof SharedArrayBuffer !== "undefined" && data instanceof SharedArrayBuffer)) {
+    return new Uint8Array(data);
+  }
+  throw new TypeError(`${what} must be a typed array, a DataView, or an ArrayBuffer`);
+}
+
+/** `key=value` lines from an object, skipping what is not set. */
+function lines(fields) {
+  return Object.entries(fields)
+    .filter(([, value]) => value !== undefined && value !== null && value !== false)
+    .map(([key, value]) => `${key}=${value === true ? "true" : String(value).replace(/[\r\n]+/g, " ")}`)
+    .join("\n");
+}
+
+/**
+ * Options this file reads itself, each under the name it reads it by:
+ * `"expected-duration"` is `expectedDuration`. (What goes to the module
+ * goes as it was given: the module takes either spelling of a name.)
+ */
+function named(options) {
+  return Object.fromEntries(Object.entries(options).map(([key, value]) => [
+    key.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase()), value,
+  ]));
+}
+
+/** `next` of a value, now or when it arrives: the unthreaded module answers at once, the threaded one by message. */
+function chain(value, next) {
+  return value instanceof Promise ? value.then(next) : next(value);
+}
+
+// WebCodecs' names for colours (`VideoColorSpaceInit`) as the H.273 code
+// points a `colr` box holds.
+const PRIMARIES = { bt709: 1, bt470bg: 5, smpte170m: 6, bt2020: 9, smpte432: 12 };
+const TRANSFERS = { bt709: 1, smpte170m: 6, linear: 8, "iec61966-2-1": 13, pq: 16, hlg: 18 };
+const MATRICES = { rgb: 0, bt709: 1, bt470bg: 5, smpte170m: 6, "bt2020-ncl": 9 };
+
+/** A colour space (WebCodecs' names, or H.273 numbers) as `p,t,m,f`, or nothing when it says nothing. */
+function colourLine(space) {
+  if (!space) {
+    return undefined;
+  }
+  const code = (value, names) => {
+    if (typeof value === "number" && Number.isInteger(value) && value >= 0 && value < 256) {
+      return value;
+    }
+    return names[value] ?? 2;
+  };
+  const codes = [code(space.primaries, PRIMARIES), code(space.transfer, TRANSFERS), code(space.matrix, MATRICES)];
+  if (codes.every((value) => value === 2) && space.fullRange == null) {
+    return undefined;
+  }
+  return `${codes.join(",")},${space.fullRange ? 1 : 0}`;
+}
+
+/** The pixel aspect ratio as `h:v`: given (`{ num, den }` or `[h, v]`), or from a display aspect; nothing when square. */
+function pixelAspectLine(config, given) {
+  let horizontal;
+  let vertical;
+  if (Array.isArray(given)) {
+    [horizontal, vertical] = given;
+  } else if (given && typeof given === "object") {
+    horizontal = given.num ?? given.horizontal;
+    vertical = given.den ?? given.vertical;
+  } else if (config.displayAspectWidth && config.displayAspectHeight && config.codedWidth && config.codedHeight) {
+    horizontal = config.displayAspectWidth * config.codedHeight;
+    vertical = config.displayAspectHeight * config.codedWidth;
+  } else {
+    return undefined;
+  }
+  if (!(Number.isInteger(horizontal) && Number.isInteger(vertical) && horizontal > 0 && vertical > 0)) {
+    throw new Error("a pixel aspect is two whole numbers above zero");
+  }
+  const divisor = (left, right) => (right === 0 ? left : divisor(right, left % right));
+  const common = divisor(horizontal, vertical);
+  horizontal /= common;
+  vertical /= common;
+  if (horizontal === vertical) {
+    return undefined;
+  }
+  if (horizontal > 0xFFFFFFFF || vertical > 0xFFFFFFFF) {
+    throw new Error("a pixel aspect does not fit in 32 bits");
+  }
+  return `${horizontal}:${vertical}`;
+}
+
+/**
+ * The bytes an MP4's index (`moov`) takes, at most, for a file of
+ * `videoSamples` and `audioSamples`: what to give `reserve` with
+ * `faststart`. The muxer's index is its fixed boxes and, a sample, 4
+ * bytes of size; 8 more for each change of duration (`variableFrameRate`)
+ * and of composition offset (`reordered`: B-frames); 4 a key frame
+ * (`keyframes`, every video sample when not given); and 20 a chunk (a run
+ * of adds to one track: `chunks`, every sample when not given, the worst
+ * case of tracks that take turns chunk by chunk). `tracks` and `tags`
+ * (bytes) are counted too. An upper bound, with an eighth to spare.
+ */
+export function estimateIndexBytes({
+  videoSamples = 0, audioSamples = 0, keyframes, chunks, reordered = false, variableFrameRate = false,
+  tracks, tags = 0,
+} = {}) {
+  const count = (value, what) => {
+    if (!(Number.isFinite(value) && value >= 0)) {
+      throw new TypeError(`${what} must be a count`);
+    }
+    return Math.ceil(value);
+  };
+  const video = count(videoSamples, "videoSamples");
+  const audio = count(audioSamples, "audioSamples");
+  const keys = keyframes === undefined ? video : Math.min(count(keyframes, "keyframes"), video);
+  const runs = chunks === undefined ? video + audio : count(chunks, "chunks");
+  const trackCount = tracks === undefined ? (video > 0) + (audio > 0) : count(tracks, "tracks");
+  let bytes = 1024 + count(tags, "tags") + 1024 * Math.max(trackCount, 1);
+  bytes += 4 * (video + audio) + 4 * keys + 20 * runs;
+  bytes += 8 * video * ((reordered ? 1 : 0) + (variableFrameRate ? 1 : 0));
+  // A roll group (AAC), an edit list and a few runs of durations a track.
+  bytes += 64 * Math.max(trackCount, 1);
+  return Math.ceil(bytes * 9 / 8);
+}
+
+/**
+ * The file a muxer without `onData` gathers. Where the engine has
+ * resizable ArrayBuffers, one buffer that grows in place, so that
+ * finishing the file (the index put in before the media, the patches
+ * written over it) needs no second copy of it: an hour's export peaks
+ * at the file's size, not twice it. Elsewhere the pieces, joined at the
+ * end.
+ */
+class Gathered {
+  #buffer = null;
+  #view = null;
+  #length = 0;
+  pieces = null;
+
+  constructor() {
+    // The most the buffer may grow to: address space set aside, not
+    // memory taken.
+    for (const most of [2 ** 35, 2 ** 33, 2 ** 32, 2 ** 31]) {
+      try {
+        const buffer = new ArrayBuffer(0, { maxByteLength: most });
+        if (buffer.resizable && typeof buffer.resize === "function") {
+          this.#buffer = buffer;
+          this.#view = new Uint8Array(buffer);
+        }
+        break;
+      } catch {
+        // A smaller one.
+      }
+    }
+    if (!this.#buffer) {
+      this.pieces = [];
+    }
+  }
+
+  get growing() {
+    return this.#buffer !== null;
+  }
+
+  add(bytes) {
+    if (!this.#buffer) {
+      this.pieces.push(bytes);
+      return;
+    }
+    this.#reserve(this.#length + bytes.length);
+    this.#view.set(bytes, this.#length);
+    this.#length += bytes.length;
+  }
+
+  #reserve(needed) {
+    const buffer = this.#buffer;
+    if (needed <= buffer.byteLength) {
+      return;
+    }
+    if (needed > buffer.maxByteLength) {
+      throw new Error(`the file passes the ${buffer.maxByteLength} bytes this browser lets one buffer hold: give onData to write it as it comes`);
+    }
+    // A quarter more each time: few resizes, and little room unused.
+    buffer.resize(Math.min(buffer.maxByteLength, Math.max(needed, Math.ceil(buffer.byteLength * 1.25), 1 << 20)));
+  }
+
+  /**
+   * The file: `patches` written over it where they were written, then
+   * `inserted` put in at its offset, what follows moved on. The buffer
+   * is handed over (`transferToFixedLength`, no copy where the engine
+   * can), so the bytes can go to a Blob.
+   */
+  finish(patches, inserted) {
+    for (const patch of patches) {
+      this.#view.set(patch.bytes, patch.offset);
+    }
+    let length = this.#length;
+    if (inserted) {
+      const moved = inserted.bytes.length;
+      this.#reserve(length + moved);
+      this.#view.copyWithin(inserted.offset + moved, inserted.offset, length);
+      this.#view.set(inserted.bytes, inserted.offset);
+      length += moved;
+    }
+    const buffer = this.#buffer;
+    this.#buffer = null;
+    this.#view = null;
+    buffer.resize(length);
+    if (typeof buffer.transferToFixedLength === "function") {
+      return new Uint8Array(buffer.transferToFixedLength());
+    }
+    return new Uint8Array(buffer).slice();
+  }
+}
+
+/** The most bytes of chunks held while a track said to come has not shown itself. */
+const MOST_QUEUED_BYTES = 64 << 20;
+
+/**
+ * A push muxer: encoded chunks in, an MP4, MOV, M4A, WebM or Matroska file
+ * out, a piece at a time. Made by `sublime.createMuxer(format, options)`;
+ * see there.
+ */
+export class Muxer {
+  /** `estimateIndexBytes`, here too. */
+  static estimateIndexBytes(options) {
+    return estimateIndexBytes(options);
+  }
+
+  #backend;
+  #handle = null;
+  #takesSizes = true;
+  #onData;
+  #gathered = null;
+  #position = 0;
+  #tracks = [];
+  #awaited = { video: false, audio: false };
+  #named = { video: null, audio: null };
+  #queued = [];
+  #queuedBytes = 0;
+  #layout;
+  #started = false;
+  #finished = false;
+  #batch = [];
+  #batchLimit;
+  #work = Promise.resolve();
+  #failure = null;
+  #asynchronous;
+
+  constructor(backend, format, options = {}) {
+    const {
+      layout, faststart, fragmented, reserve, expectedDuration, fragmentDuration, tags = {}, onData,
+      video, audio, tracks = [],
+    } = named(options);
+    this.#backend = backend;
+    this.#asynchronous = Boolean(backend.asynchronous);
+    this.#batchLimit = this.#asynchronous ? 256 : 1;
+    this.#onData = onData ?? null;
+    this.#gathered = this.#onData ? null : new Gathered();
+    let how = layout ?? (fragmented ? "fragmented" : faststart ? "faststart" : "end");
+    if (how === "faststart") {
+      // Room for the index has to be left before the media when the
+      // file is written as it grows. A muxer that gathers the file
+      // itself (no `onData`) leaves none: at `finish` it puts the
+      // index, then as long as it is, in before the media.
+      how = this.#onData ? "reserve" : "front";
+    }
+    this.#layout = how;
+    // Room for the index: three kilobytes a second covers video at 60
+    // frames a second taking turns with its sound, chunk by chunk; four
+    // megabytes when no length is given.
+    const room = reserve ?? (expectedDuration ? 65536 + Math.ceil(expectedDuration) * 3072 : undefined);
+    const text = lines({
+      format,
+      layout: how,
+      reserve: how === "reserve" ? room : undefined,
+      fragment: fragmentDuration ? Math.round(fragmentDuration * 1000) : undefined,
+      ...Object.fromEntries(Object.entries(tags).map(([name, value]) => [`tag.${name}`, value])),
+    });
+    // WebM and Matroska put a header before every chunk inside a
+    // cluster: the module takes the bytes and hands back the clusters.
+    const clustered = format === "webm" || format === "mkv";
+    this.#takesSizes = how !== "fragmented" && !clustered;
+    this.#step(() => chain(backend.muxOpen(text), (opened) => {
+      if (opened.handle < 0) {
+        throw new Error(`the muxer was not made: ${opened.message}`);
+      }
+      this.#handle = opened.handle;
+    }));
+    for (const [kind, given] of [["video", video], ["audio", audio]]) {
+      if (given && typeof given === "object") {
+        this.#named[kind] = this.addTrack(given);
+      } else if (given) {
+        this.#awaited[kind] = true;
+      }
+    }
+    for (const config of tracks) {
+      this.addTrack(config);
+    }
+  }
+
+  /**
+   * Runs `work`: at once on the unthreaded module (and what it throws is
+   * thrown here), after everything before it on the threaded one (a
+   * promise). A failure stays: every later call fails with it.
+   */
+  #step(work) {
+    if (!this.#asynchronous) {
+      if (this.#failure) {
+        throw this.#failure;
+      }
+      try {
+        return work();
+      } catch (error) {
+        this.#failure = error;
+        throw error;
+      }
+    }
+    const run = async () => {
+      if (this.#failure) {
+        throw this.#failure;
+      }
+      try {
+        return await work();
+      } catch (error) {
+        this.#failure = error;
+        throw error;
+      }
+    };
+    const result = this.#work.then(run, run);
+    this.#work = result.catch(() => {});
+    // A caller that does not await a step still hears of its failure
+    // from `finish`; the step's own rejection is not left unhandled.
+    result.catch(() => {});
+    return result;
+  }
+
+  /**
+   * Adds a track from a decoder config as WebCodecs emits it (the
+   * `decoderConfig` of an encoder's output metadata): `codec`,
+   * `description`, and `codedWidth`/`codedHeight` for video or
+   * `sampleRate`/`numberOfChannels` for audio. `extra` may give
+   * `timescale` (ticks a second for the track's times), `language`
+   * (`"eng"`), `name`, and for video `rotation` (0, 90, 180, 270: degrees
+   * clockwise a player turns the picture), `encoderDelay` and `padding`
+   * (samples of a channel the encoder put before the first and after the
+   * last: an edit list leaves them out, so sound starts with picture; for
+   * Opus in WebM and Matroska the delay is its pre-skip and CodecDelay;
+   * a video track's `encoderDelay` is ignored, with a warning at `finish`),
+   * `colorSpace` (the config's own is taken otherwise: a `colr` box) and
+   * `pixelAspect` (`{ num, den }`; otherwise from `displayAspectWidth` and
+   * `displayAspectHeight`: a `pasp` box). Returns the track's number, for
+   * `addChunk`. Every track is added before the first chunk is written.
+   */
+  addTrack(config, extra = {}) {
+    if (this.#started) {
+      throw new Error("tracks are added before the first chunk is written");
+    }
+    extra = named(extra);
+    const description = config.description ? view(config.description, "the description").slice() : new Uint8Array(0);
+    const text = lines({
+      codec: config.codec,
+      width: config.codedWidth ?? config.width,
+      height: config.codedHeight ?? config.height,
+      rotation: extra.rotation ?? config.rotation,
+      sampleRate: config.sampleRate,
+      channels: config.numberOfChannels,
+      timescale: extra.timescale,
+      language: extra.language,
+      name: extra.name,
+      encoderDelay: extra.encoderDelay,
+      padding: extra.padding,
+      colour: colourLine(extra.colorSpace ?? config.colorSpace),
+      pixelAspect: pixelAspectLine(config, extra.pixelAspect),
+    });
+    const number = this.#tracks.length;
+    // AV1 without a description: the module reads the configuration from
+    // the first key chunk's bytes.
+    const needsBytes = /^av01/i.test(config.codec ?? "") && description.length === 0;
+    this.#tracks.push({ needsBytes });
+    this.#step(() => chain(this.#backend.muxTrack(this.#handle, text, description), (answer) => {
+      if (answer.track < 0) {
+        throw new Error(`the track was not added: ${answer.message}`);
+      }
+    }));
+    return number;
+  }
+
+  /**
+   * Adds a chunk of track `track`: an `EncodedVideoChunk` or
+   * `EncodedAudioChunk` as an encoder's output callback receives it, or
+   * its bytes (a typed array or ArrayBuffer) with `meta`
+   * `{ timestamp, duration, type }` in the chunk's own terms: microseconds,
+   * and `"key"` or `"delta"` (`key: true` is taken too). `meta.dts` is the
+   * decode time when frames are reordered (B-frames), and may be below
+   * zero. Without it, chunks come in decoding order as an encoder hands
+   * them out: a video track's decode times are worked out from the
+   * timestamps (B-frames from Firefox's encoder included), and another
+   * track's chunks are decoded when they are shown.
+   * A chunk's duration may be left out: the next chunk's time gives it.
+   *
+   * With the threaded loader this returns a promise; it need not be
+   * awaited (calls are taken in order), and a failure also rejects `finish`.
+   */
+  addChunk(track, chunk, meta = {}) {
+    if (this.#finished) {
+      throw new Error("the muxer is finished");
+    }
+    if (this.#queued.length > 0 || this.#awaited.video || this.#awaited.audio) {
+      // Still waiting for a track's first chunk: held, in order.
+      this.#hold({ track, chunk: this.#detach(chunk, meta) });
+      return this.#asynchronous ? this.#work : undefined;
+    }
+    return this.#take(track, this.#detach(chunk, meta));
+  }
+
+  /** Holds a chunk while a track is awaited: no more than `MOST_QUEUED_BYTES` of them. */
+  #hold(entry) {
+    this.#queuedBytes += entry.chunk.data.length;
+    if (this.#queuedBytes > MOST_QUEUED_BYTES) {
+      const missing = ["video", "audio"].filter((kind) => this.#awaited[kind]).join(" and ");
+      const error = new Error(`64 MiB of chunks came and the ${missing} track said to come has not: make the muxer with only the tracks that will come`);
+      this.#failure = error;
+      throw error;
+    }
+    this.#queued.push(entry);
+  }
+
+  /** A chunk as its bytes and times: nothing of the encoder's is kept. */
+  #detach(chunk, meta) {
+    let data;
+    if (typeof chunk.copyTo === "function") {
+      data = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(data);
+    } else {
+      // A copy: the caller may use its buffer again before this is written.
+      data = view(chunk, "the chunk").slice();
+    }
+    const type = meta.type ?? chunk.type ?? (meta.key ? "key" : "delta");
+    return {
+      data,
+      timestamp: meta.timestamp ?? chunk.timestamp,
+      decode: meta.dts ?? NaN,
+      duration: meta.duration ?? chunk.duration ?? NaN,
+      key: type === "key" ? 1 : 0,
+    };
+  }
+
+  /**
+   * `addChunk` for a `VideoEncoder`'s output callback, which is called
+   * with `(chunk, metadata)`: the track is made from
+   * `metadata.decoderConfig` when the first chunk brings it. Say so when
+   * making the muxer (`{ video: true }`), so that it waits for the track
+   * before writing anything.
+   */
+  addVideoChunk(chunk, metadata = {}) {
+    return this.#addOf("video", chunk, metadata);
+  }
+
+  /** `addVideoChunk` for an `AudioEncoder`'s output callback (`{ audio: true }`). */
+  addAudioChunk(chunk, metadata = {}) {
+    return this.#addOf("audio", chunk, metadata);
+  }
+
+  #addOf(kind, chunk, metadata) {
+    if (this.#named[kind] === null) {
+      const config = metadata.decoderConfig;
+      if (!config) {
+        throw new Error(`the first ${kind} chunk must come with its metadata (decoderConfig), or give the muxer the config when making it`);
+      }
+      if (!this.#awaited[kind]) {
+        throw new Error(`make the muxer with { ${kind}: true } so that it waits for the ${kind} track`);
+      }
+      // The tracks in the order video then audio, whichever came first.
+      this.#named[kind] = { pending: config };
+      this.#awaited[kind] = false;
+      this.#hold({ kind, chunk: this.#detach(chunk, {}) });
+      if (!this.#awaited.video && !this.#awaited.audio) {
+        for (const each of ["video", "audio"]) {
+          if (this.#named[each] && this.#named[each].pending) {
+            this.#named[each] = this.addTrack(this.#named[each].pending, { rotation: metadata.rotation });
+          }
+        }
+        return this.#release();
+      }
+      return this.#asynchronous ? this.#work : undefined;
+    }
+    if (typeof this.#named[kind] !== "number") {
+      this.#hold({ kind, chunk: this.#detach(chunk, {}) });
+      return this.#asynchronous ? this.#work : undefined;
+    }
+    return this.addChunk(this.#named[kind], chunk);
+  }
+
+  /** Writes the chunks held while a track was awaited, by time. */
+  #release() {
+    const queued = this.#queued;
+    this.#queued = [];
+    this.#queuedBytes = 0;
+    for (const entry of queued) {
+      if (entry.kind) {
+        entry.track = this.#named[entry.kind];
+      }
+    }
+    // By time, each track's chunks kept in the order they came: that is
+    // their decoding order, in which a B-frame comes after a frame shown
+    // later than it. So each chunk is placed by the latest time of its
+    // track so far, which never goes back, and the sort is stable.
+    const latest = new Map();
+    const keyed = queued.map((entry) => {
+      const time = Math.max(latest.get(entry.track) ?? -Infinity, entry.chunk.timestamp);
+      latest.set(entry.track, time);
+      return { entry, time };
+    });
+    keyed.sort((left, right) => left.time - right.time);
+    let last;
+    for (const { entry } of keyed) {
+      last = this.#take(entry.track, entry.chunk);
+    }
+    return last;
+  }
+
+  #take(track, chunk) {
+    this.#started = true;
+    const state = this.#tracks[track];
+    if (!state) {
+      throw new Error(`there is no track ${track}`);
+    }
+    // The module needs the bytes when it gathers pieces, and once for a
+    // track whose configuration is in its first key chunk.
+    const withBytes = !this.#takesSizes || (state.needsBytes && chunk.key === 1);
+    if (withBytes) {
+      state.needsBytes = false;
+    }
+    this.#batch.push({ track, chunk, withBytes });
+    if (this.#batch.length >= this.#batchLimit) {
+      return this.#send();
+    }
+    return this.#asynchronous ? this.#work : undefined;
+  }
+
+  /** Hands the gathered chunks' times to the module and writes what there is to write. */
+  #send() {
+    const batch = this.#batch;
+    this.#batch = [];
+    if (batch.length === 0) {
+      return this.#asynchronous ? this.#work : undefined;
+    }
+    const chunks = batch.map(({ track, chunk, withBytes }) => ({
+      track,
+      data: withBytes ? chunk.data : null,
+      size: chunk.data.length,
+      timestamp: chunk.timestamp,
+      decode: chunk.decode,
+      duration: chunk.duration,
+      key: chunk.key,
+    }));
+    return this.#step(() => chain(this.#backend.muxChunks(this.#handle, chunks), (answer) => {
+      // What the module wrote for a chunk (the file's start, a finished
+      // piece) goes first, then the chunk itself when the module took
+      // only its size.
+      for (let index = 0; index < answer.outputs.length; index += 1) {
+        this.#write(answer.outputs[index]);
+        if (!batch[index].withBytes && (answer.code === 0 || index + 1 < answer.outputs.length)) {
+          this.#write(batch[index].chunk.data);
+        }
+      }
+      if (answer.code !== 0) {
+        throw new Error(`the chunk was not added: ${answer.message}`);
+      }
+    }));
+  }
+
+  #write(bytes) {
+    if (bytes.length === 0) {
+      return;
+    }
+    if (this.#onData) {
+      this.#onData(bytes, this.#position);
+    } else {
+      this.#gathered.add(bytes);
+    }
+    this.#position += bytes.length;
+  }
+
+  /**
+   * Gives track `track` the padding its encoder put after the last
+   * sample (samples of a channel; a video track's ticks), at any time
+   * before `finish`: what a streaming encoder's `finish` says
+   * (`createAudioEncoder`). MP4, MOV and M4A cut it with the edit list.
+   */
+  setPadding(track, padding) {
+    if (this.#finished) {
+      throw new Error("the muxer is finished");
+    }
+    if (!Number.isInteger(padding) || padding < 0) {
+      throw new TypeError("padding is a count of samples");
+    }
+    this.#send();
+    return this.#step(() => chain(this.#backend.muxPadding(this.#handle, track, padding), (answer) => {
+      if (answer.code !== 0) {
+        throw new Error(`the padding was not set: ${answer.message}`);
+      }
+    }));
+  }
+
+  /** Bytes written so far. */
+  get size() {
+    return this.#position;
+  }
+
+  /**
+   * Ends the file. What is left is written (to `onData`, each call with
+   * the position its bytes belong at: the last calls go back over the
+   * file's start, to state the media's length and, with `faststart`, to
+   * put the index in the room left for it (a muxer made without
+   * `onData` left none: it puts the index in before the media here, and
+   * the file is no longer than its media and its index); for WebM and Matroska, to
+   * state the file's size, where its seek index is and its duration: a
+   * file left without them still plays, and seeks less well). Returns
+   * `{ size, warnings, bytes, layout }`: `bytes` is the whole file when
+   * the muxer was made without `onData`, otherwise null; `layout` is where
+   * the index went: `"faststart"`, or `"end"` (asked for, or a `reserve`
+   * too small for it), or `"fragmented"`. A promise with the
+   * threaded loader.
+   */
+  finish() {
+    if (this.#finished) {
+      throw new Error("the muxer is finished");
+    }
+    if (this.#queued.length > 0 || this.#awaited.video || this.#awaited.audio) {
+      // A track that never came: write what did.
+      for (const kind of ["video", "audio"]) {
+        this.#awaited[kind] = false;
+        if (this.#named[kind] && this.#named[kind].pending) {
+          this.#named[kind] = this.addTrack(this.#named[kind].pending);
+        }
+      }
+      this.#release();
+    }
+    this.#finished = true;
+    this.#send();
+    return this.#step(() => {
+      const handle = this.#handle;
+      this.#handle = null;
+      return chain(this.#backend.muxFinish(handle), (answer) => {
+        if (answer.code !== 0) {
+          throw new Error(`the file was not finished: ${answer.message}`);
+        }
+        const rows = answer.aux.split("\n").map((row) => row.split(" "));
+        let at = 0;
+        const patches = [];
+        let indexLast = false;
+        // The index of a file gathered here with `faststart`: it goes in
+        // before the media, which moves on by its length.
+        let inserted = null;
+        for (const [kind, first, second] of rows) {
+          if (kind === "tail") {
+            this.#write(answer.bytes.subarray(at, at + Number(first)));
+            at += Number(first);
+          } else if (kind === "patch") {
+            patches.push({ offset: Number(first), bytes: answer.bytes.subarray(at, at + Number(second)) });
+            at += Number(second);
+          } else if (kind === "index") {
+            indexLast = first === "last";
+          } else if (kind === "insert") {
+            inserted = { offset: Number(first), bytes: answer.bytes.subarray(at, at + Number(second)) };
+            at += Number(second);
+          }
+        }
+        let bytes = null;
+        if (this.#onData) {
+          for (const patch of patches) {
+            this.#onData(patch.bytes, patch.offset);
+          }
+        } else if (this.#gathered.growing) {
+          bytes = this.#gathered.finish(patches, inserted);
+          if (inserted) {
+            this.#position += inserted.bytes.length;
+          }
+        } else {
+          const moved = inserted ? inserted.bytes.length : 0;
+          const moves = (offset) => (inserted && offset >= inserted.offset ? moved : 0);
+          bytes = new Uint8Array(this.#position + moved);
+          let offset = 0;
+          for (const piece of this.#gathered.pieces) {
+            if (inserted && offset < inserted.offset && offset + piece.length > inserted.offset) {
+              // The index falls inside this piece: its two parts.
+              const before = inserted.offset - offset;
+              bytes.set(piece.subarray(0, before), offset);
+              bytes.set(piece.subarray(before), inserted.offset + moved);
+            } else {
+              bytes.set(piece, offset + moves(offset));
+            }
+            offset += piece.length;
+          }
+          this.#gathered = null;
+          for (const patch of patches) {
+            // A patch is placed in the file as it was written.
+            bytes.set(patch.bytes, patch.offset + moves(patch.offset));
+          }
+          if (inserted) {
+            bytes.set(inserted.bytes, inserted.offset);
+            this.#position += moved;
+          }
+        }
+        const named = { end: "end", reserve: "faststart", front: "faststart", fragmented: "fragmented" };
+        const layout = indexLast ? "end" : (named[this.#layout] ?? "end");
+        return { size: this.#position, warnings: answer.warnings ? answer.warnings.split("\n") : [], bytes, layout };
+      });
+    });
+  }
+
+  /** Drops the muxer without finishing its file. */
+  close() {
+    this.#finished = true;
+    this.#batch = [];
+    this.#queued = [];
+    const handle = this.#handle;
+    this.#handle = null;
+    if (handle !== null) {
+      this.#backend.muxClose(handle);
+    }
+  }
+}
+
+/**
+ * A reader of `source`: a `Blob`, or `{ size, read(offset, length) }`.
+ * Each read of a `Blob` is a new buffer, for a caller that keeps it.
+ */
+function reader(source) {
+  const isBlob = typeof Blob !== "undefined" && source instanceof Blob;
+  return isBlob
+    ? async (offset, length) => new Uint8Array(await source.slice(offset, offset + length).arrayBuffer())
+    : async (offset, length) => view(await source.read(offset, length), "what read returns");
+}
+/**
+ * Bytes of a `Blob` read at once while a copy reads a file through from
+ * one range to the next. Each read of a `Blob` costs a turn of the event
+ * loop or more (in Chrome, a round trip to the browser's process).
+ */
+const BLOCK = 4 << 20;
+
+/**
+ * A reader of `source` for a caller that copies what each read returns
+ * at once (into the module): good until the next read. A `Blob` is read
+ * as asked until two reads follow one another; from then on a block of
+ * `BLOCK` bytes at a time, the next block read while the module works on
+ * the one before; in a worker with `FileReaderSync`, which takes no turn
+ * of the event loop. Each block is a buffer of its own (`arrayBuffer()`),
+ * as `decodeAudio` reads (`sublime-decode.js`), not a BYOB reader into
+ * one buffer used again as 1.4.1 read: in Chrome 158 a BYOB read of a
+ * `Blob`'s stream was seen to never settle, at random, hundreds of reads
+ * into a file. The cost is a block's buffer of garbage a read through
+ * (two are alive at once, the block in hand and the one ahead), which
+ * the engine collects as it goes.
+ */
+function readingAhead(source) {
+  const isBlob = typeof Blob !== "undefined" && source instanceof Blob;
+  if (!isBlob) {
+    return reader(source);
+  }
+  const size = source.size;
+  const sync = typeof FileReaderSync === "function" ? new FileReaderSync() : null;
+  const read = async (offset, length) => new Uint8Array(await source.slice(offset, offset + length).arrayBuffer());
+  /** The bytes last read, `{ start, bytes }`, and the block being read after them. */
+  let block = null;
+  let ahead = null;
+  /** Where the last read asked for ended. */
+  let end = -1;
+  return async (offset, length) => {
+    if (block && offset >= block.start && offset + length <= block.start + block.bytes.length) {
+      end = offset + length;
+      return block.bytes.subarray(offset - block.start, offset - block.start + length);
+    }
+    const onward = offset === end;
+    end = offset + length;
+    const wanted = onward ? Math.max(length, Math.min(BLOCK, size - offset)) : length;
+    if (sync) {
+      block = { start: offset, bytes: new Uint8Array(sync.readAsArrayBuffer(source.slice(offset, offset + wanted))) };
+      return block.bytes.subarray(0, length);
+    }
+    let reading;
+    if (ahead && ahead.start === offset && ahead.length >= length) {
+      reading = ahead.reading;
+    } else {
+      // Not where the block ahead starts: that one is dropped, and this
+      // range read on its own.
+      reading = read(offset, wanted);
+    }
+    ahead = null;
+    block = { start: offset, bytes: await reading };
+    const next = offset + block.bytes.length;
+    if (onward && next < size) {
+      const nextLength = Math.min(BLOCK, size - next);
+      ahead = { start: next, length: nextLength, reading: read(next, nextLength) };
+      // Met when it is taken, or not at all.
+      ahead.reading.catch(() => {});
+    }
+    return block.bytes.subarray(0, length);
+  };
+}
+
+/** Runs `ask` until it stops asking for ranges of the source, feeding each. */
+async function gather(backend, source, ask) {
+  const read = readingAhead(source);
+  await backend.planBegin(source.size);
+  try {
+    // The module asks for the file's index a range at a time; a file
+    // with its index in one place takes three or four rounds.
+    for (let round = 0; ; round += 1) {
+      const answer = await ask();
+      if (answer.code !== NEED) {
+        return answer;
+      }
+      if (round > 4_000_000) {
+        throw new Error("the file's index could not be gathered");
+      }
+      for (const row of answer.aux.split("\n")) {
+        const [offset, length] = row.split(" ").map(Number);
+        const bytes = await read(offset, length);
+        if (bytes.length !== length) {
+          throw new Error(`the source gave ${bytes.length} bytes at ${offset}, not the ${length} asked for`);
+        }
+        const fed = await backend.planFeed(offset, bytes);
+        if (fed.code !== 0) {
+          throw new Error(fed.message);
+        }
+      }
+    }
+  } finally {
+    await backend.planEnd();
+  }
+}
+
+/**
+ * Runs the copy of `from` into `to` that reads the source through
+ * (`file_stream` in the module): asks for a round, hands `take` the pieces
+ * it made (each a Uint8Array or `{ offset, length }` of the source, in the
+ * new file's order), feeds the slice of the source it wants, and so on to
+ * the end. `keep`: whether pieces are made at all; `least`: the least
+ * bytes of a frame that comes as a range. Resolves to the last answer,
+ * the patches (`{ offset, bytes }`, written over the new file in order),
+ * the new file's size, how much of the source was read and the most the
+ * module held of it at once, and how many pieces were ranges.
+ */
+async function through(backend, read, length, from, to, optionText, keep, least, take) {
+  await backend.planBegin(length);
+  try {
+    for (let round = 0; ; round += 1) {
+      const answer = await backend.planStream(from, to, optionText, keep, least);
+      const pieces = [];
+      const patches = [];
+      let need = null;
+      let size = 0;
+      let fed = 0;
+      let held = 0;
+      let ranges = 0;
+      let rangeBytes = 0;
+      let at = 0;
+      for (const row of answer.aux ? answer.aux.split("\n") : []) {
+        const [kind, first, second] = row.split(" ");
+        if (kind === "bytes") {
+          pieces.push(answer.bytes.subarray(at, at + Number(first)));
+          at += Number(first);
+        } else if (kind === "copy") {
+          pieces.push({ offset: Number(first), length: Number(second) });
+        } else if (kind === "need") {
+          need = { offset: Number(first), length: Number(second) };
+        } else if (kind === "patch") {
+          patches.push({ offset: Number(first), bytes: answer.bytes.subarray(at, at + Number(second)) });
+          at += Number(second);
+        } else if (kind === "size") {
+          size = Number(first);
+        } else if (kind === "read") {
+          fed = Number(first);
+          held = Number(second);
+        } else if (kind === "ranges") {
+          ranges = Number(first);
+          rangeBytes = Number(second);
+        }
+      }
+      if (pieces.length > 0) {
+        await take(pieces);
+      }
+      if (answer.code !== NEED) {
+        return { answer, patches, size, read: fed, held, ranges, rangeBytes };
+      }
+      if (round > 64_000_000) {
+        throw new Error("the copy did not come to an end");
+      }
+      if (need && need.length > 0) {
+        const bytes = await read(need.offset, need.length);
+        if (bytes.length !== need.length) {
+          throw new Error(`the source gave ${bytes.length} bytes at ${need.offset}, not the ${need.length} asked for`);
+        }
+        const fedAnswer = await backend.planFeed(need.offset, bytes);
+        if (fedAnswer.code !== 0) {
+          throw new Error(fedAnswer.message);
+        }
+      }
+    }
+  } finally {
+    await backend.planEnd();
+  }
+}
+
+/**
+ * The new file as `Blob` parts, put together a round of pieces at a
+ * time (each a Uint8Array or `{ offset, length }` of `source`). A range
+ * that goes on where the one before it ended, with nothing between, is
+ * joined to it, across rounds too, and the run becomes one slice of the
+ * source: every slice is a `Blob` of its own to the browser, and Firefox
+ * copies a `Blob` of thousands of a file's slices whole into its parent
+ * process when it is given a URL (`URL.createObjectURL`). The bytes made
+ * in a round go into one `Blob` at its end, and are let go.
+ */
+function assembler(source) {
+  const parts = [];
+  let run = null;
+  let made = [];
+  let slices = 0;
+  const endRun = () => {
+    if (run) {
+      parts.push(source.slice(run.offset, run.offset + run.length));
+      slices += 1;
+      run = null;
+    }
+  };
+  const endMade = () => {
+    if (made.length > 0) {
+      parts.push(new Blob(made));
+      made = [];
+    }
+  };
+  return {
+    add(pieces) {
+      for (const piece of pieces) {
+        if (piece instanceof Uint8Array) {
+          if (piece.length > 0) {
+            endRun();
+            made.push(piece);
+          }
+        } else if (piece.length > 0) {
+          endMade();
+          if (run && run.offset + run.length === piece.offset) {
+            run.length += piece.length;
+          } else {
+            endRun();
+            run = { offset: piece.offset, length: piece.length };
+          }
+        }
+      }
+      endMade();
+    },
+    /** The parts end to end, and how many are slices of the source. */
+    finish() {
+      endRun();
+      endMade();
+      return { parts, slices };
+    },
+  };
+}
+
+/** `patches` written over `parts`, an array of Blobs end to end, each patch where it lies. */
+function patched(parts, patches) {
+  for (const patch of patches) {
+    let start = 0;
+    let offset = patch.offset;
+    let bytes = patch.bytes;
+    const total = parts.reduce((sum, part) => sum + part.size, 0);
+    if (offset + bytes.length > total) {
+      // Not within the file: left out, as a conversion leaves it.
+      continue;
+    }
+    for (let index = 0; index < parts.length && bytes.length > 0; index += 1) {
+      const part = parts[index];
+      const end = start + part.size;
+      if (offset < end) {
+        const inside = offset - start;
+        const count = Math.min(bytes.length, part.size - inside);
+        parts[index] = new Blob([part.slice(0, inside), bytes.subarray(0, count), part.slice(inside + count)]);
+        bytes = bytes.subarray(count);
+        offset += count;
+      }
+      start = end;
+    }
+  }
+  return parts;
+}
+
+/**
+ * The copy out of Matroska, WebM, Ogg or MPEG-TS, which have no index to
+ * plan one from: the source is read through once, a few megabytes at a
+ * time, by the demuxer and muxer a conversion runs, and the new file comes
+ * out in pieces. See `Sublime.remux` for what the result holds.
+ */
+async function remuxThrough(backend, source, from, to, optionText, least, wantsBlob, turn) {
+  const isBlob = wantsBlob && typeof Blob !== "undefined" && source instanceof Blob;
+  // Every read is fed to the module, or copied, before the next.
+  const read = readingAhead(source);
+  // With a `Blob` the new file is put together as it is made: the bytes
+  // made in a round are copied into a `Blob` and let go, and runs of the
+  // source are slices of it (`assembler`). Without one the first pass
+  // only measures, and `writeTo` makes the file.
+  const assembly = assembler(source);
+  const take = (pieces) => assembly.add(pieces);
+  const first = await through(
+    backend, read, source.size, from, to, optionText, isBlob ? 1 : 0, isBlob ? least : 0, isBlob ? take : () => {},
+  );
+  const { answer, patches, size } = first;
+  const status = STATUS[answer.code] ?? "failed";
+  const converted = status === "converted" || status === "converted-with-loss";
+  const { losses, error = null } = answer.report ? JSON.parse(answer.report) : { losses: [] };
+  // The patches outlive the answer whose bytes they are views of.
+  const kept = patches.map((patch) => ({ offset: patch.offset, bytes: patch.bytes.slice() }));
+  const { parts, slices } = assembly.finish();
+  const blob = converted && isBlob ? new Blob(patched(parts, kept), { type: MIME[to] ?? "" }) : null;
+  return {
+    status,
+    message: answer.message,
+    warnings: answer.warnings ? answer.warnings.split("\n") : [],
+    losses,
+    error,
+    crashed: false,
+    pieces: [],
+    size: converted ? size : 0,
+    blob,
+    /** Bytes of the source read to make the copy, and the most of it the module held at once. */
+    read: first.read,
+    held: first.held,
+    /** How many pieces of `blob` are slices of the source, and the bytes they stand for. */
+    ranges: isBlob ? slices : 0,
+    rangeBytes: isBlob ? first.rangeBytes : 0,
+    /**
+     * Writes the file through `write(bytes, position)`, which may return
+     * a promise, in order and `chunkBytes` at most at a time. From a
+     * `Blob` source the file is already made (`blob`) and is read back;
+     * otherwise the source is read through a second time and the file
+     * written as it is made, so nothing larger than a few megabytes is
+     * ever held.
+     */
+    async writeTo(write, chunkBytes = 4 << 20) {
+      if (!converted) {
+        return 0;
+      }
+      if (blob) {
+        for (let position = 0; position < size; ) {
+          const count = Math.min(chunkBytes, size - position);
+          await write(new Uint8Array(await blob.slice(position, position + count).arrayBuffer()), position);
+          position += count;
+        }
+        return size;
+      }
+      return turn(async () => {
+        let position = 0;
+        const hand = async (bytes) => {
+          // What the first pass learned goes over the start as it passes.
+          for (const patch of kept) {
+            const begin = Math.max(patch.offset, position);
+            const end = Math.min(patch.offset + patch.bytes.length, position + bytes.length);
+            if (begin < end && patch.offset + patch.bytes.length <= size) {
+              bytes.set(patch.bytes.subarray(begin - patch.offset, end - patch.offset), begin - position);
+            }
+          }
+          for (let done = 0; done < bytes.length; done += chunkBytes) {
+            await write(bytes.subarray(done, Math.min(bytes.length, done + chunkBytes)), position + done);
+          }
+          position += bytes.length;
+        };
+        const second = await through(backend, read, source.size, from, to, optionText, 1, 0, async (pieces) => {
+          for (const piece of pieces) {
+            if (piece instanceof Uint8Array) {
+              await hand(piece);
+              continue;
+            }
+            for (let done = 0; done < piece.length; ) {
+              const count = Math.min(chunkBytes, piece.length - done);
+              await hand((await read(piece.offset + done, count)).slice());
+              done += count;
+            }
+          }
+        });
+        if (second.answer.code !== answer.code || position !== size) {
+          throw new Error(
+            second.answer.code === answer.code
+              ? `the source changed while it was copied: ${position} bytes were written of ${size}`
+              : `the source changed while it was copied: ${second.answer.message}`,
+          );
+        }
+        return position;
+      });
+    },
+  };
+}
+
+/** What a media file holds; see `Sublime.probe`. Throws when it is not one. */
+export async function probe(backend, source) {
+  const answer = await gather(backend, source, () => backend.planInfo());
+  if (answer.code !== 0) {
+    throw new Error(answer.message);
+  }
+  return JSON.parse(answer.message);
+}
+
+/**
+ * A stream copy of a file that stays where it is; see `Sublime.remux`.
+ * `source` is a `Blob` (a `File`), or `{ size, read(offset, length) }`
+ * whose `read` returns the bytes or a promise of them.
+ */
+export async function remux(backend, source, from, to, options = {}, turn = (work) => work()) {
+  const isBlob = typeof Blob !== "undefined" && source instanceof Blob;
+  const read = reader(source);
+  // `sliceBytes` and `blob` are this file's own, for a copy read through:
+  // see `SLICE_LEAST`, and `blob: false` leaves the new file to `writeTo`.
+  const { sliceBytes, blob: wantsBlob } = named(options);
+  const copyOptions = Object.fromEntries(Object.entries(options).filter(([key]) => !["sliceBytes", "slice-bytes", "blob"].includes(key)));
+  const least = Math.max(0, Math.min(0xFFFFFFFF, Math.floor(Number(sliceBytes ?? SLICE_LEAST)) || 0));
+  const optionText = lines(copyOptions);
+  const answer = await gather(backend, source, () => backend.planRun(from, to, optionText));
+  if (answer.code === NO_PATH) {
+    // No index to plan the copy from: read through, if the pair is one
+    // of those (the answer says when it is not).
+    return remuxThrough(backend, source, from, to, optionText, least, wantsBlob !== false, turn);
+  }
+  const status = STATUS[answer.code] ?? "failed";
+  const converted = status === "converted" || status === "converted-with-loss";
+  const { losses, error = null } = answer.report ? JSON.parse(answer.report) : { losses: [] };
+  const pieces = [];
+  let size = 0;
+  if (converted) {
+    let at = 0;
+    for (const row of answer.aux.split("\n")) {
+      const [kind, first, second] = row.split(" ");
+      if (kind === "bytes") {
+        pieces.push(answer.bytes.subarray(at, at + Number(first)));
+        at += Number(first);
+        size += Number(first);
+      } else if (kind === "copy") {
+        pieces.push({ offset: Number(first), length: Number(second) });
+        size += Number(second);
+      }
+    }
+  }
+  const result = {
+    status,
+    message: answer.message,
+    warnings: answer.warnings ? answer.warnings.split("\n") : [],
+    losses,
+    error,
+    crashed: false,
+    pieces,
+    size,
+    blob: null,
+    /**
+     * Writes the file through `write(bytes, position)`, which may return
+     * a promise: the source is read `chunkBytes` at a time (4 MiB), so
+     * nothing larger is ever held.
+     */
+    async writeTo(write, chunkBytes = 4 << 20) {
+      let position = 0;
+      for (const piece of pieces) {
+        if (piece instanceof Uint8Array) {
+          await write(piece, position);
+          position += piece.length;
+          continue;
+        }
+        for (let done = 0; done < piece.length; ) {
+          const take = Math.min(chunkBytes, piece.length - done);
+          const bytes = await read(piece.offset + done, take);
+          await write(bytes, position);
+          position += take;
+          done += take;
+        }
+      }
+      return position;
+    },
+  };
+  if (converted && isBlob) {
+    // Slices of the source are references: the browser copies nothing
+    // until the blob is read, and then from disk to wherever it goes.
+    const assembly = assembler(source);
+    assembly.add(pieces);
+    result.blob = new Blob(assembly.finish().parts, { type: MIME[to] ?? "" });
+  }
+  return result;
+}
+
+/** An error the demuxer named: `code` is `damaged`, `not-video`, `container-unsupported` (with `container`), `codec-unsupported` (with `codec`) or `failed`. */
+export class DemuxError extends Error {
+  constructor({ code = "failed", message = "the file could not be opened for its packets", codec, container } = {}) {
+    super(message);
+    this.name = "DemuxError";
+    this.code = code;
+    if (codec !== undefined) {
+      this.codec = codec;
+    }
+    if (container !== undefined) {
+      this.container = container;
+    }
+  }
+}
+
+function demuxFailure(message) {
+  let fields;
+  try {
+    fields = JSON.parse(message);
+  } catch {
+    fields = { code: "failed", message };
+  }
+  return new DemuxError(fields);
+}
+
+/** How far a track's flags are checked against its samples, as the module numbers it. */
+const FLAG_LEVELS = { container: 0, keys: 1, all: 2 };
+
+/**
+ * Samples of one track that lie this close together in the file are read
+ * with one read of the source (a track's samples take turns with the
+ * other tracks' in a file, so there are gaps between them), up to this
+ * many bytes at once.
+ */
+const PACKET_GAP = 64 << 10;
+const PACKET_RUN = 16 << 20;
+
+/** Runs `ask` on demuxer `handle` until it stops asking for ranges of the source, feeding each. */
+async function demuxRounds(backend, handle, read, ask, reached) {
+  for (let round = 0; ; round += 1) {
+    const answer = await ask();
+    if (answer.code === 0) {
+      return answer;
+    }
+    if (answer.code !== NEED) {
+      throw demuxFailure(answer.message);
+    }
+    if (round > 16_000_000) {
+      throw new DemuxError({ message: "the file's index could not be gathered" });
+    }
+    for (const row of answer.aux.split("\n")) {
+      const [offset, length] = row.split(" ").map(Number);
+      const bytes = await read(offset, length);
+      if (bytes.length !== length) {
+        throw new DemuxError({ message: `the source gave ${bytes.length} bytes at ${offset}, not the ${length} asked for` });
+      }
+      const fed = await backend.demuxFeed(handle, offset, bytes);
+      if (fed.code !== 0) {
+        throw new DemuxError({ message: fed.message });
+      }
+      reached?.(offset + length);
+    }
+  }
+}
+
+function bytesOfHex(text) {
+  const bytes = new Uint8Array(text.length / 2);
+  for (let at = 0; at < bytes.length; at += 1) {
+    bytes[at] = Number.parseInt(text.slice(at * 2, at * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+/**
+ * A media file opened for its packets: what `sublime.openDemuxer` resolves
+ * to; see there and `wasm/README.md`.
+ */
+export class Demuxer {
+  #backend;
+  #handle;
+  #read;
+  #packets;
+  #fresh;
+  #places = new Map();
+  #indexes = new Map();
+  #work = Promise.resolve();
+  #closed = false;
+
+  constructor(backend, handle, source, read, described) {
+    this.#backend = backend;
+    this.#handle = handle;
+    this.#read = read;
+    const isBlob = typeof Blob !== "undefined" && source instanceof Blob;
+    const sync = isBlob && typeof FileReaderSync === "function" ? new FileReaderSync() : null;
+    // A read of a `Blob` is a buffer of its own; what `read` of another
+    // source returns may be a view of something it keeps.
+    this.#fresh = isBlob;
+    this.#packets = !isBlob
+      ? async (offset, length) => view(await source.read(offset, length), "what read returns")
+      : sync
+        ? async (offset, length) => new Uint8Array(sync.readAsArrayBuffer(source.slice(offset, offset + length)))
+        : async (offset, length) => new Uint8Array(await source.slice(offset, offset + length).arrayBuffer());
+    const { tracks, creationTime, ...facts } = described;
+    Object.assign(this, facts);
+    /** When the file says it was made (ISO 8601), or null. */
+    this.creationTime = creationTime === null ? null : new Date(creationTime * 1000).toISOString();
+    this.tracks = tracks.map(({ index, description, ...track }) => {
+      this.#places.set(track.id, index);
+      return { ...track, description: description === null ? null : bytesOfHex(description) };
+    });
+  }
+
+  #place(trackId) {
+    if (this.#closed) {
+      throw new DemuxError({ message: "the demuxer is closed" });
+    }
+    const place = this.#places.get(trackId);
+    if (place === undefined) {
+      throw new RangeError(`the file has no track ${trackId}`);
+    }
+    return place;
+  }
+
+  /**
+   * The whole sample index of track `trackId` (a track's `id`), in decode
+   * order. `flags` says how far the flags are checked against the samples:
+   * `"container"` (what the file's index says and its times show; nothing
+   * is read), `"keys"` (the default: the first bytes of every sample the
+   * file calls a key are read, some hundreds of bytes each), `"all"` (of
+   * every sample). The same object is given again for the same track
+   * until more is asked of the flags; its arrays are the caller's.
+   */
+  index(trackId, { flags = "keys" } = {}) {
+    if (!(flags in FLAG_LEVELS)) {
+      return Promise.reject(new TypeError('flags must be "container", "keys" or "all"'));
+    }
+    let place;
+    try {
+      place = this.#place(trackId);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const run = this.#work.then(() => this.#index(place, flags));
+    this.#work = run.catch(() => {});
+    return run;
+  }
+
+  async #index(place, flags) {
+    const held = this.#indexes.get(place);
+    const detached = held && held.count > 0 && held.size.buffer.byteLength === 0;
+    if (held && !detached && FLAG_LEVELS[held.flagsFrom] >= FLAG_LEVELS[flags]) {
+      return held;
+    }
+    if (this.#closed) {
+      throw new DemuxError({ message: "the demuxer is closed" });
+    }
+    const backend = this.#backend;
+    const handle = this.#handle;
+    await demuxRounds(backend, handle, this.#read, () => backend.demuxVerify(handle, place, FLAG_LEVELS[flags]));
+    const answer = await backend.demuxIndex(handle, place);
+    if (answer.code !== 0) {
+      throw new DemuxError({ message: answer.message });
+    }
+    const { count, timescale, startTicks, presentedTicks, reorderDepth, flagsFrom } = JSON.parse(answer.message);
+    // Each column a buffer of its own, so any of them can be transferred.
+    const bytes = answer.bytes;
+    let at = bytes.byteOffset;
+    const column = (Kind, width) => {
+      const values = new Kind(bytes.buffer.slice(at, at + count * width));
+      at += count * width;
+      return values;
+    };
+    const index = {
+      count,
+      timescale,
+      offset: column(Float64Array, 8),
+      dts: column(Float64Array, 8),
+      size: column(Uint32Array, 4),
+      ptsOffset: column(Int32Array, 4),
+      duration: column(Uint32Array, 4),
+      flags: column(Uint8Array, 1),
+      keyframes: null,
+      startTicks,
+      presentedTicks,
+      reorderDepth,
+      flagsFrom,
+    };
+    let keys = 0;
+    for (let sample = 0; sample < count; sample += 1) {
+      keys += index.flags[sample] & 1;
+    }
+    index.keyframes = new Uint32Array(keys);
+    for (let sample = 0, next = 0; sample < count; sample += 1) {
+      if (index.flags[sample] & 1) {
+        index.keyframes[next] = sample;
+        next += 1;
+      }
+    }
+    this.#indexes.set(place, index);
+    return index;
+  }
+
+  /**
+   * Packets `first` to `first + count - 1` of track `trackId` in decode
+   * order, fewer where the track ends: `{ sample, data }` each, `data` a
+   * Uint8Array with a buffer of its own. Nothing but these is held.
+   */
+  async read(trackId, first, count) {
+    const place = this.#place(trackId);
+    if (!Number.isInteger(first) || !Number.isInteger(count) || first < 0 || count < 0) {
+      throw new RangeError("first and count must be whole numbers, not negative");
+    }
+    const answer = await this.#backend.demuxRanges(this.#handle, place, first, count);
+    const table = new DataView(answer.bytes.buffer, answer.bytes.byteOffset, answer.bytes.byteLength);
+    const found = Math.floor(answer.bytes.byteLength / 12);
+    const packets = [];
+    for (let at = 0; at < found; ) {
+      // A run of samples that lie close together: one read.
+      const start = table.getFloat64(at * 12, true);
+      let end = start + table.getUint32(at * 12 + 8, true);
+      let last = at + 1;
+      while (last < found) {
+        const offset = table.getFloat64(last * 12, true);
+        const next = offset + table.getUint32(last * 12 + 8, true);
+        if (offset < end || offset - end > PACKET_GAP || next - start > PACKET_RUN) {
+          break;
+        }
+        end = next;
+        last += 1;
+      }
+      const bytes = await this.#packets(start, end - start);
+      if (bytes.length !== end - start) {
+        throw new DemuxError({ message: `the source gave ${bytes.length} bytes at ${start}, not the ${end - start} asked for` });
+      }
+      const whole = this.#fresh && last === at + 1 && bytes.byteOffset === 0 && bytes.buffer.byteLength === bytes.length;
+      for (; at < last; at += 1) {
+        const offset = table.getFloat64(at * 12, true) - start;
+        const size = table.getUint32(at * 12 + 8, true);
+        packets.push({ sample: first + at, data: whole ? bytes : bytes.slice(offset, offset + size) });
+      }
+    }
+    return packets;
+  }
+
+  /** Lets the module's copy of the index go. The indexes and packets already given stay the caller's. */
+  close() {
+    if (!this.#closed) {
+      this.#closed = true;
+      const closing = this.#backend.demuxClose(this.#handle);
+      if (closing instanceof Promise) {
+        closing.catch(() => {});
+      }
+    }
+  }
+}
+
+/** Opens a media file for its packets; see `Sublime.openDemuxer`. */
+export async function openDemuxer(backend, source, options = {}) {
+  const isBlob = typeof Blob !== "undefined" && source instanceof Blob;
+  if (!isBlob && (!source || typeof source.read !== "function" || !(source.size >= 0))) {
+    throw new TypeError("the source must be a Blob, a File, or { size, read(offset, length) }");
+  }
+  const { onIndexProgress } = options;
+  const size = source.size;
+  const read = readingAhead(source);
+  const opened = await backend.demuxOpen(size);
+  if (opened.handle < 0) {
+    throw demuxFailure(opened.message);
+  }
+  let described;
+  try {
+    let furthest = 0;
+    const reached = onIndexProgress
+      ? (end) => {
+        furthest = Math.max(furthest, Math.min(end, size));
+        onIndexProgress(furthest, size);
+      }
+      : null;
+    const answer = await demuxRounds(backend, opened.handle, read, () => backend.demuxAdvance(opened.handle), reached);
+    described = JSON.parse(answer.message);
+  } catch (error) {
+    await backend.demuxClose(opened.handle);
+    throw error;
+  }
+  onIndexProgress?.(size, size);
+  return new Demuxer(backend, opened.handle, source, read, described);
+}
+
+const MIME = {
+  mp4: "video/mp4",
+  mov: "video/quicktime",
+  m4a: "audio/mp4",
+  webm: "video/webm",
+  mkv: "video/x-matroska",
+  ogg: "audio/ogg",
+  opus: "audio/ogg",
+  flac: "audio/flac",
+};
+
+/** The media calls on a module's exports: what both loaders' backends are made of. */
+export function exportsBackend(getExports) {
+  const text = (pointer, length) => new TextDecoder().decode(
+    new Uint8Array(getExports().memory.buffer, pointer >>> 0, length >>> 0),
+  );
+  const copy = (pointer, length) => new Uint8Array(getExports().memory.buffer, pointer >>> 0, length >>> 0).slice();
+  const place = (bytes) => {
+    const exports = getExports();
+    const pointer = exports.alloc(bytes.length) >>> 0;
+    new Uint8Array(exports.memory.buffer, pointer, bytes.length).set(bytes);
+    return pointer;
+  };
+  const message = () => text(getExports().message_ptr(), getExports().message_len());
+  const encode = (string) => new TextEncoder().encode(string);
+  return {
+    asynchronous: false,
+    planBegin: (length) => getExports().file_begin(length),
+    planEnd: () => getExports().file_end(),
+    planFeed: (offset, bytes) => {
+      // The module takes the buffer over.
+      const code = getExports().file_feed(offset, place(bytes), bytes.length);
+      return { code, message: code ? message() : "" };
+    },
+    planInfo: () => {
+      const exports = getExports();
+      const code = exports.file_info();
+      return { code, message: message(), aux: text(exports.aux_ptr(), exports.aux_len()) };
+    },
+    planRun: (from, to, optionText) => {
+      const exports = getExports();
+      const parts = [encode(from), encode(to), encode(optionText)];
+      const pointers = parts.map(place);
+      const code = exports.file_plan(
+        pointers[0], parts[0].length, pointers[1], parts[1].length, pointers[2], parts[2].length,
+      );
+      parts.forEach((part, index) => exports.dealloc(pointers[index], part.length));
+      return {
+        code,
+        message: message(),
+        aux: text(exports.aux_ptr(), exports.aux_len()),
+        bytes: code === NEED ? new Uint8Array(0) : copy(exports.output_ptr(), exports.output_len()),
+        warnings: text(exports.warnings_ptr(), exports.warnings_len()),
+        report: text(exports.report_ptr(), exports.report_len()),
+      };
+    },
+    planStream: (from, to, optionText, keep, least) => {
+      const exports = getExports();
+      const parts = [encode(from), encode(to), encode(optionText)];
+      const pointers = parts.map(place);
+      const code = exports.file_stream(
+        pointers[0], parts[0].length, pointers[1], parts[1].length, pointers[2], parts[2].length, keep, least,
+      );
+      parts.forEach((part, index) => exports.dealloc(pointers[index], part.length));
+      return {
+        code,
+        message: message(),
+        aux: text(exports.aux_ptr(), exports.aux_len()),
+        bytes: copy(exports.output_ptr(), exports.output_len()),
+        warnings: text(exports.warnings_ptr(), exports.warnings_len()),
+        report: text(exports.report_ptr(), exports.report_len()),
+      };
+    },
+    muxOpen: (optionText) => {
+      const exports = getExports();
+      const bytes = encode(optionText);
+      const pointer = place(bytes);
+      const handle = exports.mux_open(pointer, bytes.length);
+      exports.dealloc(pointer, bytes.length);
+      return { handle, message: handle < 0 ? message() : "" };
+    },
+    muxTrack: (handle, optionText, description) => {
+      const exports = getExports();
+      const bytes = encode(optionText);
+      const pointer = place(bytes);
+      const descriptionPointer = place(description);
+      const track = exports.mux_track(handle, pointer, bytes.length, descriptionPointer, description.length);
+      exports.dealloc(descriptionPointer, description.length);
+      exports.dealloc(pointer, bytes.length);
+      return { track, message: track < 0 ? message() : "" };
+    },
+    muxChunks: (handle, chunks) => {
+      const exports = getExports();
+      const outputs = [];
+      for (const chunk of chunks) {
+        const pointer = chunk.data ? place(chunk.data) : 0;
+        const length = chunk.data ? chunk.data.length : 0;
+        const code = exports.mux_chunk(
+          handle, chunk.track, pointer, length, chunk.size, chunk.timestamp, chunk.decode, chunk.duration, chunk.key,
+        );
+        if (chunk.data) {
+          exports.dealloc(pointer, length);
+        }
+        const produced = exports.output_len() >>> 0;
+        outputs.push(produced ? copy(exports.output_ptr(), produced) : new Uint8Array(0));
+        if (code !== 0) {
+          return { code, message: message(), outputs };
+        }
+      }
+      return { code: 0, message: "", outputs };
+    },
+    muxFinish: (handle) => {
+      const exports = getExports();
+      const code = exports.mux_finish(handle);
+      return {
+        code,
+        message: code ? message() : "",
+        aux: text(exports.aux_ptr(), exports.aux_len()),
+        bytes: copy(exports.output_ptr(), exports.output_len()),
+        warnings: text(exports.warnings_ptr(), exports.warnings_len()),
+      };
+    },
+    muxPadding: (handle, track, padding) => {
+      const code = getExports().mux_padding(handle, track, padding);
+      return { code, message: code ? message() : "" };
+    },
+    muxClose: (handle) => getExports().mux_close(handle),
+    demuxOpen: (length) => {
+      const handle = getExports().demux_open(length);
+      return { handle, message: handle < 0 ? message() : "" };
+    },
+    demuxFeed: (handle, offset, bytes) => {
+      // The module takes the buffer over.
+      const code = getExports().demux_feed(handle, offset, place(bytes), bytes.length);
+      return { code, message: code ? message() : "" };
+    },
+    demuxAdvance: (handle) => {
+      const exports = getExports();
+      const code = exports.demux_advance(handle);
+      return { code, message: message(), aux: code === NEED ? text(exports.aux_ptr(), exports.aux_len()) : "" };
+    },
+    demuxVerify: (handle, track, level) => {
+      const exports = getExports();
+      const code = exports.demux_verify(handle, track, level);
+      return { code, message: message(), aux: code === NEED ? text(exports.aux_ptr(), exports.aux_len()) : "" };
+    },
+    demuxIndex: (handle, track) => {
+      const exports = getExports();
+      const code = exports.demux_index(handle, track);
+      return { code, message: message(), bytes: code ? new Uint8Array(0) : copy(exports.output_ptr(), exports.output_len()) };
+    },
+    demuxRanges: (handle, track, first, count) => {
+      const exports = getExports();
+      const found = exports.demux_ranges(handle, track, first, count) >>> 0;
+      return { bytes: copy(exports.output_ptr(), found * 12) };
+    },
+    demuxClose: (handle) => getExports().demux_close(handle),
+  };
+}

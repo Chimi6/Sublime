@@ -1,6 +1,6 @@
 # Pages <-> pages-json
 
-**Latest** (2026-10-21, the 1.0.0 release run: pages -> pages-json 24.4 MB/s of input on the styled shape and 25.9 on prose, at 27.6 and 35.6 MB peak, below the 50 MB/s goal, so throughput FAILS on both shapes; pages-json -> pages 145.9 and 238.6 MB/s of input at 27.8 and 45.2 MB peak, passing both goals)
+**Latest** (2026-12-08, timed on Linux with the harness pinning its commands and writing new files: pages -> pages-json 83.7 MB/s of package bytes on the styled shape and 83.9 on prose, at 22.7 and 21.0 MB peak, and back at 347.9 and 365.1; throughput and memory PASS on every row)
 
 ## Purpose
 
@@ -57,15 +57,16 @@ stream stay exactly as Pages wrote them. Two shapes:
   30,000 paragraphs, 34,000 runs, with line and page breaks. What most
   documents look like.
 
-**Statistics.** `bench/run.sh <pair>`: three runs per command, median wall
+**Statistics.** `bench/run.sh <pair>`: nine runs per command (three before 2026-12-08), each on one
+fast core and writing a new file (`bench_runs=9` in the pair script; the pinning is the harness default), median wall
 clock of the whole process, peak resident memory from GNU `time`,
 throughput in MB/s over the input file's bytes on disk. Rows and units
 follow `DOCS/benchmarks/README.md`.
 
 **Commands.** `bench/run.sh pages-json` runs, per shape:
 
-- forward: `sublime -q convert styled.pages styled.json --to pages-json`
-- back: `sublime -q convert styled.json styled-back.pages --from pages-json --to pages`
+- forward: `sublime -q convert styled.pages out-styled.json --to pages-json` (then renamed `styled.json`)
+- back: `sublime -q convert styled.json out-styled-back.pages --from pages-json --to pages`
 
 The harness module (`bench/src/pairs/pages_json.rs`) holds the generator
 and `ours` / `ours-back` modes for in-process runs.
@@ -82,13 +83,77 @@ and `ours` / `ours-back` modes for in-process runs.
 - The scaled document reuses the seed's forty style objects 5,000 times; a
   document with thousands of distinct styles would stress the stylesheet
   reader instead.
-- Single machine, sometimes busy; medians of three absorb most of it.
+- Single machine, sometimes busy; medians of nine runs pinned to one fast
+  core since 2026-12-08 (medians of three unpinned runs before, which a
+  processor with two kinds of core did not let absorb it).
 - The two directions have different inputs (a 2.5 MB package, a 33.7 MB
   JSON file), so their MB/s are not comparable to each other, only to the
   goal. In seconds the forward direction takes 0.08 s and the reverse
   0.10 s on the dense shape.
 
 ## Results
+
+### 2026-12-08, timed: the harness pins its commands and writes new files; the tree keeps its stream and the body is read in one scan
+
+commit: 6f882e9 (branch `perf/pages-prose`, on `bench/integration-1.1.3` at 8336480)
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(TM) i7-13700K
+
+| Target | Ours | Reference | Result |
+|---|---|---|---|
+| pages -> pages-json, styled (2.5 MB): throughput (MB/s of input) | 83.7 | goal: 50 | PASS |
+| pages -> pages-json, styled: peak memory (MB) | 22.7 | goal: <= 64.0 | PASS |
+| pages-json -> pages, styled (33.8 MB): throughput (MB/s of input) | 347.9 | goal: 50 | PASS |
+| pages-json -> pages, styled: peak memory (MB) | 48.0 | goal: <= 64.0 | PASS |
+| pages -> pages-json, prose (1.5 MB): throughput (MB/s of input) | 83.9 | goal: 50 | PASS |
+| pages -> pages-json, prose: peak memory (MB) | 21.0 | goal: <= 64.0 | PASS |
+| pages-json -> pages, prose (16.1 MB): throughput (MB/s of input) | 365.1 | goal: 50 | PASS |
+| pages-json -> pages, prose: peak memory (MB) | 28.2 | goal: <= 64.0 | PASS |
+| [extra] pages -> pages-json, styled: instructions in user space (millions) | 414.0 | integration: 438.5; 1.1.2: 1,016.5 | n/a |
+| [extra] pages -> pages-json, prose: instructions in user space (millions) | 218.2 | integration: 225.4; 1.1.2: 410.8 | n/a |
+
+Timed, nine runs a command, each pinned to one performance core and
+writing a new file, at load average 3 on 24 threads. The rows of this
+pair could not be read before this block for two reasons in the harness,
+not in the converter, set out in `pages-text.md` under this date: a
+process this short lands on either kind of the processor's cores (one
+binary measured 35 to 54 MB/s from run to run, 70 to 72 pinned), and the
+output replaced the last run's file, which costs a writeback at the
+rename (7 ms of 15 for the prose shape's 17 MB of JSON and 14 of 26 for the styled shape's 34 MB, the largest share of any pair). The same harness on the integration branch's binary
+(before the converter changes of this block): styled 75.6 MB/s, prose 73.5 MB/s, styled 322.1 MB/s, prose 328.3 MB/s (forward, then back). The converter
+changes are listed in `pages-text.md`; the output is the same byte for
+byte.
+
+### 2026-12-08, attribute tables written from their bytes
+
+commit: the head of `perf/pages-documents` (on f35980c, 1.1.2)
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus (i7-13700K)
+
+| Target | Ours | Reference | Result |
+|---|---|---|---|
+| pages -> pages-json, styled (2.5 MB): peak memory (MB) | 25.7 | goal: <= 64.0 | PASS |
+| pages -> pages-json, prose (1.5 MB): peak memory (MB) | 21.6 | goal: <= 64.0 | PASS |
+| [extra] pages -> pages-json, styled: instructions in user space (millions) | 447.1 | 1.1.2: 1,016.5 | n/a |
+| [extra] pages -> pages-json, prose: instructions in user space (millions) | 232.2 | 1.1.2: 410.8 | n/a |
+
+Not timed. The machine was building for other work throughout (load
+average 18 to 34 on 24 threads), so this block records what load does
+not move: the instructions the whole process retires in user space (a
+`perf_event_open` counter, the process pinned to one performance core;
+repeated runs agree to four digits) and peak memory. The throughput
+rows are owed a run of `bench/run.sh` on a quiet machine. The 1.1.2
+binary measured 35.7 and 34.3 MB/s here at low load; if wall clock
+followed instructions that would be 81 and 61, and it will not
+quite, because process start, file I/O, and page faults do not shrink
+with them (runs of the two binaries in turn, under that load, had this
+one at 1.4 to 1.9 times 1.1.2's speed). The output is 1.1.2's byte for
+byte on both shapes. Where the instructions went: a text
+storage's object attribute tables are 295,000 of the styled shape's
+entries and 92,000 of prose's, and each was three tree entries read and
+three fields written; they are now left as their bytes
+(`Scope::Json`) and written from them. The writer's per-field work
+(a `Field` built and compared for each entry, a string for each
+number, an escape scan for each key) was 17% and 16% on its own. The
+reverse direction is untouched and was not measured.
 
 ### 2026-10-21, the `v1-wrapup` branch, the 1.0.0 release run
 
@@ -207,6 +272,20 @@ machine: Linux 7.1.5-ogc5.1.fc44.x86_64 x86_64, 24 cpus
 
 ## Conclusions
 
+- 2026-12-08: every row passes; forward at 83.7 and 83.9 MB/s against
+  50. Most of what the forward rows had missed by was the harness
+  replacing 17 and 34 MB of JSON from the last run (the block of this
+  date). What is left forward is writing the attribute tables' JSON
+  (a third of the processor time on the styled shape) and the kernel
+  taking the output.
+- 2026-12-08: the cheap levers were not spent (the bullets below are
+  the standing before this date). The forward direction
+  takes 56% fewer instructions on the styled shape and 43% fewer on
+  prose, at 26 and 22 MB peak: the typed table lever below is in (the
+  tables are written from their bytes), with the writer's per-field
+  work. What is left is `Tree::decode` of everything else and Snappy.
+  The throughput rows have not been timed since; by instructions both
+  shapes project past the goal, and a run on a quiet machine decides.
 - Failing rows: the forward direction's throughput on both shapes (28 and
   40 MB/s of package bytes against 50). Memory passes everywhere and the
   reverse direction passes with a wide margin (330 MB/s of JSON, the class

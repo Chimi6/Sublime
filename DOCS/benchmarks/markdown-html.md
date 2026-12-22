@@ -97,6 +97,49 @@ differ between renderers.
 
 ## Results
 
+### 2026-12-08, the dense shape (`perf/markdown-dense` branch): instructions and memory
+
+commit: c469ae9 and the commit that adds this block
+machine: Linux 7.2.7 x86_64, i7-13700K, 24 cpus; rustc 1.100.1
+
+This block is not the standard table: the machine was shared while the
+work was done (load average 20 to 50 on 24 threads), so wall clock,
+which the pass lines are in, could not be measured. It records what
+could be: instructions executed in user space by the whole process,
+pinned to one performance core (`perf_event_open`, kernel excluded),
+and peak memory from GNU `time`, on the pair's own inputs (100,000
+units each), ours at 1.1.2 and now and the reference in one session.
+Rerun the pair on an idle machine for the standard rows.
+
+| Target | 1.1.2 | Now | Reference |
+|---|---|---|---|
+| markdown -> html, markup-dense (73.8 MB): instructions (billions) [extra] | 9.60 | 6.80 | 6.71 |
+| markdown -> html, prose (56.6 MB): instructions (billions) [extra] | 2.64 | 1.88 | 1.91 |
+| markdown -> html, markup-dense: peak memory (MB) | 308.2 | 189.2 | 700.9 (reference) |
+| markdown -> html, prose: peak memory (MB) | 85.8 | 75.2 | 234.8 (reference) |
+
+Both memory lines pass. In instructions we are level with the reference
+on both shapes (1% above on dense, 1% below on prose), from 43% and 38%
+above; the reference's work in the kernel is not in these numbers, and
+it touches 3.7 times the memory on dense and 3.1 times on prose, which
+is where a lead in wall time would come from. Best of nine runs of
+each, timed while the machine was loaded and so only indicative: dense
+0.75 s against 0.95, prose 0.20 against 0.27.
+
+Where the 29% went, dense shape, in billions of instructions after each
+step: smaller block arenas, table rows kept as lines, and plain lines
+taken directly 9.15; footnotes found by a map and numbered by a Fenwick
+tree, and the ISO-2022-JP escape looked for a word at a time 7.96 (the
+footnotes 0.84 of it: each of the shape's 5,000 references and
+definitions searched the list before it, and compared labels); inline
+nodes that own nothing 7.57; a table's alignments kept from the block
+pass, rows split eight bytes at a step, plain runs classed four bytes at
+a step, heading tags unformatted, and fenced lines taken directly 7.02;
+block starts scanned once and table rows taken directly 6.87; text
+nodes before the first possible autolink not scanned 6.80. Output is
+byte-identical to 1.1.2's on both inputs and on the corpus described in
+`DOCS/STATE.md` (2026-12-08).
+
 ### 2026-10-21, 1.0.0 release run (`v1-wrapup` branch)
 
 commit: ec68950 (on the `v1-wrapup` branch, before the 1.0.0 release)
@@ -198,6 +241,8 @@ converter) added about 200 KB to the release binary: 555 KB at 0.1.0 to
   source at every stage (block lines, inline nodes, autolink pieces), and
   fixing a store-forwarding stall in the shared byte scanner's tail load
   that hit every short text run in every converter.
-- The remaining gap to a clear lead on dense input is memory traffic, not
-  logic: first-touch page faults in the node and line arenas. Shrinking
-  those records is the next spike (see `DOCS/STATE.md`).
+- The remaining gap to a clear lead on dense input was memory traffic,
+  not logic: first-touch page faults in the node and line arenas. The
+  2026-12-08 block shrinks those records (56 to 36 bytes a node, 24 to
+  12 a line) and takes 29% of the instructions out besides; the wall
+  clock rows have yet to be rerun on an idle machine.

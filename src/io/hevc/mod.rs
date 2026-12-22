@@ -30,6 +30,8 @@ use params::{Pps, SliceHeader, Sps};
 pub struct HevcError(pub String);
 
 impl HevcError {
+    #[cold]
+    #[inline(never)]
     pub fn new(message: &str) -> HevcError {
         HevcError(message.to_string())
     }
@@ -50,7 +52,7 @@ const PPS: u8 = 34;
 /// Decodes the first picture of a sequence of NAL units (each without a
 /// start code or length prefix).
 pub fn decode_picture<'a>(nals: impl IntoIterator<Item = &'a [u8]>) -> Result<Picture, HevcError> {
-    let threads = std::thread::available_parallelism().map_or(1, |count| count.get());
+    let threads = crate::threads::count!();
     decode_picture_in(nals, &mut Workspace::default(), threads)
 }
 
@@ -90,6 +92,15 @@ pub fn decode_picture_in<'a>(
                 if header.first_in_picture && !segments.is_empty() {
                     // The next picture: the first is done.
                     break;
+                }
+                // Every slice segment of a picture names one PPS.
+                let other_sets = segments
+                    .first()
+                    .is_some_and(|(_, _, _, first)| first.id != pps.id);
+                if other_sets {
+                    return Err(HevcError::new(
+                        "a picture whose slices name different parameter sets",
+                    ));
                 }
                 if !header.dependent {
                     previous = Some(header.clone());

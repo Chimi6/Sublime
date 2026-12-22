@@ -1,6 +1,6 @@
 # Pages -> HTML
 
-**Latest** (2026-10-21, the 1.0.0 release run: pages -> html 32.7 MB/s of input on the styled shape and 27.0 on prose, at 27.2 and 33.1 MB peak; memory PASSES on both shapes, throughput FAILS on both, see Conclusions and `STATE.md`)
+**Latest** (2026-12-08, timed on Linux with the harness pinning its commands and writing new files: pages -> html 75.1 MB/s of input on the styled shape and 89.8 on prose, at 38.7 and 25.5 MB peak; throughput and memory PASS on both shapes)
 
 ## Purpose
 
@@ -42,14 +42,15 @@ stream stay exactly as Pages wrote them. Two shapes:
   30,000 paragraphs, 34,000 runs, with line and page breaks. What most
   documents look like.
 
-**Statistics.** `bench/run.sh <pair>`: three runs per command, median wall
+**Statistics.** `bench/run.sh <pair>`: nine runs per command (three before 2026-12-08), each on one
+fast core and writing a new file (`bench_runs=9` in the pair script; the pinning is the harness default), median wall
 clock of the whole process, peak resident memory from GNU `time`,
 throughput in MB/s over the input file's bytes on disk. Rows and units
 follow `DOCS/benchmarks/README.md`.
 
 **Commands.** `bench/run.sh pages-html` runs, per shape:
 
-- ours: `sublime -q convert styled.pages styled.html --to html`
+- ours: `sublime -q convert styled.pages out-styled.html --to html`
 
 The harness module (`bench/src/pairs/pages_html.rs`) exposes `ours` for
 in-process runs; inputs come from the `pages-json` pair's generator.
@@ -66,11 +67,64 @@ in-process runs; inputs come from the `pages-json` pair's generator.
 - The scaled document reuses the seed's forty style objects 5,000 times; a
   document with thousands of distinct styles would stress the stylesheet
   reader instead.
-- Single machine, sometimes busy; medians of three absorb most of it.
+- Single machine, sometimes busy; medians of nine runs pinned to one fast
+  core since 2026-12-08 (medians of three unpinned runs before, which a
+  processor with two kinds of core did not let absorb it).
 - The HTML writer is a small part of the cost; this pair measures the
   document model and the package decode more than the writer.
 
 ## Results
+
+### 2026-12-08, timed: the harness pins its commands and writes new files; the tree keeps its stream and the body is read in one scan
+
+commit: 6f882e9 (branch `perf/pages-prose`, on `bench/integration-1.1.3` at 8336480)
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(TM) i7-13700K
+
+| Target | Ours | Reference | Result |
+|---|---|---|---|
+| pages -> html, styled (2.5 MB): throughput (MB/s of input) | 75.1 | goal: 50 | PASS |
+| pages -> html, styled: peak memory (MB) | 38.7 | goal: <= 64.0 | PASS |
+| pages -> html, prose (1.5 MB): throughput (MB/s of input) | 89.8 | goal: 50 | PASS |
+| pages -> html, prose: peak memory (MB) | 25.5 | goal: <= 64.0 | PASS |
+| [extra] pages -> html, styled: instructions in user space (millions) | 420.3 | integration: 551.1; 1.1.2: 1,039.7 | n/a |
+| [extra] pages -> html, prose: instructions in user space (millions) | 174.3 | integration: 238.9; 1.1.2: 589.9 | n/a |
+
+Timed, nine runs a command, each pinned to one performance core and
+writing a new file, at load average 3 on 24 threads. The rows of this
+pair could not be read before this block for two reasons in the harness,
+not in the converter, set out in `pages-text.md` under this date: a
+process this short lands on either kind of the processor's cores (one
+binary measured 35 to 54 MB/s from run to run, 70 to 72 pinned), and the
+output replaced the last run's file, which costs a writeback at the
+rename (about 3 ms of 14 to 31 here). The same harness on the integration branch's binary
+(before the converter changes of this block): styled 55.8 MB/s, prose 67.1 MB/s. The converter
+changes are listed in `pages-text.md`; the output is the same byte for
+byte.
+
+### 2026-12-08, attribute tables read in a straight line, a paragraph scanned once, streams decompressed once
+
+commit: the head of `perf/pages-documents` (on f35980c, 1.1.2)
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus (i7-13700K)
+
+| Target | Ours | Reference | Result |
+|---|---|---|---|
+| pages -> html, styled (2.5 MB): peak memory (MB) | 40.4 | goal: <= 64.0 | PASS |
+| pages -> html, prose (1.5 MB): peak memory (MB) | 25.7 | goal: <= 64.0 | PASS |
+| [extra] pages -> html, styled: instructions in user space (millions) | 575.3 | 1.1.2: 1,054.5 | n/a |
+| [extra] pages -> html, prose: instructions in user space (millions) | 248.1 | 1.1.2: 589.9 | n/a |
+
+Not timed. The machine was building for other work throughout (load
+average 18 to 34 on 24 threads), so this block records what load does
+not move: the instructions the whole process retires in user space (a
+`perf_event_open` counter, the process pinned to one performance core;
+repeated runs agree to four digits) and peak memory. The throughput
+rows are owed a run of `bench/run.sh` on a quiet machine. The 1.1.2
+binary measured 36.9 and 34.6 MB/s here at low load; if wall clock
+followed instructions that would be 68 and 82, and it will not
+quite, because process start, file I/O, and page faults do not shrink
+with them (runs of the two binaries in turn, under that load, had this
+one at 1.4 to 1.9 times 1.1.2's speed). The output is 1.1.2's byte for
+byte on both shapes. Where the instructions went is in `pages-text.md`'s block of this date.
 
 ### 2026-10-21, the `v1-wrapup` branch, the 1.0.0 release run
 
@@ -164,6 +218,16 @@ machine: Linux 7.1.5-ogc5.1.fc44.x86_64 x86_64, 24 cpus
 
 ## Conclusions
 
+- 2026-12-08: both rows pass, at 75.1 and 89.8 MB/s against 50. The rows
+  could not be read before: see the block of this date and
+  `pages-text.md`.
+- 2026-12-08: the cheap levers were not spent (the bullets below are
+  the standing before this date). Reading a Pages
+  document takes 44 to 46% fewer instructions on the styled shape and
+  55 to 59% fewer on prose, in five small changes (the block of that
+  date), and peak memory is 40 and 26 MB.
+  The throughput rows have not been timed since; by instructions both
+  shapes project past the goal, and a run on a quiet machine decides.
 - Standing: memory passes on both shapes (45 and 28 MB against 64);
   throughput fails on both (40 and 39 MB/s against 50), a fifth to a
   third short. A real resume converts in 3 ms at 4.5 MB.

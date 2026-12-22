@@ -4,6 +4,7 @@
 //! Word files, with their notes, comments, changes, pictures, and pages;
 //! and our own ODT of every Word source reads back to the same Markdown,
 //! in a package every part of which is well formed.
+#![cfg(any(feature = "documents", not(feature = "trimmed")))]
 
 use std::path::PathBuf;
 

@@ -14,6 +14,8 @@
 //! the page colour. Text in 8-bit code pages is decoded through the single-
 //! byte tables in `codepage`; Unicode escapes (`\uN`) are taken as written.
 
+use crate::io::digits::Digits;
+use crate::io::scan::AsciiSearch;
 use std::collections::HashMap;
 
 use super::codepage;
@@ -677,10 +679,15 @@ impl<'a> Reader<'a> {
         let mut text = String::with_capacity(bytes.len());
         for &byte in bytes {
             if let Some(lead) = self.pending_lead.take() {
-                // A double-byte character the single-byte tables cannot
-                // decode; Word writes `\uN` for these, so this is rare.
-                let _ = (lead, byte);
-                text.push('\u{FFFD}');
+                // A double-byte character: Japanese (code page 932,
+                // Shift_JIS) is decoded; the Chinese and Korean pages have
+                // no tables here (Word writes `\uN` for them).
+                let character = if code_page == 932 {
+                    crate::io::cjk::shift_jis_char(&[lead, byte]).0
+                } else {
+                    None
+                };
+                text.push(character.unwrap_or('\u{FFFD}'));
                 continue;
             }
             if byte < 0x80 {
@@ -697,6 +704,15 @@ impl<'a> Reader<'a> {
             }
             if is_lead_byte(code_page, byte) {
                 self.pending_lead = Some(byte);
+                continue;
+            }
+            // Code page 932's single bytes above 0x80 are half-width katakana.
+            if code_page == 932 {
+                text.push(
+                    crate::io::cjk::shift_jis_char(&[byte])
+                        .0
+                        .unwrap_or('\u{FFFD}'),
+                );
                 continue;
             }
             let character =
@@ -797,7 +813,7 @@ impl<'a> Reader<'a> {
             return;
         }
         // A literal tab in the text is a tab.
-        if text.contains('\t') {
+        if text.contains_ascii(b'\t') {
             let mut first = true;
             for piece in text.split('\t') {
                 if !first {
@@ -1784,7 +1800,9 @@ impl<'a> Reader<'a> {
                 }
             }
             "itap" => {
-                para.depth = value.max(0) as usize;
+                // Word nests tables 64 deep at most; a larger value is
+                // damage, and each level is a table builder.
+                para.depth = value.clamp(0, 64) as usize;
                 para.in_table = value > 0;
             }
             "tqr" => para.tab_alignment = Some(TabAlignment::Right),
@@ -2339,7 +2357,7 @@ impl<'a> Reader<'a> {
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| value.as_str())
         };
-        let number = |name: &str| -> Option<i64> { property(name)?.trim().parse().ok() };
+        let number = |name: &str| -> Option<i64> { property(name)?.trim().signed() };
         let color_of = |value: i64| Color {
             red: (value & 0xFF) as u8,
             green: ((value >> 8) & 0xFF) as u8,
@@ -2522,10 +2540,10 @@ impl<'a> Reader<'a> {
             }
             OnClose::AnnotationDate => {
                 let text = self.collected(group);
-                self.annotation.date =
-                    text.trim().parse::<i64>().ok().and_then(|value| {
-                        packed_date(i32::try_from(value).unwrap_or(value as i32))
-                    });
+                self.annotation.date = text
+                    .trim()
+                    .signed::<i64>()
+                    .and_then(|value| packed_date(i32::try_from(value).unwrap_or(value as i32)));
             }
             OnClose::AnnotationParent => {
                 let text = self.collected(group);
@@ -3015,8 +3033,8 @@ fn build_table(builder: TableBuilder) -> Option<Table> {
                 // its left.
                 let span = end - origin;
                 row.cells[origin].column_span = span as u32;
-                for column in start..end {
-                    row.cells[column] = Cell {
+                for cell in &mut row.cells[start..end] {
+                    *cell = Cell {
                         merge: Merge::Left,
                         ..Cell::default()
                     };
@@ -3042,8 +3060,8 @@ fn build_table(builder: TableBuilder) -> Option<Table> {
                 margins: cell_def.margins,
             };
             row.cells[start] = cell;
-            for column in start + 1..end {
-                row.cells[column] = Cell {
+            for cell in &mut row.cells[start + 1..end] {
+                *cell = Cell {
                     merge: Merge::Left,
                     ..Cell::default()
                 };
@@ -3317,7 +3335,7 @@ fn custom_path(
         .skip(2)
         .filter_map(|pair| {
             let pair = pair.trim().trim_start_matches('(').trim_end_matches(')');
-            let (x, y) = pair.split_once(',')?;
+            let (x, y) = pair.split_once_ascii(b',')?;
             Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
         })
         .collect();
@@ -3334,7 +3352,7 @@ fn custom_path(
         Some(text) => text
             .split(';')
             .skip(2)
-            .filter_map(|value| value.trim().parse().ok())
+            .filter_map(|value| value.trim().unsigned())
             .collect(),
         // Without segments the points are one open polyline.
         None => std::iter::once(0x4000)
@@ -3383,7 +3401,7 @@ fn custom_path(
 /// A list number written in `kind`: 12, l, L, xii, XII.
 fn parse_number(kind: NumberKind, text: &str) -> Option<u32> {
     match kind {
-        NumberKind::Decimal => text.parse().ok(),
+        NumberKind::Decimal => text.unsigned(),
         NumberKind::LowerLetter | NumberKind::UpperLetter => {
             let first = text.chars().next()?.to_ascii_lowercase();
             if !first.is_ascii_lowercase() || !text.chars().all(|c| c.eq_ignore_ascii_case(&first))

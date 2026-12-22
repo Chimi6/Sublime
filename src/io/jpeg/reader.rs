@@ -22,6 +22,8 @@ impl std::fmt::Display for JpegError {
 
 impl std::error::Error for JpegError {}
 
+#[cold]
+#[inline(never)]
 fn fail<T>(message: impl Into<String>) -> Result<T, JpegError> {
     Err(JpegError(message.into()))
 }
@@ -66,12 +68,18 @@ pub fn read_jpeg_rows(
     // The orientation is known before the pixels: the image goes to the
     // sink upright.
     let orientation = orientation_before_scan(&bytes);
-    let mut oriented = crate::io::orient::Oriented::new(sink, orientation.unwrap_or(1));
+    let mut oriented = crate::io::orient::Oriented::new(sink, orientation);
     decoder.run(&mut oriented).map_err(|error| match error {
         Failure::Jpeg(error) => RowsError::Png(crate::io::png::PngError(error.0)),
         Failure::Io(error) => RowsError::Io(error),
     })?;
     Ok(decoder.notes)
+}
+
+/// The Exif orientation tag of a JPEG file, if it has one: what reading
+/// it turns the image by (a value outside 1 to 8 turns nothing).
+pub fn exif_orientation_of(bytes: &[u8]) -> Option<u16> {
+    orientation_before_scan(bytes)
 }
 
 /// The Exif orientation in the segments before the first scan, if any.
@@ -444,6 +452,9 @@ struct Decoder<'a> {
     /// The end-of-band run carried between blocks of a progressive AC
     /// scan.
     eob_run: u32,
+    /// A baseline image went to the sink as its one scan was read: no
+    /// scan may follow.
+    emitted: bool,
     /// The Exif TIFF structure, and the ICC profile's parts by number.
     exif: Option<&'a [u8]>,
     profile_parts: Vec<(u8, u8, &'a [u8])>,
@@ -464,6 +475,7 @@ impl<'a> Decoder<'a> {
             notes: JpegNotes::default(),
             coefficients: Vec::new(),
             eob_run: 0,
+            emitted: false,
             exif: None,
             profile_parts: Vec::new(),
         }
@@ -474,7 +486,7 @@ impl<'a> Decoder<'a> {
     fn metadata(&mut self, sink: &mut dyn RowSink) {
         if !self.profile_parts.is_empty() {
             let mut parts = std::mem::take(&mut self.profile_parts);
-            parts.sort_by_key(|&(number, _, _)| number);
+            crate::order::sort_by_key(&mut parts, |&(number, _, _)| number);
             let whole = parts
                 .iter()
                 .enumerate()
@@ -761,6 +773,12 @@ impl<'a> Decoder<'a> {
             components[0].v = 1;
         }
         let (h_max, v_max) = if count == 1 { (1, 1) } else { (h_max, v_max) };
+        // A component is upsampled by a whole factor: libjpeg refuses the
+        // rest too ("fractional sampling not implemented").
+        let whole = |c: &Component| h_max % c.h == 0 && v_max % c.v == 0;
+        if !components.iter().all(whole) {
+            return fail("sampling factors that do not divide the largest are not supported");
+        }
         let mcus_wide = (width as usize).div_ceil(8 * h_max);
         let mcus_high = (height as usize).div_ceil(8 * v_max);
         for component in &mut components {
@@ -791,9 +809,15 @@ impl<'a> Decoder<'a> {
         if payload.is_empty() {
             return Err(JpegError("scan header cut short".to_string()).into());
         }
+        if self.emitted {
+            return Err(JpegError("a scan after the image is complete".to_string()).into());
+        }
         let count = usize::from(payload[0]);
         if payload.len() < 1 + 2 * count + 3 {
             return Err(JpegError("scan header cut short".to_string()).into());
+        }
+        if count == 0 {
+            return Err(JpegError("a scan of no components".to_string()).into());
         }
         let mut members: Vec<usize> = Vec::with_capacity(count);
         let mut components = frame.components.clone();
@@ -804,6 +828,9 @@ impl<'a> Decoder<'a> {
                 .iter()
                 .position(|c| c.id == id)
                 .ok_or_else(|| JpegError("scan names an unknown component".to_string()))?;
+            if members.contains(&position) {
+                return Err(JpegError("scan names a component twice".to_string()).into());
+            }
             components[position].dc_table = usize::from(tables >> 4);
             components[position].ac_table = usize::from(tables & 15);
             if components[position].dc_table > 3 || components[position].ac_table > 3 {
@@ -872,6 +899,7 @@ impl<'a> Decoder<'a> {
             ColorType::Rgb
         };
         self.metadata(sink);
+        self.emitted = true;
         sink.start(frame.width, frame.height, color)?;
         let mut bits = Bits::new(self.bytes, self.at);
         let mut predictions = [0i32; 4];
@@ -1073,11 +1101,21 @@ fn descale(value: i32, n: i32) -> i32 {
 /// workspace at two extra bits of precision, then rows to samples. A
 /// block with no AC energy is one flat value, which is what the full
 /// transform would compute for every sample.
-fn idct(input: &[i32; 64], out: &mut [u8; 64]) {
+pub(crate) fn idct(input: &[i32; 64], out: &mut [u8; 64]) {
     if input[1..].iter().all(|coefficient| *coefficient == 0) {
         out.fill(limit((input[0] + 4) >> 3));
         return;
     }
+    if crate::simd::idct(input, out) {
+        return;
+    }
+    idct_passes(input, out);
+}
+
+/// The two passes of `idct`, a sample at a time: the reference for the
+/// vector kernel, and all of it where there is none.
+#[inline(always)]
+pub(crate) fn idct_passes(input: &[i32; 64], out: &mut [u8; 64]) {
     let mut workspace = [0i32; 64];
     for column in 0..8 {
         let c = |row: usize| input[row * 8 + column];
@@ -1291,7 +1329,16 @@ fn h2v1_fancy(input: &[u8], output: &mut [u8]) {
 /// libjpeg's `h2v2_fancy_upsample` for one output row: a 3:1 blend of
 /// this input row and its nearer neighbor vertically, then the same
 /// blend horizontally, with the rounding libjpeg uses.
-fn h2v2_fancy(this: &[u8], other: &[u8], output: &mut [u8]) {
+pub(crate) fn h2v2_fancy(this: &[u8], other: &[u8], output: &mut [u8]) {
+    let done = crate::simd::h2v2_fancy(this, other, output);
+    h2v2_fancy_from(this, other, output, done);
+}
+
+/// `h2v2_fancy` with columns 1 to `done` written already (`done` at most
+/// the width less two): from none, the reference for the vector kernel,
+/// and all of it where there is none.
+#[inline(always)]
+pub(crate) fn h2v2_fancy_from(this: &[u8], other: &[u8], output: &mut [u8], done: usize) {
     let width = this.len();
     let column_sum = |x: usize| i32::from(this[x]) * 3 + i32::from(other[x]);
     if width == 1 {
@@ -1300,14 +1347,13 @@ fn h2v2_fancy(this: &[u8], other: &[u8], output: &mut [u8]) {
         output[1] = ((sum * 4 + 7) >> 4) as u8;
         return;
     }
-    let mut this_sum = column_sum(0);
-    let mut next_sum = column_sum(1);
-    output[0] = ((this_sum * 4 + 8) >> 4) as u8;
-    output[1] = ((this_sum * 3 + next_sum + 7) >> 4) as u8;
-    let mut last_sum = this_sum;
-    this_sum = next_sum;
-    for column in 2..width {
-        next_sum = column_sum(column);
+    let first_sum = column_sum(0);
+    output[0] = ((first_sum * 4 + 8) >> 4) as u8;
+    output[1] = ((first_sum * 3 + column_sum(1) + 7) >> 4) as u8;
+    let mut last_sum = column_sum(done);
+    let mut this_sum = column_sum(done + 1);
+    for column in done + 2..width {
+        let next_sum = column_sum(column);
         output[(column - 1) * 2] = ((this_sum * 3 + last_sum + 8) >> 4) as u8;
         output[(column - 1) * 2 + 1] = ((this_sum * 3 + next_sum + 7) >> 4) as u8;
         last_sum = this_sum;
@@ -1318,9 +1364,19 @@ fn h2v2_fancy(this: &[u8], other: &[u8], output: &mut [u8]) {
 }
 
 /// libjpeg's fixed-point YCbCr to RGB (`jdcolor.c`).
-fn ycbcr_to_rgb(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) {
+pub(crate) fn ycbcr_to_rgb(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) {
+    let done = crate::simd::ycbcr_to_rgb(y, cb, cr, out);
+    ycbcr_to_rgb_from(y, cb, cr, out, done);
+}
+
+/// `ycbcr_to_rgb` from pixel `done` on, a pixel at a time: from the
+/// first, the reference for the vector kernel, and all of it where
+/// there is none.
+#[inline(always)]
+pub(crate) fn ycbcr_to_rgb_from(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8], done: usize) {
     const ONE_HALF: i32 = 1 << 15;
-    for (((y, cb), cr), pixel) in y.iter().zip(cb).zip(cr).zip(out.chunks_exact_mut(3)) {
+    let planes = y[done..].iter().zip(&cb[done..]).zip(&cr[done..]);
+    for (((y, cb), cr), pixel) in planes.zip(out[done * 3..].chunks_exact_mut(3)) {
         let y = i32::from(*y);
         let cb = i32::from(*cb) - 128;
         let cr = i32::from(*cr) - 128;
@@ -1349,6 +1405,15 @@ impl Decoder<'_> {
     /// position of it for progressive ones (libjpeg's `jdphuff`).
     fn buffered_scan(&mut self, frame: &Frame, scan: &Scan) -> Result<(), JpegError> {
         if self.coefficients.is_empty() {
+            // Two bytes a coefficient over padded planes: the frame's size
+            // check counts eight-bit output, which is less than half this.
+            let mut budget = crate::limits::Budget::default();
+            for component in &frame.components {
+                let blocks = (component.blocks_wide as u64) * (component.blocks_high as u64);
+                if budget.take(blocks * 128).is_err() {
+                    return fail("image is too large");
+                }
+            }
             self.coefficients = frame
                 .components
                 .iter()
@@ -1508,7 +1573,10 @@ impl Decoder<'_> {
                 .map(|c| Plane::new(c.blocks_wide * 8, c.v * 8))
                 .collect();
             for (index, component) in frame.components.iter().enumerate() {
-                let quant = self.quant[component.quant].as_ref().expect("checked");
+                // A component no scan named was never checked.
+                let quant = self.quant[component.quant].as_ref().ok_or_else(|| {
+                    JpegError("a quantization table that was never defined".to_string())
+                })?;
                 for by in 0..component.v {
                     let block_y = mcu_y * component.v + by;
                     for block_x in 0..component.blocks_wide {

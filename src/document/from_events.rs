@@ -15,6 +15,7 @@ use crate::document::{
     ParagraphStyle, Placement, Row, Run, RunProperties, Section, StyleId, Table,
 };
 use crate::io::markdown::{Alignment as ColumnAlignment, Event, EventSink, Tag, TagEnd};
+use crate::io::scan::AsciiSearch;
 
 /// Points of indent per quote or list level.
 const LEVEL_INDENT: f32 = 36.0;
@@ -513,8 +514,8 @@ impl<'s> DocumentBuilder<'s> {
 
     fn embed_data_uri(&mut self, destination: &str) -> Option<usize> {
         let rest = destination.strip_prefix("data:")?;
-        let (header, payload) = rest.split_once(',')?;
-        let (media_type, encoding) = header.split_once(';').unwrap_or((header, ""));
+        let (header, payload) = rest.split_once_ascii(b',')?;
+        let (media_type, encoding) = header.split_once_ascii(b';').unwrap_or((header, ""));
         if encoding != "base64" {
             return None;
         }
@@ -681,9 +682,13 @@ impl<'s> DocumentBuilder<'s> {
                     TEXT_WIDTH / columns as f32
                 };
                 let mut rows = table.rows;
+                // Padding stops at the cap, so a ragged table cannot grow
+                // quadratically; later short rows stay short.
+                let mut padding = crate::limits::Budget::new(crate::limits::FILLER_CELLS);
                 for row in &mut rows {
-                    while row.cells.len() < columns {
-                        row.cells.push(empty_cell());
+                    let missing = columns.saturating_sub(row.cells.len());
+                    if padding.take(missing as u64).is_ok() {
+                        row.cells.resize_with(columns, empty_cell);
                     }
                 }
                 self.push_block(Block::Table(Box::new(Table {

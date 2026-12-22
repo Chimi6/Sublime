@@ -5,8 +5,8 @@
 
 run_pair() {
   echo "== generating ${rows} rows" >&2
-  [ -f "$data/big.jsonl" ] || "$bench" jsonl-json gen-jsonl "$rows" "$data/big.jsonl"
-  [ -f "$data/big-lines.json" ] || "$sublime" -q convert "$data/big.jsonl" "$data/big-lines.json"
+  gen "$data/big.jsonl" "$bench" jsonl-json gen-jsonl "$rows" "$data/big.jsonl"
+  gen "$data/big-lines.json" "$sublime" -q convert "$data/big.jsonl" "$data/big-lines.json"
   local jsonl_bytes json_bytes
   jsonl_bytes="$(wc -c < "$data/big.jsonl" | tr -d ' ')"
   json_bytes="$(wc -c < "$data/big-lines.json" | tr -d ' ')"

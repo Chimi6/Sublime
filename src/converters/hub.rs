@@ -1,20 +1,23 @@
-//! Direct pairs between the hub formats (TOML, YAML, XML): one reader into
-//! the value tree, one writer out of it, no JSON in between. Each pair is
-//! a `HubPair` value: the two formats, a name, and the fidelity note that
-//! the reader's and writer's conditions add up to.
+//! Every pair between the hub formats (JSON, TOML, YAML, XML): one reader
+//! per format into the value tree, one writer per format out of it. Each
+//! pair is a `HubPair` value: the two formats, a name, and the fidelity
+//! the reader's and writer's conditions add up to. No pair has a reader or
+//! writer of its own, so what one target reads every target reads.
 
 use std::io::Write;
 
 use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Location, Tier};
-use crate::converters::input::read_text_document;
+use crate::converters::input::{decoded_input, read_text_document};
 use crate::event::Context;
 use crate::format::Format;
 use crate::format::formats;
+use crate::io::json::{self, JsonWriter, from_tree};
 use crate::io::{toml, xml, yaml};
 use crate::value::{ChunkedText, Data, Span, Tree};
 
 #[derive(Clone, Copy)]
 pub enum HubFormat {
+    Json,
     Toml,
     Yaml,
     Xml,
@@ -26,7 +29,7 @@ pub struct HubPair {
     pub to: &'static Format,
     pub read: HubFormat,
     pub write: HubFormat,
-    pub note: &'static str,
+    pub fidelity: Fidelity,
 }
 
 impl Converter for HubPair {
@@ -47,7 +50,7 @@ impl HubPair {
             name: self.name,
             from: self.from,
             to: self.to,
-            fidelity: Fidelity::Conditional(self.note),
+            fidelity: self.fidelity,
             tier: Tier::Native,
             converter: self,
         }
@@ -63,12 +66,18 @@ fn read(
     context: &mut Context<'_>,
 ) -> Result<(Tree, u32), ConvertError> {
     match format {
+        HubFormat::Json => {
+            let tree = json::parse(input)?;
+            let root = tree.root;
+            Ok((tree, root))
+        }
         HubFormat::Toml => {
             let text = read_text_document(&mut input)?;
             let tree = toml::parse(&text)?;
             let root = tree.root;
             Ok((tree, root))
         }
+        // One document is its value, several an array of them, none null.
         HubFormat::Yaml => {
             let text = read_text_document(&mut input)?;
             let parsed = yaml::parse(&text)?;
@@ -90,6 +99,9 @@ fn read(
             Ok((tree, node))
         }
         HubFormat::Xml => {
+            // Japanese XML (`encoding="Shift_JIS"`) is decoded as it is read.
+            let mut rest = None;
+            let mut input = decoded_input(input, &mut rest)?;
             let parsed = xml::tree::parse_reader(&mut input)?;
             for note in parsed.notes {
                 context.loss(name, Location::default(), note);
@@ -111,6 +123,12 @@ fn write(
     context: &mut Context<'_>,
 ) -> Result<(), ConvertError> {
     match format {
+        HubFormat::Json => {
+            let mut writer = JsonWriter::new(output);
+            from_tree::write_tree(tree, node, &mut writer, name, context)?;
+            writer.flush()?;
+            Ok(())
+        }
         HubFormat::Toml => {
             match tree.data(node) {
                 Data::Table(_) => {}
@@ -157,10 +175,69 @@ fn not_a_table(what: &str) -> ConvertError {
 }
 
 const TOML_READ: &str = "dates and times become strings";
-const YAML_READ: &str = "anchors are expanded, tags outside the core schema are dropped, keys become strings, a multi-document stream becomes an array";
 const XML_READ: &str = "attributes become @-keys, text #text, repeated elements arrays, every value a string; comments, processing instructions, the doctype, and the order of text against elements in mixed content are dropped";
-const TOML_WRITE: &str = "the document must be a table and nulls are dropped";
 const XML_WRITE: &str = "a document without one root member is wrapped in <root>, and numbers, booleans, and dates become text";
+
+pub static TOML_TO_JSON: HubPair = HubPair {
+    name: "toml-to-json",
+    from: &formats::TOML,
+    to: &formats::JSON,
+    read: HubFormat::Toml,
+    write: HubFormat::Json,
+    fidelity: Fidelity::Conditional("dates, times, infinities, and NaN become strings"),
+};
+
+pub static JSON_TO_TOML: HubPair = HubPair {
+    name: "json-to-toml",
+    from: &formats::JSON,
+    to: &formats::TOML,
+    read: HubFormat::Json,
+    write: HubFormat::Toml,
+    fidelity: Fidelity::Conditional(
+        "the root must be an object; nulls are dropped; integers beyond 64 bits become floats",
+    ),
+};
+
+pub static YAML_TO_JSON: HubPair = HubPair {
+    name: "yaml-to-json",
+    from: &formats::YAML,
+    to: &formats::JSON,
+    read: HubFormat::Yaml,
+    write: HubFormat::Json,
+    fidelity: Fidelity::Conditional(
+        "anchors are expanded, tags outside the core schema are dropped, keys become strings, infinities and NaN become strings, a multi-document stream becomes an array",
+    ),
+};
+
+/// JSON is a subset of YAML, so nothing is lost.
+pub static JSON_TO_YAML: HubPair = HubPair {
+    name: "json-to-yaml",
+    from: &formats::JSON,
+    to: &formats::YAML,
+    read: HubFormat::Json,
+    write: HubFormat::Yaml,
+    fidelity: Fidelity::Lossless,
+};
+
+pub static XML_TO_JSON: HubPair = HubPair {
+    name: "xml-to-json",
+    from: &formats::XML,
+    to: &formats::JSON,
+    read: HubFormat::Xml,
+    write: HubFormat::Json,
+    fidelity: Fidelity::Conditional(XML_READ),
+};
+
+pub static JSON_TO_XML: HubPair = HubPair {
+    name: "json-to-xml",
+    from: &formats::JSON,
+    to: &formats::XML,
+    read: HubFormat::Json,
+    write: HubFormat::Xml,
+    fidelity: Fidelity::Conditional(
+        "@-keys become attributes, #text the text, arrays repeated elements; the root object must have one member, otherwise it is wrapped in <root>; numbers, booleans, and nulls become text",
+    ),
+};
 
 pub static TOML_TO_YAML: HubPair = HubPair {
     name: "toml-to-yaml",
@@ -168,7 +245,7 @@ pub static TOML_TO_YAML: HubPair = HubPair {
     to: &formats::YAML,
     read: HubFormat::Toml,
     write: HubFormat::Yaml,
-    note: TOML_READ,
+    fidelity: Fidelity::Conditional(TOML_READ),
 };
 
 pub static YAML_TO_TOML: HubPair = HubPair {
@@ -177,11 +254,10 @@ pub static YAML_TO_TOML: HubPair = HubPair {
     to: &formats::TOML,
     read: HubFormat::Yaml,
     write: HubFormat::Toml,
-    note: "anchors are expanded, tags outside the core schema are dropped, keys become strings; the document must be a mapping and nulls are dropped",
+    fidelity: Fidelity::Conditional(
+        "anchors are expanded, tags outside the core schema are dropped, keys become strings; the document must be a mapping and nulls are dropped",
+    ),
 };
-// `YAML_READ` and `TOML_WRITE` are the halves the notes above are made of.
-#[allow(dead_code)]
-const NOTE_HALVES: [&str; 2] = [YAML_READ, TOML_WRITE];
 
 pub static TOML_TO_XML: HubPair = HubPair {
     name: "toml-to-xml",
@@ -189,7 +265,7 @@ pub static TOML_TO_XML: HubPair = HubPair {
     to: &formats::XML,
     read: HubFormat::Toml,
     write: HubFormat::Xml,
-    note: XML_WRITE,
+    fidelity: Fidelity::Conditional(XML_WRITE),
 };
 
 pub static XML_TO_TOML: HubPair = HubPair {
@@ -198,7 +274,9 @@ pub static XML_TO_TOML: HubPair = HubPair {
     to: &formats::TOML,
     read: HubFormat::Xml,
     write: HubFormat::Toml,
-    note: "attributes become @-keys, text #text, repeated elements arrays, every value a string; comments, processing instructions, the doctype, and mixed-content order are dropped; empty elements are dropped",
+    fidelity: Fidelity::Conditional(
+        "attributes become @-keys, text #text, repeated elements arrays, every value a string; comments, processing instructions, the doctype, and mixed-content order are dropped; empty elements are dropped",
+    ),
 };
 
 pub static YAML_TO_XML: HubPair = HubPair {
@@ -207,7 +285,9 @@ pub static YAML_TO_XML: HubPair = HubPair {
     to: &formats::XML,
     read: HubFormat::Yaml,
     write: HubFormat::Xml,
-    note: "anchors are expanded, tags outside the core schema are dropped, keys become strings; a document without one root member is wrapped in <root>, and numbers, booleans, and nulls become text",
+    fidelity: Fidelity::Conditional(
+        "anchors are expanded, tags outside the core schema are dropped, keys become strings; a document without one root member is wrapped in <root>, and numbers, booleans, and nulls become text",
+    ),
 };
 
 pub static XML_TO_YAML: HubPair = HubPair {
@@ -216,17 +296,24 @@ pub static XML_TO_YAML: HubPair = HubPair {
     to: &formats::YAML,
     read: HubFormat::Xml,
     write: HubFormat::Yaml,
-    note: XML_READ,
+    fidelity: Fidelity::Conditional(XML_READ),
 };
 
-/// Keeps the notes above honest: every pair's note names both sides.
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Every pair is named for its two formats, and only JSON to YAML,
+    /// which loses nothing, declares itself lossless.
     #[test]
     fn pairs_declare_their_contracts() {
-        let pairs: [&HubPair; 6] = [
+        let pairs: [&HubPair; 12] = [
+            &TOML_TO_JSON,
+            &JSON_TO_TOML,
+            &YAML_TO_JSON,
+            &JSON_TO_YAML,
+            &XML_TO_JSON,
+            &JSON_TO_XML,
             &TOML_TO_YAML,
             &YAML_TO_TOML,
             &TOML_TO_XML,
@@ -235,11 +322,13 @@ mod tests {
             &XML_TO_YAML,
         ];
         for pair in pairs {
-            assert_eq!(
-                pair.entry().name,
-                format!("{}-to-{}", pair.entry().from.id, pair.entry().to.id)
-            );
-            assert!(matches!(pair.entry().fidelity, Fidelity::Conditional(_)));
+            let entry = pair.entry();
+            assert_eq!(entry.name, format!("{}-to-{}", entry.from.id, entry.to.id));
+            if entry.name == "json-to-yaml" {
+                assert_eq!(entry.fidelity, Fidelity::Lossless);
+            } else {
+                assert!(matches!(entry.fidelity, Fidelity::Conditional(_)));
+            }
         }
     }
 }

@@ -20,6 +20,8 @@ use crate::io::png::RowSink;
 pub struct HeifError(pub String);
 
 impl HeifError {
+    #[cold]
+    #[inline(never)]
     pub fn new(message: &str) -> HeifError {
         HeifError(message.to_string())
     }
@@ -32,6 +34,12 @@ impl std::fmt::Display for HeifError {
 }
 
 impl std::error::Error for HeifError {}
+
+impl From<crate::io::isobmff::boxes::BoxError> for HeifError {
+    fn from(error: crate::io::isobmff::boxes::BoxError) -> HeifError {
+        HeifError::new(error.0)
+    }
+}
 
 impl From<hevc::HevcError> for HeifError {
     fn from(error: hevc::HevcError) -> HeifError {
@@ -186,7 +194,7 @@ fn crop_in_place<T: Copy>(
 fn decode_image_item(meta: &Meta<'_>, file: &Source<'_>, id: u32) -> Result<Planes, HeifError> {
     // One picture's wavefront rows decode on every thread; a grid's tiles
     // do instead, each on one.
-    let threads = std::thread::available_parallelism().map_or(1, |count| count.get());
+    let threads = crate::threads::count!();
     decode_item_in(meta, file, id, &mut hevc::Workspace::default(), threads)
 }
 
@@ -258,12 +266,18 @@ impl Grid {
             (usize::from(reader.u16()?), usize::from(reader.u16()?))
         };
         // A gigapixel and more is refused before anything is decoded.
-        if width == 0 || height == 0 || width * height > 1 << 30 {
+        if width == 0 || height == 0 || width as u64 * height as u64 > 1 << 30 {
             return Err(HeifError::new("a grid too large to read"));
         }
         let tiles = meta.referenced(b"dimg", item.id);
         if tiles.len() != rows * columns {
             return Err(HeifError::new("a grid without one tile per cell"));
+        }
+        // A tile is a coded picture: a grid in a grid (or one naming
+        // itself) would recurse without end.
+        let coded = |tile: &u32| meta.item(*tile).is_some_and(|tile| &tile.kind == b"hvc1");
+        if !tiles.iter().all(coded) {
+            return Err(HeifError::new("a grid tile that is not a coded picture"));
         }
         Ok(Grid {
             rows,
@@ -291,6 +305,13 @@ impl Grid {
             || tile.height * self.rows < self.height
         {
             return Err(HeifError::new("a grid whose tiles do not cover it"));
+        }
+        // Every row and column of tiles shows on the canvas: the streamed
+        // path cuts the last band at the canvas's edge.
+        if tile.width * (self.columns - 1) >= self.width
+            || tile.height * (self.rows - 1) >= self.height
+        {
+            return Err(HeifError::new("a grid with tiles outside its canvas"));
         }
         Ok(())
     }
@@ -413,9 +434,9 @@ pub(super) fn decode_tiles(
 ) -> Result<(), HeifRowsError> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Condvar, Mutex};
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |count| count.get())
-        .min(tiles.len());
+    // As many workers as there are threads to be had (the host's count
+    // in the threaded WebAssembly module), and no more than tiles.
+    let threads = crate::threads::count!().min(tiles.len());
     if threads <= 1 {
         let mut workspace = hevc::Workspace::default();
         for (index, &tile) in tiles.iter().enumerate() {
@@ -912,6 +933,19 @@ fn read_meta_rows(
     if let Some(tiff) = exif(meta, file) {
         notes.exif_dropped = !sink.exif(&tiff);
     }
+    // The rows come out turned by `irot` and `imir` (never by the Exif's
+    // orientation, a copy at most); a sink is told the turn as Exif
+    // would name it.
+    let turns = meta
+        .properties_of(item)
+        .any(|property| matches!(property, Property::Rotation(_) | Property::Mirror(_)));
+    if turns {
+        let placed = placement(meta, item, 1, 1);
+        sink.turned(crate::io::orient::orientation_of(
+            [placed.x_from[0], placed.x_from[1]],
+            [placed.y_from[0], placed.y_from[1]],
+        ));
+    }
     notes.other_images = other_images(meta);
     // A grid whose rows come out top to bottom streams a band of tiles at
     // a time; anything else is decoded whole first.
@@ -947,8 +981,8 @@ fn read_meta_rows(
     }
     // One picture streams by CTB rows on its wavefront threads (none in
     // WebAssembly, where the code is left out).
-    let threads = std::thread::available_parallelism().map_or(1, |count| count.get());
-    let threaded = cfg!(not(target_family = "wasm")) && threads > 1;
+    let threads = crate::threads::count!();
+    let threaded = crate::threads::AVAILABLE && threads > 1;
     if &item.kind == b"hvc1" && alpha_item(meta).is_none() && threaded && by_bands {
         let streamed = stream::stream_picture(
             meta,

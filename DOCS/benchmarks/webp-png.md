@@ -59,6 +59,58 @@ median wall clock of the whole process, peak resident memory from GNU
 
 ## Results
 
+### 2026-12-08, the encoder on threads (instruction counts, not the standard rows)
+
+The pair was not rerun: other builds were running on the machine (load
+average 29 to 35 on 24 threads), and wall-clock rows would say more
+about them than about the change. What is recorded instead is
+user-space instructions (`perf_event_open`, kernel excluded), which do
+not move with load, for the encoder alone (the same 4000 by 4000 pixels
+read from PPM) and for the pair's `png -> webp` commands, before
+(f35980c, 1.1.2) and after. "One core" is the process held to one
+P-core, where the encoder starts no threads. "Longest thread" is the
+largest count of any one thread with the process held to the 16 P-core
+threads (hardware counters on this machine count one core type): the
+thread that takes the rows also does the work no other can, so it is
+the critical path.
+
+| Instructions, millions (per pixel) | Before | After, one core | After, 16 threads: total | After: longest thread |
+|---|---|---|---|---|
+| ppm -> webp, photo, `--effort fast` | 2,574 (160.9) | 1,925 (120.3) | 1,927 | 205 (12.8) |
+| ppm -> webp, photo, balanced | 3,452 (215.7) | 2,788 (174.2) | 2,790 | 261 (16.3) |
+| ppm -> webp, photo, `--effort max` | 6,880 (430.0) | 5,988 (374.3) | 5,990 | 4,370 (273.1) |
+| ppm -> webp, flat, every effort | 690 (43.1) | 36 (2.2) | 47 | 32 (2.0) |
+| png -> webp, photo, balanced | 4,682 (292.6) | 4,019 (251.2) | 4,020 | 1,491 (93.2) |
+| png -> webp, flat | 1,051 (65.7) | 397 (24.8) | 407 | 392 (24.5) |
+
+Alternated wall clock, the two binaries in turn (median of 21 runs
+each, 11 for fast, 7 for max; load average 29 to 35 throughout):
+
+| Command | Before (ms) | After (ms) |
+|---|---|---|
+| png -> webp, photo | 515.7 | 213.5 |
+| png -> webp, flat | 124.8 | 85.1 |
+| ppm -> webp, photo, balanced | 390.1 | 119.3 |
+| ppm -> webp, photo, `--effort fast` | 265.5 | 108.0 |
+| ppm -> webp, photo, `--effort max` | 629.7 | 454.1 |
+
+Output bytes are identical before and after for every image fixture in
+`tests/fixtures` that converts to WebP (795 inputs) and 17 larger
+synthetic ones, at each of the three efforts, with the process held to
+1, 3, 5, and all 24 threads: 28,711,838 bytes for the photo, 7,964 for
+the flat image. Peak memory: 95.7 against 95.6 MB on the photo from
+PNG, 52.8 against 52.5 on the flat.
+
+commit: the `perf/webp-encode` branch, on f35980c
+machine: Linux 7.2.7 x86_64, 24 cpus, 13th Gen Intel(R) Core(TM) i7-13700K
+
+The photo line's reference ran at 457.0 MB/s (164 ms) in the 1.1.2
+block; ours was 215.8. Under this load ours is 214 ms from 516, so the
+line should be close on an idle machine, and it is now bound by the PNG
+read (1,230 M of the 1,491 M instructions on the longest thread), not
+by the encoder. It stays recorded as failing until a block of standard
+rows shows otherwise.
+
 ### 2026-10-21, 1.0.0 release
 
 | Target | Ours | Reference | Result |

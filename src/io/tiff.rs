@@ -7,7 +7,7 @@
 
 use std::io::{self, Read, Write};
 
-use crate::image::{ColorType, Image, MAX_PIXELS};
+use crate::image::{ColorType, Image};
 use crate::io::deflate::inflate;
 use crate::io::png::{Collect, PngError, RowSink, RowsError, adler32};
 
@@ -29,8 +29,13 @@ pub struct TiffNotes {
     pub other_pages: usize,
     pub sixteen_bit: bool,
     pub cmyk: bool,
+    /// The Orientation tag (274) when it gives one from 1 to 8: the
+    /// rows are turned upright.
+    pub orientation: Option<u16>,
 }
 
+#[cold]
+#[inline(never)]
 fn error(message: impl Into<String>) -> TiffError {
     TiffError(message.into())
 }
@@ -146,6 +151,8 @@ struct Tags {
     resolution: (Option<f64>, Option<f64>),
     /// 1 none, 2 inches (the default), 3 centimetres.
     resolution_unit: u32,
+    /// How the stored pixels are shown (tag 274), when the page says.
+    orientation: Option<u32>,
 }
 
 /// Reads the header and the first IFD; counts the pages after it.
@@ -194,6 +201,7 @@ fn read_tags(bytes: &[u8]) -> Result<(File<'_>, Tags, usize), TiffError> {
             282 => tags.resolution.0 = file.rational(entry),
             283 => tags.resolution.1 = file.rational(entry),
             296 => tags.resolution_unit = first_value()?,
+            274 => tags.orientation = Some(first_value()?),
             284 => tags.planar = first_value()?,
             317 => tags.predictor = first_value()?,
             320 => tags.color_map = file.values(entry)?,
@@ -338,7 +346,7 @@ fn layout(tags: &Tags, big: bool) -> Result<Layout, TiffError> {
     if tags.width == 0 || tags.height == 0 {
         return Err(error("TIFF image has no width or height"));
     }
-    if u64::from(tags.width) * u64::from(tags.height) > MAX_PIXELS {
+    if !Image::dimensions_fit(tags.width, tags.height, 4) {
         return Err(error("TIFF image too large"));
     }
     if tags.sample_format != 1 {
@@ -537,6 +545,14 @@ fn decode(bytes: &[u8], sink: &mut dyn RowSink) -> Result<TiffNotes, RowsError> 
     let fail = |failure: TiffError| RowsError::Png(PngError(failure.0));
     let (file, tags, other_pages) = read_tags(bytes).map_err(fail)?;
     let layout = layout(&tags, file.big).map_err(fail)?;
+    // The page's Orientation turns the rows upright on their way, as the
+    // Exif of a JPEG does.
+    let orientation = tags
+        .orientation
+        .and_then(|value| u16::try_from(value).ok())
+        .filter(|value| (1..=8).contains(value));
+    let mut oriented = crate::io::orient::Oriented::new(sink, orientation);
+    let sink = &mut oriented;
     if let (Some(across), Some(down)) = tags.resolution {
         let per_inch = match tags.resolution_unit {
             2 => Some(1.0),
@@ -557,6 +573,9 @@ fn decode(bytes: &[u8], sink: &mut dyn RowSink) -> Result<TiffNotes, RowsError> 
     let planes = if planar { layout.samples } else { 1 };
     let bits = layout.bits as usize;
     let tiled = tags.tile_width > 0 && tags.tile_height > 0;
+    if tags.tile_width.max(tags.tile_height) > crate::limits::SIDE {
+        return Err(fail(error("TIFF tile too large")));
+    }
     let (chunk_width, chunk_height) = if tiled {
         (tags.tile_width as usize, tags.tile_height as usize)
     } else {
@@ -567,6 +586,13 @@ fn decode(bytes: &[u8], sink: &mut dyn RowSink) -> Result<TiffNotes, RowsError> 
     };
     let across = layout.width.div_ceil(chunk_width);
     let down = layout.height.div_ceil(chunk_height);
+    // Tiles side by side and planes apart are put together in whole bytes.
+    if bits < 8 && planar {
+        return Err(fail(error("planar TIFF under 8 bits is not supported")));
+    }
+    if bits < 8 && across > 1 {
+        return Err(fail(error("tiled TIFF under 8 bits is not supported")));
+    }
     let per_plane = across * down;
     if tags.offsets.len() < per_plane * planes || tags.counts.len() < tags.offsets.len() {
         return Err(fail(error(
@@ -586,7 +612,11 @@ fn decode(bytes: &[u8], sink: &mut dyn RowSink) -> Result<TiffNotes, RowsError> 
         } else {
             chunk_height.min(layout.height - (index % per_plane) * chunk_height)
         };
-        let mut data = decompress(&tags, &bytes[start..end], chunk_row_bytes * rows)?;
+        // A strip or tile is inflated whole; its declared size (a tile may
+        // be far larger than the image) must fit the budget.
+        let size = crate::limits::bytes(chunk_row_bytes as u64, rows as u64)
+            .map_err(|_| error("TIFF strip or tile too large"))?;
+        let mut data = decompress(&tags, &bytes[start..end], size)?;
         if tags.predictor == 2 {
             for row in data.chunks_exact_mut(chunk_row_bytes) {
                 unpredict(row, plane_samples, layout.bits, file.big);
@@ -620,15 +650,9 @@ fn decode(bytes: &[u8], sink: &mut dyn RowSink) -> Result<TiffNotes, RowsError> 
                     let size = pixels * layout.samples * sample_bytes.max(1);
                     let from = &tile[line * chunk_row_bytes..][..size];
                     let at = x0 * layout.samples * sample_bytes.max(1);
-                    if bits < 8 {
-                        return Err(fail(error("tiled TIFF under 8 bits is not supported")));
-                    }
                     stored[at..at + size].copy_from_slice(from);
                 }
             } else {
-                if bits < 8 {
-                    return Err(fail(error("planar TIFF under 8 bits is not supported")));
-                }
                 for plane in 0..planes {
                     for column in 0..across {
                         let x0 = column * chunk_width;
@@ -654,6 +678,7 @@ fn decode(bytes: &[u8], sink: &mut dyn RowSink) -> Result<TiffNotes, RowsError> 
         other_pages,
         sixteen_bit: layout.bits == 16 && !deep,
         cmyk: layout.photometric == 5,
+        orientation,
     })
 }
 

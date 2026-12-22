@@ -4,6 +4,7 @@
 //! CommonMark and GFM corpora for the constructs the model represents;
 //! and a document covering every construct survives the whole trip
 //! through a Word file.
+#![cfg(any(feature = "documents", not(feature = "trimmed")))]
 
 use std::path::PathBuf;
 

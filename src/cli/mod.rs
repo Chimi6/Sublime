@@ -51,6 +51,7 @@ impl CliError {
             CliError::Format(_) => ExitCode::Usage,
             CliError::Plan(PlanError::SameFormat(_)) => ExitCode::Usage,
             CliError::Plan(PlanError::NoPath { .. }) => ExitCode::NoPath,
+            CliError::Plan(PlanError::Refused(_)) => ExitCode::NoPath,
             CliError::Convert(_) => ExitCode::Error,
             CliError::Io { .. } => ExitCode::Error,
         }

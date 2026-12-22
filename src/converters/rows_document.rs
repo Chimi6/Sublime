@@ -10,7 +10,9 @@ use crate::converters::input::read_text_document;
 use crate::event::Context;
 use crate::format::Format;
 use crate::format::formats;
-use crate::io::csv::{CsvReader, CsvWriter, DocumentTables, TableRows, emit_table};
+use crate::io::csv::{
+    CsvReader, CsvWriter, DocumentTables, StreamedTables, TableRows, TableSink, emit_table,
+};
 use crate::io::markdown::{MarkdownWriter, Options, parse_into};
 
 /// Rows -> Markdown: one table, the first row as its header.
@@ -44,7 +46,9 @@ impl Converter for RowsToMarkdown {
         let mut rest = None;
         let (delimiter, input) =
             crate::converters::input::delimited_input(input, self.delimiter, context, &mut rest)?;
-        let mut reader = CsvReader::with_delimiter(input, delimiter);
+        // Through `dyn Read`: one CSV reader in the binary for every source.
+        let mut input = input;
+        let mut reader = CsvReader::with_delimiter(&mut input as &mut dyn std::io::Read, delimiter);
         let mut writer = MarkdownWriter::streaming(output);
         let notes = emit_table(&mut reader, &mut writer)?;
         writer.finish()?;
@@ -86,6 +90,28 @@ impl RowsToMarkdown {
     }
 }
 
+/// The failure of a document without a table going to a format that holds
+/// only tables: everything in it would be dropped, and an empty file,
+/// sheet or array would pass for a conversion.
+pub(crate) fn no_table() -> ConvertError {
+    ConvertError::Unsupported("the document has no table to convert".to_string())
+}
+
+/// What a document (`text`, as Markdown) without a table comes to: a
+/// failure when it holds anything, since none of it is carried; when it
+/// is empty, the empty output `emptied` describes, which is all of it.
+pub(crate) fn without_table(
+    text: &str,
+    emptied: &str,
+    context: &mut Context<'_>,
+) -> Result<(), ConvertError> {
+    if text.trim().is_empty() {
+        context.warning(format!("the document has no table; {emptied}"));
+        return Ok(());
+    }
+    Err(no_table())
+}
+
 /// Markdown -> rows: the document's first table.
 pub struct MarkdownToRows {
     pub name: &'static str,
@@ -120,7 +146,7 @@ impl Converter for MarkdownToRows {
         let found = rows.found_table();
         rows.finish()?;
         if !found {
-            context.warning("the document has no table; the output is empty");
+            without_table(&text, "the output is empty", context)?;
         }
         Ok(())
     }
@@ -136,25 +162,44 @@ impl Converter for MarkdownToRows {
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
         let text = read_text_document(&mut input)?;
-        let mut tables = DocumentTables::new();
+        let delimiter = crate::converters::input::written_delimiter(self.delimiter, context);
+        let mut rows = PartRows {
+            parts: &mut *parts,
+            delimiter,
+            line: Vec::new(),
+        };
+        let mut tables = StreamedTables::new(&mut rows as &mut dyn TableSink);
         parse_into(&text, Options::default(), &mut tables);
-        if tables.tables.is_empty() {
-            context.warning("the document has no table; the output is empty");
+        let found = tables.finish()?;
+        if found == 0 {
+            without_table(&text, "the output is empty", context)?;
             parts.part("")?;
-            return Ok(());
-        }
-        for (name, rows) in &tables.tables {
-            let output = parts.part(name)?;
-            let mut writer = CsvWriter::with_delimiter(
-                output,
-                crate::converters::input::written_delimiter(self.delimiter, context),
-            );
-            for row in rows {
-                writer.write_record(row.iter().map(String::as_str))?;
-            }
-            writer.flush()?;
         }
         Ok(())
+    }
+}
+
+/// Each table a part, its rows written as they arrive: the tables of a
+/// document are never held, however long one is.
+struct PartRows<'p> {
+    parts: &'p mut dyn Parts,
+    delimiter: u8,
+    /// One row as delimited text, reused: a row is one write to the part.
+    line: Vec<u8>,
+}
+
+impl TableSink for PartRows<'_> {
+    fn open(&mut self, name: &str) -> std::io::Result<()> {
+        self.parts.part(name)?;
+        Ok(())
+    }
+
+    fn row(&mut self, cells: &[String]) -> std::io::Result<()> {
+        self.line.clear();
+        let mut writer = CsvWriter::with_delimiter(&mut self.line, self.delimiter);
+        writer.write_record(cells.iter().map(String::as_str))?;
+        let output = self.parts.current()?;
+        output.write_all(&self.line)
     }
 }
 
@@ -195,7 +240,7 @@ impl Converter for MarkdownToXlsx {
         let mut tables = DocumentTables::new();
         parse_into(&text, Options::default(), &mut tables);
         if tables.tables.is_empty() {
-            context.warning("the document has no table; the workbook has one empty sheet");
+            without_table(&text, "the workbook has one empty sheet", context)?;
         }
         let first = tables
             .tables
@@ -235,6 +280,7 @@ impl MarkdownToXlsx {
 
 /// Tables (each as CSV) as Markdown: one table alone, several each under a
 /// heading of its name.
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub fn tables_to_markdown(
     tables: &[(String, Vec<u8>)],
     output: &mut dyn Write,
@@ -318,7 +364,7 @@ impl Converter for MarkdownTablesToJson {
         let mut collected = DocumentTables::new();
         parse_into(&text, Options::default(), &mut collected);
         if collected.tables.is_empty() {
-            context.warning("the document has no table; the output is an empty array");
+            without_table(&text, "the output is an empty array", context)?;
             output.write_all(b"[]")?;
             return Ok(());
         }
@@ -349,6 +395,18 @@ impl MarkdownTablesToJson {
             converter: self,
         }
     }
+}
+
+/// Tables as Markdown, in a build without the documents family.
+#[cfg(not(any(feature = "documents", not(feature = "trimmed"))))]
+pub fn tables_to_markdown(
+    _tables: &[(String, Vec<u8>)],
+    _output: &mut dyn Write,
+    _context: &mut Context<'_>,
+) -> Result<(), ConvertError> {
+    Err(ConvertError::Unsupported(
+        "Markdown is not in this build".to_string(),
+    ))
 }
 
 #[cfg(test)]

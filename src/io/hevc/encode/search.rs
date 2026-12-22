@@ -370,6 +370,14 @@ impl Neighbours {
     }
 }
 
+/// Orders scored modes by cost, equal costs in the order they were scored.
+/// One function for the three rankings of a luma block, so the sort is
+/// compiled once rather than once a call.
+#[inline(never)]
+fn cheapest_first(scored: &mut [(f64, u32)]) {
+    scored.sort_by(|left, right| left.0.total_cmp(&right.0));
+}
+
 /// The sum of absolute Hadamard-transformed differences, by 8x8 blocks
 /// (4x4 for a 4x4 block): the usual estimate of a residual's cost.
 fn satd(source: &[i32], prediction: &[i32], n: usize) -> u32 {
@@ -1187,7 +1195,7 @@ impl Picture<'_> {
                             count += 1;
                         }
                     }
-                    angles[..count].sort_by(|a, b| a.0.total_cmp(&b.0));
+                    cheapest_first(&mut angles[..count]);
                     for &(_, mode) in angles[..count].iter().take(seeds) {
                         for next in [mode as i32 - step, mode as i32 + step] {
                             if (2..MODES as i32).contains(&next)
@@ -1202,7 +1210,7 @@ impl Picture<'_> {
             }
         }
         let rough = &mut rough[..scored];
-        rough.sort_by(|a, b| a.0.total_cmp(&b.0));
+        cheapest_first(rough);
         let count = self.settings.search.candidates[log2 as usize - 2];
         let mut candidates: Vec<u32> = rough.iter().take(count).map(|&(_, mode)| mode).collect();
         for &mode in &mpm {
@@ -1241,7 +1249,7 @@ impl Picture<'_> {
                 ranked.push((self.level.cost(distortion, estimator.bits + bits), mode));
                 self.restore(0, x, y, n, &saved);
             }
-            ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+            cheapest_first(&mut ranked);
             candidates = ranked.iter().take(keep).map(|&(_, mode)| mode).collect();
         }
         type Best = (f64, u32, Tree, u64, Saved, Contexts, u64);

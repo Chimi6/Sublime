@@ -5,6 +5,7 @@
 //! associated alpha) reads to the pixels it means (`.pix` beside it);
 //! every image survives our writer and reader; corrupt and unsupported
 //! files are refused.
+#![cfg(any(feature = "images", not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;

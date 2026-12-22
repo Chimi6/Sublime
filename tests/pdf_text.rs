@@ -3,6 +3,7 @@
 //! runs of whitespace collapsed and blank lines (block breaks, where the
 //! two tools may differ) left out. Fixtures and references come from
 //! temp/gen_pdf_text_fixtures.py.
+#![cfg(any(all(feature = "documents", feature = "pdf"), not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;

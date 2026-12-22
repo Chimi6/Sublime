@@ -2,6 +2,7 @@
 //! and `parse`, which builds the whole tree. For converters that can stream
 //! (JSON -> CSV), the tokenizer is used directly instead.
 
+use crate::io::digits::Digits;
 use std::io::Read;
 
 use crate::io::json::tokenizer::{JsonError, JsonTokenizer, Token};
@@ -15,8 +16,11 @@ pub fn parse<R: Read>(source: R) -> Result<Tree, JsonError> {
 }
 
 /// Pushes one JSON document from `source` into `sink`.
-pub fn parse_into<R: Read>(source: R, sink: &mut dyn ValueSink) -> Result<(), JsonError> {
-    let mut tokens = JsonTokenizer::new(source);
+///
+/// The tokenizer reads through `dyn Read`, so it and the parser under it
+/// are compiled once rather than once for every kind of source.
+pub fn parse_into<R: Read>(mut source: R, sink: &mut dyn ValueSink) -> Result<(), JsonError> {
+    let mut tokens = JsonTokenizer::new(&mut source as &mut dyn Read);
     let first = tokens.next_token()?;
     push_value(&mut tokens, first, sink)?;
     match tokens.next_token()? {
@@ -104,7 +108,7 @@ fn push_object<R: Read>(
 fn number_scalar(text: &str) -> Scalar<'_> {
     let has_fraction_or_exponent = text.contains(['.', 'e', 'E']);
     if !has_fraction_or_exponent {
-        if let Ok(integer) = text.parse::<i64>() {
+        if let Some(integer) = text.signed::<i64>() {
             return Scalar::Integer(integer);
         }
     }
@@ -114,6 +118,8 @@ fn number_scalar(text: &str) -> Scalar<'_> {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn unexpected<R: Read>(tokens: &JsonTokenizer<R>, token: Token) -> JsonError {
     JsonError::Unexpected {
         location: tokens.location(),

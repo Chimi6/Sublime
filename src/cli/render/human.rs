@@ -184,6 +184,9 @@ impl<W: Write> Sink for HumanRenderer<W> {
                     self.line(DIM, "debug:", message);
                 }
             }
+            // The loss line beside it says the same in words.
+            // The error that follows says it in words.
+            Event::UncoveredCharacters { .. } | Event::StreamsUnsupported { .. } => {}
         }
     }
 }

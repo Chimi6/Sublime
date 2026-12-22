@@ -4,6 +4,7 @@
 //! instructions, and the prolog are skipped; CDATA is text). Enough for
 //! the Office and OpenDocument formats, which are machine-written.
 
+use crate::io::digits::Digits;
 use std::borrow::Cow;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,9 +70,12 @@ impl<'a> Iterator for XmlReader<'a> {
                     continue;
                 }
                 if let Some(cdata) = after.strip_prefix("![CDATA[") {
-                    let end = cdata.find("]]>").unwrap_or(cdata.len());
-                    let text = &cdata[..end];
-                    self.position += 9 + end + 3;
+                    // A section cut short is text to the end of the input.
+                    let (text, closing) = match cdata.find("]]>") {
+                        Some(end) => (&cdata[..end], 3),
+                        None => (cdata, 0),
+                    };
+                    self.position += 9 + text.len() + closing;
                     return Some(XmlEvent::Text(Cow::Borrowed(text)));
                 }
                 if after.starts_with('?') || after.starts_with('!') {
@@ -79,7 +83,11 @@ impl<'a> Iterator for XmlReader<'a> {
                     self.position += end;
                     continue;
                 }
-                let end = find_byte(rest, b'>').unwrap_or(rest.len() - 1);
+                // A tag cut short is no tag: the events end with the input.
+                let Some(end) = tag_end(rest) else {
+                    self.position = self.text.len();
+                    return None;
+                };
                 let tag = &rest[1..end];
                 self.position += end + 1;
                 if let Some(name) = tag.strip_prefix('/') {
@@ -99,6 +107,32 @@ impl<'a> Iterator for XmlReader<'a> {
             self.position += end;
             return Some(XmlEvent::Text(decode_entities(text)));
         }
+    }
+}
+
+/// Where the tag that opens `rest` closes: its first `>` that is not in a
+/// quoted value (`<g id="a>b">`).
+fn tag_end(rest: &str) -> Option<usize> {
+    let first = find_byte(rest, b'>')?;
+    let bytes = rest.as_bytes();
+    let mut end = first;
+    let mut at = 1;
+    loop {
+        // Skips the values that open before `end`.
+        while at < end {
+            match bytes[at] {
+                quote @ (b'"' | b'\'') => match find_byte(&rest[at + 1..], quote) {
+                    Some(close) => at += close + 2,
+                    // No closing quote: the first `>` is as good as any.
+                    None => return Some(first),
+                },
+                _ => at += 1,
+            }
+        }
+        if at <= end {
+            return Some(end);
+        }
+        end = at + find_byte(&rest[at..], b'>')?;
     }
 }
 
@@ -181,7 +215,7 @@ pub fn decode_entities(text: &str) -> Cow<'_, str> {
                 .strip_prefix('#')
                 .and_then(|number| match number.strip_prefix('x') {
                     Some(hex) => u32::from_str_radix(hex, 16).ok(),
-                    None => number.parse::<u32>().ok(),
+                    None => number.unsigned::<u32>(),
                 })
                 .and_then(char::from_u32),
         };
@@ -202,6 +236,17 @@ pub fn decode_entities(text: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quoted_value_may_hold_a_closing_bracket() {
+        let events: Vec<XmlEvent> = XmlReader::new(r#"<a b="x>y" c='>'/><d e="open>t"#).collect();
+        let XmlEvent::Start { attributes, .. } = &events[0] else {
+            panic!("a start tag");
+        };
+        assert_eq!(attributes[0].1, "x>y");
+        assert_eq!(attributes[1].1, ">");
+        assert!(matches!(&events[1], XmlEvent::Start { name: "d", .. }));
+    }
 
     #[test]
     fn reads_tags_text_and_entities() {
@@ -226,5 +271,26 @@ mod tests {
             XmlEvent::Text(Cow::Owned("hi & bye".to_string()))
         );
         assert_eq!(events[3], XmlEvent::End { name: "a" });
+    }
+
+    #[test]
+    fn unterminated_cdata_is_text_to_the_end() {
+        let mut reader = XmlReader::new("<a><![CDATA[cut");
+        assert!(matches!(
+            reader.next(),
+            Some(XmlEvent::Start { name: "a", .. })
+        ));
+        assert_eq!(reader.next(), Some(XmlEvent::Text(Cow::Borrowed("cut"))));
+        assert_eq!(reader.next(), None);
+        assert_eq!(reader.position(), reader.text().len());
+    }
+
+    #[test]
+    fn unterminated_tag_ends_the_events() {
+        for text in ["<a>x<", "<a>x<b", "<a>x<b\u{e9}", "<a>x</b", "<"] {
+            let events: Vec<XmlEvent<'_>> = XmlReader::new(text).collect();
+            let tags_after_text = events.len().saturating_sub(2);
+            assert_eq!(tags_after_text, 0, "{text:?}: {events:?}");
+        }
     }
 }

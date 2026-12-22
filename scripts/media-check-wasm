@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Checks what the WebAssembly module's push muxer and planned copies write
+# against ffmpeg, by hand (never in CI): runs wasm/media.mjs on a module
+# (default: the small one; give a path, and `threads` for the threaded
+# loader) with its outputs kept, then every file the muxer wrote must
+# decode without an error and hand ffmpeg the packets of the fixture its
+# chunks came from, stream for stream; every planned copy must decode.
+# Needs node, ffmpeg and the modules built (scripts/check-wasm.sh).
+set -uo pipefail
+cd "$(dirname "$0")/.."
+module="${1:-wasm/target/wasm32-unknown-unknown/release/sublime_wasm.wasm}"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+SUBLIME_MEDIA_DUMP="$work" node wasm/media.mjs "$module" ${2:-} || exit 1
+
+hashes() { # <file> <stream selector>
+  ffmpeg -v error -i "$1" -map "$2" -c copy -f streamhash -hash md5 - < /dev/null 2>&1 | sed 's/^[0-9]*,//'
+}
+checked=0
+failed=0
+fail() {
+  echo "FAIL $1"
+  failed=$((failed + 1))
+}
+for file in "$work"/*; do
+  name="$(basename "$file")"
+  checked=$((checked + 1))
+  errors="$(ffmpeg -v error -i "$file" -f null - < /dev/null 2>&1)"
+  if [ -n "$errors" ]; then
+    fail "$name: ffmpeg decoding: $errors"
+    continue
+  fi
+  case "$name" in
+    mux-h264-aac* | threads-mux-h264-aac*) source=tests/fixtures/mp4/h264-aac.mp4; selectors="0:v 0:a" ;;
+    mux-av1-opus* | threads-mux-av1-opus*) source=tests/fixtures/mp4/av1-opus.mp4; selectors="0:v 0:a" ;;
+    mux-aac* | threads-mux-aac*) source=tests/fixtures/mp4/h264-aac.mp4; selectors="0:a" ;;
+    *) continue ;;
+  esac
+  for selector in $selectors; do
+    if [ "$(hashes "$file" "$selector")" != "$(hashes "$source" "$selector")" ]; then
+      fail "$name: stream $selector differs from $source"
+    fi
+  done
+done
+echo "$checked files from the module checked, $failed failed"
+[ "$failed" = 0 ]

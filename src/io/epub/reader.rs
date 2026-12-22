@@ -216,6 +216,9 @@ pub(super) fn read_package(zip: &ZipArchive<'_>) -> Result<Package, EpubError> {
             items.iter().find(|item| item.id == id)
         })
         .filter(|item| item.media_type.starts_with("image/"))
+        // An `href` that names no file (empty, or ending in a slash) is
+        // no cover.
+        .filter(|item| !item.path.is_empty() && !item.path.ends_with('/'))
         .map(|item| item.path.clone());
     Ok(Package { chapters, cover })
 }

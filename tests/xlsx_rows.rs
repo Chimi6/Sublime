@@ -1,6 +1,10 @@
 //! Workbooks: every fixture's first sheet reads to the CSV beside it, a
 //! sheet chosen by name or number reads to its own CSV, a missing sheet is
 //! refused, and every CSV fixture survives CSV to workbook to CSV.
+#![cfg(any(
+    all(feature = "data", feature = "spreadsheets"),
+    not(feature = "trimmed")
+))]
 
 use std::fs;
 use std::path::PathBuf;
@@ -20,12 +24,16 @@ fn convert_with(
         strict: false,
         sheet: sheet.map(str::to_string),
         quality: None,
+        bitrate: None,
         effort: None,
         delimiter: None,
         base: None,
         page: None,
-        width: None,
         font: None,
+        fonts: Vec::new(),
+        resize: Default::default(),
+        copy: Default::default(),
+        adts_tags: false,
     };
     let mut sink = NullSink;
     let mut context = Context::new(&mut sink, &options);

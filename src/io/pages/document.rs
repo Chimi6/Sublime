@@ -3,6 +3,7 @@
 //! links, footnotes, breaks, tables, images, page-number fields, and the
 //! sections with their page setup, columns, headers, and footers.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::format::{self as cell_format, CustomFormat, Format};
@@ -14,8 +15,20 @@ use crate::document::{
     ParagraphStyle, Placement, Row, Run, RunProperties, Section, SectionStart, StyleId, Table,
 };
 use crate::document::{FloatingContent, FloatingObject, Id, Revision, RevisionKind};
-use crate::io::protobuf::reader::{FieldReader, Value};
-use crate::io::protobuf::tree::{Node, Tree};
+use crate::io::protobuf::reader::{FieldReader, Value, read_varint};
+use crate::io::protobuf::schema::Kind;
+use crate::io::protobuf::tree::{Node, Tree, reference_identifier};
+use crate::io::scan;
+
+/// The most cells a document table builds (each is a full cell) and a
+/// sheet emits: the declared row and column counts are each capped, but
+/// their product would be billions.
+const TABLE_CELLS: usize = 1 << 20;
+const SHEET_CELLS: usize = 1 << 27;
+
+/// The widest digit run and longest custom format a number format keeps.
+const FORMAT_WIDTH: u32 = 64;
+const FORMAT_LENGTH: usize = 1024;
 
 /// Pages marks a line break, a page break, and an attachment with these.
 const LINE_SEPARATOR: char = '\u{2028}';
@@ -39,6 +52,9 @@ struct Location {
 struct Graph<'p> {
     streams: Vec<&'p Stream>,
     index: HashMap<u64, Location>,
+    /// The graph this one lies over: what it does not hold itself is
+    /// looked for there (a table's objects over the document's).
+    under: Option<&'p Graph<'p>>,
 }
 
 /// A message of an object: its tree and the first entry of its chain.
@@ -67,11 +83,17 @@ impl<'p> Graph<'p> {
                 }
             }
         }
-        Graph { streams, index }
+        Graph {
+            streams,
+            index,
+            under: None,
+        }
     }
 
     fn object(&self, identifier: u64) -> Option<Message<'p>> {
-        let location = self.index.get(&identifier)?;
+        let Some(location) = self.index.get(&identifier) else {
+            return self.under?.object(identifier);
+        };
         let stream = self.streams[location.stream];
         let object = &stream.objects[location.object];
         let message = object.messages.first()?;
@@ -82,13 +104,18 @@ impl<'p> Graph<'p> {
     }
 
     fn object_type(&self, identifier: u64) -> Option<u32> {
-        let location = self.index.get(&identifier)?;
+        let Some(location) = self.index.get(&identifier) else {
+            return self.under?.object_type(identifier);
+        };
         let object = &self.streams[location.stream].objects[location.object];
         Some(object.messages.first()?.message_type)
     }
 
     fn objects_of_type(&self, message_type: u32) -> Vec<(u64, Message<'p>)> {
-        let mut found = Vec::new();
+        let mut found = match self.under {
+            Some(under) => under.objects_of_type(message_type),
+            None => Vec::new(),
+        };
         for stream in &self.streams {
             for object in &stream.objects {
                 if let Some(message) = object.messages.first()
@@ -126,11 +153,7 @@ impl<'p> View<'p> {
     fn entries<'a>(&'a self, name: &'a str) -> impl Iterator<Item = Node> + 'a {
         self.tree
             .chain(self.first)
-            .filter(move |(_, entry)| {
-                self.tree
-                    .field(entry)
-                    .is_some_and(|field| field.name == name)
-            })
+            .filter(move |(_, entry)| self.tree.field_is(entry, name))
             .map(|(_, entry)| entry.value)
     }
 
@@ -146,6 +169,8 @@ impl<'p> View<'p> {
             })
     }
 
+    /// One copy of the chain walk for every single-valued accessor.
+    #[inline(never)]
     fn node(&self, name: &str) -> Option<Node> {
         self.entries(name).next()
     }
@@ -320,6 +345,18 @@ fn attribute_table(view: &View<'_>, name: &str) -> Vec<Span> {
 #[inline(never)]
 fn parse_attribute_table(bytes: &[u8]) -> Vec<Span> {
     let mut spans = Vec::with_capacity(bytes.len() / 8);
+    let canonical = attribute_entries(bytes, &mut |index, object| {
+        spans.push(Span {
+            start: index.unwrap_or(0) as usize as u32,
+            object: object.and_then(std::num::NonZeroU64::new),
+        });
+    });
+    if canonical {
+        return spans;
+    }
+    // Any other encoding is read by the general field reader, from the
+    // start of the table.
+    spans.clear();
     for field in FieldReader::new(bytes).flatten() {
         let Value::Bytes(entry) = field.value else {
             continue;
@@ -349,6 +386,84 @@ fn parse_attribute_table(bytes: &[u8]) -> Vec<Span> {
         });
     }
     spans
+}
+
+/// A cursor over an attribute table's bytes in the encoding every writer
+/// produces: the fields of an entry in schema order, each once, read in a
+/// straight line. A `None` from it is any other encoding.
+struct CanonicalEntries<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl CanonicalEntries<'_> {
+    #[inline]
+    fn varint(&mut self) -> Option<u64> {
+        let first = *self.bytes.get(self.position)?;
+        if first < 0x80 {
+            self.position += 1;
+            return Some(u64::from(first));
+        }
+        let (value, length) = read_varint(self.bytes, self.position).ok()?;
+        self.position += length;
+        Some(value)
+    }
+
+    /// Enters the length-delimited field that must come next with `tag`,
+    /// inside `limit`: where it ends.
+    #[inline]
+    fn enter(&mut self, tag: u8, limit: usize) -> Option<usize> {
+        if *self.bytes.get(self.position)? != tag {
+            return None;
+        }
+        self.position += 1;
+        let length = usize::try_from(self.varint()?).ok()?;
+        let end = self.position.checked_add(length)?;
+        (end <= limit).then_some(end)
+    }
+
+    /// The varint field with `tag` when it comes next before `end`.
+    #[inline]
+    fn optional(&mut self, tag: u8, end: usize) -> Option<Option<u64>> {
+        if self.position >= end || self.bytes.get(self.position) != Some(&tag) {
+            return Some(None);
+        }
+        self.position += 1;
+        self.varint().map(Some)
+    }
+}
+
+/// The entries of a `TSWP.ObjectAttributeTable` in canonical bytes, each
+/// handed to `each` as its `character_index` and its `object`'s
+/// identifier, where present: `0A length`, then `08 index` and
+/// `12 length 08 identifier`, either of which may be absent. `false` at
+/// the first byte that is anything else, with the entries before it
+/// already handed over.
+pub(super) fn attribute_entries(
+    bytes: &[u8],
+    each: &mut dyn FnMut(Option<u64>, Option<u64>),
+) -> bool {
+    let mut walk = || {
+        let mut entries = CanonicalEntries { bytes, position: 0 };
+        while entries.position < bytes.len() {
+            let end = entries.enter(0x0A, bytes.len())?;
+            let index = entries.optional(0x08, end)?;
+            let mut object = None;
+            if entries.position < end {
+                let reference_end = entries.enter(0x12, end)?;
+                object = Some(entries.optional(0x08, reference_end)??);
+                if entries.position != reference_end {
+                    return None;
+                }
+            }
+            if entries.position != end {
+                return None;
+            }
+            each(index, object);
+        }
+        Some(())
+    };
+    walk().is_some()
 }
 
 /// `TSWP.ParaDataAttributeTable` from its encoded bytes: entries of
@@ -476,6 +591,59 @@ struct Cursors {
     boundaries: [Cursor; 6],
 }
 
+/// The object of the last entry of a table that starts at `start`.
+/// `cursor` is where the last call stopped: when the table is `ordered`
+/// and the calls come with `start` never decreasing, each entry is passed
+/// once; an unordered table is searched as `within` does.
+fn starting_at(spans: &[Span], cursor: &mut usize, start: usize, ordered: bool) -> Option<u64> {
+    if !ordered {
+        return within(spans, start, start + 1)
+            .last()
+            .and_then(Span::object);
+    }
+    while *cursor < spans.len() && (spans[*cursor].start as usize) < start {
+        *cursor += 1;
+    }
+    let mut last = None;
+    let mut probe = *cursor;
+    while probe < spans.len() && spans[probe].start as usize == start {
+        last = Some(&spans[probe]);
+        probe += 1;
+    }
+    last.and_then(Span::object)
+}
+
+/// A few recent lookups of a map from object identifiers to indices:
+/// each identifier has one slot, by its low bits and some higher ones, and
+/// a slot holds the last identifier that used it. A miss costs a compare
+/// and the map's own lookup; identifier zero, which Pages never uses,
+/// marks an empty slot.
+#[derive(Clone, Copy, Default)]
+struct Recent {
+    slots: [(u64, u32); 16],
+}
+
+impl Recent {
+    fn slot(object: u64) -> usize {
+        ((object ^ (object >> 4)) & 15) as usize
+    }
+
+    fn get(&self, object: u64) -> Option<usize> {
+        let (held, index) = self.slots[Recent::slot(object)];
+        (held == object && object != 0).then_some(index as usize)
+    }
+
+    fn set(&mut self, object: u64, index: usize) {
+        if let Ok(index) = u32::try_from(index) {
+            self.slots[Recent::slot(object)] = (object, index);
+        }
+    }
+}
+
+const RECENT_LIST: usize = 0;
+const RECENT_PARAGRAPH: usize = 1;
+const RECENT_CHARACTER: usize = 2;
+
 /// The entries of a table that start inside `[from, to)`.
 fn within(spans: &[Span], from: usize, to: usize) -> &[Span] {
     let first = spans.partition_point(|span| (span.start as usize) < from);
@@ -483,10 +651,15 @@ fn within(spans: &[Span], from: usize, to: usize) -> &[Span] {
     &spans[first..end.max(first)]
 }
 
+mod direct;
+#[cfg(test)]
+pub(crate) use direct::is_simple as reads_back_as_itself;
+pub use direct::{Cells, Models, Outline, Tables, outline};
+
 pub struct Reader<'p> {
     /// The document lays one full-width header and footer, not three zones.
     single_header_footer: bool,
-    package: &'p Package,
+    package: &'p Package<'p>,
     graph: Graph<'p>,
     document: Document,
     /// Pages style object -> model style, per table.
@@ -503,6 +676,11 @@ pub struct Reader<'p> {
     resolved_paragraphs: Vec<ResolvedParagraph>,
     resolved_character: HashMap<u64, usize>,
     resolved_characters: Vec<(Option<StyleId>, Option<Id>)>,
+    /// The style objects looked up last, in front of the three maps above
+    /// (list, paragraph, character): a document's runs name a handful of
+    /// styles over and over, and hashing the identifier was a twentieth
+    /// of reading one.
+    recent_styles: [Recent; 3],
     /// Change objects -> interned revisions.
     revision_ids: HashMap<u64, usize>,
     /// Run boundaries of the paragraph being split, reused.
@@ -531,8 +709,24 @@ pub struct Reader<'p> {
     data_files: Option<HashMap<u64, String>>,
     /// Merge owner UUID -> merged regions, from the calculation engine,
     /// built on first use.
-    merges: Option<HashMap<[u64; 4], Vec<Region>>>,
+    merges: Option<Merges>,
+    /// Cell style object -> the fill it states and where it sets text,
+    /// each read through the style's parents once.
+    cell_styles: HashMap<u64, CellLook>,
+    /// When set, a table with cells is not read: its model is listed
+    /// here and a table of one cell, the model's place in the list,
+    /// stands for it (`direct`).
+    stand_ins: Option<Vec<u64>>,
+    /// A picture's file was asked for.
+    asked_data_files: bool,
 }
+
+/// What a cell takes from its own style: the stated fill (`Some(None)` an
+/// empty one) and the vertical alignment.
+type CellLook = (
+    Option<Option<Color>>,
+    Option<crate::document::VerticalAlignment>,
+);
 
 /// A paragraph style object resolved: the named style, the interned
 /// paragraph properties, and the interned run properties of its chain.
@@ -548,10 +742,12 @@ struct Region {
 }
 
 /// Reads the document the package holds.
+#[inline(never)]
 pub fn read_document(package: &Package) -> Document {
     let mut reader = Reader::new(package);
     reader.read();
-    reader.document
+    // Taken, not moved out: the reader is then dropped as one.
+    std::mem::take(&mut reader.document)
 }
 
 impl<'p> Reader<'p> {
@@ -568,6 +764,7 @@ impl<'p> Reader<'p> {
             resolved_paragraphs: Vec::new(),
             resolved_character: HashMap::new(),
             resolved_characters: Vec::new(),
+            recent_styles: [Recent::default(); 3],
             revision_ids: HashMap::new(),
             boundary_scratch: Vec::new(),
             storage_base: 0,
@@ -581,7 +778,10 @@ impl<'p> Reader<'p> {
             media: HashMap::new(),
             data_files: None,
             merges: None,
+            cell_styles: HashMap::new(),
             single_header_footer: false,
+            stand_ins: None,
+            asked_data_files: false,
         }
     }
 }
@@ -649,13 +849,16 @@ struct CellRecord {
 
 /// The text of a cell that holds a value: a string, a number, a boolean,
 /// a date, or a duration. Rich text is read from its own storage.
-fn record_text(record: &CellRecord, lists: &TableLists) -> Option<String> {
-    match record.kind {
-        3 => record.string.and_then(|id| lists.strings.get(&id)).cloned(),
-        2 | 10 => record
-            .decimal
-            .clone()
-            .or_else(|| record.double.map(format_number)),
+fn record_text<'a>(record: &'a CellRecord, lists: &TableLists<'a>) -> Option<Cow<'a, str>> {
+    let made = match record.kind {
+        3 => {
+            let text = record.string.and_then(|id| lists.strings.get(id))?;
+            return Some(Cow::Borrowed(text));
+        }
+        2 | 10 => match &record.decimal {
+            Some(decimal) => return Some(Cow::Borrowed(decimal)),
+            None => record.double.map(format_number),
+        },
         6 => record.double.map(|value| {
             if value != 0.0 {
                 "TRUE".to_string()
@@ -666,7 +869,8 @@ fn record_text(record: &CellRecord, lists: &TableLists) -> Option<String> {
         5 => record.seconds.map(format_date),
         7 => record.double.map(format_duration),
         _ => None,
-    }
+    };
+    made.map(Cow::Owned)
 }
 
 /// Decodes one cell record (storage version 5).
@@ -757,9 +961,96 @@ pub(crate) fn decimal128_text(bytes: &[u8]) -> Option<String> {
     Some(text)
 }
 
+/// A table's strings by key, as slices of the package: nothing is copied
+/// until a cell takes its text.
+#[derive(Default)]
+struct StringTable<'p> {
+    /// In key order, one entry a key.
+    entries: Vec<(u32, &'p str)>,
+}
+
+impl<'p> StringTable<'p> {
+    fn new(mut entries: Vec<(u32, &'p str)>) -> StringTable<'p> {
+        let ascending = entries.windows(2).all(|pair| pair[0].0 < pair[1].0);
+        if !ascending {
+            // A key given twice keeps its last string, as a map would.
+            // Sorted as words of key and place, the sort every list of
+            // numbers shares.
+            let mut order: Vec<u64> = entries
+                .iter()
+                .enumerate()
+                .map(|(place, entry)| u64::from(entry.0) << 32 | place as u64 & 0xFFFF_FFFF)
+                .collect();
+            order.sort_unstable();
+            let mut sorted: Vec<(u32, &'p str)> = Vec::with_capacity(order.len());
+            for packed in order {
+                let entry = entries[(packed & 0xFFFF_FFFF) as usize];
+                match sorted.last_mut() {
+                    Some(last) if last.0 == entry.0 => *last = entry,
+                    _ => sorted.push(entry),
+                }
+            }
+            entries = sorted;
+        }
+        StringTable { entries }
+    }
+
+    fn get(&self, key: u32) -> Option<&'p str> {
+        // Pages and Numbers number a list's keys upward without gaps, so
+        // the key says where its entry is; any other list is searched.
+        let first = self.entries.first()?.0;
+        let guess = key.wrapping_sub(first) as usize;
+        if let Some((found, text)) = self.entries.get(guess)
+            && *found == key
+        {
+            return Some(text);
+        }
+        let index = self
+            .entries
+            .binary_search_by_key(&key, |entry| entry.0)
+            .ok()?;
+        Some(self.entries[index].1)
+    }
+}
+
+/// The field numbers of a `TST.TableDataList.ListEntry`'s key and of its
+/// field `name`, when the schema gives the key as a plain varint and the
+/// field as `kind`: what `list_entry_pair` reads without a tree.
+fn list_entry_numbers(name: &str, kind: Kind) -> Option<(u32, u32)> {
+    let entry = super::schema::SCHEMA.message("TST.TableDataList.ListEntry")?;
+    let (_, key) = entry.slot_named("key")?;
+    let (_, value) = entry.slot_named(name)?;
+    let plain_key = matches!(key.kind, Kind::Uint | Kind::Int | Kind::Enum);
+    if !plain_key || value.kind != kind || key.repeated || value.repeated {
+        return None;
+    }
+    Some((key.number, value.number))
+}
+
+/// An encoded list entry's key and the bytes of its field `value`: the
+/// first of each with the right wire type, as a lookup by name finds
+/// them in a decoded entry. An entry that does not parse has neither.
+fn list_entry_pair(bytes: &[u8], key: u32, value: u32) -> Option<(u32, &[u8])> {
+    let mut found_key = None;
+    let mut found_value = None;
+    for field in FieldReader::new(bytes) {
+        let field = field.ok()?;
+        match field.value {
+            Value::Varint(number) if field.number == key && found_key.is_none() => {
+                found_key = Some(number as u32);
+            }
+            Value::Bytes(held) if field.number == value && found_value.is_none() => {
+                found_value = Some(held);
+            }
+            _ => {}
+        }
+    }
+    Some((found_key?, found_value?))
+}
+
 /// The lookup tables of one table's data store.
-struct TableLists {
-    strings: HashMap<u32, String>,
+struct TableLists<'p> {
+    strings: StringTable<'p>,
     /// Rich text id -> its storage object.
     rich_text: HashMap<u32, u64>,
     /// Style id -> the style object (a cell style or a paragraph style).
@@ -769,7 +1060,7 @@ struct TableLists {
     formats: HashMap<u32, std::rc::Rc<CellFormat>>,
 }
 
-impl Reader<'_> {
+impl<'p> Reader<'p> {
     fn read(&mut self) {
         let root = self
             .graph
@@ -809,10 +1100,20 @@ impl Reader<'_> {
         let storage = View::of(body);
         let section_starts = attribute_table(&storage, "table_section");
         let layout_starts = attribute_table(&storage, "table_layout_style");
-        let paragraphs = self.storage_paragraphs(storage);
+        let mut starts = Vec::new();
+        let blocks = self.storage_paragraphs(storage, Some(&mut starts));
+        // The blocks go to their sections in order, a section's at once
+        // when it ends: `placed` of them have gone.
+        let mut blocks = blocks.into_iter();
+        let mut placed = 0usize;
         // Sections start at the entries of the section table (a new
         // page) and at the entries of the layout table (continuous, for
         // a column change). Both tables cover the whole text from 0.
+        // Blocks come in text order, so each table is walked once.
+        let ordered = section_starts.is_sorted_by_key(|span| span.start)
+            && layout_starts.is_sorted_by_key(|span| span.start);
+        let mut section_cursor = 0usize;
+        let mut layout_cursor = 0usize;
         let mut sections: Vec<Section> = Vec::new();
         let mut current = Section {
             page: page.clone(),
@@ -820,19 +1121,17 @@ impl Reader<'_> {
             ..Section::default()
         };
         let mut boundary_done = usize::MAX;
-        for (start, block) in paragraphs {
-            let section_here = within(&section_starts, start, start + 1)
-                .last()
-                .and_then(Span::object);
-            let layout_here = within(&layout_starts, start, start + 1)
-                .last()
-                .and_then(Span::object);
+        for (index, start) in starts.iter().copied().enumerate() {
+            let section_here = starting_at(&section_starts, &mut section_cursor, start, ordered);
+            let layout_here = starting_at(&layout_starts, &mut layout_cursor, start, ordered);
             let is_boundary =
                 (section_here.is_some() || layout_here.is_some()) && boundary_done != start;
             if is_boundary {
                 boundary_done = start;
-                let first = sections.is_empty() && current.blocks.is_empty();
+                let first = sections.is_empty() && index == 0;
                 if !first {
+                    current.blocks.extend(blocks.by_ref().take(index - placed));
+                    placed = index;
                     let mut next = Section {
                         page: page.clone(),
                         columns: current.columns,
@@ -881,8 +1180,10 @@ impl Reader<'_> {
                     current.column_widths = widths;
                 }
             }
-            current.blocks.push(block);
         }
+        // A document of one section keeps the vector the blocks were read
+        // into.
+        current.blocks = blocks.collect();
         sections.push(current);
         self.document.sections = sections;
         if let Some(floating) = root.and_then(|root| View::of(root).reference("floating_drawables"))
@@ -1449,16 +1750,17 @@ impl Reader<'_> {
 
     /// The paragraphs of a text storage, in order.
     fn storage_blocks(&mut self, storage: View<'_>) -> Vec<Block> {
-        self.storage_paragraphs(storage)
-            .into_iter()
-            .map(|(_, block)| block)
-            .collect()
+        self.storage_paragraphs(storage, None)
     }
 
     /// The blocks of a text storage with the UTF-16 offset of the
     /// paragraph each came from. A table sits before the paragraph that
     /// held its attachment, as Pages exports it.
-    fn storage_paragraphs(&mut self, storage: View<'_>) -> Vec<(usize, Block)> {
+    fn storage_paragraphs(
+        &mut self,
+        storage: View<'_>,
+        mut block_units: Option<&mut Vec<usize>>,
+    ) -> Vec<Block> {
         // A storage's text is one string; it is joined only when it is not.
         let parts = storage.strings("text");
         let joined: String;
@@ -1481,10 +1783,12 @@ impl Reader<'_> {
         let footnotes = attribute_table(&storage, "table_footnote");
         let insertions = attribute_table(&storage, "table_insertion");
         let deletions = attribute_table(&storage, "table_deletion");
-        self.comment_marks = self.comment_marks_of(
-            &attribute_table(&storage, "table_highlight"),
-            text.encode_utf16().count(),
-        );
+        let highlights = attribute_table(&storage, "table_highlight");
+        self.comment_marks = if highlights.is_empty() {
+            Vec::new()
+        } else {
+            self.comment_marks_of(&highlights, scan::utf16_units(text.as_bytes()))
+        };
         // Comments kept as overlapping ranges, as current Pages writes them.
         let overlapping: Vec<(usize, usize, u64)> = storage
             .message("table_overlapping_highlight")
@@ -1510,24 +1814,59 @@ impl Reader<'_> {
         self.comment_marks_done = 0;
         let data = paragraph_data(&storage);
         let starts = paragraph_starts(&storage);
-        let mut blocks = Vec::new();
-        let mut start = 0usize;
         let bytes = text.as_bytes();
+        // Sized for a block per paragraph, which is all of them unless the
+        // text holds tables or breaks: a body of a hundred thousand
+        // paragraphs is megabytes, and growing to it by doubling would
+        // copy it twice over; a table cell is a storage of one paragraph.
+        let ends = scan::count_either(bytes, b'\n', b'\r');
+        let mut blocks: Vec<Block> = Vec::with_capacity(ends + 1);
+        if let Some(units) = block_units.as_deref_mut() {
+            units.reserve_exact(ends + 1);
+        }
+        let mut push = |blocks: &mut Vec<Block>, unit: usize, block: Block| {
+            blocks.push(block);
+            if let Some(units) = block_units.as_deref_mut() {
+                units.push(unit);
+            }
+        };
+        let mut start = 0usize;
         // Character indices in Pages count UTF-16 units; they are tracked
-        // paragraph by paragraph as the text is walked.
+        // paragraph by paragraph as the text is walked, each paragraph's
+        // text counted once.
         let mut units_so_far = 0usize;
-        let mut units_at_byte = 0usize;
         loop {
             // Paragraphs end at a newline, or at a carriage return in
-            // documents written by scripts.
-            let end = bytes[start..]
-                .iter()
-                .position(|byte| matches!(*byte, b'\n' | b'\r'))
-                .map_or(bytes.len(), |relative| start + relative);
-            // Units of the text before this paragraph, advanced in one pass.
-            units_so_far += text[units_at_byte..start].encode_utf16().count();
-            units_at_byte = start;
+            // documents written by scripts. The one pass that finds the
+            // end also says whether the paragraph is ASCII, its units
+            // then being its bytes, and whether it holds any other
+            // control character (a tab, a footnote mark, a break).
+            let mut ascii = true;
+            let mut controls = false;
+            let mut probe = start;
+            let end = loop {
+                let (found, ascii_before) = scan::find_control(&bytes[probe..]);
+                ascii &= ascii_before;
+                match found {
+                    None => break bytes.len(),
+                    Some(relative) if matches!(bytes[probe + relative], b'\n' | b'\r') => {
+                        break probe + relative;
+                    }
+                    Some(relative) => {
+                        controls = true;
+                        probe += relative + 1;
+                    }
+                }
+            };
+            let mut units = if ascii {
+                end - start
+            } else {
+                scan::utf16_units(&bytes[start..end])
+            };
             let mut start_units = units_so_far;
+            // The next paragraph starts after this one's text and the
+            // character that ends it.
+            units_so_far += units + 1;
             // A break character is an empty paragraph of its own before
             // the paragraph it leads: a page break run, or the end of a
             // section.
@@ -1550,12 +1889,15 @@ impl Reader<'_> {
                         content,
                     });
                 }
-                blocks.push((start_units, Block::Paragraph(marker)));
+                push(&mut blocks, start_units, Block::Paragraph(marker));
                 start += leading.len_utf8();
                 start_units += 1;
+                units -= 1;
             }
             let mut paragraph = self.paragraph(
                 &text[start..end],
+                units,
+                controls,
                 start,
                 start_units,
                 &paragraph_styles,
@@ -1577,7 +1919,7 @@ impl Reader<'_> {
                     .iter()
                     .any(|run| matches!(run.content, Inline::Text(_)))
             {
-                let end_units = start_units + text[start..end].encode_utf16().count();
+                let end_units = start_units + units;
                 if let (_, Some(id)) = self.run_formatting(end_units, &character_styles) {
                     let mark = self.document.run_properties(&Run {
                         style: None,
@@ -1613,11 +1955,11 @@ impl Reader<'_> {
                         .indent
                         .or(holder.left_indent.filter(|indent| *indent > 0.0));
                 }
-                blocks.push((start_units, table));
+                push(&mut blocks, start_units, table);
             }
-            blocks.push((start_units, Block::Paragraph(paragraph)));
+            push(&mut blocks, start_units, Block::Paragraph(paragraph));
             for entry in self.following_blocks.drain(..) {
-                blocks.push((start_units, entry));
+                push(&mut blocks, start_units, entry);
             }
             if end >= bytes.len() {
                 break;
@@ -1627,11 +1969,16 @@ impl Reader<'_> {
         // A newline at the very end leaves an empty paragraph Pages does
         // not show; it is dropped, as Pages' own export drops it.
         if text.ends_with(['\n', '\r'])
-            && let Some((_, Block::Paragraph(last))) = blocks.last()
+            && let Some(Block::Paragraph(last)) = blocks.last()
             && last.runs.is_empty()
         {
             blocks.pop();
+            if let Some(units) = block_units {
+                units.pop();
+            }
         }
+        // A storage with tables or breaks outgrew the estimate.
+        blocks.shrink_to_fit();
         blocks
     }
 
@@ -1658,6 +2005,8 @@ impl Reader<'_> {
     fn paragraph(
         &mut self,
         text: &str,
+        units: usize,
+        controls: bool,
         byte_start: usize,
         unit_start: usize,
         paragraph_styles: &[Span],
@@ -1712,12 +2061,10 @@ impl Reader<'_> {
         }
         // Split the text at every boundary of the character style, link,
         // attachment, and change tables, and at the special characters.
-        let ascii = text.is_ascii();
-        let paragraph_unit_end = if ascii {
-            unit_start + text.len()
-        } else {
-            unit_start + text.encode_utf16().count()
-        };
+        // `units` counts the text's UTF-16 units: as many as its bytes
+        // only when every character is ASCII.
+        let ascii = units == text.len();
+        let paragraph_unit_end = unit_start + units;
         let mut boundaries = std::mem::take(&mut self.boundary_scratch);
         boundaries.clear();
         let tables = [
@@ -1748,7 +2095,7 @@ impl Reader<'_> {
         );
         boundaries.sort_unstable();
         boundaries.dedup();
-        paragraph.runs.reserve(boundaries.len() + 1);
+        paragraph.runs.reserve_exact(boundaries.len() + 1);
         self.place_comment_marks(&mut paragraph, unit_start);
         let tracked = !insertions.is_empty() || !deletions.is_empty();
         let bytes = text.as_bytes();
@@ -1757,14 +2104,27 @@ impl Reader<'_> {
             let mut piece_start = 0usize;
             let mut boundary_index = 0usize;
             let mut position = 0usize;
+            // The next tab or footnote mark, found again only once the
+            // walk has passed it: a paragraph is scanned once, not once
+            // per run.
+            let special_from = |from: usize| {
+                scan::find_either(&bytes[from..], b'\t', 0x0E)
+                    .map_or(usize::MAX, |relative| from + relative)
+            };
+            // `controls`: the paragraph holds a control character at all,
+            // as the scan that found its end saw.
+            let mut next_special = if controls {
+                special_from(0)
+            } else {
+                usize::MAX
+            };
             while position < bytes.len() {
                 let next_boundary = boundaries
                     .get(boundary_index)
                     .map_or(usize::MAX, |unit| unit - unit_start);
-                let next_special = bytes[position..]
-                    .iter()
-                    .position(|byte| matches!(*byte, b'\t' | 0x0E))
-                    .map_or(usize::MAX, |relative| position + relative);
+                if next_special < position {
+                    next_special = special_from(position);
+                }
                 let next = next_boundary.min(next_special);
                 if next >= bytes.len() {
                     break;
@@ -2306,12 +2666,13 @@ impl Reader<'_> {
             return Some(*id);
         }
         if self.data_files.is_none() {
+            self.asked_data_files = true;
             self.data_files = Some(self.read_data_files());
         }
         let file_name = self.data_files.as_ref()?.get(&data)?.clone();
         let path = format!("Data/{file_name}");
         let bytes = self.package.entries.iter().find_map(|entry| match entry {
-            Entry::File { name, bytes } if *name == path => Some(bytes.clone()),
+            Entry::File { name, bytes } if *name == path => Some(bytes.to_vec()),
             _ => None,
         })?;
         let id = self.document.media.len();
@@ -2350,8 +2711,18 @@ impl Reader<'_> {
         let view = View::of(message);
         let row_count = view.integer("number_of_rows")?.clamp(0, 1 << 20) as usize;
         let column_count = view.integer("number_of_columns")?.clamp(0, 1 << 16) as usize;
+        // Every cell is built up front, so the declared size is capped.
+        let row_count = row_count.min(TABLE_CELLS / column_count.max(1));
         let header_rows = view.integer("number_of_header_rows").unwrap_or(0) as u32;
         let store = view.message("base_data_store")?;
+        if row_count > 0
+            && column_count > 0
+            && let Some(stand_ins) = &mut self.stand_ins
+        {
+            let place = stand_ins.len().to_string();
+            stand_ins.push(model);
+            return Some(self.stand_in(&place));
+        }
         let mut columns = vec![view.float("default_column_width").unwrap_or(100.0); column_count];
         if let Some(bucket) = store.reference("columnHeaders") {
             self.header_sizes(bucket, &mut columns);
@@ -2455,7 +2826,7 @@ impl Reader<'_> {
         &mut self,
         info: &TileRow<'_>,
         cells: &mut [Cell],
-        lists: &TableLists,
+        lists: &TableLists<'_>,
         default_text_style: Option<u64>,
     ) {
         let (offsets, buffer, wide) = (info.offsets, info.buffer, info.wide);
@@ -2483,7 +2854,7 @@ impl Reader<'_> {
         &mut self,
         cell: &mut Cell,
         record: &CellRecord,
-        lists: &TableLists,
+        lists: &TableLists<'_>,
         default_text_style: Option<u64>,
     ) {
         // The cell's own style decides its fill (an empty one is none, over
@@ -2493,10 +2864,19 @@ impl Reader<'_> {
             .and_then(|id| lists.styles.get(&id))
             .copied()
         {
-            if let Some(fill) = self.cell_fill_stated(style) {
+            let (fill, vertical_alignment) = match self.cell_styles.get(&style) {
+                Some(look) => *look,
+                None => {
+                    let fill = self.cell_fill_stated(style);
+                    let look = (fill, self.cell_vertical_alignment(style));
+                    self.cell_styles.insert(style, look);
+                    look
+                }
+            };
+            if let Some(fill) = fill {
                 cell.background = fill;
             }
-            cell.vertical_alignment = self.cell_vertical_alignment(style);
+            cell.vertical_alignment = vertical_alignment;
         }
         let text = match record.kind {
             // Rich text: a storage of its own.
@@ -2522,6 +2902,51 @@ impl Reader<'_> {
             .and_then(|id| lists.styles.get(&id))
             .copied()
             .or(default_text_style);
+        let numeric = matches!(record.kind, 2 | 5 | 7 | 10);
+        self.plain_cell(cell, &text, style_object, numeric);
+    }
+
+    /// What stands for a table that is read apart from the document: one
+    /// cell of one plain paragraph, `place`.
+    fn stand_in(&mut self, place: &str) -> Table {
+        let span = self.document.push_text(place);
+        let paragraph = Paragraph {
+            runs: vec![Run {
+                style: None,
+                properties: None,
+                link: None,
+                revision: None,
+                content: Inline::Text(span),
+            }],
+            ..Paragraph::default()
+        };
+        let cell = Cell {
+            column_span: 1,
+            row_span: 1,
+            blocks: vec![Block::Paragraph(paragraph)],
+            ..Cell::default()
+        };
+        Table {
+            rows: vec![Row {
+                cells: vec![cell],
+                height: None,
+            }],
+            header_rows: 1,
+            columns: vec![100.0],
+            ..Table::default()
+        }
+    }
+
+    /// A cell of plain text: one paragraph in the text style `style_object`
+    /// (the cell's own, or its row's), a number or a date against the
+    /// right edge.
+    fn plain_cell(
+        &mut self,
+        cell: &mut Cell,
+        text: &str,
+        style_object: Option<u64>,
+        numeric: bool,
+    ) {
         let mut paragraph = Paragraph::default();
         if let Some(style_object) = style_object {
             let (style, properties, run) = self.resolve_paragraph_style(style_object);
@@ -2531,21 +2956,21 @@ impl Reader<'_> {
         }
         // Pages sets numbers and dates against the right edge unless the
         // cell's style aligns them.
-        if matches!(record.kind, 2 | 5 | 7 | 10) {
+        if numeric {
             let mut properties = self.document.paragraph_properties(&paragraph);
             if properties.alignment.is_none() {
                 properties.alignment = Some(Alignment::Right);
                 paragraph.properties = self.document.intern_paragraph_properties(properties);
             }
         }
-        let span = self.document.push_text(&text);
-        paragraph.runs.push(Run {
+        let span = self.document.push_text(text);
+        paragraph.runs = vec![Run {
             style: None,
             properties: None,
             link: None,
             revision: None,
             content: Inline::Text(span),
-        });
+        }];
         cell.blocks = vec![Block::Paragraph(paragraph)];
     }
 
@@ -2650,23 +3075,61 @@ impl Reader<'_> {
         }
     }
 
-    /// Key -> string of a `TST.TableDataList`.
-    fn data_list_strings(&self, list: Option<u64>) -> HashMap<u32, String> {
-        let mut strings = HashMap::new();
-        self.data_list_entries(list, &mut |entry| {
+    /// Key -> string of a `TST.TableDataList`: entries kept encoded are
+    /// read for their key and string alone, straight from their bytes (a
+    /// workbook's strings are most of what it reads).
+    #[inline(never)]
+    fn data_list_strings(&self, list: Option<u64>) -> StringTable<'p> {
+        let Some(message) = list.and_then(|id| self.graph.object(id)) else {
+            return StringTable::default();
+        };
+        let view = View::of(message);
+        let mut strings: Vec<(u32, &'p str)> = Vec::new();
+        for entry in view.messages("entries") {
             if let Some(key) = entry.integer("key")
                 && let Some(text) = entry.string("string")
             {
-                strings.insert(key as u32, text.to_string());
+                strings.push((key as u32, text));
             }
-        });
-        strings
+        }
+        let Some((key, string)) = list_entry_numbers("string", Kind::String) else {
+            return StringTable::new(strings);
+        };
+        for bytes in view.deferred_all("entries") {
+            if let Some((key, text)) = list_entry_pair(bytes, key, string)
+                && let Ok(text) = std::str::from_utf8(text)
+            {
+                strings.push((key, text));
+            }
+        }
+        StringTable::new(strings)
     }
 
     /// Key -> referenced object of a `TST.TableDataList`, for the field
     /// that holds the reference.
+    #[inline(never)]
     fn data_list_references(&self, list: Option<u64>, field: &str) -> HashMap<u32, u64> {
         let mut references = HashMap::new();
+        if let Some((key, reference)) = list_entry_numbers(field, Kind::Reference)
+            && let Some(message) = list.and_then(|id| self.graph.object(id))
+        {
+            let view = View::of(message);
+            for entry in view.messages("entries") {
+                if let Some(key) = entry.integer("key")
+                    && let Some(reference) = entry.reference(field)
+                {
+                    references.insert(key as u32, reference);
+                }
+            }
+            for bytes in view.deferred_all("entries") {
+                if let Some((key, held)) = list_entry_pair(bytes, key, reference)
+                    && let Some(reference) = reference_identifier(held)
+                {
+                    references.insert(key, reference);
+                }
+            }
+            return references;
+        }
         self.data_list_entries(list, &mut |entry| {
             if let Some(key) = entry.integer("key")
                 && let Some(reference) = entry.reference(field)
@@ -2701,6 +3164,7 @@ impl Reader<'_> {
     /// them: the merge owner's formulas (each a range, as a colon tract),
     /// the calculation engine's dependencies on the merge owner, and an
     /// older document's merge region map.
+    #[inline(never)]
     fn table_merges(&mut self, model: View<'_>) -> Vec<Region> {
         let owner = model.message("merge_owner");
         let mut regions = Vec::new();
@@ -2799,47 +3263,12 @@ impl Reader<'_> {
     }
 
     #[inline(never)]
-    fn read_merges(&self) -> HashMap<[u64; 4], Vec<Region>> {
-        let mut merges: HashMap<[u64; 4], Vec<Region>> = HashMap::new();
-        let mut collect = |owner: View<'_>, id_field: &str| {
-            let Some(id) = owner.message(id_field).and_then(uuid) else {
-                return;
-            };
-            let Some(dependencies) = owner.message("range_dependencies") else {
-                return;
-            };
-            for dependency in dependencies.messages("back_dependency") {
-                let range = dependency
-                    .message("internal_range_reference")
-                    .and_then(|reference| reference.message("range"));
-                let Some(range) = range else {
-                    continue;
-                };
-                let left = range.integer("top_left_column").unwrap_or(0).max(0) as usize;
-                let top = range.integer("top_left_row").unwrap_or(0).max(0) as usize;
-                let right = range.integer("bottom_right_column").unwrap_or(0).max(0) as usize;
-                let bottom = range.integer("bottom_right_row").unwrap_or(0).max(0) as usize;
-                if right < left || bottom < top {
-                    continue;
-                }
-                merges.entry(id).or_default().push(Region {
-                    row: top,
-                    column: left,
-                    rows: bottom - top + 1,
-                    columns: right - left + 1,
-                });
-            }
-        };
+    fn read_merges(&self) -> Merges {
+        let mut merges = Merges::new();
         for (_, message) in self.graph.objects_of_type(CALCULATION_ENGINE) {
-            let Some(tracker) = View::of(message).message("dependency_tracker") else {
-                continue;
-            };
-            for owner in tracker.messages("formula_owner_info") {
-                collect(owner, "formula_owner_id");
-            }
-            for owner in tracker.references("formula_owner_dependencies") {
+            for owner in engine_owners(View::of(message), &mut merges) {
                 if let Some(owner) = self.graph.object(owner) {
-                    collect(View::of(owner), "formula_owner_uid");
+                    merge_owner(View::of(owner), "formula_owner_uid", &mut merges);
                 }
             }
         }
@@ -2888,7 +3317,11 @@ impl Reader<'_> {
         &mut self,
         object: u64,
     ) -> (Option<StyleId>, Option<Id>, Option<Id>) {
+        if let Some(index) = self.recent_styles[RECENT_PARAGRAPH].get(object) {
+            return self.resolved_paragraphs[index];
+        }
         if let Some(index) = self.resolved_paragraph.get(&object) {
+            self.recent_styles[RECENT_PARAGRAPH].set(object, *index);
             return self.resolved_paragraphs[*index];
         }
         let (style, properties, run) = self.resolve_paragraph_chain(object);
@@ -2948,7 +3381,11 @@ impl Reader<'_> {
 
     #[inline(never)]
     fn resolve_character_style(&mut self, object: u64) -> (Option<StyleId>, Option<Id>) {
+        if let Some(index) = self.recent_styles[RECENT_CHARACTER].get(object) {
+            return self.resolved_characters[index];
+        }
         if let Some(index) = self.resolved_character.get(&object) {
+            self.recent_styles[RECENT_CHARACTER].set(object, *index);
             return self.resolved_characters[*index];
         }
         let (style, run) = self.resolve_character_chain(object);
@@ -3096,7 +3533,12 @@ impl Reader<'_> {
     /// The list style, unless it is the "no list" style.
     #[inline(never)]
     fn resolve_list_style(&mut self, object: u64) -> Option<StyleId> {
+        // Held as the style plus one, zero for an object that is no list.
+        if let Some(code) = self.recent_styles[RECENT_LIST].get(object) {
+            return code.checked_sub(1);
+        }
         if let Some(id) = self.list_styles.get(&object) {
+            self.recent_styles[RECENT_LIST].set(object, id.map_or(0, |id| id + 1));
             return *id;
         }
         let message = self.graph.object(object)?;
@@ -3236,6 +3678,68 @@ fn paragraph_style_view(view: View<'_>) -> View<'_> {
         Some(base) if base.message("super").is_some() => base,
         _ => view,
     }
+}
+
+/// Merge owner -> merged regions, from the calculation engine.
+type Merges = HashMap<[u64; 4], Vec<Region>>;
+
+/// The regions a formula owner's range dependencies give, added under
+/// the owner's identifier (field `id_field`).
+fn merge_owner(owner: View<'_>, id_field: &str, merges: &mut Merges) {
+    let Some(id) = owner.message(id_field).and_then(uuid) else {
+        return;
+    };
+    let Some(dependencies) = owner.message("range_dependencies") else {
+        return;
+    };
+    for dependency in dependencies.messages("back_dependency") {
+        let range = dependency
+            .message("internal_range_reference")
+            .and_then(|reference| reference.message("range"));
+        let Some(range) = range else {
+            continue;
+        };
+        let left = range.integer("top_left_column").unwrap_or(0).max(0) as usize;
+        let top = range.integer("top_left_row").unwrap_or(0).max(0) as usize;
+        let right = range.integer("bottom_right_column").unwrap_or(0).max(0) as usize;
+        let bottom = range.integer("bottom_right_row").unwrap_or(0).max(0) as usize;
+        if right < left || bottom < top {
+            continue;
+        }
+        merges.entry(id).or_default().push(Region {
+            row: top,
+            column: left,
+            rows: bottom - top + 1,
+            columns: right - left + 1,
+        });
+    }
+}
+
+/// The merged regions of the owners a calculation engine holds itself
+/// (decoded, or kept as their bytes by a reader that takes the engine
+/// in pieces), and the formula owner objects it names, whose regions
+/// follow in that order.
+fn engine_owners(engine: View<'_>, merges: &mut Merges) -> Vec<u64> {
+    let Some(tracker) = engine.message("dependency_tracker") else {
+        return Vec::new();
+    };
+    for owner in tracker.messages("formula_owner_info") {
+        merge_owner(owner, "formula_owner_id", merges);
+    }
+    if let Some(schema) = super::schema::SCHEMA.message("TSCE.FormulaOwnerInfoArchive") {
+        let mut scratch = Tree::new(&super::schema::SCHEMA);
+        for bytes in tracker.deferred_all("formula_owner_info") {
+            scratch.clear();
+            if let Ok(first) = scratch.decode(bytes, Some(schema)) {
+                let owner = View {
+                    tree: &scratch,
+                    first,
+                };
+                merge_owner(owner, "formula_owner_id", merges);
+            }
+        }
+    }
+    tracker.references("formula_owner_dependencies")
 }
 
 /// Marks the cells a merged region covers and sizes its origin.
@@ -3751,6 +4255,9 @@ impl<'p> WorkbookReader<'p> {
                     let view = View::of(reader.graph.object(model)?);
                     let rows = view.integer("number_of_rows")?.clamp(0, 1 << 20) as usize;
                     let columns = view.integer("number_of_columns")?.clamp(0, 1 << 16) as usize;
+                    // Every row is emitted, empty ones too: the declared
+                    // size is capped as a sheet's (`ods::reader`'s cap).
+                    let rows = rows.min(SHEET_CELLS / columns.max(1));
                     let layout = reader.pivot_layout(info, view, (rows, columns));
                     Some(WorkbookTable {
                         name: view.string("table_name").unwrap_or_default().to_string(),
@@ -4065,7 +4572,7 @@ impl Reader<'_> {
         &mut self,
         info: &TileRow<'_>,
         cells: &mut [WorkbookCell],
-        lists: &TableLists,
+        lists: &TableLists<'_>,
     ) {
         let (offsets, buffer, wide) = (info.offsets, info.buffer, info.wide);
         for (column, cell) in cells.iter_mut().enumerate() {
@@ -4097,7 +4604,7 @@ impl Reader<'_> {
     }
 
     /// A rich text cell's paragraphs, one line each.
-    fn rich_cell_text(&mut self, record: &CellRecord, lists: &TableLists) -> Option<String> {
+    fn rich_cell_text(&mut self, record: &CellRecord, lists: &TableLists<'_>) -> Option<String> {
         let storage = record
             .rich_text
             .and_then(|id| lists.rich_text.get(&id))
@@ -4287,7 +4794,7 @@ fn group_value(value: View<'_>) -> Option<GroupValue> {
 /// A cell as Numbers shows it: the duration, date, text, currency,
 /// boolean, or number format the cell names, in that order, applied to its
 /// value; a cell without one as its plain value.
-fn shown_cell(record: &CellRecord, lists: &TableLists) -> Option<WorkbookCell> {
+fn shown_cell(record: &CellRecord, lists: &TableLists<'_>) -> Option<WorkbookCell> {
     let format = |id: Option<u32>| id.and_then(|id| lists.formats.get(&id)).cloned();
     let number = record
         .decimal
@@ -4297,19 +4804,16 @@ fn shown_cell(record: &CellRecord, lists: &TableLists) -> Option<WorkbookCell> {
     match record.kind {
         // Text, under a custom text format when it names one.
         3 => {
-            let text = record
-                .string
-                .and_then(|id| lists.strings.get(&id))
-                .cloned()?;
+            let text = record.string.and_then(|id| lists.strings.get(id))?;
             let named = format(record.text_format);
             let text = match named.as_deref() {
                 Some(CellFormat {
                     custom: Some(custom),
                     ..
                 }) if custom.format.kind == cell_format::CUSTOM_TEXT => {
-                    cell_format::custom_text(&text, custom)
+                    cell_format::custom_text(text, custom)
                 }
-                _ => text,
+                _ => text.to_string(),
             };
             Some(WorkbookCell {
                 text,
@@ -4400,9 +4904,12 @@ fn shown_cell(record: &CellRecord, lists: &TableLists) -> Option<WorkbookCell> {
     }
 }
 
-/// A `TSK.FormatStructArchive`.
+/// A `TSK.FormatStructArchive`. Widths become runtime format widths,
+/// which panic past 65,535, so they and the custom format are capped far
+/// above what Numbers writes.
 fn format_of(view: View<'_>) -> Format {
     let unsigned = |name: &str| view.integer(name).unwrap_or(0).max(0) as u32;
+    let width = |name: &str| unsigned(name).min(FORMAT_WIDTH);
     let flag = |name: &str| view.boolean(name).unwrap_or(false);
     Format {
         kind: unsigned("format_type"),
@@ -4413,7 +4920,7 @@ fn format_of(view: View<'_>) -> Format {
         use_accounting_style: flag("use_accounting_style"),
         duration_style: unsigned("duration_style"),
         base: unsigned("base"),
-        base_places: unsigned("base_places"),
+        base_places: width("base_places"),
         base_use_minus_sign: flag("base_use_minus_sign"),
         fraction_accuracy: view.integer("fraction_accuracy").unwrap_or(0) as u32,
         date_time_format: view
@@ -4427,15 +4934,17 @@ fn format_of(view: View<'_>) -> Format {
         custom_format_string: view
             .string("custom_format_string")
             .unwrap_or_default()
-            .to_string(),
+            .chars()
+            .take(FORMAT_LENGTH)
+            .collect(),
         scale_factor: view.double("scale_factor").unwrap_or(1.0),
         requires_fraction_replacement: flag("requires_fraction_replacement"),
         num_nonspace_integer_digits: unsigned("num_nonspace_integer_digits"),
         num_nonspace_decimal_digits: unsigned("num_nonspace_decimal_digits"),
         is_complex: flag("is_complex"),
         contains_integer_token: flag("contains_integer_token"),
-        min_integer_width: unsigned("min_integer_width"),
-        decimal_width: unsigned("decimal_width"),
+        min_integer_width: width("min_integer_width"),
+        decimal_width: width("decimal_width"),
     }
 }
 
@@ -4468,16 +4977,15 @@ fn tile_rows<'p>(tile: View<'p>) -> Vec<TileRow<'p>> {
             })
         })
         .collect();
-    let Some(schema) = super::schema::SCHEMA.message("TST.TileRowInfo") else {
-        return rows;
-    };
-    let number = |name: &str| schema.slot_named(name).map(|(_, field)| field.number);
-    let (Some(index), Some(offsets), Some(buffer), Some(wide)) = (
-        number("tile_row_index"),
-        number("cell_offsets"),
-        number("cell_storage_buffer"),
-        number("has_wide_offsets"),
-    ) else {
+    let names = [
+        "tile_row_index",
+        "cell_offsets",
+        "cell_storage_buffer",
+        "has_wide_offsets",
+    ];
+    let mut numbers = Vec::new();
+    super::package::named_fields("TST.TileRowInfo", &names, &mut numbers);
+    let [(_, index), (_, offsets), (_, buffer), (_, wide)] = numbers[..] else {
         return rows;
     };
     for bytes in tile.deferred_all("rowInfos") {
@@ -4525,6 +5033,88 @@ fn raw_reference(bytes: &[u8]) -> Option<u64> {
         },
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod attribute_table_tests {
+    use super::{Span, parse_attribute_table};
+
+    fn spans(bytes: &[u8]) -> Vec<(u32, Option<u64>)> {
+        parse_attribute_table(bytes)
+            .iter()
+            .map(|span: &Span| (span.start, span.object()))
+            .collect()
+    }
+
+    #[test]
+    fn attribute_tables_read_the_same_in_either_encoding() {
+        // Canonical: index then reference, either absent, wide varints.
+        assert_eq!(spans(b""), []);
+        assert_eq!(
+            spans(
+                b"\x0A\x06\x08\x00\x12\x02\x08\x07\x0A\x02\x08\x05\x0A\x04\x12\x02\x08\x09\x0A\x00"
+            ),
+            [(0, Some(7)), (5, None), (0, Some(9)), (0, None)]
+        );
+        assert_eq!(
+            spans(b"\x0A\x09\x08\xAC\x02\x12\x04\x08\xE1\xFA\x66"),
+            [(300, Some(1_686_881))]
+        );
+        // An identifier of zero is no object.
+        assert_eq!(spans(b"\x0A\x06\x08\x01\x12\x02\x08\x00"), [(1, None)]);
+        // Not canonical, so read by the general reader from the start: the
+        // reference first, an empty reference, a field nothing knows, and a
+        // canonical entry before them that must not be counted twice.
+        assert_eq!(
+            spans(b"\x0A\x02\x08\x05\x0A\x06\x12\x02\x08\x07\x08\x01"),
+            [(5, None), (1, Some(7))]
+        );
+        assert_eq!(spans(b"\x0A\x04\x08\x01\x12\x00"), [(1, None)]);
+        assert_eq!(
+            spans(b"\x0A\x08\x08\x01\x18\x05\x12\x02\x08\x07"),
+            [(1, Some(7))]
+        );
+        // A table that ends inside an entry keeps what came whole.
+        assert_eq!(spans(b"\x0A\x02\x08\x05\x0A\x09\x08\x01"), [(5, None)]);
+    }
+}
+
+#[cfg(test)]
+mod data_list_tests {
+    use super::{Kind, StringTable, list_entry_numbers, list_entry_pair};
+
+    #[test]
+    fn strings_are_found_by_key_in_order_or_not() {
+        let dense = StringTable::new(vec![(1, "a"), (2, "b"), (3, "c")]);
+        assert_eq!(dense.get(1), Some("a"));
+        assert_eq!(dense.get(3), Some("c"));
+        assert_eq!(dense.get(0), None);
+        assert_eq!(dense.get(4), None);
+        // Gaps, disorder, and a key given twice (the last one counts).
+        let loose = StringTable::new(vec![(9, "nine"), (2, "old"), (700, "far"), (2, "new")]);
+        assert_eq!(loose.get(2), Some("new"));
+        assert_eq!(loose.get(9), Some("nine"));
+        assert_eq!(loose.get(700), Some("far"));
+        assert_eq!(loose.get(3), None);
+        assert_eq!(loose.get(u32::MAX), None);
+        assert_eq!(StringTable::default().get(1), None);
+    }
+
+    #[test]
+    fn a_list_entry_is_read_from_its_bytes() {
+        let (key, string) = list_entry_numbers("string", Kind::String).expect("schema");
+        assert_eq!((key, string), (1, 3));
+        assert!(list_entry_numbers("reference", Kind::Reference).is_some());
+        assert!(list_entry_numbers("rich_text_payload", Kind::Reference).is_some());
+        assert!(list_entry_numbers("string", Kind::Reference).is_none());
+        // key 7, refcount 1, string "hi", then a second string that a
+        // lookup by name would not reach.
+        let entry = [0x08, 7, 0x10, 1, 0x1A, 2, b'h', b'i', 0x1A, 1, b'x'];
+        assert_eq!(list_entry_pair(&entry, key, string), Some((7, &b"hi"[..])));
+        // No string, and a truncated entry.
+        assert_eq!(list_entry_pair(&entry[..4], key, string), None);
+        assert_eq!(list_entry_pair(&entry[..7], key, string), None);
+    }
 }
 
 #[cfg(test)]

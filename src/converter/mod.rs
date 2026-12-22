@@ -125,6 +125,18 @@ pub trait RewindableRead: Read + Send {
     fn rewind(&mut self) -> io::Result<()>;
     /// Moves to `position` bytes from the start.
     fn seek_to(&mut self, position: u64) -> io::Result<()>;
+    /// How many bytes the source holds, when it can say without reading
+    /// them: what lets a reader of a package take its entries one at a
+    /// time rather than the whole file.
+    fn length(&self) -> Option<u64> {
+        None
+    }
+    /// The whole source, when it is held in memory (the WebAssembly
+    /// module's input): a reader that wants the file whole borrows it
+    /// where reading it to the end would copy it.
+    fn in_memory(&self) -> Option<&[u8]> {
+        None
+    }
 }
 
 impl RewindableRead for File {
@@ -137,6 +149,11 @@ impl RewindableRead for File {
         self.seek(SeekFrom::Start(position))?;
         Ok(())
     }
+
+    fn length(&self) -> Option<u64> {
+        let metadata = self.metadata().ok()?;
+        metadata.is_file().then_some(metadata.len())
+    }
 }
 
 impl<T: AsRef<[u8]> + Send> RewindableRead for Cursor<T> {
@@ -148,6 +165,14 @@ impl<T: AsRef<[u8]> + Send> RewindableRead for Cursor<T> {
     fn seek_to(&mut self, position: u64) -> io::Result<()> {
         self.set_position(position);
         Ok(())
+    }
+
+    fn length(&self) -> Option<u64> {
+        Some(self.get_ref().as_ref().len() as u64)
+    }
+
+    fn in_memory(&self) -> Option<&[u8]> {
+        Some(self.get_ref().as_ref())
     }
 }
 
@@ -212,6 +237,20 @@ impl RewindableRead for Rewound<'_> {
             Rewound::Buffered(cursor) => cursor.seek_to(position),
         }
     }
+
+    fn length(&self) -> Option<u64> {
+        match self {
+            Rewound::Borrowed(reader) => reader.length(),
+            Rewound::Buffered(cursor) => cursor.length(),
+        }
+    }
+
+    fn in_memory(&self) -> Option<&[u8]> {
+        match self {
+            Rewound::Borrowed(reader) => reader.in_memory(),
+            Rewound::Buffered(cursor) => cursor.in_memory(),
+        }
+    }
 }
 
 impl<'a> Input<'a> {
@@ -273,6 +312,9 @@ pub struct ConvertOptions {
     pub quality: Option<u8>,
     /// The work a writer spends on size; balanced when absent.
     pub effort: Option<crate::format::Effort>,
+    /// A constant bitrate in kilobits a second for a lossy audio writer
+    /// (`Setting::Bitrate`); the quality decides when absent.
+    pub bitrate: Option<u32>,
     /// The page to read from a paged document (PDF): 1-based, the first
     /// when absent.
     pub page: Option<u32>,
@@ -280,16 +322,53 @@ pub struct ConvertOptions {
     /// text in (PDF); the standard fonts, with the machine's fonts for
     /// other scripts, when absent.
     pub font: Option<std::sync::Arc<Vec<u8>>>,
+    /// Fonts the caller supplies for the characters the standard fonts
+    /// lack (PDF), searched in this order before the machine's own: how a
+    /// host with no installed fonts (the WebAssembly module) sets other
+    /// scripts. Each is parsed once and shared, not copied.
+    pub fonts: Vec<std::sync::Arc<crate::io::font::Font>>,
     /// The delimiter of comma-separated text (CSV) read and written: a
     /// semicolon or pipe; read input's own (from its first records) and a
     /// comma when absent.
     pub delimiter: Option<u8>,
-    /// The width in pixels to draw a vector image (SVG) at; its own size,
-    /// the height following the width's scale, when absent.
-    pub width: Option<u32>,
     /// The folder the input is in, when it is a file: where a document's
     /// images given by path (Markdown, HTML) are found.
     pub base: Option<std::path::PathBuf>,
+    /// The size an image written is resized to, and an icon's sizes;
+    /// nothing when empty.
+    pub resize: crate::image::size::ResizeOptions,
+    /// What a stream copy between media containers does on the way:
+    /// tracks left out, tags removed, the picture turned, a stretch cut.
+    pub copy: crate::media::options::CopyOptions,
+    /// Write the tags in an ID3 tag ahead of an ADTS stream's frames
+    /// (`--adts-tags`); dropped, a loss, when false: some players refuse
+    /// an ADTS stream that does not start with a frame.
+    pub adts_tags: bool,
+}
+
+impl ConvertOptions {
+    /// These options for a hop before a plan's last: an image is resized
+    /// once, by the hop that writes the format asked for.
+    pub fn before_last_hop(&self) -> ConvertOptions {
+        ConvertOptions {
+            resize: crate::image::size::ResizeOptions::default(),
+            ..self.clone()
+        }
+    }
+
+    /// These options for a hop after a container pair has run: tracks
+    /// are chosen, tags stripped and the span cut once, by the first
+    /// hop that moves packets.
+    pub fn after_media_hop(&self) -> ConvertOptions {
+        let layout = self.copy.layout;
+        ConvertOptions {
+            copy: crate::media::options::CopyOptions {
+                layout,
+                ..Default::default()
+            },
+            ..self.clone()
+        }
+    }
 }
 
 /// Where a converter that splits its input (a workbook's sheets, a
@@ -298,10 +377,20 @@ pub trait Parts {
     /// Starts the part named `name` (a sheet's name, `Page 3`); what is
     /// written to the returned writer until the next call is that part.
     fn part(&mut self, name: &str) -> io::Result<&mut dyn Write>;
+
+    /// The writer of the part started last, for a converter that writes a
+    /// part piece by piece as it reads; an error when none was started.
+    fn current(&mut self) -> io::Result<&mut dyn Write>;
+}
+
+/// The error `Parts::current` gives before the first part.
+pub fn no_part_started() -> io::Error {
+    io::Error::other("no part was started before writing")
 }
 
 /// One edge in the format graph as the planner reads it: plain data, so
-/// planning a conversion runs none of the converters' code. Each converter
+/// planning a conversion runs none of the conversion (of the converter it
+/// asks only its constants, `Converter::drops_tables`). Each converter
 /// builds its own at compile time (`entry`), and `src/registry.rs` lists
 /// them.
 #[derive(Clone, Copy)]
@@ -340,6 +429,45 @@ pub trait Converter: Sync {
         options
     }
 
+    /// A converter that does this one's work and `next`'s in one step,
+    /// writing what the two would write one after the other: the planner
+    /// runs it in their place when a plan is exactly the two. The path
+    /// stays the two converters'; only how it is walked differs.
+    fn joined_with(&self, _next: &'static Entry) -> Option<&'static dyn Converter> {
+        None
+    }
+
+    /// Whether the document this converter writes never holds a table,
+    /// whatever the input holds: its reader does not find them (PDF's).
+    /// The planner reads this as it reads an entry, and never follows such
+    /// a converter, however many document formats later, with one that
+    /// carries only a document's tables into a data format: there would be
+    /// nothing for it to carry. A constant; it runs none of the conversion.
+    fn drops_tables(&self) -> bool {
+        false
+    }
+
+    /// Whether this converter moves coded streams from one container to
+    /// another without decoding them (the container pairs). The planner
+    /// never puts two such converters in a row: what the second could
+    /// carry on is only what all three containers hold, and the pair from
+    /// the first's input straight to the second's output exists exactly
+    /// when there is such a codec. A constant; it runs none of the
+    /// conversion.
+    fn copies_streams(&self) -> bool {
+        false
+    }
+
+    /// Whether a plan ends with this converter: nothing is put after it.
+    /// For a pair whose output only feeds pairs its own input already
+    /// has, which would carry what it copied (an AAC track into ADTS
+    /// frames) less well than decoding the source directly (an edit list
+    /// that ADTS cannot say, played). A constant; it runs none of the
+    /// conversion.
+    fn ends_plans(&self) -> bool {
+        false
+    }
+
     /// Whether `convert_parts` writes each part of a many-part input (every
     /// sheet, table, or page) as its own output, where `convert` writes
     /// only the first.
@@ -363,20 +491,7 @@ pub trait Converter: Sync {
 /// A part's file name: its name made safe for a file system, `Part N` when
 /// it has none, and numbered when an earlier part took it.
 pub fn part_file_stem(name: &str, index: usize, taken: &[String]) -> String {
-    let cleaned: String = name
-        .chars()
-        .map(|character| match character {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            character if character.is_control() => '_',
-            character => character,
-        })
-        .collect();
-    let cleaned = cleaned.trim().trim_matches('.').to_string();
-    let base = if cleaned.is_empty() {
-        format!("Part {}", index + 1)
-    } else {
-        cleaned
-    };
+    let base = part_base(name, index);
     let mut candidate = base.clone();
     let mut number = 2;
     while taken
@@ -387,6 +502,46 @@ pub fn part_file_stem(name: &str, index: usize, taken: &[String]) -> String {
         number += 1;
     }
     candidate
+}
+
+/// The file names parts have taken (`part_file_stem` for many parts: each
+/// name is looked up, not compared with every earlier one).
+#[derive(Default)]
+pub struct PartNames {
+    /// Each name taken, in lower case.
+    taken: std::collections::HashSet<String>,
+}
+
+impl PartNames {
+    /// The next part's file name, as `part_file_stem` gives it.
+    pub fn stem(&mut self, name: &str, index: usize) -> String {
+        let base = part_base(name, index);
+        let mut candidate = base.clone();
+        let mut number = 2;
+        while !self.taken.insert(candidate.to_ascii_lowercase()) {
+            candidate = format!("{base} ({number})");
+            number += 1;
+        }
+        candidate
+    }
+}
+
+/// A part's name made safe for a file system, `Part N` when it has none.
+fn part_base(name: &str, index: usize) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|character| match character {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            character if character.is_control() => '_',
+            character => character,
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').to_string();
+    if cleaned.is_empty() {
+        format!("Part {}", index + 1)
+    } else {
+        cleaned
+    }
 }
 
 /// Parts gathered in memory, in order, each with its name.
@@ -400,11 +555,10 @@ impl MemoryParts {
     /// `extension`, as the command line names them.
     pub fn zip(&self, extension: &str) -> io::Result<Vec<u8>> {
         let mut zip = crate::io::zip::ZipWriter::new(Vec::new());
-        let mut names: Vec<String> = Vec::new();
+        let mut names = PartNames::default();
         for (index, (name, bytes)) in self.parts.iter().enumerate() {
-            let stem = part_file_stem(name, index, &names);
+            let stem = names.stem(name, index);
             zip.add_deflated(&format!("{stem}.{extension}"), bytes)?;
-            names.push(stem);
         }
         zip.finish()
     }
@@ -416,12 +570,48 @@ impl Parts for MemoryParts {
         let last = self.parts.len() - 1;
         Ok(&mut self.parts[last].1)
     }
+
+    fn current(&mut self) -> io::Result<&mut dyn Write> {
+        match self.parts.last_mut() {
+            Some((_, bytes)) => Ok(bytes),
+            None => Err(no_part_started()),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn part_names_looked_up_are_the_names_compared() {
+        let wanted = [
+            "sales",
+            "Sales",
+            "sales (2)",
+            "SALES",
+            "",
+            "Part 5",
+            "",
+            "a/b",
+            "a_b",
+            "sales",
+            "",
+            "Part 7",
+            "sales (3)",
+            "sales",
+        ];
+        let mut names = PartNames::default();
+        let mut taken: Vec<String> = Vec::new();
+        for (index, name) in wanted.iter().enumerate() {
+            let compared = part_file_stem(name, index, &taken);
+            assert_eq!(names.stem(name, index), compared);
+            taken.push(compared);
+        }
+        assert_eq!(taken[3], "SALES (3)");
+        assert_eq!(taken[13], "sales (5)");
+    }
 
     #[test]
     fn fidelity_costs_follow_the_spec() {

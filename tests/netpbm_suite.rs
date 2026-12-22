@@ -2,6 +2,7 @@
 //! 65535, ASCII with comments, every PAM depth) reads to the 8-bit pixels
 //! it means (`.pix` beside it); the PPM, PGM, and PBM writers produce
 //! Pillow's bytes; PAM round-trips every image; corrupt files are refused.
+#![cfg(any(feature = "images", not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;

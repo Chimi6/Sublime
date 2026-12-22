@@ -84,6 +84,8 @@ pub fn read_input(input: &mut Input<'_>) -> Result<Document, ConvertError> {
     read_epub(&bytes).map_err(|error| malformed(error.to_string()))
 }
 
+#[cold]
+#[inline(never)]
 fn malformed(message: String) -> ConvertError {
     ConvertError::Malformed {
         location: Location::default(),

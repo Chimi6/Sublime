@@ -8,6 +8,7 @@
 //! time is a date or duration shown in that same form, `TRUE` and `FALSE`
 //! are booleans, and everything else is a string.
 
+use crate::io::scan::AsciiSearch;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
@@ -433,7 +434,7 @@ fn scientific_code(text: &str) -> Option<String> {
     let body = text.trim_start_matches('-');
     let at = body.find(['E', 'e'])?;
     let (mantissa, exponent) = (&body[..at], &body[at + 1..]);
-    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let (integer, fraction) = mantissa.split_once_ascii(b'.').unwrap_or((mantissa, ""));
     let sign = if exponent.starts_with('+') {
         "E+"
     } else {

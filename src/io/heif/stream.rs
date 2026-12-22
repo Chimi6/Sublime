@@ -96,7 +96,7 @@ pub(super) fn stream_grid(
         band.tiles += 1;
         Ok(())
     };
-    let threads = std::thread::available_parallelism().map_or(1, |count| count.get());
+    let threads = crate::threads::count!();
     let until = std::sync::atomic::AtomicUsize::new((AHEAD - 1) * grid.columns + threads);
     let mut handing = Handing {
         grid,

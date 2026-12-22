@@ -7,11 +7,12 @@
 //! join with spaces, a word hyphenated across a line end joins whole,
 //! and a block that is only a page number is dropped.
 
+use crate::io::digits::Digits;
 use std::borrow::Cow;
 
 use crate::io::markdown::{Event, EventSink, Tag, TagEnd};
 use crate::io::pdf::PdfError;
-use crate::io::pdf::text::{Block, TextNotes, for_each_page, hyphen_break};
+use crate::io::pdf::text::{Block, TextNotes, for_each_page, hyphen_break, is_cjk_char};
 
 /// Sizes within this many points are one size.
 const SIZE_TOLERANCE: f64 = 0.5;
@@ -38,12 +39,15 @@ pub fn pdf_events(
 ) -> Result<TextNotes, PdfError> {
     let mut blocks: Vec<Block> = Vec::new();
     let notes = for_each_page(bytes, page, &mut |_, page_blocks| {
-        blocks.extend(
-            page_blocks
-                .iter()
-                .filter(|block| !is_page_number(block))
-                .cloned(),
-        );
+        // A block of only tabs or other blanks (an `/ActualText` tab) would
+        // be an empty paragraph.
+        let blank = |block: &&Block| block.lines.iter().all(|line| line.text.trim().is_empty());
+        for block in page_blocks
+            .iter()
+            .filter(|block| !is_page_number(block) && !blank(block))
+        {
+            split_at_items(block, &mut blocks);
+        }
         Ok(())
     })?;
     let body = body_size(&blocks);
@@ -143,7 +147,7 @@ fn heading_sizes(blocks: &[Block], body: f64) -> Vec<f64> {
             sizes.push(size);
         }
     }
-    sizes.sort_by(|a, b| b.total_cmp(a));
+    crate::order::sort_by(&mut sizes, |a, b| b.total_cmp(a));
     sizes.truncate(3);
     sizes
 }
@@ -177,10 +181,43 @@ fn classify(block: &Block, body: f64, levels: &[f64]) -> Kind {
         .sum();
     let bold = block.lines.iter().all(|line| line.bold);
     let sentence = first.trim_end().ends_with(['.', ':', ';', ',']);
-    if bold && block.lines.len() <= 2 && text_length <= BOLD_HEADING_CHARS && !sentence {
+    // A lone mark or letter (a table's `X`, a checkbox) is no heading.
+    if bold
+        && block.lines.len() <= 2
+        && (2..=BOLD_HEADING_CHARS).contains(&text_length)
+        && !sentence
+    {
         return Kind::Heading((levels.len() + 1).min(6) as u8);
     }
     Kind::Paragraph
+}
+
+/// Pushes a block, split where a line inside it starts a list item: a
+/// list set right under a paragraph, or items one under another at the
+/// paragraph spacing, are one block of lines. A line starts an item when
+/// it begins with a round or square bullet, or with another marker (a
+/// dash, a number) and is indented from the line above or follows the
+/// end of a sentence; a dash or number that only wraps onto a line's
+/// start stays in its paragraph.
+fn split_at_items(block: &Block, out: &mut Vec<Block>) {
+    let mut start = 0;
+    for (index, pair) in block.lines.windows(2).enumerate() {
+        let (above, line) = (&pair[0], &pair[1]);
+        let text = line.text.as_str();
+        let round = text.starts_with(['•', '◦', '▪', '‣', '●', '○', '■', '□']);
+        let marked = bullet_marker(text).is_some() || number_marker(text).is_some();
+        let indented = (line.x - above.x).abs() > 1.0;
+        let after_sentence = above.text.trim_end().ends_with(['.', ':', ';', '!', '?']);
+        if marked && (round || indented || after_sentence) {
+            out.push(Block {
+                lines: block.lines[start..=index].to_vec(),
+            });
+            start = index + 1;
+        }
+    }
+    out.push(Block {
+        lines: block.lines[start..].to_vec(),
+    });
 }
 
 /// A leading bullet and the text after it.
@@ -208,7 +245,7 @@ fn number_marker(line: &str) -> Option<(u64, &str)> {
     if !rest.starts_with(' ') {
         return None;
     }
-    let number = line[..digits].parse().ok()?;
+    let number = line[..digits].unsigned()?;
     Some((number, rest.trim_start()))
 }
 
@@ -247,9 +284,12 @@ fn joined<'a>(lines: impl Iterator<Item = &'a str>) -> String {
             continue;
         }
         let hyphenated = hyphen_break(&out, line);
+        // Japanese runs on across a line break; other text takes a space.
+        let wide = out.chars().last().is_some_and(is_cjk_char)
+            || line.chars().next().is_some_and(is_cjk_char);
         if hyphenated {
             out.pop();
-        } else {
+        } else if !wide {
             out.push(' ');
         }
         out.push_str(line);
@@ -277,6 +317,7 @@ mod tests {
         Line {
             text: text.to_string(),
             size,
+            vertical: false,
             bold,
             x: 0.0,
             y: 0.0,
@@ -298,6 +339,51 @@ mod tests {
             lines: vec![line("- 3 -", 9.0, false)],
         };
         assert!(is_page_number(&page));
+    }
+
+    /// A list set right under a paragraph line, or after a sentence, is
+    /// split from it; a number that only wraps onto a line's start is not.
+    #[test]
+    fn items_inside_a_block_start_their_own() {
+        let at = |text: &str, x: f64| Line {
+            x,
+            ..line(text, 11.0, false)
+        };
+        let block = Block {
+            lines: vec![
+                at("Do this:", 72.0),
+                at("• first", 72.0),
+                at("• second", 72.0),
+                at("and then the total came to", 72.0),
+                at("3. per cent of the sum, then", 72.0),
+                at("ended.", 72.0),
+                at("2. Next step", 72.0),
+            ],
+        };
+        let mut blocks = Vec::new();
+        split_at_items(&block, &mut blocks);
+        let texts: Vec<Vec<&str>> = blocks
+            .iter()
+            .map(|block| block.lines.iter().map(|line| line.text.as_str()).collect())
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                vec!["Do this:"],
+                vec!["• first"],
+                vec![
+                    "• second",
+                    "and then the total came to",
+                    "3. per cent of the sum, then",
+                    "ended."
+                ],
+                vec!["2. Next step"],
+            ]
+        );
+        let lone = Block {
+            lines: vec![line("X", 11.0, true)],
+        };
+        assert!(matches!(classify(&lone, 11.0, &[]), Kind::Paragraph));
     }
 
     #[test]

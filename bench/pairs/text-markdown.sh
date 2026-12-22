@@ -12,9 +12,9 @@ run_pair() {
     units=100000
   fi
   echo "== generating ${units} units" >&2
-  [ -f "$data/text-prose.md" ] || "$bench" markdown-html gen-prose "$units" "$data/text-prose.md"
-  [ -f "$data/text-prose.txt" ] || "$sublime" -q convert "$data/text-prose.md" "$data/text-prose.txt" --to text
-  [ -f "$data/text-dense.txt" ] || "$bench" text-markdown gen-lines "$units" "$data/text-dense.txt"
+  gen "$data/text-prose.md" "$bench" markdown-html gen-prose "$units" "$data/text-prose.md"
+  gen "$data/text-prose.txt" "$sublime" -q convert "$data/text-prose.md" "$data/text-prose.txt" --to text
+  gen "$data/text-dense.txt" "$bench" text-markdown gen-lines "$units" "$data/text-dense.txt"
   echo "== running" >&2
   for shape in dense prose; do
     local input bytes ours

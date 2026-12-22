@@ -14,6 +14,7 @@
 //! a sheet's edge cost nothing. A sheet costs about its text, never the
 //! XML it came in.
 
+use crate::io::digits::Digits;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
@@ -33,6 +34,8 @@ pub enum OdsError {
         wanted: String,
         available: Vec<String>,
     },
+    /// Repeated rows and columns multiply past `MAX_CELLS`.
+    TooLarge,
 }
 
 impl fmt::Display for OdsError {
@@ -48,6 +51,7 @@ impl fmt::Display for OdsError {
                 "no sheet '{wanted}' (the sheets are: {})",
                 available.join(", ")
             ),
+            OdsError::TooLarge => write!(formatter, "a sheet repeats past {MAX_CELLS} cells"),
         }
     }
 }
@@ -107,6 +111,10 @@ pub enum Need {
 /// dropped on loading, so it is not read.
 const MAX_ROWS: usize = 1_048_576;
 const MAX_COLUMNS: usize = 16_384;
+
+/// The most cells a sheet's repeats may make: each axis is capped above,
+/// but one cell repeated across both would be billions.
+const MAX_CELLS: usize = 1 << 27;
 
 /// How much of `content.xml` is inflated at a time, and how large a row
 /// may grow before the reader parses inside it, at a cell's end.
@@ -356,13 +364,16 @@ impl Building {
         self.row_first = sheet.cells.len();
     }
 
-    fn finish(mut self) -> Sheet {
+    fn finish(mut self) -> Result<Sheet, OdsError> {
         let (height, width) = (self.sheet.height, self.sheet.width);
+        if height.saturating_mul(width) > MAX_CELLS {
+            return Err(OdsError::TooLarge);
+        }
         // Merged ranges count where they start inside the content.
         self.sheet
             .merges
             .retain(|(top, left, _, _)| *top < height && *left < width);
-        self.sheet
+        Ok(self.sheet)
     }
 }
 
@@ -581,7 +592,7 @@ impl<'a> Spreadsheet<'a> {
                         }
                         let building = Building::new(index, name, need);
                         if self_closing {
-                            if !on_sheet(building.finish())? {
+                            if !on_sheet(building.finish()?)? {
                                 pass.stopped = true;
                                 return Ok(());
                             }
@@ -593,7 +604,7 @@ impl<'a> Spreadsheet<'a> {
                         name: "table:table",
                     } => {
                         if let Some(building) = pass.building.take() {
-                            if !on_sheet(building.finish())? {
+                            if !on_sheet(building.finish()?)? {
                                 pass.stopped = true;
                                 return Ok(());
                             }
@@ -1107,7 +1118,7 @@ fn read_cell_text(reader: &mut XmlReader<'_>, cell: &str, out: &mut String) {
                 }
                 "text:s" if in_paragraph > 0 => {
                     let count = attribute(&attributes, "text:c")
-                        .and_then(|count| count.parse::<usize>().ok())
+                        .and_then(|count| count.unsigned::<usize>())
                         .unwrap_or(1)
                         .min(1024);
                     out.extend(std::iter::repeat_n(' ', count));
@@ -1191,7 +1202,7 @@ fn attribute<'e>(attributes: &'e [(&str, Cow<'_, str>)], name: &str) -> Option<&
 /// A repeat or span count, at least 1.
 fn number(attributes: &[(&str, Cow<'_, str>)], name: &str) -> usize {
     attribute(attributes, name)
-        .and_then(|text| text.trim().parse::<usize>().ok())
+        .and_then(|text| text.trim().unsigned::<usize>())
         .unwrap_or(1)
         .max(1)
 }
@@ -1216,9 +1227,9 @@ pub fn date_serial(text: &str) -> Option<f64> {
     };
     let (date, time) = body.split_once('T').unwrap_or((body, ""));
     let mut fields = date.splitn(3, '-');
-    let year: i64 = fields.next()?.parse().ok()?;
-    let month: u32 = fields.next()?.parse().ok()?;
-    let day: u32 = fields.next()?.get(..2)?.parse().ok()?;
+    let year: i64 = fields.next()?.signed()?;
+    let month: u32 = fields.next()?.unsigned()?;
+    let day: u32 = fields.next()?.get(..2)?.unsigned()?;
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }

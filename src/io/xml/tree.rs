@@ -13,6 +13,7 @@
 //! the stream; the window keeps bytes from `mark` on, and every scan
 //! that will slice its bytes sets `mark` first.
 
+use crate::io::digits::Digits;
 use std::io::Read;
 
 use crate::io::scan::{find_any_of3, find_byte};
@@ -73,6 +74,7 @@ struct Parser<'a> {
     path: String,
     tree: Tree,
     index: MemberIndex,
+    depth: crate::limits::Depth,
 }
 
 impl<'a> Parser<'a> {
@@ -91,9 +93,12 @@ impl<'a> Parser<'a> {
             path: String::new(),
             tree: Tree::new(),
             index: MemberIndex::default(),
+            depth: crate::limits::Depth::default(),
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn error<T>(&self, message: &'static str) -> Result<T, XmlError> {
         Err(XmlError {
             location: Location {
@@ -460,7 +465,11 @@ impl<'a> Parser<'a> {
             has_children: false,
         };
         if !self_closing {
+            if let Err(error) = self.depth.enter() {
+                return self.error(error.message());
+            }
             self.content(&name, &mut node)?;
+            self.depth.leave();
         }
         self.finish_node(node);
         self.path.truncate(path_length);
@@ -690,7 +699,7 @@ impl<'a> Parser<'a> {
                 .strip_prefix('#')
                 .and_then(|number| match number.strip_prefix('x') {
                     Some(hex) => u32::from_str_radix(hex, 16).ok(),
-                    None => number.parse::<u32>().ok(),
+                    None => number.unsigned::<u32>(),
                 })
                 .and_then(char::from_u32),
         };

@@ -7,7 +7,11 @@ pub const HELP: &str = "\
 sublime: universal efficient file conversion
 
 USAGE
-  sublime convert <input> [output] [--to <format>] [--from <format>] [--strict] [--via <format>] [--sheet <name|number>] [--page <n>] [--font <file.ttf>] [--quality <1-100>] [--effort <level>] [--delimiter <char>] [--width <pixels>]
+  sublime convert <input> [output] [--to <format>] [--from <format>] [--strict] [--via <format>] [--sheet <name|number>] [--page <n>] [--font <file.ttf>] [--quality <1-100>] [--bitrate <kbps>] [--effort <level>] [--delimiter <char>]
+                  [--width <px>] [--height <px>] [--fit <mode>] [--scale <factor>] [--sizes <list>]
+                  [--no-audio] [--strip-metadata] [--start <time>] [--end <time>]
+                  [--track <audio|video|n>] [--no-audio] [--no-video] [--audio-track <n>] [--drop-unsupported] [--strip-metadata] [--rotate <degrees>]
+                  [--start <time>] [--end <time>] [--layout <where>] [--codec <codec>] [--adts-tags]
   sublime convert <inputs...> [out-dir/] --to <format> [--out-dir <dir>] [-r] [--jobs <n>] [--dry-run]
   sublime convert <images...> <output.pdf>
   sublime check <from> <to> [--strict]
@@ -33,10 +37,40 @@ FLAGS
   --font <file.ttf>   The font to set a written PDF's text in (the standard fonts,
                       with this machine's fonts for other scripts, when absent).
   --quality <1-100>   The fidelity a lossy format keeps when written; each format's own default when absent.
+  --bitrate <kbps>    Audio: a constant bitrate in kilobits a second (MP3: 128, 192, 320 and others; AAC: any, 8 a channel and up) in place of a quality.
   --effort <level>    fast, balanced (the default), or max: how much work a writer spends on smaller output at the same fidelity.
                       A flag the conversion does not use is warned about, and refused under --strict;
                       'sublime formats' lists the options each format honours, 'sublime check' a path's.
-  --width <pixels>    SVG: the width to draw the image at, its height in proportion (its own size when absent).
+  --width <px>        Images: resize to this width; alone, the height keeps the aspect ratio.
+  --height <px>       Images: resize to this height; alone, the width keeps the aspect ratio.
+  --fit <mode>        Images, with --width and --height: contain (the default; inside the box,
+                      aspect kept), cover (fills the box, centre cropped), fill (stretched to it),
+                      or inside (as contain, never enlarged).
+  --scale <factor>    Images: resize by a factor (0.5 halves each side); not with --width or --height.
+  --sizes <list>      ICO: the icon sizes to write (16,32,48); the standard sizes that fit when absent.
+                      A resized image is reported as a loss. With any of these an image converts
+                      to its own format too (photo.jpg to thumb.jpg).
+  --no-audio          Video (MP4, MOV, MKV, WebM, Ogg, MPEG-TS): leave the audio out (mute). Tracks are
+                      copied, never re-encoded; a copy with a track the target cannot hold is refused.
+  --drop-unsupported  Video and audio: drop each track the target cannot hold (H.264 into WebM, Vorbis or
+                      subtitles into MP4) and report it as a loss, instead of refusing the copy.
+  --no-video          Video: leave the picture out and keep the audio (writing .m4a does this by itself).
+  --audio-track <n>   Video and audio: keep only the nth audio track (from 1).
+  --strip-metadata    Video and audio: leave out tags, cover art, dates, track names and timed metadata
+                      (where and on what it was recorded).
+  --rotate <degrees>  MP4, MOV: turn the picture 90, 180 or 270 degrees clockwise; players turn it, nothing is re-encoded.
+  --start <time>      Video and audio: keep from here: seconds (12.5) or [h:]m:s (1:30). Nothing is
+                      re-encoded, so the picture starts at the key frame before; Opus is cut to the sample,
+                      and FLAC into FLAC too (the frames at the edges encoded again, losslessly).
+  --end <time>        Video and audio: keep up to here.
+  --layout <where>    MP4, MOV, M4A: faststart (the default: the index first, so the file plays as it
+                      downloads), end (the index last), or fragmented (in pieces, for streaming).
+                      With any of these a file converts to its own format too (clip.mp4 to cut.mp4).
+  --codec <codec>     M4A: aac (encode AAC), flac (lossless: a FLAC file's frames copied, other sound
+                      encoded as FLAC), copy (the stream as it is, never encoded), or auto (the default:
+                      AAC encoded, or with only the media family a FLAC file's frames copied).
+  --adts-tags         AAC (.aac): write the tags in an ID3 tag ahead of the frames. Off by default, the
+                      tags dropped (a loss): some players (Firefox) refuse a stream that starts with one.
   --delimiter <char>  CSV: the delimiter read and written (; | or tab). Read CSV finds its own (a semicolon export reads as one) when absent; written CSV uses commas.
   --out-dir <dir>     Batch: write outputs into this directory (created if needed), keeping each input's name with the new extension. A trailing positional ending in / does the same. Without it, outputs go beside their inputs.
   -r, --recursive     Batch: descend into directories given as inputs, mirroring their structure under --out-dir.
@@ -108,14 +142,21 @@ pub struct ConvertArgs {
     pub strict: bool,
     pub sheet: Option<String>,
     pub quality: Option<u8>,
+    /// A constant bitrate for lossy audio, in kilobits a second.
+    pub bitrate: Option<u32>,
     pub effort: Option<crate::format::Effort>,
     /// The delimiter of CSV read and written.
     pub delimiter: Option<u8>,
     pub page: Option<u32>,
-    /// The width to draw a vector image at, in pixels.
-    pub width: Option<u32>,
     /// A font file to set written PDFs' body text in.
     pub font: Option<String>,
+    /// The size images are resized to, and an icon's sizes.
+    /// Boxed: most conversions give none, and the arguments stay small.
+    pub resize: Box<crate::image::size::ResizeOptions>,
+    /// What a stream copy between media containers does on the way.
+    pub copy: Box<crate::media::options::CopyOptions>,
+    /// Tags written in an ID3 tag ahead of ADTS frames.
+    pub adts_tags: bool,
     pub via: Option<String>,
     /// The inputs are images merged into `output`, a page each (the last
     /// of three or more positionals names a PDF).
@@ -166,9 +207,14 @@ pub enum ArgsError {
     UnknownCommand(String),
     UnknownFlag(String),
     MissingValue(String),
-    InvalidValue { flag: String, value: String },
+    InvalidValue {
+        flag: String,
+        value: String,
+    },
     MissingPositional(&'static str),
     TooManyPositionals(String),
+    /// Flags that cannot be given together.
+    Conflict(&'static str),
 }
 
 impl fmt::Display for ArgsError {
@@ -185,10 +231,19 @@ impl fmt::Display for ArgsError {
                     "--log-format" => "human or json",
                     "--page" => "a page number from 1",
                     "--quality" => "a number from 1 to 100",
+                    "--bitrate" => "kilobits a second, such as 128 or 320",
                     "--effort" => "fast, balanced, or max",
                     "--jobs" => "a number from 1",
                     "--delimiter" => "one character (such as ; or |) or tab",
-                    "--width" => "a number of pixels from 1 to 100000",
+                    "--audio-track" => "a track number from 1",
+                    "--rotate" => "90, 180 or 270",
+                    "--start" | "--end" => "seconds (12.5) or [hours:]minutes:seconds (1:30)",
+                    "--layout" => "faststart, end, or fragmented",
+                    "--codec" => "auto, copy, aac, or flac",
+                    "--width" | "--height" => "a whole number of pixels from 1 to 1048576",
+                    "--fit" => "contain, cover, fill, or inside",
+                    "--scale" => "a number above 0, such as 0.5",
+                    "--sizes" => "sizes from 1 to 256 between commas, such as 16,32,48",
                     _ => "another value",
                 };
                 write!(
@@ -202,6 +257,7 @@ impl fmt::Display for ArgsError {
             ArgsError::TooManyPositionals(extra) => {
                 write!(formatter, "unexpected argument '{extra}'")
             }
+            ArgsError::Conflict(message) => formatter.write_str(message),
         }
     }
 }
@@ -310,16 +366,19 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
     let mut via: Option<String> = None;
     let mut sheet: Option<String> = None;
     let mut quality: Option<u8> = None;
+    let mut bitrate: Option<u32> = None;
     let mut effort: Option<crate::format::Effort> = None;
     let mut delimiter: Option<u8> = None;
     let mut page: Option<u32> = None;
-    let mut width: Option<u32> = None;
     let mut font: Option<String> = None;
+    let mut resize = crate::image::size::ResizeOptions::default();
+    let mut copy = crate::media::options::CopyOptions::default();
     let mut out_dir: Option<String> = None;
     let mut jobs: Option<usize> = None;
     let mut recursive = false;
     let mut dry_run = false;
     let mut strict = false;
+    let mut adts_tags = false;
     let mut iterator = rest.into_iter();
     while let Some(arg) = iterator.next() {
         match arg.as_str() {
@@ -340,18 +399,6 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
                     }
                 });
             }
-            "--width" => {
-                let value = take_value(&mut iterator, "--width")?;
-                width = Some(match value.parse::<u32>() {
-                    Ok(number) if (1..=100_000).contains(&number) => number,
-                    _ => {
-                        return Err(ArgsError::InvalidValue {
-                            flag: "--width".to_string(),
-                            value,
-                        });
-                    }
-                });
-            }
             "--quality" => {
                 let value = take_value(&mut iterator, "--quality")?;
                 quality = Some(match value.parse::<u8>() {
@@ -359,6 +406,18 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
                     _ => {
                         return Err(ArgsError::InvalidValue {
                             flag: "--quality".to_string(),
+                            value,
+                        });
+                    }
+                });
+            }
+            "--bitrate" => {
+                let value = take_value(&mut iterator, "--bitrate")?;
+                bitrate = Some(match value.parse::<u32>() {
+                    Ok(number) if (1..=1000).contains(&number) => number,
+                    _ => {
+                        return Err(ArgsError::InvalidValue {
+                            flag: "--bitrate".to_string(),
                             value,
                         });
                     }
@@ -391,6 +450,27 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
                     }
                 });
             }
+            "--width" | "--height" | "--fit" | "--scale" | "--sizes" => {
+                let flag = arg;
+                let value = take_value(&mut iterator, &flag)?;
+                let parsed = parse_resize(&flag, &value, &mut resize);
+                if parsed.is_none() {
+                    return Err(ArgsError::InvalidValue { flag, value });
+                }
+            }
+            "--no-audio" => copy.no_audio = true,
+            "--no-video" => copy.no_video = true,
+            "--strip-metadata" => copy.strip_metadata = true,
+            "--drop-unsupported" => copy.drop_unsupported = true,
+            "--adts-tags" => adts_tags = true,
+            "--audio-track" | "--rotate" | "--start" | "--end" | "--layout" | "--codec" => {
+                let flag = arg;
+                let value = take_value(&mut iterator, &flag)?;
+                let parsed = parse_copy(&flag, &value, &mut copy);
+                if parsed.is_none() {
+                    return Err(ArgsError::InvalidValue { flag, value });
+                }
+            }
             "--out-dir" => out_dir = Some(take_value(&mut iterator, "--out-dir")?),
             "--jobs" => {
                 let value = take_value(&mut iterator, "--jobs")?;
@@ -411,6 +491,12 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
             other if is_flag(other) => return Err(ArgsError::UnknownFlag(other.to_string())),
             _ => positionals.push(arg),
         }
+    }
+    if let Some(conflict) = resize.conflict() {
+        return Err(ArgsError::Conflict(conflict));
+    }
+    if let Some(conflict) = copy.conflict() {
+        return Err(ArgsError::Conflict(conflict));
     }
     if positionals.is_empty() {
         return Err(ArgsError::MissingPositional("input"));
@@ -455,12 +541,56 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
         via,
         sheet,
         quality,
+        bitrate,
         effort,
         delimiter,
         page,
-        width,
         font,
+        resize: Box::new(resize),
+        copy: Box::new(copy),
+        adts_tags,
     })
+}
+
+/// Sets the stream-copy option `flag` from `value`; `None` when the
+/// value is not one the flag takes.
+#[inline(never)]
+fn parse_copy(
+    flag: &str,
+    value: &str,
+    copy: &mut crate::media::options::CopyOptions,
+) -> Option<()> {
+    use crate::media::options;
+    match flag {
+        "--audio-track" => {
+            copy.audio_track = Some(value.parse::<u32>().ok().filter(|track| *track > 0)?);
+        }
+        "--rotate" => copy.rotate = Some(options::parse_rotate(value)?),
+        "--start" => copy.start = Some(options::parse_time(value)?),
+        "--end" => copy.end = Some(options::parse_time(value)?),
+        "--codec" => copy.codec = Some(options::AudioCodec::parse(value)?),
+        _ => copy.layout = Some(options::Layout::parse(value)?),
+    }
+    Some(())
+}
+
+/// Sets the resize option `flag` from `value`; `None` when the value is
+/// not one the flag takes. Out of line: it runs once a flag.
+#[inline(never)]
+fn parse_resize(
+    flag: &str,
+    value: &str,
+    resize: &mut crate::image::size::ResizeOptions,
+) -> Option<()> {
+    use crate::image::size;
+    match flag {
+        "--width" => resize.width = Some(size::parse_side(value)?),
+        "--height" => resize.height = Some(size::parse_side(value)?),
+        "--fit" => resize.fit = Some(size::Fit::parse(value)?),
+        "--scale" => resize.scale = Some(size::parse_scale(value)?),
+        _ => resize.sizes = Some(size::parse_sizes(value)?),
+    }
+    Some(())
 }
 
 fn parse_check(rest: Vec<String>) -> Result<CheckArgs, ArgsError> {

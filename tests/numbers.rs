@@ -1,6 +1,10 @@
 //! Numbers documents as workbooks: sheets of tables, each table a part.
 //! Fixtures are from numbers-parser's test data (`tests/fixtures/numbers/
 //! README.md`), checked against what numbers-parser reads from them.
+#![cfg(any(
+    all(feature = "data", feature = "spreadsheets", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 
 use std::path::PathBuf;
 
@@ -63,8 +67,8 @@ fn names(parts: &[(String, String)]) -> Vec<&str> {
 
 #[test]
 fn sheets_hold_their_tables_in_order() {
-    let package =
-        Package::read_scope(&fixture("sheets.numbers"), Scope::Workbook).expect("package");
+    let numbers = fixture("sheets.numbers");
+    let package = Package::read_scope(&numbers, Scope::Workbook).expect("package");
     let mut workbook = WorkbookReader::new(&package);
     let layout: Vec<(&str, Vec<TableShape<'_>>)> = workbook
         .sheets()
@@ -161,7 +165,7 @@ fn json_and_markdown_hold_every_table() {
     let document = fixture("sheets.numbers");
     let json = String::from_utf8(convert(&NUMBERS_TO_JSON, &document)).expect("utf-8");
     assert!(
-        json.starts_with("{\"ZZZ_Sheet_1 - ZZZ_Table_1\":[{\"\":\"YYY_ROW_1\","),
+        json.starts_with("{\"ZZZ_Sheet_1 - ZZZ_Table_1\":[{\"column_1\":\"YYY_ROW_1\","),
         "{json}"
     );
     assert!(json.contains(",\"ZZZ_Sheet_2\":[{"), "{json}");

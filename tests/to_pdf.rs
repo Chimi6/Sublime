@@ -4,6 +4,10 @@
 //! loses no word; the file's structure opens in our reader; links become
 //! URI annotations; characters outside WinAnsi are counted as losses;
 //! every document format reaches PDF.
+#![cfg(any(
+    all(feature = "documents", feature = "pdf", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 
 use std::fs;
 use std::path::PathBuf;
@@ -152,6 +156,114 @@ fn a_given_font_is_subset_and_embedded() {
     );
 }
 
+/// A CID-keyed CFF font (as every CJK font is: Noto Sans CJK here) given
+/// for the body is subset and embedded as a CIDFontType0 with its CFF
+/// program, and Japanese set in it reads back as written.
+#[test]
+fn a_cid_keyed_cff_font_is_subset_and_embedded() {
+    let font = fixture("tests/fixtures/fonts/NotoSansCJKjp-Subset.otf");
+    let options = ConvertOptions {
+        font: Some(std::sync::Arc::new(font)),
+        ..ConvertOptions::default()
+    };
+    let text = "日本語の文章です。ひらがな、カタカナ、漢字を含みます。\n";
+    let pdf = convert_with(&MARKDOWN_TO_PDF, text.as_bytes(), options);
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains("/Subtype /CIDFontType0 "));
+    assert!(raw.contains("/Subtype /CIDFontType0C"));
+    assert!(raw.contains("/FontFile3"));
+    assert!(raw.contains("+NotoSansCJKJP"));
+    let mut out = Vec::new();
+    write_pdf_text(&pdf, None, &mut out).expect("reads");
+    let read: String = String::from_utf8(out)
+        .unwrap()
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    assert_eq!(
+        read,
+        "日本語の文章です。ひらがな、カタカナ、漢字を含みます。"
+    );
+}
+
+/// Fonts a caller supplies (the WebAssembly module's `addFont`, where
+/// nothing is installed) set the characters the standard fonts lack, the
+/// first that has each: Cyrillic from one, Japanese from another, Latin
+/// still in Helvetica, and nothing is reported lost.
+#[test]
+fn supplied_fonts_set_the_scripts_they_cover() {
+    let parse = |path: &str| {
+        let data = std::sync::Arc::new(fixture(path));
+        let font = sublime::io::font::Font::parse(data, 0).expect("parses");
+        font.check_embeddable().expect("can be embedded");
+        std::sync::Arc::new(font)
+    };
+    let fonts = vec![
+        parse("tests/fixtures/fonts/DroidSans.ttf"),
+        parse("tests/fixtures/fonts/NotoSansCJKjp-Subset.otf"),
+    ];
+    let text = "# Héllo Привет 日本語\n";
+    let uncovered = sublime::io::pdf::compose::Uncovered::of(text, &fonts);
+    assert_eq!(uncovered.count, 0, "{uncovered:?}");
+    let options = ConvertOptions {
+        fonts,
+        ..ConvertOptions::default()
+    };
+    let mut input = std::io::Cursor::new(text.as_bytes().to_vec());
+    let mut pdf = Vec::new();
+    let mut sink = sublime::event::CollectingSink::new();
+    let mut context = Context::new(&mut sink, &options);
+    MARKDOWN_TO_PDF
+        .convert(Input::Stream(&mut input), &mut pdf, &mut context)
+        .expect("converts");
+    assert_eq!(sink.report().losses, []);
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains("+DroidSans"));
+    assert!(raw.contains("+NotoSansCJKJP"));
+    assert!(raw.contains("/BaseFont /Helvetica-Bold"));
+    let mut out = Vec::new();
+    write_pdf_text(&pdf, None, &mut out).expect("reads");
+    assert_eq!(
+        String::from_utf8(out).unwrap().trim(),
+        "Héllo Привет 日本語"
+    );
+}
+
+/// A character no font has is reported with its count, its script, and
+/// the character itself, never only set as `?`.
+#[test]
+fn characters_without_a_font_are_reported_by_script() {
+    // U+0378 is unassigned (in the Greek block): no font on any machine has it.
+    let mut input = std::io::Cursor::new("A mark \u{378}\u{378}.\n".as_bytes().to_vec());
+    let mut pdf = Vec::new();
+    let options = ConvertOptions::default();
+    let mut sink = sublime::event::CollectingSink::new();
+    let mut context = Context::new(&mut sink, &options);
+    MARKDOWN_TO_PDF
+        .convert(Input::Stream(&mut input), &mut pdf, &mut context)
+        .expect("converts");
+    let losses = sink.report().losses;
+    assert_eq!(losses.len(), 1, "{losses:?}");
+    assert_eq!(
+        losses[0].description,
+        "2 characters no installed font covers set as ?: Greek 2 (\u{378})"
+    );
+}
+
+/// A font that cannot be embedded says so when it is checked, before any
+/// document is set in it.
+#[test]
+fn a_font_that_cannot_be_embedded_is_refused_when_checked() {
+    let whole = fixture("tests/fixtures/fonts/DroidSans.ttf");
+    let parse =
+        |bytes: &[u8]| sublime::io::font::Font::parse(std::sync::Arc::new(bytes.to_vec()), 0);
+    assert!(parse(b"not a font").is_err());
+    assert!(parse(&whole[..4000]).is_err());
+    // The tables are all listed but the outlines are cut off.
+    let cut = parse(&whole[..whole.len() / 2]);
+    assert!(cut.and_then(|font| font.check_embeddable()).is_err());
+}
+
 /// A Pages document's pictures are set on the page at the size the
 /// document shows each (one shown at twice the size takes twice the
 /// room); a Markdown image by path, from the input's folder, and by a
@@ -186,4 +298,70 @@ fn images_are_set_on_the_page() {
     let text = String::from_utf8(text).unwrap();
     assert!(text.contains("[gone]"), "{text}");
     assert!(!text.contains("[a photo]"), "{text}");
+}
+
+/// Every line a PDF's pages hold starts inside the one-inch margins of a
+/// Letter page; its text, read back, without whitespace.
+fn inside_margins(pdf: &[u8]) -> String {
+    let mut text = String::new();
+    sublime::io::pdf::text::for_each_page(pdf, None, &mut |_, blocks| {
+        for line in blocks.iter().flat_map(|block| &block.lines) {
+            assert!(
+                (71.9..540.0).contains(&line.x) && line.y >= 72.0 && line.y <= 720.0,
+                "{line:?}"
+            );
+            text.extend(line.text.chars().filter(|char| !char.is_whitespace()));
+        }
+        Ok(())
+    })
+    .expect("pages");
+    text
+}
+
+/// A table row taller than a page breaks between lines across pages; a
+/// table wider than the text area narrows its columns and breaks words
+/// by characters; one with too many columns for that is set as lines of
+/// text. No text is lost off the page.
+#[test]
+fn tables_stay_on_the_page() {
+    let words: Vec<String> = (0..1500).map(|index| format!("word{index}")).collect();
+    let tall = format!("| a | b |\n|---|---|\n| x | {} |\n", words.join(" "));
+    let pdf = convert(&MARKDOWN_TO_PDF, tall.as_bytes());
+    let text = inside_margins(&pdf);
+    assert!(text.ends_with(&words[1300..].concat()), "{text}");
+    let mut notes = Vec::new();
+    assert!(write_pdf_text(&pdf, None, &mut notes).expect("reads").pages >= 4);
+
+    let header: Vec<String> = (0..14).map(|index| format!("Column{index}")).collect();
+    let row: Vec<String> = (0..14).map(|index| format!("v{index}.longish")).collect();
+    let wide = format!(
+        "| {} |\n|{}\n| {} |\n\n| a | b |\n|---|---|\n| {} | LASTCELL |\n",
+        header.join(" | "),
+        "---|".repeat(14),
+        row.join(" | "),
+        "W".repeat(120)
+    );
+    let text = inside_margins(&convert(&MARKDOWN_TO_PDF, wide.as_bytes()));
+    let sorted = |text: &str| {
+        let mut chars: Vec<char> = text.chars().collect();
+        chars.sort_unstable();
+        chars
+    };
+    let cells = format!(
+        "{}{}ab{}LASTCELL",
+        header.concat(),
+        row.concat(),
+        "W".repeat(120)
+    );
+    assert_eq!(sorted(&text), sorted(&cells), "{text}");
+    assert!(text.ends_with("LASTCELL"), "{text}");
+    let many: Vec<String> = (0..40).map(|index| format!("c{index}")).collect();
+    let many = format!(
+        "| {} |\n|{}\n| {} |\n",
+        many.join(" | "),
+        "---|".repeat(40),
+        many.join(" | ")
+    );
+    let text = inside_margins(&convert(&MARKDOWN_TO_PDF, many.as_bytes()));
+    assert_eq!(text.matches("c39").count(), 2, "{text}");
 }

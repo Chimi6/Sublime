@@ -15,6 +15,11 @@ const FIDELITY_NOTE: &str = "fonts, layout, images, and drawings are dropped; re
 pub struct PdfToText;
 
 impl Converter for PdfToText {
+    /// The PDF reader does not find tables: their cells come out as text.
+    fn drops_tables(&self) -> bool {
+        true
+    }
+
     fn convert(
         &self,
         mut input: Input<'_>,
@@ -29,8 +34,8 @@ impl Converter for PdfToText {
                 message: failure.0,
             }
         })?;
+        report_text_notes(&notes, context.options.page, context)?;
         output.flush()?;
-        report_text_notes(&notes, context);
         Ok(())
     }
 }
@@ -48,8 +53,37 @@ impl PdfToText {
     }
 }
 
-/// Warnings for what the text left out.
-pub(crate) fn report_text_notes(notes: &TextNotes, context: &mut Context<'_>) {
+/// Warnings for what the text left out, and a failure when it left out
+/// everything: a PDF whose pages are pictures or drawings (a scan, an
+/// image set on a page) has nothing for a document to hold, and an empty
+/// one would pass for a conversion. Blank pages alone are an empty
+/// document, which converts to one.
+pub(crate) fn report_text_notes(
+    notes: &TextNotes,
+    page: Option<u32>,
+    context: &mut Context<'_>,
+) -> Result<(), ConvertError> {
+    let pages_read = match page {
+        Some(_) => notes.pages.min(1),
+        None => notes.pages,
+    };
+    let no_page_has_text = notes.pages_without_text >= pages_read;
+    let some_page_has_content = notes.blank_pages < pages_read;
+    if no_page_has_text && some_page_has_content {
+        let message = match (page, notes.pages) {
+            (Some(number), _) => format!(
+                "page {number} of the PDF has no text to convert (a scanned page is a picture; its text is not read)"
+            ),
+            (None, 1) => {
+                "the PDF has no text to convert (a scanned page is a picture; its text is not read)"
+                    .to_string()
+            }
+            (None, pages) => format!(
+                "none of the PDF's {pages} pages has text to convert (scanned pages are pictures; their text is not read)"
+            ),
+        };
+        return Err(ConvertError::Unsupported(message));
+    }
     if notes.pages_without_text > 0 {
         context.warning(format!(
             "{} of {} pages drew no text (scanned pages are pictures; their text is not read)",
@@ -62,4 +96,5 @@ pub(crate) fn report_text_notes(notes: &TextNotes, context: &mut Context<'_>) {
             notes.rotated_glyphs
         ));
     }
+    Ok(())
 }

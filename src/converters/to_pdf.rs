@@ -2,6 +2,7 @@
 //! event stream is set as pages by the composer (`io::pdf::compose`):
 //! Letter pages, one-inch margins, the base-14 Helvetica and Courier.
 
+use crate::io::scan::AsciiSearch;
 use std::io::{Read, Write};
 use std::sync::Arc;
 
@@ -21,7 +22,20 @@ use crate::io::pdf::PdfDocument;
 use crate::io::pdf::compose::{ComposeNotes, Composer, Faces, ImageSource, PageSetup, Picture};
 use crate::io::png::RowSink;
 
+/// What a document set as PDF may lose. The fonts for scripts beyond the
+/// standard ones come from the machine on the command line, and from the
+/// host (`ConvertOptions::fonts`, the module's `addFont`) in WebAssembly,
+/// where nothing is installed: each build's note says its own.
+#[cfg(not(target_arch = "wasm32"))]
 const FIDELITY_NOTE: &str = "set on Letter pages in Helvetica and Courier, with fonts installed on this machine (subset and embedded) for other scripts; images set as blocks at their size, scaled to the page (JPEG embedded unchanged), and shown by their alt text when not found (web addresses are not fetched), not readable (GIF), or in a table; raw HTML is dropped, and characters no installed font covers become ?";
+#[cfg(target_arch = "wasm32")]
+const FIDELITY_NOTE: &str = "set on Letter pages in Helvetica and Courier, with the fonts the host supplied (addFont; subset and embedded) for other scripts, and none when it supplied none; images set as blocks at their size, scaled to the page (JPEG embedded unchanged), and shown by their alt text when not found (web addresses are not fetched), not readable (GIF), or in a table; raw HTML is dropped, and characters no supplied font covers become ?";
+
+/// Where the fonts for other scripts come from, in a loss's words.
+#[cfg(not(target_arch = "wasm32"))]
+const FONT_SOURCE: &str = "installed";
+#[cfg(target_arch = "wasm32")]
+const FONT_SOURCE: &str = "supplied";
 
 #[derive(Clone, Copy)]
 enum Source {
@@ -90,6 +104,13 @@ pub static RTF_TO_PDF: ToPdf = ToPdf {
 };
 
 impl Converter for ToPdf {
+    /// A document's pages are set, not resized: no `--width` and the rest.
+    fn options(&self, from: &'static Format, to: &'static Format) -> Vec<crate::format::Setting> {
+        let mut options = from.read_options.to_vec();
+        options.extend(to.write_options.iter().filter(|option| !option.resizes()));
+        options
+    }
+
     fn convert(
         &self,
         mut input: Input<'_>,
@@ -105,13 +126,13 @@ impl Converter for ToPdf {
             )?)),
             None => None,
         };
-        if forced.as_ref().is_some_and(|font| !font.has_glyf()) {
+        if forced.as_ref().is_some_and(|font| !font.embeddable()) {
             return Err(ConvertError::Malformed {
                 location: Location::default(),
-                message: "the font has CFF outlines; only TrueType-outline fonts (.ttf) are embedded so far".to_string(),
+                message: "the font has name-keyed CFF outlines; TrueType and CID-keyed CFF fonts (every CJK font) are embedded so far".to_string(),
             });
         }
-        let faces = Faces::new(forced, true);
+        let faces = Faces::new(forced, true).with_fonts(&context.options.fonts);
         let mut document =
             PdfDocument::new(&mut *output)?.with_effort(context.options.effort.unwrap_or_default());
         let notes = match self.source {
@@ -181,15 +202,22 @@ impl ToPdf {
 }
 
 fn report(notes: &ComposeNotes, name: &'static str, context: &mut Context<'_>) {
-    if notes.unset_characters > 0 {
+    if notes.unset.count > 0 {
         context.loss(
             name,
             Location::default(),
             format!(
-                "{} characters no available font covers set as ?",
-                notes.unset_characters
+                "{} characters no {FONT_SOURCE} font covers set as ?: {}",
+                notes.unset.count,
+                notes.unset.describe()
             ),
         );
+        context.emit(crate::event::Event::UncoveredCharacters {
+            converter: name,
+            characters: notes.unset.count,
+            scripts: notes.unset.ranked(),
+            sample: notes.unset.sample.clone(),
+        });
     }
     if notes.images > 0 {
         context.warning(format!(
@@ -232,7 +260,7 @@ impl ImageSource for FileImages {
     fn resolve(&mut self, destination: &str) -> Option<Picture> {
         let destination = destination.trim();
         if let Some(data) = destination.strip_prefix("data:") {
-            let (header, payload) = data.split_once(',')?;
+            let (header, payload) = data.split_once_ascii(b',')?;
             if !header.ends_with(";base64") {
                 return None;
             }

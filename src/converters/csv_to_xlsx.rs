@@ -40,7 +40,9 @@ impl Converter for CsvToXlsx {
         let mut rest = None;
         let (delimiter, input) =
             crate::converters::input::delimited_input(input, self.delimiter, context, &mut rest)?;
-        let mut reader = CsvReader::with_delimiter(input, delimiter);
+        // Through `dyn Read`: one CSV reader in the binary for every source.
+        let mut input = input;
+        let mut reader = CsvReader::with_delimiter(&mut input as &mut dyn std::io::Read, delimiter);
         let sheet_name = context.options.sheet.as_deref().unwrap_or("Sheet1");
         let mut writer = XlsxWriter::new(
             output,

@@ -4,6 +4,7 @@
 //! Cocoa text system) reads to its structure; a hand-written legacy file
 //! covers code pages, old-style lists, nested tables, and Unicode escapes;
 //! and our own RTF of every Word source reads back to the same Markdown.
+#![cfg(any(feature = "documents", not(feature = "trimmed")))]
 
 use std::path::PathBuf;
 

@@ -7,12 +7,13 @@
 //! sections, and fields' shown text. Text boxes and shapes' text follow
 //! the paragraph they are anchored in.
 
+use crate::io::digits::Digits;
 use std::collections::HashMap;
 use std::fmt;
 
 use super::styles::{
-    CellStyle, PageLayout, attribute, cell_properties, display_name, length, list_level,
-    page_layout, paragraph_properties, skip, tab_stops, text_properties,
+    CellStyle, PageLayout, attribute, cell_properties, display_name, hot_attribute, length,
+    list_level, page_layout, paragraph_properties, skip, tab_stops, text_properties,
 };
 use crate::document::{
     Alignment, Anchor, AnchorBase, Block, Cell, CharacterStyle, Comment, Document, Id, Inline,
@@ -67,6 +68,8 @@ pub fn read_odt(bytes: &[u8]) -> Result<Document, OdtError> {
         changes: HashMap::new(),
         comments: HashMap::new(),
         pending: Vec::new(),
+        depth: crate::limits::Depth::default(),
+        copies: crate::limits::Budget::new(1 << 20),
         default_list: None,
         last_master: "Standard".to_string(),
         replies: Vec::new(),
@@ -200,6 +203,11 @@ struct Reader<'z> {
     /// Blocks met inside a paragraph (text boxes, shapes' text) that
     /// follow it.
     pending: Vec<Block>,
+    /// Blocks in blocks and spans in spans: past the nesting limit the
+    /// inner element is skipped.
+    depth: crate::limits::Depth,
+    /// Cells and blocks that repeated rows and cells may still copy.
+    copies: crate::limits::Budget,
     default_list: Option<StyleId>,
     /// The master page of the section being filled.
     last_master: String,
@@ -351,7 +359,7 @@ impl Reader<'_> {
                         .filter(|master| !master.is_empty())
                         .map(str::to_string);
                     let outline = attribute(&attributes, "style:default-outline-level")
-                        .and_then(|level| level.parse::<u8>().ok())
+                        .and_then(|level| level.unsigned::<u8>())
                         .filter(|level| *level >= 1);
                     let mut style = ParaStyle {
                         parent,
@@ -389,7 +397,7 @@ impl Reader<'_> {
                                     }
                                     if let Some(number) =
                                         attribute(&attributes, "style:page-number")
-                                            .and_then(|number| number.parse::<u32>().ok())
+                                            .and_then(|number| number.unsigned::<u32>())
                                     {
                                         // A restart of the page numbers,
                                         // kept with the master page change.
@@ -455,7 +463,7 @@ impl Reader<'_> {
                                 } => {
                                     section = (
                                         attribute(&attributes, "fo:column-count")
-                                            .and_then(|count| count.parse().ok())
+                                            .and_then(|count| count.unsigned())
                                             .unwrap_or(1u16)
                                             .max(1),
                                         attribute(&attributes, "fo:column-gap").and_then(length),
@@ -854,7 +862,7 @@ impl Reader<'_> {
         if !matches!(name, "text:p" | "text:h") {
             return None;
         }
-        let style = attribute(attributes, "text:style-name")?;
+        let style = hot_attribute(attributes, "text:style-name")?;
         self.paragraph_style(style)?.master_page.clone()
     }
 
@@ -918,6 +926,23 @@ impl Reader<'_> {
     }
 
     fn read_block(
+        &mut self,
+        reader: &mut XmlReader<'_>,
+        name: &str,
+        attributes: &[(&str, std::borrow::Cow<'_, str>)],
+        self_closing: bool,
+        blocks: &mut Vec<Block>,
+    ) {
+        if !self_closing && self.depth.enter().is_err() {
+            return skip(reader, name);
+        }
+        self.read_block_in(reader, name, attributes, self_closing, blocks);
+        if !self_closing {
+            self.depth.leave();
+        }
+    }
+
+    fn read_block_in(
         &mut self,
         reader: &mut XmlReader<'_>,
         name: &str,
@@ -1015,7 +1040,7 @@ impl Reader<'_> {
                     self_closing: false,
                 } => {
                     let restart = attribute(&attributes, "text:start-value")
-                        .and_then(|value| value.parse::<u32>().ok());
+                        .and_then(|value| value.unsigned::<u32>());
                     let item_style = match attribute(&attributes, "text:style-override") {
                         Some(name) => self.list_style(Some(name)),
                         None => style,
@@ -1029,7 +1054,13 @@ impl Reader<'_> {
                                 attributes,
                                 self_closing: false,
                             } => {
-                                self.read_list(reader, &attributes, level + 1, Some(style), blocks)
+                                if self.depth.enter().is_err() {
+                                    skip(reader, "text:list");
+                                    continue;
+                                }
+                                let level = level.saturating_add(1);
+                                self.read_list(reader, &attributes, level, Some(style), blocks);
+                                self.depth.leave();
                             }
                             XmlEvent::Start {
                                 name: paragraph @ ("text:p" | "text:h"),
@@ -1099,7 +1130,7 @@ impl Reader<'_> {
             list,
             ..Paragraph::default()
         };
-        let style = attribute(attributes, "text:style-name")
+        let style = hot_attribute(attributes, "text:style-name")
             .and_then(|style| self.paragraph_style(style))
             .cloned();
         let mut direct = ParagraphProperties::default();
@@ -1122,8 +1153,8 @@ impl Reader<'_> {
             column_break = style.column_break;
         }
         if name == "text:h" {
-            let level = attribute(attributes, "text:outline-level")
-                .and_then(|level| level.parse::<u8>().ok())
+            let level = hot_attribute(attributes, "text:outline-level")
+                .and_then(|level| level.unsigned::<u8>())
                 .unwrap_or(1)
                 .clamp(1, 10);
             direct.outline_level = Some(level - 1);
@@ -1173,11 +1204,29 @@ impl Reader<'_> {
         para: &mut Para,
         style: RunStyle,
     ) {
+        if !self_closing && self.depth.enter().is_err() {
+            return skip(reader, name);
+        }
+        self.read_inline_in(reader, name, attributes, self_closing, para, style);
+        if !self_closing {
+            self.depth.leave();
+        }
+    }
+
+    fn read_inline_in(
+        &mut self,
+        reader: &mut XmlReader<'_>,
+        name: &str,
+        attributes: &[(&str, std::borrow::Cow<'_, str>)],
+        self_closing: bool,
+        para: &mut Para,
+        style: RunStyle,
+    ) {
         match name {
             "text:span" => {
                 let mut inner = style;
-                if let Some(found) =
-                    attribute(attributes, "text:style-name").and_then(|name| self.text_style(name))
+                if let Some(found) = hot_attribute(attributes, "text:style-name")
+                    .and_then(|name| self.text_style(name))
                 {
                     if found.named.is_some() {
                         inner.named = found.named;
@@ -1200,7 +1249,7 @@ impl Reader<'_> {
             }
             "text:s" => {
                 let count = attribute(attributes, "text:c")
-                    .and_then(|count| count.parse::<usize>().ok())
+                    .and_then(|count| crate::limits::count(count, MAX_REPEAT))
                     .unwrap_or(1);
                 self.push_literal(para, style, &" ".repeat(count));
                 para.space = true;
@@ -1760,7 +1809,7 @@ impl Reader<'_> {
                         .copied()
                         .unwrap_or(0.0);
                     let repeated = attribute(&attributes, "table:number-columns-repeated")
-                        .and_then(|count| count.parse::<usize>().ok())
+                        .and_then(|count| count.unsigned::<usize>())
                         .unwrap_or(1)
                         .min(1024);
                     table.columns.extend(std::iter::repeat_n(width, repeated));
@@ -1782,11 +1831,14 @@ impl Reader<'_> {
                         .and_then(|style| self.scopes[self.scope].rows.get(style))
                         .copied();
                     let repeated = attribute(&attributes, "table:number-rows-repeated")
-                        .and_then(|count| count.parse::<usize>().ok())
+                        .and_then(|count| count.unsigned::<usize>())
                         .unwrap_or(1)
                         .min(1024);
                     let row = self.read_row(reader, height);
                     for _ in 0..repeated {
+                        if self.copies.take(copy_cost(&row.0.cells)).is_err() {
+                            break;
+                        }
                         grid.push(row.clone());
                         if in_header {
                             table.header_rows += 1;
@@ -1831,16 +1883,20 @@ impl Reader<'_> {
                     self_closing,
                 } => {
                     let covered = element == "table:covered-table-cell";
-                    let columns = attribute(&attributes, "table:number-columns-spanned")
-                        .and_then(|count| count.parse::<u32>().ok())
-                        .unwrap_or(1)
-                        .max(1);
-                    let rows = attribute(&attributes, "table:number-rows-spanned")
-                        .and_then(|count| count.parse::<u32>().ok())
-                        .unwrap_or(1)
-                        .max(1);
+                    // A span past what any table holds is damage; writers
+                    // walk the columns a span covers.
+                    let span = |key: &str| {
+                        attribute(&attributes, key)
+                            .and_then(|count| crate::limits::count(count, MAX_REPEAT))
+                            .unwrap_or(1)
+                            .max(1) as u32
+                    };
+                    let (columns, rows) = (
+                        span("table:number-columns-spanned"),
+                        span("table:number-rows-spanned"),
+                    );
                     let repeated = attribute(&attributes, "table:number-columns-repeated")
-                        .and_then(|count| count.parse::<usize>().ok())
+                        .and_then(|count| count.unsigned::<usize>())
                         .unwrap_or(1)
                         .min(1024);
                     let style = attribute(&attributes, "table:style-name")
@@ -1868,6 +1924,13 @@ impl Reader<'_> {
                         margins: style.padding,
                     };
                     for _ in 0..repeated {
+                        if self
+                            .copies
+                            .take(copy_cost(std::slice::from_ref(&cell)))
+                            .is_err()
+                        {
+                            break;
+                        }
                         row.cells.push(cell.clone());
                         spans.push((columns, rows, covered));
                     }
@@ -1880,6 +1943,16 @@ impl Reader<'_> {
         }
         (row, spans)
     }
+}
+
+/// The most a count from the file repeats (spaces, rows, cells, spans).
+const MAX_REPEAT: usize = 1024;
+
+/// What a repeated row or cell costs to copy: a unit per cell and per
+/// block in it. Repeats copy their content, and the two 1024 caps
+/// multiply, so all copies share one budget (`Reader::copies`).
+fn copy_cost(cells: &[Cell]) -> u64 {
+    cells.iter().map(|cell| 1 + cell.blocks.len() as u64).sum()
 }
 
 /// A row's cells' column and row spans, and whether each is covered.
@@ -1944,7 +2017,7 @@ fn read_list_style(reader: &mut XmlReader<'_>, name: String) -> (ListStyle, Vec<
                 let (level, list_level, start) = if self_closing {
                     let (level, mut list_level, start) = (
                         attribute(&attributes, "text:level")
-                            .and_then(|level| level.parse::<usize>().ok())
+                            .and_then(|level| level.unsigned::<usize>())
                             .unwrap_or(1)
                             .saturating_sub(1),
                         crate::document::ListLevel::default(),

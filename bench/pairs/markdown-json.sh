@@ -10,8 +10,8 @@ run_pair() {
     units=100000
   fi
   echo "== generating ${units} units" >&2
-  [ -f "$data/big.md" ] || "$bench" markdown-html gen "$units" "$data/big.md"
-  [ -f "$data/prose.md" ] || "$bench" markdown-html gen-prose "$units" "$data/prose.md"
+  gen "$data/big.md" "$bench" markdown-html gen "$units" "$data/big.md"
+  gen "$data/prose.md" "$bench" markdown-html gen-prose "$units" "$data/prose.md"
   local md_bytes prose_bytes
   md_bytes="$(wc -c < "$data/big.md" | tr -d ' ')"
   prose_bytes="$(wc -c < "$data/prose.md" | tr -d ' ')"

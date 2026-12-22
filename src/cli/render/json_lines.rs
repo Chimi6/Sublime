@@ -135,6 +135,36 @@ fn write_event(writer: &mut JsonWriter<&mut Vec<u8>>, event: &Event) -> std::io:
             writer.key("bytes_read")?;
             writer.raw(&bytes_read.to_string())?;
         }
+        Event::StreamsUnsupported { converter, refusal } => {
+            writer.string("streams_unsupported")?;
+            writer.key("converter")?;
+            writer.string(converter)?;
+            writer.key("code")?;
+            writer.string(refusal.code())?;
+            writer.key("target")?;
+            writer.string(refusal.target)?;
+            writer.key("streams")?;
+            writer.begin_array()?;
+            for stream in &refusal.streams {
+                writer.begin_object()?;
+                writer.key("index")?;
+                writer.unsigned(stream.index as u64)?;
+                writer.key("kind")?;
+                writer.string(stream.kind)?;
+                writer.key("codec")?;
+                writer.string(&stream.codec)?;
+                writer.key("holdable_in")?;
+                writer.begin_array()?;
+                for id in &stream.holdable_in {
+                    writer.string(id)?;
+                }
+                writer.end_array()?;
+                writer.end_object()?;
+            }
+            writer.end_array()?;
+            writer.key("message")?;
+            writer.string(&refusal.to_string())?;
+        }
         Event::Warning { message } => {
             writer.string("warning")?;
             writer.key("message")?;
@@ -144,6 +174,31 @@ fn write_event(writer: &mut JsonWriter<&mut Vec<u8>>, event: &Event) -> std::io:
             writer.string("debug")?;
             writer.key("message")?;
             writer.string(message)?;
+        }
+        Event::UncoveredCharacters {
+            converter,
+            characters,
+            scripts,
+            sample,
+        } => {
+            writer.string("uncovered_characters")?;
+            writer.key("converter")?;
+            writer.string(converter)?;
+            writer.key("characters")?;
+            writer.unsigned(*characters as u64)?;
+            writer.key("scripts")?;
+            writer.begin_array()?;
+            for (script, count) in scripts {
+                writer.begin_object()?;
+                writer.key("script")?;
+                writer.string(script)?;
+                writer.key("characters")?;
+                writer.unsigned(*count as u64)?;
+                writer.end_object()?;
+            }
+            writer.end_array()?;
+            writer.key("sample")?;
+            writer.string(sample)?;
         }
     }
     writer.end_object()
@@ -212,6 +267,16 @@ mod tests {
         assert_eq!(
             encode_event(&loss),
             "{\"event\":\"loss\",\"converter\":\"a-b\",\"line\":1,\"column\":2,\"description\":\"x \\\"y\\\"\"}"
+        );
+        let uncovered = Event::UncoveredCharacters {
+            converter: "a-b",
+            characters: 4,
+            scripts: vec![("Cyrillic", 3), ("Han", 1)],
+            sample: "Привет日".to_string(),
+        };
+        assert_eq!(
+            encode_event(&uncovered),
+            "{\"event\":\"uncovered_characters\",\"converter\":\"a-b\",\"characters\":4,\"scripts\":[{\"script\":\"Cyrillic\",\"characters\":3},{\"script\":\"Han\",\"characters\":1}],\"sample\":\"Привет日\"}"
         );
         let progress = Event::Progress {
             converter: "a-b",

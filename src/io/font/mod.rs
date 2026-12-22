@@ -5,9 +5,16 @@
 //! outlines (glyf), a subset holding only the glyphs used.
 //!
 //! A collection (`.ttc`) holds several faces; each is opened by index.
-//! Fonts with CFF outlines (`OTTO`) are read for their metrics and
-//! coverage but not subset.
+//! Fonts with CFF outlines (`OTTO`) are subset when they are CID-keyed
+//! (every CJK font is; `cff`); name-keyed ones are read for their metrics
+//! and coverage only.
 
+pub mod cff;
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+pub mod layout;
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+pub mod outline;
+pub mod script;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod system;
 
@@ -23,6 +30,8 @@ impl std::fmt::Display for FontError {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn fail(message: impl Into<String>) -> FontError {
     FontError(message.into())
 }
@@ -191,6 +200,8 @@ pub struct Coverage {
     map: CharMap,
     /// Whether the face has TrueType outlines (and so can be subset).
     pub glyf: bool,
+    /// Whether the face has CID-keyed CFF outlines (and so can be subset).
+    pub cid_cff: bool,
 }
 
 impl Coverage {
@@ -211,6 +222,12 @@ impl Coverage {
         Ok(Coverage {
             map: CharMap::from_cmap(&cmap)?,
             glyf: tables.iter().any(|(tag, _, _)| tag == b"glyf"),
+            // The CFF table's first kilobytes hold its Top DICT.
+            cid_cff: tables
+                .iter()
+                .find(|(tag, _, _)| tag == b"CFF ")
+                .and_then(|(_, offset, length)| read_at(*offset, (*length).min(8192)))
+                .is_some_and(|prefix| cff::is_cid_keyed(&prefix)),
         })
     }
 
@@ -238,7 +255,36 @@ pub struct Font {
     pub family: String,
 }
 
+impl std::fmt::Debug for Font {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Font({:?})", self.family)
+    }
+}
+
 impl Font {
+    /// The font file's bytes, shared with whoever gave them.
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Whether the face can be set and embedded, tried now rather than
+    /// when a document's last page is written: its outlines are a kind
+    /// that is subset, and a subset holding the missing glyph comes out.
+    pub fn check_embeddable(&self) -> Result<(), FontError> {
+        let only_missing_glyph = BTreeSet::from([0u16]);
+        if self.has_glyf() {
+            self.subset(&only_missing_glyph).map(|_| ())
+        } else if self.has_cid_cff() {
+            self.cff_subset(&only_missing_glyph).map(|_| ())
+        } else if self.table(b"CFF ").is_some() {
+            Err(fail(
+                "the font has name-keyed CFF outlines; TrueType and CID-keyed CFF fonts (every CJK font) are embedded so far",
+            ))
+        } else {
+            Err(fail("the font has no TrueType or CFF outlines"))
+        }
+    }
+
     pub fn parse(data: Arc<Vec<u8>>, face: u32) -> Result<Font, FontError> {
         let (_, tables) = table_directory(&data, face)?;
         let table = |tag: &[u8; 4]| -> Result<&[u8], FontError> {
@@ -330,6 +376,29 @@ impl Font {
     /// Whether the face has TrueType outlines (and so can be subset).
     pub fn has_glyf(&self) -> bool {
         self.table(b"glyf").is_some() && self.table(b"loca").is_some()
+    }
+
+    /// Whether the face has CID-keyed CFF outlines (and so can be subset).
+    pub fn has_cid_cff(&self) -> bool {
+        self.table(b"CFF ").is_some_and(cff::is_cid_keyed)
+    }
+
+    /// Whether the face can be embedded in a PDF as a subset.
+    pub fn embeddable(&self) -> bool {
+        self.has_glyf() || self.has_cid_cff()
+    }
+
+    /// The CFF table holding only `glyphs`, each glyph's CID its id.
+    pub fn cff_subset(&self, glyphs: &BTreeSet<u16>) -> Result<Vec<u8>, FontError> {
+        let table = self
+            .table(b"CFF ")
+            .ok_or_else(|| fail("the font has no CFF table"))?;
+        cff::subset(table, glyphs)
+    }
+
+    /// A CID-keyed font's Registry, Ordering, and Supplement.
+    pub fn cff_ordering(&self) -> Option<(String, String, i32)> {
+        cff::registry_ordering(self.table(b"CFF ")?)
     }
 
     /// The glyph for a character; `None` when the font lacks it.
@@ -425,7 +494,7 @@ impl Font {
                 tables.push((*tag, table.to_vec()));
             }
         }
-        tables.sort_by_key(|table| table.0);
+        crate::order::sort_by_key(&mut tables, |table| table.0);
         Ok(write_sfnt(tables))
     }
 }
@@ -507,6 +576,19 @@ fn write_sfnt(tables: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
     out
 }
 
+/// A string of the `name` table.
+fn name_text(platform: u16, bytes: &[u8]) -> String {
+    if platform == 3 || platform == 0 {
+        let units: Vec<u16> = bytes
+            .chunks(2)
+            .map(|pair| u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        bytes.iter().map(|byte| *byte as char).collect()
+    }
+}
+
 /// The family name from a `name` table: the typographic family (16) when
 /// present, else the family (1), preferring Windows Unicode records.
 fn family_name(name: &[u8]) -> Option<String> {
@@ -523,15 +605,7 @@ fn family_name(name: &[u8]) -> Option<String> {
             continue;
         }
         let bytes = name.get(strings + offset..strings + offset + length)?;
-        let text = if platform == 3 || platform == 0 {
-            let units: Vec<u16> = bytes
-                .chunks(2)
-                .map(|pair| u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]))
-                .collect();
-            String::from_utf16_lossy(&units)
-        } else {
-            bytes.iter().map(|byte| *byte as char).collect()
-        };
+        let text = name_text(platform, bytes);
         let rank = u8::from(name_id == 16) * 2 + u8::from(platform == 3);
         if best.as_ref().is_none_or(|(known, _)| rank > *known) {
             best = Some((rank, text));

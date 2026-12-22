@@ -3,6 +3,7 @@
 //! 15, 16, 24, and 32 bits; RLE packets across rows) reads to the pixels
 //! it means (`.pix` beside it); the writer produces Pillow's RLE bytes
 //! (top-down, with the TGA 2.0 footer); corrupt files are refused.
+#![cfg(any(feature = "images", not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;

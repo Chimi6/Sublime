@@ -64,6 +64,13 @@ pub static PDF_TO_ODT: PdfToDocument = PdfToDocument {
 };
 
 impl Converter for PdfToDocument {
+    /// The PDF reader does not find tables: their cells come out as
+    /// paragraphs. When it does, this goes, and PDF reaches the table
+    /// formats again.
+    fn drops_tables(&self) -> bool {
+        true
+    }
+
     fn convert(
         &self,
         mut input: Input<'_>,
@@ -127,8 +134,8 @@ impl Converter for PdfToDocument {
                 notes
             }
         };
+        report_text_notes(&notes, page, context)?;
         output.flush()?;
-        report_text_notes(&notes, context);
         Ok(())
     }
 }

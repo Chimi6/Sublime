@@ -38,7 +38,7 @@ since its rows arrive out of order).
 
 | Part | Read |
 |---|---|
-| signature, IHDR | width, height, bit depth, color type, interlace; refused when the combination is not one the specification allows or the image is empty or larger than 2^31 pixels |
+| signature, IHDR | width, height, bit depth, color type, interlace; refused when the combination is not one the specification allows or the image is empty, wider or taller than 2^20 pixels, or over 2 GiB as 8-bit RGBA |
 | PLTE, tRNS | the palette; palette alpha, or a transparency key for gray and RGB images |
 | IDAT (any number) | the zlib stream, inflated as the chunks arrive; each row unfiltered the moment it is complete, straight into the image for 8-bit gray, gray+alpha, RGB, and RGBA, through an expansion row otherwise |
 | IEND | the end; a file cut short before it is refused |
@@ -84,7 +84,19 @@ deflates each part three ways (the longest search, the default, greedy
 matching), keeping the smallest: 6% smaller on a smooth wallpaper and
 10% on a screenshot of text, no change on a noise photograph, in 3 to 8
 times the time; never larger but by a few bytes on images of a few
-pixels. fast is the same as balanced (deflate's default is near the fast end already: a shorter search saved under a tenth of the time for 1 to 4% more bytes).
+pixels.
+
+`--effort fast` keeps balanced's filters and deflates with the quick
+level (`Level::Quick` in `src/io/deflate/compress.rs`): greedy matching
+against the one earlier position that shares a hash of four bytes, a
+step between searches that grows where nothing repeats, a match under
+eight bytes taken only when its literals would cost more (priced by how
+often each byte comes in the next 32 KiB), and the same blocks and
+Huffman codes as every level. For a picture shown or used at once: a
+4000 by 3000 photograph's rows deflate in a third of balanced's time for
+1.6% more bytes, a screenshot's and a graphic's in half to two thirds of
+the time for 3 and 9% more (`DOCS/benchmarks/wasm.md` has the table
+against zlib's levels 1 and 6). The pixels are the same.
 
 ## Known deviations
 
@@ -100,3 +112,9 @@ pixels. fast is the same as balanced (deflate's default is near the fast end alr
 - On noise-like images the filter heuristic can choose Average where a
   fixed Sub compresses smaller; the measured case is in
   `DOCS/benchmarks/png-bmp.md`.
+
+## Orientation
+
+An `eXIf` chunk before the image data turns the pixels upright, as
+browsers show them; one after it is not read. The rule for every format:
+[orientation.md](orientation.md).

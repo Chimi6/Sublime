@@ -1,0 +1,27 @@
+# Made by scripts/gen-media-fixtures.sh. A line a file: its name, the
+# picture's rotation as ffprobe reports it (clockwise degrees a player
+# turns it, 0 when none), then for each stream
+# kind:codec:packets:MD5 of its packets' bytes.
+aac-tags-cover.m4a 0 audio:aac:23:a87d6be5ed78d5602ae7d72ad1524391 video:png:1:a2de770332176ec7aaf7fb292f7245dd
+alac.m4a 0 audio:alac:6:802f6817da0945692ff204368a6dd083
+audio-late.mp4 0 video:h264:12:54cd435ba1a5c9ca00af22a9a6757054 audio:aac:23:a87d6be5ed78d5602ae7d72ad1524391
+av1-opus.mp4 0 video:av1:12:7bdfe9014ce1ea761235ce6564a36878 audio:opus:51:8f23cacbe427db8b6e802bc1ae5963fe
+flac.mp4 0 audio:flac:10:28c53b6dad3df560316057f462e4a9eb
+gps-keys.mov 0 video:h264:12:54cd435ba1a5c9ca00af22a9a6757054 audio:aac:23:a87d6be5ed78d5602ae7d72ad1524391
+gps.mov 0 video:h264:12:54cd435ba1a5c9ca00af22a9a6757054 audio:aac:23:a87d6be5ed78d5602ae7d72ad1524391
+gps.mp4 0 video:h264:12:54cd435ba1a5c9ca00af22a9a6757054 audio:aac:23:a87d6be5ed78d5602ae7d72ad1524391
+h264-aac-faststart.mp4 0 video:h264:12:54cd435ba1a5c9ca00af22a9a6757054 audio:aac:23:a87d6be5ed78d5602ae7d72ad1524391
+h264-aac-fragmented-base-offset.mp4 0 video:h264:12:54cd435ba1a5c9ca00af22a9a6757054 audio:aac:23:a87d6be5ed78d5602ae7d72ad1524391
+h264-aac-fragmented.mp4 0 video:h264:12:54cd435ba1a5c9ca00af22a9a6757054 audio:aac:23:a87d6be5ed78d5602ae7d72ad1524391
+h264-aac.mov 0 video:h264:12:54cd435ba1a5c9ca00af22a9a6757054 audio:aac:23:a87d6be5ed78d5602ae7d72ad1524391
+h264-aac.mp4 0 video:h264:12:54cd435ba1a5c9ca00af22a9a6757054 audio:aac:23:a87d6be5ed78d5602ae7d72ad1524391
+h264-ac3.mp4 0 video:h264:12:54cd435ba1a5c9ca00af22a9a6757054 audio:ac3:32:1a3bff73eed3f04156ba28cfad6cb789
+h264-mp3.mp4 0 video:h264:12:54cd435ba1a5c9ca00af22a9a6757054 audio:mp3:41:ea7b51c0ec75472d1a02080687f43a8f
+h264-pcm.mov 0 video:h264:12:54cd435ba1a5c9ca00af22a9a6757054 audio:pcm_s16le:22:ab1bf1b094d87b492b8bbf65caf9d661
+hevc-aac.mp4 0 video:hevc:12:a06bc5bed1f0d98ae6435e035592195c audio:aac:23:a87d6be5ed78d5602ae7d72ad1524391
+pcm24be.mov 0 audio:pcm_s24be:22:f2d94e7087b862f2f5227df39034b008
+rotated-270.mp4 270 video:h264:12:54cd435ba1a5c9ca00af22a9a6757054 audio:aac:23:a87d6be5ed78d5602ae7d72ad1524391
+subtitle.mp4 0 video:h264:12:54cd435ba1a5c9ca00af22a9a6757054 audio:aac:23:a87d6be5ed78d5602ae7d72ad1524391 subtitle:mov_text:2:c418d192bb9a8693c37d8a8a4257d6a4
+two-audio.mp4 0 video:h264:12:54cd435ba1a5c9ca00af22a9a6757054 audio:aac:23:a87d6be5ed78d5602ae7d72ad1524391 audio:aac:23:c9828b3e659d459ddb4ed459c86a1986
+vp9-opus.mp4 0 video:vp9:12:a7c7c4cde81ef819e4d48f97dd83da36 audio:opus:51:8f23cacbe427db8b6e802bc1ae5963fe
+phone.3gp 0 video:h264:12:27b31577ce9af1da2ea2f638c7cee218 audio:aac:9:382d61903ef48a5f14837ab162a4b26f

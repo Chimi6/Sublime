@@ -77,6 +77,19 @@ pub fn adler32_update(previous: u32, bytes: &[u8]) -> u32 {
     (b << 16) | a
 }
 
+/// The Adler-32 of two runs of bytes joined, from each run's own sum
+/// (started at `1`) and the second run's length: each of the second
+/// run's running sums started `first`'s low sum, less one, too low.
+pub(crate) fn adler32_combine(first: u32, second: u32, length: usize) -> u32 {
+    const MODULUS: u64 = 65_521;
+    let low = u64::from(first & 0xffff);
+    let lift = (low + MODULUS - 1) % MODULUS;
+    let joined_low = (lift + u64::from(second & 0xffff)) % MODULUS;
+    let carried = (length as u64 % MODULUS) * lift % MODULUS;
+    let joined_high = (u64::from(first >> 16) + u64::from(second >> 16) + carried) % MODULUS;
+    ((joined_high << 16) | joined_low) as u32
+}
+
 pub fn adler32(bytes: &[u8]) -> u32 {
     adler32_update(1, bytes)
 }
@@ -103,6 +116,11 @@ mod tests {
             );
         }
         assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
+        for split in [0usize, 1, 5552, 12_345, 20_000] {
+            let (head, tail) = text.split_at(split);
+            let joined = adler32_combine(adler32(head), adler32(tail), tail.len());
+            assert_eq!(joined, expected);
+        }
         // Bytes at the top of the range push every lane to its bound.
         let bright = vec![255u8; 6000];
         let mut a: u32 = 1;

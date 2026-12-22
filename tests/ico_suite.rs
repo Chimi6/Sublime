@@ -3,6 +3,7 @@
 //! AND masks, alpha-less 32-bit entries, cursors; `.pix` beside each, in
 //! RGBA); the writer's icons hold the standard sizes that fit with the
 //! source itself as the largest; corrupt files are refused.
+#![cfg(any(feature = "images", not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;

@@ -1,0 +1,14 @@
+# Made by scripts/gen-audio-fixtures.sh: file, channels, bits (f32, f64
+# for floats), sample rate, frames, MD5 of the samples (signed
+# little-endian, whole bytes a sample; floats as IEEE little-endian).
+pcm16-stereo.aiff 2 16 44100 5292 a1cc77f728294db6c833ac11a835e667
+pcm8-mono-odd.aiff 1 8 22050 1001 aed89630475eb48eed00a66a5b4791f8
+pcm24-stereo.aiff 2 24 48000 4800 3ebb50966b98660779fc8efea0250c0e
+pcm32-stereo.aiff 2 32 48000 4800 13a17f3e297f53a89f32d001ce689d38
+six-channels.aiff 6 16 48000 2400 e5c4bb347c42240595564c1b433748ea
+sowt.aifc 2 16 44100 5292 a1cc77f728294db6c833ac11a835e667
+float32.aifc 2 f32 48000 4800 7136f8ff13333d9a120f2567d843f1af
+float64.aifc 2 f64 48000 4800 85d9761f11442f1398a3b7735c5caa5b
+tags-text.aiff 2 16 44100 5292 a1cc77f728294db6c833ac11a835e667
+tags-id3.aiff 2 16 44100 5292 a1cc77f728294db6c833ac11a835e667
+odd-rate.aiff 1 16 11127 1335 4cf31d84035342efe4dbad121d8376d1

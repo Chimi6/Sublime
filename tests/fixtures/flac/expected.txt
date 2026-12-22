@@ -1,0 +1,34 @@
+# Made by scripts/gen-audio-fixtures.sh: file, channels, bits (f32, f64
+# for floats), sample rate, frames, MD5 of the samples (signed
+# little-endian, whole bytes a sample; floats as IEEE little-endian).
+level0.flac 2 16 44100 5292 a1cc77f728294db6c833ac11a835e667
+level1-adaptive-stereo.flac 2 16 44100 5292 a1cc77f728294db6c833ac11a835e667
+level2-mid-side.flac 2 16 44100 5292 a1cc77f728294db6c833ac11a835e667
+level3.flac 2 16 44100 5292 a1cc77f728294db6c833ac11a835e667
+level5.flac 2 16 44100 5292 a1cc77f728294db6c833ac11a835e667
+level8.flac 2 16 44100 17640 d96a2ec9be4cedc63d552f3121bce3bc
+level8-exhaustive.flac 2 16 44100 5292 a1cc77f728294db6c833ac11a835e667
+mono16.flac 1 16 22050 2646 8c04d4c515b51d45e57bfbd688fa19bc
+mono8.flac 1 8 22050 2646 594bb7559e671e5f4018302bcbcbf186
+stereo24.flac 2 24 48000 4800 3ebb50966b98660779fc8efea0250c0e
+stereo24-96k.flac 2 24 96000 5760 921a82c820f37feb908f3edf8433040c
+stereo32.flac 2 32 48000 4800 13a17f3e297f53a89f32d001ce689d38
+six-channels.flac 6 16 48000 2400 e5c4bb347c42240595564c1b433748ea
+eight-channels.flac 8 16 48000 2400 ccd9b57d4aa9c8b943670ab6d2b5b315
+odd-rate.flac 2 16 12345 2469 765b9a2d2285d6d2633b92c7a611e0e4
+block-16.flac 1 16 22050 2646 8c04d4c515b51d45e57bfbd688fa19bc
+block-192.flac 2 16 44100 5292 a1cc77f728294db6c833ac11a835e667
+block-1000.flac 2 16 44100 5292 a1cc77f728294db6c833ac11a835e667
+block-65535.flac 2 16 44100 17640 d96a2ec9be4cedc63d552f3121bce3bc
+order-32.flac 2 16 44100 17640 d96a2ec9be4cedc63d552f3121bce3bc
+partition-order-12.flac 2 16 44100 17640 d96a2ec9be4cedc63d552f3121bce3bc
+wasted-bits.flac 2 24 44100 5292 bb9ccc94ac8a35cd19eac6c1f9ebbc70
+silence-then-sound.flac 2 16 44100 9702 78b377f84a1c897bfd7c8496a07cda29
+noise-verbatim.flac 2 16 44100 4410 1ace6184b93ba7a9b9ff3255733d4a3d
+noise-rice2.flac 2 24 48000 4800 bb10e4751cb35b889bbf271667efa2e5
+stereo20.flac 2 20 48000 4800 5a731b25212e8fc7e8ffa8eeee76d49e
+mono12.flac 1 12 22050 2646 c252c3cbfa1c155e0e165d2336a5275c
+piped-unknown-length.flac 2 16 44100 5292 a1cc77f728294db6c833ac11a835e667
+tags-and-pictures.flac 2 16 44100 5292 a1cc77f728294db6c833ac11a835e667
+speaker-mask.flac 6 16 48000 2400 e5c4bb347c42240595564c1b433748ea
+id3-before-stream.flac 2 16 44100 5292 a1cc77f728294db6c833ac11a835e667

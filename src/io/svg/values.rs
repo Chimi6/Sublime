@@ -1,7 +1,8 @@
 //! Attribute values: numbers, lengths, path data, transform lists, and
 //! colours, each parsed as the SVG specification and CSS write them.
 
-use super::geom::{Path, Point, Transform, arc_to};
+use crate::draw::paint::Color;
+use crate::draw::geom::{Path, Point, Transform, arc_to};
 
 /// A cursor over an attribute's text that reads SVG's compact number
 /// syntax: `10-5.5.5` is three numbers, separators optional.
@@ -96,6 +97,25 @@ impl<'a> Scanner<'a> {
         let value = text.parse::<f64>().ok()?;
         self.position = at;
         Some(value)
+    }
+
+    /// The unit after a transform's number, as what it multiplies by to
+    /// be pixels or degrees; `None` for one that is neither.
+    fn transform_unit(&mut self) -> Option<f64> {
+        let start = self.position;
+        while self
+            .peek()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'%')
+        {
+            self.position += 1;
+        }
+        match &self.bytes[start..self.position] {
+            b"" | b"px" | b"deg" => Some(1.0),
+            b"rad" => Some(180.0 / std::f64::consts::PI),
+            b"grad" => Some(0.9),
+            b"turn" => Some(360.0),
+            _ => None,
+        }
     }
 
     /// An arc flag: one `0` or `1`, which needs no separator after it.
@@ -219,7 +239,7 @@ pub fn path_data(text: &str) -> Path {
             b'Q' => match (pair(&mut scanner), pair(&mut scanner)) {
                 (Some(control), Some(end)) => {
                     let (control, end) = (control.plus(base), end.plus(base));
-                    path.segments.push(super::geom::Segment::Quad(control, end));
+                    path.segments.push(crate::draw::geom::Segment::Quad(control, end));
                     quad_control = Some(control);
                     current = end;
                     true
@@ -233,7 +253,7 @@ pub fn path_data(text: &str) -> Path {
                         None => current,
                     };
                     let end = end.plus(base);
-                    path.segments.push(super::geom::Segment::Quad(control, end));
+                    path.segments.push(crate::draw::geom::Segment::Quad(control, end));
                     quad_control = Some(control);
                     current = end;
                     true
@@ -291,26 +311,34 @@ fn pair(scanner: &mut Scanner<'_>) -> Option<Point> {
 
 /// A transform list (`translate(10) rotate(45 5 5)`); `None` when it does
 /// not parse, which the specification treats as no transform. CSS's form
-/// (`translate(10px, 20px) rotate(45deg)`) reads the same.
+/// (`translate(10px, 20px) rotate(0.5turn)`) reads the same.
 pub fn transform_list(text: &str) -> Option<Transform> {
     let mut result = Transform::IDENTITY;
-    let css;
     let mut rest = text.trim();
-    if rest.contains("px") || rest.contains("deg") {
-        css = rest.replace("px", "").replace("deg", "");
-        rest = css.trim();
+    if rest == "none" {
+        return Some(result);
     }
     while !rest.is_empty() {
         let open = rest.find('(')?;
-        let name = rest[..open].trim().trim_start_matches(',').trim();
+        let name = rest[..open].trim();
         let close = rest[open..].find(')')? + open;
-        let arguments = numbers(&rest[open + 1..close]);
-        let item = match (name, arguments.as_slice()) {
+        let mut arguments = [0.0; 6];
+        let mut count = 0;
+        let mut scanner = Scanner::new(&rest[open + 1..close]);
+        while !scanner.at_end() {
+            *arguments.get_mut(count)? = scanner.number()? * scanner.transform_unit()?;
+            count += 1;
+            scanner.skip_separator();
+        }
+        let item = match (name, &arguments[..count]) {
             ("matrix", [a, b, c, d, e, f]) => Transform::new(*a, *b, *c, *d, *e, *f),
-            ("translate", [x]) => Transform::translate(*x, 0.0),
+            ("translate" | "translateX", [x]) => Transform::translate(*x, 0.0),
+            ("translateY", [y]) => Transform::translate(0.0, *y),
             ("translate", [x, y]) => Transform::translate(*x, *y),
             ("scale", [factor]) => Transform::scale(*factor, *factor),
             ("scale", [x, y]) => Transform::scale(*x, *y),
+            ("scaleX", [x]) => Transform::scale(*x, 1.0),
+            ("scaleY", [y]) => Transform::scale(1.0, *y),
             ("rotate", [angle]) => Transform::rotate(*angle),
             ("rotate", [angle, x, y]) => Transform::translate(*x, *y)
                 .then(&Transform::rotate(*angle))
@@ -320,10 +348,7 @@ pub fn transform_list(text: &str) -> Option<Transform> {
             _ => return None,
         };
         result = result.then(&item);
-        rest = rest[close + 1..]
-            .trim_start()
-            .trim_start_matches(',')
-            .trim_start();
+        rest = rest[close + 1..].trim_start_matches(|ch: char| ch == ',' || ch.is_whitespace());
     }
     result.is_finite().then_some(result)
 }
@@ -340,6 +365,7 @@ pub enum Unit {
     In,
     Em,
     Ex,
+    Rem,
     Percent,
 }
 
@@ -371,6 +397,7 @@ pub fn length(text: &str) -> Option<Length> {
         "in" => Unit::In,
         "em" => Unit::Em,
         "ex" => Unit::Ex,
+        "rem" => Unit::Rem,
         "%" => Unit::Percent,
         _ => return None,
     };
@@ -383,34 +410,6 @@ pub fn lengths(text: &str) -> Option<Vec<Length>> {
         .filter(|part| !part.is_empty())
         .map(length)
         .collect()
-}
-
-/// A colour with straight alpha, each channel 0 to 1.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Color {
-    pub red: f32,
-    pub green: f32,
-    pub blue: f32,
-    pub alpha: f32,
-}
-
-impl Color {
-    pub const BLACK: Color = Color::rgb(0, 0, 0);
-    pub const TRANSPARENT: Color = Color {
-        red: 0.0,
-        green: 0.0,
-        blue: 0.0,
-        alpha: 0.0,
-    };
-
-    pub const fn rgb(red: u8, green: u8, blue: u8) -> Color {
-        Color {
-            red: red as f32 / 255.0,
-            green: green as f32 / 255.0,
-            blue: blue as f32 / 255.0,
-            alpha: 1.0,
-        }
-    }
 }
 
 /// A CSS colour: hex, `rgb()`/`rgba()`, `hsl()`/`hsla()`, a keyword, or

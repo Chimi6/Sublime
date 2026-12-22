@@ -12,8 +12,8 @@ source "bench/pairs/pages-json.sh"
 epub_inputs() {
   pages_inputs
   for name in styled prose; do
-    [ -f "$data/$name.docx" ] || "$sublime" -q convert "$data/$name.pages" "$data/$name.docx" --to docx
-    [ -f "$data/$name.epub" ] || "$sublime" -q convert "$data/$name.docx" "$data/$name.epub" --to epub
+    gen "$data/$name.docx" "$sublime" -q convert "$data/$name.pages" "$data/$name.docx" --to docx
+    gen "$data/$name.epub" "$sublime" -q convert "$data/$name.docx" "$data/$name.epub" --to epub
   done
 }
 

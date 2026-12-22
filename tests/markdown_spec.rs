@@ -1,5 +1,6 @@
 //! Runs every CommonMark and GFM specification example through the parser
 //! and HTML writer. Every example must produce the expected HTML exactly.
+#![cfg(any(feature = "documents", not(feature = "trimmed")))]
 
 use std::path::PathBuf;
 

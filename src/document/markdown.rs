@@ -4,6 +4,7 @@
 //! sizes, and colors are left out; text boxes follow the body in page
 //! order; footnotes come last as definitions.
 
+use crate::io::scan::AsciiSearch;
 use std::borrow::Cow;
 
 use super::from_events::{StyleKind, is_code_character_style, paragraph_kind_of};
@@ -12,6 +13,7 @@ use super::{
     ParagraphProperties, Run, RunProperties, Table, mathml_text,
 };
 use crate::io::markdown::{Alignment, CodeBlockKind, Event, EventSink, Tag, TagEnd};
+use crate::io::scan;
 
 /// Points of indent per block quote level, as the builder writes them.
 const QUOTE_INDENT: f32 = 36.0;
@@ -37,6 +39,7 @@ pub fn emit_events<'a>(document: &'a Document, sink: &mut dyn EventSink<'a>) {
             .map(|style| is_code_character_style(&style.name))
             .collect(),
         run_scratch: Vec::new(),
+        mark_scratch: Vec::new(),
         lists: Vec::new(),
         quote_depth: 0,
     };
@@ -46,7 +49,7 @@ pub fn emit_events<'a>(document: &'a Document, sink: &mut dyn EventSink<'a>) {
     emitter.close_lists(0);
     emitter.close_quotes(0);
     let mut floating: Vec<&FloatingObject> = document.floating.iter().collect();
-    floating.sort_by(|left, right| {
+    crate::order::sort_by(&mut floating, |left, right| {
         (left.page, left.y, left.x)
             .partial_cmp(&(right.page, right.y, right.x))
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -118,6 +121,8 @@ struct Emitter<'a, 's> {
     /// The runs of the paragraph being emitted with their formatting,
     /// reused across paragraphs.
     run_scratch: Vec<(&'a Run, Formatting)>,
+    /// The marks open at a point of a paragraph, reused the same way.
+    mark_scratch: Vec<Mark>,
     /// What each paragraph style stands for (code, quote, rule), and which
     /// character styles mark code, by the names in `from_events`.
     paragraph_kinds: Vec<StyleKind>,
@@ -138,6 +143,14 @@ struct Formatting {
 }
 
 impl Formatting {
+    fn of(properties: &RunProperties) -> Formatting {
+        Formatting {
+            strong: properties.bold == Some(true),
+            emphasis: properties.italic == Some(true),
+            strike: properties.strike == Some(true),
+        }
+    }
+
     fn has(self, mark: Mark) -> bool {
         match mark {
             Mark::Strong => self.strong,
@@ -226,13 +239,14 @@ impl<'a> Emitter<'a, '_> {
             self.close_lists(0);
             return;
         }
-        // A quote's depth is its indent in quote steps, at least one.
+        // A quote's depth is its indent in quote steps, at least one; an
+        // indent from the file could otherwise open millions.
         let wanted_depth = if kind == StyleKind::Quote {
             let indent = self
                 .effective_paragraph(paragraph)
                 .left_indent
                 .unwrap_or(0.0);
-            ((indent / QUOTE_INDENT).round() as u32).max(1)
+            ((indent / QUOTE_INDENT).round() as u32).clamp(1, 16)
         } else {
             0
         };
@@ -346,10 +360,9 @@ impl<'a> Emitter<'a, '_> {
     /// joined at line breaks, with the block's final newline.
     fn code_block(&mut self, paragraph: &'a Paragraph) {
         let mut text = String::new();
+        let paragraph_hidden = self.paragraph_hidden(paragraph);
         for run in &paragraph.runs {
-            if self.document.is_deleted(run)
-                || self.document.effective_run(paragraph, run).hidden == Some(true)
-            {
+            if self.document.is_deleted(run) || self.run_hidden(run, paragraph_hidden) {
                 continue;
             }
             match run.content {
@@ -382,29 +395,32 @@ impl<'a> Emitter<'a, '_> {
             None => RunProperties::default(),
         };
         base.overlay(&self.document.paragraph_run_properties(paragraph));
+        // What the paragraph gives each run: the formatting to mark up,
+        // and whether its text is hidden, which the paragraph style
+        // decides even where its formatting is not marked up.
+        let mut inherited = if own_formatting_only {
+            RunProperties::default()
+        } else {
+            base
+        };
+        inherited.hidden = self.paragraph_hidden(paragraph);
         let mut runs = std::mem::take(&mut self.run_scratch);
         runs.clear();
         for run in &paragraph.runs {
-            if self.document.is_deleted(run)
-                || self.document.effective_run(paragraph, run).hidden == Some(true)
-            {
+            if self.document.is_deleted(run) {
                 continue;
             }
-            let mut effective = if own_formatting_only {
-                RunProperties::default()
-            } else {
-                base
-            };
+            let mut effective = inherited;
             if let Some(style) = run.style {
                 effective.overlay(&self.character_run(style));
             }
-            effective.overlay(&self.document.run_properties(run));
-            let wanted = Formatting {
-                strong: effective.bold == Some(true),
-                emphasis: effective.italic == Some(true),
-                strike: effective.strike == Some(true),
-            };
-            runs.push((run, wanted));
+            if run.properties.is_some() {
+                effective.overlay(&self.document.run_properties(run));
+            }
+            if effective.hidden == Some(true) {
+                continue;
+            }
+            runs.push((run, Formatting::of(&effective)));
         }
         // A break at the very end of a paragraph breaks nothing.
         while runs
@@ -414,7 +430,8 @@ impl<'a> Emitter<'a, '_> {
             runs.pop();
         }
         let mut open_link: Option<&'a str> = None;
-        let mut open: Vec<Mark> = Vec::with_capacity(3);
+        let mut open = std::mem::take(&mut self.mark_scratch);
+        open.clear();
         for (index, (run, wanted)) in runs.iter().enumerate() {
             let wanted = *wanted;
             let link = self.document.link(run);
@@ -501,6 +518,34 @@ impl<'a> Emitter<'a, '_> {
             }
         }
         self.run_scratch = runs;
+        self.mark_scratch = open;
+    }
+
+    /// Whether the paragraph hides its runs' text, before any run has its
+    /// say: `Document::effective_run`'s `hidden` up to the paragraph's own
+    /// character formatting, from the cached style chains. A paragraph
+    /// without a style takes the document's default style here, as there.
+    #[inline(never)]
+    fn paragraph_hidden(&mut self, paragraph: &Paragraph) -> Option<bool> {
+        let own = self.document.paragraph_run_properties(paragraph).hidden;
+        if own.is_some() {
+            return own;
+        }
+        let style = paragraph.style.or(self.document.styles.default_paragraph)?;
+        self.paragraph_run(style).hidden
+    }
+
+    /// Whether a run is hidden text: its own formatting, then its
+    /// character style, then what `paragraph_hidden` found.
+    #[inline(never)]
+    fn run_hidden(&mut self, run: &Run, paragraph_hidden: Option<bool>) -> bool {
+        let mut hidden = self.document.run_properties(run).hidden;
+        if hidden.is_none()
+            && let Some(style) = run.style
+        {
+            hidden = self.character_run(style).hidden;
+        }
+        hidden.or(paragraph_hidden) == Some(true)
     }
 
     fn paragraph_run(&mut self, style: usize) -> RunProperties {
@@ -618,12 +663,18 @@ impl<'a> Emitter<'a, '_> {
     /// Text whose bare web addresses and email addresses become links,
     /// as a reader would expect them to be clickable.
     fn text_with_bare_links(&mut self, text: &'a str) {
+        if !may_hold_address(text.as_bytes()) {
+            if !text.is_empty() {
+                self.sink.event(Event::Text(Cow::Borrowed(text)));
+            }
+            return;
+        }
         let mut rest = text;
         while let Some((before, address, after)) = next_bare_address(rest) {
             if !before.is_empty() {
                 self.sink.event(Event::Text(Cow::Borrowed(before)));
             }
-            let destination = if address.contains('@') {
+            let destination = if address.contains_ascii(b'@') {
                 Cow::Owned(format!("mailto:{address}"))
             } else if address.starts_with("www.") {
                 Cow::Owned(format!("http://{address}"))
@@ -756,18 +807,33 @@ impl<'a> Emitter<'a, '_> {
             if let Some(cell) = cells.get(column)
                 && cell.merge == Merge::Origin
             {
-                let mut first = true;
-                for block in &cell.blocks {
-                    if let Block::Paragraph(paragraph) = block {
-                        if !first {
-                            self.sink.event(Event::Text(Cow::Borrowed(" ")));
-                        }
-                        first = false;
-                        self.inlines(paragraph, header);
+                let mut paragraphs = Vec::new();
+                cell_paragraphs(&cell.blocks, &mut paragraphs);
+                for (index, paragraph) in paragraphs.into_iter().enumerate() {
+                    if index > 0 {
+                        self.sink.event(Event::Text(Cow::Borrowed(" ")));
                     }
+                    self.inlines(paragraph, header);
                 }
             }
             self.sink.event(Event::End(TagEnd::TableCell));
+        }
+    }
+}
+
+/// A cell's paragraphs in order. A nested table has no Markdown form, so
+/// its cells' paragraphs flow into the outer cell.
+fn cell_paragraphs<'a>(blocks: &'a [Block], out: &mut Vec<&'a Paragraph>) {
+    for block in blocks {
+        match block {
+            Block::Paragraph(paragraph) => out.push(paragraph),
+            Block::Table(table) => {
+                for cell in table.rows.iter().flat_map(|row| &row.cells) {
+                    if cell.merge == Merge::Origin {
+                        cell_paragraphs(&cell.blocks, out);
+                    }
+                }
+            }
         }
     }
 }
@@ -792,18 +858,42 @@ fn is_email_user(user: &str) -> bool {
 }
 
 fn is_email_host(host: &str) -> bool {
-    host.contains('.')
+    host.contains_ascii(b'.')
         && host
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
         && host.ends_with(|ch: char| ch.is_ascii_alphanumeric())
 }
 
+/// Whether `text` can hold an address at all: an `@`, a `://`, or `www.`
+/// somewhere in it. One pass over the bytes, so that ordinary prose is
+/// never split into words; `next_bare_address` decides what is one.
+fn may_hold_address(text: &[u8]) -> bool {
+    let mut from = 0usize;
+    while let Some(relative) = scan::find_address_hint(&text[from..]) {
+        let at = from + relative;
+        let found = match text[at] {
+            b'@' => true,
+            b':' => text[at + 1..].starts_with(b"//"),
+            _ => text[at..].starts_with(b"www."),
+        };
+        if found {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
+}
+
 fn next_bare_address(text: &str) -> Option<(&str, &str, &str)> {
+    let ends_word = |ch: char| ch.is_whitespace() || ch == '|' || ch == '(' || ch == '<';
     let mut position = 0usize;
-    for word in text.split(|ch: char| ch.is_whitespace() || ch == '|' || ch == '(' || ch == '<') {
+    // Each piece is a word and the character that ends it, which may be
+    // wider than a byte (a non-breaking or ideographic space).
+    for piece in text.split_inclusive(ends_word) {
+        let word = piece.strip_suffix(ends_word).unwrap_or(piece);
         let start = position;
-        position += word.len() + 1;
+        position += piece.len();
         let trimmed = word.trim_end_matches(['.', ',', ';', ':', ')', '>', '!', '?', '"', '\'']);
         if trimmed.is_empty() {
             continue;
@@ -814,7 +904,7 @@ fn next_bare_address(text: &str) -> Option<(&str, &str, &str)> {
         let is_email = !is_web
             && trimmed.matches('@').count() == 1
             && trimmed
-                .split_once('@')
+                .split_once_ascii(b'@')
                 .is_some_and(|(user, host)| is_email_user(user) && is_email_host(host));
         if (is_web && trimmed.len() > 8) || is_email {
             let end = start + trimmed.len();
@@ -822,4 +912,197 @@ fn next_bare_address(text: &str) -> Option<(&str, &str, &str)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::{CharacterStyle, ParagraphStyle, Section};
+
+    fn hidden(value: bool) -> RunProperties {
+        RunProperties {
+            hidden: Some(value),
+            ..RunProperties::default()
+        }
+    }
+
+    /// A document with a paragraph for every way a paragraph can hide its
+    /// text or not (its style, a parent style, its own formatting), each
+    /// with a run for every way a run can (a character style, its own).
+    fn layered(default_paragraph: Option<usize>, code: bool) -> Document {
+        let mut document = Document::default();
+        let name = |plain: &str| {
+            if code {
+                "Source Code".to_string()
+            } else {
+                plain.to_string()
+            }
+        };
+        document.styles.paragraph = vec![
+            ParagraphStyle {
+                name: "Concealed".to_string(),
+                run: hidden(true),
+                ..ParagraphStyle::default()
+            },
+            ParagraphStyle {
+                name: name("Child"),
+                parent: Some(0),
+                ..ParagraphStyle::default()
+            },
+            ParagraphStyle {
+                name: name("Plain"),
+                ..ParagraphStyle::default()
+            },
+        ];
+        document.styles.character = vec![
+            CharacterStyle {
+                name: "Shown".to_string(),
+                run: hidden(false),
+                ..CharacterStyle::default()
+            },
+            CharacterStyle {
+                name: "Hidden".to_string(),
+                parent: Some(0),
+                run: hidden(true),
+            },
+        ];
+        document.styles.default_paragraph = default_paragraph;
+        let shown = document.intern_run_properties(hidden(false));
+        let concealed = document.intern_run_properties(hidden(true));
+        let mut blocks = Vec::new();
+        for style in [None, Some(1), Some(2)] {
+            for paragraph_own in [None, shown, concealed] {
+                let mut paragraph = Paragraph {
+                    style,
+                    run_properties: paragraph_own,
+                    ..Paragraph::default()
+                };
+                for run_style in [None, Some(0), Some(1)] {
+                    for run_own in [None, shown, concealed] {
+                        let text = format!("[{}.{}]", blocks.len(), paragraph.runs.len());
+                        let span = document.push_text(&text);
+                        paragraph.runs.push(Run {
+                            style: run_style,
+                            properties: run_own,
+                            link: None,
+                            revision: None,
+                            content: Inline::Text(span),
+                        });
+                    }
+                }
+                blocks.push(Block::Paragraph(paragraph));
+            }
+        }
+        document.sections.push(Section {
+            blocks,
+            ..Section::default()
+        });
+        document
+    }
+
+    #[test]
+    fn hidden_text_is_what_effective_run_says_is_hidden() {
+        for default_paragraph in [None, Some(0), Some(2)] {
+            for code in [false, true] {
+                let document = layered(default_paragraph, code);
+                let mut expected = String::new();
+                let mut hidden_runs = 0;
+                for block in &document.sections[0].blocks {
+                    let Block::Paragraph(paragraph) = block else {
+                        continue;
+                    };
+                    for run in &paragraph.runs {
+                        if document.effective_run(paragraph, run).hidden == Some(true) {
+                            hidden_runs += 1;
+                        } else if let Inline::Text(span) = run.content {
+                            expected.push_str(document.text(span));
+                        }
+                    }
+                }
+                assert!(hidden_runs > 0 && !expected.is_empty());
+                let mut events = Vec::new();
+                emit_events(&document, &mut events);
+                let mut emitted = String::new();
+                for event in &events {
+                    if let Event::Text(text) = event {
+                        emitted.push_str(text.trim_end_matches('\n'));
+                    }
+                }
+                assert_eq!(emitted, expected, "{default_paragraph:?} code {code}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_address_is_found_after_a_space_wider_than_a_byte() {
+        // A non-breaking space, an ideographic space, an em space.
+        for space in ['\u{a0}', '\u{3000}', '\u{2003}', ' '] {
+            let text = format!("see{space}www.example.com, or{space}me@example.com.");
+            let (before, address, after) = next_bare_address(&text).expect("an address");
+            assert_eq!(before, format!("see{space}"));
+            assert_eq!(address, "www.example.com");
+            let (before, address, after) = next_bare_address(after).expect("an address");
+            assert_eq!(before, format!(", or{space}"));
+            assert_eq!(address, "me@example.com");
+            assert_eq!(after, ".");
+        }
+    }
+
+    #[test]
+    fn text_that_cannot_hold_an_address_holds_none() {
+        let samples = [
+            "",
+            "plain prose, with a full stop. And: a colon; no address",
+            "mail me@example.com today",
+            "see http://example.com/a and https://example.org.",
+            "at www.example.com, or (www.example.org)",
+            "www without a dot, http: without slashes, a lone @",
+            "ftp://example.com is no web address but has ://",
+            "an @ at the end @",
+            "x.www.y and w.w.w. and ...www",
+            "caf\u{e9} \u{2014} na\u{ef}ve@example.com \u{2603}",
+            ":",
+            ".",
+            "://",
+        ];
+        for sample in samples {
+            let found = next_bare_address(sample).is_some();
+            assert!(may_hold_address(sample.as_bytes()) || !found, "{sample:?}");
+        }
+        assert!(!may_hold_address(b"plain prose. No address: none"));
+        assert!(may_hold_address(b"me@example.com"));
+        assert!(may_hold_address(b"http://example.com"));
+        assert!(may_hold_address(b"www.example.com"));
+    }
+
+    /// The prefilter says what its definition says (an `@`, a `://`, or a
+    /// `www.`) wherever the marker falls in the eight-byte words it is
+    /// searched by, and with runs of `w` around it.
+    #[test]
+    fn the_address_prefilter_matches_its_definition_at_every_offset() {
+        let holds = |text: &[u8]| {
+            text.contains(&b'@')
+                || text.windows(3).any(|window| window == b"://")
+                || text.windows(4).any(|window| window == b"www.")
+        };
+        let pieces: [&[u8]; 12] = [
+            b"@", b"://", b"www.", b"ww.", b"wwww.", b"w", b"ww", b"www", b":/", b".", b"w.w", b":",
+        ];
+        for piece in pieces {
+            for before in 0..20 {
+                for after in [0usize, 1, 7, 9] {
+                    for filler in *b"aw" {
+                        let mut text = vec![b'a'; before];
+                        text.extend_from_slice(piece);
+                        text.extend(std::iter::repeat_n(filler, after));
+                        assert_eq!(may_hold_address(&text), holds(&text), "{text:?}");
+                        let mut text = vec![b'w'; before];
+                        text.extend_from_slice(piece);
+                        text.extend(std::iter::repeat_n(b'a', after));
+                        assert_eq!(may_hold_address(&text), holds(&text), "{text:?}");
+                    }
+                }
+            }
+        }
+    }
 }

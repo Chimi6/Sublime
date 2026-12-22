@@ -52,6 +52,11 @@ pub fn read_webp_rows(
     decode(&bytes, sink)
 }
 
+/// `read_webp_rows` for a file already in memory: nothing is copied.
+pub fn read_webp_bytes_rows(bytes: &[u8], sink: &mut dyn RowSink) -> Result<WebpNotes, RowsError> {
+    decode(bytes, sink)
+}
+
 /// One chunk: its type and payload.
 struct Chunk<'a> {
     kind: [u8; 4],
@@ -83,7 +88,9 @@ fn decode(bytes: &[u8], sink: &mut dyn RowSink) -> Result<WebpNotes, RowsError> 
         )));
     }
     let declared = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    let end = (8 + declared).min(bytes.len());
+    // The size counts the "WEBP" tag too; one that stops short of it
+    // (damage) holds no chunks.
+    let end = declared.saturating_add(8).clamp(12, bytes.len());
     let list = chunks(&bytes[12..end]).map_err(to_rows)?;
     let mut notes = WebpNotes::default();
     let first = list
@@ -192,6 +199,13 @@ fn decode_frame(
             "no image in the first animation frame".to_string(),
         )));
     }
+    // The canvas comes from `VP8X` alone (up to 2^24 a side), and every
+    // one of its rows is written.
+    if !Image::dimensions_fit(canvas_width, canvas_height, 4) {
+        return Err(to_rows(WebpError(
+            "animation canvas is too large".to_string(),
+        )));
+    }
     sink.start(canvas_width, canvas_height, ColorType::Rgba)?;
     let channels = piece.color.channels();
     let mut row = vec![0u8; canvas_width as usize * 4];
@@ -212,8 +226,72 @@ fn decode_frame(
 }
 
 fn decode_lossless(data: &[u8], sink: &mut dyn RowSink) -> Result<(), RowsError> {
-    let (width, height, alpha, pixels) = lossless::decode(data).map_err(to_rows)?;
-    emit_argb(width, height, alpha, &pixels, sink)
+    let image = lossless::decode_indexed(data).map_err(to_rows)?;
+    let (width, height, alpha) = (image.width, image.height, image.alpha);
+    match &image.palette {
+        Some(palette) => emit_indexed(width, height, alpha, &image.pixels, palette, sink),
+        None => emit_argb(width, height, alpha, &image.pixels, sink),
+    }
+}
+
+/// Hands a palette image to the sink as RGB or RGBA rows, straight
+/// from its packed indexes: each coded pixel holds the indexes of one,
+/// two, four, or eight pixels.
+fn emit_indexed(
+    width: u32,
+    height: u32,
+    alpha: bool,
+    packed: &[u32],
+    palette: &lossless::Palette,
+    sink: &mut dyn RowSink,
+) -> Result<(), RowsError> {
+    let color = if alpha {
+        ColorType::Rgba
+    } else {
+        ColorType::Rgb
+    };
+    sink.start(width, height, color)?;
+    let width = width as usize;
+    let group = 1usize << palette.width_bits;
+    let packed_width = width.div_ceil(group).max(1);
+    // The palette in the sink's byte order.
+    let colors = palette.colors.map(|argb| {
+        [
+            (argb >> 16) as u8,
+            (argb >> 8) as u8,
+            argb as u8,
+            (argb >> 24) as u8,
+        ]
+    });
+    let mut row = vec![0u8; width * color.channels()];
+    for packed_row in packed.chunks_exact(packed_width) {
+        if alpha {
+            expand_indexes::<4>(&mut row, packed_row, &colors, palette);
+        } else {
+            expand_indexes::<3>(&mut row, packed_row, &colors, palette);
+        }
+        sink.row(&row)?;
+    }
+    Ok(())
+}
+
+/// One row of `N`-byte pixels from a row of packed indexes.
+fn expand_indexes<const N: usize>(
+    row: &mut [u8],
+    packed_row: &[u32],
+    colors: &[[u8; 4]; 256],
+    palette: &lossless::Palette,
+) {
+    let group = 1usize << palette.width_bits;
+    let (bits, mask) = palette.index_bits();
+    for (cells, packed) in row.chunks_mut(group * N).zip(packed_row) {
+        let mut indexes = *packed >> 8;
+        for cell in cells.chunks_exact_mut(N) {
+            let color = &colors[((indexes & mask) & 0xff) as usize];
+            cell.copy_from_slice(&color[..N]);
+            indexes >>= bits;
+        }
+    }
 }
 
 /// Hands an ARGB buffer to the sink as RGB or RGBA rows.
@@ -233,12 +311,21 @@ fn emit_argb(
     let channels = color.channels();
     let mut row = vec![0u8; width as usize * channels];
     for line in pixels.chunks_exact(width as usize) {
-        for (cell, argb) in row.chunks_exact_mut(channels).zip(line) {
-            cell[0] = (argb >> 16) as u8;
-            cell[1] = (argb >> 8) as u8;
-            cell[2] = *argb as u8;
-            if alpha {
+        // A loop for each pixel width: with the width a constant the
+        // bytes are stored unchecked, and nothing asks about alpha at
+        // every pixel.
+        if alpha {
+            for (cell, argb) in row.chunks_exact_mut(4).zip(line) {
+                cell[0] = (argb >> 16) as u8;
+                cell[1] = (argb >> 8) as u8;
+                cell[2] = *argb as u8;
                 cell[3] = (argb >> 24) as u8;
+            }
+        } else {
+            for (cell, argb) in row.chunks_exact_mut(3).zip(line) {
+                cell[0] = (argb >> 16) as u8;
+                cell[1] = (argb >> 8) as u8;
+                cell[2] = *argb as u8;
             }
         }
         sink.row(&row)?;

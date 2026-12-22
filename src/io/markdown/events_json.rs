@@ -20,6 +20,7 @@
 //! html_block, list, item, footnote_definition, table, table_head,
 //! table_row, table_cell, emphasis, strong, strikethrough, link, image.
 
+use crate::io::digits::Digits;
 use std::borrow::Cow;
 use std::io::{self, Read, Write};
 
@@ -411,10 +412,11 @@ impl Key {
 /// Objects are read one at a time; the whole stream is never held, and
 /// each event borrows the reader's buffers.
 pub fn read_events_json<R: Read>(
-    source: R,
+    mut source: R,
     sink: &mut dyn EventSink<'static>,
 ) -> Result<(), JsonError> {
-    let mut tokens = JsonTokenizer::new(source);
+    // Through `dyn Read`, so the reader below is compiled for one source.
+    let mut tokens = JsonTokenizer::new(&mut source as &mut dyn Read);
     tokens.expect(Token::BeginArray)?;
     let mut first = true;
     let mut fields = Fields::new();
@@ -482,8 +484,8 @@ fn read_fields<R: Read>(
             (Key::Info, Token::String) => fields.info.push_str(tokens.text()),
             (Key::Destination, Token::String) => fields.destination.push_str(tokens.text()),
             (Key::Title, Token::String) => fields.title.push_str(tokens.text()),
-            (Key::Level, Token::Number) => fields.level = tokens.text().parse().ok(),
-            (Key::First, Token::Number) => fields.first = tokens.text().parse().ok(),
+            (Key::Level, Token::Number) => fields.level = tokens.text().unsigned(),
+            (Key::First, Token::Number) => fields.first = tokens.text().unsigned(),
             (Key::First, Token::Null) => fields.first = None,
             (Key::Tight, _) if is_bool => fields.tight = Some(flag),
             (Key::Ordered, _) if is_bool => fields.ordered = Some(flag),
@@ -619,6 +621,8 @@ fn build_tag_end<R: Read>(tokens: &JsonTokenizer<R>, fields: &Fields) -> Result<
     Ok(tag)
 }
 
+#[cold]
+#[inline(never)]
 fn unexpected<R: Read>(tokens: &JsonTokenizer<R>, message: String) -> JsonError {
     JsonError::Unexpected {
         location: tokens.location(),

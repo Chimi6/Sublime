@@ -12,3 +12,6 @@ temp/
 
 # MSVC debug info
 *.pdb
+
+# Claude Code agent worktrees.
+.claude/worktrees/

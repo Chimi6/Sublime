@@ -51,6 +51,35 @@ units, three runs each, median wall clock, peak RSS from GNU `time`.
 
 ## Results
 
+### 2026-12-08, the dense shape (`perf/markdown-dense` branch): instructions and memory
+
+commit: c469ae9 and the commit that adds this block
+machine: Linux 7.2.7 x86_64, i7-13700K, 24 cpus; rustc 1.100.1
+
+Not the standard table, for the reason and by the method of the block
+of the same date in `markdown-html.md`: the machine was shared, so this
+records user-space instructions of the whole process and peak memory,
+ours at 1.1.2 and now and the reference in one session. Rerun the pair
+on an idle machine for the standard rows.
+
+| Target | 1.1.2 | Now | Reference |
+|---|---|---|---|
+| markdown -> text, markup-dense (73.8 MB): instructions (billions) [extra] | 9.96 | 6.76 | 5.97 |
+| markdown -> text, prose (56.6 MB): instructions (billions) [extra] | 2.51 | 1.74 | 1.49 |
+| markdown -> text, markup-dense: peak memory (MB) | 308.1 | 188.6 | 619.3 (reference) |
+| markdown -> text, prose: peak memory (MB) | 85.6 | 75.2 | 226.6 (reference) |
+
+Both memory lines pass. In instructions we are still above the
+reference's text dump, by 13% on dense (from 67%) and 17% on prose
+(from 69%); it touches 3.3 and 3.0 times the memory, and its work in
+the kernel for that is not in these numbers. Whether the throughput
+lines pass, and by how much, is for the rerun to say: best of nine
+runs while the machine was loaded gave dense 0.77 s against 0.80 and
+prose 0.16 against 0.24, which is indicative at most. The steps are
+those of the HTML block; the text writer's own (no allocation for a
+list item, a table cell, or a link) took dense from 8.30 to 7.74
+billion. Output is byte-identical to 1.1.2's.
+
 ### 2026-10-21, 1.0.0 release run (`v1-wrapup` branch)
 
 commit: ec68950 (on the `v1-wrapup` branch, before the 1.0.0 release)

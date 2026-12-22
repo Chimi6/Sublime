@@ -141,7 +141,11 @@ impl Converter for ToNumbers {
                 let mut found = DocumentTables::new();
                 parse_into(&text, Options::default(), &mut found);
                 if found.tables.is_empty() {
-                    context.warning("the document has no table; the sheet has one empty table");
+                    crate::converters::rows_document::without_table(
+                        &text,
+                        "the sheet has one empty table",
+                        context,
+                    )?;
                 }
                 vec![NumbersSheet {
                     name: "Sheet 1".to_string(),
@@ -218,6 +222,9 @@ fn workbook_table(workbook: &Workbook, sheet: usize) -> Result<NumbersTable, Con
         for style in styles {
             let key = match *style {
                 None => 0,
+                // A style the workbook does not define (or one with no
+                // format) has nothing to keep; its index may be anything.
+                Some(style) if workbook.style_format(style).is_none() => 0,
                 Some(style) => {
                     if keys.len() <= style {
                         keys.resize(style + 1, None);

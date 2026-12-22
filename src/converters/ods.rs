@@ -6,17 +6,34 @@
 //! file stores beside the value, as LibreOffice's CSV export writes it);
 //! Excel and Numbers get the value with its number format.
 
+use crate::io::scan::AsciiSearch;
 use std::io::Write;
 
 use crate::converter::{
     ConvertError, Converter, Entry, Fidelity, Input, Location, MemoryParts, Parts, Tier,
 };
+#[cfg_attr(
+    not(any(feature = "iwork", not(feature = "trimmed"))),
+    allow(unused_imports)
+)]
 use crate::converters::numbers::{ExcelCodes, excel_cell, pick_tables, read_all};
+#[cfg_attr(
+    not(any(feature = "iwork", not(feature = "trimmed"))),
+    allow(unused_imports)
+)]
 use crate::converters::pages_to_json::package_error;
 use crate::event::Context;
 use crate::format::{Format, Setting, formats};
+#[cfg_attr(
+    not(any(feature = "documents", not(feature = "trimmed"))),
+    allow(unused_imports)
+)]
 use crate::io::csv::{CsvReader, CsvWriter, DocumentTables, Record};
 use crate::io::ods::{Need, OdsCell, OdsError, OdsWriter, Sheet, Spreadsheet, Value};
+#[cfg_attr(
+    not(any(feature = "iwork", not(feature = "trimmed"))),
+    allow(unused_imports)
+)]
 use crate::io::pages::{
     NumbersRows, NumbersSheet, NumbersTable, Package, Scope, WorkbookReader, write_numbers_to,
 };
@@ -177,6 +194,11 @@ impl Converter for OdsTo {
                 }
                 Ok(())
             }
+            #[cfg(not(any(feature = "iwork", not(feature = "trimmed"))))]
+            Target::Numbers => Err(ConvertError::Unsupported(
+                "Numbers is not in this build".to_string(),
+            )),
+            #[cfg(any(feature = "iwork", not(feature = "trimmed")))]
             Target::Numbers => {
                 let mut sheets = Vec::new();
                 let names = book.read(
@@ -306,6 +328,7 @@ fn xlsx_cell<'a>(book: &'a Spreadsheet<'_>, cell: &OdsCell<'a>) -> (XlsxCell<'a>
 
 /// A sheet as a Numbers table: each cell's value as text (Numbers types
 /// it), the Numbers format of its Excel code, and its merges.
+#[cfg(any(feature = "iwork", not(feature = "trimmed")))]
 fn numbers_table(book: &Spreadsheet<'_>, sheet: &Sheet) -> Result<NumbersTable, ConvertError> {
     let mut table = NumbersTable {
         name: "Table 1".to_string(),
@@ -442,7 +465,10 @@ impl Converter for ToOds {
                 let (delimiter, input) = crate::converters::input::delimited_input(
                     input, delimiter, context, &mut rest,
                 )?;
-                let mut reader = CsvReader::with_delimiter(input, delimiter);
+                // Through `dyn Read`: one CSV reader in the binary for every source.
+                let mut input = input;
+                let mut reader =
+                    CsvReader::with_delimiter(&mut input as &mut dyn std::io::Read, delimiter);
                 let name = context.options.sheet.as_deref().unwrap_or("Sheet1");
                 let mut writer = OdsWriter::new(&mut *output, name, effort)?;
                 let mut record = Record::new();
@@ -476,15 +502,26 @@ impl Converter for ToOds {
                     for (row, column, rows, columns) in workbook.merges(sheet) {
                         writer.merge(row, column, rows, columns);
                     }
-                    workbook.read_sheet(
+                    workbook.read_sheet_kinds(
                         sheet,
                         &mut |cells: &[String],
-                              styles: &[Option<usize>]|
+                              styles: &[Option<usize>],
+                              texts: &[bool]|
                          -> Result<(), ConvertError> {
                             let typed: Vec<(XlsxCell<'_>, Option<&str>, Option<&str>)> = cells
                                 .iter()
                                 .zip(styles)
-                                .map(|(text, style)| {
+                                .zip(texts)
+                                .map(|((text, style), &is_text)| {
+                                    if is_text {
+                                        // A string cell stays a string, whatever it looks like.
+                                        return match text.is_empty() {
+                                            true => (XlsxCell::Empty, None, None),
+                                            false => {
+                                                (XlsxCell::Text(text), None, Some(text.as_str()))
+                                            }
+                                        };
+                                    }
                                     typed_xlsx_cell(
                                         text,
                                         style.and_then(|style| workbook.style_format(style)),
@@ -515,7 +552,9 @@ impl Converter for ToOds {
                     if index > 0 {
                         writer.next_sheet(name)?;
                     }
-                    let mut reader = CsvReader::with_delimiter(csv.as_slice(), delimiter);
+                    let mut cells = csv.as_slice();
+                    let mut reader =
+                        CsvReader::with_delimiter(&mut cells as &mut dyn std::io::Read, delimiter);
                     let mut record = Record::new();
                     while reader.read_record(&mut record)? {
                         writer.write_row(record.fields())?;
@@ -523,6 +562,13 @@ impl Converter for ToOds {
                 }
                 writer.finish()?;
             }
+            #[cfg(not(any(feature = "documents", not(feature = "trimmed"))))]
+            Source::Document => {
+                return Err(ConvertError::Unsupported(
+                    "Markdown is not in this build".to_string(),
+                ));
+            }
+            #[cfg(any(feature = "documents", not(feature = "trimmed")))]
             Source::Document => {
                 let text = crate::converters::input::read_text_document(&mut input)?;
                 let mut found = DocumentTables::new();
@@ -532,8 +578,11 @@ impl Converter for ToOds {
                     &mut found,
                 );
                 if found.tables.is_empty() {
-                    context
-                        .warning("the document has no table; the spreadsheet has one empty sheet");
+                    crate::converters::rows_document::without_table(
+                        &text,
+                        "the spreadsheet has one empty sheet",
+                        context,
+                    )?;
                 }
                 let first = found
                     .tables
@@ -550,6 +599,13 @@ impl Converter for ToOds {
                 }
                 writer.finish()?;
             }
+            #[cfg(not(any(feature = "iwork", not(feature = "trimmed"))))]
+            Source::Numbers => {
+                return Err(ConvertError::Unsupported(
+                    "Numbers is not in this build".to_string(),
+                ));
+            }
+            #[cfg(any(feature = "iwork", not(feature = "trimmed")))]
             Source::Numbers => {
                 let bytes = read_all(&mut input)?;
                 let package =
@@ -637,6 +693,10 @@ fn typed_xlsx_cell<'a>(
             }
         }
     }
+    // A duration the reader prints as `30:05:00`, hours uncapped.
+    if dated && let Some(serial) = elapsed_serial(text) {
+        return (XlsxCell::Number(serial), code, None);
+    }
     if let Some((serial, kind)) = iso_serial(text) {
         let code = if dated {
             code
@@ -665,6 +725,27 @@ fn typed_xlsx_cell<'a>(
     (XlsxCell::Text(text), None, Some(text))
 }
 
+/// `H:MM:SS` with any number of hours as days.
+fn elapsed_serial(text: &str) -> Option<f64> {
+    let mut parts = text.splitn(3, ':');
+    let (hours, minutes, seconds) = (parts.next()?, parts.next()?, parts.next()?);
+    let digits = |part: &str, length: Option<usize>| {
+        !part.is_empty()
+            && length.is_none_or(|length| part.len() == length)
+            && part.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    if !digits(hours, None) || !digits(minutes, Some(2)) || !digits(seconds, Some(2)) {
+        return None;
+    }
+    let (hours, minutes, seconds) = (
+        hours.parse::<f64>().ok()?,
+        minutes.parse::<f64>().ok()?,
+        seconds.parse::<f64>().ok()?,
+    );
+    (minutes < 60.0 && seconds < 60.0)
+        .then(|| (hours * 3600.0 + minutes * 60.0 + seconds) / 86_400.0)
+}
+
 /// A decimal as a workbook stores a number: an optional minus, digits
 /// without a leading zero (but `0.5`), an optional fraction, an optional
 /// exponent.
@@ -674,10 +755,10 @@ fn is_stored_number(text: &str) -> bool {
         Some(at) => (&body[..at], Some(&body[at + 1..])),
         None => (body, None),
     };
-    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let (integer, fraction) = mantissa.split_once_ascii(b'.').unwrap_or((mantissa, ""));
     let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
     let integer_ok = digits(integer) && (integer == "0" || !integer.starts_with('0'));
-    let fraction_ok = !mantissa.contains('.') || digits(fraction);
+    let fraction_ok = !mantissa.contains_ascii(b'.') || digits(fraction);
     let exponent_ok = exponent
         .is_none_or(|exponent| digits(exponent.strip_prefix(['+', '-']).unwrap_or(exponent)));
     integer_ok && fraction_ok && exponent_ok

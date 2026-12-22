@@ -65,6 +65,29 @@ median wall clock of the whole process, peak resident memory from GNU
 
 ## Results
 
+### 2026-12-08, the sheet read in pieces (`perf/pdf-xlsx-memory`)
+
+Not a harness run: other builds were running on the machine, so wall
+clock was not taken and the pass lines were not rerun against calamine.
+What was measured instead, on a workbook of the harness's seven columns
+and a million rows written with Python's `zipfile` (42.2 MB on disk,
+278.4 MB of sheet, 2.0 million shared strings in 63.8 MB): user-space
+instructions of the whole process (median of three, one pinned core),
+allocator calls and peak live heap from a counting allocator, and peak
+resident memory from GNU `time`. Before is 1.1.2 (f35980c).
+
+| Path | Instructions (billions) | Allocator calls (millions) | Peak live heap (MB) | Peak memory (MB) |
+|---|---|---|---|---|
+| xlsx -> csv, 1000000 rows | 35.6 -> 29.8 | 34.0 -> 8.0 | 385.3 -> 84.5 | 416.0 -> 86.3 |
+| xlsx -> json, 1000000 rows [extra] | 39.4 -> 33.5 | not counted | not counted | 484.6 -> 287.4 |
+
+The CSV, JSON, ODS, and Numbers written are byte for byte the same
+(Numbers but for its random document identifier), as they are on the 12
+workbook fixtures.
+
+commit: this one (on 077ec05)
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(TM) i7-13700K
+
 ### 2026-10-21, `v1-wrapup` branch, the 1.0.0 release run
 
 | Target | Ours | Reference | Result |
@@ -148,10 +171,10 @@ machine: Linux 7.1.5-ogc5.1.fc44.x86_64 x86_64, 24 cpus, 13th Gen Intel(R) Core(
 
 The writer streams and is the clear win: 284 MB/s of bytes handled in
 under 5 MB against a reference that holds the workbook. The reader is
-ahead of calamine on time and memory but holds the inflated sheet
-(326 MB of the 415 MB peak); a windowed inflate feeding the XML reader
-is the lever, recorded in `STATE.md`, and would make the read memory
-constant the way the CSV and JSON readers are. The numbers do not
+ahead of calamine on time and memory. Until 2026-12-08 it held the
+inflated sheet (326 MB of the 415 MB peak); it now reads the sheet and
+the shared strings in pieces, and what it holds is the file and the
+strings (86 MB where it held 416, on that day's input). The numbers do not
 justify claims about workbooks heavy in shared strings, styles, or
 merged cells.
 

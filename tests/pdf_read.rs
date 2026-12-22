@@ -5,6 +5,7 @@
 //! ending `-pageN` is read at page N); our writer's PDFs read back to
 //! their images; a JPEG comes out as its own bytes; and unsupported or
 //! broken files are refused.
+#![cfg(any(all(feature = "pdf", feature = "images"), not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;

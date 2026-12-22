@@ -8,6 +8,7 @@
 //! (nothing embedded); text is WinAnsi, and a character outside it is
 //! set as `?` and counted as a loss.
 
+use crate::io::scan::AsciiSearch;
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, OnceLock};
@@ -76,14 +77,82 @@ impl Default for PageSetup {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ComposeNotes {
     pub pages: usize,
-    /// Characters outside WinAnsi, set as `?`.
-    pub unset_characters: usize,
+    /// Characters no font covers, set as `?`.
+    pub unset: Uncovered,
     /// Images shown by their alt text: not found, or not readable.
     pub images: usize,
     /// Images set on the page.
     pub images_placed: usize,
     /// Raw HTML, dropped.
     pub html: usize,
+}
+
+/// Characters no font covers: how many, in which scripts, and the first
+/// few of them, so a report can say what font the document wanted.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Uncovered {
+    pub count: usize,
+    /// Each script met and its characters, in the order first met.
+    pub scripts: Vec<(&'static str, usize)>,
+    /// The first distinct characters, up to `SAMPLE_CHARACTERS`.
+    pub sample: String,
+}
+
+/// How many distinct characters an `Uncovered` keeps to show.
+const SAMPLE_CHARACTERS: usize = 12;
+
+impl Uncovered {
+    fn add(&mut self, char: char) {
+        self.count += 1;
+        let name = crate::io::font::script::script(char);
+        match self.scripts.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, count)) => *count += 1,
+            None => self.scripts.push((name, 1)),
+        }
+        if self.sample.chars().count() < SAMPLE_CHARACTERS && !self.sample.contains(char) {
+            self.sample.push(char);
+        }
+    }
+
+    /// The characters of `text` that would be set as `?` with `fonts`
+    /// supplied and no others to search: those outside WinAnsi (what the
+    /// standard fonts hold) that none of `fonts` has. White space and
+    /// control characters are not counted. A caller that fetches fonts on
+    /// demand asks this first to learn which scripts it needs.
+    pub fn of(text: &str, fonts: &[Arc<Font>]) -> Uncovered {
+        let mut uncovered = Uncovered::default();
+        let mut known: HashMap<char, bool> = HashMap::new();
+        for char in text.chars() {
+            if char.is_whitespace() || char.is_control() {
+                continue;
+            }
+            let covered = *known.entry(char).or_insert_with(|| {
+                win_ansi_byte(char).is_some() || fonts.iter().any(|font| font.glyph(char).is_some())
+            });
+            if !covered {
+                uncovered.add(char);
+            }
+        }
+        uncovered
+    }
+
+    /// The scripts with the most characters first (ties as first met).
+    pub fn ranked(&self) -> Vec<(&'static str, usize)> {
+        let mut scripts = self.scripts.clone();
+        scripts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        scripts
+    }
+
+    /// The scripts and their counts, largest first, and the sample:
+    /// `Cyrillic 6, Han 2, Kana 1 (Привет日本語)`.
+    pub fn describe(&self) -> String {
+        let listed: Vec<String> = self
+            .ranked()
+            .iter()
+            .map(|(name, count)| format!("{name} {count}"))
+            .collect();
+        format!("{} ({})", listed.join(", "), self.sample)
+    }
 }
 
 const BODY: f64 = 11.0;
@@ -130,8 +199,9 @@ enum Face {
 }
 
 /// The fonts text is set in beyond the base-14: a font the caller chose
-/// for all body text, and fonts found on this machine for the characters
-/// the standard fonts lack.
+/// for all body text, then, for the characters the standard fonts lack,
+/// fonts the caller supplied (the first that has the character, in the
+/// order given) and fonts found on this machine.
 pub struct Faces {
     forced: Option<usize>,
     fonts: Vec<Arc<Font>>,
@@ -162,6 +232,16 @@ impl Faces {
             system: system.then(SystemFonts::default),
             cache: HashMap::new(),
         }
+    }
+
+    /// Adds fonts the caller supplies for the characters the standard
+    /// fonts lack: searched in the order given, before the machine's.
+    pub fn with_fonts(mut self, fonts: &[Arc<Font>]) -> Faces {
+        for font in fonts {
+            self.fonts.push(font.clone());
+            self.embedded.push(None);
+        }
+        self
     }
 
     /// Only the base-14 fonts: characters outside WinAnsi are `?`.
@@ -607,8 +687,7 @@ impl<'w, 'a> Composer<'w, 'a> {
             Face::Standard | Face::Missing => {
                 let font = style.font();
                 self.use_font(font);
-                let (bytes, missing) = win_ansi(text);
-                self.notes.unset_characters += missing;
+                let bytes = win_ansi(text, &mut self.notes.unset);
                 (font.resource().to_string(), literal(&bytes))
             }
         };
@@ -804,12 +883,18 @@ impl<'w, 'a> Composer<'w, 'a> {
             }
         }
         let pad = 2.0 * CELL_PAD;
+        // Too many columns for even a character each: the rows as lines
+        // of text, cells between bars, so nothing runs off the page.
+        if columns as f64 * (pad + BODY) > available {
+            self.table_as_text(table);
+            return;
+        }
         let natural_total: f64 = natural.iter().map(|width| width + pad).sum();
+        let least_total: f64 = least.iter().map(|width| width + pad).sum();
         let widths: Vec<f64> = if natural_total <= available {
             natural.iter().map(|width| width + pad).collect()
-        } else {
-            let least_total: f64 = least.iter().map(|width| width + pad).sum();
-            let extra = (available - least_total).max(0.0);
+        } else if least_total <= available {
+            let extra = available - least_total;
             let wants: f64 = natural
                 .iter()
                 .zip(&least)
@@ -821,7 +906,22 @@ impl<'w, 'a> Composer<'w, 'a> {
                 .zip(&least)
                 .map(|(n, l)| l + pad + extra * (n - l) / wants)
                 .collect()
+        } else {
+            // The longest words do not fit side by side: each column gets
+            // a character's width and a share of the rest by its longest
+            // word, and words wider than their column break by characters.
+            let floor = pad + BODY;
+            let over: Vec<f64> = least.iter().map(|l| (l + pad - floor).max(0.0)).collect();
+            let over_total = over.iter().sum::<f64>().max(1.0);
+            let share = available - columns as f64 * floor;
+            over.iter()
+                .map(|over| floor + share * over / over_total)
+                .collect()
         };
+        // A row taller than a page is split between lines across pages.
+        let page_lines = ((self.setup.height - 2.0 * self.setup.margin - pad) / BODY_LEADING)
+            .floor()
+            .max(1.0) as usize;
         self.room(BODY_LEADING + pad);
         for (header, cells) in &table.rows {
             let mut cell_lines: Vec<Vec<Line>> = Vec::new();
@@ -834,57 +934,103 @@ impl<'w, 'a> Composer<'w, 'a> {
                 }
                 cell_lines.push(break_lines(&runs, width - pad, BODY, &mut self.faces));
             }
-            let height = cell_lines.iter().map(Vec::len).max().unwrap_or(1).max(1) as f64
-                * BODY_LEADING
-                + pad;
-            if self.page_has_content && self.top - height < self.setup.margin {
+            let count = cell_lines.iter().map(Vec::len).max().unwrap_or(1).max(1);
+            let height = count as f64 * BODY_LEADING + pad;
+            if self.page_has_content && self.top - height < self.setup.margin && count <= page_lines
+            {
                 self.end_page();
             }
-            let row_top = self.top;
-            let mut x = left;
-            for (column, lines) in cell_lines.iter().enumerate() {
-                let width = widths[column];
-                let alignment = table
-                    .alignments
-                    .get(column)
-                    .copied()
-                    .unwrap_or(Alignment::None);
-                self.top = row_top - CELL_PAD;
-                for line in lines {
-                    let used = line.last().map_or(0.0, |piece| piece.x + piece.width);
-                    let shift = match alignment {
-                        Alignment::Right => width - pad - used,
-                        Alignment::Center => (width - pad - used) / 2.0,
-                        _ => 0.0,
-                    };
-                    self.set_line(line, x + CELL_PAD + shift.max(0.0), BODY, BODY_LEADING);
+            let mut from = 0;
+            loop {
+                let margin = self.setup.margin;
+                let lines_left = |top: f64| ((top - margin - pad) / BODY_LEADING).floor();
+                if lines_left(self.top) < 1.0 && self.page_has_content {
+                    self.end_page();
                 }
-                x += width;
+                let to = count.min(from + lines_left(self.top).max(1.0) as usize);
+                self.table_row(&cell_lines, from..to, &widths, left, &table.alignments);
+                from = to;
+                if from >= count {
+                    break;
+                }
+                self.end_page();
             }
-            // The row's grid.
-            let bottom = row_top - height;
-            let right = left + widths.iter().sum::<f64>();
-            let mut grid = format!(
-                "0.5 G 0.5 w {l} {t} m {r} {t} l S {l} {b} m {r} {b} l S",
-                l = number_text(left),
-                r = number_text(right),
+        }
+        self.pending_space = BLOCK_SPACE;
+    }
+
+    /// Sets lines `range` of a row's cells, and their grid, from the top.
+    fn table_row(
+        &mut self,
+        cell_lines: &[Vec<Line>],
+        range: std::ops::Range<usize>,
+        widths: &[f64],
+        left: f64,
+        alignments: &[Alignment],
+    ) {
+        let pad = 2.0 * CELL_PAD;
+        let height = range.len() as f64 * BODY_LEADING + pad;
+        let row_top = self.top;
+        let mut x = left;
+        for (column, lines) in cell_lines.iter().enumerate() {
+            let width = widths[column];
+            let alignment = alignments.get(column).copied().unwrap_or(Alignment::None);
+            self.top = row_top - CELL_PAD;
+            let shown = range.start.min(lines.len())..range.end.min(lines.len());
+            for line in &lines[shown] {
+                let used = line.last().map_or(0.0, |piece| piece.x + piece.width);
+                let shift = match alignment {
+                    Alignment::Right => width - pad - used,
+                    Alignment::Center => (width - pad - used) / 2.0,
+                    _ => 0.0,
+                };
+                self.set_line(line, x + CELL_PAD + shift.max(0.0), BODY, BODY_LEADING);
+            }
+            x += width;
+        }
+        // The row's grid.
+        let bottom = row_top - height;
+        let right = left + widths.iter().sum::<f64>();
+        let mut grid = format!(
+            "0.5 G 0.5 w {l} {t} m {r} {t} l S {l} {b} m {r} {b} l S",
+            l = number_text(left),
+            r = number_text(right),
+            t = number_text(row_top),
+            b = number_text(bottom)
+        );
+        let mut edge = left;
+        for width in std::iter::once(&0.0).chain(widths.iter()) {
+            edge += width;
+            grid.push_str(&format!(
+                " {x} {t} m {x} {b} l S",
+                x = number_text(edge),
                 t = number_text(row_top),
                 b = number_text(bottom)
-            );
-            let mut edge = left;
-            for width in std::iter::once(&0.0).chain(widths.iter()) {
-                edge += width;
-                grid.push_str(&format!(
-                    " {x} {t} m {x} {b} l S",
-                    x = number_text(edge),
-                    t = number_text(row_top),
-                    b = number_text(bottom)
-                ));
+            ));
+        }
+        grid.push_str(" 0 G\n");
+        self.content.push_str(&grid);
+        self.top = bottom;
+        self.page_has_content = true;
+    }
+
+    /// A table too wide to set as one: each row a paragraph, its cells
+    /// between bars, a header row bold.
+    fn table_as_text(&mut self, table: TableBuild) {
+        for (header, cells) in table.rows {
+            for (column, cell) in cells.into_iter().enumerate() {
+                if column > 0 {
+                    self.runs.push(Run {
+                        text: " | ".to_string(),
+                        style: Style::default(),
+                    });
+                }
+                for mut run in cell {
+                    run.style.bold |= header;
+                    self.runs.push(run);
+                }
             }
-            grid.push_str(" 0 G\n");
-            self.content.push_str(&grid);
-            self.top = bottom;
-            self.page_has_content = true;
+            self.flush_runs();
         }
         self.pending_space = BLOCK_SPACE;
     }
@@ -1037,7 +1183,9 @@ impl<'a> EventSink<'a> for Composer<'_, '_> {
                 Some(code) => code.push_str(&text),
                 // A tab in running text is spacing (tab stops are not
                 // laid out); no font draws it.
-                None if text.contains('\t') => self.push_text(&text.replace('\t', " "), false),
+                None if text.contains_ascii(b'\t') => {
+                    self.push_text(&text.replace('\t', " "), false)
+                }
                 None => self.push_text(&text, false),
             },
             Event::Code(text) => self.push_text(&text, true),
@@ -1109,26 +1257,67 @@ fn win_ansi_reverse() -> &'static [(u16, u8)] {
     })
 }
 
-/// `text` as WinAnsi bytes, and how many characters WinAnsi lacks (each
-/// set as `?`).
-fn win_ansi(text: &str) -> (Vec<u8>, usize) {
+/// `text` as WinAnsi bytes; each character WinAnsi lacks is set as `?`
+/// and noted in `uncovered`.
+fn win_ansi(text: &str, uncovered: &mut Uncovered) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(text.len());
-    let mut missing = 0;
     for char in text.chars() {
         match win_ansi_byte(char) {
             Some(byte) => bytes.push(byte),
             None => {
                 bytes.push(b'?');
-                missing += 1;
+                uncovered.add(char);
             }
         }
     }
-    (bytes, missing)
+    bytes
+}
+
+/// Characters a Japanese line may not start with (gyōtō kinsoku): closing
+/// brackets and punctuation, small kana, the long-vowel mark, and the
+/// iteration marks.
+const NO_LINE_START: &str = "、。，．,.・：；？！!?)]}ー‐–〜～…‥」』）〕］｝〉》】〙〗｣’”ゝゞヽヾ々ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶ゛゜｡､ｧｨｩｪｫｬｭｮｯｰ";
+
+/// Characters a Japanese line may not end with (gyōmatsu kinsoku):
+/// opening brackets and quotes.
+const NO_LINE_END: &str = "「『（〔［｛〈《【〘〖｢‘“([{";
+
+/// A word split where Japanese allows a line break: between two
+/// characters either of which is Japanese (or full width), unless the
+/// second may not start a line or the first may not end one. Latin runs
+/// stay whole. A word with no Japanese is one segment.
+fn japanese_segments(word: &str) -> Vec<&str> {
+    if word.is_ascii() {
+        return if word.is_empty() {
+            Vec::new()
+        } else {
+            vec![word]
+        };
+    }
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut previous: Option<char> = None;
+    for (at, char) in word.char_indices() {
+        if let Some(before) = previous {
+            let japanese = crate::io::pdf::text::is_cjk_char(before)
+                || crate::io::pdf::text::is_cjk_char(char);
+            if japanese && !NO_LINE_START.contains(char) && !NO_LINE_END.contains(before) {
+                segments.push(&word[start..at]);
+                start = at;
+            }
+        }
+        previous = Some(char);
+    }
+    if start < word.len() {
+        segments.push(&word[start..]);
+    }
+    segments
 }
 
 /// Breaks runs into lines at most `width` wide, first fit: words go on a
-/// line while they fit; a word wider than a line is split by characters;
-/// a `"\n"` run ends the line.
+/// line while they fit (Japanese breaking between characters by its
+/// kinsoku rules); a word wider than a line is split by characters; a
+/// `"\n"` run ends the line.
 fn break_lines(runs: &[Run], width: f64, size: f64, faces: &mut Faces) -> Vec<Line> {
     // Words: pieces of one or more styles with no space between them,
     // each with the space that follows it.
@@ -1168,8 +1357,24 @@ fn break_lines(runs: &[Run], width: f64, size: f64, faces: &mut Faces) -> Vec<Li
                     },
                 ));
             }
-            if !part.is_empty() {
-                current.pieces.push((part.to_string(), run.style.clone()));
+            // Japanese breaks between characters (kinsoku rules kept):
+            // each piece but the last ends a word with no space after it.
+            let segments = japanese_segments(part);
+            let last = segments.len().saturating_sub(1);
+            for (position, segment) in segments.into_iter().enumerate() {
+                current
+                    .pieces
+                    .push((segment.to_string(), run.style.clone()));
+                if position < last {
+                    words.push(std::mem::replace(
+                        &mut current,
+                        Word {
+                            pieces: Vec::new(),
+                            space_after: None,
+                            hard_break: false,
+                        },
+                    ));
+                }
             }
         }
     }
@@ -1266,6 +1471,19 @@ mod tests {
     }
 
     #[test]
+    fn japanese_breaks_between_characters_keeping_kinsoku() {
+        let segments = japanese_segments("「日本語」です。English語");
+        // The opening bracket stays with what follows, the closing one and
+        // the full stop with what precedes, and Latin stays whole.
+        assert_eq!(
+            segments,
+            vec!["「日", "本", "語」", "で", "す。", "English", "語"]
+        );
+        assert_eq!(japanese_segments("plain"), vec!["plain"]);
+        assert_eq!(japanese_segments("ちょっと"), vec!["ちょっ", "と"]);
+    }
+
+    #[test]
     fn words_fill_lines_first_fit() {
         // "aaaa " is 4 x 556 + 278 = 2502 units: two words fit in 5 points
         // at size 1, three do not.
@@ -1279,8 +1497,20 @@ mod tests {
 
     #[test]
     fn win_ansi_maps_and_counts_the_rest() {
-        let (bytes, missing) = win_ansi("a€“é—✓");
-        assert_eq!(bytes, [b'a', 0x80, 0x93, 0xe9, 0x97, b'?']);
-        assert_eq!(missing, 1);
+        let mut uncovered = Uncovered::default();
+        let bytes = win_ansi("a€“é—✓Привет", &mut uncovered);
+        assert_eq!(&bytes[..6], [b'a', 0x80, 0x93, 0xe9, 0x97, b'?']);
+        assert_eq!(uncovered.count, 7);
+        assert_eq!(uncovered.scripts, [("Symbols", 1), ("Cyrillic", 6)]);
+        assert_eq!(uncovered.describe(), "Cyrillic 6, Symbols 1 (✓Привет)");
+    }
+
+    #[test]
+    fn uncovered_text_is_what_no_supplied_font_has() {
+        let none = Uncovered::of("Héllo – “ok”\n\tПривет 日本語 Привет", &[]);
+        assert_eq!(none.count, 15);
+        assert_eq!(none.scripts, [("Cyrillic", 12), ("Han", 3)]);
+        assert_eq!(none.sample, "Привет日本語");
+        assert_eq!(Uncovered::of("plain café", &[]), Uncovered::default());
     }
 }

@@ -1,6 +1,7 @@
 //! The WebP reader against files Pillow's libwebp wrote: every image
 //! decodes to the pixels libwebp decodes (`.pix` beside it), and every
 //! corrupt file is refused.
+#![cfg(any(feature = "images", not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;

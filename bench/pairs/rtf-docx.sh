@@ -12,8 +12,8 @@ source "bench/pairs/pages-json.sh"
 rtf_inputs() {
   pages_inputs
   for name in styled prose; do
-    [ -f "$data/$name.docx" ] || "$sublime" -q convert "$data/$name.pages" "$data/$name.docx" --to docx
-    [ -f "$data/$name.rtf" ] || "$sublime" -q convert "$data/$name.docx" "$data/$name.rtf" --to rtf
+    gen "$data/$name.docx" "$sublime" -q convert "$data/$name.pages" "$data/$name.docx" --to docx
+    gen "$data/$name.rtf" "$sublime" -q convert "$data/$name.docx" "$data/$name.rtf" --to rtf
   done
 }
 

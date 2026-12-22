@@ -4,11 +4,10 @@
 use std::io::Write;
 
 use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Tier};
-use crate::converters::input::read_text_document;
+use crate::converters::input::read_plain_text;
 use crate::event::Context;
 use crate::format::formats;
 use crate::io::html::HtmlWriter;
-use crate::io::text::reader::parse_into;
 
 const NAME: &str = "text-to-html";
 const FIDELITY_NOTE: &str =
@@ -23,9 +22,8 @@ impl Converter for TextToHtml {
         output: &mut dyn Write,
         _context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
-        let text = read_text_document(&mut input)?;
         let mut writer = HtmlWriter::streaming(output);
-        parse_into(&text, &mut writer);
+        read_plain_text(&mut input, &mut writer)?;
         writer.finish()?;
         output.flush()?;
         Ok(())

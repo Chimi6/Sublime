@@ -135,8 +135,14 @@ pub fn run(args: &ConvertArgs, renderer: &mut dyn Sink) -> Result<ExitCode, CliE
                 input.display()
             )));
         }
-        let converters = registry::converters_for(from, to, plan_options.via);
-        let plan = planner::plan(converters, from, to, &plan_options)?;
+        let plan = registry::plan_with(
+            from,
+            to,
+            &plan_options,
+            args.resize.is_set() || args.copy.is_set(),
+            &args.copy,
+            false,
+        )?;
         jobs.push(Job {
             input,
             output,
@@ -234,7 +240,8 @@ fn convert_all(
         for _ in 0..workers {
             let next = &next;
             let finished = &finished;
-            scope.spawn(move || {
+            let worker = std::thread::Builder::new().stack_size(crate::limits::STACK);
+            let started = worker.spawn_scoped(scope, move || {
                 loop {
                     let index = {
                         let Ok(mut cursor) = next.lock() else {
@@ -261,6 +268,7 @@ fn convert_all(
                     finished.ready.notify_one();
                 }
             });
+            started.expect("a batch worker starts");
         }
         let mut reported = 0usize;
         while reported < jobs.len() {
@@ -356,9 +364,18 @@ pub fn write_via_part(
     context: &mut Context<'_>,
 ) -> Result<(), CliError> {
     let mut parts = FileParts::new(output);
+    // A file of one part takes the amendments (`FileParts::amend`).
+    context.output_rewindable = true;
     let executed = planner::execute_parts(plan, input, &mut parts, context);
+    context.output_rewindable = false;
     match executed {
-        Ok(()) => parts.finish(context),
+        Ok(()) => {
+            if let Err(error) = parts.amend(context) {
+                parts.discard();
+                return Err(error);
+            }
+            parts.finish(context)
+        }
         Err(error) => {
             parts.discard();
             Err(CliError::Convert(error))
@@ -402,6 +419,34 @@ impl FileParts {
             })?;
         }
         Ok(())
+    }
+
+    /// Writes what the last converter asked to have written over its
+    /// output (`Amendment`), when the output is one file.
+    fn amend(&mut self, context: &mut Context<'_>) -> Result<(), CliError> {
+        if context.amendments.is_empty() {
+            return Ok(());
+        }
+        let [(_, temporary)] = self.written.as_slice() else {
+            context.abandon_amendments();
+            return Ok(());
+        };
+        let temporary = temporary.clone();
+        self.close_current()?;
+        let amendments = std::mem::take(&mut context.amendments);
+        let amended = (|| {
+            use std::io::{Seek, SeekFrom};
+            let mut file = fs::OpenOptions::new().write(true).open(&temporary)?;
+            for amendment in &amendments {
+                file.seek(SeekFrom::Start(amendment.offset))?;
+                file.write_all(&amendment.bytes)?;
+            }
+            Ok(())
+        })();
+        amended.map_err(|error| CliError::Io {
+            action: format!("writing '{}'", self.output.display()),
+            error,
+        })
     }
 
     fn discard(&mut self) {
@@ -477,6 +522,9 @@ impl FileParts {
     }
 }
 
+/// The buffer between a converter and its output file.
+const OUTPUT_BUFFER: usize = 256 * 1024;
+
 impl crate::converter::Parts for FileParts {
     fn part(&mut self, name: &str) -> std::io::Result<&mut dyn Write> {
         if let Some(mut writer) = self.current.take() {
@@ -485,7 +533,19 @@ impl crate::converter::Parts for FileParts {
         let temporary = self.temporary(self.written.len());
         let file = File::create(&temporary)?;
         self.written.push((name.to_string(), temporary));
-        Ok(self.current.insert(BufWriter::new(file)))
+        // Writes of a few hundred kilobytes: a stream written a block at
+        // a time (decoded audio) would otherwise be a call to the system
+        // every 8 KB.
+        Ok(self
+            .current
+            .insert(BufWriter::with_capacity(OUTPUT_BUFFER, file)))
+    }
+
+    fn current(&mut self) -> std::io::Result<&mut dyn Write> {
+        match &mut self.current {
+            Some(writer) => Ok(writer),
+            None => Err(crate::converter::no_part_started()),
+        }
     }
 }
 
@@ -540,7 +600,7 @@ fn collect_directory(
         let mut names: Vec<PathBuf> = entries
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
             .collect();
-        names.sort();
+        crate::order::sort(&mut names);
         for path in names {
             if path.is_dir() && !super::is_package_folder(&path) {
                 if recursive {
@@ -597,7 +657,7 @@ fn expand_glob(pattern: &str) -> Result<Vec<PathBuf>, CliError> {
     };
     let mut matches = Vec::new();
     walk_glob(&start, &segments, &mut matches);
-    matches.sort();
+    crate::order::sort(&mut matches);
     // Paths under "." read better without the prefix.
     let cleaned = matches
         .into_iter()

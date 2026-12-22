@@ -7,7 +7,10 @@ use std::io::Write;
 use crate::cli::args::InspectArgs;
 use crate::cli::{CliError, ExitCode};
 
-#[cfg(feature = "dev-tools")]
+#[cfg(all(
+    feature = "dev-tools",
+    any(feature = "iwork", not(feature = "trimmed"))
+))]
 pub fn run(args: &InspectArgs, stdout: &mut dyn Write) -> Result<ExitCode, CliError> {
     let package = std::fs::read(&args.path).map_err(|error| CliError::Io {
         action: format!("reading {}", args.path),
@@ -33,7 +36,10 @@ pub fn run(args: &InspectArgs, stdout: &mut dyn Write) -> Result<ExitCode, CliEr
     Ok(ExitCode::Success)
 }
 
-#[cfg(not(feature = "dev-tools"))]
+#[cfg(not(all(
+    feature = "dev-tools",
+    any(feature = "iwork", not(feature = "trimmed"))
+)))]
 pub fn run(_args: &InspectArgs, _stdout: &mut dyn Write) -> Result<ExitCode, CliError> {
     Err(CliError::Io {
         action: "inspect".to_string(),

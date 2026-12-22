@@ -18,12 +18,16 @@ pub(crate) fn convert_options(
         strict: args.strict,
         sheet: args.sheet.clone(),
         quality: args.quality,
+        bitrate: args.bitrate,
         effort: args.effort,
         delimiter: args.delimiter,
         base,
         page: args.page,
-        width: args.width,
         font: font_option(args.font.as_deref())?,
+        fonts: Vec::new(),
+        resize: (*args.resize).clone(),
+        copy: (*args.copy).clone(),
+        adts_tags: args.adts_tags,
     })
 }
 
@@ -37,6 +41,9 @@ fn given_settings(args: &crate::cli::args::ConvertArgs) -> Vec<crate::format::Se
     if args.effort.is_some() {
         given.push(Setting::Effort);
     }
+    if args.bitrate.is_some() {
+        given.push(Setting::Bitrate);
+    }
     if args.sheet.is_some() {
         given.push(Setting::Sheet);
     }
@@ -49,10 +56,48 @@ fn given_settings(args: &crate::cli::args::ConvertArgs) -> Vec<crate::format::Se
     if args.delimiter.is_some() {
         given.push(Setting::Delimiter);
     }
-    if args.width.is_some() {
-        given.push(Setting::Width);
+    let resize = &args.resize;
+    let resizing = [
+        (resize.width.is_some(), Setting::Width),
+        (resize.height.is_some(), Setting::Height),
+        (resize.fit.is_some(), Setting::Fit),
+        (resize.scale.is_some(), Setting::Scale),
+        (resize.sizes.is_some(), Setting::Sizes),
+    ];
+    for (is_given, setting) in resizing {
+        if is_given {
+            given.push(setting);
+        }
+    }
+    given.extend(copy_settings(&args.copy));
+    if args.adts_tags {
+        given.push(Setting::AdtsTags);
     }
     given
+}
+
+/// The stream-copy options given, as settings.
+pub(crate) fn copy_settings(
+    copy: &crate::media::options::CopyOptions,
+) -> Vec<crate::format::Setting> {
+    use crate::format::Setting;
+    let given = [
+        (copy.no_audio, Setting::NoAudio),
+        (copy.no_video, Setting::NoVideo),
+        (copy.audio_track.is_some(), Setting::AudioTrack),
+        (copy.strip_metadata, Setting::StripMetadata),
+        (copy.rotate.is_some(), Setting::Rotate),
+        (copy.start.is_some(), Setting::Start),
+        (copy.end.is_some(), Setting::End),
+        (copy.layout.is_some(), Setting::Layout),
+        (copy.drop_unsupported, Setting::DropUnsupported),
+        (copy.codec.is_some(), Setting::Codec),
+    ];
+    given
+        .into_iter()
+        .filter(|(is_given, _)| *is_given)
+        .map(|(_, setting)| setting)
+        .collect()
 }
 
 /// Each option given that nothing being converted honours (`honoured`,
@@ -133,6 +178,13 @@ impl crate::converter::RewindableRead for InputSource {
             InputSource::Package(bytes) => bytes.seek_to(position),
         }
     }
+
+    fn length(&self) -> Option<u64> {
+        match self {
+            InputSource::File(file) => crate::converter::RewindableRead::length(file),
+            InputSource::Package(bytes) => crate::converter::RewindableRead::length(bytes),
+        }
+    }
 }
 
 /// Opens `path`: a package folder is zipped, anything else opened.
@@ -168,7 +220,7 @@ fn zip_folder(root: &std::path::Path) -> std::io::Result<Vec<u8>> {
             }
         }
     }
-    files.sort();
+    crate::order::sort(&mut files);
     let mut zip = crate::io::zip::ZipWriter::new(Vec::new());
     for path in files {
         let Ok(relative) = path.strip_prefix(root) else {
@@ -181,4 +233,20 @@ fn zip_folder(root: &std::path::Path) -> std::io::Result<Vec<u8>> {
         zip.add(&name.join("/"), &std::fs::read(&path)?)?;
     }
     zip.finish()
+}
+
+/// Merging images into a PDF in a build without the images or the pdf
+/// family: it says so (`merge.rs` is the command).
+#[cfg(not(any(all(feature = "images", feature = "pdf"), not(feature = "trimmed"))))]
+pub mod merge {
+    use crate::cli::args::ConvertArgs;
+    use crate::cli::{CliError, ExitCode};
+    use crate::event::Sink;
+
+    pub fn run(_args: &ConvertArgs, _renderer: &mut dyn Sink) -> Result<ExitCode, CliError> {
+        Err(CliError::Usage(
+            "merging images into a PDF is not in this build: it needs the images and pdf families"
+                .to_string(),
+        ))
+    }
 }

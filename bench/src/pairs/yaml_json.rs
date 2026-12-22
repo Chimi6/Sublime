@@ -9,8 +9,7 @@
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 
-use sublime::converters::json_to_yaml::JsonToYaml;
-use sublime::converters::yaml_to_json::YamlToJson;
+use sublime::converters::hub;
 
 use crate::common::{parse_rows, run_ours};
 
@@ -20,8 +19,8 @@ pub fn run(mode: &str, args: &[String]) -> Result<(), String> {
         ("gen-yaml-prose", [units, path]) => generate_yaml_prose(units, path),
         ("gen-json", [units, path]) => generate_json(units, path),
         ("gen-json-prose", [units, path]) => generate_json_prose(units, path),
-        ("ours-yaml-json", [input, output]) => run_ours(&YamlToJson, input, output),
-        ("ours-json-yaml", [input, output]) => run_ours(&JsonToYaml, input, output),
+        ("ours-yaml-json", [input, output]) => run_ours(&hub::YAML_TO_JSON, input, output),
+        ("ours-json-yaml", [input, output]) => run_ours(&hub::JSON_TO_YAML, input, output),
         ("crates-yaml-json", [input, output]) => crates_yaml_to_json(input, output),
         ("crates-json-yaml", [input, output]) => crates_json_to_yaml(input, output),
         _ => Err(

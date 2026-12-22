@@ -24,6 +24,9 @@ const fn make_table() -> [u32; 256] {
 /// step with independent lookups, where the one-table loop is a
 /// dependent chain per byte.
 const SLICES: usize = 16;
+/// From this many bytes an input is checked as four interleaved streams:
+/// below it joining them costs more than the one chain's waiting.
+const SPLIT_AT: usize = 4096;
 
 const fn make_tables() -> [[u32; 256]; SLICES] {
     let mut tables = [[0u32; 256]; SLICES];
@@ -51,7 +54,6 @@ static TABLES: [[u32; 256]; SLICES] = make_tables();
 /// one interleaved loop (two independent chains keep the core busy where
 /// one waits on itself) and the halves are joined with `combine`.
 pub fn crc32_update(previous: u32, bytes: &[u8]) -> u32 {
-    const SPLIT_AT: usize = 8 * SLICES;
     if bytes.len() < SPLIT_AT {
         return crc32_serial(previous, bytes);
     }
@@ -78,11 +80,11 @@ pub fn crc32_update(previous: u32, bytes: &[u8]) -> u32 {
         value_d = fold_piece(value_d, piece_d);
     }
     // The three joins carry a checksum over the same length, so the
-    // operator for that length is built once and applied three times.
-    let carry = zero_operator(part);
-    let mut crc = times(&carry, !value_a) ^ !value_b;
-    crc = times(&carry, crc) ^ !value_c;
-    crc = times(&carry, crc) ^ !value_d;
+    // power for that length is worked out once and applied three times.
+    let carry = power_for(part);
+    let mut crc = multiply(carry, !value_a) ^ !value_b;
+    crc = multiply(carry, crc) ^ !value_c;
+    crc = multiply(carry, crc) ^ !value_d;
     crc32_serial(crc, tail)
 }
 
@@ -126,79 +128,67 @@ fn fold_piece(value: u32, piece: &[u8]) -> u32 {
 }
 
 /// The checksum of two byte strings joined, from their own checksums
-/// and the second one's length: the first is carried over `length`
-/// zero bytes by GF(2) matrix powers of the polynomial (zlib's method).
+/// and the second one's length: the first, as a polynomial, is
+/// multiplied by x to the power of the second's bits, which is what
+/// running it over that many zero bytes does.
 pub fn combine(first: u32, second: u32, length: usize) -> u32 {
-    if length == 0 {
-        return first;
-    }
-    times(&zero_operator(length), first) ^ second
+    multiply(power_for(length), first) ^ second
 }
 
-/// The GF(2) matrix that carries a checksum over `length` zero bytes,
-/// by repeated squaring of the one-bit operator.
-fn zero_operator(length: usize) -> [u32; 32] {
-    let mut odd = [0u32; 32];
-    odd[0] = 0xEDB8_8320;
-    for (bit, cell) in odd.iter_mut().enumerate().skip(1) {
-        *cell = 1 << (bit - 1);
+const POLYNOMIAL: u32 = 0xEDB8_8320;
+
+/// The product of two polynomials modulo the CRC's, bits reflected as
+/// the checksum keeps them (the top bit is the constant term): `right`
+/// is taken times x at each step and added in wherever `left` has the
+/// term. Thirty-two steps with no branch on the data: joining checksums
+/// used to square a 32 by 32 bit matrix for every bit of the length,
+/// about 70,000 cycles a join, which made a file read in pieces of 8 KiB
+/// (a PNG's IDAT chunks, as libpng writes them) four times slower to
+/// check than one read whole.
+const fn multiply(left: u32, right: u32) -> u32 {
+    let mut product = 0u32;
+    let mut term = right;
+    let mut bit = 0;
+    while bit < 32 {
+        let has = (left >> (31 - bit)) & 1;
+        product ^= term & has.wrapping_neg();
+        let carry = term & 1;
+        term = (term >> 1) ^ (POLYNOMIAL & carry.wrapping_neg());
+        bit += 1;
     }
-    let mut even = square(&odd);
-    odd = square(&even);
-    let mut result = [0u32; 32];
-    for (bit, cell) in result.iter_mut().enumerate() {
-        *cell = 1 << bit;
+    product
+}
+
+/// x to the power 2^k modulo the polynomial, for k from 0 to 31; the
+/// powers repeat from there (x to the 2^32 is x again).
+const fn powers() -> [u32; 32] {
+    let mut table = [0u32; 32];
+    table[0] = 1 << 30;
+    let mut index = 1;
+    while index < 32 {
+        table[index] = multiply(table[index - 1], table[index - 1]);
+        index += 1;
     }
+    table
+}
+
+static POWERS: [u32; 32] = powers();
+
+/// x to the power of `length` bytes' bits: the product of the powers
+/// for the bits set in the length.
+fn power_for(length: usize) -> u32 {
+    let mut power = 1u32 << 31;
     let mut remaining = length;
-    loop {
-        even = square(&odd);
+    // Eight bits a byte: the length's lowest bit stands for x^8.
+    let mut index = 3;
+    while remaining != 0 {
         if remaining & 1 == 1 {
-            result = compose(&even, &result);
+            power = multiply(POWERS[index & 31], power);
         }
         remaining >>= 1;
-        if remaining == 0 {
-            break;
-        }
-        odd = square(&even);
-        if remaining & 1 == 1 {
-            result = compose(&odd, &result);
-        }
-        remaining >>= 1;
-        if remaining == 0 {
-            break;
-        }
+        index += 1;
     }
-    result
-}
-
-/// The matrix product `left * right` (apply `right`, then `left`).
-fn compose(left: &[u32; 32], right: &[u32; 32]) -> [u32; 32] {
-    let mut result = [0u32; 32];
-    for (cell, column) in result.iter_mut().zip(right) {
-        *cell = times(left, *column);
-    }
-    result
-}
-
-fn times(matrix: &[u32; 32], mut vector: u32) -> u32 {
-    let mut sum = 0u32;
-    let mut row = 0usize;
-    while vector != 0 {
-        if vector & 1 == 1 {
-            sum ^= matrix[row];
-        }
-        vector >>= 1;
-        row += 1;
-    }
-    sum
-}
-
-fn square(matrix: &[u32; 32]) -> [u32; 32] {
-    let mut result = [0u32; 32];
-    for (cell, column) in result.iter_mut().zip(matrix) {
-        *cell = times(matrix, *column);
-    }
-    result
+    power
 }
 
 pub fn crc32(bytes: &[u8]) -> u32 {

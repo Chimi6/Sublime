@@ -2,6 +2,8 @@
 //! styles, and fonts, with a package document that lists them and orders
 //! the chapters.
 
+use crate::io::scan::AsciiSearch;
+
 pub mod reader;
 pub mod writer;
 
@@ -11,7 +13,7 @@ pub use writer::write_epub;
 /// A link that leaves the book: one with a URL scheme (`https:`,
 /// `mailto:`), not a place in the book's own files.
 pub(crate) fn is_external(target: &str) -> bool {
-    let Some((scheme, rest)) = target.split_once(':') else {
+    let Some((scheme, rest)) = target.split_once_ascii(b':') else {
         return false;
     };
     let mut letters = scheme.chars();

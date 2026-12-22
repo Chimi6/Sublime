@@ -4,196 +4,537 @@
 use std::sync::OnceLock;
 
 use crate::converter::Entry;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+use crate::converters::audio;
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+use crate::converters::container;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
 use crate::converters::csv_to_json;
+#[cfg(any(
+    all(feature = "data", feature = "spreadsheets"),
+    not(feature = "trimmed")
+))]
 use crate::converters::csv_to_xlsx;
+#[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+use crate::converters::decode;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::docx_to_html::DocxToHtml;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::docx_to_markdown::DocxToMarkdown;
+#[cfg(any(
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 use crate::converters::docx_to_pages::DocxToPages;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::docx_to_text::DocxToText;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::epub;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::html_to_docx::HtmlToDocx;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::html_to_markdown::HtmlToMarkdown;
+#[cfg(any(
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 use crate::converters::html_to_pages::HtmlToPages;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::html_to_text::HtmlToText;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
 use crate::converters::hub;
+#[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 use crate::converters::image;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
 use crate::converters::json_to_csv;
+#[cfg(any(feature = "iwork", not(feature = "trimmed")))]
 use crate::converters::json_to_pages::JsonToPages;
-use crate::converters::json_to_toml::JsonToToml;
-use crate::converters::json_to_xml::JsonToXml;
-use crate::converters::json_to_yaml::JsonToYaml;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::markdown_json_to_markdown::MarkdownJsonToMarkdown;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::markdown_to_docx::MarkdownToDocx;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::markdown_to_html::MarkdownToHtml;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::markdown_to_json::MarkdownToJson;
+#[cfg(any(
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 use crate::converters::markdown_to_pages::MarkdownToPages;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::markdown_to_text::MarkdownToText;
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+use crate::converters::media;
+#[cfg(any(feature = "game", not(feature = "trimmed")))]
 use crate::converters::n64;
+#[cfg(any(
+    all(feature = "data", feature = "iwork"),
+    all(feature = "spreadsheets", feature = "iwork"),
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 use crate::converters::numbers;
+#[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
 use crate::converters::ods;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::odt;
+#[cfg(any(
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 use crate::converters::pages_to_docx::PagesToDocx;
+#[cfg(any(
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 use crate::converters::pages_to_html::PagesToHtml;
+#[cfg(any(feature = "iwork", not(feature = "trimmed")))]
 use crate::converters::pages_to_json::PagesToJson;
+#[cfg(any(
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 use crate::converters::pages_to_markdown::PagesToMarkdown;
+#[cfg(any(
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 use crate::converters::pages_to_text::PagesToText;
+#[cfg(any(all(feature = "documents", feature = "pdf"), not(feature = "trimmed")))]
 use crate::converters::pdf_to_document;
+#[cfg(any(all(feature = "documents", feature = "pdf"), not(feature = "trimmed")))]
 use crate::converters::pdf_to_text::PdfToText;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
 use crate::converters::rows;
+#[cfg(any(
+    all(feature = "data", feature = "documents"),
+    all(feature = "spreadsheets", feature = "documents"),
+    not(feature = "trimmed")
+))]
 use crate::converters::rows_document;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::rtf;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::text_to_docx::TextToDocx;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::text_to_html::TextToHtml;
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::text_to_markdown::TextToMarkdown;
+#[cfg(any(
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 use crate::converters::text_to_pages::TextToPages;
+#[cfg(any(
+    all(feature = "data", feature = "iwork"),
+    all(feature = "spreadsheets", feature = "iwork"),
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 use crate::converters::to_numbers;
+#[cfg(any(
+    all(feature = "documents", feature = "pdf"),
+    all(feature = "pdf", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 use crate::converters::to_pdf;
-use crate::converters::toml_to_json::TomlToJson;
+#[cfg(any(
+    all(feature = "data", feature = "spreadsheets"),
+    all(feature = "spreadsheets", feature = "documents"),
+    not(feature = "trimmed")
+))]
 use crate::converters::xlsx_to_csv;
-use crate::converters::xml_to_json::XmlToJson;
-use crate::converters::yaml_to_json::YamlToJson;
 use crate::format::Format;
 
-static CONVERTERS: [Entry; 140] = [
+static CONVERTERS: &[Entry] = &[
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
     csv_to_json::CSV_TO_JSON.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
     json_to_csv::JSON_TO_CSV.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     MarkdownToHtml.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     MarkdownToText.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     MarkdownToJson.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     MarkdownJsonToMarkdown.entry(),
+    #[cfg(any(feature = "iwork", not(feature = "trimmed")))]
     PagesToJson.entry(),
+    #[cfg(any(feature = "iwork", not(feature = "trimmed")))]
     JsonToPages.entry(),
+    #[cfg(any(
+        all(feature = "documents", feature = "iwork"),
+        not(feature = "trimmed")
+    ))]
     PagesToDocx.entry(),
+    #[cfg(any(
+        all(feature = "documents", feature = "iwork"),
+        not(feature = "trimmed")
+    ))]
     PagesToMarkdown.entry(),
+    #[cfg(any(
+        all(feature = "documents", feature = "iwork"),
+        not(feature = "trimmed")
+    ))]
     PagesToHtml.entry(),
+    #[cfg(any(
+        all(feature = "documents", feature = "iwork"),
+        not(feature = "trimmed")
+    ))]
     PagesToText.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     DocxToMarkdown.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     DocxToHtml.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     DocxToText.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     MarkdownToDocx.entry(),
+    #[cfg(any(
+        all(feature = "documents", feature = "iwork"),
+        not(feature = "trimmed")
+    ))]
     MarkdownToPages.entry(),
+    #[cfg(any(
+        all(feature = "documents", feature = "iwork"),
+        not(feature = "trimmed")
+    ))]
     TextToPages.entry(),
+    #[cfg(any(
+        all(feature = "documents", feature = "iwork"),
+        not(feature = "trimmed")
+    ))]
     HtmlToPages.entry(),
+    #[cfg(any(
+        all(feature = "documents", feature = "iwork"),
+        not(feature = "trimmed")
+    ))]
     DocxToPages.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     HtmlToMarkdown.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     HtmlToText.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     HtmlToDocx.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     TextToMarkdown.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     TextToHtml.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     TextToDocx.entry(),
+    #[cfg(any(all(feature = "documents", feature = "pdf"), not(feature = "trimmed")))]
     PdfToText.entry(),
+    #[cfg(any(all(feature = "documents", feature = "pdf"), not(feature = "trimmed")))]
     pdf_to_document::PDF_TO_MARKDOWN.entry(),
+    #[cfg(any(all(feature = "documents", feature = "pdf"), not(feature = "trimmed")))]
     pdf_to_document::PDF_TO_HTML.entry(),
+    #[cfg(any(all(feature = "documents", feature = "pdf"), not(feature = "trimmed")))]
     pdf_to_document::PDF_TO_DOCX.entry(),
+    #[cfg(any(all(feature = "documents", feature = "pdf"), not(feature = "trimmed")))]
     to_pdf::MARKDOWN_TO_PDF.entry(),
+    #[cfg(any(all(feature = "documents", feature = "pdf"), not(feature = "trimmed")))]
     to_pdf::HTML_TO_PDF.entry(),
+    #[cfg(any(all(feature = "documents", feature = "pdf"), not(feature = "trimmed")))]
     to_pdf::TEXT_TO_PDF.entry(),
+    #[cfg(any(all(feature = "documents", feature = "pdf"), not(feature = "trimmed")))]
     to_pdf::DOCX_TO_PDF.entry(),
+    #[cfg(any(all(feature = "pdf", feature = "iwork"), not(feature = "trimmed")))]
     to_pdf::PAGES_TO_PDF.entry(),
+    #[cfg(any(all(feature = "documents", feature = "pdf"), not(feature = "trimmed")))]
     to_pdf::RTF_TO_PDF.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     epub::EPUB_TO_DOCX.entry(),
+    #[cfg(any(
+        all(feature = "documents", feature = "iwork"),
+        not(feature = "trimmed")
+    ))]
     epub::EPUB_TO_PAGES.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     epub::EPUB_TO_RTF.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     epub::EPUB_TO_ODT.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     epub::EPUB_TO_MARKDOWN.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     epub::EPUB_TO_HTML.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     epub::EPUB_TO_TEXT.entry(),
+    #[cfg(any(all(feature = "documents", feature = "pdf"), not(feature = "trimmed")))]
     to_pdf::EPUB_TO_PDF.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     epub::DOCX_TO_EPUB.entry(),
+    #[cfg(any(
+        all(feature = "documents", feature = "iwork"),
+        not(feature = "trimmed")
+    ))]
     epub::PAGES_TO_EPUB.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     epub::RTF_TO_EPUB.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     epub::ODT_TO_EPUB.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     epub::MARKDOWN_TO_EPUB.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     epub::HTML_TO_EPUB.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     epub::TEXT_TO_EPUB.entry(),
+    #[cfg(any(all(feature = "documents", feature = "pdf"), not(feature = "trimmed")))]
     pdf_to_document::PDF_TO_EPUB.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     odt::ODT_TO_DOCX.entry(),
+    #[cfg(any(
+        all(feature = "documents", feature = "iwork"),
+        not(feature = "trimmed")
+    ))]
     odt::ODT_TO_PAGES.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     odt::ODT_TO_RTF.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     odt::ODT_TO_MARKDOWN.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     odt::ODT_TO_HTML.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     odt::ODT_TO_TEXT.entry(),
+    #[cfg(any(all(feature = "documents", feature = "pdf"), not(feature = "trimmed")))]
     to_pdf::ODT_TO_PDF.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     odt::DOCX_TO_ODT.entry(),
+    #[cfg(any(
+        all(feature = "documents", feature = "iwork"),
+        not(feature = "trimmed")
+    ))]
     odt::PAGES_TO_ODT.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     odt::RTF_TO_ODT.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     odt::MARKDOWN_TO_ODT.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     odt::HTML_TO_ODT.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     odt::TEXT_TO_ODT.entry(),
+    #[cfg(any(all(feature = "documents", feature = "pdf"), not(feature = "trimmed")))]
     pdf_to_document::PDF_TO_ODT.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     rtf::RTF_TO_DOCX.entry(),
+    #[cfg(any(
+        all(feature = "documents", feature = "iwork"),
+        not(feature = "trimmed")
+    ))]
     rtf::RTF_TO_PAGES.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     rtf::RTF_TO_MARKDOWN.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     rtf::RTF_TO_HTML.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     rtf::RTF_TO_TEXT.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     rtf::DOCX_TO_RTF.entry(),
+    #[cfg(any(
+        all(feature = "documents", feature = "iwork"),
+        not(feature = "trimmed")
+    ))]
     rtf::PAGES_TO_RTF.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     rtf::MARKDOWN_TO_RTF.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     rtf::HTML_TO_RTF.entry(),
+    #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     rtf::TEXT_TO_RTF.entry(),
-    TomlToJson.entry(),
-    JsonToToml.entry(),
-    YamlToJson.entry(),
-    JsonToYaml.entry(),
-    XmlToJson.entry(),
-    JsonToXml.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::TOML_TO_JSON.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::JSON_TO_TOML.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::YAML_TO_JSON.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::JSON_TO_YAML.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::XML_TO_JSON.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::JSON_TO_XML.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
     hub::TOML_TO_YAML.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
     hub::YAML_TO_TOML.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
     hub::TOML_TO_XML.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
     hub::XML_TO_TOML.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
     hub::YAML_TO_XML.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
     hub::XML_TO_YAML.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
     csv_to_json::TSV_TO_JSON.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
     csv_to_json::CSV_TO_JSONL.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
     csv_to_json::TSV_TO_JSONL.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
     json_to_csv::JSON_TO_TSV.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
     json_to_csv::JSONL_TO_CSV.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
     json_to_csv::JSONL_TO_TSV.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
     rows::CSV_TO_TSV.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
     rows::TSV_TO_CSV.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
     rows::JsonlToJson.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
     rows::JsonToJsonl.entry(),
+    #[cfg(any(
+        all(feature = "data", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
     xlsx_to_csv::XLSX_TO_CSV.entry(),
+    #[cfg(any(
+        all(feature = "data", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
     xlsx_to_csv::XLSX_TO_TSV.entry(),
+    #[cfg(any(
+        all(feature = "data", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
     xlsx_to_csv::XLSX_TO_JSON.entry(),
+    #[cfg(any(
+        all(feature = "spreadsheets", feature = "documents"),
+        not(feature = "trimmed")
+    ))]
     xlsx_to_csv::XLSX_TO_MARKDOWN.entry(),
+    #[cfg(any(all(feature = "data", feature = "iwork"), not(feature = "trimmed")))]
     numbers::NUMBERS_TO_CSV.entry(),
+    #[cfg(any(all(feature = "data", feature = "iwork"), not(feature = "trimmed")))]
     numbers::NUMBERS_TO_TSV.entry(),
+    #[cfg(any(all(feature = "data", feature = "iwork"), not(feature = "trimmed")))]
     numbers::NUMBERS_TO_JSON.entry(),
+    #[cfg(any(
+        all(feature = "documents", feature = "iwork"),
+        not(feature = "trimmed")
+    ))]
     numbers::NUMBERS_TO_MARKDOWN.entry(),
+    #[cfg(any(
+        all(feature = "spreadsheets", feature = "iwork"),
+        not(feature = "trimmed")
+    ))]
     numbers::NUMBERS_TO_XLSX.entry(),
+    #[cfg(any(
+        all(feature = "data", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
     ods::ODS_TO_CSV.entry(),
+    #[cfg(any(
+        all(feature = "data", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
     ods::ODS_TO_TSV.entry(),
+    #[cfg(any(
+        all(feature = "data", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
     ods::ODS_TO_JSON.entry(),
+    #[cfg(any(
+        all(feature = "spreadsheets", feature = "documents"),
+        not(feature = "trimmed")
+    ))]
     ods::ODS_TO_MARKDOWN.entry(),
+    #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
     ods::ODS_TO_XLSX.entry(),
+    #[cfg(any(
+        all(feature = "spreadsheets", feature = "iwork"),
+        not(feature = "trimmed")
+    ))]
     ods::ODS_TO_NUMBERS.entry(),
+    #[cfg(any(
+        all(feature = "data", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
     ods::CSV_TO_ODS.entry(),
+    #[cfg(any(
+        all(feature = "data", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
     ods::TSV_TO_ODS.entry(),
+    #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
     ods::XLSX_TO_ODS.entry(),
+    #[cfg(any(
+        all(feature = "data", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
     ods::JSON_TO_ODS.entry(),
+    #[cfg(any(
+        all(feature = "spreadsheets", feature = "documents"),
+        not(feature = "trimmed")
+    ))]
     ods::MARKDOWN_TO_ODS.entry(),
+    #[cfg(any(
+        all(feature = "spreadsheets", feature = "iwork"),
+        not(feature = "trimmed")
+    ))]
     ods::NUMBERS_TO_ODS.entry(),
+    #[cfg(any(all(feature = "data", feature = "iwork"), not(feature = "trimmed")))]
     to_numbers::CSV_TO_NUMBERS.entry(),
+    #[cfg(any(all(feature = "data", feature = "iwork"), not(feature = "trimmed")))]
     to_numbers::TSV_TO_NUMBERS.entry(),
+    #[cfg(any(
+        all(feature = "spreadsheets", feature = "iwork"),
+        not(feature = "trimmed")
+    ))]
     to_numbers::XLSX_TO_NUMBERS.entry(),
+    #[cfg(any(all(feature = "data", feature = "iwork"), not(feature = "trimmed")))]
     to_numbers::JSON_TO_NUMBERS.entry(),
+    #[cfg(any(
+        all(feature = "documents", feature = "iwork"),
+        not(feature = "trimmed")
+    ))]
     to_numbers::MARKDOWN_TO_NUMBERS.entry(),
+    #[cfg(any(
+        all(feature = "spreadsheets", feature = "documents"),
+        not(feature = "trimmed")
+    ))]
     rows_document::MARKDOWN_TO_XLSX.entry(),
+    #[cfg(any(
+        all(feature = "data", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
     json_to_csv::JSON_TO_XLSX.entry(),
+    #[cfg(any(all(feature = "data", feature = "documents"), not(feature = "trimmed")))]
     rows_document::MARKDOWN_TABLES_TO_JSON.entry(),
+    #[cfg(any(all(feature = "data", feature = "documents"), not(feature = "trimmed")))]
     rows_document::JSON_TO_MARKDOWN.entry(),
+    #[cfg(any(
+        all(feature = "data", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
     csv_to_xlsx::CSV_TO_XLSX.entry(),
+    #[cfg(any(
+        all(feature = "data", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
     csv_to_xlsx::TSV_TO_XLSX.entry(),
+    #[cfg(any(all(feature = "data", feature = "documents"), not(feature = "trimmed")))]
     rows_document::CSV_TO_MARKDOWN.entry(),
+    #[cfg(any(all(feature = "data", feature = "documents"), not(feature = "trimmed")))]
     rows_document::TSV_TO_MARKDOWN.entry(),
+    #[cfg(any(all(feature = "data", feature = "documents"), not(feature = "trimmed")))]
     rows_document::MARKDOWN_TO_CSV.entry(),
+    #[cfg(any(all(feature = "data", feature = "documents"), not(feature = "trimmed")))]
     rows_document::MARKDOWN_TO_TSV.entry(),
+    #[cfg(any(feature = "game", not(feature = "trimmed")))]
     n64::Z64_TO_V64.entry(),
+    #[cfg(any(feature = "game", not(feature = "trimmed")))]
     n64::Z64_TO_N64.entry(),
+    #[cfg(any(feature = "game", not(feature = "trimmed")))]
     n64::V64_TO_Z64.entry(),
+    #[cfg(any(feature = "game", not(feature = "trimmed")))]
     n64::V64_TO_N64.entry(),
+    #[cfg(any(feature = "game", not(feature = "trimmed")))]
     n64::N64_TO_Z64.entry(),
+    #[cfg(any(feature = "game", not(feature = "trimmed")))]
     n64::N64_TO_V64.entry(),
 ];
 
@@ -202,8 +543,57 @@ static CONVERTERS: [Entry; 140] = [
 pub fn all_converters() -> &'static [Entry] {
     static ALL: OnceLock<Vec<Entry>> = OnceLock::new();
     ALL.get_or_init(|| {
+        #[cfg_attr(
+            not(any(
+                feature = "pdf",
+                feature = "images",
+                feature = "audio",
+                feature = "media",
+                not(feature = "trimmed")
+            )),
+            allow(unused_mut)
+        )]
         let mut all: Vec<Entry> = CONVERTERS.to_vec();
+        #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
         for pair in image::pairs() {
+            all.push(pair.entry());
+        }
+        #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+        for pair in audio::pairs() {
+            all.push(pair.entry());
+        }
+        #[cfg(any(feature = "media", not(feature = "trimmed")))]
+        for pair in media::pairs() {
+            // With both families, the sound of a container is decoded
+            // into the audio formats by `decode`'s pairs, the one into
+            // FLAC copying a FLAC track itself: the stream copy it
+            // stands in for is not listed beside it.
+            #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+            if decode::stands_in_for(pair.from, pair.to) {
+                continue;
+            }
+            all.push(pair.entry());
+        }
+        // With both families, M4A's sound is decoded into the audio
+        // formats, and the pair into FLAC copies a FLAC track itself:
+        // the stream copy it stands in for is not listed beside it.
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        let crossings = media::crossing_entries().filter(|entry| {
+            let decoded = audio::pairs()
+                .iter()
+                .any(|pair| pair.from.id == entry.from.id && pair.to.id == entry.to.id);
+            !decoded && !decode::stands_in_for(entry.from, entry.to)
+        });
+        #[cfg(all(feature = "media", feature = "trimmed", not(feature = "audio")))]
+        let crossings = media::crossing_entries();
+        #[cfg(any(feature = "media", not(feature = "trimmed")))]
+        all.extend(crossings);
+        #[cfg(any(feature = "media", not(feature = "trimmed")))]
+        for pair in container::pairs() {
+            all.push(pair.entry());
+        }
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        for pair in decode::pairs() {
             all.push(pair.entry());
         }
         all
@@ -215,7 +605,11 @@ pub fn all_converters() -> &'static [Entry] {
 /// converters into or out of one are PDF's, so a path between formats that
 /// are not images never takes a pair (it would leave PDF and come back):
 /// building the pairs, about 400 KB of a conversion's memory, is left to
-/// conversions with an image at one end.
+/// conversions with an image at one end. PDF is a document at the other
+/// end of such a path, so it does not count as one here. The audio pairs
+/// are generated the same way and join only audio formats, so they come
+/// with an audio format at an end, and the container pairs with a
+/// container at one.
 pub fn converters_for(
     from: &'static Format,
     to: &'static Format,
@@ -224,24 +618,186 @@ pub fn converters_for(
     let touches_images = [Some(from), Some(to), via]
         .into_iter()
         .flatten()
-        .any(image::is_image_format);
+        .any(|format| {
+            #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
+            let pictures =
+                format.id != crate::format::formats::PDF.id && image::is_image_format(format);
+            #[cfg(not(any(feature = "pdf", feature = "images", not(feature = "trimmed"))))]
+            let pictures = {
+                let _ = format;
+                false
+            };
+            #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+            let sound = audio::is_audio_format(format);
+            #[cfg(not(any(feature = "audio", not(feature = "trimmed"))))]
+            let sound = false;
+            #[cfg(any(feature = "media", not(feature = "trimmed")))]
+            let held = media::is_media_format(format) || container::is_container(format);
+            #[cfg(not(any(feature = "media", not(feature = "trimmed"))))]
+            let held = false;
+            pictures || sound || held
+        });
     if touches_images {
         all_converters()
     } else {
-        &CONVERTERS
+        CONVERTERS
     }
+}
+
+/// The plan from `from` to `to`: the planner's over `converters_for`, or,
+/// when an image is resized or a media file filtered into its own format
+/// (`resizing`: an option that changes the content was given), the one
+/// pair that reads and writes it.
+pub fn plan(
+    from: &'static Format,
+    to: &'static Format,
+    options: &crate::planner::PlanOptions,
+    resizing: bool,
+) -> Result<crate::planner::Plan, crate::planner::PlanError> {
+    #[cfg(not(any(
+        feature = "pdf",
+        feature = "images",
+        feature = "media",
+        not(feature = "trimmed")
+    )))]
+    let _ = resizing;
+    #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
+    if from == to
+        && resizing
+        && let Some(entry) = image::same_format(from)
+    {
+        return Ok(crate::planner::Plan { hops: vec![entry] });
+    }
+    // A media file copies into its own container: nothing asked for
+    // still moves an MP4's index to the front and gives a recording its
+    // seek index and its length, and the stream-copy options (a cut, a
+    // turn, a track left out) need no second format.
+    #[cfg(any(feature = "media", not(feature = "trimmed")))]
+    if from == to
+        && let Some(entry) =
+            container::same_format(from).or_else(|| media::same_format(from, resizing))
+    {
+        return Ok(crate::planner::Plan { hops: vec![entry] });
+    }
+    crate::planner::plan(converters_for(from, to, options.via), from, to, options)
+}
+
+/// `plan`, with what a stream copy is asked (`copy`): into M4A, the
+/// codec asked for (`--codec`) chooses among the pairs that write it, so
+/// that the same options do the same in every build or refuse in words.
+/// `copying`: the plan is for a copy that never encodes (the module's
+/// `remux`), for which the build's own choice (`auto`) is to copy.
+pub fn plan_with(
+    from: &'static Format,
+    to: &'static Format,
+    options: &crate::planner::PlanOptions,
+    resizing: bool,
+    copy: &crate::media::options::CopyOptions,
+    copying: bool,
+) -> Result<crate::planner::Plan, crate::planner::PlanError> {
+    #[cfg(any(feature = "media", not(feature = "trimmed")))]
+    if to.id == crate::format::formats::M4A.id
+        && from.id != to.id
+        && let Some(plan) = codec_plan(from, options, copy.codec.unwrap_or_default(), copying)?
+    {
+        return Ok(plan);
+    }
+    #[cfg(not(any(feature = "media", not(feature = "trimmed"))))]
+    let _ = (copy, copying);
+    plan(from, to, options, resizing)
+}
+
+/// The plan into M4A that `codec` asks of a file of `from`, where it is
+/// not the planner's own; `None` where it is.
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+fn codec_plan(
+    from: &'static Format,
+    options: &crate::planner::PlanOptions,
+    codec: crate::media::options::AudioCodec,
+    copying: bool,
+) -> Result<Option<crate::planner::Plan>, crate::planner::PlanError> {
+    use crate::format::formats;
+    use crate::media::options::AudioCodec;
+    use crate::planner::{Plan, PlanError};
+    let refuse = |message: String| Err(PlanError::Refused(message));
+    let copies = match codec {
+        AudioCodec::Copy | AudioCodec::Flac => true,
+        AudioCodec::Auto => copying,
+        AudioCodec::Aac => false,
+    };
+    if from.id == formats::FLAC.id {
+        if copies && let Some(entry) = media::flac_into_m4a() {
+            return Ok(Some(Plan { hops: vec![entry] }));
+        }
+        if codec == AudioCodec::Aac && copying {
+            return refuse(
+                "codec aac encodes the FLAC as AAC, and a copy (remux) never encodes: convert does it, or codec flac or copy copies the FLAC frames into M4A".to_string(),
+            );
+        }
+        let encodes = cfg!(any(
+            all(feature = "audio", feature = "media"),
+            not(feature = "trimmed")
+        ));
+        if codec == AudioCodec::Aac && !encodes {
+            return refuse(format!(
+                "codec aac: this build has no AAC encoder (it has {}; the encoder comes with the audio family, in a full module or the sublime-audio bundle); codec flac or copy copies the FLAC frames into M4A",
+                crate::families::this_build()
+            ));
+        }
+        return Ok(None);
+    }
+    #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+    if audio::is_audio_format(from) {
+        match codec {
+            // The pair from ADTS copies its frames, and refuses rather
+            // than encode with `copy`.
+            AudioCodec::Copy if from.id == formats::AAC.id => {}
+            AudioCodec::Copy => {
+                return refuse(format!(
+                    "codec copy: a {} file holds samples, not a stream an M4A file holds as it is; codec aac or flac encodes them",
+                    from.id
+                ));
+            }
+            AudioCodec::Flac => {
+                // Encoded as FLAC, whose frames are then copied.
+                let Some(entry) = media::flac_into_m4a() else {
+                    return Ok(None);
+                };
+                let mut first = plan(from, &formats::FLAC, options, false)?;
+                first.hops.push(entry);
+                return Ok(Some(first));
+            }
+            AudioCodec::Aac | AudioCodec::Auto => {}
+        }
+    }
+    #[cfg(not(any(feature = "audio", not(feature = "trimmed"))))]
+    let _ = options;
+    Ok(None)
 }
 
 /// Every format referenced by a registered converter, unique, sorted by id.
 pub fn all_formats() -> Vec<&'static Format> {
     let mut formats: Vec<&'static Format> = Vec::new();
-    for converter in &CONVERTERS {
+    for converter in CONVERTERS {
         push_unique(&mut formats, converter.from);
         push_unique(&mut formats, converter.to);
     }
     // The image pairs join every codec's format, read from the codec table
     // rather than the pairs, which are not built for this.
+    #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
     for (format, _, _) in image::codecs() {
+        push_unique(&mut formats, format);
+    }
+    #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+    for format in audio::codecs() {
+        push_unique(&mut formats, format);
+    }
+    #[cfg(any(feature = "media", not(feature = "trimmed")))]
+    for format in media::containers() {
+        push_unique(&mut formats, format);
+    }
+    #[cfg(any(feature = "media", not(feature = "trimmed")))]
+    for format in container::formats() {
         push_unique(&mut formats, format);
     }
     formats.sort_by(|left, right| left.id.cmp(right.id));
@@ -282,6 +838,82 @@ mod tests {
                     assert_eq!(names(&full), names(&chosen), "{} -> {}", from.id, to.id);
                 }
             }
+        }
+    }
+
+    /// PDF holds writing or pictures, and no path takes it in as one and
+    /// out as the other: an image never reaches a document or data format
+    /// (there would be no text or table in the page it was set on) nor
+    /// the other way round (no page of text holds an image to take out),
+    /// while every format still reaches PDF, and PDF every image and
+    /// document format. It reaches no data format: its reader finds no
+    /// tables (`Converter::drops_tables`), so there is nothing to carry.
+    #[cfg(not(feature = "trimmed"))]
+    #[test]
+    fn no_path_crosses_pictures_and_writing_through_pdf() {
+        use crate::format::Category;
+        use crate::format::formats::PDF;
+        use crate::planner::{PlanOptions, plan};
+        let formats = all_formats();
+        let options = PlanOptions::default();
+        let is_picture = |format: &Format| format.category == Category::Image;
+        // Games, audio and video are islands: no path joins them to
+        // the rest.
+        let is_game = |format: &Format| {
+            matches!(
+                format.category,
+                Category::Game | Category::Audio | Category::Video
+            )
+        };
+        for from in &formats {
+            for to in &formats {
+                if from == to || is_game(from) || is_game(to) {
+                    continue;
+                }
+                let planned = plan(all_converters(), from, to, &options);
+                let either_is_pdf = *from == &PDF || *to == &PDF;
+                // Nothing reads a cursor back out, PDF included.
+                let writable = to.id != "cur";
+                let tables_from_pdf = *from == &PDF && to.category == Category::Data;
+                let expected = writable
+                    && !tables_from_pdf
+                    && (either_is_pdf || is_picture(from) == is_picture(to));
+                assert_eq!(planned.is_ok(), expected, "{} -> {}", from.id, to.id);
+                let Ok(planned) = planned else {
+                    continue;
+                };
+                let reads_pdf = planned.hops.iter().any(|hop| hop.from == &PDF);
+                let ends_in_data = to.category == Category::Data;
+                assert!(!(reads_pdf && ends_in_data), "{} -> {}", from.id, to.id);
+                for pair in planned.hops.windows(2) {
+                    let through_pdf = pair[0].to == &PDF;
+                    let crosses = is_picture(pair[0].from) != is_picture(pair[1].to);
+                    assert!(!(through_pdf && crosses), "{} -> {}", from.id, to.id);
+                }
+            }
+        }
+        for via in [Some(&PDF), None] {
+            let options = PlanOptions { strict: false, via };
+            let formats = [&crate::format::formats::PNG, &crate::format::formats::CSV];
+            for (from, to) in [(formats[0], formats[1]), (formats[1], formats[0])] {
+                let converters = converters_for(from, to, via);
+                assert!(plan(converters, from, to, &options).is_err());
+            }
+        }
+        // Naming the document between does not give the tables back.
+        for via in [
+            &crate::format::formats::MARKDOWN,
+            &crate::format::formats::DOCX,
+        ] {
+            let options = PlanOptions {
+                strict: false,
+                via: Some(via),
+            };
+            let to = &crate::format::formats::CSV;
+            let converters = converters_for(&PDF, to, Some(via));
+            assert!(plan(converters, &PDF, to, &options).is_err());
+            let converters = converters_for(via, to, None);
+            assert!(plan(converters, via, to, &PlanOptions::default()).is_ok());
         }
     }
 
@@ -334,6 +966,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "trimmed"))]
     #[test]
     fn formats_are_sorted_and_unique() {
         let formats = all_formats();
@@ -341,23 +974,34 @@ mod tests {
         assert_eq!(
             ids,
             vec![
+                "3gp",
+                "aac",
+                "aiff",
                 "bmp",
                 "csv",
                 "cur",
                 "docx",
                 "epub",
+                "flac",
                 "heic",
                 "html",
                 "ico",
                 "jpeg",
                 "json",
                 "jsonl",
+                "m4a",
                 "markdown",
                 "markdown-json",
+                "mkv",
+                "mov",
+                "mp3",
+                "mp4",
                 "n64",
                 "numbers",
                 "ods",
                 "odt",
+                "ogg",
+                "opus",
                 "pages",
                 "pages-json",
                 "pam",
@@ -368,13 +1012,16 @@ mod tests {
                 "ppm",
                 "qoi",
                 "rtf",
-                "svg",
                 "text",
+                "svg",
                 "tga",
                 "tiff",
                 "toml",
+                "ts",
                 "tsv",
                 "v64",
+                "wav",
+                "webm",
                 "webp",
                 "xlsx",
                 "xml",

@@ -4,6 +4,10 @@
 //! picked by name or number; written spreadsheets read back as the rows they
 //! came from, typed only where that holds; number formats survive ODS ->
 //! Excel -> ODS; and the other spreadsheet and document formats reach ODS.
+#![cfg(any(
+    all(feature = "data", feature = "spreadsheets", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 
 use std::path::PathBuf;
 

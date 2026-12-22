@@ -15,8 +15,8 @@ run_pair() {
     units=1000000
   fi
   echo "== generating ${units} rows" >&2
-  [ -f "$data/big.xlsx" ] || "$bench" xlsx-csv gen-xlsx "$units" "$data/big.xlsx"
-  [ -f "$data/medium.csv" ] || "$bench" csv-json gen-csv "$units" "$data/medium.csv"
+  gen "$data/big.xlsx" "$bench" xlsx-csv gen-xlsx "$units" "$data/big.xlsx"
+  gen "$data/medium.csv" "$bench" csv-json gen-csv "$units" "$data/medium.csv"
   local xlsx_bytes csv_bytes xlsx_inflated
   xlsx_bytes="$(wc -c < "$data/big.xlsx" | tr -d ' ')"
   csv_bytes="$(wc -c < "$data/medium.csv" | tr -d ' ')"

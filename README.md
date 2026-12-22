@@ -4,7 +4,8 @@ Universal efficient file conversion. One binary, zero runtime dependencies.
 Apple Pages and Numbers, Word, Excel, Markdown, HTML, RTF, PDF, plain text,
 CSV, JSON, and images today; the formats and a map are in
 `DOCS/FORMATS.md`, and every path with its fidelity in
-`DOCS/CONVERSIONS.md`.
+`DOCS/CONVERSIONS.md`, and language and script support in
+`DOCS/LANGUAGES.md`.
 
     sublime convert input.csv output.json
     sublime check csv json
@@ -26,6 +27,24 @@ build from source with `cargo install --path .` (Rust 1.85 or newer).
 | `x86_64-pc-windows-msvc` | Windows |
 | `wasm` | any browser (see below) |
 
+### A smaller binary
+
+The formats come in families, and a build can have some of them only:
+
+    cargo build --release --no-default-features --features images,data
+
+Name the families you want; naming none (a plain `cargo build`) builds
+every one. They are `data` (CSV, TSV, JSON, JSON Lines, YAML, TOML, XML),
+`spreadsheets` (Excel, OpenDocument spreadsheet), `documents` (Markdown,
+HTML, text, Word, OpenDocument text, RTF, EPUB), `pdf`, `iwork` (Pages,
+Numbers), `images` (PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO, TIFF),
+`heic`, `audio` (WAV, AIFF, FLAC), `media` (the video and audio containers, copied without decoding: MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS), and `game` (N64 ROMs). A conversion is in the build when both its
+formats' families are; `sublime formats` lists what the build converts
+and names what it leaves out, and a format left out is refused as "not in
+this build". On Linux the full binary is 5.8 MB; `images,data` is 1.6 MB,
+`images` 1.3 MB, `data,spreadsheets` 1.4 MB, and `documents,pdf,iwork`
+4.6 MB. `DOCS/CONTRIBUTING.md` lists every format's family.
+
 ## Binary or browser
 
 | | `sublime` binary | `sublime.wasm` |
@@ -42,7 +61,17 @@ See `DOCS/` for project state, changelog, supported formats, and contributing.
 The same converter ships as a WebAssembly module: every format and path,
 running on the visitor's machine with nothing uploaded. Each release
 publishes `sublime-<version>-wasm.zip` with `sublime.wasm`, a small
-`sublime.js` that loads it, and a working page. See `wasm/README.md`.
+`sublime.js` that loads it, and a working page; `sublime-fast.wasm` in
+the same zip is the same converter built for speed (about twice as fast
+on images, 60% larger, for browsers from 2021 on and Safari 16.4). Six
+bundles beside them carry some formats only, for a page that needs no
+more: `sublime-images.wasm` (200 KB with brotli, against 1.26 MB for the
+whole), `sublime-images-heic.wasm`, `sublime-audio.wasm` (audio files and
+the containers), `sublime-media.wasm` (the video and audio containers
+alone, for a page that remuxes, cuts or muxes video),
+`sublime-data.wasm` and `sublime-documents.wasm`, the image, audio and
+media ones threaded too; `bundles.json` lists them all for a page to pick from.
+See `wasm/README.md`.
 
     import { Sublime } from "./sublime.js";
     const sublime = await Sublime.load("./sublime.wasm");

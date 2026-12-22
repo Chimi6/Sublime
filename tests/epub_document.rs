@@ -5,6 +5,7 @@
 //! that leave the book; and our own EPUB of every Word source reads back
 //! to the same Markdown, in a package whose every file is in the manifest
 //! and well formed.
+#![cfg(any(feature = "documents", not(feature = "trimmed")))]
 
 use std::path::PathBuf;
 

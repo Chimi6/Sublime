@@ -32,7 +32,9 @@ with the documents' pictures. Rendering vector pages is not planned.
   headings, a level per larger size (three at most); a block of up to
   two lines, all bold, at most 80 characters and not ending like a
   sentence, is a heading below those; a line starting with a bullet or
-  `1.`/`1)` starts a list item; a paragraph's lines join; a block that is
+  `1.`/`1)` starts a list item, inside a block too when the bullet is a
+  round or square one, or the line is indented from the one above or
+  follows a sentence's end; a lone character in bold is no heading; a paragraph's lines join; a block that is
   only a page number is dropped.
 
 Oracles: `tests/pdf_write.rs` (every cross-reference offset lands on its
@@ -71,10 +73,10 @@ are at any effort). Fast is the same as balanced (deflate's default is near the 
 |---|---|
 | Input | any reader's Markdown event stream (markdown, html, text directly; docx and pages through the document model) |
 | Page | US Letter, one-inch margins; a page is written when the next line would pass the bottom margin, so one page is held |
-| Fonts | the base-14 Helvetica, Helvetica-Bold, -Oblique, -BoldOblique, Courier, Courier-Bold, WinAnsi, not embedded; widths from their AFM metrics. A character outside WinAnsi is set in a font installed on the machine that has it (`src/io/font/system.rs`: broad sans serifs first, then one per script, symbols, the large CJK fallbacks, then every other font, each probed by its character map alone), embedded as a subset (Type0, Identity-H, CIDFontType2 over a TrueType program holding only the glyphs used, with `/W` widths and a ToUnicode map). `--font file.ttf` (or `ConvertOptions::font`, which the WebAssembly module takes as bytes) sets all body text in that font instead, code staying in Courier. Only fonts with TrueType outlines are embedded; a character no such font has is `?` and reported |
-| Text | paragraphs 11/15 pt, broken first fit on real widths (a word wider than the line is split by characters); headings 20, 16, 13 pt bold (4 to 6 at 11), kept with the two lines after them; soft breaks are spaces, hard breaks end the line |
+| Fonts | the base-14 Helvetica, Helvetica-Bold, -Oblique, -BoldOblique, Courier, Courier-Bold, WinAnsi, not embedded; widths from their AFM metrics. A character outside WinAnsi is set in a font installed on the machine that has it (`src/io/font/system.rs`: broad sans serifs first, then the Japanese fonts (Hiragino Kaku Gothic, Noto Sans CJK, Source Han Sans, Yu Gothic, Meiryo, MS Gothic) and one per script, symbols, the large CJK fallbacks, then every other font, each probed by its character map alone), embedded as a subset (Type0, Identity-H, a CIDFontType2 over a TrueType program, or a CIDFontType0 over a CID-keyed CFF program (`FontFile3 /CIDFontType0C`, `src/io/font/cff.rs`: unused glyphs and subroutines blanked in place, each glyph's CID its id), holding only the glyphs used, with `/W` widths and a ToUnicode map). Fonts a caller supplies (`ConvertOptions::fonts`) are searched first, in the order given: the WebAssembly module, where nothing is installed, has only these, added by the host with `addFont` (`wasm/README.md`). `--font file.ttf` (or `ConvertOptions::font`) sets all body text in that font instead, code staying in Courier; the module has no such option. Fonts with TrueType outlines and CID-keyed CFF ones (every CJK `.otf`/`.ttc`) are embedded; name-keyed CFF fonts (Latin `.otf`) are not, and a character no embeddable font has is `?` and reported: one loss with the count, each script's share by Unicode block (`src/io/font/script.rs`), and the first twelve distinct characters, and an `uncovered_characters` event with the same as data |
+| Text | paragraphs 11/15 pt, broken first fit on real widths (a word wider than the line is split by characters; Japanese breaks between characters, kept from starting a line with closing brackets, punctuation, small kana, or the long-vowel mark, and from ending one with an opening bracket: kinsoku); headings 20, 16, 13 pt bold (4 to 6 at 11), kept with the two lines after them; soft breaks are spaces, hard breaks end the line |
 | Inline | bold, italic, and code change the font; links are blue and carry a URI annotation over each piece; footnote references as `[n]`; task markers as `[x]`/`[ ]` |
-| Blocks | lists indented 18 pt a level with `•` or `n.`, tight ones close; block quotes indented 16 pt with a gray bar; code 9.5 pt Courier on a gray band, lines kept, long ones wrapped; rules; tables sized from their content (natural widths when they fit, else the longest word plus a share of the rest), cells wrapped and aligned, header bold, a grid, rows kept whole across pages |
+| Blocks | lists indented 18 pt a level with `•` or `n.`, tight ones close; block quotes indented 16 pt with a gray bar; code 9.5 pt Courier on a gray band, lines kept, long ones wrapped; rules; tables sized from their content (natural widths when they fit, else the longest word plus a share of the rest, else a character's width plus a share by the longest word, words broken by characters; a table of more columns than a character each fits is set as lines of text, cells between bars), cells wrapped and aligned, header bold, a grid, rows kept whole across pages (a row taller than a page breaks between its lines) |
 | Images | each picture a block of its own at its size, scaled down to the text width and the page, on a new page when it does not fit: Word, Pages, and RTF pictures from the document, at the size it shows each (a picture shown twice at two sizes takes each); Markdown and HTML pictures by path from the input's folder (on the command line; `ConvertOptions::base`) or by `data:` URI, at their recorded resolution or 96 pixels to the inch. A JPEG is embedded unchanged (`/DCTDecode`); PNG, WebP, BMP, TIFF, QOI, and ICO are read whole first (a picture that fails leaves nothing behind) and deflated with PNG predictors, alpha as a soft mask. A picture not found, unreadable (GIF has no reader yet), in a table cell, or by web address (not fetched) keeps its alt text in brackets, and is counted |
 | Document | the first heading is the `/Title` in the information dictionary, `/Producer` Sublime |
 
@@ -86,10 +88,15 @@ Droid Sans (`tests/fixtures/fonts`, Apache-2.0) check the map, the
 advances, a subset's kept and emptied glyphs, and its checksums.
 
 Oracle: `tests/to_pdf.rs`: a Markdown document set as PDF reads back
-through our PDF reader as the identical Markdown; a 40-section document
+through our PDF reader as the identical Markdown; tables taller or
+wider than the page (a 1,500-word cell, 14 and 40 columns) keep every
+line inside the margins and every character; a 40-section document
 fills over ten pages, keeps every word in order, and every line lies
 inside the margins; a link is a URI annotation; a character outside
-WinAnsi that no font has reads as `?`; a font given with `--font` is
+WinAnsi that no font has reads as `?` and is reported with its count,
+script, and a sample; fonts a caller supplies (`ConvertOptions::fonts`,
+the WebAssembly module's `addFont`) set Cyrillic and Japanese where
+nothing is installed; a font given with `--font` is
 subset and embedded (Greek and Cyrillic read back as written, the file
 under a quarter of the font); HTML, text, Word, and Pages all reach
 PDF; a Pages document's three pictures are set at their sizes, and a
@@ -117,13 +124,19 @@ time, the soft mask alongside, so a page reads in about the file's size
 plus a few rows. JPEG images and other filter chains decode whole
 first.
 
+Hostile files are bounded: a stream's filters stop at 512 MiB (every
+stage of a chain counted), lookups that lead back to themselves (a
+`/Length` or an object stream that refers to itself) stop after 16
+levels, an Indexed color space over Indexed is refused, and an image
+wider or taller than 2^20 pixels or over 2 GiB as RGB is refused.
+
 ## What the text reader does
 
 | Part | Handling |
 |---|---|
 | Content | `src/io/pdf/content.rs` runs the page's content: `q`/`Q`/`cm`, `BT`/`ET`, `Tc Tw Tz TL Tf Ts`, `Td TD Tm T*`, `Tj TJ ' "` (TJ offsets move the text position), form XObjects with their matrix and resources (8 deep), inline images skipped. Each shown code becomes a glyph placed in page space with its size there |
-| Fonts | `src/io/pdf/font.rs`: code lengths from the ToUnicode code-space ranges (two bytes for Type0 without one); Unicode from ToUnicode (bfchar, bfrange with strings or arrays), else a simple font's encoding: Standard, WinAnsi, MacRoman, or the Symbol and Zapf Dingbats built-ins, with `/Differences` names through the glyph list, `uniXXXX`, `uXXXX`, a `.suffix` dropped, and ligatures (fi, fl, ff, ffi, ffl) spelled out. Widths from `/Widths` with `/FirstChar` and `/MissingWidth`, CID `/W` and `/DW`, Type3 `/FontMatrix`, and the Core 14 AFM widths for base fonts without `/Widths` (`src/io/pdf/tables.rs`, generated by `scripts/gen-pdf-tables.py`) |
-| Layout | `src/io/pdf/text.rs`: glyphs on one baseline (within half their size) are a line; a gap over 0.15 of the size is a word break unless a space is already there; runs of spaces collapse. A line of another size or weight starts a block, and so does one further below the last than 1.6 sizes and than the page's most common line spacing (so a font whose glyph units are not the usual em, which Ghostscript's rewrites of CID fonts make, still groups right). Reading order is drawing order |
+| Fonts | `src/io/pdf/font.rs`: a composite (Type0) font's code lengths from its encoding CMap: `Identity-H`/`-V` (two bytes, the CID), the Unicode CMaps (`Uni*-UCS2`, `-UTF16`, `-UTF8`, `-UTF32`, for every CJK collection), Shift_JIS (`*RKSJ*`), EUC-JP (`EUC-H`/`-V`), JIS (`H`/`V`), and an embedded CMap's code-space ranges and CID mappings (with `usecmap`); a simple font's codes are one byte each, whatever code space its ToUnicode map states (Adobe's tools write a two-byte one). Unicode from ToUnicode (bfchar, bfrange with strings or arrays); else, for a composite font, the code itself for a Unicode CMap, the Shift_JIS, EUC-JP, or JIS bytes decoded (`src/io/cjk`, WHATWG's JIS X 0208 index), or the CID through Adobe-Japan1 (Adobe's CID to Unicode table) when the CID font's `/CIDSystemInfo` is Japan1, as the Mac writes Hiragino without a ToUnicode map; else a simple font's encoding: Standard, WinAnsi, MacRoman, or its built-in one (an embedded Type 1 program's `/Encoding` array, a Type 1C program's encoding and charset, else the Symbol and Zapf Dingbats tables by name), with `/Differences` names through the glyph list, `uniXXXX`, `uXXXX`, a `.suffix` dropped, and ligatures (fi, fl, ff, ffi, ffl) spelled out. Widths from `/Widths` with `/FirstChar` and `/MissingWidth`, CID `/W` and `/DW`, Type3 `/FontMatrix`, and the Core 14 AFM widths for base fonts without `/Widths` (`src/io/pdf/tables.rs`, generated by `scripts/gen-pdf-tables.py`); a CID font's `/W` by CID, a code whose CID the encoding does not say (Shift_JIS, Unicode CMaps) half or full width by its character. CJK radicals and strokes a ToUnicode map gives read as the ideographs they stand for (Unicode's equivalents). Marked content with `/ActualText` reads as that text in place of its glyphs, spanning all of them |
+| Layout | `src/io/pdf/text.rs`: glyphs on one baseline (within half their size) are a line; a gap over 0.15 of the size (from the furthest the line has reached, so a mark set back over its letter opens none) is a word break unless a space is already there; runs of spaces collapse. A line of another size or weight starts a block, and so does one further below the last than 1.6 sizes and than the page's line spacing, the smallest drop between lines that happens twice (so a font whose glyph units are not the usual em, which Ghostscript's rewrites of CID fonts make, still groups right; not the most common drop, which on a page of short paragraphs or list items is the paragraph spacing). Reading order is drawing order. Vertical writing is read by column: a vertical font's glyphs advance down the page, and Japanese characters set one under another in one column (as the Mac places them) continue a line; columns side by side make a block, in drawing order (right to left) |
 
 Oracle: `tests/pdf_text.rs` against pdftotext on every fixture in
 `tests/fixtures/pdf-text` (PyMuPDF's base-14 and embedded TrueType
@@ -132,7 +145,10 @@ several pages and a text-less one; Ghostscript's Type 1 re-encoded to
 Latin-1 and its rewrites of three of the others; and a hand-built file
 for TJ kerning without spaces, `'`, `"`, `Tz`, rise, `cm` scaling,
 ToUnicode ligatures, a form XObject, hex strings, and WinAnsi's upper
-range): the same lines page by page, whitespace collapsed; one fixture
+range; a one-byte font whose ToUnicode states a two-byte code space, as
+Adobe writes it; a ligature drawn as two glyphs under `/ActualText`; an
+embedded Type 1 program's built-in encoding giving bullets and arrows,
+as pdfTeX writes CMSY10): the same lines page by page, whitespace collapsed; one fixture
 compared word by word where pdftotext breaks a bullet onto its own
 line (the reason is in the test). `tests/pdf_markdown.rs`: the story
 and a hand-laid report read as the Markdown they were made from
@@ -149,18 +165,23 @@ Markdown.
   headers, or footers. Complex scripts are set glyph by glyph in logical
   order: Hebrew and Arabic read left to right (no bidirectional
   reordering), Arabic letters take their isolated forms, and Indic
-  conjuncts are not formed (no shaping). Fonts with CFF outlines (most
-  CJK `.otf`/`.ttc`) are not embedded yet; another installed TrueType
-  font is used when one covers the text. A tab in running text is a
-  space. With `--font`, bold and italic body text is set in the one font
+  conjuncts are not formed (no shaping). Name-keyed CFF fonts (Latin
+  `.otf`) are not embedded; another installed font is used when one
+  covers the text. Japanese is set horizontally only (no vertical
+  writing), and bold Japanese in the regular weight (one face per font
+  file). A tab in running text is a space. With `--font`, bold and italic body text is set in the one font
   given.
 
 - WebP, QOI, TGA, Netpbm, and ICO record no resolution a page could use (WebP's lives in EXIF, which is not read), so their pages are a point per pixel.
 - Text is read in drawing order: a page that draws its columns or
   boxes out of reading order reads out of order (pdftotext reorders by
-  blocks). Rotated and vertical text is read glyph by glyph in drawing
-  order and reported. A Type0 font with neither ToUnicode nor a known
-  character collection has only glyph ids and reads as nothing.
+  blocks). Rotated text is read glyph by glyph in drawing order and
+  reported. A Type0 font with neither ToUnicode nor a collection with a
+  table here (Adobe-Japan1 only: not GB1, CNS1, or Korea1) has only glyph
+  ids and reads as nothing, unless its CMap is a Unicode one. A ToUnicode
+  map is taken as written: the Mac's Osaka maps its full-width digits to
+  ASCII ones, which read as ASCII (poppler reads them full width from the
+  font program).
 - Structure is guessed from type: bold or italic inside a line, tables,
   links, and footnotes are not read; a paragraph that runs across a
   page break is two paragraphs; running headers other than page numbers

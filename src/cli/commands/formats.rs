@@ -47,6 +47,8 @@ fn render_human() -> String {
         line.push('\n');
         text.push_str(&line);
     }
+    #[cfg(feature = "trimmed")]
+    text.push_str(&left_out());
     text
 }
 
@@ -88,4 +90,25 @@ fn render_json() -> String {
     let mut text = String::from_utf8(buffer).unwrap_or_default();
     text.push('\n');
     text
+}
+
+/// The line a build with some families only ends its list with: the
+/// formats of the full product it does not convert.
+#[cfg(feature = "trimmed")]
+fn left_out() -> String {
+    let present = registry::all_formats();
+    let absent: Vec<&str> = crate::families::FAMILIES
+        .iter()
+        .flat_map(|family| family.formats.iter())
+        .filter(|format| !present.contains(format))
+        .map(|format| format.id)
+        .collect();
+    if absent.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\nNot in this build, which has {}: {}\n",
+        crate::families::this_build(),
+        absent.join(", ")
+    )
 }

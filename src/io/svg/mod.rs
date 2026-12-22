@@ -1,46 +1,51 @@
-//! SVG drawn into pixels. The file is parsed into elements with their
-//! CSS cascaded (`document`), walked into a display list of anti-aliased
-//! fills, pictures, and composited groups in device space (`scene`), and
-//! drawn a band of rows at a time into a row sink (`compose`).
+//! SVG drawn into pixels. The file is parsed into elements with their CSS
+//! cascaded (`document`, `css`), walked into a display list in device
+//! space (`scene`, with `shapes`, `text`, `servers`, `filter` and
+//! `picture` for what the elements are), and drawn a band of rows at a
+//! time into a row sink by `crate::draw`, which knows nothing of SVG.
 //!
-//! What is drawn: paths and the basic shapes; fills and strokes (width,
-//! caps, joins, miter limit, dashes) with the nonzero and even-odd rules;
-//! solid colours, `currentColor`, and linear and radial gradients (focal
-//! point, spread, units, transforms, `href` templates); opacity on
-//! elements, fills, and strokes; clip paths and masks (luminance and
-//! alpha, either units); `use`, `symbol`, nested `svg` and its view box;
-//! `switch`; embedded raster pictures (`data:` URLs); the `<style>`
-//! sheet and `style` attributes. What is not: text, filters, patterns,
-//! markers, and pictures by external reference; each is counted in the
-//! notes so the conversion can say so.
+//! Nothing a file names is opened or fetched: pictures and fonts count
+//! only when the file holds them (`data:` URLs), and scripts do not run.
+//! What is left out or drawn otherwise is counted in the notes by name
+//! (`DOCS/formats/svg.md` lists it all).
 
-pub mod blend;
-pub mod compose;
 pub mod css;
 pub mod document;
-pub mod geom;
-pub mod paint;
-pub mod raster;
+pub mod filter;
+pub mod fonts;
+pub mod picture;
 pub mod scene;
-pub mod shape;
-pub mod stroke;
+pub mod servers;
+pub mod shapes;
+pub mod style;
+pub mod text;
 pub mod values;
 
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::io::Read;
+use std::sync::Arc;
 
-use crate::image::Image;
+use crate::draw::compose::{self, DrawError};
+use crate::image::size::ResizeOptions;
+use crate::io::font::Font;
 use crate::io::png::{PngError, RowSink, RowsError};
 
 pub use scene::Notes as SvgNotes;
 
-/// What the drawing needs besides the file: the width to draw it at
-/// (its own size when `None`) and a decoder for embedded pictures.
+/// The largest SVG read, once inflated.
+const MAX_TEXT: usize = 256 << 20;
+
+/// What the drawing needs besides the file.
 pub struct SvgOptions<'a> {
-    pub width: Option<u32>,
-    pub decode: &'a dyn Fn(&[u8]) -> Option<Image>,
-    /// The folder the SVG is in: pictures it names by file are read from
-    /// there or below. `None` reads none (standard input, the browser).
-    pub base: Option<&'a std::path::Path>,
+    /// The size to draw at; its own when nothing is asked.
+    pub resize: &'a ResizeOptions,
+    /// Reads a raster picture of at most so many pixels.
+    pub decode: scene::Decoder<'a>,
+    /// Fonts to set text in, before the machine's.
+    pub fonts: Vec<Arc<Font>>,
+    /// Whether the machine's fonts are looked through too.
+    pub installed_fonts: bool,
 }
 
 fn fail<T>(message: impl Into<String>) -> Result<T, RowsError> {
@@ -52,40 +57,108 @@ fn fail<T>(message: impl Into<String>) -> Result<T, RowsError> {
 pub fn read_svg_rows(
     input: &mut dyn Read,
     sink: &mut dyn RowSink,
-    options: &SvgOptions<'_>,
+    options: SvgOptions<'_>,
 ) -> Result<SvgNotes, RowsError> {
     let mut bytes = Vec::new();
-    input.read_to_end(&mut bytes).map_err(RowsError::Io)?;
-    if bytes.starts_with(&[0x1f, 0x8b]) {
-        bytes = match gunzip(&bytes) {
-            Some(inflated) => inflated,
-            None => return fail("the SVGZ file's compressed data is damaged"),
-        };
+    input
+        .take(MAX_TEXT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(RowsError::Io)?;
+    if bytes.len() > MAX_TEXT {
+        return fail("the SVG is larger than the 256 MB read");
     }
-    let text = match std::str::from_utf8(&bytes) {
-        Ok(text) => std::borrow::Cow::Borrowed(text),
-        Err(_) => String::from_utf8_lossy(&bytes),
-    };
-    let text = text.trim_start_matches('\u{feff}');
-    let Some(document) = document::Document::parse(text) else {
-        return fail("not an SVG image: there is no <svg> root element");
-    };
+    match draw(&bytes, sink, options) {
+        Ok(notes) => Ok(notes),
+        Err(Failure::Drawing(message)) => fail(message),
+        Err(Failure::Io(error)) => Err(RowsError::Io(error)),
+    }
+}
+
+enum Failure {
+    Drawing(String),
+    Io(std::io::Error),
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Failure {
+        Failure::Drawing(message)
+    }
+}
+
+fn draw(
+    bytes: &[u8],
+    sink: &mut dyn RowSink,
+    options: SvgOptions<'_>,
+) -> Result<SvgNotes, Failure> {
+    let bytes = inflated(bytes)?;
+    let text = decoded(&bytes);
+    let text = document::expand_entities(&text).map_err(|error| error.0.to_string())?;
+    let document = document::Document::parse(&text).map_err(|error| error.0.to_string())?;
+    let mut book = fonts::FontBook::new(options.fonts, options.installed_fonts);
+    let unused = book.embed(&document.font_faces);
     let sources = scene::Sources {
         decode: options.decode,
-        base: options.base,
+        fonts: &RefCell::new(book),
         depth: 0,
     };
-    let scene = match scene::build(&document, options.width, sources) {
-        Ok(scene) => scene,
-        Err(scene::SceneError::Size(message)) => return fail(message),
-    };
-    compose::render(&scene, sink).map_err(RowsError::Io)?;
+    let mut scene = scene::build(&document, options.resize, sources)?;
+    if unused > 0 {
+        scene
+            .notes
+            .add("a font the file links to, or embeds as WOFF2, is not read");
+    }
+    compose::render(&scene.items, (scene.width, scene.height), sink).map_err(
+        |error| match error {
+            DrawError::Io(error) => Failure::Io(error),
+            DrawError::TooMuch => Failure::Drawing(scene::TOO_MUCH.to_string()),
+        },
+    )?;
     Ok(scene.notes)
+}
+
+/// The file's text: UTF-8, or UTF-16 with its mark. A byte that is not
+/// UTF-8 is read as Latin-1's, the one other encoding SVGs are found in.
+fn decoded(bytes: &[u8]) -> Cow<'_, str> {
+    let wide = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units = rest.chunks_exact(2).map(|pair| unit([pair[0], pair[1]]));
+        char::decode_utf16(units)
+            .map(|char| char.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect::<String>()
+    };
+    if let Some(rest) = bytes.strip_prefix(b"\xFF\xFE") {
+        return Cow::Owned(wide(rest, u16::from_le_bytes));
+    }
+    if let Some(rest) = bytes.strip_prefix(b"\xFE\xFF") {
+        return Cow::Owned(wide(rest, u16::from_be_bytes));
+    }
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => {
+            let head = &bytes[..bytes.len().min(200)];
+            let head = String::from_utf8_lossy(head).to_ascii_lowercase();
+            if head.contains("utf-8") || !head.contains("encoding") {
+                String::from_utf8_lossy(bytes)
+            } else {
+                Cow::Owned(bytes.iter().map(|byte| char::from(*byte)).collect())
+            }
+        }
+    }
+}
+
+/// The bytes, inflated when they are gzip's (an SVGZ).
+fn inflated(bytes: &[u8]) -> Result<Cow<'_, [u8]>, String> {
+    if !bytes.starts_with(&[0x1f, 0x8b]) {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    gunzip(bytes)
+        .map(Cow::Owned)
+        .ok_or_else(|| "the SVGZ file's compressed data is damaged or too large".to_string())
 }
 
 /// The data of a gzip member (RFC 1952): its header skipped, its deflate
 /// stream inflated.
-pub(crate) fn gunzip(bytes: &[u8]) -> Option<Vec<u8>> {
+fn gunzip(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.len() < 18 || bytes[2] != 8 {
         return None;
     }
@@ -105,8 +178,7 @@ pub(crate) fn gunzip(bytes: &[u8]) -> Option<Vec<u8>> {
         at += 2;
     }
     let mut out = Vec::new();
-    // An SVG of more than 256 MB is refused rather than inflated.
-    crate::io::deflate::inflate::inflate(bytes.get(at..)?, &mut out, 256 << 20).ok()?;
+    crate::io::deflate::inflate::inflate(bytes.get(at..)?, &mut out, MAX_TEXT).ok()?;
     Some(out)
 }
 
@@ -133,19 +205,26 @@ mod tests {
         }
     }
 
+    fn options(resize: &ResizeOptions) -> SvgOptions<'_> {
+        SvgOptions {
+            resize,
+            decode: &|_, _| None,
+            fonts: Vec::new(),
+            installed_fonts: false,
+        }
+    }
+
     fn draw(svg: &str, width: Option<u32>) -> Pixels {
+        let resize = ResizeOptions {
+            width,
+            ..Default::default()
+        };
         let mut sink = Pixels {
             width: 0,
             color: ColorType::Gray,
             rows: Vec::new(),
         };
-        let decode = |_: &[u8]| None;
-        let options = SvgOptions {
-            width,
-            decode: &decode,
-            base: None,
-        };
-        read_svg_rows(&mut svg.as_bytes(), &mut sink, &options).expect("draws");
+        read_svg_rows(&mut svg.as_bytes(), &mut sink, options(&resize)).expect("draws");
         sink
     }
 
@@ -223,12 +302,8 @@ mod tests {
             color: ColorType::Gray,
             rows: Vec::new(),
         };
-        let decode = |_: &[u8]| None;
-        let options = SvgOptions {
-            width: None,
-            decode: &decode,
-            base: None,
-        };
-        assert!(read_svg_rows(&mut "<html></html>".as_bytes(), &mut sink, &options).is_err());
+        let resize = ResizeOptions::default();
+        let page = &mut "<html></html>".as_bytes();
+        assert!(read_svg_rows(page, &mut sink, options(&resize)).is_err());
     }
 }

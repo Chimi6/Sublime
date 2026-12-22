@@ -1,6 +1,10 @@
 //! Pages -> Markdown, HTML, and text through the document model's event
 //! projection: structure the fixtures are known to hold must come out as
 //! Markdown structure.
+#![cfg(any(
+    all(feature = "documents", feature = "iwork"),
+    not(feature = "trimmed")
+))]
 
 use std::path::PathBuf;
 
