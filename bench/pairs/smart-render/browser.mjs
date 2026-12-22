@@ -18,7 +18,7 @@ import { extname, join, resolve } from "node:path";
 const [directory, browser = "chrome", filesText] = process.argv.slice(2);
 const root = resolve(new URL("../../..", import.meta.url).pathname);
 const here = resolve(new URL(".", import.meta.url).pathname);
-const files = filesText ? filesText.split(",") : readdirSync(directory).filter((name) => /avc[13]-/.test(name)).sort();
+const files = filesText ? filesText.split(",") : readdirSync(directory).filter((name) => /avc[13]-|joined-/.test(name)).sort();
 const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm" };
 let waiting = null;
 const server = createServer((request, response) => {
@@ -72,7 +72,7 @@ let failed = false;
 for (const file of files) {
   const fragmented = file.includes("fragmented");
   const entry = file.includes("avc3") ? "avc3" : "avc1";
-  const hows = ["file", ...(fragmented ? ["mse"] : []), ...(entry === "avc3" && file.endsWith("mp4") ? ["webcodecs"] : [])];
+  const hows = ["file", ...(fragmented ? ["mse"] : []), ...((entry === "avc3" || file.includes("joined")) && file.endsWith("mp4") ? ["webcodecs"] : [])];
   for (const how of hows) {
     const profile = mkdtempSync(join(profiles, "smart-profile-"));
     const codec = encodeURIComponent(`video/mp4; codecs="${entry}.64000d, mp4a.40.2"`);

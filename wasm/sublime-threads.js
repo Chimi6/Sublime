@@ -701,10 +701,15 @@ export class SublimeThreads {
     return this.#code().compatible(first, second);
   }
 
+  /** One `avcC` for two H.264 streams; `Sublime.joinDescriptions`. */
+  joinDescriptions(source, encoder) {
+    return this.#code().joinDescriptions(source, encoder);
+  }
+
   /** The NAL unit helpers, as plain functions; `Sublime.bitstream`. */
   get bitstream() {
-    const { annexBToLengthPrefixed, lengthPrefixedToAnnexB, parameterSets, insertParameterSets, stripUnits } = this.#code();
-    return { annexBToLengthPrefixed, lengthPrefixedToAnnexB, parameterSets, insertParameterSets, stripUnits };
+    const { annexBToLengthPrefixed, lengthPrefixedToAnnexB, parameterSets, insertParameterSets, stripUnits, renumberPps } = this.#code();
+    return { annexBToLengthPrefixed, lengthPrefixedToAnnexB, parameterSets, insertParameterSets, stripUnits, renumberPps };
   }
 
   /** The most bytes a fast-start MP4's index takes; `Sublime.estimateIndexBytes`. */

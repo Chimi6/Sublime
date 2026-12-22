@@ -846,14 +846,25 @@ export class Sublime {
   }
 
   /**
+   * One description for two H.264 streams in one track: `source`'s
+   * parameter sets and `encoder`'s beside them under free ids. Returns
+   * `{ codec, description, ppsIds, lengthSize, encoderLengthSize }`; the
+   * encoder's access units go through `bitstream.renumberPps(unit,
+   * ppsIds)`. See `joinDescriptions` in `sublime-media.js`.
+   */
+  joinDescriptions(source, encoder) {
+    return this.#code().joinDescriptions(source, encoder);
+  }
+
+  /**
    * Plain functions on H.264 and HEVC access units, none of which calls
    * the module: `annexBToLengthPrefixed`, `lengthPrefixedToAnnexB`,
-   * `parameterSets`, `insertParameterSets` and `stripUnits`; see
+   * `parameterSets`, `insertParameterSets`, `stripUnits` and `renumberPps`; see
    * `sublime-media.js`.
    */
   get bitstream() {
-    const { annexBToLengthPrefixed, lengthPrefixedToAnnexB, parameterSets, insertParameterSets, stripUnits } = this.#code();
-    return { annexBToLengthPrefixed, lengthPrefixedToAnnexB, parameterSets, insertParameterSets, stripUnits };
+    const { annexBToLengthPrefixed, lengthPrefixedToAnnexB, parameterSets, insertParameterSets, stripUnits, renumberPps } = this.#code();
+    return { annexBToLengthPrefixed, lengthPrefixedToAnnexB, parameterSets, insertParameterSets, stripUnits, renumberPps };
   }
 
   /**

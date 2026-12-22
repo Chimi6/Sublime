@@ -1063,7 +1063,7 @@ pub fn mux_description(
         let in_band = muxer.extras.get(track).is_some_and(|own| own.in_band);
         if !in_band {
             let warning = format!(
-                "track {track} has several sample descriptions: Chrome and Firefox stop at the first change of one, and ffmpeg loses it when seeking or in a fragmented file; with sampleEntry \"avc3\" (\"hev1\" for HEVC) the file plays in each"
+                "track {track} has several sample descriptions: Chrome and Firefox stop at the first change of one, and ffmpeg loses it when seeking or in a fragmented file; one description plays in each: sampleEntry \"avc3\" (\"hev1\" for HEVC), or for H.264 joinDescriptions"
             );
             if !muxer.warnings.contains(&warning) {
                 muxer.warnings.push(warning);

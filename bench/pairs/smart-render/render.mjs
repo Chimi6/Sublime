@@ -94,19 +94,33 @@ async function render({ format, sampleEntry, layout, edges }) {
       ranged += data instanceof Uint8Array ? 0 : data.end - data.start;
     },
   });
-  const head = edges.head.tracks[0];
-  const picture = mux.addTrack(head.config, { timescale: index.timescale, sampleEntry });
+  // "joined": one plain `avc1` description with the parameter sets of all
+  // three streams, the edges' slices renumbered.
+  const joins = new Map();
+  let config = edges.head.tracks[0].config;
+  if (sampleEntry === "joined") {
+    let description = video.description;
+    for (const piece of [edges.head, edges.tail]) {
+      const join = sublime.joinDescriptions(description, piece.tracks[0].config);
+      joins.set(piece, join);
+      ({ description } = join);
+    }
+    config = { ...config, codec: video.codecString, description };
+  }
+  const picture = mux.addTrack(config, { timescale: index.timescale, sampleEntry: joins.size > 0 ? "avc1" : sampleEntry });
   const audio = mux.addTrack(
     { codec: sound.codecString, description: sound.description, sampleRate: sound.sampleRate, numberOfChannels: sound.channels },
     // The packet holding the cut and the one before it, which its decoder needs.
     { encoderDelay: startSkip() },
   );
   const add = async (piece, first) => {
-    const description = mux.addDescription(picture, piece.tracks[0].config);
+    const join = joins.get(piece);
+    const description = join ? 0 : mux.addDescription(picture, piece.tracks[0].config);
     for (const { data, sample } of await piece.demuxer.read(piece.tracks[0].id, 0, piece.index.count)) {
       const { dts, ptsOffset, flags, timescale, duration } = piece.index;
       const shown = (dts[sample] + ptsOffset[sample] - piece.index.startTicks) / timescale;
-      await mux.addChunk(picture, data, {
+      const unit = join ? sublime.bitstream.renumberPps(data, join.ppsIds, { lengthSize: join.encoderLengthSize, to: join.lengthSize }) : data;
+      await mux.addChunk(picture, unit, {
         timestamp: Math.round((first / FRAMES_A_SECOND + shown) * 1e6),
         duration: Math.round(duration[sample] / timescale * 1e6),
         type: flags[sample] & 1 ? "key" : "delta",
@@ -176,6 +190,10 @@ const cases = [
   { format: "mov", sampleEntry: "avc3", layout: "end" },
   { format: "mov", sampleEntry: "avc1", layout: "end" },
   { format: "mkv", sampleEntry: "avc3" },
+  { format: "mp4", sampleEntry: "joined", layout: "faststart" },
+  { format: "mp4", sampleEntry: "joined", layout: "fragmented" },
+  { format: "mov", sampleEntry: "joined", layout: "end" },
+  { format: "mkv", sampleEntry: "joined" },
 ];
 let failed = false;
 for (const [encoder, settings] of Object.entries(encoders)) {
@@ -210,13 +228,11 @@ for (const [encoder, settings] of Object.entries(encoders)) {
     if (uneven >= 0 || Math.abs(list[0]?.time ?? 1) > 0.0011) {
       wrong.push(`frame ${Math.max(uneven, 0)} is at ${list[Math.max(uneven, 0)]?.time}`);
     }
-    // The sound: Matroska and a fragmented file do not cut its end, and
-    // Matroska not its start (it is AAC: no place for a delay).
+    // The sound: a fragmented file does not cut its end in ffmpeg.
     const heard = samples(at(name));
-    const skipped = each.format === "mkv" ? startSkip() : 0;
     let off = 0;
     for (let sample = 0; sample < originalSound.length; sample += 1) {
-      off = Math.max(off, Math.abs((heard[sample + skipped] ?? 1e6) - originalSound[sample]));
+      off = Math.max(off, Math.abs((heard[sample] ?? 1e6) - originalSound[sample]));
     }
     if (off > 1) {
       wrong.push(`the sound differs by up to ${off}`);

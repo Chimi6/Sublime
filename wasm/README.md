@@ -1750,13 +1750,43 @@ const { endTicks } = await mux.copySamples(video, demuxer, source.id, from, coun
   which is as valid and **which browsers do not play**: Chrome 158 and
   Firefox 162 stop with a decoding error at the first change, and ffmpeg
   decodes such a file from its start but not after a seek. `finish` warns
-  of it. Use `sampleEntry` whenever two streams meet. Firefox plays such
-  a file through, but after quick seeks to just before a join its picture
+  of it. Firefox plays an `avc3`
+  file through, but after quick seeks to just before a join its picture
   can freeze, whoever wrote the file. `DOCS/formats/mp4.md` ("Two streams
   in one track") has what was tried.
+- **`sublime.joinDescriptions(source, encoder)`** (H.264) makes one plain
+  `avc1` description of both streams' parameter sets: the source's as
+  they are, the encoder's under ids the source does not use. Each is a
+  `description` or a decoder config. It returns `{ codec, description,
+  ppsIds, lengthSize, encoderLengthSize }`. Every access unit of the
+  encoder then goes through **`sublime.bitstream.renumberPps(accessUnit,
+  ppsIds, { lengthSize, to })`**, which has its slices name their picture
+  parameter set by the new id and leaves out the parameter sets and
+  buffering period messages in it (`lengthSize`: the encoder's
+  `encoderLengthSize`, 4 when not given; `to`: the description's
+  `lengthSize`, the same when not given). Copied samples stay as they
+  are, and `copySamples` finds the source's sets in the track's
+  description by itself:
+
+  ```js
+  const join = sublime.joinDescriptions(source.description, metadata.decoderConfig);
+  video = mux.addTrack({ ...metadata.decoderConfig, codec: join.codec, description: join.description }, { timescale: source.timescale });
+  // each of the encoder's chunks, its bytes in `data`:
+  mux.addChunk(video, sublime.bitstream.renumberPps(data, join.ppsIds, { lengthSize: join.encoderLengthSize, to: join.lengthSize }), { timestamp, duration, type });
+  ```
+
+  A new id's code in the slice header is as long as the old one's, or
+  whole bytes longer or shorter, so the slice's data is copied as it is.
+  Refused by name: HEVC, profiles neither of which holds the other,
+  another chroma format or bit depth, more than 31 sequence parameter
+  sets, and an id with no such free one below 57 (0 has 16 to go to; 3 to
+  6 only one another). To join a third stream, join it to the
+  description made of the first two. `DOCS/formats/mp4.md` ("Two streams
+  in one track") has how each of the three ways plays.
 - **`addDescription(track, config)`** gives a track another encoder's
   config for `addChunk(track, chunk, { description })`; it returns the
-  index (0 is the track's own; one the track has already is found again).
+  index (0 is the track's own; one the track has already, or whose
+  parameter sets are all in one it has, is found again).
   `copySamples` does it by itself.
 - **`sublime.parseVideoConfig(codec, description)`** reads a decoder
   config: `{ codec, codecString, profile, level, bitDepth, chromaBitDepth,
@@ -1774,8 +1804,9 @@ const { endTicks } = await mux.copySamples(video, demuxer, source.id, from, coun
   units, each returning new bytes: `annexBToLengthPrefixed(unit)`,
   `lengthPrefixedToAnnexB(unit, { lengthSize })`,
   `insertParameterSets(codec, unit, description)` (after the delimiter,
-  if there is one), `parameterSets(codec, description)`, and
-  `stripUnits(codec, unit, { sei, aud, parameterSets, lengthSize })`.
+  if there is one), `parameterSets(codec, description)`, `renumberPps(unit,
+  ppsIds, { lengthSize, to })` (above), and `stripUnits(codec, unit,
+  { sei, aud, parameterSets, lengthSize })`.
 
 #### WebM and Matroska
 

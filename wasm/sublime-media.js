@@ -385,6 +385,332 @@ export function stripUnits(codec, accessUnit, { sei = true, aud = true, paramete
   return joinPrefixed(kept, lengthSize);
 }
 
+/** The bytes of a NAL unit without its emulation prevention (a 3 after two zeros). */
+function unescaped(unit) {
+  const bytes = new Uint8Array(unit.length);
+  let length = 0;
+  let zeros = 0;
+  for (const byte of unit) {
+    if (zeros >= 2 && byte === 3) {
+      zeros = 0;
+      continue;
+    }
+    zeros = byte === 0 ? zeros + 1 : 0;
+    bytes[length] = byte;
+    length += 1;
+  }
+  return bytes.subarray(0, length);
+}
+
+/** The reverse of `unescaped`. A unit that ends in a zero (CABAC's zero words) gets its last 3 back. */
+function escaped(bytes) {
+  const unit = new Uint8Array(bytes.length + Math.floor(bytes.length / 2) + 1);
+  let length = 0;
+  let zeros = 0;
+  for (const byte of bytes) {
+    if (zeros >= 2 && byte <= 3) {
+      unit[length] = 3;
+      length += 1;
+      zeros = 0;
+    }
+    unit[length] = byte;
+    length += 1;
+    zeros = byte === 0 ? zeros + 1 : 0;
+  }
+  if (zeros > 0) {
+    unit[length] = 3;
+    length += 1;
+  }
+  return unit.slice(0, length);
+}
+
+/** The Exp-Golomb code (`ue(v)`) at bit `at` of `bytes`: its value and the bit after it. */
+function golombAt(bytes, at) {
+  const bit = (place) => {
+    if (place >= bytes.length * 8) {
+      throw new Error("the H.264 unit ends inside its header: it is damaged");
+    }
+    return (bytes[place >> 3] >> (7 - (place & 7))) & 1;
+  };
+  let zeros = 0;
+  while (bit(at + zeros) === 0) {
+    zeros += 1;
+    if (zeros > 31) {
+      throw new Error("a number in the H.264 unit's header is out of range: it is damaged");
+    }
+  }
+  let value = 0;
+  for (let place = 0; place <= zeros; place += 1) {
+    value = value * 2 + bit(at + zeros + place);
+  }
+  return { value: value - 1, end: at + 2 * zeros + 1 };
+}
+
+/** The bits of `value` as `ue(v)`. */
+function golombBits(value) {
+  const binary = (value + 1).toString(2);
+  return `${"0".repeat(binary.length - 1)}${binary}`;
+}
+
+/** Bits `from` to `to` of `bytes`, as text. */
+function bitsOf(bytes, from, to) {
+  let text = "";
+  for (let at = from; at < to; at += 1) {
+    text += (bytes[at >> 3] >> (7 - (at & 7))) & 1;
+  }
+  return text;
+}
+
+/**
+ * `bytes` with the bits `from` to `to` replaced by `bits` (text). When
+ * that moves what follows by whole bytes they are copied as they are;
+ * otherwise (a parameter set) the unit is ended anew: its last 1 and the
+ * zeros to the byte's end.
+ */
+function respelled(bytes, from, to, bits) {
+  const start = from >> 3;
+  const aligned = (bits.length - (to - from)) % 8 === 0;
+  let end = bytes.length * 8;
+  if (aligned) {
+    end = Math.min(end, (to + 7) >> 3 << 3);
+  } else {
+    while (end > to && ((bytes[(end - 1) >> 3] >> (7 - ((end - 1) & 7))) & 1) === 0) {
+      end -= 1;
+    }
+  }
+  let text = bitsOf(bytes, start * 8, from) + bits + bitsOf(bytes, to, end);
+  text = text.padEnd(Math.ceil(text.length / 8) * 8, "0");
+  const middle = Uint8Array.from({ length: text.length / 8 }, (_, index) => parseInt(text.slice(index * 8, index * 8 + 8), 2));
+  return joined([bytes.subarray(0, start), middle, aligned ? bytes.subarray(end >> 3) : new Uint8Array(0)]);
+}
+
+/** The ids an H.264 parameter set gives and refers to, and where they lie. */
+function setIds(unit) {
+  const bytes = unescaped(unit);
+  const kind = AVC.kind(unit);
+  // A sequence set's id follows its profile, constraints and level.
+  const from = kind === 7 ? 32 : 8;
+  const own = golombAt(bytes, from);
+  if (own.value > (kind === 7 ? 31 : 255)) {
+    throw new Error("an H.264 parameter set's id is out of range: it is damaged");
+  }
+  const sequence = kind === 8 ? golombAt(bytes, own.end) : null;
+  return { bytes, from, id: own.value, end: own.end, sequence: sequence?.value ?? null, after: sequence?.end ?? own.end };
+}
+
+/** Picture parameter set ids below this are taken by every decoder met; the standard goes to 255. */
+const PPS_IDS = 57;
+
+/** Whether an id's code in a slice header can stand for another's with nothing after it changing its place in a byte. */
+function keepsStep(id, other) {
+  return (golombBits(id).length - golombBits(other).length) % 8 === 0;
+}
+
+/**
+ * A free picture parameter set id for one that was `id`: `id` itself when
+ * it is free, else the lowest whose code in a slice header is as long, or
+ * whole bytes longer or shorter, so that nothing after it changes its
+ * place in a byte (CABAC's data starts on one).
+ */
+function freePictureId(id, taken) {
+  for (const candidate of [id, ...Array(PPS_IDS).keys()]) {
+    if (!taken.has(candidate) && keepsStep(candidate, id)) {
+      return candidate;
+    }
+  }
+  throw new Error(`no free picture parameter set id below ${PPS_IDS} keeps the slices of id ${id} in step with their bytes: the streams do not go under one description`);
+}
+
+/** An `avcC` as it is, or that of a decoder config; HEVC's is refused by name. */
+function avcRecord(given, what) {
+  const config = given && !ArrayBuffer.isView(given) && !(given instanceof ArrayBuffer) ? given : null;
+  const codec = config ? codecName(config.codec ?? config.codecString) : "h264";
+  if (codec !== "h264") {
+    throw new Error(`joinDescriptions joins H.264 descriptions, and ${what} is ${codec}`);
+  }
+  if (config && !config.description) {
+    throw new TypeError(`${what} has no description`);
+  }
+  const record = view(config ? config.description : given, `${what}'s description`);
+  const { units, lengthSize } = parameterSets("h264", record);
+  const kinds = units.map((unit) => AVC.kind(unit));
+  const sequences = units.filter((_, index) => kinds[index] === 7);
+  const pictures = units.filter((_, index) => kinds[index] === 8);
+  if (sequences.length + pictures.length !== units.length || sequences.length === 0 || pictures.length === 0) {
+    throw new Error(`${what}'s description does not hold an H.264 stream's parameter sets alone`);
+  }
+  // Chroma format, bit depths and sequence set extensions, after the sets.
+  const rest = record.slice(6 + units.reduce((sum, unit) => sum + 2 + unit.length, 0) + 1);
+  if (rest.length >= 4 && rest[3] > 0) {
+    throw new Error(`${what} has sequence parameter set extensions (an alpha channel): they are not joined`);
+  }
+  return { record, sequences, pictures, lengthSize, rest: rest.subarray(0, 4) };
+}
+
+/** The profile that holds two records' streams: each of these holds those before it, Baseline when it is the constrained one. */
+function sharedProfile(own, other) {
+  const [profile, second] = [own[1], other[1]];
+  if (profile === second) {
+    return profile;
+  }
+  const nested = [66, 77, 100, 110, 122];
+  const places = [own, other].map((record) => (record[1] === 66 && !(record[2] & 0x40) ? -1 : nested.indexOf(record[1])));
+  if (places.includes(-1)) {
+    throw new Error(`the source's profile is ${profile} and the encoder's ${second}: neither holds the other, and one description has one profile`);
+  }
+  return nested[Math.max(...places)];
+}
+
+/**
+ * One `avcC` for two H.264 streams in one track: `source`'s parameter sets
+ * as they are, and `encoder`'s beside them under ids `source` does not
+ * use (one the source has already, but for its id, is not put in twice). Each is a description or a decoder config. Returns `{ codec,
+ * description, ppsIds, lengthSize, encoderLengthSize }`: `codec` is the
+ * string for the description, `ppsIds` maps each of the
+ * encoder's picture parameter set ids to its new one, for `renumberPps`,
+ * which its access units all have to go through; the source's stay as they
+ * are. Refused by name: other codecs, profiles neither of which
+ * holds the other, another chroma format or bit depth, and more sets than there are ids.
+ */
+export function joinDescriptions(source, encoder) {
+  const [own, other] = [avcRecord(source, "the source"), avcRecord(encoder, "the encoder")];
+  const profile = sharedProfile(own.record, other.record);
+  // Not stated below High: 4:2:0 in eight bits.
+  const [shape, otherShape] = [own, other].map(({ rest }) => (rest.length >= 4 ? rest : Uint8Array.of(0xFD, 0xF8, 0xF8, 0)));
+  if (!sameBytes(shape, otherShape)) {
+    throw new Error("the source's chroma format or bit depth is not the encoder's: one description has one of each");
+  }
+  const sequences = [...own.sequences];
+  const takenSequences = new Map(own.sequences.map((unit) => [setIds(unit).id, unit]));
+  const sequenceIds = new Map();
+  for (const unit of other.sequences) {
+    const { bytes, from, id, end } = setIds(unit);
+    const moved = (number) => (number === id ? unit : escaped(respelled(bytes, from, end, golombBits(number))));
+    const held = [id, ...takenSequences.keys()].find((number) => takenSequences.has(number) && sameBytes(takenSequences.get(number), moved(number)));
+    if (held !== undefined) {
+      sequenceIds.set(id, held);
+      continue;
+    }
+    const free = [id, ...Array(32).keys()].find((candidate) => !takenSequences.has(candidate));
+    // The record counts them in five bits.
+    if (free === undefined || sequences.length >= 31) {
+      throw new Error("the two streams have more than 31 sequence parameter sets: they do not go under one description");
+    }
+    sequenceIds.set(id, free);
+    takenSequences.set(free, moved(free));
+    sequences.push(moved(free));
+  }
+  const pictures = [...own.pictures];
+  const takenPictures = new Map(own.pictures.map((unit) => [setIds(unit).id, unit]));
+  const ppsIds = new Map();
+  for (const unit of other.pictures) {
+    const { bytes, from, id, sequence, after } = setIds(unit);
+    if (!sequenceIds.has(sequence)) {
+      throw new Error(`the encoder's picture parameter set ${id} refers to a sequence parameter set (${sequence}) its description does not hold`);
+    }
+    const spelled = (number) => {
+      const moves = number !== id || sequenceIds.get(sequence) !== sequence;
+      return moves ? escaped(respelled(bytes, from, after, golombBits(number) + golombBits(sequenceIds.get(sequence)))) : unit;
+    };
+    const held = [id, ...takenPictures.keys()].find((number) => (
+      takenPictures.has(number) && keepsStep(number, id) && sameBytes(takenPictures.get(number), spelled(number))
+    ));
+    if (held !== undefined) {
+      ppsIds.set(id, held);
+      continue;
+    }
+    const free = freePictureId(id, takenPictures);
+    const moved = spelled(free);
+    ppsIds.set(id, free);
+    takenPictures.set(free, moved);
+    pictures.push(moved);
+  }
+  const listed = (units) => units.flatMap((unit) => {
+    if (unit.length > 0xFFFF) {
+      throw new Error("a parameter set does not fit a description");
+    }
+    return [Uint8Array.of(unit.length >> 8, unit.length & 255), unit];
+  });
+  const constraints = own.record[2] & other.record[2];
+  const level = Math.max(own.record[3], other.record[3]);
+  const description = joined([
+    // The constraints both keep, the higher level, the source's lengths.
+    Uint8Array.of(1, profile, constraints, level, 0xFC | (own.lengthSize - 1), 0xE0 | sequences.length),
+    ...listed(sequences),
+    Uint8Array.of(pictures.length),
+    ...listed(pictures),
+    profile >= 100 ? shape : new Uint8Array(0),
+  ]);
+  const codec = `avc1.${[profile, constraints, level].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+  return { codec, description, ppsIds, lengthSize: own.lengthSize, encoderLengthSize: other.lengthSize };
+}
+
+/** Whether an SEI unit holds a buffering period message, which names a sequence parameter set by its id. */
+function buffers(unit) {
+  const bytes = unescaped(unit);
+  for (let at = 1; at + 1 < bytes.length && bytes[at] !== 0x80;) {
+    const number = () => {
+      let value = 0;
+      while (bytes[at] === 255) {
+        value += 255;
+        at += 1;
+      }
+      value += bytes[at] ?? 0;
+      at += 1;
+      return value;
+    };
+    const type = number();
+    const size = number();
+    if (type === 0) {
+      return true;
+    }
+    at += size;
+  }
+  return false;
+}
+
+/**
+ * A length-prefixed H.264 access unit of the encoder given to
+ * `joinDescriptions`, for the description made there: each slice names its
+ * picture parameter set by the id `ppsIds` gives. Only that number changes
+ * (`joinDescriptions` chose it so that all after it stays where it was in
+ * its byte), and the emulation prevention is done again. Parameter sets in
+ * the access unit are left out (the description has them, and theirs would
+ * take the source's ids), and so are buffering period messages, which name
+ * a sequence set by its old id. `lengthSize` is the encoder's
+ * (`encoderLengthSize`), `to` the description's (`lengthSize`).
+ */
+export function renumberPps(accessUnit, ppsIds, { lengthSize = 4, to = lengthSize } = {}) {
+  const ids = ppsIds instanceof Map ? ppsIds : new Map(Object.entries(ppsIds).map(([from, id]) => [Number(from), id]));
+  const units = [];
+  for (const unit of prefixedUnits(view(accessUnit, "the access unit"), checkedLengthSize(lengthSize))) {
+    const kind = AVC.kind(unit);
+    if (AVC.sets.includes(kind) || (kind === 6 && buffers(unit))) {
+      continue;
+    }
+    if (kind === 14 || kind === 20 || kind === 21) {
+      throw new Error("the access unit is of a scalable or multiview H.264 stream: its slices are not renumbered");
+    }
+    if (![1, 2, 5, 19].includes(kind)) {
+      units.push(unit);
+      continue;
+    }
+    const bytes = unescaped(unit);
+    // First macroblock, slice type, then the id.
+    const from = golombAt(bytes, golombAt(bytes, 8).end).end;
+    const { value, end } = golombAt(bytes, from);
+    const id = ids.get(value);
+    if (id === undefined) {
+      throw new Error(`a slice refers to picture parameter set ${value}, which the encoder's description does not hold`);
+    }
+    if (!keepsStep(id, value)) {
+      throw new Error(`picture parameter set id ${id} for ${value} would move the slice's data within its bytes: take the ids joinDescriptions gives`);
+    }
+    units.push(id === value ? unit : escaped(respelled(bytes, from, end, golombBits(id))));
+  }
+  return joinPrefixed(units, checkedLengthSize(to));
+}
+
 /** A colour description in words: names where WebCodecs has them, H.273's numbers otherwise. */
 function colourWords(colour) {
   if (!colour || (colour.primaries === 2 && colour.transfer === 2 && colour.matrix === 2 && !colour.fullRange)) {
@@ -457,6 +783,19 @@ export function videoDescription(backend, codec, keyFrame) {
 /** Whether two byte arrays hold the same. */
 function sameBytes(left, right) {
   return left.length === right.length && left.every((byte, index) => byte === right[index]);
+}
+
+/**
+ * Whether description `held` has all the parameter sets of `other`, each
+ * as it is there (`joinDescriptions` made it of both): samples coded as
+ * the one decode with the other.
+ */
+function holdsSets(codec, held, other) {
+  if (!unitTypes(codec) || held.length === 0) {
+    return false;
+  }
+  const [all, some] = [parameterSets(codec, held), parameterSets(codec, other)];
+  return some.units.length > 0 && all.lengthSize === some.lengthSize && some.units.every((unit) => all.units.some((own) => sameBytes(own, unit)));
 }
 
 /** Whether a copied sound's configuration is the track's own, as far as a decoder goes. */
@@ -926,7 +1265,7 @@ export class Muxer {
       throw new Error("the config has no description: videoDescription makes one from the first key frame");
     }
     const bytes = view(config.description, "the description").slice();
-    const known = state.descriptions.findIndex((held) => sameBytes(held.bytes, bytes));
+    const known = state.descriptions.findIndex((held) => sameBytes(held.bytes, bytes) || (!state.inBand && holdsSets(config.codec, held.bytes, bytes)));
     if (known >= 0) {
       return known;
     }

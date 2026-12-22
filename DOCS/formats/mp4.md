@@ -208,25 +208,41 @@ streams. `Mp4Writer` writes both forms the standard has:
 leave room for a later stream that reorders more than it does: ffmpeg
 shifts the picture against the sound when offsets go below zero.
 
-What plays them, tried with `bench/pairs/smart-render` on 2026-12-21: a
-10 s H.264 source (x264, High, CABAC, 4 references, B-frames, groups of 60)
-cut from frame 39 to frame 231, frames 60 to 179 copied, the rest encoded
-by x264 with other settings (CAVLC, one reference) and by OpenH264.
+A third form needs nothing of the muxer: one plain `avc1` description
+that holds both streams' parameter sets, the re-encoded stream's under
+other ids, its slices renamed to them (`joinDescriptions` and
+`bitstream.renumberPps` in `wasm/sublime-media.js`, H.264 only). Only
+`pic_parameter_set_id` changes in a slice, and the new id's Exp-Golomb
+code is as long as the old one's or whole bytes longer or shorter: codes
+of 1, 9 and 17 bits (ids 0; 15 to 30; 255), 3 and 11 (1 and 2; 31 to 62),
+5 and 13 (3 to 6; 63 to 126), 7 and 15 (7 to 14; 127 to 254) stand for one
+another. So the rest of the header is not parsed and CABAC's data keeps
+its place in its bytes; emulation prevention is done again over the
+slice, with the last 03 of a slice that ends in zero words. Ids stay below
+57; an id with no free partner there is refused. The copied samples are
+not touched.
 
-| | `avc3` | several `avc1` |
-|---|---|---|
-| ffmpeg, from the start | MP4, MOV, fragmented, Matroska: no error; 192 frames, the 120 copied ones bit-identical to the source's, one frame apart; the sound the source's to within 1 of 32768 | MP4 and MOV the same; fragmented **fails** (72 of 192 frames: `tfhd`'s description is not followed) |
-| ffmpeg, after a seek | no error | **fails** (decoding errors) |
-| Chrome 158, `<video>` | plays through; 60 of 60 seeks right | **stops at the first join** (decoding error) |
-| Chrome 158, Media Source Extensions | the same | plays, 60 of 60 seeks right |
-| Chrome 158 and Firefox 162, `openDemuxer` into `VideoDecoder` | 192 of 192 frames | not opened by our reader |
-| Firefox 162, `<video>` | plays through; after some dozens of quick seeks with one to a few frames before a join, **the picture can freeze** (no error; also with ffmpeg's own `avc3` file, not with the source) | **stops at the first join** (x264's edges) **or shows wrong frames** (OpenH264's) |
-| GStreamer (`qtdemux`, `avdec_h264`) | 192 frames | 192 frames |
+What plays them, tried with `bench/pairs/smart-render` on 2026-12-21 and
+22: a 10 s H.264 source (x264, High, CABAC, 4 references, B-frames, groups
+of 60) cut from frame 39 to frame 231, frames 60 to 179 copied, the rest
+encoded by x264 with other settings (CAVLC, one reference) and by
+OpenH264.
 
-So the browser's muxer warns of several descriptions, and `avc3` is the
-form to use. HEVC joined from two x265 encodes decodes bit-identically in
-ffmpeg both ways; no browser here decodes HEVC. Not tried: Safari,
-QuickTime, hardware decoders, televisions.
+| | `avc3` | one joined `avc1` | several `avc1` |
+|---|---|---|---|
+| ffmpeg, from the start | MP4, MOV, fragmented, Matroska: no error; 192 frames, the 120 copied ones bit-identical to the source's, one frame apart; the sound the source's to within 1 of 32768 | the same, in the same four | MP4 and MOV the same; fragmented **fails** (72 of 192 frames: `tfhd`'s description is not followed) |
+| ffmpeg, after a seek | no error | no error | **fails** (decoding errors) |
+| Chrome 158, `<video>` | plays through; 60 of 60 seeks right | the same | **stops at the first join** (decoding error) |
+| Chrome 158, Media Source Extensions | the same | the same | plays, 60 of 60 seeks right |
+| Chrome 158 and Firefox 162, `openDemuxer` into `VideoDecoder` | 192 of 192 frames | 192 of 192 frames | not opened by our reader |
+| Firefox 162, `<video>` | plays through; after some dozens of quick seeks with one to a few frames before a join, **the picture can freeze** (no error; in runs of 80 seeks, two in three of them near a join, 62 went wrong or the run did not end in 90 s, each time; also with ffmpeg's own `avc3` file, not with the source) | plays through; the same runs of 80 seeks ended with every seek right each time | **stops at the first join** (x264's edges) **or shows wrong frames** (OpenH264's) |
+| GStreamer (`qtdemux`, `avdec_h264`) | 192 frames | not tried | 192 frames |
+
+The browser's muxer warns of several descriptions. HEVC joined from two
+x265 encodes decodes bit-identically in ffmpeg as `hev1` and as several
+descriptions; no browser here decodes HEVC, and `joinDescriptions` does
+not take it. Not tried: Safari, QuickTime, hardware decoders,
+televisions.
 
 ### Chapters
 

@@ -1097,6 +1097,96 @@ for (const timescale of [24_000, 96_000, 1_000_000]) {
   all.close();
 }
 
+// --- 18. One description of two encoders' parameter sets ---
+{
+  const { renumberPps, parameterSets, lengthPrefixedToAnnexB } = sublime.bitstream;
+  const demuxer = await sublime.openDemuxer(new Blob([grouped]));
+  const [picture] = demuxer.tracks;
+  const join = sublime.joinDescriptions(picture.description, headConfig);
+  check(join.ppsIds instanceof Map && join.ppsIds.get(0) === 15 && join.lengthSize === 4 && join.encoderLengthSize === 4, `joinDescriptions: ids ${JSON.stringify([...join.ppsIds])}`);
+  const { units } = parameterSets("avc1", join.description);
+  check(units.length === 4 && same(units[0], own[0]) && same(units[2], own[1]), "joinDescriptions: the source's sets are as they were");
+  const spoken = await sublime.parseVideoConfig("avc1.640028", join.description);
+  check(spoken.width === 64 && spoken.entropy === "cabac", `joinDescriptions: the record reads: ${JSON.stringify(spoken)}`);
+  const again = sublime.joinDescriptions(join.description, headConfig);
+  check(same(again.description, join.description) && again.ppsIds.get(0) === 15, "joinDescriptions: sets that are there are not put in twice");
+  for (const [format, layout] of [["mp4", "end"], ["mp4", "fragmented"], ["mkv", undefined]]) {
+    const name = `joined avc1 (${format}, ${layout ?? "clusters"})`;
+    const written = sink();
+    const pieces = [];
+    const mux = sublime.createMuxer(format, { layout, onData: (data, position) => { pieces.push([data, position]); } });
+    const track = mux.addTrack({ ...headConfig, codec: picture.codecString, description: join.description }, { timescale: groupedIndex.timescale });
+    for (const { sample: at, data } of headPackets) {
+      const frame = (headIndex.dts[at] + headIndex.ptsOffset[at] - headIndex.startTicks) / headIndex.duration[0];
+      await mux.addChunk(track, renumberPps(data, join.ppsIds), { timestamp: Math.round(frame * 1e6 / 12), duration: Math.round(1e6 / 12), key: (headIndex.flags[at] & 1) === 1 });
+    }
+    await mux.copySamples(track, demuxer, picture.id, 12, 24, { atTicks: whole * sample });
+    const { warnings } = await mux.finish();
+    for (const [data, position] of pieces) {
+      written.onData(data instanceof Uint8Array ? data : new Uint8Array(await data.blob.slice(data.start, data.end).arrayBuffer()), position);
+    }
+    const file = written.file();
+    check(warnings.length === 0, `${name}: one description, no warning: ${warnings}`);
+    const probed = ffprobe(`joined-${layout ?? "clusters"}.${format}`, file);
+    check(!probed || probed.errors === "", `${name}: ffmpeg: ${JSON.stringify(probed)}`);
+    const joined = await sublime.openDemuxer(new Blob([file]));
+    const [out] = joined.tracks;
+    const got = await joined.read(out.id, 0, whole + 24);
+    const from = await demuxer.read(picture.id, 12, 24);
+    check(same(out.description, join.description) && from.every(({ data }, at) => same(data, got[whole + at].data)), `${name}: the copied samples are untouched`);
+    joined.close();
+    if (probed) {
+      const sums = (path) => spawnSync("ffmpeg", ["-v", "error", "-i", path, "-map", "0:v", "-fps_mode", "passthrough", "-f", "framemd5", "-"]).stdout.toString().split("\n").filter((row) => row && !row.startsWith("#")).map((row) => row.split(",")[5].trim());
+      writeFileSync(`${scratch}/grouped.mp4`, grouped);
+      const wanted = [...sums("tests/fixtures/demux/h264-edge.mp4"), ...sums(`${scratch}/grouped.mp4`).slice(12, 36)];
+      check(sums(`${scratch}/joined-${layout ?? "clusters"}.${format}`).join() === wanted.join(), `${name}: every picture decodes as in its own stream`);
+    }
+  }
+  demuxer.close();
+
+  // Emulation prevention, by hand: a slice of pictures set 0 whose data
+  // has escapes, starts one in the header's last byte, and ends in
+  // CABAC's zero words. first_mb 0, type 7 (I), id: 1 0001000 1 ....
+  const prefixed = (...bytes) => Uint8Array.of(0, 0, 0, bytes.length, ...bytes);
+  const slice = [0x65, 0x88, 0x80, 0, 0, 3, 1, 0x40, 0, 0, 3, 0, 0, 3];
+  const moved = renumberPps(prefixed(...slice), join.ppsIds);
+  // The id's bit 1 becomes 000010000: a byte more, all after it in step.
+  check(same(moved, prefixed(0x65, 0x88, 0x08, 0, 0, 3, 0, 1, 0x40, 0, 0, 3, 0, 0, 3)), `renumberPps: ${Buffer.from(moved).toString("hex")}`);
+  check(same(renumberPps(moved, new Map([[15, 0]])), prefixed(...slice)), "renumberPps: and back");
+  check(same(renumberPps(prefixed(...slice), { 0: 0 }, { to: 2 }), [0, slice.length, ...slice]), "renumberPps: lengths of another size");
+  check(same(renumberPps(new Uint8Array([...prefixed(0x67, 1, 2, 3), ...prefixed(6, 0, 1, 0x80, 0x80), ...prefixed(6, 5, 1, 7, 0x80), ...prefixed(...slice)]), { 0: 0 }), new Uint8Array([...prefixed(6, 5, 1, 7, 0x80), ...prefixed(...slice)])), "renumberPps: sets and buffering periods are left out");
+  const refusals = [
+    [/refers to picture parameter set 0/, () => renumberPps(prefixed(...slice), new Map([[1, 2]]))],
+    [/within its bytes/, () => renumberPps(prefixed(...slice), new Map([[0, 1]]))],
+    [/scalable or multiview/, () => renumberPps(prefixed(0x74, 1, 2, 3), join.ppsIds)],
+    [/Annex B/, () => renumberPps(lengthPrefixedToAnnexB(prefixed(...slice)), join.ppsIds)],
+    [/the encoder is hevc/, () => sublime.joinDescriptions(picture, { codec: "hvc1.1.6.L93.B0", description: picture.description })],
+    [/profile is 100 and the encoder's 66/, () => sublime.joinDescriptions(picture.description, headConfig.description.map((byte, at) => (at === 1 ? 66 : byte)))],
+  ];
+  for (const [wanted, run] of refusals) {
+    const said = await throws(run);
+    check(wanted.test(said), `joining refuses: ${wanted}, said "${said}"`);
+  }
+  // Streams joined until an id gives out: 0 goes to 15 to 30, then to
+  // none below 57. Each differs in its sequence set's reserved bits.
+  let { description } = picture;
+  let count = 0;
+  const { units: plain } = parameterSets("avc1", headConfig.description);
+  const said = await throws(() => {
+    for (; count < 40; count += 1) {
+      const other = plain[1];
+      const sequence = plain[0].slice();
+      sequence[2] = count;                      // the constraint flags' reserved bits
+      const record = new Uint8Array([1, 100, 0, headConfig.description[3], 0xFF, 0xE1, 0, sequence.length, ...sequence, 1, 0, other.length, ...other]);
+      ({ description } = sublime.joinDescriptions(description, record));
+    }
+  });
+  check(count === 16 && /no free picture parameter set id below 57/.test(said), `joining refuses past the ids: after ${count}, "${said}"`);
+  for (let end = 0; end < join.description.length; end += 1) {
+    await throws(() => sublime.joinDescriptions(join.description.slice(0, end), headConfig));
+  }
+}
+
 if (threaded) {
   sublime.close();
 }
