@@ -1,8 +1,7 @@
 //! Inflate: stored, fixed-Huffman, and dynamic-Huffman blocks, decoded with
-//! lookup tables whose entries hold all a symbol needs (a literal or
-//! several, or a match's base and extra-bit count), so most symbols cost
-//! one table read, from a 64-bit bit buffer refilled eight bytes at a
-//! time.
+//! lookup tables whose entries hold all a symbol needs, or two symbols
+//! where two fit, so most cost one table read, from a 64-bit bit buffer
+//! refilled eight bytes at a time.
 //!
 //! `Inflater` is resumable: it takes input in any pieces and produces
 //! output up to a limit per call, so a reader can feed a file chunk by
@@ -45,6 +44,8 @@ impl std::error::Error for InflateError {}
 
 /// History kept behind the drained output for back-references.
 const WINDOW: usize = 32 * 1024;
+/// `inflate` asks for no more output than this at first.
+const LARGE: usize = 1 << 20;
 /// Drained bytes are compacted away once this many pile up.
 const COMPACT_AT: usize = 4 * WINDOW;
 
@@ -125,75 +126,142 @@ impl<'a> BitReader<'a> {
     }
 }
 
-/// The literal/length table's first level covers this many input bits
-/// on a long stream; longer codes go through a second-level table.
-/// Twelve bits keeps the table in L1 and holds up to three literals in
-/// one entry when their codes are short, which cuts the lookups on
-/// literal-heavy data.
+/// The literal/length table's first level covers this many input bits;
+/// longer codes go through a second-level table. Twelve bits keeps the
+/// table in L1 and leaves room for two short symbols in one entry.
 const PRIMARY_BITS: u32 = 12;
 const PRIMARY_SIZE: usize = 1 << PRIMARY_BITS;
-/// On a short stream the first level is only as wide as the longest
-/// code, up to this: a table of a thousand entries is filled in a
-/// fraction of the time, and few symbols are left to pay a second
-/// lookup.
-const SHORT_BITS: u32 = 10;
-/// The first level of the distance table, and of the table for the
-/// code lengths' own code, whose codes are at most seven bits.
-const DISTANCE_BITS: u32 = 9;
+/// The first level of the distance table.
+const DISTANCE_BITS: u32 = 8;
+const DISTANCE_SIZE: usize = 1 << DISTANCE_BITS;
+/// The codes of the code lengths' own code are at most seven bits.
 const PRECODE_BITS: u32 = 7;
+/// Room for the second-level tables behind each first level. A table of
+/// `k` bits is made for a prefix that at least `k + 1` codes share, but
+/// for the last prefix of an incomplete code: so the 288 literal and
+/// length codes need at most 72 tables of 8 entries, and the 30 distance
+/// codes at most 4 of 128.
+const BEHIND: usize = 640;
+const DISTANCE_BEHIND: usize = 512;
 /// Deflate codes are at most this long.
 const MAX_CODE_BITS: u32 = 15;
 /// A literal or match is at most this long: two codes of fifteen bits
 /// with five and thirteen extra bits.
 const MAX_SYMBOL_BITS: u32 = 48;
-/// The longest match.
-const MAX_MATCH: usize = 258;
-/// The fast loop sizes its output this much at a time.
-const SLAB: usize = 1 << 20;
-/// The output room one round of the fast loop may write into: the
-/// longest match, copied sixteen bytes at a time.
-const ROOM: usize = MAX_MATCH + 16;
-/// A stream shorter than this decodes from narrow tables with one
-/// literal an entry: filling a wide table and folding literals together
-/// cost more than they save on so few symbols.
+/// The most output and input one call of the fast loop takes: both are
+/// arrays there, of these and of what a round may take past them.
+const SPAN: usize = 16 * 1024;
+const INPUT_SPAN: usize = 4096;
+/// The output room one round of the fast loop may write into: a lookup of
+/// literals and one before the match, the longest match as far as the
+/// compiler can tell (nine bits of length and five extra bits), and what
+/// its copy overruns.
+const ROOM: usize = 8 + 511 + 31 + 64;
+/// The input one round of the fast loop may read: three refills of at most
+/// seven bytes, each reading eight from where the one before ended.
+const WORDS: usize = 32;
+type Input = [u8; INPUT_SPAN + WORDS];
+/// A stream shorter than this decodes with one symbol an entry: joining
+/// symbols costs more than it saves on so few.
 const LONG_FROM: usize = 4096;
+/// With less input than this and less than a window of output, the careful
+/// path decodes: it is slower by the symbol, but needs no window of zeros.
+const FAST_FROM: usize = 128;
 
-/// Entry layout, one for every table. Bits 0 to 5: the bits to consume,
-/// all of them (a length's or distance's code and the extra bits after
-/// it), so one shift takes the symbol and the entry needs no masking
-/// first: a shift reads only those bits of its count (libdeflate's
-/// layout). Zero marks an unused code. Bits 6 and 7: how many literals
-/// the entry holds, with the literal bytes in bits 8 up; zero for
-/// anything else, and only then do the flags mean anything. `POINTER`:
-/// the code is longer than the first level; bits 16 up are where its
-/// second-level table starts, bits 8 to 11 that table's width, and the
-/// bits to consume are the first level's, so the entries behind it
-/// count from there. `BASE`: a length or distance code, its base value
-/// in bits 16 up and the length of its code alone in bits 8 to 11: the
-/// extra bits are what is left of the consumed bits above the code.
-/// `END`: the end-of-block code. An entry with bits to consume and none
-/// of these is a code the format reserves (lengths 286 and 287,
-/// distances 30 and 31). The code lengths' own code keeps its symbol in
-/// bits 16 up.
+/// Entry layout of the literal/length table. Bits 0 to 5: the bits to
+/// consume, all of them, so one shift takes the symbol and the entry
+/// needs no masking first: a shift reads only those bits of its count
+/// (libdeflate's layout). `LITERALS`: the entry holds literals, as many
+/// as bits 30 and 31 say, the bytes in bits 8 up. The code lengths' own
+/// code has its symbols as literals.
+///
+/// Without `LITERALS`, a match length is in bits 23 up, its extra bits
+/// already added: a first level sees them behind the code, so each value
+/// they can have is an entry of its own. `JOINED` says a literal comes
+/// before the length, the byte in bits 8 to 15, and both are counted.
+///
+/// `SPECIAL` marks everything else. `POINTER`: the code is longer than
+/// the first level; bits 19 up are where its second-level table starts,
+/// bits 8 to 11 that table's width, and the bits to consume are the
+/// first level's, so the entries behind it count from there. No other
+/// flag means anything beside it. `EXTRA`: a length whose extra bits do
+/// not all fit the first level: its base in bits 23 up, the length of the
+/// code alone in bits 8 to 11, and the extra bits are what is left of
+/// the consumed bits above that. `END`: the end-of-block code. With none
+/// of them, a code no symbol has (no bits to consume) or one the format
+/// reserves (lengths 286 and 287).
 const BITS_MASK: u32 = 63;
-const COUNT_SHIFT: u32 = 6;
-const COUNT_MASK: u32 = 3 << COUNT_SHIFT;
+const LITERALS: u32 = 1 << 7;
+const COUNT_SHIFT: u32 = 30;
 const CODE_SHIFT: u32 = 8;
-const BASE: u32 = 1 << 12;
-const POINTER: u32 = 1 << 13;
-const END: u32 = 1 << 14;
-const MAX_FOLDED: u32 = 3;
+const SPECIAL: u32 = 1 << 16;
+const JOINED_SHIFT: u32 = 17;
+const JOINED: u32 = 1 << JOINED_SHIFT;
+const POINTER: u32 = 1 << 17;
+const EXTRA: u32 = 1 << 18;
+const END: u32 = 1 << 19;
+const START_SHIFT: u32 = 19;
+const LENGTH_SHIFT: u32 = 23;
+
+/// A distance table entry, by field and not packed: the fast loop reads
+/// each from memory where it needs it, which costs a load where unpacking
+/// costs a shift, and shifts are what the loop has too many of.
+#[derive(Clone, Copy)]
+struct Far {
+    /// The bits to consume, extra bits included.
+    bits: u8,
+    /// The length of the code alone.
+    code: u8,
+    /// Where a window that ends at the match has the distance's base: the
+    /// window's size less the base, so an extra bit's worth further back
+    /// is that much less. Below zero for what is no distance:
+    /// `FAR_POINTER`, the way to a second-level table (its start in
+    /// `mask`, its width in `code`), or `FAR_NONE`, a code no symbol has
+    /// (no bits to consume) or a reserved one (distances 30 and 31).
+    place: i16,
+    /// The mask of the extra bits.
+    mask: u32,
+}
+
+const FAR_POINTER: i16 = i16::MIN;
+const FAR_NONE: i16 = i16::MIN + 1;
+
 /// The largest alphabet: the fixed literal/length code.
 const MAX_SYMBOLS: usize = 288;
 
-/// A canonical Huffman code as a two-level lookup table indexed by the
-/// next input bits (least significant first, as deflate packs them).
-/// The first `1 << bits` entries are the first level; second-level
-/// tables follow. The vector is reused from block to block.
-#[derive(Default)]
-struct Table {
-    entries: Vec<u32>,
-    bits: u32,
+/// The tables of a block: canonical Huffman codes as two-level lookup
+/// tables indexed by the next input bits (least significant first, as
+/// deflate packs them), the first level at the front of each array and
+/// the second-level tables behind it. Arrays, not vectors: the fast loop
+/// needs one pointer for all of them and no bounds check. They are
+/// refilled from block to block.
+struct Tables {
+    literals: [u32; PRIMARY_SIZE + BEHIND],
+    distances: [Far; DISTANCE_SIZE + DISTANCE_BEHIND],
+    /// The code length of each literal, for the careful path to take the
+    /// first literal alone from an entry of two symbols.
+    literal_lengths: [u8; 256],
+    /// Where the fast loop left off. It is here because the loop has the
+    /// tables' address in a register and no register to spare for another.
+    run: Run,
+}
+
+impl Tables {
+    #[inline(always)]
+    fn new() -> Tables {
+        Tables {
+            literals: [0; PRIMARY_SIZE + BEHIND],
+            distances: [Far::ZERO; DISTANCE_SIZE + DISTANCE_BEHIND],
+            literal_lengths: [0; 256],
+            run: Run {
+                read: 0,
+                written: 0,
+                buffer: 0,
+                count: 0,
+                stop: Stop::Block,
+            },
+        }
+    }
 }
 
 /// Why a code could not be read.
@@ -202,58 +270,122 @@ enum Fault {
     NoSymbol,
 }
 
-/// Which alphabet a table decodes, which decides what its entries hold.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Alphabet {
-    Precode,
-    Literals,
-    Distances,
+/// What a table's entries hold.
+trait Entry: Copy {
+    /// The entry of a code no symbol has.
+    fn unused() -> Self;
+    /// The entry of a code `length` bits long, or of what is left of one
+    /// behind a second-level table.
+    fn new(symbol: usize, length: u32) -> Self;
+    /// The first-level entry of codes longer than its `bits`: the
+    /// second-level table's start and width.
+    fn pointer(start: usize, width: u32, bits: u32) -> Self;
+    /// Adds the entries of more than one code that are `width` bits
+    /// together to a first level that is that wide at the moment.
+    fn widen(_entries: &mut [Self], _order: &Order, _width: u32, _join: bool) {}
 }
 
-/// The entry of a code `length` bits long, or of what is left of one
-/// behind a second-level table.
-fn entry_for(alphabet: Alphabet, symbol: usize, length: u32) -> u32 {
-    let coded = |base: u16, extra: u8| {
-        BASE | (u32::from(base) << 16) | (length << CODE_SHIFT) | (length + u32::from(extra))
-    };
-    match alphabet {
-        Alphabet::Precode => ((symbol as u32) << 16) | length,
-        Alphabet::Literals => match symbol {
-            0..=255 => ((symbol as u32) << 8) | (1 << COUNT_SHIFT) | length,
-            256 => END | length,
-            _ => match LENGTH_BASE.get(symbol - 257) {
-                Some(base) => coded(*base, LENGTH_EXTRA[symbol - 257]),
-                None => length,
-            },
-        },
-        Alphabet::Distances => match DISTANCE_BASE.get(symbol) {
-            Some(base) => coded(*base, DISTANCE_EXTRA[symbol]),
-            None => length,
-        },
+/// An entry of the literal/length table.
+impl Entry for u32 {
+    fn unused() -> u32 {
+        SPECIAL
+    }
+
+    fn new(symbol: usize, length: u32) -> u32 {
+        let index = match symbol {
+            0..=255 => {
+                return ((symbol as u32) << CODE_SHIFT) | LITERALS | (1 << COUNT_SHIFT) | length;
+            }
+            256 => return SPECIAL | END | length,
+            _ => symbol - 257,
+        };
+        let Some(base) = LENGTH_BASE.get(index) else {
+            return SPECIAL | length;
+        };
+        let extra = u32::from(LENGTH_EXTRA[index]);
+        let entry = (u32::from(*base) << LENGTH_SHIFT) | (length + extra);
+        if extra == 0 {
+            entry
+        } else {
+            entry | SPECIAL | EXTRA | (length << CODE_SHIFT)
+        }
+    }
+
+    fn pointer(start: usize, width: u32, bits: u32) -> u32 {
+        SPECIAL | POINTER | ((start as u32) << START_SHIFT) | (width << CODE_SHIFT) | bits
+    }
+
+    fn widen(entries: &mut [u32], order: &Order, width: u32, join: bool) {
+        widen(entries, order, width, join);
     }
 }
 
-/// How many extra bits follow a length's or distance's code.
-fn extra_count(entry: u32) -> u32 {
-    (entry & BITS_MASK) - ((entry >> CODE_SHIFT) & 15)
+/// An entry of the distance table.
+impl Entry for Far {
+    fn unused() -> Far {
+        Far {
+            bits: 0,
+            code: 0,
+            place: FAR_NONE,
+            mask: 0,
+        }
+    }
+
+    fn new(symbol: usize, length: u32) -> Far {
+        let extra = DISTANCE_EXTRA.get(symbol).copied().unwrap_or(0);
+        Far {
+            bits: length as u8 + extra,
+            code: length as u8,
+            place: match DISTANCE_BASE.get(symbol) {
+                Some(base) => (WINDOW - usize::from(*base)) as i16,
+                None => FAR_NONE,
+            },
+            mask: (1 << extra) - 1,
+        }
+    }
+
+    fn pointer(start: usize, width: u32, bits: u32) -> Far {
+        Far {
+            bits: bits as u8,
+            code: width as u8,
+            place: FAR_POINTER,
+            mask: start as u32,
+        }
+    }
 }
 
-/// The extra bits of a length or distance: `taken` is the bit buffer as
-/// it stood at the code, and the entry says how many bits code and
-/// extra bits are together and how many the code alone.
+/// The extra bits of a length, from the bit buffer as it stood at its
+/// code: the entry says how many bits code and extra bits are together
+/// and how many the code alone.
 #[inline(always)]
-fn extra_bits(taken: u64, entry: u32) -> usize {
-    let both = taken & ((1u64 << (entry & BITS_MASK)) - 1);
-    (both >> ((entry >> CODE_SHIFT) & 15)) as usize
+fn extra_bits(stood: u64, entry: u32) -> usize {
+    let both = stood as u32 & ((1u32 << (entry & 31)) - 1);
+    ((both >> ((entry >> CODE_SHIFT) & 15)) & 31) as usize
 }
 
 /// A code's symbols in code order (by length, then value) with each
-/// one's code bit-reversed, as `Table::build` leaves them for
-/// `fold_literals`.
+/// one's code bit-reversed.
 struct Order {
     symbols: [u16; MAX_SYMBOLS],
     codes: [u16; MAX_SYMBOLS],
-    used: usize,
+    /// Where the codes of each length start, and where among them the
+    /// literals end.
+    starts: [u16; 17],
+    literals_end: [u16; 17],
+    /// The match lengths, as far as the table has them.
+    matches: [MatchCode; 32],
+    match_count: usize,
+    /// Which of `matches` are how many bits long, extra bits included.
+    of_bits: [u32; 32],
+}
+
+/// A match length's code, bit-reversed.
+#[derive(Clone, Copy, Default)]
+struct MatchCode {
+    code: u32,
+    length: u32,
+    extra: u32,
+    base: u32,
 }
 
 impl Order {
@@ -261,250 +393,357 @@ impl Order {
         Order {
             symbols: [0; MAX_SYMBOLS],
             codes: [0; MAX_SYMBOLS],
-            used: 0,
+            starts: [0; 17],
+            literals_end: [0; 17],
+            matches: [MatchCode::default(); 32],
+            match_count: 0,
+            of_bits: [0; 32],
         }
     }
 }
 
-impl Table {
-    /// Lays the code out with a first level as wide as its longest
-    /// code, kept between `least` and `most` bits. Symbols are taken in
-    /// code order (by length, then value), so the codes come from a
-    /// running counter and the codes behind one second-level table are
-    /// neighbours. The first level grows with the code lengths: each
-    /// code is stored once, in a table as wide as the code is long, and
-    /// the table is copied onto its upper half each time it widens by a
-    /// bit, which fills every repeat of every entry with a few block
-    /// copies.
-    fn build(
-        &mut self,
-        lengths: &[u8],
-        alphabet: Alphabet,
-        (least, most): (u32, u32),
-        offset: usize,
-        order: &mut Order,
-    ) -> Result<(), InflateError> {
-        let lengths = &lengths[..lengths.len().min(MAX_SYMBOLS)];
-        let mut counts = [0u16; 16];
-        for length in lengths {
-            counts[usize::from(*length & 15)] += 1;
+/// Lays a code out with a first level of `bits` bits. Symbols are taken
+/// in code order (by length, then value), so the codes come from a
+/// running counter and the codes behind one second-level table are
+/// neighbours. The first level grows with the code lengths: each code is
+/// stored once, in a table as wide as the code is long, and the table is
+/// copied onto its upper half each time it widens by a bit, which fills
+/// every repeat of every entry with a few block copies.
+///
+/// With `join`, an entry whose first symbol is a literal and whose bits
+/// hold all of the next symbol too becomes an entry of both, when that is
+/// a literal or a match length: `widen` stores each such pair once, when
+/// the table is as wide as the two together, and the doubling repeats it
+/// (libdeflate 1.27's construction).
+fn build<E: Entry>(
+    entries: &mut [E],
+    lengths: &[u8],
+    bits: u32,
+    join: bool,
+    offset: usize,
+    order: &mut Order,
+) -> Result<(), InflateError> {
+    let lengths = &lengths[..lengths.len().min(MAX_SYMBOLS)];
+    let mut counts = [0u16; 16];
+    for length in lengths {
+        counts[usize::from(*length & 15)] += 1;
+    }
+    counts[0] = 0;
+    let mut left = 1i32;
+    let mut max_length = 0u32;
+    for (length, count) in counts.iter().enumerate().skip(1) {
+        left = (left << 1) - i32::from(*count);
+        if left < 0 {
+            return Err(InflateError::Corrupt {
+                offset,
+                what: "over-subscribed Huffman code",
+            });
         }
-        counts[0] = 0;
-        let mut left = 1i32;
-        let mut max_length = 0u32;
-        for (length, count) in counts.iter().enumerate().skip(1) {
-            left = (left << 1) - i32::from(*count);
-            if left < 0 {
+        if *count != 0 {
+            max_length = length as u32;
+        }
+    }
+    let mut used = 0u16;
+    let mut next = [0u16; 16];
+    for length in 0..16 {
+        order.starts[length] = used;
+        next[length] = used;
+        used += counts[length];
+    }
+    order.starts[16] = used;
+    // Symbols of one length come in order of value: the literals, then
+    // the end-of-block code, then the match lengths.
+    for (symbol, length) in lengths.iter().enumerate() {
+        if symbol == 256 {
+            order.literals_end[..16].copy_from_slice(&next);
+        }
+        let length = usize::from(*length & 15);
+        if length != 0 {
+            order.symbols[usize::from(next[length])] = symbol as u16;
+            next[length] += 1;
+        }
+    }
+    order.match_count = 0;
+    order.of_bits = [0; 32];
+    let used = usize::from(used);
+    let primary = 1usize << bits;
+    // The codes an incomplete code leaves out read as unused.
+    let mut code = 0u32;
+    let mut code_length = 0u32;
+    // How many bits wide the first level is so far.
+    let mut width = 0u32;
+    entries[0] = E::unused();
+    // The second-level table being filled, the first-level index it
+    // hangs from, and where the next one goes.
+    let mut prefix = usize::MAX;
+    let mut sub_start = 0usize;
+    let mut sub_size = 0usize;
+    let mut sub_next = primary;
+    for position in 0..used {
+        let symbol = usize::from(order.symbols[position]);
+        let length = u32::from(lengths[symbol] & 15);
+        if length != code_length {
+            code <<= length - code_length;
+            code_length = length;
+            while width < length.min(bits) {
+                entries.copy_within(..1usize << width, 1usize << width);
+                width += 1;
+                E::widen(entries, order, width, join);
+            }
+        }
+        // The code bit-reversed, for indexing by the input.
+        let reversed = (code.reverse_bits() >> (32 - length)) as usize;
+        order.codes[position] = reversed as u16;
+        code += 1;
+        if length <= bits {
+            entries[reversed] = E::new(symbol, length);
+            counts[length as usize] -= 1;
+            order.note_match(symbol, reversed, length);
+            continue;
+        }
+        // Behind a second-level table an entry counts the bits past the
+        // first level, which the pointer to the table consumes.
+        let entry = E::new(symbol, length - bits);
+        if reversed & (primary - 1) != prefix {
+            // A new second-level table, wide enough for the longest code
+            // behind this prefix: widened until the codes still to come
+            // at each length fill it (zlib's sizing).
+            prefix = reversed & (primary - 1);
+            let mut sub_bits = length - bits;
+            let mut room = 1i32 << sub_bits;
+            while bits + sub_bits < max_length {
+                room -= i32::from(counts[(bits + sub_bits) as usize]);
+                if room <= 0 {
+                    break;
+                }
+                sub_bits += 1;
+                room <<= 1;
+            }
+            sub_start = sub_next;
+            sub_size = 1usize << sub_bits;
+            sub_next += sub_size;
+            let Some(behind) = entries.get_mut(sub_start..sub_next) else {
+                // Not reached: see `BEHIND`.
                 return Err(InflateError::Corrupt {
                     offset,
-                    what: "over-subscribed Huffman code",
+                    what: "code with no symbol",
                 });
-            }
-            if *count != 0 {
-                max_length = length as u32;
-            }
+            };
+            behind.fill(E::unused());
+            entries[prefix] = E::pointer(sub_start, sub_bits, bits);
         }
-        let mut starts = [0u16; 16];
-        let mut used = 0u16;
-        for (start, count) in starts.iter_mut().zip(&counts) {
-            *start = used;
-            used += *count;
+        let mut index = reversed >> bits;
+        while index < sub_size {
+            entries[sub_start + index] = entry;
+            index += 1usize << (length - bits);
         }
-        for (symbol, length) in lengths.iter().enumerate() {
-            let length = usize::from(*length & 15);
-            if length != 0 {
-                order.symbols[usize::from(starts[length])] = symbol as u16;
-                starts[length] += 1;
-            }
-        }
-        order.used = usize::from(used);
-        let bits = max_length.clamp(least, most);
-        let primary = 1usize << bits;
-        self.bits = bits;
-        // Zeroed, so the codes an incomplete code leaves out read as
-        // unused.
-        self.entries.clear();
-        self.entries.resize(primary, 0);
-        let mut code = 0u32;
-        let mut code_length = 0u32;
-        // How many bits wide the first level is so far.
-        let mut width = 0u32;
-        // The second-level table being filled, and the first-level
-        // index it hangs from.
-        let mut prefix = usize::MAX;
-        let mut sub_start = 0usize;
-        let mut sub_size = 0usize;
-        for position in 0..order.used {
-            let symbol = usize::from(order.symbols[position]);
-            let length = u32::from(lengths[symbol] & 15);
-            if length != code_length {
-                code <<= length - code_length;
-                code_length = length;
-                while width < length.min(bits) {
-                    self.entries.copy_within(..1usize << width, 1usize << width);
-                    width += 1;
-                }
-            }
-            // The code bit-reversed, for indexing by the input.
-            let reversed = (code.reverse_bits() >> (32 - length)) as usize;
-            order.codes[position] = reversed as u16;
-            code += 1;
-            if length <= bits {
-                self.entries[reversed] = entry_for(alphabet, symbol, length);
-                counts[length as usize] -= 1;
-                continue;
-            }
-            // Behind a second-level table an entry counts the bits past
-            // the first level, which the pointer to the table consumes.
-            let entry = entry_for(alphabet, symbol, length - bits);
-            if reversed & (primary - 1) != prefix {
-                // A new second-level table, wide enough for the longest
-                // code behind this prefix: widened until the codes still
-                // to come at each length fill it (zlib's sizing).
-                prefix = reversed & (primary - 1);
-                let mut sub_bits = length - bits;
-                let mut room = 1i32 << sub_bits;
-                while bits + sub_bits < max_length {
-                    room -= i32::from(counts[(bits + sub_bits) as usize]);
-                    if room <= 0 {
-                        break;
-                    }
-                    sub_bits += 1;
-                    room <<= 1;
-                }
-                sub_start = self.entries.len();
-                sub_size = 1usize << sub_bits;
-                self.entries.resize(sub_start + sub_size, 0);
-                self.entries[prefix] =
-                    POINTER | ((sub_start as u32) << 16) | (sub_bits << CODE_SHIFT) | bits;
-            }
-            let mut index = reversed >> bits;
-            while index < sub_size {
-                self.entries[sub_start + index] = entry;
-                index += 1usize << (length - bits);
-            }
-            counts[length as usize] -= 1;
-        }
-        while width < bits {
-            self.entries.copy_within(..1usize << width, 1usize << width);
-            width += 1;
-        }
-        Ok(())
+        counts[length as usize] -= 1;
+    }
+    while width < bits {
+        entries.copy_within(..1usize << width, 1usize << width);
+        width += 1;
+        E::widen(entries, order, width, join);
+    }
+    Ok(())
+}
+
+impl Order {
+    /// Notes the code of a match length for `widen`.
+    fn note_match(&mut self, symbol: usize, code: usize, length: u32) {
+        let Some(index) = symbol.checked_sub(257) else {
+            return;
+        };
+        let (Some(base), Some(slot)) = (
+            LENGTH_BASE.get(index),
+            self.matches.get_mut(self.match_count),
+        ) else {
+            return;
+        };
+        let extra = u32::from(LENGTH_EXTRA[index]);
+        *slot = MatchCode {
+            code: code as u32,
+            length,
+            extra,
+            base: u32::from(*base),
+        };
+        self.of_bits[((length + extra) & 31) as usize] |= 1 << self.match_count;
+        self.match_count += 1;
     }
 
-    /// The entry of the next code, the code's bits consumed (a length's
-    /// or distance's extra bits are the caller's to read).
+    /// Calls `each` for every match length of `bits` bits, extra bits
+    /// included: with its index, and with the length where an entry has it.
     #[inline(always)]
-    fn decode(&self, reader: &mut BitReader<'_>) -> Result<u32, Fault> {
-        if reader.count < MAX_CODE_BITS {
-            reader.refill();
+    fn for_matches(&self, bits: u32, mut each: impl FnMut(u32, u32)) {
+        let mut of_bits = self.of_bits[(bits & 31) as usize];
+        while of_bits != 0 {
+            let found = &self.matches[(of_bits.trailing_zeros() & 31) as usize];
+            of_bits &= of_bits - 1;
+            for extra in 0..1u32 << found.extra {
+                let index = found.code | (extra << found.length);
+                each(index, (found.base + extra) << LENGTH_SHIFT);
+            }
         }
-        let first = (reader.buffer as usize) & ((1usize << self.bits) - 1);
-        let mut entry = self.entries.get(first).copied().unwrap_or(0);
+    }
+}
+
+/// Stores the entries that take `total` bits and more than one code or a
+/// code alone, in a first level that is that wide at the moment: every
+/// value of a match length's extra bits, and with `join` every literal
+/// followed by a literal or by a match length. The codes are shorter than
+/// `total`, so `order` has them already.
+fn widen(entries: &mut [u32], order: &Order, total: u32, join: bool) {
+    order.for_matches(total, |index, length| {
+        entries[index as usize] = length | total;
+    });
+    if !join {
+        return;
+    }
+    for first_length in 1..total {
+        let second_length = total - first_length;
+        let from = usize::from(order.starts[first_length as usize]);
+        let to = usize::from(order.literals_end[first_length as usize]);
+        if from >= to {
+            continue;
+        }
+        let mut store = |index: u32, base: u32| {
+            let start = (index as usize) << first_length;
+            let slots = &mut entries[start..start + (1 << first_length)];
+            for (symbol, code) in order.symbols[from..to].iter().zip(&order.codes[from..to]) {
+                slots[usize::from(*code)] = base | (u32::from(*symbol) << CODE_SHIFT);
+            }
+        };
+        let second = second_length as usize;
+        for position in order.starts[second]..order.literals_end[second] {
+            let position = usize::from(position);
+            let literal = u32::from(order.symbols[position]) << (CODE_SHIFT + 8);
+            let base = literal | LITERALS | (2 << COUNT_SHIFT) | total;
+            store(u32::from(order.codes[position]), base);
+        }
+        order.for_matches(second_length, |index, length| {
+            store(index, JOINED | length | total);
+        });
+    }
+}
+
+impl Tables {
+    /// The entry of the next literal/length code alone, its bits consumed
+    /// (and a length's extra bits, unless it is marked `EXTRA`): from an
+    /// entry of two symbols, that of the literal it starts with.
+    #[inline(always)]
+    fn literal(&self, reader: &mut BitReader<'_>) -> Result<u32, Fault> {
+        let mut entry = self.literals[look_up(PRIMARY_BITS, reader)];
         let mut skipped = 0;
-        if entry & (COUNT_MASK | POINTER) == POINTER {
-            skipped = entry & BITS_MASK;
-            let start = (entry >> 16) as usize;
-            let width = (entry >> CODE_SHIFT) & 15;
-            let index = ((reader.buffer >> skipped) as usize) & ((1usize << width) - 1);
-            entry = self.entries.get(start + index).copied().unwrap_or(0);
+        let flags = entry & (LITERALS | SPECIAL | JOINED);
+        if entry & LITERALS != 0 || flags == JOINED {
+            let literal = entry >> CODE_SHIFT;
+            let length = self.literal_lengths[usize::from(literal as u8)];
+            entry =
+                ((literal & 255) << CODE_SHIFT) | LITERALS | (1 << COUNT_SHIFT) | u32::from(length);
+        } else if flags == SPECIAL | POINTER {
+            skipped = PRIMARY_BITS;
+            entry = behind_pointer(&self.literals, entry, reader.buffer >> skipped);
         }
-        let code = if entry & (COUNT_MASK | BASE) == BASE {
+        let code = if entry & LITERALS == 0 && entry & (SPECIAL | EXTRA) == SPECIAL | EXTRA {
             (entry >> CODE_SHIFT) & 15
         } else {
             entry & BITS_MASK
         };
-        if code == 0 {
-            return Err(Fault::NoSymbol);
-        }
-        let length = skipped + code;
-        if reader.count < length {
-            return Err(Fault::Truncated);
-        }
-        reader.buffer >>= length;
-        reader.count -= length;
+        take_code(reader, skipped, code)?;
         Ok(entry)
     }
-}
 
-/// Folds literals: where a literal's code leaves room in the first
-/// level's bits for whole further literal codes, the folded entry holds
-/// up to three and the fast loop consumes them in one step. `table` is
-/// a literal/length table whose first level is `PRIMARY_BITS` wide and
-/// `order` what its build left; `folded` is left empty when no two
-/// literal codes fit together. Only the entries of literals short
-/// enough to take another are visited: on a photograph, whose literal
-/// codes are mostly long, that is a small part of the table.
-fn fold_literals(table: &[u32], lengths: &[u8], order: &Order, folded: &mut Vec<u32>) {
-    folded.clear();
-    let Some(primary) = table.get(..PRIMARY_SIZE) else {
-        return;
-    };
-    let literals = || (0..order.used).filter(|position| order.symbols[*position] < 256);
-    let length_at = |position: usize| u32::from(lengths[usize::from(order.symbols[position])]);
-    // Code order is by length, so the first literal has the shortest
-    // code and the literals that can take another come first.
-    let Some(shortest) = literals().next().map(length_at) else {
-        return;
-    };
-    if 2 * shortest > PRIMARY_BITS {
-        return;
+    /// The entry of the next distance code, the code's bits consumed.
+    #[inline(always)]
+    fn distance(&self, reader: &mut BitReader<'_>) -> Result<Far, Fault> {
+        let mut far = self.distances[look_up(DISTANCE_BITS, reader)];
+        let mut skipped = 0;
+        if far.place == FAR_POINTER {
+            skipped = DISTANCE_BITS;
+            far = far_behind(&self.distances, far, reader.buffer >> skipped);
+        }
+        take_code(reader, skipped, u32::from(far.code))?;
+        Ok(far)
     }
-    folded.extend_from_slice(primary);
-    for position in literals() {
-        let length = length_at(position);
-        if length + shortest > PRIMARY_BITS {
-            break;
-        }
-        let mut index = usize::from(order.codes[position]);
-        while let Some(slot) = folded.get_mut(index) {
-            let mut total = length;
-            let mut count = 1u32;
-            let mut bytes = u32::from(order.symbols[position]) << 8;
-            while count < MAX_FOLDED {
-                let next = primary[index >> total];
-                let next_length = next & BITS_MASK;
-                if next & COUNT_MASK == 0 || total + next_length > PRIMARY_BITS {
-                    break;
-                }
-                bytes |= (next & 0xFF00) << (8 * count);
-                total += next_length;
-                count += 1;
-            }
-            *slot = bytes | (count << COUNT_SHIFT) | total;
-            index += 1usize << length;
-        }
+
+    /// The next symbol of the code lengths' own code, whose table stands
+    /// where the literal/length table will: its symbols are literals there.
+    fn code_length(&self, reader: &mut BitReader<'_>) -> Result<u8, Fault> {
+        let entry = self.literals[look_up(PRECODE_BITS, reader)];
+        take_code(reader, 0, entry & BITS_MASK)?;
+        Ok((entry >> CODE_SHIFT) as u8)
     }
 }
 
-/// Tops the bit buffer up from the eight bytes at the front of `rest`,
-/// which the caller has checked are there, without a branch: the whole
-/// word is folded in above `count`, `rest` moves past the bytes that
-/// fit, and `count` lands in 56 to 63. Bits of the next byte may sit
-/// above `count`; every refill folds that byte in at the same place, so
-/// they stay right, and the fast path clears them before handing the
-/// reader back. Only the low six bits of `count` are the count: the
-/// fast loop subtracts whole entries from it, whose low six bits are
+/// The first-level index of the next code.
+#[inline(always)]
+fn look_up(bits: u32, reader: &mut BitReader<'_>) -> usize {
+    if reader.count < MAX_CODE_BITS {
+        reader.refill();
+    }
+    (reader.buffer as usize) & ((1usize << bits) - 1)
+}
+
+/// Consumes a code of `code` bits after the `skipped` that led to its
+/// second-level table; no bits at all mark a code no symbol has.
+#[inline(always)]
+fn take_code(reader: &mut BitReader<'_>, skipped: u32, code: u32) -> Result<(), Fault> {
+    if code == 0 {
+        return Err(Fault::NoSymbol);
+    }
+    let length = skipped + code;
+    if reader.count < length {
+        return Err(Fault::Truncated);
+    }
+    reader.buffer >>= length;
+    reader.count -= length;
+    Ok(())
+}
+
+/// The second-level entry a pointer and the bits after the first level's
+/// lead to, in the literal/length table and in the distance table.
+#[inline(always)]
+fn behind_pointer(entries: &[u32], pointer: u32, bits: u64) -> u32 {
+    let start = (pointer >> START_SHIFT) as usize;
+    let index = (bits as usize) & ((1usize << ((pointer >> CODE_SHIFT) & 15)) - 1);
+    entries.get(start + index).copied().unwrap_or(SPECIAL)
+}
+
+#[inline(always)]
+fn far_behind(entries: &[Far], pointer: Far, bits: u64) -> Far {
+    let index = (bits as usize) & ((1usize << (pointer.code & 15)) - 1);
+    let place = pointer.mask as usize + index;
+    entries.get(place).copied().unwrap_or(Far::unused())
+}
+
+/// Tops the bit buffer up from the eight bytes at `read`, without a
+/// branch, and moves `read` past those that fit: the whole word is folded
+/// in above `count`, which lands in 56 to 63. Bits of the next byte may
+/// sit above `count`; every refill folds that byte in at the same place,
+/// so they stay right. Only the low six bits of `count` are the count:
+/// the fast loop subtracts whole entries from it, whose low six bits are
 /// the bits they consume, and whatever that leaves above is never read
 /// (libdeflate's bookkeeping).
 #[inline(always)]
-fn refill_word(rest: &mut &[u8], buffer: &mut u64, count: &mut u32) {
-    let word = &rest[..8];
-    let word = u64::from_le_bytes([
-        word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
-    ]);
-    *buffer |= word << (*count & BITS_MASK);
-    // At most seven bytes; the mask says so to the compiler, which then
-    // needs no second check against the eight just read.
-    let taken = ((!*count >> 3) & 7) as usize;
-    *rest = &rest[taken..];
+fn refill_word(input: &Input, read: &mut usize, buffer: &mut u64, count: &mut u32) {
+    if let Some(word) = input.get(*read..*read + 8) {
+        let mut held = [0u8; 8];
+        held.copy_from_slice(word);
+        *buffer |= u64::from_le_bytes(held) << (*count & BITS_MASK);
+    }
+    *read += ((!*count >> 3) & 7) as usize;
     *count |= 56;
 }
 
-/// Marks the path it is called on as one seldom taken.
-#[cold]
-#[inline(never)]
-fn seldom() {}
+/// Stores the literals of an entry at `written`, and moves that past them.
+/// Four bytes are written whatever the entry holds.
+#[inline(always)]
+fn store_literals(view: &mut View, written: &mut usize, entry: u32) {
+    let at = WINDOW + *written;
+    if let Some(room) = view.get_mut(at..at + 4) {
+        room.copy_from_slice(&(entry >> CODE_SHIFT).to_le_bytes());
+    }
+    *written += (entry >> COUNT_SHIFT) as usize;
+}
 
 /// Writes `length` bytes at `at` repeating the `distance` bytes before
 /// it; `out` must have the room. A short distance doubles the copy each
@@ -528,41 +767,305 @@ fn copy_match_at(out: &mut [u8], at: usize, distance: usize, length: usize) {
     }
 }
 
-/// `copy_match_at` for the fast loop's long matches, as a call.
-#[inline(never)]
-fn copy_long(out: &mut [u8], at: usize, distance: usize, length: usize) {
-    copy_match_at(out, at, distance, length);
+/// Longer matches are copied out of line.
+const INLINE: usize = 48;
+/// What the fast loop sees of the output: the history a match may reach
+/// into, and the room it may write into behind that. An array, so every
+/// load and store below is at an offset the compiler can see is inside,
+/// and none needs a check of its own.
+const VIEW: usize = WINDOW + SPAN + ROOM;
+type View = [u8; VIEW];
+
+/// Copies `SIZE` bytes within the view.
+#[inline(always)]
+fn copy_block<const SIZE: usize>(view: &mut View, from: usize, to: usize) {
+    if let Some(block) = view.get(from..from + SIZE) {
+        let mut held = [0u8; SIZE];
+        held.copy_from_slice(block);
+        if let Some(target) = view.get_mut(to..to + SIZE) {
+            target.copy_from_slice(&held);
+        }
+    }
 }
 
-/// A match from under sixteen bytes back and no longer than this is
-/// copied a word at a time in line; a longer one is worth the call.
-const NEAR_MATCH: usize = 32;
+/// For a match from under sixteen bytes back: the bits of its pattern in
+/// a load of sixteen bytes, the factor that repeats them over all
+/// sixteen, and how many of the sixteen are whole repeats.
+struct Repeat {
+    mask: u128,
+    factor: u128,
+    step: usize,
+}
 
-/// Writes a short match from under sixteen bytes back, a word at a
-/// time with no call: `out` must hold eight bytes past the match's end
-/// (the words overrun it, into bytes that what comes next overwrites).
-/// From eight or more back the words are whole; from one back a word of
-/// the byte repeats; from two to seven back each word is written where
-/// the pattern's next repeat starts, so every store leaves that many
-/// good bytes for the next load (libdeflate's stride copy).
-#[inline(always)]
-fn copy_near(out: &mut [u8], at: usize, distance: usize, length: usize) {
-    let from = at - distance;
-    if distance == 1 {
-        let word = [out[from]; 8];
-        let mut done = 0;
-        while done < length {
-            out[at + done..at + done + 8].copy_from_slice(&word);
-            done += 8;
+const REPEATS: [Repeat; 16] = repeats();
+
+const fn repeats() -> [Repeat; 16] {
+    let mut table = [const {
+        Repeat {
+            mask: 0,
+            factor: 0,
+            step: 16,
         }
+    }; 16];
+    let mut distance = 1;
+    while distance < 16 {
+        let mut factor = 0u128;
+        let mut at = 0;
+        while at < 16 {
+            factor |= 1 << (8 * at);
+            at += distance;
+        }
+        table[distance] = Repeat {
+            mask: (1 << (8 * distance)) - 1,
+            factor,
+            step: 16 / distance * distance,
+        };
+        distance += 1;
+    }
+    table
+}
+
+/// Copies a match within the view; the bytes it writes past the match's
+/// end are overwritten by what comes next.
+#[inline(always)]
+fn copy_match(view: &mut View, written: usize, place: usize, length: usize) {
+    // The caller has checked the place; the mask tells the compiler.
+    let from = (place & (WINDOW - 1)) + written;
+    if place > WINDOW - 16 || length > INLINE {
+        copy_seldom(view, from, written, length);
         return;
     }
-    let stride = distance.min(8);
-    let mut done = 0;
-    while done < length {
-        out.copy_within(from + done..from + done + 8, at + done);
-        done += stride;
+    // In order, so a source that reaches into the match reads what the
+    // copy before it wrote.
+    let to = WINDOW + written;
+    copy_block::<16>(view, from, to);
+    copy_block::<16>(view, from + 16, to + 16);
+    copy_block::<16>(view, from + 32, to + 32);
+}
+
+/// `copy_match` for a match from under sixteen bytes back or longer than
+/// `INLINE`. A call, and marked as a seldom one: the values the loop
+/// carries from round to round would otherwise live on the stack.
+#[cold]
+#[inline(never)]
+fn copy_seldom(view: &mut View, from: usize, written: usize, length: usize) {
+    let to = WINDOW + written;
+    if length > INLINE {
+        copy_match_at(view, to, to - from, length);
+        return;
     }
+    // The pattern repeated over sixteen bytes, by a multiplication where
+    // a shuffle would do it in one instruction.
+    let repeat = &REPEATS[(to - from) & 15];
+    let mut held = [0u8; 16];
+    if let Some(block) = view.get(from..from + 16) {
+        held.copy_from_slice(block);
+    }
+    let pattern = u128::from_le_bytes(held) & repeat.mask;
+    let pattern = pattern.wrapping_mul(repeat.factor).to_le_bytes();
+    // At most sixteen, which the mask tells the compiler.
+    let step = repeat.step & 31;
+    // Each store runs into the next one's place. Two whatever the length:
+    // how many it takes is hard to foresee.
+    let mut room = view.get_mut(to..to + length + 48).unwrap_or(&mut []);
+    if let Some(target) = room.first_chunk_mut::<48>() {
+        target[..16].copy_from_slice(&pattern);
+        target[step..step + 16].copy_from_slice(&pattern);
+        room = &mut room[2 * step..];
+    }
+    while room.len() > 48 {
+        room[..16].copy_from_slice(&pattern);
+        room = &mut room[step..];
+    }
+}
+
+impl Far {
+    const ZERO: Far = Far {
+        bits: 0,
+        code: 0,
+        place: 0,
+        mask: 0,
+    };
+
+    /// Where the match starts in a window that ends at it: `buffer` is as
+    /// it stood at the distance's code.
+    #[inline(always)]
+    fn place_with(&self, buffer: u64) -> isize {
+        let extra = (buffer as u32 >> (self.code & 31)) & self.mask;
+        isize::from(self.place) - extra as isize
+    }
+}
+
+/// A distance whose code is longer than the first level, or one that
+/// reaches further back than the output the loop started with.
+struct SeldomFar {
+    place: isize,
+    /// The bits of the whole distance if its code was a longer one, none
+    /// if the first level had it.
+    skipped: u32,
+}
+
+/// Looks a distance up that is not below any the loop may take at once;
+/// nothing for a code no distance has.
+#[cold]
+#[inline(never)]
+fn seldom_far(tables: &Tables, buffer: u64) -> Option<SeldomFar> {
+    let mut far = tables.distances[(buffer as usize) & (DISTANCE_SIZE - 1)];
+    let mut buffer = buffer;
+    let mut skipped = 0;
+    if far.place == FAR_POINTER {
+        buffer >>= DISTANCE_BITS;
+        far = far_behind(&tables.distances, far, buffer);
+        skipped = DISTANCE_BITS + u32::from(far.bits);
+    }
+    (far.place != FAR_NONE).then(|| SeldomFar {
+        place: far.place_with(buffer),
+        skipped,
+    })
+}
+
+/// Where the fast loop left off.
+struct Run {
+    /// How far into the input and the output it got.
+    read: usize,
+    written: usize,
+    buffer: u64,
+    count: u32,
+    stop: Stop,
+}
+
+/// The entry of the next literal/length code.
+#[inline(always)]
+fn literal_at(tables: &Tables, buffer: u64) -> u32 {
+    tables.literals[(buffer as usize) & (PRIMARY_SIZE - 1)]
+}
+
+/// The rounds. A round is up to three lookups of literals, or one at most
+/// and a match, and starts only while `read` and `written` are below
+/// their limits: what a round adds to either is bounded by the entries'
+/// layout, so the compiler sees that no load or store leaves the arrays.
+/// The next entry is looked up before the refill and the match's copy, so
+/// neither is on the chain from one symbol to the next.
+#[inline(never)]
+fn run_rounds(
+    tables: &mut Tables,
+    input: &Input,
+    view: &mut View,
+    (read_limit, written_limit): (usize, usize),
+    (mut buffer, mut count): (u64, u32),
+    history: usize,
+) {
+    let read_limit = read_limit.min(INPUT_SPAN);
+    let written_limit = written_limit.min(SPAN);
+    // The first place in the window that is output, when the loop starts:
+    // the window's own first once that much output stands behind it.
+    let oldest = |history: usize| WINDOW.saturating_sub(history) as isize;
+    let oldest_yet = oldest(history);
+    let mut read = 0usize;
+    let mut written = 0usize;
+    refill_word(input, &mut read, &mut buffer, &mut count);
+    let mut entry = literal_at(tables, buffer);
+    let stop = loop {
+        if read >= read_limit || written >= written_limit {
+            break Stop::Edge;
+        }
+        // The buffer as it stood at the entry in hand, for the extra
+        // bits of a length.
+        let mut stood = buffer;
+        buffer >>= entry & BITS_MASK;
+        count = count.wrapping_sub(entry);
+        if entry & LITERALS != 0 {
+            store_literals(view, &mut written, entry);
+            entry = literal_at(tables, buffer);
+            stood = buffer;
+            buffer >>= entry & BITS_MASK;
+            count = count.wrapping_sub(entry);
+            if entry & LITERALS != 0 {
+                store_literals(view, &mut written, entry);
+                entry = literal_at(tables, buffer);
+                if entry & LITERALS != 0 {
+                    buffer >>= entry & BITS_MASK;
+                    count = count.wrapping_sub(entry);
+                    store_literals(view, &mut written, entry);
+                    entry = literal_at(tables, buffer);
+                }
+                // A match here would want more bits than there are.
+                refill_word(input, &mut read, &mut buffer, &mut count);
+                continue;
+            }
+        }
+        // A length, perhaps after a literal: the byte is stored either
+        // way, and what comes next overwrites it when it is none.
+        view[WINDOW + written] = (entry >> CODE_SHIFT) as u8;
+        let mut length = (entry >> LENGTH_SHIFT) as usize;
+        if entry & SPECIAL != 0 {
+            if entry & POINTER != 0 {
+                // A code longer than the first level: the pointer
+                // consumed the first level's bits and the entry behind it
+                // takes the rest.
+                entry = behind_pointer(&tables.literals, entry, buffer);
+                stood = buffer;
+                buffer >>= entry & BITS_MASK;
+                count = count.wrapping_sub(entry);
+                if entry & LITERALS != 0 {
+                    store_literals(view, &mut written, entry);
+                    entry = literal_at(tables, buffer);
+                    refill_word(input, &mut read, &mut buffer, &mut count);
+                    continue;
+                }
+                length = (entry >> LENGTH_SHIFT) as usize;
+            }
+            if entry & (SPECIAL | EXTRA) == SPECIAL | EXTRA {
+                length += extra_bits(stood, entry);
+            } else if entry & SPECIAL != 0 {
+                break if entry & END != 0 {
+                    Stop::Block
+                } else {
+                    Stop::Refused
+                };
+            }
+            refill_word(input, &mut read, &mut buffer, &mut count);
+            // Always so; said for the compiler, which loses count of the
+            // refills where paths join.
+            read = read.min(INPUT_SPAN + 7);
+        }
+        written += ((entry >> JOINED_SHIFT) & 1) as usize;
+        // At most 45 bits are gone: a lookup of literals, one of a length,
+        // and this. The buffer holds one more than the 56 the count
+        // vouches for, so the next round's lookup has its 12.
+        let far = &tables.distances[(buffer as usize) & (DISTANCE_SIZE - 1)];
+        let mut place = far.place_with(buffer);
+        let at_distance = buffer;
+        buffer >>= far.bits & 63;
+        count = count.wrapping_sub(u32::from(far.bits));
+        entry = literal_at(tables, buffer);
+        if place < oldest_yet {
+            let Some(found) = seldom_far(tables, at_distance) else {
+                break Stop::Refused;
+            };
+            if found.place < oldest(history + written) {
+                break Stop::Refused;
+            }
+            if found.skipped > 0 {
+                place = found.place;
+                buffer = at_distance >> found.skipped;
+                count = count.wrapping_sub(found.skipped - DISTANCE_BITS);
+                refill_word(input, &mut read, &mut buffer, &mut count);
+                read = read.min(INPUT_SPAN + 14);
+                entry = literal_at(tables, buffer);
+            }
+        }
+        refill_word(input, &mut read, &mut buffer, &mut count);
+        copy_match(view, written, place as usize, length);
+        written += length;
+    };
+    tables.run = Run {
+        read,
+        written,
+        buffer,
+        count: count & BITS_MASK,
+        stop,
+    };
 }
 
 pub(super) const LENGTH_BASE: [u16; 29] = [
@@ -599,9 +1102,9 @@ enum State {
 enum Stop {
     /// At the end-of-block code.
     Block,
-    /// The slab is full.
-    Slab,
-    /// The piece ran low, or the careful path has a symbol to report.
+    /// The input or the output has too little left for a round.
+    Edge,
+    /// At a symbol the careful path is to report.
     Refused,
 }
 
@@ -621,23 +1124,27 @@ pub struct Inflater {
     count: u32,
     state: State,
     final_block: bool,
-    literals: Table,
-    /// The literal table's first level with short literal codes folded
-    /// together, for the fast loop; empty when the block has none.
-    folded: Vec<u32>,
-    distances: Table,
+    tables: Box<Tables>,
     /// Output produced, the drained prefix kept as history. The vector
     /// is a slab reused across calls: `filled` bytes of it are valid,
     /// the rest is room already zeroed once.
     out: Vec<u8>,
     filled: usize,
     drained: usize,
-    /// Output compacted away, so `total_out` is this plus `filled`.
+    /// Bytes at the front of `out` that are no output: the fast loop wants
+    /// a whole window behind it, and until there is that much output,
+    /// `add_lead` puts this many zeros there.
+    lead: usize,
+    /// Output compacted away, so `total_out` is this plus `filled` less
+    /// `lead`.
     compacted: usize,
     total_in: usize,
     /// Input a block header straddled: kept here and read before the
     /// next piece, so a caller never re-sends bytes.
     pending: Vec<u8>,
+    /// The fast loop met something wrong with the stream: the careful
+    /// path takes it from there to the error.
+    careful: bool,
 }
 
 impl Default for Inflater {
@@ -653,21 +1160,21 @@ impl Inflater {
             count: 0,
             state: State::Header,
             final_block: false,
-            literals: Table::default(),
-            folded: Vec::new(),
-            distances: Table::default(),
+            tables: Box::new(Tables::new()),
             out: Vec::new(),
             filled: 0,
             drained: 0,
+            lead: 0,
             compacted: 0,
             total_in: 0,
             pending: Vec::new(),
+            careful: false,
         }
     }
 
     /// Output not yet taken.
     pub fn output(&self) -> &[u8] {
-        &self.out[self.drained..self.filled]
+        self.out.get(self.drained..self.filled).unwrap_or(&[])
     }
 
     /// Marks `count` bytes of `output` as taken.
@@ -677,7 +1184,8 @@ impl Inflater {
             let keep_from = self.drained - WINDOW;
             self.out.copy_within(keep_from..self.filled, 0);
             self.filled -= keep_from;
-            self.compacted += keep_from;
+            self.compacted += keep_from - self.lead;
+            self.lead = 0;
             self.drained = WINDOW;
         }
     }
@@ -687,20 +1195,49 @@ impl Inflater {
     /// wrote zeros over the whole doubled slab, so every page of it was
     /// resident (a 326 MB sheet held a 512 MB slab).
     fn reserve_room(&mut self, room: usize) {
-        let needed = self.filled + room;
-        if self.out.len() < needed {
-            let grown = needed.max(self.out.len() * 2);
-            let mut larger = vec![0u8; grown];
-            larger[..self.filled].copy_from_slice(&self.out[..self.filled]);
-            self.out = larger;
+        if self.out.len() < self.filled + room {
+            self.regrow((self.filled + room).max(self.out.len() * 2));
         }
+    }
+
+    /// Moves the output to a slab of `size` bytes, without the lead once
+    /// a window of output can take its place.
+    fn regrow(&mut self, size: usize) {
+        let skipped = if self.filled - self.lead >= WINDOW {
+            self.lead
+        } else {
+            0
+        };
+        let mut larger = vec![0u8; size];
+        let kept = self.out.get(skipped..self.filled).unwrap_or(&[]);
+        larger[..kept.len()].copy_from_slice(kept);
+        self.out = larger;
+        self.filled -= skipped;
+        self.drained -= skipped;
+        self.lead -= skipped;
+    }
+
+    /// Puts a window of zeros before the output, and the room a call of the
+    /// fast loop wants behind it.
+    fn add_lead(&mut self) {
+        let room = self.out.len().max(self.filled + SPAN + ROOM);
+        let mut larger = vec![0u8; WINDOW + room];
+        larger[WINDOW..WINDOW + self.filled].copy_from_slice(&self.out[..self.filled]);
+        self.out = larger;
+        self.lead = WINDOW;
+        self.filled += WINDOW;
+        self.drained += WINDOW;
     }
 
     /// The whole output, when nothing has been drained: the slab itself,
     /// cut to what was written.
     fn into_output(mut self) -> Vec<u8> {
         debug_assert_eq!(self.compacted, 0);
-        self.out.truncate(self.filled);
+        if self.lead > 0 {
+            let filled = self.filled.min(self.out.len());
+            self.out.copy_within(self.lead.min(filled)..filled, 0);
+        }
+        self.out.truncate(self.filled - self.lead);
         self.out
     }
 
@@ -721,7 +1258,7 @@ impl Inflater {
     }
 
     pub fn total_out(&self) -> usize {
-        self.compacted + self.filled
+        self.compacted + self.filled - self.lead
     }
 
     /// Decodes from `input` until it is used up, `output()` holds at
@@ -905,9 +1442,9 @@ impl Inflater {
 
     /// Decodes symbols until the block ends (`None`), the output is full,
     /// or the input runs out at a symbol boundary. While the piece has
-    /// bytes to spare, one refill guarantees a whole symbol (at most 48
-    /// bits) and no checkpoint is needed; only near the end of the piece
-    /// is each symbol attempted under a checkpoint.
+    /// bytes to spare the fast loop does it; the rest, and a symbol there
+    /// is something wrong with, go one at a time, under a checkpoint where
+    /// the piece may end inside one.
     fn symbols(
         &mut self,
         reader: &mut BitReader<'_>,
@@ -917,17 +1454,20 @@ impl Inflater {
             if self.filled - self.drained >= want {
                 return Ok(Some(Progress::OutputFull));
             }
-            if !reader.near_end() {
-                // A refused symbol (`None`) falls through to the careful
-                // path below, which decodes it once and reports whatever
-                // is wrong with it.
-                if let Some(block_over) = self.fast_symbols(reader, want)? {
+            let left = reader.bytes.len() - reader.position;
+            if left >= WORDS
+                && !self.careful
+                && reader.count < 64
+                && (self.filled >= WINDOW || left >= FAST_FROM)
+            {
+                if let Some(block_over) = self.fast_symbols(reader, want) {
                     return Ok(if block_over {
                         None
                     } else {
                         Some(Progress::OutputFull)
                     });
                 }
+                continue;
             }
             if reader.count < MAX_SYMBOL_BITS {
                 if reader.near_end() {
@@ -954,275 +1494,76 @@ impl Inflater {
         }
     }
 
-    /// The hot loop: while the piece has a word to spare and the output
-    /// has room, symbols decode from register copies of the reader. A
-    /// refill covers a whole symbol, and a match is worked out on a copy
-    /// of the bit buffer and only then taken, so nothing is put back
-    /// when a symbol is refused. The next entry is looked up before the
-    /// refill and the literal store, so the refill stays off the chain
-    /// from one symbol to the next. Output goes into a slab sized ahead
-    /// of time: each round takes `ROOM` bytes of it, checked once, where
-    /// a folded entry stores its bytes without a branch and a match
-    /// copies sixteen bytes at a time. Returns `Some(true)` at the end
-    /// of the block, `Some(false)` when the output is full, `None` when
-    /// the piece runs low or a symbol is refused.
+    /// One call of the hot loop (`run_rounds`): while the piece has `WORDS`
+    /// bytes to spare, up to `SPAN` of output. Returns `Some(true)` at the
+    /// end of the block, `Some(false)` when the output is full, `None`
+    /// when there is more to do.
     #[inline(never)]
-    fn fast_symbols(
-        &mut self,
-        reader: &mut BitReader<'_>,
-        want: usize,
-    ) -> Result<Option<bool>, InflateError> {
-        // The input still to read, as a slice that shrinks: its first
-        // eight bytes are the next word, and one length check a symbol
-        // covers that word's read.
-        let mut rest = reader.bytes.get(reader.position..).unwrap_or(&[]);
-        let mut buffer = reader.buffer;
-        let mut count = reader.count;
-        if rest.len() < 8 {
-            return Ok(None);
+    fn fast_symbols(&mut self, reader: &mut BitReader<'_>, want: usize) -> Option<bool> {
+        if self.filled < WINDOW {
+            self.add_lead();
         }
-        // The slab: what the caller wants, taken a megabyte at a time,
-        // with `ROOM` behind it. A round starts only while the slab is
-        // not full, which is while `ROOM` bytes are left of the slice.
-        let held = self.filled - self.drained;
-        let slab = want.saturating_sub(held).min(SLAB);
+        self.reserve_room(SPAN + ROOM);
         let start = self.filled;
-        let mut at = start;
-        self.reserve_room(slab + ROOM);
-        let Some(out) = self.out.get_mut(..start + slab + ROOM - 1) else {
-            return Ok(None);
+        let wanted = want.saturating_sub(start - self.drained);
+        let behind = self.out.get_mut(start - WINDOW..)?;
+        let view = behind.first_chunk_mut::<VIEW>()?;
+        let input = reader.bytes.get(reader.position..).unwrap_or(&[]);
+        let mut tail;
+        let whole = match input.first_chunk() {
+            Some(whole) => whole,
+            None => {
+                tail = [0u8; INPUT_SPAN + WORDS];
+                tail[..input.len()].copy_from_slice(input);
+                &tail
+            }
         };
-        // Locals, not fields: the compiler keeps a local slice's pointer
-        // and length in registers across the loop, where fields behind
-        // `self` are reloaded at every symbol. Each first level is a
-        // slice indexed through a mask of its own length less one, which
-        // needs no bounds check once the slice is known not to be empty.
-        let literal_bits = self.literals.bits;
-        let subtables: &[u32] = self.literals.entries.as_slice();
-        let literals: &[u32] = if self.folded.is_empty() {
-            subtables.get(..1usize << literal_bits).unwrap_or(&[])
-        } else {
-            self.folded.as_slice()
-        };
-        let distance_bits = self.distances.bits;
-        let far_distances: &[u32] = self.distances.entries.as_slice();
-        let distances: &[u32] = far_distances.get(..1usize << distance_bits).unwrap_or(&[]);
-        if literals.is_empty() || distances.is_empty() {
-            return Ok(None);
+        run_rounds(
+            &mut self.tables,
+            whole,
+            view,
+            ((input.len() + 1).saturating_sub(WORDS), wanted),
+            (reader.buffer, reader.count),
+            start - self.lead,
+        );
+        let run = &self.tables.run;
+        if matches!(run.stop, Stop::Refused) {
+            // The careful path decodes this span again, up to what the
+            // loop refused, and reports it.
+            self.careful = true;
+            return None;
         }
-        let literal_mask = literals.len() - 1;
-        let distance_mask = distances.len() - 1;
-        refill_word(&mut rest, &mut buffer, &mut count);
-        let mut entry = literals[(buffer as usize) & literal_mask];
-        let stop = 'rounds: loop {
-            // Literals are a loop of their own inside the rounds: it
-            // holds few values, so the compiler keeps them all in
-            // registers, where one loop for literals and matches kept
-            // the bit buffer on the stack between rounds.
-            while entry & COUNT_MASK != 0 {
-                let Some(room) = out
-                    .get_mut(at..)
-                    .and_then(|ahead| ahead.first_chunk_mut::<ROOM>())
-                else {
-                    break 'rounds Stop::Slab;
-                };
-                if rest.len() < 8 {
-                    break 'rounds Stop::Refused;
-                }
-                // Up to three entries decode from the buffer as it stands,
-                // each from a copy shifted by the one before: an entry's
-                // low bits are its shift, so from one lookup to the next
-                // is a shift, a mask, and the load. The buffer holds at
-                // least 56 bits, enough for three entries (36 bits at
-                // most) and the lookup of a fourth, which the next round
-                // starts from; one refill covers the group, after the
-                // lookups so that it waits for none of them. (The shape of
-                // fdeflate's loop, with three literals an entry rather
-                // than two.)
-                let past_1 = buffer >> (entry & BITS_MASK);
-                let entry_2 = literals[(past_1 as usize) & literal_mask];
-                // Four-byte stores of one to three literals each: the
-                // offsets are sums of counts of at most three, so the
-                // stores need no checks of their own.
-                room[..4].copy_from_slice(&(entry >> 8).to_le_bytes());
-                let mut stored = ((entry >> COUNT_SHIFT) & 3) as usize;
-                if entry_2 & COUNT_MASK == 0 {
-                    at += stored;
-                    buffer = past_1;
-                    count = count.wrapping_sub(entry);
-                    refill_word(&mut rest, &mut buffer, &mut count);
-                    entry = entry_2;
-                    continue;
-                }
-                let past_2 = past_1 >> (entry_2 & BITS_MASK);
-                let entry_3 = literals[(past_2 as usize) & literal_mask];
-                room[stored..stored + 4].copy_from_slice(&(entry_2 >> 8).to_le_bytes());
-                stored += ((entry_2 >> COUNT_SHIFT) & 3) as usize;
-                if entry_3 & COUNT_MASK == 0 {
-                    at += stored;
-                    buffer = past_2;
-                    count = count.wrapping_sub(entry.wrapping_add(entry_2));
-                    refill_word(&mut rest, &mut buffer, &mut count);
-                    entry = entry_3;
-                    continue;
-                }
-                let past_3 = past_2 >> (entry_3 & BITS_MASK);
-                let entry_4 = literals[(past_3 as usize) & literal_mask];
-                room[stored..stored + 4].copy_from_slice(&(entry_3 >> 8).to_le_bytes());
-                at += stored + ((entry_3 >> COUNT_SHIFT) & 3) as usize;
-                buffer = past_3;
-                let taken = entry.wrapping_add(entry_2).wrapping_add(entry_3);
-                count = count.wrapping_sub(taken);
-                refill_word(&mut rest, &mut buffer, &mut count);
-                entry = entry_4;
-            }
-            let (before, ahead) = out.split_at_mut(at);
-            let Some(room) = ahead.first_chunk_mut::<ROOM>() else {
-                break Stop::Slab;
-            };
-            if rest.len() < 8 {
-                break Stop::Refused;
-            }
-            // Not a literal from the first level. Whatever it is, it is
-            // read from a copy of the buffer, which is taken once the
-            // symbol is known good: nothing is put back when one is
-            // refused.
-            let mut past = buffer;
-            let mut used = 0u32;
-            if entry & BASE == 0 {
-                if entry & POINTER != 0 {
-                    // A code longer than the first level: the pointer
-                    // consumes the first level's bits and the entry
-                    // behind it the rest.
-                    used = entry;
-                    past >>= entry & BITS_MASK;
-                    let start = (entry >> 16) as usize;
-                    let width = (entry >> CODE_SHIFT) & 15;
-                    let index = (past as usize) & ((1usize << width) - 1);
-                    entry = subtables.get(start + index).copied().unwrap_or(0);
-                    if entry & COUNT_MASK != 0 {
-                        // A long literal code: one literal.
-                        buffer = past >> (entry & BITS_MASK);
-                        count = count.wrapping_sub(used.wrapping_add(entry));
-                        room[0] = (entry >> 8) as u8;
-                        at += 1;
-                        refill_word(&mut rest, &mut buffer, &mut count);
-                        entry = literals[(buffer as usize) & literal_mask];
-                        continue;
-                    }
-                }
-                if entry & BASE == 0 {
-                    // The end of the block, or a code the careful path
-                    // reports.
-                    if entry & END == 0 {
-                        break Stop::Refused;
-                    }
-                    buffer = past >> (entry & BITS_MASK);
-                    count = count.wrapping_sub(used.wrapping_add(entry));
-                    break Stop::Block;
-                }
-            }
-            // A match: one shift takes the length's code and its extra
-            // bits, and the distance's entry is looked up at once; the
-            // extra bits are worked out beside that from the buffer as
-            // it stood.
-            let at_length = past;
-            past >>= entry & BITS_MASK;
-            used = used.wrapping_add(entry);
-            let mut distance_entry = distances[(past as usize) & distance_mask];
-            let length = (entry >> 16) as usize + extra_bits(at_length, entry);
-            if distance_entry & BASE == 0 {
-                if distance_entry & POINTER != 0 {
-                    past >>= distance_entry & BITS_MASK;
-                    used = used.wrapping_add(distance_entry);
-                    let start = (distance_entry >> 16) as usize;
-                    let width = (distance_entry >> CODE_SHIFT) & 15;
-                    let index = (past as usize) & ((1usize << width) - 1);
-                    distance_entry = far_distances.get(start + index).copied().unwrap_or(0);
-                }
-                if distance_entry & BASE == 0 {
-                    break Stop::Refused;
-                }
-            }
-            let at_distance = past;
-            past >>= distance_entry & BITS_MASK;
-            used = used.wrapping_add(distance_entry);
-            let distance =
-                (distance_entry >> 16) as usize + extra_bits(at_distance, distance_entry);
-            let Some(from) = before.len().checked_sub(distance) else {
-                break Stop::Refused;
-            };
-            buffer = past;
-            count = count.wrapping_sub(used);
-            // The next round's entry is looked up before the refill and
-            // the copy, which then wait for neither. A match takes at
-            // most 48 of the 56 bits a round starts with; the few that
-            // leave fewer than the first level reads refill first. The
-            // call there does nothing but keep this a branch: without it
-            // the compiler made the two orders a select, and every
-            // match's lookup waited for the refill and the count.
-            let next;
-            if count & BITS_MASK < PRIMARY_BITS {
-                seldom();
-                refill_word(&mut rest, &mut buffer, &mut count);
-                next = literals[(buffer as usize) & literal_mask];
-            } else {
-                next = literals[(buffer as usize) & literal_mask];
-                refill_word(&mut rest, &mut buffer, &mut count);
-            }
-            let long = if distance >= 16 {
-                // One load and one store where a copy of the match's own
-                // length is a call. Most matches end inside it; the bytes
-                // past the length are overwritten by what comes next and
-                // never read.
-                room[..16].copy_from_slice(&before[from..from + 16]);
-                length > 16
-            } else if length <= NEAR_MATCH {
-                copy_near(out, at, distance, length);
-                false
-            } else {
-                true
-            };
-            if long {
-                // The one call of the loop, and out of line: with the
-                // copies it makes in the loop itself, the values the loop
-                // carries from round to round were kept on the stack.
-                copy_long(out, at, distance, length);
-            }
-            at += length;
-            entry = next;
-        };
-        self.filled = at;
-        reader.position = reader.bytes.len() - rest.len();
-        // The word refill leaves bits of the byte at `position` above
-        // `count`, and the loop leaves whatever it likes above the
-        // count's own six bits; the careful path expects neither.
-        let count = count & BITS_MASK;
-        reader.buffer = buffer & ((1u64 << count) - 1);
-        reader.count = count;
-        // Anything the loop refused (a bad code, a bad distance, a short
-        // piece) is decoded again by the careful path, which reports it.
-        Ok(match stop {
+        self.filled += run.written;
+        reader.position += run.read;
+        // The refills leave bits of the byte at `position` above the
+        // count; the careful path expects none.
+        reader.buffer = run.buffer & ((1u64 << run.count) - 1);
+        reader.count = run.count;
+        match run.stop {
             Stop::Block => Some(true),
-            // The slab is used up: full if that satisfies the caller,
-            // otherwise the next round sizes another.
-            Stop::Slab if held + (at - start) >= want => Some(false),
-            Stop::Slab | Stop::Refused => None,
-        })
+            // The span is used up, of the output or of the input: full
+            // if that satisfies the caller.
+            _ if self.filled - self.drained >= want => Some(false),
+            _ => None,
+        }
     }
 
     /// One literal or match; false at the end-of-block code.
     #[inline]
     fn symbol(&mut self, reader: &mut BitReader<'_>) -> Result<bool, InflateError> {
-        let entry = match self.literals.decode(reader) {
+        let entry = match self.tables.literal(reader) {
             Ok(entry) => entry,
             Err(fault) => return Err(self.fault(fault, reader)),
         };
-        if entry & COUNT_MASK != 0 {
+        if entry & LITERALS != 0 {
             self.push_byte((entry >> 8) as u8);
             return Ok(true);
         }
-        if entry & BASE == 0 {
+        let mut length = (entry >> LENGTH_SHIFT) as usize;
+        if entry & (SPECIAL | EXTRA) == SPECIAL | EXTRA {
+            let extra = (entry & BITS_MASK) - ((entry >> CODE_SHIFT) & 15);
+            length += reader.bits(extra)? as usize;
+        } else if entry & SPECIAL != 0 {
             if entry & END != 0 {
                 return Ok(false);
             }
@@ -1231,20 +1572,19 @@ impl Inflater {
                 what: "length code out of range",
             });
         }
-        let length = (entry >> 16) as usize + reader.bits(extra_count(entry))? as usize;
-        let distance_entry = match self.distances.decode(reader) {
-            Ok(entry) => entry,
+        let far = match self.tables.distance(reader) {
+            Ok(far) => far,
             Err(fault) => return Err(self.fault(fault, reader)),
         };
-        if distance_entry & BASE == 0 {
+        if far.place == FAR_NONE {
             return Err(InflateError::Corrupt {
                 offset: self.offset(reader),
                 what: "distance code out of range",
             });
         }
-        let distance =
-            (distance_entry >> 16) as usize + reader.bits(extra_count(distance_entry))? as usize;
-        if distance > self.filled {
+        let extra = reader.bits(u32::from(far.bits - far.code))?;
+        let distance = (WINDOW as i32 - i32::from(far.place) + extra as i32) as usize;
+        if distance > self.filled - self.lead {
             return Err(InflateError::BadDistance {
                 offset: self.offset(reader),
             });
@@ -1264,7 +1604,7 @@ impl Inflater {
     }
 
     /// The literal/length and distance tables of a block, the literal
-    /// table folded when the stream is long.
+    /// table of joined symbols when the stream is long.
     fn build_tables(
         &mut self,
         literal_lengths: &[u8],
@@ -1272,40 +1612,31 @@ impl Inflater {
         long: bool,
         offset: usize,
     ) -> Result<(), InflateError> {
-        let width = if long {
-            (PRIMARY_BITS, PRIMARY_BITS)
-        } else {
-            (0, SHORT_BITS)
-        };
         let mut order = Order::new();
-        self.literals.build(
+        build(
+            &mut self.tables.literals,
             literal_lengths,
-            Alphabet::Literals,
-            width,
+            PRIMARY_BITS,
+            long,
             offset,
             &mut order,
         )?;
-        self.folded.clear();
-        if long {
-            fold_literals(
-                &self.literals.entries,
-                literal_lengths,
-                &order,
-                &mut self.folded,
-            );
+        for (slot, length) in self.tables.literal_lengths.iter_mut().zip(literal_lengths) {
+            *slot = *length;
         }
-        self.distances.build(
+        build(
+            &mut self.tables.distances,
             distance_lengths,
-            Alphabet::Distances,
-            (0, DISTANCE_BITS),
+            DISTANCE_BITS,
+            false,
             offset,
             &mut order,
         )
     }
 
     /// The code of block type 2, read from the block's header. The table
-    /// for the code lengths' own code borrows the distance table's
-    /// vector, which is built last.
+    /// for the code lengths' own code stands where the literal/length
+    /// table goes afterwards.
     fn dynamic_tables(
         &mut self,
         reader: &mut BitReader<'_>,
@@ -1325,10 +1656,11 @@ impl Inflater {
         for index in CODE_LENGTH_ORDER.iter().take(code_length_count) {
             code_lengths[*index] = reader.bits(3)? as u8;
         }
-        self.distances.build(
+        build(
+            &mut self.tables.literals,
             &code_lengths,
-            Alphabet::Precode,
-            (0, PRECODE_BITS),
+            PRECODE_BITS,
+            false,
             offset,
             &mut Order::new(),
         )?;
@@ -1337,8 +1669,8 @@ impl Inflater {
         let lengths = &mut all_lengths[..total];
         let mut index = 0usize;
         while index < total {
-            let symbol = match self.distances.decode(reader) {
-                Ok(entry) => entry >> 16,
+            let symbol = match self.tables.code_length(reader) {
+                Ok(symbol) => symbol,
                 Err(Fault::Truncated) => return Err(InflateError::Truncated),
                 Err(Fault::NoSymbol) => {
                     return Err(InflateError::Corrupt {
@@ -1349,7 +1681,7 @@ impl Inflater {
             };
             match symbol {
                 0..=15 => {
-                    lengths[index] = symbol as u8;
+                    lengths[index] = symbol;
                     index += 1;
                 }
                 16 => {
@@ -1389,25 +1721,29 @@ impl Inflater {
 /// stream used. `limit` caps the output.
 pub fn inflate(input: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<usize, InflateError> {
     let mut inflater = Inflater::new();
+    // Output is asked for a few times the input's size at a time,
+    // doubling: sizing the slab for the worst ratio gave every PDF content
+    // stream (whose limit is a loose 2 GB) megabytes, zeroed and freed,
+    // and the fast loop's megabyte per call cost a fresh map, its faults,
+    // and an unmap for every small stream.
+    let mut want = input.len().saturating_mul(6).clamp(4096, LARGE);
     // When the caller knows the output's size (a ZIP entry's recorded
-    // size: the limit binds before deflate's largest ratio does), the
-    // slab is sized for it plus the fast loop's headroom of a megabyte
-    // and a match, so it never doubles (a doubling held the old slab and
-    // a new one twice its size at once) and is moved out, not copied.
-    let expected = limit.min(input.len().saturating_mul(1032));
-    let known = limit <= input.len().saturating_mul(1032);
-    // Otherwise (a small input, or a loose limit such as a PDF stream's
-    // 2 GB) the slab starts a few times the input's size and output is
-    // asked for that much at a time, doubling: sizing for the worst
-    // ratio gave every PDF content stream megabytes, zeroed and freed,
-    // and the fast loop's megabyte per call cost a fresh map, its
-    // faults, and an unmap for every small stream.
-    let mut want = usize::MAX;
-    if expected > SLAB && known {
-        inflater.out = vec![0u8; expected + SLAB + ROOM];
+    // size: the limit binds before deflate's largest ratio does) and it
+    // is large, the first window's worth is moved to a slab sized for all
+    // of it plus the fast loop's headroom of a megabyte and a round, so
+    // that one never doubles (a doubling held the old slab and a new one
+    // twice its size at once) and is moved out, not copied.
+    let known = limit > LARGE && limit <= input.len().saturating_mul(1032);
+    if known {
+        want = want.min(2 * WINDOW);
+    }
+    if input.len() >= FAST_FROM {
+        inflater.out = vec![0u8; WINDOW + want.max(SPAN) + ROOM];
+        inflater.lead = WINDOW;
+        inflater.filled = WINDOW;
+        inflater.drained = WINDOW;
     } else {
-        want = input.len().saturating_mul(6).clamp(4096, SLAB);
-        inflater.out = vec![0u8; want + ROOM];
+        inflater.out = vec![0u8; want];
     }
     let mut at = 0usize;
     loop {
@@ -1424,6 +1760,10 @@ pub fn inflate(input: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<usize, I
                 if at >= input.len() || consumed == 0 {
                     return Err(InflateError::Truncated);
                 }
+            }
+            Progress::OutputFull if known => {
+                inflater.regrow(limit + SPAN + ROOM);
+                want = usize::MAX;
             }
             Progress::OutputFull => want = want.saturating_mul(2),
         }
@@ -1721,12 +2061,13 @@ mod tests {
     /// with the same error.
     #[test]
     fn a_distance_before_the_output_is_refused_on_both_paths() {
-        for literals in [0usize, 1, 5, 20, 300] {
+        for literals in [0usize, 1, 5, 20, 300, 3000] {
             let mut symbols: Vec<Symbol> = (0..literals)
                 .map(|index| Symbol::Literal(index as u8))
                 .collect();
             symbols.push(Symbol::Match(4, literals + 1));
-            symbols.extend((0..30u8).map(Symbol::Literal));
+            // Enough behind it that the fast loop meets the match.
+            symbols.extend((0..200u8).map(Symbol::Literal));
             let (stream, _) = fixed_block(&symbols);
             let whole = run(&stream).unwrap_err();
             assert!(
@@ -1750,8 +2091,7 @@ mod tests {
 
     /// Codes longer than the tables' first levels, in both alphabets: a
     /// code whose lengths run from one bit to fifteen. A short stream
-    /// takes the narrow literal table and a long one the wide, folded
-    /// one; both reach second-level tables.
+    /// has one symbol an entry and a long one joins them; both reach second-level tables.
     #[test]
     fn codes_longer_than_the_first_level_decode() {
         // Lengths 1, 2, ... 14, 15, 15 fill the code space exactly.
@@ -1799,11 +2139,51 @@ mod tests {
         }
     }
 
+    /// Every match length from near and far, after no, one, and several
+    /// literals, in codes short enough that a table entry holds a literal
+    /// and the length after it. In the second code a length's extra bits
+    /// do not always fit the first level.
+    #[test]
+    fn every_length_decodes_alone_and_joined_to_a_literal() {
+        for short in [
+            &[(b'a', 2u8), (b'b', 2)][..],
+            &[(b'a', 1), (b'b', 2), (b'c', 3)],
+        ] {
+            // The short codes leave a half or an eighth of the code space:
+            // 32 codes of one length fill it.
+            let long = if short.len() == 2 { 6 } else { 8 };
+            let mut literal_lengths = vec![0u8; 286];
+            literal_lengths[256..].fill(long);
+            literal_lengths[usize::from(b'y')] = long;
+            literal_lengths[usize::from(b'z')] = long;
+            for (literal, length) in short {
+                literal_lengths[usize::from(*literal)] = *length;
+            }
+            let mut distance_lengths = [5u8; 30];
+            distance_lengths[..2].fill(4);
+            let literal = |index: usize| match index % 7 {
+                6 => Symbol::Literal(if index % 2 == 0 { b'y' } else { b'z' }),
+                _ => Symbol::Literal(short[index % short.len()].0),
+            };
+            let mut symbols: Vec<Symbol> = (0..WINDOW).map(literal).collect();
+            for length in 3..=258usize {
+                let distances = [length % 20 + 1, length, 40 * length, WINDOW + 1 - length];
+                for (literals, distance) in distances.into_iter().enumerate() {
+                    symbols.extend((0..literals).map(|index| literal(index * length)));
+                    symbols.push(Symbol::Match(length, distance));
+                }
+            }
+            let (stream, expected) = dynamic_block(&literal_lengths, &distance_lengths, &symbols);
+            assert!(stream.len() >= LONG_FROM);
+            decodes_every_way(&stream, &expected);
+        }
+    }
+
     /// A reserved length code (286) and a distance code no symbol has
     /// (30, in the fixed code) are reported the same from both paths.
     #[test]
     fn reserved_and_unused_codes_are_refused_on_both_paths() {
-        let filler: Vec<Symbol> = (0..40u8).map(Symbol::Literal).collect();
+        let filler: Vec<Symbol> = (0..200u8).map(Symbol::Literal).collect();
         let mut lengths = [8u8; 288];
         lengths[144..256].fill(9);
         lengths[256..280].fill(7);
@@ -1824,9 +2204,9 @@ mod tests {
                 writer.code(30, 5);
             }
             // Enough bytes behind it that the fast loop meets the code.
-            writer.bits(0, 32);
-            writer.bits(0, 32);
-            writer.bits(0, 32);
+            for _ in 0..12 {
+                writer.bits(0, 32);
+            }
             let stream = writer.bytes;
             let whole = run(&stream).unwrap_err();
             assert!(
@@ -1871,7 +2251,7 @@ mod tests {
 
     /// A small input that inflates far past its first slab (6x the input,
     /// at least 4 KB) grows by doubling, and a small dynamic-block input
-    /// decodes from the narrow literal table.
+    /// decodes with one symbol an entry.
     #[test]
     fn small_inputs_grow_and_decode_unfolded() {
         let mut expanded = Vec::new();
@@ -1914,7 +2294,7 @@ mod tests {
         inflate(&compressed, &mut out, 2 << 30).expect("inflates");
         assert!(out == text);
         assert!(
-            out.capacity() < 2 * text.len() + SLAB / 4,
+            out.capacity() < 2 * text.len() + LARGE / 4,
             "slab {} for {} bytes",
             out.capacity(),
             text.len()
