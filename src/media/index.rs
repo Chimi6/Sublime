@@ -55,6 +55,21 @@ impl Level {
     }
 }
 
+/// What a file is, beside its tracks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Facts {
+    /// `mp4` (MP4, M4A, 3GP), `mov`, `matroska`, `webm` or `mpegts`.
+    pub container: &'static str,
+    pub brand: String,
+    pub fragmented: bool,
+    /// When the file says it was made, in seconds from 1970.
+    pub created: Option<i64>,
+    /// The index lies before the media.
+    pub index_first: bool,
+    pub timescale: u32,
+    pub duration: u64,
+}
+
 /// The samples of one track in decode order, a column a field.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SampleIndex {
@@ -236,6 +251,27 @@ pub fn reorder_depth(pts: &[i64]) -> u32 {
         most = most.max(later);
     }
     most as u32
+}
+
+/// Whether no picture after a sync sample is shown before it.
+pub fn closed_by_time(present: &[i64], flags: &[u8]) -> bool {
+    let mut key: Option<i64> = None;
+    for (time, flags) in present.iter().zip(flags) {
+        if flags & SYNC != 0 {
+            key = Some(*time);
+        } else if key.is_some_and(|key| *time < key) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn gcd(first: u32, second: u32) -> u32 {
+    let (mut larger, mut smaller) = (first, second);
+    while smaller != 0 {
+        (larger, smaller) = (smaller, larger % smaller);
+    }
+    larger
 }
 
 #[cfg(test)]

@@ -674,6 +674,7 @@ impl Prepared {
             .map(|((table, tables), (entry, look))| TrackOut {
                 track: table.track.clone(),
                 entry: entry.clone(),
+                more_entries: Vec::new(),
                 tables,
                 look: look.clone(),
             })

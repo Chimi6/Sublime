@@ -4,9 +4,17 @@ for tests/demux_suite.rs and wasm/demux.mjs (scripts/gen-demux-fixtures.sh
 runs this). One block a video or audio stream:
 
     stream <index> <kind> <codec> <ticks a second> <packets>
-    <pts> <dts> <duration> <size> <position> <K or _> <flags or ->
+    <pts> <dts> <duration> <size> <position> <K or _> <flags or -> [<crc>]
 
-Times are the media's own (the edit list left alone). The flags are the
+Times are the media's own (the edit list left alone); `N` where ffprobe
+states none (the decode times of the first reordered pictures of a
+Matroska file, a transport stream packet's position). For a Matroska,
+WebM or MPEG-TS file each row ends with the CRC-32 of the packet's bytes
+(what `ffmpeg -c copy -f data` writes of the stream, cut by ffprobe's
+sizes), and the size and the CRC of a transport stream's packet are those
+of the packet as our reader gives it: an access unit of H.264 or HEVC as
+NAL units behind four-byte lengths without its delimiter, an AAC frame
+without its ADTS header. The flags are the
 sample index's (1 sync, 2 open key, 4 skipped leading picture, 8 not
 referred to), worked out here from the bitstream filter's trace of each
 packet's headers, for H.264, HEVC, AV1 and VP9; `-` for anything else.
@@ -15,6 +23,7 @@ import json
 import re
 import subprocess
 import sys
+import zlib
 
 
 def run(arguments):
@@ -22,12 +31,57 @@ def run(arguments):
     return done.stdout, done.stderr
 
 
+def indexed(path):
+    """Whether the file is of the MP4 family, whose index states every packet."""
+    return path.rsplit(".", 1)[-1] in ("mp4", "mov", "m4a", "3gp")
+
+
 def packets_of(path):
+    editlist = ["-ignore_editlist", "1"] if indexed(path) else []
     out, _ = run([
-        "ffprobe", "-v", "error", "-ignore_editlist", "1", "-show_streams", "-show_entries",
+        "ffprobe", "-v", "error", *editlist, "-show_streams", "-show_entries",
         "packet=stream_index,pts,dts,duration,size,pos,flags", "-of", "json", path,
     ])
     return json.loads(out)
+
+
+def bytes_of(path, stream, sizes):
+    """Each packet's bytes: the stream copied out raw, cut by ffprobe's sizes."""
+    done = subprocess.run([
+        "ffmpeg", "-v", "error", "-i", path, "-map", f"0:{stream}", "-c", "copy", "-f", "data", "-",
+    ], capture_output=True)
+    data = done.stdout
+    if len(data) != sum(sizes):
+        sys.exit(f"{path}: stream {stream} copies to {len(data)} bytes, ffprobe counts {sum(sizes)}")
+    packets = []
+    at = 0
+    for size in sizes:
+        packets.append(data[at:at + size])
+        at += size
+    return packets
+
+
+def prefixed(packet, hevc):
+    """An Annex B access unit as our transport stream reader gives it."""
+    units = []
+    for piece in re.split(b"\x00\x00\x01", packet)[1:]:
+        # The zero before a four-byte start code, and trailing zeros,
+        # belong to no unit.
+        unit = piece.rstrip(b"\x00")
+        if not unit:
+            continue
+        kind = (unit[0] >> 1) & 0x3F if hevc else unit[0] & 0x1F
+        if kind == (35 if hevc else 9):
+            continue
+        if hevc and len(unit) < 2:
+            continue
+        units.append(len(unit).to_bytes(4, "big") + unit)
+    return b"".join(units)
+
+
+def without_adts(packet):
+    protected = not packet[1] & 1
+    return packet[9 if protected else 7:]
 
 
 def traced(path, stream):
@@ -164,12 +218,26 @@ def main(path):
                     "h264": h264_flags, "av1": av1_flags, "vp9": vp9_flags,
                 }.get(codec, lambda lines: hevc_flags(lines, top))(lines)
             by_time(codec, rows)
+        if not indexed(path):
+            data = bytes_of(path, index, [int(row["size"]) for row in rows])
+            transport = path.endswith(".ts")
+            for row, packet in zip(rows, data):
+                if transport and codec in ("h264", "hevc"):
+                    packet = prefixed(packet, codec == "hevc")
+                elif transport and codec == "aac":
+                    packet = without_adts(packet)
+                row["size"] = len(packet)
+                row["crc"] = f"{zlib.crc32(packet):08x}"
         scale = stream["time_base"].split("/")[1]
         print(f"stream {index} {kind} {codec} {scale} {len(rows)}")
         for row in rows:
             key = "K" if row["flags_text"].startswith("K") else "_"
             flags = "-" if row["flags"] is None else row["flags"]
-            print(row["pts"], row["dts"], row["duration"], row["size"], row["pos"], key, flags)
+            crc = [row["crc"]] if "crc" in row else []
+            # A reader of a file without decode times or positions
+            # leaves some out: `N`.
+            stated = [row.get(name, "N") for name in ("dts", "duration", "size", "pos")]
+            print(row["pts"], *stated, key, flags, *crc)
 
 
 main(sys.argv[1])

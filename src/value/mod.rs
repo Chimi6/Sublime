@@ -2,6 +2,10 @@
 //! JSON) read into and write from, as an arena (`tree`), the push-mode
 //! sink readers stream into, and the small text helpers the writers share.
 
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod binary;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod time;
 pub mod tree;
 
 use std::fmt;
@@ -29,6 +33,14 @@ pub trait ValueSink {
     fn begin_array(&mut self) -> io::Result<()>;
     fn end_array(&mut self) -> io::Result<()>;
     fn scalar(&mut self, scalar: Scalar<'_>) -> io::Result<()>;
+}
+
+/// Keeps each distinct note once: a reader or writer says what it lost the
+/// first time it loses it.
+pub fn note_once(notes: &mut Vec<String>, note: &str) {
+    if !notes.iter().any(|seen| seen == note) {
+        notes.push(note.to_string());
+    }
 }
 
 /// Appends a finite float in the shortest form that reads back exactly:

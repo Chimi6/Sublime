@@ -463,7 +463,9 @@ const m4a = sublime.convert(wavBytes, "wav", "m4a", { bitrate: 192 });
   | Module | `convert` into `m4a`, `codec` absent | `remux` into `m4a`, `codec` absent | `codec: "aac"` | `codec: "flac"` |
   |---|---|---|---|---|
   | full modules (`sublime*.wasm`) and `sublime-audio` | AAC encoded (WAV, AIFF, FLAC, MP3), an ADTS stream's AAC copied | the FLAC frames of a FLAC file copied | `convert` encodes; `remux` is `no-path` (it never encodes) | FLAC: copied from a FLAC file (`convert` and `remux`), encoded from WAV, AIFF, MP3 or ADTS (`convert`) |
-  | `sublime-media` (no audio family) | the FLAC frames of a FLAC file copied | the same | `no-path`: this module has no AAC encoder (the message says so) | the FLAC frames of a FLAC file copied |
+  | `sublime-media` (no audio family) | the FLAC frames of a FLAC file copied | the same | `no-path`: this module converts nothing into AAC (the message says so; `createAudioEncoder` is what encodes there) | the FLAC frames of a FLAC file copied |
+
+  A FLAC cut (`start`, `end`) on the media module keeps whole frames, while the audio module cuts exactly to the sample.
 
   `codec` is honoured from the audio files (WAV, AIFF, FLAC, MP3, ADTS);
   a container's tracks (MP4, Matroska, Ogg into M4A) are copied as they
@@ -548,6 +550,12 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   | `ogg-links-dropped` | a later link of a chained Ogg file coded otherwise than the first (another codec, rate or channels): it and the links after it |
   | `decoder-note` | anything else a decoder says (read `message`) |
 
+  `notes`, in the summary only, has the same shape and says how the
+  work was done when nothing is known to be wrong. One code so far:
+  `ogg-start-by-position`, a span of an Ogg file was jumped to. If the
+  file is damaged and a page is missing in the part not read (rare),
+  the span lies later than in a whole decode.
+
   `he-aac-core-only` is in `probeAudio`'s answer when the setup states
   band replication at the core's rate; in the summary when it first
   comes later in the frames. The others are found while decoding, so
@@ -585,16 +593,19 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   WebM jump to the cluster before the start that the Cues name (read
   alone, where the seek head says they lie) or, without cues, that the
   cluster headers say (read one after another, each passed by its
-  size); MPEG-TS bisects the file on its audio's PES times. Where the
+  size); MPEG-TS bisects the file on its audio's PES times, and Ogg on
+  its pages' positions, which place the packets there exactly (Vorbis
+  too). In Matroska, WebM and MPEG-TS, where the
   packets after such a jump lie is read from their times, which the
   codec's step (MP3's 1,152 or 576 frames, AAC's 1,024, Opus's 120)
   makes exact, or from a FLAC frame's own number; a jump the packets
   there do not bear out (their times disagree with their lengths) is
-  undone, as is any for PCM and Vorbis. What is read from the start,
-  Ogg among it, passes the packets before the span without decoding
-  them (Vorbis is the exception: a packet's
-  length depends on the one before, so a Vorbis span is decoded from
-  the start and cut). Before the start an AAC decoder is run through
+  undone, in Ogg too (whose jumps carry a warning in `warnings`, as a
+  page lost in the part not read cannot be seen), as is any for PCM and Vorbis in Matroska and
+  WebM. What is read from the start passes the packets before the span
+  without decoding them (Vorbis is the exception: a packet's length
+  depends on the one before, so there a Vorbis span is decoded from the
+  start and cut). Before the start an AAC decoder is run through
   two packets and an Opus decoder through 64, after which their output
   is that of decoding from the start, bit for bit, but for AAC's
   perceptual noise substitution: its noise generator runs through the
@@ -1188,16 +1199,20 @@ demuxer.close();
 ```
 
 - **What is opened.** MP4, MOV, M4A and 3GP, plain and fragmented (one
-  index across the fragments). Matroska, WebM, Ogg, MPEG-TS and FLAC
-  files are not opened yet: `DemuxError` with `code:
-  "container-unsupported"` and `container`. `source` is a `Blob` (a
-  `File`) or `{ size, read(offset, length) }`, as `remux` takes it.
+  index across the fragments); Matroska, WebM and MPEG-TS (`.ts`, and
+  `.m2ts`'s 192-byte packets), which keep no index of their samples and
+  are read through for one ("Files without an index", below: the same
+  calls, and what differs). Ogg and FLAC files are not opened:
+  `DemuxError` with `code: "container-unsupported"` and `container`.
+  `source` is a `Blob` (a `File`) or `{ size, read(offset, length) }`,
+  as `remux` takes it.
 - **Where.** In every build with the media family: the full modules,
   their fast and threaded builds, and the `sublime-media` bundles, on a
   page or in a dedicated worker (where a `Blob` is read with
   `FileReaderSync`). The threaded loader keeps the index on its
   conversion worker, a call a message; packets are read from the source
-  on the thread that asked and never go through the module at all.
+  on the thread that asked and never go through the module at all
+  (those of a transport stream do: the module puts them together).
 - **What is read.** The index: `moov` wherever it lies, and for a
   fragmented file every `moof` (the top-level boxes are walked by their
   headers, the media passed over: one read a fragment, about 4 KB). An
@@ -1211,8 +1226,9 @@ The demuxer itself:
 
 | Field | What it is |
 |---|---|
-| `container` | `"mp4"` (MP4, M4A, 3GP) or `"mov"` |
-| `brand` | the file's major brand (`isom`, `qt`, `mp42`, ...) |
+| `container` | `"mp4"` (MP4, M4A, 3GP), `"mov"`, `"matroska"`, `"webm"` or `"mpegts"` |
+| `brand` | the file's major brand (`isom`, `qt`, `mp42`, ...); Matroska's document type; `""` for a transport stream |
+| `indexComplete` | the whole index is in hand: always, but for a Matroska, WebM or MPEG-TS file opened with `index: "lazy"` and not read through yet |
 | `fragmented` | the samples are indexed by movie fragments |
 | `duration`, `timescale`, `durationTicks` | the movie's length in seconds, and its own clock and length in it |
 | `creationTime` | when the file says it was made, ISO 8601, or `null` |
@@ -1271,7 +1287,7 @@ decode order (`SampleIndex`):
 | Field | What it is |
 |---|---|
 | `count`, `timescale` | samples, and the ticks a second of the times |
-| `offset` | `Float64Array`: where each sample's bytes start in the file (exact below 2^53); -1 for a sample that is not one run of bytes (none in these containers) |
+| `offset` | `Float64Array`: where each sample's bytes start in the file (exact below 2^53); -1 for a sample that is not one run of bytes (every sample of a transport stream; a Matroska track whose frames are stored stripped of their first bytes or deflated) |
 | `size` | `Uint32Array`: its bytes. `offset` and `size` are the sample exactly: a group read with one `Blob.slice` is its packets end to end where they are stored so |
 | `dts` | `Float64Array`: decode times, rising |
 | `ptsOffset` | `Int32Array`: presentation time less decode time |
@@ -1346,14 +1362,138 @@ read of the source and cut apart.
   module's copy go.
 - **Errors.** `openDemuxer`, `index` and `read` reject with a
   `DemuxError`: `code` is `damaged` (the file is not what it says: no
-  index, boxes that do not add up), `not-video` (not a file told apart
-  here), `container-unsupported` (with `container`: `matroska`, `ogg`,
-  `mpegts`, `flac`) or `failed` (an encrypted file, a reference movie, a
-  track whose samples change description part way, a demuxer that is
-  closed). `codec-unsupported` is not raised here: a track of any codec
+  index, boxes that do not add up, a Matroska file without tracks, a
+  transport stream without a program), `not-video` (not a file told
+  apart here), `container-unsupported` (with `container`: `ogg`,
+  `flac`) or `failed` (an encrypted file, a reference movie, a
+  track whose samples change description part way, a file none of whose
+  tracks can be read, a demuxer that is closed). `codec-unsupported` is not raised here: a track of any codec
   is handed out as it is stored, and `VideoDecoder.isConfigSupported`
   says what the browser decodes. A track id the file does not have and a
   `first` or `count` that is not a whole number are `RangeError`s.
+
+#### Files without an index: Matroska, WebM, MPEG-TS
+
+A Matroska or WebM file lists at most its key frames (the Cues); a
+transport stream lists nothing. Their index is made by reading the file
+through once, front to back, 1 MiB at a time, and keeping 29 bytes a
+packet. Nothing else differs for a caller that does not ask:
+
+```js
+const demuxer = await sublime.openDemuxer(file, { onIndexProgress });   // the pass, with progress
+// tracks, index(), read(): as for an MP4 file
+```
+
+`openDemuxer` resolves when the pass is done. The pass is the file read
+once: for an hour of 1080p (2.1 GB) the module's own work is 1.5 s for
+Matroska and 3.6 s for a transport stream, and the rest is what the
+`Blob` takes to read (`DOCS/benchmarks/demux.md`: 6.6 to 31 s in Chrome
+on a day its `Blob` alone took 5 to 19 s). A caller that wants the file
+open at once asks for that:
+
+```js
+const demuxer = await sublime.openDemuxer(file, { index: "lazy", onIndexProgress });
+demuxer.indexComplete;                                   // false
+const keys = await demuxer.keyTimes(video.id);           // from the Cues, nothing else read
+const poster = await demuxer.readAt(video.id, keys.pts[keys.pts.length >> 1], 1);
+const first = await demuxer.read(video.id, 0, 60);       // reads the file as far as packet 59
+const index = await demuxer.index(video.id);             // reads the rest; indexComplete is true
+```
+
+- **`index: "lazy"`** (an option of `openDemuxer`; `"full"` is the
+  default, and the MP4 family ignores it). The file's header is read
+  (in a transport stream, the first packets of each stream; in
+  Matroska, the tracks and the Cues where the seek head names them),
+  and `tracks` say what that says. What only the whole file says is
+  `null` until the pass has ended: `sampleCount`, `keyframeCount`,
+  `bitrate`, `durationTicks`, `startUs`, `frameRate`, `vfr`,
+  `minFrameTicks`, `maxFrameTicks`, `hasBFrames`, `closedGops`,
+  `padding`. Then the same track objects are filled in and
+  `indexComplete` is true.
+- **`read(trackId, first, count)`** on a lazy file reads the file on as
+  far as packet `first + count - 1` and no further: a player that starts
+  at the beginning plays while the rest is unread.
+- **`index(trackId)`** reads the rest of the file (every track's index
+  comes of the one pass), calling `onIndexProgress` as it goes.
+- **`await demuxer.keyTimes(trackId)`** is `{ timescale, pts,
+  complete }`: when the track's key frames are shown, a `Float64Array`
+  in the track's timescale, rising. With the index in hand (always, for
+  the MP4 family) these are its sync samples and `complete` is true.
+  Before that, a Matroska or WebM file gives what its Cues name
+  (ffmpeg and mkvmerge cue every key frame of the video, and not the
+  sound); a file without Cues and a transport stream give none.
+- **`await demuxer.readAt(trackId, ticks, count)`** is the packets from
+  the key frame shown last at or before `ticks`, in decode order: `{
+  sample, pts, duration, flags, data }`. Where the Cues name key frames
+  of the track and the index is not whole, the packets are read from
+  the cluster the Cues point at, without the index: `sample` is `null`,
+  `flags` are what the packet alone says (1, 2, 8, 16), and `duration`
+  is `null` where the block states none. Otherwise it is `index` and
+  `read`, with the index's numbers.
+
+What each container states, and what is made of the rest:
+
+| | MP4, MOV, M4A, 3GP | Matroska, WebM | MPEG-TS |
+|---|---|---|---|
+| The index | read from `moov` and `moof`; the media is not touched | one pass over the file (`"lazy"`: as far as asked; key times from the Cues at once) | one pass over the file |
+| `timescale` | the track's own | what `TimestampScale` makes a tick: 1000 as a rule (1e9 when the scale does not divide a second), the same for every track | 90000 |
+| `id` | the track id | the track number | the PID |
+| `dts` | stated | **not stated: derived.** Matroska stores presentation times only. Where nothing is reordered `dts` is `pts`; else the track's presentation times in rising order, each sample given the one `reorderDepth` places before its own, so `dts <= pts` always and the first samples' are before the first `pts`. The same pictures in an MP4 file may state a larger delay | stated (the PES header's; `pts` where it gives one time), with the 33-bit wrap counted through |
+| times start at | the media's own; `startTicks` is the edit list's start | the file's; `startTicks` is the track's `CodecDelay` in ticks, rounded (6.5 ms of Opus pre-skip is 7 at a millisecond a tick; `encoderDelay` is exact, in samples) | 0 at the earliest first time of the file's streams (the stream's own start is arbitrary); `startTicks` is 0, and a track that starts later says so in `startUs` |
+| `duration` | stated | **stated for few blocks:** a picture lasts until the next one shown, a sound packet until the next unless that differs from what its block states or its codec counts (Opus, Vorbis, FLAC) by more than a tick; the last packet what it states, else 0. So `dts[n] + duration[n]` is not `dts[n + 1]` where pictures are reordered | sound: counted from the frames' samples, exact over time (4180, 4179, ... for 1,024 samples at 22.05 kHz). Pictures: **not stated;** the gap to the next decode time, and the last picture's the one before it |
+| `frameRate`, `vfr` | from the durations | the stated `DefaultDuration` where the times keep to it within a tick (`30000/1001` from 33,366,667 ns); without one, exact only if every gap is the same number of ticks, else `null` and `vfr: true`, though the pictures may be evenly spaced | from the decode times |
+| `flags` | as far as `flags` asks | read from every packet as it passes: always `flagsFrom: "all"`, whatever is asked | the same |
+| `keyframeCount` | sync samples | blocks marked key | access units with an IDR picture, a recovery point or a random access picture |
+| `offset` | every sample's | every sample's (a laced frame's own bytes too), or -1 for a whole track that is stripped or deflated | -1 |
+| `description`, packets | as stored | as stored (`CodecPrivate`); VP9 has none (`null`), and its `codecString`, bit depth, chroma and size are read from the first key frame, with the least level its picture's size allows | **converted:** see below |
+| `edits`, `rotation`, `matrix`, `creationTime`, `name` of a handler | stated | `edits` is empty, `rotation` 0, `creationTime` `null`: not read (Matroska's projection and date) | not stated |
+| `encoderDelay`, `padding` | edit list, `iTunSMPB` | `CodecDelay`, and the last block's `DiscardPadding`; else Opus's pre-skip | 0: not stated |
+| `colour`, `hdr` | `colr`, `mdcv`, `clli`, else the stream | Matroska's `Colour` code points, else the stream; mastering display and light levels from the stream's first key picture | the stream |
+| cut short | the index stops at the last whole sample, with a `truncated` warning | the same | the last PES packet is taken as it is |
+
+**A transport stream's packets are converted, not passed as stored.**
+H.264 and HEVC lie in a transport stream as Annex B: start codes, and
+the parameter sets inside the stream. WebCodecs takes that form when a
+decoder is configured without a `description`, but an MP4 or Matroska
+muxer does not, and a caller would have to tell the two apart. So a
+transport stream's access units come out as every other container's do:
+NAL units with four-byte lengths before them, the access unit delimiter
+left out, and a `description` (`avcC`, `hvcC`) made of the first
+parameter sets the stream shows. The parameter sets stay in the packets
+too, so a stream that changes them part way still decodes (as `avc3`
+and `hev1` streams do). Pictures before the first parameter sets are
+left out: nothing can decode them. AAC in ADTS comes out as raw frames,
+the header taken off, with the AudioSpecificConfig the first header
+states (two bytes: object type, rate, channels) as the `description`;
+MPEG audio and AC-3 as their frames. One PES packet is taken for one
+access unit of video, as every broadcast and ffmpeg write them.
+
+- **How packets are read.** Those that are runs of the file (Matroska,
+  as a rule) are read by the caller's thread from the source, as an MP4
+  file's are. The others are put together in the module: it goes back
+  to the unit the packet begins in (the transport packet its PES packet
+  starts in, the Matroska cluster), asks for the file from there 256 KiB
+  at a time, and hands the packets over as the pass did, each checked
+  against the index's size and time; at most 32 MiB of packets a round.
+  Pictures cost little more than their own bytes (392 MB of an hour's
+  transport stream read for 368 MB of them); sound read alone drags the
+  pictures between its packets through the module with it.
+- **Memory.** The module holds 29 bytes a packet (8 MB for an hour of
+  30 pictures a second with its sound; 20 MB of module memory in all
+  after the pass, 28 MB at most) and the slice of the file it is
+  reading: 1 MiB during the pass, the packets asked for while they are
+  put together. A Matroska file's Cues are held too (24 bytes a point).
+  At most 16.7 million packets are indexed; a file with more is
+  refused (`failed`).
+- **What is checked.** Eleven fixtures written by ffmpeg and mkvmerge
+  (`scripts/gen-demux-stream-fixtures.sh`): every packet's times, size,
+  flags and bytes against ffprobe, ffmpeg's copy of the stream and its
+  trace of the headers, for H.264 with B-frames and open groups, HEVC
+  (10-bit HDR10), VP9, AV1, Opus, AAC, MP3 and PCM; SimpleBlocks and
+  BlockGroups; EBML, Xiph and fixed-size lacing; header stripping and
+  deflated frames; a live WebM without Cues or sizes; a transport stream
+  whose time stamps wrap; every file cut short every 211 bytes and
+  damaged at every byte of its first 1,200.
 
 ### A muxer for WebCodecs
 
@@ -1438,7 +1578,7 @@ differs for WebM and Matroska is said under "WebM and Matroska" below.
   of video at 30 frames a second with its audio; `expectedDuration`
   reserves 64 KiB and 3 KiB a second, enough at 60 frames a second.
   `sublime.estimateIndexBytes({ videoSamples, audioSamples, keyframes,
-  chunks, reordered, variableFrameRate })` gives the most the index can
+  chunks, reordered, variableFrameRate, descriptions, chapters })` gives the most the index can
   take for a file of so many samples (4 bytes a sample, 4 a key frame,
   20 a chunk, 8 a video sample for each of `reordered` and
   `variableFrameRate`, an eighth to spare; `keyframes` and `chunks`
@@ -1455,6 +1595,14 @@ differs for WebM and Matroska is said under "WebM and Matroska" below.
   file's pieces; each starts at a video key frame, so encode one at least
   that often.
 - `tags`: `{ title: "...", artist: "..." }`.
+- `chapters`: `[{ atUs, title }]`, each time in microseconds from the
+  start of the file. MP4, M4A and MOV get both forms players read: the
+  `chpl` list (its first 255) and QuickTime's text track, which the other
+  tracks refer to; a fragmented file has the list alone, and `finish`
+  says so. Matroska and WebM get Chapters.
+- `cover`: `{ bytes }`, a JPEG or a PNG of up to 32 MiB: `covr` in MP4
+  and M4A, an attachment in Matroska. MOV and WebM have no place for
+  one: `finish` says it was left out.
 - `onData(bytes, position)`: called with each piece of the file and the
   position it belongs at. Positions only go up until `finish`, which
   goes back over the start exactly once: to write the media's length
@@ -1466,6 +1614,18 @@ differs for WebM and Matroska is said under "WebM and Matroska" below.
   (`write(bytes, { at })`), a `FileSystemWritableFileStream`
   (`write({ type: "write", position, data })`), or a buffer.
   `fragmented` never goes back, and suits an upload or a `SourceBuffer`.
+  **It may return a promise**: the next piece is not made or handed over
+  until it settles, in every layout, for copied ranges and for what
+  `finish` writes back, so a sink slower than the muxer is never more
+  than one piece behind. From the first promise on, the calls that write
+  return promises on the plain loader too: `await` each `addChunk`,
+  `addVideoChunk`, `addAudioChunk`, `setPadding` and `finish`
+  (`copySamples` is always awaited). Calls that are not awaited still run
+  in order, but their chunks wait in memory. An encoder's output callback
+  cannot wait: hold its encoder back by `encodeQueueSize` and by the
+  promise of the last chunk added. A rejected promise fails the muxer:
+  the call it belongs to, every later one and `finish` reject with that
+  very error, and nothing more is written.
   The bytes are yours (a chunk's are a copy made for the call). Without
   `onData` the file is gathered in memory and `finish()` returns it as
   `bytes`: in one resizable `ArrayBuffer` that grows in place, so the
@@ -1476,16 +1636,29 @@ differs for WebM and Matroska is said under "WebM and Matroska" below.
   An engine without resizable buffers gathers the pieces and joins them
   at the end, as before.
 
+An option none of these calls knows is refused by name (`createMuxer has
+no option "fastStart"`), in `createMuxer`, `addTrack`, `addDescription`,
+`copySamples` and `addChunk`'s `meta`; so is a `sampleEntry` that is not
+one of the codec's. One whose value is `undefined` counts as not given.
+Decoder configs are WebCodecs' own and are not checked, and `addChunk`
+takes the metadata an encoder hands over (`decoderConfig`, `svc`,
+`alphaSideData`) and passes over it.
+
 The muxer:
 
 - `addVideoChunk(chunk, metadata)`, `addAudioChunk(chunk, metadata)`: an
   encoder's output callback, as it is.
 - `addTrack(config, { timescale, language, name, rotation, encoderDelay,
-  padding, colorSpace, pixelAspect })`: a track from a decoder config;
+  padding, colorSpace, pixelAspect, sampleEntry })`: a track from a decoder
+  config;
   returns its number. Before the first chunk. `encoderDelay` and
   `padding` (samples of a channel, or a video track's ticks) are what
   the encoder put before the first sample and after the last: the
-  track's edit list starts after the one and ends before the other, so
+  track's edit list starts after the one and ends before the other, to
+  the sample (a file with sound counts its edits in the sound's rate; a
+  fragmented file, whose edit list is written first, has the last
+  samples of its last piece last that much less, and `finish` warns of
+  what lies in a piece before it), so
   sound starts with picture (an AAC track also gets a `roll` sample
   group of -1, as ffmpeg writes, whatever is given). `encoderDelay` is
   for audio: a video encoder primes nothing (its first chunk is shown at
@@ -1500,6 +1673,9 @@ The muxer:
   the config's `displayAspectWidth` and `displayAspectHeight`) as `pasp`
   when it is not square. Every video track gets a `btrt` (its largest
   sample, its highest bit rate over a second, its mean).
+- `addDescription(track, config, { colorSpace, pixelAspect })` and
+  `copySamples(track, demuxer, sourceTrackId, first, count, { atTicks, dtsAtTicks })`:
+  see "Samples copied beside encoded ones".
 - `addChunk(track, chunk, meta)`: `chunk` is an `EncodedVideoChunk` or
   `EncodedAudioChunk`, or its bytes (a typed array or `ArrayBuffer`) with
   `meta` `{ timestamp, duration, type }` in the chunk's own terms:
@@ -1507,12 +1683,157 @@ The muxer:
   `meta.dts` is the decode time in microseconds, for reordered frames
   (optional: see B-frames).
 - `finish()`: writes what is left and returns `{ size, warnings, bytes,
-  layout }` (`bytes` null with `onData`; `layout` where the index went:
+  blob, layout }` (`bytes` null with `onData`; `blob` the file instead of
+  `bytes` when samples of a `Blob` were copied into it; `layout` where the index went:
   `"faststart"`, `"end"` or `"fragmented"`). `close()` drops the muxer
   instead.
 - `setPadding(track, padding)`: the padding of `addTrack`, given later:
   any time before `finish` (a streaming encoder knows it at its end).
 - `size`: the bytes written so far.
+
+#### Samples copied beside encoded ones
+
+A cut in the middle of a group of pictures needs new pictures only until
+the next key frame. `copySamples` puts a source's samples into the file
+as they are, between chunks an encoder made: nothing is decoded, and from
+a `File` the bytes are not even read.
+
+```js
+const demuxer = await sublime.openDemuxer(file);
+const source = demuxer.tracks.find((track) => track.kind === "video");
+const index = await demuxer.index(source.id);
+
+const own = sublime.parseVideoConfig(source.codecString, source.description);
+const mux = sublime.createMuxer("mp4", {
+  onData: (data, position) => data instanceof Uint8Array ? write(data, position) : writeSlice(data.blob, data.start, data.end, position),
+});
+let video;                                     // made from the encoder's first output
+const encoded = (chunk, metadata) => {        // a VideoEncoder's output callback
+  if (metadata.decoderConfig) {
+    const { same, differences } = sublime.compatible(own, sublime.parseVideoConfig(metadata.decoderConfig.codec, metadata.decoderConfig.description));
+    if (!same) throw new Error(differences.join("; "));     // encode the whole file instead
+    video ??= mux.addTrack(metadata.decoderConfig, { timescale: source.timescale, sampleEntry: "avc3" });
+  }
+  mux.addChunk(video, chunk);
+};
+// ... the pictures from the cut to the first key frame `from` (a sample flagged 1), flushed ...
+const { endTicks } = await mux.copySamples(video, demuxer, source.id, from, count, { atTicks });
+// ... the pictures from endTicks on, encoded from a key frame ...
+```
+
+- **`await copySamples(track, demuxer, sourceTrackId, first, count,
+  { atTicks, dtsAtTicks })`** copies samples `first` to
+  `first + count - 1` (decode order). `atTicks` is the first one's
+  **presentation** time, when it is shown, in the track's ticks; the
+  others are shown as far after it as in the source. Resolves to
+  `{ endTicks, dtsEndTicks, bytes }`: where the last frame shown ends (the
+  next run's `atTicks`), where the last one decoded does (`null` without
+  decode times), and the bytes copied.
+  A video run starts at a sample flagged 1; end it where a group ends (at
+  the next sample flagged 1 or 2). It throws, and the muxer goes on, for a
+  start in an open group, a time the track has a frame at already, another
+  codec, or sound that is set up differently. Await it before the track's
+  next chunk and before `finish`; copy a second or two at a time and let
+  the sound take turns. Sound is copied the same way: take the packet
+  before the cut too, and give `encoderDelay` the samples to skip.
+- **Decode times, one of two ways a track.** Left out everywhere (no
+  `dtsAtTicks`, no `meta.dts` on the track's chunks), they are worked out
+  over the whole track, across the joins, with one delay. Or give them
+  everywhere: `dtsAtTicks` is the first sample's **decode** time, the
+  others are decoded as far after it as in the source, and every other
+  chunk of the track comes with `meta.dts`. So the caller sets one
+  reorder delay for all the parts: `dtsAtTicks = atTicks - delay`, the
+  delay being the largest any part needs. It may be below zero. A copy
+  that would decode a sample after it is shown is refused, with the time
+  that would do; so is one decoded before the track's last sample, and
+  `dtsAtTicks` in a track whose chunks came without `dts`. Copied into a
+  track whose chunks have `dts`, a run without `dtsAtTicks` keeps the
+  source's own delay. Matroska and WebM store no decode times.
+- **Rounding.** Give `addTrack` the source's `timescale` and nothing is
+  rounded. Otherwise each time is the source's distance from the run's
+  first sample, multiplied out exactly and rounded once to the nearest
+  tick: never more than half a tick off, however long the run (nothing is
+  added up), and decode times never go back (two may meet when the
+  track's ticks are longer than a frame). `endTicks` is rounded the same
+  way, so placing many runs end to end by it can add half a tick a join:
+  over many joins, work `atTicks` out from the source's times instead.
+- **Any container `openDemuxer` reads** can be the source: Matroska, WebM
+  and MPEG-TS too. Samples that are no run of the file (a transport
+  stream's, a Matroska track's stored stripped or deflated) are read
+  through the module and handed on as bytes; a transport stream's are
+  length-prefixed already. A Matroska file's times are whole milliseconds
+  as a rule, and stay so.
+- **Where the bytes go.** `onData` is given `{ blob, start, end, position }`
+  for a stretch of the source, and `position` again as its second
+  argument. Without `onData`, `finish` returns the file as `blob`, made of
+  slices of the source. A fragmented, WebM or Matroska file, and a source
+  that is not a `Blob`, have the bytes read, 8 MiB at a time. An hour of
+  30 frames a second (108,000 samples) is copied in 0.2 to 1.4 s.
+- **Two encoders' parameter sets in one track.** With `sampleEntry:
+  "avc3"` (H.264) or `"hev1"` (HEVC) every key frame, copied or encoded,
+  is written with its own stream's parameter sets before it. Without it
+  the file has a sample description for each stream (`avc1`, `hvc1`),
+  which is as valid and **which browsers do not play**: Chrome 158 and
+  Firefox 162 stop with a decoding error at the first change, and ffmpeg
+  decodes such a file from its start but not after a seek. `finish` warns
+  of it. An `avc3` file, and one with the single `avc1` description of
+  `joinDescriptions` (below), played and sought correctly in desktop
+  Chrome and Firefox; Safari, QuickTime, phones and hardware decoders are
+  untested. `DOCS/formats/mp4.md` ("Two streams
+  in one track") has what was tried.
+- **`sublime.joinDescriptions(source, encoder)`** (H.264) makes one plain
+  `avc1` description of both streams' parameter sets: the source's as
+  they are, the encoder's under ids the source does not use. Each is a
+  `description` or a decoder config. It returns `{ codec, description,
+  ppsIds, lengthSize, encoderLengthSize }`. Every access unit of the
+  encoder then goes through **`sublime.bitstream.renumberPps(accessUnit,
+  ppsIds, { lengthSize, to })`**, which has its slices name their picture
+  parameter set by the new id and leaves out the parameter sets and
+  buffering period messages in it (`lengthSize`: the encoder's
+  `encoderLengthSize`, 4 when not given; `to`: the description's
+  `lengthSize`, the same when not given). Copied samples stay as they
+  are, and `copySamples` finds the source's sets in the track's
+  description by itself:
+
+  ```js
+  const join = sublime.joinDescriptions(source.description, metadata.decoderConfig);
+  video = mux.addTrack({ ...metadata.decoderConfig, codec: join.codec, description: join.description }, { timescale: source.timescale });
+  // each of the encoder's chunks, its bytes in `data`:
+  mux.addChunk(video, sublime.bitstream.renumberPps(data, join.ppsIds, { lengthSize: join.encoderLengthSize, to: join.lengthSize }), { timestamp, duration, type });
+  ```
+
+  A new id's code in the slice header is as long as the old one's, or
+  whole bytes longer or shorter, so the slice's data is copied as it is.
+  Refused by name: HEVC, profiles neither of which holds the other,
+  another chroma format or bit depth, more than 31 sequence parameter
+  sets, and an id with no such free one below 57 (0 has 16 to go to; 3 to
+  6 only one another). To join a third stream, join it to the
+  description made of the first two. `DOCS/formats/mp4.md` ("Two streams
+  in one track") has how each of the three ways plays.
+- **`addDescription(track, config)`** gives a track another encoder's
+  config for `addChunk(track, chunk, { description })`; it returns the
+  index (0 is the track's own; one the track has already, or whose
+  parameter sets are all in one it has, is found again).
+  `copySamples` does it by itself.
+- **`sublime.parseVideoConfig(codec, description)`** reads a decoder
+  config: `{ codec, codecString, profile, level, bitDepth, chromaBitDepth,
+  chroma, width, height, pixelAspect, colour, interlaced, refFrames,
+  reorderFrames, entropy, pocType, spsId, ppsId, lengthSize }`, `null` for
+  what is not stated. **`sublime.compatible(a, b)`** compares two:
+  `{ same, differences, notes }`, in words (`"size: 1920x1080 and
+  1280x720"`). `same` needs the codec, profile, bit depth, chroma, size,
+  pixel aspect, colour and scan to agree; `notes` has what each stream's
+  own parameter sets take care of (level, reference frames, entropy coder).
+- **`sublime.videoDescription(codec, keyFrame)`** makes the `description`
+  an encoder did not give (Annex B H.264 and HEVC, AV1) from its first key
+  frame. With the threaded loader this and `parseVideoConfig` are promises.
+- **`sublime.bitstream`** has plain functions on H.264 and HEVC access
+  units, each returning new bytes: `annexBToLengthPrefixed(unit)`,
+  `lengthPrefixedToAnnexB(unit, { lengthSize })`,
+  `insertParameterSets(codec, unit, description)` (after the delimiter,
+  if there is one), `parameterSets(codec, description)`, `renumberPps(unit,
+  ppsIds, { lengthSize, to })` (above), and `stripUnits(codec, unit,
+  { sei, aud, parameterSets, lengthSize })`.
 
 #### WebM and Matroska
 
@@ -1576,8 +1897,18 @@ await writable.close();
   in that order). An Opus track is given a CodecDelay from its
   `OpusHead` (or from `encoderDelay`, which is then written as the
   `OpusHead`'s pre-skip) and a SeekPreRoll of 80 ms, so players drop the
-  pre-skip and sound stays in step with picture. `padding`, `colorSpace`
-  and `pixelAspect` are not written in these files.
+  pre-skip and sound stays in step with picture. AAC's `encoderDelay` (and
+  any other sound's) is written as the CodecDelay too, and `padding` as
+  the last block's DiscardPadding; chunks that are nothing but padding
+  are left out. **Firefox 162 passes over both for AAC**: its sound starts
+  late by the delay (21 ms for 1,024 samples at 48 kHz), as it does
+  without them, while ffmpeg cuts the delay to the sample and Chrome 158
+  within one of them; `finish` warns of it. MP4 is in step in all three.
+  Leaving the delay's chunks out instead would spoil the first 21 ms,
+  which are decoded with them. Padding given when the other tracks have
+  gone on for more than two seconds after the sound's last chunks comes
+  too late to be written: `finish` says so. `colorSpace` and
+  `pixelAspect` are not written in these files.
 - **Seeking and duration** come at `finish`, written back through
   `onData` at their places (the three calls above): no room is reserved
   at the front. A file whose sink went no further back plays from the
@@ -1589,7 +1920,7 @@ What each config becomes in MP4, MOV and M4A:
 
 | `codec` | Needs | Written as |
 |---|---|---|
-| `avc1.*`, `avc3.*` | `description` (the `avcC` record): configure the encoder with `avc: { format: "avc" }` | `avc1` with `avcC` |
+| `avc1.*`, `avc3.*` | `description` (the `avcC` record): configure the encoder with `avc: { format: "avc" }` | `avc1` with `avcC`; `avc3.*` as `avc3`, its parameter sets before every key frame too (`sampleEntry: "avc1"` for `avc1`) |
 | `hvc1.*`, `hev1.*` | `description` (`hvcC`): `hevc: { format: "hevc" }` | `hvc1` with `hvcC` |
 | `av01.*` | nothing: the record is read from the first key chunk when there is no `description` | `av01` with `av1C` |
 | `vp09.*` | nothing: the record is made from the codec string | `vp09` with `vpcC` |
@@ -1692,7 +2023,10 @@ mux.setPadding(track, padding);                             // known only now
   `effort` `"fast"`, `"balanced"` or `"max"`: `encodeAudio`'s options.
   A promise with the threaded loader (the encoder runs on its worker;
   `encode` and `finish` return promises there, taken in order); the
-  encoder itself on the plain one. Comes with the audio family.
+  encoder itself on the plain one. Comes with the audio or the media
+  family: `sublime-media*.wasm` has it, with the same packets, so a page
+  exporting video needs no second module for its sound (ship
+  `sublime-decode.js` beside it, where the encoder's JavaScript is).
 - `config`: the `AudioDecoderConfig`: `codec` `"mp4a.40.2"`,
   `sampleRate`, `numberOfChannels`, `description` (the
   AudioSpecificConfig, two bytes). As `addTrack` takes it, or
@@ -1777,8 +2111,8 @@ and `sublime-<bundle>-threads.wasm`:
 | `sublime-images-heic` | images and heic: the same and HEIC | 843,865, 361,246, 298,099 | 1,313,673, 489,162, 385,380 | 1,399,345, 544,582, 424,781 |
 | `sublime-images-svg` | images and svg: the raster formats and SVG drawn into them | 984,589, 428,868, 351,839 | 1,515,390, 582,086, 456,201 | 1,453,190, 585,018, 462,089 |
 | `sublime-audio` | audio and media: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 826,616, 379,187, 317,352 | 1,352,399, 515,742, 404,652 | 1,370,233, 552,286, 433,921 |
-| `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (no audio codec) | 593,502, 279,208, 235,509 | 963,757, 374,135, 297,156 | 899,583, 374,429, 299,591 |
-| `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, Excel, OpenDocument spreadsheet | 568,033, 249,053, 207,179 | 882,086, 336,944, 265,428 | none |
+| `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (of the audio codecs, only `createAudioEncoder`'s AAC encoder) | 735,426, 341,202, 287,408 | 1,216,036, 468,384, 370,047 | 1,145,268, 471,884, 374,523 |
+| `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists, Excel, OpenDocument spreadsheet | 568,033, 249,053, 207,179 | 882,086, 336,944, 265,428 | none |
 | `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,633,275, 1,139,365, 909,351 | 4,136,100, 1,545,043, 1,177,339 | none |
 
 A bundle converts between its own formats exactly as the full module
@@ -1820,7 +2154,10 @@ ships beside them. `sublime-media.wasm` is `media` alone, for a page
 that works on video: it changes a file's container, takes its sound out,
 mutes it, strips its tags, turns it and cuts it (`convert` and `remux`),
 describes it (`probe`) and writes WebCodecs output (`createMuxer`), all
-by copying streams, and it has no audio codec: a FLAC file's frames are
+by copying streams. It encodes AAC a piece at a time for that muxer
+(`createAudioEncoder("aac", ...)`, the full module's packets), and that is
+its one audio codec: nothing is decoded, `convert`, `remux` and
+`encodeAudio` encode nothing, a FLAC file's frames are
 copied into and out of Ogg, Matroska and MP4, and `wav`, `aiff` and
 `mp3` are not in that build (`wav -> flac` comes back `unknown-format`, "it comes
 with the audio family"). The other bundles have none of the media
@@ -1852,6 +2189,7 @@ for a page that picks the smallest module covering a conversion:
       "decodeAudio": false,
       "media": false,
       "encodeAudio": [],
+      "audioEncoders": [],
       "bytes": 1399345,
       "brotli": 424781
     }
@@ -1870,7 +2208,8 @@ for a page that picks the smallest module covering a conversion:
 - `files`: every script to ship beside the module, the loader first:
   for `sublime-threads.js` its worker, `sublime-threads-worker.js`;
   `sublime-media.js` for a module with the media family, and
-  `sublime-decode.js` for one with the audio family (the loaders import
+  `sublime-decode.js` for one with the audio or the media family (it
+  holds `decodeAudio`'s and `createAudioEncoder`'s code; the loaders import
   each only for a module that has it). An updater that installs the
   module and these has all the module needs; `wasm/bundle.mjs
   --manifest` holds the list to the loaders' own imports.
@@ -1890,6 +2229,9 @@ for a page that picks the smallest module covering a conversion:
 - `encodeAudio`: the audio formats `encodeAudio` writes in the module:
   `wav`, `aiff`, `flac`, `mp3` and `aac` with the audio family, and
   `m4a` (AAC in an M4A file) with media too; empty without audio.
+- `audioEncoders`: the codecs `createAudioEncoder` makes packets of:
+  `["aac"]` with the audio or the media family (`sublime-media*.wasm`
+  too, whose `files` then name `sublime-decode.js`); empty otherwise.
 
 To pick: keep the entries of the variant the page can run whose
 `formats` hold both ends of the conversion, and take the smallest

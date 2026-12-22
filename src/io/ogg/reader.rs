@@ -12,8 +12,8 @@ use crate::io::flac::meta::{
 use crate::limits::{OGG_PACKET, OGG_STREAMS};
 use crate::media::stream::buffer::{Buffered, Held};
 use crate::media::stream::{
-    Audio, Codec, Header, Kind, MediaError, MediaSink, Metadata, Notes, Packet, Steps, Tag, TagKey,
-    Track, Video, rescale, xiph,
+    Audio, Codec, Header, Kind, MediaError, MediaSink, Metadata, Notes, Packet, Pages, Steps, Tag,
+    TagKey, Track, Video, rescale, xiph,
 };
 
 /// The most bytes passed over looking for a page after damage.
@@ -22,6 +22,11 @@ const RESYNC_BYTES: u64 = 16 << 20;
 /// The field a cover picture travels in (a FLAC picture block in
 /// base64), in Vorbis comments.
 pub(crate) const PICTURE_FIELD: &str = "METADATA_BLOCK_PICTURE";
+
+/// A stream's position after a jump, until a page states one: so far
+/// from any real one that a packet timed by it is known not to be
+/// placed.
+const UNPLACED: i64 = i64::MIN / 4;
 
 /// How a stream's packets are timed.
 enum Timing {
@@ -84,6 +89,8 @@ pub struct OggReader<'s, 'a> {
     streams: Vec<Stream>,
     header: Header,
     started: bool,
+    /// A later link has begun.
+    chained: bool,
     /// A later link could not be joined to the first: reading is over.
     stopped: bool,
     page: Vec<u8>,
@@ -110,6 +117,7 @@ impl<'s, 'a> OggReader<'s, 'a> {
             streams: Vec::new(),
             header: Header::default(),
             started: false,
+            chained: false,
             stopped: false,
             page: Vec::new(),
             completed: Vec::new(),
@@ -140,6 +148,44 @@ impl Steps for OggReader<'_, '_> {
 
     fn take_notes(&mut self) -> Notes {
         std::mem::take(&mut self.notes)
+    }
+
+    fn pages(&self, track: usize) -> Option<Pages> {
+        if !self.started || self.chained || self.stopped {
+            return None;
+        }
+        let stream = self
+            .streams
+            .iter()
+            .find(|stream| stream.output == Some(track) && !stream.ended)?;
+        Some(Pages {
+            serial: stream.serial,
+            serials: self.streams.iter().map(|stream| stream.serial).collect(),
+            next: self.input.position(),
+            sequence: stream.next_sequence?,
+        })
+    }
+
+    /// Goes on from the page at `offset` as after a lost page: what a
+    /// packet begun before it leaves there is dropped, and its position
+    /// says where its packets lie. Only within the first link.
+    fn jump(&mut self, offset: u64) -> Result<bool, MediaError> {
+        if !self.started || self.chained || self.stopped || !self.input.can_seek() {
+            return Ok(false);
+        }
+        self.input.seek_to(offset)?;
+        for stream in &mut self.streams {
+            stream.packet.clear();
+            stream.broken = false;
+            stream.synced = false;
+            stream.ended = false;
+            stream.next_sequence = None;
+            stream.position = UNPLACED;
+            if let Some(Timing::Vorbis(modes)) = &mut stream.timing {
+                modes.restart();
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -219,6 +265,7 @@ impl OggReader<'_, '_> {
             // The streams of the link before are over, whether or not
             // their last pages said so.
             if self.started {
+                self.chained = true;
                 for stream in &mut self.streams {
                     if stream.described {
                         stream.ended = true;

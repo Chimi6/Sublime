@@ -70,26 +70,32 @@
 //! - Media files too large to bring in are copied by plan (`file_begin`,
 //!   `file_feed`, `file_plan`) and written by the push muxer (`mux_open`,
 //!   `mux_track`, `mux_chunk`, `mux_finish`: MP4, MOV and M4A, and WebM
-//!   and Matroska); `media.rs` says how, and each export below what it
-//!   takes and leaves.
+//!   and Matroska; `mux_description` and `mux_use` for a track of several
+//!   encoders' chunks, `mux_cover`); `media.rs` says how, and each export
+//!   below what it takes and leaves. `video_config` and
+//!   `video_description` read a video codec's configuration
+//!   (`bitstream.rs`).
 //! - Audio files are decoded to samples a chunk at a time without being
 //!   held (`decode_open`, `decode_feed`, `decode_advance`, the chunk's
 //!   `decode_chunk_*`, `decode_close`), in a build with the audio
 //!   family: `decode.rs`.
 //! - AAC is encoded a piece at a time into raw packets for a host that
 //!   muxes them itself (`aac_open`, `aac_encode`, `aac_finish`,
-//!   `aac_close`), in a build with the audio family: `encode.rs`.
+//!   `aac_close`), in a build with the audio or the media family:
+//!   `encode.rs`.
 //!
 //! This is the one place in Sublime with `unsafe`: the lines that turn the
 //! host's pointers and lengths into slices, and the one that reclaims a
 //! buffer the host was given. Everything past them is safe library code.
 
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+mod bitstream;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 mod decode;
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
-mod encode;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 mod demux;
+#[cfg(any(feature = "audio", feature = "media", not(feature = "trimmed")))]
+mod encode;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 mod media;
 
@@ -1783,6 +1789,19 @@ fn handle_or_message(result: Result<usize, String>) -> i32 {
 }
 
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// 0 for a media call that did what it was asked, or 1 with the reason
+/// in the message buffer.
+fn done_or_message(result: Result<(), String>) -> u32 {
+    match result {
+        Ok(()) => 0,
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
 /// Opens a push muxer: lines of `format=mp4|mov|m4a`,
 /// `layout=end|reserve|fragmented`, `reserve=<bytes>` (the room for the
 /// index, for `reserve`), `fragment=<milliseconds>` (a piece's length,
@@ -1950,13 +1969,121 @@ pub extern "C" fn mux_finish(handle: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn mux_padding(handle: u32, track: u32, samples: f64) -> u32 {
     let samples = if samples >= 0.0 { samples as u64 } else { 0 };
-    match media::mux_padding(handle as usize, track as usize, samples) {
-        Ok(()) => 0,
-        Err(message) => {
-            set_message(&message);
-            FAILED
-        }
-    }
+    done_or_message(media::mux_padding(handle as usize, track as usize, samples))
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Adds a sample description to track `track` of muxer `handle` beside
+/// its own, for chunks another encoder made: the lines and the
+/// `description` bytes `mux_track` takes. Returns its number, from 1 (the
+/// track's own), or -1 and why not.
+///
+/// # Safety
+///
+/// Both pointer and length pairs must describe regions the host wrote
+/// into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mux_description(
+    handle: u32,
+    track: u32,
+    options_ptr: *const u8,
+    options_len: usize,
+    description_ptr: *const u8,
+    description_len: usize,
+) -> i32 {
+    // SAFETY: the caller upholds the contract above.
+    let (text, description) = unsafe {
+        (
+            host_text(options_ptr, options_len),
+            std::slice::from_raw_parts(description_ptr, description_len),
+        )
+    };
+    handle_or_message(text.and_then(|text| {
+        media::mux_description(handle as usize, track as usize, text, description)
+    }))
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Says which description (from 1) the chunks of track `track` to come
+/// are coded as. 0, or 1 and why not.
+#[unsafe(no_mangle)]
+pub extern "C" fn mux_use(handle: u32, track: u32, number: u32) -> u32 {
+    done_or_message(media::mux_use(handle as usize, track as usize, number))
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Gives muxer `handle` a cover picture (the bytes of a JPEG or a PNG),
+/// before the first chunk. 0, or 1 and why not.
+///
+/// # Safety
+///
+/// `ptr` and `len` must describe a region the host wrote into memory
+/// from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mux_cover(handle: u32, ptr: *const u8, len: usize) -> u32 {
+    // SAFETY: the caller upholds the contract above.
+    let data = unsafe { std::slice::from_raw_parts(ptr, len) };
+    done_or_message(media::mux_cover(handle as usize, data))
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// What a video codec's configuration says (`bitstream.rs`'s `describe`):
+/// the codec string and the `description` bytes in, JSON in the message
+/// buffer out. 0, or 1 and why not.
+///
+/// # Safety
+///
+/// Both pointer and length pairs must describe regions the host wrote
+/// into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn video_config(
+    codec_ptr: *const u8,
+    codec_len: usize,
+    description_ptr: *const u8,
+    description_len: usize,
+) -> u32 {
+    // SAFETY: the caller upholds the contract above.
+    let (codec, description) = unsafe {
+        (
+            host_text(codec_ptr, codec_len),
+            std::slice::from_raw_parts(description_ptr, description_len),
+        )
+    };
+    done_or_message(
+        codec
+            .and_then(|codec| bitstream::describe(codec, description))
+            .map(|json| set_message(&json)),
+    )
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// The `description` of the stream whose first key frame is given
+/// (`bitstream.rs`'s `record`), in the output buffer. 0, or 1 and why
+/// not.
+///
+/// # Safety
+///
+/// Both pointer and length pairs must describe regions the host wrote
+/// into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn video_description(
+    codec_ptr: *const u8,
+    codec_len: usize,
+    frame_ptr: *const u8,
+    frame_len: usize,
+) -> u32 {
+    // SAFETY: the caller upholds the contract above.
+    let (codec, frame) = unsafe {
+        (
+            host_text(codec_ptr, codec_len),
+            std::slice::from_raw_parts(frame_ptr, frame_len),
+        )
+    };
+    done_or_message(
+        codec
+            .and_then(|codec| bitstream::record(codec, frame))
+            .map(|record| OUTPUT.with(|buffer| *buffer.borrow_mut() = record)),
+    )
 }
 
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
@@ -2105,13 +2232,82 @@ pub extern "C" fn demux_ranges(handle: u32, track: u32, first: u32, count: u32) 
 }
 
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Reads file `handle`, a Matroska, WebM or MPEG-TS file, on for its
+/// index: to its end when `track` is negative, else until `samples`
+/// samples of track `track` are indexed. Answers as `demux_answer`
+/// says, with the file described as far as it is read once done (as
+/// `demux_advance` describes it). A file of the MP4 family is done at
+/// once.
+#[unsafe(no_mangle)]
+pub extern "C" fn demux_scan(handle: u32, track: i32, samples: u32) -> u32 {
+    let until = usize::try_from(track)
+        .ok()
+        .map(|track| (track, samples as usize));
+    demux_answer(demux::scan(handle as usize, until))
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Reads packets `first` to `first + count - 1` of track `track` of
+/// file `handle` that are not runs of the file (`demux.rs`'s `fetch`).
+/// Answers as `demux_answer` says: once done `{"count"}`, and the
+/// packets in the output buffer (`demux.rs`'s `packets_out` lays them
+/// out), fewer than asked where they pass 32 MiB.
+#[unsafe(no_mangle)]
+pub extern "C" fn demux_fetch(handle: u32, track: u32, first: u32, count: u32) -> u32 {
+    let mut output = Vec::new();
+    let answer = demux::fetch(
+        handle as usize,
+        track as usize,
+        first as usize,
+        count as usize,
+        None,
+        &mut output,
+    );
+    OUTPUT.with(|buffer| *buffer.borrow_mut() = output);
+    demux_answer(answer)
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// As `demux_fetch`, but from the key frame the file's Cues name last
+/// at or before `ticks` (the track's timescale), for a file whose index
+/// is not read yet.
+#[unsafe(no_mangle)]
+pub extern "C" fn demux_fetch_from(handle: u32, track: u32, ticks: f64, count: u32) -> u32 {
+    let mut output = Vec::new();
+    let ticks = if ticks.is_finite() { ticks as i64 } else { 0 };
+    let answer = demux::fetch(
+        handle as usize,
+        track as usize,
+        0,
+        count as usize,
+        Some(ticks),
+        &mut output,
+    );
+    OUTPUT.with(|buffer| *buffer.borrow_mut() = output);
+    demux_answer(answer)
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// When the key frames of track `track` of file `handle` are shown, as
+/// a Matroska file's Cues say: 64-bit floats in the output buffer,
+/// little-endian, in the track's timescale. Returns how many there are.
+#[unsafe(no_mangle)]
+pub extern "C" fn demux_cues(handle: u32, track: u32) -> u32 {
+    let mut output = Vec::new();
+    demux::cues(handle as usize, track as usize, &mut output);
+    let found = output.len() / 8;
+    OUTPUT.with(|buffer| *buffer.borrow_mut() = output);
+    u32::try_from(found).unwrap_or(u32::MAX)
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
 /// Drops file `handle`.
 #[unsafe(no_mangle)]
 pub extern "C" fn demux_close(handle: u32) {
     demux::close(handle as usize);
 }
 
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "audio", feature = "media", not(feature = "trimmed")))]
 /// Opens an AAC encoder of `channels` at `sample_rate` with `options`
 /// as `encode_audio` takes them (`quality`, `bitrate`, `effort`). Its
 /// number, with the AudioSpecificConfig in the output buffer and
@@ -2158,7 +2354,7 @@ pub unsafe extern "C" fn aac_open(
     }
 }
 
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "audio", feature = "media", not(feature = "trimmed")))]
 /// Encodes `frames` samples of each channel with encoder `handle`: 32-bit
 /// floats, little-endian, a channel after another. The packets made go
 /// to the output buffer, each behind its length (four bytes,
@@ -2190,7 +2386,7 @@ pub unsafe extern "C" fn aac_encode(
     }
 }
 
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "audio", feature = "media", not(feature = "trimmed")))]
 /// Ends encoder `handle`'s stream: the last packets in the output
 /// buffer as `aac_encode` leaves them, the padding (samples of a channel
 /// at the end that are not the host's) in the message buffer. The
@@ -2213,7 +2409,7 @@ pub extern "C" fn aac_finish(handle: u32) -> u32 {
     }
 }
 
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "audio", feature = "media", not(feature = "trimmed")))]
 /// Drops encoder `handle` without finishing its stream.
 #[unsafe(no_mangle)]
 pub extern "C" fn aac_close(handle: u32) {
@@ -2429,9 +2625,7 @@ fn option_json(json: &mut String, option: &Setting) {
         | Setting::NoVideo
         | Setting::StripMetadata
         | Setting::DropUnsupported
-        | Setting::AdtsTags => {
-            json.push_str(",\"type\":\"boolean\",\"default\":false")
-        }
+        | Setting::AdtsTags => json.push_str(",\"type\":\"boolean\",\"default\":false"),
         Setting::AudioTrack => json.push_str(",\"type\":\"integer\",\"min\":1"),
         Setting::Rotate => {
             json.push_str(",\"type\":\"choice\",\"values\":[\"90\",\"180\",\"270\"]")

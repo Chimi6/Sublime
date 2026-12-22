@@ -75,6 +75,51 @@ apart by serial number, at most `limits::OGG_STREAMS` (64).
 - **Theora.** One frame a packet, timed by counting at the stream's
   frame rate; a key frame is a packet whose second bit is clear.
 
+## Seeking
+
+A span that is decoded (`audio::decode::carried::pages`) is jumped to.
+The file is bisected in probes of 16 KB (more where that shows no page) on the positions of the audio
+stream's pages (its serial number, the checksum of each page that lies
+whole in the probe), to the third page from the last that ends at or
+before the start less the decoder's warm-up and a margin. There the
+reader starts as after a lost page: the end of a packet begun earlier is
+dropped, and the first page's position less what its packets hold says
+where they lie. A Vorbis packet's length hangs on the block before it, so
+the first whole packet counts as nothing and decodes to nothing, and the
+next one's frames, the first given, are the whole decode's bit for bit.
+
+The jump is believed when, on the first three pages of the file and on
+the three landed on, every packet starts where the one before ends by the
+lengths the decoder gives, and the pages seen on the way are in order of
+position and sequence number. Otherwise the file is read from its start.
+A page of a stream that did not begin the file is a later link of a
+chain: it lies past every position of the first link, so a span in a
+later link is reached by reading on from the end of the first.
+
+Before the jump the way back from the landing to the pages read at the
+start is looked at (`prove`): at about half the page's number, half of
+that and so on, by the pages' own size, and page by page over the last
+128 KB and the file's first 256 KB. The file is read from its start when a stretch shows
+
+- **a page number that does not follow the last's** in the stretch: a page
+  lost or damaged there, or a link that begins there;
+- **a number or position below the start's or above the landing's**: a
+  link that shares the serial number, whose numbers and positions start
+  again (the way back leads to its first pages, whichever link is longer);
+- **a first page (its flag), or a serial number that does not begin the
+  file**: another link;
+- **more bytes than the pages counted can take**: the same.
+
+What cannot be known without reading the whole way: a page lost between
+the stretches. A jump goes by the positions, which still count it, where a
+whole decode joins what is left and runs early by as much. Links of one
+serial number whose pages change in size so sharply that the way back
+steps over the later link's beginning, onto pages that happen to be in
+order, are missed too. So every span jumped to says how its start was
+found: in `notes` of `decodeAudio`'s summary and in the command line's
+debug log. It is no warning and no loss, since a healthy file's jump has
+nothing wrong with it.
+
 ## Writing
 
 Each track is a logical stream; first pages of all streams, then the
@@ -86,7 +131,10 @@ comment header is built from the hub's tags (a Vorbis stream keeps its
 vendor string; an Opus and a FLAC stream get ours), pictures as
 `METADATA_BLOCK_PICTURE` (Opus, Vorbis) or picture blocks (FLAC). The
 last page carries the end-of-stream flag and the trimmed position.
-Serial numbers are fixed, so the same input writes the same bytes.
+Serial numbers are a checksum of the header packets and the first audio
+packets (512, or 32 KiB of them; nothing is written until they are here),
+counting on from stream to stream: they differ from file to file, so files
+can be put end to end, and the same input writes the same bytes.
 
 ## Cutting Opus
 
@@ -110,7 +158,8 @@ description.
 ## Not done
 
 - Vorbis, Opus and Theora are not decoded; Theora is not written.
-- Seeking: a cut reads from the start.
+- A copy's cut (`--start` into another container) reads from the start;
+  a decoding's jumps (above).
 - Opus channel mapping families are carried, never interpreted; R128
   gain tags are tags like any other.
 - A chained file is not written as a chain, and multiplexed streams are

@@ -14,7 +14,7 @@ use std::io;
 use super::MatroskaMuxer;
 use crate::audio::Metadata;
 use crate::media::stream::bridge;
-use crate::media::stream::{Codec, Header, Packet, Track, cannot_hold, rescale};
+use crate::media::stream::{Chapter, Codec, Header, Kind, Packet, Track, cannot_hold, rescale};
 
 /// Chunk times are microseconds, as WebCodecs counts them.
 const TIMESCALE: u32 = 1_000_000;
@@ -24,6 +24,12 @@ const TIMESCALE: u32 = 1_000_000;
 /// different paces, and one may have stopped.
 const QUEUE_SPAN: i64 = 2_000_000;
 const QUEUE_BYTES: usize = 8 << 20;
+
+/// The chunks of a sound track held back until more come: an encoder's
+/// padding is known only at its end, and is said by the last chunk it
+/// leaves something of (it may fill the one after, and more than one is
+/// room for a copied run's margin).
+const HELD_SOUND: usize = 2;
 
 /// The track this muxer writes for a track of the shared model, as
 /// `media::webcodecs::track` makes one from a WebCodecs decoder
@@ -103,6 +109,20 @@ pub fn set_pre_skip(track: &mut Track, samples: u16) {
     track.codec_delay = rescale(i64::from(samples), 1_000_000_000, 48_000) as u64;
 }
 
+/// Gives a sound track an encoder's delay of `samples` at `rate`: Opus's
+/// as `set_pre_skip` does, any other codec's as its CodecDelay alone. A
+/// player that reads it drops the delay, and sound starts with picture.
+pub fn set_delay(track: &mut Track, samples: u64, rate: u32) {
+    let rate = u64::from(rate.max(1));
+    let samples = i64::try_from(samples).unwrap_or(i64::MAX);
+    if track.codec == Codec::Opus {
+        let samples = rescale(samples, 48_000, rate);
+        set_pre_skip(track, samples.clamp(0, i64::from(u16::MAX)) as u16);
+    } else if track.kind == Kind::Audio {
+        track.codec_delay = rescale(samples, 1_000_000_000, rate).max(0) as u64;
+    }
+}
+
 /// The identification header of an Opus stream of up to two channels
 /// that states no pre-skip: what an encoder that gives no description
 /// implies.
@@ -132,9 +152,16 @@ pub struct PushMuxer {
     queues: Vec<VecDeque<Queued>>,
     queued_bytes: Vec<usize>,
     /// Microseconds added to chunk times to make presentation times:
-    /// minus each Opus track's pre-skip, so a chunk stamped zero is
+    /// minus each sound track's codec delay, so a chunk stamped zero is
     /// written at zero.
     shifts: Vec<i64>,
+    /// The chunks each track holds back (`HELD_SOUND`).
+    held: Vec<usize>,
+    /// What each track's last chunk is to lose of its end, in
+    /// microseconds (`finish`).
+    discard: Vec<u64>,
+    /// How long each track's last written chunk lasted.
+    lasted: Vec<u64>,
     output: Vec<u8>,
     /// Bytes handed out by `take` so far.
     taken: u64,
@@ -145,13 +172,31 @@ impl PushMuxer {
     /// Starts a file of `tracks` with `metadata` for its tags: the
     /// header is written at once.
     pub fn new(webm: bool, tracks: Vec<Track>, metadata: Metadata) -> io::Result<PushMuxer> {
+        PushMuxer::with_chapters(webm, tracks, metadata, Vec::new())
+    }
+
+    /// `new`, with named points of the file, which the header holds.
+    pub fn with_chapters(
+        webm: bool,
+        tracks: Vec<Track>,
+        metadata: Metadata,
+        chapters: Vec<Chapter>,
+    ) -> io::Result<PushMuxer> {
         let shifts = tracks
             .iter()
             .map(|track| -rescale(track.codec_delay as i64, 1_000_000, 1_000_000_000))
             .collect();
+        let held = tracks
+            .iter()
+            .map(|track| match track.kind {
+                Kind::Audio => HELD_SOUND,
+                _ => 0,
+            })
+            .collect();
         let header = Header {
             tracks,
             metadata,
+            chapters,
             ..Header::default()
         };
         let mut muxer = MatroskaMuxer::new(webm);
@@ -162,6 +207,9 @@ impl PushMuxer {
             queues: header.tracks.iter().map(|_| VecDeque::new()).collect(),
             queued_bytes: vec![0; header.tracks.len()],
             shifts,
+            held,
+            discard: vec![0; header.tracks.len()],
+            lasted: vec![0; header.tracks.len()],
             output,
             taken: 0,
             finished: false,
@@ -208,6 +256,7 @@ impl PushMuxer {
                     every_track_waits = false;
                     continue;
                 };
+                every_track_waits &= queue.len() > self.held[index];
                 if earliest.is_none_or(|(_, time)| first.time < time) {
                     earliest = Some((index, first.time));
                 }
@@ -224,18 +273,66 @@ impl PushMuxer {
                 return Ok(());
             };
             self.queued_bytes[index] -= chunk.data.len();
+            // How long a chunk lasts is said by the next one's time, or
+            // by itself, or by the one before it.
+            let lasts = self.queues[index]
+                .front()
+                .and_then(|next| u64::try_from(next.time - chunk.time).ok())
+                .filter(|gap| *gap > 0)
+                .or(chunk.duration)
+                .unwrap_or(self.lasted[index]);
+            self.lasted[index] = lasts;
+            let discard_end = if self.queues[index].is_empty() {
+                std::mem::take(&mut self.discard[index]).min(lasts)
+            } else {
+                0
+            };
             let packet = Packet {
                 track: index,
                 pts: chunk.time + self.shifts[index],
                 dts: None,
-                duration: chunk.duration,
+                duration: chunk.duration.or((discard_end > 0).then_some(lasts)),
                 keyframe: chunk.keyframe,
-                discard_end: 0,
+                discard_end,
                 data: &chunk.data,
                 origin: None,
             };
             self.muxer.packet(&mut self.output, &packet)?;
         }
+    }
+
+    /// Leaves the last `padding` microseconds of sound track `track` out
+    /// of what plays, before `finish`: chunks that are nothing else are
+    /// not written, and the last one written says the rest
+    /// (DiscardPadding). `false` when it could not all be said, since
+    /// the chunks it lies in were written already.
+    pub fn cut_end(&mut self, track: usize, padding: u64) -> bool {
+        let Some(queue) = self.queues.get_mut(track) else {
+            return false;
+        };
+        let mut left = padding;
+        while left > 0 {
+            let Some(last) = queue.back() else {
+                return false;
+            };
+            let before = queue.len().checked_sub(2).and_then(|at| queue.get(at));
+            let gap = before.and_then(|before| u64::try_from(last.time - before.time).ok());
+            let lasts = last.duration.or(gap).unwrap_or(self.lasted[track]);
+            // Times are whole microseconds: one short of the chunk's
+            // length is the chunk.
+            if lasts == 0 || left + 1 < lasts {
+                break;
+            }
+            left = left.saturating_sub(lasts);
+            if let Some(dropped) = queue.pop_back() {
+                self.queued_bytes[track] -= dropped.data.len();
+            }
+        }
+        if left > 0 && queue.is_empty() {
+            return false;
+        }
+        self.discard[track] = left;
+        true
     }
 
     /// What has been written since the last `take`, and where in the
@@ -389,6 +486,58 @@ mod tests {
             assert!(time >= latest - 2_100_000_000, "{time} after {latest}");
             latest = latest.max(time);
         }
+    }
+
+    /// The sound of `count` AAC packets of 1,024 samples at 48 kHz, the
+    /// first priming, the last `padding` samples cut.
+    fn padded(count: i64, padding: u64) -> (Collect, bool) {
+        let config = DecoderConfig {
+            codec: "mp4a.40.2",
+            sample_rate: 48_000,
+            channels: 1,
+            description: &[0x11, 0x88],
+            ..DecoderConfig::default()
+        };
+        let mut track = track_of(&config, 1, false).unwrap();
+        set_delay(&mut track, 1024, 48_000);
+        assert_eq!(track.codec_delay, 21_333_333);
+        let mut muxer = PushMuxer::new(false, vec![track], Metadata::default()).unwrap();
+        for index in 0..count {
+            let time = rescale(index * 1024, 1_000_000, 48_000);
+            muxer.add(0, time, None, true, &[index as u8; 9]).unwrap();
+        }
+        let micros = rescale(padding as i64, 1_000_000, 48_000) as u64;
+        let said = muxer.cut_end(0, micros);
+        muxer.finish().unwrap();
+        let bytes = muxer.take().1;
+        let mut cursor = std::io::Cursor::new(&bytes);
+        let mut collect = Collect::default();
+        read_matroska(&mut Source::seekable(&mut cursor), &mut collect).unwrap();
+        (collect, said)
+    }
+
+    #[test]
+    fn aac_states_its_delay_and_its_padding() {
+        for (padding, packets, left) in [
+            (0, 20, 0),
+            (375, 20, 375),
+            (1023, 20, 1023),
+            (1024, 19, 0),
+            (1500, 19, 476),
+        ] {
+            let (collect, said) = padded(20, padding);
+            assert!(said, "{padding}");
+            assert_eq!(collect.packets.len(), packets, "{padding}");
+            let track = &collect.header.tracks[0];
+            let last = collect.packets.last().unwrap();
+            let scale = u64::from(track.timescale);
+            let samples = rescale(last.discard_end as i64, 48_000, scale);
+            assert_eq!(samples, left, "{padding}");
+            let first = track.to_nanoseconds(collect.packets[0].pts);
+            assert!((first + 21_333_333).abs() < 1_000_000, "{first}");
+        }
+        // More than is held back: what was written stays, and it says so.
+        assert!(!padded(20, 4096).1);
     }
 
     #[test]

@@ -106,6 +106,10 @@ pub struct Info {
     /// or dropped. What the description is given knows of; the reading
     /// adds what it finds as it decodes (`Reading::warnings`).
     pub warnings: Vec<String>,
+    /// What a host may like to know though nothing is known to be wrong
+    /// (`is_remark`): how a span's start was found. Complete once the
+    /// reading is done.
+    pub remarks: Vec<String>,
     /// Where the first frame sits on the file's own clock, in
     /// microseconds (`Described::start_us`).
     pub start_us: Option<i64>,
@@ -500,6 +504,7 @@ impl Reading {
                     duration,
                     estimated: described.frames.is_none() && described.estimated,
                     decodable: decoder.is_ok(),
+                    remarks: Vec::new(),
                     warnings: match &decoder {
                         Ok(decoder) => decoder.notes(),
                         Err(_) => Vec::new(),
@@ -582,9 +587,13 @@ impl Reading {
             .as_ref()
             .map_or_else(Vec::new, |source| source.notes());
         for note in decoder.notes().into_iter().chain(source_notes) {
-            let said = info.warnings.contains(&note);
-            if !said {
-                info.warnings.push(note);
+            let list = if super::is_remark(&note) {
+                &mut info.remarks
+            } else {
+                &mut info.warnings
+            };
+            if !list.contains(&note) {
+                list.push(note);
             }
         }
     }
@@ -593,6 +602,11 @@ impl Reading {
     /// decoding: complete once the reading is done.
     pub fn warnings(&self) -> &[String] {
         self.info.as_ref().map_or(&[], |info| &info.warnings)
+    }
+
+    /// What was noted while decoding that is no warning (`is_remark`).
+    pub fn remarks(&self) -> &[String] {
+        self.info.as_ref().map_or(&[], |info| &info.remarks)
     }
 
     /// Settles the frames wanted from the seconds asked for.

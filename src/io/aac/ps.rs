@@ -16,13 +16,20 @@
 //! The order of operations and the tables follow FFmpeg's decoder,
 //! which the output is held to (its hybrid filter reads the six slots
 //! band replication holds ahead rather than delaying).
+//!
+//! As band replication's, a band's samples are rows over the frame's
+//! slots, real and imaginary parts apart, so that the work on a band is
+//! loops over its slots that the compiler turns into vector operations.
+//! The all-pass links feed back on the three slots before, too near for
+//! that: they run four bands side by side instead.
 
 use std::f64::consts::{PI, SQRT_2};
+use std::ops::Range;
 use std::sync::OnceLock;
 
 use super::huffman::Table;
-use super::sbr::Planes;
 use super::sbr::tables::*;
+use super::sbr::{Lane, Planes, Row, Split, columns_of, lane, rows_of};
 use crate::io::mp3::bits::BitReader;
 
 type Complex = [f32; 2];
@@ -31,10 +38,18 @@ type Complex = [f32; 2];
 const MAX_ENVELOPES: usize = 5;
 /// The most parameter bands.
 const MAX_PARAMETERS: usize = 34;
+/// Room for them in whole groups of four.
+const PARAMETER_ROOM: usize = MAX_PARAMETERS.next_multiple_of(4);
 /// The most hybrid bands.
 const MAX_BANDS: usize = 91;
-/// The most all-pass bands.
-const MAX_ALLPASS: usize = 50;
+/// The most hybrid bands the lowest QMF bands are split into.
+const MAX_SPLIT: usize = 32;
+/// The hybrid bands that come of splitting in each configuration, and
+/// how many QMF bands they were; the rest are QMF bands as they are.
+const SPLIT_BANDS: [usize; 2] = [10, 32];
+const SPLIT_FROM: [usize; 2] = [3, 5];
+/// The most all-pass bands, in groups of four that run together.
+const ALLPASS_GROUPS: usize = 13;
 /// The QMF slots of a frame.
 const SLOTS: usize = 32;
 /// The longest delay, in slots.
@@ -245,6 +260,22 @@ enum Parameter {
     Opd,
 }
 
+/// A number for each of four bands (or parameter bands).
+type Four = [f32; 4];
+
+/// Four bands' values over the slots of a frame.
+type FourRows = [Four; SLOTS];
+
+/// One band's row with what is kept of the frame before in front, real
+/// and imaginary.
+type Delayed = [[f32; MAX_DELAY + SLOTS]; 2];
+
+/// What an all-pass link holds: four bands' values, real and imaginary.
+type Held = [[Four; MAX_LINK_DELAY + SLOTS]; 2];
+
+/// The split bands' history: the six slots before and the frame's 38.
+type History = [[f32; 44]; 2];
+
 type Values = [[i8; MAX_PARAMETERS]; MAX_ENVELOPES];
 type Matrix = [[[f32; MAX_PARAMETERS]; MAX_ENVELOPES + 1]; 2];
 
@@ -270,18 +301,20 @@ pub struct Ps {
     is34: bool,
     is34_old: bool,
     /// The hybrid filters' history: six slots of each of the low bands.
-    history: [[Complex; 44]; 5],
-    delay: Box<[[Complex; SLOTS + MAX_DELAY]; MAX_BANDS]>,
-    link_delay: Box<[[[Complex; SLOTS + MAX_LINK_DELAY]; LINKS]; MAX_ALLPASS]>,
-    peak_decay: [f32; MAX_PARAMETERS],
-    power_smooth: [f32; MAX_PARAMETERS],
-    peak_difference_smooth: [f32; MAX_PARAMETERS],
+    history: [History; 5],
+    delay: Box<[Delayed; MAX_BANDS]>,
+    link_delay: Box<[[Held; LINKS]; ALLPASS_GROUPS]>,
+    peak_decay: [f32; PARAMETER_ROOM],
+    power_smooth: [f32; PARAMETER_ROOM],
+    peak_difference_smooth: [f32; PARAMETER_ROOM],
     h11: Matrix,
     h12: Matrix,
     h21: Matrix,
     h22: Matrix,
-    left: Box<[[Complex; SLOTS]; MAX_BANDS]>,
-    right: Box<[[Complex; SLOTS]; MAX_BANDS]>,
+    /// The split bands of each channel; the others are worked on where
+    /// band replication keeps them.
+    left: Box<Split<MAX_SPLIT>>,
+    right: Box<Split<MAX_SPLIT>>,
     opd_history: [i8; MAX_PARAMETERS],
     ipd_history: [i8; MAX_PARAMETERS],
 }
@@ -315,18 +348,20 @@ impl Ps {
             opd: [[0; MAX_PARAMETERS]; MAX_ENVELOPES],
             is34: false,
             is34_old: false,
-            history: [[[0.0; 2]; 44]; 5],
-            delay: Box::new([[[0.0; 2]; SLOTS + MAX_DELAY]; MAX_BANDS]),
-            link_delay: Box::new([[[[0.0; 2]; SLOTS + MAX_LINK_DELAY]; LINKS]; MAX_ALLPASS]),
-            peak_decay: [0.0; MAX_PARAMETERS],
-            power_smooth: [0.0; MAX_PARAMETERS],
-            peak_difference_smooth: [0.0; MAX_PARAMETERS],
+            history: [[[0.0; 44]; 2]; 5],
+            delay: Box::new([[[0.0; MAX_DELAY + SLOTS]; 2]; MAX_BANDS]),
+            link_delay: Box::new(
+                [[[[[0.0; 4]; MAX_LINK_DELAY + SLOTS]; 2]; LINKS]; ALLPASS_GROUPS],
+            ),
+            peak_decay: [0.0; PARAMETER_ROOM],
+            power_smooth: [0.0; PARAMETER_ROOM],
+            peak_difference_smooth: [0.0; PARAMETER_ROOM],
             h11: [[[0.0; MAX_PARAMETERS]; MAX_ENVELOPES + 1]; 2],
             h12: [[[0.0; MAX_PARAMETERS]; MAX_ENVELOPES + 1]; 2],
             h21: [[[0.0; MAX_PARAMETERS]; MAX_ENVELOPES + 1]; 2],
             h22: [[[0.0; MAX_PARAMETERS]; MAX_ENVELOPES + 1]; 2],
-            left: Box::new([[[0.0; 2]; SLOTS]; MAX_BANDS]),
-            right: Box::new([[[0.0; 2]; SLOTS]; MAX_BANDS]),
+            left: Split::new(),
+            right: Split::new(),
             opd_history: [0; MAX_PARAMETERS],
             ipd_history: [0; MAX_PARAMETERS],
         }
@@ -607,177 +642,212 @@ impl Ps {
 
     /// Makes `right` from `left` (both band replication's QMF samples of
     /// one frame) and mixes the two; `top` the band past band
-    /// replication's highest.
-    pub fn apply(&mut self, left: &mut Planes, right: &mut Planes, top: usize) {
-        let is34 = usize::from(self.is34);
-        let bands = HYBRID_BANDS[is34];
-        let top = (top + bands).saturating_sub(64).min(bands);
-        for row in self.delay.iter_mut().take(bands).skip(top) {
-            row.fill([0.0; 2]);
+    /// replication's highest, and `before` the last frame's (whose bands
+    /// a frame's first slots may still have).
+    pub fn apply(&mut self, left: &mut Planes, right: &mut Planes, top: usize, before: usize) {
+        let config = usize::from(self.is34);
+        let bands = HYBRID_BANDS[config];
+        let hybrid = |top: usize| (top + bands).saturating_sub(64).min(bands);
+        let reach = hybrid(top.max(before)).max(SPLIT_BANDS[config]);
+        let top = hybrid(top);
+        for rows in self.delay.iter_mut().take(bands).skip(top) {
+            *rows = [[0.0; MAX_DELAY + SLOTS]; 2];
         }
-        if top < ALLPASS_BANDS[is34] {
-            for band in self
-                .link_delay
-                .iter_mut()
-                .take(ALLPASS_BANDS[is34])
-                .skip(top)
-            {
-                for link in band.iter_mut() {
-                    link.fill([0.0; 2]);
+        for band in top..ALLPASS_BANDS[config] {
+            for [real, imaginary] in self.link_delay[band / 4].iter_mut() {
+                for held in real.iter_mut().chain(imaginary) {
+                    held[band % 4] = 0.0;
                 }
             }
         }
-        self.analyse(left, is34 == 1);
-        self.decorrelate(is34 == 1);
-        self.mix(is34 == 1);
-        synthesise(left, &self.left, is34 == 1);
-        synthesise(right, &self.right, is34 == 1);
+        self.analyse(left);
+        self.decorrelate(left, right, reach);
+        self.mix(left, right, reach);
+        synthesise(left, &self.left, config);
+        synthesise(right, &self.right, config);
+        // Past `reach` there is nothing in either channel.
+        for band in reach + SPLIT_FROM[config] - SPLIT_BANDS[config]..64 {
+            right.re[band].fill(0.0);
+            right.im[band].fill(0.0);
+        }
     }
 
-    /// The hybrid analysis (8.6.4.3): the lowest QMF bands split, the
-    /// rest taken as they are.
-    fn analyse(&mut self, planes: &Planes, is34: bool) {
+    /// The hybrid analysis (8.6.4.3): the lowest QMF bands split, into
+    /// `self.left`; the rest are taken as they are.
+    fn analyse(&mut self, planes: &Planes) {
         let tables = tables();
-        let [real, imaginary] = planes;
-        for (band, history) in self.history.iter_mut().enumerate() {
-            for slot in 0..38 {
-                history[slot + 6] = [real[slot][band], imaginary[slot][band]];
-            }
+        for (band, [real, imaginary]) in self.history.iter_mut().enumerate() {
+            real.copy_within(SLOTS..SLOTS + 6, 0);
+            imaginary.copy_within(SLOTS..SLOTS + 6, 0);
+            real[6..].copy_from_slice(&planes.re[band][..38]);
+            imaginary[6..].copy_from_slice(&planes.im[band][..38]);
         }
         let out = &mut self.left;
-        if is34 {
-            hybrid_complex(&self.history[0], &tables.filter_12, &mut out[..], 0);
-            hybrid_complex(&self.history[1], &tables.filter_8_second, &mut out[..], 12);
-            hybrid_complex(&self.history[2], &tables.filter_4, &mut out[..], 20);
-            hybrid_complex(&self.history[3], &tables.filter_4, &mut out[..], 24);
-            hybrid_complex(&self.history[4], &tables.filter_4, &mut out[..], 28);
-            take_bands(planes, out, 5, 27);
+        if self.is34 {
+            hybrid_complex(&self.history[0], &tables.filter_12, out, 0);
+            hybrid_complex(&self.history[1], &tables.filter_8_second, out, 12);
+            hybrid_complex(&self.history[2], &tables.filter_4, out, 20);
+            hybrid_complex(&self.history[3], &tables.filter_4, out, 24);
+            hybrid_complex(&self.history[4], &tables.filter_4, out, 28);
         } else {
             hybrid_six(&self.history[0], &tables.filter_8, out);
             hybrid_real(&self.history[1], out, 6, true);
             hybrid_real(&self.history[2], out, 8, false);
-            take_bands(planes, out, 3, 7);
-        }
-        for history in self.history.iter_mut() {
-            history.copy_within(32..38, 0);
         }
     }
 
-    /// The decorrelated signal (8.6.4.5) into `right`, from `left`.
-    fn decorrelate(&mut self, is34: bool) {
+    /// The decorrelated signal (8.6.4.5) of the hybrid bands below
+    /// `reach` into the right channel, from the left.
+    fn decorrelate(&mut self, left: &Planes, right: &mut Planes, reach: usize) {
         let tables = tables();
-        let config = usize::from(is34);
-        let map: &[u8] = if is34 { &K_TO_I_34 } else { &K_TO_I_20 };
-        if is34 != self.is34_old {
-            self.peak_decay = [0.0; MAX_PARAMETERS];
-            self.power_smooth = [0.0; MAX_PARAMETERS];
-            self.peak_difference_smooth = [0.0; MAX_PARAMETERS];
-            for row in self.delay.iter_mut() {
-                row.fill([0.0; 2]);
-            }
-            for band in self.link_delay.iter_mut() {
-                for link in band.iter_mut() {
-                    link.fill([0.0; 2]);
-                }
-            }
+        let config = usize::from(self.is34);
+        let map: &[u8] = if self.is34 { &K_TO_I_34 } else { &K_TO_I_20 };
+        if self.is34 != self.is34_old {
+            self.peak_decay = [0.0; PARAMETER_ROOM];
+            self.power_smooth = [0.0; PARAMETER_ROOM];
+            self.peak_difference_smooth = [0.0; PARAMETER_ROOM];
+            self.delay.fill([[0.0; MAX_DELAY + SLOTS]; 2]);
+            self.link_delay
+                .fill([[[[0.0; 4]; MAX_LINK_DELAY + SLOTS]; 2]; LINKS]);
         }
-        let mut power = [[0.0f32; SLOTS]; MAX_PARAMETERS];
-        for band in 0..HYBRID_BANDS[config] {
-            let parameter = usize::from(map[band]);
-            for (sum, value) in power[parameter].iter_mut().zip(&self.left[band]) {
-                *sum += value[0] * value[0] + value[1] * value[1];
-            }
-        }
-        let mut gain = [[0.0f32; SLOTS]; MAX_PARAMETERS];
-        const PEAK_DECAY: f32 = 0.765_928_338_364_65_f64 as f32;
-        const SMOOTH: f32 = 0.25;
-        const IMPACT: f32 = 1.5;
-        for parameter in 0..PARAMETER_BANDS[config] {
+        let mut power = [[0.0f32; SLOTS]; PARAMETER_ROOM];
+        for band in 0..reach {
+            let (real, imaginary) = rows(&self.left, left, config, band);
+            let sums = &mut power[usize::from(map[band])];
             for slot in 0..SLOTS {
-                let now = power[parameter][slot];
-                let decayed = PEAK_DECAY * self.peak_decay[parameter];
-                self.peak_decay[parameter] = if decayed > now { decayed } else { now };
-                self.power_smooth[parameter] += SMOOTH * (now - self.power_smooth[parameter]);
-                self.peak_difference_smooth[parameter] += SMOOTH
-                    * (self.peak_decay[parameter] - now - self.peak_difference_smooth[parameter]);
-                let denominator = IMPACT * self.peak_difference_smooth[parameter];
-                gain[parameter][slot] = if denominator > self.power_smooth[parameter] {
-                    self.power_smooth[parameter] / denominator
-                } else {
-                    1.0
-                };
+                sums[slot] += real[slot] * real[slot] + imaginary[slot] * imaginary[slot];
             }
+            let [delay_re, delay_im] = &mut self.delay[band];
+            delay_re.copy_within(SLOTS.., 0);
+            delay_im.copy_within(SLOTS.., 0);
+            delay_re[MAX_DELAY..].copy_from_slice(real);
+            delay_im[MAX_DELAY..].copy_from_slice(imaginary);
         }
+        let mut gain = power;
+        self.soften(&mut gain, PARAMETER_BANDS[config].div_ceil(4));
         const ALLPASS: [f32; LINKS] = [
             0.651_439_057_531_06_f64 as f32,
             0.564_718_122_007_76_f64 as f32,
             0.489_541_659_556_95_f64 as f32,
         ];
         const DECAY_SLOPE: f32 = 0.05;
-        for band in 0..ALLPASS_BANDS[config] {
-            let parameter = usize::from(map[band]);
-            let decay =
-                (1.0 - DECAY_SLOPE * (band as i32 - DECAY_CUTOFF[config]) as f32).clamp(0.0, 1.0);
-            let delay = &mut self.delay[band];
-            delay.copy_within(SLOTS..SLOTS + MAX_DELAY, 0);
-            delay[MAX_DELAY..].copy_from_slice(&self.left[band]);
-            let links = &mut self.link_delay[band];
-            for link in links.iter_mut() {
-                link.copy_within(SLOTS..SLOTS + MAX_LINK_DELAY, 0);
-            }
-            let phase = tables.band_phase[config][band];
-            let fractions = tables.link_phase[config][band];
-            let mut weights = [0.0f32; LINKS];
-            for (weight, coefficient) in weights.iter_mut().zip(ALLPASS) {
-                *weight = coefficient * decay;
-            }
-            let out = &mut self.right[band];
-            for slot in 0..SLOTS {
-                let input = delay[MAX_DELAY - 2 + slot];
-                let mut value_re = input[0] * phase[0] - input[1] * phase[1];
-                let mut value_im = input[0] * phase[1] + input[1] * phase[0];
+        let allpass = ALLPASS_BANDS[config].min(reach);
+        for first in (0..allpass).step_by(4) {
+            let bands = first..(first + 4).min(allpass);
+            let mut weights = [[0.0f32; 4]; LINKS];
+            let mut fractions = [[[0.0f32; 4]; 2]; LINKS];
+            let mut phase = [[0.0f32; 4]; 2];
+            let mut inputs = [[[0.0f32; 4]; SLOTS]; 2];
+            let mut transients = [[0.0f32; 4]; SLOTS];
+            for (at, band) in bands.clone().enumerate() {
+                let decay = (1.0 - DECAY_SLOPE * (band as i32 - DECAY_CUTOFF[config]) as f32)
+                    .clamp(0.0, 1.0);
                 for link in 0..LINKS {
-                    let feed_re = weights[link] * value_re;
-                    let feed_im = weights[link] * value_im;
-                    let delayed = links[link][slot + 2 - link];
-                    let fraction = fractions[link];
-                    let entered_re = value_re;
-                    let entered_im = value_im;
-                    value_re = delayed[0] * fraction[0] - delayed[1] * fraction[1];
-                    value_re -= feed_re;
-                    value_im = delayed[0] * fraction[1] + delayed[1] * fraction[0];
-                    value_im -= feed_im;
-                    links[link][slot + MAX_LINK_DELAY] = [
-                        entered_re + weights[link] * value_re,
-                        entered_im + weights[link] * value_im,
-                    ];
+                    weights[link][at] = ALLPASS[link] * decay;
+                    let [real, imaginary] = tables.link_phase[config][band][link];
+                    fractions[link][0][at] = real;
+                    fractions[link][1][at] = imaginary;
                 }
-                let transient = gain[parameter][slot];
-                out[slot] = [transient * value_re, transient * value_im];
+                phase[0][at] = tables.band_phase[config][band][0];
+                phase[1][at] = tables.band_phase[config][band][1];
+            }
+            // A band past the last of a group runs on silence.
+            const SILENCE: Lane = [0.0; SLOTS];
+            let part = |part: usize| -> [&Lane; 4] {
+                std::array::from_fn(|at| match first + at < bands.end {
+                    true => lane(&self.delay[first + at][part][MAX_DELAY - 2..]),
+                    false => &SILENCE,
+                })
+            };
+            columns_of(part(0), &mut inputs[0]);
+            columns_of(part(1), &mut inputs[1]);
+            let softening = std::array::from_fn(|at| match map.get(first + at) {
+                Some(parameter) => &gain[usize::from(*parameter)],
+                None => &SILENCE,
+            });
+            columns_of(softening, &mut transients);
+            let links = &mut self.link_delay[first / 4];
+            for part in links.iter_mut().flatten() {
+                part.copy_within(SLOTS.., 0);
+            }
+            all_pass(&mut inputs, &transients, phase, weights, fractions, links);
+            for (part, values) in inputs.iter().enumerate() {
+                let mut turned = [[0.0f32; SLOTS]; 4];
+                rows_of(values, &mut turned);
+                for (at, band) in bands.clone().enumerate() {
+                    let (real, imaginary) = rows_mut(&mut self.right, right, config, band);
+                    let target = if part == 0 { real } else { imaginary };
+                    *target = turned[at];
+                }
             }
         }
-        for band in ALLPASS_BANDS[config]..HYBRID_BANDS[config] {
-            let parameter = usize::from(map[band]);
-            let delay = &mut self.delay[band];
-            delay.copy_within(SLOTS..SLOTS + MAX_DELAY, 0);
-            delay[MAX_DELAY..].copy_from_slice(&self.left[band]);
+        for band in ALLPASS_BANDS[config]..reach {
             let lag = if band < SHORT_DELAY_BAND[config] {
                 MAX_DELAY
             } else {
                 1
             };
-            let out = &mut self.right[band];
-            for slot in 0..SLOTS {
-                let value = delay[MAX_DELAY - lag + slot];
-                let transient = gain[parameter][slot];
-                out[slot] = [value[0] * transient, value[1] * transient];
+            let transients = &gain[usize::from(map[band])];
+            let [delay_re, delay_im] = &self.delay[band];
+            let (real, imaginary) = rows_mut(&mut self.right, right, config, band);
+            weigh(lane(&delay_re[MAX_DELAY - lag..]), transients, real);
+            weigh(lane(&delay_im[MAX_DELAY - lag..]), transients, imaginary);
+        }
+    }
+
+    /// The powers of the parameter bands, `groups` fours of them, made
+    /// the gains that soften their transients.
+    fn soften(&mut self, rows: &mut [Lane; PARAMETER_ROOM], groups: usize) {
+        const PEAK_DECAY: f32 = 0.765_928_338_364_65_f64 as f32;
+        const SMOOTH: f32 = 0.25;
+        const IMPACT: f32 = 1.5;
+        const GROUPS: usize = PARAMETER_ROOM / 4;
+        let mut values = [[[0.0f32; 4]; SLOTS]; GROUPS];
+        for (values, rows) in values.iter_mut().zip(rows.chunks_exact(4)).take(groups) {
+            if let [one, two, three, four] = rows {
+                columns_of([one, two, three, four], values);
             }
+        }
+        // The groups in turn at each slot, not each to its end: a slot
+        // waits on the one before it, a group on no other.
+        for slot in 0..SLOTS {
+            let peaks = self.peak_decay.chunks_exact_mut(4);
+            let smooths = self.power_smooth.chunks_exact_mut(4);
+            let differences = self.peak_difference_smooth.chunks_exact_mut(4);
+            let state = peaks.zip(smooths).zip(differences);
+            for (values, ((peak, smooth), difference)) in values.iter_mut().zip(state).take(groups)
+            {
+                let value = &mut values[slot];
+                for lane in 0..4 {
+                    let now = value[lane];
+                    let decayed = PEAK_DECAY * peak[lane];
+                    peak[lane] = if decayed > now { decayed } else { now };
+                    smooth[lane] += SMOOTH * (now - smooth[lane]);
+                    difference[lane] += SMOOTH * (peak[lane] - now - difference[lane]);
+                    let denominator = IMPACT * difference[lane];
+                    // Divided whether or not it is used, so that the
+                    // four are one operation.
+                    let ratio = smooth[lane] / denominator;
+                    value[lane] = if denominator > smooth[lane] {
+                        ratio
+                    } else {
+                        1.0
+                    };
+                }
+            }
+        }
+        let mut turned = [[0.0f32; SLOTS]; 4];
+        for (values, rows) in values.iter().zip(rows.chunks_exact_mut(4)).take(groups) {
+            rows_of(values, &mut turned);
+            rows.copy_from_slice(&turned);
         }
     }
 
     /// The stereo mix (8.6.4.6): each parameter band's matrix, from its
-    /// IID and ICC (and phases), interpolated across each envelope.
-    fn mix(&mut self, is34: bool) {
+    /// IID and ICC (and phases), interpolated across each envelope, over
+    /// the hybrid bands below `reach`.
+    fn mix(&mut self, left: &mut Planes, right: &mut Planes, reach: usize) {
+        let is34 = self.is34;
         let tables = tables();
         let config = usize::from(is34);
         let map: &[u8] = if is34 { &K_TO_I_34 } else { &K_TO_I_20 };
@@ -878,246 +948,303 @@ impl Ps {
                 continue;
             }
             let width = 1.0 / length as f32;
-            for band in 0..HYBRID_BANDS[config] {
-                let parameter = usize::from(map[band]);
-                let mut h = [
-                    [
-                        self.h11[0][envelope][parameter],
-                        self.h12[0][envelope][parameter],
-                        self.h21[0][envelope][parameter],
-                        self.h22[0][envelope][parameter],
-                    ],
-                    [0.0; 4],
-                ];
-                let next = [
-                    [
-                        self.h11[0][envelope + 1][parameter],
-                        self.h12[0][envelope + 1][parameter],
-                        self.h21[0][envelope + 1][parameter],
-                        self.h22[0][envelope + 1][parameter],
-                    ],
-                    [
-                        self.h11[1][envelope + 1][parameter],
-                        self.h12[1][envelope + 1][parameter],
-                        self.h21[1][envelope + 1][parameter],
-                        self.h22[1][envelope + 1][parameter],
-                    ],
-                ];
-                if self.enable_phase {
-                    let turned = (is34 && (9..=13).contains(&band)) || (!is34 && band <= 1);
-                    let sign = if turned { -1.0 } else { 1.0 };
-                    h[1] = [
-                        sign * self.h11[1][envelope][parameter],
-                        sign * self.h12[1][envelope][parameter],
-                        sign * self.h21[1][envelope][parameter],
-                        sign * self.h22[1][envelope][parameter],
-                    ];
-                }
-                let mut step = [[0.0f32; 4]; 2];
-                for part in 0..2 {
-                    for entry in 0..4 {
-                        step[part][entry] = (next[part][entry] - h[part][entry]) * width;
+            let first = (start + 1).max(0) as usize;
+            let last = (stop + 1).clamp(0, SLOTS as i32) as usize;
+            // The matrix over the envelope's slots, which bands of the
+            // same parameter (they lie together, but for the lowest)
+            // share.
+            let mut ramps = [[[0.0f32; SLOTS]; 4]; 2];
+            let mut made = None;
+            for (band, parameter) in map.iter().enumerate().take(reach) {
+                let parameter = usize::from(*parameter);
+                let turned = (is34 && (9..=13).contains(&band)) || (!is34 && band <= 1);
+                let sign = if turned { -1.0 } else { 1.0 };
+                if made != Some((parameter, turned)) {
+                    made = Some((parameter, turned));
+                    let matrices = [&self.h11, &self.h12, &self.h21, &self.h22];
+                    let at = |part: usize, envelope: usize| -> Four {
+                        matrices.map(|matrix| matrix[part][envelope][parameter])
+                    };
+                    ramp(
+                        at(0, envelope),
+                        at(0, envelope + 1),
+                        width,
+                        first..last,
+                        &mut ramps[0],
+                    );
+                    if self.enable_phase {
+                        let from = at(1, envelope).map(|value| sign * value);
+                        let to = at(1, envelope + 1);
+                        ramp(from, to, width, first..last, &mut ramps[1]);
                     }
                 }
-                let first = (start + 1).max(0) as usize;
-                let last = (stop + 1).clamp(0, SLOTS as i32) as usize;
-                let left = &mut self.left[band][first..last];
-                let right = &mut self.right[band][first..last];
+                let left = rows_mut(&mut self.left, left, config, band);
+                let right = rows_mut(&mut self.right, right, config, band);
                 if self.enable_phase {
-                    interpolate_phase(left, right, h, step);
+                    mix_phase(left, right, &ramps, first..last);
                 } else {
-                    interpolate(left, right, h[0], step[0]);
+                    mix_real(left, right, &ramps[0], first..last);
                 }
             }
         }
     }
 }
 
-/// Mixing without phases: s and d to left and right.
-fn interpolate(left: &mut [Complex], right: &mut [Complex], mut h: [f32; 4], step: [f32; 4]) {
-    for (l, r) in left.iter_mut().zip(right.iter_mut()) {
-        let (l_re, l_im, r_re, r_im) = (l[0], l[1], r[0], r[1]);
-        for (value, delta) in h.iter_mut().zip(step) {
-            *value += delta;
+/// The rows of a hybrid band: a split one's, or a QMF band's.
+#[inline]
+fn rows<'a>(
+    split: &'a Split<MAX_SPLIT>,
+    planes: &'a Planes,
+    config: usize,
+    band: usize,
+) -> (&'a Lane, &'a Lane) {
+    if band < SPLIT_BANDS[config] {
+        return (lane(&split.re[band]), lane(&split.im[band]));
+    }
+    let band = band - SPLIT_BANDS[config] + SPLIT_FROM[config];
+    (lane(&planes.re[band]), lane(&planes.im[band]))
+}
+
+/// The rows of a hybrid band to write.
+#[inline]
+fn rows_mut<'a>(
+    split: &'a mut Split<MAX_SPLIT>,
+    planes: &'a mut Planes,
+    config: usize,
+    band: usize,
+) -> (&'a mut Lane, &'a mut Lane) {
+    let (real, imaginary) = if band < SPLIT_BANDS[config] {
+        (&mut split.re[band], &mut split.im[band])
+    } else {
+        let band = band - SPLIT_BANDS[config] + SPLIT_FROM[config];
+        (&mut planes.re[band], &mut planes.im[band])
+    };
+    (frame_of(real), frame_of(imaginary))
+}
+
+/// The slots of a frame in a row.
+#[inline(always)]
+fn frame_of(row: &mut Row) -> &mut Lane {
+    let [frame @ .., _, _, _, _, _, _, _, _] = row;
+    frame
+}
+
+/// A row times another.
+fn weigh(values: &Lane, weights: &Lane, out: &mut Lane) {
+    for slot in 0..SLOTS {
+        out[slot] = values[slot] * weights[slot];
+    }
+}
+
+/// The products of four complex numbers with four others.
+#[inline(always)]
+fn turn(real: Four, imaginary: Four, by: [Four; 2]) -> (Four, Four) {
+    (
+        std::array::from_fn(|lane| real[lane] * by[0][lane] - imaginary[lane] * by[1][lane]),
+        std::array::from_fn(|lane| real[lane] * by[1][lane] + imaginary[lane] * by[0][lane]),
+    )
+}
+
+/// Four bands through the phase turn, the three all-pass links and the
+/// transients' gains, in place. The links' new values go after the five
+/// slots `links` holds of the frame before.
+fn all_pass(
+    values: &mut [FourRows; 2],
+    transients: &FourRows,
+    phase: [Four; 2],
+    weights: [Four; LINKS],
+    fractions: [[Four; 2]; LINKS],
+    links: &mut [Held; LINKS],
+) {
+    let [reals, imaginaries] = values;
+    for slot in 0..SLOTS {
+        let (mut real, mut imaginary) = turn(reals[slot], imaginaries[slot], phase);
+        for (link, held) in links.iter_mut().enumerate() {
+            let weight = weights[link];
+            let from = slot + 2 - link;
+            let (delayed_re, delayed_im) = turn(held[0][from], held[1][from], fractions[link]);
+            let entered = (real, imaginary);
+            for lane in 0..4 {
+                real[lane] = delayed_re[lane] - weight[lane] * entered.0[lane];
+                imaginary[lane] = delayed_im[lane] - weight[lane] * entered.1[lane];
+            }
+            let to = slot + MAX_LINK_DELAY;
+            for lane in 0..4 {
+                held[0][to][lane] = entered.0[lane] + weight[lane] * real[lane];
+                held[1][to][lane] = entered.1[lane] + weight[lane] * imaginary[lane];
+            }
         }
-        *l = [h[0] * l_re + h[2] * r_re, h[0] * l_im + h[2] * r_im];
-        *r = [h[1] * l_re + h[3] * r_re, h[1] * l_im + h[3] * r_im];
+        for lane in 0..4 {
+            reals[slot][lane] = transients[slot][lane] * real[lane];
+            imaginaries[slot][lane] = transients[slot][lane] * imaginary[lane];
+        }
+    }
+}
+
+/// A matrix's four entries over an envelope's `slots`, a step of the
+/// way from `from` to `to` further at each.
+fn ramp(from: Four, to: Four, width: f32, slots: Range<usize>, out: &mut [Lane; 4]) {
+    let step: Four = std::array::from_fn(|entry| (to[entry] - from[entry]) * width);
+    let mut values = from;
+    let mut fours = [[0.0f32; 4]; SLOTS];
+    for four in fours.iter_mut().take(slots.end).skip(slots.start) {
+        for entry in 0..4 {
+            values[entry] += step[entry];
+        }
+        *four = values;
+    }
+    rows_of(&fours, out);
+}
+
+/// Mixing without phases: s and d to left and right.
+fn mix_real(
+    left: (&mut Lane, &mut Lane),
+    right: (&mut Lane, &mut Lane),
+    h: &[Lane; 4],
+    slots: Range<usize>,
+) {
+    mix_part(left.0, right.0, h, slots.clone());
+    mix_part(left.1, right.1, h, slots);
+}
+
+/// The real or the imaginary parts of `mix_real`.
+#[inline]
+fn mix_part(left: &mut Lane, right: &mut Lane, h: &[Lane; 4], slots: Range<usize>) {
+    for slot in slots.start..slots.end.min(SLOTS) {
+        let (l, r) = (left[slot], right[slot]);
+        left[slot] = h[0][slot] * l + h[2][slot] * r;
+        right[slot] = h[1][slot] * l + h[3][slot] * r;
     }
 }
 
 /// Mixing with phases: the matrix complex.
-fn interpolate_phase(
-    left: &mut [Complex],
-    right: &mut [Complex],
-    mut h: [[f32; 4]; 2],
-    step: [[f32; 4]; 2],
+fn mix_phase(
+    left: (&mut Lane, &mut Lane),
+    right: (&mut Lane, &mut Lane),
+    ramps: &[[Lane; 4]; 2],
+    slots: Range<usize>,
 ) {
-    for (l, r) in left.iter_mut().zip(right.iter_mut()) {
-        let (l_re, l_im, r_re, r_im) = (l[0], l[1], r[0], r[1]);
-        for part in 0..2 {
-            for entry in 0..4 {
-                h[part][entry] += step[part][entry];
-            }
-        }
-        let [h00, h01, h02, h03] = h[0];
-        let [h10, h11, h12, h13] = h[1];
-        *l = [
-            h00 * l_re + h02 * r_re - h10 * l_im - h12 * r_im,
-            h00 * l_im + h02 * r_im + h10 * l_re + h12 * r_re,
-        ];
-        *r = [
-            h01 * l_re + h03 * r_re - h11 * l_im - h13 * r_im,
-            h01 * l_im + h03 * r_im + h11 * l_re + h13 * r_re,
-        ];
+    let [real, imaginary] = ramps;
+    for slot in slots.start..slots.end.min(SLOTS) {
+        let (l_re, l_im) = (left.0[slot], left.1[slot]);
+        let (r_re, r_im) = (right.0[slot], right.1[slot]);
+        let h = |entry: usize| real[entry][slot];
+        let i = |entry: usize| imaginary[entry][slot];
+        left.0[slot] = h(0) * l_re + h(2) * r_re - i(0) * l_im - i(2) * r_im;
+        left.1[slot] = h(0) * l_im + h(2) * r_im + i(0) * l_re + i(2) * r_re;
+        right.0[slot] = h(1) * l_re + h(3) * r_re - i(1) * l_im - i(3) * r_im;
+        right.1[slot] = h(1) * l_im + h(3) * r_im + i(1) * l_re + i(3) * r_re;
     }
+}
+
+/// The sums and differences of a history's mirrored taps, for one part:
+/// six taps' sums over the slots, and six taps' differences.
+fn folds(history: &[f32; 44]) -> [[Lane; 6]; 2] {
+    let mut out = [[[0.0f32; SLOTS]; 6]; 2];
+    let [sums, differences] = &mut out;
+    for tap in 0..6 {
+        let near = lane(&history[tap..]);
+        let far = lane(&history[12 - tap..]);
+        for slot in 0..SLOTS {
+            sums[tap][slot] = near[slot] + far[slot];
+            differences[tap][slot] = near[slot] - far[slot];
+        }
+    }
+    out
 }
 
 /// One low QMF band split by complex filters into `filters.len()`
 /// hybrid bands from `first`.
 fn hybrid_complex(
-    history: &[Complex; 44],
+    history: &History,
     filters: &[[Complex; 8]],
-    out: &mut [[Complex; SLOTS]],
+    out: &mut Split<MAX_SPLIT>,
     first: usize,
 ) {
-    for slot in 0..SLOTS {
-        let window = &history[slot..slot + 13];
-        let (real_sum, imaginary_sum, real_difference, imaginary_difference) = folds(window);
-        for (index, filter) in filters.iter().enumerate() {
-            let mut sum_re = filter[6][0] * window[6][0];
-            let mut sum_im = filter[6][0] * window[6][1];
+    let [real, imaginary] = history;
+    let (middle_re, middle_im) = (lane(&real[6..]), lane(&imaginary[6..]));
+    let [real_sum, real_difference] = folds(real);
+    let [imaginary_sum, imaginary_difference] = folds(imaginary);
+    let bands = out.re.iter_mut().zip(out.im.iter_mut()).skip(first);
+    for ((out_re, out_im), filter) in bands.zip(filters) {
+        let (out_re, out_im) = (frame_of(out_re), frame_of(out_im));
+        for slot in 0..SLOTS {
+            let mut sum = filter[6][0] * middle_re[slot];
             for tap in 0..6 {
-                sum_re +=
-                    filter[tap][0] * real_sum[tap] - filter[tap][1] * imaginary_difference[tap];
-                sum_im +=
-                    filter[tap][0] * imaginary_sum[tap] + filter[tap][1] * real_difference[tap];
+                sum += filter[tap][0] * real_sum[tap][slot]
+                    - filter[tap][1] * imaginary_difference[tap][slot];
             }
-            if let Some(band) = out.get_mut(first + index) {
-                band[slot] = [sum_re, sum_im];
+            out_re[slot] = sum;
+        }
+        for slot in 0..SLOTS {
+            let mut sum = filter[6][0] * middle_im[slot];
+            for tap in 0..6 {
+                sum += filter[tap][0] * imaginary_sum[tap][slot]
+                    + filter[tap][1] * real_difference[tap][slot];
             }
+            out_im[slot] = sum;
         }
     }
 }
 
-/// The sums and differences of a window's mirrored taps.
-fn folds(window: &[Complex]) -> ([f32; 6], [f32; 6], [f32; 6], [f32; 6]) {
-    let mut real_sum = [0.0f32; 6];
-    let mut imaginary_sum = [0.0f32; 6];
-    let mut real_difference = [0.0f32; 6];
-    let mut imaginary_difference = [0.0f32; 6];
-    for tap in 0..6 {
-        let near = window[tap];
-        let far = window[12 - tap];
-        real_sum[tap] = near[0] + far[0];
-        imaginary_difference[tap] = near[1] - far[1];
-        imaginary_sum[tap] = near[1] + far[1];
-        real_difference[tap] = near[0] - far[0];
-    }
-    (
-        real_sum,
-        imaginary_sum,
-        real_difference,
-        imaginary_difference,
-    )
-}
-
 /// The lowest QMF band split into six hybrid bands (20-band
 /// configuration): eight filters, two pairs of them joined.
-fn hybrid_six(
-    history: &[Complex; 44],
-    filters: &[[Complex; 8]],
-    out: &mut [[Complex; SLOTS]; MAX_BANDS],
-) {
-    let mut temporary = [[[0.0f32; 2]; SLOTS]; 8];
-    hybrid_complex(history, filters, &mut temporary, 0);
-    for slot in 0..SLOTS {
-        let value = |index: usize| temporary[index][slot];
-        out[0][slot] = value(6);
-        out[1][slot] = value(7);
-        out[2][slot] = value(0);
-        out[3][slot] = value(1);
-        out[4][slot] = [value(2)[0] + value(5)[0], value(2)[1] + value(5)[1]];
-        out[5][slot] = [value(3)[0] + value(4)[0], value(3)[1] + value(4)[1]];
+fn hybrid_six(history: &History, filters: &[[Complex; 8]], out: &mut Split<MAX_SPLIT>) {
+    hybrid_complex(history, filters, out, 0);
+    for rows in [&mut out.re, &mut out.im] {
+        let [zero, one, two, three, four, five, six, seven] =
+            [0, 1, 2, 3, 4, 5, 6, 7].map(|at| rows[at]);
+        rows[0] = six;
+        rows[1] = seven;
+        rows[2] = zero;
+        rows[3] = one;
+        for slot in 0..SLOTS {
+            rows[4][slot] = two[slot] + five[slot];
+            rows[5][slot] = three[slot] + four[slot];
+        }
     }
 }
 
 /// A QMF band split in two by the real filter (20-band configuration);
 /// `reversed` swaps the halves.
-fn hybrid_real(
-    history: &[Complex; 44],
-    out: &mut [[Complex; SLOTS]; MAX_BANDS],
-    first: usize,
-    reversed: bool,
-) {
+fn hybrid_real(history: &History, out: &mut Split<MAX_SPLIT>, first: usize, reversed: bool) {
     let filter = &PROTO_2;
-    for slot in 0..SLOTS {
-        let window = &history[slot..slot + 13];
-        let re_in = filter[6] * window[6][0];
-        let im_in = filter[6] * window[6][1];
-        let mut re_op = 0.0f32;
-        let mut im_op = 0.0f32;
-        for tap in (0..6).step_by(2) {
-            re_op += filter[tap + 1] * (window[tap + 1][0] + window[12 - tap - 1][0]);
-            im_op += filter[tap + 1] * (window[tap + 1][1] + window[12 - tap - 1][1]);
-        }
-        let (sum_at, difference_at) = if reversed {
-            (first + 1, first)
-        } else {
-            (first, first + 1)
-        };
-        out[sum_at][slot] = [re_in + re_op, im_in + im_op];
-        out[difference_at][slot] = [re_in - re_op, im_in - im_op];
-    }
-}
-
-/// QMF bands from `from` on taken as hybrid bands, `offset` added to
-/// their number.
-fn take_bands(
-    planes: &Planes,
-    out: &mut [[Complex; SLOTS]; MAX_BANDS],
-    from: usize,
-    offset: usize,
-) {
-    let [real, imaginary] = planes;
-    for band in from..64 {
-        let Some(target) = out.get_mut(band + offset) else {
-            break;
-        };
+    let (sum_at, difference_at) = if reversed {
+        (first + 1, first)
+    } else {
+        (first, first + 1)
+    };
+    for (history, rows) in history.iter().zip([&mut out.re, &mut out.im]) {
         for slot in 0..SLOTS {
-            target[slot] = [real[slot][band], imaginary[slot][band]];
+            let window = &history[slot..slot + 13];
+            let middle = filter[6] * window[6];
+            let mut others = 0.0f32;
+            for tap in [1, 3, 5] {
+                others += filter[tap] * (window[tap] + window[12 - tap]);
+            }
+            rows[sum_at][slot] = middle + others;
+            rows[difference_at][slot] = middle - others;
         }
     }
 }
 
 /// The hybrid synthesis: the split bands added back into their QMF
 /// band.
-fn synthesise(planes: &mut Planes, bands: &[[Complex; SLOTS]; MAX_BANDS], is34: bool) {
-    let [real, imaginary] = planes;
-    let groups: &[(usize, usize)] = if is34 {
-        &[(0, 12), (12, 20), (20, 24), (24, 28), (28, 32)]
+fn synthesise(planes: &mut Planes, split: &Split<MAX_SPLIT>, config: usize) {
+    let groups: &[Range<usize>] = if config == 1 {
+        &[0..12, 12..20, 20..24, 24..28, 28..32]
     } else {
-        &[(0, 6), (6, 8), (8, 10)]
+        &[0..6, 6..8, 8..10]
     };
-    for slot in 0..SLOTS {
-        for (qmf, (from, to)) in groups.iter().enumerate() {
-            let mut sum_re = 0.0f32;
-            let mut sum_im = 0.0f32;
-            for band in &bands[*from..*to] {
-                sum_re += band[slot][0];
-                sum_im += band[slot][1];
+    for (rows, split) in [(&mut planes.re, &split.re), (&mut planes.im, &split.im)] {
+        for (row, group) in rows.iter_mut().zip(groups) {
+            let mut sums = [0.0f32; SLOTS];
+            for band in &split[group.clone()] {
+                for (sum, value) in sums.iter_mut().zip(band) {
+                    *sum += value;
+                }
             }
-            real[slot][qmf] = sum_re;
-            imaginary[slot][qmf] = sum_im;
-        }
-    }
-    let (first, offset) = if is34 { (5, 27) } else { (3, 7) };
-    for band in first..64 {
-        let Some(source) = bands.get(band + offset) else {
-            break;
-        };
-        for slot in 0..SLOTS {
-            real[slot][band] = source[slot][0];
-            imaginary[slot][band] = source[slot][1];
+            *frame_of(row) = sums;
         }
     }
 }

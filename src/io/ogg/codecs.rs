@@ -113,6 +113,11 @@ impl VorbisModes {
         })
     }
 
+    /// The next packet does not follow the last: it is a first one.
+    pub fn restart(&mut self) {
+        self.previous = 0;
+    }
+
     /// The samples an audio packet adds to the stream; zero for the
     /// first packet (it only primes the overlap) and for a packet that
     /// is not audio.

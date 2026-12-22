@@ -8,11 +8,12 @@
 //! the mastering display of a high dynamic range stream that states it
 //! nowhere else (`refine`).
 
+pub use crate::media::index::Facts;
 use crate::media::index::{
     AudioInfo, DAMAGED, DISPOSABLE, EditInfo, HighRange, LEADING, Level, OPEN, SYNC, SampleIndex,
-    TrackInfo, VideoInfo, leading_by_time, reorder_depth,
+    TrackInfo, VideoInfo, closed_by_time, gcd, leading_by_time, reorder_depth,
 };
-use crate::media::params::{self, Colour, Light, Mastering, SampleBytes, Stream, bits};
+use crate::media::params::{self, Colour, Light, Mastering, SampleBytes};
 use crate::media::{Codec, MediaError, Native, Source, TrackKind, rescale};
 
 use super::boxes::{BoxRef, Reader, boxes, find};
@@ -32,21 +33,6 @@ const LIGHT_HEAD: u64 = 4096;
 /// one read, and the most asked for at once.
 const NEAR: u64 = 64 << 10;
 const MOST_AHEAD: u64 = 4 << 20;
-
-/// What a file is, beside its tracks.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Facts {
-    /// `mp4` (MP4, M4A, 3GP) or `mov`.
-    pub container: &'static str,
-    pub brand: String,
-    pub fragmented: bool,
-    /// When the file says it was made, in seconds from 1970.
-    pub created: Option<i64>,
-    /// The index lies before the media.
-    pub index_first: bool,
-    pub timescale: u32,
-    pub duration: u64,
-}
 
 /// A file opened for its packets.
 pub struct Indexed {
@@ -337,6 +323,21 @@ fn gapless(movie: &Movie) -> Option<(u32, u32)> {
     None
 }
 
+/// How much less than the track's first sample its last ones last, in
+/// ticks: what a fragmented file's muxer took off for the padding.
+fn shortfall(table: &TrackTable) -> i64 {
+    let Some(whole) = table.samples.first().map(|sample| sample.duration) else {
+        return 0;
+    };
+    table
+        .samples
+        .iter()
+        .rev()
+        .take_while(|sample| sample.duration < whole)
+        .map(|sample| i64::from(whole - sample.duration))
+        .sum()
+}
+
 /// Where a track's first presented sample sits on the movie's clock,
 /// in microseconds: the gaps its edit list starts with, and how far
 /// its first sample lies past the media time the list plays from.
@@ -506,27 +507,6 @@ fn describe_video(
     }
 }
 
-/// Whether no picture after a sync sample is shown before it.
-fn closed_by_time(present: &[i64], flags: &[u8]) -> bool {
-    let mut key: Option<i64> = None;
-    for (time, flags) in present.iter().zip(flags) {
-        if flags & SYNC != 0 {
-            key = Some(*time);
-        } else if key.is_some_and(|key| *time < key) {
-            return false;
-        }
-    }
-    true
-}
-
-fn gcd(first: u32, second: u32) -> u32 {
-    let (mut larger, mut smaller) = (first, second);
-    while smaller != 0 {
-        (larger, smaller) = (smaller, larger % smaller);
-    }
-    larger
-}
-
 fn describe_audio(table: &TrackTable, movie: &Movie, total: u64) -> AudioInfo {
     let track = &table.track;
     let stated = track.audio.unwrap_or_default();
@@ -557,11 +537,21 @@ fn describe_audio(table: &TrackTable, movie: &Movie, total: u64) -> AudioInfo {
             track.timescale,
         );
         let left = i64::try_from(total).unwrap_or(i64::MAX) - from - played;
-        // A movie's clock is coarser than the track's: less than one of
-        // its ticks left over is rounding, not padding.
-        let tick = rescale(1, movie.timescale, track.timescale);
+        // A movie's clock may be coarser than the track's: less than one
+        // of its ticks left over is rounding, not padding. One that
+        // counts the track's own ticks is exact.
+        let exact = movie.timescale % track.timescale.max(1) == 0;
+        let tick = if exact {
+            0
+        } else {
+            rescale(1, movie.timescale, track.timescale)
+        };
         if edit.duration > 0 && left > tick {
             info.padding = samples(left);
+        } else if edit.duration == 0 && movie.fragmented && track.codec == Codec::Aac {
+            // Its index went out before its length was known: the last
+            // samples last as much less as they are padding.
+            info.padding = samples(shortfall(table));
         }
     } else if let Some((delay, padding)) = gapless(movie) {
         info.encoder_delay = delay;
@@ -646,39 +636,6 @@ fn describe_track(table: &TrackTable, movie: &Movie, present: &[i64], flags: &[u
         start_us: start_us(table, movie, first),
         video,
         audio,
-    }
-}
-
-/// The high dynamic range messages before the first slice of a sample
-/// of length-prefixed NAL units (`head`: its first bytes).
-fn read_unit_light(head: &[u8], hevc: bool, stream: &mut Stream) {
-    let prefix = usize::from(stream.length_size.clamp(1, 4));
-    let mut at = 0usize;
-    while let Some(length) = head.get(at..at + prefix) {
-        let length = length
-            .iter()
-            .fold(0usize, |sum, byte| sum << 8 | usize::from(*byte));
-        let body = at + prefix;
-        let Some(unit) = head.get(body..body.saturating_add(length)) else {
-            break;
-        };
-        let Some(&first) = unit.first() else {
-            break;
-        };
-        let (message, slice, header) = if hevc {
-            let kind = (first >> 1) & 0x3F;
-            (kind == 39, kind < 32, 2)
-        } else {
-            let kind = first & 31;
-            (kind == 6, (1..=5).contains(&kind), 1)
-        };
-        if slice {
-            break;
-        }
-        if message && let Some(payload) = unit.get(header..) {
-            params::h264::read_light(&bits::rbsp(payload), stream);
-        }
-        at = body + length;
     }
 }
 
@@ -771,8 +728,8 @@ impl Indexed {
             };
             match info.codec {
                 Codec::Av1 => params::av1::read_sample_light(&head, &mut video.stream),
-                Codec::Hevc => read_unit_light(&head, true, &mut video.stream),
-                _ => read_unit_light(&head, false, &mut video.stream),
+                Codec::Hevc => params::read_unit_light(&head, true, &mut video.stream),
+                _ => params::read_unit_light(&head, false, &mut video.stream),
             }
             if let Some(range) = &mut video.high_range {
                 range.mastering = range.mastering.or(video.stream.mastering);

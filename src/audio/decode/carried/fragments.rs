@@ -30,6 +30,11 @@ const PROBE_BYTES: u64 = 64 << 10;
 /// The most top-level boxes passed over between two fragments.
 const MAX_BOXES_BETWEEN: u32 = 64;
 
+/// The frames a fragmented AAC file's last samples may fall short of
+/// what they decode to and be taken for an encoder's padding: more is a
+/// table whose durations say something else.
+const MOST_PADDING: u64 = 4 * 2048;
+
 /// The largest `moof` held.
 const MAX_MOOF_BYTES: u64 = 16 << 20;
 
@@ -546,7 +551,14 @@ impl FragmentPackets {
                         let packets = first_count.saturating_mul(block);
                         excess = rescale(first_ticks, scale, rate).saturating_sub(packets);
                         let place = aac_place(rescale(since(time), scale, rate), excess, block);
-                        place.saturating_add(count.saturating_mul(block))
+                        // The last fragment's samples last as much less
+                        // than their packets decode to as they are the
+                        // encoder's padding: an edit list, written before
+                        // the length was known, cannot say it.
+                        let whole = count.saturating_mul(block);
+                        let padded = whole.saturating_sub(rescale(ticks, scale, rate));
+                        let padded = if padded < MOST_PADDING { padded } else { 0 };
+                        place.saturating_add(whole - padded)
                     }
                     _ => rescale(since(time).saturating_add(ticks), scale, rate),
                 }

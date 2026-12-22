@@ -20,11 +20,13 @@
 use std::io::Write;
 
 use crate::audio::Metadata;
+use crate::media::index::gcd;
+use crate::media::stream::Chapter;
 use crate::media::{Codec, Edit, MediaError, Packet, PacketSink, Track, TrackKind, rescale};
 
 use super::boxes::BoxWriter;
 use super::demux::{Flavor, IDENTITY, language_code};
-use super::{entry, tags};
+use super::{chapters, entry, tags};
 
 /// Which file is written: they differ in brand, tags and descriptions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +97,9 @@ pub struct SampleTables {
     /// take turns start a chunk with nearly every sample.
     chunk_offsets: Vec<u64>,
     chunk_samples: Vec<u32>,
+    /// The chunks (from 0) from which another of the track's sample
+    /// descriptions holds, and which (from 1); the first until then.
+    descriptions: Vec<(u32, u32)>,
     /// Ticks, all samples together.
     pub duration: u64,
     /// The composition offset of the first sample.
@@ -118,6 +123,16 @@ impl SampleTables {
     pub fn begin_chunk(&mut self, offset: u64) {
         self.chunk_offsets.push(offset);
         self.chunk_samples.push(0);
+    }
+
+    /// Says that the chunk begun last, and those after it, are coded as
+    /// sample description `number` (from 1) says.
+    fn describe_chunk(&mut self, number: u32) {
+        let last = self.descriptions.last().map_or(1, |(_, last)| *last);
+        if last != number {
+            let chunk = (self.chunk_offsets.len() as u32).saturating_sub(1);
+            self.descriptions.push((chunk, number));
+        }
     }
 
     fn add_time(&mut self, count: u32, delta: u32) {
@@ -288,13 +303,18 @@ impl SampleTables {
         writer.u32(0);
         let mut runs = 0u32;
         let mut last = None;
+        let mut description = 1u32;
+        let mut changes = self.descriptions.iter().peekable();
         for (index, samples) in self.chunk_samples.iter().enumerate() {
-            if last != Some(*samples) {
+            while let Some((_, number)) = changes.next_if(|(chunk, _)| *chunk as usize <= index) {
+                description = *number;
+            }
+            if last != Some((*samples, description)) {
                 writer.u32(index as u32 + 1);
                 writer.u32(*samples);
-                writer.u32(1);
+                writer.u32(description);
                 runs += 1;
-                last = Some(*samples);
+                last = Some((*samples, description));
             }
         }
         writer.bytes[count_at..count_at + 4].copy_from_slice(&runs.to_be_bytes());
@@ -400,6 +420,9 @@ pub struct TrackOut {
     pub track: Track,
     /// The sample entry, whole.
     pub entry: Vec<u8>,
+    /// The entries after it, for a track whose samples change
+    /// description part way.
+    pub more_entries: Vec<Vec<u8>>,
     pub tables: SampleTables,
     pub look: Look,
 }
@@ -602,8 +625,11 @@ pub fn build_moov(movie: &MovieOut<'_>, base: u64, wide: bool) -> Vec<u8> {
         writer.close();
         writer.open(b"stbl");
         writer.open_full(b"stsd", 0, 0);
-        writer.u32(1);
+        writer.u32(out.more_entries.len() as u32 + 1);
         writer.raw(&out.entry);
+        for entry in &out.more_entries {
+            writer.raw(entry);
+        }
         writer.close();
         out.tables.write(&mut writer, base, wide);
         writer.close();
@@ -765,6 +791,13 @@ struct WriterTrack {
     /// a `btrt` is made for it at the end (`set_entry_boxes`).
     entry_boxes: Vec<u8>,
     bitrate_box: bool,
+    /// The same for each entry of `TrackOut::more_entries`.
+    more_boxes: Vec<Vec<u8>>,
+    /// The sample description (from 1) of the packets to come
+    /// (`use_description`), and of the packets taken last (the open
+    /// chunk's, or those of the piece being gathered).
+    description: u32,
+    last_description: u32,
     /// The decode time of the packet taken last.
     last: Option<i64>,
     last_delta: u32,
@@ -786,6 +819,11 @@ struct WriterTrack {
     shown: Vec<i64>,
     delay: Option<i64>,
     last_given: Option<u32>,
+    /// The most frames any of the track's streams says it reorders: a
+    /// fragmented file's delay is fixed with its first piece, and a
+    /// later stretch may need more than that piece shows
+    /// (`expect_reordering`).
+    reorder: u32,
     /// A fragmented file's: how long after the start of the movie the
     /// track's first packet is decoded, in its ticks, fixed with its
     /// first piece.
@@ -799,6 +837,13 @@ const CHUNK_BYTES: u64 = 1 << 20;
 /// written at the next packet, key frame or not, so a stream without key
 /// frames is not held whole.
 const FRAGMENT_BYTES: usize = 32 << 20;
+
+/// The most ticks a second a movie counts in for its edit lists to be
+/// exact in tracks of several rates (44.1 and 48 kHz share 7,056,000).
+const MOST_MOVIE_TIMESCALE: u32 = 10_000_000;
+
+/// The most descriptions a track takes beside its first.
+const MOST_DESCRIPTIONS: usize = 255;
 
 /// A muxer fed one packet at a time.
 pub struct Mp4Writer {
@@ -818,6 +863,10 @@ pub struct Mp4Writer {
     origin: Option<(i64, u32)>,
     udta: Vec<u8>,
     meta: Option<Vec<u8>>,
+    /// The chapters, and the track that names them once `finish` has
+    /// written it.
+    chapters: Vec<Chapter>,
+    chapter_track: Option<TrackOut>,
     /// The movie's timescale.
     timescale: u32,
     /// Whether the packets' times are a clock of their own (an
@@ -894,6 +943,7 @@ impl Mp4Writer {
                 out: TrackOut {
                     track,
                     entry,
+                    more_entries: Vec::new(),
                     tables,
                     look,
                 },
@@ -904,6 +954,9 @@ impl Mp4Writer {
                 roll: None,
                 entry_boxes: Vec::new(),
                 bitrate_box: false,
+                more_boxes: Vec::new(),
+                description: 1,
+                last_description: 1,
                 last: None,
                 last_delta: 0,
                 fragment: Vec::new(),
@@ -915,6 +968,7 @@ impl Mp4Writer {
                 shown: Vec::new(),
                 delay: None,
                 last_given: None,
+                reorder: 0,
                 late: None,
             });
         }
@@ -930,6 +984,8 @@ impl Mp4Writer {
             origin: None,
             udta,
             meta,
+            chapters: Vec::new(),
+            chapter_track: None,
             timescale: timescale.max(1),
             own_timeline: false,
             shown_times: false,
@@ -984,6 +1040,96 @@ impl Mp4Writer {
         }
     }
 
+    /// Stores a track's parameter sets in band: its sample entry becomes
+    /// `avc3` (H.264) or `hev1` (HEVC), which lets a sample carry sets
+    /// that take the place of the entry's. False for another codec, or
+    /// once the index is written.
+    pub fn set_in_band(&mut self, track: usize) -> bool {
+        let written = self.origin.is_some();
+        match self.tracks.get_mut(track) {
+            Some(found) if !written => entry::set_in_band(&mut found.out.entry),
+            _ => false,
+        }
+    }
+
+    /// Says that packets of `track` may be reordered by up to `frames`,
+    /// as a stream to come states: a fragmented file, which fixes the
+    /// delay from decoding to showing with its first piece, leaves room.
+    pub fn expect_reordering(&mut self, track: usize, frames: u32) {
+        if let Some(found) = self.tracks.get_mut(track) {
+            found.reorder = found.reorder.max(frames.min(16));
+        }
+    }
+
+    /// Adds a sample description to `track`, for packets coded with
+    /// other parameters than its first (a stretch copied from another
+    /// encoder's stream): `other`'s codec, size and configuration, and
+    /// `boxes` to end the entry with. Its number, from 1 (the track's
+    /// own), for `use_description`. A fragmented file takes it only
+    /// before its first piece, which the index goes out with.
+    pub fn add_description(
+        &mut self,
+        track: usize,
+        other: &Track,
+        boxes: Vec<u8>,
+    ) -> Result<u32, MediaError> {
+        let flavor = self.options.brand.flavor();
+        if self.origin.is_some() {
+            return Err(MediaError::malformed(
+                "a fragmented file's index is already written: its descriptions are added before the first piece",
+            ));
+        }
+        let Some(found) = self.tracks.get_mut(track) else {
+            return Err(MediaError::malformed(format!("there is no track {track}")));
+        };
+        if found.out.track.codec != other.codec || other.kind != TrackKind::Video {
+            return Err(MediaError::malformed(format!(
+                "track {track} is {}: a description of {} {} does not go with it",
+                found.out.track.codec.name(),
+                other.codec.name(),
+                other.kind.name()
+            )));
+        }
+        if found.out.more_entries.len() >= MOST_DESCRIPTIONS {
+            return Err(MediaError::malformed(format!(
+                "a track takes at most {} descriptions",
+                MOST_DESCRIPTIONS + 1
+            )));
+        }
+        found
+            .out
+            .more_entries
+            .push(entry::write(other, flavor, false)?);
+        found.more_boxes.push(boxes);
+        Ok(found.out.more_entries.len() as u32 + 1)
+    }
+
+    /// Says which of a track's descriptions (from 1) the packets to come
+    /// are coded as.
+    pub fn use_description(&mut self, track: usize, number: u32) -> Result<(), MediaError> {
+        match self.tracks.get_mut(track) {
+            Some(found) if number >= 1 && number as usize <= found.out.more_entries.len() + 1 => {
+                found.description = number;
+                Ok(())
+            }
+            Some(_) => Err(MediaError::malformed(format!(
+                "track {track} has no description {number}"
+            ))),
+            None => Err(MediaError::malformed(format!("there is no track {track}"))),
+        }
+    }
+
+    /// Names points of the movie (`Chapter::start`, from the start of
+    /// the presentation): a `chpl` list, which players of the MP4 family
+    /// read, and a QuickTime text track the other tracks refer to, which
+    /// Apple's read. A fragmented file, whose tracks are fixed before its
+    /// length is known, has the list alone. Before the first packet.
+    pub fn set_chapters(&mut self, mut chapters: Vec<Chapter>) {
+        chapters.sort_by_key(|chapter| chapter.start);
+        self.udta.extend_from_slice(&chapters::list(&chapters));
+        self.chapters = chapters;
+    }
+
     /// Says that a track's packets come without decode times: in
     /// decoding order, each stamped only with when it is shown, as a
     /// browser's encoder hands out B-frames (their `dts` is ignored).
@@ -1014,6 +1160,30 @@ impl Mp4Writer {
     pub fn set_movie_timescale(&mut self, timescale: u32) {
         if !self.started {
             self.timescale = timescale.max(1);
+        }
+    }
+
+    /// Has edit lists counted finely enough to cut each audio track to
+    /// the sample: the movie's timescale is the least multiple of the
+    /// tracks' (their sampling rates). Rates with none below
+    /// `MOST_MOVIE_TIMESCALE` get the first track's; a file without
+    /// sound keeps its own. Before the first packet only.
+    pub fn count_edits_in_samples(&mut self) {
+        let mut scale = None;
+        for found in &self.tracks {
+            if found.out.track.kind != TrackKind::Audio {
+                continue;
+            }
+            let own = found.out.track.timescale.max(1);
+            let current = scale.unwrap_or(own);
+            let shared = u64::from(current / gcd(current, own)) * u64::from(own);
+            scale = Some(match u32::try_from(shared) {
+                Ok(shared) if shared <= MOST_MOVIE_TIMESCALE => shared,
+                _ => current,
+            });
+        }
+        if let Some(scale) = scale {
+            self.set_movie_timescale(scale);
         }
     }
 
@@ -1170,10 +1340,14 @@ impl Mp4Writer {
         if let (Some(delta), None) = (delta, found.out.track.frame) {
             found.out.tables.amend_last_duration(delta);
         }
-        let continues =
-            matches!(self.chunk, Some((current, bytes)) if current == track && bytes < CHUNK_BYTES);
+        // A chunk's samples share one description.
+        let described = found.last_description == found.description;
+        found.last_description = found.description;
+        let continues = described
+            && matches!(self.chunk, Some((current, bytes)) if current == track && bytes < CHUNK_BYTES);
         if !continues {
             found.out.tables.begin_chunk(position);
+            found.out.tables.describe_chunk(found.description);
             self.chunk = Some((track, 0));
         }
         if let Some((_, bytes)) = &mut self.chunk {
@@ -1232,7 +1406,9 @@ impl Mp4Writer {
             .map(|track| track.fragment_data.len())
             .sum();
         let full = !found.fragment.is_empty()
-            && ((leads && time.keyframe && elapsed >= target) || gathered >= FRAGMENT_BYTES);
+            && (found.last_description != found.description
+                || (leads && time.keyframe && elapsed >= target)
+                || gathered >= FRAGMENT_BYTES);
         let found = &mut self.tracks[track];
         let delta = found.note_time(&time)?;
         if let (Some(delta), Some(last)) = (delta, found.fragment.last_mut()) {
@@ -1242,6 +1418,7 @@ impl Mp4Writer {
             self.flush(out)?;
         }
         let found = &mut self.tracks[track];
+        found.last_description = found.description;
         if found.fragment.is_empty() {
             found.fragment_start = time.dts;
         }
@@ -1263,7 +1440,12 @@ impl Mp4Writer {
             timescale: self.timescale,
             creation: 0,
             modification: 0,
-            tracks: self.tracks.iter().map(|found| &found.out).collect(),
+            tracks: self
+                .tracks
+                .iter()
+                .map(|found| &found.out)
+                .chain(&self.chapter_track)
+                .collect(),
             udta: &self.udta,
             meta: self.meta.as_deref(),
             fragmented,
@@ -1367,8 +1549,12 @@ impl Mp4Writer {
                 _ => found.fragment_start - origin,
             };
             writer.open(b"traf");
-            writer.open_full(b"tfhd", 0, 0x02_0000);
+            let changed = found.last_description != 1;
+            writer.open_full(b"tfhd", 0, if changed { 0x02_0002 } else { 0x02_0000 });
             writer.u32(found.out.track.id);
+            if changed {
+                writer.u32(found.last_description);
+            }
             writer.close();
             writer.open_full(b"tfdt", 1, 0);
             writer.u64(start.max(0) as u64);
@@ -1415,6 +1601,31 @@ impl Mp4Writer {
         Ok(())
     }
 
+    /// Takes the encoders' padding off the durations of the samples not
+    /// written yet, the last ones: a fragmented file's edit list went out
+    /// with its first piece, before the length was known, so where the
+    /// sound ends is said by how long its last samples last. What was
+    /// written already cannot be cut: a warning each.
+    fn cut_last_fragment(&mut self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for (index, found) in self.tracks.iter_mut().enumerate() {
+            let mut left = found.padding;
+            if found.out.track.kind == TrackKind::Audio {
+                for sample in found.fragment.iter_mut().rev() {
+                    let cut = left.min(i64::from(sample.duration));
+                    sample.duration -= cut as u32;
+                    left -= cut;
+                }
+            }
+            if left > 0 {
+                warnings.push(format!(
+                    "track {index}: {left} ticks of padding at the end are played: they lie in a piece of the fragmented file already written"
+                ));
+            }
+        }
+        warnings
+    }
+
     /// Ends the file: writes what is left of it and says what must be
     /// written back over its start.
     pub fn finish(&mut self, out: &mut dyn Write) -> Result<Finished, MediaError> {
@@ -1422,6 +1633,7 @@ impl Mp4Writer {
         self.check_described()?;
         self.start(out)?;
         if matches!(self.options.layout, Layout::Fragmented(_)) {
+            finished.warnings = self.cut_last_fragment();
             self.flush(out)?;
             if self.origin.is_none() {
                 self.origin = Some((0, 1));
@@ -1490,6 +1702,7 @@ impl Mp4Writer {
             });
             found.out.track.edits = edits;
         }
+        self.write_chapters(out)?;
         let media_length = self.position - self.mdat_at;
         finished.patches.push(Patch {
             offset: self.mdat_at + 8,
@@ -1549,6 +1762,40 @@ impl Mp4Writer {
         finished.index_last = true;
         self.emit(out, &moov)?;
         Ok(finished)
+    }
+
+    /// Writes the chapters' titles as the last of the media and makes
+    /// the text track of them, which the other tracks refer to.
+    fn write_chapters(&mut self, out: &mut dyn Write) -> Result<(), MediaError> {
+        if self.chapters.is_empty() || self.chapter_track.is_some() {
+            return Ok(());
+        }
+        let timescale = self.timescale;
+        let length = self
+            .tracks
+            .iter()
+            .map(|found| found.out.presentation(timescale))
+            .max()
+            .unwrap_or(0);
+        let id = self.tracks.len() as u32 + 1;
+        let (track, titles) = chapters::track(
+            &self.chapters,
+            id,
+            (length, timescale),
+            self.position,
+            self.options.brand.flavor(),
+        );
+        self.emit(out, &titles)?;
+        for found in &mut self.tracks {
+            let mut reference = BoxWriter::new();
+            reference.open(b"chap");
+            reference.u32(id);
+            reference.close();
+            let references = found.out.look.tref.get_or_insert_with(Vec::new);
+            references.extend_from_slice(&reference.finish());
+        }
+        self.chapter_track = Some(track);
+        Ok(())
     }
 }
 
@@ -1658,6 +1905,9 @@ impl WriterTrack {
         }
         self.bitrate_box = false;
         extended_entry(&mut self.out.entry, &boxes);
+        for (entry, more) in self.out.more_entries.iter_mut().zip(&mut self.more_boxes) {
+            extended_entry(entry, &std::mem::take(more));
+        }
     }
 
     /// Records when a packet is shown, as it joins the track's media.
@@ -1688,13 +1938,35 @@ impl WriterTrack {
         if !self.derive || self.shown.is_empty() {
             return Ok(None);
         }
-        let (first, delay, samples) = derive_times(&self.shown, self.delay, self.last_given)?;
+        let expected = match self.delay {
+            Some(delay) => Some(delay),
+            None if self.reorder > 0 && !self.fragment.is_empty() => {
+                let (_, needed, _) = derive_times(&self.shown, None, self.last_given)?;
+                Some(needed.max(self.frame_length().saturating_mul(i64::from(self.reorder))))
+            }
+            None => None,
+        };
+        let (first, delay, samples) = derive_times(&self.shown, expected, self.last_given)?;
         if self.delay.is_none() {
             self.delay = Some(delay);
             self.first = Some((first, self.shown[0]));
         }
         self.shown.clear();
         Ok(Some((first, samples)))
+    }
+
+    /// The mean time from one gathered packet to the next, rounded up;
+    /// for one alone, what it says it lasts.
+    fn frame_length(&self) -> i64 {
+        let least = self.shown.iter().min().copied().unwrap_or(0);
+        let most = self.shown.iter().max().copied().unwrap_or(0);
+        let gaps = self.shown.len().saturating_sub(1).max(1) as i64;
+        let mean = most.saturating_sub(least).saturating_add(gaps - 1) / gaps;
+        if mean > 0 {
+            mean
+        } else {
+            i64::from(self.last_given.unwrap_or(0))
+        }
     }
 
     /// Where the track's presentation starts in its media, past its
@@ -1828,6 +2100,159 @@ mod tests {
             let start = patch.offset as usize;
             out[start..start + patch.bytes.len()].copy_from_slice(&patch.bytes);
         }
+    }
+
+    /// The words of a table box after its version, flags and count.
+    fn rows(bytes: &[u8], kind: &[u8; 4], columns: usize) -> Vec<Vec<u32>> {
+        let at = find(bytes, kind).unwrap();
+        let count = word(bytes, at + 12) as usize;
+        let row = |row: usize| {
+            (0..columns)
+                .map(|column| word(bytes, at + 16 + 4 * (row * columns + column)))
+                .collect()
+        };
+        (0..count).map(row).collect()
+    }
+
+    #[test]
+    fn samples_name_the_description_they_are_coded_as() {
+        let mut writer = Mp4Writer::new(vec![video_track()], options(Layout::End)).unwrap();
+        let mut other = video_track();
+        other.config[3] = 40;
+        assert_eq!(writer.add_description(0, &other, Vec::new()).unwrap(), 2);
+        assert!(writer.use_description(0, 3).is_err());
+        assert!(writer.use_description(0, 0).is_err());
+        assert!(writer.use_description(1, 1).is_err());
+        assert!(
+            writer
+                .add_description(0, &audio_track(), Vec::new())
+                .is_err()
+        );
+        let mut out = Vec::new();
+        for (index, description) in [1u32, 1, 2, 2, 1].into_iter().enumerate() {
+            let at = index as i64 * 3000;
+            writer.use_description(0, description).unwrap();
+            writer.write(0, time(at, at, true), &[7], &mut out).unwrap();
+        }
+        writer.finish(&mut out).unwrap();
+        // First chunk, samples a chunk, description.
+        assert_eq!(
+            rows(&out, b"stsc", 3),
+            [vec![1, 2, 1], vec![2, 2, 2], vec![3, 1, 1]]
+        );
+        let stsd = find(&out, b"stsd").unwrap();
+        assert_eq!(word(&out, stsd + 12), 2);
+        assert_eq!(out.windows(4).filter(|kind| kind == b"avcC").count(), 2);
+    }
+
+    #[test]
+    fn a_fragment_holds_samples_of_one_description() {
+        let layout = Layout::Fragmented(60_000);
+        let mut writer = Mp4Writer::new(vec![video_track()], options(layout)).unwrap();
+        writer
+            .add_description(0, &video_track(), Vec::new())
+            .unwrap();
+        let mut out = Vec::new();
+        for (index, description) in [1u32, 2, 2].into_iter().enumerate() {
+            let at = index as i64 * 3000;
+            writer.use_description(0, description).unwrap();
+            writer.write(0, time(at, at, true), &[7], &mut out).unwrap();
+        }
+        // The index went out with the first piece.
+        assert!(
+            writer
+                .add_description(0, &video_track(), Vec::new())
+                .is_err()
+        );
+        writer.finish(&mut out).unwrap();
+        let headers: Vec<Vec<u32>> = out
+            .windows(4)
+            .enumerate()
+            .filter(|(_, kind)| kind == b"tfhd")
+            .map(|(at, _)| (0..3).map(|index| word(&out, at + 4 + 4 * index)).collect())
+            .collect();
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers[0][..2], [0x02_0000, 1]);
+        assert_eq!(headers[1], [0x02_0002, 1, 2]);
+    }
+
+    #[test]
+    fn a_fragmented_file_leaves_room_for_reordering_to_come() {
+        // A first piece without reordering, and a second that decodes
+        // two frames ahead.
+        let layout = Layout::Fragmented(100);
+        let mut writer = Mp4Writer::new(vec![video_track()], options(layout)).unwrap();
+        writer.derive_decode_times(0);
+        writer.expect_reordering(0, 2);
+        let mut out = Vec::new();
+        for (frame, key) in [
+            (0i64, true),
+            (1, false),
+            (2, false),
+            (3, true),
+            (7, false),
+            (5, false),
+            (4, false),
+            (6, false),
+        ] {
+            let at = frame * 3000;
+            writer.write(0, time(at, at, key), &[7], &mut out).unwrap();
+        }
+        writer.finish(&mut out).unwrap();
+        let elst = find(&out, b"elst").unwrap();
+        assert_eq!(word(&out, elst + 20), 6000);
+        let mut offsets = Vec::new();
+        for (at, _) in out
+            .windows(4)
+            .enumerate()
+            .filter(|(_, kind)| kind == b"trun")
+        {
+            let count = word(&out, at + 8) as usize;
+            offsets.extend((0..count).map(|index| word(&out, at + 16 + 16 * index + 12) as i32));
+        }
+        assert_eq!(offsets, [6000, 6000, 6000, 6000, 15_000, 6000, 0, 3000]);
+    }
+
+    #[test]
+    fn chapters_are_a_list_and_a_track_the_others_refer_to() {
+        let tracks = vec![video_track(), audio_track()];
+        let mut writer = Mp4Writer::new(tracks, options(Layout::Front)).unwrap();
+        writer.set_chapters(vec![
+            Chapter {
+                start: 1_000_000_000,
+                title: "Two".to_string(),
+                ..Chapter::default()
+            },
+            Chapter {
+                start: 0,
+                title: "One".to_string(),
+                ..Chapter::default()
+            },
+        ]);
+        let mut out = Vec::new();
+        for index in 0..60i64 {
+            let at = index * 3000;
+            writer.write(0, time(at, at, true), &[7], &mut out).unwrap();
+        }
+        writer
+            .write(1, time(0, 0, true), &[1, 2, 3], &mut out)
+            .unwrap();
+        let finished = writer.finish(&mut out).unwrap();
+        apply(&mut out, &finished.patches);
+        let insert = finished.insert.unwrap();
+        let at = insert.offset as usize;
+        out.splice(at..at, insert.bytes);
+        assert_eq!(out.windows(4).filter(|kind| kind == b"chap").count(), 2);
+        assert!(find(&out, b"chpl").is_some());
+        let mut source = &out[..];
+        let movie = super::super::demux::read(&mut source).unwrap();
+        assert_eq!(movie.tracks.len(), 3);
+        let titles = &movie.tracks[2].samples;
+        assert_eq!(titles.len(), 2);
+        assert!(!movie.tracks[2].track.enabled);
+        let first = titles[0].offset as usize;
+        assert_eq!(out[first..first + 5], *b"\0\x03One");
+        assert_eq!((titles[0].duration, titles[1].duration), (90_000, 90_000));
     }
 
     #[test]
@@ -1969,6 +2394,86 @@ mod tests {
         assert_eq!(sound[0].media_time, Some(1024));
         let shown = f64::from(100 * 1024 - 1024 - 500) / 48.0;
         assert_eq!(sound[0].duration, shown.round() as u64);
+    }
+
+    /// Forty AAC packets of 1,024 samples at `rate`, the first priming
+    /// and the last `padding` samples the encoder's own.
+    fn padded(layout: Layout, rate: u32, padding: i64) -> (Vec<u8>, Finished) {
+        let mut audio = audio_track();
+        audio.timescale = rate;
+        audio.config = match rate {
+            48_000 => vec![0x11, 0x88],
+            44_100 => vec![0x12, 0x08],
+            _ => vec![0x13, 0x88],
+        };
+        if let Some(info) = &mut audio.audio {
+            info.sample_rate = rate;
+        }
+        let mut writer = Mp4Writer::new(vec![audio], options(layout)).unwrap();
+        writer.set_shown_times();
+        writer.count_edits_in_samples();
+        writer.set_priming(0, 1024);
+        let mut out = Vec::new();
+        for index in 0..40i64 {
+            let at = time(index * 1024, index * 1024, true);
+            writer.write(0, at, &[index as u8; 16], &mut out).unwrap();
+        }
+        writer.set_padding(0, padding);
+        let finished = writer.finish(&mut out).unwrap();
+        apply(&mut out, &finished.patches);
+        if let Some(insert) = &finished.insert {
+            let at = insert.offset as usize;
+            out.splice(at..at, insert.bytes.iter().copied());
+        }
+        (out, finished)
+    }
+
+    #[test]
+    fn padding_is_exact_to_the_sample_in_every_layout() {
+        let layouts = [
+            Layout::End,
+            Layout::Front,
+            Layout::Reserve(4096),
+            Layout::Fragmented(300),
+        ];
+        for layout in layouts {
+            for rate in [48_000, 44_100, 22_050] {
+                for padding in [0, 1, 375, 1023, 1024, 1500] {
+                    let (file, finished) = padded(layout, rate, padding);
+                    // Padding past the last piece's only packet was
+                    // written with the piece before, which is said.
+                    if !finished.warnings.is_empty() {
+                        let fragmented = matches!(layout, Layout::Fragmented(_));
+                        assert!(fragmented && padding > 1024, "{layout:?}, {padding}");
+                        assert!(finished.warnings[0].contains("476 ticks of padding"));
+                        continue;
+                    }
+                    let mut source = file.as_slice();
+                    let opened = super::super::index::Indexed::open(&mut source).unwrap();
+                    let audio = opened.tracks[0].audio.unwrap();
+                    assert_eq!(
+                        (audio.encoder_delay, i64::from(audio.padding)),
+                        (1024, padding),
+                        "{layout:?} at {rate}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tracks_of_two_rates_share_a_movie_timescale() {
+        let mut slow = audio_track();
+        slow.timescale = 44_100;
+        let mut fast = audio_track();
+        fast.timescale = 48_000;
+        let mut writer =
+            Mp4Writer::new(vec![video_track(), slow, fast], options(Layout::End)).unwrap();
+        writer.count_edits_in_samples();
+        assert_eq!(writer.timescale, 7_056_000);
+        let mut silent = Mp4Writer::new(vec![video_track()], options(Layout::End)).unwrap();
+        silent.count_edits_in_samples();
+        assert_eq!(silent.timescale, 1000);
     }
 
     #[test]

@@ -891,7 +891,9 @@ impl<'a> Parser<'a> {
     /// compact JSON (noted as a loss).
     fn key_text(&mut self, key: u32) -> String {
         match self.tree.data(key) {
-            Data::Text(span) | Data::Datetime(span) => self.tree.str(span).to_string(),
+            Data::Text(span) | Data::Datetime(span) | Data::Binary(span) => {
+                self.tree.str(span).to_string()
+            }
             Data::Null => "null".to_string(),
             Data::Bool(flag) => flag.to_string(),
             Data::Integer(number) => number.to_string(),
@@ -1057,7 +1059,9 @@ impl<'a> Parser<'a> {
     /// The scalar `node` re-read under `tag`.
     fn tagged_node(&mut self, tag: &str, node: u32) -> Result<u32, YamlError> {
         let text = match self.tree.data(node) {
-            Data::Text(span) | Data::Datetime(span) => self.tree.str(span).to_string(),
+            Data::Text(span) | Data::Datetime(span) | Data::Binary(span) => {
+                self.tree.str(span).to_string()
+            }
             _ => compact_text(&self.tree, node),
         };
         match tag {

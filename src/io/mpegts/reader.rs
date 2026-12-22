@@ -152,6 +152,11 @@ struct Stream {
     first: Option<i64>,
     /// The stream's index in the header's tracks, once that is sent.
     track: usize,
+    /// Where the transport packet lies in the file that the PES packet
+    /// in progress starts in, and the one that what the stream's
+    /// parser holds over starts in.
+    unit_at: u64,
+    held_at: u64,
 }
 
 impl Stream {
@@ -169,6 +174,8 @@ struct Pending {
     stream: usize,
     frame: Frame,
     data: Vec<u8>,
+    /// Where the PES packet the frame begins in starts in the file.
+    unit: u64,
 }
 
 struct Demuxer {
@@ -196,6 +203,8 @@ struct Demuxer {
     started: bool,
     /// The time taken off every packet's, so the file starts at zero.
     origin: i64,
+    /// The unit the sink was last told its packets begin in.
+    told: Option<u64>,
 }
 
 impl Demuxer {
@@ -224,12 +233,15 @@ impl Demuxer {
             pending_bytes: 0,
             started: false,
             origin: 0,
+            told: None,
         }
     }
 
+    /// One transport packet, which lies at `at` in the file.
     fn packet(
         &mut self,
         bytes: &[u8; PACKET_BYTES],
+        at: u64,
         sink: &mut dyn MediaSink,
         notes: &mut Notes,
     ) -> Result<(), MediaError> {
@@ -244,7 +256,7 @@ impl Demuxer {
         let role = self.roles.get(usize::from(packet.pid)).copied();
         match role {
             Some(Role::Table(index)) => self.table_packet(index, &packet, notes),
-            Some(Role::Stream(index)) => self.stream_packet(index, &packet, sink, notes),
+            Some(Role::Stream(index)) => self.stream_packet(index, &packet, at, sink, notes),
             _ => Ok(()),
         }
     }
@@ -452,6 +464,8 @@ impl Demuxer {
             clock: None,
             first: None,
             track: 0,
+            unit_at: 0,
+            held_at: 0,
         });
     }
 
@@ -459,6 +473,7 @@ impl Demuxer {
         &mut self,
         index: usize,
         packet: &packets::Packet<'_>,
+        at: u64,
         sink: &mut dyn MediaSink,
         notes: &mut Notes,
     ) -> Result<(), MediaError> {
@@ -500,7 +515,10 @@ impl Demuxer {
         };
         // The PES packet just ended may have been the stream's last
         // word: a configuration no stream can have.
-        stream.assembling |= packet.unit_start && !stream.dropped;
+        if packet.unit_start && !stream.dropped {
+            stream.assembling = true;
+            stream.unit_at = at;
+        }
         if !stream.assembling {
             return Ok(());
         }
@@ -549,6 +567,7 @@ impl Demuxer {
                 stream.counter = None;
             }
         }
+        self.told = None;
         for table in &mut self.tables {
             table.sections.reset();
             table.counter = None;
@@ -664,9 +683,18 @@ impl Demuxer {
                 continue;
             };
             stream.first.get_or_insert(frame.pts);
+            let unit = if frame.carried {
+                stream.held_at
+            } else {
+                stream.unit_at
+            };
             if self.started {
                 if sink.done() {
                     break;
+                }
+                if self.told != Some(unit) {
+                    self.told = Some(unit);
+                    sink.unit(unit);
                 }
                 sink.packet(&as_packet(stream.track, frame, self.origin, data))?;
             } else {
@@ -675,8 +703,18 @@ impl Demuxer {
                     stream: index,
                     frame: *frame,
                     data: data.to_vec(),
+                    unit,
                 });
             }
+        }
+        // What an audio stream's parser holds over begins in the PES
+        // packet just taken, unless it held more than that before.
+        let newest = match &stream.parser {
+            Elementary::Audio(framer) => framer.holds_newest_only(),
+            _ => true,
+        };
+        if newest {
+            stream.held_at = stream.unit_at;
         }
         self.settle(sink, notes)
     }
@@ -770,6 +808,10 @@ impl Demuxer {
             };
             if sink.done() {
                 break;
+            }
+            if self.told != Some(pending.unit) {
+                self.told = Some(pending.unit);
+                sink.unit(pending.unit);
             }
             sink.packet(&as_packet(
                 stream.track,
@@ -907,7 +949,8 @@ impl Steps for MpegTsReader<'_, '_> {
         let Some(packet) = packets.next(self.source.get(), &mut self.notes)? else {
             return Ok(false);
         };
-        self.demuxer.packet(&packet, sink, &mut self.notes)?;
+        let at = packets.last();
+        self.demuxer.packet(&packet, at, sink, &mut self.notes)?;
         if self.demuxer.started && sink.done() {
             self.stopped = true;
             return Ok(false);
@@ -952,7 +995,7 @@ impl Steps for MpegTsReader<'_, '_> {
             return Ok(false);
         }
         self.source.get().seek_to(offset)?;
-        packets.restart();
+        packets.restart(offset);
         self.demuxer.restart();
         self.stopped = false;
         Ok(true)
