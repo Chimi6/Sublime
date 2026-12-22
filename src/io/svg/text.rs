@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use super::fonts::{Found, Purpose};
 use super::scene::Builder;
-use super::shapes::shape_path;
+use super::shapes::{path_length, shape_path};
 use super::style::{Anchor, Axis, Context, Style, compute_style, conditions_pass, transform_of};
 use super::values;
 use crate::draw::geom::{Path, Point, Rect, Segment, Transform};
@@ -82,6 +82,8 @@ struct Gathered {
     spans: Vec<Span>,
     tracks: Vec<Track>,
     stretches: Vec<Stretch>,
+    /// The `text` element and those in it.
+    elements: Vec<usize>,
     /// Characters that start text on a path.
     track_starts: Vec<usize>,
 }
@@ -91,9 +93,10 @@ struct Gathered {
 struct Glyph {
     face: Option<Found>,
     glyph: u16,
-    /// The first of the characters it stands for, and how many.
+    /// The first of the characters it stands for.
     first: usize,
-    count: usize,
+    /// Whether it goes on from the glyph before, for the same character.
+    follows: bool,
     /// Where it stands on the baseline.
     x: f64,
     y: f64,
@@ -228,6 +231,7 @@ impl Builder<'_, '_> {
                 rotate: node.attribute("rotate").map(values::numbers).unwrap_or_default(),
             },
         ));
+        gathered.elements.push(index);
         let span = gathered.spans.len();
         let mut lines = lines.to_vec();
         let decoration = node
@@ -289,7 +293,11 @@ impl Builder<'_, '_> {
         }
         positions.pop();
         let length = context.optional_length(node, "textLength", Axis::X);
-        if let Some(length) = length.filter(|length| *length > 0.0 && length.is_finite()) {
+        // One inside another counts, and the outer one does not.
+        let holds_another = gathered.stretches.iter().any(|inner| inner.from >= start);
+        if let Some(length) = length.filter(|length| {
+            *length > 0.0 && length.is_finite() && !holds_another
+        }) {
             gathered.stretches.push(Stretch {
                 from: start,
                 to: gathered.characters.len(),
@@ -358,9 +366,11 @@ impl Builder<'_, '_> {
     fn baseline_shift(&mut self, index: usize, context: &Context) -> f64 {
         let node = self.node(index);
         let size = context.style.font_size;
+        // It moves a span within its line: the line itself stays.
         let own = node
             .property("baseline-shift")
-            .or_else(|| node.css_property("vertical-align"));
+            .or_else(|| node.css_property("vertical-align"))
+            .filter(|_| node.name != "text");
         let shift = match own {
             None | Some("baseline" | "inherit") => 0.0,
             Some("sub") => -0.2 * size,
@@ -410,11 +420,22 @@ impl Builder<'_, '_> {
     /// The path a `textPath` runs its text along.
     fn track(&mut self, index: usize, context: &Context) -> Option<Track> {
         let node = self.node(index);
-        let target = self.document.reference(node.href()?)?;
-        let target_node = self.node(target);
-        self.spend(target_node.property("d").map_or(0, str::len) as u64);
-        let path = shape_path(target_node, context)?;
-        let own = transform_of(target_node, context, Point::default());
+        // SVG 2 writes the path here; otherwise it is another element's.
+        let (path, own, declared) = match node.attribute("path") {
+            Some(data) => {
+                self.spend(data.len() as u64);
+                (values::path_data(data), Transform::IDENTITY, None)
+            }
+            None => {
+                let target = self.node(self.document.reference(node.href()?)?);
+                self.spend(target.property("d").map_or(0, str::len) as u64);
+                (
+                    shape_path(target, context)?,
+                    transform_of(target, context, Point::default()),
+                    path_length(target),
+                )
+            }
+        };
         let mut points: Vec<(Point, f64)> = Vec::new();
         let size = path.control_bounds().transformed(&own).width().max(1.0);
         for line in path.flatten(&own, size / 5000.0) {
@@ -433,7 +454,11 @@ impl Builder<'_, '_> {
         let start = node.attribute("startOffset").and_then(values::length);
         let start = start.map_or(0.0, |length| match length.unit {
             values::Unit::Percent => length.value / 100.0 * total,
-            _ => context.resolve(length, Axis::Diagonal),
+            // In the units `pathLength` measures the path with.
+            _ => {
+                let unit = declared.map_or(1.0, |declared| total / declared);
+                context.resolve(length, Axis::Diagonal) * unit
+            }
         });
         Some(Track { points, start })
     }
@@ -470,6 +495,16 @@ impl Builder<'_, '_> {
                 "{name} text is set letter by letter, without its joined forms"
             ));
         }
+        let asks_features = |index: &usize| {
+            let node = self.node(*index);
+            ["font-feature-settings", "font-variation-settings"]
+                .iter()
+                .any(|name| node.property(name).is_some_and(|value| value != "normal"))
+        };
+        if gathered.elements.iter().any(asks_features) {
+            self.notes
+                .add("font features and variations asked for by name are not applied");
+        }
         let is_vertical = |span: &Span| span.context.style.text.vertical;
         if gathered.spans.iter().any(is_vertical) {
             self.notes.add("vertical text is set level");
@@ -483,8 +518,8 @@ impl Builder<'_, '_> {
         let mut book = self.sources.fonts.borrow_mut();
         let mut from = 0;
         while from < characters.len() {
-            // A run: characters of one span, script and face, none past the
-            // first with a position of its own.
+            // A run: characters of one span, script and face. A place of
+            // its own ends one, but not between letters that join.
             let first = characters[from];
             let style = &gathered.spans[first.span].context.style;
             let text = &style.text;
@@ -501,9 +536,7 @@ impl Builder<'_, '_> {
             let mut to = from + 1;
             while let Some(next) = characters.get(to)
                 && next.span == first.span
-                && next.x.is_none()
-                && next.y.is_none()
-                && (next.dx, next.dy, next.rotate) == (0.0, 0.0, first.rotate)
+                && (run_script == *b"arab" || next.x.is_none() && next.y.is_none())
                 && (text.small_caps && next.char.is_lowercase()) == small
                 && (is_mark(next.char) || layout_script(next.char) == run_script)
                 && (is_mark(next.char) && face.is_some()
@@ -526,6 +559,10 @@ impl Builder<'_, '_> {
                         .glyph(mirrored(shown(character), style))
                         .unwrap_or(0),
                     characters: 1,
+                    is_placed: character.x.is_some()
+                        || character.y.is_some()
+                        || (character.dx, character.dy) != (0.0, 0.0)
+                        || character.rotate != 0.0,
                 })
                 .collect();
             if run_script == *b"arab" {
@@ -534,9 +571,9 @@ impl Builder<'_, '_> {
                 };
                 join_arabic(face, characters, from, &mut shaped, &around);
             }
-            face.join(run_script, Purpose::Compose, &mut shaped);
+            face.substitute(run_script, Purpose::Compose, &mut shaped);
             if text.letter_spacing == 0.0 || run_script == *b"arab" {
-                face.join(run_script, Purpose::Ligatures, &mut shaped);
+                face.substitute(run_script, Purpose::Ligatures, &mut shaped);
             }
             let kerning = face.lookups(run_script, Purpose::Kerning);
             let scale = size_of(style, small) / f64::from(face.font.units_per_em);
@@ -548,19 +585,23 @@ impl Builder<'_, '_> {
                 {
                     advance += f64::from(face.font.kerning(&kerning, part.glyph, next.glyph));
                 }
-                let mut advance = advance * scale + text.letter_spacing;
-                if characters[at].char == ' ' {
+                let mut advance = advance * scale;
+                let own = if part.characters == 0 { at - 1 } else { at };
+                if part.characters > 0 {
+                    advance += text.letter_spacing;
+                }
+                if part.characters > 0 && characters[own].char == ' ' {
                     advance += text.word_spacing;
                 }
                 glyphs.push(Glyph {
                     face: Some(found),
                     glyph: part.glyph,
-                    first: at,
-                    count: part.characters,
+                    first: own,
+                    follows: part.characters == 0,
                     x: 0.0,
                     y: 0.0,
                     advance,
-                    rotate: first.rotate,
+                    rotate: characters[own].rotate,
                     widen: 1.0,
                     small,
                 });
@@ -599,9 +640,10 @@ impl Builder<'_, '_> {
         // the order it is seen, laid from its start, and anchored.
         let starts_chunk = |glyph: &Glyph| {
             let character = &gathered.characters[glyph.first];
-            character.x.is_some()
-                || character.y.is_some()
-                || gathered.track_starts.contains(&glyph.first)
+            !glyph.follows
+                && (character.x.is_some()
+                    || character.y.is_some()
+                    || gathered.track_starts.contains(&glyph.first))
         };
         let (mut x, mut y) = (0.0, 0.0);
         let mut from = 0;
@@ -617,14 +659,19 @@ impl Builder<'_, '_> {
                 (x, y) = (0.0, 0.0);
             }
             x = first.x.unwrap_or(x);
-            y = first.y.unwrap_or(y);
+            // On a path the baseline is the path, whatever `y` says.
+            if span.path.is_none() {
+                y = first.y.unwrap_or(y);
+            }
             let start = x;
             let right_to_left = span.context.style.text.right_to_left;
             into_visual_order(&mut glyphs[from..to], &gathered.characters, right_to_left);
             for glyph in &mut glyphs[from..to] {
                 let character = &gathered.characters[glyph.first];
-                x += character.dx;
-                y += character.dy;
+                if !glyph.follows {
+                    x += character.dx;
+                    y += character.dy;
+                }
                 glyph.x = x;
                 glyph.y = y;
                 x += glyph.advance;
@@ -832,7 +879,7 @@ impl Glyph {
             face: None,
             glyph: 0,
             first,
-            count: 1,
+            follows: false,
             x: 0.0,
             y: 0.0,
             advance: 0.0,
@@ -1003,10 +1050,11 @@ fn join_arabic(
     face: &mut super::fonts::Face,
     characters: &[Character],
     from: usize,
-    shaped: &mut [Shaped],
+    shaped: &mut Vec<Shaped>,
     around: &dyn Fn(Option<usize>) -> Option<char>,
 ) {
-    for (index, part) in shaped.iter_mut().enumerate() {
+    let mut formed = Vec::with_capacity(shaped.len());
+    for (index, part) in shaped.iter().enumerate() {
         let at = from + index;
         let (to_next, to_previous) = joins(characters[at].char);
         // Marks lie between letters that still join.
@@ -1030,9 +1078,11 @@ fn join_arabic(
             (false, true) => Purpose::Initial,
             (false, false) => Purpose::Isolated,
         };
-        let lookups = face.lookups(*b"arab", purpose);
-        part.glyph = face.font.substituted(&lookups, part.glyph);
+        let mut form = vec![*part];
+        face.substitute(*b"arab", purpose, &mut form);
+        formed.append(&mut form);
     }
+    *shaped = formed;
 }
 
 /// Puts a line's glyphs from reading order into the order they are seen

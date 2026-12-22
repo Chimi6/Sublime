@@ -167,6 +167,11 @@ impl Grid {
         })
     }
 
+    /// How many pixels a user unit is toward the eye.
+    fn depth(&self) -> f64 {
+        (self.transform.a + self.transform.d) / 2.0
+    }
+
     /// Lengths across and down in the grid's pixels.
     fn scaled(&self, x: f64, y: f64) -> (f64, f64) {
         (x * self.transform.a, y * self.transform.d)
@@ -223,6 +228,15 @@ impl Builder<'_, '_> {
             is_filter
         });
         let mut items = Vec::new();
+        // One function that does not read makes the whole list invalid.
+        let is_valid = |(name, argument): &(&str, &str)| {
+            *name == "url" || self.read_function(name, argument, context).is_some()
+        };
+        if !parts.iter().all(is_valid) {
+            self.notes
+                .add("a CSS filter that cannot be read is not applied");
+            missing = true;
+        }
         // A reference to no filter leaves the element as it is (CSS
         // Filter Effects, and the browsers).
         if missing || parts.is_empty() {
@@ -423,9 +437,9 @@ impl Builder<'_, '_> {
         let linear = std::iter::successors(Some(index), |at| self.node(*at).parent)
             .find_map(|at| self.node(at).property("color-interpolation-filters"))
             .is_none_or(|value| !value.eq_ignore_ascii_case("sRGB"));
-        let region = state.region_of(node);
+        let whole = state.grid.region(state.filter_region);
         let grid = state.grid;
-        let first = state.input(self, chain, node.attribute("in"), region);
+        let first = state.input(self, chain, node.attribute("in"), whole);
         let mut inputs = vec![first];
         let number = |name: &str, default: f64| {
             node.attribute(name)
@@ -461,6 +475,7 @@ impl Builder<'_, '_> {
                 let (x, y) = pair("stdDeviation", 2.0);
                 let blur = state.lengths(x.max(0.0), y.max(0.0));
                 let color = self.effect_color(index, "flood-color", Color::BLACK);
+                let region = state.region_of(node, &inputs, chain);
                 let shadow = chain.drop_shadow(first, offset, blur, color, region, linear);
                 state.finish(node, shadow, region);
                 return;
@@ -472,6 +487,7 @@ impl Builder<'_, '_> {
             }
             "feMerge" => {
                 inputs.clear();
+                let region = whole;
                 for child in &node.children {
                     let child = self.node(*child);
                     if child.name == "feMergeNode" {
@@ -481,12 +497,15 @@ impl Builder<'_, '_> {
                 Effect::Merge
             }
             "feBlend" => {
-                inputs.push(state.input(self, chain, node.attribute("in2"), region));
-                let mode = node.attribute("mode").and_then(Blend::parse);
+                inputs.push(state.input(self, chain, node.attribute("in2"), whole));
+                let mode = node
+                    .attribute("mode")
+                    .and_then(Blend::parse)
+                    .filter(|mode| *mode != Blend::PlusLighter);
                 Effect::Blend(mode.unwrap_or_default())
             }
             "feComposite" => {
-                inputs.push(state.input(self, chain, node.attribute("in2"), region));
+                inputs.push(state.input(self, chain, node.attribute("in2"), whole));
                 let factor = |name: &str| number(name, 0.0) as f32;
                 Effect::Composite(match node.attribute("operator") {
                     Some("in") => Operator::In,
@@ -523,9 +542,11 @@ impl Builder<'_, '_> {
             }
             "feMorphology" => {
                 let (x, y) = pair("radius", 0.0);
+                // A radius of nothing one way turns it all off.
+                let (x, y) = if x > 0.0 && y > 0.0 { (x, y) } else { (0.0, 0.0) };
                 let (radius_x, radius_y) = state.lengths(x, y);
-                let radius_x = radius_x.clamp(0.0, FAR);
-                let radius_y = radius_y.clamp(0.0, FAR);
+                let radius_x = radius_x.min(FAR);
+                let radius_y = radius_y.min(FAR);
                 chain.reach += radius_x.max(radius_y) + 1.0;
                 Effect::Morphology {
                     radius_x,
@@ -549,10 +570,15 @@ impl Builder<'_, '_> {
                     inverse,
                     frequency: (x, y),
                     // Octaves past the ninth are finer than eight bits show.
-                    octaves: number("numOctaves", 1.0).clamp(0.0, 9.0) as u32,
-                    seed: number("seed", 0.0).round() as i32,
+                    octaves: match number("numOctaves", 1.0) {
+                        octaves if octaves < 0.0 => 1,
+                        octaves => octaves.min(9.0) as u32,
+                    },
+                    seed: number("seed", 0.0).trunc() as i32,
                     fractal: node.attribute("type") == Some("fractalNoise"),
-                    stitch: stitches.then(|| region_rect(region).transformed(&inverse)),
+                    stitch: stitches.then(|| {
+                        region_rect(state.region_of(node, &[], chain)).transformed(&inverse)
+                    }),
                 }
             }
             "feConvolveMatrix" => match convolution(node, &number) {
@@ -562,14 +588,11 @@ impl Builder<'_, '_> {
                     }
                     effect
                 }
-                // One that is not valid makes nothing.
-                None => {
-                    inputs.clear();
-                    Effect::Merge
-                }
+                // One that is not valid does nothing.
+                None => Effect::Merge,
             },
             "feDisplacementMap" => {
-                inputs.push(state.input(self, chain, node.attribute("in2"), region));
+                inputs.push(state.input(self, chain, node.attribute("in2"), whole));
                 let scale = number("scale", 0.0);
                 let (scale_x, scale_y) = state.lengths(scale, scale);
                 chain.reach += scale_x.abs().max(scale_y.abs());
@@ -605,11 +628,11 @@ impl Builder<'_, '_> {
                 };
                 let exponent = number("specularExponent", 1.0);
                 match light {
-                    Some(light) if constant >= 0.0 && (1.0..=128.0).contains(&exponent) => {
+                    Some(light) if (0.0..=128.0).contains(&exponent) => {
                         Effect::Lighting {
                             light,
-                            surface_scale: number("surfaceScale", 1.0) as f32,
-                            constant: constant as f32,
+                            surface_scale: (number("surfaceScale", 1.0) * grid.depth()) as f32,
+                            constant: constant.max(0.0) as f32,
                             exponent: is_specular.then_some(exponent as f32),
                             color: [color.red, color.green, color.blue],
                         }
@@ -626,6 +649,7 @@ impl Builder<'_, '_> {
                 return;
             }
         };
+        let region = state.region_of(node, &inputs, chain);
         let made = chain.push(effect, inputs, region, linear);
         state.finish(node, made, region);
     }
@@ -633,7 +657,11 @@ impl Builder<'_, '_> {
     /// `flood-color` or `lighting-color` with its opacity.
     fn effect_color(&self, index: usize, name: &str, default: Color) -> Color {
         let node = self.node(index);
-        let mut color = match node.property(name) {
+        let own = std::iter::successors(Some(index), |at| self.node(*at).parent)
+            .map(|at| self.node(at).property(name))
+            .find(|value| *value != Some("inherit"))
+            .flatten();
+        let mut color = match own {
             Some(value) if value.eq_ignore_ascii_case("currentcolor") => {
                 self.inherited_color(index)
             }
@@ -662,10 +690,9 @@ impl Builder<'_, '_> {
             if self.active.contains(&target) || self.active.contains(&index) {
                 return items;
             }
-            let own_place = state.box_units.map(|bounds| (bounds.left, bounds.top));
-            if let Some((x, y)) = own_place {
-                inner = inner.moved(&Transform::translate(x, y));
-            }
+            // Drawn from the corner of the step's region, as browsers do.
+            let area = state.rect_of(node);
+            inner = inner.moved(&Transform::translate(area.left, area.top));
             if let Some(parent) = self.node(target).parent {
                 inner.style = self.ancestry_style(parent, state.context);
             }
@@ -677,6 +704,7 @@ impl Builder<'_, '_> {
             return items;
         }
         let area = state.rect_of(node);
+        inner.style = self.ancestry_style(index, state.context);
         let canvas = std::mem::replace(&mut self.canvas, Rect::EVERYTHING);
         self.picture(index, Some(area), &inner, &mut items);
         self.canvas = canvas;
@@ -693,18 +721,50 @@ impl Builder<'_, '_> {
         context: &Context,
         grid: &Grid,
     ) {
-        let amount = || match argument.strip_suffix('%') {
-            Some(percent) => percent.trim().parse::<f32>().ok().map(|value| value / 100.0),
-            None if argument.is_empty() => Some(1.0),
-            None => argument.parse::<f32>().ok(),
+        chain.source = match self.read_function(name, argument, context) {
+            Some(Function::Blur(radius)) => {
+                let (x, y) = grid.scaled(radius, radius);
+                chain.reach += 3.0 * x.max(y) + 2.0;
+                chain.push(Effect::Blur(x, y), vec![chain.source], region, false)
+            }
+            Some(Function::Shadow {
+                offset,
+                blur,
+                color,
+            }) => chain.drop_shadow(
+                chain.source,
+                grid.scaled(offset.0, offset.1),
+                grid.scaled(blur, blur),
+                color,
+                region,
+                false,
+            ),
+            Some(Function::Matrix(matrix)) => {
+                let effect = Effect::ColorMatrix(Box::new(matrix));
+                chain.push(effect, vec![chain.source], region, false)
+            }
+            None => chain.source,
         };
-        let clamped = || amount().map(|value| value.clamp(0.0, 1.0));
+    }
+
+    /// A CSS filter function; `None` when it is not one, or not valid.
+    fn read_function(&self, name: &str, argument: &str, context: &Context) -> Option<Function> {
+        let amount = || {
+            let value = match argument.strip_suffix('%') {
+                Some(percent) => percent.trim().parse::<f32>().ok()? / 100.0,
+                None if argument.is_empty() => 1.0,
+                None => argument.parse::<f32>().ok()?,
+            };
+            (value.is_finite() && value >= 0.0).then_some(value)
+        };
+        let share = || amount().map(|value| value.min(1.0));
         let length = |text: &str| {
             values::length(text)
                 .filter(|length| length.unit != Unit::Percent)
+                .filter(|length| length.unit != Unit::None || length.value == 0.0)
                 .map(|length| context.resolve(length, Axis::Diagonal))
         };
-        let scaled_diagonal = |factor: f32, shift: f32| {
+        let diagonal = |factor: f32, shift: f32| {
             let mut matrix = [0.0f32; 20];
             for row in 0..3 {
                 matrix[row * 6] = factor;
@@ -714,96 +774,91 @@ impl Builder<'_, '_> {
             matrix
         };
         let matrix = match name {
+            "blur" if argument.is_empty() => return Some(Function::Blur(0.0)),
             "blur" => {
-                let radius = if argument.is_empty() {
-                    Some(0.0)
-                } else {
-                    length(argument)
-                };
-                let Some(radius) = radius.filter(|radius| *radius >= 0.0) else {
-                    return;
-                };
-                let (x, y) = grid.scaled(radius, radius);
-                chain.reach += 3.0 * x.max(y) + 2.0;
-                chain.source =
-                    chain.push(Effect::Blur(x, y), vec![chain.source], region, false);
-                return;
+                let radius = length(argument).filter(|radius| *radius >= 0.0)?;
+                return Some(Function::Blur(radius));
             }
             "drop-shadow" => {
                 // The colour comes before or after the lengths.
                 let mut lengths = Vec::new();
-                let mut color = String::new();
+                let mut color = None;
                 for part in super::css::words(argument) {
                     match length(part) {
                         Some(value) => lengths.push(value),
-                        None => color.push_str(part),
+                        None if color.is_some() => return None,
+                        None if part.eq_ignore_ascii_case("currentcolor") => {
+                            color = Some(context.style.color);
+                        }
+                        None => color = Some(values::color(part)?),
                     }
                 }
                 let ([dx, dy] | [dx, dy, _]) = lengths[..] else {
-                    return;
+                    return None;
                 };
-                let blur = lengths.get(2).copied().unwrap_or(0.0).max(0.0);
-                let color = if color.is_empty() || color.eq_ignore_ascii_case("currentcolor") {
-                    context.style.color
-                } else {
-                    values::color(&color).unwrap_or(context.style.color)
-                };
-                chain.source = chain.drop_shadow(
-                    chain.source,
-                    grid.scaled(dx, dy),
-                    grid.scaled(blur, blur),
-                    color,
-                    region,
-                    false,
-                );
-                return;
+                return Some(Function::Shadow {
+                    offset: (dx, dy),
+                    blur: lengths.get(2).copied().unwrap_or(0.0).max(0.0),
+                    color: color.unwrap_or(context.style.color),
+                });
             }
-            "brightness" => amount().map(|value| scaled_diagonal(value.max(0.0), 0.0)),
-            "contrast" => amount().map(|value| {
-                let value = value.max(0.0);
-                scaled_diagonal(value, 0.5 - value / 2.0)
-            }),
-            "invert" => clamped().map(|value| scaled_diagonal(1.0 - 2.0 * value, value)),
-            "opacity" => clamped().map(|value| {
-                let mut matrix = scaled_diagonal(1.0, 0.0);
-                matrix[18] = value;
+            "brightness" => diagonal(amount()?, 0.0),
+            "contrast" => {
+                let value = amount()?;
+                diagonal(value, 0.5 - value / 2.0)
+            }
+            "invert" => {
+                let value = share()?;
+                diagonal(1.0 - 2.0 * value, value)
+            }
+            "opacity" => {
+                let mut matrix = diagonal(1.0, 0.0);
+                matrix[18] = share()?;
                 matrix
-            }),
-            "grayscale" => clamped().map(|value| saturated(1.0 - value)),
-            "saturate" => amount().map(|value| saturated(value.max(0.0))),
-            "sepia" => clamped().map(|value| {
-                let kept = 1.0 - value;
-                let mut matrix = scaled_diagonal(0.0, 0.0);
-                let tones = [
-                    [0.393, 0.769, 0.189],
-                    [0.349, 0.686, 0.168],
-                    [0.272, 0.534, 0.131],
-                ];
-                for (row, tones) in tones.iter().enumerate() {
-                    for (column, tone) in tones.iter().enumerate() {
-                        let own = if row == column { kept } else { 0.0 };
-                        matrix[row * 5 + column] = own + value * tone;
-                    }
-                }
-                matrix
-            }),
+            }
+            "grayscale" => saturated(1.0 - share()?),
+            "saturate" => saturated(amount()?),
+            "sepia" => sepia(share()?),
             "hue-rotate" => match argument {
-                "" => Some(0.0),
-                _ => angle_of(argument),
-            }
-            .map(hue_rotated),
-            _ => None,
+                "" | "0" => hue_rotated(0.0),
+                // A bare number is no angle in CSS.
+                _ if argument.ends_with(|ch: char| ch.is_ascii_alphabetic()) => {
+                    hue_rotated(angle_of(argument)?)
+                }
+                _ => return None,
+            },
+            _ => return None,
         };
-        match matrix {
-            Some(matrix) => {
-                let effect = Effect::ColorMatrix(Box::new(matrix));
-                chain.source = chain.push(effect, vec![chain.source], region, false);
-            }
-            None => self
-                .notes
-                .add("a CSS filter function that cannot be read is passed over"),
+        Some(Function::Matrix(matrix))
+    }
+}
+
+/// A CSS filter function, its lengths in user units.
+enum Function {
+    Blur(f64),
+    Shadow {
+        offset: (f64, f64),
+        blur: f64,
+        color: Color,
+    },
+    Matrix([f32; 20]),
+}
+
+fn sepia(amount: f32) -> [f32; 20] {
+    const TONES: [[f32; 3]; 3] = [
+        [0.393, 0.769, 0.189],
+        [0.349, 0.686, 0.168],
+        [0.272, 0.534, 0.131],
+    ];
+    let mut matrix = [0.0; 20];
+    for (row, tones) in TONES.iter().enumerate() {
+        for (column, tone) in tones.iter().enumerate() {
+            let own = if row == column { 1.0 - amount } else { 0.0 };
+            matrix[row * 5 + column] = own + amount * tone;
         }
     }
+    matrix[18] = 1.0;
+    matrix
 }
 
 /// What the primitives of one filter share.
@@ -852,9 +907,32 @@ impl Primitives<'_> {
         )
     }
 
-    fn region_of(&self, node: &Node<'_>) -> Region {
+    /// A primitive's region in pixels. A side it does not give is that of
+    /// what it reads: the filter's own for the source, for a tile, and for
+    /// a step that reads nothing.
+    fn region_of(&self, node: &Node<'_>, inputs: &[Input], chain: &Chain) -> Region {
         let whole = self.grid.region(self.filter_region);
-        self.grid.region(self.rect_of(node)).intersect(&whole)
+        let given = |name: &str| node.attribute(name).and_then(values::length).is_some();
+        let own = self.grid.region(self.rect_of(node)).intersect(&whole);
+        if inputs.is_empty() || node.name == "feTile" {
+            return own;
+        }
+        let read = inputs.iter().fold(Rect::EMPTY, |read, input| {
+            read.union(&region_rect(self.region_made_by(*input, chain)))
+        });
+        let own = region_rect(own);
+        let pick = |given: bool, own: f64, read: f64| if given { own } else { read };
+        let left = pick(given("x"), own.left, read.left);
+        let top = pick(given("y"), own.top, read.top);
+        let right = match (given("width"), given("x")) {
+            (true, _) => left + own.width(),
+            (false, _) => read.right,
+        };
+        let bottom = match (given("height"), given("y")) {
+            (true, _) => top + own.height(),
+            (false, _) => read.bottom,
+        };
+        Region::around(left, top, right, bottom).intersect(&whole)
     }
 
     /// The region the picture `input` was made in.
@@ -949,7 +1027,7 @@ fn color_matrix(node: &Node<'_>) -> [f32; 20] {
     let values = node.attribute("values").map(values::numbers);
     let first = values.as_ref().and_then(|values| values.first()).copied();
     match node.attribute("type").unwrap_or("matrix") {
-        "saturate" => saturated(first.unwrap_or(1.0).max(0.0) as f32),
+        "saturate" => saturated(first.unwrap_or(1.0) as f32),
         "hueRotate" => hue_rotated(first.unwrap_or(0.0)),
         "luminanceToAlpha" => {
             let mut matrix = [0.0; 20];
@@ -996,7 +1074,8 @@ fn transfer_curve(function: Option<&Node<'_>>) -> [f32; 256] {
     std::array::from_fn(|step| {
         let value = step as f64 / 255.0;
         let out = match kind {
-            "table" if table.len() > 1 => {
+            "table" if table.len() == 1 => table[0],
+            "table" if !table.is_empty() => {
                 let place = value * (table.len() - 1) as f64;
                 let low = (place as usize).min(table.len() - 2);
                 table[low] + (table[low + 1] - table[low]) * (place - low as f64)
@@ -1031,7 +1110,7 @@ fn convolution(node: &Node<'_>, number: &dyn Fn(&str, f64) -> f64) -> Option<Eff
     }
     let total: f64 = kernel.iter().sum();
     let divisor = match number("divisor", 0.0) {
-        0.0 if total != 0.0 => total,
+        0.0 if total.abs() > 1e-6 => total,
         0.0 => 1.0,
         given => given,
     };
@@ -1064,7 +1143,7 @@ fn light(node: &Node<'_>, grid: &Grid) -> Option<Light> {
     let at = |x: &str, y: &str, z: &str| -> [f32; 3] {
         let part = |name: &str| number(name).unwrap_or(0.0);
         let point = grid.transform.apply(Point::new(part(x), part(y)));
-        let depth = part(z) * (grid.transform.a + grid.transform.d) / 2.0;
+        let depth = part(z) * grid.depth();
         [point.x as f32, point.y as f32, depth as f32]
     };
     match node.name.as_ref() {

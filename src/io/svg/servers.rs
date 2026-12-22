@@ -3,6 +3,7 @@
 
 use std::rc::Rc;
 
+use super::document::Node;
 use super::scene::Builder;
 use super::style::{
     Axis, Context, PaintSpec, about, along, fraction, transform_origin, view_box,
@@ -45,6 +46,16 @@ pub enum PatternPaint {
     Paint(Paint),
     /// The tiles as drawings, to be clipped to the shape.
     Copies(Vec<Item>),
+}
+
+impl Node<'_> {
+    /// A gradient's or pattern's own transform, when it has one that reads.
+    fn server_transform(&self, name: &str) -> Option<Transform> {
+        let text = self
+            .css_property("transform")
+            .or_else(|| self.attribute(name).filter(|text| text.trim() != "none"))?;
+        values::transform_list(text)
+    }
 }
 
 /// A gradient's transform about its `transform-origin`: in the viewport's
@@ -100,17 +111,8 @@ impl Builder<'_, '_> {
             PaintSpec::CurrentColor => {
                 Some(Paint::Solid(premultiply(context.style.color, opacity)))
             }
-            PaintSpec::ContextFill | PaintSpec::ContextStroke => {
-                let (fill, stroke) = self.context_paints.last()?;
-                let chosen = if *spec == PaintSpec::ContextFill {
-                    fill
-                } else {
-                    stroke
-                };
-                let mut paint = chosen.clone()?;
-                paint.fade(opacity);
-                Some(paint)
-            }
+            // With no element to take it from, nothing.
+            PaintSpec::ContextFill | PaintSpec::ContextStroke => None,
             PaintSpec::Url(reference, fallback) => {
                 let target = self.document.reference(reference);
                 let paint = target.and_then(|target| match self.node(target).name.as_ref() {
@@ -231,9 +233,10 @@ impl Builder<'_, '_> {
             bounds.unit_square()
         };
         // A transform that cannot be inverted is ignored (resvg's rule).
-        let own_transform = attribute("gradientTransform")
-            .or_else(|| self.node(index).css_property("transform"))
-            .and_then(values::transform_list)
+        // What does not parse is not there: a template's stands.
+        let own_transform = chain
+            .iter()
+            .find_map(|link| self.node(*link).server_transform("gradientTransform"))
             .filter(|transform| transform.determinant().abs() > 1e-12)
             .unwrap_or(Transform::IDENTITY);
         let own_transform = about_origin(
@@ -245,7 +248,11 @@ impl Builder<'_, '_> {
         let to_device = context.transform.then(&base).then(&own_transform);
         let inverse = to_device.invert()?;
         let given = |name: &str, axis: Axis| -> Option<f64> {
-            let length = attribute(name).and_then(values::length)?;
+            let length = chain
+                .iter()
+                .map(|link| self.node(*link))
+                .filter(|link| link.name == kind)
+                .find_map(|link| link.attribute(name).and_then(values::length))?;
             Some(match length.unit {
                 Unit::Percent if !user_space => length.value / 100.0,
                 _ if !user_space => length.value,
@@ -293,11 +300,14 @@ impl Builder<'_, '_> {
                 focal_radius: given("fr", Axis::Diagonal).unwrap_or(0.0).max(0.0),
             }
         };
+        let linear = std::iter::successors(Some(index), |at| self.node(*at).parent)
+            .find_map(|at| self.node(at).property("color-interpolation"))
+            .is_some_and(|value| value.eq_ignore_ascii_case("linearRGB"));
         // Every element a gradient paints at one opacity shares its table.
         let table = Rc::clone(
             self.tables
                 .entry((index, opacity.to_bits()))
-                .or_insert_with(|| ramp_table(&stops, opacity)),
+                .or_insert_with(|| ramp_table(&stops, opacity, linear)),
         );
         Some(Paint::Gradient(Gradient::with_table(
             inverse, shape, spread, table,
@@ -453,9 +463,9 @@ impl Builder<'_, '_> {
         if tile.is_empty() || !tile.is_finite() {
             return None;
         }
-        let own_transform = attribute("patternTransform")
-            .or_else(|| self.node(index).css_property("transform"))
-            .and_then(values::transform_list)
+        let own_transform = chain
+            .iter()
+            .find_map(|link| self.node(*link).server_transform("patternTransform"))
             .filter(|transform| transform.determinant().abs() > 1e-12)
             .unwrap_or(Transform::IDENTITY);
         let own_transform = about_origin(

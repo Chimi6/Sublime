@@ -76,6 +76,12 @@ pub fn shape_path(node: &Node<'_>, context: &Context) -> Option<Path> {
     Some(path)
 }
 
+/// The author's own measure of how long a path is (`pathLength`).
+pub fn path_length(node: &Node<'_>) -> Option<f64> {
+    let length = node.attribute("pathLength")?.trim().parse::<f64>().ok()?;
+    (length > 0.0 && length.is_finite()).then_some(length)
+}
+
 /// Path data as an attribute, or CSS's `path("...")`.
 fn path_property(text: &str) -> Path {
     let data = text

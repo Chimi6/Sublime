@@ -94,9 +94,9 @@ impl Face {
         Rc::clone(found)
     }
 
-    pub fn join(&mut self, script: [u8; 4], purpose: Purpose, glyphs: &mut Vec<Shaped>) {
+    pub fn substitute(&mut self, script: [u8; 4], purpose: Purpose, glyphs: &mut Vec<Shaped>) {
         let lookups = self.lookups(script, purpose);
-        self.font.join(&lookups, glyphs);
+        self.font.substitute(&lookups, glyphs);
     }
 }
 

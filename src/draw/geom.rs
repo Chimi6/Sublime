@@ -431,6 +431,23 @@ impl Path {
         lines
     }
 
+    /// How long the path is as drawn.
+    pub fn length(&self) -> f64 {
+        let size = self.control_bounds();
+        let size = size.width().max(size.height()).max(1e-9);
+        self.flatten(&Transform::IDENTITY, size / 5000.0)
+            .iter()
+            .map(|line| {
+                let closing = match (line.closed, line.points.first(), line.points.last()) {
+                    (true, Some(first), Some(last)) => first.minus(*last).length(),
+                    _ => 0.0,
+                };
+                let sides = line.points.windows(2);
+                closing + sides.map(|pair| pair[1].minus(pair[0]).length()).sum::<f64>()
+            })
+            .sum()
+    }
+
     /// The bounds of the path's points and control points.
     pub fn control_bounds(&self) -> Rect {
         let mut bounds = Rect::EMPTY;

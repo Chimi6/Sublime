@@ -13,7 +13,7 @@ use super::document::{Document, Node, TEXT_NODE};
 use super::fonts::FontBook;
 use super::picture::picture_box;
 use super::servers::PatternPaint;
-use super::shapes::{is_shape, mapped_bounds, shape_path};
+use super::shapes::{is_shape, mapped_bounds, path_length, shape_path};
 use super::style::{
     Axis, Context, Layer, PaintSpec, Style, angle_of, compute_style, conditions_pass, fraction,
     region_of, transform_of, view_box, view_box_transform,
@@ -101,6 +101,15 @@ pub struct Sources<'a> {
     pub depth: usize,
 }
 
+/// The fill and stroke of an element others are drawn for, with where it
+/// stands: a gradient or pattern spans that element, not the one drawn.
+pub struct ContextPaints {
+    pub fill: PaintSpec,
+    pub stroke: PaintSpec,
+    pub bounds: Rect,
+    pub context: Context,
+}
+
 pub struct Builder<'d, 'a> {
     pub document: &'d Document<'a>,
     pub sources: Sources<'d>,
@@ -112,7 +121,7 @@ pub struct Builder<'d, 'a> {
     active_clips: Vec<usize>,
     /// The fill and stroke a marker's or `use`'s `context-fill` and
     /// `context-stroke` take, innermost last.
-    pub context_paints: Vec<(Option<Paint>, Option<Paint>)>,
+    pub context_paints: Vec<Rc<ContextPaints>>,
     /// Whether the document paints with those at all.
     has_context_paints: bool,
     /// Gradient colour tables made so far, by gradient and opacity.
@@ -662,15 +671,11 @@ impl<'d, 'a> Builder<'d, 'a> {
         let y = context.length_of(node, "y", Axis::Y, 0.0);
         let placed = context.moved(&Transform::translate(x, y));
         // What the `use` instantiates may paint with its fill and stroke.
-        let mut paints = (None, None);
         if self.has_context_paints {
-            let local = self.object_bounds(index, context, &Transform::IDENTITY);
-            paints = (
-                self.paint(&context.style.fill, 1.0, local, context),
-                self.paint(&context.style.stroke, 1.0, local, context),
-            );
+            let bounds = self.object_bounds(index, context, &Transform::IDENTITY);
+            self.push_context_paints(bounds, context);
         }
-        self.context_paints.push(paints);
+        let pushed = self.context_paints.len();
         self.active.push(target);
         let target_node = self.node(target);
         // Both make a viewport, sized by the `use`.
@@ -691,7 +696,30 @@ impl<'d, 'a> Builder<'d, 'a> {
             self.element(target, &placed, out);
         }
         self.active.pop();
-        self.context_paints.pop();
+        if self.has_context_paints {
+            self.context_paints.truncate(pushed - 1);
+        }
+    }
+
+    /// Makes an element's paints the ones `context-fill` and
+    /// `context-stroke` stand for. Its own, when it paints with those
+    /// itself, are the ones around it.
+    fn push_context_paints(&mut self, bounds: Rect, context: &Context) {
+        let outer = self.context_paints.last().cloned();
+        let is_context = |spec: &PaintSpec| {
+            matches!(spec, PaintSpec::ContextFill | PaintSpec::ContextStroke)
+        };
+        let (fill, stroke) = (&context.style.fill, &context.style.stroke);
+        let paints = match outer {
+            Some(outer) if is_context(fill) || is_context(stroke) => outer,
+            _ => Rc::new(ContextPaints {
+                fill: fill.clone(),
+                stroke: stroke.clone(),
+                bounds,
+                context: context.clone(),
+            }),
+        };
+        self.context_paints.push(paints);
     }
 
     /// The outline of a shape, its cost counted.
@@ -717,6 +745,18 @@ impl<'d, 'a> Builder<'d, 'a> {
             "path" | "line" | "polyline" | "polygon"
         );
         let marked = has_vertices && context.style.markers.iter().any(Option::is_some);
+        // Dashes are measured as the author measures the path.
+        let mut scaled;
+        let mut context = context;
+        if let Some(dashes) = &context.style.dashes
+            && let Some(declared) = path_length(self.node(index))
+        {
+            let unit = path.length() / declared;
+            scaled = context.clone();
+            scaled.style.dashes = Some(dashes.iter().map(|dash| dash * unit).collect());
+            scaled.style.dash_offset *= unit;
+            context = &scaled;
+        }
         self.paint_path(Rc::new(path), None, marked, context, out);
     }
 
@@ -797,6 +837,21 @@ impl<'d, 'a> Builder<'d, 'a> {
         if *spec == PaintSpec::None || opacity <= 0.0 || !self.shows(&shape.bounds) {
             return;
         }
+        // Another element's paint is painted as it would be there.
+        if let Some(paints) = self.context_paints.last().cloned() {
+            let spec = match spec {
+                PaintSpec::ContextFill => Some(&paints.fill),
+                PaintSpec::ContextStroke => Some(&paints.stroke),
+                _ => None,
+            };
+            if let Some(spec) = spec {
+                let outer = self.context_paints.pop();
+                let (bounds, context) = (paints.bounds, &paints.context);
+                self.paint_shape(spec, opacity, shape, rule, bounds, context, out);
+                self.context_paints.extend(outer);
+                return;
+            }
+        }
         if let Some(pattern) = self.pattern_of(spec) {
             match self.pattern(pattern, opacity, bounds, shape.bounds, context) {
                 Some(PatternPaint::Copies(items)) => {
@@ -829,14 +884,10 @@ impl<'d, 'a> Builder<'d, 'a> {
             return;
         };
         let style = &context.style;
-        let mut paints = (None, None);
+        let pushed = self.context_paints.len();
         if self.has_context_paints {
-            paints = (
-                self.paint(&style.fill, style.fill_opacity, bounds, context),
-                self.paint(&style.stroke, style.stroke_opacity, bounds, context),
-            );
+            self.push_context_paints(bounds, context);
         }
-        self.context_paints.push(paints);
         let targets = style.markers.clone().map(|reference| {
             let target = self.document.reference(&reference?)?;
             let is_marker = self.node(target).name == "marker" && !self.active.contains(&target);
@@ -852,7 +903,7 @@ impl<'d, 'a> Builder<'d, 'a> {
             draw(vertex, 1);
         }
         draw(last, 2);
-        self.context_paints.pop();
+        self.context_paints.truncate(pushed);
     }
 
     /// One marker placed at `vertex`: its view box fitted to its size,
@@ -1161,7 +1212,11 @@ impl<'d, 'a> Builder<'d, 'a> {
         Some(Mask {
             items,
             region: Shape::rect(region, &context.transform),
-            luminance: node.property("mask-type") != Some("alpha"),
+            luminance: match self.node(element).css_property("mask-mode") {
+                Some("alpha") => false,
+                Some("luminance") => true,
+                _ => node.property("mask-type") != Some("alpha"),
+            },
             linear,
             mask: outer,
         })

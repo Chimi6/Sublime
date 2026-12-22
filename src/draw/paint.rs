@@ -1,6 +1,7 @@
 //! Paints in device space: a solid colour, or a gradient read through a
 //! colour table of 256 steps. Colours are premultiplied, 0 to 1.
 
+use super::filter::{to_linear, to_srgb};
 use super::geom::{Point, Transform};
 
 /// A colour with straight alpha, each channel 0 to 1.
@@ -153,7 +154,7 @@ impl Gradient {
         stops: &[Stop],
         opacity: f32,
     ) -> Gradient {
-        Gradient::with_table(inverse, shape, spread, ramp_table(stops, opacity))
+        Gradient::with_table(inverse, shape, spread, ramp_table(stops, opacity, false))
     }
 
     /// A gradient whose colour table is already made.
@@ -163,32 +164,6 @@ impl Gradient {
         spread: Spread,
         table: std::rc::Rc<[Rgba; 256]>,
     ) -> Gradient {
-        let shape = match shape {
-            // A focal point on or outside the circle is moved just inside
-            // it, as the specification asks.
-            Ramp::Radial {
-                center,
-                radius,
-                focal,
-                focal_radius,
-            } => {
-                let offset = focal.minus(center);
-                let distance = offset.length();
-                let limit = radius * 0.999;
-                let focal = if distance > limit && distance > 0.0 {
-                    center.plus(offset.scale(limit / distance))
-                } else {
-                    focal
-                };
-                Ramp::Radial {
-                    center,
-                    radius,
-                    focal,
-                    focal_radius: focal_radius.min(limit),
-                }
-            }
-            linear => linear,
-        };
         Gradient {
             inverse,
             shape,
@@ -215,7 +190,11 @@ impl Gradient {
                 radius,
                 focal,
                 focal_radius,
-            } => radial_t(point, center, radius, focal, focal_radius),
+            } => match radial_t(point, center, radius, focal, focal_radius) {
+                Some(t) => t,
+                // Outside the cone the circles sweep nothing is painted.
+                None => return [0.0; 4],
+            },
         };
         let t = match self.spread {
             Spread::Pad => t.clamp(0.0, 1.0),
@@ -234,39 +213,69 @@ impl Gradient {
     }
 }
 
-/// The colours of `stops` at 256 steps, premultiplied, at `opacity`.
-pub fn ramp_table(stops: &[Stop], opacity: f32) -> std::rc::Rc<[Rgba; 256]> {
+/// The colours of `stops` at 256 steps, premultiplied, at `opacity`: mixed
+/// in sRGB, or in linear light.
+pub fn ramp_table(stops: &[Stop], opacity: f32, linear: bool) -> std::rc::Rc<[Rgba; 256]> {
+    let convert = |color: Color, curve: fn(f32) -> f32| Color {
+        red: curve(color.red),
+        green: curve(color.green),
+        blue: curve(color.blue),
+        alpha: color.alpha,
+    };
+    let stops: Vec<Stop> = stops
+        .iter()
+        .map(|stop| Stop {
+            offset: stop.offset,
+            color: if linear {
+                convert(stop.color, to_linear)
+            } else {
+                stop.color
+            },
+        })
+        .collect();
     let mut table = [[0.0f32; 4]; 256];
     for (index, entry) in table.iter_mut().enumerate() {
         let t = index as f32 / 255.0;
-        *entry = premultiply(color_at(stops, t), opacity);
+        let mut color = color_at(&stops, t);
+        if linear {
+            color = convert(color, to_srgb);
+        }
+        *entry = premultiply(color, opacity);
     }
     std::rc::Rc::new(table)
 }
 
 /// The largest t whose circle (its centre going from the focal point to
 /// the centre, its radius from `focal_radius` to `radius`) passes through
-/// `point` and has not shrunk past nothing. Inside the circle at t = 0, t
-/// is below 0 and pads with the first stop.
-fn radial_t(point: Point, center: Point, radius: f64, focal: Point, focal_radius: f64) -> f64 {
+/// `point` and has not shrunk past nothing; `None` when no circle does,
+/// which takes a focal point outside the outer circle.
+fn radial_t(
+    point: Point,
+    center: Point,
+    radius: f64,
+    focal: Point,
+    focal_radius: f64,
+) -> Option<f64> {
     let toward = center.minus(focal);
     let from_focal = point.minus(focal);
     let growth = radius - focal_radius;
     let a = toward.dot(toward) - growth * growth;
     let b = from_focal.dot(toward) + focal_radius * growth;
     let c = from_focal.dot(from_focal) - focal_radius * focal_radius;
-    if a.abs() < 1e-12 {
-        if b.abs() < 1e-12 {
-            return 0.0;
-        }
-        return c / (2.0 * b);
+    let grown = |t: &f64| focal_radius + t * growth >= 0.0;
+    if a.abs() < 1e-9 * (radius * radius) {
+        // The focal point lies on the outer circle.
+        return Some(c / (2.0 * b)).filter(|t| t.is_finite() && grown(t));
     }
-    let discriminant = (b * b - a * c).max(0.0);
+    let discriminant = b * b - a * c;
+    if discriminant < 0.0 {
+        return None;
+    }
     let root = discriminant.sqrt();
     let (first, second) = ((b - root) / a, (b + root) / a);
-    let grown = |t: f64| focal_radius + t * growth >= 0.0;
-    let (low, high) = (first.min(second), first.max(second));
-    if grown(high) { high } else { low }
+    [first.max(second), first.min(second)]
+        .into_iter()
+        .find(grown)
 }
 
 /// Stops are interpolated in sRGB with straight alpha.

@@ -1,5 +1,5 @@
 //! OpenType layout, the part drawing text needs: glyphs put in place of
-//! others (GSUB single and ligature substitution) and pairs moved closer
+//! others (GSUB single, multiple and ligature substitution) and pairs moved closer
 //! (GPOS pair adjustment, or the older `kern` table). Contextual lookups
 //! are not followed.
 
@@ -9,7 +9,12 @@ use super::{Font, i16_at, u16_at, u32_at};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shaped {
     pub glyph: u16,
+    /// 0 for the second glyph and on when one character is drawn with
+    /// several.
     pub characters: usize,
+    /// Whether it stands where it does for a reason of its own, and so
+    /// joins no ligature with the glyph before it.
+    pub is_placed: bool,
 }
 
 /// A layout table's lookups for some features, as offsets into the table.
@@ -213,6 +218,15 @@ fn single_in(table: &[u8], at: usize, glyph: u16) -> Option<u16> {
     }
 }
 
+/// The glyphs a multiple substitution subtable draws one with.
+fn sequence_in(table: &[u8], at: usize, glyph: u16) -> Option<Vec<u16>> {
+    let place = covered(table, at + offset(table, at + 2)?, glyph)?;
+    let sequence = at + offset(table, at + 6 + 2 * place)?;
+    (0..offset(table, sequence)?.min(8))
+        .map(|index| u16_at(table, sequence + 2 + 2 * index).ok())
+        .collect()
+}
+
 /// The ligature a subtable makes of the glyphs that start `glyphs`, and of
 /// how many.
 fn ligature_in(table: &[u8], at: usize, glyphs: &[Shaped]) -> Option<(u16, usize)> {
@@ -224,7 +238,9 @@ fn ligature_in(table: &[u8], at: usize, glyphs: &[Shaped]) -> Option<(u16, usize
         let matches = count >= 1
             && count <= glyphs.len()
             && (1..count).all(|part| {
-                u16_at(table, ligature + 2 + 2 * part).ok() == Some(glyphs[part].glyph)
+                let next = glyphs[part];
+                !next.is_placed
+                    && u16_at(table, ligature + 2 + 2 * part).ok() == Some(next.glyph)
             });
         if matches {
             return Some((u16_at(table, ligature).ok()?, count));
@@ -244,44 +260,59 @@ impl Font {
         Lookups::read(self.layout_table(b"GPOS"), script, &[b"kern"], 9)
     }
 
-    /// The glyph `lookups` put in place of one glyph (itself when none).
-    pub fn substituted(&self, lookups: &Lookups, glyph: u16) -> u16 {
+    /// Puts other glyphs in place of these as `lookups` say, each lookup
+    /// over the whole line in turn.
+    pub fn substitute(&self, lookups: &Lookups, glyphs: &mut Vec<Shaped>) {
         let table = self.layout_table(b"GSUB");
-        let singles = lookups.0.iter().filter(|lookup| lookup.kind == 1);
-        singles.fold(glyph, |glyph, lookup| {
-            lookup
-                .subtables
-                .iter()
-                .find_map(|subtable| single_in(table, *subtable, glyph))
-                .unwrap_or(glyph)
-        })
-    }
-
-    /// Joins the glyphs that `lookups` have ligatures for.
-    pub fn join(&self, lookups: &Lookups, glyphs: &mut Vec<Shaped>) {
-        let table = self.layout_table(b"GSUB");
-        for lookup in lookups.0.iter().filter(|lookup| lookup.kind == 4) {
+        for lookup in &lookups.0 {
             let mut out = Vec::with_capacity(glyphs.len());
             let mut at = 0;
             while at < glyphs.len() {
-                let found = lookup
-                    .subtables
-                    .iter()
-                    .find_map(|subtable| ligature_in(table, *subtable, &glyphs[at..]));
-                match found {
-                    Some((glyph, count)) => {
+                let here = glyphs[at];
+                let mut subtables = lookup.subtables.iter().copied();
+                let mut taken = 1;
+                match lookup.kind {
+                    1 => {
+                        let glyph =
+                            subtables.find_map(|subtable| single_in(table, subtable, here.glyph));
+                        out.push(Shaped {
+                            glyph: glyph.unwrap_or(here.glyph),
+                            ..here
+                        });
+                    }
+                    2 => {
+                        let sequence =
+                            subtables.find_map(|subtable| sequence_in(table, subtable, here.glyph));
+                        match sequence.as_deref() {
+                            Some([first, rest @ ..]) => {
+                                out.push(Shaped {
+                                    glyph: *first,
+                                    ..here
+                                });
+                                out.extend(rest.iter().map(|glyph| Shaped {
+                                    glyph: *glyph,
+                                    characters: 0,
+                                    is_placed: false,
+                                }));
+                            }
+                            _ => out.push(here),
+                        }
+                    }
+                    4 => {
+                        let found = subtables
+                            .find_map(|subtable| ligature_in(table, subtable, &glyphs[at..]));
+                        let (glyph, count) = found.unwrap_or((here.glyph, 1));
+                        taken = count;
                         let parts = &glyphs[at..at + count];
                         out.push(Shaped {
                             glyph,
                             characters: parts.iter().map(|part| part.characters).sum(),
+                            ..here
                         });
-                        at += count;
                     }
-                    None => {
-                        out.push(glyphs[at]);
-                        at += 1;
-                    }
+                    _ => out.push(here),
                 }
+                at += taken;
             }
             *glyphs = out;
         }
