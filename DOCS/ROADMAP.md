@@ -10,7 +10,7 @@ built right now.
 
 Decided 2026-10-08: v1 is the common converters done to a high standard
 across documents, PDF, images, and data, not the widest format count.
-Niche formats (MessagePack, CBOR, INI, subtitles, notebooks, ICNS, a
+Niche formats (subtitles, notebooks, ICNS, a
 first-frame GIF) wait until after it; GIF comes back as animation (GIF to
 and from WebP and PNG) or not at all. SQLite is out of v1. In order:
 
@@ -132,7 +132,7 @@ formats.
 | CBOR | cbor | [x] | — | — | Shipped both ways: CBOR <-> JSON and MessagePack through the value hub, RFC 8949. Notes in `formats/cbor.md`. |
 | BSON | bson | [ ] | B | S | MongoDB dumps; BSON <-> JSON with extended JSON for dates and ids. |
 | UBJSON, Smile | ubj | [ ] | D | S | Rare. |
-| Apple plist | plist (XML and binary) | [ ] | A | S | macOS everywhere; binary bplist <-> XML plist <-> JSON is a real daily need. |
+| Apple plist | plist, bplist (XML and binary) | [x] | — | — | Shipped both ways: <-> JSON, MessagePack, and CBOR, XML and `bplist00`. Notes in `formats/plist.md`. |
 | SQLite | sqlite, db | [ ] | S | L | Read the database file format directly: tables to CSV/JSON, one file per table or a chosen table. Enormous value; nobody expects a converter to do it. Writing SQLite from CSV is a second, harder step. |
 | dBase | dbf | [ ] | B | S | Ancient, still everywhere (shapefiles, legacy exports). DBF <-> CSV. |
 | Excel workbook | xlsx | [x] | S | M | Shipped (0.16.0 to 0.28.0): every sheet, typed cells with number formats, merged cells, to and from every row format and Numbers. Notes in `formats/xlsx.md`. |

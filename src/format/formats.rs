@@ -360,6 +360,30 @@ pub static CBOR: Format = Format {
     write_options: &[],
 };
 
+/// A property list in either form; written as XML.
+pub static PLIST: Format = Format {
+    id: "plist",
+    display_name: "Apple property list",
+    extensions: &["plist"],
+    magic: None,
+    category: Category::Data,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[],
+};
+
+/// A property list written in its binary form; either form is read.
+pub static BPLIST: Format = Format {
+    id: "bplist",
+    display_name: "Apple binary property list",
+    extensions: &["bplist"],
+    magic: Some(b"bplist00"),
+    category: Category::Data,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[],
+};
+
 pub static XML: Format = Format {
     id: "xml",
     display_name: "XML",

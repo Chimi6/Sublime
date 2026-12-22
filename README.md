@@ -35,7 +35,8 @@ The formats come in families, and a build can have some of them only:
 
 Name the families you want; naming none (a plain `cargo build`) builds
 every one. They are `data` (CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI,
-MessagePack, CBOR),
+MessagePack, CBOR, Apple
+property lists),
 `spreadsheets` (Excel, OpenDocument spreadsheet), `documents` (Markdown,
 HTML, text, Word, OpenDocument text, RTF, EPUB), `pdf`, `iwork` (Pages,
 Numbers), `images` (PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO, TIFF),

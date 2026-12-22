@@ -43,6 +43,8 @@ pub static FAMILIES: [Family; 10] = [
             &formats::INI,
             &formats::MSGPACK,
             &formats::CBOR,
+            &formats::PLIST,
+            &formats::BPLIST,
         ],
         carries: &[],
         present: cfg!(any(feature = "data", not(feature = "trimmed"))),

@@ -105,6 +105,8 @@ pub mod orient;
 pub mod pages;
 #[cfg(any(feature = "pdf", not(feature = "trimmed")))]
 pub mod pdf;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod plist;
 #[cfg_attr(feature = "trimmed", allow(dead_code, unused_imports))]
 pub mod png;
 #[cfg(any(

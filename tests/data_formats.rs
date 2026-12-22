@@ -204,3 +204,122 @@ fn cbor_truncated_anywhere_is_refused() {
         assert!(convert(&hub::CBOR_TO_JSON, &bytes[..length]).is_err());
     }
 }
+
+#[test]
+fn plists_from_plistlib_read_to_its_values_and_write_its_bytes() {
+    let json = String::from_utf8(fixture("plist/sample.json")).expect("utf-8");
+    let xml = fixture("plist/sample.plist");
+    let binary = fixture("plist/sample.bplist");
+    assert_eq!(text(&hub::PLIST_TO_JSON, &xml), json);
+    assert_eq!(text(&hub::PLIST_TO_JSON, &binary), json);
+    assert_eq!(text(&hub::BPLIST_TO_JSON, &binary), json);
+    // The XML form of a UID is a dictionary, so both make one binary file.
+    for source in [&xml, &binary] {
+        let (written, losses) = convert(&hub::PLIST_TO_BPLIST, source).expect("writes");
+        assert!(losses.is_empty(), "{losses:?}");
+        assert_eq!(written, binary);
+        let (written, losses) = convert(&hub::BPLIST_TO_PLIST, source).expect("writes");
+        assert!(losses.is_empty(), "{losses:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&written),
+            String::from_utf8_lossy(&xml)
+        );
+    }
+}
+
+#[test]
+fn plist_keeps_binary_and_dates_through_cbor() {
+    let binary = fixture("plist/sample.bplist");
+    for converter in [&hub::PLIST_TO_CBOR, &hub::PLIST_TO_MSGPACK] {
+        let (_, losses) = convert(converter, &binary).expect("converts");
+        assert!(losses.is_empty(), "{losses:?}");
+    }
+    let (packed, _) = convert(&hub::PLIST_TO_CBOR, &binary).expect("converts");
+    let (back, _) = convert(&hub::CBOR_TO_BPLIST, &packed).expect("converts");
+    assert_eq!(back, binary);
+}
+
+#[test]
+fn plist_drops_nulls_and_refuses_a_null_document() {
+    let (written, losses) =
+        convert(&hub::JSON_TO_PLIST, br#"{"a":null,"b":[null]}"#).expect("writes");
+    assert_eq!(losses.len(), 1, "{losses:?}");
+    assert_eq!(text(&hub::PLIST_TO_JSON, &written), r#"{"b":[]}"#);
+    assert!(convert(&hub::JSON_TO_PLIST, b"null").is_err());
+    assert!(convert(&hub::JSON_TO_BPLIST, b"null").is_err());
+}
+
+/// A binary plist of these objects, the first on top.
+fn bplist(objects: &[&[u8]]) -> Vec<u8> {
+    let mut file = b"bplist00".to_vec();
+    let mut offsets = Vec::new();
+    for object in objects {
+        offsets.push(file.len() as u16);
+        file.extend_from_slice(object);
+    }
+    let table = file.len() as u64;
+    for offset in offsets {
+        file.extend_from_slice(&offset.to_be_bytes());
+    }
+    file.extend_from_slice(&[0, 0, 0, 0, 0, 0, 2, 1]);
+    file.extend_from_slice(&(objects.len() as u64).to_be_bytes());
+    file.extend_from_slice(&0u64.to_be_bytes());
+    file.extend_from_slice(&table.to_be_bytes());
+    file
+}
+
+#[test]
+fn plist_refuses_hostile_files() {
+    let refused = |bytes: &[u8]| convert(&hub::PLIST_TO_JSON, bytes).is_err();
+    // An array holding itself, once and twice over.
+    assert!(refused(&bplist(&[&[0xa1, 0]])));
+    assert!(refused(&bplist(&[&[0xa2, 0, 0]])));
+    // Each level holds the next one eight times: 8^40 values.
+    let levels: Vec<Vec<u8>> = (1..=40u8)
+        .map(|next| [vec![0xa8], vec![next; 8]].concat())
+        .chain([vec![0x09]])
+        .collect();
+    let levels: Vec<&[u8]> = levels.iter().map(Vec::as_slice).collect();
+    assert!(refused(&bplist(&levels)));
+    // Lengths and references far past the file.
+    for object in [
+        &[0x4f, 0x13, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff][..],
+        &[0x6f, 0x13, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+        &[0xaf, 0x13, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+        &[0xdf, 0x13, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+        &[0xa1, 9],
+    ] {
+        assert!(refused(&bplist(&[object])), "{object:02x?}");
+    }
+    // A trailer that lies about everything.
+    let mut lying = bplist(&[&[0x09]]);
+    let trailer = lying.len() - 32;
+    lying[trailer + 8..].fill(0xff);
+    assert!(refused(&lying));
+    let deep = |open: &str, close: &str| {
+        format!(
+            "<plist>{}<true/>{}</plist>",
+            open.repeat(100_000),
+            close.repeat(100_000)
+        )
+    };
+    assert!(refused(deep("<array>", "</array>").as_bytes()));
+    assert!(refused(deep("<dict><key>a</key>", "</dict>").as_bytes()));
+}
+
+#[test]
+fn plist_truncated_anywhere_is_refused() {
+    let binary = fixture("plist/sample.bplist");
+    for length in 0..binary.len() {
+        assert!(convert(&hub::PLIST_TO_JSON, &binary[..length]).is_err());
+    }
+    let xml = fixture("plist/sample.plist");
+    // The last byte is a newline, which the file does without.
+    let needed = xml.len() - 1;
+    for length in 0..needed {
+        assert!(
+            convert(&hub::PLIST_TO_JSON, &xml[..length]).is_err(),
+            "{length}"
+        );
+    }
+}
