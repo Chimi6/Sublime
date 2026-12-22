@@ -1750,9 +1750,10 @@ const { endTicks } = await mux.copySamples(video, demuxer, source.id, from, coun
   which is as valid and **which browsers do not play**: Chrome 158 and
   Firefox 162 stop with a decoding error at the first change, and ffmpeg
   decodes such a file from its start but not after a seek. `finish` warns
-  of it. Firefox plays an `avc3`
-  file through, but after quick seeks to just before a join its picture
-  can freeze, whoever wrote the file. `DOCS/formats/mp4.md` ("Two streams
+  of it. An `avc3` file, and one with the single `avc1` description of
+  `joinDescriptions` (below), played and sought correctly in desktop
+  Chrome and Firefox; Safari, QuickTime, phones and hardware decoders are
+  untested. `DOCS/formats/mp4.md` ("Two streams
   in one track") has what was tried.
 - **`sublime.joinDescriptions(source, encoder)`** (H.264) makes one plain
   `avc1` description of both streams' parameter sets: the source's as
@@ -1893,7 +1894,7 @@ What each config becomes in MP4, MOV and M4A:
 
 | `codec` | Needs | Written as |
 |---|---|---|
-| `avc1.*`, `avc3.*` | `description` (the `avcC` record): configure the encoder with `avc: { format: "avc" }` | `avc1` with `avcC` |
+| `avc1.*`, `avc3.*` | `description` (the `avcC` record): configure the encoder with `avc: { format: "avc" }` | `avc1` with `avcC`; `avc3.*` as `avc3`, its parameter sets before every key frame too (`sampleEntry: "avc1"` for `avc1`) |
 | `hvc1.*`, `hev1.*` | `description` (`hvcC`): `hevc: { format: "hevc" }` | `hvc1` with `hvcC` |
 | `av01.*` | nothing: the record is read from the first key chunk when there is no `description` | `av01` with `av1C` |
 | `vp09.*` | nothing: the record is made from the codec string | `vp09` with `vpcC` |

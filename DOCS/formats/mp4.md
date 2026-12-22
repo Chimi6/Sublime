@@ -235,14 +235,25 @@ OpenH264.
 | Chrome 158, `<video>` | plays through; 60 of 60 seeks right | the same | **stops at the first join** (decoding error) |
 | Chrome 158, Media Source Extensions | the same | the same | plays, 60 of 60 seeks right |
 | Chrome 158 and Firefox 162, `openDemuxer` into `VideoDecoder` | 192 of 192 frames | 192 of 192 frames | not opened by our reader |
-| Firefox 162, `<video>` | plays through; after some dozens of quick seeks with one to a few frames before a join, **the picture can freeze** (no error; in runs of 80 seeks, two in three of them near a join, 62 went wrong or the run did not end in 90 s, each time; also with ffmpeg's own `avc3` file, not with the source) | plays through; the same runs of 80 seeks ended with every seek right each time | **stops at the first join** (x264's edges) **or shows wrong frames** (OpenH264's) |
+| Firefox 162, `<video>` | plays through; seeks right (below) | plays through; seeks right (below) | **stops at the first join** (x264's edges) **or shows wrong frames** (OpenH264's) |
 | GStreamer (`qtdemux`, `avdec_h264`) | 192 frames | not tried | 192 frames |
+
+Quick seeks in Firefox 162 (headless, software codecs, the frame's number
+read off the picture), LimeKit's measurement of 2026-12-22: 0 wrong frames
+of 12,960 on a single `avc1` join, 0 of 12,960 on an `avc3` join, 0 of
+8,160 on a control encoded whole, 0 of 6,480 on the source. On very busy
+machines its picture has stopped following the seeks: in our runs on
+`avc3` files, and in an earlier pass of LimeKit's on the control, which
+has no join (17 of 480 seeks, 3 of 6 runs). So the stall is not tied to
+joins or to a way of joining; it looks like Firefox under load, the cause
+unknown. Both the single `avc1` and `avc3` play correctly in desktop
+Firefox and Chrome.
 
 The browser's muxer warns of several descriptions. HEVC joined from two
 x265 encodes decodes bit-identically in ffmpeg as `hev1` and as several
 descriptions; no browser here decodes HEVC, and `joinDescriptions` does
-not take it. Not tried: Safari, QuickTime, hardware decoders,
-televisions.
+not take it. Not tried: Safari, QuickTime, phones, hardware
+decoders, televisions.
 
 ### Chapters
 
