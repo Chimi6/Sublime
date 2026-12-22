@@ -983,8 +983,8 @@ export class Muxer {
       throw new Error(`sample ${first} does not start a closed group of pictures (its flags have no 1): copying starts at one that does`);
     }
     for (let sample = first; sample < end; sample += 1) {
-      if (index.offset[sample] < 0 || index.flags[sample] & 16) {
-        throw new Error(`sample ${sample} of the source is damaged or not in one piece`);
+      if (index.flags[sample] & 16) {
+        throw new Error(`sample ${sample} of the source is damaged`);
       }
       if (shown(sample) < start) {
         throw new Error(`sample ${sample} is shown before sample ${first}: the group is not closed`);
@@ -1015,13 +1015,25 @@ export class Muxer {
     const described = state.descriptions[which];
     const wantsSets = state.inBand && types !== null;
     const blob = demuxer.source;
-    const ranged = this.#takesSizes && typeof Blob !== "undefined" && blob instanceof Blob;
+    // A sample that is no run of the file (a transport stream's, a
+    // Matroska track's stored stripped or deflated) is read.
+    const runs = this.#takesSizes && typeof Blob !== "undefined" && blob instanceof Blob
+      && index.offset.subarray(first, end).every((offset) => offset >= 0);
+    // The last sample of a Matroska file may not say how long it lasts:
+    // as long as the one before it that does.
+    const lasts = (sample) => {
+      let from = sample;
+      while (from > 0 && index.duration[from] === 0) {
+        from -= 1;
+      }
+      return index.duration[from];
+    };
     let latest = atTicks;
     let endTicks = atTicks;
     let bytes = 0;
     const entry = (sample, pieces) => {
       const time = ticks(shown(sample));
-      const after = ticks(shown(sample) + index.duration[sample]);
+      const after = ticks(shown(sample) + lasts(sample));
       latest = Math.max(latest, time);
       endTicks = Math.max(endTicks, after);
       bytes += index.size[sample];
@@ -1043,7 +1055,9 @@ export class Muxer {
     };
     for (let next = first; next < end;) {
       const entries = [];
-      if (ranged) {
+      // An AV1 track without a description is described by its first key
+      // sample's bytes, so those are read.
+      if (runs && !state.needsBytes) {
         const until = Math.min(end, next + COPY_SAMPLES);
         // Where the sets go is in the first bytes of a key sample.
         const keys = [];

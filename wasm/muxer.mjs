@@ -835,12 +835,74 @@ groupedDemuxer.close();
   check(/JPEG or a PNG/.test(said), `a cover that is no picture is refused: ${said}`);
 }
 
+// --- 13. Samples copied out of the containers without an index ---
+// The demuxer's packets of a Matroska, WebM or transport stream file into
+// an MP4: from ranges of the file where they are runs of it, read through
+// the module where they are not (stripped, deflated, PES packets), a
+// transport stream's length-prefixed. Then AAC of this module's encoder
+// beside the copied pictures.
 const tone = async (sampleRate, frames) => {
   const encoder = await sublime.createAudioEncoder("aac", { sampleRate, channels: 1, quality: 70 });
   const made = await encoder.encode([Float32Array.from({ length: frames }, (_, index) => Math.sin(index / sampleRate * 440 * 2 * Math.PI) * 0.5)]);
   const { packets: last, padding } = await encoder.finish();
   return { encoder, packets: [...made, ...last], padding };
 };
+for (const [name, direct] of [
+  ["h264-aac.mkv", true], ["h264-stripped.mkv", false], ["h264-adts.ts", false], ["hevc-adts.ts", false],
+  ["hevc-opus.mkv", true], ["vp9-opus.webm", true], ["av1-opus.webm", true], ["laced-groups.mkv", false],
+]) {
+  for (const layout of ["end", "faststart", "fragmented"]) {
+    const what = `copied from ${name} (${layout})`;
+    const demuxer = await sublime.openDemuxer(new Blob([readFileSync(`tests/fixtures/demux/${name}`)]), { index: "lazy" });
+    const picture = demuxer.tracks.find((track) => track.kind === "video");
+    const index = await demuxer.index(picture.id);
+    check(index.offset.every((offset) => offset >= 0) === direct, `${what}: its samples are ${direct ? "" : "not "}runs of the file`);
+    const first = index.keyframes[0];
+    // An open group is not where a copy may start; to the end from there.
+    const count = index.count - first;
+    let ranges = 0;
+    const written = sink();
+    const pieces = [];
+    const mux = sublime.createMuxer("mp4", { layout, onData: (data, position) => {
+      ranges += data instanceof Uint8Array ? 0 : 1;
+      pieces.push([data, position]);
+    } });
+    const track = mux.addTrack(
+      { codec: picture.codecString, description: picture.description ?? undefined, codedWidth: picture.codedWidth, codedHeight: picture.codedHeight },
+      { timescale: 90_000 },
+    );
+    const { encoder, packets: spoken, padding } = await tone(48_000, 48_000);
+    const audio = mux.addTrack(encoder.config, { encoderDelay: encoder.encoderDelay });
+    const { endTicks } = await mux.copySamples(track, demuxer, picture.id, first, count, { atTicks: 0 });
+    for (const [at, packet] of spoken.entries()) {
+      await mux.addChunk(audio, packet, { timestamp: Math.round(at * 1024 / 48_000 * 1e6), key: true });
+    }
+    await mux.setPadding(audio, padding);
+    const finished = await mux.finish();
+    for (const [data, position] of pieces) {
+      written.onData(data instanceof Uint8Array ? data : new Uint8Array(await data.blob.slice(data.start, data.end).arrayBuffer()), position);
+    }
+    const file = written.file();
+    check((ranges > 0) === (direct && layout !== "fragmented"), `${what}: ${ranges} ranges of the source`);
+    check(finished.warnings.length === 0, `${what}: ${finished.warnings}`);
+    const joined = await sublime.openDemuxer(new Blob([file]));
+    const [out, heard] = joined.tracks;
+    const copied = await joined.index(out.id);
+    check(copied.count === count && heard.encoderDelay === 1024 && heard.padding === padding, `${what}: ${copied.count} samples of ${count}, sound ${heard.encoderDelay}, ${heard.padding} (${padding})`);
+    const [before, after] = [await demuxer.read(picture.id, first, count), await joined.read(out.id, 0, count)];
+    check(after.every(({ data }, at) => same(data, before[at].data)), `${what}: every packet is the source's`);
+    const shown = (from, at, start) => (from.dts[at] + from.ptsOffset[at] - start) / from.timescale;
+    const zero = index.dts[first] + index.ptsOffset[first];
+    const off = Math.max(...after.map((_, at) => Math.abs(shown(copied, at, copied.startTicks) - shown(index, first + at, zero))));
+    check(off <= 0.5 / 90_000 + 1e-9, `${what}: every picture at the source's time, to half a tick: ${off}`);
+    check(endTicks > Math.max(...after.map((_, at) => shown(copied, at, copied.startTicks) * 90_000)), `${what}: it ends after its last picture: ${endTicks}`);
+    const probed = ffprobe(`from-${name}-${layout}.mp4`, file);
+    check(!probed || probed.errors === "", `${what}: ffprobe: ${JSON.stringify(probed)}`);
+    joined.close();
+    demuxer.close();
+  }
+}
+
 // The delay and the padding are samples, whatever the track counts in.
 for (const timescale of [24_000, 96_000, 1_000_000]) {
   const { encoder, packets: spoken, padding } = await tone(48_000, 48_000);
