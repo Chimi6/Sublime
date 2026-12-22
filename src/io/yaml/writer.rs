@@ -116,7 +116,7 @@ fn write_scalar(tree: &Tree, node: u32, out: &mut ChunkedText<'_>) {
                 out.push_str(&text);
             }
         }
-        Data::Text(span) => {
+        Data::Text(span) | Data::Binary(span) => {
             let text = tree.str(span);
             if is_plain_safe(text) {
                 out.push_str(text);

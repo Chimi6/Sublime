@@ -121,7 +121,7 @@ fn write_inline<'t>(
             let _ = write!(out, "{number}");
         }
         Data::Float(number) => write_float(out, number),
-        Data::Text(span) => write_string(out, tree.str(span)),
+        Data::Text(span) | Data::Binary(span) => write_string(out, tree.str(span)),
         Data::Datetime(span) => out.push_str(tree.str(span)),
         Data::Array(_) => {
             out.push('[');

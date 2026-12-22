@@ -11,6 +11,8 @@ pub mod alac;
 pub mod base64;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod bmp;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod cbor;
 #[cfg(any(
     feature = "data",
     feature = "spreadsheets",
@@ -49,6 +51,8 @@ pub mod html;
 pub mod ico;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod id3;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod ini;
 #[cfg(any(feature = "media", feature = "heic", not(feature = "trimmed")))]
 pub mod isobmff;
 #[cfg(any(
@@ -70,6 +74,8 @@ pub mod matroska;
 pub mod mp3;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod mpegts;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod msgpack;
 #[cfg(any(feature = "game", not(feature = "trimmed")))]
 pub mod n64;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
@@ -99,6 +105,8 @@ pub mod orient;
 pub mod pages;
 #[cfg(any(feature = "pdf", not(feature = "trimmed")))]
 pub mod pdf;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod plist;
 #[cfg_attr(feature = "trimmed", allow(dead_code, unused_imports))]
 pub mod png;
 #[cfg(any(

@@ -4,7 +4,7 @@
 // family converts too (media copies a FLAC file's frames into and out of
 // its containers, with no FLAC codec), so a bundle with either lists it.
 export const FAMILIES = {
-  data: ["csv", "tsv", "json", "jsonl", "yaml", "toml", "xml"],
+  data: ["csv", "tsv", "json", "jsonl", "yaml", "toml", "xml", "ini", "msgpack", "cbor", "plist", "bplist"],
   spreadsheets: ["xlsx", "ods"],
   documents: ["markdown", "markdown-json", "html", "text", "docx", "odt", "rtf", "epub"],
   pdf: ["pdf"],

@@ -43,6 +43,9 @@ pub enum Data {
     Text(Span),
     /// A date, time, or datetime as written (TOML's four forms).
     Datetime(Span),
+    /// Bytes, held as their base64 text: what every text format writes,
+    /// and the binary formats decode (`Tree::bytes`).
+    Binary(Span),
     Array(Children),
     Table(Children),
 }
@@ -111,6 +114,24 @@ impl Tree {
             start,
             end: self.text.len() as u32,
         }
+    }
+
+    /// Interns `bytes` as the base64 text a `Data::Binary` holds.
+    pub fn intern_base64(&mut self, bytes: &[u8]) -> Span {
+        let start = self.text.len() as u32;
+        crate::io::base64::encode(bytes, &mut self.text);
+        Span {
+            start,
+            end: self.text.len() as u32,
+        }
+    }
+
+    /// The bytes of a `Data::Binary`.
+    pub fn bytes(&self, span: Span) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        // Only `intern_base64` makes such a span, so it always decodes.
+        let _ = crate::io::base64::decode(self.str(span), &mut bytes);
+        bytes
     }
 
     /// Adds a node with no sibling; the caller links it with `append`.

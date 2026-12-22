@@ -367,6 +367,50 @@ static CONVERTERS: &[Entry] = &[
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
     hub::XML_TO_YAML.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::INI_TO_JSON.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::JSON_TO_INI.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::MSGPACK_TO_JSON.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::JSON_TO_MSGPACK.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::CBOR_TO_JSON.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::JSON_TO_CBOR.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::CBOR_TO_MSGPACK.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::MSGPACK_TO_CBOR.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::PLIST_TO_JSON.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::BPLIST_TO_JSON.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::JSON_TO_PLIST.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::JSON_TO_BPLIST.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::PLIST_TO_BPLIST.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::BPLIST_TO_PLIST.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::MSGPACK_TO_PLIST.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::MSGPACK_TO_BPLIST.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::PLIST_TO_MSGPACK.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::BPLIST_TO_MSGPACK.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::CBOR_TO_PLIST.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::CBOR_TO_BPLIST.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::PLIST_TO_CBOR.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::BPLIST_TO_CBOR.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
     csv_to_json::TSV_TO_JSON.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
     csv_to_json::CSV_TO_JSONL.entry(),
@@ -978,6 +1022,8 @@ mod tests {
                 "aac",
                 "aiff",
                 "bmp",
+                "bplist",
+                "cbor",
                 "csv",
                 "cur",
                 "docx",
@@ -986,6 +1032,7 @@ mod tests {
                 "heic",
                 "html",
                 "ico",
+                "ini",
                 "jpeg",
                 "json",
                 "jsonl",
@@ -996,6 +1043,7 @@ mod tests {
                 "mov",
                 "mp3",
                 "mp4",
+                "msgpack",
                 "n64",
                 "numbers",
                 "ods",
@@ -1008,6 +1056,7 @@ mod tests {
                 "pbm",
                 "pdf",
                 "pgm",
+                "plist",
                 "png",
                 "ppm",
                 "qoi",

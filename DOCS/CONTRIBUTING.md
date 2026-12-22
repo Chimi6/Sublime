@@ -108,7 +108,7 @@ switch the code reads.
 
 | Family | Formats |
 |---|---|
-| `data` | CSV, TSV, JSON, JSON Lines, YAML, TOML, XML |
+| `data` | CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists (XML and binary) |
 | `spreadsheets` | Excel (xlsx), OpenDocument spreadsheet (ods) |
 | `documents` | Markdown, Markdown events (markdown-json), HTML, text, Word (docx), OpenDocument text (odt), RTF, EPUB |
 | `pdf` | PDF (and the fonts it is set in) |
