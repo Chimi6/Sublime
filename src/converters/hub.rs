@@ -11,7 +11,10 @@ use crate::converters::input::{decoded_input, read_text_document};
 use crate::event::Context;
 use crate::format::Format;
 use crate::format::formats;
+use crate::io::contentline::{self, Dialect};
+use crate::io::ical::ICALENDAR;
 use crate::io::json::{self, JsonWriter, from_tree};
+use crate::io::vcard::VCARD;
 use crate::io::{cbor, ini, msgpack, plist, toml, xml, yaml};
 use crate::limits;
 use crate::value::{ChunkedText, Data, Span, Tree};
@@ -29,6 +32,8 @@ pub enum HubFormat {
     Plist,
     /// Read in either form, written as binary.
     Bplist,
+    /// vCard or iCalendar.
+    ContentLines(&'static Dialect),
 }
 
 pub struct HubPair {
@@ -108,6 +113,11 @@ fn read(
                 context.loss(name, Location::default(), note);
             }
             Ok((parsed.tree, parsed.root))
+        }
+        HubFormat::ContentLines(dialect) => {
+            let tree = read_content_lines(&mut input, dialect, name, context)?;
+            let root = tree.root;
+            Ok((tree, root))
         }
         HubFormat::Toml => {
             let text = read_text_document(&mut input)?;
@@ -231,6 +241,11 @@ fn write(
             plist::write_binary(tree, node, &mut bytes, &mut losses);
             write_binary_document(&bytes, losses, output, name, context)
         }
+        HubFormat::ContentLines(dialect) => {
+            let written = contentline::write(tree, node, dialect)
+                .map_err(|message| ConvertError::Unsupported(message.into_owned()))?;
+            write_binary_document(written.out.as_bytes(), written.notes, output, name, context)
+        }
         HubFormat::Yaml => {
             let mut text = ChunkedText::new(output);
             yaml::write_document(tree, node, &mut text);
@@ -254,13 +269,35 @@ fn write(
 }
 
 /// Reads a binary document whole, within the budget every reader keeps.
-fn read_binary_document(input: &mut Input<'_>) -> Result<Vec<u8>, ConvertError> {
+pub fn read_binary_document(input: &mut Input<'_>) -> Result<Vec<u8>, ConvertError> {
     let mut bytes = Vec::new();
     input.take(limits::BUDGET + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limits::BUDGET {
         return Err(std::io::Error::from(limits::LimitError::OverBudget).into());
     }
     Ok(bytes)
+}
+
+/// Contacts or a calendar.
+pub fn read_content_lines(
+    input: &mut Input<'_>,
+    dialect: &Dialect,
+    name: &'static str,
+    context: &mut Context<'_>,
+) -> Result<Tree, ConvertError> {
+    let parsed = contentline::parse(&read_binary_document(input)?, dialect).map_err(|error| {
+        ConvertError::Malformed {
+            location: Location {
+                line: error.line,
+                column: 0,
+            },
+            message: error.message.into_owned(),
+        }
+    })?;
+    for note in parsed.notes {
+        context.loss(name, Location::default(), note);
+    }
+    Ok(parsed.tree)
 }
 
 fn write_binary_document(
@@ -306,6 +343,46 @@ fn not_a_table(what: &str) -> ConvertError {
 const TOML_READ: &str = "dates and times become strings";
 const XML_READ: &str = "attributes become @-keys, text #text, repeated elements arrays, every value a string; comments, processing instructions, the doctype, and the order of text against elements in mixed content are dropped";
 const XML_WRITE: &str = "a document without one root member is wrapped in <root>, and numbers, booleans, and dates become text";
+
+pub static VCF_TO_JSON: HubPair = HubPair {
+    name: "vcf-to-json",
+    from: &formats::VCF,
+    to: &formats::JSON,
+    read: HubFormat::ContentLines(&VCARD),
+    write: HubFormat::Json,
+    fidelity: Fidelity::Conditional(
+        "every card and property is kept; quoted-printable and charsets are decoded, and lines that are not properties are dropped",
+    ),
+};
+
+pub static JSON_TO_VCF: HubPair = HubPair {
+    name: "json-to-vcf",
+    from: &formats::JSON,
+    to: &formats::VCF,
+    read: HubFormat::Json,
+    write: HubFormat::ContentLines(&VCARD),
+    fidelity: Fidelity::Conditional("the JSON must be cards as vcf-to-json writes them"),
+};
+
+pub static ICS_TO_JSON: HubPair = HubPair {
+    name: "ics-to-json",
+    from: &formats::ICS,
+    to: &formats::JSON,
+    read: HubFormat::ContentLines(&ICALENDAR),
+    write: HubFormat::Json,
+    fidelity: Fidelity::Conditional(
+        "every component and property is kept, recurrence rules as written; lines that are not properties are dropped",
+    ),
+};
+
+pub static JSON_TO_ICS: HubPair = HubPair {
+    name: "json-to-ics",
+    from: &formats::JSON,
+    to: &formats::ICS,
+    read: HubFormat::Json,
+    write: HubFormat::ContentLines(&ICALENDAR),
+    fidelity: Fidelity::Conditional("the JSON must be calendars as ics-to-json writes them"),
+};
 
 pub static TOML_TO_JSON: HubPair = HubPair {
     name: "toml-to-json",

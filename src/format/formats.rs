@@ -458,6 +458,54 @@ pub static BPLIST: Format = Format {
     write_options: &[],
 };
 
+/// One NumPy array.
+pub static NPY: Format = Format {
+    id: "npy",
+    display_name: "NumPy array",
+    extensions: &["npy"],
+    magic: Some(b"\x93NUMPY"),
+    category: Category::Data,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[],
+};
+
+/// A ZIP of named NumPy arrays; `--sheet` picks one.
+pub static NPZ: Format = Format {
+    id: "npz",
+    display_name: "NumPy archive",
+    extensions: &["npz"],
+    magic: None,
+    category: Category::Data,
+    also_pictures: false,
+    read_options: &[Setting::Sheet],
+    write_options: &[],
+};
+
+/// Contacts (vCard 2.1, 3.0, 4.0).
+pub static VCF: Format = Format {
+    id: "vcf",
+    display_name: "vCard",
+    extensions: &["vcf", "vcard"],
+    magic: Some(b"BEGIN:VCARD"),
+    category: Category::Data,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[],
+};
+
+/// A calendar (iCalendar, RFC 5545).
+pub static ICS: Format = Format {
+    id: "ics",
+    display_name: "iCalendar",
+    extensions: &["ics", "ical", "ifb"],
+    magic: Some(b"BEGIN:VCALENDAR"),
+    category: Category::Data,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[],
+};
+
 pub static XML: Format = Format {
     id: "xml",
     display_name: "XML",

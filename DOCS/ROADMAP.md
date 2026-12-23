@@ -144,7 +144,7 @@ formats.
 | Apache Arrow IPC / Feather | arrow, feather | [ ] | B | M | Flatbuffers metadata plus raw buffers. Read first. |
 | Avro | avro | [ ] | B | M | Schema in the container; deflate or snappy blocks. |
 | ORC | orc | [ ] | D | L | Rare outside Hadoop. |
-| NumPy | npy, npz | [ ] | A | S | `npy` is a header plus raw array: trivial and loved. `npz` needs ZIP. To CSV/JSON. |
+| NumPy | npy, npz | [x] | A | S | Shipped: every numeric, boolean, string and record dtype to CSV, TSV, JSON and the spreadsheets, `npz` arrays as sheets, numeric tables to `npy`. Notes in `formats/npy.md`. |
 | MATLAB | mat | [ ] | B | M | v5 format is documented; v7.3 is HDF5 (see below). |
 | HDF5 | h5, hdf5 | [ ] | C | XL | Huge spec; a reader for the common subset (contiguous and chunked datasets, gzip filter) is feasible. |
 | NetCDF | nc | [ ] | C | M | Classic format is small; NetCDF-4 is HDF5. |
@@ -154,8 +154,8 @@ formats.
 | ASN.1 DER, PEM | der, pem, crt, cer | [ ] | A | M | PEM <-> DER is base64 with armor (trivial). DER to JSON (a readable dump of a certificate) needs the ASN.1 keystone. No cryptography. |
 | JWK, JWT | jwk, jwt | [ ] | B | S | Decode to JSON; no signing or verification. |
 | BibTeX, RIS, EndNote | bib, ris, enw | [ ] | B | S | Citation formats; academics convert these constantly. To and from JSON and each other. |
-| vCard | vcf | [ ] | A | S | Contacts to CSV/JSON and back. |
-| iCalendar | ics | [ ] | A | S | Events to CSV/JSON; also CSV to ICS for bulk imports. |
+| vCard | vcf | [x] | A | S | Shipped: 2.1, 3.0 and 4.0 to and from JSON (nothing lost) and CSV. Notes in `formats/vcf.md`. |
+| iCalendar | ics | [x] | A | S | Shipped: events, to-dos, time zones and alarms to and from JSON (nothing lost) and CSV; a table makes a bulk import. Notes in `formats/ics.md`. |
 | Chess PGN and FEN | pgn | [ ] | B | S | Games to JSON; novelty with a real audience. |
 | GraphQL, OpenAPI | graphql, yaml | [ ] | D | — | Schema languages, not data; out of scope unless as YAML/JSON. |
 

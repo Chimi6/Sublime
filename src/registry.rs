@@ -43,6 +43,8 @@ use crate::converters::html_to_pages::HtmlToPages;
 use crate::converters::html_to_text::HtmlToText;
 #[cfg(any(feature = "data", not(feature = "trimmed")))]
 use crate::converters::hub;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+use crate::converters::ics;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 use crate::converters::image;
 #[cfg(any(feature = "data", not(feature = "trimmed")))]
@@ -68,6 +70,8 @@ use crate::converters::markdown_to_text::MarkdownToText;
 use crate::converters::media;
 #[cfg(any(feature = "game", not(feature = "trimmed")))]
 use crate::converters::n64;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+use crate::converters::npy;
 #[cfg(any(
     all(feature = "data", feature = "iwork"),
     all(feature = "spreadsheets", feature = "iwork"),
@@ -143,6 +147,8 @@ use crate::converters::to_numbers;
     not(feature = "trimmed")
 ))]
 use crate::converters::to_pdf;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+use crate::converters::vcard;
 #[cfg(any(
     all(feature = "data", feature = "spreadsheets"),
     all(feature = "spreadsheets", feature = "documents"),
@@ -346,6 +352,66 @@ static CONVERTERS: &[Entry] = &[
     rtf::HTML_TO_RTF.entry(),
     #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     rtf::TEXT_TO_RTF.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    npy::NPY_TO_CSV.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    npy::NPY_TO_TSV.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    npy::NPY_TO_JSON.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    npy::NPZ_TO_CSV.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    npy::NPZ_TO_TSV.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    npy::NPZ_TO_JSON.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    npy::CSV_TO_NPY.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    npy::TSV_TO_NPY.entry(),
+    #[cfg(any(
+        all(feature = "data", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
+    npy::NPY_TO_XLSX.entry(),
+    #[cfg(any(
+        all(feature = "data", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
+    npy::NPZ_TO_XLSX.entry(),
+    #[cfg(any(
+        all(feature = "data", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
+    npy::NPY_TO_ODS.entry(),
+    #[cfg(any(
+        all(feature = "data", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
+    npy::NPZ_TO_ODS.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::VCF_TO_JSON.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    vcard::VCF_TO_CSV.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    vcard::VCF_TO_TSV.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::JSON_TO_VCF.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    vcard::CSV_TO_VCF.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    vcard::TSV_TO_VCF.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::ICS_TO_JSON.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    ics::ICS_TO_CSV.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    ics::ICS_TO_TSV.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    hub::JSON_TO_ICS.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    ics::CSV_TO_ICS.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    ics::TSV_TO_ICS.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
     hub::TOML_TO_JSON.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
@@ -965,9 +1031,9 @@ mod tests {
                 }
                 let planned = plan(all_converters(), from, to, &options);
                 let either_is_pdf = *from == &PDF || *to == &PDF;
-                // Nothing is written as a cursor or a database, and no PDF is
-                // traced.
-                let writable = !matches!(to.id, "cur" | "sqlite")
+                // Nothing is written as a cursor, a database or a NumPy
+                // archive, and no PDF is traced.
+                let writable = !matches!(to.id, "cur" | "sqlite" | "npz")
                     && (*from != &PDF || to.id != "svg");
                 let tables_from_pdf = *from == &PDF && to.category == Category::Data;
                 let expected = writable
@@ -1085,6 +1151,7 @@ mod tests {
                 "heic",
                 "html",
                 "ico",
+                "ics",
                 "ini",
                 "jpeg",
                 "json",
@@ -1098,6 +1165,8 @@ mod tests {
                 "mp4",
                 "msgpack",
                 "n64",
+                "npy",
+                "npz",
                 "numbers",
                 "ods",
                 "odt",
@@ -1123,6 +1192,7 @@ mod tests {
                 "ts",
                 "tsv",
                 "v64",
+                "vcf",
                 "wav",
                 "webm",
                 "webp",

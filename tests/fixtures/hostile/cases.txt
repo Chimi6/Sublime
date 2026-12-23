@@ -256,3 +256,21 @@ sqlite-cut.db csv error
 sqlite-page-size.db csv error
 sqlite-all-reserved.db csv error
 sqlite-encoding.db csv error
+# NumPy: lengths, shapes and sizes past the file, and a pickle.
+npy-header-past-end.npy json error
+npy-header-4gib.npy json error
+npy-shape-overflow.npy json error
+npy-shape-past-end.npy json error
+npy-empty-rows.npy json error
+npy-empty-strings.npy json error
+npy-wide-field.npy json error
+npy-object.npy json error
+npy-deep-descr.npy json error
+npz-size-lies.npz json error
+# vCard: cut short, and cards nested past the limit.
+vcf-no-end.vcf json error
+vcf-deep-agent.vcf json error
+# iCalendar: cut short, nested past the limit, and a duration past any calendar.
+ics-no-end.ics csv error
+ics-deep.ics json error
+ics-huge-duration.ics csv ok

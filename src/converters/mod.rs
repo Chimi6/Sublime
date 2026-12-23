@@ -65,6 +65,8 @@ pub mod html_to_pages;
 pub mod html_to_text;
 #[cfg(any(feature = "data", not(feature = "trimmed")))]
 pub mod hub;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod ics;
 #[cfg_attr(feature = "trimmed", allow(dead_code, unused_imports))]
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod image;
@@ -100,6 +102,8 @@ pub mod media;
 pub mod mp3_copy;
 #[cfg(any(feature = "game", not(feature = "trimmed")))]
 pub mod n64;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod npy;
 #[cfg(any(
     feature = "spreadsheets",
     all(feature = "data", feature = "iwork"),
@@ -151,6 +155,8 @@ pub mod pages_to_xlsx;
 pub mod pdf_to_document;
 #[cfg(any(all(feature = "documents", feature = "pdf"), not(feature = "trimmed")))]
 pub mod pdf_to_text;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod properties;
 #[cfg(any(feature = "data", not(feature = "trimmed")))]
 pub mod rows;
 #[cfg(any(
@@ -213,6 +219,9 @@ pub mod to_pdf;
     not(feature = "trimmed")
 ))]
 pub mod xlsx_to_csv;
+
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod vcard;
 
 // Without the audio family, what stands in for the audio converter: what
 // the WebAssembly module asks before it writes samples, which finds no

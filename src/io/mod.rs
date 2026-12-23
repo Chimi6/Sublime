@@ -23,6 +23,8 @@ pub mod ccitt;
     not(feature = "trimmed")
 ))]
 pub mod cjk;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod contentline;
 pub mod csv;
 pub mod deflate;
 pub mod digits;
@@ -51,6 +53,8 @@ pub mod hevc;
     not(feature = "trimmed")
 ))]
 pub mod html;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod ical;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod ico;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
@@ -88,6 +92,8 @@ pub mod msgpack;
 pub mod n64;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod netpbm;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod npy;
 #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
 pub mod ods;
 #[cfg(any(
@@ -192,3 +198,8 @@ pub mod font;
 #[cfg(not(any(feature = "pdf", not(feature = "trimmed"))))]
 #[path = "absent/pdf.rs"]
 pub mod pdf;
+
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod vcard;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub(crate) mod words;
