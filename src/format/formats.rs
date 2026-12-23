@@ -720,6 +720,28 @@ pub static AAC: Format = Format {
     ],
 };
 
+/// Windows Media Audio in ASF, Microsoft's container, and the sound of
+/// the same container's other files: `.asf`, and video (`.wmv`), of which
+/// the sound alone is read. All start with the same GUID. Read only.
+pub static WMA: Format = Format {
+    id: "wma",
+    display_name: "Windows Media Audio",
+    extensions: &["wma", "asf", "wmv"],
+    magic: Some(&[
+        0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE,
+        0x6C,
+    ]),
+    category: Category::Audio,
+    also_pictures: false,
+    read_options: &[
+        Setting::AudioTrack,
+        Setting::Start,
+        Setting::End,
+        Setting::StripMetadata,
+    ],
+    write_options: &[],
+};
+
 /// MPEG audio Layer III. A file starts with a frame or with an ID3 tag,
 /// neither a signature to tell it by: its extension says what it is.
 pub static MP3: Format = Format {

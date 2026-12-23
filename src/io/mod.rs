@@ -8,6 +8,8 @@ pub mod aacenc;
 pub mod aiff;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod alac;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub mod asf;
 pub mod base64;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod bmp;
@@ -153,6 +155,8 @@ pub mod vorbis;
 pub mod wav;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod webp;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub mod wma;
 #[cfg(any(
     feature = "data",
     feature = "spreadsheets",

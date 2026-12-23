@@ -547,13 +547,11 @@ fn codecs_without_a_decoder_are_refused_by_name() {
 }
 
 #[test]
-fn mpeg_layer_two_and_wma_files_are_refused_by_name_not_as_no_audio() {
+fn mpeg_layer_two_and_later_wma_files_are_refused_by_name_not_as_no_audio() {
     for (name, codec, container, rate, channels) in [
         ("refused/tone.mp2", "mp2", "mp2", 48_000, 2),
         ("refused/tone-mpeg2.mp2", "mp2", "mp2", 24_000, 1),
         ("refused/id3-tone.mp2", "mp2", "mp2", 48_000, 2),
-        ("refused/tone-v1.wma", "wma", "asf", 48_000, 2),
-        ("refused/tone-v2.wma", "wma", "asf", 48_000, 2),
     ] {
         let bytes = fixture(name);
         let error = decode_with(&bytes, Options::default())
@@ -596,7 +594,6 @@ fn mpeg_layer_two_and_wma_files_are_refused_by_name_not_as_no_audio() {
     let tag_at = object + 78;
     assert_eq!(wma[tag_at..tag_at + 2], [0x61, 0x01], "WMA 2's tag");
     for (tag, codec, words) in [
-        (0x0160, "wma", "Windows Media Audio 1"),
         (0x0162, "wma", "Windows Media Audio 9 Professional"),
         (0x0163, "wma", "Windows Media Audio 9 Lossless"),
         (0x000A, "wma", "Windows Media Audio 9 Voice"),
@@ -609,6 +606,9 @@ fn mpeg_layer_two_and_wma_files_are_refused_by_name_not_as_no_audio() {
             .expect("refused");
         assert_eq!(error.code(), "codec-unsupported", "{tag:#06x}: {error}");
         assert_eq!(error.codec(), Some(codec), "{tag:#06x}");
+        let info = decode::probe_slice(&bytes).expect("probe");
+        assert_eq!((info.codec.as_str(), info.container), (codec, "asf"));
+        assert_eq!((info.sample_rate, info.decodable), (48_000, false));
         assert!(error.to_string().contains(words), "{tag:#06x}: {error}");
     }
     // A Layer II frame or two in noise is not taken for a file of them.
@@ -635,6 +635,7 @@ fn a_description_has_a_depth_only_for_lossless_codecs_and_frames_with_its_second
         "alac",
         "vorbis",
         "opus",
+        "wma",
         "containers",
         "mp4",
         "ts",

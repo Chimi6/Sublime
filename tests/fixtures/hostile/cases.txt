@@ -137,6 +137,18 @@ audio-mp3-layer-two.mp3 wav error
 audio-mp3-free-format-alone.mp3 wav error
 audio-mp3-description-lies.mp3 wav ok
 audio-mp3-one-header.mp3 wav error
+audio-wma-header-exabytes.wma wav error
+audio-wma-object-of-nothing.wma wav error
+audio-wma-packets-of-4gib.wma wav error
+audio-wma-packets-of-nothing.wma wav error
+audio-wma-packets-of-one-byte.wma wav error
+audio-wma-data-exabytes.wma wav ok
+audio-wma-plays-for-ages.wma wav ok
+audio-wma-codec-packet-of-nothing.wma wav error
+audio-wma-no-rate.wma wav error
+audio-wma-255-channels.wma flac error
+audio-wma-bitrate-32gib.wma wav error
+audio-wma-ends-in-its-header.wma wav error
 # Containers (scripts/gen-container-hostile.py): EBML sizes and nesting that lie,
 # lacing past its block, seek indexes astray, Ogg pages and headers that are
 # not what they say.

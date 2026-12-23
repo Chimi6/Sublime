@@ -244,6 +244,7 @@ below are what ffmpeg covers until our own code replaces it.
 | Ogg Vorbis | ogg, oga | [~] | B | L | The container is read and written and its streams (Vorbis, Opus, FLAC) copied to and from Matroska, WebM and FLAC files (`DOCS/formats/ogg.md`). Decoder feasible; encoder XL. |
 | Opus | opus | [~] | C | XL | Opus files are read, written and cut to the sample without decoding; the codec itself is External. |
 | AAC, M4A, ALAC | aac, m4a | [~] | C | XL | M4A is read and written as a container (`DOCS/formats/mp4.md`): its tracks are copied, tagged, cut, and taken out of a video, whatever their codec. Decoding is not there: ALAC decode is M and documented; AAC is External. |
+| WMA | wma, asf, wmv | [~] | C | L | Windows Media Audio 1 and 2, the codec of nearly every `.wma` file, decoded by our own decoder, and the sound of ASF and WMV files (`DOCS/formats/wma.md`). Read only. Professional, Lossless and Voice, and protected files, are refused by name. |
 | WavPack, APE, TTA | wv, ape, tta | [ ] | D | L | Niche lossless codecs. |
 | MIDI | mid, midi | [ ] | A | S | To JSON/CSV (events) and back is trivial and useful. MIDI -> WAV needs a synthesizer: a small general-MIDI sine or wavetable renderer is B and fun. |
 | Tracker modules | mod, xm, s3m, it | [ ] | B | M | Rendering modules to WAV is a well-trodden path and a genuine novelty. MOD is S. |

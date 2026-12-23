@@ -6,6 +6,12 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- **Windows Media Audio** (`sublime convert song.wma song.flac`): versions 1 and 2, the codec of nearly every `.wma` file, decoded by our own decoder at every rate and bitrate, and the sound of `.asf` and `.wmv` files, to WAV, AIFF, FLAC, MP3, AAC and M4A, with tags and cover art. `--start` and `--end` jump to the span by the packets' times, and `--audio-track` chooses among several. The samples are ffmpeg's to a fiftieth of a 16-bit step on what its encoder writes, and the start and end are the source's, where ffmpeg cuts the first 46 ms (`DOCS/formats/wma.md`); ten minutes decode in 0.29 s against ffmpeg's 0.47 on one core (`DOCS/benchmarks/wma-wav.md`). Files protected by DRM are refused by name (`wma-drm`), and so are Windows Media Audio 9 Professional, Lossless and Voice.
+- In the browser: `decodeAudio`, `probeAudio` and `convert` read the same files in the full modules and the `sublime-audio` bundles. `probeAudio` says `codec: "wma"`, `decodable: true`; two warnings are new, `wma-damaged-silence` and `asf-cut-short`, and a note, `asf-start-by-time`.
+- The library: `io::asf`, `io::wma`, `Coding::Wma`, `PacketDecoder::reset_at` (a reset told which frame comes next), and `converters::decoded`.
+
 ## [1.8.0] - 2026-12-22
 
 ### Changed

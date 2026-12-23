@@ -494,7 +494,7 @@ const decoding = sublime.decodeAudio(file, { start: 30, end: 90 });
 // whether or not the loop below has begun.
 const { sampleRate, channels: count, decodable, codec } = await decoding.info;
 if (!decodable) {
-  // Described, but no decoder here for `codec` (WMA in ASF, AC-3, ...):
+  // Described, but no decoder here for `codec` (AC-3, protected WMA, ...):
   // the loop below would reject with codec-unsupported. Check first.
 }
 for await (const { channels, frameOffset } of decoding) {
@@ -510,7 +510,8 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
 - **What is decoded.** WAV (RIFF, RF64, the extensible format) and AIFF
   and AIFF-C with 8, 16, 24 and 32-bit integers and 32 and 64-bit
   floats; FLAC; MP3 (MPEG-1, 2 and 2.5 Layer III); AAC in ADTS frames
-  (a `.aac` file); and the first audio track of a container:
+  (a `.aac` file); Windows Media Audio 1 and 2 (`.wma`, `.asf`, and the
+  sound of `.wmv`); and the first audio track of a container:
 
   | Codec | MP4, MOV, M4A, 3GP | Matroska, WebM | Ogg (`.ogg`, `.opus`) | MPEG-TS |
   |---|---|---|---|---|
@@ -525,14 +526,16 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   Anything else is described (`probeAudio`, `decodable: false`) and
   refused by name; check `decodable` (in `probeAudio`'s answer, or
   `await decoding.info`) before counting on the samples, since a file
-  whose header reads (an ASF file's, say) is described before its codec
+  whose header reads is described before its codec
   is found to have no decoder here, and its decoding then rejects: `AudioDecodeError` with `code: "codec-unsupported"`
   and `codec` (`ac3`, `eac3`, ...). That includes files of a codec of
   their own there is no decoder for: MPEG audio Layer II and I (`.mp2`,
-  `.mp1`; `codec` `mp2`, `mp1`, also in MPEG-TS) and ASF (`.wma`;
-  `container` `asf`, `codec` `wma`, the message naming WMA 1, 2, 9
-  Professional, Lossless or Voice from the stream's format tag, and
-  `codec` `asf` for another codec in ASF). `not-audio` is for a file
+  `.mp1`; `codec` `mp2`, `mp1`, also in MPEG-TS), and what else an ASF
+  file (`container` `asf`) may hold: Windows Media Audio 9 Professional,
+  Lossless and Voice (`codec` `wma`, the message naming which; `wma` with
+  `decodable: true` is version 1 or 2), another codec (`asf`), and a file
+  protected by DRM (`wma-drm`), which can be decoded nowhere but in the
+  player that holds its licence. `not-audio` is for a file
   that holds no audio at all, or none of a format told apart here.
 - **Warnings.** `warnings` (in `probeAudio`'s answer and the summary)
   is an array of `{ code, message }`: `code` a short name to match on,
@@ -545,14 +548,17 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   | `aac-channel-left-out` | an AAC channel the stream's setup does not list |
   | `aac-coupling-left-out` | an AAC coupling channel (it adds to others) |
   | `aac-damaged-silence` | damaged AAC packets, made silence (the message counts them) |
-  | `packets-dropped` | Vorbis or Opus packets whose framing is damaged, dropped |
+  | `wma-damaged-silence` | damaged WMA frames, made silence (the message counts them) |
+  | `packets-dropped` | Vorbis or Opus packets, or an ASF file's, whose framing is damaged, dropped |
+  | `asf-cut-short` | an ASF file with fewer data packets than its header counts |
   | `opus-concealed` | Opus frames the reference decoder would conceal, silence or started cold here |
   | `ogg-links-dropped` | a later link of a chained Ogg file coded otherwise than the first (another codec, rate or channels): it and the links after it |
   | `decoder-note` | anything else a decoder says (read `message`) |
 
   `notes`, in the summary only, has the same shape and says how the
-  work was done when nothing is known to be wrong. One code so far:
-  `ogg-start-by-position`, a span of an Ogg file was jumped to. If the
+  work was done when nothing is known to be wrong:
+  `ogg-start-by-position`, a span of an Ogg file was jumped to, and
+  `asf-start-by-time`, one of an ASF file (`.wma`). If the
   file is damaged and a page is missing in the part not read (rare),
   the span lies later than in a whole decode.
 
@@ -648,12 +654,13 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   on the thread that called.
 - **`probeAudio`.** Reads the file's start only, and its end where the
   length is told there (an Ogg file's last page, an MPEG-TS file's last
-  PES packet of the audio, a fragmented MP4's last fragment), and answers:
+  PES packet of the audio, a fragmented MP4's last fragment, an ASF
+  file's last packets when its header does not say), and answers:
 
   | Field | What it is |
   |---|---|
-  | `container` | the file's format: `wav`, `aiff`, `flac`, `mp3`, `aac` (ADTS), `mp4`, `mov`, `matroska` (WebM too), `ogg`, `mpegts`, and for the refused ones `mp2`, `mp1`, `asf` |
-  | `codec` | `pcm`, `flac`, `mp3`, `aac`, `alac`, `vorbis`, `opus`, or the name of one not decoded (`ac3`, `eac3`, `mp2`, `wma`, ...) |
+  | `container` | the file's format: `wav`, `aiff`, `flac`, `mp3`, `aac` (ADTS), `mp4`, `mov`, `matroska` (WebM too), `ogg`, `mpegts`, `asf` (`.wma`, `.asf`, `.wmv`), and for the refused ones `mp2`, `mp1` |
+  | `codec` | `pcm`, `flac`, `mp3`, `aac`, `alac`, `vorbis`, `opus`, `wma`, or the name of one not decoded (`ac3`, `eac3`, `mp2`, `wma-drm`, ...; `wma` too for its later codecs: see `decodable`) |
   | `sampleRate` | frames a second of what `decodeAudio` gives: the decoder's rate where it differs from the container's (Opus at 48,000; HE-AAC at twice its core's rate, found from the first frame where the setup does not say) |
   | `channels` | channels of what `decodeAudio` gives |
   | `bitDepth` | bits a sample of the source, for the codecs that keep them: PCM (as stored: 8 to 32 for integers, 32 or 64 for floats, a WAV's valid bits when it states fewer), FLAC and ALAC. `null` for every lossy codec (MP3, AAC, Vorbis, Opus, AC-3, ...), which has none: its samples are the decoder's floats |
@@ -662,7 +669,7 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   | `estimated` | `frames` and `duration` are worked out from the file's size, or (Matroska and WebM, but for FLAC, which states its length) from the segment's Duration, which is kept to a millisecond and counts the last block whole: the decoding may give more or fewer frames (an hour of ffmpeg's AAC in Matroska said 54 more than it decodes to) |
   | `decodable` | whether `decodeAudio` decodes the codec in this build |
   | `warnings` | `{ code, message }` for what the setup says will not be decoded as it was made (HE-AAC whose band replication keeps the core's rate); see **Warnings** |
-  | `startOffsetUs` | where frame 0 sits on the file's own clock, in microseconds: 0 for a file that is audio alone; for MP4, MOV, M4A and 3GP the gaps the track's edit list starts with and a late first sample folded in, the same number `openDemuxer` gives the track as `startUs` (a phone's recording whose sound starts 200 ms after its picture says 200000); `null` for Matroska, WebM, Ogg and MPEG-TS, where only the packets' times would say |
+  | `startOffsetUs` | where frame 0 sits on the file's own clock, in microseconds: 0 for a file that is audio alone; for MP4, MOV, M4A and 3GP the gaps the track's edit list starts with and a late first sample folded in, the same number `openDemuxer` gives the track as `startUs` (a phone's recording whose sound starts 200 ms after its picture says 200000); for ASF the first packet's time; `null` for Matroska, WebM, Ogg and MPEG-TS, where only the packets' times would say |
 - **Which track.** `decodeAudio(source, { track })` and
   `probeAudio(source, { track })` take the audio track of a file that
   has several by its place among the audio tracks, from 0 (the default:
@@ -2110,7 +2117,7 @@ and `sublime-<bundle>-threads.wasm`:
 | `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 537,110, 236,554, 199,941 | 770,800, 300,806, 242,966 | 764,801, 312,496, 254,299 |
 | `sublime-images-heic` | images and heic: the same and HEIC | 843,865, 361,246, 298,099 | 1,313,673, 489,162, 385,380 | 1,399,345, 544,582, 424,781 |
 | `sublime-images-svg` | images and svg: the raster formats and SVG drawn into them | 998,500, 434,988, 356,046 | 1,531,869, 588,328, 460,895 | 1,468,490, 591,312, 466,973 |
-| `sublime-audio` | audio and media: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 826,616, 379,187, 317,352 | 1,352,399, 515,742, 404,652 | 1,370,233, 552,286, 433,921 |
+| `sublime-audio` | audio and media: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), WMA (read), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 826,616, 379,187, 317,352 | 1,352,399, 515,742, 404,652 | 1,370,233, 552,286, 433,921 |
 | `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (of the audio codecs, only `createAudioEncoder`'s AAC encoder) | 735,426, 341,202, 287,408 | 1,216,036, 468,384, 370,047 | 1,145,268, 471,884, 374,523 |
 | `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists, Excel, OpenDocument spreadsheet | 568,033, 249,053, 207,179 | 882,086, 336,944, 265,428 | none |
 | `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,633,275, 1,139,365, 909,351 | 4,136,100, 1,545,043, 1,177,339 | none |
