@@ -8,6 +8,7 @@ describes.
 
 - 2026-12-22: SQLite databases read into every row format (branch `feat/sqlite`, from main at 1.8.0): `src/io/sqlite` (pages, write-ahead log, b-trees, records, the schema's SQL) and `src/converters/sqlite.rs`, one converter type for CSV, TSV, JSON, JSON Lines, Markdown, Excel, ODS and Numbers. A table is a sheet: `--sheet` picks one. Everything is in `DOCS/formats/sqlite.md`.
   - **New beside it.** `ConvertOptions::file`, the input's own path (the log lies beside it); `NumbersTable::kinds`, for a source whose cells have types; `io::csv::table::RowsAsTable`, a Markdown table fed a row at a time; the ODS writer looks sheet names up in a set.
+  - **Sizes** (1.8.0 to this): the binary 8,562,992 -> 8,671,960 bytes, the module 4,804,625 -> 4,864,000, fast 8,096,989 -> 8,200,951, threaded 7,637,966 -> 7,727,756. It stays in the `data` family: about 55 KB of the small `sublime-data` (695,401) and 100 KB of the fast one (1,120,123).
   - **Checked** by `scripts/sqlite-check` against Python's `sqlite3`, and for speed in `DOCS/benchmarks/sqlite-csv.md`.
   - **Not done.** Writing; expressions (virtual generated columns, `CAST` defaults), which are reported; rolling back a hot journal; a log given beside the file in the browser.
 - 2026-12-21: SVG drawn to every image format, our own renderer (branch `feat/svg`; begun in October on 1.0.0, rebuilt on main at 1.7.1).
