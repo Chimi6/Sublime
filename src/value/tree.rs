@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::io;
 
+use crate::document::left_out::{Item, LeftOut};
 use crate::value::{Scalar, ValueSink};
 
 /// A range of the text buffer.
@@ -78,6 +79,8 @@ pub struct Tree {
     /// What the reader could not keep, each said once, for a reader that
     /// hands back a tree alone.
     pub notes: Vec<String>,
+    /// Comments and repeated keys the tree does not hold.
+    pub left_out: LeftOut,
 }
 
 impl Tree {
@@ -87,6 +90,7 @@ impl Tree {
             text: String::new(),
             root: NONE,
             notes: Vec::new(),
+            left_out: LeftOut::default(),
         }
     }
 
@@ -97,6 +101,7 @@ impl Tree {
             text: String::with_capacity(bytes / 2),
             root: NONE,
             notes: Vec::new(),
+            left_out: LeftOut::default(),
         }
     }
 
@@ -239,6 +244,127 @@ impl Tree {
             }
         }
         self.nodes[node as usize].next = NONE;
+    }
+
+    /// Call once `table` has all its members: a key given again is merged,
+    /// and counted as left out.
+    pub fn close_table(&mut self, table: u32) {
+        let repeated = self.merge_repeated_keys(table);
+        self.left_out.add_many(Item::RepeatedKey, repeated);
+    }
+
+    /// Makes each key of `table` its only one, as most formats require: a
+    /// key given again keeps its first place and takes the last value, as
+    /// JSON readers take it. Returns how many were given again.
+    fn merge_repeated_keys(&mut self, table: u32) -> usize {
+        if !self.may_repeat_a_key(table) {
+            return 0;
+        }
+        let ids: Vec<u32> = self.children(table).collect();
+        // Equal keys side by side, each run in the order it was given.
+        let mut positions: Vec<usize> = (0..ids.len()).collect();
+        crate::order::sort_by(&mut positions, |left, right| {
+            self.key(ids[*left]).cmp(self.key(ids[*right]))
+        });
+        let mut is_dropped = vec![false; ids.len()];
+        let mut repeated = 0;
+        let mut first = 0;
+        for position in positions {
+            let (kept, id) = (ids[first], ids[position]);
+            if kept == id || self.key(kept) != self.key(id) {
+                first = position;
+                continue;
+            }
+            is_dropped[position] = true;
+            self.nodes[kept as usize].data = self.nodes[id as usize].data;
+            repeated += 1;
+        }
+        if repeated == 0 {
+            return 0;
+        }
+        let mut last = NONE;
+        for (id, _) in ids
+            .iter()
+            .zip(&is_dropped)
+            .filter(|(_, dropped)| !**dropped)
+        {
+            if last != NONE {
+                self.nodes[last as usize].next = *id;
+            }
+            last = *id;
+        }
+        self.nodes[last as usize].next = NONE;
+        if let Data::Table(children) = &mut self.nodes[table as usize].data {
+            children.last = last;
+        }
+        repeated
+    }
+
+    /// Whether two members of `table` may have one key. Nearly every table
+    /// has none twice, so this is what a table costs: a few members are
+    /// compared in pairs, more by a hash of each key.
+    fn may_repeat_a_key(&self, table: u32) -> bool {
+        const PAIRED: usize = 8;
+        // Eight bytes that tell short keys apart, and long ones nearly
+        // always; two alike in these are looked at whole.
+        let mark = |key: &str| {
+            let bytes = key.as_bytes();
+            let length = bytes.len() as u64;
+            let ends = match (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+                (Some(first), Some(last)) => {
+                    u64::from(u32::from_le_bytes(*first)) << 32
+                        | u64::from(u32::from_le_bytes(*last))
+                }
+                _ => bytes
+                    .iter()
+                    .fold(0, |mark, byte| mark << 8 | u64::from(*byte)),
+            };
+            ends ^ length.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        };
+        let mut few = [0u64; PAIRED];
+        let mut count = 0;
+        for id in self.children(table) {
+            let mark = mark(self.key(id));
+            let Some(slot) = few.get_mut(count) else {
+                count += 1;
+                break;
+            };
+            *slot = mark;
+            if few[..count].contains(&mark) {
+                // Alike, if not the same: the hashes decide.
+                count = PAIRED + 1;
+                break;
+            }
+            count += 1;
+        }
+        if count <= PAIRED {
+            return false;
+        }
+        let hash = |key: &str| {
+            let bytes = key.bytes();
+            bytes.fold(0xCBF2_9CE4_8422_2325u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01B3)
+            })
+        };
+        // The hashes seen, each at its own place or the next free one. Keys
+        // made to crowd one place end the search, not slow it down.
+        let members = self.child_count(table);
+        let mut seen = vec![0u64; (members * 2).next_power_of_two()];
+        let wrap = seen.len() - 1;
+        let mut steps = members * 8;
+        for id in self.children(table) {
+            let hash = hash(self.key(id)).max(1);
+            let mut place = (hash ^ hash >> 32) as usize & wrap;
+            while seen[place] != 0 {
+                if seen[place] == hash || steps == 0 {
+                    return true;
+                }
+                steps -= 1;
+                place = (place + 1) & wrap;
+            }
+            seen[place] = hash;
+        }
+        false
     }
 
     /// A deep copy of the subtree at `id` (text is shared), unlinked.
@@ -386,7 +512,9 @@ impl ValueSink for TreeSink {
     }
 
     fn end_table(&mut self) -> io::Result<()> {
-        self.open.pop();
+        if let Some(table) = self.open.pop() {
+            self.tree.close_table(table);
+        }
         Ok(())
     }
 
@@ -427,6 +555,34 @@ mod tests {
             "{}",
             std::mem::size_of::<Node>()
         );
+    }
+
+    #[test]
+    fn a_key_given_again_takes_the_last_value_in_the_first_place() {
+        for fillers in [0, 40] {
+            let mut sink = TreeSink::new(Tree::new());
+            sink.begin_table().unwrap();
+            for (key, value) in [("a", 1), ("b", 2), ("a", 3), ("a", 4)] {
+                sink.key(key).unwrap();
+                sink.scalar(Scalar::Integer(value)).unwrap();
+            }
+            for filler in 0..fillers {
+                sink.key(&format!("filler {filler}")).unwrap();
+                sink.scalar(Scalar::Null).unwrap();
+            }
+            sink.end_table().unwrap();
+            let tree = sink.finish();
+            let members: Vec<(&str, Data)> = tree
+                .children(tree.root)
+                .map(|id| (tree.key(id), tree.data(id)))
+                .collect();
+            assert_eq!(members.len(), 2 + fillers);
+            assert_eq!(
+                members[..2],
+                [("a", Data::Integer(4)), ("b", Data::Integer(2))]
+            );
+            assert_eq!(tree.left_out.count(Item::RepeatedKey), 2);
+        }
     }
 
     #[test]

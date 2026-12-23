@@ -6,9 +6,25 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- Documents and spreadsheets say what they leave out, each kind once with its count. **This changes the exit code from 0 to 2** (and the module's status to `converted-with-loss` where the pair is not declared lossy anyway) for files that hold it:
+  - Word, OpenDocument, RTF, Pages and EPUB into Markdown, HTML, text, PDF and EPUB: text deleted under tracked changes, headers and footers with something in them, hidden text, pictures the target does not carry, comments into EPUB. Into any format: embedded objects, diagrams, drawings, form fields and equations that no reader keeps.
+  - PDF into documents and text: pictures, comments, filled-in form fields. HTML into anything: drawings (SVG), videos, sounds and embedded pages.
+  - Excel, OpenDocument spreadsheets and Numbers into anything: formulas (saved as their values), formulas without a stored value, comments, charts, pictures, and hidden sheets, rows and columns, which are written as if shown.
+  - YAML and TOML into the other data formats: comments. A PDF written with a picture that could not be shown: a loss, no longer a warning.
+  - As warnings, without a change of exit code: highlights, tracked insertions, text boxes, equations as text, charts as tables, shapes without text, conditional formats, data validation, several YAML documents as one array, and a resolution the image format does not record.
+  - Fonts, colours and page setup are not said for each file: the declared fidelity covers them.
+- `--images embed|names` (`images` in the module): how a document's pictures go into HTML. `embed` puts them in the page as `data:` URIs; `names` makes each `src` the picture's path in the source, percent-encoded, and reports the pictures as not carried. When absent, those of Word, OpenDocument, RTF and Pages files are embedded, where only their file names were; those of EPUB files are given by file name alone, as before.
+- Raw HTML in Markdown is read as HTML on the way to Word, OpenDocument, RTF, Pages, EPUB, PDF and text: its headings, tables, pictures and text are kept, where the block was dropped.
+- HTML form fields keep what was filled in or chosen, and equations their text; so do Word's drop-down fields and the words of its diagrams (SmartArt), equations into Pages, and charts into EPUB (as a table).
+- The resolution of a PNG, JPEG, BMP or TIFF is kept into PNG, JPEG, BMP and TIFF, unless it is the 72 or 96 per inch written for want of one.
+
 ### Fixed
 
 - Three losses that were declared but not reported when they happened are reported now (exit code 2): transparent pixels laid on white in JPEG, PPM, PGM and PBM; the text around the tables of a document made into CSV, TSV, JSON, Excel, ODS or Numbers; and integers of JSON and YAML past 64 bits, rounded to floats. JSON to YAML, MessagePack and CBOR were called lossless and are conditional for the last. Nothing is said of an image whose every pixel is opaque, alpha channel or not, a document that is only headed tables, or a number a float holds exactly.
+- A JSON, MessagePack, CBOR or property list object with the same key twice became YAML or TOML that no reader takes. The last value is kept, as JSON readers keep it, and the others are reported as a loss.
+- Text moved under Word's tracked changes came out twice, where it was and where it went. Where it was is a deletion now.
 ### Changed
 
 - Size budgets raised for NumPy, vCard and iCalendar, each to about 1% over what is built: the binary to 8,834,000 bytes (it is 8,745,904), the modules to 4,958,000, 8,359,000 and 7,862,000 (4,908,983, 8,276,258 and 7,784,060), and the `sublime-data` bundles to 758,000 and 1,218,000 (750,664 and 1,205,667).

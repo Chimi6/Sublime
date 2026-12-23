@@ -60,6 +60,14 @@ check(new TextDecoder().decode(fromWord.bytes).startsWith("# Lists"), "docx -> m
 check(new TextDecoder().decode(fromWord.bytes).includes("  - Nested bullet under the second\n"), "docx -> markdown keeps nested lists");
 
 // EPUB: a book written (its modification time without a clock) and read back.
+// Pictures into HTML: by file name from a book unless asked, by path or in the page.
+const pictureBook = new Uint8Array(readFileSync("tests/fixtures/epub/pandoc-images.epub"));
+const pictureSource = (options) => /<img src="([^"]*)/.exec(new TextDecoder().decode(sublime.convert(pictureBook, "epub", "html", options).bytes))[1];
+check(pictureSource() === "file0.png", `epub -> html names pictures: ${pictureSource().slice(0, 60)}`);
+check(pictureSource({ images: "names" }) === "EPUB/media/file0.png", "images: names gives the path in the book");
+check(pictureSource({ images: "embed" }).startsWith("data:image/png;base64,"), "images: embed puts the picture in the page");
+check(sublime.convert(pictureBook, "epub", "html", { images: "names" }).losses.some((loss) => loss.includes("3 pictures were left out")), "pictures only named are a loss");
+check(sublime.formats().find((format) => format.id === "html").write_options.some((option) => option.name === "images" && option.values.join() === "embed,names"), "html lists images");
 const book = sublime.convert(word, "docx", "epub");
 check(book.status === "converted-with-loss" && new TextDecoder().decode(book.bytes.slice(38, 58)) === "application/epub+zip", `docx -> epub: ${book.status} ${book.message}`);
 const fromBook = sublime.convert(book.bytes, "epub", "markdown");

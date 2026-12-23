@@ -108,8 +108,9 @@ and streams its output.
   columns padded to equal width with a dashed line under the header, links
   as `text (url)` when the text is not the URL itself, images as their alt
   text, footnotes numbered in order of first reference and listed at the
-  end as `[n] body`. Emphasis markers, raw HTML, and image sources are
-  dropped, which is why the converter is declared lossy.
+  end as `[n] body`. Emphasis markers and image sources are dropped,
+  which is why the converter is declared lossy; raw HTML is read as HTML
+  (`io::html::inside`), here as on the way to every document format.
 - **Events as JSON** (`io::markdown::events_json`), format id
   `markdown-json`. One object per event in one array; the first key names
   the event and the other keys are its attributes. It is also a reader, so

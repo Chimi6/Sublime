@@ -18,7 +18,7 @@ use crate::format::formats;
 use crate::io::csv::{CsvReader, DocumentTables, Record};
 use crate::io::markdown::{Options, parse_into};
 use crate::io::pages::{NumbersRows, NumbersSheet, NumbersTable, write_numbers_to};
-use crate::io::sheets::{FirstRow, LeftOut};
+use crate::io::sheets::{Beyond, FirstRow};
 use crate::io::xlsx::Workbook;
 
 const NOTE: &str = crate::converters::sheets::numbers_note!(
@@ -107,14 +107,15 @@ impl Converter for ToNumbers {
                 };
                 let mut sheets = Vec::with_capacity(picked.len());
                 for sheet in picked {
-                    let (table, left_out) = workbook_table(&workbook, sheet)?;
+                    let (table, beyond) = workbook_table(&workbook, sheet)?;
                     let name = &names[sheet];
-                    crate::converters::sheets::report_left_out(self.name, name, left_out, context);
+                    crate::converters::sheets::report_beyond(self.name, name, beyond, context);
                     sheets.push(NumbersSheet {
                         name: name.clone(),
                         tables: vec![table],
                     });
                 }
+                workbook.left_out().report(self.name, context);
                 sheets
             }
             Source::Json => {
@@ -215,7 +216,7 @@ fn one_table(sheet: &str, table: &str, rows: NumbersRows) -> NumbersSheet {
 fn workbook_table(
     workbook: &Workbook,
     sheet: usize,
-) -> Result<(NumbersTable, LeftOut), ConvertError> {
+) -> Result<(NumbersTable, Beyond), ConvertError> {
     let mut table = NumbersTable {
         name: "Table 1".to_string(),
         ..NumbersTable::default()
@@ -263,7 +264,7 @@ fn workbook_table(
         table.cell_formats = cell_formats;
     }
     table.merges = read.merges;
-    Ok((table, read.left_out))
+    Ok((table, read.beyond))
 }
 
 fn read_rows(input: &mut dyn Read, delimiter: u8) -> Result<NumbersRows, ConvertError> {

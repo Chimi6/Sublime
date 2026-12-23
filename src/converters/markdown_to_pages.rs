@@ -11,7 +11,8 @@ use crate::converters::pages_to_json::package_error;
 use crate::document::from_events::DocumentBuilder;
 use crate::event::Context;
 use crate::format::formats;
-use crate::io::markdown::{Options, parse_into};
+use crate::io::html::inside::parse_markdown_into;
+use crate::io::markdown::Options;
 use crate::io::pages::write_owned_package_to;
 
 const NAME: &str = "markdown-to-pages";
@@ -24,12 +25,13 @@ impl Converter for MarkdownToPages {
         &self,
         mut input: Input<'_>,
         output: &mut dyn Write,
-        _context: &mut Context<'_>,
+        context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
         let text = read_text_document(&mut input)?;
         let mut builder = DocumentBuilder::new();
         builder.reserve_text(text.len());
-        parse_into(&text, Options::default(), &mut builder);
+        let left_out = parse_markdown_into(&text, Options::default(), &mut builder);
+        left_out.report(NAME, context);
         let document = builder.finish();
         drop(text);
         let mut sink = std::io::BufWriter::with_capacity(64 * 1024, &mut *output);

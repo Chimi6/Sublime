@@ -10,7 +10,7 @@ use std::io::Read;
 use std::num::Wrapping;
 
 use crate::image::{ColorType, Image};
-use crate::io::png::{Collect, RowSink, RowsError};
+use crate::io::png::{Collect, RowSink, RowsError, chosen_density};
 use crate::limits::{Budget, JPEG_SCANS};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -471,6 +471,8 @@ struct Decoder<'a> {
     takes_four: bool,
     told_transform: Option<u8>,
     jfif: bool,
+    /// The resolution the JFIF header states, in pixels per inch.
+    density: Option<(f64, f64)>,
     notes: JpegNotes,
     /// Coefficients per component (blocks in the padded grid, 64 each),
     /// for progressive files and baseline files with a scan per
@@ -506,6 +508,7 @@ impl<'a> Decoder<'a> {
             takes_four: false,
             told_transform: None,
             jfif: false,
+            density: None,
             notes: JpegNotes::default(),
             coefficients: Vec::new(),
             eob_run: 0,
@@ -536,6 +539,9 @@ impl<'a> Decoder<'a> {
             if !whole || !sink.icc_profile(&profile) {
                 self.drop("ICC profile");
             }
+        }
+        if let Some((across, down)) = self.density {
+            sink.density(across, down);
         }
         if let Some(tiff) = self.exif.take() {
             let mut tiff = tiff.to_vec();
@@ -626,6 +632,7 @@ impl<'a> Decoder<'a> {
                 0xE0 => {
                     if payload.starts_with(b"JFIF\0") {
                         self.jfif = true;
+                        self.density = jfif_density(payload);
                     } else {
                         self.drop("APP0");
                     }
@@ -1937,6 +1944,21 @@ fn ac_refine(
         eob_run -= 1;
     }
     Ok(eob_run)
+}
+
+/// The resolution a JFIF header states, when it is one someone chose:
+/// units (1 per inch, 2 per centimetre), then across and down.
+#[inline(never)]
+fn jfif_density(header: &[u8]) -> Option<(f64, f64)> {
+    let (units, density) = header.get(7..12)?.split_first()?;
+    let scale = match units {
+        1 => 1.0,
+        2 => 2.54,
+        _ => return None,
+    };
+    let across = f64::from(u16::from_be_bytes([density[0], density[1]])) * scale;
+    let down = f64::from(u16::from_be_bytes([density[2], density[3]])) * scale;
+    chosen_density(across, down)
 }
 
 #[cfg(test)]

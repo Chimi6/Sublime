@@ -205,6 +205,8 @@ pub struct Tables<'p, 'r> {
     holder: Option<Rc<Loaded>>,
     storage_field: Option<u32>,
     text_field: Option<u32>,
+    /// Formulas and comments of the cells read so far.
+    pub left_out: LeftOut,
 }
 
 enum Pass {
@@ -256,6 +258,7 @@ impl<'p, 'r> Tables<'p, 'r> {
             holder: None,
             storage_field: field("TST.RichTextPayloadArchive", "storage"),
             text_field: field("TSWP.StorageArchive", "text"),
+            left_out: LeftOut::default(),
         }
     }
 
@@ -277,10 +280,14 @@ impl<'p, 'r> Tables<'p, 'r> {
         };
         self.held.clear();
         self.holder = None;
+        let before = self.left_out.clone();
         let (held, rows) = match self.pass(model, shows, &mut Mode::Hold)? {
             Pass::Unfit => {
                 self.held.clear();
-                return self.model(model).map(Some);
+                let document = self.model(model)?;
+                self.left_out = before;
+                self.left_out.add_all(&document.left_out);
+                return Ok(Some(document));
             }
             Pass::Done { held, rows } => (held, rows),
         };
@@ -297,8 +304,12 @@ impl<'p, 'r> Tables<'p, 'r> {
         }
         self.held.clear();
         if held < rows {
+            // The first pass counted every row.
+            let counted = self.left_out.clone();
             let mut mode = Mode::Emit { from: held, each };
-            if let Pass::Unfit = self.pass(model, shows, &mut mode)? {
+            let again = self.pass(model, shows, &mut mode)?;
+            self.left_out = counted;
+            if let Pass::Unfit = again {
                 return Err(PackageError::Malformed {
                     stream: String::new(),
                     what: "a table read twice differed",
@@ -453,6 +464,7 @@ impl<'p, 'r> Tables<'p, 'r> {
             holder: &mut self.holder,
             storage_field: self.storage_field,
             text_field: self.text_field,
+            left_out: &mut self.left_out,
             shows,
         };
         // A pass that stopped at a cell left its row half read.
@@ -559,6 +571,7 @@ struct CellReader<'a, 'p, 'r, 's> {
     holder: &'a mut Option<Rc<Loaded>>,
     storage_field: Option<u32>,
     text_field: Option<u32>,
+    left_out: &'a mut LeftOut,
     shows: Shows<'s>,
 }
 
@@ -635,6 +648,9 @@ impl CellReader<'_, '_, '_, '_> {
                 let offset = usize::from(offset) * if wide { 4 } else { 1 };
                 buffer.get(offset..).and_then(cell_record)
             };
+            if let Some(record) = &record {
+                record.leave_out(self.left_out);
+            }
             if let Some(record) = record
                 && !self.cell(&record, first_row, default_style, &mut out.text)?
             {

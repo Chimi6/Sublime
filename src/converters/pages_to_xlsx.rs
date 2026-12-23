@@ -19,6 +19,7 @@ use crate::converter::{ConvertError, Converter, Input, Location, RewindableRead}
 use crate::converters::input::read_text_document;
 use crate::converters::pages_to_json::package_error;
 use crate::document::Document;
+use crate::document::left_out;
 use crate::document::markdown::emit_events;
 use crate::event::Context;
 use crate::format::Effort;
@@ -302,6 +303,7 @@ fn tables_to_workbook(
     let Ok(markdown) = markdown_of(&outlined.document) else {
         return Ok(false);
     };
+    let mut left_out = left_out::of(&outlined.document, left_out::Target::Markdown);
     drop(outlined.document);
     let count = outlined.models.len();
     let mut tables = Tables::new(lazy, &outlined.package, outlined.models);
@@ -328,7 +330,16 @@ fn tables_to_workbook(
     if let Some(failure) = reading.failure {
         return Err(failure);
     }
+    let has_text_outside = reading.named.text_outside;
     reading.named.finish()?;
+    left_out.add_all(&tables.left_out);
+    // As the two converters this stands for say it.
+    left_out.report("pages-to-markdown", context);
+    crate::converters::rows_document::report_text_outside(
+        has_text_outside,
+        "markdown-to-xlsx",
+        context,
+    );
     let book = sheets.into_inner().book;
     let writer = match (book.writer, book.output) {
         (Some(writer), _) => writer,
@@ -426,6 +437,42 @@ mod tests {
             .collect();
         found.sort();
         found
+    }
+
+    /// What `converter` says of `input`: its losses, then its warnings.
+    fn said(converter: &dyn Converter, input: &[u8]) -> (Vec<String>, Vec<u8>) {
+        let mut source = input;
+        let mut output = Vec::new();
+        let options = ConvertOptions::default();
+        let mut sink = crate::event::CollectingSink::new();
+        let mut context = Context::new(&mut sink, &options);
+        converter
+            .convert(Input::Stream(&mut source), &mut output, &mut context)
+            .unwrap();
+        let said = sink.events().iter().filter_map(|event| match event {
+            crate::event::Event::LossDetected {
+                converter,
+                description,
+                ..
+            } => Some(format!("{converter}: {description}")),
+            crate::event::Event::Warning { message } => Some(message.clone()),
+            _ => None,
+        });
+        (said.collect(), output)
+    }
+
+    #[test]
+    fn the_same_is_said_as_the_long_way_says() {
+        let mut lines = 0;
+        for name in ["native-scripted", "table", "native-objects", "everything"] {
+            let path = format!("tests/fixtures/pages/{name}.pages");
+            let pages = std::fs::read(path).unwrap();
+            let (mut expected, markdown) = said(&PagesToMarkdown, &pages);
+            expected.extend(said(&MARKDOWN_TO_XLSX, &markdown).0);
+            assert_eq!(said(&PAGES_TO_XLSX, &pages).0, expected, "{name}");
+            lines += expected.len();
+        }
+        assert!(lines > 4);
     }
 
     #[test]

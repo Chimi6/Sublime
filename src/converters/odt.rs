@@ -9,7 +9,8 @@ use crate::converters::input::read_text_document;
 use crate::converters::pages_to_json::package_error;
 use crate::document::Document;
 use crate::document::from_events::DocumentBuilder;
-use crate::document::markdown::emit_events;
+use crate::document::left_out::{self, report};
+use crate::document::markdown::{Pictures, emit_events, emit_with_pictures};
 use crate::event::Context;
 use crate::format::Format;
 use crate::format::formats;
@@ -22,8 +23,9 @@ use crate::io::rtf::write_rtf;
 use crate::io::text::TextWriter;
 
 const TO_DOCUMENT_NOTE: &str = "paragraphs and headings, named styles, run and paragraph formatting, lists (restarts and start numbers kept), tables (merged cells, borders, shading, nesting), sections with page setup, columns, headers, and footers, links, page-number fields, footnotes (endnotes become footnotes), comments, tracked changes, pictures, and formulas (as MathML) carry over; other fields keep their shown text, text boxes and shapes' text follow their paragraph, drawn shapes, charts, and other embedded objects are not carried";
-const TO_MARKDOWN_NOTE: &str = "headings, paragraphs, emphasis, lists, tables, links, footnotes, and images by name carry over; fonts, sizes, colours, alignment, page setup, headers and footers, comments, and tracked changes (insertions kept, deletions dropped) do not";
-const TO_TEXT_NOTE: &str = "the text of paragraphs, lists, tables, and footnotes; all formatting, pictures, and comments are dropped";
+const TO_MARKDOWN_NOTE: &str = "headings, paragraphs, emphasis, lists, tables, links, footnotes, comments (as footnotes), and images by name carry over; fonts, sizes, colours, alignment, page setup, headers and footers, hidden text, and tracked changes (insertions kept, deletions dropped) do not";
+const TO_HTML_NOTE: &str = "headings, paragraphs, emphasis, lists, tables, links, footnotes, comments (as footnotes), and pictures browsers show (as data URIs; others, and with --images names all, by name) carry over; fonts, sizes, colours, alignment, page setup, headers and footers, hidden text, and tracked changes (insertions kept, deletions dropped) do not";
+const TO_TEXT_NOTE: &str = "the text of paragraphs, lists, tables, footnotes, and comments (as footnotes); all formatting, pictures, headers and footers, hidden text, and deleted text are dropped";
 
 #[derive(Clone, Copy)]
 enum Target {
@@ -74,7 +76,7 @@ pub static ODT_TO_HTML: FromOdt = FromOdt {
     name: "odt-to-html",
     to: &formats::HTML,
     target: Target::Html,
-    note: TO_MARKDOWN_NOTE,
+    note: TO_HTML_NOTE,
 };
 
 pub static ODT_TO_TEXT: FromOdt = FromOdt {
@@ -102,6 +104,16 @@ impl Converter for FromOdt {
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
         let document = read_input(&mut input)?;
+        let pictures = Pictures::asked(context.options, Pictures::Embedded);
+        let written = match self.target {
+            Target::Docx => left_out::Target::Docx,
+            Target::Pages => left_out::Target::Pages,
+            Target::Rtf => left_out::Target::Rtf,
+            Target::Markdown => left_out::Target::Markdown,
+            Target::Html => left_out::Target::Html(pictures),
+            Target::Text => left_out::Target::Text,
+        };
+        report(&document, written, self.name, context);
         match self.target {
             Target::Docx => {
                 write_docx(
@@ -127,7 +139,7 @@ impl Converter for FromOdt {
             }
             Target::Html => {
                 let mut writer = HtmlWriter::streaming(&mut *output);
-                emit_events(&document, &mut writer);
+                emit_with_pictures(&document, &mut writer, pictures, self.name, context);
                 writer.finish()?;
             }
             Target::Text => {
@@ -245,18 +257,23 @@ impl Converter for ToOdt {
                 let text = read_text_document(&mut input)?;
                 let mut builder = DocumentBuilder::new();
                 builder.reserve_text(text.len());
-                match self.source {
-                    Source::Markdown => crate::io::markdown::parse_into(
+                let left_out = match self.source {
+                    Source::Markdown => crate::io::html::inside::parse_markdown_into(
                         &text,
                         crate::io::markdown::Options::default(),
                         &mut builder,
                     ),
                     Source::Html => crate::io::html::reader::parse_into(&text, &mut builder),
-                    _ => crate::io::text::reader::parse_into(&text, &mut builder),
-                }
+                    _ => {
+                        crate::io::text::reader::parse_into(&text, &mut builder);
+                        Default::default()
+                    }
+                };
+                builder.leave_out(&left_out);
                 builder.finish()
             }
         };
+        report(&document, left_out::Target::Odt, self.name, context);
         write_odt(
             &document,
             &mut *output,

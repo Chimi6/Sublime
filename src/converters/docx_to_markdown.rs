@@ -4,6 +4,7 @@
 use std::io::{Read, Write};
 
 use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Location, Tier};
+use crate::document::left_out::{Target, report};
 use crate::document::markdown::emit_events;
 use crate::event::Context;
 use crate::format::formats;
@@ -11,7 +12,7 @@ use crate::io::docx::read_docx;
 use crate::io::markdown::MarkdownWriter;
 
 const NAME: &str = "docx-to-markdown";
-const FIDELITY_NOTE: &str = "page layout, headers and footers, fonts, sizes, and colors are dropped; text boxes follow the body";
+const FIDELITY_NOTE: &str = "page layout, headers and footers, fonts, sizes, and colors are dropped, and so are pictures (their names are kept), text deleted under tracked changes, and hidden text; comments become footnotes, and text boxes follow the body";
 
 pub struct DocxToMarkdown;
 
@@ -20,7 +21,7 @@ impl Converter for DocxToMarkdown {
         &self,
         mut input: Input<'_>,
         output: &mut dyn Write,
-        _context: &mut Context<'_>,
+        context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
         let mut bytes = Vec::new();
         input.read_to_end(&mut bytes)?;
@@ -29,6 +30,7 @@ impl Converter for DocxToMarkdown {
             message: error.to_string(),
         })?;
         let mut writer = MarkdownWriter::streaming(output);
+        report(&document, Target::Markdown, NAME, context);
         emit_events(&document, &mut writer);
         writer.finish()?;
         output.flush()?;

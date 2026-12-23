@@ -26,6 +26,7 @@ pub mod shapes;
 
 use std::rc::Rc;
 
+use crate::draw::blend::Blend;
 use crate::draw::compose::render_items;
 use crate::draw::geom::{Path, Segment, Transform};
 use crate::draw::list::{Fill, Item};
@@ -215,6 +216,8 @@ impl Outlined {
                 shape: Shape::fill(Rc::new(layer.path), Transform::IDENTITY),
                 rule: FillRule::NonZero,
                 paint: Paint::Solid([red * alpha, green * alpha, blue * alpha, alpha]),
+                clip: None,
+                blend: Blend::Normal,
             })
         };
         let items: Vec<Item> = draft.layers.into_iter().map(paint).collect();

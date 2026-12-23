@@ -17,6 +17,8 @@ use crate::io::json::JsonWriter;
 use crate::io::npy::{self, Array, Column, Dtype, NpyError, Scalar, Value, writer};
 #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
 use crate::io::ods::OdsWriter;
+#[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
+use crate::io::sheets::FirstRow;
 use crate::io::words::{add_after, digits, owned, trim};
 #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
 use crate::io::xlsx::{XlsxCell as Cell, XlsxWriter};
@@ -28,9 +30,7 @@ use crate::value::note_once;
 /// rest of the header counted.
 const NUMPY_HEADER: usize = 9_900;
 const PROGRESS_INTERVAL: usize = 4096;
-/// A worksheet's size.
-#[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
-const SHEET_ROWS: usize = 1_048_576;
+/// The most columns a table has: a worksheet's.
 const SHEET_COLUMNS: usize = npy::reader::COLUMNS as usize;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -56,7 +56,7 @@ const NPZ_ROWS_NOTE: &str = "each array its own file (or the one --sheet picks);
 const JSON_NOTE: &str = "dimensions nest as arrays and records are objects; complex numbers, nan, and infinities become strings, untyped bytes base64; the dtype is not kept";
 const NPZ_JSON_NOTE: &str = "one array as itself, several an object keyed by array name; dimensions nest as arrays and records are objects; complex numbers, nan, and infinities become strings; the dtype is not kept";
 #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
-const SHEET_NOTE: &str = "a sheet per array (or the one --sheet picks); a 1-D array is one column, a 2-D array a table, a record array its fields under a header row; more dimensions are refused; the dtype is not kept";
+const SHEET_NOTE: &str = "a sheet per array (or the one --sheet picks), named after it as far as a sheet can be; a 1-D array is one column, a 2-D array a table, a record array its fields under a header row; more dimensions are refused; the dtype is not kept; past 1,048,576 rows an array continues on further sheets (a record array's under its header row again)";
 
 macro_rules! npy_to {
     ($constant:ident, $name:literal, $from:ident, $to:ident, $target:expr, $note:expr) => {
@@ -407,15 +407,8 @@ impl NpyTo {
         for at in which {
             let bytes = arrays.contents(at)?;
             let table = Table::new(open_array(&bytes, context)?)?;
-            #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
-            if table.rows >= SHEET_ROWS && !matches!(self.target, Target::Rows(_)) {
-                return Err(ConvertError::Unsupported(format!(
-                    "{} rows are more than a sheet's 1048576",
-                    table.rows
-                )));
-            }
             match sink.take() {
-                Some(output) => book = Some(self.open(output, arrays.title(at), context)?),
+                Some(output) => book = Some(self.open(output, arrays, at, context)?),
                 None => {
                     if let Some(book) = &mut book {
                         book.next_sheet(arrays.title(at))?;
@@ -425,6 +418,8 @@ impl NpyTo {
             let Some(book) = &mut book else {
                 break;
             };
+            #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
+            self.begin_sheet(book, &arrays.chosen[at].0, &table, context);
             let mut texts = vec![String::new(); table.width];
             let mut values = vec![Value::Text; table.width];
             if let Dtype::Record(_) = table.array.dtype {
@@ -445,7 +440,7 @@ impl NpyTo {
             }
         }
         if let Some(book) = book {
-            book.finish()?;
+            book.finish(self.name, context)?;
         }
         if exact > 0 {
             let message = format!(
@@ -457,23 +452,67 @@ impl NpyTo {
         Ok(())
     }
 
+    /// Says what an array's first row is, and reports a sheet that could
+    /// not take its array's name.
+    #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
+    fn begin_sheet(
+        &self,
+        book: &mut Book<'_>,
+        array: &str,
+        table: &Table<'_>,
+        context: &mut Context<'_>,
+    ) {
+        let first_row = match table.array.dtype {
+            Dtype::Record(_) => FirstRow::Header,
+            Dtype::Scalar(_) => FirstRow::Data,
+        };
+        let sheet = match book {
+            Book::Rows(_) => return,
+            Book::Xlsx(writer) => {
+                writer.set_first_row(first_row);
+                writer.sheet_name()
+            }
+            Book::Ods(writer) => {
+                writer.set_first_row(first_row);
+                writer.sheet_name()
+            }
+        };
+        if !array.is_empty() && sheet != array {
+            let description = format!(
+                "array '{array}': its sheet is named '{sheet}', since a sheet cannot have that name"
+            );
+            context.loss(self.name, Location::default(), description);
+        }
+    }
+
     fn open<'w>(
         &self,
         output: &'w mut dyn Write,
-        title: &str,
+        arrays: &Arrays<'_>,
+        at: usize,
         context: &Context<'_>,
     ) -> Result<Book<'w>, ConvertError> {
         #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
         {
+            let title = arrays.title(at);
+            let mut titles = (0..arrays.chosen.len()).map(|at| arrays.title(at));
             let effort = context.options.effort.unwrap_or_default();
             match self.target {
-                Target::Xlsx => return Ok(Book::Xlsx(XlsxWriter::new(output, title, effort)?)),
-                Target::Ods => return Ok(Book::Ods(OdsWriter::new(output, title, effort)?)),
+                Target::Xlsx => {
+                    let mut writer = XlsxWriter::new(output, title, effort)?;
+                    writer.expect_sheets(&mut titles);
+                    return Ok(Book::Xlsx(writer));
+                }
+                Target::Ods => {
+                    let mut writer = OdsWriter::new(output, title, effort)?;
+                    writer.expect_sheets(&mut titles);
+                    return Ok(Book::Ods(writer));
+                }
                 _ => {}
             }
         }
         #[cfg(all(feature = "trimmed", not(feature = "spreadsheets")))]
-        let _ = title;
+        let _ = (arrays, at);
         let delimiter = match self.target {
             Target::Rows(delimiter) => delimiter,
             _ => b',',
@@ -532,13 +571,23 @@ impl Book<'_> {
         }
     }
 
-    fn finish(self) -> Result<(), ConvertError> {
+    fn finish(self, name: &'static str, context: &mut Context<'_>) -> Result<(), ConvertError> {
+        #[cfg(all(feature = "trimmed", not(feature = "spreadsheets")))]
+        let _ = (name, context);
         match self {
             Book::Rows(mut writer) => writer.flush()?,
             #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
-            Book::Xlsx(writer) => writer.finish()?.flush()?,
+            Book::Xlsx(writer) => {
+                let (output, overflows) = writer.finish()?;
+                output.flush()?;
+                crate::converters::sheets::report(name, overflows, context);
+            }
             #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
-            Book::Ods(writer) => writer.finish()?.flush()?,
+            Book::Ods(writer) => {
+                let (output, overflows) = writer.finish()?;
+                output.flush()?;
+                crate::converters::sheets::report(name, overflows, context);
+            }
         }
         Ok(())
     }

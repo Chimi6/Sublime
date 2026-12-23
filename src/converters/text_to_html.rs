@@ -6,7 +6,7 @@ use std::io::Write;
 use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Tier};
 use crate::converters::input::read_plain_text;
 use crate::event::Context;
-use crate::format::formats;
+use crate::format::{Format, Setting, formats};
 use crate::io::html::HtmlWriter;
 
 const NAME: &str = "text-to-html";
@@ -16,6 +16,11 @@ const FIDELITY_NOTE: &str =
 pub struct TextToHtml;
 
 impl Converter for TextToHtml {
+    /// No pictures to place: `--images` means nothing here.
+    fn options(&self, from: &'static Format, _to: &'static Format) -> Vec<Setting> {
+        from.read_options.to_vec()
+    }
+
     fn convert(
         &self,
         mut input: Input<'_>,

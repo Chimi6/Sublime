@@ -13,7 +13,7 @@ use crate::io::docx::DocxStream;
 use crate::io::html::reader::parse_into;
 
 const NAME: &str = "html-to-docx";
-const FIDELITY_NOTE: &str = "lossless for headings, paragraphs, lists, quotes, code, tables, links, footnotes, and images given as data URIs; scripts, styles, forms, and layout are dropped, and other images become links";
+const FIDELITY_NOTE: &str = "lossless for headings, paragraphs, lists, quotes, code, tables, links, footnotes, and images given as data URIs; scripts, styles, layout, drawings, videos, and embedded pages are dropped, form fields become the text filled in, and other images become links";
 
 pub struct HtmlToDocx;
 
@@ -28,7 +28,8 @@ impl Converter for HtmlToDocx {
         let mut stream = DocxStream::new(&mut *output, context.options.effort.unwrap_or_default())?;
         let mut builder = DocumentBuilder::streaming(&mut stream);
         builder.reserve_text(text.len());
-        parse_into(&text, &mut builder);
+        let left_out = parse_into(&text, &mut builder);
+        left_out.report(NAME, context);
         let document = builder.finish_streaming()?;
         stream.finish(&document)?;
         output.flush()?;

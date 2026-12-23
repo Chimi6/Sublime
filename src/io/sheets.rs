@@ -75,6 +75,8 @@ pub mod small {
 pub enum FirstRow {
     /// It names the columns.
     Header,
+    /// It is data like the rest, and no further sheet repeats it.
+    Data,
     /// It may be a header or the first of the data: taken for a header
     /// when it holds text and nothing typed (no number, date or boolean).
     /// A row of data repeated would be a row the source does not have; a
@@ -96,7 +98,7 @@ pub const FURTHEST_ROW: usize = 1 << 21;
 /// What a reader left out of a sheet that goes on past the last row and
 /// column of Excel and LibreOffice.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct LeftOut {
+pub struct Beyond {
     /// Rows with content.
     pub rows: u64,
     /// Cells with content past the last column, in the rows read.
@@ -224,6 +226,7 @@ impl Extent {
         self.size.rows > 1
             && match self.first_row {
                 FirstRow::Header => true,
+                FirstRow::Data => false,
                 FirstRow::Unknown => self.has_text && !self.has_typed,
             }
     }

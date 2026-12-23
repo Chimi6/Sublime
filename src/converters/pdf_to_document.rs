@@ -71,13 +71,18 @@ impl Converter for PdfToDocument {
         true
     }
 
-    /// The text of pages, not pictures of them.
+    /// The text of pages, not pictures of them; and the PDF's pictures are
+    /// left out, so `--images` means nothing here.
     fn options(&self, from: &'static Format, to: &'static Format) -> Vec<Setting> {
         let read = from
             .read_options
             .iter()
             .filter(|option| **option == Setting::Page);
-        read.chain(to.write_options).copied().collect()
+        let written = to
+            .write_options
+            .iter()
+            .filter(|option| **option != Setting::Images);
+        read.chain(written).copied().collect()
     }
 
     fn convert(
@@ -143,7 +148,7 @@ impl Converter for PdfToDocument {
                 notes
             }
         };
-        report_text_notes(&notes, page, context)?;
+        report_text_notes(self.name, &notes, page, context)?;
         output.flush()?;
         Ok(())
     }

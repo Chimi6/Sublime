@@ -358,6 +358,9 @@ pub struct ConvertOptions {
     /// (`--adts-tags`); dropped, a loss, when false: some players refuse
     /// an ADTS stream that does not start with a frame.
     pub adts_tags: bool,
+    /// How a document's pictures go into HTML (`--images`): embedded when
+    /// absent, but from EPUB by file name alone.
+    pub images: Option<crate::format::Images>,
 }
 
 impl ConvertOptions {

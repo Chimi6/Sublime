@@ -39,8 +39,8 @@ The API (`sublime.js`):
   also converts to its own format (`convert(png, "png", "png", { width:
   64 })`), and the resize is reported in `losses`.
   An option the conversion does not use comes back in `warnings`, along
-  with anything the converters warned of in this file (an image not
-  found, raw HTML dropped); a value out of range fails the conversion.
+  with anything the converters warned of in this file (a text box
+  written after the text, a cell's validation rule left out); a value out of range fails the conversion.
   `status` is `converted`, `converted-with-loss`, `failed` (the message
   is the error), `no-path`, or `unknown-format`. It is
   `converted-with-loss` when this file lost something (`losses` is not
@@ -146,7 +146,14 @@ the resize options every image writer takes: `width`, `height`,
 `start`, `end`, `layout` and `drop-unsupported` (see Video and audio
 files below), ADTS's `adts-tags` and M4A's `codec` (see AAC and M4A), and
 SVG's `colors`, `threshold`, `smoothing`, `corners` and `despeckle` (see
-Tracing a picture into SVG). Two more
+Tracing a picture into SVG), and
+HTML's `images`, for a document's pictures: `embed` puts them in the page
+as `data:` URIs, `names` makes each `src` the picture's path in the source
+file, percent-encoded (`decodeURIComponent` gives the entry's name in the
+EPUB, Word, OpenDocument or Pages package; RTF has no files in it, and its
+pictures are numbered), and says in `losses` that they are not carried. When
+absent, pictures are embedded, except from EPUB, where `src` is the file
+name alone: a picture book as one string takes far more memory. Two more
 types come with them: `boolean`, and `time` (seconds as a number, or
 `[hours:]minutes:seconds` as text).
 For a conversion, offer the source format's `read_options` and the

@@ -10,6 +10,7 @@ use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Location
 use crate::converters::input::read_text_document;
 use crate::converters::pages_to_json::package_error;
 use crate::document::Document;
+use crate::document::left_out::{Target, report as report_left_out};
 use crate::document::markdown::emit_events;
 use crate::event::Context;
 use crate::format::Format;
@@ -27,9 +28,9 @@ use crate::io::png::RowSink;
 /// host (`ConvertOptions::fonts`, the module's `addFont`) in WebAssembly,
 /// where nothing is installed: each build's note says its own.
 #[cfg(not(target_arch = "wasm32"))]
-const FIDELITY_NOTE: &str = "set on Letter pages in Helvetica and Courier, with fonts installed on this machine (subset and embedded) for other scripts; images set as blocks at their size, scaled to the page (JPEG embedded unchanged), and shown by their alt text when not found (web addresses are not fetched), not readable, or in a table; raw HTML is dropped, and characters no installed font covers become ?";
+const FIDELITY_NOTE: &str = "set on Letter pages in Helvetica and Courier, with fonts installed on this machine (subset and embedded) for other scripts; images set as blocks at their size, scaled to the page (JPEG embedded unchanged), and shown by their alt text when not found (web addresses are not fetched), not readable, or in a table; raw HTML is read as HTML is, and characters no installed font covers become ?";
 #[cfg(target_arch = "wasm32")]
-const FIDELITY_NOTE: &str = "set on Letter pages in Helvetica and Courier, with the fonts the host supplied (addFont; subset and embedded) for other scripts, and none when it supplied none; images set as blocks at their size, scaled to the page (JPEG embedded unchanged), and shown by their alt text when not found (web addresses are not fetched), not readable, or in a table; raw HTML is dropped, and characters no supplied font covers become ?";
+const FIDELITY_NOTE: &str = "set on Letter pages in Helvetica and Courier, with the fonts the host supplied (addFont; subset and embedded) for other scripts, and none when it supplied none; images set as blocks at their size, scaled to the page (JPEG embedded unchanged), and shown by their alt text when not found (web addresses are not fetched), not readable, or in a table; raw HTML is read as HTML is, and characters no supplied font covers become ?";
 
 /// Where the fonts for other scripts come from, in a loss's words.
 #[cfg(not(target_arch = "wasm32"))]
@@ -135,23 +136,29 @@ impl Converter for ToPdf {
         let faces = Faces::new(forced, true).with_fonts(&context.options.fonts);
         let mut document =
             PdfDocument::new(&mut *output)?.with_effort(context.options.effort.unwrap_or_default());
-        let notes = match self.source {
+        let (notes, remote) = match self.source {
             Source::Markdown | Source::Html | Source::Text => {
                 let text = read_text_document(&mut input)?;
                 let mut images = FileImages::new(context.options.base.clone());
                 let mut composer = Composer::new(&mut document, PageSetup::default(), faces)
                     .with_images(&mut images);
                 let sink = &mut composer as &mut dyn EventSink<'_>;
-                match self.source {
-                    Source::Markdown => {
-                        crate::io::markdown::parse_into(&text, Options::default(), sink)
-                    }
+                let left_out = match self.source {
+                    Source::Markdown => crate::io::html::inside::parse_markdown_into(
+                        &text,
+                        Options::default(),
+                        sink,
+                    ),
                     Source::Html => crate::io::html::reader::parse_into(&text, sink),
-                    _ => crate::io::text::reader::parse_into(&text, sink),
-                }
+                    _ => {
+                        crate::io::text::reader::parse_into(&text, sink);
+                        Default::default()
+                    }
+                };
                 let notes = composer.finish()?;
+                left_out.report(self.name, context);
                 images.report(context);
-                notes
+                (notes, images.remote)
             }
             Source::Docx | Source::Pages | Source::Rtf | Source::Odt | Source::Epub => {
                 let model = match self.source {
@@ -174,14 +181,15 @@ impl Converter for ToPdf {
                     Source::Epub => crate::converters::epub::read_input(&mut input)?,
                     _ => crate::converters::rtf::read_input(&mut input)?,
                 };
+                report_left_out(&model, Target::Pdf, self.name, context);
                 let mut images = ModelImages::new(&model);
                 let mut composer = Composer::new(&mut document, PageSetup::default(), faces)
                     .with_images(&mut images);
                 emit_events(&model, &mut composer as &mut dyn EventSink<'_>);
-                composer.finish()?
+                (composer.finish()?, 0)
             }
         };
-        report(&notes, self.name, context);
+        report(&notes, remote, self.name, context);
         document.finish()?;
         output.flush()?;
         Ok(())
@@ -201,7 +209,9 @@ impl ToPdf {
     }
 }
 
-fn report(notes: &ComposeNotes, name: &'static str, context: &mut Context<'_>) {
+/// `remote` of the images were not to be had: they are at web addresses,
+/// and the document never held them.
+fn report(notes: &ComposeNotes, remote: usize, name: &'static str, context: &mut Context<'_>) {
     if notes.unset.count > 0 {
         context.loss(
             name,
@@ -219,14 +229,19 @@ fn report(notes: &ComposeNotes, name: &'static str, context: &mut Context<'_>) {
             sample: notes.unset.sample.clone(),
         });
     }
-    if notes.images > 0 {
-        context.warning(format!(
-            "{} images shown by their alt text (not found, not readable, or in a table)",
-            notes.images
-        ));
-    }
-    if notes.html > 0 {
-        context.warning(format!("{} pieces of raw HTML dropped", notes.html));
+    let missing = notes.images.saturating_sub(remote);
+    if missing > 0 {
+        context.loss(
+            name,
+            Location::default(),
+            format!(
+                "{missing} {} (not found, not readable, or in a table)",
+                match missing {
+                    1 => "picture was left out: its alt text stands in for it",
+                    _ => "pictures were left out: their alt texts stand in for them",
+                }
+            ),
+        );
     }
 }
 

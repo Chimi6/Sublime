@@ -76,6 +76,17 @@ pub fn read_png(bytes: &[u8]) -> Result<(Image, PngNotes), PngError> {
     read_png_from(&mut source)
 }
 
+/// The resolution, when it is one someone chose: not the 72 or 96 per inch
+/// that writers put where they know none, nor a broken header's.
+#[inline(never)]
+pub fn chosen_density(across: f64, down: f64) -> Option<(f64, f64)> {
+    let is_plausible = |value: f64| (1.0..=10_000.0).contains(&value);
+    let is_screens = [72.0, 96.0]
+        .iter()
+        .any(|screen| (across - screen).abs() < 1.0 && (down - screen).abs() < 1.0);
+    (is_plausible(across) && is_plausible(down) && !is_screens).then_some((across, down))
+}
+
 /// Where rows go when a PNG is read row by row: `start` once with the
 /// dimensions, then `row` with each row's pixels in the hub layout, top
 /// to bottom.
@@ -83,9 +94,15 @@ pub trait RowSink {
     fn start(&mut self, width: u32, height: u32, color: ColorType) -> std::io::Result<()>;
     fn row(&mut self, pixels: &[u8]) -> std::io::Result<()>;
     /// The resolution the file records, in pixels per inch across and
-    /// down, when it records one; readers call it before `start`. Only
-    /// a sink with a physical size (a PDF page) uses it.
+    /// down, when it records one; readers call it before `start`. A
+    /// sink with a physical size (a PDF page) sizes the image by it, and
+    /// one whose format records it writes it.
     fn density(&mut self, _across: f64, _down: f64) {}
+    /// Whether the sink does something with `density`; when not, a
+    /// resolution someone chose is said to be dropped.
+    fn keeps_density(&self) -> bool {
+        false
+    }
     /// The ICC colour profile the image is in, when the file carries
     /// one; readers call it before `start`. Sinks that can embed a
     /// profile (PNG, JPEG) keep it, so the colours stay what they were,

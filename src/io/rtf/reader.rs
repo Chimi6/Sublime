@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use super::codepage;
 use super::lexer::{Lexer, Token};
 use crate::document::CharacterStyle;
+use crate::document::left_out::Item;
 use crate::document::{
     Alignment, Baseline, Block, Border, Caps, Cell, CellBorders, CellMargins, Color, Comment,
     Document, FloatingContent, FloatingObject, Id, Inline, InlineImage, LineSpacing, ListItem,
@@ -1403,19 +1404,22 @@ impl<'a> Reader<'a> {
             "listtable" => self.group_mut().destination = Destination::ListTable,
             "listoverridetable" => self.group_mut().destination = Destination::ListOverrideTable,
             "revtbl" => self.group_mut().destination = Destination::RevisionTable,
+            // Equations, drawings of Word 95, and objects have no reader.
+            "mmath" => self.leave_out(Item::EquationLost),
+            "do" => self.leave_out(Item::Drawing),
             "info" | "xmlnstbl" | "rsidtbl" | "generator" | "userprops" | "themedata"
             | "colorschememapping" | "latentstyles" | "datastore" | "mmathPr" | "pgdsctbl"
             | "listpicture" | "pnseclvl" | "template" | "docvar" | "ftnsep" | "ftnsepc"
             | "aftnsep" | "aftnsepc" | "txe" | "xe" | "tc" | "tcn" | "nonshppict" | "bkmkstart"
             | "bkmkend" | "objdata" | "objclass" | "objname" | "fontemb" | "fontfile" | "falt"
-            | "panose" | "shprslt" | "do" | "expandedcolortbl" | "fldtype" | "datafield"
-            | "formfield" | "blipuid" | "leveltemplateid" | "levelmarker" | "listname"
-            | "listpicture_" | "annotation_" | "atnicn" | "atntime" | "wgrffmtfilter"
-            | "pgptbl" | "protusertbl" | "oldcprops" | "oldpprops" | "oldsprops" | "oldtprops"
-            | "mmath" | "ffdeftext" | "ffname" | "ffentrymcr" | "ffexitmcr" | "ffstattext"
-            | "ffhelptext" | "ffformat" | "footnotes_" | "category" | "factoidname" | "htmltag"
-            | "mhtmltag" | "comment" | "hlinkbase" | "passwordhash" | "password"
-            | "writereservhash" | "xform" | "ebcstart" | "ebcend" | "nesttableprops_" => {
+            | "panose" | "shprslt" | "expandedcolortbl" | "fldtype" | "datafield" | "blipuid"
+            | "leveltemplateid" | "levelmarker" | "listname" | "listpicture_" | "annotation_"
+            | "atnicn" | "atntime" | "wgrffmtfilter" | "pgptbl" | "protusertbl" | "oldcprops"
+            | "oldpprops" | "oldsprops" | "oldtprops" | "ffdeftext" | "ffname" | "ffentrymcr"
+            | "ffexitmcr" | "ffstattext" | "ffhelptext" | "ffformat" | "footnotes_"
+            | "category" | "factoidname" | "htmltag" | "mhtmltag" | "comment" | "hlinkbase"
+            | "passwordhash" | "password" | "writereservhash" | "xform" | "ebcstart" | "ebcend"
+            | "nesttableprops_" => {
                 self.group_mut().destination = Destination::Skip;
             }
             "listtext" | "pntext" => self.collect(OnClose::ListText),
@@ -1431,7 +1435,11 @@ impl<'a> Reader<'a> {
                 };
                 self.group_mut().destination = Destination::Wrapper(back);
             }
-            "object" => self.group_mut().destination = Destination::Wrapper(WrapperOf::Body),
+            "formfield" => self.leave_out(Item::FieldText),
+            "object" => {
+                self.document.left_out.add(Item::Embedded);
+                self.group_mut().destination = Destination::Wrapper(WrapperOf::Body);
+            }
             "ud" | "result" | "shppict" => {
                 if let Destination::Wrapper(back) = destination {
                     self.group_mut().destination = match back {
@@ -1551,6 +1559,12 @@ impl<'a> Reader<'a> {
             }
         }
         true
+    }
+
+    /// Skips a group nothing is read from, and counts it.
+    fn leave_out(&mut self, item: Item) {
+        self.document.left_out.add(item);
+        self.group_mut().destination = Destination::Skip;
     }
 
     fn field_result(&mut self) {
@@ -2137,6 +2151,7 @@ impl<'a> Reader<'a> {
     fn starred_destination(&mut self) {
         let known = [
             "picprop",
+            "formfield",
             "listtable",
             "listoverridetable",
             "revtbl",
@@ -2236,6 +2251,7 @@ impl<'a> Reader<'a> {
             return;
         };
         let Some(kind) = picture.kind else {
+            self.document.left_out.add(Item::Picture);
             return;
         };
         if picture.data.is_empty() {
@@ -2244,7 +2260,10 @@ impl<'a> Reader<'a> {
         let bytes = if kind == "bmp" {
             match bitmap_file(&picture.data) {
                 Some(bytes) => bytes,
-                None => return,
+                None => {
+                    self.document.left_out.add(Item::Picture);
+                    return;
+                }
             }
         } else {
             picture.data
@@ -2282,6 +2301,7 @@ impl<'a> Reader<'a> {
                 let index = self.document.media.len();
                 self.document.media.push(Media {
                     name: format!("image{}.{}", index + 1, kind),
+                    path: String::new(),
                     bytes,
                 });
                 index
@@ -2398,7 +2418,10 @@ impl<'a> Reader<'a> {
                 // A shape without text is kept when it draws something (a
                 // rule, a panel).
                 None if has_fill || has_line => Vec::new(),
-                None => return,
+                None => {
+                    self.document.left_out.add(Item::Shape);
+                    return;
+                }
             };
             let fill = if filled {
                 Some(number("fillColor").map_or(

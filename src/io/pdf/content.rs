@@ -38,6 +38,8 @@ pub struct Glyph {
 pub struct PageText {
     pub glyphs: Vec<Glyph>,
     pub text: String,
+    /// Pictures drawn, which the text does not hold.
+    pub pictures: usize,
 }
 
 type Matrix = [f64; 6];
@@ -244,7 +246,10 @@ impl<'d, 'a> Interpreter<'d, 'a> {
                         self.form(&name, resources, &state, depth);
                     }
                 }
-                b"BI" => skip_inline_image(&mut lexer),
+                b"BI" => {
+                    self.out.pictures += 1;
+                    skip_inline_image(&mut lexer);
+                }
                 b"BMC" => self.marked.push(None),
                 b"BDC" => {
                     let properties = match operands.get(1) {
@@ -299,7 +304,9 @@ impl<'d, 'a> Interpreter<'d, 'a> {
         let Ok(Object::Stream(dictionary, _)) = document.resolve(&object) else {
             return;
         };
-        if dictionary.get(b"Subtype").and_then(Object::as_name) != Some(b"Form") {
+        let kind = dictionary.get(b"Subtype").and_then(Object::as_name);
+        if kind != Some(b"Form") {
+            self.out.pictures += usize::from(kind == Some(b"Image"));
             return;
         }
         let Ok((_, content)) = document.stream_data(&object) else {

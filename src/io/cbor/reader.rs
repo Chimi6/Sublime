@@ -223,6 +223,7 @@ impl<'a> Reader<'a> {
             self.tree.append(table, value);
         }
         self.depth.leave();
+        self.tree.close_table(table);
         Ok(table)
     }
 

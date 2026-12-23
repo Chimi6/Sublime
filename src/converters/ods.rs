@@ -125,7 +125,7 @@ impl Converter for OdsTo {
         let bytes = read_all(&mut input)?;
         let book = Spreadsheet::open(&bytes)?;
         let selector = context.options.sheet.clone();
-        match self.target {
+        let result = match self.target {
             Target::Rows(delimiter) => {
                 // One output holds one sheet: the first, or the one picked.
                 let delimiter = crate::converters::input::written_delimiter(delimiter, context);
@@ -135,10 +135,10 @@ impl Converter for OdsTo {
                     &mut |index, name| picks(selector.as_deref(), index, name),
                     &mut |sheet| -> Result<bool, ConvertError> {
                         found = true;
-                        crate::converters::sheets::report_left_out(
+                        crate::converters::sheets::report_beyond(
                             self.name,
                             &sheet.name,
-                            sheet.left_out(),
+                            sheet.beyond(),
                             context,
                         );
                         write_rows(&sheet, delimiter, &mut *output)?;
@@ -153,10 +153,10 @@ impl Converter for OdsTo {
                     Need::Text,
                     &mut |index, name| picks(selector.as_deref(), index, name),
                     &mut |sheet| -> Result<bool, ConvertError> {
-                        crate::converters::sheets::report_left_out(
+                        crate::converters::sheets::report_beyond(
                             self.name,
                             &sheet.name,
-                            sheet.left_out(),
+                            sheet.beyond(),
                             context,
                         );
                         let mut csv = Vec::new();
@@ -181,10 +181,10 @@ impl Converter for OdsTo {
                     Need::Typed,
                     &mut |index, name| picks(selector.as_deref(), index, name),
                     &mut |sheet| -> Result<bool, ConvertError> {
-                        crate::converters::sheets::report_left_out(
+                        crate::converters::sheets::report_beyond(
                             self.name,
                             &sheet.name,
-                            sheet.left_out(),
+                            sheet.beyond(),
                             context,
                         );
                         let writer = match &mut writer {
@@ -227,10 +227,10 @@ impl Converter for OdsTo {
                     Need::Typed,
                     &mut |index, name| picks(selector.as_deref(), index, name),
                     &mut |sheet| -> Result<bool, ConvertError> {
-                        crate::converters::sheets::report_left_out(
+                        crate::converters::sheets::report_beyond(
                             self.name,
                             &sheet.name,
-                            sheet.left_out(),
+                            sheet.beyond(),
                             context,
                         );
                         sheets.push(NumbersSheet {
@@ -246,7 +246,9 @@ impl Converter for OdsTo {
                 crate::converters::sheets::report(self.name, overflows, context);
                 Ok(())
             }
-        }
+        };
+        book.left_out().report(self.name, context);
+        result
     }
 
     fn splits(&self) -> bool {
@@ -273,16 +275,17 @@ impl Converter for OdsTo {
             &mut |index, name| picks(selector.as_deref(), index, name),
             &mut |sheet| -> Result<bool, ConvertError> {
                 found = true;
-                crate::converters::sheets::report_left_out(
+                crate::converters::sheets::report_beyond(
                     self.name,
                     &sheet.name,
-                    sheet.left_out(),
+                    sheet.beyond(),
                     context,
                 );
                 write_rows(&sheet, delimiter, parts.part(&sheet.name)?)?;
                 Ok(true)
             },
         )?;
+        book.left_out().report(self.name, context);
         missing(found, selector.as_deref(), names)
     }
 }
@@ -575,15 +578,16 @@ impl Converter for ToOds {
                         writer.write_cells(&typed)?;
                         Ok(())
                     })?;
-                    crate::converters::sheets::report_left_out(
+                    crate::converters::sheets::report_beyond(
                         self.name,
                         &names[sheet],
-                        read.left_out,
+                        read.beyond,
                         context,
                     );
                 }
                 let (_, overflows) = writer.finish()?;
                 crate::converters::sheets::report(self.name, overflows, context);
+                workbook.left_out().report(self.name, context);
             }
             Source::Json => {
                 let mut parts = MemoryParts::default();
@@ -707,6 +711,7 @@ impl Converter for ToOds {
                 }
                 let (_, overflows) = writer.finish()?;
                 crate::converters::sheets::report(self.name, overflows, context);
+                workbook.left_out().report(self.name, context);
             }
         }
         output.flush()?;

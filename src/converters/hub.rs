@@ -8,6 +8,7 @@ use std::io::{Read, Write};
 
 use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Location, Tier};
 use crate::converters::input::{decoded_input, read_text_document};
+use crate::document::left_out::Item;
 use crate::event::Context;
 use crate::format::Format;
 use crate::format::formats;
@@ -53,6 +54,7 @@ impl Converter for HubPair {
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
         let (tree, node) = read(self.read, input, self.name, context)?;
+        tree.left_out.report(self.name, context);
         write(self.write, &tree, node, output, self.name, context)
     }
 }
@@ -136,6 +138,10 @@ fn read(
                 context.loss(name, Location::default(), note);
             }
             let mut tree = parsed.tree;
+            if parsed.documents.len() > 1 {
+                let count = parsed.documents.len();
+                tree.left_out.add_many(Item::Documents, count);
+            }
             let node = match parsed.documents.as_slice() {
                 [] => tree.push(Span::default(), Data::Null),
                 [single] => *single,
@@ -343,7 +349,7 @@ fn not_a_table(what: &str) -> ConvertError {
     ConvertError::Unsupported(format!("a TOML document is a table; the input is {what}"))
 }
 
-const TOML_READ: &str = "dates and times become strings";
+const TOML_READ: &str = "comments are dropped; dates and times become strings";
 const XML_READ: &str = "attributes become @-keys, text #text, repeated elements arrays, every value a string; comments, processing instructions, the doctype, and the order of text against elements in mixed content are dropped";
 const XML_WRITE: &str = "a document without one root member is wrapped in <root>, and numbers, booleans, and dates become text";
 
@@ -393,7 +399,9 @@ pub static TOML_TO_JSON: HubPair = HubPair {
     to: &formats::JSON,
     read: HubFormat::Toml,
     write: HubFormat::Json,
-    fidelity: Fidelity::Conditional("dates, times, infinities, and NaN become strings"),
+    fidelity: Fidelity::Conditional(
+        "comments are dropped; dates, times, infinities, and NaN become strings",
+    ),
 };
 
 pub static JSON_TO_TOML: HubPair = HubPair {
@@ -403,7 +411,7 @@ pub static JSON_TO_TOML: HubPair = HubPair {
     read: HubFormat::Json,
     write: HubFormat::Toml,
     fidelity: Fidelity::Conditional(
-        "the root must be an object; nulls are dropped; integers beyond 64 bits become floats",
+        "the root must be an object; nulls are dropped; integers beyond 64 bits become floats; of a key given twice the last value is kept",
     ),
 };
 
@@ -414,7 +422,7 @@ pub static YAML_TO_JSON: HubPair = HubPair {
     read: HubFormat::Yaml,
     write: HubFormat::Json,
     fidelity: Fidelity::Conditional(
-        "anchors are expanded, tags outside the core schema are dropped, keys become strings, infinities and NaN become strings, a multi-document stream becomes an array",
+        "comments are dropped, anchors are expanded, tags outside the core schema are dropped, keys become strings, infinities and NaN become strings, a multi-document stream becomes an array",
     ),
 };
 
@@ -426,7 +434,9 @@ pub static JSON_TO_YAML: HubPair = HubPair {
     to: &formats::YAML,
     read: HubFormat::Json,
     write: HubFormat::Yaml,
-    fidelity: Fidelity::Conditional("integers beyond 64 bits become floats"),
+    fidelity: Fidelity::Conditional(
+        "integers beyond 64 bits become floats; of a key given twice the last value is kept",
+    ),
 };
 
 pub static XML_TO_JSON: HubPair = HubPair {
@@ -465,7 +475,7 @@ pub static YAML_TO_TOML: HubPair = HubPair {
     read: HubFormat::Yaml,
     write: HubFormat::Toml,
     fidelity: Fidelity::Conditional(
-        "anchors are expanded, tags outside the core schema are dropped, keys become strings; the document must be a mapping and nulls are dropped",
+        "comments are dropped, anchors are expanded, tags outside the core schema are dropped, keys become strings; the document must be a mapping and nulls are dropped",
     ),
 };
 
@@ -496,7 +506,7 @@ pub static YAML_TO_XML: HubPair = HubPair {
     read: HubFormat::Yaml,
     write: HubFormat::Xml,
     fidelity: Fidelity::Conditional(
-        "anchors are expanded, tags outside the core schema are dropped, keys become strings; a document without one root member is wrapped in <root>, and numbers, booleans, and nulls become text",
+        "comments are dropped, anchors are expanded, tags outside the core schema are dropped, keys become strings; a document without one root member is wrapped in <root>, and numbers, booleans, and nulls become text",
     ),
 };
 
@@ -547,7 +557,9 @@ pub static JSON_TO_MSGPACK: HubPair = HubPair {
     to: &formats::MSGPACK,
     read: HubFormat::Json,
     write: HubFormat::Msgpack,
-    fidelity: Fidelity::Conditional("integers beyond 64 bits become floats"),
+    fidelity: Fidelity::Conditional(
+        "integers beyond 64 bits become floats; of a key given twice the last value is kept",
+    ),
 };
 
 pub static CBOR_TO_JSON: HubPair = HubPair {
@@ -568,7 +580,9 @@ pub static JSON_TO_CBOR: HubPair = HubPair {
     to: &formats::CBOR,
     read: HubFormat::Json,
     write: HubFormat::Cbor,
-    fidelity: Fidelity::Conditional("integers beyond 64 bits become floats"),
+    fidelity: Fidelity::Conditional(
+        "integers beyond 64 bits become floats; of a key given twice the last value is kept",
+    ),
 };
 
 pub static CBOR_TO_MSGPACK: HubPair = HubPair {

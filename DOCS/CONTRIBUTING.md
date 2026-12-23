@@ -278,6 +278,52 @@ document's tables and nothing else, so the planner never puts one after
 such a converter, however many document formats lie between. Take the
 declaration away when the reader learns tables and the paths come back.
 
+## What to report
+
+People convert Word to Markdown to get the text. A line about fonts on
+every file would teach them to read none of the lines, so what a file
+loses is one of three things:
+
+1. **A loss** (`context.loss`, exit code 2, `converted-with-loss`): the
+   file held words, data or a picture that are not in the output, or
+   something said about them that is not: deleted text, a header, hidden
+   text, a picture, a filled-in field that is dropped, a comment, the
+   formula behind a value, the fact that a sheet or row was hidden. Ask
+   whether a reader who had only the output would be missing something
+   the author put there. Transparent pixels laid on white are a loss by
+   this: what was to show through is gone, and cannot be got back.
+2. **A warning** (`context.warning`, no change of status): nothing of that
+   is missing, but the reader should know. The thing is there in another
+   form or place (an equation as text, a chart as its numbers, a text box
+   after the body, several YAML documents as an array), or what went is
+   about the content without being it (a highlight, a shape with no text,
+   a data validation rule, metadata, a resolution).
+3. **Nothing**: what the format has no place for by its nature, in every
+   file: fonts, sizes, colours, alignment and page setup into Markdown,
+   the scripts and styles of a web page. The declared fidelity says it, and
+   the command line prints that with the path; that is the one line.
+
+Then:
+
+- Keep rather than report, where keeping is little work.
+- Say each kind once, with its count, never once per occurrence, and say
+  nothing when there is none: a header that holds only a page number, an
+  empty form field and an icon marked as decoration are none.
+- Say what became of the thing, not only that it went, where a reader
+  would ask: "12 formulas were saved as their values".
+- The declared fidelity names every loss that can be reported.
+
+Documents and spreadsheets share one list of what can be left out,
+`Item` in `src/document/left_out.rs`, with the words and the weight of
+each, so a thing is called the same whatever the pair. A reader counts
+what it meets and the model has no place for (`Document::left_out`, or a
+`LeftOut` of its own); `left_out::of` adds what the model holds and the
+target does not, from the model alone, so a new writer adds a `Target`
+there and a new reader adds nothing; the converter calls
+`left_out::report` once. A new pair gets its lines in
+`tests/left_out.rs`: a small file with each such thing, and every line
+that is said of it.
+
 ## Tiers
 
 - `Native`: our parser and writer.

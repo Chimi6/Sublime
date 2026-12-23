@@ -2,7 +2,7 @@
 
 use crate::converter::Location;
 use crate::event::Context;
-use crate::io::sheets::{EXCEL_COLUMNS, LeftOut, Overflow, Overflows};
+use crate::io::sheets::{Beyond, EXCEL_COLUMNS, Overflow, Overflows};
 
 /// A converter's fidelity note, with what becomes of a table larger than
 /// a sheet of Excel's or LibreOffice's.
@@ -52,21 +52,21 @@ pub fn report(converter: &'static str, overflows: Overflows, context: &mut Conte
 /// Reports what a reader left out of a sheet that goes on past the last
 /// row and column of Excel and LibreOffice.
 #[inline(never)]
-pub fn report_left_out(
+pub fn report_beyond(
     converter: &'static str,
     sheet: &str,
-    left_out: LeftOut,
+    beyond: Beyond,
     context: &mut Context<'_>,
 ) {
     let columns = grouped(EXCEL_COLUMNS as u64);
     let messages = [
         (
-            left_out.rows,
+            beyond.rows,
             "row(s) past what is read of a sheet".to_string(),
         ),
-        (left_out.cells, format!("cell(s) past column {columns}")),
+        (beyond.cells, format!("cell(s) past column {columns}")),
         (
-            left_out.blank_rows,
+            beyond.blank_rows,
             "blank row(s) before its last rows".to_string(),
         ),
     ];

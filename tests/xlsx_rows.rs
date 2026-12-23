@@ -39,6 +39,7 @@ fn convert_with(
         copy: Default::default(),
         adts_tags: false,
         trace: Default::default(),
+        images: None,
     };
     let mut sink = NullSink;
     let mut context = Context::new(&mut sink, &options);

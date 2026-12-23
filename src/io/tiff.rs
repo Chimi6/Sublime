@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 
 use crate::image::{ColorType, Image};
 use crate::io::deflate::inflate;
-use crate::io::png::{Collect, PngError, RowSink, RowsError, adler32};
+use crate::io::png::{Collect, PngError, RowSink, RowsError, adler32, chosen_density};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TiffError(pub String);
@@ -723,6 +723,7 @@ pub struct TiffRows<'a> {
     /// 16-bit samples: rows arrive big-endian and are stored in the
     /// file's little-endian order.
     deep: bool,
+    density: Option<(f64, f64)>,
     effort: crate::format::Effort,
 }
 
@@ -738,6 +739,7 @@ impl<'a> TiffRows<'a> {
             strips: Vec::new(),
             rows_seen: 0,
             deep: false,
+            density: None,
             effort: crate::format::Effort::default(),
         }
     }
@@ -770,6 +772,12 @@ impl<'a> TiffRows<'a> {
             2
         };
         let strip_count = self.strips.len() as u32;
+        // Pixels per inch, to a hundredth: 72 when the image states none.
+        let (across, down) = self.density.unwrap_or((72.0, 72.0));
+        let rational = |per_inch: f64| match (per_inch - per_inch.round()).abs() < 0.01 {
+            true => vec![per_inch.round() as u32, 1],
+            false => vec![(per_inch * 100.0).round() as u32, 100],
+        };
         // (tag, type, count, values): SHORT 3, LONG 4, RATIONAL 5.
         let mut entries: Vec<(u16, u16, Vec<u32>)> = vec![
             (256, 4, vec![self.width]),
@@ -789,8 +797,8 @@ impl<'a> TiffRows<'a> {
                 4,
                 self.strips.iter().map(|strip| strip.len() as u32).collect(),
             ),
-            (282, 5, vec![72, 1]),
-            (283, 5, vec![72, 1]),
+            (282, 5, rational(across)),
+            (283, 5, rational(down)),
             (284, 3, vec![1]),
             (296, 3, vec![2]),
             (317, 3, vec![2]),
@@ -876,6 +884,14 @@ impl<'a> TiffRows<'a> {
 }
 
 impl RowSink for TiffRows<'_> {
+    fn keeps_density(&self) -> bool {
+        true
+    }
+
+    fn density(&mut self, across: f64, down: f64) {
+        self.density = chosen_density(across, down);
+    }
+
     fn start(&mut self, width: u32, height: u32, color: ColorType) -> io::Result<()> {
         self.width = width;
         self.height = height;

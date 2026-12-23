@@ -119,10 +119,10 @@ use crate::converters::rows;
 use crate::converters::rows_document;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::rtf;
-#[cfg(any(feature = "data", not(feature = "trimmed")))]
-use crate::converters::sqlite;
 #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
 use crate::converters::sound_copy;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+use crate::converters::sqlite;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::text_to_docx::TextToDocx;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
@@ -1033,8 +1033,8 @@ mod tests {
                 let either_is_pdf = *from == &PDF || *to == &PDF;
                 // Nothing is written as a cursor, a database or a NumPy
                 // archive, and no PDF is traced.
-                let writable = !matches!(to.id, "cur" | "sqlite" | "npz")
-                    && (*from != &PDF || to.id != "svg");
+                let writable =
+                    !matches!(to.id, "cur" | "sqlite" | "npz") && (*from != &PDF || to.id != "svg");
                 let tables_from_pdf = *from == &PDF && to.category == Category::Data;
                 let expected = writable
                     && !tables_from_pdf

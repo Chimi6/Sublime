@@ -698,6 +698,13 @@ fn read_rows(
     if checked.laid_on_white() {
         context.loss(name, Location::default(), LAID_ON_WHITE);
     }
+    if let Some((across, _)) = checked.dropped_density() {
+        // As an integer: no image build formats floats otherwise.
+        let across = across.round() as u32;
+        context.warning(format!(
+            "the resolution ({across} pixels per inch) is dropped (metadata is not carried)"
+        ));
+    }
     match refused {
         Some(message) => Err(ConvertError::Malformed {
             location: Location::default(),

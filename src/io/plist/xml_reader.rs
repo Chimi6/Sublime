@@ -205,6 +205,7 @@ impl<'a> Reader<'a> {
             }
         }
         self.depth.leave();
+        self.tree.close_table(table);
         Ok(table)
     }
 }
