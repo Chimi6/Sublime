@@ -350,3 +350,7 @@ commit as the code.
 3. Tag and push: `git tag vx.y.z && git push origin vx.y.z`.
 4. The release workflow verifies the tag, builds five targets, and publishes
    a GitHub release with archives, `SHA256SUMS`, and the changelog section.
+   The Linux archives are built by `scripts/build-linux.sh` against Ubuntu
+   24.04's static glibc, whose source is published beside them
+   (`scripts/glibc-terms.sh`; the LGPL asks for it, see `NOTICE`): never
+   delete that file from a release that has the Linux archives.

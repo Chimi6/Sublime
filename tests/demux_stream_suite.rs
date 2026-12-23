@@ -210,7 +210,7 @@ fn origin(name: &str, streams: &[Stream]) -> i64 {
 #[test]
 fn every_sample_is_when_and_what_ffprobe_says() {
     let all = names();
-    assert_eq!(all.len(), 11, "the fixtures are all here");
+    assert_eq!(all.len(), 12, "the fixtures are all here");
     for name in all {
         let mut host = whole(&name);
         let streams = expected(&name);
@@ -431,6 +431,18 @@ fn a_matroska_file_is_described() {
     let live = whole("vp9-live.webm");
     assert_eq!(live.scanned.facts.duration, 3021);
     assert!(live.scanned.cue_times(0).is_empty());
+}
+
+/// Sound that starts a second in: its first packet's lead-in is thrown
+/// away, so it is heard from the block's own time, not `CodecDelay`
+/// before it. ffprobe's `start_time` says the same.
+#[test]
+fn late_sound_starts_where_it_is_heard() {
+    let late = whole("late-opus.webm");
+    let sound = track(&late.scanned, TrackKind::Audio);
+    assert_eq!(sound.audio.expect("a sound").encoder_delay, 312);
+    assert_eq!(sound.start_us, 1_001_000);
+    assert_eq!(track(&late.scanned, TrackKind::Video).start_us, 0);
 }
 
 #[test]

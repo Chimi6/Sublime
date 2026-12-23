@@ -25,6 +25,48 @@ XML; the `ublue.png` wallpaper (RGBA).
 
 ## Results
 
+### 2026-12-23, one call for a whole stream (`perf/ods-regression`)
+
+`inflate`, the output's size known as for a ZIP entry, 1.7.1's, 1.8.0's and
+this branch's in one program, alternated on one performance core, load
+average 25 to 37. Microseconds of processor time **with the kernel's**,
+medians of 9 (native) and 15 (fast WebAssembly settings, node):
+
+| Output | native 1.7.1 | 1.8.0 | now | wasm 1.7.1 | 1.8.0 | now |
+|---|---|---|---|---|---|---|
+| ods XML, 34.8 MB | 24,997 | 21,871 | 22,165 | 12,017 | 8,415 | 9,304 |
+| docx XML, 6.6 MB | 4,143 | 3,199 | 3,161 | 4,505 | 3,426 | 3,339 |
+| Markdown, 3.0 MB | 3,000 | 2,027 | 1,956 | 2,764 | 2,178 | 1,589 |
+| CSV, 3.3 MB | 4,578 | 3,076 | 2,990 | 4,704 | 3,046 | 3,094 |
+| all literals, 3 MB | 4,964 | 3,832 | 3,964 | 5,645 | 4,440 | 4,409 |
+| docx XML, 48,000 bytes | 25.4 | 30.4 | 19.3 | 31.6 | 34.8 | 28.9 |
+| docx XML, 16,000 bytes | 11.2 | 18.8 | 10.5 | 12.7 | 15.4 | 10.4 |
+| docx XML, 4,000 bytes | 5.0 | 6.2 | 5.8 | 4.5 | 6.8 | 6.9 |
+| Markdown, 1,300 bytes | 3.1 | 4.4 | 4.6 | 4.1 | 6.1 | 6.0 |
+| Markdown, 90 bytes | 1.6 | 2.2 | 2.2 | 2.2 | 3.1 | 3.0 |
+
+- **At 16 and 48 KB of output** 1.8.0 was up to 68% slower than 1.7.1 and
+  is now faster. Its slab lacked the room the loop wants behind
+  the last of the output, so it was zeroed and copied a second time; and
+  every match reaching past where a call of the loop started takes a slow
+  way, which in a stream's first 16 KB is most of them, so the first calls
+  are now short (512 bytes, then as much as there is). The loop itself has
+  the same instructions (0.877 G to 0.876 on docx, 0.904 to 0.902 on CSV).
+- **At 4 KB and less** a stream still takes 0.6 to 2.4 microseconds longer than
+  in 1.7.1: the wider tables, and a window to zero.
+- **Large streams have nothing to win back.** The 4 to 14% that one call
+  was found to cost over pieces was in user cycles and with the pieces
+  thrown away. Tried, each level within the noise: pieces copied into the
+  caller's buffer (no slab, one copy) and a slab zeroed 64 KB at a time
+  just ahead of the decoder. Refreshing the loop's history bound inside
+  the loop costs 25 to 30% more instructions: a register spills.
+
+**Checks.** 282,150 streams (zlib at every level, strategy and memory
+level; whole, cut, extended, with bits flipped, under limits), 131,988 of
+them errors: the bytes, errors and offsets of 1.8.0. 5,004 conversions of
+fixtures by both binaries, 4,452 of them of damaged files: the same bytes,
+messages and exit codes.
+
 ### 2026-12-21, entries of two symbols and loops over arrays (`perf/inflate-wall`)
 
 i7-13700K, 15 rounds, load average 35 to 52, so cycles are higher than on a

@@ -31,7 +31,8 @@ each as `.pix`): all 140 images decode bit for bit to libjpeg-turbo's
 pixels, across seven sizes from 1 by 1, four kinds of content, 4:4:4,
 4:2:2, and 4:2:0 chroma, qualities 10 to 100, grayscale, optimized
 Huffman tables, restart intervals, and progressive scans; all 6 corrupt
-files are refused; our writer's files read back close to the source,
+files are refused; damaged ones by the million (an ignored test, run by
+hand) are read or refused without a panic; our writer's files read back close to the source,
 closer as quality rises within each subsampling, and Pillow reads
 them. At quality 85 on a real photograph our file is the same size
 and PSNR as libjpeg-turbo's.
@@ -42,7 +43,7 @@ and PSNR as libjpeg-turbo's.
 |---|---|
 | SOI, SOF0, SOF1, SOF2 | baseline, extended sequential, and progressive frames of 8-bit samples with one or three components (grayscale, YCbCr, or RGB when an Adobe segment says so); sampling factors 1 to 4, each dividing the largest (4:2:0, 4:2:2, 4:4:4, 4:1:1 and the like; fractional ratios are refused) |
 | DQT, DHT, DRI | quantization tables (8- and 16-bit), Huffman tables (a nine-bit lookahead table and the canonical walk past it), restart intervals with RST markers honored |
-| SOS | an interleaved baseline scan streams MCU row by MCU row; scans of one component and progressive scans (DC first and refinement, AC first and refinement with end-of-band runs) collect into coefficient buffers and decode at the end |
+| SOS | an interleaved baseline scan streams MCU row by MCU row; scans of one component and progressive scans (DC first and refinement, AC first and refinement with end-of-band runs) collect into coefficient buffers and decode at the end; together they may do so much work (`limits::JPEG_SCANS`: 128 passes over the largest image read, thousands over a photograph), past which the file is refused |
 | APP0, APP1, APP2, APP14, COM | JFIF noted; Exif applied for the orientation and handed on; ICC profile parts joined and handed on; XMP and comments dropped and reported; the Adobe transform flag honored |
 | EOI | the end; a truncated file is refused |
 

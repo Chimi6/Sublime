@@ -6,6 +6,24 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- A fuzzer for the JPEG reader, an ignored test in `tests/jpeg_suite.rs`: it damages the fixtures by what each segment is (tables, samplings, scan headers, coded data, restart markers) and reports every panic, a million files in about 15 s.
+
+### Changed
+
+- The Linux downloads are as fast as a build from source: linked with static glibc in place of musl, whose `memcpy` and allocator held them back. On x86-64, CSV to JSON takes 4.1x less processor time, spreadsheets 1.8x to 2.1x, Markdown to PDF 2.2x, writing HEIC on many threads 2.3x, a folder of small Markdown files to Word 9x (`DOCS/benchmarks/linux-release.md`). Still one file that runs on any distribution, 1.1 MB larger; the names of the archives are unchanged. They now carry glibc's licence, and releases its source.
+- ODS reads as fast as in 1.7.1 again, and faster: 1.8.0 took up to 21% more processor time for a sheet in the fast browser module (14% more instructions on the command line), because its XML reader looked for quoted `>` byte by byte. Excel, Word, ODT and EPUB gain too: a tag's end is found eight bytes at a time. Output is the same.
+- Compressed parts of tens of kilobytes (a book's chapters, a PDF's pages) inflate faster than in 1.7.1, where 1.8.0 took up to two thirds longer, and large ZIP entries read in pieces are inflated in the processor's cache. On the command line a sheet or a Word document converts with about 20% fewer instructions than in 1.7.1.
+
+### Fixed
+
+- `openDemuxer` gives the `startUs` of a Matroska or WebM sound track that starts late as the time it is heard from; it was early by the codec's delay (6.5 ms for Opus).
+- The Windows download starts on a Windows without the Visual C++ runtime installed (`VCRUNTIME140.dll`): the runtime is linked in, for 174,592 bytes more.
+- A damaged JPEG whose numbers run past an integer (coefficients times 16-bit quantization tables, DC differences adding up, refinements of a progressive file) decodes to the same wrong pixels in every build; builds with overflow checks stopped with a panic.
+- A JPEG with a scan for one component that names a DC Huffman table the file does not have is refused with an error; it crashed the program, and the browser modules trapped.
+- A JPEG of a great many scans, each ten bytes that go over the whole image, is refused after a counted amount of work (seconds for the largest image); a megabyte of them ran for hours. No file an encoder writes comes near the limit.
+
 ## [1.8.0] - 2026-12-22
 
 ### Changed

@@ -142,25 +142,19 @@ fn rows(noise: &mut Noise, length: usize, start: usize) -> Option<&'static str> 
 /// The block kernels: the inverse transform, the forward transform of a
 /// plane's samples, and the quantizer.
 fn blocks(noise: &mut Noise) -> Option<&'static str> {
-    // Coefficients as files hold them, dense and sparse; and, where
-    // overflow wraps rather than stops the program (a build without
-    // debug assertions, as the modules are), larger ones and ones of any
-    // size at all, which a hostile file can hold.
-    let wraps = cfg!(not(debug_assertions));
+    // Coefficients as files hold them, dense and sparse; larger ones; and
+    // ones of any size at all, which a hostile file can hold and for
+    // which both wrap.
     for round in 0..4000 {
         let mut block = [0i32; 64];
-        let bound = if wraps {
-            [64, 1024, 2047, 16_383][round % 4]
-        } else {
-            [16, 64, 256, 500][round % 4]
-        };
+        let bound = [64, 1024, 2047, 16_383][round % 4];
         let keep_one_in = [1, 2, 8, 32][(round / 4) % 4];
         for coefficient in block.iter_mut() {
             if noise.next() % keep_one_in == 0 {
                 *coefficient = noise.within(bound);
             }
         }
-        if wraps && round % 10 == 9 {
+        if round % 10 == 9 {
             for coefficient in block.iter_mut() {
                 if noise.next() % 4 == 0 {
                     *coefficient = noise.next() as i32;

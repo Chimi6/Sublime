@@ -45,3 +45,23 @@ not be used to endorse products derived from it without permission. Its
 arithmetic is written anew in Rust; src/io/opus/tables.rs holds the
 reference's constant tables, read out of the RFC's own text by
 scripts/gen-opus-tables.py.
+
+The Linux downloads (not a build from source, unless made with
+scripts/build-linux.sh) contain the GNU C Library, glibc, linked
+statically: Copyright 1991-2024 Free Software Foundation, Inc. and others,
+under the GNU Lesser General Public License, version 2.1 or (at your
+option) any later version. Beside this file in those downloads are the
+licence (LGPL-2.1.txt) and glibc's own notices with the version used
+(GLIBC-COPYRIGHT.txt). The source of that glibc is published with each
+release, as glibc-<version>-source.tar. You may change glibc and link
+Sublime with it: scripts/build-linux.sh, in the source of the same release,
+links the glibc that is installed. They also contain parts of GCC's
+libgcc, under the GNU General Public License, version 3 or later, with the
+GCC Runtime Library Exception.
+
+The Windows download contains parts of Microsoft's C runtime, linked
+statically: Copyright Microsoft Corporation, all rights reserved. They come
+with the compiler, are distributed as object code within this program under
+Microsoft's license terms for Visual Studio, and are a System Library as
+section 1 of the license above defines it: they are not under that license,
+and their source is not part of Sublime's.
