@@ -72,6 +72,12 @@ check(new TextDecoder().decode(spreadsheet.bytes.slice(38, 84)) === "application
 const fromSheet = sublime.convert(spreadsheet.bytes, "ods", "csv");
 check(new TextDecoder().decode(fromSheet.bytes) === "name,amount,day\nAnn,1234.5,2024-01-05\n", `ods -> csv: ${fromSheet.status} ${fromSheet.message}`);
 
+// SQLite: a table picked by name; and one file where there may be two.
+const database = new Uint8Array(readFileSync("tests/fixtures/sqlite/logged.db"));
+const table = sublime.convert(database, "sqlite", "csv", { sheet: "T" });
+check(new TextDecoder().decode(table.bytes).startsWith("id,x\n1,first 0\n"), `sqlite -> csv: ${table.status} ${table.message}`);
+check(table.warnings.length === 1 && table.warnings[0].includes("write-ahead log mode"), `a database without its log is warned of: ${JSON.stringify(table.warnings)}`);
+
 // N64: a ROM's bytes reordered, and a byte-swapped ROM given as z64
 // read by its header.
 const rom = new Uint8Array(4096).map((_, index) => index * 7);

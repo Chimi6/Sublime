@@ -35,6 +35,18 @@ pub static JSONL: Format = Format {
     write_options: &[],
 };
 
+/// A SQLite 3 database, a table to a sheet. Read only.
+pub static SQLITE: Format = Format {
+    id: "sqlite",
+    display_name: "SQLite database",
+    extensions: &["sqlite", "sqlite3", "db", "db3"],
+    magic: Some(b"SQLite format 3\0"),
+    category: Category::Data,
+    also_pictures: false,
+    read_options: &[Setting::Sheet],
+    write_options: &[],
+};
+
 pub static XLSX: Format = Format {
     id: "xlsx",
     display_name: "Excel Workbook",

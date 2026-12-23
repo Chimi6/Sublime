@@ -478,6 +478,8 @@ if (has("data")) {
   convert("numbers", read("toml/numbers.toml"), "toml", "json");
   convert("rows", json, "json", "xml");
   convert("rows", encode("a,b\n1,2\n"), "csv", "tsv");
+  check(decode(convert("one-table", read("sqlite/one-table.db"), "sqlite", "json")) === decode(read("sqlite/one-table.json")), "sqlite -> json");
+  convert("kinds", read("sqlite/kinds.db"), "sqlite", "csv");
 }
 if (has("data", "spreadsheets")) {
   const rows = encode("name,amount,day\nAnn,1234.5,2024-01-05\n");
@@ -486,6 +488,7 @@ if (has("data", "spreadsheets")) {
     check(decode(convert("rows", bytes, book, "csv")) === decode(rows), `csv -> ${book} -> csv keeps the rows`);
   }
   convert("date1904", read("xlsx/date1904.xlsx"), "xlsx", "json");
+  convert("kinds", read("sqlite/kinds.db"), "sqlite", "xlsx");
   convert("sheets", read("ods/sheets.ods"), "ods", "xlsx");
 }
 if (has("documents")) {

@@ -9,6 +9,7 @@
 //! are booleans, and everything else is a string.
 
 use crate::io::scan::AsciiSearch;
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
@@ -33,6 +34,8 @@ pub struct OdsWriter<W: Write> {
     part: String,
     /// Every sheet's name, in order; the last is the one being written.
     sheets: Vec<String>,
+    /// Those names in lower case (`unique_name`).
+    names: HashSet<String>,
     /// Number formats cells named, by Excel code: style `ce{i + 1}`.
     formats: Vec<(String, DataStyle)>,
     /// Whether the open sheet's head (its columns) is written.
@@ -69,6 +72,7 @@ impl<W: Write> OdsWriter<W> {
             zip,
             part: String::with_capacity(PART_SIZE + 4096),
             sheets: Vec::new(),
+            names: HashSet::new(),
             formats: Vec::new(),
             head: false,
             row: 0,
@@ -87,8 +91,14 @@ impl<W: Write> OdsWriter<W> {
         Ok(())
     }
 
+    /// The name the sheet being written has: the one asked for, made one
+    /// a spreadsheet allows.
+    pub fn sheet_name(&self) -> &str {
+        self.sheets.last().map_or("", String::as_str)
+    }
+
     fn open_sheet(&mut self, name: &str) {
-        let title = unique_name(&sheet_name(name), &self.sheets);
+        let title = unique_name(&sheet_name(name), &mut self.names);
         self.sheets.push(title);
         self.head = false;
         self.row = 0;
@@ -477,14 +487,11 @@ fn sheet_name(name: &str) -> String {
 }
 
 /// `name`, or `name (2)` and on when an earlier sheet has it (names are
-/// compared without case).
-fn unique_name(name: &str, taken: &[String]) -> String {
+/// compared without case). `taken` holds each in lower case.
+fn unique_name(name: &str, taken: &mut HashSet<String>) -> String {
     let mut candidate = name.to_string();
     let mut number = 2;
-    while taken
-        .iter()
-        .any(|taken| taken.to_lowercase() == candidate.to_lowercase())
-    {
+    while !taken.insert(candidate.to_lowercase()) {
         candidate = format!("{name} ({number})");
         number += 1;
     }

@@ -12,7 +12,7 @@ Decided 2026-10-08: v1 is the common converters done to a high standard
 across documents, PDF, images, and data, not the widest format count.
 Niche formats (subtitles, notebooks, ICNS, a
 first-frame GIF) wait until after it; GIF comes back as animation (GIF to
-and from WebP and PNG) or not at all. SQLite is out of v1. In order:
+and from WebP and PNG) or not at all. SQLite is out of v1 (read since, after 1.8.0). In order:
 
 1. Release the Numbers work (0.29.0), then the Pages reader's memory on
    large tables (2.2 GB on 100,000 rows against the 64 MB goal).
@@ -133,7 +133,7 @@ formats.
 | BSON | bson | [ ] | B | S | MongoDB dumps; BSON <-> JSON with extended JSON for dates and ids. |
 | UBJSON, Smile | ubj | [ ] | D | S | Rare. |
 | Apple plist | plist, bplist (XML and binary) | [x] | — | — | Shipped both ways: <-> JSON, MessagePack, and CBOR, XML and `bplist00`. Notes in `formats/plist.md`. |
-| SQLite | sqlite, db | [ ] | S | L | Read the database file format directly: tables to CSV/JSON, one file per table or a chosen table. Enormous value; nobody expects a converter to do it. Writing SQLite from CSV is a second, harder step. |
+| SQLite | sqlite, sqlite3, db, db3 | [x] | — | — | Read: the file format directly, with its write-ahead log; tables to CSV, TSV, JSON, JSON Lines, Excel, ODS, Numbers, and Markdown, a file per table or a chosen one. Notes in `formats/sqlite.md`. Writing SQLite from CSV is a second, harder step (B). |
 | dBase | dbf | [ ] | B | S | Ancient, still everywhere (shapefiles, legacy exports). DBF <-> CSV. |
 | Excel workbook | xlsx | [x] | S | M | Shipped (0.16.0 to 0.28.0): every sheet, typed cells with number formats, merged cells, to and from every row format and Numbers. Notes in `formats/xlsx.md`. |
 | Excel legacy | xls | [ ] | C | L | BIFF8 over OLE2. Read only. |
@@ -380,7 +380,7 @@ listed.
 
 | Tier | Formats |
 |---|---|
-| **S** | SQLite read · WAV · ZIP and gzip (keystones) · Video remuxing (the audio and video cycle) |
+| **S** | WAV · ZIP and gzip (keystones) · Video remuxing (the audio and video cycle) |
 | **A** | INI · MessagePack and CBOR · plist · Parquet read · NumPy · PEM/DER · vCard and iCalendar · reStructuredText · AsciiDoc · Jupyter · Email (EML, MBOX) · Subtitles (SRT, VTT, ASS, TTML) · GIF animation · ICNS · Exif and XMP · AIFF · FLAC · MP3 decode · MIDI · TAR · TrueType/OpenType · WOFF · STL · OBJ · glTF · GeoJSON · GPX · KML · FASTA/FASTQ · DICOM · Intel HEX and S-record · N64 saves · SNES headers · Genesis SMD/BIN · Minecraft NBT |
 | **B** | Java properties · .env · JSON5 · BSON · dBase · Arrow · Avro · MATLAB · R data · JWK/JWT · BibTeX/RIS · PGN · Keynote · MOBI/AZW3 · FictionBook · Org-mode · LaTeX · man pages · R Markdown · Outlook MSG · Lossy WebP output · farbfeld · PSD · Aseprite · DDS/KTX · Ogg Vorbis decode · Tracker modules · N64 audio · Transcoding via External · bzip2 · XZ · Zstandard · ISO 9660 · WOFF2 · Glyphs to SVG · PLY · 3MF/AMF · Quake models · Minecraft schematics · Shapefile · WKT/WKB · GenBank/GFF/BED/VCF · PDB · FITS · NES headers · Game Boy saves · PlayStation images · Doom WAD · Quake PAK · PICO-8 · Base64 and hex · Feeds |
 | **C** | XLS · HDF5 · NetCDF · SPSS/Stata/SAS · Protobuf generic · Word `.doc` · Textile/MediaWiki · RTFD · PCX · XCF · ORA/Krita · Camera raw · IFF ILBM · legacy rasters · AU/VOC/CAF · Opus, AAC, ALAC · Chiptune (SID, NSF, SPC, GBS, VGM) · Animated GIF via External · 7z · cpio/ar/deb · CAB · Type 1 fonts · Bitmap fonts · OFF/X3D/VRML · COLLADA · Source SMD · TopoJSON · OSM · GeoTIFF · SAM/BAM · NIfTI · EDF · N64 textures · Retro disk images · Hex dumps · OPML · Log formats · Diagram text-to-text |

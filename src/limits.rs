@@ -103,6 +103,10 @@ pub const DRAW_COPIES: u64 = DRAW_PICTURES / 4;
 pub const DRAW_TILES: u64 = 1 << 22;
 pub const DRAW_TILES_PER_PIXEL: u64 = 2;
 
+/// The most bytes a SQLite database's schema (the names and the SQL of
+/// its tables) may take: it is held whole. Real ones are kilobytes.
+pub const SQLITE_SCHEMA: u64 = 64 << 20;
+
 /// Why a guard refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LimitError {

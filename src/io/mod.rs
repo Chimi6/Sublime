@@ -132,6 +132,8 @@ pub mod scan;
     not(feature = "trimmed")
 ))]
 pub mod snappy;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod sqlite;
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
 pub mod svg;
 #[cfg(any(

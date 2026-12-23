@@ -6,6 +6,12 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- **SQLite databases** (`.sqlite`, `.sqlite3`, `.db`, `.db3`) to CSV, TSV, JSON, JSON Lines, Excel, OpenDocument spreadsheets, Numbers, and Markdown (and through it every document format): `sublime convert app.db app.xlsx`. The file is read directly, with no SQL engine and no locks, and never written to; rows are streamed, so a gigabyte takes about 5 MB of memory. A table is what a sheet is: a file each in CSV, TSV and JSON Lines, a sheet each in a workbook, and `--sheet orders` picks one. Every page size and text encoding is read, `WITHOUT ROWID` and `STRICT` tables, columns added or dropped later, and the rows still in a `-wal` file beside the database. NULL, numbers, text and binary keep their types where the target has them, and dates are not guessed. Views, virtual tables and triggers are reported by name. Notes in `formats/sqlite.md`.
+- In the browser: `convert(bytes, "sqlite", "csv")` in the full modules and `sublime-data`, with a warning when the database's newest rows may be in a `-wal` file it was not given.
+- The library: `ConvertOptions::file`, the path of an input that is a file.
+
 ## [1.8.0] - 2026-12-22
 
 ### Changed

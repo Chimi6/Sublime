@@ -8,11 +8,11 @@ pub mod inspect;
 pub mod merge;
 pub mod paths;
 
-/// The options a conversion runs with, from its flags; `base` is the
-/// folder of a single input file.
+/// The options a conversion runs with, from its flags; `file` is a
+/// single input file.
 pub(crate) fn convert_options(
     args: &crate::cli::args::ConvertArgs,
-    base: Option<std::path::PathBuf>,
+    file: Option<std::path::PathBuf>,
 ) -> Result<crate::converter::ConvertOptions, crate::cli::CliError> {
     Ok(crate::converter::ConvertOptions {
         strict: args.strict,
@@ -21,7 +21,11 @@ pub(crate) fn convert_options(
         bitrate: args.bitrate,
         effort: args.effort,
         delimiter: args.delimiter,
-        base,
+        base: file
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .map(std::path::Path::to_path_buf),
+        file,
         page: args.page,
         font: font_option(args.font.as_deref())?,
         fonts: Vec::new(),

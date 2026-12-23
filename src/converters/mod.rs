@@ -166,6 +166,8 @@ pub mod rtf;
 pub mod sliced;
 #[cfg(any(feature = "audio", feature = "media", not(feature = "trimmed")))]
 pub mod source;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod sqlite;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub mod text_to_docx;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
