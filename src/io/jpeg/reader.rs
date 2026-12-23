@@ -7,6 +7,7 @@
 //! segments (Exif, ICC, comments) are skipped and reported by name.
 
 use std::io::Read;
+use std::num::Wrapping;
 
 use crate::image::{ColorType, Image};
 use crate::io::png::{Collect, RowSink, RowsError};
@@ -655,6 +656,9 @@ impl<'a> Decoder<'a> {
         };
         let Some(ifd) = read32(4) else { return };
         let ifd = ifd as usize;
+        if ifd >= tiff.len() {
+            return;
+        }
         let Some(count) = read16(ifd) else { return };
         for index in 0..usize::from(count) {
             let entry = ifd + 2 + index * 12;
@@ -1037,6 +1041,19 @@ impl<'a> Decoder<'a> {
     }
 }
 
+/// The next DC coefficient: the difference in the stream added to the
+/// `prediction`, which becomes it. The differences of a damaged file can
+/// add up to anything, so the sum wraps.
+#[inline(always)]
+fn decode_dc(bits: &mut Bits<'_>, dc: &Huffman, prediction: &mut i32) -> Result<i32, JpegError> {
+    let size = u32::from(bits.decode(dc)?);
+    if size > 11 {
+        return fail("bad DC magnitude");
+    }
+    *prediction = prediction.wrapping_add(bits.extend(size));
+    Ok(*prediction)
+}
+
 /// Decodes one block's coefficients, dequantized, in natural order.
 #[inline]
 fn decode_block(
@@ -1048,12 +1065,8 @@ fn decode_block(
     out: &mut [i32; 64],
 ) -> Result<(), JpegError> {
     out.fill(0);
-    let size = u32::from(bits.decode(dc)?);
-    if size > 11 {
-        return fail("bad DC magnitude");
-    }
-    *prediction += bits.extend(size);
-    out[0] = *prediction * quant[0];
+    // Past an i32 only in a damaged file: it wraps, as the transform does.
+    out[0] = decode_dc(bits, dc, prediction)?.wrapping_mul(quant[0]);
     let mut k = 1usize;
     while k < 64 {
         let symbol = bits.decode(ac)?;
@@ -1077,24 +1090,29 @@ fn decode_block(
     Ok(())
 }
 
-const CONST_BITS: i32 = 13;
-const PASS1_BITS: i32 = 2;
-const FIX_0_298631336: i32 = 2446;
-const FIX_0_390180644: i32 = 3196;
-const FIX_0_541196100: i32 = 4433;
-const FIX_0_765366865: i32 = 6270;
-const FIX_0_899976223: i32 = 7373;
-const FIX_1_175875602: i32 = 9633;
-const FIX_1_501321110: i32 = 12299;
-const FIX_1_847759065: i32 = 15137;
-const FIX_1_961570560: i32 = 16069;
-const FIX_2_053119869: i32 = 16819;
-const FIX_2_562915447: i32 = 20995;
-const FIX_3_072711026: i32 = 25172;
+/// The transform's numbers. No sum comes near an `i32`'s range in a file
+/// an encoder wrote; in a damaged one it wraps, as the vector kernel's
+/// does, and only the samples are wrong.
+type Wide = Wrapping<i32>;
+
+const CONST_BITS: usize = 13;
+const PASS1_BITS: usize = 2;
+const FIX_0_298631336: Wide = Wrapping(2446);
+const FIX_0_390180644: Wide = Wrapping(3196);
+const FIX_0_541196100: Wide = Wrapping(4433);
+const FIX_0_765366865: Wide = Wrapping(6270);
+const FIX_0_899976223: Wide = Wrapping(7373);
+const FIX_1_175875602: Wide = Wrapping(9633);
+const FIX_1_501321110: Wide = Wrapping(12299);
+const FIX_1_847759065: Wide = Wrapping(15137);
+const FIX_1_961570560: Wide = Wrapping(16069);
+const FIX_2_053119869: Wide = Wrapping(16819);
+const FIX_2_562915447: Wide = Wrapping(20995);
+const FIX_3_072711026: Wide = Wrapping(25172);
 
 #[inline(always)]
-fn descale(value: i32, n: i32) -> i32 {
-    (value + (1 << (n - 1))) >> n
+fn descale(value: Wide, n: usize) -> Wide {
+    (value + Wrapping(1 << (n - 1))) >> n
 }
 
 /// The IJG accurate integer IDCT (`jpeg_idct_islow`): columns into a
@@ -1103,7 +1121,7 @@ fn descale(value: i32, n: i32) -> i32 {
 /// transform would compute for every sample.
 pub(crate) fn idct(input: &[i32; 64], out: &mut [u8; 64]) {
     if input[1..].iter().all(|coefficient| *coefficient == 0) {
-        out.fill(limit((input[0] + 4) >> 3));
+        out.fill(limit(input[0].wrapping_add(4) >> 3));
         return;
     }
     if crate::simd::idct(input, out) {
@@ -1116,10 +1134,18 @@ pub(crate) fn idct(input: &[i32; 64], out: &mut [u8; 64]) {
 /// vector kernel, and all of it where there is none.
 #[inline(always)]
 pub(crate) fn idct_passes(input: &[i32; 64], out: &mut [u8; 64]) {
-    let mut workspace = [0i32; 64];
+    let mut workspace = [Wrapping(0i32); 64];
     for column in 0..8 {
-        let c = |row: usize| input[row * 8 + column];
-        if c(1) == 0 && c(2) == 0 && c(3) == 0 && c(4) == 0 && c(5) == 0 && c(6) == 0 && c(7) == 0 {
+        let c = |row: usize| Wrapping(input[row * 8 + column]);
+        let zero = Wrapping(0);
+        if c(1) == zero
+            && c(2) == zero
+            && c(3) == zero
+            && c(4) == zero
+            && c(5) == zero
+            && c(6) == zero
+            && c(7) == zero
+        {
             let dc = c(0) << PASS1_BITS;
             for row in 0..8 {
                 workspace[row * 8 + column] = dc;
@@ -1200,14 +1226,14 @@ pub(crate) fn idct_passes(input: &[i32; 64], out: &mut [u8; 64]) {
         tmp2 += z2 + z3;
         tmp3 += z1 + z4;
         let o = &mut out[row * 8..row * 8 + 8];
-        o[0] = limit(descale(tmp10 + tmp3, shift));
-        o[7] = limit(descale(tmp10 - tmp3, shift));
-        o[1] = limit(descale(tmp11 + tmp2, shift));
-        o[6] = limit(descale(tmp11 - tmp2, shift));
-        o[2] = limit(descale(tmp12 + tmp1, shift));
-        o[5] = limit(descale(tmp12 - tmp1, shift));
-        o[3] = limit(descale(tmp13 + tmp0, shift));
-        o[4] = limit(descale(tmp13 - tmp0, shift));
+        o[0] = limit(descale(tmp10 + tmp3, shift).0);
+        o[7] = limit(descale(tmp10 - tmp3, shift).0);
+        o[1] = limit(descale(tmp11 + tmp2, shift).0);
+        o[6] = limit(descale(tmp11 - tmp2, shift).0);
+        o[2] = limit(descale(tmp12 + tmp1, shift).0);
+        o[5] = limit(descale(tmp12 - tmp1, shift).0);
+        o[3] = limit(descale(tmp13 + tmp0, shift).0);
+        o[4] = limit(descale(tmp13 - tmp0, shift).0);
     }
 }
 
@@ -1508,12 +1534,9 @@ impl Decoder<'_> {
                                     let dc = self.dc_tables[component.dc_table]
                                         .as_ref()
                                         .expect("checked");
-                                    let size = u32::from(bits.decode(dc)?);
-                                    if size > 11 {
-                                        return fail("bad DC magnitude");
-                                    }
-                                    predictions[*position] += bits.extend(size);
-                                    block[0] = (predictions[*position] << scan.low) as i16;
+                                    let prediction = &mut predictions[*position];
+                                    let value = decode_dc(&mut bits, dc, prediction)?;
+                                    block[0] = (value << scan.low) as i16;
                                 } else if bits.bits(1) == 1 {
                                     block[0] |= (1 << scan.low) as i16;
                                 }
@@ -1673,12 +1696,7 @@ fn decode_block_raw(
     out: &mut [i16; 64],
 ) -> Result<(), JpegError> {
     out.fill(0);
-    let size = u32::from(bits.decode(dc)?);
-    if size > 11 {
-        return fail("bad DC magnitude");
-    }
-    *prediction += bits.extend(size);
-    out[0] = *prediction as i16;
+    out[0] = decode_dc(bits, dc, prediction)? as i16;
     let mut k = 1usize;
     while k < 64 {
         let symbol = bits.decode(ac)?;
@@ -1776,7 +1794,8 @@ fn ac_refine(
                 let position = ZIGZAG[k];
                 if block[position] != 0 {
                     if bits.bits(1) == 1 && (block[position] & p1) == 0 {
-                        block[position] += if block[position] >= 0 { p1 } else { m1 };
+                        let step = if block[position] >= 0 { p1 } else { m1 };
+                        block[position] = block[position].wrapping_add(step);
                     }
                 } else {
                     run -= 1;
@@ -1799,11 +1818,83 @@ fn ac_refine(
         while k <= scan.spectral_end {
             let position = ZIGZAG[k];
             if block[position] != 0 && bits.bits(1) == 1 && (block[position] & p1) == 0 {
-                block[position] += if block[position] >= 0 { p1 } else { m1 };
+                let step = if block[position] >= 0 { p1 } else { m1 };
+                block[position] = block[position].wrapping_add(step);
             }
             k += 1;
         }
         eob_run -= 1;
     }
     Ok(eob_run)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A table whose one code, a zero bit, means `symbol`.
+    fn one_code(symbol: u8) -> Huffman {
+        let mut counts = [0u8; 16];
+        counts[0] = 1;
+        Huffman::build(&counts, &[symbol]).unwrap()
+    }
+
+    fn band(spectral_start: usize, spectral_end: usize, high: u32, low: u32) -> Scan {
+        Scan {
+            members: vec![0],
+            components: Vec::new(),
+            spectral_start,
+            spectral_end,
+            high,
+            low,
+        }
+    }
+
+    #[test]
+    fn a_dc_prediction_past_an_i32_wraps() {
+        // Eleven zero bits after the code: a difference of -2047.
+        let mut prediction = i32::MIN + 1;
+        let value = decode_dc(&mut Bits::new(&[], 0), &one_code(11), &mut prediction).unwrap();
+        assert_eq!(value, (i32::MIN + 1).wrapping_sub(2047));
+        assert_eq!(prediction, value);
+    }
+
+    #[test]
+    fn a_dc_coefficient_times_its_quantizer_wraps() {
+        let mut prediction = 40_000;
+        let mut out = [0i32; 64];
+        let (dc, ac) = (one_code(0), one_code(0));
+        let quant = [65_535; 64];
+        let mut bits = Bits::new(&[], 0);
+        decode_block(&mut bits, &dc, &ac, &quant, &mut prediction, &mut out).unwrap();
+        assert_eq!(out[0], 40_000i32.wrapping_mul(65_535));
+    }
+
+    #[test]
+    fn the_transform_takes_coefficients_of_any_size() {
+        for extreme in [i32::MAX, i32::MIN, 32_767 * 65_535, -32_768 * 65_535] {
+            for alone in [0, 1, 8, 27, 63] {
+                let mut block = [0i32; 64];
+                block[alone] = extreme;
+                idct(&block, &mut [0; 64]);
+            }
+            idct(&[extreme; 64], &mut [0; 64]);
+        }
+    }
+
+    #[test]
+    fn a_refined_coefficient_at_the_end_of_an_i16_wraps() {
+        // An end-of-band run, then a correction bit of one.
+        let mut block = [0i16; 64];
+        block[1] = i16::MIN;
+        let mut bits = Bits::new(&[0b1000_0000], 0);
+        ac_refine(&mut bits, &one_code(0), &band(1, 1, 1, 0), 1, &mut block).unwrap();
+        assert_eq!(block[1], i16::MAX);
+        // The same among the coefficients a new one passes: the code, its
+        // sign, the correction.
+        block[1] = i16::MIN;
+        let mut bits = Bits::new(&[0b0110_0000], 0);
+        ac_refine(&mut bits, &one_code(1), &band(1, 2, 1, 0), 0, &mut block).unwrap();
+        assert_eq!((block[1], block[8]), (i16::MAX, 1));
+    }
 }

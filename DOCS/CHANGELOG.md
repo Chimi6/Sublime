@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- A damaged JPEG whose numbers run past an integer (coefficients times 16-bit quantization tables, DC differences adding up, refinements of a progressive file) decodes to the same wrong pixels in every build; builds with overflow checks stopped with a panic.
+
 ## [1.8.0] - 2026-12-22
 
 ### Changed
