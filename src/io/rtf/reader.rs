@@ -2301,6 +2301,7 @@ impl<'a> Reader<'a> {
                 let index = self.document.media.len();
                 self.document.media.push(Media {
                     name: format!("image{}.{}", index + 1, kind),
+                    path: String::new(),
                     bytes,
                 });
                 index

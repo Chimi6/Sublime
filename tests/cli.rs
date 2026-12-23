@@ -699,7 +699,7 @@ fn a_workbook_into_csv_is_a_folder_of_sheets() {
     // Its formulas are a loss.
     assert_eq!(code(&output), 2, "stderr: {}", stderr(&output));
     assert!(
-        stderr(&output).contains("2 formulas: only the last result is kept"),
+        stderr(&output).contains("2 formulas were saved as their values"),
         "{}",
         stderr(&output)
     );
@@ -1437,4 +1437,19 @@ fn a_wav_of_unknown_length_is_amended_in_a_file_and_unsized_on_a_pipe() {
         streamed[data + 8..] == file[data + 8..],
         "the samples are the same"
     );
+}
+
+#[test]
+fn pictures_into_html_are_named_or_embedded() {
+    let book = fixture("epub/pandoc-images.epub");
+    let book = book.to_str().unwrap();
+    let asked = |images: &str| run(&["convert", book, "--to", "html", "--images", images]);
+    let html = |output: &Output| String::from_utf8_lossy(&output.stdout).into_owned();
+    let named = asked("names");
+    assert_eq!(code(&named), 2);
+    assert!(html(&named).contains("src=\"EPUB/media/file0.png\""));
+    let embedded = asked("embed");
+    assert_eq!(code(&embedded), 0, "{}", stderr(&embedded));
+    assert!(html(&embedded).contains("src=\"data:image/png;base64,"));
+    assert_eq!(code(&asked("some")), 4);
 }

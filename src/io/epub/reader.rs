@@ -73,8 +73,7 @@ pub fn read_epub(bytes: &[u8]) -> Result<Document, EpubError> {
         let entry = images.find(&path)?;
         let mut bytes = Vec::new();
         images.read(entry, &mut bytes).ok()?;
-        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-        Some((name, bytes))
+        Some((path, bytes))
     }));
     let mut texts: Vec<(&str, Vec<u8>)> = Vec::with_capacity(package.chapters.len());
     for chapter in &package.chapters {

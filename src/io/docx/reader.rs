@@ -3396,7 +3396,11 @@ impl Reader<'_> {
         self.archive.read(entry, &mut bytes).ok()?;
         let name = part.rsplit('/').next().unwrap_or(&part).to_string();
         let id = self.document.media.len();
-        self.document.media.push(Media { name, bytes });
+        self.document.media.push(Media {
+            name,
+            path: part.clone(),
+            bytes,
+        });
         self.media.push((part, id));
         Some(id)
     }

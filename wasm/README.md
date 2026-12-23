@@ -143,7 +143,14 @@ the resize options every image writer takes: `width`, `height`,
 `sizes` (see `DOCS/RESIZING.md`), and those of the media containers:
 `no-audio`, `no-video`, `audio-track`, `strip-metadata`, `rotate`,
 `start`, `end`, `layout` and `drop-unsupported` (see Video and audio
-files below), ADTS's `adts-tags` and M4A's `codec` (see AAC and M4A). Two more
+files below), ADTS's `adts-tags` and M4A's `codec` (see AAC and M4A), and
+HTML's `images`, for a document's pictures: `embed` puts them in the page
+as `data:` URIs, `names` makes each `src` the picture's path in the source
+file, percent-encoded (`decodeURIComponent` gives the entry's name in the
+EPUB, Word, OpenDocument or Pages package; RTF has no files in it, and its
+pictures are numbered), and says in `losses` that they are not carried. When
+absent, pictures are embedded, except from EPUB, where `src` is the file
+name alone: a picture book as one string takes far more memory. Two more
 types come with them: `boolean`, and `time` (seconds as a number, or
 `[hours:]minutes:seconds` as text).
 For a conversion, offer the source format's `read_options` and the

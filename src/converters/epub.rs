@@ -10,7 +10,7 @@ use crate::converters::pages_to_json::package_error;
 use crate::document::Document;
 use crate::document::from_events::DocumentBuilder;
 use crate::document::left_out::{Target, report};
-use crate::document::markdown::{emit_events, emit_with_pictures};
+use crate::document::markdown::{Pictures, emit_events, emit_with_pictures};
 use crate::event::Context;
 use crate::format::Format;
 use crate::format::formats;
@@ -25,7 +25,7 @@ use crate::io::text::TextWriter;
 
 const TO_DOCUMENT_NOTE: &str = "chapters (each starting a new page), headings, paragraphs, emphasis, lists, tables, links out of the book, footnotes and endnotes (as footnotes), and pictures carry over; the book's style sheets, its metadata, and links between its own pages do not";
 const TO_MARKDOWN_NOTE: &str = "chapters, headings, paragraphs, emphasis, lists, tables, links out of the book, footnotes and endnotes, and images by name carry over; the book's style sheets and metadata do not";
-const TO_HTML_NOTE: &str = "chapters, headings, paragraphs, emphasis, lists, tables, links out of the book, footnotes and endnotes, and pictures (as data URIs) carry over; the book's style sheets and metadata do not";
+const TO_HTML_NOTE: &str = "chapters, headings, paragraphs, emphasis, lists, tables, links out of the book, footnotes and endnotes, and pictures by file name (with --images embed, in the page as data URIs) carry over; the book's style sheets and metadata do not";
 const TO_TEXT_NOTE: &str =
     "the text of chapters, lists, tables, and notes; all formatting and pictures are dropped";
 
@@ -103,13 +103,14 @@ impl Converter for FromEpub {
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
         let document = read_input(&mut input)?;
+        let pictures = html_pictures(context);
         let written = match self.target {
             Other::Docx => Target::Docx,
             Other::Pages => Target::Pages,
             Other::Rtf => Target::Rtf,
             Other::Odt => Target::Odt,
             Other::Markdown => Target::Markdown,
-            Other::Html => Target::Html,
+            Other::Html => Target::Html(pictures),
             Other::Text => Target::Text,
         };
         report(&document, written, self.name, context);
@@ -128,6 +129,13 @@ impl FromEpub {
             converter: self,
         }
     }
+}
+
+/// A book's pictures go into HTML by file name when nothing is asked:
+/// whoever shows the page has the book's files, and a picture book in one
+/// page takes far more memory.
+fn html_pictures(context: &Context<'_>) -> Pictures {
+    Pictures::asked(context.options, Pictures::Names)
 }
 
 /// Renders `document` in `target`'s format.
@@ -163,7 +171,7 @@ fn write_other(
         }
         Other::Html => {
             let mut writer = HtmlWriter::streaming(&mut *output);
-            emit_with_pictures(document, &mut writer, name, context);
+            emit_with_pictures(document, &mut writer, html_pictures(context), name, context);
             writer.finish()?;
         }
         Other::Text => {

@@ -294,6 +294,8 @@ Then:
 - Say each kind once, with its count, never once per occurrence, and say
   nothing when there is none: a header that holds only a page number, an
   empty form field and an icon marked as decoration are none.
+- Say what became of the thing, not only that it went, where a reader
+  would ask: "12 formulas were saved as their values".
 - The declared fidelity names every loss that can be reported.
 
 Documents and spreadsheets share one list of what can be left out,

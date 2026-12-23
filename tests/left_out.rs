@@ -8,17 +8,26 @@ use std::io::Cursor;
 
 use sublime::converter::{ConvertOptions, Input, MemoryParts};
 use sublime::event::{CollectingSink, Context, Event};
+use sublime::format::Images;
 use sublime::io::zip::ZipWriter;
 
 /// One pair's output (its parts joined) and what it said, in order.
 fn convert(from: &str, to: &str, input: &[u8]) -> (Vec<u8>, Vec<String>) {
+    convert_with(from, to, input, &ConvertOptions::default())
+}
+
+fn convert_with(
+    from: &str,
+    to: &str,
+    input: &[u8],
+    options: &ConvertOptions,
+) -> (Vec<u8>, Vec<String>) {
     let entry = sublime::registry::all_converters()
         .iter()
         .find(|entry| entry.from.id == from && entry.to.id == to)
         .unwrap_or_else(|| panic!("{from} -> {to} is one pair"));
-    let options = ConvertOptions::default();
     let mut sink = CollectingSink::new();
-    let mut context = Context::new(&mut sink, &options);
+    let mut context = Context::new(&mut sink, options);
     let mut cursor = Cursor::new(input.to_vec());
     let mut parts = MemoryParts::default();
     entry
@@ -136,37 +145,37 @@ fn everything_in_word() -> Vec<u8> {
 
 /// Said whatever the target: the model has no place for these.
 const WORD_LOSSES: [&str; 2] = [
-    "loss: 1 diagram left out: only the text is kept",
-    "loss: 1 embedded object left out, but for any picture of it",
+    "loss: 1 diagram was left out, but its text is kept",
+    "loss: 1 embedded object was left out, but for any picture of it",
 ];
 const WORD_WARNINGS: [&str; 2] = [
-    "warning: 1 equation written as plain text",
-    "warning: 1 form field written as plain text",
+    "warning: 1 equation is written as plain text",
+    "warning: 1 form field is written as plain text",
 ];
 
 #[test]
 fn word_into_text_formats() {
     let document = everything_in_word();
     let start = [
-        "loss: 2 tracked deletions: the deleted text is left out",
-        "loss: 1 header or footer left out",
-        "loss: 1 piece of hidden text left out",
+        "loss: 2 tracked deletions were applied: the deleted text is left out",
+        "loss: 1 header or footer was left out",
+        "loss: 1 piece of hidden text was left out",
     ];
     let notes = [
-        "warning: 1 tracked insertion written as ordinary text",
-        "warning: 1 piece of highlighted text written without the highlight",
-        "warning: 1 text box written after the body text",
-        "warning: 1 drawn shape without text left out",
+        "warning: 1 tracked insertion was applied: it is ordinary text now",
+        "warning: 1 piece of highlighted text is kept without its highlight",
+        "warning: 1 text box is written after the body text",
+        "warning: 1 drawn shape without text was left out",
     ];
     // One picture is not in the file at all; the metafile and the
     // object's preview are.
-    let named = "loss: 2 pictures left out: only the name is in the text";
-    let in_html = "loss: 1 picture left out: only the name is in the text";
-    let missing = "loss: 1 picture left out";
+    let named = "loss: 2 pictures were left out: the text gives only their names";
+    let in_html = "loss: 1 picture was left out: the text gives only its name";
+    let missing = "loss: 1 picture was left out";
     for (to, pictures) in [
         ("markdown", vec![missing, named]),
         ("html", vec![missing, in_html]),
-        ("text", vec!["loss: 3 pictures left out"]),
+        ("text", vec!["loss: 3 pictures were left out"]),
     ] {
         let expected: Vec<&str> = start
             .into_iter()
@@ -196,7 +205,7 @@ fn word_into_text_formats() {
 #[test]
 fn word_into_document_formats() {
     let document = everything_in_word();
-    let common: Vec<&str> = ["loss: 1 picture left out"]
+    let common: Vec<&str> = ["loss: 1 picture was left out"]
         .into_iter()
         .chain(WORD_LOSSES)
         .chain(WORD_WARNINGS)
@@ -204,22 +213,22 @@ fn word_into_document_formats() {
     for to in ["odt", "rtf"] {
         assert_eq!(said("docx", to, &document), common, "{to}");
     }
-    let hidden = "loss: 1 piece of hidden text left out";
+    let hidden = "loss: 1 piece of hidden text was left out";
     let mut pages = common.clone();
     pages.insert(0, hidden);
     assert_eq!(said("docx", "pages", &document), pages);
     assert_eq!(
         said("docx", "epub", &document),
         [
-            "loss: 2 tracked deletions: the deleted text is left out",
-            "loss: 1 comment left out",
-            "loss: 1 header or footer left out",
+            "loss: 2 tracked deletions were applied: the deleted text is left out",
+            "loss: 1 comment was left out",
+            "loss: 1 header or footer was left out",
             hidden,
-            "loss: 2 pictures left out",
+            "loss: 2 pictures were left out",
             WORD_LOSSES[0],
             WORD_LOSSES[1],
-            "warning: 1 tracked insertion written as ordinary text",
-            "warning: 1 drawn shape without text left out",
+            "warning: 1 tracked insertion was applied: it is ordinary text now",
+            "warning: 1 drawn shape without text was left out",
             WORD_WARNINGS[0],
             WORD_WARNINGS[1],
         ]
@@ -270,11 +279,11 @@ fn html_says_what_it_leaves_out() {
         assert_eq!(
             said("html", to, PAGE.as_bytes()),
             [
-                "loss: 1 drawing left out",
-                "loss: 2 videos, sounds or embedded pages left out",
-                "warning: 1 equation written as plain text",
-                "warning: 3 form fields written as plain text",
-                "warning: 1 HTML comment left out",
+                "loss: 1 drawing was left out",
+                "loss: 2 videos, sounds or embedded pages were left out",
+                "warning: 1 equation is written as plain text",
+                "warning: 3 form fields are written as plain text",
+                "warning: 1 HTML comment was left out",
             ],
             "{to}"
         );
@@ -293,8 +302,8 @@ fn html_says_what_it_leaves_out() {
 fn html_inside_markdown_is_read() {
     let markdown = "# A\n\n<div align=\"center\">\n<h2>Inside</h2>\n<table><tr><th>x</th></tr><tr><td>1</td></tr></table>\n</div>\n\nOne<br>two <kbd>K</kbd> <img src=\"a.png\" alt=\"Logo\">\n\n<details>\n\n*still* Markdown\n\n</details>\n\n<!-- note -->\n";
     let expected = [
-        "warning: 1 HTML comment left out",
-        "warning: 1 raw HTML tag left out (the text around is kept)",
+        "warning: 1 HTML comment was left out",
+        "warning: 1 raw HTML tag was left out, the text around it kept",
     ];
     for to in ["text", "docx", "odt", "rtf", "pages", "epub"] {
         assert_eq!(said("markdown", to, markdown.as_bytes()), expected, "{to}");
@@ -304,7 +313,7 @@ fn html_inside_markdown_is_read() {
         [
             expected[0],
             expected[1],
-            "loss: 1 images shown by their alt text (not found, not readable, or in a table)",
+            "loss: 1 picture was left out: its alt text stands in for it (not found, not readable, or in a table)",
         ]
     );
     let text = text("markdown", "text", markdown.as_bytes());
@@ -353,18 +362,18 @@ fn excel_says_what_cells_do_not_hold() {
         <row r="2" hidden="1"><c r="A2"><f>1+1</f><v>2</v></c><c r="B2"><f>NOW()</f></c><c r="C2"><v>3</v></c></row>
         </sheetData><conditionalFormatting><cfRule/><cfRule/></conditionalFormatting><dataValidations><dataValidation/></dataValidations></worksheet>"#;
     let expected = [
-        "loss: 2 comments left out",
-        "loss: 1 picture left out",
-        "loss: 1 chart left out",
-        "loss: 1 drawing left out",
-        "loss: 2 formulas: only the last result is kept",
-        "loss: 1 formula without a stored result: the cell is empty",
-        "loss: 1 hidden sheet written as if shown",
-        "loss: 1 hidden row written as if shown",
-        "loss: 2 hidden columns written as if shown",
-        "warning: 1 drawn shape without text left out",
-        "warning: 2 conditional formats left out",
-        "warning: 1 data validation rule left out",
+        "loss: 2 comments were left out",
+        "loss: 1 picture was left out",
+        "loss: 1 chart was left out",
+        "loss: 1 drawing was left out",
+        "loss: 1 formula was saved as its value",
+        "loss: 1 formula has no value stored in the file: its cell is empty",
+        "loss: 1 hidden sheet is written like the others, no longer hidden",
+        "loss: 1 hidden row is written like the others, no longer hidden",
+        "loss: 2 hidden columns are written like the others, no longer hidden",
+        "warning: 1 drawn shape without text was left out",
+        "warning: 2 conditional formats were left out: the cells keep their values",
+        "warning: 1 data validation rule was left out: the cells keep their values",
     ];
     for to in ["csv", "tsv", "json", "markdown", "ods", "numbers"] {
         assert_eq!(said("xlsx", to, &workbook(sheet))[..12], expected, "{to}");
@@ -376,21 +385,22 @@ fn ods_says_what_cells_do_not_hold() {
     let content = r#"<office:document-content><office:automatic-styles><style:style style:name="ta1" style:family="table"><style:table-properties table:display="true"/></style:style><style:style style:name="ta2" style:family="table"><style:table-properties table:display="false"/></style:style></office:automatic-styles><office:body><office:spreadsheet>
         <table:content-validations><table:content-validation table:name="v"/></table:content-validations>
         <table:table table:name="A" table:style-name="ta1"><table:shapes><draw:frame><draw:object/><draw:image/></draw:frame><draw:frame><draw:image/></draw:frame></table:shapes><table:table-column table:visibility="collapse" table:number-columns-repeated="2"/><table:table-column table:visibility="collapse" table:number-columns-repeated="16382"/>
-        <table:table-row table:visibility="filter"><table:table-cell table:formula="of:=1+1" office:value-type="float" office:value="2"><office:annotation><text:p>why</text:p></office:annotation><text:p>2</text:p></table:table-cell></table:table-row>
+        <table:table-row table:visibility="filter"><table:table-cell table:formula="of:=1+1" office:value-type="float" office:value="2"><office:annotation><text:p>why</text:p></office:annotation><text:p>2</text:p></table:table-cell><table:table-cell table:formula="of:=NOW()"/></table:table-row>
         <calcext:conditional-formats><calcext:conditional-format/></calcext:conditional-formats></table:table>
         <table:table table:name="B" table:style-name="ta2"><table:table-row><table:table-cell office:value-type="float" office:value="7"><text:p>7</text:p></table:table-cell></table:table-row></table:table>
         </office:spreadsheet></office:body></office:document-content>"#;
     let book = package(&[("content.xml", content)]);
     let expected = [
-        "loss: 1 comment left out",
-        "loss: 1 picture left out",
-        "loss: 1 chart left out",
-        "loss: 1 formula: only the last result is kept",
-        "loss: 1 hidden sheet written as if shown",
-        "loss: 1 hidden row written as if shown",
-        "loss: 2 hidden columns written as if shown",
-        "warning: 1 conditional format left out",
-        "warning: 1 data validation rule left out",
+        "loss: 1 comment was left out",
+        "loss: 1 picture was left out",
+        "loss: 1 chart was left out",
+        "loss: 1 formula was saved as its value",
+        "loss: 1 formula has no value stored in the file: its cell is empty",
+        "loss: 1 hidden sheet is written like the others, no longer hidden",
+        "loss: 1 hidden row is written like the others, no longer hidden",
+        "loss: 2 hidden columns are written like the others, no longer hidden",
+        "warning: 1 conditional format was left out: the cells keep their values",
+        "warning: 1 data validation rule was left out: the cells keep their values",
     ];
     for to in ["csv", "tsv", "json", "markdown", "xlsx", "numbers"] {
         assert_eq!(said("ods", to, &book), expected, "{to}");
@@ -406,8 +416,8 @@ fn numbers_says_what_cells_do_not_hold() {
         assert_eq!(
             said[..2],
             [
-                "loss: 1 comment left out",
-                "loss: 192 formulas: only the last result is kept",
+                "loss: 1 comment was left out",
+                "loss: 192 formulas were saved as their values",
             ],
             "{to}"
         );
@@ -423,18 +433,18 @@ fn opendocument_text_into_other_formats() {
         </office:text></office:body></office:document-content>"#;
     let document = package(&[("content.xml", content)]);
     let always = [
-        "loss: 1 embedded object left out, but for any picture of it",
-        "loss: 1 form field left out, with what was filled in",
-        "loss: 1 video, sound or embedded page left out",
+        "loss: 1 embedded object was left out, but for any picture of it",
+        "loss: 1 form field was left out, with what was filled in",
+        "loss: 1 video, sound or embedded page was left out",
     ];
-    let shape = "warning: 1 drawn shape without text left out";
+    let shape = "warning: 1 drawn shape without text was left out";
     for to in ["markdown", "html", "text", "pdf"] {
         let said = said("odt", to, &document);
         assert_eq!(
             said[..2],
             [
-                "loss: 1 tracked deletion: the deleted text is left out",
-                "loss: 1 piece of hidden text left out",
+                "loss: 1 tracked deletion was applied: the deleted text is left out",
+                "loss: 1 piece of hidden text was left out",
             ],
             "{to}"
         );
@@ -452,13 +462,13 @@ fn opendocument_text_into_other_formats() {
 fn rtf_into_other_formats() {
     let document = br"{\rtf1\ansi{\*\revtbl{Unknown;}{Ann;}}{\header Top\par}Kept {\deleted\revauthdel1 gone}{\revised\revauth1 new}{\v hidden}{\object\objemb{\*\objdata 00}{\result shown}}{\mmath x}{\field{\*\fldinst FORMTEXT{\*\formfield{\ffname a}}}{\fldrslt Ada}}\par}";
     let expected = [
-        "loss: 1 tracked deletion: the deleted text is left out",
-        "loss: 1 header or footer left out",
-        "loss: 1 piece of hidden text left out",
-        "loss: 1 embedded object left out, but for any picture of it",
-        "loss: 1 equation left out",
-        "warning: 1 tracked insertion written as ordinary text",
-        "warning: 1 form field written as plain text",
+        "loss: 1 tracked deletion was applied: the deleted text is left out",
+        "loss: 1 header or footer was left out",
+        "loss: 1 piece of hidden text was left out",
+        "loss: 1 embedded object was left out, but for any picture of it",
+        "loss: 1 equation was left out",
+        "warning: 1 tracked insertion was applied: it is ordinary text now",
+        "warning: 1 form field is written as plain text",
     ];
     for to in ["markdown", "html", "text", "pdf", "epub"] {
         assert_eq!(said("rtf", to, document), expected, "{to}");
@@ -479,12 +489,12 @@ fn pages_into_other_formats() {
     for to in ["markdown", "html", "text", "pdf", "epub"] {
         assert_eq!(
             said("pages", to, &read("notes"))[0],
-            "loss: 1 tracked deletion: the deleted text is left out",
+            "loss: 1 tracked deletion was applied: the deleted text is left out",
             "{to}"
         );
         assert_eq!(
             said("pages", to, &read("headers"))[0],
-            "loss: 4 headers and footers left out",
+            "loss: 4 headers and footers were left out",
             "{to}"
         );
     }
@@ -493,7 +503,7 @@ fn pages_into_other_formats() {
             assert_eq!(said("pages", to, &read(name)), NONE, "{name} -> {to}");
         }
     }
-    let equations = "warning: 4 equations written as plain text";
+    let equations = "warning: 4 equations are written as plain text";
     assert_eq!(said("pages", "docx", &read("equations")), [equations]);
     assert_eq!(said("pages", "epub", &read("equations")), NONE);
 }
@@ -542,9 +552,9 @@ fn pdf_into_document_formats() {
         assert_eq!(
             said("pdf", to, &document),
             [
-                "loss: 1 comment left out",
-                "loss: 1 picture left out",
-                "loss: 1 form field left out, with what was filled in",
+                "loss: 1 comment was left out",
+                "loss: 1 picture was left out",
+                "loss: 1 form field was left out, with what was filled in",
             ],
             "{to}"
         );
@@ -575,7 +585,7 @@ fn a_book_says_what_its_chapters_left_out() {
     for to in ["markdown", "html", "text", "docx", "odt", "rtf", "pages"] {
         assert_eq!(
             said("epub", to, &book),
-            ["loss: 2 videos, sounds or embedded pages left out"],
+            ["loss: 2 videos, sounds or embedded pages were left out"],
             "{to}"
         );
     }
@@ -584,21 +594,97 @@ fn a_book_says_what_its_chapters_left_out() {
 #[test]
 fn comments_and_repeated_keys_of_data_files() {
     let yaml = b"# top\na: 1 # one\nb: [1, # in\n 2]\nc: \"# no\"\nd: |\n  # text\n";
-    assert_eq!(said("yaml", "json", yaml), ["loss: 3 comments left out"]);
+    assert_eq!(
+        said("yaml", "json", yaml),
+        ["loss: 3 comments were left out"]
+    );
     assert_eq!(said("yaml", "json", b"a: 1\nb: x#y\n"), NONE);
     assert_eq!(
         said("yaml", "json", b"a: 1\n---\nb: 2\n"),
-        ["warning: 2 documents in one file written as one array"]
+        ["warning: 2 documents in one file are written as one array"]
     );
     let toml = b"# top\na = 1 # one\nb = \"# no\"\nc = [ # in\n 1 ]\n";
     for to in ["json", "yaml"] {
-        assert_eq!(said("toml", to, toml), ["loss: 3 comments left out"]);
+        assert_eq!(said("toml", to, toml), ["loss: 3 comments were left out"]);
     }
     let json = br#"{"a":1,"b":{"x":1,"x":[2]},"a":3}"#;
-    let repeated = "loss: 2 repeated keys: only the last value is kept";
+    let repeated = "loss: 2 repeated keys were dropped: the last value given is kept";
     assert_eq!(said("json", "toml", json), [repeated]);
     assert_eq!(text("json", "toml", json), "a = 3\n\n[b]\nx = [2]\n");
     assert_eq!(text("json", "yaml", json), "a: 3\nb:\n  x:\n    - 2\n");
+}
+
+/// The pictures an HTML page points to, percent-decoded.
+fn sources(html: &[u8]) -> Vec<String> {
+    let html = std::str::from_utf8(html).expect("text");
+    let sources = html.split("<img src=\"").skip(1);
+    sources
+        .map(|rest| sublime::io::scan::percent_decoded(rest.split('"').next().unwrap()).to_string())
+        .collect()
+}
+
+/// Every path given with `--images names` is a file of the source; the
+/// picture is said to be left out exactly when it is not in the page.
+#[test]
+fn pictures_go_into_html_as_asked() {
+    let chapter = r#"<html><body><p><img src="../img/a%20b%25%231.png"/><img src="../more/a%20b%25%231.png"/></p></body></html>"#;
+    let book = package(&[
+        ("mimetype", "application/epub+zip"),
+        (
+            "META-INF/container.xml",
+            r#"<container><rootfiles><rootfile full-path="OPS/book.opf"/></rootfiles></container>"#,
+        ),
+        (
+            "OPS/book.opf",
+            r#"<package><manifest><item id="a" href="text/a.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="a"/></spine></package>"#,
+        ),
+        ("OPS/text/a.xhtml", chapter),
+        ("OPS/img/a b%#1.png", "one"),
+        ("OPS/more/a b%#1.png", "two"),
+    ]);
+    let read = |path: &str| std::fs::read(format!("tests/fixtures/{path}")).expect("fixture");
+    let with = |images| ConvertOptions {
+        images,
+        ..ConvertOptions::default()
+    };
+    // From a book by file name when nothing is asked, as 1.8.0 wrote it.
+    let fixture = read("epub/pandoc-images.epub");
+    let (html, said) = convert("epub", "html", &fixture);
+    assert_eq!(sources(&html), ["file0.png", "file1.png", "file0.png"]);
+    assert_eq!(
+        said,
+        ["loss: 3 pictures were left out: the text gives only their names"]
+    );
+    let (html, _) = convert_with("epub", "html", &book, &with(Some(Images::Names)));
+    assert_eq!(
+        sources(&html),
+        ["OPS/img/a b%#1.png", "OPS/more/a b%#1.png"]
+    );
+    for (from, file, embeds) in [
+        ("epub", fixture, false),
+        ("docx", word(&picture("rId3")), true),
+        ("odt", read("odt/lo-images.odt"), true),
+        ("pages", read("pages/images.pages"), true),
+    ] {
+        for images in [None, Some(Images::Embed), Some(Images::Names)] {
+            let (html, said) = convert_with(from, "html", &file, &with(images));
+            let sources = sources(&html);
+            assert!(!sources.is_empty(), "{from}");
+            let is_embedded = match images {
+                None => embeds,
+                Some(images) => images == Images::Embed,
+            };
+            for source in &sources {
+                assert_eq!(source.starts_with("data:"), is_embedded, "{from}: {source}");
+                if images == Some(Images::Names) {
+                    let archive = sublime::io::zip::ZipArchive::parse(&file).expect("parses");
+                    assert!(archive.find(source).is_some(), "{from}: {source}");
+                }
+            }
+            let is_said = said.iter().any(|line| line.contains("the text gives only"));
+            assert_eq!(is_said, !is_embedded, "{from} {images:?}: {said:?}");
+        }
+    }
 }
 
 /// A few bytes can show one picture again and again: past a limit it is
@@ -622,6 +708,6 @@ fn a_picture_shown_again_and_again_is_not_written_without_end() {
     let large = zip.finish().expect("finishes");
     assert_eq!(
         said("docx", "html", &large),
-        ["loss: 5 pictures left out: only the name is in the text"]
+        ["loss: 5 pictures were left out: the text gives only their names"]
     );
 }

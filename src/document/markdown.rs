@@ -13,7 +13,9 @@ use super::{
     Block, Document, FloatingContent, FloatingObject, Inline, Merge, Paragraph,
     ParagraphProperties, Run, RunProperties, Table, mathml_text,
 };
+use crate::converter::ConvertOptions;
 use crate::event::Context;
+use crate::format::Images;
 use crate::io::markdown::{Alignment, CodeBlockKind, Event, EventSink, Tag, TagEnd};
 use crate::io::scan;
 use crate::limits::{Budget, SHOWN_AGAIN};
@@ -24,25 +26,48 @@ const QUOTE_INDENT: f32 = 36.0;
 /// Pushes `document` into `sink` as Markdown events, its pictures named by
 /// their files' names.
 pub fn emit_events<'a>(document: &'a Document, sink: &mut dyn EventSink<'a>) {
-    emit(document, sink, None);
+    emit(document, sink, None, false);
 }
 
-/// As `emit_events`, with the pictures a browser shows in the events
-/// themselves, as `data:` URIs: for HTML, which holds them. One shown so
-/// often that it is named instead, past `SHOWN_AGAIN`, is a loss.
+/// How pictures go into HTML.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pictures {
+    /// Those a browser shows as `data:` URIs, the others by file name.
+    Embedded,
+    /// By their paths in the source.
+    Paths,
+    /// By their file names, as in every other text format.
+    Names,
+}
+
+impl Pictures {
+    /// What `--images` asks for, or `default` when it does not say.
+    pub fn asked(options: &ConvertOptions, default: Pictures) -> Pictures {
+        match options.images {
+            Some(Images::Embed) => Pictures::Embedded,
+            Some(Images::Names) => Pictures::Paths,
+            None => default,
+        }
+    }
+}
+
+/// As `emit_events`, for HTML, which can hold pictures: they go in as
+/// `pictures` says. One embedded so often that it is named instead, past
+/// `SHOWN_AGAIN`, is a loss.
 pub fn emit_with_pictures<'a>(
     document: &'a Document,
     sink: &mut dyn EventSink<'a>,
+    pictures: Pictures,
     converter: &'static str,
     context: &mut Context<'_>,
 ) {
     let mut left_out = LeftOut::default();
-    let embeds = Embeds {
+    let embeds = (pictures == Pictures::Embedded).then(|| Embeds {
         shown: vec![false; document.media.len()],
         again: Budget::new(SHOWN_AGAIN),
         named: 0,
-    };
-    let named = emit(document, sink, Some(embeds));
+    });
+    let named = emit(document, sink, embeds, pictures == Pictures::Paths);
     left_out.add_many(Item::PictureNamed, named);
     left_out.report(converter, context);
 }
@@ -69,7 +94,12 @@ impl Embeds {
 }
 
 /// Returns how many pictures `embeds` had no room for.
-fn emit<'a>(document: &'a Document, sink: &mut dyn EventSink<'a>, embeds: Option<Embeds>) -> usize {
+fn emit<'a>(
+    document: &'a Document,
+    sink: &mut dyn EventSink<'a>,
+    embeds: Option<Embeds>,
+    by_path: bool,
+) -> usize {
     let mut emitter = Emitter {
         document,
         sink,
@@ -93,6 +123,7 @@ fn emit<'a>(document: &'a Document, sink: &mut dyn EventSink<'a>, embeds: Option
         lists: Vec::new(),
         quote_depth: 0,
         embeds,
+        by_path,
     };
     for section in &document.sections {
         emitter.blocks(&section.blocks);
@@ -186,6 +217,8 @@ struct Emitter<'a, 's> {
     quote_depth: u32,
     /// Pictures go into the events, not their names.
     embeds: Option<Embeds>,
+    /// Pictures are named by their paths in the source.
+    by_path: bool,
 }
 
 /// Inline formatting a run carries.
@@ -763,6 +796,7 @@ impl<'a> Emitter<'a, '_> {
                 crate::io::base64::encode(&file.bytes, &mut uri);
                 Cow::Owned(uri)
             }
+            None if self.by_path && !file.path.is_empty() => Cow::Owned(path_reference(&file.path)),
             None => Cow::Borrowed(file.name.as_str()),
         };
         self.sink.event(Event::Start(Tag::Image {
@@ -872,6 +906,22 @@ impl<'a> Emitter<'a, '_> {
             self.sink.event(Event::End(TagEnd::TableCell));
         }
     }
+}
+
+/// A path as a reference to it, which decodes to the path: the characters
+/// that mean something in a reference are escaped (the writer of the
+/// reference escapes the others it must).
+fn path_reference(path: &str) -> String {
+    let mut reference = String::with_capacity(path.len());
+    for character in path.chars() {
+        match character {
+            '%' => reference.push_str("%25"),
+            '#' => reference.push_str("%23"),
+            '?' => reference.push_str("%3F"),
+            other => reference.push(other),
+        }
+    }
+    reference
 }
 
 /// A cell's paragraphs in order. A nested table has no Markdown form, so

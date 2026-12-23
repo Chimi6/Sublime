@@ -365,8 +365,9 @@ struct SheetPass {
     in_sheet_data: bool,
     in_value: bool,
     current: Cell,
-    /// The open cell has a formula, and no value stored beside it.
-    unvalued: bool,
+    /// The open cell has a formula, and a value is stored for it.
+    has_formula: bool,
+    has_value: bool,
     left_out: LeftOut,
 }
 
@@ -386,7 +387,8 @@ impl SheetPass {
             in_sheet_data: false,
             in_value: false,
             current: Cell::default(),
-            unvalued: false,
+            has_formula: false,
+            has_value: false,
             left_out: LeftOut::default(),
         }
     }
@@ -450,7 +452,8 @@ impl SheetPass {
                     self.current.style =
                         attribute(&attributes, "s").and_then(|text| text.unsigned());
                     self.current.value.clear();
-                    self.unvalued = false;
+                    self.has_formula = false;
+                    self.has_value = false;
                     if self_closing {
                         self.place(workbook);
                     }
@@ -462,7 +465,7 @@ impl SheetPass {
                 }
                 "v" | "t" if self.in_sheet_data => {
                     self.in_value = !self_closing;
-                    self.unvalued = false;
+                    self.has_value = true;
                 }
                 other => self.beside(other, &attributes),
             },
@@ -490,10 +493,7 @@ impl SheetPass {
     #[inline(never)]
     fn beside(&mut self, name: &str, attributes: &[(&str, Cow<'_, str>)]) {
         match name {
-            "f" if self.in_sheet_data => {
-                self.left_out.add(Item::Formula);
-                self.unvalued = true;
-            }
+            "f" if self.in_sheet_data => self.has_formula = true,
             "col" if is_set(attributes, "hidden") => {
                 let bound = |name| {
                     attribute(attributes, name)
@@ -533,8 +533,11 @@ impl SheetPass {
     /// Puts the cell's text, its style, and whether it is text at its
     /// column, filling the gap before it with empties.
     fn place(&mut self, workbook: &Workbook<'_>) {
-        if self.unvalued {
-            self.left_out.add(Item::UnvaluedFormula);
+        if self.has_formula {
+            self.left_out.add(match self.has_value {
+                true => Item::Formula,
+                false => Item::UnvaluedFormula,
+            });
         }
         let column = self.current.column;
         while self.live <= column {

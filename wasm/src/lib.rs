@@ -496,6 +496,12 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                     given.push(Setting::AdtsTags);
                 }
             }
+            "images" => {
+                let images = sublime::format::Images::parse(value)
+                    .ok_or_else(|| invalid("embed or names"))?;
+                options.images = Some(images);
+                given.push(Setting::Images);
+            }
             "audio-track" => {
                 let track = value
                     .parse::<u32>()
@@ -2642,6 +2648,8 @@ fn option_json(json: &mut String, option: &Setting) {
             json.push_str("],\"default\":");
             json_string(json, copy_options::Layout::default().name());
         }
+        // Its default differs by source: the description says which.
+        Setting::Images => json.push_str(",\"type\":\"choice\",\"values\":[\"embed\",\"names\"]"),
         Setting::Codec => {
             json.push_str(",\"type\":\"choice\",\"values\":[");
             for (index, codec) in copy_options::AudioCodec::ALL.iter().enumerate() {

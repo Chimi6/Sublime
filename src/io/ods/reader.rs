@@ -729,7 +729,13 @@ impl<'a> Spreadsheet<'a> {
                     }
                     let formula = attribute(&attributes, "table:formula").is_some();
                     if formula {
-                        self.leave_out(Item::Formula, repeat);
+                        let has_value = attribute(&attributes, "office:value-type").is_some()
+                            || !cell.text.is_empty();
+                        let item = match has_value {
+                            true => Item::Formula,
+                            false => Item::UnvaluedFormula,
+                        };
+                        self.leave_out(item, repeat);
                     }
                     self.finish_cell(cell, formula);
                     // A value repeated across columns whose default styles

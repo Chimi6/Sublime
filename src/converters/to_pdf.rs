@@ -235,7 +235,11 @@ fn report(notes: &ComposeNotes, remote: usize, name: &'static str, context: &mut
             name,
             Location::default(),
             format!(
-                "{missing} images shown by their alt text (not found, not readable, or in a table)"
+                "{missing} {} (not found, not readable, or in a table)",
+                match missing {
+                    1 => "picture was left out: its alt text stands in for it",
+                    _ => "pictures were left out: their alt texts stand in for them",
+                }
             ),
         );
     }

@@ -820,6 +820,9 @@ pub struct EmbeddedFont {
 pub struct Media {
     /// File name inside the package, unique.
     pub name: String,
+    /// Its path in the source; empty when it is no file of its own there
+    /// (RTF, `data:` URIs).
+    pub path: String,
     pub bytes: Vec<u8>,
 }
 

@@ -89,7 +89,8 @@ pub struct DocumentBuilder<'s> {
     page_break: bool,
 }
 
-/// Finds the bytes of an image by its source: the file name and the bytes.
+/// Finds the bytes of an image by its source: its path in the package and
+/// the bytes.
 pub type ImageResolver<'s> = Box<dyn FnMut(&str) -> Option<(String, Vec<u8>)> + 's>;
 
 struct BuiltInStyles {
@@ -504,9 +505,10 @@ impl<'s> DocumentBuilder<'s> {
         {
             return Some(*id);
         }
-        let (name, bytes) = (self.images.as_mut()?)(destination)?;
+        let (path, bytes) = (self.images.as_mut()?)(destination)?;
+        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
         let id = self.document.media.len();
-        self.document.media.push(Media { name, bytes });
+        self.document.media.push(Media { name, path, bytes });
         self.resolved.push((destination.to_string(), id));
         Some(id)
     }
@@ -532,6 +534,7 @@ impl<'s> DocumentBuilder<'s> {
         let id = self.document.media.len();
         self.document.media.push(Media {
             name: format!("image{}.{extension}", id + 1),
+            path: String::new(),
             bytes,
         });
         Some(id)

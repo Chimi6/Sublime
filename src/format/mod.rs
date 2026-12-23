@@ -63,6 +63,30 @@ impl Effort {
     }
 }
 
+/// How a document's pictures are written into HTML (`--images`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Images {
+    /// In the text itself, as `data:` URIs.
+    Embed,
+    /// By their paths in the source, whose files the reader has.
+    Names,
+}
+
+impl Images {
+    pub const ALL: [Images; 2] = [Images::Embed, Images::Names];
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Images::Embed => "embed",
+            Images::Names => "names",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Images> {
+        Images::ALL.into_iter().find(|images| images.name() == text)
+    }
+}
+
 /// A conversion option a format honours when it is read or written: the
 /// one place that says which flags mean something for which formats.
 /// Help, `sublime paths`, the docs, and the warning for a flag that does
@@ -117,6 +141,8 @@ pub enum Setting {
     AdtsTags,
     /// `--codec`: what the sound of an M4A file is written as.
     Codec,
+    /// `--images`: how a document's pictures go into HTML (`Images`).
+    Images,
 }
 
 impl Setting {
@@ -145,6 +171,7 @@ impl Setting {
             Setting::DropUnsupported => "--drop-unsupported",
             Setting::AdtsTags => "--adts-tags",
             Setting::Codec => "--codec",
+            Setting::Images => "--images",
         }
     }
 
@@ -220,6 +247,9 @@ impl Setting {
             }
             Setting::AdtsTags => {
                 "Write the tags in an ID3 tag ahead of the ADTS frames. Off by default: some players (Firefox) refuse an ADTS stream that starts with one, so the tags are dropped (a loss)."
+            }
+            Setting::Images => {
+                "How a document's pictures go into HTML: embed (in the page, as data URIs), or names (each src is the picture's path in the source, percent-encoded, and the picture is not carried). When absent they are embedded, but from EPUB given by file name alone."
             }
             Setting::Codec => {
                 "What the sound of an M4A file is: aac (encoded; an ADTS stream's AAC copied), flac (lossless: a FLAC file's frames copied, other sound encoded as FLAC), copy (the source's stream as it is, never encoded), or auto (AAC encoded where the build has the encoder, else a FLAC file's frames copied)."

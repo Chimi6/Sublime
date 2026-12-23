@@ -1786,7 +1786,11 @@ impl Reader<'_> {
             name = format!("{counter}-{base}");
         }
         let id = self.document.media.len();
-        self.document.media.push(Media { name, bytes });
+        self.document.media.push(Media {
+            name,
+            path: path.to_string(),
+            bytes,
+        });
         self.media.insert(path.to_string(), id);
         Some(id)
     }

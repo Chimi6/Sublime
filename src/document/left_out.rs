@@ -7,6 +7,7 @@
 //! said at all is in `DOCS/CONTRIBUTING.md`, What to report.
 
 use crate::converter::Location;
+use crate::document::markdown::Pictures;
 use crate::document::{Block, Document, FloatingContent, Inline, PageVariants, RevisionKind};
 use crate::event::Context;
 
@@ -16,61 +17,61 @@ const LOSS: bool = true;
 const WARNING: bool = false;
 
 macro_rules! items {
-    ($($(#[$doc:meta])* $name:ident, $weight:ident, $one:literal, $many:literal, $tail:literal;)*) => {
+    ($($(#[$doc:meta])* $name:ident, $weight:ident, $one:literal, $many:literal;)*) => {
         /// A kind of thing that may be left out.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum Item {
             $($(#[$doc])* $name,)*
         }
 
-        /// Per item: whether it is a loss, its name for one and for many,
-        /// and what became of it.
-        static WORDS: &[(bool, &str, &str, &str)] = &[$(($weight, $one, $many, $tail),)*];
+        /// Per item: whether it is a loss, and what became of one and of
+        /// many, after the count.
+        static WORDS: &[(bool, &str, &str)] = &[$(($weight, $one, $many),)*];
 
         const ITEMS: usize = [$(Item::$name),*].len();
     };
 }
 
 items! {
-    DeletedText, LOSS, "tracked deletion", "tracked deletions", ": the deleted text is left out";
-    Comment, LOSS, "comment", "comments", " left out";
-    PageText, LOSS, "header or footer", "headers and footers", " left out";
-    HiddenText, LOSS, "piece of hidden text", "pieces of hidden text", " left out";
-    Picture, LOSS, "picture", "pictures", " left out";
-    /// A picture whose file name stays in the text.
-    PictureNamed, LOSS, "picture", "pictures", " left out: only the name is in the text";
-    Chart, LOSS, "chart", "charts", " left out";
-    Drawing, LOSS, "drawing", "drawings", " left out";
+    DeletedText, LOSS, "tracked deletion was applied: the deleted text is left out", "tracked deletions were applied: the deleted text is left out";
+    Comment, LOSS, "comment was left out", "comments were left out";
+    PageText, LOSS, "header or footer was left out", "headers and footers were left out";
+    HiddenText, LOSS, "piece of hidden text was left out", "pieces of hidden text were left out";
+    Picture, LOSS, "picture was left out", "pictures were left out";
+    /// A picture whose file name or path stays in the text.
+    PictureNamed, LOSS, "picture was left out: the text gives only its name", "pictures were left out: the text gives only their names";
+    Chart, LOSS, "chart was left out", "charts were left out";
+    Drawing, LOSS, "drawing was left out", "drawings were left out";
     /// A diagram (SmartArt) of which the words were kept.
-    Diagram, LOSS, "diagram", "diagrams", " left out: only the text is kept";
+    Diagram, LOSS, "diagram was left out, but its text is kept", "diagrams were left out, but their text is kept";
     /// An embedded file (an OLE object), whose preview may be a picture.
-    Embedded, LOSS, "embedded object", "embedded objects", " left out, but for any picture of it";
+    Embedded, LOSS, "embedded object was left out, but for any picture of it", "embedded objects were left out, but for any pictures of them";
     /// A form's field with what was filled in.
-    Field, LOSS, "form field", "form fields", " left out, with what was filled in";
-    Player, LOSS, "video, sound or embedded page", "videos, sounds or embedded pages", " left out";
-    EquationLost, LOSS, "equation", "equations", " left out";
-    Formula, LOSS, "formula", "formulas", ": only the last result is kept";
+    Field, LOSS, "form field was left out, with what was filled in", "form fields were left out, with what was filled in";
+    Player, LOSS, "video, sound or embedded page was left out", "videos, sounds or embedded pages were left out";
+    EquationLost, LOSS, "equation was left out", "equations were left out";
+    Formula, LOSS, "formula was saved as its value", "formulas were saved as their values";
     /// A formula with no result stored: its cell comes out empty.
-    UnvaluedFormula, LOSS, "formula without a stored result", "formulas without a stored result", ": the cell is empty";
+    UnvaluedFormula, LOSS, "formula has no value stored in the file: its cell is empty", "formulas have no value stored in the file: their cells are empty";
     /// Shown by the output, which has no way to say it was hidden.
-    HiddenSheet, LOSS, "hidden sheet", "hidden sheets", " written as if shown";
-    HiddenRow, LOSS, "hidden row", "hidden rows", " written as if shown";
-    HiddenColumn, LOSS, "hidden column", "hidden columns", " written as if shown";
+    HiddenSheet, LOSS, "hidden sheet is written like the others, no longer hidden", "hidden sheets are written like the others, no longer hidden";
+    HiddenRow, LOSS, "hidden row is written like the others, no longer hidden", "hidden rows are written like the others, no longer hidden";
+    HiddenColumn, LOSS, "hidden column is written like the others, no longer hidden", "hidden columns are written like the others, no longer hidden";
     /// A key given twice, of which the last value stands.
-    RepeatedKey, LOSS, "repeated key", "repeated keys", ": only the last value is kept";
+    RepeatedKey, LOSS, "repeated key was dropped: the last value given is kept", "repeated keys were dropped: the last value given is kept";
 
-    Insertion, WARNING, "tracked insertion", "tracked insertions", " written as ordinary text";
-    Highlight, WARNING, "piece of highlighted text", "pieces of highlighted text", " written without the highlight";
-    TextBox, WARNING, "text box", "text boxes", " written after the body text";
-    Shape, WARNING, "drawn shape without text", "drawn shapes without text", " left out";
-    Equation, WARNING, "equation", "equations", " written as plain text";
-    ChartTable, WARNING, "chart", "charts", " written as a table of the numbers";
-    FieldText, WARNING, "form field", "form fields", " written as plain text";
-    MarkupComment, WARNING, "HTML comment", "HTML comments", " left out";
-    Tag, WARNING, "raw HTML tag", "raw HTML tags", " left out (the text around is kept)";
-    Conditional, WARNING, "conditional format", "conditional formats", " left out";
-    Validation, WARNING, "data validation rule", "data validation rules", " left out";
-    Documents, WARNING, "document in one file", "documents in one file", " written as one array";
+    Insertion, WARNING, "tracked insertion was applied: it is ordinary text now", "tracked insertions were applied: they are ordinary text now";
+    Highlight, WARNING, "piece of highlighted text is kept without its highlight", "pieces of highlighted text are kept without their highlight";
+    TextBox, WARNING, "text box is written after the body text", "text boxes are written after the body text";
+    Shape, WARNING, "drawn shape without text was left out", "drawn shapes without text were left out";
+    Equation, WARNING, "equation is written as plain text", "equations are written as plain text";
+    ChartTable, WARNING, "chart is written as a table of its numbers", "charts are written as tables of their numbers";
+    FieldText, WARNING, "form field is written as plain text", "form fields are written as plain text";
+    MarkupComment, WARNING, "HTML comment was left out", "HTML comments were left out";
+    Tag, WARNING, "raw HTML tag was left out, the text around it kept", "raw HTML tags were left out, the text around them kept";
+    Conditional, WARNING, "conditional format was left out: the cells keep their values", "conditional formats were left out: the cells keep their values";
+    Validation, WARNING, "data validation rule was left out: the cells keep their values", "data validation rules were left out: the cells keep their values";
+    Documents, WARNING, "document is written as an array of one", "documents in one file are written as one array";
 }
 
 /// How many of each item.
@@ -106,12 +107,12 @@ impl LeftOut {
     /// Says each kind once with its count, losses first.
     #[inline(never)]
     pub fn report(&self, converter: &'static str, context: &mut Context<'_>) {
-        for (count, (is_loss, one, many, tail)) in self.0.iter().zip(WORDS) {
+        for (count, (is_loss, one, many)) in self.0.iter().zip(WORDS) {
             if *count == 0 {
                 continue;
             }
-            let name = if *count == 1 { one } else { many };
-            let message = format!("{count} {name}{tail}");
+            let words = if *count == 1 { one } else { many };
+            let message = format!("{count} {words}");
             if *is_loss {
                 context.loss(converter, Location::default(), message);
             } else {
@@ -126,7 +127,7 @@ impl LeftOut {
 pub enum Target {
     /// Written from the Markdown event stream (`document::markdown`).
     Markdown,
-    Html,
+    Html(Pictures),
     Text,
     Pdf,
     /// Written from the model.
@@ -141,7 +142,7 @@ impl Target {
     fn is_from_events(self) -> bool {
         matches!(
             self,
-            Target::Markdown | Target::Html | Target::Text | Target::Pdf
+            Target::Markdown | Target::Html(_) | Target::Text | Target::Pdf
         )
     }
 
@@ -151,7 +152,8 @@ impl Target {
         let extension = extension.as_str();
         match self {
             Target::Markdown | Target::Text => false,
-            Target::Html | Target::Epub => web_picture_type(name).is_some(),
+            Target::Html(Pictures::Embedded) | Target::Epub => web_picture_type(name).is_some(),
+            Target::Html(_) => false,
             Target::Rtf => matches!(extension, "png" | "jpg" | "jpeg" | "emf" | "wmf" | "bmp"),
             // The PDF composer says which it could not set.
             Target::Pdf | Target::Docx | Target::Odt | Target::Pages => true,
@@ -222,7 +224,7 @@ pub fn of(document: &Document, target: Target) -> LeftOut {
             }
         }
     }
-    let named = matches!(target, Target::Markdown | Target::Html);
+    let named = matches!(target, Target::Markdown | Target::Html(_));
     let item = if named {
         Item::PictureNamed
     } else {
@@ -403,9 +405,9 @@ mod tests {
         assert_eq!(
             said,
             [
-                "loss: 3 comments left out",
-                "loss: 1 formula: only the last result is kept",
-                "warning: 1 drawn shape without text left out",
+                "loss: 3 comments were left out",
+                "loss: 1 formula was saved as its value",
+                "warning: 1 drawn shape without text was left out",
             ]
         );
     }

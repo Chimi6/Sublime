@@ -432,7 +432,7 @@ pub static HTML: Format = Format {
     category: Category::Document,
     also_pictures: false,
     read_options: &[],
-    write_options: &[],
+    write_options: &[Setting::Images],
 };
 
 pub static TEXT: Format = Format {

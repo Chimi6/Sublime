@@ -2696,6 +2696,7 @@ impl<'p> Reader<'p> {
         let id = self.document.media.len();
         self.document.media.push(Media {
             name: file_name,
+            path,
             bytes,
         });
         self.media.insert(data, id);

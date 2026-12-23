@@ -6908,6 +6908,7 @@ mod tests {
         let media = document.media.len();
         document.media.push(Media {
             name: "test.png".into(),
+            path: String::new(),
             bytes: png.clone(),
         });
         let image = document.push_image(InlineImage {
