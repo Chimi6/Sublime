@@ -16,7 +16,7 @@ section under a version heading.
 
 ### Changed
 
-- Size budgets raised for GIF, APNG and animated WebP, each to about 1% over what is built: the binary to 8,795,000 bytes (it is 8,707,352), the modules to 4,955,000, 8,370,000 and 7,887,000 (4,905,722, 8,286,271 and 7,808,014), `sublime-images` to 672,000, 1,001,000 and 976,000 (665,013, 990,349 and 966,284: a fifth to a quarter more than 1.8.0's), `sublime-images-heic` to 982,000, 1,549,000 and 1,616,000 (971,737, 1,533,576 and 1,599,520), `sublime-images-svg` to 1,120,000, 1,745,000 and 1,668,000 (1,108,162, 1,727,385 and 1,651,481), and `sublime-documents`, whose PDFs show GIF pictures now, to 2,766,000 and 4,361,000 (2,737,686 and 4,317,574).
+- Size budgets raised for GIF, APNG and animated WebP, each to about 1% over what is built: the binary to 8,795,000 bytes (it is 8,755,440), the modules to 4,955,000, 8,370,000 and 7,887,000 (4,936,914, 8,345,370 and 7,860,325), `sublime-images` to 705,000, 1,063,000 and 1,030,000 (697,406, 1,052,378 and 1,019,295: a quarter to a third more than 1.8.0's), `sublime-images-heic` to 1,014,000, 1,611,000 and 1,669,000 (1,003,658, 1,594,858 and 1,651,925), `sublime-images-svg` to 1,152,000, 1,807,000 and 1,721,000 (1,140,119, 1,788,722 and 1,703,506), and `sublime-documents`, whose PDFs show GIF pictures now, to 2,793,000 and 4,410,000 (2,765,167 and 4,366,194).
 - An animated WebP converted to a format of still images reports the frames it drops as a loss; it was a warning. So does an animated PNG, whose frames were passed over as unknown chunks. Exit codes follow: 2, not 0.
 
 ## [1.8.0] - 2026-12-22
