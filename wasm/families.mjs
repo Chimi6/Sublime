@@ -9,7 +9,7 @@ export const FAMILIES = {
   documents: ["markdown", "markdown-json", "html", "text", "docx", "odt", "rtf", "epub"],
   pdf: ["pdf"],
   iwork: ["pages", "pages-json", "numbers"],
-  images: ["png", "jpeg", "webp", "bmp", "tga", "qoi", "pbm", "pgm", "ppm", "pam", "ico", "cur", "tiff"],
+  images: ["png", "apng", "gif", "jpeg", "webp", "bmp", "tga", "qoi", "pbm", "pgm", "ppm", "pam", "ico", "cur", "tiff"],
   heic: ["heic"],
   svg: ["svg"],
   audio: ["wav", "aiff", "flac", "mp3", "aac"],

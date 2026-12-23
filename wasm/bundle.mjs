@@ -105,7 +105,9 @@ if (!has("media")) {
   loaders = new URL("./target/bundles-build/without-media/", import.meta.url);
   rmSync(loaders, { recursive: true, force: true });
   mkdirSync(loaders, { recursive: true });
-  for (const name of ["sublime.js", "sublime-threads.js", "sublime-threads-worker.js"]) {
+  // The images family ships `sublime-animation.js`.
+  const animation = ["images", "heic", "svg"].some((family) => has(family)) ? ["sublime-animation.js"] : [];
+  for (const name of ["sublime.js", "sublime-threads.js", "sublime-threads-worker.js", ...animation]) {
     copyFileSync(new URL(name, import.meta.url), new URL(name, loaders));
   }
 }
