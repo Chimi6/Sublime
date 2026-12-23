@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- The Windows download starts on a Windows without the Visual C++ runtime installed (`VCRUNTIME140.dll`): the runtime is linked in, for 174,592 bytes more.
+
 ### Changed
 
 - The Linux downloads are as fast as a build from source: linked with static glibc in place of musl, whose `memcpy` and allocator held them back. On x86-64, CSV to JSON takes 4.1x less processor time, spreadsheets 1.8x to 2.1x, Markdown to PDF 2.2x, writing HEIC on many threads 2.3x, a folder of small Markdown files to Word 9x (`DOCS/benchmarks/linux-release.md`). Still one file that runs on any distribution, 1.1 MB larger; the names of the archives are unchanged. They now carry glibc's licence, and releases its source.

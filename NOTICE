@@ -58,3 +58,10 @@ Sublime with it: scripts/build-linux.sh, in the source of the same release,
 links the glibc that is installed. They also contain parts of GCC's
 libgcc, under the GNU General Public License, version 3 or later, with the
 GCC Runtime Library Exception.
+
+The Windows download contains parts of Microsoft's C runtime, linked
+statically: Copyright Microsoft Corporation, all rights reserved. They come
+with the compiler, are distributed as object code within this program under
+Microsoft's license terms for Visual Studio, and are a System Library as
+section 1 of the license above defines it: they are not under that license,
+and their source is not part of Sublime's.

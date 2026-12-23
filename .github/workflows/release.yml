@@ -75,6 +75,11 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             scripts/build-linux.sh
+          elif [ "$RUNNER_OS" = Windows ]; then
+            # The C runtime goes inside: a fresh Windows may lack its DLL.
+            RUSTFLAGS="-C target-feature=+crt-static" \
+              cargo build --release --target "${{ matrix.target }}"
+            python scripts/windows-imports.py "target/${{ matrix.target }}/release/sublime.exe"
           else
             cargo build --release --target "${{ matrix.target }}"
           fi

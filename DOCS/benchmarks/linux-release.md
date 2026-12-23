@@ -142,17 +142,40 @@ no `getaddrinfo`, `getpw*` or `iconv_open` in it, and traced over six
 conversions with a German locale set it opened no locale, `gconv`, name
 service or library file.
 
-## Windows and macOS
+## Windows
 
-Not timed. What their downloads import says where to look:
+The download took its C runtime from `VCRUNTIME140.dll`, which a fresh
+Windows may not have. It is linked in since (`+crt-static`), and the release
+fails if an import of it comes back (`scripts/windows-imports.py`).
+8,260,608 bytes against 8,086,016; the archive 4.01 MB against 3.92.
 
-- **Windows** takes `memcpy` from `VCRUNTIME140.dll`, which picks a fast one
-  for the processor, so the copies should be fine. Memory comes from the
-  one process heap (`HeapAlloc`), known to contend: time a folder of small
-  Markdown files to Word and PNG to HEIC with `--jobs 1` against the
-  default. That DLL is not part of Windows itself, so a bare machine
-  cannot start the download; `+crt-static` would settle that too.
-- **macOS** takes both from libSystem, tuned by Apple for each processor,
-  and a local build uses the same: no difference between download and
-  local build is possible there. Worth one run of the same folder on many
-  threads, for the allocator.
+GitHub's Windows Server 2025 runners, 4 threads, medians: 7 rounds on an
+EPYC 7763, then 21 on an EPYC 9V45, where cycles were counted too (Windows
+counts processor time in steps of 16 ms). The same bytes from both binaries.
+
+| Work | 7763, download | static | 9V45, download | static |
+|---|---|---|---|---|
+| CSV to JSON (ms of processor time) | 156 | 141 | 78 (213 Mcycles) | 94 (245) |
+| XLSX to CSV | 1,078 | 1,109 | 609 (1,590) | 609 (1,569) |
+| 64 Markdown files to DOCX | 234 | 250 | 141 (365) | 125 (359) |
+| PPM to HEIC, 1200x800 | 1,875 | 1,891 | 1,016 (2,638) | 1,016 (2,637) |
+| WAV to MP3, 40 s | 922 | 1,438 | 766 (1,883) | 719 (1,865) |
+
+The same speed, but for CSV to JSON on the 9V45: 15% more cycles, not seen
+on the 7763. The cause was not looked for; `memcpy` now comes from the
+compiler's library and not from the installed DLL. MP3's 1,438 did not come
+back: its wall time was the same (401 and 397 ms) and so are the cycles.
+
+**The heap with threads.** Windows' one process heap does not do as musl's
+did. 64 Markdown files to DOCX, `--jobs 1` against four: 156 to 234 ms of
+processor time, and 151 to 79 ms of wall time. 24 CSV files to XLSX: 1,000
+to 1,594, and 1,008 to 438. The machine's four are two cores with two
+threads each, which can account for the growth. More than four threads were
+not tried.
+
+## macOS
+
+Not timed. Both `memcpy` and the allocator come from libSystem, and a local
+build uses the same: no difference between download and local build is
+possible there. Worth one run of the Markdown folder on many threads, for
+the allocator.
