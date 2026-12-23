@@ -9,6 +9,7 @@ section under a version heading.
 ### Added
 
 - **GIF, animated PNG (`apng`) and animated WebP, read and written with every frame**: `sublime convert cat.gif cat.apng`, `cat.webp cat.gif`, and any image to GIF. Frames are read and written one at a time, so a long animation is never held whole. Between APNG and WebP nothing is lost, nor into GIF where a frame has 256 colours or fewer; a frame with more gets a palette of its own and is dithered (`--dither diffusion`, `ordered` or `none`; `--quality`). Transparency, delays and how often it plays are kept, and `--width`, `--height`, `--fit` and `--scale` resize every frame. Into a format of still images (PNG among them) goes the first frame, and the dropped ones are reported as a loss (`DOCS/formats/gif.md`).
+- In the browser, `sublime.openAnimation(bytes)` gives an animation's frames one at a time, composed, with their timing, and `sublime.createAnimationEncoder("gif" | "apng" | "webp", { width, height })` takes frames one at a time, on all three modules. Ship the new `sublime-animation.js` beside the loader with any module that has the images family (`bundles.json` lists it, and says `animation: true`).
 - In Rust, the same as `converters::frames::open_frames` and `frame_sink`, over the traits `image::animation::FrameSource` and `FrameSink`.
 - GIF pictures in documents set as PDF, and in SVG drawings, are drawn (the first frame).
 

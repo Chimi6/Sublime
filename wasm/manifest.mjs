@@ -53,6 +53,9 @@ const bundles = parsed.map(({ path, file, families, variant }) => {
   const media = exported.includes("mux_open");
   // What `createAudioEncoder` takes (the audio or the media family).
   const audioEncoders = exported.includes("aac_open") ? ["aac"] : [];
+  // Whether animations are read and written by frames (the images family;
+  // `sublime-animation.js`).
+  const animation = exported.includes("anim_open");
   const loader = threads ? "sublime-threads.js" : "sublime.js";
   return {
     file,
@@ -67,6 +70,7 @@ const bundles = parsed.map(({ path, file, families, variant }) => {
       ...(threads ? ["sublime-threads-worker.js"] : []),
       ...(media ? ["sublime-media.js"] : []),
       ...(decodeAudio || audioEncoders.length ? ["sublime-decode.js"] : []),
+      ...(animation ? ["sublime-animation.js"] : []),
     ],
     // The modules a threaded one falls back to on a page that is not
     // cross-origin isolated, from beside it (`fallbackNames`).
@@ -74,6 +78,7 @@ const bundles = parsed.map(({ path, file, families, variant }) => {
     formats: formatsOf.get(families),
     decodeAudio,
     media,
+    animation,
     // The audio formats `encodeAudio` writes (`m4a` and `aac` for AAC).
     encodeAudio: encodesOf.get(families),
     // The codecs `createAudioEncoder` makes packets of.

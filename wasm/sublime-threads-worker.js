@@ -789,6 +789,53 @@
         exports.aac_close(handle);
         return {};
       },
+      // Animations by frames (`sublime-animation.js` on the page).
+      animOpen: ({ bytes }) => {
+        // The module takes the buffer over.
+        const handle = exports.anim_open(place(bytes), bytes.length);
+        return { handle, message: message() };
+      },
+      animNext: ({ handle }) => {
+        const code = exports.anim_next(handle);
+        return { code, message: message(), bytes: copy(exports.output_ptr(), exports.output_len()) };
+      },
+      animRewind: ({ handle }) => {
+        const code = exports.anim_rewind(handle);
+        return { code, message: message() };
+      },
+      animClose: ({ handle }) => {
+        exports.anim_close(handle);
+        return {};
+      },
+      framesOpen: ({ settings }) => {
+        const formatBytes = new TextEncoder().encode(settings.format);
+        const optionBytes = new TextEncoder().encode(settings.options);
+        const formatPointer = place(formatBytes);
+        const optionsPointer = place(optionBytes);
+        const handle = exports.frames_open(
+          settings.width, settings.height, settings.plays, settings.frames, settings.opaque,
+          formatPointer, formatBytes.length, optionsPointer, optionBytes.length,
+        );
+        exports.dealloc(optionsPointer, optionBytes.length);
+        exports.dealloc(formatPointer, formatBytes.length);
+        return { handle, message: message() };
+      },
+      framesAdd: ({ handle, bytes, fraction, changed }) => {
+        const pointer = place(bytes);
+        const code = exports.frames_add(
+          handle, pointer, bytes.length, fraction[0], fraction[1], changed.x, changed.y, changed.width, changed.height,
+        );
+        exports.dealloc(pointer, bytes.length);
+        return { code, message: message(), bytes: copy(exports.output_ptr(), exports.output_len()) };
+      },
+      framesFinish: ({ handle }) => {
+        const code = exports.frames_finish(handle);
+        return { code, message: message(), bytes: copy(exports.output_ptr(), exports.output_len()) };
+      },
+      framesClose: ({ handle }) => {
+        exports.frames_close(handle);
+        return {};
+      },
       // For the tests: a real trap, on a thread (which this call then waits
       // for, as a conversion waits for its threads) or here.
       crash: ({ where }) => {

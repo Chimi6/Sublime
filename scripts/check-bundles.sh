@@ -80,6 +80,7 @@ for bundle in "${bundles[@]}"; do
     listed+=("$out/sublime-${name}-threads.wasm:sublime-${name}-threads.wasm:${features}:threads")
     tested=(--threads "$out/sublime-${name}-threads.wasm" "$full_threads")
   fi
+  case ",$features," in *,images,*|*,heic,*|*,svg,*) node wasm/animation.mjs "$out/sublime-${name}.wasm" ;; esac
   node wasm/bundle.mjs "$features" "$out/sublime-${name}.wasm" "$out/sublime-${name}-fast.wasm" "${tested[@]}"
   fits "$out/sublime-${name}.wasm" "wasm/size-budget-${name}"
   fits "$out/sublime-${name}-fast.wasm" "wasm/size-budget-${name}-fast"

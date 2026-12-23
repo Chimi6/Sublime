@@ -83,11 +83,17 @@
 //!   muxes them itself (`aac_open`, `aac_encode`, `aac_finish`,
 //!   `aac_close`), in a build with the audio or the media family:
 //!   `encode.rs`.
+//! - Animations (GIF, APNG, WebP) are read and written a frame at a time
+//!   (`anim_open`, `anim_next`, `anim_rewind`, `anim_close`;
+//!   `frames_open`, `frames_add`, `frames_finish`, `frames_close`), in a
+//!   build with the images family: `animation.rs`.
 //!
 //! This is the one place in Sublime with `unsafe`: the lines that turn the
 //! host's pointers and lengths into slices, and the one that reclaims a
 //! buffer the host was given. Everything past them is safe library code.
 
+#[cfg(any(feature = "images", not(feature = "trimmed")))]
+mod animation;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 mod bitstream;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
@@ -103,9 +109,11 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use sublime::converter::{ConvertOptions, Fidelity};
+#[cfg(any(feature = "images", not(feature = "trimmed")))]
+use sublime::converters::frames as image_frames;
 use sublime::converters::image;
 use sublime::event::{Context, Event, Sink};
-use sublime::format::{Effort, Setting, find_by_id};
+use sublime::format::{Dither, Effort, Setting, find_by_id};
 use sublime::image::ColorType;
 use sublime::image::size;
 use sublime::io::font::Font;
@@ -398,6 +406,12 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 options.effort =
                     Some(Effort::parse(value).ok_or_else(|| invalid("fast, balanced, or max"))?);
                 given.push(Setting::Effort);
+            }
+            "dither" => {
+                options.dither = Some(
+                    Dither::parse(value).ok_or_else(|| invalid("none, ordered, or diffusion"))?,
+                );
+                given.push(Setting::Dither);
             }
             "sheet" => {
                 options.sheet = Some(value.to_string());
@@ -2416,6 +2430,220 @@ pub extern "C" fn aac_close(handle: u32) {
     encode::close(handle as usize);
 }
 
+#[cfg(any(feature = "images", not(feature = "trimmed")))]
+/// Opens the animation in the `len` bytes at `ptr`, which the module takes
+/// over (the host does not release them). Its number, with what it is as
+/// JSON in the message buffer (`animation::open`); or -1 and why not.
+///
+/// # Safety
+///
+/// `ptr` must have come from `alloc(len)`, filled, and must not be used
+/// again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anim_open(ptr: *mut u8, len: usize) -> i32 {
+    reset();
+    // SAFETY: the caller upholds the contract above: this is the vector
+    // `alloc` forgot, now with its bytes written.
+    let bytes = unsafe { Vec::from_raw_parts(ptr, len, len.max(1)) };
+    match animation::open(bytes) {
+        Ok((handle, info)) => {
+            set_message(&info);
+            i32::try_from(handle).unwrap_or(-1)
+        }
+        Err(message) => {
+            set_message(&message);
+            -1
+        }
+    }
+}
+
+#[cfg(any(feature = "images", not(feature = "trimmed")))]
+/// The next frame of animation `handle`: 1 with its pixels in the output
+/// buffer (RGBA, the whole canvas) and `numerator denominator x y width
+/// height` in the message buffer (its delay in seconds and what changed),
+/// 0 after the last, or 2 and why not.
+#[unsafe(no_mangle)]
+pub extern "C" fn anim_next(handle: u32) -> u32 {
+    reset();
+    let mut text = String::new();
+    let mut pixels = Vec::new();
+    match animation::next(handle as usize, &mut text, &mut pixels) {
+        Ok(is_frame) => {
+            set_message(&text);
+            OUTPUT.with(|output| *output.borrow_mut() = pixels);
+            u32::from(is_frame)
+        }
+        Err(message) => {
+            set_message(&message);
+            2
+        }
+    }
+}
+
+#[cfg(any(feature = "images", not(feature = "trimmed")))]
+/// Starts animation `handle` again. 0, or 1 and why not.
+#[unsafe(no_mangle)]
+pub extern "C" fn anim_rewind(handle: u32) -> u32 {
+    reset();
+    match animation::rewind(handle as usize) {
+        Ok(()) => 0,
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "images", not(feature = "trimmed")))]
+/// Drops animation `handle`.
+#[unsafe(no_mangle)]
+pub extern "C" fn anim_close(handle: u32) {
+    animation::close(handle as usize);
+}
+
+#[cfg(any(feature = "images", not(feature = "trimmed")))]
+/// Opens an encoder of frames `width` by `height` as the format named at
+/// `to_ptr` (`gif`, `apng` or `webp`), played `plays` times (0: without
+/// end), of `frames` frames (0: not known). `options` are as
+/// `convert_with`'s (`quality`, `dither`, `effort`); `opaque` is not 0 when
+/// no frame has transparency. Its number, or -1 and why not.
+///
+/// # Safety
+///
+/// The two pointer and length pairs must describe regions the host wrote
+/// into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn frames_open(
+    width: u32,
+    height: u32,
+    plays: u32,
+    frames: u32,
+    opaque: u32,
+    to_ptr: *const u8,
+    to_len: usize,
+    options_ptr: *const u8,
+    options_len: usize,
+) -> i32 {
+    reset();
+    // SAFETY: the caller upholds the contract above.
+    let (to, options) = unsafe {
+        (
+            std::slice::from_raw_parts(to_ptr, to_len),
+            std::slice::from_raw_parts(options_ptr, options_len),
+        )
+    };
+    let opened = parse_options(options).and_then(|(options, _)| {
+        let options = image_frames::FrameOptions {
+            plays,
+            quality: options.quality,
+            dither: options.dither.unwrap_or_default(),
+            effort: options.effort.unwrap_or_default(),
+            opaque: opaque != 0,
+            frames: (frames > 0).then_some(frames),
+        };
+        let format = std::str::from_utf8(to).map_err(|error| error.to_string())?;
+        animation::encoder(format, (width, height), &options)
+    });
+    match opened {
+        Ok(handle) => i32::try_from(handle).unwrap_or(-1),
+        Err(message) => {
+            set_message(&message);
+            -1
+        }
+    }
+}
+
+#[cfg(any(feature = "images", not(feature = "trimmed")))]
+/// Adds a frame to encoder `handle`: `len` bytes of RGBA pixels, shown for
+/// `numerator / denominator` seconds, the same as the frame before outside
+/// the rectangle given (a width of 0: not known). The bytes of the file it
+/// completed are left in the output buffer. 0, or 1 and why not.
+///
+/// # Safety
+///
+/// `ptr` and `len` must describe a region the host wrote into memory from
+/// `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn frames_add(
+    handle: u32,
+    ptr: *const u8,
+    len: usize,
+    numerator: u32,
+    denominator: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> u32 {
+    reset();
+    // SAFETY: the caller upholds the contract above.
+    let pixels = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let changed = sublime::image::animation::Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    let changed = (!changed.is_empty()).then_some(changed);
+    let delay = sublime::image::animation::Delay::new(numerator, denominator);
+    match animation::add(handle as usize, pixels, delay, changed) {
+        Ok(bytes) => {
+            OUTPUT.with(|output| *output.borrow_mut() = bytes);
+            0
+        }
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "images", not(feature = "trimmed")))]
+/// Ends encoder `handle`'s file: its last bytes in the output buffer, and
+/// in the message buffer `{"patch":{"offset","bytes":[...]},"losses":[...]}`:
+/// what to write over the file's start (null when nothing) and what the
+/// format could not hold. 0, or 1 and why not.
+#[unsafe(no_mangle)]
+pub extern "C" fn frames_finish(handle: u32) -> u32 {
+    reset();
+    match animation::finish(handle as usize) {
+        Ok((bytes, patch, losses)) => {
+            OUTPUT.with(|output| *output.borrow_mut() = bytes);
+            let mut json = String::from("{\"patch\":");
+            match patch {
+                Some(patch) => json.push_str(&format!(
+                    "{{\"offset\":{},\"bytes\":{:?}}}",
+                    patch.offset, patch.bytes
+                )),
+                None => json.push_str("null"),
+            }
+            json.push_str(",\"losses\":[");
+            for (index, loss) in losses.iter().enumerate() {
+                if index > 0 {
+                    json.push(',');
+                }
+                json_string(&mut json, loss);
+            }
+            json.push_str("]}");
+            set_message(&json);
+            0
+        }
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "images", not(feature = "trimmed")))]
+/// Drops encoder `handle` without ending its file.
+#[unsafe(no_mangle)]
+pub extern "C" fn frames_close(handle: u32) {
+    animation::drop_encoder(handle as usize);
+}
+
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 /// What `decode_advance` answers: the reading wants bytes of the file
 /// (`decode_need_offset`, `decode_need_length`), it has described the
@@ -2597,6 +2825,17 @@ fn option_json(json: &mut String, option: &Setting) {
             }
             json.push_str("],\"default\":");
             json_string(json, Effort::default().name());
+        }
+        Setting::Dither => {
+            json.push_str(",\"type\":\"choice\",\"values\":[");
+            for (index, dither) in Dither::ALL.iter().enumerate() {
+                if index > 0 {
+                    json.push(',');
+                }
+                json_string(json, dither.name());
+            }
+            json.push_str("],\"default\":");
+            json_string(json, Dither::default().name());
         }
         Setting::Page => json.push_str(",\"type\":\"integer\",\"min\":1"),
         Setting::Width | Setting::Height => {

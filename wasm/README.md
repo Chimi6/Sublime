@@ -304,6 +304,86 @@ A page that used to build a PAM file around `ImageData` to hand to
 copies cost under 5 ms; the rest of the difference to `encodeRGBA` is
 the alpha channel.
 
+## Animations a frame at a time
+
+GIF, animated PNG and animated WebP convert into each other like any files
+(`convert(bytes, "gif", "apng")`; `png` is a still image, `apng` an
+animation). For a page that edits them, `openAnimation` gives an
+animation's frames one at a time and `createAnimationEncoder` takes frames
+one at a time, in a module with the images family. No more than one canvas
+is held on the way in and two on the way out, however long the animation is.
+
+```js
+const animation = sublime.openAnimation(bytes);   // Uint8Array or ArrayBuffer; the format is told by its content
+// { format, width, height, plays, frameCount, delays, duration, error }
+const { width, height, plays } = animation;
+const encoder = sublime.createAnimationEncoder("gif", { width, height, plays, quality: 90 });
+for (const frame of animation) {
+  // frame.data: Uint8ClampedArray, RGBA, the whole canvas as a player shows it
+  context.putImageData(new ImageData(frame.data, width), 0, 0);
+  context.fillText("hello", 10, 20);
+  encoder.addFrame(context.getImageData(0, 0, width, height), { delay: frame.delay });
+}
+const { bytes: gif, losses } = encoder.finish();
+```
+
+On the threaded loader every call returns a promise: `await
+sublime.openAnimation(bytes)`, `for await (const frame of animation)`,
+`await encoder.addFrame(...)`. Calls are taken in order whether or not each
+is awaited. `for await` works on the plain loader too. The small and the
+fast module share `sublime.js`, so all three modules have the same calls. The
+loaders import `sublime-animation.js` for them: ship it beside the loader.
+
+**An animation** has `format` ("gif", "apng", "webp", or "png" for a PNG
+without frames, which is an animation of one), `width` and `height`, `plays`
+(how often it plays in all, 0 without end), `frameCount`, `delays` (every
+frame's, in milliseconds, known before any frame is decoded), `duration`
+(their sum) and `error` (null, or for a file cut short why the frames after
+the last counted are not to be had).
+
+- `nextFrame()`: the next frame, or `null` after the last: `{ index, width,
+  height, data, delay, shownDelay, delayFraction, changed }`. `data` is the
+  caller's to keep or change. `changed` is the rectangle `{ x, y, width,
+  height }` outside which the frame is the one before it: what a page has to
+  draw again. Throws (rejects) when the file is damaged there; the frames
+  before are good.
+- `rewind()`: starts again from the first frame. A frame is drawn over the
+  ones before it, so there is no stepping back but through the start.
+- `close()`: lets go of the file, whose bytes the module holds. A loop over
+  the frames closes the animation when it ends or is left.
+
+**Timing** is what the file says: `delay` in milliseconds, and
+`delayFraction`, `[numerator, denominator]` in seconds, exact. Browsers show a
+frame whose delay is 10 ms or less for 100 ms; `shownDelay` is the delay with
+that rule applied. Play frames by `shownDelay`, write them with `delay` (or
+hand the frame over as it is, which keeps the fraction).
+
+**An encoder** is made by `createAnimationEncoder(format, options)`, `format`
+"gif", "apng" or "webp" (lossless):
+
+| Option | Meaning |
+|---|---|
+| `width`, `height` | the canvas: every frame is this size |
+| `plays` | how often it plays; 0, the default, is without end |
+| `effort` | `"fast"`, `"balanced"` or `"max"`, as for `convert` |
+| `quality`, `dither` | GIF, for frames of more than 256 colours: 1 to 100 (default 90), and `"diffusion"`, `"ordered"` or `"none"` |
+| `alpha` | APNG: `false` when no frame has transparency, for a smaller file |
+| `frameCount` | APNG: how many frames there will be, when it is known; then nothing is written over at the end |
+| `onData(bytes, position)` | gives the file as it is made instead of keeping it; a promise it returns is waited for on the threaded loader. The last call may be for a position already written (the count of frames, the size) |
+
+- `addFrame(pixels, { delay })`: the whole canvas as RGBA, not
+  premultiplied: a typed array, an `ImageData`, or a frame of `nextFrame`,
+  which brings its delay. `delayFraction` gives the delay as a fraction
+  instead. The rectangle that changed, how the frame is disposed of and its
+  palette are worked out here; `changed` may say what to compare, when the
+  page knows. The array can be used again when the call returns.
+- `finish()`: `{ bytes, losses }`, the file (null with `onData`) and what the
+  format could not hold of the frames, in words.
+- `close()`: drops an encoder that is not to be finished.
+
+What is dropped, blended and rounded, and the odd files that are read, are in
+`DOCS/formats/gif.md`.
+
 ## MP3 and samples from an AudioBuffer
 
 A browser decodes audio (`decodeAudioData`) and has no MP3 encoder; the
@@ -2107,7 +2187,7 @@ and `sublime-<bundle>-threads.wasm`:
 | Bundle | Families (formats) | Small: bytes, gzip, brotli | Fast | Threaded |
 |---|---|---|---|---|
 | `sublime` | every one | 3,695,287, 1,587,983, 1,257,416 | 6,045,007, 2,222,868, 1,673,327 | 5,731,348, 2,232,978, 1,688,539 |
-| `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 537,110, 236,554, 199,941 | 770,800, 300,806, 242,966 | 764,801, 312,496, 254,299 |
+| `sublime-images` | images: PNG, APNG, GIF, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 537,110, 236,554, 199,941 | 770,800, 300,806, 242,966 | 764,801, 312,496, 254,299 |
 | `sublime-images-heic` | images and heic: the same and HEIC | 843,865, 361,246, 298,099 | 1,313,673, 489,162, 385,380 | 1,399,345, 544,582, 424,781 |
 | `sublime-images-svg` | images and svg: the raster formats and SVG drawn into them | 998,500, 434,988, 356,046 | 1,531,869, 588,328, 460,895 | 1,468,490, 591,312, 466,973 |
 | `sublime-audio` | audio and media: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 826,616, 379,187, 317,352 | 1,352,399, 515,742, 404,652 | 1,370,233, 552,286, 433,921 |

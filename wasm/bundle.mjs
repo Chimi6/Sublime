@@ -54,6 +54,7 @@ if (process.argv[2] === "--manifest") {
   const onlyFor = {
     "sublime-media.js": (bundle) => bundle.media,
     "sublime-decode.js": (bundle) => bundle.decodeAudio || bundle.audioEncoders.length > 0,
+    "sublime-animation.js": (bundle) => bundle.animation,
   };
   const listedFiles = new Set(bundles.map((bundle) => bundle.file));
   for (const bundle of bundles) {
