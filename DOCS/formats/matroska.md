@@ -38,7 +38,8 @@ and `("mkv")`, its tracks from `media::webcodecs`).
   the order of the frames (Matroska stores only when a frame is shown),
   sound is put back on its sample grid, a `CodecDelay` becomes an edit,
   and a VP9 track's feature list becomes its `vpcC`. Vorbis and subtitle
-  tracks, chapters and attachments do not go into MP4 (reported); a cut
+  tracks, chapters and attachments but pictures do not go into MP4
+  (reported); a cut
   into MP4 is refused. Checked against ffmpeg by hand: every Matroska
   and WebM fixture converted to MP4 decodes without a message and its
   streams hash as the source's (`ffmpeg -c copy -f streamhash`), and a
@@ -110,10 +111,11 @@ a sink that keeps an index (`media::scan`) to come back to it by
   LZO is dropped and reported.
 - **Tags.** SimpleTags aimed at the whole file become the hub's tags
   (`DATE_RELEASED` is the date, `PART_NUMBER` the track number); those
-  aimed at a track stay with the track, except the statistics mkvmerge
+  aimed at a track stay with the track (and join the file's when the
+  track is decoded into a sound file), except the statistics mkvmerge
   and ffmpeg compute (`BPS`, `DURATION`, `NUMBER_OF_FRAMES`, ...), which
   any change to the streams makes wrong. Tags aimed at chapters and
-  attachments are dropped and reported. Nested SimpleTags are flattened.
+  attachments, and those holding bytes, are dropped and reported. Nested SimpleTags are flattened.
   Some tags describe the file and not what it holds: ffmpeg, writing a
   Matroska file from an MP4, records the MP4's `MAJOR_BRAND`,
   `MINOR_VERSION` and `COMPATIBLE_BRANDS` and its own name (`ENCODER`)
@@ -125,6 +127,15 @@ a sink that keeps an index (`media::scan`) to come back to it by
   the old. A track's `ENCODER` names the codec's encoder and does cross
   (into an Ogg stream's comments); into MP4, which has no place for a
   track's tags, it is reported lost by name.
+- **Attachments.** Pictures (JPEG, PNG, GIF, BMP, WebP, by their media
+  type and their first bytes) are cover art to every format but Matroska
+  (`Header::pictures_as_tags`): MP3, WAV and AIFF hold them in an ID3
+  tag, FLAC and Ogg in picture blocks, MP4 and M4A in `covr`, whether the
+  sound is copied or decoded. One whose name starts with `cover` is the
+  front cover; another keeps its file name as its description. MOV and
+  WebM hold no picture, and no other format holds a font or any other
+  attached file: each is reported, by name. Matroska to Matroska keeps
+  them all as they are.
 - **Chapters** are flattened to a list (start, end, first display
   string); editions, nested atoms' structure and flags are not kept.
 - **Damage.** Bytes that are not an element are passed over to the next

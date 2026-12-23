@@ -489,7 +489,7 @@ impl Demuxer for Carried<'_> {
 }
 
 const INTO_ISO: Fidelity = Fidelity::Conditional(
-    "streams are copied bit for bit, never re-encoded, into an MP4, QuickTime or M4A file with its index after the media; a file with a track MP4 has no description for (Vorbis, Theora, MPEG-2 video) or with a subtitle track is refused unless the track is left out or --drop-unsupported drops it (a loss), and M4A leaves pictures and subtitles out; chapters and attachments are dropped; video decode times are worked out from the order of the frames where the source has none; a cut (--start, --end) is refused",
+    "streams are copied bit for bit, never re-encoded, into an MP4, QuickTime or M4A file with its index after the media; a file with a track MP4 has no description for (Vorbis, Theora, MPEG-2 video) or with a subtitle track is refused unless the track is left out or --drop-unsupported drops it (a loss), and M4A leaves pictures and subtitles out; chapters and attached files other than pictures are dropped; video decode times are worked out from the order of the frames where the source has none; a cut (--start, --end) is refused",
 );
 
 const FROM_ISO: Fidelity = Fidelity::Conditional(

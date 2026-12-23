@@ -620,6 +620,12 @@ impl MediaSink for Filter<'_> {
             created: header.created,
             duration: header.duration,
         };
+        // Only Matroska attaches files; anywhere else a cover is a tag.
+        if !matches!(self.target_id, "mkv" | "webm") {
+            let (metadata, attached) = header.pictures_as_tags();
+            output.attachments = attached.into_iter().cloned().collect();
+            output.metadata = metadata;
+        }
         if self.foreign {
             carried::keep_what_crosses(&mut output.metadata);
             for track in &mut output.tracks {

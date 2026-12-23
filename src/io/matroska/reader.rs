@@ -729,12 +729,18 @@ impl MatroskaReader<'_, '_> {
             }
             let mut name = None;
             let mut value = None;
+            let mut binary = false;
             for (field, field_value) in Elements::new(simple) {
                 match field {
                     ids::TAG_NAME => name = Some(ebml::text(field_value)),
                     ids::TAG_STRING => value = Some(ebml::text(field_value)),
+                    ids::TAG_BINARY => binary = true,
                     _ => {}
                 }
+            }
+            if binary {
+                self.notes
+                    .lose("tags that hold bytes and not text are dropped");
             }
             if let (Some(name), Some(value)) = (name, value) {
                 let neutral = super::TAG_NAMES
