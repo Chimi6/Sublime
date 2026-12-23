@@ -96,6 +96,8 @@ pub mod markdown_to_text;
 pub mod media;
 #[cfg(any(feature = "game", not(feature = "trimmed")))]
 pub mod n64;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod npy;
 #[cfg(any(
     feature = "spreadsheets",
     all(feature = "data", feature = "iwork"),

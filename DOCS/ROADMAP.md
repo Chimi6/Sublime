@@ -143,7 +143,7 @@ formats.
 | Apache Arrow IPC / Feather | arrow, feather | [ ] | B | M | Flatbuffers metadata plus raw buffers. Read first. |
 | Avro | avro | [ ] | B | M | Schema in the container; deflate or snappy blocks. |
 | ORC | orc | [ ] | D | L | Rare outside Hadoop. |
-| NumPy | npy, npz | [ ] | A | S | `npy` is a header plus raw array: trivial and loved. `npz` needs ZIP. To CSV/JSON. |
+| NumPy | npy, npz | [x] | A | S | Shipped: every numeric, boolean, string and record dtype to CSV, TSV, JSON and the spreadsheets, `npz` arrays as sheets, numeric tables to `npy`. Notes in `formats/npy.md`. |
 | MATLAB | mat | [ ] | B | M | v5 format is documented; v7.3 is HDF5 (see below). |
 | HDF5 | h5, hdf5 | [ ] | C | XL | Huge spec; a reader for the common subset (contiguous and chunked datasets, gzip filter) is feasible. |
 | NetCDF | nc | [ ] | C | M | Classic format is small; NetCDF-4 is HDF5. |

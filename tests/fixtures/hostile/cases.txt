@@ -232,3 +232,14 @@ svg-deep-250.svg png ok
 svg-deep-400.svg png error
 svg-mask-cycle.svg png ok
 svg-patterns.svg png ok
+# NumPy: lengths, shapes and sizes past the file, and a pickle.
+npy-header-past-end.npy json error
+npy-header-4gib.npy json error
+npy-shape-overflow.npy json error
+npy-shape-past-end.npy json error
+npy-empty-rows.npy json error
+npy-empty-strings.npy json error
+npy-wide-field.npy json error
+npy-object.npy json error
+npy-deep-descr.npy json error
+npz-size-lies.npz json error

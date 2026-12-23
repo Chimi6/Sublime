@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- **NumPy arrays** (`.npy`, `.npz`) to CSV, TSV, JSON, Excel and OpenDocument: every numeric and boolean type in either byte order, half floats, complex numbers, strings, C and Fortran order, record arrays as named columns, and an archive's arrays as sheets (`--sheet` picks one). Numeric CSV and TSV tables are written as `.npy`. Python objects are never unpickled. See `DOCS/formats/npy.md`.
+
 ## [1.8.0] - 2026-12-22
 
 ### Changed

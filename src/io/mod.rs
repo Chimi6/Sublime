@@ -80,6 +80,8 @@ pub mod msgpack;
 pub mod n64;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod netpbm;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod npy;
 #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
 pub mod ods;
 #[cfg(any(
