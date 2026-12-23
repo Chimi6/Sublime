@@ -119,6 +119,12 @@ fn generated_inputs_end_cleanly() {
     };
     let mut table = format!("|{}\n|{}\n", "a|".repeat(3_000), "-|".repeat(3_000));
     table.push_str(&"|x|\n".repeat(30_000));
+    // Numbers of a million digits, and some that would take gigabytes
+    // with the exponent written out.
+    let digits = "7".repeat(1_000_000);
+    let long = format!("{{\"a\":{digits},\"b\":0.{digits},\"c\":-{digits}e-{digits}}}");
+    let exponents = ["1e999999999", "-1.5E-2147483649", "1e99999999999999999999"];
+    let exponents = format!("[{}]", exponents.join(","));
     let cases = [
         ("deep.json", deep("[", "", "]"), "yaml", "error"),
         ("deep.jsonl", deep("[", "", "]"), "json", "error"),
@@ -159,6 +165,14 @@ fn generated_inputs_end_cleanly() {
             "ok",
         ),
         ("ragged-table.md", table, "docx", "ok"),
+        ("long.cbor.json", long.clone(), "cbor", "ok"),
+        ("long.msgpack.json", long.clone(), "msgpack", "ok"),
+        ("long.toml.json", long.clone(), "toml", "ok"),
+        ("long.yaml.json", long, "yaml", "ok"),
+        ("exponents.cbor.json", exponents.clone(), "cbor", "ok"),
+        ("exponents.plist.json", exponents.clone(), "plist", "ok"),
+        ("exponents.yaml.json", exponents, "yaml", "ok"),
+        ("long-key.yaml", format!("{digits}: 1\n"), "cbor", "ok"),
     ];
     let directory = scratch("hostile-generated");
     let mut failures = Vec::new();

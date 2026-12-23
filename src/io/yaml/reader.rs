@@ -16,7 +16,8 @@ use crate::document::left_out::Item;
 use crate::io::digits::Digits;
 use crate::io::json::from_tree::compact_text;
 use crate::limits::{BUDGET, Budget, Depth, LimitError};
-use crate::value::{Data, MemberIndex, ROUNDED, Span, Tree, push_float, rounds};
+use crate::value::number::{self, canonical, is_integer};
+use crate::value::{Data, MemberIndex, Scalar, Span, Tree, push_float};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct YamlError {
@@ -52,6 +53,8 @@ pub enum Plain {
     Bool(bool),
     Integer(i64),
     Float(f64),
+    /// A number neither of those keeps.
+    Number,
     Str,
 }
 
@@ -905,7 +908,7 @@ impl<'a> Parser<'a> {
     /// compact JSON (noted as a loss).
     fn key_text(&mut self, key: u32) -> String {
         match self.tree.data(key) {
-            Data::Text(span) | Data::Datetime(span) | Data::Binary(span) => {
+            Data::Text(span) | Data::Number(span) | Data::Datetime(span) | Data::Binary(span) => {
                 self.tree.str(span).to_string()
             }
             Data::Null => "null".to_string(),
@@ -1065,16 +1068,16 @@ impl<'a> Parser<'a> {
             Plain::Null => self.null(),
             Plain::Bool(flag) => self.leaf(Data::Bool(flag)),
             Plain::Integer(number) => self.leaf(Data::Integer(number)),
-            Plain::Float(number) => {
-                let digits = text.trim_start_matches(['+', '-']);
-                let is_integer = digits.bytes().all(|byte| byte.is_ascii_digit());
-                if is_integer && rounds(text, number) {
-                    self.note(ROUNDED.to_string());
-                }
-                self.leaf(Data::Float(number))
-            }
+            Plain::Float(number) => self.leaf(Data::Float(number)),
+            Plain::Number => self.number_leaf(text),
             Plain::Str => self.text_leaf(text),
         }
+    }
+
+    /// The text of a `Plain::Number` as the node that keeps it.
+    fn number_leaf(&mut self, text: &str) -> u32 {
+        let number = self.tree.number(&canonical(text));
+        self.leaf(number)
     }
 
     /// The scalar `node` re-read under `tag`.
@@ -1090,11 +1093,14 @@ impl<'a> Parser<'a> {
             "!!null" => Ok(self.null()),
             "!!int" => match resolve_plain(&text) {
                 Plain::Integer(number) => Ok(self.leaf(Data::Integer(number))),
+                Plain::Number if is_integer(&text) => Ok(self.number_leaf(&text)),
                 _ => self.error("tagged !!int is not an integer"),
             },
             "!!float" => match resolve_plain(&text) {
-                Plain::Integer(number) => Ok(self.leaf(Data::Float(number as f64))),
+                Plain::Integer(number) => Ok(self.number_leaf(&format!("{number}.0"))),
                 Plain::Float(number) => Ok(self.leaf(Data::Float(number))),
+                Plain::Number if is_integer(&text) => Ok(self.number_leaf(&format!("{text}.0"))),
+                Plain::Number => Ok(self.number_leaf(&text)),
                 _ => self.error("tagged !!float is not a float"),
             },
             "!!bool" => match resolve_plain(&text) {
@@ -1687,20 +1693,17 @@ pub fn resolve_plain(text: &str) -> Plain {
         _ => text,
     };
     if !unsigned.is_empty() && unsigned.bytes().all(|byte| byte.is_ascii_digit()) {
-        let digits = text.strip_prefix('+').unwrap_or(text);
-        if let Some(number) = digits.signed::<i64>() {
-            return Plain::Integer(number);
-        }
-        if let Ok(number) = digits.parse::<f64>() {
-            return Plain::Float(number);
-        }
-        return Plain::Str;
+        return match text.signed::<i64>() {
+            Some(0) if text.starts_with('-') => Plain::Number,
+            Some(number) => Plain::Integer(number),
+            None => Plain::Number,
+        };
     }
     if looks_like_float(unsigned) {
-        let digits = text.strip_prefix('+').unwrap_or(text);
-        if let Ok(number) = digits.parse::<f64>() {
-            return Plain::Float(number);
-        }
+        return match number::read(&canonical(text)) {
+            Scalar::Float(number) => Plain::Float(number),
+            _ => Plain::Number,
+        };
     }
     Plain::Str
 }

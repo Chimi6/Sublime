@@ -74,8 +74,13 @@ section under a version heading.
 
 ### Fixed
 
+- Numbers keep every digit between JSON, JSON Lines, YAML, TOML, XML, INI, property lists, MessagePack and CBOR, or it is said what became of them (`DOCS/formats/numbers-exact.md`). `12345678901234567890`, `0.12345678901234567890123`, `1.10` and `-0` came out as `12345678901234567000.0`, `0.12345678901234568`, `1.1` and `0`, and `1e400` as infinity, with nothing said.
+  - The text formats write them as they are, and CBOR in full (big numbers and decimal fractions, which are read now too).
+  - An integer past 64 bits is a string in TOML (signed), property lists and MessagePack (unsigned), as is a number past a double's range in TOML, MessagePack and a binary property list: a **warning**, with the count and the first number.
+  - A decimal longer than a double holds is rounded in MessagePack and binary property lists: a **loss** (exit code 2). `1.10` is 1.1 there and in CBOR: a warning.
+  - TOML with integers past 64 bits is read, where it was refused. JSON to YAML, MessagePack and CBOR were called lossless; they are conditional.
 - `-0` and numbers so small that Excel makes them zero are text cells in Excel, OpenDocument and Numbers sheets, as other numbers a cell would change were already: Numbers dropped the sign.
-- Three losses that were declared but not reported when they happened are reported now (exit code 2): transparent pixels laid on white in JPEG, PPM, PGM and PBM; the text around the tables of a document made into CSV, TSV, JSON, Excel, ODS or Numbers; and integers of JSON and YAML past 64 bits, rounded to floats. JSON to YAML, MessagePack and CBOR were called lossless and are conditional for the last. Nothing is said of an image whose every pixel is opaque, alpha channel or not, a document that is only headed tables, or a number a float holds exactly.
+- Two losses that were declared but not reported when they happened are reported now (exit code 2): transparent pixels laid on white in JPEG, PPM, PGM and PBM; and the text around the tables of a document made into CSV, TSV, JSON, Excel, ODS or Numbers. Nothing is said of an image whose every pixel is opaque, alpha channel or not, or a document that is only headed tables.
 - A JSON, MessagePack, CBOR or property list object with the same key twice became YAML or TOML that no reader takes. The last value is kept, as JSON readers keep it, and the others are reported as a loss.
 - Text moved under Word's tracked changes came out twice, where it was and where it went. Where it was is a deletion now.
 - Stroked circles, curves and corners in drawings are no longer too dark here and there along the inside of a turn, where the stroke's pieces overlapped: over 40 random circles, 219 pixels are more than 40 of 255 from resvg's, not 787. Fills and straight strokes are what they were.

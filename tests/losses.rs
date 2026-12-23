@@ -106,19 +106,6 @@ fn an_alpha_channel_is_no_loss_without_a_transparent_pixel() {
 }
 
 #[test]
-fn integers_too_long_for_64_bits() {
-    let said = "integers past 64 bits became floats, rounded to about 17 digits";
-    for to in ["yaml", "toml", "msgpack", "cbor"] {
-        let long = br#"{"a":123456789012345678901234567890,"b":0.5,"c":1e30}"#;
-        assert_eq!(losses("json", to, long), [said], "{to}");
-        let held = br#"{"a":18446744073709551616,"b":0.5,"c":1e30}"#;
-        assert_eq!(losses("json", to, held), [""; 0], "{to}");
-    }
-    assert_eq!(losses("yaml", "json", b"a: 12345678901234567891\n"), [said]);
-    assert_eq!(losses("yaml", "json", b"a: .5\nb: 1.25\n"), [""; 0]);
-}
-
-#[test]
 fn a_chosen_resolution_is_kept_or_said() {
     let png = std::fs::read("tests/fixtures/dpi/r300.png").expect("fixture");
     let per_metre = 11811u32;

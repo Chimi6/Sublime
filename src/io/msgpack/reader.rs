@@ -1,6 +1,6 @@
 //! MessagePack into the value hub. Every type of the specification is
 //! read; what the hub cannot hold (an extension type, a key that is not a
-//! string, an integer past 64-bit signed) is reshaped and noted.
+//! string) is reshaped and noted.
 
 use crate::limits::{Budget, Depth};
 use crate::value::binary::{BinaryError, Cursor, KEY_TEXT, big_endian, budgeted_key};
@@ -77,16 +77,7 @@ impl Reader<'_> {
             0xcb => Data::Float(f64::from_bits(self.cursor.unsigned(8)?)),
             0xcc..=0xcf => {
                 let number = self.cursor.unsigned(1 << (head - 0xcc))?;
-                match i64::try_from(number) {
-                    Ok(number) => Data::Integer(number),
-                    Err(_) => {
-                        note_once(
-                            &mut self.notes,
-                            "an integer beyond 64-bit signed became a float",
-                        );
-                        Data::Float(number as f64)
-                    }
-                }
+                self.tree.unsigned(number)
             }
             0xd0..=0xd3 => {
                 let width = 1u64 << (head - 0xd0);

@@ -948,7 +948,7 @@ fn text_of(tree: &Tree, node: u32) -> Result<Cow<'_, str>, Refusal> {
     Ok(match tree.data(node) {
         Data::Text(span) => tree.str(span).into(),
         Data::Null => "".into(),
-        Data::Integer(_) | Data::Float(_) | Data::Bool(_) => {
+        Data::Integer(_) | Data::Float(_) | Data::Number(_) | Data::Bool(_) => {
             crate::io::json::from_tree::compact_text(tree, node).into()
         }
         _ => return Err("a value that should be text is not".into()),

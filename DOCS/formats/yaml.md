@@ -62,7 +62,12 @@ characters, and the empty string. Strings holding newlines are written as
 literal blocks (`|`, `|-`, `|+` by their trailing newlines) unless they
 start with whitespace or hold other control characters. Floats always
 carry a fraction or an exponent; `.inf`, `-.inf`, and `.nan` are written
-as such.
+as such. Integers and decimals of any length are written digit for digit:
+PyYAML and SnakeYAML read integers of any length, and a reader with doubles
+only rounds them itself. One with an exponent gets a point and a signed
+exponent (`1.5e25` as `1.5e+25`) if a double's digits would not do, so that
+YAML 1.1 readers take it for a number, except past a double's range, where
+they would make it infinity or zero and keep the text otherwise.
 
 ## Known deviations
 

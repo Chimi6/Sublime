@@ -824,7 +824,8 @@ impl<'a> Parser<'a> {
             let span = self.tree.intern(token);
             return Ok(self.leaf(Data::Datetime(span)));
         }
-        let data = parse_number(token).map_err(|message| self.error_at(start, message))?;
+        let data =
+            parse_number(token, &mut self.tree).map_err(|message| self.error_at(start, message))?;
         Ok(self.leaf(data))
     }
 }
@@ -952,7 +953,7 @@ fn datetime_is_valid(bytes: &[u8]) -> bool {
 }
 
 #[inline(never)]
-fn parse_number(token: &str) -> Result<Data, &'static str> {
+fn parse_number(token: &str, tree: &mut Tree) -> Result<Data, &'static str> {
     let (negative, unsigned) = match token.as_bytes().first() {
         Some(b'+') => (false, &token[1..]),
         Some(b'-') => (true, &token[1..]),
@@ -984,12 +985,12 @@ fn parse_number(token: &str) -> Result<Data, &'static str> {
         }
         let digits = strip_underscores(&unsigned[2..], radix)?;
         let magnitude =
-            i64::from_str_radix(&digits, radix).map_err(|_| "integer out of the 64-bit range")?;
-        return Ok(Data::Integer(magnitude));
+            u64::from_str_radix(&digits, radix).map_err(|_| "integer out of the 64-bit range")?;
+        return Ok(tree.unsigned(magnitude));
     }
     let is_float = unsigned.contains(['.', 'e', 'E']);
     if is_float {
-        return parse_float(token, unsigned);
+        return parse_float(token, unsigned, tree);
     }
     let digits = strip_underscores(unsigned, 10)?;
     if digits.len() > 1 && digits.starts_with('0') {
@@ -1000,14 +1001,11 @@ fn parse_number(token: &str) -> Result<Data, &'static str> {
     } else {
         digits
     };
-    signed
-        .parse::<i64>()
-        .map(Data::Integer)
-        .map_err(|_| "integer out of the 64-bit range")
+    Ok(tree.number(&signed))
 }
 
 #[inline(never)]
-fn parse_float(token: &str, unsigned: &str) -> Result<Data, &'static str> {
+fn parse_float(token: &str, unsigned: &str, tree: &mut Tree) -> Result<Data, &'static str> {
     let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
         Some(at) => (&unsigned[..at], Some(&unsigned[at + 1..])),
         None => (unsigned, None),
@@ -1039,10 +1037,7 @@ fn parse_float(token: &str, unsigned: &str) -> Result<Data, &'static str> {
         normalized.push_str(sign);
         normalized.push_str(&strip_underscores(digits, 10)?);
     }
-    normalized
-        .parse::<f64>()
-        .map(Data::Float)
-        .map_err(|_| "invalid float")
+    Ok(tree.number(&normalized))
 }
 
 /// Digits with underscores only between digits, or an error.
