@@ -119,7 +119,7 @@ switch the code reads.
 | `pdf-render` | no format of its own: PDF pages drawn as pictures (turns `pdf` and `images` on; without it a PDF gives only the largest image on a page) |
 | `svg` | SVG, drawn by our own renderer, and pictures traced into it (turns `images` on; shares the font reader with `pdf`) |
 | `animation` | APNG, and GIF, WebP and PNG with every frame, read and written, the GIF writer among them (turns `images` on) |
-| `audio` | WAV, AIFF, FLAC, MP3, AAC (ADTS); and the ALAC, Vorbis and Opus decoders (no format of their own: they are the sound of M4A, Ogg and Matroska files, decoded when `media` is in the build too) |
+| `audio` | WAV, AIFF, FLAC, MP3, AAC (ADTS), WMA (and the sound of ASF and WMV files); and the ALAC, Vorbis and Opus decoders (no format of their own: they are the sound of M4A, Ogg and Matroska files, decoded when `media` is in the build too) |
 | `media` | The video and audio containers, copied stream for stream: MP4, MOV, M4A, 3GP, Matroska (mkv), WebM, Ogg, Opus, MPEG-TS; and FLAC files as streams (carried: `audio`'s format, no codec) |
 | `game` | z64, v64, n64 |
 
@@ -193,7 +193,7 @@ Audio only (`any(feature = "audio", not(feature = "trimmed"))`), and so
 not in a media-only build: `audio::{samples, checked, fit, pcm}` (`Spec`,
 `Block`, `AudioSink`, `Collect`, the adapters, PCM packing),
 `io::flac::{bits, decode, encode, lpc, rice, sign, reader, writer}`
-(`read_flac`, `FlacWriter`), `io::{wav, aiff, id3, mp3, aac, alac}` but for what the AAC
+(`read_flac`, `FlacWriter`), `io::{wav, aiff, id3, mp3, aac, alac, asf, wma}` but for what the AAC
 encoder reads (MP3 reads and writes ID3, which no container does here), `converters::audio`; without
 it `converters/absent/audio.rs` stands in for the last, with what the
 WebAssembly module asks before it encodes samples.
@@ -227,7 +227,10 @@ read a container (`ogg`, `opus`, `mkv`, `webm`, `ts`, `mp4`, `mov`,
 `3gp`) and write an audio format but M4A, the sound decoded by
 `audio::decode`, the streaming decoder the browser's `decodeAudio`
 runs, so the two decode a file alike. The decoders are `audio`'s,
-compiled without `media` but used by nothing there but `.aac` files.
+compiled without `media` but used by nothing there but `.aac` and
+Windows Media files (`io::asf` and `io::wma`, which are `audio`'s: the
+pairs from `wma` read through `converters::decoded`, which feeds
+`audio::decode` a file for the container pairs too).
 With both, the pairs from `m4a` and from those containers into FLAC
 stand in for the stream copies of the same names (the registry leaves
 the copies out) and hand a FLAC track to the copy, which they look up

@@ -22,6 +22,15 @@ src/io/ods/builtin.rs holds date format codes taken from LibreOffice's
 locale data (Copyright The Document Foundation and contributors), under the
 Mozilla Public License 2.0; that file is also available under it.
 
+src/io/wma/tables.rs holds the constants of the Windows Media Audio 1 and 2
+bit stream (prefix codes, band widths, line spectral pairs), numbers every
+decoder of the format must have. scripts/gen-wma-tables.py reads them out of
+FFmpeg's libavcodec/wmadata.h (Copyright 2002 The FFmpeg Project), under the
+GNU Lesser General Public License, version 2.1 or (at your option) any later
+version, and restates them; that file is also available under that license.
+The decoder beside it (src/io/wma) is written anew here; FFmpeg's was the
+reference for how the format behaves.
+
 src/io/deflate/inflate.rs follows techniques of libdeflate (Copyright 2016
 Eric Biggers, Copyright 2024 Google LLC; MIT License) in its fast loop: a
 table entry whose low bits are every bit a symbol consumes, the count of

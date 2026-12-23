@@ -15,7 +15,7 @@ export const FAMILIES = {
   heic: ["heic"],
   svg: ["svg"],
   animation: ["apng"],
-  audio: ["wav", "aiff", "flac", "mp3", "aac"],
+  audio: ["wav", "aiff", "flac", "mp3", "aac", "wma"],
   media: ["mp4", "mov", "m4a", "3gp", "mkv", "webm", "ogg", "opus", "ts"],
   game: ["z64", "v64", "n64"],
 };

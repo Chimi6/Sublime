@@ -1202,6 +1202,7 @@ mod tests {
                 "wav",
                 "webm",
                 "webp",
+                "wma",
                 "xlsx",
                 "xml",
                 "yaml",

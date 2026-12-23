@@ -49,6 +49,14 @@ section under a version heading.
 - `addTrack` and `addDescription` take `hdr` (`{ masteringDisplay, maxCll, maxFall }`, as `openDemuxer` gives it): `mdcv` and `clli` in MP4 and MOV (`SmDm` and `CoLL` for VP8 and VP9), MasteringMetadata, MaxCLL and MaxFALL in WebM and Matroska. `copySamples` carries it with the source's description, and `finish` warns when samples were copied into a track that states another colour, or none for VP8 and VP9.
 - `openDemuxer` reads a Matroska or WebM track's MasteringMetadata, MaxCLL and MaxFALL into `hdr`, a Projection's quarter turns into `rotation` (which a copy into MP4 or MOV keeps), and DateUTC into `creationTime`.
 - `convert` and `remux` between MP4 or MOV and Matroska or WebM carry the colour's code points, the mastering display and the light levels both ways; they were lost. MPEG-TS into MP4 gets a `colr` too. Reported as lost: a full range into MOV (but for VP8 and VP9), an ICC profile and a Dolby Vision configuration out of MP4 or Matroska, and a rotation read from Matroska and written to it.
+- **Windows Media Audio** (`sublime convert song.wma song.flac`): versions 1 and 2, the codec of nearly every `.wma` file, decoded by our own decoder at every rate and bitrate, and the sound of `.asf` and `.wmv` files, to WAV, AIFF, FLAC, MP3, AAC and M4A, with tags and cover art. `--start` and `--end` jump to the span by the packets' times, and `--audio-track` chooses among several. The samples are ffmpeg's to a fiftieth of a 16-bit step on what its encoder writes, and the start and end are the source's, where ffmpeg cuts the first 46 ms (`DOCS/formats/wma.md`); ten minutes decode in 0.29 s against ffmpeg's 0.47 on one core (`DOCS/benchmarks/wma-wav.md`). Files protected by DRM are refused by name (`wma-drm`), and so are Windows Media Audio 9 Professional, Lossless and Voice.
+- In the browser: `decodeAudio`, `probeAudio` and `convert` read the same files in the full modules and the `sublime-audio` bundles. `probeAudio` says `codec: "wma"`, `decodable: true`; two warnings are new, `wma-damaged-silence` and `asf-cut-short`, and a note, `asf-start-by-time`.
+- The library: `io::asf`, `io::wma`, `Coding::Wma`, `PacketDecoder::reset_at` (a reset told which frame comes next), and `converters::decoded`.
+
+### Changed
+
+- Size budgets raised for Windows Media Audio, each to about 1% over what is built: the binary to 8,753,000 bytes (it is 8,666,536; 8,562,992 in 1.8.0), the modules to 4,914,000, 8,279,000 and 7,808,000 (4,865,691, 8,196,968 and 7,731,012), and the `sublime-audio` bundles to 1,601,000, 2,761,000 and 2,694,000 (1,585,194, 2,733,929 and 2,667,530).
+- AAC in Matroska, MP4 and MPEG-TS files is rounded to 16 bits by the faster code the M4A conversions have: the same samples.
 
 ### Changed
 

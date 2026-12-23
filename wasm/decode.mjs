@@ -207,6 +207,7 @@ const codecs = [
   ...listing("alac", [".m4a"]).map((path) => [path, "m4a", "alac"]),
   ...listing("vorbis", [".ogg"]).map((path) => [path, "ogg", "vorbis"]),
   ...listing("opus", [".opus"]).map((path) => [path, "opus", "opus"]),
+  ...listing("wma", [".wma"]).filter((path) => !path.includes("encrypted")).map((path) => [path, "wma", "wma"]),
   ["opus/ffmpeg-stereo.webm", "webm", "opus"],
   ["containers/vp9-vorbis.webm", "webm", "vorbis"],
 ];
@@ -217,12 +218,12 @@ for (const [path, from, codec] of codecs) {
   const expected = wavSamples(wav.bytes);
   const decoded = await decodeAll(blob(bytes), { chunkFrames: 4000 });
   check(decoded.info.codec === codec && decoded.info.decodable, `${path}: ${JSON.stringify(decoded.info)}`);
-  const lossy16 = codec === "aac";
+  const lossy16 = codec === "aac" || codec === "wma";
   const samples = lossy16 ? sixteen(decoded.channels) : decoded.channels;
   check(sameFloats(samples, expected), `${path}: differs from convert's WAV${lossy16 ? " once rounded" : ""}`);
   codecFiles += 1;
 }
-check(codecFiles >= 30, `only ${codecFiles} AAC, ALAC, Vorbis and Opus files compared`);
+check(codecFiles >= 30, `only ${codecFiles} AAC, ALAC, Vorbis, Opus and WMA files compared`);
 // A span of each: those frames of the whole, read from the middle. AAC's
 // perceptual noise substitution draws from a generator that runs through
 // the stream, so after a seek its noise is another draw: the frames are
@@ -234,6 +235,7 @@ for (const [path, exact] of [
   ["alac/24-48-stereo.m4a", true],
   ["vorbis/stereo-44k-q5.ogg", true],
   ["opus/hybrid-stereo.opus", true],
+  ["wma/made-noise-stereo.wma", true],
   ["opus/ffmpeg-stereo.webm", true],
 ]) {
   const bytes = fixture(path);
@@ -402,12 +404,11 @@ for (const [path, codec] of [["containers/ac3-only.mka", "ac3"]]) {
   check(duplicate === "DataCloneError" && moved === expected.channels[0].length, `chunk.buffer: ${duplicate}, ${moved} frames moved`);
 }
 
-// --- MPEG audio Layer II and WMA: refused by codec, not as no audio ---
+// --- MPEG audio Layer II and protected WMA: refused by codec, not as no audio ---
 for (const [path, codec, container] of [
   ["refused/tone.mp2", "mp2", "mp2"],
   ["refused/id3-tone.mp2", "mp2", "mp2"],
-  ["refused/tone-v1.wma", "wma", "asf"],
-  ["refused/tone-v2.wma", "wma", "asf"],
+  ["wma/made-encrypted.wma", "wma-drm", "asf"],
   ["ts/mpeg2-mp2.ts", "mp2", "mpegts"],
 ]) {
   const error = await rejection(() => sublime.decodeAudio(blob(fixture(path)), { onChunk() {} }));
@@ -426,6 +427,7 @@ for (const [path, bitDepth] of [
   ["aac/he2-32-44.m4a", null],
   ["vorbis/stereo-44k-q5.ogg", null],
   ["opus/ffmpeg-stereo.webm", null],
+  ["wma/ffmpeg-v2-44100-2-128k.wma", null],
   ["containers/ac3-only.mka", null],
   ["ts/aac.ts", null],
 ]) {

@@ -15,6 +15,7 @@ use crate::audio::{
 use crate::converter::{
     ConvertError, Converter, Entry, Fidelity, FidelityKind, Input, Location, Tier,
 };
+use crate::converters::decoded::decode_into;
 use crate::converters::source::File;
 use crate::event::Context;
 use crate::format::Format;
@@ -35,6 +36,9 @@ pub enum AudioFormat {
     Mp3,
     /// AAC in ADTS frames: read only.
     Aac,
+    /// The sound of a Windows Media file (ASF): read only, by the
+    /// streaming decoder (`converters::decoded`).
+    Wma,
     /// The sound of an M4A file: read only, through its demuxer
     /// (`converters::m4a`), so with the media family too.
     #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
@@ -72,6 +76,10 @@ impl Converter for AudioPair {
         #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
         if self.read == AudioFormat::Aac && self.write == AudioFormat::M4a {
             return self.adts_into_m4a(input, output, context);
+        }
+        if self.read == AudioFormat::Wma {
+            let mut rewound = input.into_rewindable()?;
+            return decode_into(&mut rewound, self.write, self.name, output, context);
         }
         self.transcode(input, output, context)
     }
@@ -119,7 +127,11 @@ impl Converter for AudioPair {
         if from.id == formats::AAC.id && to.id == formats::M4A.id {
             options.extend([Setting::Start, Setting::End]);
         }
-        options.extend_from_slice(to.write_options);
+        for setting in to.write_options {
+            if !options.contains(setting) {
+                options.push(*setting);
+            }
+        }
         options
     }
 }
@@ -168,7 +180,7 @@ impl AudioPair {
             Copied::Declined(why) => aac_copy::declined(self.name, why, context),
         }
         crate::converter::RewindableRead::rewind(&mut rewound)?;
-        crate::converters::decode::decode_into(
+        crate::converters::decoded::decode_into(
             &mut rewound,
             AudioFormat::Aac,
             self.name,
@@ -196,7 +208,7 @@ impl AudioPair {
         crate::converter::RewindableRead::rewind(&mut rewound)?;
         let copy = &context.options.copy;
         if copy.start.is_some() || copy.end.is_some() || copy.strip_metadata {
-            crate::converters::decode::decode_into(
+            crate::converters::decoded::decode_into(
                 &mut rewound,
                 self.write,
                 self.name,
@@ -329,6 +341,11 @@ pub(crate) fn write_audio(
             let options = aac_options(context);
             let tags = context.options.adts_tags && !context.options.copy.strip_metadata;
             fill(&mut AdtsWriter::new(output, options).with_tags(tags))?
+        }
+        AudioFormat::Wma => {
+            return Err(ConvertError::Unsupported(
+                "Windows Media Audio is not written".to_string(),
+            ));
         }
         #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
         AudioFormat::M4a => {
@@ -597,6 +614,9 @@ pub fn read_audio(
         AudioFormat::Flac => read_flac(source, &mut checked),
         AudioFormat::Mp3 => read_mp3(source, &mut checked),
         AudioFormat::Aac => read_aac(source, &mut checked),
+        AudioFormat::Wma => Err(AudioError::unsupported(
+            "a Windows Media file is read by the streaming decoder",
+        )),
         #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
         AudioFormat::M4a => Err(AudioError::unsupported(
             "an M4A file is read through its demuxer, not as a stream",
@@ -674,6 +694,14 @@ static CODECS: &[Codec] = &[
             "AAC-LC and HE-AAC (band replication and parametric stereo, at twice the core's rate) are decoded to 16-bit samples, the encoder's priming at the start kept (an ADTS stream does not say how long it is); band replication that first appears after the first frame, or keeps the core's rate, is left out (a loss); an ID3 tag is kept; damaged frames become silence",
         )),
         write: Some(Fidelity::Lossy(AAC_WRITE)),
+    },
+    Codec {
+        format: &formats::WMA,
+        kind: AudioFormat::Wma,
+        read: Some(Fidelity::Conditional(
+            "one audio track is decoded (the first, or --audio-track's) and other tracks (video, further sound), chapters and script commands are dropped; Windows Media Audio 1 and 2 are decoded to 16-bit samples, from the first packet's time to the end the header states; --start and --end cut the sound; tags and cover art are kept; damaged frames become silence; Windows Media Audio 9 Professional, Lossless and Voice, other codecs and protected (DRM) files are refused",
+        )),
+        write: None,
     },
     #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
     Codec {

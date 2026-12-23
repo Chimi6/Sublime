@@ -572,7 +572,7 @@ impl Converter for IntoIso {
         let input = match input {
             Input::Rewindable(reader) if self.brand == Brand::M4a => {
                 if vorbis_alone(self.read, reader)? {
-                    crate::converters::decode::decode_into(
+                    crate::converters::decoded::decode_into(
                         reader,
                         crate::converters::audio::AudioFormat::M4a,
                         self.name,

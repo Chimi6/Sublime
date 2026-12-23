@@ -15,6 +15,7 @@ use crate::audio::window::Window;
 use crate::audio::{MAX_BLOCK_SAMPLES, MAX_CHANNELS};
 use crate::io::aac::packets::{self as adts, AdtsPackets};
 use crate::io::aiff::locate::AiffLocate;
+use crate::io::asf::{self, AsfPackets};
 use crate::io::flac::packets::FlacPackets;
 use crate::io::id3;
 use crate::io::mp3::packets::{self as mp3, Mp3Packets};
@@ -85,7 +86,7 @@ impl Default for Options {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Info {
     /// The file's format: `wav`, `aiff`, `flac`, `mp3`, `mp4`, `mov`,
-    /// `matroska`, `webm`, `ogg`, `mpegts`.
+    /// `matroska`, `webm`, `ogg`, `mpegts`, `asf`.
     pub container: &'static str,
     /// The codec's name: `pcm`, `flac`, `mp3`, `aac`, `opus`, ...
     pub codec: String,
@@ -146,6 +147,8 @@ enum Kind {
     Mp3,
     /// AAC in ADTS frames: a `.aac` file.
     Adts,
+    /// Windows Media: `.wma`, `.asf`, `.wmv`.
+    Asf,
     Carried(&'static str),
 }
 
@@ -212,6 +215,9 @@ fn kind_of(head: &[u8]) -> Option<Kind> {
     }
     if adts::sniff(head) {
         return Some(Kind::Adts);
+    }
+    if asf::sniff(head) {
+        return Some(Kind::Asf);
     }
     if at(0, b"OggS") {
         return Some(Kind::Carried("ogg"));
@@ -373,7 +379,7 @@ impl Reading {
         Bytes::new(self.window.clone(), self.options.source_chunk)
     }
 
-    /// Audio that is refused by name (MPEG audio of Layer I or II, ASF):
+    /// Audio that is refused by name (MPEG audio of Layer I or II):
     /// its description made the reading's source. False when `head` (the
     /// file's start past any tag, `length` bytes from there on) is none
     /// of those, or is an MP3.
@@ -393,7 +399,7 @@ impl Reading {
     }
 
     fn source_of(&self, kind: Kind) -> Result<Box<dyn Packets>, DecodeError> {
-        let alone = !matches!(kind, Kind::Carried(_));
+        let alone = !matches!(kind, Kind::Carried(_) | Kind::Asf);
         if alone && self.options.track.is_some_and(|track| track != 1) {
             return Err(DecodeError::RangeInvalid(
                 "the file holds one audio stream: no other track can be chosen".to_string(),
@@ -405,6 +411,7 @@ impl Reading {
             Kind::Flac => Box::new(FlacPackets::new(self.bytes())),
             Kind::Mp3 => Box::new(Mp3Packets::new(self.window.clone())),
             Kind::Adts => Box::new(AdtsPackets::new(self.bytes())),
+            Kind::Asf => Box::new(AsfPackets::new(self.bytes(), self.options.track)),
             #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
             Kind::Carried(container) => {
                 super::carried::open(container, self.bytes(), self.options.track)?
@@ -576,7 +583,7 @@ impl Reading {
                         self.scratch.clear();
                     }
                     self.position = source.seek(self.first, decoder.as_ref())?;
-                    decoder.reset();
+                    decoder.reset_at(self.position);
                 }
                 self.stage = Stage::Decode;
                 Ok(None)

@@ -11,7 +11,7 @@ use crate::event::Context;
 use crate::format::Format;
 use crate::io::contentline::{self, Dialect, Property, Writer};
 use crate::io::csv::{CsvReader, CsvWriter, Record};
-use crate::io::words::{add, digits, owned, position, trim};
+use crate::io::words::{add_after, digits, owned, position, trim};
 use crate::value::Tree;
 use crate::value::time::{civil_from_days, days_from_civil};
 

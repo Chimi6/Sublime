@@ -36,7 +36,7 @@ use crate::converter::{
 };
 use crate::converters::aac_copy::unused_settings;
 use crate::converters::container::{self, NotStarted};
-use crate::converters::decode::{convert_error, fetch, length_of};
+use crate::converters::decoded::{convert_error, fetch, length_of};
 use crate::converters::media::LAYOUT_CROSSED;
 use crate::converters::mp3_copy::{self, Choice, Splitter};
 use crate::event::Context;

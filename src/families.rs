@@ -153,6 +153,7 @@ pub static FAMILIES: [Family; 14] = [
             &formats::FLAC,
             &formats::MP3,
             &formats::AAC,
+            &formats::WMA,
         ],
         carries: &[],
         present: cfg!(any(feature = "audio", not(feature = "trimmed"))),

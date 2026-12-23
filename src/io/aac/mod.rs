@@ -29,7 +29,7 @@ pub mod config;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 mod decode;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
-mod huffman;
+pub(crate) mod huffman;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 mod ics;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]

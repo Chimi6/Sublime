@@ -20,7 +20,7 @@ use std::io::Write;
 
 use crate::audio::decode::{Coding, Options, Reading, Step};
 use crate::converter::{ConvertError, Fidelity, Location, RewindableRead};
-use crate::converters::decode::{convert_error, feed, length_of};
+use crate::converters::decoded::{convert_error, feed, length_of};
 use crate::event::Context;
 use crate::io::aac::adts::Framer;
 use crate::io::id3::{MAX_TAG_BYTES, write_id3};
