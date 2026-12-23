@@ -6,6 +6,7 @@ pub mod csv_markdown;
 pub mod docx_html;
 pub mod docx_markdown;
 pub mod docx_text;
+pub mod gif_apng;
 pub mod html_docx;
 pub mod html_markdown;
 pub mod html_text;
@@ -73,6 +74,7 @@ pub const NAMES: &[&str] = &[
     "jpeg-png",
     "png-bmp",
     "webp-png",
+    "gif-apng",
     "qoi-png",
     "svg-png",
     "wav-aiff",
@@ -126,6 +128,7 @@ pub fn run(pair: &str, mode: &str, args: &[String]) -> Result<(), String> {
         "heic-png" => heic_png::run(mode, args),
         "png-bmp" => png_bmp::run(mode, args),
         "webp-png" => webp_png::run(mode, args),
+        "gif-apng" => gif_apng::run(mode, args),
         "qoi-png" => qoi_png::run(mode, args),
         "svg-png" => svg_png::run(mode, args),
         "wav-aiff" => wav_aiff::run(mode, args),
