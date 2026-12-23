@@ -191,7 +191,7 @@ formats.
 | Apple TextEdit RTFD | rtfd | [ ] | C | S | RTF plus attachments in a bundle. |
 | Email | eml, mbox | [ ] | A | S | RFC 5322 parsing; EML <-> MBOX, and to Markdown/HTML/JSON. |
 | Outlook message | msg | [ ] | B | M | OLE2 keystone; to EML. |
-| Subtitles | srt, vtt, ass, ssa, sbv, ttml, lrc | [ ] | A | S | All small text grammars; any to any. High value per hour of work. |
+| Subtitles | srt, vtt, ass, ssa, sbv, ttml, lrc | [~] | A | S | Shipped: SRT and VTT both ways, ASS and SSA read for text and times, and all of them out of and into videos (`DOCS/formats/subtitles.md`). Open: TTML, SBV, LRC, writing ASS. |
 
 ## Image
 
@@ -261,10 +261,10 @@ yet (After v1, above). Containers are native from the start.
 
 | Format | Extensions | Status | Tier | Effort | Directions and notes |
 |---|---|---|---|---|---|
-| Remuxing | mp4, mov, m4a, 3gp, mkv, webm, avi | [~] | B | L | Move streams between containers without decoding. Shipped: MP4, MOV and M4A both ways and 3GP read, with mute, the audio alone, metadata removed, rotation, cuts at key frames, fast start and fragments (`DOCS/formats/mp4.md`, `DOCS/benchmarks/mp4-remux.md`); MKV, WebM, Ogg, Opus and FLAC files among themselves and MPEG-TS into MKV (`DOCS/formats/streaming.md`); and between the two families: MKV, WebM, Ogg, Opus, FLAC and MPEG-TS into MP4, MOV and M4A, and MP4, MOV, M4A into MKV, WebM, Ogg, Opus and FLAC, with one set of options (`DOCS/formats/media.md`). Open: a cut and a fast-start index when writing MP4 from the other family, subtitles, chapters and rotation across the families, the two models in `src/media` folded into one, and a browser `remux` for Matroska sources. RIFF (AVI) after. |
+| Remuxing | mp4, mov, m4a, 3gp, mkv, webm, avi | [~] | B | L | Move streams between containers without decoding. Shipped: MP4, MOV and M4A both ways and 3GP read, with mute, the audio alone, metadata removed, rotation, cuts at key frames, fast start and fragments (`DOCS/formats/mp4.md`, `DOCS/benchmarks/mp4-remux.md`); MKV, WebM, Ogg, Opus and FLAC files among themselves and MPEG-TS into MKV (`DOCS/formats/streaming.md`); and between the two families: MKV, WebM, Ogg, Opus, FLAC and MPEG-TS into MP4, MOV and M4A, and MP4, MOV, M4A into MKV, WebM, Ogg, Opus and FLAC, with one set of options (`DOCS/formats/media.md`). Open: a cut and a fast-start index when writing MP4 from the other family, chapters and rotation across the families, the two models in `src/media` folded into one, and a browser `remux` for Matroska sources. RIFF (AVI) after. |
 | Transcoding | any | [ ] | B | S (plumbing) | External tier around ffmpeg with fidelity declared lossy; the framework already anticipates it. |
 | Animated GIF <-> video | gif | [ ] | C | — | Through External once transcoding exists; GIF <-> APNG/WebP animation is native (`DOCS/formats/gif.md`). |
-| Subtitles | see Document | — | A | — | Listed under Document. |
+| Subtitles | see Document | [~] | A | — | Listed under Document. |
 
 ## Archive and compression
 

@@ -255,6 +255,8 @@ fn kept(source: &Read, from: &str, to: &str) -> Vec<usize> {
         .filter(|index| match source.media.tracks[*index].kind {
             TrackKind::Audio => true,
             TrackKind::Video => to != "m4a",
+            // `tx3g` crosses between MP4 and QuickTime as it is.
+            TrackKind::Subtitle => to != "m4a",
             _ => !crosses && to != "m4a",
         })
         .collect()
@@ -280,9 +282,6 @@ fn every_fixture_survives_every_container_and_layout() {
                     .any(|track| track.frame.is_some());
                 let copy = CopyOptions {
                     layout: Some(layout),
-                    // A subtitle track does not cross between QuickTime
-                    // and MP4: dropped here, as `kept` expects, so that
-                    // what does cross is checked.
                     drop_unsupported: true,
                     ..CopyOptions::default()
                 };
@@ -413,8 +412,7 @@ fn tracks_are_left_out_on_request() {
 }
 
 /// `--no-subtitles` leaves the subtitle track out of a copy, with its
-/// loss, where the copy is otherwise refused too; the text track that
-/// names the chapters is no subtitle, and stays linked to the picture.
+/// loss; the text track that names the chapters is no subtitle, and stays linked to the picture.
 #[test]
 fn subtitles_are_left_out_on_request_and_chapters_stay() {
     let bytes = fixture("subtitle.mp4");
@@ -430,7 +428,11 @@ fn subtitles_are_left_out_on_request_and_chapters_stay() {
         assert_eq!(found.tracks, source.tracks[..2], "{to}");
         assert!(losses.contains(&said), "{to}: {losses:?}");
     }
-    assert!(convert(&bytes, "mp4", "mov", CopyOptions::default()).is_err());
+    // Not asked to, both keep them.
+    for to in ["mp4", "mov"] {
+        let (output, _, _) = convert(&bytes, "mp4", to, CopyOptions::default()).unwrap();
+        assert_eq!(read(&output).unwrap().tracks.len(), 3, "{to}");
+    }
 
     // The same movie with chapters.
     let mut from: &[u8] = &bytes;

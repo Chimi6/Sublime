@@ -466,9 +466,11 @@ if (has("media")) {
   convert("h264-aac", clip, "mp4", "mp4", { layout: "fragmented" });
   const matroska = read("containers/h264-aac-srt.mkv");
   const fromMatroska = convert("h264-aac-srt", matroska, "mkv", "mp4", { "drop-unsupported": true });
-  // Without the option the copy is refused for the subtitle track, as data.
-  const unheld = small.convert(matroska, "mkv", "mp4");
-  check(unheld.status === "failed" && unheld.error?.code === "stream-unsupported" && unheld.error.target === "mp4" && unheld.error.streams.length === 1 && unheld.error.streams[0].kind === "subtitle", `mkv with subtitles -> mp4 is refused: ${unheld.status} ${JSON.stringify(unheld.error)}`);
+  // Without the option a copy is refused for what the target cannot hold, as data.
+  const unheld = small.convert(read("containers/vp9-vorbis.webm"), "webm", "mp4");
+  check(unheld.status === "failed" && unheld.error?.code === "stream-unsupported" && unheld.error.target === "mp4" && unheld.error.streams.length === 1 && unheld.error.streams[0].kind === "audio", `webm with Vorbis -> mp4 is refused: ${unheld.status} ${JSON.stringify(unheld.error)}`);
+  convert("cues", read("subtitle/cues.srt"), "srt", "vtt");
+  convert("cues-track", read("subtitle/mp4box-tx3g.mp4"), "mp4", "vtt");
   check(decode(fromMatroska.slice(4, 8)) === "ftyp", "mkv -> mp4 is an MP4");
   convert("vp8-opus", read("containers/vp8-opus.webm"), "webm", "mkv");
   convert("tone", read("containers/tone.opus"), "opus", "ogg");

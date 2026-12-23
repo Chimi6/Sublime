@@ -395,6 +395,7 @@ mod tests {
             loose: Vec::new(),
             warnings: Vec::new(),
             index_first: false,
+            made: Vec::new(),
         }
     }
 

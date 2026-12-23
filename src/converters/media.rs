@@ -24,6 +24,7 @@ use std::sync::OnceLock;
 use crate::audio::Source;
 use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Location, Tier};
 use crate::converters::source::File;
+use crate::converters::subtitles::{self, Added, WithText};
 use crate::event::{Context, Event};
 use crate::format::formats;
 use crate::format::{Format, Setting};
@@ -126,7 +127,7 @@ static CONTAINERS: [Kindred; 6] = [
 ];
 
 const FIDELITY: Fidelity = Fidelity::Conditional(
-    "streams are copied bit for bit, never re-encoded; a file with a video, audio or subtitle track the target container does not hold is refused unless the track is left out or --drop-unsupported drops it (a loss), and a target that is sound alone leaves pictures and subtitles out; what the target has no place for is dropped (attachments and chapters outside Matroska, tags of single chapters), as is data added to blocks; times are kept to the target's precision (a millisecond in Matroska and WebM)",
+    "streams are copied bit for bit, never re-encoded; a file with a video, audio or subtitle track the target container does not hold is refused unless the track is left out or --drop-unsupported drops it (a loss), and a target that is sound alone leaves pictures and subtitles out; into WebM, text subtitles are rewritten as WebVTT, without fonts, sizes and what SubStation Alpha says beside the text; what the target has no place for is dropped (attachments and chapters outside Matroska, tags of single chapters), as is data added to blocks; times are kept to the target's precision (a millisecond in Matroska and WebM)",
 );
 
 /// What a FLAC file into FLAC keeps: everything but a cut is the
@@ -148,12 +149,35 @@ pub struct MediaPair {
 pub(crate) fn holds(container: Container, track: &Track) -> bool {
     match container {
         Container::Matroska => crate::io::matroska::holds(track, false),
-        Container::WebM => crate::io::matroska::holds(track, true),
+        // Text of any kind, which is written as WebVTT (`Filter`).
+        Container::WebM => {
+            crate::io::matroska::holds(track, true)
+                || (track.kind == Kind::Subtitle && track.codec.dialect().is_some())
+        }
         Container::Ogg => crate::io::ogg::holds(track, false),
         Container::Opus => crate::io::ogg::holds(track, true),
         Container::Flac => track.kind == Kind::Audio && track.codec == Codec::Flac,
         Container::MpegTs => false,
     }
+}
+
+/// The subtitle files asked to be put into a file of `write`, read;
+/// none where it holds no subtitles (the option is no option of the pair).
+fn added_into(
+    write: Container,
+    name: &'static str,
+    context: &mut Context<'_>,
+) -> Result<Vec<Added>, ConvertError> {
+    if !holds_text(write) || context.options.copy.subtitles.is_empty() {
+        return Ok(Vec::new());
+    }
+    let files = context.options.copy.subtitles.clone();
+    subtitles::read_added(&files, name, context)
+}
+
+/// Whether a file of `write` holds subtitles.
+fn holds_text(write: Container) -> bool {
+    matches!(write, Container::Matroska | Container::WebM)
 }
 
 /// Reads a file of `container` from `source` into `sink`.
@@ -200,8 +224,11 @@ pub fn holdable_in(
     let kind = match track.kind {
         TrackKind::Video => Some(Kind::Video),
         TrackKind::Audio => Some(Kind::Audio),
-        // A subtitle track read from MP4 has no form in Matroska yet.
-        TrackKind::Subtitle if iso_source.is_none() => Some(Kind::Subtitle),
+        // Text crosses; what is no text from an MP4 (closed captions,
+        // pictures) has no form in Matroska.
+        TrackKind::Subtitle if iso_source.is_none() || track.codec.dialect().is_some() => {
+            Some(Kind::Subtitle)
+        }
         TrackKind::Subtitle | TrackKind::Other => None,
     };
     if let (Some(kind), Some(codec)) = (kind, bridge::stream_codec(&track.codec)) {
@@ -226,7 +253,9 @@ pub fn holdable_in(
         let held = match track.kind {
             TrackKind::Video => brand != Brand::M4a && described(),
             TrackKind::Audio => described(),
-            TrackKind::Subtitle => brand != Brand::M4a && same_flavor,
+            TrackKind::Subtitle => {
+                brand != Brand::M4a && (same_flavor || track.codec.dialect().is_some())
+            }
             TrackKind::Other => false,
         };
         if held {
@@ -319,7 +348,8 @@ pub fn remux(
     output: &mut dyn Write,
     options: MediaOptions,
 ) -> Result<Remuxed, MediaError> {
-    remux_or_stop(read, write, source, output, options).map_err(|stopped| match stopped {
+    remux_or_stop(read, write, source, output, options, Vec::new()).map_err(|stopped| match stopped
+    {
         Stopped::Error(error) => error,
         Stopped::Unheld(tracks, nothing_left) => {
             MediaError::unsupported(stream_refusal(id_of(write), &tracks, nothing_left).to_string())
@@ -341,13 +371,18 @@ fn remux_or_stop(
     source: &mut Source<'_>,
     output: &mut dyn Write,
     options: MediaOptions,
+    mut added: Vec<Added>,
 ) -> Result<Remuxed, Stopped> {
     // What a Matroska file says of itself has no place in an Ogg or a
     // FLAC file's comments.
     let matroska = |container| matches!(container, Container::Matroska | Container::WebM);
     let foreign = matroska(read) && !matroska(write);
     write_through(write, output, options, foreign, &mut |sink| {
-        read_media(read, source, sink)
+        read_media(
+            read,
+            source,
+            &mut WithText::new(sink, std::mem::take(&mut added)),
+        )
     })
 }
 
@@ -489,11 +524,11 @@ impl Demuxer for Carried<'_> {
 }
 
 const INTO_ISO: Fidelity = Fidelity::Conditional(
-    "streams are copied bit for bit, never re-encoded, into an MP4, QuickTime or M4A file with its index after the media; a file with a track MP4 has no description for (Vorbis, Theora, MPEG-2 video) or with a subtitle track is refused unless the track is left out or --drop-unsupported drops it (a loss), and M4A leaves pictures and subtitles out; chapters and attached files other than pictures are dropped; video decode times are worked out from the order of the frames where the source has none; a cut (--start, --end) is refused",
+    "streams are copied bit for bit, never re-encoded, into an MP4, QuickTime or M4A file with its index after the media; a file with a track MP4 has no description for (Vorbis, Theora, MPEG-2 video, subtitles that are pictures) is refused unless the track is left out or --drop-unsupported drops it (a loss), and M4A leaves pictures and subtitles out; text subtitles are rewritten as timed text (tx3g) and keep bold, italic, underline and colour, not positions or style sheets, and cues shown at once are joined; chapters and attached files other than pictures are dropped; video decode times are worked out from the order of the frames where the source has none; a cut (--start, --end) is refused",
 );
 
 const FROM_ISO: Fidelity = Fidelity::Conditional(
-    "streams are copied bit for bit, never re-encoded; a file with a video, audio or subtitle track the target container does not hold is refused unless the track is left out or --drop-unsupported drops it (a loss), and a target that is sound alone leaves pictures and subtitles out; timecode and timed-metadata tracks are dropped, as are the picture's rotation and what only the MP4 sample entry stated (pixel aspect, an ICC profile, a Dolby Vision configuration; the colour's code points and the HDR10 metadata are carried); an edit list becomes a start offset and a codec delay; times are kept to the target's precision (a millisecond in Matroska and WebM)",
+    "streams are copied bit for bit, never re-encoded; a file with a video, audio or subtitle track the target container does not hold is refused unless the track is left out or --drop-unsupported drops it (a loss), and a target that is sound alone leaves pictures and subtitles out; timed text (tx3g) becomes SubRip in Matroska and WebVTT in WebM, bold, italic, underline and colour kept; chapters, timecode and timed-metadata tracks are dropped, as are the picture's rotation and what only the MP4 sample entry stated (pixel aspect, an ICC profile, a Dolby Vision configuration; the colour's code points and the HDR10 metadata are carried); an edit list becomes a start offset and a codec delay; times are kept to the target's precision (a millisecond in Matroska and WebM)",
 );
 
 /// The warning of a copy into MP4, MOV or M4A from another family
@@ -622,6 +657,7 @@ impl Converter for IntoIso {
             options.push(Setting::NoAudio);
             options.push(Setting::NoVideo);
             options.push(Setting::NoSubtitles);
+            options.push(Setting::Subtitles);
         }
         // A FLAC file's frames are what `--codec copy` and `flac` keep.
         if self.brand == Brand::M4a && self.read == Container::Flac {
@@ -652,8 +688,8 @@ pub struct FromIso {
 impl FromIso {
     /// The tracks of an MP4, MOV or M4A file that a copy into this
     /// pair's container with `options` is refused for, each with its
-    /// place in the file: a subtitle track, which has no form on the
-    /// other side yet, a codec the stream model does not name, and
+    /// place in the file: subtitles that are no text, a codec the stream
+    /// model does not name, and
     /// whatever the target's writer does not take. None when dropping
     /// was asked for. A target that is sound alone leaves pictures and
     /// text out by its nature.
@@ -689,7 +725,7 @@ impl FromIso {
                             .audio_track
                             .is_none_or(|wanted| wanted == audio_number)
                 }
-                TrackKind::Subtitle => !sound_alone && !options.no_subtitles,
+                TrackKind::Subtitle => !sound_alone && !options.no_subtitles && !track.chapters,
                 TrackKind::Other => false,
             };
             if asked {
@@ -765,9 +801,11 @@ impl Converter for FromIso {
             let refusal = refusal(self.to.id, &unheld, Some(self.flavor()));
             return Err(refuse(context, self.name, refusal));
         }
+        let mut added = added_into(self.write, self.name, context)?;
         // Out of the MP4 family: what the file says of itself stays.
         let remuxed = write_through(self.write, output, options, true, &mut |sink| {
-            bridge::drain(&mut demuxer, source, sink)
+            let mut sink = WithText::new(sink, std::mem::take(&mut added));
+            bridge::drain(&mut demuxer, source, &mut sink)
         });
         let remuxed = match remuxed {
             Ok(remuxed) => remuxed,
@@ -810,6 +848,9 @@ impl Converter for FromIso {
             options.push(Setting::NoAudio);
             options.push(Setting::NoVideo);
             options.push(Setting::NoSubtitles);
+        }
+        if holds_text(self.write) {
+            options.push(Setting::Subtitles);
         }
         options
     }
@@ -912,15 +953,16 @@ impl Converter for MediaPair {
         }
         let options = MediaOptions::from_copy(&context.options.copy);
         let write = self.write.container;
+        let added = added_into(write, self.name, context)?;
         let remuxed = match input {
             Input::Rewindable(reader) => {
                 let mut file = File(reader);
                 let mut source = Source::seekable(&mut file);
-                remux_or_stop(self.read, write, &mut source, output, options)
+                remux_or_stop(self.read, write, &mut source, output, options, added)
             }
             Input::Stream(reader) => {
                 let mut source = Source::stream(reader);
-                remux_or_stop(self.read, write, &mut source, output, options)
+                remux_or_stop(self.read, write, &mut source, output, options, added)
             }
         };
         let remuxed = match remuxed {
@@ -970,6 +1012,9 @@ impl Converter for MediaPair {
         }
         if self.read != Container::Flac {
             options.push(Setting::AudioTrack);
+        }
+        if holds_text(self.write.container) {
+            options.push(Setting::Subtitles);
         }
         options
     }

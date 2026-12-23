@@ -385,16 +385,32 @@ graph LR
   mp4 --- mov
   3gp --- mp4
   3gp --- mov
+  srt --- vtt
+  ass --- srt
+  ass --- vtt
+  mkv --- srt
+  mkv --- vtt
+  webm --- srt
+  webm --- vtt
+  mp4 --- srt
+  mp4 --- vtt
+  mov --- srt
+  mov --- vtt
+  3gp --- srt
+  3gp --- vtt
 ```
 
-| from \ to | 3gp | mkv | mov | mp4 | ts | webm |
-|---|:-:|:-:|:-:|:-:|:-:|:-:|
-| **3gp** | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |  |  |
-| **mkv** |  | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
-| **mov** |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
-| **mp4** |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
-| **ts** |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · |  |
-| **webm** |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |  | · |
+| from \ to | 3gp | ass | mkv | mov | mp4 | srt | ts | vtt | webm |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| **3gp** | · |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 |  | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 |  |
+| **ass** |  | · |  |  |  | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 |  | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 |  |
+| **mkv** |  |  | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 |  | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **mov** |  |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 |  | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **mp4** |  |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | · | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 |  | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |
+| **srt** |  |  |  |  |  | · |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |  |
+| **ts** |  |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |  | · |  |  |
+| **vtt** |  |  |  |  |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 |  | · |  |
+| **webm** |  |  | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/conditional.svg?v=2" width="18" alt="conditional"> 1 | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 |  | <img src="map/lossy.svg?v=2" width="18" alt="lossy"> 1 | · |
 
 ### game
 
@@ -522,12 +538,15 @@ Two flags tune what a writer makes, each with one meaning everywhere. `--quality
 
 | Id | Name | Extensions | Options read | Options written | Produced by | Consumed by |
 |---|---|---|---|---|---|---|
-| 3gp | 3GPP video | 3gp, 3g2 | `--no-audio`, `--no-video`, `--no-subtitles`, `--audio-track`, `--start`, `--end`, `--drop-unsupported` | - | - | 3gp-to-mkv, 3gp-to-mp4, 3gp-to-mov, 3gp-to-m4a, 3gp-to-wav, 3gp-to-aiff, 3gp-to-flac, 3gp-to-mp3, 3gp-to-aac |
-| mkv | Matroska video | mkv, mka, mks, mk3d | `--no-audio`, `--no-video`, `--no-subtitles`, `--audio-track`, `--start`, `--end`, `--drop-unsupported` | `--strip-metadata` | webm-to-mkv, ogg-to-mkv, opus-to-mkv, flac-to-mkv, ts-to-mkv, mp4-to-mkv, mov-to-mkv, m4a-to-mkv, 3gp-to-mkv, mp3-to-mkv, aac-to-mkv | mkv-to-webm, mkv-to-ogg, mkv-to-opus, mkv-to-mp4, mkv-to-mov, mkv-to-m4a, mkv-to-wav, mkv-to-aiff, mkv-to-flac, mkv-to-mp3, mkv-to-aac |
-| mov | QuickTime movie | mov, qt | `--no-audio`, `--no-video`, `--no-subtitles`, `--audio-track`, `--start`, `--end`, `--drop-unsupported` | `--strip-metadata`, `--rotate`, `--layout (default faststart)` | mkv-to-mov, webm-to-mov, ogg-to-mov, opus-to-mov, flac-to-mov, ts-to-mov, mp4-to-mov, m4a-to-mov, 3gp-to-mov, mp3-to-mov, aac-to-mov | mov-to-mkv, mov-to-webm, mov-to-ogg, mov-to-opus, mov-to-mp4, mov-to-m4a, mov-to-wav, mov-to-aiff, mov-to-flac, mov-to-mp3, mov-to-aac |
-| mp4 | MP4 video | mp4, m4v | `--no-audio`, `--no-video`, `--no-subtitles`, `--audio-track`, `--start`, `--end`, `--drop-unsupported` | `--strip-metadata`, `--rotate`, `--layout (default faststart)` | mkv-to-mp4, webm-to-mp4, ogg-to-mp4, opus-to-mp4, flac-to-mp4, ts-to-mp4, mov-to-mp4, m4a-to-mp4, 3gp-to-mp4, mp3-to-mp4, aac-to-mp4 | mp4-to-mkv, mp4-to-webm, mp4-to-ogg, mp4-to-opus, mp4-to-mov, mp4-to-m4a, mp4-to-wav, mp4-to-aiff, mp4-to-flac, mp4-to-mp3, mp4-to-aac |
+| 3gp | 3GPP video | 3gp, 3g2 | `--no-audio`, `--no-video`, `--no-subtitles`, `--audio-track`, `--start`, `--end`, `--drop-unsupported` | - | - | 3gp-to-mkv, 3gp-to-mp4, 3gp-to-mov, 3gp-to-m4a, 3gp-to-srt, 3gp-to-vtt, 3gp-to-wav, 3gp-to-aiff, 3gp-to-flac, 3gp-to-mp3, 3gp-to-aac |
+| ass | SubStation Alpha subtitles | ass, ssa | - | - | - | ass-to-srt, ass-to-vtt |
+| mkv | Matroska video | mkv, mka, mks, mk3d | `--no-audio`, `--no-video`, `--no-subtitles`, `--audio-track`, `--start`, `--end`, `--drop-unsupported` | `--strip-metadata`, `--subtitles` | webm-to-mkv, ogg-to-mkv, opus-to-mkv, flac-to-mkv, ts-to-mkv, mp4-to-mkv, mov-to-mkv, m4a-to-mkv, 3gp-to-mkv, mp3-to-mkv, aac-to-mkv | mkv-to-webm, mkv-to-ogg, mkv-to-opus, mkv-to-mp4, mkv-to-mov, mkv-to-m4a, mkv-to-srt, mkv-to-vtt, mkv-to-wav, mkv-to-aiff, mkv-to-flac, mkv-to-mp3, mkv-to-aac |
+| mov | QuickTime movie | mov, qt | `--no-audio`, `--no-video`, `--no-subtitles`, `--audio-track`, `--start`, `--end`, `--drop-unsupported` | `--strip-metadata`, `--subtitles`, `--rotate`, `--layout (default faststart)` | mkv-to-mov, webm-to-mov, ogg-to-mov, opus-to-mov, flac-to-mov, ts-to-mov, mp4-to-mov, m4a-to-mov, 3gp-to-mov, mp3-to-mov, aac-to-mov | mov-to-mkv, mov-to-webm, mov-to-ogg, mov-to-opus, mov-to-mp4, mov-to-m4a, mov-to-srt, mov-to-vtt, mov-to-wav, mov-to-aiff, mov-to-flac, mov-to-mp3, mov-to-aac |
+| mp4 | MP4 video | mp4, m4v | `--no-audio`, `--no-video`, `--no-subtitles`, `--audio-track`, `--start`, `--end`, `--drop-unsupported` | `--strip-metadata`, `--subtitles`, `--rotate`, `--layout (default faststart)` | mkv-to-mp4, webm-to-mp4, ogg-to-mp4, opus-to-mp4, flac-to-mp4, ts-to-mp4, mov-to-mp4, m4a-to-mp4, 3gp-to-mp4, mp3-to-mp4, aac-to-mp4 | mp4-to-mkv, mp4-to-webm, mp4-to-ogg, mp4-to-opus, mp4-to-mov, mp4-to-m4a, mp4-to-srt, mp4-to-vtt, mp4-to-wav, mp4-to-aiff, mp4-to-flac, mp4-to-mp3, mp4-to-aac |
+| srt | SubRip subtitles | srt | - | `--subtitle-track` | vtt-to-srt, ass-to-srt, mkv-to-srt, webm-to-srt, mp4-to-srt, mov-to-srt, 3gp-to-srt | srt-to-vtt |
 | ts | MPEG transport stream | ts, m2ts, mts | `--no-audio`, `--no-video`, `--no-subtitles`, `--audio-track`, `--start`, `--end`, `--drop-unsupported` | - | - | ts-to-mkv, ts-to-mp4, ts-to-mov, ts-to-m4a, ts-to-wav, ts-to-aiff, ts-to-flac, ts-to-mp3, ts-to-aac |
-| webm | WebM video | webm, weba | `--no-audio`, `--no-video`, `--no-subtitles`, `--audio-track`, `--start`, `--end`, `--drop-unsupported` | `--strip-metadata` | mkv-to-webm, ogg-to-webm, opus-to-webm, mp4-to-webm, mov-to-webm, m4a-to-webm | webm-to-mkv, webm-to-ogg, webm-to-opus, webm-to-mp4, webm-to-mov, webm-to-m4a, webm-to-wav, webm-to-aiff, webm-to-flac, webm-to-mp3, webm-to-aac |
+| vtt | WebVTT subtitles | vtt | - | `--subtitle-track` | srt-to-vtt, ass-to-vtt, mkv-to-vtt, webm-to-vtt, mp4-to-vtt, mov-to-vtt, 3gp-to-vtt | vtt-to-srt |
+| webm | WebM video | webm, weba | `--no-audio`, `--no-video`, `--no-subtitles`, `--audio-track`, `--start`, `--end`, `--drop-unsupported` | `--strip-metadata`, `--subtitles` | mkv-to-webm, ogg-to-webm, opus-to-webm, mp4-to-webm, mov-to-webm, m4a-to-webm | webm-to-mkv, webm-to-ogg, webm-to-opus, webm-to-mp4, webm-to-mov, webm-to-m4a, webm-to-srt, webm-to-vtt, webm-to-wav, webm-to-aiff, webm-to-flac, webm-to-mp3, webm-to-aac |
 
 ### game formats
 

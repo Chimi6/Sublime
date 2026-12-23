@@ -44,6 +44,10 @@ pub fn read(stsd: &[u8], kind: TrackKind) -> Result<Described, MediaError> {
         TrackKind::Video => read_video(&fourcc, &mut reader, &mut described)?,
         TrackKind::Audio => read_audio(&fourcc, stsd_version, &mut reader, &mut described)?,
         TrackKind::Subtitle => {
+            if &fourcc == b"wvtt" {
+                let header = super::text::webvtt_header(&described.entry);
+                described.config = header.unwrap_or_default().to_vec();
+            }
             described.codec = match &fourcc {
                 b"tx3g" | b"text" => Codec::Text,
                 b"wvtt" => Codec::WebVtt,
@@ -411,7 +415,13 @@ pub fn write(track: &Track, flavor: Flavor, same_flavor: bool) -> Result<Vec<u8>
     if let Some(Native::SampleEntry(entry)) = &track.native
         && (same_flavor || track.kind != TrackKind::Audio)
     {
-        return Ok(entry.clone());
+        // Of text, `tx3g` is the one entry both know.
+        let text = track.kind == TrackKind::Subtitle && !same_flavor;
+        let both = entry.get(4..8) == Some(b"tx3g");
+        let webvtt = flavor == Flavor::Iso && entry.get(4..8) == Some(b"wvtt");
+        if !text || both || webvtt || track.chapters {
+            return Ok(entry.clone());
+        }
     }
     let holds = match flavor {
         Flavor::Iso => "MP4",
@@ -579,7 +589,14 @@ pub fn write(track: &Track, flavor: Flavor, same_flavor: bool) -> Result<Vec<u8>
             }
             writer.close();
         }
-        TrackKind::Subtitle | TrackKind::Other => return Err(refuse()),
+        TrackKind::Subtitle => {
+            return match (&track.codec, flavor) {
+                (Codec::Text, _) => Ok(super::text::timed_entry(track.forced, (0, 0), 18)),
+                (Codec::WebVtt, Flavor::Iso) => Ok(super::text::webvtt_entry(&track.config)),
+                _ => Err(refuse()),
+            };
+        }
+        TrackKind::Other => return Err(refuse()),
     }
     Ok(writer.finish())
 }

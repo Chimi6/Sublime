@@ -163,6 +163,10 @@ pub enum Setting {
     NoSubtitles,
     /// `--audio-track`: the one audio track kept.
     AudioTrack,
+    /// `--subtitle-track`: which text subtitle track to take out.
+    SubtitleTrack,
+    /// `--subtitles`: a subtitle file to put in as a track.
+    Subtitles,
     /// `--strip-metadata`: leave out tags, dates and timed metadata.
     StripMetadata,
     /// `--rotate`: turn the picture by a quarter turn or two.
@@ -216,6 +220,8 @@ impl Setting {
             Setting::NoVideo => "--no-video",
             Setting::NoSubtitles => "--no-subtitles",
             Setting::AudioTrack => "--audio-track",
+            Setting::SubtitleTrack => "--subtitle-track",
+            Setting::Subtitles => "--subtitles",
             Setting::StripMetadata => "--strip-metadata",
             Setting::Rotate => "--rotate",
             Setting::Start => "--start",
@@ -296,6 +302,12 @@ impl Setting {
             }
             Setting::AudioTrack => {
                 "The one audio track to keep, from 1; every audio track is kept when absent."
+            }
+            Setting::SubtitleTrack => {
+                "The text subtitle track to take out, from 1; the first when absent."
+            }
+            Setting::Subtitles => {
+                "A subtitle file (srt, vtt, ass) to put into the file as a track, with what is said of the track behind commas: language=, name=, default, forced. May be given again."
             }
             Setting::StripMetadata => {
                 "Leave out tags, cover art, creation dates, track names and timed metadata tracks: where and on what a recording was made."

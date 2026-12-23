@@ -1,6 +1,8 @@
 //! Codec identifiers, and the one table that maps them to a Matroska
 //! CodecID and an MP4 sample-entry fourcc, both ways.
 
+use crate::io::subtitle::Dialect;
+
 /// What a track's packets are coded with.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Codec {
@@ -81,6 +83,18 @@ const TABLE: [Row; 20] = [
 const MP4_PREFIX: &str = "MP4/";
 
 impl Codec {
+    /// The form of text a packet of the codec holds; `None` for what is
+    /// not text.
+    pub fn dialect(&self) -> Option<Dialect> {
+        match self {
+            Codec::SubRip => Some(Dialect::SubRip),
+            Codec::WebVtt => Some(Dialect::WebVtt),
+            Codec::Ass => Some(Dialect::Ass),
+            Codec::Other(id) if id == "S_TEXT/SSA" => Some(Dialect::Ass),
+            _ => None,
+        }
+    }
+
     fn row(&self) -> Option<&'static Row> {
         TABLE.iter().find(|row| row.0 == *self)
     }
@@ -108,6 +122,14 @@ impl Codec {
     pub fn from_matroska(id: &str) -> Codec {
         if id.starts_with("A_AAC") {
             return Codec::Aac;
+        }
+        // WebM's ids for WebVTT say what the text is for; one for a
+        // program (`D_WEBVTT/METADATA`) is no subtitle.
+        if matches!(
+            id,
+            "D_WEBVTT/SUBTITLES" | "D_WEBVTT/CAPTIONS" | "D_WEBVTT/DESCRIPTIONS"
+        ) {
+            return Codec::WebVtt;
         }
         match TABLE.iter().find(|row| row.2 == Some(id)) {
             Some(row) => row.0.clone(),

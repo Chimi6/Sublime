@@ -538,14 +538,19 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 options.images = Some(images);
                 given.push(Setting::Images);
             }
-            "audio-track" => {
+            "audio-track" | "subtitle-track" => {
                 let track = value
                     .parse::<u32>()
                     .ok()
                     .filter(|track| *track > 0)
                     .ok_or_else(|| invalid("a track number from 1"))?;
-                options.copy.audio_track = Some(track);
-                given.push(Setting::AudioTrack);
+                if key == "audio-track" {
+                    options.copy.audio_track = Some(track);
+                    given.push(Setting::AudioTrack);
+                } else {
+                    options.copy.subtitle_track = Some(track);
+                    given.push(Setting::SubtitleTrack);
+                }
             }
             "rotate" => {
                 let turn =
@@ -581,6 +586,12 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                     .trace
                     .set(key, value)
                     .ok_or_else(|| invalid(TraceOptions::expected(key)))?;
+            }
+            "subtitles" => {
+                return Err(
+                    "subtitles is not an option here: the module reads no files; createMuxer takes subtitle tracks and their cues"
+                        .to_string(),
+                );
             }
             "font" => {
                 return Err(
@@ -3227,6 +3238,7 @@ fn option_json(json: &mut String, option: &Setting) {
         | Setting::Delimiter
         | Setting::Font
         | Setting::Sizes
+        | Setting::Subtitles
         | Setting::Pages => {
             json.push_str(",\"type\":\"text\"")
         }
@@ -3236,7 +3248,9 @@ fn option_json(json: &mut String, option: &Setting) {
         | Setting::StripMetadata
         | Setting::DropUnsupported
         | Setting::AdtsTags => json.push_str(",\"type\":\"boolean\",\"default\":false"),
-        Setting::AudioTrack => json.push_str(",\"type\":\"integer\",\"min\":1"),
+        Setting::AudioTrack | Setting::SubtitleTrack => {
+            json.push_str(",\"type\":\"integer\",\"min\":1")
+        }
         Setting::Rotate => {
             json.push_str(",\"type\":\"choice\",\"values\":[\"90\",\"180\",\"270\"]")
         }
@@ -3325,7 +3339,10 @@ pub extern "C" fn formats() -> usize {
             ("write_options", format.write_options),
         ] {
             json.push_str(&format!(",\"{key}\":["));
-            let offered = options.iter().filter(|option| **option != Setting::Font);
+            // Both name a file on disk, which a page has none of.
+            let offered = options
+                .iter()
+                .filter(|option| !matches!(option, Setting::Font | Setting::Subtitles));
             for (position, option) in offered.enumerate() {
                 if position > 0 {
                     json.push(',');

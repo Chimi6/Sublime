@@ -855,6 +855,7 @@ impl Sliced {
         warnings.extend(notes.warnings);
         warnings.append(&mut crossing.last);
         let mut losses = writing.losses;
+        losses.extend(finished.losses);
         losses.extend(notes.losses);
         self.outcome = Some(Outcome {
             name: self.name,
@@ -976,8 +977,6 @@ impl Sliced {
             if let Some(least) = draining.blind {
                 drain.blind(least);
             }
-            let filter = &draining.filter;
-            drain.ignore(|track| filter.takes(track));
             // Where tracks are left out, their samples are not read: a
             // read asks for the samples it starts of the tracks kept.
             let tracks = demuxer.media().tracks.len();
