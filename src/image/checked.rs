@@ -8,7 +8,7 @@
 use std::io;
 
 use super::ColorType;
-use crate::io::png::RowSink;
+use crate::io::png::{RowSink, chosen_density};
 
 /// What `start` settled.
 struct Size {
@@ -27,6 +27,8 @@ pub struct Checked<'a> {
     /// lays it on white, and no pixel so far has any.
     watched: Option<usize>,
     laid_on_white: bool,
+    /// A resolution the sink has no place for.
+    dropped_density: Option<(f64, f64)>,
     failure: Option<&'static str>,
 }
 
@@ -39,6 +41,7 @@ impl<'a> Checked<'a> {
             rows: 0,
             watched: None,
             laid_on_white: false,
+            dropped_density: None,
             failure: None,
         }
     }
@@ -46,6 +49,12 @@ impl<'a> Checked<'a> {
     /// Whether transparent pixels went to a sink that lays them on white.
     pub fn laid_on_white(&self) -> bool {
         self.laid_on_white
+    }
+
+    /// The resolution the file states and the sink cannot keep, in pixels
+    /// per inch across and down.
+    pub fn dropped_density(&self) -> Option<(f64, f64)> {
+        self.dropped_density
     }
 
     /// Looks for a pixel that is not opaque: its last sample, of one or
@@ -136,7 +145,14 @@ impl RowSink for Checked<'_> {
         self.sink.lays_on_white()
     }
 
+    fn keeps_density(&self) -> bool {
+        self.sink.keeps_density()
+    }
+
     fn density(&mut self, across: f64, down: f64) {
+        if !self.sink.keeps_density() {
+            self.dropped_density = chosen_density(across, down);
+        }
         self.sink.density(across, down);
     }
 

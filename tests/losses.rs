@@ -9,8 +9,8 @@ use sublime::converter::{ConvertOptions, Input, MemoryParts};
 use sublime::event::{CollectingSink, Context, Event};
 use sublime::image::{ColorType, Image};
 
-/// The losses of every step from one format to another.
-fn losses(from: &str, to: &str, input: &[u8]) -> Vec<String> {
+/// One pair's output and all it said, with whether each is a loss.
+fn convert(from: &str, to: &str, input: &[u8]) -> (Vec<u8>, Vec<(bool, String)>) {
     let formats = sublime::registry::all_formats();
     let format = |id: &str| sublime::format::find_by_id(id, &formats).expect("a format");
     let entry = sublime::registry::all_converters()
@@ -27,10 +27,20 @@ fn losses(from: &str, to: &str, input: &[u8]) -> Vec<String> {
         .convert_parts(Input::Rewindable(&mut cursor), &mut parts, &mut context)
         .unwrap_or_else(|error| panic!("{from} -> {to}: {error}"));
     let said = sink.events().iter().filter_map(|event| match event {
-        Event::LossDetected { description, .. } => Some(description.clone()),
+        Event::LossDetected { description, .. } => Some((true, description.clone())),
+        Event::Warning { message } => Some((false, message.clone())),
         _ => None,
     });
-    said.collect()
+    let output = parts.parts.into_iter().flat_map(|(_, bytes)| bytes);
+    (output.collect(), said.collect())
+}
+
+/// The losses of a pair.
+fn losses(from: &str, to: &str, input: &[u8]) -> Vec<String> {
+    let said = convert(from, to, input).1.into_iter();
+    said.filter(|(is_loss, _)| *is_loss)
+        .map(|(_, line)| line)
+        .collect()
 }
 
 #[test]
@@ -77,4 +87,30 @@ fn integers_too_long_for_64_bits() {
     }
     assert_eq!(losses("yaml", "json", b"a: 12345678901234567891\n"), [said]);
     assert_eq!(losses("yaml", "json", b"a: .5\nb: 1.25\n"), [""; 0]);
+}
+
+#[test]
+fn a_chosen_resolution_is_kept_or_said() {
+    let png = std::fs::read("tests/fixtures/dpi/r300.png").expect("fixture");
+    let per_metre = 11811u32;
+    for to in ["jpeg", "bmp", "tiff"] {
+        let (output, said) = convert("png", to, &png);
+        let mut said = said.iter();
+        assert!(!said.any(|(_, line)| line.contains("resolution")), "{to}");
+        let (back, _) = convert(to, "png", &output);
+        let at = back
+            .windows(4)
+            .position(|name| name == b"pHYs")
+            .unwrap_or_else(|| panic!("{to} keeps the resolution"));
+        assert_eq!(back[at + 4..at + 8], per_metre.to_be_bytes(), "{to}");
+    }
+    let dropped = "the resolution (300 pixels per inch) is dropped (metadata is not carried)";
+    for to in ["webp", "qoi", "ppm"] {
+        let (_, said) = convert("png", to, &png);
+        assert!(
+            said.iter()
+                .any(|(is_loss, line)| !is_loss && line == dropped),
+            "{to}: {said:?}"
+        );
+    }
 }

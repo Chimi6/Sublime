@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- The resolution of a PNG, JPEG, BMP or TIFF is kept into PNG, JPEG, BMP and TIFF, unless it is the 72 or 96 per inch written for want of one.
+
 ### Fixed
 
 - Three losses that were declared but not reported when they happened are reported now (exit code 2): transparent pixels laid on white in JPEG, PPM, PGM and PBM; the text around the tables of a document made into CSV, TSV, JSON, Excel, ODS or Numbers; and integers of JSON and YAML past 64 bits, rounded to floats. JSON to YAML, MessagePack and CBOR were called lossless and are conditional for the last. Nothing is said of an image that is opaque, a document that is only headed tables, or a number a float holds exactly.

@@ -9,7 +9,7 @@ use std::io::{self, Write};
 use crate::image::{ColorType, Image};
 use crate::io::deflate::Level;
 use crate::io::deflate::compress::deflate_part;
-use crate::io::png::RowSink;
+use crate::io::png::{RowSink, chosen_density};
 use crate::io::png::{adler32_combine, adler32_update};
 use crate::io::zip::crc32::crc32_update;
 
@@ -355,6 +355,7 @@ pub struct PngRows<'a> {
     stream: Option<FilteredZlib>,
     icc_profile: Option<Vec<u8>>,
     exif: Option<Vec<u8>>,
+    density: Option<(f64, f64)>,
     /// Rows of 16-bit samples, as a deep reader hands them.
     deep: bool,
     effort: crate::format::Effort,
@@ -374,6 +375,7 @@ impl<'a> PngRows<'a> {
             stream: None,
             icc_profile: None,
             exif: None,
+            density: None,
             deep: false,
             effort: crate::format::Effort::default(),
         }
@@ -391,7 +393,24 @@ impl<'a> PngRows<'a> {
     }
 }
 
+/// The resolution as a `pHYs` chunk: pixels per metre, and that unit.
+#[inline(never)]
+fn write_density(sink: &mut dyn Write, density: (f64, f64)) -> io::Result<()> {
+    let per_metre = |per_inch: f64| ((per_inch / 0.0254).round() as u32).to_be_bytes();
+    let [a, b, c, d] = per_metre(density.0);
+    let [e, f, g, h] = per_metre(density.1);
+    write_chunk(sink, b"pHYs", &[a, b, c, d, e, f, g, h, 1])
+}
+
 impl RowSink for PngRows<'_> {
+    fn keeps_density(&self) -> bool {
+        true
+    }
+
+    fn density(&mut self, across: f64, down: f64) {
+        self.density = chosen_density(across, down);
+    }
+
     fn icc_profile(&mut self, profile: &[u8]) -> bool {
         self.icc_profile = Some(profile.to_vec());
         true
@@ -421,6 +440,9 @@ impl RowSink for PngRows<'_> {
         });
         header.extend_from_slice(&[0, 0, 0]);
         write_chunk(self.sink, b"IHDR", &header)?;
+        if let Some(density) = self.density {
+            write_density(self.sink, density)?;
+        }
         if let Some(profile) = self.icc_profile.take() {
             // iCCP: a name, a compression method of 0, the zlib profile.
             let mut chunk = b"ICC Profile\0\0".to_vec();

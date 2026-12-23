@@ -403,7 +403,13 @@ const WRITE_CHUNK: usize = 1 << 20;
 /// header for images with alpha. Gray becomes RGB, as BMP has no gray.
 /// The file and info headers. A negative `height_field` declares a
 /// top-down file, the form the row writer uses.
-fn headers(width: u32, height_field: i32, rows: u32, with_alpha: bool) -> (Vec<u8>, usize) {
+fn headers(
+    width: u32,
+    height_field: i32,
+    rows: u32,
+    with_alpha: bool,
+    density: Option<(f64, f64)>,
+) -> (Vec<u8>, usize) {
     let bits: u32 = if with_alpha { 32 } else { 24 };
     let header_size: u32 = if with_alpha { 108 } else { 40 };
     let row_bytes = (width as usize * bits as usize).div_ceil(32) * 4;
@@ -423,8 +429,12 @@ fn headers(width: u32, height_field: i32, rows: u32, with_alpha: bool) -> (Vec<u
     let compression: u32 = if with_alpha { 3 } else { 0 };
     header.extend_from_slice(&compression.to_le_bytes());
     header.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
-    header.extend_from_slice(&2835u32.to_le_bytes());
-    header.extend_from_slice(&2835u32.to_le_bytes());
+    // Pixels per metre: 72 per inch when the image states none.
+    let (across, down) = density.unwrap_or((72.0, 72.0));
+    for per_inch in [across, down] {
+        let per_metre = (per_inch / 0.0254).round() as u32;
+        header.extend_from_slice(&per_metre.to_le_bytes());
+    }
     header.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
     if with_alpha {
         for mask in [0x00ff_0000u32, 0x0000_ff00, 0x0000_00ff, 0xff00_0000] {
@@ -494,6 +504,7 @@ pub struct BmpRows<'a> {
     row_bytes: usize,
     rows_left: u32,
     pending: Vec<u8>,
+    density: Option<(f64, f64)>,
 }
 
 impl<'a> BmpRows<'a> {
@@ -505,15 +516,30 @@ impl<'a> BmpRows<'a> {
             row_bytes: 0,
             rows_left: 0,
             pending: Vec::new(),
+            density: None,
         }
     }
 }
 
 impl crate::io::png::RowSink for BmpRows<'_> {
+    fn keeps_density(&self) -> bool {
+        true
+    }
+
+    fn density(&mut self, across: f64, down: f64) {
+        self.density = crate::io::png::chosen_density(across, down);
+    }
+
     fn start(&mut self, width: u32, height: u32, color: ColorType) -> io::Result<()> {
         self.color = color;
         self.with_alpha = color.has_alpha();
-        let (header, row_bytes) = headers(width, -(height as i32), height, self.with_alpha);
+        let (header, row_bytes) = headers(
+            width,
+            -(height as i32),
+            height,
+            self.with_alpha,
+            self.density,
+        );
         self.row_bytes = row_bytes;
         self.rows_left = height;
         self.pending = Vec::with_capacity(WRITE_CHUNK + row_bytes);
@@ -542,7 +568,13 @@ impl crate::io::png::RowSink for BmpRows<'_> {
 
 pub fn write_bmp(image: &Image, sink: &mut dyn Write) -> io::Result<()> {
     let with_alpha = image.color.has_alpha();
-    let (header, row_bytes) = headers(image.width, image.height as i32, image.height, with_alpha);
+    let (header, row_bytes) = headers(
+        image.width,
+        image.height as i32,
+        image.height,
+        with_alpha,
+        None,
+    );
     sink.write_all(&header)?;
     let channels = image.color.channels();
     let mut row = vec![0u8; row_bytes];

@@ -660,6 +660,10 @@ impl PdfPage<'_, '_> {
 }
 
 impl RowSink for PdfPage<'_, '_> {
+    fn keeps_density(&self) -> bool {
+        true
+    }
+
     fn density(&mut self, across: f64, down: f64) {
         // A resolution far outside what scanners and screens write
         // (1 to 10,000 per inch) is a broken header, not a page size.
