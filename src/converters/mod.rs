@@ -162,6 +162,14 @@ pub mod rows_document;
     not(feature = "trimmed")
 ))]
 pub mod rtf;
+#[cfg(any(
+    feature = "data",
+    feature = "spreadsheets",
+    feature = "documents",
+    feature = "iwork",
+    not(feature = "trimmed")
+))]
+pub mod sheets;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod sliced;
 #[cfg(any(feature = "audio", feature = "media", not(feature = "trimmed")))]

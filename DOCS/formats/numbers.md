@@ -162,8 +162,15 @@ run together into one tree entry each (an entry written verbatim), and the
 tiles' bytes are sized once. 300,000 rows of four columns write in 0.6 s at
 about 175 MB peak (350 MB before, 933 MB before that) to a 19.8 MB
 document; 1,000,000 rows in 2.1 s at about 500 MB (900 MB before) to 70 MB.
-Numbers opens tables of up to 1,000,000 rows and 1,000 columns; a larger
-table is written with a warning.
+
+Numbers opens tables of up to 1,000,000 rows and 1,000 columns. A longer
+table continues on further sheets by the rule Excel's writer has
+(`xlsx.md`, "Tables larger than a sheet"), and not as further tables on
+its sheet: they would lie twenty million points down the same canvas, and
+a table alone on its sheet reads back under the sheet's name. A document's
+tables share one sheet; one of them that goes on does so on sheets named
+after the table. A further sheet that does not repeat the first row has no
+header row.
 
 ## Packages
 

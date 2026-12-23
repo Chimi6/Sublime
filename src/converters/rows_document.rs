@@ -222,7 +222,9 @@ pub struct MarkdownToXlsx;
 
 pub static MARKDOWN_TO_XLSX: MarkdownToXlsx = MarkdownToXlsx;
 
-const MARKDOWN_TO_XLSX_NOTE: &str = "each of the document's tables a sheet, named after the heading before it, inline formatting flattened to text, decimals as numbers, ISO dates as dates, and TRUE and FALSE as booleans; everything else in the document is dropped";
+const MARKDOWN_TO_XLSX_NOTE: &str = crate::converters::sheets::sheet_note!(
+    "each of the document's tables a sheet, named after the heading before it, inline formatting flattened to text, decimals as numbers, ISO dates as dates, and TRUE and FALSE as booleans; everything else in the document is dropped"
+);
 
 impl Converter for MarkdownToXlsx {
     /// Sheets are named after the headings, not `--sheet`.
@@ -251,6 +253,11 @@ impl Converter for MarkdownToXlsx {
             first,
             context.options.effort.unwrap_or_default(),
         )?;
+        writer.set_first_row(crate::io::sheets::FirstRow::Header);
+        writer.expect_sheets(
+            &mut std::iter::once(first)
+                .chain(tables.tables.iter().skip(1).map(|(name, _)| name.as_str())),
+        );
         for (index, (name, rows)) in tables.tables.iter().enumerate() {
             if index > 0 {
                 writer.next_sheet(name)?;
@@ -259,8 +266,9 @@ impl Converter for MarkdownToXlsx {
                 writer.write_row(row.iter().map(String::as_str))?;
             }
         }
-        writer.finish()?;
+        let (_, overflows) = writer.finish()?;
         output.flush()?;
+        crate::converters::sheets::report("markdown-to-xlsx", overflows, context);
         Ok(())
     }
 }

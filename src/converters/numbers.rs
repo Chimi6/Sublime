@@ -119,6 +119,7 @@ impl Converter for NumbersTo {
                     first,
                     context.options.effort.unwrap_or_default(),
                 )?;
+                writer.expect_sheets(&mut tables.iter().map(|table| table.name.as_str()));
                 for (index, table) in tables.iter().enumerate() {
                     if index > 0 {
                         writer.next_sheet(&table.name)?;
@@ -141,8 +142,9 @@ impl Converter for NumbersTo {
                         writer.write_cells(&row)
                     })?;
                 }
-                writer.finish()?;
+                let (_, overflows) = writer.finish()?;
                 output.flush()?;
+                crate::converters::sheets::report(self.name, overflows, context);
                 Ok(())
             }
         }

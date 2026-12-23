@@ -7,6 +7,9 @@
 //! text: a plain decimal is a number, an ISO 8601 date, date and time, or
 //! time is a date or duration shown in that same form, `TRUE` and `FALSE`
 //! are booleans, and everything else is a string.
+//!
+//! A table of more rows than a sheet holds continues on further sheets
+//! (`io::sheets`).
 
 use crate::io::scan::AsciiSearch;
 use std::collections::HashSet;
@@ -15,6 +18,9 @@ use std::io::{self, Write};
 
 use super::numfmt::{self, DataStyle, Kind};
 use crate::io::deflate::Level;
+use crate::io::sheets::{
+    Extent, FirstRow, Merge, Overflows, SheetSize, clip_columns, split_merges,
+};
 use crate::io::xlsx::XlsxCell;
 use crate::io::xml::{escape_attribute, escape_text};
 use crate::io::zip::ZipWriter;
@@ -23,6 +29,8 @@ const PART_SIZE: usize = 256 * 1024;
 const MIME: &str = "application/vnd.oasis.opendocument.spreadsheet";
 
 const CONTENT_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:fo=\"urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0\" xmlns:number=\"urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0\" office:version=\"1.3\"><office:body><office:spreadsheet>";
+
+const EMPTY_ROW: &str = "<table:table-row><table:table-cell/></table:table-row>";
 
 /// The written forms of text that reads back as a typed value.
 const ISO_DATE: &str = "yyyy-mm-dd";
@@ -43,8 +51,12 @@ pub struct OdsWriter<W: Write> {
     /// Rows written to the open sheet, and empty rows not yet written.
     row: usize,
     empty_rows: usize,
-    /// The open sheet's merged ranges as (row, column, rows, columns).
-    merges: Vec<(usize, usize, usize, usize)>,
+    /// The merged ranges of the table, by the open sheet's rows.
+    merges: Vec<Merge>,
+    /// The table being written, whatever sheets it takes, and the cells
+    /// of its first row.
+    extent: Extent,
+    header_width: usize,
 }
 
 /// A cell as written.
@@ -78,10 +90,28 @@ impl<W: Write> OdsWriter<W> {
             row: 0,
             empty_rows: 0,
             merges: Vec::new(),
+            extent: Extent::new(SheetSize::excel()),
+            header_width: 0,
         };
         writer.part.push_str(CONTENT_HEAD);
         writer.open_sheet(sheet_name);
         Ok(writer)
+    }
+
+    /// Says what the first row of every table is.
+    pub fn set_first_row(&mut self, first_row: FirstRow) {
+        self.extent.first_row = first_row;
+    }
+
+    /// Names every sheet to be written, the first one too, so that the
+    /// further sheets of a long table take no name of theirs.
+    #[inline(never)]
+    pub fn expect_sheets(&mut self, names: &mut dyn Iterator<Item = &str>) {
+        let mut taken = HashSet::new();
+        for name in names {
+            unique_name(&sheet_name(name), &mut taken);
+        }
+        self.extent.reserve(taken);
     }
 
     /// Closes the sheet being written and opens the next, named `name`.
@@ -99,6 +129,11 @@ impl<W: Write> OdsWriter<W> {
 
     fn open_sheet(&mut self, name: &str) {
         let title = unique_name(&sheet_name(name), &mut self.names);
+        self.extent.begin(&title);
+        self.open_titled(title);
+    }
+
+    fn open_titled(&mut self, title: String) {
         self.sheets.push(title);
         self.head = false;
         self.row = 0;
@@ -106,12 +141,32 @@ impl<W: Write> OdsWriter<W> {
         self.merges.clear();
     }
 
+    /// The open sheet is full: the table goes on on a further one.
+    #[cold]
+    #[inline(never)]
+    fn continue_sheet(&mut self) -> io::Result<()> {
+        let header = self.extent.repeats();
+        let merges = std::mem::take(&mut self.merges);
+        let (here, next, cut) = split_merges(merges, self.extent.size.rows, header);
+        self.merges = here;
+        self.close_sheet()?;
+        let name = self.extent.further(cut, &mut self.names, numbered_name);
+        self.open_titled(name);
+        self.merges = next;
+        if header {
+            self.write_head(self.header_width);
+            self.part.push_str(&self.extent.header);
+            self.row = 1;
+        }
+        Ok(())
+    }
+
     /// Merges a range of the open sheet: `rows` by `columns` cells from
     /// (`row`, `column`), from 0. Call before the range's rows.
     pub fn merge(&mut self, row: usize, column: usize, rows: usize, columns: usize) {
-        if rows > 0 && columns > 0 && (rows > 1 || columns > 1) {
-            self.merges.push((row, column, rows, columns));
-        }
+        let columns_held = self.extent.size.columns;
+        self.merges
+            .extend(clip_columns((row, column, rows, columns), columns_held));
     }
 
     /// Writes the sheet's start and its columns, as wide as its first row.
@@ -143,8 +198,7 @@ impl<W: Write> OdsWriter<W> {
         self.flush_empty_rows();
         if self.row == 0 {
             // A table needs a row.
-            self.part
-                .push_str("<table:table-row><table:table-cell/></table:table-row>");
+            self.part.push_str(EMPTY_ROW);
         }
         self.part.push_str("</table:table>");
         self.spill()
@@ -246,6 +300,22 @@ impl<W: Write> OdsWriter<W> {
         &mut self,
         cells: &[(Written<'_>, Option<usize>, Option<&str>)],
     ) -> io::Result<()> {
+        if self.row + self.empty_rows >= self.extent.size.rows {
+            self.continue_sheet()?;
+        }
+        let first = self.extent.row();
+        for (column, (cell, _, _)) in cells.iter().enumerate() {
+            match cell {
+                Written::Empty => {}
+                Written::Text(_) => {
+                    self.extent.cell(column, true);
+                }
+                _ => {
+                    self.extent.cell(column, false);
+                }
+            }
+        }
+        let cells = &cells[..cells.len().min(self.extent.size.columns)];
         if !self.head {
             self.write_head(cells.len());
         }
@@ -260,9 +330,47 @@ impl<W: Write> OdsWriter<W> {
                 .all(|(cell, _, _)| matches!(cell, Written::Empty))
         {
             self.empty_rows += 1;
+            if first {
+                self.header_width = cells.len();
+                self.extent.header.push_str(EMPTY_ROW);
+            }
             return Ok(());
         }
         self.flush_empty_rows();
+        let start = self.part.len();
+        if first {
+            self.header_width = cells.len();
+            if self
+                .merges
+                .iter()
+                .any(|&(top, _, rows, _)| top == 0 && rows > 1)
+            {
+                // On a further sheet, a range down from the header is not
+                // more than the header's row.
+                self.push_row(row, cells, 1);
+                self.extent.header.push_str(&self.part[start..]);
+                self.part.truncate(start);
+            }
+        }
+        self.push_row(row, cells, self.extent.size.rows - row);
+        if first && self.extent.header.is_empty() {
+            self.extent.header.push_str(&self.part[start..]);
+        }
+        self.row = row + 1;
+        if self.part.len() >= PART_SIZE {
+            self.spill()?;
+        }
+        Ok(())
+    }
+
+    /// A row's element, its merged ranges at most `most_rows` tall.
+    #[inline(never)]
+    fn push_row(
+        &mut self,
+        row: usize,
+        cells: &[(Written<'_>, Option<usize>, Option<&str>)],
+        most_rows: usize,
+    ) {
         self.part.push_str("<table:table-row>");
         let mut empty_run = 0usize;
         for (column, (cell, style, shown)) in cells.iter().enumerate() {
@@ -270,7 +378,7 @@ impl<W: Write> OdsWriter<W> {
                 .merges
                 .iter()
                 .find(|(top, left, _, _)| *top == row && *left == column)
-                .map(|(_, _, rows, columns)| (*rows, *columns));
+                .map(|(_, _, rows, columns)| ((*rows).min(most_rows), *columns));
             let covered = span.is_none()
                 && self.merges.iter().any(|(top, left, rows, columns)| {
                     (*top..top + rows).contains(&row) && (*left..left + columns).contains(&column)
@@ -362,11 +470,6 @@ impl<W: Write> OdsWriter<W> {
             self.part.push_str("<table:table-cell/>");
         }
         self.part.push_str("</table:table-row>");
-        self.row = row + 1;
-        if self.part.len() >= PART_SIZE {
-            self.spill()?;
-        }
-        Ok(())
     }
 
     fn push_empty(&mut self, count: usize) {
@@ -385,9 +488,7 @@ impl<W: Write> OdsWriter<W> {
     fn flush_empty_rows(&mut self) {
         match self.empty_rows {
             0 => return,
-            1 => self
-                .part
-                .push_str("<table:table-row><table:table-cell/></table:table-row>"),
+            1 => self.part.push_str(EMPTY_ROW),
             count => {
                 let _ = write!(
                     self.part,
@@ -405,8 +506,9 @@ impl<W: Write> OdsWriter<W> {
         Ok(())
     }
 
-    /// Closes the last sheet and the package; returns the sink.
-    pub fn finish(mut self) -> io::Result<W> {
+    /// Closes the last sheet and the package; returns the sink, and what
+    /// did not fit.
+    pub fn finish(mut self) -> io::Result<(W, Overflows)> {
         self.close_sheet()?;
         self.part
             .push_str("</office:spreadsheet></office:body></office:document-content>");
@@ -427,7 +529,8 @@ impl<W: Write> OdsWriter<W> {
         self.zip.add_deflated("meta.xml", META.as_bytes())?;
         self.zip
             .add_deflated("META-INF/manifest.xml", MANIFEST.as_bytes())?;
-        self.zip.finish()
+        let sink = self.zip.finish()?;
+        Ok((sink, self.extent.finish()))
     }
 }
 
@@ -486,13 +589,17 @@ fn sheet_name(name: &str) -> String {
     }
 }
 
+fn numbered_name(name: &str, number: usize) -> String {
+    format!("{name} ({number})")
+}
+
 /// `name`, or `name (2)` and on when an earlier sheet has it (names are
 /// compared without case). `taken` holds each in lower case.
 fn unique_name(name: &str, taken: &mut HashSet<String>) -> String {
     let mut candidate = name.to_string();
     let mut number = 2;
     while !taken.insert(candidate.to_lowercase()) {
-        candidate = format!("{name} ({number})");
+        candidate = numbered_name(name, number);
         number += 1;
     }
     candidate

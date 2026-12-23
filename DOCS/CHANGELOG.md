@@ -6,8 +6,15 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- A table longer than a sheet can be no longer loses its end. Excel and LibreOffice open 1,048,576 rows a sheet and Numbers 1,000,000; past that, CSV, TSV, JSON, JSON Lines and every other source were written to Excel and ODS files as one longer sheet with nothing said, and to Numbers with a warning only. The table now continues on further sheets, "Sales", "Sales (2)" and so on, each starting with the header row again, and the report says so (exit code 2). A first row that holds a number, date or boolean is not taken for a header in CSV, TSV and spreadsheets, and not repeated. Memory is what it was for the streamed formats.
+- Cells past the last column a sheet can have (16,384; 1,000 in Numbers) are left out and reported; they were written where no program reads them.
+- A sheet name with characters past U+FFFF (emoji) is cut to the 31 UTF-16 units Excel allows, not to 31 characters.
+
 ### Changed
 
+- Size budgets of `sublime-data` raised for tables longer than a sheet, to about 1% over what is built: 711,000 bytes and 1,149,000 for the fast one (704,257 and 1,137,909).
 - Size budgets raised for SQLite, each to about 1% over what is built: the binary to 8,759,000 bytes (it is 8,671,960), the modules to 4,913,000, 8,283,000 and 7,805,000 (4,864,000, 8,200,951 and 7,727,756), and `sublime-data` to 703,000 and 1,132,000 (695,401 and 1,120,123).
 
 ### Added

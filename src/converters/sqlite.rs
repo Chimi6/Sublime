@@ -106,14 +106,18 @@ pub static SQLITE_TO_ODS: SqliteTo = SqliteTo {
 };
 
 #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
-const WORKBOOK_NOTE: &str = "each table a worksheet (or the one --sheet picks), the column names as its first row; numbers as numbers, integers of more than fifteen digits as text, text as text whatever it looks like, NULL as an empty cell, binary as base64 text; column types, keys, indexes, triggers, views, and virtual tables are dropped";
+const WORKBOOK_NOTE: &str = crate::converters::sheets::sheet_note!(
+    "each table a worksheet (or the one --sheet picks), the column names as its first row; numbers as numbers, integers of more than fifteen digits as text, text as text whatever it looks like, NULL as an empty cell, binary as base64 text; column types, keys, indexes, triggers, views, and virtual tables are dropped"
+);
 
 #[cfg(any(feature = "iwork", not(feature = "trimmed")))]
 pub static SQLITE_TO_NUMBERS: SqliteTo = SqliteTo {
     name: "sqlite-to-numbers",
     to: &formats::NUMBERS,
     target: Target::Numbers,
-    note: "each table a sheet of one table (or the one --sheet picks), the column names as its header; numbers as numbers, integers of more than fifteen digits as text, text as text whatever it looks like, NULL as an empty cell, binary as base64 text; column types, keys, indexes, triggers, views, and virtual tables are dropped",
+    note: crate::converters::sheets::numbers_note!(
+        "each table a sheet of one table (or the one --sheet picks), the column names as its header; numbers as numbers, integers of more than fifteen digits as text, text as text whatever it looks like, NULL as an empty cell, binary as base64 text; column types, keys, indexes, triggers, views, and virtual tables are dropped"
+    ),
 };
 
 impl From<SqliteError> for ConvertError {
@@ -732,6 +736,8 @@ impl SqliteTo {
         let effort = context.options.effort.unwrap_or_default();
         let first = tables.first().map_or("", |table| table.name.as_str());
         let mut writer = XlsxWriter::new(output, first, effort)?;
+        writer.set_first_row(crate::io::sheets::FirstRow::Header);
+        writer.expect_sheets(&mut tables.iter().map(|table| table.name.as_str()));
         for (index, info) in tables.iter().enumerate() {
             if index > 0 {
                 writer.next_sheet(&info.name)?;
@@ -744,7 +750,7 @@ impl SqliteTo {
                 .collect();
             writer.write_cells(&header)?;
             let mut long = 0u64;
-            let rows = self.read(database, info, &table, context, &mut |row, lost| {
+            self.read(database, info, &table, context, &mut |row, lost| {
                 let held: Vec<Held<'_>> = held_cells(row, lost);
                 let cells: Vec<(XlsxCell<'_>, Option<&str>)> =
                     held.iter().map(|cell| (cell.cell(), None)).collect();
@@ -755,7 +761,6 @@ impl SqliteTo {
                 writer.write_cells(&cells)?;
                 Ok(())
             })?;
-            warn_of_size(info, rows, table.width(), context);
             if long > 0 {
                 context.warning(format!(
                     "table '{}': {long} cell(s) are longer than the {LONGEST_CELL} characters Excel opens",
@@ -763,7 +768,8 @@ impl SqliteTo {
                 ));
             }
         }
-        writer.finish()?;
+        let (_, overflows) = writer.finish()?;
+        crate::converters::sheets::report(self.name, overflows, context);
         Ok(())
     }
 
@@ -780,6 +786,8 @@ impl SqliteTo {
         let effort = context.options.effort.unwrap_or_default();
         let first = tables.first().map_or("", |table| table.name.as_str());
         let mut writer = OdsWriter::new(output, first, effort)?;
+        writer.set_first_row(crate::io::sheets::FirstRow::Header);
+        writer.expect_sheets(&mut tables.iter().map(|table| table.name.as_str()));
         for (index, info) in tables.iter().enumerate() {
             if index > 0 {
                 writer.next_sheet(&info.name)?;
@@ -791,16 +799,16 @@ impl SqliteTo {
                 .map(|name| (XlsxCell::Text(name), None, None))
                 .collect();
             writer.write_cells(&header)?;
-            let rows = self.read(database, info, &table, context, &mut |row, lost| {
+            self.read(database, info, &table, context, &mut |row, lost| {
                 let held: Vec<Held<'_>> = held_cells(row, lost);
                 let cells: Vec<(XlsxCell<'_>, Option<&str>, Option<&str>)> =
                     held.iter().map(|cell| (cell.cell(), None, None)).collect();
                 writer.write_cells(&cells)?;
                 Ok(())
             })?;
-            warn_of_size(info, rows, table.width(), context);
         }
-        writer.finish()?;
+        let (_, overflows) = writer.finish()?;
+        crate::converters::sheets::report(self.name, overflows, context);
         Ok(())
     }
 
@@ -845,6 +853,7 @@ impl SqliteTo {
             let table = database.table(info)?;
             let mut written = NumbersTable {
                 name: "Table 1".to_string(),
+                first_row: crate::io::sheets::FirstRow::Header,
                 ..NumbersTable::default()
             };
             let mut cells: Vec<String> = table.names().map(str::to_string).collect();
@@ -854,7 +863,7 @@ impl SqliteTo {
                 }
             }
             written.rows.push_row(cells.iter().map(String::as_str));
-            let rows = self.read(database, info, &table, context, &mut |row, lost| {
+            self.read(database, info, &table, context, &mut |row, lost| {
                 let index = written.rows.len();
                 for (column, (value, cell)) in row.values().zip(&mut cells).enumerate() {
                     cell.clear();
@@ -888,21 +897,14 @@ impl SqliteTo {
                 written.rows.push_row(cells.iter().map(String::as_str));
                 Ok(())
             })?;
-            if rows >= 1_000_000 || table.width() > 1_000 {
-                context.warning(format!(
-                    "table '{}' is {} rows by {} columns with its header, past the 1,000,000 rows and 1,000 columns Numbers opens",
-                    info.name,
-                    rows + 1,
-                    table.width()
-                ));
-            }
             sheets.push(NumbersSheet {
                 name: info.name.clone(),
                 tables: vec![written],
             });
         }
-        write_numbers_to(sheets, output)
+        let overflows = write_numbers_to(sheets, output)
             .map_err(crate::converters::pages_to_json::package_error)?;
+        crate::converters::sheets::report(self.name, overflows, context);
         Ok(())
     }
 }
@@ -914,18 +916,6 @@ const LONGEST_CELL: usize = 32_767;
 #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
 fn is_long(text: &str) -> bool {
     text.len() > LONGEST_CELL && text.encode_utf16().count() > LONGEST_CELL
-}
-
-/// Excel and LibreOffice open sheets of the same size.
-#[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
-fn warn_of_size(info: &TableInfo, rows: u64, columns: usize, context: &mut Context<'_>) {
-    if rows >= 1_048_576 || columns > 16_384 {
-        context.warning(format!(
-            "table '{}' is {} rows by {columns} columns with its header, past the 1,048,576 rows and 16,384 columns Excel and LibreOffice open; CSV has no such limit",
-            info.name,
-            rows + 1
-        ));
-    }
 }
 
 /// A value as a spreadsheet's cell holds it.
