@@ -406,6 +406,10 @@ impl Packets for Mp3Packets {
         }))
     }
 
+    fn passed(&self) -> (u64, bool) {
+        self.framer.passed()
+    }
+
     fn advance(&mut self, _taken: usize) -> Result<(), DecodeError> {
         self.feed.skip(&mut self.source, self.pending as u64)?;
         self.pending = 0;

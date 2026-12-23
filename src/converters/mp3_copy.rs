@@ -33,18 +33,19 @@ use crate::io::id3::{MAX_TAG_BYTES, write_id3};
 use crate::io::mp3::description::{BYTES, Description, Extension, MOST, Tally, cuts, header_for};
 use crate::io::mp3::header::Header;
 use crate::io::mp3::{DECODER_DELAY, decode};
+use crate::media::options::CopyOptions;
 
 /// What a copy keeps and loses.
 const COPY: &str = "an MP3 track (the first, or --audio-track's) is copied frame for frame, not decoded, behind a description frame that states its length and, from the source's edit list or codec delay, the samples a player cuts from its start and end (a cut of fewer than 529 samples at the start, or at the end alone, cannot be stated there and is a loss); --start and --end cut at whole frames, the description stating the exact stretch; tags and pictures go into an ID3 tag; other tracks are left out; a track of another codec, or one whose frames change sample rate or are free format of uneven lengths, is decoded and encoded again";
 
 /// The most samples a description cuts from the start and from the end.
 const MOST_LEAD: u64 = MOST + DECODER_DELAY;
-const MOST_TAIL: u64 = MOST - DECODER_DELAY;
+pub(crate) const MOST_TAIL: u64 = MOST - DECODER_DELAY;
 
 /// The packets asked for before the one a start falls in: the data of a
 /// frame may begin 511 bytes back (255 below MPEG-1), eleven of the
 /// smallest frames.
-const PREROLL: u32 = 16;
+pub(crate) const PREROLL: u32 = 16;
 
 /// The frames held while the one a stretch starts in is looked for.
 const MOST_AHEAD: usize = 64;
@@ -79,8 +80,8 @@ pub fn declined(name: &'static str, why: Option<String>, context: &mut Context<'
 }
 
 /// One frame of a packet.
-struct Piece<'p> {
-    header: Header,
+pub(crate) struct Piece<'p> {
+    pub(crate) header: Header,
     /// Its bytes, as many as the packet has.
     bytes: &'p [u8],
     /// The bytes its header says it takes.
@@ -92,9 +93,9 @@ struct Piece<'p> {
 /// Splits packets into the frames of one stream. Both passes run one,
 /// so that they find the same frames.
 #[derive(Default)]
-struct Splitter {
+pub(crate) struct Splitter {
     /// The stream's first frame's header.
-    first: Option<Header>,
+    pub(crate) first: Option<Header>,
     /// A free-format stream's frame length, without padding.
     free: Option<usize>,
     /// Frames of damaged headers and bytes that are no frame, passed
@@ -112,7 +113,11 @@ fn header_at(packet: &[u8], at: usize) -> Option<Header> {
 impl Splitter {
     /// Hands `take` each frame of `packet`; an error is why the stream
     /// cannot be copied.
-    fn split(&mut self, packet: &[u8], take: &mut dyn FnMut(Piece<'_>)) -> Result<(), String> {
+    pub(crate) fn split(
+        &mut self,
+        packet: &[u8],
+        take: &mut dyn FnMut(Piece<'_>),
+    ) -> Result<(), String> {
         let mut at = 0;
         let mut before = 0u64;
         while let Some(header) = header_at(packet, at) {
@@ -197,35 +202,35 @@ impl Held {
 }
 
 /// The stretch of the decode line the copy is to play.
-struct Wanted {
-    first: u64,
-    last: Option<u64>,
+pub(crate) struct Wanted {
+    pub(crate) first: u64,
+    pub(crate) last: Option<u64>,
     /// `--start` and `--end` were given: no more frames than the stretch
     /// needs.
-    starts: bool,
-    ends: bool,
+    pub(crate) starts: bool,
+    pub(crate) ends: bool,
 }
 
 /// The first pass: which frames are copied, and what is said of them.
-struct Choice {
-    wanted: Wanted,
+pub(crate) struct Choice {
+    pub(crate) wanted: Wanted,
     /// Frames seen so far.
     seen: u64,
     /// Frames before the one the stretch starts in.
     ahead: VecDeque<Held>,
     /// The index of the first frame copied, and the decode-line frame it
     /// starts at.
-    begin: Option<(u64, u64)>,
+    pub(crate) begin: Option<(u64, u64)>,
     /// Nothing more is copied.
     over: bool,
-    tally: Tally,
+    pub(crate) tally: Tally,
     /// Samples the copied frames decode to: all, those before the
     /// stretch, and up to its end.
     samples: u64,
-    lead: u64,
+    pub(crate) lead: u64,
     end: u64,
     /// Where on the decode line the last frame copied ends.
-    reached: u64,
+    pub(crate) reached: u64,
     filled: u64,
     /// The bitrate indexes of the slowest and the fastest frame.
     slowest: u8,
@@ -233,7 +238,7 @@ struct Choice {
 }
 
 impl Choice {
-    fn new(wanted: Wanted) -> Choice {
+    pub(crate) fn new(wanted: Wanted) -> Choice {
         Choice {
             wanted,
             seen: 0,
@@ -252,7 +257,7 @@ impl Choice {
     }
 
     /// The stream's next frame, which starts at `at` on the decode line.
-    fn frame(&mut self, piece: &Piece<'_>, at: u64) {
+    pub(crate) fn frame(&mut self, piece: &Piece<'_>, at: u64) {
         let index = self.seen;
         self.seen += 1;
         if self.over {
@@ -343,7 +348,7 @@ impl Choice {
     }
 
     /// Samples after the stretch.
-    fn tail(&self) -> u64 {
+    pub(crate) fn tail(&self) -> u64 {
         self.samples - self.end.min(self.samples)
     }
 }
@@ -378,7 +383,7 @@ pub fn into_mp3(
                         "the audio track ({codec}) is not MP3"
                     ))));
                 }
-                let Some(wanted) = wanted(&first_pass, context) else {
+                let Some(wanted) = wanted(&first_pass, &context.options.copy) else {
                     return Ok(Copied::Declined(None));
                 };
                 choice = Some(Choice::new(wanted));
@@ -500,12 +505,11 @@ pub fn into_mp3(
 
 /// The stretch of the decode line asked for, as the reading settles it;
 /// none when the track cannot be decoded, and so not counted.
-fn wanted(reading: &Reading, context: &Context<'_>) -> Option<Wanted> {
+pub(crate) fn wanted(reading: &Reading, copy: &CopyOptions) -> Option<Wanted> {
     let (described, info) = (reading.described()?, reading.info()?);
     if !info.decodable {
         return None;
     }
-    let copy = &context.options.copy;
     let rate = f64::from(info.sample_rate);
     let frame_at = |microseconds: u64| (microseconds as f64 / 1e6 * rate).round() as u64;
     let last = match (copy.end.map(frame_at), described.frames) {

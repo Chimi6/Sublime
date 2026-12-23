@@ -14,6 +14,8 @@ a stream copy. The model it converts through is `DOCS/formats/media.md`.
 
 - `mp4`, `mov`, `m4a`, `3gp` read; `mp4`, `mov`, `m4a` written; every
   pair between them, and each into itself. Shipped.
+- `mp3` and `aac` files copied into `mp4`, `mov` and `m4a` (MP3 into `m4a`
+  only when asked): `DOCS/formats/mp3.md`, "Copied into a container".
 - The stream-copy options on all of them (below). Shipped.
 - A push muxer in the library (`io::isobmff::mux::Mp4Writer`) and in the
   WebAssembly module (`createMuxer`), and a planned copy for files that

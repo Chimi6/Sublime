@@ -20,6 +20,8 @@ and `("mkv")`, its tracks from `media::webcodecs`).
   copied bit for bit.
 - From `ogg`, `opus`, `flac` and `ts` into `mkv` (and `webm` where the
   codec allows): shipped.
+- From `mp3` and `aac` into `mkv`, their frames copied: shipped
+  (`DOCS/formats/mp3.md`, "Copied into a container").
 - The sound decoded, with both the audio and the media family: `mkv`
   and `webm` to `wav`, `aiff`, `flac` and `mp3` (an MP3 track into `mp3`
   is copied: `DOCS/formats/mp3.md`; `converters::decode`,

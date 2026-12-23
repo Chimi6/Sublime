@@ -455,14 +455,14 @@ const m4a = sublime.convert(wavBytes, "wav", "m4a", { bitrate: 192 });
   |---|---|
   | `"aac"` | AAC: the sound encoded (an ADTS stream's frames copied, as they are AAC already) |
   | `"flac"` | FLAC in M4A, lossless: a FLAC file's frames copied as they are, other sound decoded and encoded as FLAC |
-  | `"copy"` | the source's stream as it is, never encoded: a FLAC file's frames, an ADTS stream's AAC; refused for anything else (WAV, AIFF, MP3) |
+  | `"copy"` | the source's stream as it is, never encoded: a FLAC file's frames, an ADTS stream's AAC, an MP3's frames (few players take MP3 in an M4A file); refused for samples (WAV, AIFF) |
   | `"auto"` (or absent) | the module's default, below |
 
   The defaults, and what each module can do:
 
   | Module | `convert` into `m4a`, `codec` absent | `remux` into `m4a`, `codec` absent | `codec: "aac"` | `codec: "flac"` |
   |---|---|---|---|---|
-  | full modules (`sublime*.wasm`) and `sublime-audio` | AAC encoded (WAV, AIFF, FLAC, MP3), an ADTS stream's AAC copied | the FLAC frames of a FLAC file copied | `convert` encodes; `remux` is `no-path` (it never encodes) | FLAC: copied from a FLAC file (`convert` and `remux`), encoded from WAV, AIFF, MP3 or ADTS (`convert`) |
+  | full modules (`sublime*.wasm`) and `sublime-audio` | AAC encoded (WAV, AIFF, FLAC, MP3), an ADTS stream's AAC copied | the frames of a FLAC, MP3 or ADTS file copied | `convert` encodes; `remux` is `no-path` (it never encodes), but for an ADTS stream, copied | FLAC: copied from a FLAC file (`convert` and `remux`), encoded from WAV, AIFF, MP3 or ADTS (`convert`) |
   | `sublime-media` (no audio family) | the FLAC frames of a FLAC file copied | the same | `no-path`: this module converts nothing into AAC (the message says so; `createAudioEncoder` is what encodes there) | the FLAC frames of a FLAC file copied |
 
   A FLAC cut (`start`, `end`) on the media module keeps whole frames, while the audio module cuts exactly to the sample.
@@ -1058,7 +1058,13 @@ await sublime.remux(file, "mp4", "mkv");                      // MP4 into Matros
 await sublime.remux(file, "mov", "webm", { noAudio: true });  // a phone's VP9 into WebM
 await sublime.remux(file, "flac", "mkv");                     // a FLAC file into Matroska
 await sublime.remux(file, "flac", "m4a");                     // ... or into M4A (the FLAC frames, in every module)
+await sublime.remux(file, "mp3", "mp4");                      // an MP3 file's frames into MP4, MOV, M4A or Matroska
+await sublime.remux(file, "aac", "mkv");                      // an ADTS stream's too
 ```
+
+An MP3 or ADTS file (modules with the audio family) is read twice before
+the first byte is written out, once to count its frames: `out.read` is
+about twice its size.
 
 An MP4, MOV, M4A or 3GP file is read by its index: its boxes where
 they lie (the index may be at the end), 64 KB at a time, then its

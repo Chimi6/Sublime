@@ -115,6 +115,8 @@ use crate::converters::rows;
 use crate::converters::rows_document;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::rtf;
+#[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+use crate::converters::sound_copy;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::text_to_docx::TextToDocx;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
@@ -640,6 +642,10 @@ pub fn all_converters() -> &'static [Entry] {
         for pair in decode::pairs() {
             all.push(pair.entry());
         }
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        for pair in sound_copy::pairs() {
+            all.push(pair.entry());
+        }
         all
     })
 }
@@ -790,12 +796,31 @@ fn codec_plan(
         }
         return Ok(None);
     }
+    #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+    if let Some(entry) = sound_copy::into_m4a(from) {
+        // An ADTS stream is copied by any choice but FLAC; an MP3 when a
+        // copy is asked for, or by a copy that never encodes: MP3 is not
+        // what players take an M4A file to hold, so a conversion's own
+        // choice is AAC.
+        let adts = from.id == formats::AAC.id;
+        let copied = match codec {
+            AudioCodec::Copy => true,
+            AudioCodec::Auto => copying,
+            AudioCodec::Aac => copying && adts,
+            AudioCodec::Flac => false,
+        };
+        if copied {
+            return Ok(Some(Plan { hops: vec![entry] }));
+        }
+        if copying && codec == AudioCodec::Aac {
+            return refuse(
+                "codec aac encodes the MP3 as AAC, and a copy (remux) never encodes: convert does it, or codec copy copies the MP3 frames into M4A".to_string(),
+            );
+        }
+    }
     #[cfg(any(feature = "audio", not(feature = "trimmed")))]
     if audio::is_audio_format(from) {
         match codec {
-            // The pair from ADTS copies its frames, and refuses rather
-            // than encode with `copy`.
-            AudioCodec::Copy if from.id == formats::AAC.id => {}
             AudioCodec::Copy => {
                 return refuse(format!(
                     "codec copy: a {} file holds samples, not a stream an M4A file holds as it is; codec aac or flac encodes them",

@@ -105,7 +105,8 @@ impl Converter for AudioPair {
     /// An M4A file's track is chosen with `--audio-track`; a cut or
     /// leaving the tags out is a stream copy's: a FLAC track's into
     /// FLAC, an AAC track's into ADTS and an MP3 track's into MP3 (whose
-    /// other tracks are decoded as the containers' are).
+    /// other tracks are decoded as the containers' are), and an ADTS
+    /// stream's into M4A.
     fn options(&self, from: &'static Format, to: &'static Format) -> Vec<Setting> {
         let mut options = from.read_options.to_vec();
         if from.id == formats::M4A.id {
@@ -114,6 +115,9 @@ impl Converter for AudioPair {
             if copied.iter().any(|copied| copied.id == to.id) {
                 options.extend([Setting::Start, Setting::End, Setting::StripMetadata]);
             }
+        }
+        if from.id == formats::AAC.id && to.id == formats::M4A.id {
+            options.extend([Setting::Start, Setting::End]);
         }
         options.extend_from_slice(to.write_options);
         options
@@ -216,23 +220,26 @@ impl AudioPair {
         output: &mut dyn Write,
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
-        use crate::converters::aac_copy::{self, Copied};
+        use crate::converters::sound_copy::{self, Sound, Target};
+        use crate::io::isobmff::mux::Brand;
         let mut rewound = input.into_rewindable()?;
-        match aac_copy::into_m4a(&mut rewound, self.name, output, context)? {
-            Copied::Done => return Ok(()),
-            Copied::Declined(why) => {
-                // `--codec copy` asks for no encoding.
-                let copy_only =
-                    context.options.copy.codec == Some(crate::media::options::AudioCodec::Copy);
-                if copy_only {
-                    let why = why.unwrap_or_else(|| "it is not AAC".to_string());
-                    return Err(ConvertError::Unsupported(format!(
-                        "codec copy: the ADTS stream is not copied into M4A as it is ({why}); codec aac encodes it"
-                    )));
-                }
-                aac_copy::declined(self.name, why, context)
-            }
+        let target = Target::Iso(Brand::M4a);
+        let declined =
+            sound_copy::run(&mut rewound, Sound::Aac, target, self.name, output, context)?;
+        let Some(why) = declined else {
+            return Ok(());
+        };
+        let copy = &context.options.copy;
+        // `--codec copy` asks for no encoding.
+        if copy.codec == Some(crate::media::options::AudioCodec::Copy) {
+            return Err(sound_copy::refused(Sound::Aac, &why));
         }
+        if copy.start.is_some() || copy.end.is_some() {
+            return Err(ConvertError::Unsupported(format!(
+                "the ADTS stream is not copied as it is ({why}), and a cut (--start, --end) is made of a copy: convert it whole, then cut the result"
+            )));
+        }
+        crate::converters::aac_copy::declined(self.name, Some(why), context);
         crate::converter::RewindableRead::rewind(&mut rewound)?;
         self.transcode(Input::Rewindable(&mut rewound), output, context)
     }
@@ -714,7 +721,9 @@ fn copied(read: AudioFormat, write: AudioFormat, decoded: &Fidelity) -> Option<F
     use crate::converters::aac_copy;
     match (read, write) {
         (AudioFormat::M4a, AudioFormat::Aac) => Some(aac_copy::into_adts_fidelity()),
-        (AudioFormat::Aac, AudioFormat::M4a) => Some(aac_copy::into_m4a_fidelity()),
+        (AudioFormat::Aac, AudioFormat::M4a) => {
+            Some(crate::converters::sound_copy::aac_into_m4a_fidelity())
+        }
         (AudioFormat::M4a, AudioFormat::Mp3) => {
             Some(crate::converters::mp3_copy::fidelity(decoded, true))
         }

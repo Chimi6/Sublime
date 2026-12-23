@@ -17,6 +17,9 @@ and writes it with its own decoder and encoder (`src/io/mp3`).
   `DOCS/benchmarks/wav-mp3.md` (decoding: `mp3-wav.md`).
 - MP3 copied, not decoded, out of a container (`src/converters/mp3_copy.rs`,
   with the audio and media families): "Copied out of a container", below.
+- `mp3` into `mkv`, `mp4` and `mov`, and into `m4a` with `--codec copy`:
+  copied, not decoded (`src/converters/sound_copy.rs`, the same
+  families): "Copied into a container", below.
 
 Oracles for the decoder (`tests/mp3_suite.rs`):
 
@@ -76,6 +79,44 @@ dense material more.
 not used: 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256 or
 320 kbps at 32, 44.1 and 48 kHz; 8, 16, 24, 32, 40, 48, 56, 64, 80, 96,
 112, 128, 144 or 160 at the lower rates.
+
+## Copied into a container
+
+An `.mp3` file into Matroska, MP4 or QuickTime is its frames byte for byte
+(`tests/sound_copy.rs`), a packet each. The description frame is not one of
+them: what it says is said the container's way.
+
+- **Gapless.** The samples its `delay` (and the decoder's 529) and `padding`
+  have a player leave out become an MP4's edit list, counted in samples, or
+  Matroska's CodecDelay and DiscardPadding (over as many of the last frames
+  as the padding is long: up to seven at the lower rates). A file that
+  states none has none cut. A file that ends before its stated length has
+  nothing cut from the end; one with more frames than it states (files
+  joined) keeps them all, with a warning.
+- **Tags** and pictures (ID3v2, ID3v1 and APE) become the container's.
+  QuickTime has no place for cover art nor for a tag without an atom of its
+  own: a loss.
+- **`--start` and `--end`** keep whole frames, with those before the start
+  that decoding it needs, and the container's edges have a player play the
+  exact stretch: a container can leave out any number of samples, so no cut
+  plays early.
+- **Damage**: bytes between the frames and a last frame cut short are left
+  out, a loss each.
+- **Declined**: free format, which FFmpeg's decoder does not take from a
+  container. It is decoded and held as FLAC, which is said as a loss.
+
+FFmpeg decodes the Matroska file to what it decodes the `.mp3` to, bit for
+bit. Out of MP4 and MOV it plays the last frame to its end, past where the
+edit list stops, as it does with the files it writes itself; our decoder
+stops at the list.
+
+**Into `m4a`** the default stays AAC, encoded. ISO/IEC 14496-3 lets an MP4
+describe MP3 (object type 0x6B, 0x69 below 32 kHz), but what plays `.m4a`
+expects AAC or Apple Lossless there. We found no statement of Apple's that
+its players take MP3 in one, only scattered reports of MP3 in MP4 silent on
+iPhones, and have not tried it on Apple's devices. `--codec copy` copies
+the frames for whoever knows their player takes them; the browser's
+`remux`, which never encodes, copies them too.
 
 ## Copied out of a container
 

@@ -209,6 +209,53 @@ check(copies > 900, `${copies} copies were held to convert`);
 check(refusals > 50, `${refusals} refusals were held to convert`);
 check(refused > 50, `${refused} copies were refused for a stream the target cannot hold`);
 
+// --- MP3 files and ADTS streams into the containers ---
+// (With the audio family. Into M4A `convert` encodes an MP3 unless a
+// copy is asked for; `remux` never encodes.)
+if (audioFamily) {
+  const has = (bytes, frame) => Buffer.from(bytes).includes(Buffer.from(frame));
+  let sounds = 0;
+  for (const name of ["mp3/lame/tagged.mp3", "mp3/lame/mpeg2-22-stereo.mp3", "aac/lc-128-44-stereo.aac", "aac/he2-24-48.aac"]) {
+    const bytes = new Uint8Array(readFileSync(`tests/fixtures/${name}`));
+    const from = name.split(".").pop();
+    for (const to of ["mkv", "mp4", "mov", "m4a"]) {
+      for (const options of [{}, { start: 0.2, end: 0.6 }, { "strip-metadata": true, layout: "fragmented" }]) {
+        const what = `${name} -> ${to} ${JSON.stringify(options)}`;
+        const wanted = await sublime.convert(bytes, from, to, from === "mp3" && to === "m4a" ? { ...options, codec: "copy" } : options);
+        check(wanted.status.startsWith("converted"), `${what}: ${wanted.status} ${wanted.message}`);
+        // 60 bytes of a frame near the file's end (past its tags, and one
+        // of these runs crosses no frame's edge) lie in the copy as they are.
+        const runs = [200, 270, 340, 410].map((back) => bytes.subarray(bytes.length - back, bytes.length - back + 60));
+        check(options.end || runs.some((run) => has(wanted.bytes, run)), `${what}: the last frames`);
+        const source = counting(bytes);
+        const out = await sublime.remux(source, from, to, options);
+        const said = (result) => JSON.stringify([result.status, result.warnings, result.losses]);
+        // What the pair into M4A declares names the encoder it has too.
+        check(said(out) === said(wanted), `${what}: remux says ${said(out)}, convert ${said(wanted)}`);
+        const { all, ordered } = await written(out, 1000);
+        check(ordered && same(all, wanted.bytes), `${what}: writeTo's bytes`);
+        const blobbed = await sublime.remux(new Blob([bytes]), from, to, options);
+        check(blobbed.blob && same(new Uint8Array(await blobbed.blob.arrayBuffer()), wanted.bytes), `${what}: the blob's bytes`);
+        // The samples of the file, no more and no fewer (Matroska states
+        // its length to the millisecond).
+        if (!options.end) {
+          const heard = await sublime.probeAudio(new Blob([wanted.bytes]));
+          const original = await sublime.probeAudio(new Blob([bytes]));
+          const slack = to === "mkv" ? original.sampleRate / 1000 : 0;
+          check(Math.abs(heard.frames - original.frames) <= slack && heard.codec === original.codec, `${what}: ${heard.codec}, ${heard.frames} frames of ${original.frames}`);
+        }
+        sounds += 1;
+      }
+    }
+  }
+  check(sounds === 48, `${sounds} copies of sound files`);
+  const mp3 = new Uint8Array(readFileSync("tests/fixtures/mp3/lame/cbr-128-44-joint.mp3"));
+  const encoded = await sublime.convert(mp3, "mp3", "m4a");
+  check((await sublime.probeAudio(new Blob([encoded.bytes]))).codec === "aac", "mp3 -> m4a: AAC unless asked otherwise");
+  const never = await sublime.remux(new Blob([mp3]), "mp3", "m4a", { codec: "aac" });
+  check(never.status === "no-path" && never.message.includes("never encodes"), `remux mp3 -> m4a, codec aac: ${never.status} ${never.message}`);
+}
+
 // --- what is not copied this way says so ---
 {
   const clip = new Uint8Array(readFileSync("tests/fixtures/mp4/h264-aac.mp4"));

@@ -583,7 +583,8 @@ conversion runs, with two things changed under them
 `converters::sliced::Sliced` is the copy: `open(from, to, options,
 length, settings)` for a pair of `converters::media` (out of Matroska,
 WebM, Ogg, Opus, MPEG-TS or FLAC, and out of MP4, MOV, M4A or 3GP
-into those; only the pair the registry plans for the two formats, so
+into those, and of an MP3 or ADTS file into MP4, MOV, M4A or Matroska,
+which `converters::sound_copy` reads itself, twice; only the pair the registry plans for the two formats, so
 M4A into FLAC, the audio pair's with the audio family, is not one;
 `MediaPair` is run as `stream::run` a step at a time, `IntoIso` as
 `Pull` into `Mp4Writer` a packet at a time, `FromIso` as `bridge::Drain`

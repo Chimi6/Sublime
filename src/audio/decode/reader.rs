@@ -314,6 +314,14 @@ impl Reading {
         (&self.packet, self.packet_at, self.packet_frames)
     }
 
+    /// Bytes passed over so far that are no packet, and whether the
+    /// file ends inside its last (`Packets::passed`).
+    pub fn passed(&self) -> (u64, bool) {
+        self.source
+            .as_ref()
+            .map_or((0, false), |source| source.passed())
+    }
+
     /// The frames the file says to drop from the end of what the packet
     /// `Step::Packet` announced decodes to (`Packet::trim_end`).
     pub fn packet_trim(&self) -> u64 {

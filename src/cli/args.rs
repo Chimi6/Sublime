@@ -68,8 +68,9 @@ FLAGS
                       downloads), end (the index last), or fragmented (in pieces, for streaming).
                       With any of these a file converts to its own format too (clip.mp4 to cut.mp4).
   --codec <codec>     M4A: aac (encode AAC), flac (lossless: a FLAC file's frames copied, other sound
-                      encoded as FLAC), copy (the stream as it is, never encoded), or auto (the default:
-                      AAC encoded, or with only the media family a FLAC file's frames copied).
+                      encoded as FLAC), copy (the stream as it is, never encoded: a FLAC, MP3 or AAC file's
+                      frames), or auto (the default: AAC encoded, an AAC file's frames copied, or with only
+                      the media family a FLAC file's). Few players take MP3 in an M4A file.
   --adts-tags         AAC (.aac): write the tags in an ID3 tag ahead of the frames. Off by default, the
                       tags dropped (a loss): some players (Firefox) refuse a stream that starts with one.
   --delimiter <char>  CSV: the delimiter read and written (; | or tab). Read CSV finds its own (a semicolon export reads as one) when absent; written CSV uses commas.
