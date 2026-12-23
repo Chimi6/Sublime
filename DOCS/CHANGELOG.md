@@ -9,6 +9,7 @@ section under a version heading.
 ### Fixed
 
 - A damaged JPEG whose numbers run past an integer (coefficients times 16-bit quantization tables, DC differences adding up, refinements of a progressive file) decodes to the same wrong pixels in every build; builds with overflow checks stopped with a panic.
+- A JPEG with a scan for one component that names a DC Huffman table the file does not have is refused with an error; it crashed the program, and the browser modules trapped.
 
 ## [1.8.0] - 2026-12-22
 

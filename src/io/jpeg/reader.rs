@@ -1460,9 +1460,11 @@ impl Decoder<'_> {
         }
         for position in &scan.members {
             let component = &scan.components[*position];
-            let needs_dc = !progressive || scan.spectral_start == 0;
+            // Only a progressive scan has a bit position: a refinement of
+            // the DC reads bits alone.
+            let needs_dc = !progressive || (scan.spectral_start == 0 && scan.high == 0);
             let needs_ac = !progressive || scan.spectral_start > 0;
-            if (needs_dc && scan.high == 0 && self.dc_tables[component.dc_table].is_none())
+            if (needs_dc && self.dc_tables[component.dc_table].is_none())
                 || (needs_ac && self.ac_tables[component.ac_table].is_none())
             {
                 return fail("scan uses a Huffman table that was never defined");
