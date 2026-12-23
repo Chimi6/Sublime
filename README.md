@@ -50,9 +50,9 @@ a GIF's first frame), `animation` (GIF, APNG and WebP with every frame, read and
 `heic`, `svg` (SVG drawn to any image format, and any picture traced into SVG), `pdf-render` (PDF pages drawn to any image format), `audio` (WAV, AIFF, FLAC, MP3, AAC), `media` (the video and audio containers, copied without decoding: MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS), `wma` (Windows Media Audio, read; with `audio` and `media`), and `game` (N64 ROMs). A conversion is in the build when both its
 formats' families are; `sublime formats` lists what the build converts
 and names what it leaves out, and a format left out is refused as "not in
-this build". On Linux the full binary is 5.8 MB; `images,data` is 1.6 MB,
-`images` 1.3 MB, `data,spreadsheets` 1.4 MB, and `documents,pdf,iwork`
-4.6 MB. `DOCS/CONTRIBUTING.md` lists every format's family.
+this build". On Linux the full binary is 10.4 MB; `images,data` is 1.8 MB,
+`images` 1.4 MB, `data,spreadsheets` 1.6 MB, and `documents,pdf,iwork`
+4.9 MB. `DOCS/CONTRIBUTING.md` lists every format's family.
 
 ## Binary or browser
 

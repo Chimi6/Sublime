@@ -2407,9 +2407,9 @@ and `sublime-<bundle>-threads.wasm`:
 
 | Bundle | Families (formats) | Small: bytes, gzip, brotli | Fast | Threaded |
 |---|---|---|---|---|
-| `sublime` | every one | 5,918,992, 2,649,764, 2,106,489 | 9,950,951, 3,740,972, 2,824,518 | 9,297,952, 3,704,834, 2,809,218 |
+| `sublime` | every one | 5,918,822, 2,649,531, 2,103,855 | 9,949,811, 3,740,543, 2,823,276 | 9,297,027, 3,704,445, 2,810,385 |
 | `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF, and a GIF's first frame | 588,081, 258,661, 217,613 | 843,113, 328,685, 264,088 | 827,357, 338,578, 273,982 |
-| `sublime-images-heic` | images and heic: the same and HEIC | 895,055, 383,397, 315,620 | 1,386,026, 517,541, 406,104 | 1,460,431, 570,153, 445,557 |
+| `sublime-images-heic` | images and heic: the same and HEIC | 894,832, 383,262, 315,651 | 1,384,766, 516,916, 405,720 | 1,459,378, 569,611, 444,395 |
 | `sublime-images-svg` | images and svg: the raster formats, SVG drawn into them, and pictures traced into SVG | 1,168,522, 508,455, 416,179 | 1,799,669, 691,817, 540,703 | 1,704,638, 689,531, 544,054 |
 | `sublime-images-animation` | images and animation: the same, and GIF, APNG and WebP with every frame, read and written (`openAnimation`, `createAnimationEncoder`) | 710,817, 310,635, 257,358 | 1,070,256, 411,305, 324,488 | 1,036,581, 418,957, 333,737 |
 | `sublime-pdf` | pdf-render, pdf and images: PDF pages drawn into the raster formats and, with `openPdf`, for a viewer; images set as PDFs | 1,505,438, 755,943, 639,893 | 2,227,794, 956,931, 775,538 | 2,102,502, 952,884, 780,602 |
