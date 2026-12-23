@@ -115,6 +115,7 @@ switch the code reads.
 | `iwork` | Pages, pages-json, Numbers |
 | `images` | PNG, GIF (read, its first frame), JPEG, WebP, BMP, TGA, QOI, PBM, PGM, PPM, PAM, ICO, CUR, TIFF |
 | `heic` | HEIC (turns `images` on) |
+| `pdf-render` | no format of its own: PDF pages drawn as pictures (turns `pdf` and `images` on; without it a PDF gives only the largest image on a page) |
 | `svg` | SVG, drawn by our own renderer, and pictures traced into it (turns `images` on; shares the font reader with `pdf`) |
 | `animation` | APNG, and GIF, WebP and PNG with every frame, read and written, the GIF writer among them (turns `images` on) |
 | `audio` | WAV, AIFF, FLAC, MP3, AAC (ADTS); and the ALAC, Vorbis and Opus decoders (no format of their own: they are the sound of M4A, Ogg and Matroska files, decoded when `media` is in the build too) |

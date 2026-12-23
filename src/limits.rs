@@ -88,6 +88,11 @@ pub const DRAW_BUILD: u64 = 48 << 20;
 /// kilobyte by the time it is drawn).
 pub const DRAW_ELEMENTS: usize = 250_000;
 
+/// The most things a page of a document may paint, and so be held to be
+/// drawn (each takes a few hundred bytes). The busiest maps seen have a
+/// quarter of a million.
+pub const DRAW_ITEMS: u64 = 1_500_000;
+
 /// The most points one shape's outline may have, its curves flattened
 /// and its dashes cut.
 pub const DRAW_POINTS: usize = 1_500_000;

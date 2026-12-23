@@ -77,6 +77,14 @@ pub static FAMILIES: [Family; 12] = [
         carries: &[],
         present: cfg!(any(feature = "pdf", not(feature = "trimmed"))),
     },
+    // Pages drawn as pictures: no format of its own, but what `pdf` reads
+    // turned into what `images` writes (it turns both on).
+    Family {
+        name: "pdf-render",
+        formats: &[],
+        carries: &[],
+        present: cfg!(any(feature = "pdf-render", not(feature = "trimmed"))),
+    },
     Family {
         name: "iwork",
         formats: &[&formats::PAGES, &formats::PAGES_JSON, &formats::NUMBERS],

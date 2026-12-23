@@ -17,6 +17,23 @@ section under a version heading.
 - In Rust, the same as `converters::frames::scan_frames`, `open_frames` and `frame_sink`, over the traits `image::animation::FrameSource` and `FrameSink`.
 - Benchmark pair `gif-apng`, against the `image` crate, ffmpeg, gifski and limetools' imagefx (`DOCS/benchmarks/gif-apng.md`): on a film clip the default GIF is 5% smaller than gifski's at quality 100 and nearer the source, and at `--quality 80` smaller and nearer than gifski's at 90; every frame of a GIF decodes 2.1 to 5.6 times as fast as with the crate.
 - GIF pictures in documents set as PDF, and in SVG drawings, are drawn (the first frame).
+- **PDF pages drawn as pictures** (`sublime convert paper.pdf page.png`), into every image format, with a renderer of our own: paths, clips, strokes and dashes, the device, CIE, ICC, Indexed and Separation colour spaces, text in the file's TrueType, CFF, Type 1 and Type 3 fonts, images with their masks, forms, transparency groups, blend modes and soft masks, all seven kinds of shading, tiling patterns, layers, annotations and form fields. What is not drawn as the file has it is reported by name. Text in the 14 standard fonts that a file does not hold is drawn in outlines the program carries (cut from Liberation and DejaVu, 156 KB; `NOTICE`), the same on every machine and in the browser. See `DOCS/formats/pdf.md`, How a page is drawn.
+- `--pages 1-3,7,9-` (or `all`) draws several pages of a PDF, a file each in a folder named after the output, and `--dpi` says how finely (150 when neither it nor a size is given); `--width`, `--height`, `--fit` and `--scale` size a page as they size a picture, drawn at that size and not resized.
+- In the browser: `sublime.openPdf(bytes)` reads a PDF once and draws its pages at any size as a viewer asks (`pageCount`, `pageSize(page)`, `render(page, { width, signal })` to RGBA pixels, `close()`), alike in the three loaders. A drawing runs in steps of a quarter of a megapixel, and an `AbortSignal` drops one nobody waits for any more between two of them. Ship `sublime-pdf.js` beside the loader. See `wasm/README.md`, PDF pages.
+- The `pdf-render` family, and with it the bundle `sublime-pdf` (small, fast and threaded: PDF pages drawn, and the image formats). The `pdf` family alone, and `sublime-documents`, do not carry the renderer: there a PDF still gives only its page's largest image.
+- Encrypted PDFs that open without a password are read, by the text converters too (RC4 and AES, 40 to 256 bits). One that asks for a password is refused by name.
+- JPEG 2000, JBIG2 and CCITT fax images inside PDFs are read, by our own decoders.
+
+### Changed
+
+- Size budgets raised for PDF pages, each to about 1% over what is built: the binary to 9,448,000 bytes (it is 9,354,392), the modules to 5,380,000, 8,997,000 and 8,472,000 (5,326,128, 8,907,501 and 8,387,243), `sublime-images-svg` to 1,019,000, 1,565,000 and 1,500,000 (1,009,056, 1,549,251 and 1,484,624); the new `sublime-pdf` bundles have 1,487,000, 2,204,000 and 2,081,000 (1,472,349, 2,181,999 and 2,060,850).
+- A PDF converted to an image gives the page as it is drawn; it gave the page's largest image and dropped the rest. A page that is one picture and nothing else (a scan, or an image made a PDF) still gives that picture's own pixels, and a plain JPEG its own bytes.
+
+### Fixed
+
+- Stroked circles, curves and corners in drawings are no longer too dark here and there along the inside of a turn, where the stroke's pieces overlapped: over 40 random circles, 219 pixels are more than 40 of 255 from resvg's, not 787. Fills and straight strokes are what they were.
+- Text in Zapf Dingbats named by its glyphs (`a20`) reads as the check marks and arrows it is, not as letters and digits.
+- PDFs whose first line is missing, whose page tree leads nowhere, or that write spaces after `stream` or numbers like `--5` open.
 
 ### Changed
 

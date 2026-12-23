@@ -109,6 +109,8 @@ mod encode;
 mod media;
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
 mod trace;
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+mod pages;
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -432,6 +434,17 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                     .ok_or_else(|| invalid("a page number from 1"))?;
                 options.page = Some(page);
                 given.push(Setting::Page);
+            }
+            "pages" => {
+                let pages = size::PageRanges::parse(value)
+                    .ok_or_else(|| invalid("page numbers and ranges, such as 1-3,7, or all"))?;
+                options.pages = Some(pages);
+                given.push(Setting::Pages);
+            }
+            "dpi" => {
+                let dpi = size::parse_dpi(value).ok_or_else(|| invalid("a number from 1 to 10000"))?;
+                options.dpi = Some(dpi);
+                given.push(Setting::Dpi);
             }
             "bitrate" => {
                 let bitrate = value
@@ -2704,6 +2717,139 @@ pub extern "C" fn frames_close(handle: u32) {
     animation::drop_encoder(handle as usize);
 }
 
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+/// The fonts the host added, in order.
+fn added_fonts() -> Vec<Arc<Font>> {
+    FONTS.with(|fonts| {
+        let fonts = fonts.borrow();
+        fonts.iter().map(|added| Arc::clone(&added.font)).collect()
+    })
+}
+
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+/// Opens a PDF to draw pages from: a handle, or -1 and why not in the
+/// message buffer. The message buffer otherwise holds
+/// `{"pages":[[width,height],...]}`, each in points as it is shown.
+///
+/// # Safety
+///
+/// `ptr` must have come from `alloc(len)` with `len` bytes written, and
+/// the host must not use or release it afterwards: the module owns it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pdf_open(ptr: *mut u8, len: usize) -> i32 {
+    if ptr.is_null() {
+        set_message("no bytes were given");
+        return -1;
+    }
+    // SAFETY: the caller upholds the contract above; `alloc` made this
+    // buffer with exactly this length and capacity.
+    let bytes = unsafe { Vec::from_raw_parts(ptr, len, len.max(1)) };
+    let handle = match pages::open(bytes, added_fonts()) {
+        Ok(handle) => handle,
+        Err(message) => {
+            set_message(&message);
+            return -1;
+        }
+    };
+    let mut json = String::from("{\"pages\":[");
+    for page in 1..=pages::count(handle) {
+        let (width, height) = pages::size(handle, page).unwrap_or((0.0, 0.0));
+        if page > 1 {
+            json.push(',');
+        }
+        json.push_str(&format!("[{width},{height}]"));
+    }
+    json.push_str("]}");
+    set_message(&json);
+    i32::try_from(handle).unwrap_or(-1)
+}
+
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+/// Starts drawing page `page` (from 1) of an open PDF, sized by options
+/// as `convert_with` takes them (`width`, `height`, `fit`, `scale`,
+/// `dpi`): a drawing's handle, with `{"width","height"}` in pixels in the
+/// message buffer, or -1 and why not there.
+///
+/// # Safety
+///
+/// The pointer and length must describe a region the host wrote into
+/// memory from `alloc` and keeps alive for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pdf_draw(
+    handle: u32,
+    page: u32,
+    options_ptr: *const u8,
+    options_len: usize,
+) -> i32 {
+    // SAFETY: the caller upholds the contract above.
+    let options = unsafe { std::slice::from_raw_parts(options_ptr, options_len) };
+    let drawn = parse_options(options).and_then(|(options, given)| {
+        let is_sized = |setting: &&Setting| setting.resizes() || **setting == Setting::Dpi;
+        if let Some(other) = given.iter().find(|setting| !is_sized(setting)) {
+            return Err(format!("{} has no effect on a page drawn", other.name()));
+        }
+        if let Some(conflict) = options.resize.conflict() {
+            return Err(conflict.replace("--", ""));
+        }
+        pages::draw(handle as usize, page as usize, &options, added_fonts())
+    });
+    match drawn {
+        Ok((drawing, width, height)) => {
+            set_message(&format!("{{\"width\":{width},\"height\":{height}}}"));
+            i32::try_from(drawing).unwrap_or(-1)
+        }
+        Err(message) => {
+            set_message(&message);
+            -1
+        }
+    }
+}
+
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+/// Draws a drawing's next rows: 0 it is done (its RGBA pixels in the
+/// output buffer, `{"losses":[...]}` in the message buffer, and the handle
+/// free again), 1 it failed (why is in the message buffer), 2 there is
+/// more. A host that has moved on calls `pdf_stop` in place of the next.
+#[unsafe(no_mangle)]
+pub extern "C" fn pdf_step(drawing: u32) -> u32 {
+    match pages::step(drawing as usize) {
+        Ok(true) => 2,
+        Ok(false) => {
+            let (pixels, losses) = pages::take(drawing as usize).unwrap_or_default();
+            OUTPUT.with(|output| *output.borrow_mut() = pixels);
+            let mut json = String::from("{\"losses\":[");
+            for (index, loss) in losses.iter().enumerate() {
+                if index > 0 {
+                    json.push(',');
+                }
+                json_string(&mut json, loss);
+            }
+            json.push_str("]}");
+            set_message(&json);
+            CONVERTED
+        }
+        Err(message) => {
+            pages::stop(drawing as usize);
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+/// Drops a drawing that is not wanted any more.
+#[unsafe(no_mangle)]
+pub extern "C" fn pdf_stop(drawing: u32) {
+    pages::stop(drawing as usize);
+}
+
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+/// Closes a PDF. Drawings of its pages already started go on.
+#[unsafe(no_mangle)]
+pub extern "C" fn pdf_close(handle: u32) {
+    pages::close(handle as usize);
+}
+
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 /// What `decode_advance` answers: the reading wants bytes of the file
 /// (`decode_need_offset`, `decode_need_length`), it has described the
@@ -3050,6 +3196,7 @@ fn option_json(json: &mut String, option: &Setting) {
             json_string(json, Dither::default().name());
         }
         Setting::Page => json.push_str(",\"type\":\"integer\",\"min\":1"),
+        Setting::Dpi => json.push_str(",\"type\":\"number\",\"min\":1,\"max\":10000,\"default\":150"),
         Setting::Width | Setting::Height => {
             json.push_str(&format!(
                 ",\"type\":\"integer\",\"min\":1,\"max\":{}",
@@ -3069,7 +3216,11 @@ fn option_json(json: &mut String, option: &Setting) {
         }
         Setting::Scale => json.push_str(",\"type\":\"number\",\"min\":0"),
         Setting::Bitrate => json.push_str(",\"type\":\"integer\",\"min\":8,\"max\":320"),
-        Setting::Sheet | Setting::Delimiter | Setting::Font | Setting::Sizes => {
+        Setting::Sheet
+        | Setting::Delimiter
+        | Setting::Font
+        | Setting::Sizes
+        | Setting::Pages => {
             json.push_str(",\"type\":\"text\"")
         }
         Setting::NoAudio

@@ -77,7 +77,7 @@ fn images<'a>(
                 };
                 match dictionary.get(b"Subtype").and_then(Object::as_name) {
                     Some(b"Image") => {
-                        let raw = Cow::Borrowed(&document.bytes()[range]);
+                        let raw = document.raw(&dictionary, range);
                         out.push(Found::new(dictionary, raw));
                     }
                     Some(b"Form") => {
@@ -85,8 +85,8 @@ fn images<'a>(
                             Some(inner) => document.resolve(inner)?.as_dictionary().cloned(),
                             None => resources.cloned(),
                         };
-                        let content = filter::decode(&dictionary, &document.bytes()[range])
-                            .unwrap_or_default();
+                        let raw = document.raw(&dictionary, range);
+                        let content = filter::decode(&dictionary, &raw).unwrap_or_default();
                         images(document, form_resources.as_ref(), &content, depth + 1, out)?;
                     }
                     _ => {}
@@ -550,7 +550,8 @@ fn open_mask<'a>(
     let Object::Stream(mask_dictionary, range) = document.resolve(reference)? else {
         return Ok(None);
     };
-    let found = Found::new(mask_dictionary, Cow::Borrowed(&document.bytes()[range]));
+    let raw = document.raw(&mask_dictionary, range);
+    let found = Found::new(mask_dictionary, raw);
     let mask = open(document, found, &mut PdfNotes::default())?;
     let fits = (mask.width, mask.height) == (image.width, image.height);
     if !fits || mask.color != ColorType::Gray {
@@ -601,6 +602,23 @@ fn choose<'a>(
     ))
 }
 
+/// A page's one picture, found by whoever ran the page: its pixels as
+/// they are, with its soft mask as alpha. The colour kind is known, and
+/// all that can be is refused, before a row is written.
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+pub(crate) fn picture_rows(
+    document: &Document<'_>,
+    dictionary: &Dictionary,
+    range: std::ops::Range<usize>,
+    sink: &mut dyn RowSink,
+) -> Result<PdfNotes, RowsError> {
+    let raw = document.raw(dictionary, range);
+    let found = Found::new(dictionary.clone(), raw);
+    let mut notes = PdfNotes::default();
+    emit(document, found, &mut notes, sink)?;
+    Ok(notes)
+}
+
 /// The chosen page's image into `sink`.
 pub fn read_pdf_rows(
     reader: &mut dyn Read,
@@ -617,9 +635,21 @@ fn rows(bytes: &[u8], sink: &mut dyn RowSink, page: Option<u32>) -> Result<PdfNo
     let to_rows = |failure: PdfError| RowsError::Png(PngError(failure.0));
     let document = Document::open(bytes).map_err(to_rows)?;
     let (found, mut notes) = choose(&document, page).map_err(to_rows)?;
+    emit(&document, found, &mut notes, sink)?;
+    Ok(notes)
+}
+
+/// An image found on a page, a row at a time, with its soft mask.
+fn emit(
+    document: &Document<'_>,
+    found: Found<'_>,
+    notes: &mut PdfNotes,
+    sink: &mut dyn RowSink,
+) -> Result<(), RowsError> {
+    let to_rows = |failure: PdfError| RowsError::Png(PngError(failure.0));
     let dictionary = found.dictionary.clone();
-    let mut image = open(&document, found, &mut notes).map_err(to_rows)?;
-    let mut mask = open_mask(&document, &dictionary, &image).map_err(to_rows)?;
+    let mut image = open(document, found, notes).map_err(to_rows)?;
+    let mut mask = open_mask(document, &dictionary, &image).map_err(to_rows)?;
     let color = match (&mask, image.color) {
         (None, color) => color,
         (Some(_), ColorType::Gray) => ColorType::GrayAlpha,
@@ -643,7 +673,7 @@ fn rows(bytes: &[u8], sink: &mut dyn RowSink, page: Option<u32>) -> Result<PdfNo
         }
         sink.row(&joined).map_err(RowsError::Io)?;
     }
-    Ok(notes)
+    Ok(())
 }
 
 /// The chosen page's image as a JPEG's own bytes, when it is a plain

@@ -31,6 +31,8 @@ fn convert_with(
         base: None,
         file: None,
         page: None,
+        pages: None,
+        dpi: None,
         font: None,
         fonts: Vec::new(),
         resize: Default::default(),

@@ -128,7 +128,7 @@ Each entry of a format's `read_options` and `write_options`:
   are listed in camel case: `expectedDuration` or
   `"expected-duration"`). `probe` takes none.
 - `type`: `integer` (with `min`, and `max` when there is one), `number`
-  (`scale`: with `min`, which the value must be above), `choice` (with
+  (`scale`: with `min`, which the value must be above; `dpi`, 1 to 10,000), `choice` (with
   `values`, the strings allowed), or `text` (`sizes` is sizes between
   commas; an array of numbers is joined so).
 - `default`: what is used when the option is absent, where that is one
@@ -137,7 +137,8 @@ Each entry of a format's `read_options` and `write_options`:
   part, and `delimiter` is detected when read and a comma when written.
 - `description`: one line for a label or tooltip.
 
-The options are `quality`, `effort`, `sheet`, `page`, and `delimiter`,
+The options are `quality`, `effort`, `sheet`, `page`, `pages` and `dpi`
+(PDF pages drawn, below), and `delimiter`,
 the resize options every image writer takes: `width`, `height`,
 `fit` (`contain`, `cover`, `fill`, `inside`), `scale`, and for ICO
 `sizes` (see `DOCS/RESIZING.md`), and those of the media containers:
@@ -247,6 +248,90 @@ With an opaque picture the first path is a rectangle of the background's
 colour, which a page can leave out for a drawing without one: the shapes
 have holes where it shows through. How it is done, and what traces badly:
 `DOCS/formats/svg.md`, "Tracing a picture".
+
+## PDF pages
+
+`convert(pdf, "pdf", "png", options)` draws a page into any image format:
+the first, or `{ page: 3 }`, or several with `{ pages: "1-3,7,9-" }` or
+`{ pages: "all" }`, which come back as a ZIP of a file each. The size is
+`dpi` (150 when nothing is asked), `width`, `height` and `fit`, or `scale`.
+
+For a viewer, `openPdf` reads the file once and draws its pages as they
+are asked for, to pixels, in all three loaders alike:
+
+```js
+const pdf = await sublime.openPdf(bytes);       // a Uint8Array or ArrayBuffer, copied
+pdf.pageCount;                                  // 14
+pdf.pageSize(1);                                // { width: 612, height: 792 }, in points
+
+const stale = new AbortController();
+const page = await pdf.render(1, { width: 900 * devicePixelRatio, signal: stale.signal });
+context.putImageData(new ImageData(page.data, page.width, page.height), 0, 0);
+page.losses;                                    // what was not drawn as the file has it, by name
+
+await pdf.close();                              // lets the file go
+```
+
+`pageSize(page)` is the page as it is shown, cropped and turned; pages
+count from 1. `render(page, options)` resolves to `{ page, width, height,
+data, losses }`: `data` is a `Uint8ClampedArray` of opaque RGBA that is the
+caller's own. Its size is one of
+
+- `width` or `height` in pixels, the other following from the page's shape;
+  with both, `fit` as for `convert` (`contain` when not said);
+- `scale`, a factor on points, as PDF.js has it: `scale: 1` is 72 dots an
+  inch, `scale: devicePixelRatio * 96 / 72` a page at its paper size;
+- `dpi`; 150 when no size is asked.
+
+An option it does not know is refused by name. The page is drawn from the
+file at each size, so zooming is a new `render` and always sharp; the file,
+its fonts, its colour spaces and its small pictures are not read again.
+
+**Abandoning a drawing.** `signal` is an `AbortSignal`. A drawing runs in
+steps of a quarter of a megapixel (some milliseconds each), and between two
+of them the signal is looked at: an aborted one rejects with the signal's
+reason (an `AbortError`) and its memory is free at once. So a viewer aborts
+the last page's or the last zoom's drawing when the next is wanted:
+
+```js
+let last = null;
+async function show(number, width) {
+  last?.abort();
+  last = new AbortController();
+  try {
+    return await pdf.render(number, { width, signal: last.signal });
+  } catch (error) {
+    if (error.name !== "AbortError") throw error;
+    return null;                                // a newer one took its place
+  }
+}
+```
+
+The first step runs the page's content (reading fonts and decoding images)
+and is the one that is not cut short: some milliseconds for most pages, up
+to a second for one full of large scans. Under `sublime.js` the steps run
+where the caller does, giving other events a turn every 12 ms: use it in a
+worker for a page that must not stutter. Under `sublime-threads.js` they run
+in its worker, and other calls run between them.
+
+Several drawings, of one file or more, may be under way at once and take
+turns; at most 64 files are open and 64 drawings under way. `close()` lets a
+file go, its drawings finishing. After a crash (`Sublime was reloaded`) open
+the file again.
+
+Text in the file's own fonts is drawn in them, and text in the 14 standard
+ones (and Arial, Times New Roman, Courier New) in outlines the module
+carries. Another font that is not in the file is looked for by name among
+those added with `addFont`, then drawn in the standard one most like it (a
+loss, by name); characters those lack, Chinese or Arabic say, come from any
+font added that has them, and are left out, a loss, when none has. Fonts may
+be added after the file is opened.
+
+`openPdf` rejects for what is not a PDF and for one that asks for a password
+(the message says `password`); encrypted files that ask for none open. It is
+in the full modules and the `sublime-pdf` bundle; ship `sublime-pdf.js`
+beside the loader with those (`files` in `bundles.json` lists it).
+`DOCS/formats/pdf.md` says what is drawn and how.
 
 ## Image size and orientation: `probeImage`
 
@@ -2308,11 +2393,12 @@ and `sublime-<bundle>-threads.wasm`:
 
 | Bundle | Families (formats) | Small: bytes, gzip, brotli | Fast | Threaded |
 |---|---|---|---|---|
-| `sublime` | every one | 3,695,287, 1,587,983, 1,257,416 | 6,045,007, 2,222,868, 1,673,327 | 5,731,348, 2,232,978, 1,688,539 |
+| `sublime` | every one | 5,326,128, 2,387,848, 1,903,523 | 8,907,501, 3,356,698, 2,539,341 | 8,387,243, 3,340,898, 2,543,352 |
 | `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF, and a GIF's first frame | 575,241, 253,402, 213,163 | 827,181, 322,086, 259,319 | 811,050, 332,342, 269,496 |
 | `sublime-images-heic` | images and heic: the same and HEIC | 882,479, 377,107, 311,627 | 1,370,086, 510,627, 401,757 | 1,444,147, 563,973, 440,066 |
 | `sublime-images-svg` | images and svg: the raster formats, SVG drawn into them, and pictures traced into SVG | 1,129,615, 493,652, 403,254 | 1,744,404, 669,722, 523,992 | 1,655,432, 668,396, 527,955 |
 | `sublime-images-animation` | images and animation: the same, and GIF, APNG and WebP with every frame, read and written (`openAnimation`, `createAnimationEncoder`) | 698,005, 305,412, 253,071 | 1,054,150, 404,505, 319,744 | 1,020,103, 412,497, 328,710 |
+| `sublime-pdf` | pdf-render, pdf and images: PDF pages drawn into the raster formats and, with `openPdf`, for a viewer; images set as PDFs | 1,472,349, 742,105, 629,334 | 2,181,999, 939,626, 761,928 | 2,060,850, 934,801, 767,722 |
 | `sublime-audio` | audio and media: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 826,616, 379,187, 317,352 | 1,352,399, 515,742, 404,652 | 1,370,233, 552,286, 433,921 |
 | `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (of the audio codecs, only `createAudioEncoder`'s AAC encoder) | 735,426, 341,202, 287,408 | 1,216,036, 468,384, 370,047 | 1,145,268, 471,884, 374,523 |
 | `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists, SQLite (read), Excel, OpenDocument spreadsheet | 568,033, 249,053, 207,179 | 882,086, 336,944, 265,428 | none |
@@ -2346,7 +2432,9 @@ back `unknown-format` with a message naming the bundle's families:
 `'heic' (HEIC image) is not in this build: it comes with the heic family,
 and this build has the images family`. `encodeRGBA` and `encodeRGB` in a
 bundle without images (`audio`, `media`, `data`) come back the same way for any
-image format. A bundle with neither PDF nor SVG (`images`, `images-heic`, `audio`,
+image format. In `sublime-documents.wasm` a PDF is read for its
+text and written, and its pages are not drawn: `openPdf` throws "PDF pages
+are not drawn in this build". A bundle with neither PDF nor SVG (`images`, `images-heic`, `audio`,
 `media`, `data`) has no fonts to take: `addFont` throws "fonts are for writing
 PDF and drawing SVG, which are not in this build" and `uncovered(text)` finds nothing.
 The video and audio containers are the `media` family, which

@@ -429,7 +429,7 @@ impl<'d, 'a> Interpreter<'d, 'a> {
 
 /// A PDF text string: UTF-16 after its byte-order mark, UTF-8 after its
 /// (PDF 2.0), and otherwise PDFDocEncoding, read here as Latin-1.
-fn text_string(bytes: &[u8]) -> String {
+pub(super) fn text_string(bytes: &[u8]) -> String {
     if let Some(units) = bytes.strip_prefix(&[0xFE, 0xFF]) {
         let units = units
             .chunks(2)

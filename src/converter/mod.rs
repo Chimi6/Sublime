@@ -321,6 +321,11 @@ pub struct ConvertOptions {
     /// The page to read from a paged document (PDF): 1-based, the first
     /// when absent.
     pub page: Option<u32>,
+    /// The pages of a paged document drawn as pictures, one each; the one
+    /// `page` names when absent.
+    pub pages: Option<crate::image::size::PageRanges>,
+    /// The dots an inch pages are drawn at (`Setting::Dpi`).
+    pub dpi: Option<f64>,
     /// A font file (TrueType, `.ttf`) to set a written document's body
     /// text in (PDF); the standard fonts, with the machine's fonts for
     /// other scripts, when absent.

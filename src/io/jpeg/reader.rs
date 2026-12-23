@@ -78,6 +78,27 @@ pub fn read_jpeg_rows(
     Ok(decoder.notes)
 }
 
+/// Reads a JPEG's samples as another file's image holds them (a PDF's):
+/// not turned upright, and in the components they stand for, so that a
+/// four-component image comes as CMYK, four bytes a pixel under
+/// `ColorType::Rgba`. `transform` is what the file around it says of the
+/// colour coding, where the JPEG itself says nothing.
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+pub fn read_jpeg_samples(
+    bytes: &[u8],
+    transform: Option<u8>,
+    sink: &mut dyn RowSink,
+) -> Result<JpegNotes, RowsError> {
+    let mut decoder = Decoder::new(bytes);
+    decoder.takes_four = true;
+    decoder.told_transform = transform;
+    decoder.run(sink).map_err(|error| match error {
+        Failure::Jpeg(error) => RowsError::Png(crate::io::png::PngError(error.0)),
+        Failure::Io(error) => RowsError::Io(error),
+    })?;
+    Ok(decoder.notes)
+}
+
 /// The Exif orientation tag of a JPEG file, if it has one: what reading
 /// it turns the image by (a value outside 1 to 8 turns nothing).
 pub fn exif_orientation_of(bytes: &[u8]) -> Option<u16> {
@@ -445,6 +466,10 @@ struct Decoder<'a> {
     frame: Option<Frame>,
     restart_interval: usize,
     adobe_transform: Option<u8>,
+    /// Whether an image of four components is handed on, and what the
+    /// file around the JPEG says of its colour coding.
+    takes_four: bool,
+    told_transform: Option<u8>,
     jfif: bool,
     notes: JpegNotes,
     /// Coefficients per component (blocks in the padded grid, 64 each),
@@ -478,6 +503,8 @@ impl<'a> Decoder<'a> {
             frame: None,
             restart_interval: 0,
             adobe_transform: None,
+            takes_four: false,
+            told_transform: None,
             jfif: false,
             notes: JpegNotes::default(),
             coefficients: Vec::new(),
@@ -749,7 +776,7 @@ impl<'a> Decoder<'a> {
                 "image dimensions are zero (a height given by a DNL marker is not supported)",
             );
         }
-        if !(count == 1 || count == 3) {
+        if !(count == 1 || count == 3 || (count == 4 && self.takes_four)) {
             return fail(format!(
                 "{count}-component images (CMYK, YCCK) are not supported"
             ));
@@ -797,7 +824,16 @@ impl<'a> Decoder<'a> {
             component.blocks_wide = mcus_wide * component.h;
             component.blocks_high = mcus_high * component.v;
         }
-        if !Image::dimensions_fit(width, height, 3) {
+        if self.takes_four && self.adobe_transform.is_none() {
+            let is_named_rgb = matches!(&components[..], [red, green, blue]
+                if [red.id, green.id, blue.id] == *b"RGB" && !self.jfif);
+            self.adobe_transform = if is_named_rgb {
+                Some(0)
+            } else {
+                self.told_transform
+            };
+        }
+        if !Image::dimensions_fit(width, height, count.max(3)) {
             return fail("image is too large");
         }
         self.notes.progressive = progressive;
@@ -905,11 +941,7 @@ impl<'a> Decoder<'a> {
             mcus_high: frame.mcus_high,
             progressive: false,
         };
-        let color = if frame.components.len() == 1 {
-            ColorType::Gray
-        } else {
-            ColorType::Rgb
-        };
+        let color = color_of(&frame);
         self.metadata(sink);
         self.emitted = true;
         sink.start(frame.width, frame.height, color)?;
@@ -1312,6 +1344,32 @@ fn emit_mcu_row(
         let rgb = frame.components.len() == 3 && adobe_transform == Some(0);
         match frame.components.len() {
             1 => out_row[..width].copy_from_slice(&upsampled[0][..width]),
+            4 => {
+                // Coded as YCCK, the first three come out as RGB, which
+                // is what the inks leave.
+                if adobe_transform == Some(2) {
+                    let mut colors = vec![0u8; width * 3];
+                    let planes = (&upsampled[0], &upsampled[1], &upsampled[2]);
+                    ycbcr_to_rgb(
+                        &planes.0[..width],
+                        &planes.1[..width],
+                        &planes.2[..width],
+                        &mut colors,
+                    );
+                    for (x, pixel) in out_row.chunks_exact_mut(4).take(width).enumerate() {
+                        for (ink, channel) in pixel.iter_mut().zip(&colors[x * 3..x * 3 + 3]) {
+                            *ink = 255 - channel;
+                        }
+                        pixel[3] = upsampled[3][x];
+                    }
+                } else {
+                    for (x, pixel) in out_row.chunks_exact_mut(4).take(width).enumerate() {
+                        for (ink, plane) in pixel.iter_mut().zip(upsampled.iter()) {
+                            *ink = plane[x];
+                        }
+                    }
+                }
+            }
             _ if rgb => {
                 for x in 0..width {
                     out_row[x * 3] = upsampled[0][x];
@@ -1330,6 +1388,15 @@ fn emit_mcu_row(
         *emitted += 1;
     }
     Ok(())
+}
+
+/// The rows a frame's components are handed on as.
+fn color_of(frame: &Frame) -> ColorType {
+    match frame.components.len() {
+        1 => ColorType::Gray,
+        4 => ColorType::Rgba,
+        _ => ColorType::Rgb,
+    }
 }
 
 /// The row above or below `y` in the plane, its context rows included.
@@ -1619,11 +1686,7 @@ impl Decoder<'_> {
             .frame
             .as_ref()
             .ok_or_else(|| JpegError("no frame".to_string()))?;
-        let color = if frame.components.len() == 1 {
-            ColorType::Gray
-        } else {
-            ColorType::Rgb
-        };
+        let color = color_of(frame);
         sink.start(frame.width, frame.height, color)?;
         let rows_per_mcu = frame.v_max * 8;
         let stride = frame.width as usize * color.channels();

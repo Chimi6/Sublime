@@ -898,7 +898,9 @@ fn check_and_formats_list_the_options_honoured() {
     let none = run(&["check", "json", "yaml"]);
     assert!(stdout(&none).contains("options: none"));
     let formats = run(&["formats"]);
-    assert!(stdout(&formats).contains("read: --page; written: --font"));
+    assert!(
+        stdout(&formats).contains("read: --page, --pages, --dpi (default 150); written: --font")
+    );
 }
 
 fn stdout_bytes(output: &Output) -> &[u8] {

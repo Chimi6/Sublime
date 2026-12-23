@@ -70,6 +70,10 @@ node wasm/remux.mjs "$fast_module"
 # an hour's WAV made as it is read, on the same loaders and modules.
 node wasm/decode.mjs "$module"
 node wasm/decode.mjs "$fast_module"
+# PDF pages drawn from an open file (`openPdf`), on the same loaders and
+# modules.
+node wasm/pdf.mjs "$module"
+node wasm/pdf.mjs "$fast_module"
 # A file opened for its packets (`openDemuxer`): every demuxer fixture's
 # index, flags, packets and description against what ffprobe and ffmpeg's
 # trace of the packets' headers say (tests/fixtures/demux/*.expected).
@@ -94,6 +98,7 @@ node wasm/decode.mjs "$threads_module" threads
 node wasm/demux.mjs "$threads_module" threads
 node wasm/trace.mjs "$threads_module" threads
 node wasm/animation.mjs "$threads_module" threads
+node wasm/pdf.mjs "$threads_module" threads
 # The crash of a thread that had not seen the memory grow: 200 first
 # conversions on new instances, several at once (about 25 s on four cores),
 # then the module's allocator stressed on 60 more (`stressMemory`).

@@ -21,6 +21,7 @@ bundles=(
   "images-heic heic threads"
   "images-svg svg threads"
   "images-animation animation threads"
+  "pdf pdf-render threads"
   "audio audio,media threads"
   "media media threads"
   "data data,spreadsheets -"

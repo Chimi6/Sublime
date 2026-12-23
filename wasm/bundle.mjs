@@ -54,6 +54,7 @@ if (process.argv[2] === "--manifest") {
   const onlyFor = {
     "sublime-media.js": (bundle) => bundle.media,
     "sublime-trace.js": (bundle) => bundle.tracing,
+    "sublime-pdf.js": (bundle) => bundle.pages,
     "sublime-decode.js": (bundle) => bundle.decodeAudio || bundle.audioEncoders.length > 0,
     "sublime-animation.js": (bundle) => bundle.animation,
   };
@@ -91,7 +92,8 @@ const [threadedPath, fullThreadedPath] = threadsAt >= 0 ? args.slice(threadsAt +
 const [familyList, smallPath, fastArgument] = threadsAt >= 0 ? args.slice(0, threadsAt) : args;
 const fastPath = fastArgument && fastArgument !== "-" ? fastArgument : null;
 const families = familyList.split(",");
-for (const family of ["heic", "svg", "animation"]) {
+if (families.includes("pdf-render") && !families.includes("pdf")) families.push("pdf");
+for (const family of ["heic", "svg", "animation", "pdf-render"]) {
   if (families.includes(family) && !families.includes("images")) families.push("images");
 }
 for (const family of families) {
@@ -108,7 +110,8 @@ if (!has("media")) {
   mkdirSync(loaders, { recursive: true });
   // The animation family ships `sublime-animation.js`.
   const animation = has("animation") ? ["sublime-animation.js"] : [];
-  for (const name of ["sublime.js", "sublime-threads.js", "sublime-threads-worker.js", ...animation]) {
+  const pages = has("pdf-render") ? ["sublime-pdf.js"] : [];
+  for (const name of ["sublime.js", "sublime-threads.js", "sublime-threads-worker.js", ...animation, ...pages]) {
     copyFileSync(new URL(name, import.meta.url), new URL(name, loaders));
   }
   // Its loaders do ask for this one, and only with the svg family.
@@ -130,7 +133,7 @@ const same = (one, other) => one.length === other.length && one.every((byte, ind
 const listed = small.formats().map((format) => format.id);
 const inFamilies = new Set(families.flatMap((family) => [...FAMILIES[family], ...(CARRIES[family] ?? [])]));
 for (const id of listed) check(inFamilies.has(id), `lists ${id}, of a family left out`);
-for (const family of families) {
+for (const family of families.filter((name) => FAMILIES[name].length)) {
   check(FAMILIES[family].some((id) => listed.includes(id)), `lists nothing of ${family}`);
 }
 check(small.paths().every((path) => listed.includes(path.from) && listed.includes(path.to)), "paths name only listed formats");
@@ -247,6 +250,20 @@ if (has("svg")) {
   convert("circle", drawing, "svg", "ico");
   const traced = decode(convert("circle", png, "png", "svg", { colors: 2 }));
   check(traced.startsWith("<svg") && traced.includes('fill="#f00"'), `png -> svg: ${traced.slice(0, 200)}`);
+}
+if (has("pdf-render")) {
+  const page = read("pdf/render/jbig2-text.pdf");
+  const png = convert("jbig2-text", page, "pdf", "png", { dpi: 144 });
+  const width = new DataView(png.buffer, png.byteOffset).getUint32(16);
+  check(width === 122, `a page 61 points wide at 144 dots an inch is ${width} wide`);
+  const open = await small.openPdf(page);
+  const drawn = await open.render(1, { width: 61 });
+  check(drawn.data.length === 61 * 47 * 4 && drawn.losses.length === 0, `openPdf draws a page: ${drawn.losses}`);
+  await open.close();
+} else {
+  let refused = null;
+  await small.openPdf(new Uint8Array(4)).catch((error) => { refused = error.message; });
+  check(refused?.includes("pdf-render"), `openPdf names the family it comes with: ${refused}`);
 }
 if (has("images", "pdf")) {
   const pdf = convert("basn6a08", read("png/basn6a08.png"), "png", "pdf");
@@ -580,7 +597,7 @@ for (const line of readFileSync(`${directory}/cases.txt`, "utf8").split("\n")) {
   if (result.status === "no-path") continue;
   hostileCases.push({ name, bytes, from, to: target, expect });
   const ended = result.status.startsWith("converted") ? "ok" : "error";
-  check(!result.crashed && ended === expect, `hostile ${name} -> ${to}: ${result.status} ${result.message}, expected ${expect}`);
+  check(!result.crashed && (ended === expect || expect === "any"), `hostile ${name} -> ${to}: ${result.status} ${result.message}, expected ${expect}`);
 }
 
 // The threaded bundle, and the full threaded module on the same cases.
@@ -604,7 +621,7 @@ if (threadedPath) {
   for (const { name, bytes, from, to, expect } of hostileCases) {
     const result = await threaded.convert(bytes, from, to);
     const ended = result.status.startsWith("converted") ? "ok" : "error";
-    check(!result.crashed && ended === expect, `threaded hostile ${name} -> ${to}: ${result.status} ${result.message}, expected ${expect}`);
+    check(!result.crashed && (ended === expect || expect === "any"), `threaded hostile ${name} -> ${to}: ${result.status} ${result.message}, expected ${expect}`);
   }
   if (has("images")) {
     const pixels = await threaded.encodeRGBA(wide, high, rgba, "png");

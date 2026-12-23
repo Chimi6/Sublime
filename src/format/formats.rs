@@ -325,7 +325,7 @@ pub static PDF: Format = Format {
     magic: Some(b"%PDF-"),
     category: Category::Document,
     also_pictures: true,
-    read_options: &[Setting::Page],
+    read_options: &[Setting::Page, Setting::Pages, Setting::Dpi],
     write_options: &[
         Setting::Font,
         Setting::Effort,

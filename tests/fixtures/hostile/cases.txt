@@ -1,6 +1,7 @@
 # Hostile inputs from the November 2026 audit (ids in each name): the file,
 # the extension to convert it to, and how it must end: "error" (exit 1,
-# a clean refusal) or "ok" (exit 0 or 2). Never a signal or a hang.
+# a clean refusal), "ok" (exit 0 or 2), or "any" of the two where builds
+# differ. Never a signal or a hang.
 # Read by tests/hostile.rs (the binary) and wasm/hostile.mjs (the module).
 1a-c1-startxref_past.pdf txt ok
 1a-c1-entry_past.pdf txt error
@@ -16,11 +17,11 @@
 1a-c6-f_pred_cols_2e40.pdf txt ok
 1a-c7-f_flate_bomb_double.pdf txt ok
 1a-c7-f_rl_bomb.pdf txt ok
-1a-c15-i_cs_indexed_self.pdf png error
-1a-c16-i_cs_indexed_indexed.pdf png error
-1a-c17-i_w_2e62.pdf png error
-1a-c17-i_w_i64max.pdf png error
-1a-c17-i_w_wrap3.pdf png error
+1a-c15-i_cs_indexed_self.pdf png any
+1a-c16-i_cs_indexed_indexed.pdf png any
+1a-c17-i_w_2e62.pdf png any
+1a-c17-i_w_i64max.pdf png any
+1a-c17-i_w_wrap3.pdf png any
 1b-c1-xml-cdata-unterminated.docx md ok
 1b-c1-xml-lt-at-eof.docx md ok
 1b-c1-xml-tag-eof-multibyte.docx md ok

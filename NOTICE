@@ -46,6 +46,18 @@ arithmetic is written anew in Rust; src/io/opus/tables.rs holds the
 reference's constant tables, read out of the RFC's own text by
 scripts/gen-opus-tables.py.
 
+src/io/pdf/render/standard.bin holds outlines cut by
+scripts/gen-pdf-fonts.py from two sets of fonts, to stand for the 14
+standard PDF fonts:
+- Liberation Sans, Serif and Mono, Copyright 2012 Red Hat, Inc., digitized
+  data Copyright 2010 Google Corporation, with Reserved Font Names
+  Liberation, Arimo, Tinos and Cousine, under the SIL Open Font
+  License 1.1 (DOCS/licenses/OFL-1.1.txt). The cut outlines remain under
+  it and are not named by a reserved name.
+- DejaVu Sans, Copyright 2003 Bitstream, Inc. and 2006 Tavmjong Bah, DejaVu's
+  own changes in the public domain, under the Bitstream Vera and Arev licences
+  (DOCS/licenses/DejaVu.txt).
+
 The Linux downloads (not a build from source, unless made with
 scripts/build-linux.sh) contain the GNU C Library, glibc, linked
 statically: Copyright 1991-2024 Free Software Foundation, Inc. and others,

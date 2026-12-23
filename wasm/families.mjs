@@ -8,6 +8,7 @@ export const FAMILIES = {
   spreadsheets: ["xlsx", "ods"],
   documents: ["markdown", "markdown-json", "html", "text", "docx", "odt", "rtf", "epub"],
   pdf: ["pdf"],
+  "pdf-render": [],
   iwork: ["pages", "pages-json", "numbers"],
   images: ["png", "gif", "jpeg", "webp", "bmp", "tga", "qoi", "pbm", "pgm", "ppm", "pam", "ico", "cur", "tiff"],
   heic: ["heic"],

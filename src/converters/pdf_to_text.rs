@@ -7,6 +7,7 @@ use std::io::{Read, Write};
 use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Location, Tier};
 use crate::event::Context;
 use crate::format::formats;
+use crate::format::{Format, Setting};
 use crate::io::pdf::text::{TextNotes, write_pdf_text};
 
 const NAME: &str = "pdf-to-text";
@@ -18,6 +19,15 @@ impl Converter for PdfToText {
     /// The PDF reader does not find tables: their cells come out as text.
     fn drops_tables(&self) -> bool {
         true
+    }
+
+    /// The text of pages, not pictures of them.
+    fn options(&self, from: &'static Format, to: &'static Format) -> Vec<Setting> {
+        let read = from
+            .read_options
+            .iter()
+            .filter(|option| **option == Setting::Page);
+        read.chain(to.write_options).copied().collect()
     }
 
     fn convert(

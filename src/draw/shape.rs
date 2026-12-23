@@ -38,6 +38,30 @@ pub struct Shape {
 }
 
 impl Shape {
+    /// The same shape again; its path is shared.
+    pub fn copy(&self) -> Shape {
+        let geometry = match &self.geometry {
+            Geometry::Fill { path, transform } => Geometry::Fill {
+                path: Rc::clone(path),
+                transform: *transform,
+            },
+            Geometry::Stroke {
+                path,
+                transform,
+                style,
+            } => Geometry::Stroke {
+                path: Rc::clone(path),
+                transform: *transform,
+                style: Rc::clone(style),
+            },
+            Geometry::Polygon(points) => Geometry::Polygon(points.clone()),
+        };
+        Shape {
+            geometry,
+            bounds: self.bounds,
+        }
+    }
+
     pub fn fill(path: Rc<Path>, transform: Transform) -> Shape {
         let bounds = mapped_control_bounds(&path, &transform);
         Shape {

@@ -13,6 +13,8 @@ pub mod base64;
 pub mod bmp;
 #[cfg(any(feature = "data", not(feature = "trimmed")))]
 pub mod cbor;
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+pub mod ccitt;
 #[cfg(any(
     feature = "data",
     feature = "spreadsheets",
@@ -64,8 +66,12 @@ pub mod isobmff;
     not(feature = "trimmed")
 ))]
 pub mod iwa;
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+pub mod jbig2;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod jpeg;
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+pub mod jpx;
 pub mod json;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod lzw;

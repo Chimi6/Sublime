@@ -43,7 +43,8 @@ for (const { path, families, variant } of parsed) {
 const bundles = parsed.map(({ path, file, families, variant }) => {
   const bytes = readFileSync(path);
   const named = families === "all" ? Object.keys(FAMILIES) : families.split(",");
-  if (["heic", "svg", "animation"].some((family) => named.includes(family)) && !named.includes("images")) named.push("images");
+  if (["heic", "svg", "animation", "pdf-render"].some((family) => named.includes(family)) && !named.includes("images")) named.push("images");
+  if (named.includes("pdf-render") && !named.includes("pdf")) named.push("pdf");
   const exported = WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map((entry) => entry.name);
   const threads = variant === "threads";
   // Whether `decodeAudio` and `probeAudio` are to be had (the audio
@@ -53,6 +54,8 @@ const bundles = parsed.map(({ path, file, families, variant }) => {
   const media = exported.includes("mux_open");
   // `openTracer` (the svg family; `sublime-trace.js`).
   const tracing = exported.includes("trace_open");
+  // Whether `openPdf` draws a PDF's pages (the pdf-render family).
+  const pages = exported.includes("pdf_open");
   // What `createAudioEncoder` takes (the audio or the media family).
   const audioEncoders = exported.includes("aac_open") ? ["aac"] : [];
   // Whether animations are read and written by frames (the animation family;
@@ -74,6 +77,7 @@ const bundles = parsed.map(({ path, file, families, variant }) => {
       ...(tracing ? ["sublime-trace.js"] : []),
       ...(decodeAudio || audioEncoders.length ? ["sublime-decode.js"] : []),
       ...(animation ? ["sublime-animation.js"] : []),
+      ...(pages ? ["sublime-pdf.js"] : []),
     ],
     // The modules a threaded one falls back to on a page that is not
     // cross-origin isolated, from beside it (`fallbackNames`).
@@ -87,6 +91,7 @@ const bundles = parsed.map(({ path, file, families, variant }) => {
     encodeAudio: encodesOf.get(families),
     // The codecs `createAudioEncoder` makes packets of.
     audioEncoders,
+    pages,
     bytes: bytes.length,
     brotli: brotli(bytes),
   };

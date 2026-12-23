@@ -21,7 +21,7 @@ const quality = formats.find(f => f.id === "jpeg").write_options.find(option => 
 check(quality && quality.flag === "--quality" && quality.type === "integer" && quality.min === 1 && quality.max === 100 && quality.default > 0 && quality.description.length > 10, `jpeg quality option: ${JSON.stringify(quality)}`);
 const effort = formats.find(f => f.id === "png").write_options.find(option => option.name === "effort");
 check(effort && effort.type === "choice" && effort.values.join(",") === "fast,balanced,max" && effort.default === "balanced", `png effort option: ${JSON.stringify(effort)}`);
-check(optionNames("pdf", "read_options") === "page", `pdf read options: ${optionNames("pdf", "read_options")}`);
+check(optionNames("pdf", "read_options") === "page,pages,dpi", `pdf read options: ${optionNames("pdf", "read_options")}`);
 // --font names a file; the module takes fonts through addFont instead.
 check(!optionNames("pdf", "write_options").split(",").includes("font"), `pdf write options leave font out: ${optionNames("pdf", "write_options")}`);
 check(optionNames("csv", "read_options") === "delimiter" && optionNames("xlsx", "read_options") === "sheet", "csv and xlsx read options");

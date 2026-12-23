@@ -81,6 +81,8 @@ pub fn decode(dictionary: &Dictionary, raw: &[u8]) -> Result<Vec<u8>, PdfError> 
             b"ASCII85Decode" | b"A85" => ascii85(&data)?,
             b"RunLengthDecode" | b"RL" => run_length(&data, limit)?,
             b"DCTDecode" | b"DCT" => return Ok(data),
+            // Its data was decrypted when it was read.
+            b"Crypt" => data,
             other => {
                 let other = String::from_utf8_lossy(other);
                 return Err(fail(format!("the PDF filter /{other} is not supported")));
@@ -89,6 +91,59 @@ pub fn decode(dictionary: &Dictionary, raw: &[u8]) -> Result<Vec<u8>, PdfError> 
         budget.take(data.len() as u64).map_err(|_| over_budget())?;
     }
     Ok(data)
+}
+
+/// An image's data decoded as far as its own codec.
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+pub struct Unwrapped {
+    pub data: Vec<u8>,
+    /// The image codec the data is still in, with its parameters.
+    pub codec: Option<(Vec<u8>, Option<Dictionary>)>,
+    /// Whether a filter's data broke off: `data` is what came before.
+    pub is_damaged: bool,
+}
+
+/// Applies the filters up to an image codec, keeping what damaged data
+/// gave before it broke, as viewers do.
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+pub fn unwrap(dictionary: &Dictionary, raw: &[u8]) -> Result<Unwrapped, PdfError> {
+    let mut data = raw.to_vec();
+    let mut budget = Budget::new(STREAM_BUDGET);
+    let mut is_damaged = false;
+    for (name, parameters) in filters(dictionary) {
+        let limit = budget.left() as usize;
+        let is_codec = matches!(
+            name.as_slice(),
+            b"DCTDecode" | b"DCT" | b"JPXDecode" | b"JBIG2Decode" | b"CCITTFaxDecode" | b"CCF"
+        );
+        if is_codec {
+            return Ok(Unwrapped {
+                data,
+                codec: Some((name, parameters)),
+                is_damaged,
+            });
+        }
+        if matches!(name.as_slice(), b"FlateDecode" | b"Fl") {
+            let (out, is_whole) = flate_part(&data, limit)?;
+            is_damaged |= !is_whole;
+            data = predict(out, parameters.as_ref()).unwrap_or_default();
+        } else {
+            let one = Dictionary(vec![
+                (b"Filter".to_vec(), Object::Name(name)),
+                (
+                    b"DecodeParms".to_vec(),
+                    parameters.map_or(Object::Null, Object::Dictionary),
+                ),
+            ]);
+            data = decode(&one, &data)?;
+        }
+        budget.take(data.len() as u64).map_err(|_| over_budget())?;
+    }
+    Ok(Unwrapped {
+        data,
+        codec: None,
+        is_damaged,
+    })
 }
 
 fn over_budget() -> PdfError {
@@ -289,6 +344,57 @@ fn flate(data: &[u8], limit: usize) -> Result<Vec<u8>, PdfError> {
     Ok(out)
 }
 
+/// Undoes TIFF predictor 2 for samples of 1, 2, 4 or 16 bits: each adds
+/// the one of its colour a pixel back.
+fn add_samples(row: &mut [u8], bits: i64, colors: usize) {
+    if bits == 16 {
+        for at in (2 * colors..row.len().saturating_sub(1)).step_by(2) {
+            let before = u16::from_be_bytes([row[at - 2 * colors], row[at - 2 * colors + 1]]);
+            let sum = before.wrapping_add(u16::from_be_bytes([row[at], row[at + 1]]));
+            row[at..at + 2].copy_from_slice(&sum.to_be_bytes());
+        }
+        return;
+    }
+    let bits = bits.clamp(1, 4) as usize;
+    let mask = (1u8 << bits) - 1;
+    for index in colors..row.len() * 8 / bits {
+        let place = |index: usize| (index * bits / 8, 8 - bits - index * bits % 8);
+        let (byte, shift) = place(index);
+        let (from, from_shift) = place(index - colors);
+        let sum = (row[from] >> from_shift & mask).wrapping_add(row[byte] >> shift & mask) & mask;
+        row[byte] = row[byte] & !(mask << shift) | sum << shift;
+    }
+}
+
+/// What a Flate stream gives before it ends or breaks, and whether it
+/// ended as it should.
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+fn flate_part(data: &[u8], limit: usize) -> Result<(Vec<u8>, bool), PdfError> {
+    let mut input = zlib_body(data);
+    let mut inflater = Inflater::new();
+    let mut out = Vec::new();
+    loop {
+        let step = inflater.push(input, OUTPUT_STEP);
+        let held = inflater.output().len();
+        if out.len() + held > limit {
+            return Err(over_budget());
+        }
+        out.extend_from_slice(inflater.output());
+        inflater.drain(held);
+        match step {
+            Err(_) => return Ok((out, false)),
+            Ok((_, Progress::Done)) => return Ok((out, true)),
+            Ok((consumed, progress)) => {
+                input = &input[consumed..];
+                let is_starved = progress == Progress::NeedInput && input.is_empty();
+                if is_starved || (consumed == 0 && held == 0) {
+                    return Ok((out, false));
+                }
+            }
+        }
+    }
+}
+
 /// Undoes a PNG (10 and up) or TIFF (2) predictor.
 fn predict(data: Vec<u8>, parameters: Option<&Dictionary>) -> Result<Vec<u8>, PdfError> {
     let Some(parameters) = parameters else {
@@ -312,10 +418,14 @@ fn predict(data: Vec<u8>, parameters: Option<&Dictionary>) -> Result<Vec<u8>, Pd
         .ok_or_else(|| fail("PDF predictor parameters do not fit the data"))?;
     let bits = number(b"BitsPerComponent", 8);
     if predictor == 2 {
-        if bits != 8 {
-            return Err(fail("PDF TIFF predictor below 8 bits is not supported"));
-        }
         let mut data = data;
+        if bits != 8 {
+            let colors = number(b"Colors", 1).clamp(1, 32) as usize;
+            for row in data.chunks_mut(stride) {
+                add_samples(row, bits, colors);
+            }
+            return Ok(data);
+        }
         for row in data.chunks_mut(stride) {
             for at in unit..row.len() {
                 row[at] = row[at].wrapping_add(row[at - unit]);
