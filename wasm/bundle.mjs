@@ -55,6 +55,7 @@ if (process.argv[2] === "--manifest") {
     "sublime-media.js": (bundle) => bundle.media,
     "sublime-trace.js": (bundle) => bundle.tracing,
     "sublime-decode.js": (bundle) => bundle.decodeAudio || bundle.audioEncoders.length > 0,
+    "sublime-animation.js": (bundle) => bundle.animation,
   };
   const listedFiles = new Set(bundles.map((bundle) => bundle.file));
   for (const bundle of bundles) {
@@ -90,7 +91,7 @@ const [threadedPath, fullThreadedPath] = threadsAt >= 0 ? args.slice(threadsAt +
 const [familyList, smallPath, fastArgument] = threadsAt >= 0 ? args.slice(0, threadsAt) : args;
 const fastPath = fastArgument && fastArgument !== "-" ? fastArgument : null;
 const families = familyList.split(",");
-for (const family of ["heic", "svg"]) {
+for (const family of ["heic", "svg", "animation"]) {
   if (families.includes(family) && !families.includes("images")) families.push("images");
 }
 for (const family of families) {
@@ -105,7 +106,9 @@ if (!has("media")) {
   loaders = new URL("./target/bundles-build/without-media/", import.meta.url);
   rmSync(loaders, { recursive: true, force: true });
   mkdirSync(loaders, { recursive: true });
-  for (const name of ["sublime.js", "sublime-threads.js", "sublime-threads-worker.js"]) {
+  // The animation family ships `sublime-animation.js`.
+  const animation = has("animation") ? ["sublime-animation.js"] : [];
+  for (const name of ["sublime.js", "sublime-threads.js", "sublime-threads-worker.js", ...animation]) {
     copyFileSync(new URL(name, import.meta.url), new URL(name, loaders));
   }
   // Its loaders do ask for this one, and only with the svg family.
@@ -202,6 +205,31 @@ if (has("images")) {
   }
   convert("edges", read("jpeg/edges-100x75-q100-444.jpg"), "jpeg", "webp");
   convert("edges", read("jpeg/edges-100x75-q100-444.jpg"), "jpeg", "png", { width: 50 });
+}
+if (has("images")) {
+  // A GIF opens as its first frame wherever images do, and says what it
+  // leaves out; its frames, and writing one, are the animation family's.
+  const gif = read("animation/keep.gif");
+  convert("keep", gif, "gif", "png");
+  const { losses } = small.convert(gif, "gif", "png");
+  check(losses.some((loss) => loss.includes("5 more are dropped")), `gif -> png says what it drops: ${losses}`);
+  let refused = "";
+  try {
+    small.openAnimation(gif).close();
+  } catch (error) {
+    refused = error.message;
+  }
+  const written = small.convert(read("png/basn6a08.png"), "png", "gif");
+  if (has("animation")) {
+    check(refused === "", `openAnimation: ${refused}`);
+    const apng = convert("keep", gif, "gif", "apng");
+    check(decode(apng).includes("acTL"), "gif -> apng is animated");
+    convert("keep", apng, "apng", "gif");
+    convert("keep", gif, "gif", "webp");
+  } else {
+    check(refused.includes("animation family"), `openAnimation without the family: ${refused}`);
+    check(written.status === "no-path" && written.message.includes("animation family"), `png -> gif without the family: ${written.status} ${written.message}`);
+  }
 }
 if (has("heic")) {
   const heic = read("heic/apple-photo.heic");

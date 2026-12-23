@@ -65,6 +65,35 @@ impl Effort {
     }
 }
 
+/// How the colours a palette lacks are made from the ones it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Dither {
+    /// Each pixel takes its nearest colour: flat areas, visible bands,
+    /// the smallest file.
+    None,
+    /// A fixed eight by eight pattern: it does not move between frames.
+    Ordered,
+    /// Floyd and Steinberg's error diffusion: the closest to the picture.
+    #[default]
+    Diffusion,
+}
+
+impl Dither {
+    pub const ALL: [Dither; 3] = [Dither::None, Dither::Ordered, Dither::Diffusion];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Dither::None => "none",
+            Dither::Ordered => "ordered",
+            Dither::Diffusion => "diffusion",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Dither> {
+        Dither::ALL.into_iter().find(|dither| dither.name() == text)
+    }
+}
+
 /// A conversion option a format honours when it is read or written: the
 /// one place that says which flags mean something for which formats.
 /// Help, `sublime paths`, the docs, and the warning for a flag that does
@@ -76,6 +105,8 @@ pub enum Setting {
     Quality { default: u8 },
     /// `--effort`: the work a writer spends on size (`Effort`).
     Effort,
+    /// `--dither`: how a palette's missing colours are made (`Dither`).
+    Dither,
     /// `--bitrate`: the constant bitrate a lossy audio writer keeps to.
     Bitrate,
     /// `--sheet`: the worksheet read, or the name of the one written.
@@ -138,6 +169,7 @@ impl Setting {
         match self {
             Setting::Quality { .. } => "--quality",
             Setting::Effort => "--effort",
+            Setting::Dither => "--dither",
             Setting::Bitrate => "--bitrate",
             Setting::Sheet => "--sheet",
             Setting::Page => "--page",
@@ -182,6 +214,9 @@ impl Setting {
             }
             Setting::Effort => {
                 "How much work goes into a smaller file: fast, balanced, or max. The content is the same."
+            }
+            Setting::Dither => {
+                "How a frame of more than 256 colours is set in its palette: diffusion (closest to the picture), ordered (a fixed pattern), or none (flat colours, the smallest file)."
             }
             Setting::Bitrate => {
                 "A constant bitrate in kilobits a second (MP3: 128, 192, 320 and the format's others; AAC: any from 8 a channel), in place of a quality."
@@ -271,6 +306,7 @@ impl Setting {
             Setting::Quality { default } => format!("--quality (default {default})"),
             Setting::Effort => "--effort (default balanced)".to_string(),
             Setting::Fit => "--fit (default contain)".to_string(),
+            Setting::Dither => "--dither (default diffusion)".to_string(),
             Setting::Layout => "--layout (default faststart)".to_string(),
             Setting::Codec => "--codec (default auto)".to_string(),
             Setting::Colors => "--colors (default auto)".to_string(),

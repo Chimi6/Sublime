@@ -107,8 +107,9 @@ against zlib's levels 1 and 6). The pixels are the same.
 - Metadata a PNG holds (gamma, sRGB, ICC profiles, text, physical
   size, time) is not read; the writer carries a JPEG's or HEIC's
   profile and Exif.
-- APNG frames are not read; the first image is what the still PNG
-  holds.
+- Of an animation a still format gets the image a still viewer shows, and
+  the frames dropped are a loss. APNG both ways, frame by frame:
+  [gif.md](gif.md).
 - On noise-like images the filter heuristic can choose Average where a
   fixed Sub compresses smaller; the measured case is in
   `DOCS/benchmarks/png-bmp.md`.

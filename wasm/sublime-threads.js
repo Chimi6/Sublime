@@ -67,6 +67,8 @@ const NO_MEDIA = "video and audio containers are not in this build: remux, probe
 const NO_DECODE = "audio is not decoded in this build: decodeAudio and probeAudio come with the audio family";
 const NO_ENCODER = "there is no AAC encoder in this build: createAudioEncoder comes with the audio or the media family";
 
+const NO_ANIMATION = "animations are not in this build: openAnimation and createAnimationEncoder come with the animation family";
+
 const MODULE_NAMES = ["sublime-threads.wasm", "sublime-fast.wasm", "sublime.wasm"];
 
 /**
@@ -157,6 +159,7 @@ export class SublimeThreads {
   #decodeCode = null;
   #hasDecode = false;
   #hasEncoder = false;
+  #animationCode = null;
   #remuxing = Promise.resolve();
   #limits = null;
   #maximumMemory = 0;
@@ -212,6 +215,10 @@ export class SublimeThreads {
     // `sublime-trace.js`, for a module with the svg family.
     if (exported.includes("trace_open")) {
       this.#traceCode = await import("./sublime-trace.js");
+    }
+    // `sublime-animation.js`, for a module with the animation family.
+    if (exported.includes("anim_open")) {
+      this.#animationCode = await import("./sublime-animation.js");
     }
     this.#starting = this.#start();
     await this.#starting;
@@ -769,6 +776,59 @@ export class SublimeThreads {
       }
       return this.#decodeCode.createAudioEncoder(backend, codec, options);
     });
+  }
+
+  /** The module's animation calls on the conversion worker, for what is opened on the memory there is now. */
+  #animationBackend() {
+    if (!this.#animationCode) {
+      throw new Error(NO_ANIMATION);
+    }
+    const generation = this.#generation;
+    const call = (kind, fields) => {
+      if (generation !== this.#generation) {
+        return Promise.reject(new Error("Sublime was reloaded after a crash; open the animation or the encoder again"));
+      }
+      return this.#call(kind, fields);
+    };
+    return {
+      asynchronous: true,
+      animOpen: (bytes, maxPixels) => call("animOpen", { bytes, maxPixels }),
+      animNext: (handle) => call("animNext", { handle }),
+      animRewind: (handle) => call("animRewind", { handle }),
+      animClose: (handle) => {
+        call("animClose", { handle }).catch(() => {});
+      },
+      framesOpen: (settings) => call("framesOpen", { settings }),
+      framesObserve: (handle, bytes) => call("framesObserve", { handle, bytes }),
+      framesAdd: (handle, bytes, fraction, changed) => call("framesAdd", { handle, bytes, fraction, changed }),
+      framesFinish: (handle) => call("framesFinish", { handle }),
+      framesClose: (handle) => {
+        call("framesClose", { handle }).catch(() => {});
+      },
+    };
+  }
+
+  /**
+   * Opens an animation for its frames, on the conversion worker;
+   * `Sublime.openAnimation`. Resolves to the `Animation`, whose `nextFrame`
+   * and `rewind` return promises (`for await` goes over the frames).
+   */
+  async openAnimation(bytes, options = {}) {
+    await this.#starting;
+    const backend = this.#animationBackend();
+    return this.#animationCode.openAnimation(backend, bytesOf(bytes, "the animation"), options);
+  }
+
+  /**
+   * An encoder of frames, on the conversion worker;
+   * `Sublime.createAnimationEncoder`. Resolves to the `AnimationEncoder`,
+   * whose `addFrame` and `finish` return promises, taken in order whether
+   * or not each is awaited; each frame is copied when it is given.
+   */
+  async createAnimationEncoder(format, options = {}) {
+    await this.#starting;
+    const backend = this.#animationBackend();
+    return this.#animationCode.createAnimationEncoder(backend, format, options);
   }
 
   /** `sublime-decode.js`, or that the module has no audio family. */

@@ -10,8 +10,10 @@ reader and writer handle, tied to the tests that prove it.
 ## Status
 
 - `webp -> png`, `webp -> bmp`: shipped, conditional (the pixels as
-  libwebp decodes them; an animation keeps its first frame; ICC, Exif,
-  and XMP chunks are dropped and reported by name).
+  libwebp decodes them; an animation keeps its first frame, a loss; ICC,
+  Exif, and XMP chunks are dropped and reported by name).
+- Animations to and from GIF and APNG, frame by frame, written lossless:
+  [gif.md](gif.md).
 - `webp -> jpeg`: shipped, lossy (the JPEG writer's terms).
 - `png -> webp`, `jpeg -> webp`: shipped, conditional (a lossless WebP
   of the 8-bit pixels; metadata dropped). `bmp -> webp`: lossless.
@@ -32,7 +34,7 @@ our files to the same pixels.
 |---|---|
 | RIFF, `VP8 `, `VP8L` | the simple forms |
 | `VP8X` | the extended form: `ALPH` joined to a lossy image; `ICCP`, `EXIF`, `XMP ` skipped and reported |
-| `ANIM`, `ANMF` | the first frame placed on the canvas (transparent elsewhere); the rest reported as dropped |
+| `ANIM`, `ANMF` | every frame, blended with libwebp's integers and cleared to transparent (`animation.rs`); a still format gets the first |
 | VP8L | prefix codes (simple and normal), meta prefix codes by tile, the color cache, LZ77 with the 120 plane codes, and the four transforms (predictor with all 14 modes, cross-color, subtract-green, color indexing with bundled indices), all in libwebp's arithmetic |
 | VP8 | key frames: segmentation, both loop filters with sharpness and deltas, token partitions, the 16x16, chroma, and ten 4x4 intra modes with libwebp's frame-edge values, the inverse DCT and Walsh-Hadamard transforms |
 | `ALPH` | raw or VP8L-compressed alpha, with the horizontal, vertical, and gradient unfilters |
@@ -72,7 +74,7 @@ Lossless only:
 
 ## Known deviations
 
-- Not written: lossy WebP, animation, metadata.
+- Not written: lossy WebP, metadata.
 - The writer uses no meta prefix codes, cross-color transform, or
   general LZ77; libwebp at its default effort writes files about 6%
   smaller on a real photograph (and takes about ten times longer).

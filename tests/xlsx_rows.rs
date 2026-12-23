@@ -26,6 +26,7 @@ fn convert_with(
         quality: None,
         bitrate: None,
         effort: None,
+        dither: None,
         delimiter: None,
         base: None,
         file: None,

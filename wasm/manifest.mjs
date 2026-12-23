@@ -43,7 +43,7 @@ for (const { path, families, variant } of parsed) {
 const bundles = parsed.map(({ path, file, families, variant }) => {
   const bytes = readFileSync(path);
   const named = families === "all" ? Object.keys(FAMILIES) : families.split(",");
-  if ((named.includes("heic") || named.includes("svg")) && !named.includes("images")) named.push("images");
+  if (["heic", "svg", "animation"].some((family) => named.includes(family)) && !named.includes("images")) named.push("images");
   const exported = WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map((entry) => entry.name);
   const threads = variant === "threads";
   // Whether `decodeAudio` and `probeAudio` are to be had (the audio
@@ -55,6 +55,9 @@ const bundles = parsed.map(({ path, file, families, variant }) => {
   const tracing = exported.includes("trace_open");
   // What `createAudioEncoder` takes (the audio or the media family).
   const audioEncoders = exported.includes("aac_open") ? ["aac"] : [];
+  // Whether animations are read and written by frames (the animation family;
+  // `sublime-animation.js`).
+  const animation = exported.includes("anim_open");
   const loader = threads ? "sublime-threads.js" : "sublime.js";
   return {
     file,
@@ -70,6 +73,7 @@ const bundles = parsed.map(({ path, file, families, variant }) => {
       ...(media ? ["sublime-media.js"] : []),
       ...(tracing ? ["sublime-trace.js"] : []),
       ...(decodeAudio || audioEncoders.length ? ["sublime-decode.js"] : []),
+      ...(animation ? ["sublime-animation.js"] : []),
     ],
     // The modules a threaded one falls back to on a page that is not
     // cross-origin isolated, from beside it (`fallbackNames`).
@@ -78,6 +82,7 @@ const bundles = parsed.map(({ path, file, families, variant }) => {
     decodeAudio,
     media,
     tracing,
+    animation,
     // The audio formats `encodeAudio` writes (`m4a` and `aac` for AAC).
     encodeAudio: encodesOf.get(families),
     // The codecs `createAudioEncoder` makes packets of.

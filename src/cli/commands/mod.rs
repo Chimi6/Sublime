@@ -20,6 +20,7 @@ pub(crate) fn convert_options(
         quality: args.quality,
         bitrate: args.bitrate,
         effort: args.effort,
+        dither: args.dither,
         delimiter: args.delimiter,
         base: file
             .as_deref()
@@ -45,6 +46,9 @@ fn given_settings(args: &crate::cli::args::ConvertArgs) -> Vec<crate::format::Se
     }
     if args.effort.is_some() {
         given.push(Setting::Effort);
+    }
+    if args.dither.is_some() {
+        given.push(Setting::Dither);
     }
     if args.bitrate.is_some() {
         given.push(Setting::Bitrate);

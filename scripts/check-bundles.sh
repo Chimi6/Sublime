@@ -20,6 +20,7 @@ bundles=(
   "images images threads"
   "images-heic heic threads"
   "images-svg svg threads"
+  "images-animation animation threads"
   "audio audio,media threads"
   "media media threads"
   "data data,spreadsheets -"
@@ -80,6 +81,7 @@ for bundle in "${bundles[@]}"; do
     listed+=("$out/sublime-${name}-threads.wasm:sublime-${name}-threads.wasm:${features}:threads")
     tested=(--threads "$out/sublime-${name}-threads.wasm" "$full_threads")
   fi
+  if [ "$features" = animation ]; then node wasm/animation.mjs "$out/sublime-${name}.wasm"; fi
   node wasm/bundle.mjs "$features" "$out/sublime-${name}.wasm" "$out/sublime-${name}-fast.wasm" "${tested[@]}"
   if [ "$features" = svg ]; then
     node wasm/trace.mjs "$out/sublime-${name}.wasm"

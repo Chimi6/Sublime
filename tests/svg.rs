@@ -142,8 +142,23 @@ fn every_image_format_takes_a_drawing() {
             convert_to(svg, to, &ConvertOptions::default()).unwrap_or_else(|error| {
                 panic!("svg to {to}: {error}");
             });
-        assert!(!bytes.is_empty() && losses.is_empty(), "{to}: {losses:?}");
+        // A GIF has no partly transparent pixels for the circle's edge.
+        let expected = usize::from(to == "gif");
+        assert!(!bytes.is_empty(), "{to}");
+        assert_eq!(losses.len(), expected, "{to}: {losses:?}");
     }
+}
+
+#[test]
+fn a_gif_inside_is_drawn_its_first_frame() {
+    // Two frames of 2 by 2: lime with a clear corner, then all red.
+    let gif = "R0lGODlhAgACAPIAAAD/AP8AAAAAAAAAAAAAAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQFCgAHACwAAAAAAgACAAADAwh6CQAh+QQECgAAACwAAAAAAgACAAADAxgaCQA7";
+    let image = draw(&format!(
+        r##"<image href="data:image/gif;base64,{gif}" width="20" height="20" style="image-rendering:pixelated"/>"##
+    ));
+    assert_eq!(pixel(&image, 3, 3), LIME);
+    assert_eq!(pixel(&image, 3, 16), LIME);
+    assert_eq!(pixel(&image, 17, 17), CLEAR);
 }
 
 #[test]

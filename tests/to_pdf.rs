@@ -300,6 +300,32 @@ fn images_are_set_on_the_page() {
     assert!(!text.contains("[a photo]"), "{text}");
 }
 
+/// A GIF in a document is set as its first frame, whatever the document:
+/// read back out of the page, it is that frame's pixels.
+#[cfg(any(feature = "images", not(feature = "trimmed")))]
+#[test]
+fn a_gif_is_set_on_the_page_as_its_first_frame() {
+    use sublime::converters::image::pair;
+    use sublime::converters::markdown_to_docx::MarkdownToDocx;
+    let gif = fixture("tests/fixtures/animation/keep.gif");
+    let first = convert(pair("gif", "ppm"), &gif);
+    let mut encoded = Vec::new();
+    sublime::io::base64::encode_into(&gif, &mut encoded);
+    let encoded = String::from_utf8(encoded).unwrap();
+    let markdown = format!("![moving](data:image/gif;base64,{encoded})\n");
+    let html = format!("<p><img src=\"data:image/gif;base64,{encoded}\" alt=\"moving\"></p>");
+    let docx = convert(&MarkdownToDocx, markdown.as_bytes());
+    for (name, pdf) in [
+        ("markdown", convert(&MARKDOWN_TO_PDF, markdown.as_bytes())),
+        ("html", convert(&HTML_TO_PDF, html.as_bytes())),
+        ("docx", convert(&DOCX_TO_PDF, &docx)),
+    ] {
+        let raw = String::from_utf8_lossy(&pdf);
+        assert_eq!(raw.matches("/Subtype /Image").count(), 1, "{name}");
+        assert!(convert(pair("pdf", "ppm"), &pdf) == first, "{name}");
+    }
+}
+
 /// Every line a PDF's pages hold starts inside the one-inch margins of a
 /// Letter page; its text, read back, without whitespace.
 fn inside_margins(pdf: &[u8]) -> String {
