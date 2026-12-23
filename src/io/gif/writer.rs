@@ -326,23 +326,19 @@ impl Out<'_> {
             .collect();
         self.encoder.encode(&plain, bits, &mut self.bytes);
         let mut data = Vec::new();
+        // Or as its own colour wherever that makes for longer strings.
+        let leave = &drawn.leave;
+        if self.options.effort != Effort::Fast && plain != drawn.indexes {
+            self.encoder
+                .encode_either(&drawn.indexes, |at| leave[at] == 0, clear, bits, &mut data);
+            if data.len() < self.bytes.len() - start {
+                self.bytes.truncate(start);
+                self.bytes.append(&mut data);
+            }
+            data.clear();
+        }
         let lossy = u32::from(self.options.lossy.min(200));
         if lossy == 0 {
-            // Or as its own colour wherever that makes for longer strings.
-            let leave = &drawn.leave;
-            if self.options.effort != Effort::Fast && plain != drawn.indexes {
-                self.encoder.encode_either(
-                    &drawn.indexes,
-                    |at| leave[at] == 0,
-                    clear,
-                    bits,
-                    &mut data,
-                );
-                if data.len() < self.bytes.len() - start {
-                    self.bytes.truncate(start);
-                    self.bytes.append(&mut data);
-                }
-            }
             return false;
         }
         let (costs, near) = costs(table, lossy);

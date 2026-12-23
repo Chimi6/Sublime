@@ -43,18 +43,38 @@ count of frames, a WebP's size), and `losses()`. It chooses rectangles and
 disposal by itself (`Planner`): a frame waits for the next, which decides
 whether it is kept, cleared, or taken back, whichever leaves least to draw.
 
-    let (_, mut source) = open_frames(&gif_bytes)?;
+    let (_, mut source) = open_frames(&gif_bytes, 40_000_000)?;
     let info = source.info();
     let options = FrameOptions { plays: info.plays, ..Default::default() };
     let size = (info.width, info.height);
     let mut sink = frame_sink("apng", &mut output, size, &options)?;
     while let Some(frame) = source.next_frame()? {
-        sink.frame(&frame)?;               // or a Frame of your own pixels
+        // `frame.pixels` is the reader's canvas, drawn on again by the next
+        // call: copy it to keep it. Or hand on a Frame of your own pixels.
+        sink.frame(&frame)?;
     }
     if let Some(patch) = sink.finish()? {
         output.seek(SeekFrom::Start(patch.offset))?;
         output.write_all(&patch.bytes)?;
     }
+
+**Before a frame is decoded**, `scan_frames(&bytes, most_pixels)` gives the
+canvas's size, the count of frames, each one's delay and how often it plays.
+It steps over a GIF's blocks and a WebP's chunks and sums a PNG's against
+their checksums; nothing is decompressed, so it takes about as long as
+reading the bytes. (A PNG that is cut short is the exception: whether its last
+frame is whole only its image data can tell, so its frames are decoded.)
+
+**Limits and errors.** Both take the most pixels a canvas may have and refuse
+a larger one, by its header, before room is made for it. Errors are
+`FrameError { code, message }`: `not-animation`, `too-large`, `truncated`,
+`damaged`. An error of `next_frame` (`FrameError::from`) is about what comes
+next: every frame before it was whole.
+
+**One palette for a GIF.** `FrameSink::observe(pixels)` shows a sink a frame
+before the first is written; once any was, all frames are set in one palette
+chosen for what was shown. `FrameOptions` has the other choices: `colors`,
+`lossy`, `palette` (given, kept in its order), `merges`.
 
 `open_frames` and `frame_sink` are in `sublime::converters::frames`; the
 readers and writers behind them (`GifReader`, `GifWriter`, `ApngReader`,
@@ -64,8 +84,9 @@ readers and writers behind them (`GifReader`, `GifWriter`, `ApngReader`,
 changing frames, their order or their timing is the caller's.
 
 **Memory.** A reader holds one canvas (and, for a frame that is taken back,
-what it covered), a writer two and the compressed frame at hand, however many
-frames there are. A GIF or APNG is read and written as a stream. A WebP file
+what it covered), a writer two (a GIF's a third once a frame was reduced) and
+the compressed frame at hand, however many frames there are. A frame is
+written when the one after it is known. A GIF or APNG is read and written as a stream. A WebP file
 is held compressed when read, and when written to a pipe.
 
 **Two passes.** A palette shared by all frames and an APNG's count of frames
@@ -128,7 +149,8 @@ order, are refused.
   as the transparent index. A frame that changes nothing is one pixel, with
   its time.
 - **Palettes.** The shared one when it has a frame's colours, else an exact
-  one of its own, else (over 256 colours) one chosen for what is drawn: the
+  one of its own, else (over 256 colours, or `colors`) one chosen for what is
+  drawn; with observed frames or a palette given, that one only. To choose, the
   frame's colours are split where that takes away most error and settled by
   k-means (4 rounds, 1 with `--effort fast`, 16 with `max`), distances
   weighted for the eye.
@@ -136,13 +158,19 @@ order, are refused.
   `diffusion` (the default: Floyd and Steinberg's, every other row the other
   way), `ordered` (an 8 by 8 pattern fixed to the canvas, which does not
   shimmer), `none`.
-- **Quality** (`--quality`, 90): for frames with more than 256 changed
-  colours, how far a pixel may be from the one shown and be left alone (about
-  5 a channel at 90, nothing at 100), and how strongly errors are diffused.
-  Frames of 256 colours or fewer are exact at every quality.
-- **LZW.** Where a pixel did not change and its colour is in the palette too,
-  whichever of the two indexes lengthens the string is written. A full table
-  is cleared.
+- **Quality** (`--quality`, 90): for frames set in a palette that lacks some of
+  their colours, how much worse than the best new colour the one already shown
+  may be and still be left (3 levels a channel at 90, none at 100), and how
+  strongly errors are diffused. It is measured from what the viewer sees, so
+  nothing adds up. Frames whose colours fit are exact at every quality.
+- **LZW.** Each frame is coded twice: with what did not change all
+  transparent, and with each such pixel transparent or its own colour,
+  whichever makes the longer string; the smaller is kept. A full table is
+  cleared.
+- **Lossy** (`lossy`, 0 to 200, for programs): a string may stand for pixels of
+  near colours, gifsicle's idea. Of the strings that match, the one is taken
+  that codes the most pixels for the least change, so a flat ground is not
+  turned into its neighbour for one longer string.
 
 ## Known deviations
 
@@ -164,7 +192,11 @@ when every frame is opaque and most of what changes changes wholly; else
 RGBA, which can leave out what did not change. Each frame is tried with and
 without PNG's row filters, plain and blended over, and the smallest is kept
 (dithered frames want no filters: half the size). One
-frame is written as a plain PNG. An animation's indexes are never packed
+frame is written as a plain PNG. A palette given (`FrameOptions::palette`) is
+written in its order, partly transparent colours and all, and a frame with
+another colour is refused; what lies under a fully transparent pixel is not
+kept. A delay that does not fit 16 bits becomes the nearest fraction that
+does (33.333 ms is a 30th of a second). An animation's indexes are never packed
 under 8 bits: ffmpeg composes such files wrongly.
 
 ## WebP

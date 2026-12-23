@@ -314,8 +314,8 @@ one at a time, in a module with the images family. No more than one canvas
 is held on the way in and two on the way out, however long the animation is.
 
 ```js
-const animation = sublime.openAnimation(bytes);   // Uint8Array or ArrayBuffer; the format is told by its content
-// { format, width, height, plays, frameCount, delays, duration, error }
+const animation = sublime.openAnimation(bytes, { maxPixels: 40_000_000 });   // Uint8Array or ArrayBuffer; the format is told by its content
+// { format, width, height, plays, frameCount, delays, duration, broken, warnings }
 const { width, height, plays } = animation;
 const encoder = sublime.createAnimationEncoder("gif", { width, height, plays, quality: 90 });
 for (const frame of animation) {
@@ -337,16 +337,35 @@ loaders import `sublime-animation.js` for them: ship it beside the loader.
 **An animation** has `format` ("gif", "apng", "webp", or "png" for a PNG
 without frames, which is an animation of one), `width` and `height`, `plays`
 (how often it plays in all, 0 without end), `frameCount`, `delays` (every
-frame's, in milliseconds, known before any frame is decoded), `duration`
-(their sum) and `error` (null, or for a file cut short why the frames after
-the last counted are not to be had).
+frame's, in milliseconds) and `duration` (their sum). All of it is known when
+`openAnimation` returns, before any frame is decoded: the file's blocks are
+stepped over once, nothing decompressed, which takes about as long as copying
+the file. (Only a PNG that is cut short has its frames decoded, to tell which
+are whole.)
+
+**Broken files give what they have.** A file cut short or damaged is not an
+error: `nextFrame()` gives every whole frame before the break and then `null`,
+and `broken` says why: `{ code, message, frame }`, `code` "truncated" or
+"damaged", `frame` the first that is not to be had. It is null for a sound
+file. A cut is known at once, and `frameCount` counts the whole frames;
+damage inside a frame's image data is found when it is reached. `warnings`
+(`[{ code, message }]`) is what was wrong and read past: "no-trailer" (a GIF
+without its end mark, perhaps cut after a frame), "trailing-data" and
+"short-image". Only a file with no whole frame, no animation, or too large a
+canvas makes `openAnimation` throw, an `AnimationError` whose `code` is
+"truncated", "damaged", "not-animation" or "too-large".
+
+**`maxPixels`** is the most pixels (width times height) a canvas may have. It
+is compared with the size in the file's header, before room is made for any
+pixels; the file's own bytes are in the module by then. Without it the limit
+is 134,217,728.
 
 - `nextFrame()`: the next frame, or `null` after the last: `{ index, width,
-  height, data, delay, shownDelay, delayFraction, changed }`. `data` is the
-  caller's to keep or change. `changed` is the rectangle `{ x, y, width,
+  height, data, delay, shownDelay, delayFraction, changed }`. `data` belongs
+  to the caller: each frame has an array of its own, which no later call
+  touches, so several can be held, changed or transferred. `changed` is the rectangle `{ x, y, width,
   height }` outside which the frame is the one before it: what a page has to
-  draw again. Throws (rejects) when the file is damaged there; the frames
-  before are good.
+  draw again.
 - `rewind()`: starts again from the first frame. A frame is drawn over the
   ones before it, so there is no stepping back but through the start.
 - `close()`: lets go of the file, whose bytes the module holds. A loop over
@@ -367,16 +386,29 @@ hand the frame over as it is, which keeps the fraction).
 | `plays` | how often it plays; 0, the default, is without end |
 | `effort` | `"fast"`, `"balanced"` or `"max"`, as for `convert` |
 | `quality`, `dither` | GIF, for frames of more than 256 colours: 1 to 100 (default 90), and `"diffusion"`, `"ordered"` or `"none"` |
+| `colors` | GIF: the most colours of a palette, 2 to 256, transparency not counted |
+| `lossy` | GIF: 0 (none, the default) to 200: how much colours may change for a smaller file. 40 halves a film clip |
+| `palette` | GIF and APNG: the palette of every frame, kept in its order: RGBA bytes or a list of `[r, g, b, a]`, 256 at most. An APNG keeps every pixel exact, translucent ones too, and refuses a frame with another colour; a GIF's frames are set in it. With a fully transparent colour in it, frames can leave out what did not change |
+| `mergeRepeats` | `true` leaves out a frame the same as the one before it, which is shown for the time of both |
 | `alpha` | APNG: `false` when no frame has transparency, for a smaller file |
 | `frameCount` | APNG: how many frames there will be, when it is known; then nothing is written over at the end |
 | `onData(bytes, position)` | gives the file as it is made instead of keeping it; a promise it returns is waited for on the threaded loader. The last call may be for a position already written (the count of frames, the size) |
 
+- `observe(pixels)`: before the first `addFrame`, for a GIF of one palette. Show
+  it every frame (or some), then add them all: the palette is chosen for
+  everything shown and no frame has another, so nothing flickers. Without it
+  a frame that needs a palette of its own gets one: larger for few changes,
+  closer in colour. Takes what `addFrame` takes.
 - `addFrame(pixels, { delay })`: the whole canvas as RGBA, not
   premultiplied: a typed array, an `ImageData`, or a frame of `nextFrame`,
   which brings its delay. `delayFraction` gives the delay as a fraction
   instead. The rectangle that changed, how the frame is disposed of and its
   palette are worked out here; `changed` may say what to compare, when the
   page knows. The array can be used again when the call returns.
+- `size`: the bytes made so far. A frame is written when the next one is
+  given, which decides what becomes of it, so `size` and `onData` run one
+  frame behind and every `addFrame` but the first adds to them. A search for
+  a file under some size can `close()` as soon as `size` is past it.
 - `finish()`: `{ bytes, losses }`, the file (null with `onData`) and what the
   format could not hold of the frames, in words.
 - `close()`: drops an encoder that is not to be finished.
