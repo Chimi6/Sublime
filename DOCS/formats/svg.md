@@ -46,7 +46,7 @@ Each of these is a loss by name when it is found:
 - `clip-path` given as a CSS shape, filter inputs from the page behind
   (`BackgroundImage`) and `FillPaint`/`StrokePaint`, colour functions beyond
   `rgb()` and `hsl()`.
-- An embedded GIF (there is no reader), and WOFF2 fonts.
+- WOFF2 fonts. (An embedded GIF is drawn as its first frame.)
 - A font used in place of the one asked for, by both names.
 
 ## Text and fonts

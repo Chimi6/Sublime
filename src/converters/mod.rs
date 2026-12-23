@@ -50,6 +50,9 @@ pub mod docx_to_text;
 pub mod epub;
 #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
 pub mod flac_cut;
+#[cfg_attr(feature = "trimmed", allow(dead_code, unused_imports))]
+#[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
+pub mod frames;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub mod html_to_docx;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]

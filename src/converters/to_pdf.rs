@@ -27,9 +27,9 @@ use crate::io::png::RowSink;
 /// host (`ConvertOptions::fonts`, the module's `addFont`) in WebAssembly,
 /// where nothing is installed: each build's note says its own.
 #[cfg(not(target_arch = "wasm32"))]
-const FIDELITY_NOTE: &str = "set on Letter pages in Helvetica and Courier, with fonts installed on this machine (subset and embedded) for other scripts; images set as blocks at their size, scaled to the page (JPEG embedded unchanged), and shown by their alt text when not found (web addresses are not fetched), not readable (GIF), or in a table; raw HTML is dropped, and characters no installed font covers become ?";
+const FIDELITY_NOTE: &str = "set on Letter pages in Helvetica and Courier, with fonts installed on this machine (subset and embedded) for other scripts; images set as blocks at their size, scaled to the page (JPEG embedded unchanged), and shown by their alt text when not found (web addresses are not fetched), not readable, or in a table; raw HTML is dropped, and characters no installed font covers become ?";
 #[cfg(target_arch = "wasm32")]
-const FIDELITY_NOTE: &str = "set on Letter pages in Helvetica and Courier, with the fonts the host supplied (addFont; subset and embedded) for other scripts, and none when it supplied none; images set as blocks at their size, scaled to the page (JPEG embedded unchanged), and shown by their alt text when not found (web addresses are not fetched), not readable (GIF), or in a table; raw HTML is dropped, and characters no supplied font covers become ?";
+const FIDELITY_NOTE: &str = "set on Letter pages in Helvetica and Courier, with the fonts the host supplied (addFont; subset and embedded) for other scripts, and none when it supplied none; images set as blocks at their size, scaled to the page (JPEG embedded unchanged), and shown by their alt text when not found (web addresses are not fetched), not readable, or in a table; raw HTML is dropped, and characters no supplied font covers become ?";
 
 /// Where the fonts for other scripts come from, in a loss's words.
 #[cfg(not(target_arch = "wasm32"))]

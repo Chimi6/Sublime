@@ -5,6 +5,7 @@
 
 use std::io::Read;
 
+use super::animation::WebpReader;
 use super::{WebpError, lossless, lossy, to_rows};
 use crate::image::{ColorType, Image};
 use crate::io::png::{Collect, RowSink, RowsError};
@@ -57,41 +58,42 @@ pub fn read_webp_bytes_rows(bytes: &[u8], sink: &mut dyn RowSink) -> Result<Webp
     decode(bytes, sink)
 }
 
-/// One chunk: its type and payload.
-struct Chunk<'a> {
-    kind: [u8; 4],
-    data: &'a [u8],
+/// One chunk: its type, and its payload with where that is in what was read.
+pub(super) struct Chunk<'a> {
+    pub(super) kind: [u8; 4],
+    pub(super) at: usize,
+    pub(super) data: &'a [u8],
 }
 
-fn chunks(mut body: &[u8]) -> Result<Vec<Chunk<'_>>, WebpError> {
+pub(super) fn chunks(body: &[u8]) -> Result<Vec<Chunk<'_>>, WebpError> {
     let mut out = Vec::new();
-    while body.len() >= 8 {
-        let kind = [body[0], body[1], body[2], body[3]];
-        let size = u32::from_le_bytes([body[4], body[5], body[6], body[7]]) as usize;
-        let padded = size + (size & 1);
-        if body.len() < 8 + size {
+    let mut at = 0;
+    while let Some(head) = body.get(at..at + 8) {
+        let kind = [head[0], head[1], head[2], head[3]];
+        let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        at += 8;
+        let Some(data) = body[at..].get(..size) else {
             return fail("chunk runs past the file");
-        }
-        out.push(Chunk {
-            kind,
-            data: &body[8..8 + size],
-        });
-        body = &body[(8 + padded).min(body.len())..];
+        };
+        out.push(Chunk { kind, at, data });
+        at = (at + size + (size & 1)).min(body.len());
     }
     Ok(out)
 }
 
-fn decode(bytes: &[u8], sink: &mut dyn RowSink) -> Result<WebpNotes, RowsError> {
+/// The part of a WebP file its chunks are in, after the RIFF header.
+pub(super) fn body(bytes: &[u8]) -> Result<std::ops::Range<usize>, WebpError> {
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
-        return Err(to_rows(WebpError(
-            "not a WebP: bad RIFF header".to_string(),
-        )));
+        return fail("not a WebP: bad RIFF header");
     }
     let declared = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
     // The size counts the "WEBP" tag too; one that stops short of it
     // (damage) holds no chunks.
-    let end = declared.saturating_add(8).clamp(12, bytes.len());
-    let list = chunks(&bytes[12..end]).map_err(to_rows)?;
+    Ok(12..declared.saturating_add(8).clamp(12, bytes.len()))
+}
+
+pub(super) fn decode(bytes: &[u8], sink: &mut dyn RowSink) -> Result<WebpNotes, RowsError> {
+    let list = chunks(&bytes[body(bytes).map_err(to_rows)?]).map_err(to_rows)?;
     let mut notes = WebpNotes::default();
     let first = list
         .first()
@@ -108,7 +110,6 @@ fn decode(bytes: &[u8], sink: &mut dyn RowSink) -> Result<WebpNotes, RowsError> 
             let mut alpha: Option<&[u8]> = None;
             let mut image: Option<&Chunk<'_>> = None;
             let mut frames = 0usize;
-            let mut first_frame: Option<&[u8]> = None;
             for chunk in &list[1..] {
                 match &chunk.kind {
                     b"ICCP" => note(&mut notes, "ICC profile"),
@@ -120,18 +121,14 @@ fn decode(bytes: &[u8], sink: &mut dyn RowSink) -> Result<WebpNotes, RowsError> 
                             image = Some(chunk);
                         }
                     }
-                    b"ANMF" => {
-                        frames += 1;
-                        if first_frame.is_none() {
-                            first_frame = Some(chunk.data);
-                        }
-                    }
+                    b"ANMF" => frames += 1,
                     _ => {}
                 }
             }
-            if let Some(frame) = first_frame {
+            if frames > 0 {
                 notes.frames_dropped = frames - 1;
-                decode_frame(frame, first.data, sink, &mut notes)?;
+                let mut animation = WebpReader::new(bytes)?;
+                crate::io::gif::reader::first_frame_rows(&mut animation, sink)?;
             } else {
                 let image = image.ok_or_else(|| {
                     to_rows(WebpError("no image data in an extended WebP".to_string()))
@@ -159,73 +156,7 @@ fn note(notes: &mut WebpNotes, name: &str) {
     }
 }
 
-/// The first frame of an animation, placed on the canvas (transparent
-/// elsewhere).
-fn decode_frame(
-    frame: &[u8],
-    vp8x: &[u8],
-    sink: &mut dyn RowSink,
-    notes: &mut WebpNotes,
-) -> Result<(), RowsError> {
-    if frame.len() < 16 || vp8x.len() < 10 {
-        return Err(to_rows(WebpError("animation frame cut short".to_string())));
-    }
-    let read24 = |b: &[u8]| u32::from(b[0]) | (u32::from(b[1]) << 8) | (u32::from(b[2]) << 16);
-    let canvas_width = read24(&vp8x[4..7]) + 1;
-    let canvas_height = read24(&vp8x[7..10]) + 1;
-    let x0 = read24(&frame[0..3]) * 2;
-    let y0 = read24(&frame[3..6]) * 2;
-    let list = chunks(&frame[16..]).map_err(to_rows)?;
-    let mut alpha = None;
-    let mut collect = Collect::default();
-    for chunk in &list {
-        match &chunk.kind {
-            b"ALPH" => alpha = Some(chunk.data),
-            b"VP8L" => {
-                decode_lossless(chunk.data, &mut collect)?;
-                break;
-            }
-            b"VP8 " => {
-                notes.lossy = true;
-                decode_lossy(chunk.data, alpha, &mut collect)?;
-                break;
-            }
-            _ => {}
-        }
-    }
-    let piece = collect.image;
-    if piece.width == 0 {
-        return Err(to_rows(WebpError(
-            "no image in the first animation frame".to_string(),
-        )));
-    }
-    // The canvas comes from `VP8X` alone (up to 2^24 a side), and every
-    // one of its rows is written.
-    if !Image::dimensions_fit(canvas_width, canvas_height, 4) {
-        return Err(to_rows(WebpError(
-            "animation canvas is too large".to_string(),
-        )));
-    }
-    sink.start(canvas_width, canvas_height, ColorType::Rgba)?;
-    let channels = piece.color.channels();
-    let mut row = vec![0u8; canvas_width as usize * 4];
-    for y in 0..canvas_height {
-        row.fill(0);
-        if y >= y0 && y < y0 + piece.height {
-            let source = piece.row(y - y0);
-            for x in 0..piece.width.min(canvas_width.saturating_sub(x0)) {
-                let cell = &source[x as usize * channels..(x as usize + 1) * channels];
-                let target = &mut row[(x0 + x) as usize * 4..(x0 + x) as usize * 4 + 4];
-                target[..3].copy_from_slice(&cell[..3]);
-                target[3] = if channels == 4 { cell[3] } else { 255 };
-            }
-        }
-        sink.row(&row)?;
-    }
-    Ok(())
-}
-
-fn decode_lossless(data: &[u8], sink: &mut dyn RowSink) -> Result<(), RowsError> {
+pub(super) fn decode_lossless(data: &[u8], sink: &mut dyn RowSink) -> Result<(), RowsError> {
     let image = lossless::decode_indexed(data).map_err(to_rows)?;
     let (width, height, alpha) = (image.width, image.height, image.alpha);
     match &image.palette {
@@ -333,7 +264,7 @@ fn emit_argb(
     Ok(())
 }
 
-fn decode_lossy(
+pub(super) fn decode_lossy(
     data: &[u8],
     alpha: Option<&[u8]>,
     sink: &mut dyn RowSink,

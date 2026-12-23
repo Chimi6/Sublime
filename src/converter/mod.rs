@@ -312,6 +312,9 @@ pub struct ConvertOptions {
     pub quality: Option<u8>,
     /// The work a writer spends on size; balanced when absent.
     pub effort: Option<crate::format::Effort>,
+    /// How a GIF frame of more than 256 colours is set in its palette;
+    /// error diffusion when absent.
+    pub dither: Option<crate::format::Dither>,
     /// A constant bitrate in kilobits a second for a lossy audio writer
     /// (`Setting::Bitrate`); the quality decides when absent.
     pub bitrate: Option<u32>,

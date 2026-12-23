@@ -86,6 +86,8 @@ pub static FAMILIES: [Family; 11] = [
         name: "images",
         formats: &[
             &formats::PNG,
+            &formats::APNG,
+            &formats::GIF,
             &formats::JPEG,
             &formats::WEBP,
             &formats::BMP,

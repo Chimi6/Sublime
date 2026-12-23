@@ -37,6 +37,8 @@ pub mod epub;
 pub mod flac;
 #[cfg(any(feature = "pdf", feature = "svg", not(feature = "trimmed")))]
 pub mod font;
+#[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
+pub mod gif;
 #[cfg(any(feature = "heic", not(feature = "trimmed")))]
 pub mod heif;
 #[cfg(any(feature = "heic", not(feature = "trimmed")))]

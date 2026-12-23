@@ -103,6 +103,18 @@ pub const DRAW_COPIES: u64 = DRAW_PICTURES / 4;
 pub const DRAW_TILES: u64 = 1 << 22;
 pub const DRAW_TILES_PER_PIXEL: u64 = 2;
 
+/// The most pixels an animation's canvas may have. A canvas is held whole,
+/// two or three times over, where a still image streams in rows, so it is
+/// kept under the size a picture may have (11,585 pixels square).
+pub const CANVAS: u64 = 1 << 27;
+
+/// The pixels an animation's frames may cover in all, cleared, drawn and
+/// compared: this many, and as many again for every byte of the file read
+/// as the best compression gives. A frame of a few bytes can name the whole
+/// canvas, so a small file of thousands of them could ask for hours of work.
+pub const FRAME_PIXELS: u64 = 1 << 32;
+pub const FRAME_PIXELS_PER_BYTE: u64 = 4096;
+
 /// Why a guard refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LimitError {

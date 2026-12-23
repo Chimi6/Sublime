@@ -142,7 +142,10 @@ fn every_image_format_takes_a_drawing() {
             convert_to(svg, to, &ConvertOptions::default()).unwrap_or_else(|error| {
                 panic!("svg to {to}: {error}");
             });
-        assert!(!bytes.is_empty() && losses.is_empty(), "{to}: {losses:?}");
+        // A GIF has no partly transparent pixels for the circle's edge.
+        let expected = usize::from(to == "gif");
+        assert!(!bytes.is_empty(), "{to}");
+        assert_eq!(losses.len(), expected, "{to}: {losses:?}");
     }
 }
 

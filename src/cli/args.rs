@@ -7,7 +7,7 @@ pub const HELP: &str = "\
 sublime: universal efficient file conversion
 
 USAGE
-  sublime convert <input> [output] [--to <format>] [--from <format>] [--strict] [--via <format>] [--sheet <name|number>] [--page <n>] [--font <file.ttf>] [--quality <1-100>] [--bitrate <kbps>] [--effort <level>] [--delimiter <char>]
+  sublime convert <input> [output] [--to <format>] [--from <format>] [--strict] [--via <format>] [--sheet <name|number>] [--page <n>] [--font <file.ttf>] [--quality <1-100>] [--bitrate <kbps>] [--effort <level>] [--dither <mode>] [--delimiter <char>]
                   [--width <px>] [--height <px>] [--fit <mode>] [--scale <factor>] [--sizes <list>]
                   [--no-audio] [--strip-metadata] [--start <time>] [--end <time>]
                   [--track <audio|video|n>] [--no-audio] [--no-video] [--audio-track <n>] [--drop-unsupported] [--strip-metadata] [--rotate <degrees>]
@@ -41,6 +41,8 @@ FLAGS
   --effort <level>    fast, balanced (the default), or max: how much work a writer spends on smaller output at the same fidelity.
                       A flag the conversion does not use is warned about, and refused under --strict;
                       'sublime formats' lists the options each format honours, 'sublime check' a path's.
+  --dither <mode>     GIF: how a frame of more than 256 colours is set in its palette: diffusion (the
+                      default), ordered (a fixed pattern), or none (flat colours, the smallest file).
   --width <px>        Images: resize to this width; alone, the height keeps the aspect ratio.
   --height <px>       Images: resize to this height; alone, the width keeps the aspect ratio.
   --fit <mode>        Images, with --width and --height: contain (the default; inside the box,
@@ -145,6 +147,7 @@ pub struct ConvertArgs {
     /// A constant bitrate for lossy audio, in kilobits a second.
     pub bitrate: Option<u32>,
     pub effort: Option<crate::format::Effort>,
+    pub dither: Option<crate::format::Dither>,
     /// The delimiter of CSV read and written.
     pub delimiter: Option<u8>,
     pub page: Option<u32>,
@@ -233,6 +236,7 @@ impl fmt::Display for ArgsError {
                     "--quality" => "a number from 1 to 100",
                     "--bitrate" => "kilobits a second, such as 128 or 320",
                     "--effort" => "fast, balanced, or max",
+                    "--dither" => "none, ordered, or diffusion",
                     "--jobs" => "a number from 1",
                     "--delimiter" => "one character (such as ; or |) or tab",
                     "--audio-track" => "a track number from 1",
@@ -368,6 +372,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
     let mut quality: Option<u8> = None;
     let mut bitrate: Option<u32> = None;
     let mut effort: Option<crate::format::Effort> = None;
+    let mut dither: Option<crate::format::Dither> = None;
     let mut delimiter: Option<u8> = None;
     let mut page: Option<u32> = None;
     let mut font: Option<String> = None;
@@ -428,6 +433,15 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
                 effort = Some(crate::format::Effort::parse(&value).ok_or(
                     ArgsError::InvalidValue {
                         flag: "--effort".to_string(),
+                        value,
+                    },
+                )?);
+            }
+            "--dither" => {
+                let value = take_value(&mut iterator, "--dither")?;
+                dither = Some(crate::format::Dither::parse(&value).ok_or(
+                    ArgsError::InvalidValue {
+                        flag: "--dither".to_string(),
                         value,
                     },
                 )?);
@@ -543,6 +557,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
         quality,
         bitrate,
         effort,
+        dither,
         delimiter,
         page,
         font,

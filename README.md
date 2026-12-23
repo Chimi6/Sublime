@@ -39,7 +39,7 @@ MessagePack, CBOR, Apple
 property lists),
 `spreadsheets` (Excel, OpenDocument spreadsheet), `documents` (Markdown,
 HTML, text, Word, OpenDocument text, RTF, EPUB), `pdf`, `iwork` (Pages,
-Numbers), `images` (PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO, TIFF),
+Numbers), `images` (PNG, APNG, GIF, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO, TIFF),
 `heic`, `svg` (SVG drawn to any image format), `audio` (WAV, AIFF, FLAC), `media` (the video and audio containers, copied without decoding: MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS), and `game` (N64 ROMs). A conversion is in the build when both its
 formats' families are; `sublime formats` lists what the build converts
 and names what it leaves out, and a format left out is refused as "not in

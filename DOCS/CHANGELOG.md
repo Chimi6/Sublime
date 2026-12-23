@@ -6,6 +6,16 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- **GIF, animated PNG (`apng`) and animated WebP, read and written with every frame**: `sublime convert cat.gif cat.apng`, `cat.webp cat.gif`, and any image to GIF. Frames are read and written one at a time, so a long animation is never held whole. Between APNG and WebP nothing is lost, nor into GIF where a frame has 256 colours or fewer; a frame with more gets a palette of its own and is dithered (`--dither diffusion`, `ordered` or `none`; `--quality`). Transparency, delays and how often it plays are kept, and `--width`, `--height`, `--fit` and `--scale` resize every frame. Into a format of still images (PNG among them) goes the first frame, and the dropped ones are reported as a loss (`DOCS/formats/gif.md`).
+- In Rust, the same as `converters::frames::open_frames` and `frame_sink`, over the traits `image::animation::FrameSource` and `FrameSink`.
+- GIF pictures in documents set as PDF, and in SVG drawings, are drawn (the first frame).
+
+### Changed
+
+- An animated WebP converted to a format of still images reports the frames it drops as a loss; it was a warning. So does an animated PNG, whose frames were passed over as unknown chunks. Exit codes follow: 2, not 0.
+
 ## [1.8.0] - 2026-12-22
 
 ### Changed

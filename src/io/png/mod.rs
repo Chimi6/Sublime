@@ -1,8 +1,13 @@
-//! PNG: a reader into the image hub and a writer from it.
+//! PNG: a reader into the image hub and a writer from it, and the same for
+//! animations (APNG).
 
+#[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
+pub mod animation;
 pub mod reader;
 pub mod writer;
 
+#[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
+pub use animation::{ApngOptions, ApngReader, ApngWriter, peek_animation};
 pub(crate) use reader::Collect;
 pub use reader::{PngError, PngNotes, RowSink, RowsError, read_png, read_png_from, read_png_rows};
 pub use writer::{PngRows, write_png, write_png_with};

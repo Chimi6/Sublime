@@ -10,9 +10,9 @@ built right now.
 
 Decided 2026-10-08: v1 is the common converters done to a high standard
 across documents, PDF, images, and data, not the widest format count.
-Niche formats (subtitles, notebooks, ICNS, a
-first-frame GIF) wait until after it; GIF comes back as animation (GIF to
-and from WebP and PNG) or not at all. SQLite is out of v1. In order:
+Niche formats (subtitles, notebooks, ICNS)
+wait until after it. GIF came back as animation, to and from APNG and WebP
+(`DOCS/formats/gif.md`). SQLite is out of v1. In order:
 
 1. Release the Numbers work (0.29.0), then the Pages reader's memory on
    large tables (2.2 GB on 100,000 rows against the 64 MB goal).
@@ -200,12 +200,13 @@ lossless and universal.
 
 | Format | Extensions | Status | Tier | Effort | Directions and notes |
 |---|---|---|---|---|---|
-| PNG | png | [x] | S | M | Keystone. Shipped 0.19.0 (`DOCS/formats/png.md`): every depth, color type, palette, transparency, and interlace read; 8-bit written. APNG frames are not read. |
+| PNG | png | [x] | S | M | Keystone. Shipped 0.19.0 (`DOCS/formats/png.md`): every depth, color type, palette, transparency, and interlace read; 8-bit written. |
+| APNG | apng | [x] | A | S | Animated PNG both ways, a frame at a time (`DOCS/formats/gif.md`, APNG). |
 | JPEG | jpg, jpeg | [x] | S | L | Shipped 0.20.0 (`DOCS/formats/jpeg.md`): baseline and progressive decode bit-exact with libjpeg-turbo, baseline encode with `--quality`. Exif is reported, not carried. CMYK, 12-bit, arithmetic, and lossless are not read. |
-| GIF | gif | [ ] | A | S | LZW both ways; animation frames. |
+| GIF | gif | [x] | A | S | Animated, both ways, a frame at a time (`DOCS/formats/gif.md`): every disposal, palettes chosen a frame with dithering, `--quality`. |
 | BMP | bmp | [x] | A | S | Shipped 0.19.0 (`DOCS/formats/bmp.md`): 1 to 32 bits with masks read; 24-bit and 32-bit with alpha written. RLE is refused. |
 | TIFF | tif, tiff | [x] | A | M | Shipped 0.22.0 (`DOCS/formats/tiff.md`): the first page read in the common layouts, deflate strips written. Also the base of DNG and GeoTIFF. |
-| WebP | webp | [x] | S | L | Shipped 0.21.0 (`DOCS/formats/webp.md`): lossless and lossy decode bit-exact with libwebp, lossless encode. Lossy encode and animation are not written. |
+| WebP | webp | [x] | S | L | Shipped 0.21.0 (`DOCS/formats/webp.md`): lossless and lossy decode bit-exact with libwebp, lossless encode; animations both ways, written lossless. Lossy encode is not written. |
 | HEIC | heic, heif | [x] | S | XL | v1, native both ways: an HEVC still-image decoder and an intra encoder written here, ISO base media boxes, grid tiles, 10-bit, alpha, orientation, Exif and colour profile carried (see v1 above). |
 | AVIF, JPEG XL | avif, jxl | [ ] | D | XL | AV1 and JXL codecs; AVIF reuses HEIC's boxes. |
 | Netpbm | ppm, pgm, pbm, pam | [x] | A | S | Shipped 0.22.0 (`DOCS/formats/netpbm.md`): every form read, each kind written. |
@@ -215,7 +216,7 @@ lossless and universal.
 | PCX | pcx | [ ] | C | S | DOS-era; RLE. |
 | ICO, CUR | ico, cur | [x] | A | S | Shipped 0.22.0 (`DOCS/formats/ico.md`): the largest entry read, icons written with the standard sizes. |
 | ICNS | icns | [ ] | A | S | Apple's icon container (PNG and JPEG 2000 inside). |
-| SVG | svg | [x] | B | XL | Merged (`DOCS/formats/svg.md`): our own renderer, to every image format, with text, filters, masks and patterns, drawn at the size asked for. Not yet: vertical text, colour fonts, contextual shaping (Indic), GIF inside. `src/draw` is the rasteriser a PDF page renderer will use. |
+| SVG | svg | [x] | B | XL | Merged (`DOCS/formats/svg.md`): our own renderer, to every image format, with text, filters, masks and patterns, drawn at the size asked for. Not yet: vertical text, colour fonts, contextual shaping (Indic). `src/draw` is the rasteriser a PDF page renderer will use. |
 | PSD | psd | [ ] | B | M | Composite image extraction is straightforward; layers to PNGs is a step more. |
 | GIMP XCF | xcf | [ ] | C | M | Layers and tiles; composite export. |
 | OpenRaster, Krita | ora, kra | [ ] | C | S | ZIP of PNGs plus XML. |
@@ -260,7 +261,7 @@ yet (After v1, above). Containers are native from the start.
 |---|---|---|---|---|---|
 | Remuxing | mp4, mov, m4a, 3gp, mkv, webm, avi | [~] | B | L | Move streams between containers without decoding. Shipped: MP4, MOV and M4A both ways and 3GP read, with mute, the audio alone, metadata removed, rotation, cuts at key frames, fast start and fragments (`DOCS/formats/mp4.md`, `DOCS/benchmarks/mp4-remux.md`); MKV, WebM, Ogg, Opus and FLAC files among themselves and MPEG-TS into MKV (`DOCS/formats/streaming.md`); and between the two families: MKV, WebM, Ogg, Opus, FLAC and MPEG-TS into MP4, MOV and M4A, and MP4, MOV, M4A into MKV, WebM, Ogg, Opus and FLAC, with one set of options (`DOCS/formats/media.md`). Open: a cut and a fast-start index when writing MP4 from the other family, subtitles, chapters and rotation across the families, the two models in `src/media` folded into one, and a browser `remux` for Matroska sources. RIFF (AVI) after. |
 | Transcoding | any | [ ] | B | S (plumbing) | External tier around ffmpeg with fidelity declared lossy; the framework already anticipates it. |
-| Animated GIF <-> video | gif | [ ] | C | — | Through External once transcoding exists; GIF <-> APNG/WebP animation natively. |
+| Animated GIF <-> video | gif | [ ] | C | — | Through External once transcoding exists; GIF <-> APNG/WebP animation is native (`DOCS/formats/gif.md`). |
 | Subtitles | see Document | — | A | — | Listed under Document. |
 
 ## Archive and compression
@@ -381,7 +382,7 @@ listed.
 | Tier | Formats |
 |---|---|
 | **S** | SQLite read · WAV · ZIP and gzip (keystones) · Video remuxing (the audio and video cycle) |
-| **A** | INI · MessagePack and CBOR · plist · Parquet read · NumPy · PEM/DER · vCard and iCalendar · reStructuredText · AsciiDoc · Jupyter · Email (EML, MBOX) · Subtitles (SRT, VTT, ASS, TTML) · GIF animation · ICNS · Exif and XMP · AIFF · FLAC · MP3 decode · MIDI · TAR · TrueType/OpenType · WOFF · STL · OBJ · glTF · GeoJSON · GPX · KML · FASTA/FASTQ · DICOM · Intel HEX and S-record · N64 saves · SNES headers · Genesis SMD/BIN · Minecraft NBT |
+| **A** | INI · MessagePack and CBOR · plist · Parquet read · NumPy · PEM/DER · vCard and iCalendar · reStructuredText · AsciiDoc · Jupyter · Email (EML, MBOX) · Subtitles (SRT, VTT, ASS, TTML) · ICNS · Exif and XMP · AIFF · FLAC · MP3 decode · MIDI · TAR · TrueType/OpenType · WOFF · STL · OBJ · glTF · GeoJSON · GPX · KML · FASTA/FASTQ · DICOM · Intel HEX and S-record · N64 saves · SNES headers · Genesis SMD/BIN · Minecraft NBT |
 | **B** | Java properties · .env · JSON5 · BSON · dBase · Arrow · Avro · MATLAB · R data · JWK/JWT · BibTeX/RIS · PGN · Keynote · MOBI/AZW3 · FictionBook · Org-mode · LaTeX · man pages · R Markdown · Outlook MSG · Lossy WebP output · farbfeld · PSD · Aseprite · DDS/KTX · Ogg Vorbis decode · Tracker modules · N64 audio · Transcoding via External · bzip2 · XZ · Zstandard · ISO 9660 · WOFF2 · Glyphs to SVG · PLY · 3MF/AMF · Quake models · Minecraft schematics · Shapefile · WKT/WKB · GenBank/GFF/BED/VCF · PDB · FITS · NES headers · Game Boy saves · PlayStation images · Doom WAD · Quake PAK · PICO-8 · Base64 and hex · Feeds |
 | **C** | XLS · HDF5 · NetCDF · SPSS/Stata/SAS · Protobuf generic · Word `.doc` · Textile/MediaWiki · RTFD · PCX · XCF · ORA/Krita · Camera raw · IFF ILBM · legacy rasters · AU/VOC/CAF · Opus, AAC, ALAC · Chiptune (SID, NSF, SPC, GBS, VGM) · Animated GIF via External · 7z · cpio/ar/deb · CAB · Type 1 fonts · Bitmap fonts · OFF/X3D/VRML · COLLADA · Source SMD · TopoJSON · OSM · GeoTIFF · SAM/BAM · NIfTI · EDF · N64 textures · Retro disk images · Hex dumps · OPML · Log formats · Diagram text-to-text |
 | **D** | UBJSON · ORC · GraphQL/OpenAPI · DjVu · CHM · WordPerfect · AVIF/JXL · PICT · WavPack/APE · Speech codecs · RAR · LHA/ARJ/ZOO · StuffIt · FBX · ELF/PE · Save states · Pokémon saves · N64 models · Diagram rendering |

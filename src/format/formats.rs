@@ -80,6 +80,44 @@ pub static JPEG: Format = Format {
     ],
 };
 
+/// A PNG with frames. Its signature is a plain PNG's, so a file is one by
+/// its name; a `.png` with frames is read as the animation it is too.
+pub static APNG: Format = Format {
+    id: "apng",
+    display_name: "Animated PNG image",
+    extensions: &["apng"],
+    magic: None,
+    category: Category::Image,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[
+        Setting::Effort,
+        Setting::Width,
+        Setting::Height,
+        Setting::Fit,
+        Setting::Scale,
+    ],
+};
+
+pub static GIF: Format = Format {
+    id: "gif",
+    display_name: "GIF image",
+    extensions: &["gif"],
+    magic: Some(b"GIF8"),
+    category: Category::Image,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[
+        Setting::Quality { default: 90 },
+        Setting::Dither,
+        Setting::Effort,
+        Setting::Width,
+        Setting::Height,
+        Setting::Fit,
+        Setting::Scale,
+    ],
+};
+
 pub static WEBP: Format = Format {
     id: "webp",
     display_name: "WebP image",
