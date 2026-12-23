@@ -358,6 +358,7 @@ pub fn step_bits(step: i32) -> u32 {
 
 /// Writes a scale factor difference.
 pub fn write_step(writer: &mut BitWriter, step: i32) {
+    debug_assert!(step.abs() <= MAX_STEP, "a factor's difference of {step}");
     let index = (step.clamp(-MAX_STEP, MAX_STEP) + MAX_STEP) as usize;
     writer.write(SCALEFACTOR_CODES[index], u32::from(SCALEFACTOR_BITS[index]));
 }

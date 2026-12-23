@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- AAC written by Sublime no longer plays a stretch of a loud onset at the wrong level now and then (a third of its height, in the case found): two scale factors with an empty band between them could be further apart than the format can say, and the difference was cut short.
+
 ## [1.8.1] - 2026-12-23
 
 ### Added

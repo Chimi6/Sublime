@@ -1227,26 +1227,22 @@ fn code_channel(
     if smooth {
         smooth_factors(analysed, bands, coded);
     }
-    let floor = 0;
     let mut costs = [[UNUSABLE; 12]; 8 * 16];
     let mut own = [false; 8 * 16];
     for band in 0..bands {
-        let start = analysed.starts[band];
-        let end = analysed.starts[band + 1];
-        if coded.books[band] == BOOK_ZERO {
-            costs[band] = band_costs(&coded.values[start..end], thorough);
-            continue;
+        if coded.books[band] != BOOK_ZERO {
+            own[band] = quantise_band(analysed, band, coded);
         }
-        let factor = coded.factors[band].max(floor);
-        coded.factors[band] = factor;
-        let (_, largest) = quantise(
-            &analysed.lines[start..end],
-            &analysed.compressed[start..end],
-            factor,
-            &mut coded.values[start..end],
-        );
-        own[band] = largest > 0;
-        costs[band] = band_costs(&coded.values[start..end], thorough);
+    }
+    // A band whose values all came out zero has no factor of its own, so
+    // the ones on either side of it may be further apart than a
+    // difference can say.
+    while let Some(band) = too_far_under(&own[..bands], &mut coded.factors) {
+        own[band] = quantise_band(analysed, band, coded);
+    }
+    for band in 0..bands {
+        let range = analysed.starts[band]..analysed.starts[band + 1];
+        costs[band] = band_costs(&coded.values[range], thorough);
     }
     // Books and sections, group by group.
     let max_sfb = shape.max_sfb;
@@ -1283,6 +1279,40 @@ fn code_channel(
     let bits = 8 + spectral + factor_bits + 3;
     coded.bits = bits;
     bits
+}
+
+/// Quantises a band at its factor, and says whether anything is left.
+fn quantise_band(analysed: &Analysed, band: usize, coded: &mut Coded) -> bool {
+    let range = analysed.starts[band]..analysed.starts[band + 1];
+    let (_, largest) = quantise(
+        &analysed.lines[range.clone()],
+        &analysed.compressed[range.clone()],
+        coded.factors[band],
+        &mut coded.values[range],
+    );
+    largest > 0
+}
+
+/// Raises the first factor found more than `MAX_STEP` under the one
+/// before or after it, of the bands that hold something (`own`), and
+/// gives its band.
+fn too_far_under(own: &[bool], factors: &mut [i32]) -> Option<usize> {
+    let mut previous: Option<usize> = None;
+    for band in (0..own.len()).filter(|band| own[*band]) {
+        if let Some(before) = previous {
+            let step = factors[band] - factors[before];
+            if step > MAX_STEP {
+                factors[before] = factors[band] - MAX_STEP;
+                return Some(before);
+            }
+            if step < -MAX_STEP {
+                factors[band] = factors[before] - MAX_STEP;
+                return Some(band);
+            }
+        }
+        previous = Some(band);
+    }
+    None
 }
 
 /// Lowers some bands' scale factors (finer, so their noise stays
@@ -1538,5 +1568,22 @@ fn write_fill(writer: &mut BitWriter, bytes: usize) {
         }
         let header = if count >= 15 { 2 } else { 1 };
         left = left.saturating_sub(count + header);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn factors_either_side_of_an_empty_band_are_brought_within_a_step() {
+        // The middle band holds nothing: 119 and 180 are 61 apart, and
+        // 180 and 100 are 80.
+        let own = [true, false, true, true];
+        let mut factors = [119, 125, 180, 100];
+        assert_eq!(too_far_under(&own, &mut factors), Some(0));
+        assert_eq!(too_far_under(&own, &mut factors), Some(3));
+        assert_eq!(too_far_under(&own, &mut factors), None);
+        assert_eq!(factors, [120, 125, 180, 120]);
     }
 }
