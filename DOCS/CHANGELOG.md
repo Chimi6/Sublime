@@ -17,6 +17,7 @@ section under a version heading.
 
 ### Changed
 
+- Size budgets raised for PDF pages, each to about 1% over what is built: the binary to 9,448,000 bytes (it is 9,354,392), the modules to 5,380,000, 8,997,000 and 8,472,000 (5,326,128, 8,907,501 and 8,387,243), `sublime-images-svg` to 1,019,000, 1,565,000 and 1,500,000 (1,009,056, 1,549,251 and 1,484,624); the new `sublime-pdf` bundles have 1,487,000, 2,204,000 and 2,081,000 (1,472,349, 2,181,999 and 2,060,850).
 - A PDF converted to an image gives the page as it is drawn; it gave the page's largest image and dropped the rest. A page that is one picture and nothing else (a scan, or an image made a PDF) still gives that picture's own pixels, and a plain JPEG its own bytes.
 
 ### Fixed
