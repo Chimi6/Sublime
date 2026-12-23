@@ -21,7 +21,9 @@ use sublime::io::isobmff::demux;
 use sublime::io::isobmff::index::Indexed;
 use sublime::media::index::{Facts, Level, TrackInfo, VideoInfo};
 use sublime::media::scan::{Container, Fetched, Scanned, Step};
-use sublime::media::{MediaError, TrackKind};
+use sublime::media::{MediaError, Track, TrackKind};
+
+use crate::text;
 
 use crate::media::{Sparse, json_text, stream_family, tags_json};
 
@@ -462,6 +464,23 @@ pub fn cues(handle: usize, track: usize, out: &mut Vec<u8>) {
     });
 }
 
+/// The cues of subtitle track `track`, whose packets the host gives as it
+/// read them (`text::cues`).
+pub fn text(handle: usize, track: usize, packets: &[u8]) -> Result<Vec<u8>, String> {
+    let found = with(handle, |opened| {
+        if let Some(indexed) = opened.indexed.as_ref() {
+            let table = indexed.movie.tracks.get(track)?;
+            return Some(text::cues(&table.track, true, packets));
+        }
+        let info = opened.scanned.as_ref()?.tracks.get(track)?;
+        let described = Track::new(info.id, info.kind, info.codec.clone(), 1000);
+        Some(text::cues(&described, false, packets))
+    });
+    found
+        .flatten()
+        .unwrap_or_else(|| Err("no such track of a file that is open".to_string()))
+}
+
 fn hex(bytes: &[u8]) -> String {
     let mut text = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -605,6 +624,12 @@ fn track_json(json: &mut String, at: usize, track: &TrackInfo, direct: bool, who
     if !track.name.is_empty() {
         json.push_str(",\"name\":");
         json_text(json, &track.name);
+    }
+    if track.kind == TrackKind::Subtitle {
+        json.push_str(&format!(
+            ",\"default\":{},\"forced\":{},\"chapters\":{}",
+            track.default, track.forced, track.chapters
+        ));
     }
     json.push_str(",\"edits\":[");
     for (number, edit) in track.edits.iter().enumerate() {

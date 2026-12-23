@@ -70,8 +70,10 @@ function checked(options, known, what) {
 
 const MUXER_OPTIONS = [
   "layout", "faststart", "fragmented", "reserve", "expectedDuration", "fragmentDuration", "tags", "onData",
-  "video", "audio", "tracks", "chapters", "cover",
+  "video", "audio", "tracks", "subtitles", "chapters", "cover",
 ];
+const SUBTITLE_OPTIONS = ["codec", "language", "name", "default", "forced", "cues"];
+const CUE_OPTIONS = ["startUs", "endUs", "text", "markup", "id", "settings"];
 const TRACK_OPTIONS = [
   "timescale", "language", "name", "rotation", "encoderDelay", "padding", "colorSpace", "hdr", "pixelAspect", "sampleEntry",
 ];
@@ -837,6 +839,44 @@ function chapterLines(chapters) {
   });
 }
 
+/** What two samples of a text track take of the index: their sizes, times and places. */
+const CUE_INDEX_BYTES = 72;
+
+// Between the fields of a cue, and after each (`wasm/src/text.rs`).
+const CUE_FIELD = "\u001f";
+const CUE_END = "\u001e";
+
+/** Cues as the module takes them: each `{ startUs, endUs, text }`, or `markup` for `text`, and `id` and `settings`. */
+function cueBytes(cues) {
+  if (cues === null || cues === undefined || typeof cues[Symbol.iterator] !== "function" || typeof cues === "string") {
+    throw new TypeError("cues are an array of { startUs, endUs, text }");
+  }
+  const clean = (value) => String(value ?? "").replace(/[\u001e\u001f]/g, "");
+  const parts = [];
+  for (const given of cues) {
+    const { startUs, endUs, text, markup, id, settings } = checked(given, CUE_OPTIONS, "a cue");
+    if (!Number.isFinite(startUs) || !Number.isFinite(endUs)) {
+      throw new TypeError("a cue's startUs and endUs are its times in microseconds from the start of the file");
+    }
+    if (typeof (markup ?? text) !== "string") {
+      throw new TypeError("a cue has text, or markup (WebVTT cue text)");
+    }
+    const words = markup !== undefined && markup !== null ? ["m", markup] : ["t", text];
+    parts.push([startUs, endUs, clean(id), clean(settings), words[0], clean(words[1])].join(CUE_FIELD), CUE_END);
+  }
+  return new TextEncoder().encode(parts.join(""));
+}
+
+/** Cues as the module gives them. */
+function cuesFrom(bytes) {
+  const records = new TextDecoder().decode(bytes).split(CUE_END);
+  records.pop();
+  return records.map((record) => {
+    const [startUs, endUs, id, settings, text, markup] = record.split(CUE_FIELD);
+    return { startUs: Number(startUs), endUs: Number(endUs), text, markup, id, settings };
+  });
+}
+
 /**
  * The bytes an MP4's index (`moov`) takes, at most, for a file of
  * `videoSamples` and `audioSamples`: what to give `reserve` with
@@ -846,13 +886,13 @@ function chapterLines(chapters) {
  * (`keyframes`, every video sample when not given); and 20 a chunk (a run
  * of adds to one track: `chunks`, every sample when not given, the worst
  * case of tracks that take turns chunk by chunk). `tracks`, `tags`
- * (bytes; a cover's too), `descriptions` (`addDescription`) and
- * `chapters` (how many) are counted too. An upper bound, with an eighth
+ * (bytes; a cover's too), `descriptions` (`addDescription`), `chapters`
+ * and subtitle `cues` (how many) are counted too. An upper bound, with an eighth
  * to spare.
  */
 export function estimateIndexBytes({
   videoSamples = 0, audioSamples = 0, keyframes, chunks, reordered = false, variableFrameRate = false,
-  tracks, tags = 0, descriptions = 0, chapters = 0,
+  tracks, tags = 0, descriptions = 0, chapters = 0, cues = 0,
 } = {}) {
   const count = (value, what) => {
     if (!(Number.isFinite(value) && value >= 0)) {
@@ -864,13 +904,15 @@ export function estimateIndexBytes({
   const audio = count(audioSamples, "audioSamples");
   const keys = keyframes === undefined ? video : Math.min(count(keyframes, "keyframes"), video);
   const runs = chunks === undefined ? video + audio : count(chunks, "chunks");
-  const trackCount = tracks === undefined ? (video > 0) + (audio > 0) : count(tracks, "tracks");
+  const trackCount = tracks === undefined ? (video > 0) + (audio > 0) + (cues > 0) : count(tracks, "tracks");
   let bytes = 1024 + count(tags, "tags") + 1024 * Math.max(trackCount, 1);
   bytes += 4 * (video + audio) + 4 * keys + 20 * runs;
   bytes += 8 * video * ((reordered ? 1 : 0) + (variableFrameRate ? 1 : 0));
   // A roll group (AAC), an edit list and a few runs of durations a track.
   bytes += 64 * Math.max(trackCount, 1);
   bytes += 1024 * count(descriptions, "descriptions");
+  // A cue is a sample, and so is the gap after it, each a chunk.
+  bytes += CUE_INDEX_BYTES * count(cues, "cues");
   // A time and a title in the list, a sample in the text track.
   const named = count(chapters, "chapters");
   bytes += named > 0 ? 1024 + 32 * named + 255 * Math.min(named, 255) : 0;
@@ -1052,7 +1094,7 @@ export class Muxer {
   constructor(backend, format, options = {}) {
     const {
       layout, faststart, fragmented, reserve, expectedDuration, fragmentDuration, tags = {}, onData,
-      video, audio, tracks = [], chapters, cover,
+      video, audio, tracks = [], subtitles = [], chapters, cover,
     } = checked(options, MUXER_OPTIONS, "createMuxer");
     const picture = cover ? view(cover.bytes ?? cover, "the cover").slice() : null;
     const marks = chapterLines(chapters);
@@ -1073,7 +1115,8 @@ export class Muxer {
     // Room for the index: three kilobytes a second covers video at 60
     // frames a second taking turns with its sound, chunk by chunk; four
     // megabytes when no length is given.
-    const beside = (picture?.length ?? 0) + marks.reduce((sum, mark) => sum + 4 * mark.length + 64, 0);
+    const beside = (picture?.length ?? 0) + marks.reduce((sum, mark) => sum + 4 * mark.length + 64, 0)
+      + subtitles.reduce((sum, { cues }) => sum + 2048 + CUE_INDEX_BYTES * (cues?.length ?? 0), 0);
     const room = reserve ?? (expectedDuration || beside > 0
       ? beside + (expectedDuration ? 65536 + Math.ceil(expectedDuration) * 3072 : 4 << 20)
       : undefined);
@@ -1111,6 +1154,9 @@ export class Muxer {
     }
     for (const config of tracks) {
       this.addTrack(config);
+    }
+    for (const config of subtitles) {
+      this.addSubtitleTrack(config);
     }
   }
 
@@ -1256,6 +1302,70 @@ export class Muxer {
     return number;
   }
 
+  /**
+   * Adds a subtitle track, and its `cues` where they are known already
+   * (`addCues`). `language` is a code or a tag (`"en"`, `"eng"`,
+   * `"pt-BR"`); `name` what a player's menu shows; `default` a track shown
+   * unasked, `forced` one shown with subtitles off. `codec` is how MP4 and
+   * Matroska hold it: `"text"` (when left out: MP4's and QuickTime's timed
+   * text, `tx3g`, and SubRip in Matroska) or `"webvtt"` (`wvtt` in MP4,
+   * which few players show and MOV does not hold; it keeps `settings`). WebM
+   * holds WebVTT alone. Not in M4A. Returns the track's number, for
+   * `addCues`; added before the first chunk, as every track is.
+   */
+  addSubtitleTrack(options = {}) {
+    if (this.#started) {
+      throw new Error("tracks are added before the first chunk is written");
+    }
+    const { codec, language, name, default: shown, forced, cues } = checked(options, SUBTITLE_OPTIONS, "addSubtitleTrack");
+    const number = this.#tracks.length;
+    this.#tracks.push({ text: true, codec: "text", isVideo: false, inBand: false, descriptions: [{ bytes: new Uint8Array(0) }], using: 0, copying: false });
+    const text = lines({ codec, language, name, default: shown, forced });
+    this.#step(() => chain(this.#backend.muxSubtitles(this.#handle, text), (answer) => {
+      if (answer.track < 0) {
+        throw new Error(`the subtitle track was not added: ${answer.message}`);
+      }
+    }));
+    if (cues) {
+      this.addCues(number, cues);
+    }
+    return number;
+  }
+
+  /**
+   * Adds cues to subtitle track `track`: `{ startUs, endUs, text }` each,
+   * on the clock of the chunks' timestamps. `text` is plain (a `<` is a
+   * `<`; lines end with `\n`); `markup` in its place is WebVTT cue text, of
+   * which bold, italic, underlined and coloured text goes into every file.
+   * `settings` (`"line:0 align:start"`) and `id` are WebVTT's.
+   *
+   * Cues may leave gaps and may overlap (timed text shows one sample at a
+   * time, so overlapping cues share samples there). Those of one call may
+   * come in any order; none starts before the last of the call before.
+   * Give them ahead of the chunks of their time, all at the start if they
+   * are known: they are written among the chunks as those come. Cues
+   * given later go where the file is then. Any time before `finish`, whose
+   * `warnings` say what of them the file does not hold.
+   */
+  addCues(track, cues) {
+    if (this.#finished) {
+      throw new Error("the muxer is finished");
+    }
+    if (!this.#tracks[track]?.text) {
+      throw new Error(`track ${track} is no subtitle track: addSubtitleTrack gives its number`);
+    }
+    const bytes = cueBytes(cues);
+    if (bytes.length === 0) {
+      return this.#asynchronous ? this.#work : undefined;
+    }
+    this.#send();
+    return this.#step(() => chain(this.#backend.muxCues(this.#handle, track, bytes), (answer) => {
+      if (answer.code !== 0) {
+        throw new Error(`the cues were not added: ${answer.message}`);
+      }
+    }));
+  }
+
   /** A description's bytes, and for a track with sets in band the sets and the size of its lengths. */
   #described(codec, bytes, inBand) {
     if (!inBand || !unitTypes(codec) || bytes.length === 0) {
@@ -1369,6 +1479,9 @@ export class Muxer {
     }
     if (!Number.isInteger(first) || !Number.isInteger(count) || first < 0 || count < 1) {
       throw new RangeError("first and count must be whole numbers, count at least 1");
+    }
+    if (state.text) {
+      throw new Error(`track ${track} is a subtitle track: addCues(${track}, await demuxer.cues(${sourceTrackId}))`);
     }
     const source = demuxer.tracks.find((each) => each.id === sourceTrackId);
     if (!source) {
@@ -1746,6 +1859,9 @@ export class Muxer {
     const state = this.#tracks[track];
     if (!state) {
       throw new Error(`there is no track ${track}`);
+    }
+    if (state.text) {
+      throw new Error(`track ${track} is a subtitle track: it takes cues (addCues)`);
     }
     this.#checkFree(state, track);
     const described = state.descriptions[chunk.description];
@@ -2952,6 +3068,58 @@ export class Demuxer {
     });
   }
 
+  /**
+   * The cues of subtitle track `trackId`, in order of their start:
+   * `{ startUs, endUs, text, markup, id, settings }` each, on the movie's
+   * clock. `text` is plain; `markup` the same with its bold, italic,
+   * underlined and coloured parts, as WebVTT cue text; `id` and `settings`
+   * are WebVTT's and empty from other tracks. Timed text (`tx3g`), WebVTT,
+   * SubRip and, for their text, SubStation Alpha tracks are read;
+   * subtitles that are pictures are refused. What `Muxer.addCues` takes.
+   */
+  async cues(trackId) {
+    const place = this.#place(trackId);
+    const track = this.tracks.find((held) => held.id === trackId);
+    if (track.kind !== "subtitle") {
+      throw new DemuxError({ code: "codec-unsupported", codec: track.codec, message: `track ${trackId} is ${track.kind}, not subtitles` });
+    }
+    const index = await this.index(trackId, { flags: "container" });
+    // The edit list: what the track waits for, and what of it is shown.
+    let gap = 0;
+    let end = Infinity;
+    for (const { mediaTicks, durationTicks } of track.edits) {
+      if (mediaTicks >= 0) {
+        end = durationTicks > 0 ? durationTicks : Infinity;
+        break;
+      }
+      gap += durationTicks;
+    }
+    const packets = await this.read(trackId, 0, index.count);
+    const size = packets.reduce((sum, { data }) => sum + data.length, 0);
+    const bytes = new Uint8Array(4 + 20 * packets.length + size);
+    const table = new DataView(bytes.buffer);
+    table.setUint32(0, packets.length, true);
+    const time = (ticks) => Math.round((Math.min(Math.max(ticks, 0), end) + gap) * 1e6 / index.timescale);
+    let at = 4 + 20 * packets.length;
+    packets.forEach(({ sample, data }, number) => {
+      const start = index.dts[sample] + index.ptsOffset[sample] - index.startTicks;
+      const row = 4 + 20 * number;
+      table.setFloat64(row, time(start), true);
+      table.setFloat64(row + 8, time(start + index.duration[sample]), true);
+      table.setUint32(row + 16, data.length, true);
+      bytes.set(data, at);
+      at += data.length;
+    });
+    const answer = await this.#queue(() => {
+      this.#place(trackId);
+      return this.#backend.demuxText(this.#handle, place, bytes);
+    });
+    if (answer.code !== 0) {
+      throw new DemuxError({ code: "codec-unsupported", codec: track.codec, message: answer.message });
+    }
+    return cuesFrom(answer.bytes);
+  }
+
   /** Lets the module's copy of the index go. The indexes and packets already given stay the caller's. */
   close() {
     if (!this.#closed) {
@@ -3131,6 +3299,28 @@ export function exportsBackend(getExports) {
         }
       }
       return { code: 0, message: "", outputs };
+    },
+    muxSubtitles: (handle, optionText) => {
+      const exports = getExports();
+      const bytes = encode(optionText);
+      const pointer = place(bytes);
+      const track = exports.mux_subtitles(handle, pointer, bytes.length);
+      exports.dealloc(pointer, bytes.length);
+      return { track, message: track < 0 ? message() : "" };
+    },
+    muxCues: (handle, track, bytes) => {
+      const exports = getExports();
+      const pointer = place(bytes);
+      const code = exports.mux_cues(handle, track, pointer, bytes.length);
+      exports.dealloc(pointer, bytes.length);
+      return { code, message: code ? message() : "" };
+    },
+    demuxText: (handle, track, bytes) => {
+      const exports = getExports();
+      const pointer = place(bytes);
+      const code = exports.demux_text(handle, track, pointer, bytes.length);
+      exports.dealloc(pointer, bytes.length);
+      return { code, message: code ? message() : "", bytes: code ? null : copy(exports.output_ptr(), exports.output_len()) };
     },
     muxDescription: (handle, track, optionText, description) => {
       const exports = getExports();

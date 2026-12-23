@@ -691,6 +691,25 @@
         exports.dealloc(pointer, bytes.length);
         return { number, message: number < 0 ? message() : "" };
       },
+      muxSubtitles: ({ handle, options }) => {
+        const given = new TextEncoder().encode(options);
+        const pointer = place(given);
+        const track = exports.mux_subtitles(handle, pointer, given.length);
+        exports.dealloc(pointer, given.length);
+        return { track, message: track < 0 ? message() : "" };
+      },
+      muxCues: ({ handle, track, bytes }) => {
+        const pointer = place(bytes);
+        const code = exports.mux_cues(handle, track, pointer, bytes.length);
+        exports.dealloc(pointer, bytes.length);
+        return { code, message: code ? message() : "" };
+      },
+      demuxText: ({ handle, track, bytes }) => {
+        const pointer = place(bytes);
+        const code = exports.demux_text(handle, track, pointer, bytes.length);
+        exports.dealloc(pointer, bytes.length);
+        return { code, message: code ? message() : "", bytes: code ? null : copy(exports.output_ptr(), exports.output_len()) };
+      },
       muxCover: ({ handle, bytes }) => {
         const pointer = place(bytes);
         const code = exports.mux_cover(handle, pointer, bytes.length);

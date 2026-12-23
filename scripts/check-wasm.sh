@@ -79,6 +79,10 @@ node wasm/pdf.mjs "$fast_module"
 # trace of the packets' headers say (tests/fixtures/demux/*.expected).
 node wasm/demux.mjs "$module"
 node wasm/demux.mjs "$fast_module"
+# Subtitle tracks written by `createMuxer` and read by `openDemuxer`, and
+# subtitle files.
+node wasm/subtitles.mjs "$module"
+node wasm/subtitles.mjs "$fast_module"
 # A picture traced into SVG (`openTracer`): the options, runs made stale
 # by the next, and the same drawing as `convert` makes.
 node wasm/trace.mjs "$module"
@@ -96,6 +100,7 @@ node wasm/muxer.mjs "$threads_module" threads
 node wasm/remux.mjs "$threads_module" threads
 node wasm/decode.mjs "$threads_module" threads
 node wasm/demux.mjs "$threads_module" threads
+node wasm/subtitles.mjs "$threads_module" threads
 node wasm/trace.mjs "$threads_module" threads
 node wasm/animation.mjs "$threads_module" threads
 node wasm/pdf.mjs "$threads_module" threads

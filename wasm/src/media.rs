@@ -33,6 +33,7 @@ use sublime::io::isobmff::mux::{
 };
 use sublime::io::isobmff::remux::{Notes, Plan};
 use sublime::io::matroska::push::{self, PushMuxer};
+use sublime::io::subtitle::Cue;
 use sublime::limits;
 use sublime::media::Demuxer;
 use sublime::media::options::CopyOptions;
@@ -41,6 +42,8 @@ use sublime::media::stream::slices::Piece;
 use sublime::media::stream::{Chapter, Colour};
 use sublime::media::webcodecs::{self, DecoderConfig};
 use sublime::media::{Codec, MediaError, Source, Track, TrackKind, configs, rescale};
+
+use crate::text;
 
 /// A file of which only the ranges fed so far are here. A read of
 /// anything else fails, and the range it wanted is noted for the host.
@@ -656,7 +659,18 @@ fn with_index<T>(
         if !needed.is_empty() {
             return Ok(Err(needed));
         }
-        run(file).map(Ok)
+        file.missing.clear();
+        match run(file) {
+            // Subtitles the target holds in another form are read to be
+            // rewritten: all their samples were asked for.
+            Err(MediaError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                match std::mem::take(&mut file.missing) {
+                    missing if missing.is_empty() => Err(MediaError::Io(error)),
+                    missing => Ok(Err(missing)),
+                }
+            }
+            result => result.map(Ok),
+        }
     })
 }
 
@@ -730,6 +744,11 @@ struct Muxer {
     descriptions: Vec<(usize, Track, Extras)>,
     described: Vec<usize>,
     chapters: Vec<Chapter>,
+    /// The cues given before the file has started, and their bytes.
+    cues: Vec<(usize, Cue)>,
+    cue_bytes: u64,
+    /// The subtitle tracks, by number.
+    texts: Vec<usize>,
     /// What `finish` says beside the writer's own warnings.
     warnings: Vec<String>,
 }
@@ -776,6 +795,11 @@ impl Muxer {
         let chapters = std::mem::take(&mut self.chapters);
         let mut pusher = PushMuxer::with_chapters(webm, tracks, metadata, chapters)
             .map_err(|error| error.to_string())?;
+        for (track, cue) in std::mem::take(&mut self.cues) {
+            pusher
+                .add_cue(track, &cue)
+                .map_err(|error| error.to_string())?;
+        }
         self.waiting_bytes = 0;
         for chunk in std::mem::take(&mut self.waiting) {
             pusher
@@ -971,6 +995,9 @@ pub fn mux_open(text: &str) -> Result<usize, String> {
         descriptions: Vec::new(),
         described: Vec::new(),
         chapters,
+        cues: Vec::new(),
+        cue_bytes: 0,
+        texts: Vec::new(),
         warnings: Vec::new(),
     };
     MUXERS.with(|muxers| {
@@ -1039,6 +1066,70 @@ pub fn mux_track(handle: usize, text: &str, description: &[u8]) -> Result<usize,
         muxer.extras.push(extras);
         muxer.described.push(1);
         Ok(muxer.tracks.len() - 1)
+    })
+}
+
+/// Adds a subtitle track from lines (`text::track`), before the first
+/// chunk: its number. A WebM file's is WebVTT whatever was asked for, the
+/// one form it holds.
+pub fn mux_subtitles(handle: usize, text: &str) -> Result<usize, String> {
+    with_muxer(handle, |muxer| {
+        if muxer.writer.is_some() || muxer.pusher.is_some() || !muxer.waiting.is_empty() {
+            return Err("tracks are added before the first chunk".to_string());
+        }
+        let mut track = text::track(text)?;
+        match muxer.target {
+            Target::Iso(Brand::M4a) => return Err("an M4A file holds no subtitles".to_string()),
+            Target::Iso(Brand::Mov) if track.codec == Codec::WebVtt => {
+                return Err(
+                    "a MOV file holds no WebVTT: leave codec out (its players show timed text)"
+                        .to_string(),
+                );
+            }
+            Target::Matroska { webm: true } => track.codec = Codec::WebVtt,
+            _ => {}
+        }
+        if muxer.tracks.len() >= 32 {
+            return Err("a muxer holds at most 32 tracks".to_string());
+        }
+        let number = muxer.tracks.len();
+        muxer.rates.push(None);
+        muxer.tracks.push(track);
+        muxer.extras.push(Extras::default());
+        muxer.described.push(1);
+        muxer.texts.push(number);
+        Ok(number)
+    })
+}
+
+/// Gives subtitle track `track` cues (`text::read`), sorted among
+/// themselves; they come after those given before. They are written among
+/// the chunks of their time.
+pub fn mux_cues(handle: usize, track: usize, bytes: &[u8]) -> Result<(), String> {
+    let mut cues = text::read(bytes)?;
+    cues.sort_by_key(|cue| cue.start);
+    with_muxer(handle, |muxer| {
+        if !muxer.texts.contains(&track) {
+            return Err(format!("track {track} is no subtitle track"));
+        }
+        if let Some(writer) = muxer.writer.as_mut() {
+            for cue in cues {
+                writer.cue(track, cue).map_err(|error| error.to_string())?;
+            }
+        } else if let Some(pusher) = muxer.pusher.as_mut() {
+            for cue in cues {
+                pusher
+                    .add_cue(track, &cue)
+                    .map_err(|error| error.to_string())?;
+            }
+        } else {
+            muxer.cue_bytes += bytes.len() as u64;
+            if muxer.cue_bytes > limits::SUBTITLES_HELD {
+                return Err("too many cues before the first chunk".to_string());
+            }
+            muxer.cues.extend(cues.into_iter().map(|cue| (track, cue)));
+        }
+        Ok(())
     })
 }
 
@@ -1362,6 +1453,9 @@ fn make_writer(muxer: &mut Muxer, brand: Brand) -> Result<Mp4Writer, String> {
         }
         writer.set_chapters(std::mem::take(&mut muxer.chapters));
     }
+    for (track, cue) in std::mem::take(&mut muxer.cues) {
+        writer.cue(track, cue).map_err(|error| error.to_string())?;
+    }
     Ok(writer)
 }
 
@@ -1377,6 +1471,11 @@ pub fn mux_chunk(
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
     with_muxer(handle, |muxer| {
+        if muxer.texts.contains(&track) {
+            return Err(format!(
+                "track {track} is a subtitle track: it takes cues, not chunks"
+            ));
+        }
         let brand = match muxer.target {
             Target::Iso(brand) => brand,
             Target::Matroska { webm } => {
@@ -1492,6 +1591,7 @@ pub fn mux_finish(handle: usize, out: &mut Vec<u8>) -> Result<Finished, String> 
                 }
             }
             let amendments = pusher.finish().map_err(|error| error.to_string())?;
+            muxer.warnings.extend(pusher.losses());
             out.extend_from_slice(&pusher.take().1);
             let patches = amendments
                 .into_iter()
@@ -1515,6 +1615,7 @@ pub fn mux_finish(handle: usize, out: &mut Vec<u8>) -> Result<Finished, String> 
     let mut finished = writer.finish(out).map_err(|error| error.to_string())?;
     let mut warnings = std::mem::take(&mut muxer.warnings);
     warnings.append(&mut finished.warnings);
+    warnings.append(&mut finished.losses);
     finished.warnings = warnings;
     Ok(finished)
 }

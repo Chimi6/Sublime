@@ -109,6 +109,8 @@ mod encode;
 mod media;
 #[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
 mod pages;
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+mod text;
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
 mod trace;
 
@@ -1910,6 +1912,62 @@ pub unsafe extern "C" fn mux_track(
         )
     };
     handle_or_message(text.and_then(|text| media::mux_track(handle as usize, text, description)))
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Adds a subtitle track to muxer `handle`, before its first chunk:
+/// lines of `codec=` (`text`, the default, or `webvtt`), `language=`,
+/// `name=`, `default=true`, `forced=true`. Returns the track's number, or
+/// -1 and why not.
+///
+/// # Safety
+///
+/// The pointer and length must describe a region the host wrote into
+/// memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mux_subtitles(
+    handle: u32,
+    options_ptr: *const u8,
+    options_len: usize,
+) -> i32 {
+    // SAFETY: the caller upholds the contract above.
+    let text = unsafe { host_text(options_ptr, options_len) };
+    handle_or_message(text.and_then(|text| media::mux_subtitles(handle as usize, text)))
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Gives subtitle track `track` of muxer `handle` cues, laid out as
+/// `text.rs` says; any time before `mux_finish`, in order of their start
+/// from one call to the next. Nothing is written by it. 0, or 1 and why
+/// not.
+///
+/// # Safety
+///
+/// `ptr` and `len` must describe a region the host wrote into memory
+/// from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mux_cues(handle: u32, track: u32, ptr: *const u8, len: usize) -> u32 {
+    // SAFETY: the caller upholds the contract above.
+    let cues = unsafe { std::slice::from_raw_parts(ptr, len) };
+    done_or_message(media::mux_cues(handle as usize, track as usize, cues))
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// The cues of subtitle track `track` (its place among the tracks) of
+/// opened file `handle`, from its packets as the host read them: both
+/// laid out as `text.rs` says, the cues in the output buffer. 0, or 1 and
+/// why not.
+///
+/// # Safety
+///
+/// `ptr` and `len` must describe a region the host wrote into memory
+/// from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn demux_text(handle: u32, track: u32, ptr: *const u8, len: usize) -> u32 {
+    // SAFETY: the caller upholds the contract above.
+    let packets = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let cues = demux::text(handle as usize, track as usize, packets);
+    done_or_message(cues.map(|cues| OUTPUT.with(|buffer| *buffer.borrow_mut() = cues)))
 }
 
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
