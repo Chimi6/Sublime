@@ -28,6 +28,7 @@ fn convert_with(
         effort: None,
         delimiter: None,
         base: None,
+        file: None,
         page: None,
         font: None,
         fonts: Vec::new(),

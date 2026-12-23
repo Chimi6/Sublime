@@ -31,27 +31,54 @@ pub fn emit_table<R: Read>(
     if !reader.read_record(&mut record)? {
         return Ok(notes);
     }
-    let width = record.len();
-    sink.event(Event::Start(Tag::Table(vec![Alignment::None; width])));
-    sink.event(Event::Start(Tag::TableHead));
-    emit_cells(&record, width, sink, &mut notes);
-    sink.event(Event::End(TagEnd::TableHead));
+    let mut table = RowsAsTable::open(record.len(), sink);
+    table.row(record.fields(), &mut notes);
     while reader.read_record(&mut record)? {
-        sink.event(Event::Start(Tag::TableRow));
-        emit_cells(&record, width, sink, &mut notes);
-        sink.event(Event::End(TagEnd::TableRow));
+        table.row(record.fields(), &mut notes);
     }
-    sink.event(Event::End(TagEnd::Table));
+    table.close();
     Ok(notes)
 }
 
-fn emit_cells(record: &Record, width: usize, sink: &mut dyn EventSink<'_>, notes: &mut TableNotes) {
-    if record.len() > width {
-        notes.trimmed_rows += 1;
+/// Rows pushed as one table as they come: the first the header, every
+/// other padded or trimmed to the table's width.
+pub struct RowsAsTable<'s, 'e> {
+    sink: &'s mut dyn EventSink<'e>,
+    width: usize,
+    in_body: bool,
+}
+
+impl<'s, 'e> RowsAsTable<'s, 'e> {
+    pub fn open(width: usize, sink: &'s mut dyn EventSink<'e>) -> RowsAsTable<'s, 'e> {
+        sink.event(Event::Start(Tag::Table(vec![Alignment::None; width])));
+        RowsAsTable {
+            sink,
+            width,
+            in_body: false,
+        }
     }
-    for index in 0..width {
+
+    pub fn row<'c>(&mut self, cells: impl Iterator<Item = &'c str>, notes: &mut TableNotes) {
+        let (start, end) = if self.in_body {
+            (Tag::TableRow, TagEnd::TableRow)
+        } else {
+            (Tag::TableHead, TagEnd::TableHead)
+        };
+        self.in_body = true;
+        self.sink.event(Event::Start(start));
+        let mut cells = cells.fuse();
+        for _ in 0..self.width {
+            self.cell(cells.next().unwrap_or(""), notes);
+        }
+        if cells.next().is_some() {
+            notes.trimmed_rows += 1;
+        }
+        self.sink.event(Event::End(end));
+    }
+
+    fn cell(&mut self, cell: &str, notes: &mut TableNotes) {
+        let sink = &mut *self.sink;
         sink.event(Event::Start(Tag::TableCell));
-        let cell = record.field(index).unwrap_or("");
         if !cell.is_empty() {
             let has_break = cell.bytes().any(|byte| byte == b'\n' || byte == b'\r');
             if has_break {
@@ -63,6 +90,10 @@ fn emit_cells(record: &Record, width: usize, sink: &mut dyn EventSink<'_>, notes
             }
         }
         sink.event(Event::End(TagEnd::TableCell));
+    }
+
+    pub fn close(self) {
+        self.sink.event(Event::End(TagEnd::Table));
     }
 }
 

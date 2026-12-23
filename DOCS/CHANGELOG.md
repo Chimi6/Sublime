@@ -6,6 +6,15 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Changed
+
+- Size budgets raised for SQLite, each to about 1% over what is built: the binary to 8,759,000 bytes (it is 8,671,960), the modules to 4,913,000, 8,283,000 and 7,805,000 (4,864,000, 8,200,951 and 7,727,756), and `sublime-data` to 703,000 and 1,132,000 (695,401 and 1,120,123).
+
+### Added
+
+- **SQLite databases** (`.sqlite`, `.sqlite3`, `.db`, `.db3`) to CSV, TSV, JSON, JSON Lines, Excel, OpenDocument spreadsheets, Numbers, and Markdown (and through it every document format): `sublime convert app.db app.xlsx`. The file is read directly, with no SQL engine and no locks, and never written to; rows are streamed, so a gigabyte takes about 5 MB of memory. A table is what a sheet is: a file each in CSV, TSV and JSON Lines, a sheet each in a workbook, and `--sheet orders` picks one. Every page size and text encoding is read, `WITHOUT ROWID` and `STRICT` tables, columns added or dropped later, and the rows still in a `-wal` file beside the database. NULL, numbers, text and binary keep their types where the target has them, and dates are not guessed. Views, virtual tables and triggers are reported by name. Notes in `formats/sqlite.md`.
+- In the browser: `convert(bytes, "sqlite", "csv")` in the full modules and `sublime-data`, with a warning when the database's newest rows may be in a `-wal` file it was not given.
+- The library: `ConvertOptions::file`, the path of an input that is a file.
 ### Added
 
 - A fuzzer for the JPEG reader, an ignored test in `tests/jpeg_suite.rs`: it damages the fixtures by what each segment is (tables, samplings, scan headers, coded data, restart markers) and reports every panic, a million files in about 15 s.

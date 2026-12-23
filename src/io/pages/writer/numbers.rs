@@ -47,8 +47,28 @@ pub struct NumbersTable {
     /// for none. A number takes a number format, a date a date format;
     /// another pairing is left unformatted. Empty when no cell has one.
     pub cell_formats: Vec<Vec<u16>>,
+    /// The cells whose text does not say what they are, by (row, column)
+    /// from 0: for a source with types of its own.
+    pub kinds: HashMap<(usize, usize), CellKind>,
     /// Merged ranges as (row, column, rows, columns) from 0.
     pub merges: Vec<(usize, usize, usize, usize)>,
+}
+
+/// What a cell is, whatever its text looks like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellKind {
+    /// Text, though it reads as a number, a date or a boolean (`007` does
+    /// not, `2024` does).
+    Text,
+    /// A number of more digits than text is taken for one with, or one
+    /// written with an exponent.
+    Number,
+}
+
+/// Whether the writer would type a cell of this text as something else
+/// than text.
+pub fn reads_as_value(text: &str) -> bool {
+    typed_value(text, None).is_some()
 }
 
 /// Rows of cell text, held compactly: every cell's text in one buffer and
@@ -254,6 +274,7 @@ fn data_mark(package: &Package, template: &TemplateTable, table: &mut NumbersTab
     let mut named = std::mem::take(&mut table.formats);
     let cell_formats = std::mem::take(&mut table.cell_formats);
     let merges = std::mem::take(&mut table.merges);
+    let kinds = std::mem::take(&mut table.kinds);
     let rows = source.len().max(1);
     let columns = source.width().max(1);
     let width = object_message(package, template.model_id)
@@ -294,6 +315,20 @@ fn data_mark(package: &Package, template: &TemplateTable, table: &mut NumbersTab
             if covered.contains(&(row, column)) {
                 data.push(DataCell::Empty);
                 continue;
+            }
+            match kinds.get(&(row, column)) {
+                Some(CellKind::Text) => {
+                    data.push(DataCell::Text(text.to_string()));
+                    continue;
+                }
+                Some(CellKind::Number) => {
+                    data.push(match decimal128(text) {
+                        Some(decimal) => DataCell::Value(Typed::Number(decimal, 0)),
+                        None => DataCell::Text(text.to_string()),
+                    });
+                    continue;
+                }
+                None => {}
             }
             let key = cell_formats
                 .get(row)

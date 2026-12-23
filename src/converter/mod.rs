@@ -334,6 +334,9 @@ pub struct ConvertOptions {
     /// The folder the input is in, when it is a file: where a document's
     /// images given by path (Markdown, HTML) are found.
     pub base: Option<std::path::PathBuf>,
+    /// The input itself, when it is a file: a SQLite database's newest
+    /// rows may be in a file beside it, named after it.
+    pub file: Option<std::path::PathBuf>,
     /// The size an image written is resized to, and an icon's sizes;
     /// nothing when empty.
     pub resize: crate::image::size::ResizeOptions,

@@ -20,8 +20,8 @@ pub use lazy::Lazy;
 pub use package::{Entry, Object, ObjectMessage, Package, PackageError, Scope, Stream};
 pub use types::type_name;
 pub use writer::{
-    NumbersRows, NumbersSheet, NumbersTable, write as write_package, write_numbers_to,
-    write_owned_to as write_owned_package_to, write_to as write_package_to,
+    CellKind, NumbersRows, NumbersSheet, NumbersTable, reads_as_value, write as write_package,
+    write_numbers_to, write_owned_to as write_owned_package_to, write_to as write_package_to,
 };
 
 /// Schema of a message type, when the registry and the schema both know it.

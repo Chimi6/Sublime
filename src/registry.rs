@@ -115,6 +115,8 @@ use crate::converters::rows;
 use crate::converters::rows_document;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::rtf;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+use crate::converters::sqlite;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::text_to_docx::TextToDocx;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
@@ -430,6 +432,28 @@ static CONVERTERS: &[Entry] = &[
     rows::JsonlToJson.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
     rows::JsonToJsonl.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    sqlite::SQLITE_TO_CSV.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    sqlite::SQLITE_TO_TSV.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    sqlite::SQLITE_TO_JSON.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    sqlite::SQLITE_TO_JSONL.entry(),
+    #[cfg(any(all(feature = "data", feature = "documents"), not(feature = "trimmed")))]
+    sqlite::SQLITE_TO_MARKDOWN.entry(),
+    #[cfg(any(
+        all(feature = "data", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
+    sqlite::SQLITE_TO_XLSX.entry(),
+    #[cfg(any(
+        all(feature = "data", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
+    sqlite::SQLITE_TO_ODS.entry(),
+    #[cfg(any(all(feature = "data", feature = "iwork"), not(feature = "trimmed")))]
+    sqlite::SQLITE_TO_NUMBERS.entry(),
     #[cfg(any(
         all(feature = "data", feature = "spreadsheets"),
         not(feature = "trimmed")
@@ -916,8 +940,9 @@ mod tests {
                 }
                 let planned = plan(all_converters(), from, to, &options);
                 let either_is_pdf = *from == &PDF || *to == &PDF;
-                // Nothing is written as a cursor or a drawing, from PDF included.
-                let writable = to.id != "cur" && to.id != "svg";
+                // Nothing is written as a cursor, a drawing or a database,
+                // from PDF included.
+                let writable = !matches!(to.id, "cur" | "svg" | "sqlite");
                 let tables_from_pdf = *from == &PDF && to.category == Category::Data;
                 let expected = writable
                     && !tables_from_pdf
@@ -1061,6 +1086,7 @@ mod tests {
                 "ppm",
                 "qoi",
                 "rtf",
+                "sqlite",
                 "svg",
                 "text",
                 "tga",

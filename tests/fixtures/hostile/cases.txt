@@ -240,3 +240,18 @@ jpeg_prog_idct_extremes.jpg png ok
 jpeg_prog_refine_past_i16.jpg png ok
 jpeg_scan_no_dc_table.jpg png error
 jpeg_scan_band_backwards.jpg png ok
+# SQLite (scripts/sqlite-check/make.py --hostile): pages in circles, pointers
+# and lengths past the file, a cut file, headers that lie.
+sqlite-circle.db csv error
+sqlite-fan.db csv error
+sqlite-outside.db csv error
+sqlite-nowhere.db csv error
+sqlite-count.db csv error
+sqlite-cell-outside.db csv error
+sqlite-row-of-2e55.db csv error
+sqlite-overflow-circle.db csv error
+sqlite-schema-as-table.db csv error
+sqlite-cut.db csv error
+sqlite-page-size.db csv error
+sqlite-all-reserved.db csv error
+sqlite-encoding.db csv error

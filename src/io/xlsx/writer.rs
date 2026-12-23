@@ -101,6 +101,12 @@ impl<W: Write> XlsxWriter<W> {
         self.open_sheet(name)
     }
 
+    /// The name the sheet being written has: the one asked for, made one
+    /// a workbook allows.
+    pub fn sheet_name(&self) -> &str {
+        self.sheets.last().map_or("", String::as_str)
+    }
+
     fn open_sheet(&mut self, name: &str) -> io::Result<()> {
         let title = unique_title(&sheet_title(name), &mut self.titles);
         self.sheets.push(title);

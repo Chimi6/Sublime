@@ -9,7 +9,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 mod numbers;
-pub use numbers::{NumbersRows, NumbersSheet, NumbersTable, write_numbers_to};
+pub use numbers::{
+    CellKind, NumbersRows, NumbersSheet, NumbersTable, reads_as_value, write_numbers_to,
+};
 
 use super::format as cell_format;
 use super::package::{Entry, Object, ObjectMessage, Package, PackageError, Stream};

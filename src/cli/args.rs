@@ -32,7 +32,7 @@ COMMANDS
 
 FLAGS
   --strict            Refuse any path that is lossy or conditional.
-  --sheet <name|n>    The worksheet to read from a workbook (a name or a 1-based number; the first when absent), or the name to give the sheet written.
+  --sheet <name|n>    The worksheet to read from a workbook, or the table from a database (a name or a 1-based number; the first when absent), or the name to give the sheet written.
   --page <n>          The page to read from a PDF (1-based; the first when absent).
   --font <file.ttf>   The font to set a written PDF's text in (the standard fonts,
                       with this machine's fonts for other scripts, when absent).

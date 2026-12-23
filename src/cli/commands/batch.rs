@@ -338,6 +338,8 @@ fn convert_one(
         // Each input's own folder, where its images by path are found.
         let options = ConvertOptions {
             base: job.input.parent().map(std::path::Path::to_path_buf),
+            // And the file itself, whose log may lie beside it.
+            file: Some(job.input.clone()),
             ..options.clone()
         };
         let mut context = Context::new(sink, &options);

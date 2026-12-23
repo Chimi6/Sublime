@@ -292,22 +292,28 @@ pub fn tables_to_markdown(
             output.write_all(b"\n")?;
         }
         if headed {
-            let mut heading = String::from("# ");
-            for character in name.chars() {
-                // Characters Markdown would read as markup.
-                if "\\`*_[]#<>|".contains(character) {
-                    heading.push('\\');
-                }
-                heading.push(character);
-            }
-            heading.push_str("\n\n");
-            output.write_all(heading.as_bytes())?;
+            write_heading(name, output)?;
         }
         let mut source: &[u8] = csv;
         CSV_TO_MARKDOWN.convert(Input::Stream(&mut source), output, context)?;
     }
     output.flush()?;
     Ok(())
+}
+
+/// The heading a table's name makes, the name kept from being markup.
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
+pub(crate) fn write_heading(name: &str, output: &mut dyn Write) -> std::io::Result<()> {
+    let mut heading = String::from("# ");
+    for character in name.chars() {
+        // Characters Markdown would read as markup.
+        if "\\`*_[]#<>|".contains(character) {
+            heading.push('\\');
+        }
+        heading.push(character);
+    }
+    heading.push_str("\n\n");
+    output.write_all(heading.as_bytes())
 }
 
 /// JSON -> Markdown: an array of objects as one table, an object of such

@@ -111,6 +111,9 @@ pub const DRAW_TILES_PER_PIXEL: u64 = 2;
 /// scans, and the largest image a reader takes (2^24 blocks) has room
 /// for 128 plain ones.
 pub const JPEG_SCANS: u64 = 1 << 31;
+/// The most bytes a SQLite database's schema (the names and the SQL of
+/// its tables) may take: it is held whole. Real ones are kilobytes.
+pub const SQLITE_SCHEMA: u64 = 64 << 20;
 
 /// Why a guard refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

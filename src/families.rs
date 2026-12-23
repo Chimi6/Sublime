@@ -45,6 +45,7 @@ pub static FAMILIES: [Family; 11] = [
             &formats::CBOR,
             &formats::PLIST,
             &formats::BPLIST,
+            &formats::SQLITE,
         ],
         carries: &[],
         present: cfg!(any(feature = "data", not(feature = "trimmed"))),
