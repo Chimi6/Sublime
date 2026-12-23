@@ -259,6 +259,10 @@ pub fn start_writer(
         }
         metadata = Default::default();
     }
+    let (_, unwritten) = crate::io::isobmff::tags::write(&metadata, brand.flavor());
+    for loss in unwritten.losses(brand.flavor()) {
+        lose(loss);
+    }
     let layout = match copy.layout {
         Some(Layout::Fragmented) => Where::Fragmented(FRAGMENT_MILLIS),
         _ => Where::End,

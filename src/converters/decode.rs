@@ -282,6 +282,18 @@ pub(crate) fn feed(
     offset: u64,
     length: u64,
 ) -> Result<(), ConvertError> {
+    let bytes = fetch(reader, offset, length)?;
+    reading
+        .feed(offset, bytes)
+        .map_err(|message| ConvertError::Io(std::io::Error::other(message)))
+}
+
+/// The `length` bytes of the file at `offset`, or as many as it has.
+pub(crate) fn fetch(
+    reader: &mut dyn RewindableRead,
+    offset: u64,
+    length: u64,
+) -> Result<Vec<u8>, ConvertError> {
     reader.seek_to(offset)?;
     let wanted = usize::try_from(length).map_err(|_| {
         ConvertError::Io(std::io::Error::other(
@@ -298,9 +310,7 @@ pub(crate) fn feed(
         filled += read;
     }
     bytes.truncate(filled);
-    reading
-        .feed(offset, bytes)
-        .map_err(|message| ConvertError::Io(std::io::Error::other(message)))
+    Ok(bytes)
 }
 
 /// What a decoding error is to a conversion.

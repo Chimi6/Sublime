@@ -12,12 +12,18 @@ section under a version heading.
 
 ### Changed
 
+- An MP3 file or an AAC stream (`.aac`) into MKV, MP4 and MOV is copied frame for frame, where it was decoded and stored as FLAC, several times the size. An MP3's gapless information becomes the container's (an edit list counted in samples, or CodecDelay and DiscardPadding), so it plays the same samples; an AAC stream states none, and none is cut (a warning). Tags and cover art go along (not a cover into MOV: a loss). `--start` and `--end` work there now, into MP4 and MOV too: whole frames are kept and the container has a player play the exact stretch. Bytes between frames and a last frame cut short are left out, a loss each. A free-format MP3, or an AAC stream of several blocks a frame, is still stored as FLAC, which is now said. The same in the browser's `convert` and, new for these files, `remux`. See `DOCS/formats/mp3.md`, "Copied into a container".
+- `--codec copy` (`codec: "copy"`) copies an MP3 file's frames into M4A, where it was refused, and so does `remux`. Without it an MP3 into M4A is encoded as AAC as before: few players take MP3 in an M4A file.
+- `aac` to `m4a` takes `--start` and `--end`.
 - An MP3 track of an MP4, MOV, M4A, 3GP, Matroska or MPEG-TS file into `.mp3` is copied frame for frame, where it was decoded and encoded again with loss. The container's gapless information (edit list, codec delay, discard padding) goes into the file's description frame, so it plays the same samples; tags go into an ID3 tag. `--start` and `--end` cut at whole frames, the times said, and the description has a player play the exact stretch. `--quality`, `--bitrate` and `--effort` do nothing to a copy, with a warning. What cannot be copied (another codec, a change of sample rate on the way, uneven free format) is encoded as before, which is now reported as a loss each time. See `DOCS/formats/mp3.md`.
+- Size budgets of the `sublime-audio` bundles raised for the copies of sound files, to about 1% over what is built: 1,578,000, 2,732,000 and 2,665,000 bytes (they are 1,561,696, 2,704,764 and 2,637,838).
 - Size budgets of the `sublime-audio` and `sublime-media` bundles raised to about 1% over what is built: 1,556,000, 2,694,000 and 2,632,000 bytes (they are 1,540,963, 2,667,211 and 2,606,191), and 827,000, 1,387,000 and 1,299,000 (818,624, 1,373,298 and 1,286,139).
 - `m4a` to `mp3` takes `--start`, `--end` and `--strip-metadata`, whatever the track's codec.
 
 ### Fixed
 
+- Tags and cover art that a QuickTime file has no place for are reported as a loss when a FLAC, Ogg, Opus, Matroska, WebM or MPEG-TS file is copied into MOV; they were dropped without a word.
+- An MP3 track of 24 kHz or less is described in MP4, MOV and M4A as MPEG-2 audio (object type 0x69), as the standard has it, not as MPEG-1 (0x6B).
 - A sound's last packet in Matroska and WebM loses as many samples as its DiscardPadding says: a value rounded up to the nanosecond, as ffmpeg writes it, cut one sample too many (MP3 and Opus, at some lengths; `convert` and `decodeAudio`).
 - An MP4 or MOV file copied with a track left out keeps its chapters: the picture's reference to the text track that names them was dropped with the track.
 ### Fixed

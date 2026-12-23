@@ -14,6 +14,9 @@
 //! sample kept in hand (`Window::mark`). Into Matroska a sample that
 //! will be a range of the source is not read at all (`Drain::blind`).
 //!
+//! An MP3 file or an ADTS stream goes into a container the same way
+//! (`converters::sound_copy`), read twice.
+//!
 //! `Sliced::advance` runs until the source has to be fed (`Need`), the
 //! pieces made so far should be taken (`More`), or the file is whole
 //! (`Done`). Memory is the window (a slice or two of the source), the
@@ -322,12 +325,25 @@ struct Cutting {
     tape: Tape,
 }
 
+/// An MP3 file or an ADTS stream into a container:
+/// `converters::sound_copy`, which reads the source itself.
+#[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+struct Sounding {
+    sound: crate::converters::sound_copy::SoundCopy,
+    /// The formats, for a refusal.
+    from: &'static str,
+    to: &'static str,
+    tape: Tape,
+}
+
 enum Stage {
     Passing(Box<Passing>),
     Crossing(Box<Crossing>),
     Draining(Box<Draining>),
     #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
     Cutting(Box<Cutting>),
+    #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+    Sounding(Box<Sounding>),
     Over,
 }
 
@@ -338,6 +354,9 @@ pub struct Sliced {
     recorder: Rc<RefCell<Recorder>>,
     stage: Stage,
     outcome: Option<Outcome>,
+    /// What a finished copy of a sound file read (`read`), which keeps no
+    /// window here.
+    read_over: Option<(u64, u64)>,
 }
 
 /// A stepping demuxer of a file of `container` that keeps its source.
@@ -401,6 +420,28 @@ impl Sliced {
         let [hop] = planned.hops.as_slice() else {
             return None;
         };
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        if let Some(pair) = crate::converters::sound_copy::pair_of(hop) {
+            let (sound, target) = pair.route();
+            let (chunk, reluctant) = (settings.chunk, settings.reluctant);
+            let recorder = Rc::new(RefCell::new(Recorder::new(settings.keep)));
+            let sounding = Sounding {
+                sound: crate::converters::sound_copy::SoundCopy::new(
+                    sound, target, copy, length, chunk, reluctant,
+                ),
+                from: from.id,
+                to: to.id,
+                tape: Tape(recorder.clone()),
+            };
+            return Some(Sliced {
+                name: pair.name,
+                window: Rc::new(RefCell::new(Window::new(length, chunk))),
+                recorder,
+                stage: Stage::Sounding(Box::new(sounding)),
+                outcome: None,
+                read_over: None,
+            });
+        }
         let route = pairs::route(hop)?;
         let mut window = Window::new(length, settings.chunk);
         if settings.reluctant {
@@ -436,6 +477,7 @@ impl Sliced {
                 recorder,
                 stage: Stage::Cutting(Box::new(cutting)),
                 outcome: None,
+                read_over: None,
             });
         }
         // A frame is planned as a range only when the plan is kept.
@@ -565,6 +607,7 @@ impl Sliced {
             recorder,
             stage,
             outcome: None,
+            read_over: None,
         })
     }
 
@@ -576,6 +619,10 @@ impl Sliced {
     /// Takes the source's bytes at `offset`: what the last `Need` asked
     /// for.
     pub fn feed(&mut self, offset: u64, bytes: Vec<u8>) -> Result<(), &'static str> {
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        if let Stage::Sounding(sounding) = &mut self.stage {
+            return sounding.sound.feed(offset, bytes);
+        }
         self.window.borrow_mut().feed(offset, bytes)
     }
 
@@ -592,6 +639,13 @@ impl Sliced {
 
     /// Bytes of the source fed so far, and the most held at once.
     pub fn read(&self) -> (u64, u64) {
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        if let Stage::Sounding(sounding) = &self.stage {
+            return sounding.sound.read();
+        }
+        if let Some(read) = self.read_over {
+            return read;
+        }
         let window = self.window.borrow();
         (window.fed(), window.peak())
     }
@@ -638,6 +692,11 @@ impl Sliced {
             Stage::Cutting(mut cutting) => {
                 let result = self.cutting(&mut cutting);
                 (Stage::Cutting(cutting), result)
+            }
+            #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+            Stage::Sounding(mut sounding) => {
+                let result = self.sounding(&mut sounding);
+                (Stage::Sounding(sounding), result)
             }
             Stage::Over => (Stage::Over, Ok(Progress::Done)),
         };
@@ -811,8 +870,43 @@ impl Sliced {
         Ok(Progress::Done)
     }
 
-    /// The refusal of a copy out of MP4 for tracks the filter turned
-    /// down, if it did.
+    #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+    fn sounding(&mut self, sounding: &mut Sounding) -> Result<Progress, Failed> {
+        use crate::converters::sound_copy::SoundStep;
+        loop {
+            if self.full() {
+                return Ok(Progress::More);
+            }
+            let step = sounding.sound.advance(&mut sounding.tape);
+            match step.map_err(Failed::plain)? {
+                SoundStep::Need { offset, length } => return Ok(Progress::Need { offset, length }),
+                SoundStep::Wrote => {}
+                SoundStep::Done => break,
+                // A copy never encodes: a conversion decodes such a
+                // stream.
+                SoundStep::Declined(why) => {
+                    return Err(Failed::plain(ConvertError::Unsupported(format!(
+                        "the {} stream is not copied into {} as it is ({why}); convert decodes it and writes its samples",
+                        sounding.from, sounding.to
+                    ))));
+                }
+            }
+        }
+        self.read_over = Some(sounding.sound.read());
+        let said = sounding.sound.said();
+        let amendments = said.amendments.into_iter();
+        self.outcome = Some(Outcome {
+            name: self.name,
+            warnings: said.warnings,
+            losses: said.losses,
+            amendments: amendments
+                .map(|(offset, bytes, _)| (offset, bytes))
+                .collect(),
+            size: self.recorder.borrow().position(),
+        });
+        Ok(Progress::Done)
+    }
+
     #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
     fn cutting(&mut self, cutting: &mut Cutting) -> Result<Progress, Failed> {
         use crate::converters::flac_cut::CutStep;
@@ -836,6 +930,8 @@ impl Sliced {
         }
     }
 
+    /// The refusal of a copy out of MP4 for tracks the filter turned
+    /// down, if it did.
     fn turned_down(draining: &mut Draining) -> Option<Failed> {
         let unheld = draining.filter.take_refused();
         if unheld.is_empty() {

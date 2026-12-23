@@ -523,6 +523,13 @@ pub trait Packets {
         Beside::default()
     }
 
+    /// Bytes met so far where a packet was looked for that are none (a
+    /// tag aside), and whether the last packet is cut short and dropped:
+    /// for a source that finds its packets in the file's bytes.
+    fn passed(&self) -> (u64, bool) {
+        (0, false)
+    }
+
     /// What the file's reader passed over or could not read so far,
     /// each said once.
     fn notes(&self) -> Vec<String> {

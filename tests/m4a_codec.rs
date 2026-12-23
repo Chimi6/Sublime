@@ -140,7 +140,7 @@ fn with_the_audio_family_aac_is_encoded_and_flac_written_from_samples() {
     .expect("reads back");
     assert_eq!(back, wav, "the samples come back as they went in");
     // Samples have no stream to copy.
-    for from in ["wav", "aiff", "mp3"] {
+    for from in ["wav", "aiff"] {
         let refused = planned(from, Some(AudioCodec::Copy), false).expect_err("refused");
         assert!(matches!(refused, PlanError::Refused(_)), "{from}");
         assert!(refused.to_string().contains("codec copy"), "{refused}");

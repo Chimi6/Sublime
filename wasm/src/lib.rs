@@ -1633,7 +1633,7 @@ fn stream_start(
     let running = plan.hops.len() == 1 && media::stream_open(from, to, &options.copy, keep, least);
     if !running {
         set_message(&format!(
-            "a copy of {} into {} is not made without holding the file: remux copies between mp4, mov, m4a and 3gp by their index, and out of mkv, webm, ogg, opus, ts, flac, mp4, mov, m4a and 3gp into the other containers by reading them through; convert this file whole",
+            "a copy of {} into {} is not made without holding the file: remux copies between mp4, mov, m4a and 3gp by their index, and out of mkv, webm, ogg, opus, ts, flac, mp3, aac, mp4, mov, m4a and 3gp into the other containers by reading them through; convert this file whole",
             from.id, to.id
         ));
         return Err(NO_PATH);

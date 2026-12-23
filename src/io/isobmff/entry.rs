@@ -529,7 +529,16 @@ pub fn write(track: &Track, flavor: Flavor, same_flavor: bool) -> Result<Vec<u8>
                     }
                     writer.leaf(b"esds", &write_esds(0x40, &track.config));
                 }
-                Codec::Mp3 => writer.leaf(b"esds", &write_esds(0x6B, &[])),
+                Codec::Mp3 => {
+                    // Layer III of MPEG-1, or of MPEG-2, whose rates are
+                    // the lower ones.
+                    let object = if audio.sample_rate < 32_000 {
+                        0x69
+                    } else {
+                        0x6B
+                    };
+                    writer.leaf(b"esds", &write_esds(object, &[]));
+                }
                 Codec::Opus => writer.leaf(b"dOps", &dops(&track.config, audio.channels)),
                 Codec::Flac => {
                     let blocks = track.config.strip_prefix(b"fLaC").unwrap_or(&track.config);
