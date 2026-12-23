@@ -53,11 +53,13 @@ impl Notes {
     }
 }
 
-/// What pages share: fonts and colour spaces read so far.
+/// What pages share: fonts, colour spaces and pictures read so far.
 pub struct Sources {
     pub spaces: Spaces,
     pub fonts: HashMap<u32, Rc<DrawFont>>,
     pub stand_ins: StandIns,
+    /// Pictures ready to be drawn again.
+    pub pictures: Vec<super::picture::Ready>,
 }
 
 /// A resource dictionary, and what was found in it.
@@ -967,8 +969,9 @@ impl<'p, 'a> Painter<'p, 'a> {
         }
         match dictionary.get(b"Subtype").and_then(Object::as_name) {
             Some(b"Image") => {
+                let start = range.start;
                 let raw = self.document.raw(&dictionary, range);
-                let source = self.image_source(&dictionary, raw);
+                let source = self.image_source(&dictionary, raw, Some(start));
                 self.image(source, state);
             }
             Some(b"PS") => self.notes.add("PostScript inside the PDF is not run"),
@@ -983,6 +986,11 @@ impl<'p, 'a> Painter<'p, 'a> {
             self.notes.add("a drawing that cannot be read is left out");
             return;
         };
+        // Setting one up costs as much as many operators.
+        if self.work.take(256 + content.len() as u64 / 64).is_err() {
+            self.fail(TOO_MUCH);
+            return;
+        }
         let mut inner = state.clone();
         if let [a, b, c, d, e, f] = numbers(self.document, dictionary.get(b"Matrix"))[..] {
             inner.ctm = inner.ctm.then(&Transform::new(a, b, c, d, e, f));
@@ -1109,7 +1117,7 @@ impl<'p, 'a> Painter<'p, 'a> {
             return;
         }
         let raw = Cow::Owned(bytes[start..end].to_vec());
-        let source = self.image_source(&dictionary, raw);
+        let source = self.image_source(&dictionary, raw, None);
         self.image(source, &run.state);
     }
 

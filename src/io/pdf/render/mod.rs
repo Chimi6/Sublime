@@ -171,6 +171,7 @@ impl<B: AsRef<[u8]>> OpenPdf<B> {
                 spaces: Default::default(),
                 fonts: Default::default(),
                 stand_ins: StandIns::new(fonts, installed),
+                pictures: Vec::new(),
             },
             layers,
         })

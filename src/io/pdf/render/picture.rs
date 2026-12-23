@@ -29,7 +29,24 @@ const BROKEN: &str = "an image whose data breaks off is drawn as far as it goes"
 pub struct Source<'a> {
     pub dictionary: Dictionary,
     pub raw: Cow<'a, [u8]>,
+    /// Where in the file its data starts; none for one within a page's
+    /// content.
+    pub start: Option<usize>,
 }
+
+/// A picture made ready to be drawn, kept for the next time: pages draw
+/// the same mark over and over, and documents the same logo on each page.
+pub struct Ready {
+    start: usize,
+    /// A stencil's colour.
+    ink: Option<[u8; 3]>,
+    /// The pixels it was made from, across and down.
+    most: (usize, usize),
+    image: Rc<Image>,
+}
+
+/// The pixels of pictures kept ready (32 MB of them).
+const READY: usize = 8 << 20;
 
 /// Where a picture goes and how large it is made for that.
 struct Placement {
@@ -139,7 +156,12 @@ fn widen(row: &[u8], bits: usize, out: &mut [u8]) {
 impl<'a> Painter<'_, 'a> {
     /// An image's dictionary with what it refers to in place of the
     /// references, its filters and their parameters too.
-    pub fn image_source(&self, dictionary: &Dictionary, raw: Cow<'a, [u8]>) -> Source<'a> {
+    pub fn image_source(
+        &self,
+        dictionary: &Dictionary,
+        raw: Cow<'a, [u8]>,
+        start: Option<usize>,
+    ) -> Source<'a> {
         let mut settled = self.document.shallow(dictionary);
         for (key, value) in &mut settled.0 {
             if !matches!(
@@ -164,6 +186,7 @@ impl<'a> Painter<'_, 'a> {
         Source {
             dictionary: settled,
             raw,
+            start,
         }
     }
 
@@ -494,6 +517,14 @@ impl<'a> Painter<'_, 'a> {
         if !self.shows(&shown, state) {
             return;
         }
+        let start = source.start;
+        let ink = (is_stencil && state.fill.pattern.is_none()).then(|| ink_of(state));
+        if let Some(start) = start
+            && !(is_stencil && ink.is_none())
+            && self.draw_ready(start, ink, smooth, state)
+        {
+            return;
+        }
         let ctm = &state.ctm;
         let size = (ctm.a.hypot(ctm.b), ctm.c.hypot(ctm.d));
         let Some(coded) = self.coded(source, is_stencil, size) else {
@@ -502,7 +533,7 @@ impl<'a> Painter<'_, 'a> {
         };
         let decode = numbers(self.document, dictionary.get(b"Decode"));
         if is_stencil {
-            self.stencil(coded, &decode, smooth, state);
+            self.stencil(coded, &decode, smooth, state, start);
             return;
         }
         // What masks the image: one of its own, or a range of its samples.
@@ -521,7 +552,7 @@ impl<'a> Painter<'_, 'a> {
         };
         let mask = mask.and_then(|(mask, range, is_stencil)| {
             let raw = self.document.raw(&mask, range);
-            let source = self.image_source(&mask, raw);
+            let source = self.image_source(&mask, raw, None);
             let decode = numbers(self.document, source.dictionary.get(b"Decode"));
             let matte = numbers(self.document, source.dictionary.get(b"Matte"));
             let coded = self.coded(source, is_stencil, size);
@@ -601,6 +632,9 @@ impl<'a> Painter<'_, 'a> {
             color: ColorType::Rgba,
             pixels,
         });
+        if let Some(start) = start {
+            self.keep_ready(start, None, (most_wide, most_high), &image);
+        }
         let item = Item::Picture(Picture {
             image,
             inverse: placement.inverse,
@@ -611,6 +645,60 @@ impl<'a> Painter<'_, 'a> {
             blend: state.blend,
         });
         self.push(item, state);
+    }
+
+    /// Draws a picture kept ready at the size it is wanted at now; false
+    /// when there is none.
+    fn draw_ready(
+        &mut self,
+        start: usize,
+        ink: Option<[u8; 3]>,
+        smooth: bool,
+        state: &State,
+    ) -> bool {
+        let found = self.sources.pictures.iter().find_map(|ready| {
+            if ready.start != start || ready.ink != ink {
+                return None;
+            }
+            let placement = self.place(&state.ctm, ready.most, smooth)?;
+            let size = (ready.image.width as usize, ready.image.height as usize);
+            (placement.size == size).then(|| (placement, Rc::clone(&ready.image)))
+        });
+        let Some((placement, image)) = found else {
+            return false;
+        };
+        let item = Item::Picture(Picture {
+            image,
+            inverse: placement.inverse,
+            area: placement.area,
+            sampling: placement.sampling,
+            opacity: state.fill_alpha,
+            clip: None,
+            blend: state.blend,
+        });
+        self.push(item, state);
+        true
+    }
+
+    fn keep_ready(
+        &mut self,
+        start: usize,
+        ink: Option<[u8; 3]>,
+        most: (usize, usize),
+        image: &Rc<Image>,
+    ) {
+        let kept = &mut self.sources.pictures;
+        kept.push(Ready {
+            start,
+            ink,
+            most,
+            image: Rc::clone(image),
+        });
+        let pixels = |ready: &Ready| ready.image.pixels.len() / 4;
+        let mut total: usize = kept.iter().map(pixels).sum();
+        while total > READY {
+            total -= pixels(&kept.remove(0));
+        }
     }
 
     /// Runs `each` over an image's rows of samples; whether all came.
@@ -801,7 +889,14 @@ impl<'a> Painter<'_, 'a> {
     }
 
     /// Paints the fill colour through a one-bit image.
-    fn stencil(&mut self, coded: Coded<'a>, decode: &[f64], smooth: bool, state: &State) {
+    fn stencil(
+        &mut self,
+        coded: Coded<'a>,
+        decode: &[f64],
+        smooth: bool,
+        state: &State,
+        start: Option<usize>,
+    ) {
         let source = (coded.width, coded.height);
         let Some(placement) = self.place(&state.ctm, source, smooth) else {
             return;
@@ -815,23 +910,27 @@ impl<'a> Painter<'_, 'a> {
         }
         let alpha = self.alpha(coded, decode, true, placement.size);
         let is_patterned = state.fill.pattern.is_some();
-        let color = if is_patterned {
-            [1.0; 3]
+        let ink = if is_patterned {
+            [255; 3]
         } else {
-            state.fill.rgb
+            ink_of(state)
         };
-        let [red, green, blue] = color.map(|channel| (channel * 255.0 + 0.5) as u8);
+        let [red, green, blue] = ink;
         let mut pixels = Vec::with_capacity(alpha.len() * 4);
         for value in alpha {
             pixels.extend_from_slice(&[red, green, blue, value]);
         }
+        let image = Rc::new(Image {
+            width: placement.size.0 as u32,
+            height: placement.size.1 as u32,
+            color: ColorType::Rgba,
+            pixels,
+        });
+        if let (Some(start), false) = (start, is_patterned) {
+            self.keep_ready(start, Some(ink), source, &image);
+        }
         let picture = Item::Picture(Picture {
-            image: Rc::new(Image {
-                width: placement.size.0 as u32,
-                height: placement.size.1 as u32,
-                color: ColorType::Rgba,
-                pixels,
-            }),
+            image,
             inverse: placement.inverse,
             area: placement.area,
             sampling: placement.sampling,
@@ -871,6 +970,12 @@ impl<'a> Painter<'_, 'a> {
         });
         self.push(group, state);
     }
+}
+
+/// The fill colour, a byte a channel.
+fn ink_of(state: &State) -> [u8; 3] {
+    let color = state.fill.rgb;
+    color.map(|channel| (channel * 255.0 + 0.5) as u8)
 }
 
 /// From a picture's pixels, its first row on top, to the unit square.
