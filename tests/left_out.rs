@@ -581,6 +581,26 @@ fn a_book_says_what_its_chapters_left_out() {
     }
 }
 
+#[test]
+fn comments_and_repeated_keys_of_data_files() {
+    let yaml = b"# top\na: 1 # one\nb: [1, # in\n 2]\nc: \"# no\"\nd: |\n  # text\n";
+    assert_eq!(said("yaml", "json", yaml), ["loss: 3 comments left out"]);
+    assert_eq!(said("yaml", "json", b"a: 1\nb: x#y\n"), NONE);
+    assert_eq!(
+        said("yaml", "json", b"a: 1\n---\nb: 2\n"),
+        ["warning: 2 documents in one file written as one array"]
+    );
+    let toml = b"# top\na = 1 # one\nb = \"# no\"\nc = [ # in\n 1 ]\n";
+    for to in ["json", "yaml"] {
+        assert_eq!(said("toml", to, toml), ["loss: 3 comments left out"]);
+    }
+    let json = br#"{"a":1,"b":{"x":1,"x":[2]},"a":3}"#;
+    let repeated = "loss: 2 repeated keys: only the last value is kept";
+    assert_eq!(said("json", "toml", json), [repeated]);
+    assert_eq!(text("json", "toml", json), "a = 3\n\n[b]\nx = [2]\n");
+    assert_eq!(text("json", "yaml", json), "a: 3\nb:\n  x:\n    - 2\n");
+}
+
 /// A few bytes can show one picture again and again: past a limit it is
 /// named, and said.
 #[test]

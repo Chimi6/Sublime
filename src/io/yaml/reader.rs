@@ -12,6 +12,7 @@
 //! next line is its own by looking ahead at the line's indentation.
 
 use crate::converter::Location;
+use crate::document::left_out::Item;
 use crate::io::digits::Digits;
 use crate::io::json::from_tree::compact_text;
 use crate::limits::{BUDGET, Budget, Depth, LimitError};
@@ -109,6 +110,8 @@ struct Parser<'a> {
     depth: Depth,
     /// Node bytes that aliases and merges may still copy.
     copies: Budget,
+    /// Comments before here are counted.
+    comments_to: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -127,6 +130,7 @@ impl<'a> Parser<'a> {
             flow_depth: 0,
             depth: Depth::default(),
             copies: Budget::new(BUDGET / 16),
+            comments_to: 0,
         }
     }
 
@@ -211,6 +215,14 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Counts the comment at `at`, once however often it is passed.
+    fn leave_out_comment(&mut self, at: usize) {
+        if at >= self.comments_to {
+            self.comments_to = at + 1;
+            self.tree.left_out.add(Item::Comment);
+        }
+    }
+
     fn note(&mut self, note: String) {
         if !self.notes.contains(&note) {
             self.notes.push(note);
@@ -257,6 +269,7 @@ impl<'a> Parser<'a> {
     fn end_of_inline(&mut self) -> Result<(), YamlError> {
         self.skip_spaces();
         if self.peek() == Some(b'#') {
+            self.leave_out_comment(self.pos);
             while !self.at_eol() {
                 self.pos += 1;
             }
@@ -482,6 +495,7 @@ impl<'a> Parser<'a> {
                     has_tab = false;
                 }
                 Some(b'#') => {
+                    self.leave_out_comment(at);
                     while let Some(byte) = self.bytes.get(at) {
                         if *byte == b'\n' || *byte == b'\r' {
                             break;
@@ -1496,6 +1510,7 @@ impl<'a> Parser<'a> {
             self.skip_spaces();
             match self.peek() {
                 Some(b'#') => {
+                    self.leave_out_comment(self.pos);
                     while !self.at_eol() {
                         self.pos += 1;
                     }

@@ -7,6 +7,7 @@
 //! document of one huge table both stay linear.
 
 use crate::converter::Location;
+use crate::document::left_out::Item;
 use crate::limits::{Depth, LimitError};
 use crate::value::{Data, MemberIndex, NONE, Span, Tree};
 
@@ -196,6 +197,7 @@ impl<'a> Parser<'a> {
         if self.peek() != Some(b'#') {
             return Ok(());
         }
+        self.tree.left_out.add(Item::Comment);
         while let Some(byte) = self.peek() {
             if byte == b'\n' || byte == b'\r' {
                 break;
