@@ -142,9 +142,10 @@ impl Settings {
             sign_hiding: true,
             transform_skip: true,
             qp_delta_depth: Some(0),
-            // Measured on Kodak against x265 at each CTB size: weaker
-            // with 16x16 groups, which follow detail more closely.
-            aq_strength: if small { 0.7 } else { 0.95 },
+            // Measured on half of Kodak and half of CLIC 2020 against
+            // x265, by every measure at once: weaker with 16x16 groups,
+            // which follow detail more closely.
+            aq_strength: if small { 1.0 } else { 1.3 },
             full_range: true,
             colour: (1, 13, 6),
             search: Search::for_effort(Effort::Balanced, small),

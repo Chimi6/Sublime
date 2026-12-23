@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Changed
+
+- HEIC files are smaller at equal quality, and now smaller than x265's (`heif-enc`) by every measure on the 24 Kodak photographs too: SSIMULACRA2 went from 1.4% larger to 1.5% smaller, SSIM from 0.3 to 1.1% smaller (`DOCS/benchmarks/png-heic.md`). On 12 photographs of 4032 pixels they are 1.2 to 4.2% smaller than x265's (from 1.5% smaller to 0.9% larger). The encoder weighs colour error by how finely colour is quantized, and tells a flat area with an edge in it from texture when it shares out the bits. Speed is unchanged. The same `--quality` number gives a somewhat larger file at a higher quality than before: 1.5% on Kodak at 50, 7 to 13% on large photographs at 60 and under, and up to 63% for a subject on a large plain background at 30.
+
 ## [1.8.0] - 2026-12-22
 
 ### Changed

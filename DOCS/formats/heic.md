@@ -147,8 +147,16 @@ as HM's), at `--effort max`:
 - Every choice priced by the syntax that will be written, through a
   CABAC estimator over the same context states as the encoder.
 - Adaptive quantization: a QP for each CTB from its detail (busy areas
-  coarser, flat ones finer; strength 0.95 with 32-pixel CTBs, 0.7 with
-  16, each measured on Kodak against x265), sent as `cu_qp_delta`.
+  coarser, flat ones finer), sent as `cu_qp_delta`. Detail is the mean
+  over the CTB's 8x8 luma blocks of the log of each one's squared
+  deviations plus 1000 (so noise under about 4 a sample is flat), and a
+  darker CTB counts as less busy (0.7 doublings from black to mid gray).
+  A CTB one edge crosses is thus mostly flat, where the sum over the CTB
+  called it texture. Strength 1.3 with 32-pixel CTBs, 1.0 with 16.
+- Chroma's squared error weighed by `1.1 * 2^((QP - chroma QP) / 3)`
+  against luma's, in the choice of modes and in RDOQ alike: from QP 30
+  up chroma has the finer steps, and unweighted the search spent them
+  zeroing levels.
 - The deblocking filter on, its offsets at -1 (measured kinder to
   detail: 0.2% at equal SSIM and RGB PSNR); no SAO (it gains x265 0.2%
   on the photographs measured, and costs a filter pass in the encoder).
@@ -167,8 +175,8 @@ A small picture (16-pixel CTBs) codes faster than x265 at max already,
 so balanced searches it in full; fast cuts it as it does a large one.
 
 Measured against the alternatives and not kept: quantization groups of
-16 within 32-pixel CTBs, AQ by variance alone, SSIM-weighted lambda,
-plain quantization while comparing modes (12% faster, 1.3% larger at
+16 within 32-pixel CTBs (and of 8 within 16: 1.3 to 3.4% larger), AQ by
+the CTB's summed energy, SSIM-weighted lambda, plain quantization while comparing modes (12% faster, 1.3% larger at
 equal SSIM), fewer candidates or a cheap first pass over them (10 to 20%
 faster, 0.1 to 0.4% larger), and leaving 8x8 CUs' transforms unsplit
 (13% faster, 0.3% larger).
@@ -198,12 +206,13 @@ hardware decoder, is behind on every line but the 36-megapixel stock
 grid to JPEG (430 against 529 MB/s, 66 against 42 MB).
 
 Writing: `DOCS/benchmarks/png-heic.md` has the pair, against libheif's
-`heif-enc` (x265, slow preset). At the default effort the 12 photographs
-of 4032 pixels code faster than x265 (19.3 against 18.7 MB/s) and in
-fewer bytes at equal PSNR of luma and of RGB and at equal SSIMULACRA2
-(1.4 to 1.8% and 0.5%; a tie at SSIM); `--effort fast` is 21% faster and
-max 2 to 4% smaller in half x265's speed. On Kodak's 24, smaller by PSNR
-and SSIM but larger by SSIMULACRA2 (+1.0%). Memory is a fifth to a
+`heif-enc` (x265, slow preset). At the default effort files are smaller
+at equal quality by every measure recorded (PSNR of luma and of RGB,
+SSIM, SSIMULACRA2): 0.8 to 1.5% on Kodak's 24, 1.2 to 4.2% on the 12
+photographs of 4032 pixels, which also code faster than x265 (19.1
+against 18.5 MB/s on an M1 Max, 10.7 against 9.5 on an i7-13700K).
+Kodak's small pictures code faster than x265 on the M1 Max and 2 to 10%
+slower on the i7, where x265 has AVX2. Memory is a fifth to a
 quarter of x265's. Apple's `sips`, on the hardware encoder, is 2 to 15
 times faster and 12 to 17% larger.
 
