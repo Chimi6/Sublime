@@ -418,14 +418,21 @@ fn dijkstra(
             None => break,
         };
         let arrived_by = incoming[current].and_then(|(edge, _)| edges.get(edge));
-        if arrived_by.is_some_and(|converter| converter.converter.ends_plans()) {
+        let is_ended = arrived_by.is_some_and(|converter| {
+            converter.converter.ends_plans() || converter.converter.stands_alone()
+        });
+        if is_ended {
             continue;
         }
+        let is_start = arrived_by.is_none();
         for (edge_index, converter) in edges.iter().enumerate() {
             if edge_source(converter) != (current_id, current_held) {
                 continue;
             }
             if without_tables && needs_table(converter) {
+                continue;
+            }
+            if !is_start && converter.converter.stands_alone() {
                 continue;
             }
             let copies = converter.converter.copies_streams();

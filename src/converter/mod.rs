@@ -337,6 +337,9 @@ pub struct ConvertOptions {
     /// The size an image written is resized to, and an icon's sizes;
     /// nothing when empty.
     pub resize: crate::image::size::ResizeOptions,
+    /// How a picture written as SVG is traced: its colours, how smooth,
+    /// how sharp, and the specks left out.
+    pub trace: crate::image::tracing::TraceOptions,
     /// What a stream copy between media containers does on the way:
     /// tracks left out, tags removed, the picture turned, a stretch cut.
     pub copy: crate::media::options::CopyOptions,
@@ -465,6 +468,15 @@ pub trait Converter: Sync {
     /// that ADTS cannot say, played). A constant; it runs none of the
     /// conversion.
     fn ends_plans(&self) -> bool {
+        false
+    }
+
+    /// Whether this converter is only ever a whole plan: nothing is put
+    /// before it or after it. For one whose output is a guess at what its
+    /// input was made from (a picture traced into a drawing), which
+    /// nobody asks for on the way to something else. A constant; it runs
+    /// none of the conversion.
+    fn stands_alone(&self) -> bool {
         false
     }
 

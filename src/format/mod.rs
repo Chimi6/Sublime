@@ -6,6 +6,8 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 
+use crate::image::tracing::{DEFAULT_CORNERS, DEFAULT_DESPECKLE, DEFAULT_SMOOTHING};
+
 /// A loose grouping of formats for listings and docs. Not a hierarchy:
 /// code is organized by format, never by category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -117,6 +119,16 @@ pub enum Setting {
     AdtsTags,
     /// `--codec`: what the sound of an M4A file is written as.
     Codec,
+    /// `--colors`: how many colours a traced drawing is made in.
+    Colors,
+    /// `--threshold`: the lightness that parts black from white.
+    Threshold,
+    /// `--smoothing`: how freely a traced edge leaves the pixels'.
+    Smoothing,
+    /// `--corners`: how readily a turn is a corner.
+    Corners,
+    /// `--despeckle`: the area below which a speck is left out.
+    Despeckle,
 }
 
 impl Setting {
@@ -145,6 +157,11 @@ impl Setting {
             Setting::DropUnsupported => "--drop-unsupported",
             Setting::AdtsTags => "--adts-tags",
             Setting::Codec => "--codec",
+            Setting::Colors => "--colors",
+            Setting::Threshold => "--threshold",
+            Setting::Smoothing => "--smoothing",
+            Setting::Corners => "--corners",
+            Setting::Despeckle => "--despeckle",
         }
     }
 
@@ -224,6 +241,21 @@ impl Setting {
             Setting::Codec => {
                 "What the sound of an M4A file is: aac (encoded; an ADTS stream's AAC copied), flac (lossless: a FLAC file's frames copied, other sound encoded as FLAC), copy (the source's stream as it is, never encoded), or auto (AAC encoded where the build has the encoder, else a FLAC file's frames copied)."
             }
+            Setting::Colors => {
+                "How many colours the drawing has: auto (as many as the picture is found to have), 2 to 64, or bw (black on white)."
+            }
+            Setting::Threshold => {
+                "With bw, the lightness from 0 to 255 below which the picture is black; found from the picture when absent."
+            }
+            Setting::Smoothing => {
+                "How freely the curves leave the picture's edges: 0 (every wobble kept) to 100 (the fewest, roundest curves)."
+            }
+            Setting::Corners => {
+                "How readily a turn is a sharp corner: 0 (all rounded) to 100 (the most corners)."
+            }
+            Setting::Despeckle => {
+                "Specks of fewer pixels than this take the colour around them; 0 keeps them all."
+            }
         }
     }
 
@@ -235,6 +267,10 @@ impl Setting {
             Setting::Fit => "--fit (default contain)".to_string(),
             Setting::Layout => "--layout (default faststart)".to_string(),
             Setting::Codec => "--codec (default auto)".to_string(),
+            Setting::Colors => "--colors (default auto)".to_string(),
+            Setting::Smoothing => format!("--smoothing (default {DEFAULT_SMOOTHING})"),
+            Setting::Corners => format!("--corners (default {DEFAULT_CORNERS})"),
+            Setting::Despeckle => format!("--despeckle (default {DEFAULT_DESPECKLE})"),
             other => other.flag().to_string(),
         }
     }

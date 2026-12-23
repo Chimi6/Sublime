@@ -241,7 +241,13 @@ pub static SVG: Format = Format {
         Setting::Fit,
         Setting::Scale,
     ],
-    write_options: &[],
+    write_options: &[
+        Setting::Colors,
+        Setting::Threshold,
+        Setting::Smoothing,
+        Setting::Corners,
+        Setting::Despeckle,
+    ],
 };
 
 pub static TIFF: Format = Format {
