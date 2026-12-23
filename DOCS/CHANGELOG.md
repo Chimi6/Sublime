@@ -74,6 +74,7 @@ section under a version heading.
 
 ### Fixed
 
+- `-0` and numbers so small that Excel makes them zero are text cells in Excel, OpenDocument and Numbers sheets, as other numbers a cell would change were already: Numbers dropped the sign.
 - Three losses that were declared but not reported when they happened are reported now (exit code 2): transparent pixels laid on white in JPEG, PPM, PGM and PBM; the text around the tables of a document made into CSV, TSV, JSON, Excel, ODS or Numbers; and integers of JSON and YAML past 64 bits, rounded to floats. JSON to YAML, MessagePack and CBOR were called lossless and are conditional for the last. Nothing is said of an image whose every pixel is opaque, alpha channel or not, a document that is only headed tables, or a number a float holds exactly.
 - A JSON, MessagePack, CBOR or property list object with the same key twice became YAML or TOML that no reader takes. The last value is kept, as JSON readers keep it, and the others are reported as a loss.
 - Text moved under Word's tracked changes came out twice, where it was and where it went. Where it was is a deletion now.

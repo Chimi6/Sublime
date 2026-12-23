@@ -510,7 +510,10 @@ pub fn is_number_literal(text: &str) -> bool {
             return false;
         }
     }
-    at == bytes.len() && significant <= 15 && text.parse::<f64>().is_ok_and(f64::is_finite)
+    // Excel has no minus zero, and none of the numbers so small that a
+    // double holds them with fewer bits, or as zero.
+    let is_held = |number: f64| number.is_normal() || text == "0";
+    at == bytes.len() && significant <= 15 && text.parse::<f64>().is_ok_and(is_held)
 }
 
 /// Cell styles (`cellXfs` entries) for the dates `iso_serial` reads, each
@@ -782,6 +785,9 @@ mod tests {
             " 1",
             "NaN",
             "0x10",
+            "-0",
+            "1e-400",
+            "1e400",
         ] {
             assert!(!is_number_literal(text), "{text}");
         }
