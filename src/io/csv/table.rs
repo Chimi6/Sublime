@@ -97,6 +97,8 @@ pub struct TableRows<W: Write> {
     depth: u32,
     in_table: bool,
     done: bool,
+    /// Whether the document holds text outside its first table.
+    text_outside: bool,
     failure: Option<io::Error>,
 }
 
@@ -110,8 +112,14 @@ impl<W: Write> TableRows<W> {
             depth: 0,
             in_table: false,
             done: false,
+            text_outside: false,
             failure: None,
         }
+    }
+
+    /// True when the document has text outside the table written.
+    pub fn text_outside(&self) -> bool {
+        self.text_outside
     }
 
     /// True when a table was written.
@@ -157,6 +165,9 @@ impl<W: Write> EventSink<'_> for TableRows<W> {
     }
 
     fn event(&mut self, event: Event<'_>) {
+        if !self.in_table && matches!(event, Event::Text(_) | Event::Code(_)) {
+            self.text_outside = true;
+        }
         if self.done {
             return;
         }
@@ -214,6 +225,9 @@ pub struct StreamedTables<S: TableSink> {
     tables: usize,
     heading: Option<String>,
     in_heading: bool,
+    /// Whether the document holds text outside its tables, but for the
+    /// headings that name them.
+    pub text_outside: bool,
     depth: u32,
     /// Cell buffers reused row after row; `count` says how many are live.
     cells: Vec<String>,
@@ -229,6 +243,7 @@ impl<S: TableSink> StreamedTables<S> {
             tables: 0,
             heading: None,
             in_heading: false,
+            text_outside: false,
             depth: 0,
             cells: Vec::new(),
             count: 0,
@@ -316,6 +331,7 @@ impl<S: TableSink> EventSink<'_> for StreamedTables<S> {
                     heading.push_str(&text);
                 }
             }
+            Event::Text(_) | Event::Code(_) if self.depth == 0 => self.text_outside = true,
             _ if self.depth != 1 => {}
             Event::Start(Tag::TableCell) => self.current.clear(),
             Event::End(TagEnd::TableCell) => self.end_cell(),
@@ -334,6 +350,9 @@ pub struct DocumentTables {
     pub tables: Vec<(String, Vec<Vec<String>>)>,
     heading: Option<String>,
     in_heading: bool,
+    /// Whether the document holds text outside its tables, but for the
+    /// headings that name them.
+    pub text_outside: bool,
     depth: u32,
     rows: Vec<Vec<String>>,
     row: Vec<String>,
@@ -382,6 +401,7 @@ impl EventSink<'_> for DocumentTables {
                     heading.push_str(&text);
                 }
             }
+            Event::Text(_) | Event::Code(_) if self.depth == 0 => self.text_outside = true,
             _ if self.depth != 1 => {}
             Event::Start(Tag::TableCell) => self.cell.clear(),
             Event::End(TagEnd::TableCell) => self.row.push(std::mem::take(&mut self.cell)),

@@ -142,7 +142,15 @@ fn every_image_format_takes_a_drawing() {
             convert_to(svg, to, &ConvertOptions::default()).unwrap_or_else(|error| {
                 panic!("svg to {to}: {error}");
             });
-        assert!(!bytes.is_empty() && losses.is_empty(), "{to}: {losses:?}");
+        // What is not drawn is transparent, where the format can say so.
+        let expected: &[&str] = match to {
+            "jpeg" | "ppm" | "pgm" | "pbm" => {
+                &["transparent pixels are laid on white: the format has no transparency"]
+            }
+            _ => &[],
+        };
+        assert!(!bytes.is_empty(), "{to}");
+        assert_eq!(losses, expected, "{to}");
     }
 }
 

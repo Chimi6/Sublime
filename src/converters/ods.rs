@@ -584,6 +584,11 @@ impl Converter for ToOds {
                         context,
                     )?;
                 }
+                crate::converters::rows_document::report_text_outside(
+                    found.text_outside,
+                    self.name,
+                    context,
+                );
                 let first = found
                     .tables
                     .first()

@@ -6,6 +6,9 @@ describes.
 
 ## Now
 
+- 2026-12-23: Losses that nobody was told of (branch `fix/silent-losses`, from main at 1.8.0). Small files with something the target cannot hold were put through the converters; `tests/losses.rs` holds what was mended (`RowSink::lays_on_white`, `DocumentTables::text_outside`, `Tree::notes`).
+  - **Still silent when it happens** (the converter's note says so beforehand): the document converters, none of which calls `context.loss` (Word's tracked deletions, headers and footers, colours, highlights, equations as text; HTML's forms, scripts, video, frames, drawings, merged cells; raw HTML in Markdown but for PDF, where it is a warning); formulas, comments, drawings, hidden sheets and merges of an Excel file; comments of YAML and TOML (XML's and INI's are reported); several YAML documents made an array.
+  - **Wrong, not only silent:** a JSON object with a key twice becomes a TOML or YAML table with the key twice, which no reader takes.
 - 2026-12-21: SVG drawn to every image format, our own renderer (branch `feat/svg`; begun in October on 1.0.0, rebuilt on main at 1.7.1).
   - **What is where.** `src/draw` is the drawing half and knows no SVG: paths, strokes, area coverage, paints, blends, filters, a display list and the band-by-band compositor. The PDF page renderer is meant to build the same list. `src/io/svg` reads the file into it (`DOCS/formats/svg.md`, How it is drawn). `io::font` gained `outline` (glyf and CFF outlines, face descriptions) and `layout` (GSUB and GPOS without contextual lookups), for drawing text.
   - **Kept from October.** The rasteriser, stroker, gradients, blend modes and path parsing. Rewritten: the tree (borrowed, with limits), CSS matching (indexed, no longer a power of the depth), the scene. New: text, filters, limits, sizes. Dropped: reading pictures from the SVG's folder; nothing a file names is opened.

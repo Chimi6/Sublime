@@ -23,6 +23,10 @@ pub struct Checked<'a> {
     deep: bool,
     size: Option<Size>,
     rows: u32,
+    /// The bytes of a pixel while transparency is looked for: the sink
+    /// lays it on white, and no pixel so far has any.
+    watched: Option<usize>,
+    laid_on_white: bool,
     failure: Option<&'static str>,
 }
 
@@ -33,7 +37,28 @@ impl<'a> Checked<'a> {
             deep: false,
             size: None,
             rows: 0,
+            watched: None,
+            laid_on_white: false,
             failure: None,
+        }
+    }
+
+    /// Whether transparent pixels went to a sink that lays them on white.
+    pub fn laid_on_white(&self) -> bool {
+        self.laid_on_white
+    }
+
+    /// Looks for a pixel that is not opaque: its last sample, of one or
+    /// two bytes, is not all ones.
+    fn watch(&mut self, pixels: &[u8], pixel_bytes: usize) {
+        let sample_bytes = if self.deep { 2 } else { 1 };
+        let alphas = pixels
+            .chunks_exact(pixel_bytes)
+            .map(|pixel| &pixel[pixel_bytes - sample_bytes..]);
+        let all_ones = alphas.flatten().fold(255u8, |folded, byte| folded & byte);
+        if all_ones != 255 {
+            self.laid_on_white = true;
+            self.watched = None;
         }
     }
 
@@ -85,6 +110,8 @@ impl RowSink for Checked<'_> {
         let Some(row_bytes) = (width as usize).checked_mul(pixel_bytes) else {
             return Err(self.refuse("an image row too long to hold"));
         };
+        let has_alpha = matches!(color, ColorType::GrayAlpha | ColorType::Rgba);
+        self.watched = (has_alpha && self.sink.lays_on_white()).then_some(pixel_bytes);
         self.size = Some(Size {
             width: width as usize,
             height,
@@ -99,7 +126,14 @@ impl RowSink for Checked<'_> {
             return Err(self.refuse("an image row of the wrong length"));
         }
         self.next_row()?;
+        if let Some(pixel_bytes) = self.watched {
+            self.watch(pixels, pixel_bytes);
+        }
         self.sink.row(pixels)
+    }
+
+    fn lays_on_white(&self) -> bool {
+        self.sink.lays_on_white()
     }
 
     fn density(&mut self, across: f64, down: f64) {
@@ -177,6 +211,27 @@ mod tests {
         assert_eq!(checked.finish(), Ok(()));
         assert_eq!(checked.failure(), None);
         assert_eq!(collect.image.pixels.len(), 12);
+    }
+
+    #[test]
+    #[cfg(any(feature = "images", not(feature = "trimmed")))]
+    fn transparency_a_sink_lays_on_white_is_seen() {
+        use crate::io::netpbm::{Kind, NetpbmRows};
+        let see = |kind: Kind, color: ColorType, rows: [&[u8]; 2]| {
+            let mut out = Vec::new();
+            let mut sink = NetpbmRows::new(&mut out, kind);
+            let mut checked = Checked::new(&mut sink);
+            checked.start(2, 2, color).unwrap();
+            for row in rows {
+                checked.row(row).unwrap();
+            }
+            checked.laid_on_white()
+        };
+        let (opaque, clear) = ([9, 255, 9, 255], [9, 255, 9, 254]);
+        assert!(!see(Kind::Pgm, ColorType::GrayAlpha, [&opaque, &opaque]));
+        assert!(see(Kind::Pgm, ColorType::GrayAlpha, [&opaque, &clear]));
+        assert!(!see(Kind::Pam, ColorType::GrayAlpha, [&opaque, &clear]));
+        assert!(!see(Kind::Ppm, ColorType::Rgb, [&[0; 6], &[0; 6]]));
     }
 
     #[test]
