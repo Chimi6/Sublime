@@ -1016,16 +1016,18 @@ fn report_tiff_notes(notes: TiffNotes, name: &'static str, context: &mut Context
 #[cfg(any(feature = "pdf", not(feature = "trimmed")))]
 fn report_pdf_notes(notes: PdfNotes, name: &'static str, context: &mut Context<'_>) {
     if notes.pages > 1 && context.options.page.is_none() {
-        context.warning(format!(
-            "page 1 of {} is read (choose another with --page)",
+        let what = format!(
+            "page 1 of {} is read and the rest are left out (choose another with --page)",
             notes.pages
-        ));
+        );
+        context.loss(name, Location::default(), what);
     }
     if notes.other_images > 0 {
-        context.warning(format!(
+        let what = format!(
             "the page's largest image is kept and {} other images are dropped",
             notes.other_images
-        ));
+        );
+        context.loss(name, Location::default(), what);
     }
     if notes.sixteen_bit {
         context.loss(

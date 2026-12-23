@@ -1,7 +1,7 @@
 //! iCalendar: the examples of RFC 5545 and a small calendar
 //! (`tests/fixtures/ics`), round trips through JSON and CSV, a bulk import
 //! table, every truncation of a file, and folding and nesting without end.
-#![cfg(any(feature = "data", not(feature = "trimmed")))]
+#![cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;

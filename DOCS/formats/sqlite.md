@@ -52,8 +52,8 @@ comments and constraints (`schema.rs`).
 
 | SQLite | CSV, TSV, Markdown | JSON, JSON Lines | Excel, ODS, Numbers |
 |---|---|---|---|
-| NULL | empty cell (reported) | `null` | empty cell (reported for Numbers) |
-| integer | in full | number, in full | number; of 16 digits or more, text (reported) |
+| NULL | empty cell (reported where its column has empty text too) | `null` | empty cell (reported for Numbers, likewise) |
+| integer | in full | number, in full | number; of 16 digits or more, text (a warning) |
 | real | shortest that reads back, always with a fraction or exponent | the same | number |
 | infinity | `inf`, `-inf` | string (reported) | text (reported) |
 | text | as it is | string | text, even where it looks like a number, date or boolean |
@@ -69,9 +69,10 @@ seconds stays a number.
 
 ## What is left out
 
-Reported by name: views and virtual tables (FTS, R-tree), whose rows only
-SQLite can work out, triggers, virtual generated columns, and a table
-whose definition cannot be read. The ordinary tables a virtual table
+Reported by name as losses: virtual tables (FTS, R-tree), whose rows only
+SQLite can work out, virtual generated columns, and a table whose
+definition cannot be read; as warnings: views and triggers, which hold no
+rows. The ordinary tables a virtual table
 keeps its data in (`notes_content`) are tables like any other and are
 read. Not reported, since no target has a place for them: column types,
 keys, indexes and other constraints, and the rowid of a table without an

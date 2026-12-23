@@ -142,7 +142,7 @@ impl PropertyRows {
             for (name, dropped) in names.iter().zip(dropped) {
                 if dropped {
                     writer.notes.push(format!(
-                        "the column '{name}' is not one this reads, or repeats another"
+                        "the column '{name}' is left out: it is not one this reads, or repeats another"
                     ));
                 }
             }
@@ -195,6 +195,20 @@ pub fn write_row(
     Ok(())
 }
 
+/// What a calendar or a card says of itself, not of the event or the
+/// person: nearly every file has some, and a reader misses none.
+const RECORDS: [&str; 9] = [
+    "time zone definitions",
+    "DTSTAMP",
+    "CREATED",
+    "LAST-MODIFIED",
+    "SEQUENCE",
+    "TRANSP",
+    "PRODID",
+    "REV",
+    "UID",
+];
+
 /// The most kinds of loss named.
 const NAMED: usize = 40;
 
@@ -228,17 +242,26 @@ impl Lost {
         if self.named.is_empty() {
             return;
         }
-        let mut description = owned("no column for: ");
-        for (index, (what, count)) in self.named.iter().enumerate() {
-            if index > 0 {
-                add(&mut description, ", ");
-            }
-            add(&mut description, &format!("{what} ({count})"));
+        let mut description = String::new();
+        let mut records = String::new();
+        for (what, count) in &self.named {
+            let of_records = position(&RECORDS, what).is_some();
+            let list = match of_records {
+                true => &mut records,
+                false => &mut description,
+            };
+            add_after(list, ", ", &format!("{what} ({count})"));
         }
         if self.more > 0 {
-            add(&mut description, &format!(", and {} more", self.more));
+            add_after(&mut description, ", ", &format!("and {} more", self.more));
         }
-        context.loss(name, Location::default(), description);
+        if !description.is_empty() {
+            let description = format!("no column for: {description}");
+            context.loss(name, Location::default(), description);
+        }
+        if !records.is_empty() {
+            context.warning(format!("the file's own records are left out: {records}"));
+        }
     }
 }
 

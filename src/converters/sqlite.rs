@@ -282,7 +282,7 @@ fn listed<'a>(names: impl Iterator<Item = &'a str>) -> String {
 }
 
 /// What a column's cells lost, each kind reported once a table.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Loss {
     Null = 1,
     Binary = 2,
@@ -290,12 +290,15 @@ enum Loss {
     Large = 8,
     Infinite = 16,
     Unknown = 32,
+    /// No loss, but what makes one of `Null`: with no empty text in its
+    /// column, an empty cell can only be a NULL.
+    EmptyText = 64,
 }
 
 const LOSSES: [(Loss, &str); 6] = [
     (
         Loss::Null,
-        "NULL written as an empty cell, as empty text is",
+        "NULL and empty text are both written as an empty cell",
     ),
     (Loss::Binary, "binary data written as base64 text"),
     (
@@ -329,6 +332,7 @@ impl Lost {
             Value::Blob(_) => self.note(column, Loss::Binary),
             Value::DamagedText(_) => self.note(column, Loss::Damaged),
             Value::Unknown => self.note(column, Loss::Unknown),
+            Value::Text(text) if text.is_empty() => self.note(column, Loss::EmptyText),
             _ => {}
         }
     }
@@ -473,17 +477,24 @@ impl SqliteTo {
             };
         }
         let unread = &database.unread;
-        for (names, what) in [
-            (&unread.views, "view(s) hold no rows of their own"),
+        // Views and triggers are SQL about the rows, all of which are kept.
+        for (names, what, holds_rows) in [
+            (&unread.views, "view(s) hold no rows of their own", false),
             (
                 &unread.virtual_tables,
                 "virtual table(s) keep their rows in a module's own form",
+                true,
             ),
-            (&unread.triggers, "trigger(s) are SQL"),
+            (&unread.triggers, "trigger(s) are SQL", false),
         ] {
-            if !names.is_empty() {
-                let list = listed(names.iter().map(String::as_str));
-                self.lose(context, format!("{} {what}, left out: {list}", names.len()));
+            if names.is_empty() {
+                continue;
+            }
+            let list = listed(names.iter().map(String::as_str));
+            let message = format!("{} {what}, left out: {list}", names.len());
+            match holds_rows {
+                true => self.lose(context, message),
+                false => context.warning(message),
             }
         }
         let mut picked = Vec::new();
@@ -534,14 +545,24 @@ impl SqliteTo {
                 other => other,
             })?;
         for (loss, what) in LOSSES {
+            let needed = match loss {
+                Loss::Null => Loss::Null as u8 | Loss::EmptyText as u8,
+                _ => loss as u8,
+            };
+            let has = |seen: &u8| seen & needed == needed;
+            if !lost.0.iter().any(has) {
+                continue;
+            }
             let columns = table
                 .names()
                 .zip(&lost.0)
-                .filter(|(_, seen)| **seen & loss as u8 != 0)
+                .filter(|(_, seen)| has(seen))
                 .map(|(column, _)| column);
-            let columns = listed(columns);
-            if lost.0.iter().any(|seen| seen & loss as u8 != 0) {
-                self.lose(context, format!("table '{name}': {what} ({columns})"));
+            let message = format!("table '{name}': {what} ({})", listed(columns));
+            // An integer as text is whole, digit for digit.
+            match loss {
+                Loss::Large => context.warning(message),
+                _ => self.lose(context, message),
             }
         }
         if !table.computed.is_empty() {

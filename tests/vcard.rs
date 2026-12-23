@@ -1,7 +1,7 @@
 //! vCard: the examples of RFC 6350 and RFC 2426 and a 2.1 card
 //! (`tests/fixtures/vcard`), round trips through JSON and CSV, every
 //! truncation of a file, and folding and nesting without end.
-#![cfg(any(feature = "data", not(feature = "trimmed")))]
+#![cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;
@@ -119,7 +119,7 @@ fn outlooks_headers_are_understood() {
     let (cards, losses) = convert(&vcard::CSV_TO_VCF, rows.as_bytes()).expect("cards");
     assert_eq!(
         losses,
-        ["the column 'E-mail Type' is not one this reads, or repeats another"]
+        ["the column 'E-mail Type' is left out: it is not one this reads, or repeats another"]
     );
     for line in [
         "N:Lee;Ann;;Dr.;Jr.",

@@ -61,7 +61,8 @@ further units of `ORG` after the first by `; `, several names in one part by
 
 Lost, and reported by name with how many times: photos and every other
 property, a second name, title, note and the like, parameters other than
-`TYPE` and `PREF`, and nested cards. Groups are not named.
+`TYPE` and `PREF`, and nested cards. Groups are not named. What a card says of itself
+(`REV`, `UID`, `PRODID`) is left out with a warning.
 
 Reading rows back writes 3.0 cards. Headers are matched without case. Read
 besides the above: every column of Microsoft's sample file for Outlook that

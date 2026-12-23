@@ -69,7 +69,7 @@ pub fn convert(
                 "the PDF has {count} pages; there is no page {page}"
             )))
         })?,
-        None => vec![first(count, context)],
+        None => vec![first(count, name, context)],
     };
     let digits = pages.iter().max().map_or(1, |page| page.to_string().len());
     let mut losses = Notes::default();
@@ -90,18 +90,21 @@ pub fn convert_one(
     context: &mut Context<'_>,
 ) -> Result<(), ConvertError> {
     let mut pdf = open(bytes, context)?;
-    let page = first(pdf.page_count(), context);
+    let page = first(pdf.page_count(), name, context);
     let mut losses = Notes::default();
     page_to(&mut pdf, page, write, output, name, context, &mut losses)?;
     report(losses, name, context);
     Ok(())
 }
 
-fn first(count: usize, context: &mut Context<'_>) -> usize {
+/// The page `--page` names, or the first: what is on the others is then
+/// left out, and nobody asked for that.
+fn first(count: usize, name: &'static str, context: &mut Context<'_>) -> usize {
     if count > 1 && context.options.page.is_none() {
-        context.warning(format!(
-            "page 1 of {count} is drawn (choose others with --page or --pages)"
-        ));
+        let what = format!(
+            "page 1 of {count} is drawn and the rest are left out (choose with --page or --pages)"
+        );
+        context.loss(name, Location::default(), what);
     }
     context.options.page.unwrap_or(1) as usize
 }

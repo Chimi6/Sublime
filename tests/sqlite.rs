@@ -3,7 +3,7 @@
 //! --fixtures` makes both); a table is picked as a sheet is; a write-ahead
 //! log is read as far as it is sound; what is left out is reported; and no
 //! damage does more than fail.
-#![cfg(any(feature = "data", not(feature = "trimmed")))]
+#![cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -227,8 +227,17 @@ fn losses_are_named() {
             converted.losses
         );
     };
-    has("2 view(s) hold no rows of their own, left out: v, odd view");
-    has("1 trigger(s) are SQL, left out: t1");
+    // No row is lost with these.
+    for wanted in [
+        "2 view(s) hold no rows of their own, left out: v, odd view",
+        "1 trigger(s) are SQL, left out: t1",
+    ] {
+        assert!(
+            converted.warnings.iter().any(|warning| warning == wanted),
+            "{wanted}: {:#?}",
+            converted.warnings
+        );
+    }
     has("table 'numbers': infinity written as text (whole, real, any_kind, dec)");
     has(
         "table 'made': virtual generated columns are not stored and not worked out, left out (twice)",
@@ -409,7 +418,7 @@ fn pages_in_a_circle_are_refused() {
 }
 
 #[cfg(any(
-    all(feature = "data", feature = "spreadsheets"),
+    all(feature = "data-extra", feature = "spreadsheets"),
     not(feature = "trimmed")
 ))]
 mod spreadsheets {

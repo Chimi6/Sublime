@@ -1,7 +1,7 @@
 //! NumPy arrays: files made from the published format description without
 //! NumPy (`tests/fixtures/npy/make.py`), round trips through CSV, and every
 //! truncation of a small file.
-#![cfg(any(feature = "data", not(feature = "trimmed")))]
+#![cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;

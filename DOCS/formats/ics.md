@@ -49,9 +49,11 @@ time; **both apps read a table's times in the zone they are set to**, so times
 that name a zone bring a warning. Recurrence is not something a CSV import
 takes: the event arrives once.
 
-Lost, and reported by name: time zone definitions, other components, a second
+Left out with a warning, since they are the file's own records: time zone
+definitions, `DTSTAMP`, `CREATED`, `LAST-MODIFIED`, `SEQUENCE`, `TRANSP`,
+`PRODID`. Lost, and reported by name: other components, a second
 alarm or one set by the clock, `EXDATE`, `RDATE`, `RECURRENCE-ID`, other
-properties (`DTSTAMP` and the like), parameters other than `TZID`, `CN` and an
+properties, parameters other than `TZID`, `CN` and an
 attendee's required or optional `ROLE`, a second zone on one row (its times are
 kept as written).
 
