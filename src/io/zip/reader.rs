@@ -7,6 +7,7 @@ use std::cell::Cell;
 use std::fmt;
 
 use super::crc32::crc32;
+use crate::io::deflate::inflate::PIECE;
 use crate::io::deflate::{InflateError, inflate};
 use crate::limits::{Budget, LimitError};
 
@@ -295,9 +296,12 @@ impl EntryStream<'_> {
                     name: name.clone(),
                     error,
                 };
+                // Asked for in pieces of the inflater's own, whatever the
+                // caller's: its slab stays small and in the cache.
                 loop {
+                    let wanted = size.saturating_sub(out.len() - start);
                     let (used, progress) = inflater
-                        .push(&self.data[self.consumed..], size)
+                        .push(&self.data[self.consumed..], wanted.min(PIECE))
                         .map_err(failed)?;
                     self.consumed += used;
                     let output = inflater.output();
@@ -309,7 +313,11 @@ impl EntryStream<'_> {
                             self.done = true;
                             break;
                         }
-                        crate::io::deflate::Progress::OutputFull => break,
+                        crate::io::deflate::Progress::OutputFull => {
+                            if out.len() - start >= size {
+                                break;
+                            }
+                        }
                         crate::io::deflate::Progress::NeedInput => {
                             if self.consumed >= self.data.len() {
                                 return Err(failed(InflateError::Truncated));

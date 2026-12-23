@@ -111,9 +111,37 @@ impl<'a> Iterator for XmlReader<'a> {
 }
 
 /// Where the tag that opens `rest` closes: its first `>` that is not in a
-/// quoted value (`<g id="a>b">`).
+/// quoted value (`<g id="a>b">`). Eight bytes at a time, the search for
+/// the `>` counts the quotes before it: after an even number of `"` and
+/// no `'` it is in no value, which is nearly every tag there is.
 fn tag_end(rest: &str) -> Option<usize> {
-    let first = find_byte(rest, b'>')?;
+    let bytes = rest.as_bytes();
+    // A bit for every `"` so far, folded together by byte of the word.
+    let mut double = 0u64;
+    let mut single = 0u64;
+    let mut at = 0;
+    while let Some(word) = word_at(bytes, at) {
+        let close = marks(word, b'>');
+        // The bytes before the first `>`: all eight when there is none.
+        let before = (close & close.wrapping_neg()).wrapping_sub(1);
+        double ^= every_mark(word, b'"') & before;
+        single |= marks(word, b'\'') & before;
+        if close != 0 {
+            let first = at + first_mark(close);
+            if single == 0 && double.count_ones() % 2 == 0 {
+                return Some(first);
+            }
+            return tag_end_past_quotes(rest, first);
+        }
+        at += 8;
+    }
+    let first = at + bytes[at..].iter().position(|byte| *byte == b'>')?;
+    tag_end_past_quotes(rest, first)
+}
+
+/// `tag_end` one quoted value at a time, given the `first` `>`.
+#[cold]
+fn tag_end_past_quotes(rest: &str, first: usize) -> Option<usize> {
     let bytes = rest.as_bytes();
     let mut end = first;
     let mut at = 1;
@@ -136,20 +164,48 @@ fn tag_end(rest: &str) -> Option<usize> {
     }
 }
 
+const LOW_BITS: u64 = 0x0101_0101_0101_0101;
+const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// The eight bytes at `at`, the first in the lowest bits.
+#[inline(always)]
+fn word_at(bytes: &[u8], at: usize) -> Option<u64> {
+    let mut word = [0u8; 8];
+    word.copy_from_slice(bytes.get(at..at + 8)?);
+    Some(u64::from_le_bytes(word))
+}
+
+/// The top bit of every byte of `word` that is `byte`. Bytes above the
+/// first such one may be marked without being it, never one below.
+#[inline(always)]
+fn marks(word: u64, byte: u8) -> u64 {
+    let diff = word ^ (LOW_BITS * u64::from(byte));
+    diff.wrapping_sub(LOW_BITS) & !diff & HIGH_BITS
+}
+
+/// `marks` with no byte marked that is not `byte`.
+#[inline(always)]
+fn every_mark(word: u64, byte: u8) -> u64 {
+    let diff = word ^ (LOW_BITS * u64::from(byte));
+    !(((diff & !HIGH_BITS) + !HIGH_BITS) | diff) & HIGH_BITS
+}
+
+/// Which byte the first of `marks` is.
+#[inline(always)]
+fn first_mark(marks: u64) -> usize {
+    (marks.trailing_zeros() / 8) as usize
+}
+
 /// The first `byte` (ASCII) in `text`, eight bytes at a time: a markup
 /// byte is found far more often in machine-written XML than `str::find`'s
 /// general searcher pays for.
 fn find_byte(text: &str, byte: u8) -> Option<usize> {
     let bytes = text.as_bytes();
-    let repeated = u64::from_ne_bytes([byte; 8]);
     let mut at = 0;
-    while at + 8 <= bytes.len() {
-        let mut word = [0u8; 8];
-        word.copy_from_slice(&bytes[at..at + 8]);
-        let diff = u64::from_ne_bytes(word) ^ repeated;
-        // A zero byte in `diff` is a match.
-        if (diff.wrapping_sub(0x0101_0101_0101_0101) & !diff & 0x8080_8080_8080_8080) != 0 {
-            break;
+    while let Some(word) = word_at(bytes, at) {
+        let found = marks(word, byte);
+        if found != 0 {
+            return Some(at + first_mark(found));
         }
         at += 8;
     }
@@ -159,13 +215,26 @@ fn find_byte(text: &str, byte: u8) -> Option<usize> {
         .map(|offset| at + offset)
 }
 
+/// Where the name that starts `tag` ends: at the first whitespace, looked
+/// for byte by byte up to the first character that is not ASCII.
+fn name_end(tag: &str) -> usize {
+    let stop = tag
+        .bytes()
+        .position(|byte| matches!(byte, b' ' | b'\t'..=b'\r') || !byte.is_ascii());
+    match stop {
+        Some(at) if tag.as_bytes()[at].is_ascii() => at,
+        Some(_) => tag.find(char::is_whitespace).unwrap_or(tag.len()),
+        None => tag.len(),
+    }
+}
+
 fn parse_tag(tag: &str) -> (&str, Vec<(&str, Cow<'_, str>)>) {
-    let name_end = tag.find(char::is_whitespace).unwrap_or(tag.len());
+    let name_end = name_end(tag);
     let name = &tag[..name_end];
     let mut attributes = Vec::new();
     let mut rest = tag[name_end..].trim_start();
     while !rest.is_empty() {
-        let equals = match rest.find('=') {
+        let equals = match find_byte(rest, b'=') {
             Some(index) => index,
             None => break,
         };
@@ -188,7 +257,7 @@ fn parse_tag(tag: &str) -> (&str, Vec<(&str, Cow<'_, str>)>) {
 
 /// Decodes the predefined and numeric character references.
 pub fn decode_entities(text: &str) -> Cow<'_, str> {
-    if !text.contains('&') {
+    if find_byte(text, b'&').is_none() {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
@@ -246,6 +315,49 @@ mod tests {
         assert_eq!(attributes[0].1, "x>y");
         assert_eq!(attributes[1].1, ">");
         assert!(matches!(&events[1], XmlEvent::Start { name: "d", .. }));
+    }
+
+    /// The word-at-a-time search against the value-at-a-time one, on
+    /// pseudo-random tags made mostly of what decides it.
+    #[test]
+    fn tag_ends_agree_with_the_search_by_values() {
+        let pieces = [
+            "\"",
+            "\"",
+            "'",
+            ">",
+            "=",
+            "/",
+            " ",
+            "a",
+            "\u{b}",
+            "\u{1f}",
+            "\u{3000}",
+            "&",
+            "\u{a2}",
+            "\u{1f600}",
+            "abcdefgh",
+            "=\"value\"",
+            "x:name",
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut quoted = 0;
+        for _ in 0..200_000 {
+            let mut text = String::from("<");
+            state = state.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+            for _ in 0..(state >> 33) % 24 {
+                state = state.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+                text.push_str(pieces[(state >> 40) as usize % pieces.len()]);
+            }
+            let first = text.bytes().position(|byte| byte == b'>');
+            assert_eq!(find_byte(&text, b'>'), first, "{text}");
+            let expected = first.and_then(|first| tag_end_past_quotes(&text, first));
+            assert_eq!(tag_end(&text), expected, "{text}");
+            quoted += usize::from(expected != first);
+            let space = text.find(char::is_whitespace).unwrap_or(text.len());
+            assert_eq!(name_end(&text), space, "{text}");
+        }
+        assert!(quoted > 1000);
     }
 
     #[test]

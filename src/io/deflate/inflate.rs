@@ -44,6 +44,9 @@ impl std::error::Error for InflateError {}
 
 /// History kept behind the drained output for back-references.
 const WINDOW: usize = 32 * 1024;
+/// Output that is copied out is best asked for this much at a time: the
+/// slab it is decoded in then stays in the second-level cache.
+pub(crate) const PIECE: usize = 64 * 1024;
 /// `inflate` asks for no more output than this at first.
 const LARGE: usize = 1 << 20;
 /// Drained bytes are compacted away once this many pile up.
@@ -152,6 +155,8 @@ const MAX_SYMBOL_BITS: u32 = 48;
 /// arrays there, of these and of what a round may take past them.
 const SPAN: usize = 16 * 1024;
 const INPUT_SPAN: usize = 4096;
+/// The most output the first call of the fast loop takes.
+const FIRST_SPAN: usize = 512;
 /// The output room one round of the fast loop may write into: a lookup of
 /// literals and one before the match, the longest match as far as the
 /// compiler can tell (nine bits of length and five extra bits), and what
@@ -1505,7 +1510,13 @@ impl Inflater {
         }
         self.reserve_room(SPAN + ROOM);
         let start = self.filled;
-        let wanted = want.saturating_sub(start - self.drained);
+        // A match that reaches past the output the loop started with takes
+        // its slow way, and at the start of a stream that is nearly every
+        // one: so the first calls are short, each as long as all before it.
+        let history = start - self.lead;
+        let wanted = want
+            .saturating_sub(start - self.drained)
+            .min(history.max(FIRST_SPAN));
         let behind = self.out.get_mut(start - WINDOW..)?;
         let view = behind.first_chunk_mut::<VIEW>()?;
         let input = reader.bytes.get(reader.position..).unwrap_or(&[]);
@@ -1524,7 +1535,7 @@ impl Inflater {
             view,
             ((input.len() + 1).saturating_sub(WORDS), wanted),
             (reader.buffer, reader.count),
-            start - self.lead,
+            history,
         );
         let run = &self.tables.run;
         if matches!(run.stop, Stop::Refused) {
@@ -1729,16 +1740,22 @@ pub fn inflate(input: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<usize, I
     let mut want = input.len().saturating_mul(6).clamp(4096, LARGE);
     // When the caller knows the output's size (a ZIP entry's recorded
     // size: the limit binds before deflate's largest ratio does) and it
-    // is large, the first window's worth is moved to a slab sized for all
-    // of it plus the fast loop's headroom of a megabyte and a round, so
-    // that one never doubles (a doubling held the old slab and a new one
-    // twice its size at once) and is moved out, not copied.
-    let known = limit > LARGE && limit <= input.len().saturating_mul(1032);
+    // is more than a few windows, the first window's worth is moved to a
+    // slab sized for all of it and a round, so that one never doubles (a
+    // doubling held the old slab and a new one twice its size at once) and
+    // is moved out, not copied. A smaller one has its slab at once.
+    let bound = limit <= input.len().saturating_mul(1032);
+    let known = bound && limit > 4 * WINDOW;
     if known {
         want = want.min(2 * WINDOW);
+    } else if bound {
+        want = limit.saturating_add(1);
     }
     if input.len() >= FAST_FROM {
-        inflater.out = vec![0u8; WINDOW + want.max(SPAN) + ROOM];
+        // The fast loop wants a span and a round behind whatever is there:
+        // with less than that beyond `want` the slab would grow, zeroed
+        // again, for the last of the output.
+        inflater.out = vec![0u8; WINDOW + want + SPAN + ROOM];
         inflater.lead = WINDOW;
         inflater.filled = WINDOW;
         inflater.drained = WINDOW;

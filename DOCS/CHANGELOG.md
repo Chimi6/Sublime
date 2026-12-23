@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Changed
+
+- ODS reads as fast as in 1.7.1 again, and faster: 1.8.0 took up to 21% more processor time for a sheet in the fast browser module (14% more instructions on the command line), because its XML reader looked for quoted `>` byte by byte. Excel, Word, ODT and EPUB gain too: a tag's end is found eight bytes at a time. Output is the same.
+- Compressed parts of tens of kilobytes (a book's chapters, a PDF's pages) inflate faster than in 1.7.1, where 1.8.0 took up to two thirds longer, and large ZIP entries read in pieces are inflated in the processor's cache. On the command line a sheet or a Word document converts with about 20% fewer instructions than in 1.7.1.
 ### Added
 
 - A fuzzer for the JPEG reader, an ignored test in `tests/jpeg_suite.rs`: it damages the fixtures by what each segment is (tables, samplings, scan headers, coded data, restart markers) and reports every panic, a million files in about 15 s.
