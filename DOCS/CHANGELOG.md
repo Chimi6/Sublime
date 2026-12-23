@@ -12,6 +12,10 @@ section under a version heading.
 - In the browser: `decodeAudio`, `probeAudio` and `convert` read the same files in the full modules and the `sublime-audio` bundles. `probeAudio` says `codec: "wma"`, `decodable: true`; two warnings are new, `wma-damaged-silence` and `asf-cut-short`, and a note, `asf-start-by-time`.
 - The library: `io::asf`, `io::wma`, `Coding::Wma`, `PacketDecoder::reset_at` (a reset told which frame comes next), and `converters::decoded`.
 
+### Changed
+
+- AAC in Matroska, MP4 and MPEG-TS files is rounded to 16 bits by the faster code the M4A conversions have: the same samples.
+
 ## [1.8.0] - 2026-12-22
 
 ### Changed

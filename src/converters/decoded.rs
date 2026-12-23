@@ -13,6 +13,7 @@ use crate::audio::{AudioSink, Block, Metadata, Notes, SampleFormat, Spec};
 use crate::converter::{ConvertError, Location, RewindableRead};
 use crate::converters::audio::{AudioFormat, write_audio};
 use crate::event::Context;
+use crate::io::aac::Pcm16;
 
 /// Decodes the sound of the file `reader` holds and writes
 /// it as `write`: the conversion's track, stretch and tags as its
@@ -171,6 +172,7 @@ fn decode_file(
     let mut interleaved: Vec<f32> = Vec::new();
     let mut integers: Vec<i32> = Vec::new();
     let mut clipped = 0u64;
+    let mut sixteen = Pcm16::new(0, None);
     let mut stated: Option<u64> = None;
     let mut given = 0u64;
     let mut channels = 1usize;
@@ -244,6 +246,11 @@ fn decode_file(
                     frames = frames.min(stated.saturating_sub(given));
                 }
                 given += frames;
+                if matches!(written, Written::Sixteen) {
+                    // As the M4A pairs round, whole runs at a time.
+                    sixteen.take(&chunk.channels, frames as usize, sink)?;
+                    continue;
+                }
                 write_chunk(
                     chunk,
                     frames as usize,
@@ -292,6 +299,7 @@ fn decode_file(
         notes.lose(warning.clone());
     }
     notes.remarks.extend_from_slice(reading.remarks());
+    clipped += sixteen.clipped;
     if clipped > 0 {
         notes.warn(format!("{clipped} samples beyond full scale were clipped"));
     }
