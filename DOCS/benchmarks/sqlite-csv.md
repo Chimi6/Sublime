@@ -62,7 +62,7 @@ wall clock of the whole process, peak resident memory from GNU `time`.
 Other builds ran on the machine throughout (load 25 to 75 on 8 cpus), and
 every command shared its core with them: the rates are far below what the
 converter does alone, for both sides. The processor times under the table
-say how much work each does; they moved by a tenth from run to run where
+say how much work each does; they moved by up to a third from run to run where
 the wall clock doubled. To be run again on an idle machine.
 
 | Target | Ours | Reference | Result |
@@ -77,7 +77,7 @@ the wall clock doubled. To be run again on an idle machine.
 Processor time, user and system, of the one-table commands run by hand on
 the same core straight after (the least of three runs; of two for
 sqlite3): CSV 6.9 s against sqlite3's 16.2, JSON 5.9 against 17.2. So
-about 120 and 141 MB of pages a second of processor time.
+about 121 and 142 MB of pages a second of processor time.
 
 pinning: cpu 8 (bench_pin=core); runs a command: 3, or 9 when it takes under 0.1 s
 machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 8 cpus, 13th Gen Intel(R) Core(TM) i7-13700K
