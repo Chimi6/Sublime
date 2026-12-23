@@ -10,6 +10,7 @@ describes.
   - `converters::sound_copy`: `mp3` and `aac` into `mkv`, `mp4`, `mov` and `m4a`, through the packet mode of `audio::decode::Reading`, in two passes, as a state machine that `converters::sliced` (the browser's `remux`) runs as well. ADTS into M4A moved there from `aac_copy`, and takes cuts now.
   - `mp3` into `m4a` stays AAC unless `--codec copy` (or `remux`): `DOCS/formats/mp3.md` says why. **Not tried on Apple's players.**
   - Checked and left as they were: `flac`, `ogg` and `opus` into the containers copy already, sample for sample. A cut (`--start`, `--end`) of them into MP4, MOV and M4A is still refused.
+  - **Sizes.** Release binary 8,592,992 -> 8,623,056 bytes, inside its budget; `sublime-audio` 1,540,963 -> 1,561,696, fast 2,667,211 -> 2,704,764, threaded 2,606,191 -> 2,637,838 (three budgets raised); the full modules are inside theirs.
   - Found and not done: a cover attached to a Matroska file is not read back as a picture, so `mkv` to an audio format drops it without a word.
 - 2026-12-23: MP3 tracks copied out of containers, and `--no-subtitles` (branch `feat/track-copies`, from main at 1.8.0).
   - **MP3.** `converters::mp3_copy` over the packet mode of `audio::decode::Reading`, as `aac_copy`; two passes, so that a stream is declined before anything is written. `io::mp3::description` builds the description frame for the encoder and the copy. `Options::preroll` hands out more packets before a cut. Rules and limits: `DOCS/formats/mp3.md`, "Copied out of a container".
