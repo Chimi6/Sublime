@@ -1446,9 +1446,9 @@ What each container states, and what is made of the rest:
 | `keyframeCount` | sync samples | blocks marked key | access units with an IDR picture, a recovery point or a random access picture |
 | `offset` | every sample's | every sample's (a laced frame's own bytes too), or -1 for a whole track that is stripped or deflated | -1 |
 | `description`, packets | as stored | as stored (`CodecPrivate`); VP9 has none (`null`), and its `codecString`, bit depth, chroma and size are read from the first key frame, with the least level its picture's size allows | **converted:** see below |
-| `edits`, `rotation`, `matrix`, `creationTime`, `name` of a handler | stated | `edits` is empty, `rotation` 0, `creationTime` `null`: not read (Matroska's projection and date) | not stated |
+| `edits`, `rotation`, `matrix`, `creationTime`, `name` of a handler | stated | `edits` is empty; `rotation` from Projection's roll (quarter turns of a flat picture; else 0), `matrix` never; `creationTime` from DateUTC | not stated |
 | `encoderDelay`, `padding` | edit list, `iTunSMPB` | `CodecDelay`, and the last block's `DiscardPadding`; else Opus's pre-skip | 0: not stated |
-| `colour`, `hdr` | `colr`, `mdcv`, `clli`, else the stream | Matroska's `Colour` code points, else the stream; mastering display and light levels from the stream's first key picture | the stream |
+| `colour`, `hdr` | `colr`, `mdcv`, `clli`, else the stream | Matroska's `Colour` (the code points, MasteringMetadata, MaxCLL, MaxFALL), else the stream (its first key picture). In every container what the container states wins over the stream, field by field, and the stream fills in what it leaves out | the stream |
 | cut short | the index stops at the last whole sample, with a `truncated` warning | the same | the last PES packet is taken as it is |
 
 **A transport stream's packets are converted, not passed as stored.**
@@ -1649,7 +1649,7 @@ The muxer:
 - `addVideoChunk(chunk, metadata)`, `addAudioChunk(chunk, metadata)`: an
   encoder's output callback, as it is.
 - `addTrack(config, { timescale, language, name, rotation, encoderDelay,
-  padding, colorSpace, pixelAspect, sampleEntry })`: a track from a decoder
+  padding, colorSpace, hdr, pixelAspect, sampleEntry })`: a track from a decoder
   config;
   returns its number. Before the first chunk. `encoderDelay` and
   `padding` (samples of a channel, or a video track's ticks) are what
@@ -1671,9 +1671,16 @@ The muxer:
   `bt2020-ncl`; or H.273 numbers) is written as a `colr` box, `nclx` with
   `fullRange` in MP4, `nclc` in MOV; `pixelAspect` (`{ num, den }`, or from
   the config's `displayAspectWidth` and `displayAspectHeight`) as `pasp`
-  when it is not square. Every video track gets a `btrt` (its largest
+  when it is not square. In WebM and Matroska the same goes into the
+  track's Colour element; what is null or left out is not stated, but
+  for `fullRange`, which is then limited (in every format, when anything
+  else is given). `hdr` (`{ masteringDisplay, maxCll, maxFall }`, as a
+  demuxer's track has it) is written as `mdcv` and `clli` (`SmDm` and
+  `CoLL` for VP8 and VP9), or in Colour. Give `colorSpace` whenever you
+  know it: Firefox's VP9 encoder leaves the stream's colour unknown and
+  VP8 has no field for BT.709, and a player then guesses. Every video track gets a `btrt` (its largest
   sample, its highest bit rate over a second, its mean).
-- `addDescription(track, config, { colorSpace, pixelAspect })` and
+- `addDescription(track, config, { colorSpace, hdr, pixelAspect })` and
   `copySamples(track, demuxer, sourceTrackId, first, count, { atTicks, dtsAtTicks })`:
   see "Samples copied beside encoded ones".
 - `addChunk(track, chunk, meta)`: `chunk` is an `EncodedVideoChunk` or
@@ -1736,6 +1743,12 @@ const { endTicks } = await mux.copySamples(video, demuxer, source.id, from, coun
   next chunk and before `finish`; copy a second or two at a time and let
   the sound take turns. Sound is copied the same way: take the packet
   before the cut too, and give `encoderDelay` the samples to skip.
+- **The colour of copied samples.** One description speaks for a whole
+  WebM or Matroska track (and for any track with its sets in band, or of
+  VP8, VP9 or AV1): give `addTrack` the source's, `{ colorSpace:
+  source.colour, hdr: source.hdr }`. Where the samples copied are of
+  another colour than the track states, or are VP8 or VP9 and it states
+  none, `finish` says so in `warnings`.
 - **Decode times, one of two ways a track.** Left out everywhere (no
   `dtsAtTicks`, no `meta.dts` on the track's chunks), they are worked out
   over the whole track, across the joins, with one delay. Or give them
@@ -1882,7 +1895,7 @@ await writable.close();
   bit depth are written from its codec string.
 - **Layout.** There is one: leave `layout`, `faststart`, `fragmented`,
   `reserve` and `fragmentDuration` out (any but `end` is refused).
-  `rotation` has no place in these files and is not written.
+  `rotation` is not written in these files.
 - **`onData` and `finish`.** Pieces come in order: the header, a
   cluster at a time, then the seek index (Cues). `finish` then calls
   `onData` three more times with positions near the file's start: the
@@ -1908,7 +1921,8 @@ await writable.close();
   which are decoded with them. Padding given when the other tracks have
   gone on for more than two seconds after the sound's last chunks comes
   too late to be written: `finish` says so. `colorSpace` and
-  `pixelAspect` are not written in these files.
+  `hdr` are the track's Colour element; `pixelAspect` is not written in
+  these files.
 - **Seeking and duration** come at `finish`, written back through
   `onData` at their places (the three calls above): no room is reserved
   at the front. A file whose sink went no further back plays from the

@@ -36,9 +36,9 @@ use sublime::io::matroska::push::{self, PushMuxer};
 use sublime::limits;
 use sublime::media::Demuxer;
 use sublime::media::options::CopyOptions;
-use sublime::media::params;
-use sublime::media::stream::Chapter;
+use sublime::media::params::{self, Light, Mastering};
 use sublime::media::stream::slices::Piece;
+use sublime::media::stream::{Chapter, Colour};
 use sublime::media::webcodecs::{self, DecoderConfig};
 use sublime::media::{Codec, MediaError, Source, Track, TrackKind, configs, rescale};
 
@@ -685,8 +685,6 @@ struct Extras {
     /// track's ticks (video).
     encoder_delay: Option<u64>,
     padding: Option<u64>,
-    /// H.273 colour primaries, transfer, matrix and full range.
-    colour: Option<[u16; 4]>,
     /// The pixel aspect ratio, horizontal to vertical spacing.
     pixel_aspect: Option<(u32, u32)>,
     /// Whether the samples carry parameter sets of their own (an `avc3`
@@ -695,21 +693,10 @@ struct Extras {
 }
 
 impl Extras {
-    /// The boxes a video track's sample entry ends with: `colr` and
-    /// `pasp`.
-    fn entry_boxes(&self, quicktime: bool) -> Vec<u8> {
+    /// The boxes a video track's sample entry ends with beside those of
+    /// the model (its colour): `pasp`.
+    fn entry_boxes(&self) -> Vec<u8> {
         let mut boxes = BoxWriter::new();
-        if let Some([primaries, transfer, matrix, full]) = self.colour {
-            boxes.open(b"colr");
-            boxes.raw(if quicktime { b"nclc" } else { b"nclx" });
-            boxes.u16(primaries);
-            boxes.u16(transfer);
-            boxes.u16(matrix);
-            if !quicktime {
-                boxes.u8(if full != 0 { 0x80 } else { 0 });
-            }
-            boxes.close();
-        }
         if let Some((horizontal, vertical)) = self.pixel_aspect {
             boxes.open(b"pasp");
             boxes.u32(horizontal);
@@ -884,6 +871,19 @@ fn number<T: std::str::FromStr>(key: &str, value: &str) -> Result<T, String> {
         .map_err(|_| format!("'{value}' is not a valid {key}"))
 }
 
+/// `COUNT` numbers with commas between them.
+fn listed<T: std::str::FromStr + Copy + Default, const COUNT: usize>(
+    key: &str,
+    value: &str,
+) -> Result<[T; COUNT], String> {
+    let mut numbers = [T::default(); COUNT];
+    let mut parts = value.split(',');
+    for place in &mut numbers {
+        *place = number(key, parts.next().unwrap_or("").trim())?;
+    }
+    Ok(numbers)
+}
+
 /// Opens a muxer from `format=` (`mp4`, `mov`, `m4a`, `webm`, `mkv`),
 /// `layout=` (`end`, `reserve`, `front`: the index handed back at the
 /// end to be put in before the media, for a host that still holds the
@@ -1053,7 +1053,7 @@ pub fn mux_description(
     description: &[u8],
 ) -> Result<usize, String> {
     with_muxer(handle, |muxer| {
-        let Target::Iso(brand) = muxer.target else {
+        let Target::Iso(_) = muxer.target else {
             return Err(
                 "a WebM or Matroska track has one configuration: give the track sampleEntry \"avc3\" (or \"hev1\"), so that other parameter sets go into its key frames"
                     .to_string(),
@@ -1077,7 +1077,7 @@ pub fn mux_description(
             Some(writer) => {
                 writer.expect_reordering(track, reordering(&described));
                 writer
-                    .add_description(track, &described, extras.entry_boxes(brand == Brand::Mov))
+                    .add_description(track, &described, extras.entry_boxes())
                     .map_err(|error| error.to_string())?;
             }
             None => {
@@ -1168,6 +1168,7 @@ fn read_track(text: &str, description: &[u8]) -> Result<(Track, Extras), String>
     let mut name = None;
     let mut extras = Extras::default();
     let mut entry_kind = None;
+    let (mut colour, mut mastering, mut light) = (None, None, None);
     for line in lines(text) {
         let (key, value) = line?;
         let option = crate::option_name(key);
@@ -1184,13 +1185,23 @@ fn read_track(text: &str, description: &[u8]) -> Result<(Track, Extras), String>
             "encoder-delay" => extras.encoder_delay = Some(number(key, value)?),
             "padding" => extras.padding = Some(number(key, value)?),
             "colour" | "color" => {
-                let mut codes = [0u16; 4];
-                let mut parts = value.split(',');
-                for code in &mut codes {
-                    let part = parts.next().unwrap_or("");
-                    *code = number::<u8>(key, part.trim())?.into();
-                }
-                extras.colour = Some(codes);
+                let [primaries, transfer, matrix, full] = listed::<u8, 4>(key, value)?;
+                colour = Some(Colour {
+                    matrix,
+                    transfer,
+                    primaries,
+                    range: if full != 0 { 2 } else { 1 },
+                });
+            }
+            "mastering" => {
+                let display = Mastering::from_values(listed::<f64, 10>(key, value)?);
+                mastering = Some(display.ok_or_else(|| {
+                    format!("'{value}' is not a mastering display: x and y of red, green, blue and white from 0 to 1, then the brightest and darkest light in cd/m²")
+                })?);
+            }
+            "light" => {
+                let [max_cll, max_fall] = listed::<u16, 2>(key, value)?;
+                light = Some(Light { max_cll, max_fall });
             }
             "pixel-aspect" => {
                 let (horizontal, vertical) = value
@@ -1208,6 +1219,11 @@ fn read_track(text: &str, description: &[u8]) -> Result<(Track, Extras), String>
         }
     }
     let mut track = webcodecs::track(&config, timescale).map_err(|error| error.to_string())?;
+    if let Some(video) = &mut track.video {
+        video.colour = colour;
+        video.mastering = mastering;
+        video.light = light;
+    }
     if let Some(language) = language {
         track.language = language.to_string();
     }
@@ -1295,7 +1311,6 @@ fn make_writer(muxer: &mut Muxer, brand: Brand) -> Result<Mp4Writer, String> {
     // A chunk's timestamp is when it is shown.
     writer.set_shown_times();
     writer.count_edits_in_samples();
-    let quicktime = brand == Brand::Mov;
     for (index, ((codec, video, rate), extras)) in shapes.iter().zip(&muxer.extras).enumerate() {
         let scale = writer.timescale(index).unwrap_or(1);
         // Audio's delay and padding are samples; video's are ticks.
@@ -1316,7 +1331,7 @@ fn make_writer(muxer: &mut Muxer, brand: Brand) -> Result<Mp4Writer, String> {
             writer.set_roll(index, -1);
         }
         if *video {
-            writer.set_entry_boxes(index, extras.entry_boxes(quicktime), true);
+            writer.set_entry_boxes(index, extras.entry_boxes(), true);
         }
         if extras.in_band {
             writer.set_in_band(index);
@@ -1329,7 +1344,7 @@ fn make_writer(muxer: &mut Muxer, brand: Brand) -> Result<Mp4Writer, String> {
             continue;
         }
         writer
-            .add_description(track, &described, extras.entry_boxes(quicktime))
+            .add_description(track, &described, extras.entry_boxes())
             .map_err(|error| error.to_string())?;
     }
     if !muxer.chapters.is_empty() {

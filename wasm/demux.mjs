@@ -220,7 +220,9 @@ for (const name of streamNames) {
     const what = `${name} (${how}, ${mode})`;
     check(demuxer.container === (transport ? "mpegts" : name.endsWith(".webm") ? "webm" : "matroska"), `${what}: ${demuxer.container}`);
     check(demuxer.tracks.length === streams.length, `${what}: ${demuxer.tracks.length} tracks`);
-    check(demuxer.fragmented === false && demuxer.creationTime === null, `${what}: the file`);
+    // mkvmerge states a date, held to 1970 when the fixtures were made.
+    const made = name.startsWith("laced") ? "1970-01-01T00:00:00.000Z" : null;
+    check(demuxer.fragmented === false && demuxer.creationTime === made, `${what}: the file: ${demuxer.creationTime}`);
     const tracks = [...demuxer.tracks];
     if (mode === "lazy") {
       check(demuxer.indexComplete === false, `${what}: nothing is indexed on opening`);
