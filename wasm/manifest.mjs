@@ -43,7 +43,8 @@ for (const { path, families, variant } of parsed) {
 const bundles = parsed.map(({ path, file, families, variant }) => {
   const bytes = readFileSync(path);
   const named = families === "all" ? Object.keys(FAMILIES) : families.split(",");
-  if ((named.includes("heic") || named.includes("svg")) && !named.includes("images")) named.push("images");
+  if (["heic", "svg", "pdf-render"].some((family) => named.includes(family)) && !named.includes("images")) named.push("images");
+  if (named.includes("pdf-render") && !named.includes("pdf")) named.push("pdf");
   const exported = WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map((entry) => entry.name);
   const threads = variant === "threads";
   // Whether `decodeAudio` and `probeAudio` are to be had (the audio
@@ -51,6 +52,8 @@ const bundles = parsed.map(({ path, file, families, variant }) => {
   // calls (the media family; `sublime-media.js`).
   const decodeAudio = exported.includes("decode_open");
   const media = exported.includes("mux_open");
+  // Whether `openPdf` draws a PDF's pages (the pdf-render family).
+  const pages = exported.includes("pdf_open");
   // What `createAudioEncoder` takes (the audio or the media family).
   const audioEncoders = exported.includes("aac_open") ? ["aac"] : [];
   const loader = threads ? "sublime-threads.js" : "sublime.js";
@@ -67,6 +70,7 @@ const bundles = parsed.map(({ path, file, families, variant }) => {
       ...(threads ? ["sublime-threads-worker.js"] : []),
       ...(media ? ["sublime-media.js"] : []),
       ...(decodeAudio || audioEncoders.length ? ["sublime-decode.js"] : []),
+      ...(pages ? ["sublime-pdf.js"] : []),
     ],
     // The modules a threaded one falls back to on a page that is not
     // cross-origin isolated, from beside it (`fallbackNames`).
@@ -78,6 +82,7 @@ const bundles = parsed.map(({ path, file, families, variant }) => {
     encodeAudio: encodesOf.get(families),
     // The codecs `createAudioEncoder` makes packets of.
     audioEncoders,
+    pages,
     bytes: bytes.length,
     brotli: brotli(bytes),
   };

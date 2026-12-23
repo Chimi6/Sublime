@@ -46,10 +46,17 @@ pub struct DrawFont {
     /// Whether the font has an encoding of its own beside its program's.
     has_encoding: bool,
     is_symbolic: bool,
+    /// Whether a composite font's codes are characters: its ToUnicode map
+    /// is the identity, by name.
+    is_text: bool,
+    /// Whether its codes are glyph ids of a font that is not here.
+    is_numbered: bool,
     /// `/CIDToGIDMap`, when it is a stream.
     to_glyph: Option<Vec<u8>>,
     /// CIDs of Adobe-Japan1 by character, for encodings of characters.
     japan1: Option<HashMap<char, u32>>,
+    /// The encoding a symbol font's codes are in, whatever is said.
+    symbols: Option<&'static [u16; 256]>,
     /// How glyphs are placed in vertical writing.
     vertical: Option<Vertical>,
     outlines: RefCell<HashMap<u32, Option<Outline>>>,
@@ -255,6 +262,7 @@ impl DrawFont {
             }
             _ => {}
         }
+        let mut symbols = None;
         let is_type3 = entry(b"Subtype").and_then(Object::as_name) == Some(b"Type3");
         let mut trouble = None;
         let program = if is_type3 {
@@ -267,6 +275,7 @@ impl DrawFont {
                 Ok(Some(program)) => program,
                 other => {
                     let wanted = Wanted::new(&text, flags);
+                    symbols = wanted.symbols();
                     let (program, is_known) = substitute(&text, wanted, stand_ins);
                     trouble = match other {
                         Err(()) => Some(Trouble::Unreadable),
@@ -304,12 +313,20 @@ impl DrawFont {
             .then(|| vertical(document, descendant.as_ref().unwrap_or(dictionary)));
         DrawFont {
             is_symbolic: flags.is_some_and(|flags| flags & 4 != 0 && flags & 32 == 0),
+            is_text: entry(b"ToUnicode")
+                .and_then(Object::as_name)
+                .is_some_and(|name| name.starts_with(b"Identity")),
+            is_numbered: matches!(program, Program::Search(_))
+                && entry(b"Encoding")
+                    .and_then(Object::as_name)
+                    .is_some_and(|name| name.starts_with(b"Identity")),
             text,
             program,
             names,
             has_encoding,
             to_glyph,
             japan1,
+            symbols,
             vertical,
             outlines: RefCell::new(HashMap::new()),
             trouble,
@@ -418,6 +435,13 @@ impl DrawFont {
 
     /// The character a code stands for, for finding it in another font.
     pub fn character(&self, code: u32) -> Option<char> {
+        if let Some(symbols) = self.symbols
+            && let Ok(byte) = u8::try_from(code)
+            && !self.names.contains_key(&byte)
+        {
+            let character = char::from_u32(u32::from(symbols[usize::from(byte)]));
+            return character.filter(|character| *character != '\0');
+        }
         if !self.text.is_composite()
             && let Some(character) = u8::try_from(code)
                 .ok()
@@ -425,8 +449,17 @@ impl DrawFont {
         {
             return Some(character);
         }
+        if self.is_text {
+            return char::from_u32(code);
+        }
         let mut spelled = String::new();
         self.text.text(code, &mut spelled);
+        if spelled.is_empty() && self.is_numbered {
+            // Glyphs of a font that is not here: the first few hundred are
+            // in the same order in every font of Microsoft's.
+            let name = crate::io::font::embedded::mac_name(code as usize);
+            return character_of(name).and_then(|value| char::from_u32(u32::from(value)));
+        }
         let mut parts = spelled.chars();
         match (parts.next(), parts.next()) {
             (Some('f'), Some('i')) => Some('\u{FB01}'),

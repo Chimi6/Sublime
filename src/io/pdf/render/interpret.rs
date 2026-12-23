@@ -895,6 +895,10 @@ impl<'p, 'a> Painter<'p, 'a> {
         let mut inner = State::new(state.ctm, self.canvas);
         inner.clip_box = self.canvas;
         let mut items = self.captured(|painter| painter.form(&group, &form, &inner, true));
+        if items.is_empty() && is_luminous && settings.get(b"BC").is_none() {
+            // A mask of nothing at all hides nothing, as others have it.
+            return None;
+        }
         // What lies outside the group: its backdrop, black when not said.
         let backdrop = settings
             .get(b"BC")

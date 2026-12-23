@@ -789,6 +789,37 @@
         exports.aac_close(handle);
         return {};
       },
+      // A PDF kept open to draw pages from (`sublime-pdf.js` on the page),
+      // a drawing a step a message.
+      pdfOpen: ({ input }) => {
+        // The module takes the buffer over.
+        const handle = exports.pdf_open(place(input), input.length);
+        return { handle, code: handle < 0 ? 1 : 0, message: message() };
+      },
+      pdfDraw: ({ handle, page, options }) => {
+        const bytes = new TextEncoder().encode(options);
+        const pointer = place(bytes);
+        const drawing = exports.pdf_draw(handle, page, pointer, bytes.length);
+        exports.dealloc(pointer, bytes.length);
+        return { handle: drawing, code: drawing < 0 ? 1 : 0, message: message() };
+      },
+      pdfStep: ({ handle }) => {
+        const code = exports.pdf_step(handle);
+        return {
+          code: code === 1 ? 1 : 0,
+          more: code === 2,
+          message: code === 2 ? "" : message(),
+          bytes: code === 0 ? copy(exports.output_ptr(), exports.output_len()) : new Uint8Array(0),
+        };
+      },
+      pdfStop: ({ handle }) => {
+        exports.pdf_stop(handle);
+        return {};
+      },
+      pdfClose: ({ handle }) => {
+        exports.pdf_close(handle);
+        return {};
+      },
       // For the tests: a real trap, on a thread (which this call then waits
       // for, as a conversion waits for its threads) or here.
       crash: ({ where }) => {

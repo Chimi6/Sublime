@@ -86,15 +86,21 @@ struct Sheet {
     area: Rect,
     /// Quarter turns clockwise.
     turns: u8,
+    /// How many points one of its units is.
+    unit: f64,
 }
 
 impl Sheet {
     /// Its width and height in points, turned.
     fn size(&self) -> (f64, f64) {
+        let (wide, high) = (
+            self.area.width() * self.unit,
+            self.area.height() * self.unit,
+        );
         if self.turns % 2 == 1 {
-            (self.area.height(), self.area.width())
+            (high, wide)
         } else {
-            (self.area.width(), self.area.height())
+            (wide, high)
         }
     }
 
@@ -136,9 +142,16 @@ fn sheet(document: &Document<'_>, page: &Page) -> Sheet {
         .unwrap_or(media);
     let rotate = page.rotate.as_ref().and_then(Object::as_number);
     let turns = (rotate.unwrap_or(0.0) / 90.0).round() as i64;
+    let unit = page
+        .dictionary
+        .get(b"UserUnit")
+        .and_then(|unit| document.resolve(unit).ok())
+        .and_then(|unit| unit.as_number())
+        .filter(|unit| (0.001..=100_000.0).contains(unit));
     Sheet {
         area,
         turns: turns.rem_euclid(4) as u8,
+        unit: unit.unwrap_or(1.0),
     }
 }
 

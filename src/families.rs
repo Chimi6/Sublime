@@ -29,7 +29,7 @@ pub struct Family {
 }
 
 /// Every family of the full product, in the order `Cargo.toml` lists them.
-pub static FAMILIES: [Family; 11] = [
+pub static FAMILIES: [Family; 12] = [
     Family {
         name: "data",
         formats: &[
@@ -75,6 +75,14 @@ pub static FAMILIES: [Family; 11] = [
         formats: &[&formats::PDF],
         carries: &[],
         present: cfg!(any(feature = "pdf", not(feature = "trimmed"))),
+    },
+    // Pages drawn as pictures: no format of its own, but what `pdf` reads
+    // turned into what `images` writes (it turns both on).
+    Family {
+        name: "pdf-render",
+        formats: &[],
+        carries: &[],
+        present: cfg!(any(feature = "pdf-render", not(feature = "trimmed"))),
     },
     Family {
         name: "iwork",

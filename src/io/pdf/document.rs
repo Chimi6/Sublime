@@ -76,7 +76,10 @@ pub struct Document<'a> {
 impl<'a> Document<'a> {
     pub fn open(bytes: &'a [u8]) -> Result<Document<'a>, PdfError> {
         if !bytes.starts_with(b"%PDF-") && find(bytes, b"%PDF-", 0).is_none_or(|at| at > 1024) {
-            return Err(fail("not a PDF"));
+            // Some have lost their first line and nothing else.
+            if find(bytes, b" obj", 0).is_none_or(|at| at > 1024) {
+                return Err(fail("not a PDF"));
+            }
         }
         let mut document = Document {
             bytes,
@@ -570,7 +573,25 @@ impl<'a> Document<'a> {
             .ok_or_else(|| fail("PDF has no pages"))?;
         let mut pages = Vec::new();
         let mut visited = Vec::new();
-        self.walk(root, &Inherited::default(), &mut pages, &mut visited, 0)?;
+        let walked = self.walk(root, &Inherited::default(), &mut pages, &mut visited, 0);
+        if pages.is_empty() {
+            // A tree that leads nowhere: the pages there are, in the order
+            // of their numbers.
+            let mut numbers: Vec<u32> = self.entries.keys().copied().collect();
+            numbers.sort_unstable();
+            for number in numbers {
+                let Ok(Object::Dictionary(dictionary)) = self.get(number) else {
+                    continue;
+                };
+                if dictionary.get(b"Type").and_then(Object::as_name) == Some(b"Page") {
+                    let node = Object::Reference(number, 0);
+                    let _ = self.walk(&node, &Inherited::default(), &mut pages, &mut visited, 0);
+                }
+            }
+        }
+        if pages.is_empty() {
+            walked?;
+        }
         Ok(pages)
     }
 

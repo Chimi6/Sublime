@@ -20,6 +20,7 @@ bundles=(
   "images images threads"
   "images-heic heic threads"
   "images-svg svg threads"
+  "pdf pdf-render threads"
   "audio audio,media threads"
   "media media threads"
   "data data,spreadsheets -"

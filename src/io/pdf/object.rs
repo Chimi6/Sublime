@@ -387,6 +387,14 @@ impl<'a> Parser<'a> {
             return Ok((number, generation, Object::Dictionary(dictionary)));
         }
         // The data starts after the end of line that follows `stream`.
+        // Some writers leave spaces before it.
+        let spaces = self.bytes[self.at..]
+            .iter()
+            .take_while(|byte| matches!(byte, b' ' | b'\t'))
+            .count();
+        if matches!(self.bytes.get(self.at + spaces), Some(b'\r' | b'\n')) {
+            self.at += spaces;
+        }
         match self.bytes.get(self.at) {
             Some(b'\r') if self.bytes.get(self.at + 1) == Some(&b'\n') => self.at += 2,
             Some(b'\r' | b'\n') => self.at += 1,

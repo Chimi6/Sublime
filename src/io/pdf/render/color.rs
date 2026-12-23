@@ -33,8 +33,8 @@ pub enum Space {
         matrix: [f64; 9],
         white: [f64; 3],
     },
+    /// Colours by lightness: the white they are under is the paper's.
     Lab {
-        white: [f64; 3],
         range: [f64; 4],
     },
     Icc(Rc<Profile>),
@@ -94,15 +94,29 @@ pub fn lab_to_xyz(lab: [f64; 3], white: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-/// XYZ under one white, scaled to be under D50.
+/// XYZ under one white as it is under D50 (the Bradford adaptation).
 fn adapted(xyz: [f64; 3], white: [f64; 3]) -> [f64; 3] {
-    std::array::from_fn(|at| {
-        if white[at] > 0.0 {
-            xyz[at] * D50[at] / white[at]
-        } else {
-            xyz[at]
+    const CONES: [[f64; 3]; 3] = [
+        [0.8951, 0.2664, -0.1614],
+        [-0.7502, 1.7135, 0.0367],
+        [0.0389, -0.0685, 1.0296],
+    ];
+    const BACK: [[f64; 3]; 3] = [
+        [0.9869929, -0.1470543, 0.1599627],
+        [0.4323053, 0.5183603, 0.0492912],
+        [-0.0085287, 0.0400428, 0.9684867],
+    ];
+    let turned = |matrix: &[[f64; 3]; 3], value: [f64; 3]| -> [f64; 3] {
+        matrix.map(|row| row[0] * value[0] + row[1] * value[1] + row[2] * value[2])
+    };
+    let (from, to) = (turned(&CONES, white), turned(&CONES, D50));
+    let mut cones = turned(&CONES, xyz);
+    for at in 0..3 {
+        if from[at] > 0.0 {
+            cones[at] *= to[at] / from[at];
         }
-    })
+    }
+    turned(&BACK, cones)
 }
 
 /// What each corner of the CMYK cube is in sRGB, cyan the lowest bit.
@@ -249,7 +263,6 @@ impl Spaces {
                 let dictionary = dictionary()?;
                 let range = numbers(document, dictionary.get(b"Range"));
                 Space::Lab {
-                    white: three(&dictionary, b"WhitePoint", D50),
                     range: <[f64; 4]>::try_from(range).unwrap_or([-100.0, 100.0, -100.0, 100.0]),
                 }
             }
@@ -399,13 +412,13 @@ impl Space {
                 });
                 xyz_to_rgb(adapted(xyz, *white))
             }
-            Space::Lab { white, range } => {
+            Space::Lab { range } => {
                 let lab = [
                     part(0).clamp(0.0, 100.0),
                     part(1).min(range[1]).max(range[0]),
                     part(2).min(range[3]).max(range[2]),
                 ];
-                xyz_to_rgb(adapted(lab_to_xyz(lab, *white), *white))
+                xyz_to_rgb(lab_to_xyz(lab, D50))
             }
             Space::Icc(profile) => profile.rgb(parts),
             Space::Indexed { colors, .. } => {
@@ -547,7 +560,6 @@ mod tests {
         assert_eq!(cmyk([0.0; 4]), [1.0; 3]);
         assert_eq!(cmyk([0.0, 0.0, 0.0, 1.0]), [0.1373, 0.1216, 0.1255]);
         let white = Space::Lab {
-            white: D50,
             range: [-100.0, 100.0, -100.0, 100.0],
         };
         let white = white.rgb(&[100.0, 0.0, 0.0]);

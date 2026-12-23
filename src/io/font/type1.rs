@@ -37,6 +37,13 @@ fn find_bytes(data: &[u8], wanted: &[u8]) -> Option<usize> {
     data.windows(wanted.len()).position(|part| part == wanted)
 }
 
+fn charstring(bytes: &[u8], noise: i64) -> Vec<u8> {
+    match usize::try_from(noise) {
+        Ok(noise) => decrypt(bytes, 4330, noise),
+        Err(_) => bytes.to_vec(),
+    }
+}
+
 /// The font's bytes without the segment headers of a PFB file.
 fn unsegmented(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
@@ -132,7 +139,9 @@ impl Type1 {
         } else {
             decrypt(hidden, 55665, 4)
         };
-        let mut noise = 4usize;
+        // How many bytes of noise start each charstring; below none, they
+        // are not encrypted at all.
+        let mut noise = 4i64;
         let mut subroutines = Vec::new();
         let mut glyphs = HashMap::new();
         let mut tokens = Tokens {
@@ -142,7 +151,12 @@ impl Type1 {
         let mut in_glyphs = false;
         while let Some(token) = tokens.next() {
             match token {
-                b"/lenIV" => noise = tokens.number().unwrap_or(4),
+                b"/lenIV" => {
+                    let number = tokens
+                        .next()
+                        .and_then(|word| std::str::from_utf8(word).ok());
+                    noise = number.and_then(|word| word.parse().ok()).unwrap_or(4);
+                }
                 b"/CharStrings" => in_glyphs = true,
                 b"dup" if !in_glyphs => {
                     let at = tokens.at;
@@ -158,7 +172,7 @@ impl Type1 {
                     if subroutines.len() <= index {
                         subroutines.resize(index + 1, Vec::new());
                     }
-                    subroutines[index] = decrypt(bytes, 4330, noise);
+                    subroutines[index] = charstring(bytes, noise);
                 }
                 [b'/', name @ ..] if in_glyphs => {
                     let at = tokens.at;
@@ -174,7 +188,7 @@ impl Type1 {
                     // Some fonts give a glyph twice: the first counts.
                     glyphs
                         .entry(name)
-                        .or_insert_with(|| decrypt(bytes, 4330, noise));
+                        .or_insert_with(|| charstring(bytes, noise));
                 }
                 _ => {}
             }

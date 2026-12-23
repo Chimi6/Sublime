@@ -105,6 +105,11 @@ function hasEncoder(module) {
 
 const NO_ENCODER = "there is no AAC encoder in this build: createAudioEncoder comes with the audio or the media family";
 
+/** Whether a compiled module draws PDF pages: the pdf-render family. */
+function hasPages(module) {
+  return WebAssembly.Module.exports(module).some((entry) => entry.name === "pdf_open");
+}
+
 const STATUS = ["converted", "failed", "converted-with-loss", "no-path", "unknown-format"];
 
 export class Sublime {
@@ -125,7 +130,8 @@ export class Sublime {
     // Only a module with the containers needs the media code.
     const media = hasMedia(module) ? await import("./sublime-media.js") : null;
     const decoding = hasDecode(module) || hasEncoder(module) ? await import("./sublime-decode.js") : null;
-    return new Sublime(instance, module, media, decoding, host);
+    const pages = hasPages(module) ? await import("./sublime-pdf.js") : null;
+    return new Sublime(instance, module, media, decoding, host, pages);
   }
 
   /**
@@ -160,9 +166,11 @@ export class Sublime {
    * (`await import("./sublime-media.js")`), for a module that has the
    * video and audio containers; `load` passes it. `decoding` is
    * `sublime-decode.js` likewise, for a module with the audio or the
-   * media family.
+   * media family, and `pages` is `sublime-pdf.js`, for one that draws
+   * PDF pages.
    */
-  constructor(instance, module, media = null, decoding = null, host = { progress: null }) {
+  constructor(instance, module, media = null, decoding = null, host = { progress: null }, pages = null) {
+    this.#pagesCode = pages;
     this.#host = host;
     this.exports = instance.exports;
     this.module = module;
@@ -172,6 +180,32 @@ export class Sublime {
     this.#decodeCode = decoding;
     this.#hasDecode = "decode_open" in instance.exports;
     this.#hasEncoder = "aac_open" in instance.exports;
+  }
+
+  #pagesCode = null;
+
+  /**
+   * Opens a PDF to draw its pages from, one after another or one again at
+   * another size, without reading the file anew: `bytes` a Uint8Array or
+   * ArrayBuffer, copied. Resolves to a `PdfDocument`: `pageCount`,
+   * `pageSize(page)` in points, `render(page, { width, signal, ... })` to
+   * RGBA pixels, `close()`. Fonts added with `addFont` set text whose own
+   * font is not in the file and is not one of the standard ones. Rejects
+   * for what is not a PDF, or asks for a password. wasm/README.md has the
+   * whole of it ("PDF pages").
+   */
+  async openPdf(bytes) {
+    if (!this.exports) {
+      throw new Error("Sublime is reloading after a failed conversion; await ready() and retry");
+    }
+    if (!("pdf_open" in this.exports)) {
+      throw new Error("PDF pages are not drawn in this build: openPdf comes with the pdf-render family");
+    }
+    if (!this.#pagesCode) {
+      throw new Error("sublime-pdf.js is not loaded: use Sublime.load, or pass it to the constructor");
+    }
+    const backend = this.#pagesCode.exportsPdfBackend(() => this.exports, () => this.#restart());
+    return this.#pagesCode.openPdf(backend, Sublime.#bytes(bytes, "the PDF"));
   }
 
   #decodeCode = null;

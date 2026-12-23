@@ -156,6 +156,7 @@ export class SublimeThreads {
   #mediaCode = null;
   #decodeCode = null;
   #hasDecode = false;
+  #pagesCode = null;
   #hasEncoder = false;
   #remuxing = Promise.resolve();
   #limits = null;
@@ -209,8 +210,64 @@ export class SublimeThreads {
     if (this.#hasDecode || this.#hasEncoder) {
       this.#decodeCode = await import("./sublime-decode.js");
     }
+    // `sublime-pdf.js`, for a module that draws PDF pages.
+    if (exported.includes("pdf_open")) {
+      this.#pagesCode = await import("./sublime-pdf.js");
+    }
     this.#starting = this.#start();
     await this.#starting;
+  }
+
+  /**
+   * Opens a PDF to draw its pages from; `Sublime.openPdf`, the same but
+   * for where it runs: each step of a drawing is a message to the worker
+   * and back, so the page never waits, and other calls run between them.
+   */
+  async openPdf(bytes) {
+    if (!this.#pagesCode) {
+      throw new Error("PDF pages are not drawn in this build: openPdf comes with the pdf-render family");
+    }
+    const given = bytesOf(bytes, "the PDF");
+    let generation = null;
+    // Handles are of the memory that gave them.
+    const call = (kind, fields) => this.#alone(async () => {
+      generation ??= this.#generation;
+      if (generation !== this.#generation) {
+        throw new Error("Sublime was reloaded after a crash; open the PDF again");
+      }
+      const answer = await this.#send(kind, fields);
+      if (answer.code) {
+        throw new Error(answer.message);
+      }
+      return answer;
+    });
+    const gone = () => generation !== null && generation !== this.#generation;
+    const backend = {
+      blocks: false,
+      pdfOpen: async (input) => {
+        const { handle, message } = await call("pdfOpen", { input: input.slice() });
+        return { handle, pages: JSON.parse(message).pages };
+      },
+      pdfDraw: async (handle, page, options) => {
+        const answer = await call("pdfDraw", { handle, page, options });
+        return { handle: answer.handle, ...JSON.parse(answer.message) };
+      },
+      pdfStep: async (drawing) => {
+        const { more, bytes: pixels, message } = await call("pdfStep", { handle: drawing });
+        return more ? null : { bytes: pixels, losses: JSON.parse(message).losses };
+      },
+      pdfStop: async (drawing) => {
+        if (!gone()) {
+          await call("pdfStop", { handle: drawing });
+        }
+      },
+      pdfClose: async (handle) => {
+        if (!gone()) {
+          await call("pdfClose", { handle });
+        }
+      },
+    };
+    return this.#pagesCode.openPdf(backend, given);
   }
 
   /** Without threads: the first of the unthreaded modules that compiles. */

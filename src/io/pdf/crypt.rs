@@ -62,7 +62,10 @@ impl Decryptor {
         let bits = integer(b"Length").unwrap_or(40);
         // Some writers give the length in bytes.
         let bits = if bits < 40 { bits * 8 } else { bits };
-        let length = (bits.clamp(40, 256) / 8) as usize;
+        let mut length = (bits.clamp(40, 256) / 8) as usize;
+        if version == 4 && dictionary.get(b"Length").is_none() {
+            length = 16;
+        }
         let (strings, streams, length) = match version {
             1 => (Cipher::Rc4, Cipher::Rc4, 5),
             2 | 3 => (Cipher::Rc4, Cipher::Rc4, length.min(16)),
@@ -92,8 +95,14 @@ impl Decryptor {
                         )),
                     }
                 };
-                let length = if version == 5 { 32 } else { 16 };
-                (filter(b"StrF")?, filter(b"StmF")?, length)
+                let (strings, streams) = (filter(b"StrF")?, filter(b"StmF")?);
+                let is_aes = strings == Cipher::Aes128 || streams == Cipher::Aes128;
+                let length = match version {
+                    5 => 32,
+                    _ if is_aes => 16,
+                    _ => length.min(16),
+                };
+                (strings, streams, length)
             }
             _ => {
                 return Err(fail(
@@ -101,6 +110,15 @@ impl Decryptor {
                 ));
             }
         };
+        if strings == Cipher::None && streams == Cipher::None {
+            // Only what is attached is under a password.
+            return Ok(Decryptor {
+                key: Vec::new(),
+                strings,
+                streams,
+                metadata,
+            });
+        }
         let key = if revision >= 5 {
             modern_key(string(b"U"), string(b"UE"), revision)?
         } else {

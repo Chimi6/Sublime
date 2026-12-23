@@ -418,7 +418,7 @@ pub struct Charstrings {
     /// Where FDSelect lies, in a CID-keyed font.
     select: Option<usize>,
     /// Each font DICT's matrix (with the font's own), from its units to
-    /// the em; `None` for the usual thousandth.
+    /// the em; `None`, a thousandth, when neither says.
     matrices: Vec<Option<[f64; 6]>>,
 }
 
@@ -461,8 +461,9 @@ impl Charstrings {
                 let dict = read_dict(&cff[range])?;
                 local.push(subroutines(&dict));
                 matrices.push(match (own, matrix_of(&dict)) {
-                    (Some(own), Some(inner)) => Some(joined(own, inner)),
-                    (own, inner) => own.or(inner),
+                    // Some fonts give both the whole way to the em.
+                    (Some(own), Some(inner)) if inner[0].abs() > 0.01 => Some(joined(own, inner)),
+                    (own, inner) => inner.or(own),
                 });
             }
         } else {
@@ -547,13 +548,12 @@ impl Charstrings {
     }
 }
 
-/// A DICT's FontMatrix, `None` when it is the usual one or not there.
+/// A DICT's FontMatrix, when it has one.
 #[cfg(any(feature = "svg", feature = "pdf-render", not(feature = "trimmed")))]
 fn matrix_of(dict: &Dict) -> Option<[f64; 6]> {
     let operands = get(dict, 1207)?;
     let values: Vec<f64> = operands.iter().map(Operand::number).collect();
-    let matrix = <[f64; 6]>::try_from(values).ok()?;
-    (matrix != [0.001, 0.0, 0.0, 0.001, 0.0, 0.0]).then_some(matrix)
+    <[f64; 6]>::try_from(values).ok()
 }
 
 /// `inner`, then `outer`.

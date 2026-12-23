@@ -16,6 +16,7 @@ use crate::draw::geom::Transform;
 use crate::io::font::Font as FontFile;
 use crate::io::font::cff::Charstrings;
 use crate::io::pdf::font::Font;
+use crate::io::pdf::tables;
 
 /// The standard faces, in the order `standard.bin` has them.
 const STANDARD: &[u8] = include_bytes!("standard.bin");
@@ -116,11 +117,20 @@ impl Wanted {
         }
     }
 
+    /// The encoding of the two standard fonts that are not of letters.
+    pub fn symbols(&self) -> Option<&'static [u16; 256]> {
+        match self.standard().0 {
+            SYMBOL => Some(&tables::SYMBOL),
+            DINGBATS => Some(&tables::ZAPF_DINGBATS),
+            _ => None,
+        }
+    }
+
     /// The standard face for the font, and whether it is one of the
     /// standard fonts or cut to one's widths.
     fn standard(&self) -> (usize, bool) {
         let is = |families: &[&str]| families.contains(&self.family.as_str());
-        if self.name.contains("dingbats") {
+        if self.name.contains("dingbats") || self.name == "zadb" {
             return (DINGBATS, true);
         }
         if is(&["symbol"]) {

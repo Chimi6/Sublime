@@ -53,6 +53,7 @@ if (process.argv[2] === "--manifest") {
   // What a loader imports only for a module that has these calls.
   const onlyFor = {
     "sublime-media.js": (bundle) => bundle.media,
+    "sublime-pdf.js": (bundle) => bundle.pages,
     "sublime-decode.js": (bundle) => bundle.decodeAudio || bundle.audioEncoders.length > 0,
   };
   const listedFiles = new Set(bundles.map((bundle) => bundle.file));
@@ -89,7 +90,8 @@ const [threadedPath, fullThreadedPath] = threadsAt >= 0 ? args.slice(threadsAt +
 const [familyList, smallPath, fastArgument] = threadsAt >= 0 ? args.slice(0, threadsAt) : args;
 const fastPath = fastArgument && fastArgument !== "-" ? fastArgument : null;
 const families = familyList.split(",");
-for (const family of ["heic", "svg"]) {
+if (families.includes("pdf-render") && !families.includes("pdf")) families.push("pdf");
+for (const family of ["heic", "svg", "pdf-render"]) {
   if (families.includes(family) && !families.includes("images")) families.push("images");
 }
 for (const family of families) {

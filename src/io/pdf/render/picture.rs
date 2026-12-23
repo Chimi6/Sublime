@@ -22,6 +22,8 @@ use crate::io::png::RowSink;
 use crate::io::{ccitt, jbig2, jpx};
 use crate::limits::Dimensions;
 
+const BROKEN: &str = "an image whose data breaks off is drawn as far as it goes";
+
 /// An image as the file has it: its dictionary with the references in it
 /// followed, and its data.
 pub struct Source<'a> {
@@ -498,7 +500,11 @@ impl<'a> Painter<'_, 'a> {
         // What masks the image: one of its own, or a range of its samples.
         let mask = match (dictionary.get(b"SMask"), dictionary.get(b"Mask")) {
             (Some(Object::Stream(mask, range)), _) => Some((mask.clone(), range.clone(), false)),
-            (_, Some(Object::Stream(mask, range))) => Some((mask.clone(), range.clone(), true)),
+            (_, Some(Object::Stream(mask, range))) => {
+                // One that does not say it is a stencil is read as grays.
+                let is_stencil = matches!(mask.get(b"ImageMask"), Some(Object::Bool(true)));
+                Some((mask.clone(), range.clone(), is_stencil))
+            }
             _ => None,
         };
         let key: Vec<f64> = match dictionary.get(b"Mask") {
@@ -540,9 +546,9 @@ impl<'a> Painter<'_, 'a> {
             .or_else(|| coded.space.clone())
             .unwrap_or_else(|| {
                 Rc::new(match coded.components {
-                    1 => Space::Gray,
+                    3 => Space::Rgb,
                     4 => Space::Cmyk,
-                    _ => Space::Rgb,
+                    _ => Space::Gray,
                 })
             });
         if matches!(*space, Space::Pattern(_)) {
@@ -552,8 +558,7 @@ impl<'a> Painter<'_, 'a> {
         let own_alpha = coded.alpha.clone();
         let (mut pixels, is_whole) = self.colors(coded, &space, &decode, &key, size);
         if !is_whole {
-            self.notes
-                .add("an image whose data breaks off is drawn as far as it goes");
+            self.notes.add(BROKEN);
         }
         if let Some(alpha) = own_alpha.filter(|_| mask.is_none()) {
             let mut shrink = Shrink::new((width, height), target((width, height), size), 1);
@@ -678,7 +683,7 @@ impl<'a> Painter<'_, 'a> {
                     return;
                 }
                 (Table::One(table), 1) => {
-                    for (out, sample) in colors.iter_mut().zip(&samples) {
+                    for (out, sample) in colors.iter_mut().zip(samples.iter().step_by(components)) {
                         *out = table[usize::from(*sample)][0];
                     }
                 }
@@ -773,13 +778,16 @@ impl<'a> Painter<'_, 'a> {
         let components = coded.components;
         let mut samples = vec![0u8; coded.width * components];
         let bits = coded.bits;
-        Self::rows(&mut coded, &mut |row| {
+        let is_whole = Self::rows(&mut coded, &mut |row| {
             widen(row, bits, &mut samples);
             for index in 0..samples.len() / components {
                 samples[index] = table[usize::from(samples[index * components])];
             }
             shrink.row(&samples);
         });
+        if !is_whole {
+            self.notes.add(BROKEN);
+        }
         let missing = if is_stencil { 0 } else { 255 };
         resized(shrink.finish(missing), target, size, 1)
     }

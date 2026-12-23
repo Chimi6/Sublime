@@ -688,6 +688,11 @@ fn core_widths(lower: &str) -> Option<FontWidths> {
 
 /// A core font's width for a character.
 fn core_width(table: &Widths, unicode: u16) -> u16 {
+    let unicode = match unicode {
+        0x00A0 => 0x0020,
+        0x00AD => 0x002D,
+        other => other,
+    };
     table
         .pairs
         .binary_search_by_key(&unicode, |pair| pair.0)

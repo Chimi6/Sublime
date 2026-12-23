@@ -123,7 +123,7 @@ const MAC_REST: &str = "Adieresis Aring Ccedilla Eacute Ntilde Odieresis Udieres
 
 const MAC_ASCII: &str = "space exclam quotedbl numbersign dollar percent ampersand quotesingle parenleft parenright asterisk plus comma hyphen period slash zero one two three four five six seven eight nine colon semicolon less equal greater question at A B C D E F G H I J K L M N O P Q R S T U V W X Y Z bracketleft backslash bracketright asciicircum underscore grave a b c d e f g h i j k l m n o p q r s t u v w x y z braceleft bar braceright asciitilde";
 
-fn mac_name(index: usize) -> &'static str {
+pub fn mac_name(index: usize) -> &'static str {
     let name = match index {
         0..=2 => None,
         3..=97 => MAC_ASCII.split(' ').nth(index - 3),
