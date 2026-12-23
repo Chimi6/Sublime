@@ -232,3 +232,11 @@ svg-deep-250.svg png ok
 svg-deep-400.svg png error
 svg-mask-cycle.svg png ok
 svg-patterns.svg png ok
+# JPEG arithmetic past its integers, and a scan that names a table the file
+# lacks (December 2026, from tests/jpeg_suite.rs's fuzzer).
+jpeg_dc_product.jpg png ok
+jpeg_idct_extremes.jpg png ok
+jpeg_prog_idct_extremes.jpg png ok
+jpeg_prog_refine_past_i16.jpg png ok
+jpeg_scan_no_dc_table.jpg png error
+jpeg_scan_band_backwards.jpg png ok

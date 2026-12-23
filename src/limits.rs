@@ -103,6 +103,15 @@ pub const DRAW_COPIES: u64 = DRAW_PICTURES / 4;
 pub const DRAW_TILES: u64 = 1 << 22;
 pub const DRAW_TILES_PER_PIXEL: u64 = 2;
 
+/// The work the scans of one progressive JPEG (or of one with a scan per
+/// component) may take together, in blocks gone over; a refinement's
+/// count for more, and so do blocks read past the end of a scan's data.
+/// A scan of ten bytes can cover the largest image, so without this a
+/// megabyte of them would run for hours. An encoder writes about ten
+/// scans, and the largest image a reader takes (2^24 blocks) has room
+/// for 128 plain ones.
+pub const JPEG_SCANS: u64 = 1 << 31;
+
 /// Why a guard refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LimitError {

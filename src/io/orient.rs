@@ -238,6 +238,9 @@ fn orientation_entry(tiff: &[u8]) -> Option<usize> {
     } else {
         u32::from_le_bytes(bytes)
     } as usize;
+    if directory >= tiff.len() {
+        return None;
+    }
     let count = u16_at(directory)?;
     (0..usize::from(count))
         .map(|entry| directory + 2 + entry * 12)
