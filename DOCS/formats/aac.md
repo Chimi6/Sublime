@@ -225,9 +225,17 @@ What it does, a block of 1024 samples a channel at a time
 
 - **Block switching.** The samples, high-passed, are cut into
   stretches of 128; one with six times the energy of the three before
-  it is an attack, and its block is eight short windows, grouped so that
-  the attack's window is alone. Decided a block ahead, for the start
-  block before. Sine windows only (the Kaiser shape measured no better).
+  it is an attack, and its block is eight short windows. Decided a block
+  ahead, for the start block before. Sine windows only (the Kaiser shape
+  measured no better).
+- **Grouping.** The short windows are grouped after the model has seen
+  them, both channels of a pair at once, the way that takes fewest bits
+  (`group_windows`): a group is coded as finely as its quietest window
+  asks. Grouping by the attack's stretch alone, as 1.8 did, left the
+  window beside it, which the attack reaches into, with the silence
+  beyond; that group took the frame's bits, the level rose past the few
+  decibels an attack stands over its own threshold, and the attack was
+  written as nothing.
 - **Transform and psychoacoustic model.** The MDCT through a complex FFT
   of a quarter of its length. The model works on its lines, as the 3GPP
   reference model does: band energies spread 15 dB a Bark upward and 30
@@ -249,7 +257,11 @@ What it does, a block of 1024 samples a channel at a time
   sections: a trellis over every codebook for the fewest bits, section
   headers counted. A quality sets the level (a variable rate); a
   bitrate has it searched for, frame by frame: probes along the line
-  through the last two, starting from where the last frame ended.
+  through the last two, starting from where the last frame ended, and
+  on past the effort's number of them while the frame has less than 80%
+  of its bits. Where a short block is loudest its bands are held at
+  about their threshold whatever the level (`allowed_noise`), until 20
+  dB: nothing masks an attack.
 - **Bit reservoir.** A constant rate's frame gets the mean, more when
   its perceptual entropy is above the running mean, and a share of the
   reservoir over half its capacity; what overflows is written as fill

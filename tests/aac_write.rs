@@ -170,6 +170,61 @@ fn what_is_encoded_decodes_close_to_what_went_in() {
     }
 }
 
+/// Clicks of a millisecond, the right channel's lower than the left's,
+/// over silence and over tones, at places all over a block: each comes
+/// back at most of its height. They were lost where a click reached a
+/// little way into the short window beside its own: that window, coded
+/// as finely as the silence it was grouped with, took the frame's bits.
+#[test]
+fn a_click_keeps_its_height_wherever_it_falls() {
+    const CLICKS: usize = 64;
+    const APART: usize = 5 * 1024 + 16;
+    const LENGTH: usize = 44;
+    const HEIGHT: f32 = 0.6;
+    let frames = (CLICKS + 1) * APART;
+    let settings = [
+        (0.0f32, 0.9f32, 96, Effort::Balanced),
+        (0.0, 0.5, 96, Effort::Balanced),
+        (0.0, 0.5, 128, Effort::Fast),
+        (0.1, 0.0, 64, Effort::Balanced),
+        (0.1, 0.0, 96, Effort::Fast),
+    ];
+    for (tones, right, bitrate, effort) in settings {
+        let mut samples: Vec<f32> = sound(frames, 2, 44_100)
+            .iter()
+            .map(|sample| sample * tones)
+            .collect();
+        let starts = (1..=CLICKS).map(|click| click * APART);
+        for frame in starts.clone().flat_map(|start| start..start + LENGTH) {
+            samples[frame * 2] += HEIGHT;
+            samples[frame * 2 + 1] += HEIGHT * right;
+        }
+        let options = options(None, Some(bitrate), effort);
+        let bytes = encode(&formats::AAC, 44_100, 2, &samples, &options).expect("it encodes");
+        let decoded = decode_adts(&bytes).ints;
+        for start in starts {
+            for (channel, share) in [(0, 1.0), (1, right)] {
+                // The mean over the click of what is not the tones'.
+                let mean: f32 = (start..start + LENGTH)
+                    .map(|frame| {
+                        let click = HEIGHT * share;
+                        let tone = samples[frame * 2 + channel] - click;
+                        let heard = decoded[(frame + 1024) * 2 + channel] as f32 / 32_768.0;
+                        heard - tone
+                    })
+                    .sum::<f32>()
+                    / LENGTH as f32;
+                assert!(
+                    mean >= 0.7 * HEIGHT * share - 0.03,
+                    "channel {channel}, right {right}, tones {tones}, {bitrate} kbps, {effort:?}: \
+                     the click at {start} came back {mean} high of {}",
+                    HEIGHT * share
+                );
+            }
+        }
+    }
+}
+
 /// A constant rate is the rate asked for, through the reservoir.
 #[test]
 fn a_constant_rate_holds_its_rate() {

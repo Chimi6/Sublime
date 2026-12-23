@@ -8,6 +8,7 @@ section under a version heading.
 
 ### Fixed
 
+- Clicks and other short, sudden sounds keep their height in AAC when the two channels differ a little: up to one in six was thinned out or lost, most often at 128 kbps and under. Of 1024 clicks of a millisecond, one at every place in a frame, 66 came back under half their height at 128 kbps and 183 at 64; none does now. Files at a quality setting are up to 0.3% smaller with music, and much smaller where clicks stand in silence.
 - AAC written by Sublime no longer plays a stretch of a loud onset at the wrong level now and then (a third of its height, in the case found): two scale factors with an empty band between them could be further apart than the format can say, and the difference was cut short.
 
 ## [1.8.1] - 2026-12-23
