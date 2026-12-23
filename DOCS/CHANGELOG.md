@@ -6,6 +6,14 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- `--no-subtitles` (`noSubtitles` in the browser) leaves the subtitle tracks out of a copy, beside `--no-audio` and `--no-video`: in `convert`, `remux` and every container, each track left out reported as a loss. A copy refused for a subtitle track now names it ("leave the track out (--no-subtitles)"; `noSubtitles` in the browser). Chapters are not subtitles and stay where the target holds them.
+
+### Fixed
+
+- An MP4 or MOV file copied with a track left out keeps its chapters: the picture's reference to the text track that names them was dropped with the track.
+
 ## [1.8.0] - 2026-12-22
 
 ### Changed

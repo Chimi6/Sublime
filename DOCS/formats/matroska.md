@@ -14,7 +14,8 @@ and `("mkv")`, its tracks from `media::webcodecs`).
 
 - `mkv` and `webm` to each other, to `ogg`, `opus` and `flac` (the audio
   tracks those hold), and into themselves (a recording gets its index
-  and length; with `--no-audio`, `--no-video`, `--audio-track`, `--strip-metadata`,
+  and length; with `--no-audio`, `--no-video`, `--no-subtitles`,
+  `--audio-track`, `--strip-metadata`,
   `--start`, `--end`, a file is filtered or cut): shipped, streams
   copied bit for bit.
 - From `ogg`, `opus`, `flac` and `ts` into `mkv` (and `webm` where the

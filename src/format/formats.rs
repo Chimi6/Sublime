@@ -624,6 +624,7 @@ pub static AIFF: Format = Format {
 const COPY_READ: &[Setting] = &[
     Setting::NoAudio,
     Setting::NoVideo,
+    Setting::NoSubtitles,
     Setting::AudioTrack,
     Setting::Start,
     Setting::End,

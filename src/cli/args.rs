@@ -10,7 +10,7 @@ USAGE
   sublime convert <input> [output] [--to <format>] [--from <format>] [--strict] [--via <format>] [--sheet <name|number>] [--page <n>] [--font <file.ttf>] [--quality <1-100>] [--bitrate <kbps>] [--effort <level>] [--delimiter <char>]
                   [--width <px>] [--height <px>] [--fit <mode>] [--scale <factor>] [--sizes <list>]
                   [--no-audio] [--strip-metadata] [--start <time>] [--end <time>]
-                  [--track <audio|video|n>] [--no-audio] [--no-video] [--audio-track <n>] [--drop-unsupported] [--strip-metadata] [--rotate <degrees>]
+                  [--track <audio|video|n>] [--no-audio] [--no-video] [--no-subtitles] [--audio-track <n>] [--drop-unsupported] [--strip-metadata] [--rotate <degrees>]
                   [--start <time>] [--end <time>] [--layout <where>] [--codec <codec>] [--adts-tags]
   sublime convert <inputs...> [out-dir/] --to <format> [--out-dir <dir>] [-r] [--jobs <n>] [--dry-run]
   sublime convert <images...> <output.pdf>
@@ -55,6 +55,7 @@ FLAGS
   --drop-unsupported  Video and audio: drop each track the target cannot hold (H.264 into WebM, Vorbis or
                       subtitles into MP4) and report it as a loss, instead of refusing the copy.
   --no-video          Video: leave the picture out and keep the audio (writing .m4a does this by itself).
+  --no-subtitles      Video: leave the subtitle tracks out; chapters stay where the target holds them.
   --audio-track <n>   Video and audio: keep only the nth audio track (from 1).
   --strip-metadata    Video and audio: leave out tags, cover art, dates, track names and timed metadata
                       (where and on what it was recorded).
@@ -460,6 +461,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
             }
             "--no-audio" => copy.no_audio = true,
             "--no-video" => copy.no_video = true,
+            "--no-subtitles" => copy.no_subtitles = true,
             "--strip-metadata" => copy.strip_metadata = true,
             "--drop-unsupported" => copy.drop_unsupported = true,
             "--adts-tags" => adts_tags = true,

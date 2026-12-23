@@ -60,6 +60,7 @@ muxer writes. Hostile inputs: `scripts/gen-media-hostile.py`.
 |---|---|
 | `--no-audio` | leaves the audio tracks out |
 | `--no-video` | leaves the video tracks out (what writing `.m4a` does by itself) |
+| `--no-subtitles` | leaves the subtitle tracks out; the text track that names the chapters stays |
 | `--audio-track <n>` | keeps only the nth audio track, from 1 |
 | `--drop-unsupported` | drops each video, audio or subtitle track the target cannot hold, with a loss; without it a copy with such a track is refused (exit code 1), naming each track and the containers that hold it: `DOCS/formats/media.md`, "A stream the target cannot hold" |
 | `--strip-metadata` | leaves out tags, cover art, creation dates, track and handler names, timed-metadata tracks |

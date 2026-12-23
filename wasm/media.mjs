@@ -55,7 +55,7 @@ const formats = await sublime.formats();
 const mp4 = formats.find((format) => format.id === "mp4");
 check(mp4 && mp4.category === "video" && mp4.extensions.includes("mp4"), "formats lists mp4 as video");
 const names = (options) => options.map((option) => option.name).join(",");
-check(mp4 && names(mp4.read_options) === "no-audio,no-video,audio-track,start,end,drop-unsupported", `mp4 read options: ${mp4 && names(mp4.read_options)}`);
+check(mp4 && names(mp4.read_options) === "no-audio,no-video,no-subtitles,audio-track,start,end,drop-unsupported", `mp4 read options: ${mp4 && names(mp4.read_options)}`);
 check(mp4 && names(mp4.write_options) === "strip-metadata,rotate,layout", `mp4 write options: ${mp4 && names(mp4.write_options)}`);
 const layout = mp4 && mp4.write_options.find((option) => option.name === "layout");
 check(layout && layout.type === "choice" && layout.values.join(",") === "faststart,end,fragmented" && layout.default === "faststart", `the layout option: ${JSON.stringify(layout)}`);
@@ -506,7 +506,7 @@ check(await rejects(async () => {
       { index: 2, kind: "subtitle", codec: "text", holdableIn: ["mkv"] },
     ],
   }), `the refusal lists every stream: ${JSON.stringify(refused.error)}`);
-  check(refused.message === "webm cannot hold track 1 (video, h264; mkv, mp4 and mov can) or track 2 (audio, aac; mkv, mp4, mov and m4a can) or track 3 (subtitle, text; mkv can). Streams are copied, never re-encoded: convert to a container that holds them, leave the tracks out (noVideo, noAudio), or pass dropUnsupported to drop what webm cannot hold (each reported as a loss)", `the message names the options as a page passes them: ${refused.message}`);
+  check(refused.message === "webm cannot hold track 1 (video, h264; mkv, mp4 and mov can) or track 2 (audio, aac; mkv, mp4, mov and m4a can) or track 3 (subtitle, text; mkv can). Streams are copied, never re-encoded: convert to a container that holds them, leave the tracks out (noVideo, noAudio, noSubtitles), or pass dropUnsupported to drop what webm cannot hold (each reported as a loss)", `the message names the options as a page passes them: ${refused.message}`);
   // A copy read through says the same, in the same words.
   const refusedThrough = await sublime.remux(new Blob([matroska]), "mkv", "webm");
   check(refusedThrough.status === "failed" && refusedThrough.message === refused.message && JSON.stringify(refusedThrough.error) === JSON.stringify(refused.error), `remux read through refuses in a page's words: ${refusedThrough.message}`);
@@ -526,6 +526,18 @@ check(await rejects(async () => {
     check(made.status === "converted-with-loss" && made.error === null && made.losses.includes(loss), `webm -> mp4 ${JSON.stringify(options)}: ${made.status} ${JSON.stringify(made.losses)} ${made.message}`);
     const held = made.bytes.length ? await sublime.probe(new Blob([made.bytes])) : { tracks: [] };
     check(held.tracks.length === 1 && held.tracks[0].codec === "vp9", `webm -> mp4 ${JSON.stringify(options)} holds the video: ${JSON.stringify(held.tracks)}`);
+  }
+  // The subtitles left out, by either name, from convert and remux.
+  for (const options of [{ noSubtitles: true }, { "no-subtitles": true }]) {
+    for (const [bytes, from, to] of [[matroska, "mkv", "mp4"], [fixture("subtitle.mp4"), "mp4", "mkv"], [fixture("subtitle.mp4"), "mp4", "mp4"]]) {
+      const what = `${from} -> ${to} ${JSON.stringify(options)}`;
+      const made = await sublime.convert(bytes, from, to, options);
+      check(made.status === "converted-with-loss" && made.losses.includes("the subtitle track (text) was left out"), `${what}: ${made.status} ${JSON.stringify(made.losses)} ${made.message}`);
+      const held = await sublime.probe(new Blob([made.bytes]));
+      check(held.tracks.map((track) => track.kind).join() === "video,audio", `${what} holds picture and sound: ${JSON.stringify(held.tracks)}`);
+      const copied = await sublime.remux(new Blob([bytes]), from, to, options);
+      check(copied.status === made.status && same(new Uint8Array(await copied.blob.arrayBuffer()), made.bytes), `remux ${what} makes convert's file: ${copied.status} ${copied.message}`);
+    }
   }
   // Dropping what the target cannot hold may leave nothing: a failure
   // with its own code and the streams dropped, from convert and remux.

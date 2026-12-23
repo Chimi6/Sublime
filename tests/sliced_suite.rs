@@ -297,6 +297,7 @@ fn options() -> Vec<(&'static str, CopyOptions)> {
         ("nothing asked", CopyOptions::default()),
         ("no audio", with(|copy| copy.no_audio = true)),
         ("no video", with(|copy| copy.no_video = true)),
+        ("no subtitles", with(|copy| copy.no_subtitles = true)),
         (
             "the first audio track",
             with(|copy| copy.audio_track = Some(1)),

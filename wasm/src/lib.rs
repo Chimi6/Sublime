@@ -206,6 +206,7 @@ fn refusal_message(refusal: &copy_options::StreamsUnsupported) -> String {
     refusal.message(|remedy| match remedy {
         Remedy::NoVideo => "noVideo",
         Remedy::NoAudio => "noAudio",
+        Remedy::NoSubtitles => "noSubtitles",
         Remedy::DropUnsupported => "dropUnsupported",
     })
 }
@@ -467,7 +468,7 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 };
                 given.push(parsed.ok_or_else(|| invalid(expected))?);
             }
-            "no-audio" | "no-video" | "strip-metadata" | "drop-unsupported" => {
+            "no-audio" | "no-video" | "no-subtitles" | "strip-metadata" | "drop-unsupported" => {
                 let on = match value {
                     "true" | "1" | "" => true,
                     "false" | "0" => false,
@@ -476,6 +477,7 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 let (flag, setting) = match key {
                     "no-audio" => (&mut options.copy.no_audio, Setting::NoAudio),
                     "no-video" => (&mut options.copy.no_video, Setting::NoVideo),
+                    "no-subtitles" => (&mut options.copy.no_subtitles, Setting::NoSubtitles),
                     "drop-unsupported" => {
                         (&mut options.copy.drop_unsupported, Setting::DropUnsupported)
                     }
@@ -2623,6 +2625,7 @@ fn option_json(json: &mut String, option: &Setting) {
         }
         Setting::NoAudio
         | Setting::NoVideo
+        | Setting::NoSubtitles
         | Setting::StripMetadata
         | Setting::DropUnsupported
         | Setting::AdtsTags => json.push_str(",\"type\":\"boolean\",\"default\":false"),

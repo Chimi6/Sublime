@@ -97,6 +97,7 @@ in `ConvertOptions::copy`, turned into the filter's own `MediaOptions`
 by `MediaOptions::from_copy`: the same fields, times in nanoseconds):
 
 - `--no-audio` drops the audio tracks, `--no-video` the video tracks,
+  `--no-subtitles` the subtitle tracks,
   and `--audio-track <n>` keeps only the nth audio track (from 1; a
   number the file does not have is an error). A video, audio or
   subtitle track that is asked for and that the target cannot hold

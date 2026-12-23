@@ -3,7 +3,7 @@
 //! tracks' samples from one file to the other and writes a new index
 //! around them (`io::isobmff::remux`), so a gigabyte converts at the
 //! speed of the disk in the memory of its index. The stream-copy options
-//! (`--no-audio`, `--strip-metadata`, `--rotate`, `--start`, `--end`,
+//! (`--no-audio`, `--no-video`, `--no-subtitles`, `--strip-metadata`, `--rotate`, `--start`, `--end`,
 //! `--layout`) are honoured by every pair, and by a format into itself.
 
 use std::io::Write;
@@ -53,6 +53,7 @@ pub fn remux_options(brand: Brand, copy: &CopyOptions) -> Options {
         brand,
         keep_video: !copy.no_video,
         keep_audio: !copy.no_audio,
+        keep_subtitles: !copy.no_subtitles,
         audio_track: copy.audio_track,
         strip: copy.strip_metadata,
         rotate: copy.rotate.filter(|turn| *turn != 0),
@@ -188,7 +189,7 @@ pub fn start_writer(
                 audio_number += 1;
                 !copy.no_audio && copy.audio_track.is_none_or(|wanted| wanted == audio_number)
             }
-            TrackKind::Subtitle => brand != Brand::M4a,
+            TrackKind::Subtitle => brand != Brand::M4a && !copy.no_subtitles,
             // Data tracks are described differently by every family;
             // none crosses.
             TrackKind::Other => false,

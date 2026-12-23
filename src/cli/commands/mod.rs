@@ -84,6 +84,7 @@ pub(crate) fn copy_settings(
     let given = [
         (copy.no_audio, Setting::NoAudio),
         (copy.no_video, Setting::NoVideo),
+        (copy.no_subtitles, Setting::NoSubtitles),
         (copy.audio_track.is_some(), Setting::AudioTrack),
         (copy.strip_metadata, Setting::StripMetadata),
         (copy.rotate.is_some(), Setting::Rotate),
