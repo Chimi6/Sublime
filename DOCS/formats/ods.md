@@ -123,6 +123,9 @@ style's language) and merged ranges become spanned and covered cells.
 Sheet names are cleaned to what LibreOffice accepts (none of
 `[ ] * ? : / \`) and made unique. `--effort` applies to the compression.
 
+A table of more than 1,048,576 rows continues on further sheets, as in
+Excel (`xlsx.md`, "Tables larger than a sheet").
+
 ## Not carried
 
 Fonts, fills, borders, column widths, row heights, conditional

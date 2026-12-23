@@ -104,7 +104,8 @@ defaults may add to short rows is counted against the 2 GiB budget. A
 damaged table fails the conversion, naming the table and the page;
 `--sheet` still reads the others.
 
-A sheet of more than 1,048,576 rows or a cell of more than 32,767
+A table of more rows than a sheet holds continues on further sheets
+(`xlsx.md`, "Tables larger than a sheet"). A cell of more than 32,767
 characters is written with a warning that Excel does not open it.
 
 ## Tested

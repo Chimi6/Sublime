@@ -999,7 +999,7 @@ mod tests {
                 .expect("writes");
             written.push(cells);
         }
-        let bytes = writer.finish().expect("finishes");
+        let (bytes, _) = writer.finish().expect("finishes");
         let workbook = Workbook::open(&bytes).expect("reads");
         let mut rows: Vec<Vec<String>> = Vec::new();
         workbook

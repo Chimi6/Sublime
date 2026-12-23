@@ -92,7 +92,9 @@ impl Book<'_> {
         match (&mut self.writer, self.output.take()) {
             (Some(writer), _) => writer.next_sheet(name),
             (None, Some(output)) => {
-                self.writer = Some(XlsxWriter::new(output, name, self.effort)?);
+                let mut writer = XlsxWriter::new(output, name, self.effort)?;
+                writer.set_first_row(crate::io::sheets::FirstRow::Header);
+                self.writer = Some(writer);
                 Ok(())
             }
             (None, None) => Ok(()),
@@ -340,8 +342,9 @@ fn tables_to_workbook(
         }
         (None, None) => return Ok(true),
     };
-    let output = writer.finish()?;
+    let (output, overflows) = writer.finish()?;
     output.flush()?;
+    crate::converters::sheets::report("markdown-to-xlsx", overflows, context);
     Ok(true)
 }
 

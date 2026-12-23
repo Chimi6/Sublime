@@ -6,11 +6,17 @@
 //! writes) is a date shown in that same form, and `TRUE` and `FALSE` are
 //! booleans. Everything else is an inline string, so no shared string
 //! table is held.
+//!
+//! A table of more rows than a sheet holds continues on further sheets
+//! (`io::sheets`).
 
 use std::collections::HashSet;
 use std::io::{self, Write};
 
 use crate::io::deflate::Level;
+use crate::io::sheets::{
+    Extent, FirstRow, Merge, Overflows, SheetSize, clip_columns, split_merges,
+};
 use crate::io::xml::escape_text;
 use crate::io::zip::ZipWriter;
 
@@ -29,8 +35,12 @@ pub struct XlsxWriter<W: Write> {
     titles: HashSet<String>,
     /// Number formats typed cells named, in order: style `FIRST_CUSTOM_STYLE + i`.
     formats: Vec<String>,
-    /// The sheet's merged ranges as (row, column, rows, columns) from 0.
-    merges: Vec<(usize, usize, usize, usize)>,
+    /// The merged ranges of the table, by the open sheet's rows.
+    merges: Vec<Merge>,
+    /// The table being written, whatever sheets it takes.
+    extent: Extent,
+    /// Where in `part` the table's first row starts, while it is open.
+    first_row_at: Option<usize>,
 }
 
 /// A typed cell for `write_cells`: its value, which the writer stores as
@@ -90,9 +100,27 @@ impl<W: Write> XlsxWriter<W> {
             titles: HashSet::new(),
             formats: Vec::new(),
             merges: Vec::new(),
+            extent: Extent::new(SheetSize::excel()),
+            first_row_at: None,
         };
         writer.open_sheet(sheet_name)?;
         Ok(writer)
+    }
+
+    /// Says what the first row of every table is.
+    pub fn set_first_row(&mut self, first_row: FirstRow) {
+        self.extent.first_row = first_row;
+    }
+
+    /// Names every sheet to be written, the first one too, so that the
+    /// further sheets of a long table take no name of theirs.
+    #[inline(never)]
+    pub fn expect_sheets(&mut self, names: &mut dyn Iterator<Item = &str>) {
+        let mut titles = HashSet::new();
+        for name in names {
+            unique_title(&sheet_title(name), &mut titles);
+        }
+        self.extent.reserve(titles);
     }
 
     /// Closes the sheet being written and opens the next, named `name`.
@@ -109,6 +137,30 @@ impl<W: Write> XlsxWriter<W> {
 
     fn open_sheet(&mut self, name: &str) -> io::Result<()> {
         let title = unique_title(&sheet_title(name), &mut self.titles);
+        self.extent.begin(&title);
+        self.open_titled(title)
+    }
+
+    /// The open sheet is full: the table goes on on a further one.
+    #[cold]
+    #[inline(never)]
+    fn continue_sheet(&mut self) -> io::Result<()> {
+        let header = self.extent.repeats();
+        let merges = std::mem::take(&mut self.merges);
+        let (here, next, cut) = split_merges(merges, self.extent.size.rows, header);
+        self.merges = here;
+        self.close_sheet()?;
+        let title = self.extent.further(cut, &mut self.titles, numbered_title);
+        self.open_titled(title)?;
+        self.merges = next;
+        if header {
+            self.part.push_str(&self.extent.header);
+            self.row = 1;
+        }
+        Ok(())
+    }
+
+    fn open_titled(&mut self, title: String) -> io::Result<()> {
         self.sheets.push(title);
         let path = format!("xl/worksheets/sheet{}.xml", self.sheets.len());
         self.zip.begin_deflated(&path)?;
@@ -123,20 +175,23 @@ impl<W: Write> XlsxWriter<W> {
     }
 
     /// Merges a range of the sheet being written: `rows` by `columns`
-    /// cells from (`row`, `column`), from 0. Written when the sheet closes.
+    /// cells from (`row`, `column`), from 0. Call before the table's rows.
     pub fn merge(&mut self, row: usize, column: usize, rows: usize, columns: usize) {
-        if rows > 0 && columns > 0 && (rows > 1 || columns > 1) {
-            self.merges.push((row, column, rows, columns));
-        }
+        let columns_held = self.extent.size.columns;
+        self.merges
+            .extend(clip_columns((row, column, rows, columns), columns_held));
     }
 
     fn close_sheet(&mut self) -> io::Result<()> {
         self.part.push_str("</sheetData>");
-        if !self.merges.is_empty() {
+        // A range past the last row is none Excel opens.
+        let merges = std::mem::take(&mut self.merges);
+        let (merges, _, _) = split_merges(merges, self.extent.size.rows, false);
+        if !merges.is_empty() {
             self.part.push_str("<mergeCells count=\"");
-            push_number(&mut self.part, self.merges.len() as u64);
+            push_number(&mut self.part, merges.len() as u64);
             self.part.push_str("\">");
-            for (row, column, rows, columns) in std::mem::take(&mut self.merges) {
+            for (row, column, rows, columns) in merges {
                 self.part.push_str("<mergeCell ref=\"");
                 push_column(&mut self.part, column);
                 push_number(&mut self.part, row as u64 + 1);
@@ -154,7 +209,7 @@ impl<W: Write> XlsxWriter<W> {
     }
 
     pub fn write_row<'a>(&mut self, cells: impl IntoIterator<Item = &'a str>) -> io::Result<()> {
-        self.open_row();
+        self.open_row()?;
         let mut serial = String::new();
         for (index, cell) in cells.into_iter().enumerate() {
             let (value, style) = if cell.is_empty() {
@@ -182,7 +237,7 @@ impl<W: Write> XlsxWriter<W> {
     /// stored as numbers whatever their text; text is never read for a
     /// type.
     pub fn write_cells(&mut self, cells: &[(Cell<'_>, Option<&str>)]) -> io::Result<()> {
-        self.open_row();
+        self.open_row()?;
         let mut number = String::new();
         for (index, (cell, format)) in cells.iter().enumerate() {
             let style = format
@@ -214,15 +269,27 @@ impl<W: Write> XlsxWriter<W> {
         }
     }
 
-    fn open_row(&mut self) {
+    #[inline(never)]
+    fn open_row(&mut self) -> io::Result<()> {
+        if self.row >= self.extent.size.rows as u64 {
+            self.continue_sheet()?;
+        }
         self.row += 1;
+        if self.extent.row() {
+            self.first_row_at = Some(self.part.len());
+        }
         self.part.push_str("<row r=\"");
         push_number(&mut self.part, self.row);
         self.part.push_str("\">");
+        Ok(())
     }
 
+    #[inline(never)]
     fn close_row(&mut self) -> io::Result<()> {
         self.part.push_str("</row>");
+        if let Some(start) = self.first_row_at.take() {
+            self.extent.header.push_str(&self.part[start..]);
+        }
         if self.part.len() >= PART_SIZE {
             self.zip.write_part(self.part.as_bytes(), Level::Fast)?;
             self.part.clear();
@@ -232,6 +299,14 @@ impl<W: Write> XlsxWriter<W> {
 
     /// One cell of the open row: its reference, style, type, and value.
     fn push_cell(&mut self, index: usize, value: Value<'_>, style: Option<usize>) {
+        let fits = match value {
+            Value::Empty => index < self.extent.size.columns,
+            Value::Text(_) => self.extent.cell(index, true),
+            Value::Number(_) | Value::Boolean(_) => self.extent.cell(index, false),
+        };
+        if !fits {
+            return;
+        }
         self.reference.clear();
         push_column(&mut self.reference, index);
         push_number(&mut self.reference, self.row);
@@ -265,8 +340,8 @@ impl<W: Write> XlsxWriter<W> {
     }
 
     /// Closes the last worksheet, writes the parts that list the sheets,
-    /// and closes the package; returns the sink.
-    pub fn finish(mut self) -> io::Result<W> {
+    /// and closes the package; returns the sink, and what did not fit.
+    pub fn finish(mut self) -> io::Result<(W, Overflows)> {
         self.close_sheet()?;
         let styles = styles_part(&self.formats);
         self.zip.add_deflated("xl/styles.xml", styles.as_bytes())?;
@@ -310,11 +385,35 @@ impl<W: Write> XlsxWriter<W> {
             .add_deflated("xl/workbook.xml", workbook.as_bytes())?;
         self.zip
             .add_deflated("xl/_rels/workbook.xml.rels", rels.as_bytes())?;
-        self.zip.finish()
+        let sink = self.zip.finish()?;
+        Ok((sink, self.extent.finish()))
     }
 }
 
-/// A sheet title Excel accepts: at most 31 characters, none of `\ / ? * [ ] :`.
+/// The most UTF-16 units of a sheet's title.
+const TITLE_UNITS: usize = 31;
+
+/// The start of `text` that is at most `units` UTF-16 units.
+fn clip(text: &str, units: usize) -> &str {
+    let mut used = 0;
+    for (at, character) in text.char_indices() {
+        used += character.len_utf16();
+        if used > units {
+            return &text[..at];
+        }
+    }
+    text
+}
+
+/// `title (number)`, within what a title may be.
+fn numbered_title(title: &str, number: usize) -> String {
+    let suffix = format!(" ({number})");
+    let room = TITLE_UNITS.saturating_sub(suffix.len());
+    format!("{}{suffix}", clip(title, room))
+}
+
+/// A sheet title Excel accepts: at most 31 characters (as Excel counts
+/// them, one past U+FFFF as two), none of `\ / ? * [ ] :`.
 fn sheet_title(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -325,12 +424,12 @@ fn sheet_title(name: &str) -> String {
                 character
             }
         })
-        .take(31)
+        .take(TITLE_UNITS)
         .collect();
     if cleaned.trim().is_empty() {
         "Sheet1".to_string()
     } else {
-        cleaned
+        clip(&cleaned, TITLE_UNITS).to_string()
     }
 }
 
@@ -341,10 +440,7 @@ fn unique_title(title: &str, taken: &mut HashSet<String>) -> String {
     let mut candidate = title.to_string();
     let mut number = 2;
     while !taken.insert(candidate.to_lowercase()) {
-        let suffix = format!(" ({number})");
-        let room = 31usize.saturating_sub(suffix.chars().count());
-        let base: String = title.chars().take(room).collect();
-        candidate = format!("{base}{suffix}");
+        candidate = numbered_title(title, number);
         number += 1;
     }
     candidate
@@ -632,7 +728,8 @@ mod tests {
         let mut writer =
             XlsxWriter::new(Vec::new(), "Sheet1", crate::format::Effort::default()).expect("opens");
         writer.write_row(texts).expect("writes");
-        let bytes = writer.finish().expect("finishes");
+        let (bytes, overflows) = writer.finish().expect("finishes");
+        assert!(overflows.0.is_empty());
         let workbook = crate::io::xlsx::Workbook::open(&bytes).expect("reads");
         let mut rows: Vec<Vec<String>> = Vec::new();
         workbook

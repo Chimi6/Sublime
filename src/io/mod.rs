@@ -126,6 +126,14 @@ pub mod qoi;
 pub mod rtf;
 pub mod scan;
 #[cfg(any(
+    feature = "data",
+    feature = "spreadsheets",
+    feature = "documents",
+    feature = "iwork",
+    not(feature = "trimmed")
+))]
+pub mod sheets;
+#[cfg(any(
     feature = "spreadsheets",
     feature = "documents",
     feature = "iwork",
