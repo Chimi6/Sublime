@@ -108,6 +108,21 @@ fn a_numeric_table_round_trips() {
 }
 
 #[test]
+fn what_a_float_cannot_hold_is_reported() {
+    for cell in ["1e400", "1e-400", "0.12345678901234567890"] {
+        let table = format!("{cell}\n1.5\n");
+        let (_, losses) = convert(&npy::CSV_TO_NPY, table.as_bytes(), None).expect("writes");
+        assert_eq!(losses.len(), 1, "{cell}: {losses:?}");
+    }
+    // Repeated names stay apart.
+    let (array, _) = convert(&npy::CSV_TO_NPY, b"a,a,,a_2\n1,2,3,4\n", None).expect("writes");
+    assert_eq!(
+        text(&npy::NPY_TO_CSV, &array, None),
+        "a,a_2,column_3,a_2_4\n1,2,3,4\n"
+    );
+}
+
+#[test]
 fn truncated_anywhere_is_refused_and_damage_never_panics() {
     let record = fixture("record.npy");
     for length in 0..record.len() {

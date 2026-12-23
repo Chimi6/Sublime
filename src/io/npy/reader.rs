@@ -1,12 +1,12 @@
 //! The reader: the header's dtype and shape checked against the bytes that
 //! are there, then elements decoded on demand.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use crate::io::npy::MAGIC;
-use crate::io::npy::literal::{self, Literal};
-use crate::limits::Depth;
-use crate::value::push_float;
+use crate::io::npy::literal;
+use crate::value::{Data, NONE, Tree, push_float};
 
 /// The most dimensions an array may have (NumPy's own limit).
 const DIMENSIONS: usize = 64;
@@ -23,8 +23,8 @@ const EMPTY_ELEMENTS: u64 = 1 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NpyError {
-    Malformed(String),
-    Unsupported(String),
+    Malformed(Cow<'static, str>),
+    Unsupported(Cow<'static, str>),
 }
 
 impl fmt::Display for NpyError {
@@ -37,7 +37,7 @@ impl fmt::Display for NpyError {
     }
 }
 
-fn malformed(message: impl Into<String>) -> NpyError {
+fn malformed(message: &'static str) -> NpyError {
     NpyError::Malformed(message.into())
 }
 
@@ -206,9 +206,8 @@ pub fn parse(bytes: &[u8]) -> Result<Array<'_>, NpyError> {
             (usize::try_from(length).unwrap_or(usize::MAX), rest)
         }
         other => {
-            return Err(NpyError::Unsupported(format!(
-                "NumPy format version {other} is not one this reads (1 to 3)"
-            )));
+            let message = format!("NumPy format version {other} is not one this reads (1 to 3)");
+            return Err(NpyError::Unsupported(message.into()));
         }
     };
     if length > rest.len() {
@@ -225,22 +224,17 @@ pub fn parse(bytes: &[u8]) -> Result<Array<'_>, NpyError> {
             .to_string(),
         _ => header.iter().map(|byte| char::from(*byte)).collect(),
     };
-    let Literal::Dict(members) = literal::parse(&header).map_err(NpyError::Malformed)? else {
-        return Err(malformed("the header is not a dictionary"));
+    let tree = literal::parse(&header).map_err(malformed)?;
+    let member = |name| {
+        tree.find_member(tree.root, name).ok_or_else(|| {
+            malformed("the header lacks one of 'descr', 'fortran_order' and 'shape'")
+        })
     };
-    let member = |name: &str| {
-        members
-            .iter()
-            .find(|(key, _)| matches!(key, Literal::Text(text) if text == name))
-            .map(|(_, value)| value)
-            .ok_or_else(|| malformed(format!("the header has no '{name}'")))
-    };
-    let Literal::Bool(fortran) = member("fortran_order")? else {
+    let Data::Bool(fortran) = tree.data(member("fortran_order")?) else {
         return Err(malformed("'fortran_order' is not True or False"));
     };
-    let shape = shape_of(member("shape")?)?;
-    let mut depth = Depth::default();
-    let (dtype, item) = dtype_of(member("descr")?, &mut depth)?;
+    let shape = shape_of(&tree, member("shape")?)?;
+    let (dtype, item) = dtype_of(&tree, member("descr")?)?;
     if let Dtype::Record(fields) = &dtype {
         if leaves(fields) > COLUMNS {
             return Err(malformed("a record spreads into more than 16384 values"));
@@ -256,15 +250,16 @@ pub fn parse(bytes: &[u8]) -> Result<Array<'_>, NpyError> {
         .checked_mul(item)
         .ok_or_else(|| malformed("the shape and type multiply past any file"))?;
     if needed > data.len() {
-        return Err(malformed(format!(
+        let message = format!(
             "the array needs {needed} bytes and the file has {}",
             data.len()
-        )));
+        );
+        return Err(NpyError::Malformed(message.into()));
     }
     Ok(Array {
         shape,
         dtype,
-        fortran: *fortran,
+        fortran,
         item,
         count,
         data: &data[..needed],
@@ -289,23 +284,27 @@ fn extent_of(shape: &[usize]) -> Result<(usize, u64), NpyError> {
     Ok((count, extent as u64))
 }
 
-fn shape_of(value: &Literal) -> Result<Vec<usize>, NpyError> {
-    let bad = || malformed("a shape is not a tuple of sizes");
-    let items = match value {
-        Literal::Sequence(items) => items.as_slice(),
-        single @ Literal::Integer(_) => std::slice::from_ref(single),
-        _ => return Err(bad()),
+fn shape_of(tree: &Tree, node: u32) -> Result<Vec<usize>, NpyError> {
+    let mut shape = Vec::new();
+    let mut next = match tree.data(node) {
+        Data::Array(children) => children.first,
+        _ => node,
     };
-    if items.len() > DIMENSIONS {
-        return Err(malformed("more than 64 dimensions"));
+    while next != NONE {
+        let Data::Integer(length) = tree.data(next) else {
+            return Err(malformed("a shape is not a tuple of sizes"));
+        };
+        if shape.len() == DIMENSIONS {
+            return Err(malformed("more than 64 dimensions"));
+        }
+        let length = usize::try_from(length);
+        shape.push(length.map_err(|_| malformed("a size is past any file"))?);
+        next = tree.nodes[next as usize].next;
+        if !matches!(tree.data(node), Data::Array(_)) {
+            break;
+        }
     }
-    items
-        .iter()
-        .map(|item| match item {
-            Literal::Integer(length) => usize::try_from(*length).map_err(|_| bad()),
-            _ => Err(bad()),
-        })
-        .collect()
+    Ok(shape)
 }
 
 /// The values one record spreads into.
@@ -327,59 +326,55 @@ fn leaves(fields: &[Field]) -> u64 {
 
 fn objects() -> NpyError {
     NpyError::Unsupported(
-        "object arrays (dtype 'O') hold Python pickles, which are never loaded".to_string(),
+        "object arrays (dtype 'O') hold Python pickles, which are never loaded".into(),
     )
 }
 
-/// A dtype and its bytes, from the header's `descr`.
-fn dtype_of(value: &Literal, depth: &mut Depth) -> Result<(Dtype, usize), NpyError> {
-    match value {
-        Literal::Text(text) => {
-            let scalar = scalar_of(text)?;
+/// A dtype and its bytes, from the header's `descr`, which nests no deeper
+/// than the JSON reader lets it.
+fn dtype_of(tree: &Tree, node: u32) -> Result<(Dtype, usize), NpyError> {
+    match tree.data(node) {
+        Data::Text(text) => {
+            let scalar = scalar_of(tree.str(text))?;
             Ok((Dtype::Scalar(scalar), scalar.size))
         }
-        Literal::Sequence(entries) => {
-            depth
-                .enter()
-                .map_err(|error| malformed(error.to_string()))?;
-            let record = record_of(entries, depth)?;
-            depth.leave();
-            Ok(record)
-        }
+        Data::Array(_) => record_of(tree, node),
         _ => Err(malformed("'descr' is not a type")),
     }
 }
 
-fn record_of(entries: &[Literal], depth: &mut Depth) -> Result<(Dtype, usize), NpyError> {
+fn record_of(tree: &Tree, node: u32) -> Result<(Dtype, usize), NpyError> {
     let bad = || malformed("a field of the record type is not (name, type) or (name, type, shape)");
     let mut fields = Vec::new();
     let mut offset = 0usize;
-    for entry in entries {
-        let Literal::Sequence(parts) = entry else {
+    for entry in tree.children(node) {
+        let mut parts = tree.children(entry);
+        let (Some(mut name), Some(descr)) = (parts.next(), parts.next()) else {
             return Err(bad());
         };
-        let (name, descr, shape) = match parts.as_slice() {
-            [name, descr] => (name, descr, None),
-            [name, descr, shape] => (name, descr, Some(shape)),
-            _ => return Err(bad()),
-        };
+        let shape = parts.next();
+        if parts.next().is_some() {
+            return Err(bad());
+        }
         // `(title, name)` names a field twice.
-        let name = match name {
-            Literal::Text(name) => name,
-            Literal::Sequence(pair) => match pair.as_slice() {
-                [_, Literal::Text(name)] => name,
-                _ => return Err(bad()),
-            },
-            _ => return Err(bad()),
+        if let Data::Array(title) = tree.data(name) {
+            if title.first == NONE {
+                return Err(bad());
+            }
+            name = title.last;
+        }
+        let Data::Text(name) = tree.data(name) else {
+            return Err(bad());
         };
+        let name = tree.str(name);
         if name.len() > NAME_BYTES {
             return Err(malformed("a field name is longer than 256 bytes"));
         }
         let shape = match shape {
-            Some(shape) => shape_of(shape)?,
+            Some(shape) => shape_of(tree, shape)?,
             None => Vec::new(),
         };
-        let (dtype, item) = dtype_of(descr, depth)?;
+        let (dtype, item) = dtype_of(tree, descr)?;
         let total = shape
             .iter()
             .try_fold(item, |total, length| total.checked_mul(*length))
@@ -395,12 +390,11 @@ fn record_of(entries: &[Literal], depth: &mut Depth) -> Result<(Dtype, usize), N
             );
         if !padding {
             if item == 0 || shape.contains(&0) {
-                return Err(NpyError::Unsupported(format!(
-                    "the record's field '{name}' is empty"
-                )));
+                let message = format!("the record's field '{name}' is empty");
+                return Err(NpyError::Unsupported(message.into()));
             }
             fields.push(Field {
-                name: name.clone(),
+                name: name.to_string(),
                 offset,
                 shape,
                 item,
@@ -416,9 +410,10 @@ fn record_of(entries: &[Literal], depth: &mut Depth) -> Result<(Dtype, usize), N
 
 fn scalar_of(text: &str) -> Result<Scalar, NpyError> {
     let unsupported = || {
-        NpyError::Unsupported(format!(
+        let message = format!(
             "the dtype '{text}' is not one this reads (numbers, booleans, strings, records)"
-        ))
+        );
+        NpyError::Unsupported(message.into())
     };
     let (order, rest) = match text.as_bytes().first() {
         Some(b'<' | b'>' | b'=' | b'|') => (text.as_bytes()[0], &text[1..]),
@@ -446,9 +441,8 @@ fn scalar_of(text: &str) -> Result<Scalar, NpyError> {
         'U' => (Kind::Unicode, count.checked_mul(4), &[]),
         'V' => (Kind::Void, Some(count), &[]),
         'M' | 'm' => {
-            return Err(NpyError::Unsupported(format!(
-                "dates and durations (dtype '{text}') are not read yet"
-            )));
+            let message = format!("dates and durations (dtype '{text}') are not read yet");
+            return Err(NpyError::Unsupported(message.into()));
         }
         _ => return Err(unsupported()),
     };
@@ -565,7 +559,7 @@ impl Scalar {
                 if !value.is_finite() {
                     return non_finite(f64::from(value), out);
                 }
-                push_half(out, value);
+                push_half(out, f64::from(value));
                 Value::Number
             }
             4 => {
@@ -622,28 +616,25 @@ fn half(bits: u16) -> f32 {
 }
 
 /// The half nearest `value`, ties to even.
-fn nearest_half(value: f32) -> f32 {
+fn nearest_half(value: f64) -> f64 {
     let magnitude = value.abs();
     if magnitude >= 65520.0 {
-        return f32::INFINITY.copysign(value);
+        return f64::INFINITY.copysign(value);
     }
-    let exponent = ((magnitude.to_bits() >> 23) as i32 - 127).max(-14);
-    let step = 2f32.powi(exponent - 10);
+    let exponent = ((magnitude.to_bits() >> 52) as i32 - 1023).max(-14);
+    let step = 2f64.powi(exponent - 10);
     ((magnitude / step).round_ties_even() * step).copysign(value)
 }
 
 /// The shortest decimal that reads back to the same half.
-fn push_half(out: &mut String, value: f32) {
-    for digits in 0..6 {
-        let text = format!("{value:.digits$e}");
-        if let Ok(short) = text.parse::<f32>() {
-            if nearest_half(short) == value {
-                push_single(out, short);
-                return;
-            }
+fn push_half(out: &mut String, value: f64) {
+    for digits in 0..5 {
+        let short: f64 = format!("{value:.digits$e}").parse().unwrap_or(value);
+        if nearest_half(short) == value {
+            return push_float(out, short);
         }
     }
-    push_single(out, value);
+    push_float(out, value);
 }
 
 /// `push_float` for a single: the shortest form that reads back to it.
@@ -717,8 +708,8 @@ mod tests {
         for bits in 0..=u16::MAX {
             let value = half(bits);
             if value.is_finite() {
-                let back: f32 = text(bits).parse().unwrap();
-                assert_eq!(nearest_half(back), value, "{bits:04x}");
+                let back: f64 = text(bits).parse().unwrap();
+                assert_eq!(nearest_half(back), f64::from(value), "{bits:04x}");
             }
         }
     }

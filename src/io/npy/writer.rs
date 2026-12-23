@@ -4,42 +4,43 @@
 use std::io::{self, Write};
 
 use crate::io::npy::MAGIC;
+use crate::io::words::{add, put};
 
 /// `'<f8'`, or a record's `[('name', '<f8'), ...]`.
 pub fn descr_of(columns: &[(String, &str)]) -> String {
     let mut descr = "[".to_string();
     for (index, (name, code)) in columns.iter().enumerate() {
         if index > 0 {
-            descr.push_str(", ");
+            add(&mut descr, ", ");
         }
-        descr.push('(');
+        put(&mut descr, '(');
         push_quoted(&mut descr, name);
-        descr.push_str(", ");
+        add(&mut descr, ", ");
         push_quoted(&mut descr, code);
-        descr.push(')');
+        put(&mut descr, ')');
     }
-    descr.push(']');
+    put(&mut descr, ']');
     descr
 }
 
 pub fn push_quoted(out: &mut String, text: &str) {
-    out.push('\'');
+    put(out, '\'');
     for character in text.chars() {
         match character {
             '\'' | '\\' => {
-                out.push('\\');
-                out.push(character);
+                put(out, '\\');
+                put(out, character);
             }
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
+            '\n' => add(out, "\\n"),
+            '\r' => add(out, "\\r"),
+            '\t' => add(out, "\\t"),
             control if control.is_control() => {
-                out.push_str(&format!("\\x{:02x}", u32::from(control)));
+                add(out, &format!("\\x{:02x}", u32::from(control)));
             }
-            other => out.push(other),
+            other => put(out, other),
         }
     }
-    out.push('\'');
+    put(out, '\'');
 }
 
 /// Writes the signature and header of an array of `shape` in C order.
@@ -63,9 +64,9 @@ pub fn write_header(output: &mut dyn Write, descr: &str, shape: &[usize]) -> io:
     let fixed = MAGIC.len() + 2 + if version == 1 { 2 } else { 4 };
     let length = (fixed + header.len() + 1).next_multiple_of(64) - fixed;
     while header.len() + 1 < length {
-        header.push(' ');
+        put(&mut header, ' ');
     }
-    header.push('\n');
+    put(&mut header, '\n');
     output.write_all(MAGIC)?;
     output.write_all(&[version, 0])?;
     match version {

@@ -44,8 +44,8 @@ cell must be a number, `True`/`False`, or empty (`nan`, reported). A first
 row with any other cell is a header: the array is then a record array with a
 field per column, each typed on its own. Without a header the columns share
 a type. Types: `b1`, `i8`, `u8` (values past `i8`), else `f8`. One column is
-a 1-D array. Leading zeros and digits past `f8`'s precision are lost
-(reported). `.npz` is not written.
+a 1-D array. Leading zeros, and digits or exponents past what `f8` holds, are
+lost (reported). `.npz` is not written.
 
 ## Limits
 
@@ -54,6 +54,16 @@ record, and 2^20 elements for an array whose elements or rows are empty
 (no bytes hold such a shape to anything). A shape that needs more bytes than
 the file has is refused; bytes past the array are ignored with a warning.
 
-Tested in `tests/npy.rs` against files made from the format description with
-Python's `struct` and `zipfile` (`tests/fixtures/npy/make.py`; NumPy itself
-was not available), and `tests/fixtures/hostile`.
+The header is rewritten as JSON and read by the JSON reader, with its limits.
+
+## Checked against
+
+NumPy 2.5 (`scripts/data-check`): 672 arrays of every type read here, in both
+byte orders, both memory orders, format versions 1 to 3 and eleven shapes from
+none to four dimensions, with nan, infinities, the smallest and largest values,
+aligned and padded records, titles and nested fields, all read the same.
+NumPy's own `python3.npy` and `win64python2.npy` read the same and its object
+arrays are refused. Tables written as `.npy` load in NumPy with the types and
+values meant, byte for byte what `np.save` writes but where a field's name is
+not ASCII or has a quote. `np.load` refuses a header past 10,000 bytes (some 500
+named columns) unless given a larger `max_header_size`; a warning says so.

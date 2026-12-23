@@ -4,21 +4,29 @@
 //! member of one file, or the one `--sheet` picks.
 
 use std::borrow::Cow;
-use std::io::{Read, Write};
+use std::io::Write;
 
-use crate::converter::{
-    ConvertError, Converter, Entry, Fidelity, Input, Location, PartNames, Parts, Tier,
-};
+use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Location, Parts, Tier};
+use crate::converters::hub::read_binary_document;
+use crate::converters::properties::write_row;
 use crate::event::Context;
 use crate::format::formats;
 use crate::format::{Format, Setting};
 use crate::io::csv::{CsvReader, CsvWriter, Record};
 use crate::io::json::JsonWriter;
 use crate::io::npy::{self, Array, Column, Dtype, NpyError, Scalar, Value, writer};
+#[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
+use crate::io::ods::OdsWriter;
+use crate::io::words::{add_after, digits, owned, trim};
+#[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
+use crate::io::xlsx::{XlsxCell as Cell, XlsxWriter};
 use crate::io::zip::ZipArchive;
 use crate::limits;
-use crate::value::{note_once, push_float};
+use crate::value::note_once;
 
+/// The longest `descr` for which `np.load` takes the header as it is, the
+/// rest of the header counted.
+const NUMPY_HEADER: usize = 9_900;
 const PROGRESS_INTERVAL: usize = 4096;
 /// A worksheet's size.
 #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
@@ -138,20 +146,11 @@ impl From<NpyError> for ConvertError {
         match error {
             NpyError::Malformed(message) => ConvertError::Malformed {
                 location: Location::default(),
-                message,
+                message: message.into_owned(),
             },
-            NpyError::Unsupported(message) => ConvertError::Unsupported(message),
+            NpyError::Unsupported(message) => ConvertError::Unsupported(message.into_owned()),
         }
     }
-}
-
-fn read_whole(input: &mut Input<'_>) -> Result<Vec<u8>, ConvertError> {
-    let mut bytes = Vec::new();
-    input.take(limits::BUDGET + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limits::BUDGET {
-        return Err(std::io::Error::from(limits::LimitError::OverBudget).into());
-    }
-    Ok(bytes)
 }
 
 /// The arrays of an input, by name, each read when asked for.
@@ -177,7 +176,6 @@ impl<'a> Arrays<'a> {
             });
         }
         let zip = ZipArchive::parse(bytes).map_err(zip_error)?;
-        let mut names = PartNames::default();
         let mut chosen = Vec::new();
         for (at, entry) in zip.entries().iter().enumerate() {
             if entry.is_directory() {
@@ -188,8 +186,7 @@ impl<'a> Arrays<'a> {
                 context.loss(name, Location::default(), description);
                 continue;
             };
-            let stem = names.stem(stem, chosen.len());
-            chosen.push((stem, at));
+            chosen.push((owned(stem), at));
         }
         if chosen.is_empty() {
             return Err(ConvertError::Unsupported(
@@ -197,27 +194,34 @@ impl<'a> Arrays<'a> {
             ));
         }
         if let Some(wanted) = context.options.sheet.as_deref() {
-            let at = chosen
-                .iter()
-                .position(|(array, _)| array == wanted)
-                .or_else(|| {
-                    let number: usize = wanted.parse().ok()?;
-                    (1..=chosen.len()).contains(&number).then(|| number - 1)
-                });
-            let Some(at) = at else {
-                let available: Vec<&str> = chosen.iter().map(|(name, _)| name.as_str()).collect();
+            let named = chosen.iter().position(|(array, _)| array == wanted);
+            let numbered = digits(wanted).map(|number| number as usize);
+            let at = named.or(numbered.and_then(|number| number.checked_sub(1)));
+            if at.is_none_or(|at| at >= chosen.len()) {
+                let mut available = String::new();
+                for (name, _) in &chosen {
+                    add_after(&mut available, ", ", name);
+                }
                 return Err(ConvertError::Unsupported(format!(
-                    "no array '{wanted}'; the archive holds {}",
-                    available.join(", ")
+                    "no array '{wanted}'; the archive holds {available}"
                 )));
-            };
-            chosen = vec![chosen.swap_remove(at)];
+            }
+            chosen.truncate(at.unwrap_or(0) + 1);
+            chosen.drain(..at.unwrap_or(0));
         }
         Ok(Arrays {
             bytes,
             zip: Some(zip),
             chosen,
         })
+    }
+
+    /// The name of a sheet for the array.
+    fn title(&self, at: usize) -> &str {
+        match self.chosen[at].0.as_str() {
+            "" => "Sheet1",
+            name => name,
+        }
     }
 
     fn contents(&self, at: usize) -> Result<Cow<'a, [u8]>, ConvertError> {
@@ -272,19 +276,6 @@ struct Table<'a> {
 
 impl<'a> Table<'a> {
     fn new(array: Array<'a>) -> Result<Table<'a>, ConvertError> {
-        let refuse = || {
-            let shape: Vec<String> = array.shape.iter().map(usize::to_string).collect();
-            ConvertError::Unsupported(format!(
-                "a {}-dimensional {}array of shape ({}) is not a table; convert it to JSON, which nests it",
-                array.shape.len(),
-                if matches!(array.dtype, Dtype::Record(_)) {
-                    "record "
-                } else {
-                    ""
-                },
-                shape.join(", ")
-            ))
-        };
         let columns = array.columns();
         let (rows, width) = match (&array.dtype, array.shape.as_slice()) {
             (Dtype::Record(_), []) => (1, columns.len()),
@@ -292,7 +283,20 @@ impl<'a> Table<'a> {
             (Dtype::Scalar(_), []) => (1, 1),
             (Dtype::Scalar(_), [rows]) => (*rows, 1),
             (Dtype::Scalar(_), [rows, width]) => (*rows, *width),
-            _ => return Err(refuse()),
+            (dtype, shape) => {
+                let mut sizes = String::new();
+                for length in shape {
+                    add_after(&mut sizes, ", ", &length.to_string());
+                }
+                let record = match dtype {
+                    Dtype::Record(_) => "record ",
+                    Dtype::Scalar(_) => "",
+                };
+                return Err(ConvertError::Unsupported(format!(
+                    "a {}-dimensional {record}array of shape ({sizes}) is not a table; convert it to JSON, which nests it",
+                    shape.len(),
+                )));
+            }
         };
         if width > SHEET_COLUMNS {
             return Err(ConvertError::Unsupported(format!(
@@ -305,14 +309,6 @@ impl<'a> Table<'a> {
             rows,
             width,
         })
-    }
-
-    /// The header row of a record array.
-    fn header(&self) -> Option<impl Iterator<Item = &str>> {
-        match self.array.dtype {
-            Dtype::Record(_) => Some(self.columns.iter().map(|column| column.name.as_str())),
-            Dtype::Scalar(_) => None,
-        }
     }
 
     fn cell(&self, row: usize, column: usize, text: &mut String) -> Value {
@@ -330,7 +326,10 @@ impl<'a> Table<'a> {
     }
 }
 
-fn warn_trailing(array: &Array<'_>, context: &mut Context<'_>) {
+/// Reads the array, and says when bytes were left after it.
+#[inline(never)]
+fn open_array<'a>(bytes: &'a [u8], context: &mut Context<'_>) -> Result<Array<'a>, ConvertError> {
+    let array = npy::parse(bytes)?;
     if array.trailing > 0 {
         let message = format!(
             "{} byte(s) past the array's end were ignored",
@@ -338,6 +337,7 @@ fn warn_trailing(array: &Array<'_>, context: &mut Context<'_>) {
         );
         context.warning(message);
     }
+    Ok(array)
 }
 
 impl NpyTo {
@@ -356,34 +356,6 @@ impl NpyTo {
         self.from.id == "npz"
     }
 
-    fn write_rows(
-        &self,
-        table: &Table<'_>,
-        delimiter: u8,
-        output: &mut dyn Write,
-        context: &mut Context<'_>,
-    ) -> Result<(), ConvertError> {
-        let mut writer = CsvWriter::with_delimiter(output, delimiter);
-        if let Some(header) = table.header() {
-            writer.write_record(header)?;
-        }
-        let mut notes = Notes::default();
-        let mut cells: Vec<String> = vec![String::new(); table.width];
-        for row in 0..table.rows {
-            for (column, text) in cells.iter_mut().enumerate() {
-                let value = table.cell(row, column, text);
-                notes.value(value, false);
-            }
-            writer.write_record(cells.iter().map(String::as_str))?;
-            if row % PROGRESS_INTERVAL == PROGRESS_INTERVAL - 1 {
-                context.progress(self.name, row as u64);
-            }
-        }
-        writer.flush()?;
-        notes.report(self.name, context);
-        Ok(())
-    }
-
     fn write_json(
         &self,
         arrays: &Arrays<'_>,
@@ -398,8 +370,7 @@ impl NpyTo {
         let mut notes = Notes::default();
         for (at, (name, _)) in arrays.chosen.iter().enumerate() {
             let bytes = arrays.contents(at)?;
-            let array = npy::parse(&bytes)?;
-            warn_trailing(&array, context);
+            let array = open_array(&bytes, context)?;
             if several {
                 writer.key(name)?;
             }
@@ -420,98 +391,61 @@ impl NpyTo {
         Ok(())
     }
 
-    #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
-    fn write_workbook(
+    /// Writes the tables of some arrays: a workbook's sheets, or one as
+    /// rows.
+    fn write_tables(
         &self,
         arrays: &Arrays<'_>,
+        which: std::ops::Range<usize>,
         output: &mut dyn Write,
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
-        use crate::io::ods::writer::OdsWriter;
-        use crate::io::xlsx::writer::{Cell, XlsxWriter};
-
-        enum Book<'w> {
-            Xlsx(XlsxWriter<&'w mut dyn Write>),
-            Ods(OdsWriter<&'w mut dyn Write>),
-        }
-
-        let effort = context.options.effort.unwrap_or_default();
         let mut sink = Some(output);
         let mut book = None;
         let mut notes = Notes::default();
         let mut exact = 0u64;
-        for (at, (name, _)) in arrays.chosen.iter().enumerate() {
+        for at in which {
             let bytes = arrays.contents(at)?;
-            let array = npy::parse(&bytes)?;
-            warn_trailing(&array, context);
-            let table = Table::new(array)?;
-            if table.rows >= SHEET_ROWS {
+            let table = Table::new(open_array(&bytes, context)?)?;
+            #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
+            if table.rows >= SHEET_ROWS && !matches!(self.target, Target::Rows(_)) {
                 return Err(ConvertError::Unsupported(format!(
                     "{} rows are more than a sheet's 1048576",
                     table.rows
                 )));
             }
-            let title = if name.is_empty() { "Sheet1" } else { name };
-            match &mut book {
-                Some(Book::Xlsx(writer)) => writer.next_sheet(title)?,
-                Some(Book::Ods(writer)) => writer.next_sheet(title)?,
+            match sink.take() {
+                Some(output) => book = Some(self.open(output, arrays.title(at), context)?),
                 None => {
-                    if let Some(output) = sink.take() {
-                        book = Some(match self.target {
-                            Target::Xlsx => Book::Xlsx(XlsxWriter::new(output, title, effort)?),
-                            _ => Book::Ods(OdsWriter::new(output, title, effort)?),
-                        });
+                    if let Some(book) = &mut book {
+                        book.next_sheet(arrays.title(at))?;
                     }
                 }
             }
-            let mut texts: Vec<String> = vec![String::new(); table.width];
+            let Some(book) = &mut book else {
+                break;
+            };
+            let mut texts = vec![String::new(); table.width];
             let mut values = vec![Value::Text; table.width];
-            let header = table.header().map(|header| header.collect::<Vec<&str>>());
-            let first = if header.is_some() { 0 } else { 1 };
-            for row in first..=table.rows {
-                if row > 0 {
-                    for (column, text) in texts.iter_mut().enumerate() {
-                        values[column] = table.cell(row - 1, column, text);
-                        notes.value(values[column], false);
-                    }
+            if let Dtype::Record(_) = table.array.dtype {
+                for (text, column) in texts.iter_mut().zip(&table.columns) {
+                    text.push_str(&column.name);
                 }
-                let cells: Vec<Cell<'_>> = match (&header, row) {
-                    (Some(header), 0) => header.iter().map(|name| Cell::Text(name)).collect(),
-                    _ => texts
-                        .iter()
-                        .zip(&values)
-                        .map(|(text, value)| match value {
-                            Value::Bool(flag) => Cell::Boolean(*flag),
-                            Value::Number | Value::Rounded => match number_cell(text) {
-                                Some(number) => Cell::Number(number),
-                                None => {
-                                    exact += 1;
-                                    Cell::Text(text)
-                                }
-                            },
-                            _ => Cell::Text(text),
-                        })
-                        .collect(),
-                };
-                match &mut book {
-                    Some(Book::Xlsx(writer)) => {
-                        let cells: Vec<(Cell<'_>, Option<&str>)> =
-                            cells.into_iter().map(|cell| (cell, None)).collect();
-                        writer.write_cells(&cells)?;
-                    }
-                    Some(Book::Ods(writer)) => {
-                        let cells: Vec<(Cell<'_>, Option<&str>, Option<&str>)> =
-                            cells.into_iter().map(|cell| (cell, None, None)).collect();
-                        writer.write_cells(&cells)?;
-                    }
-                    None => {}
+                book.write_row(&texts, &values, &mut exact)?;
+            }
+            for row in 0..table.rows {
+                for (column, text) in texts.iter_mut().enumerate() {
+                    values[column] = table.cell(row, column, text);
+                    notes.value(values[column], false);
+                }
+                book.write_row(&texts, &values, &mut exact)?;
+                if row % PROGRESS_INTERVAL == PROGRESS_INTERVAL - 1 {
+                    context.progress(self.name, row as u64);
                 }
             }
         }
-        match book {
-            Some(Book::Xlsx(writer)) => writer.finish()?.flush()?,
-            Some(Book::Ods(writer)) => writer.finish()?.flush()?,
-            None => {}
+        if let Some(book) = book {
+            book.finish()?;
         }
         if exact > 0 {
             let message = format!(
@@ -522,17 +456,127 @@ impl NpyTo {
         notes.report(self.name, context);
         Ok(())
     }
+
+    fn open<'w>(
+        &self,
+        output: &'w mut dyn Write,
+        title: &str,
+        context: &Context<'_>,
+    ) -> Result<Book<'w>, ConvertError> {
+        #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
+        {
+            let effort = context.options.effort.unwrap_or_default();
+            match self.target {
+                Target::Xlsx => return Ok(Book::Xlsx(XlsxWriter::new(output, title, effort)?)),
+                Target::Ods => return Ok(Book::Ods(OdsWriter::new(output, title, effort)?)),
+                _ => {}
+            }
+        }
+        #[cfg(all(feature = "trimmed", not(feature = "spreadsheets")))]
+        let _ = title;
+        let delimiter = match self.target {
+            Target::Rows(delimiter) => delimiter,
+            _ => b',',
+        };
+        let delimiter = crate::converters::input::written_delimiter(delimiter, context);
+        Ok(Book::Rows(CsvWriter::with_delimiter(output, delimiter)))
+    }
 }
 
-/// The text as a spreadsheet's number, unless that would change an integer.
+/// Where tables are written.
+enum Book<'w> {
+    Rows(CsvWriter<&'w mut dyn Write>),
+    #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
+    Xlsx(XlsxWriter<&'w mut dyn Write>),
+    #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
+    Ods(OdsWriter<&'w mut dyn Write>),
+}
+
+impl Book<'_> {
+    fn next_sheet(&mut self, title: &str) -> Result<(), ConvertError> {
+        match self {
+            // Each array is a file of its own.
+            Book::Rows(_) => {
+                let _ = title;
+            }
+            #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
+            Book::Xlsx(writer) => writer.next_sheet(title)?,
+            #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
+            Book::Ods(writer) => writer.next_sheet(title)?,
+        }
+        Ok(())
+    }
+
+    /// `exact` counts the integers a spreadsheet's number would change.
+    fn write_row(
+        &mut self,
+        texts: &[String],
+        values: &[Value],
+        exact: &mut u64,
+    ) -> Result<(), ConvertError> {
+        #[cfg(all(feature = "trimmed", not(feature = "spreadsheets")))]
+        let _ = (values, exact);
+        match self {
+            Book::Rows(writer) => write_row(writer, texts),
+            #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
+            Book::Xlsx(writer) => Ok(writer.write_cells(&typed(texts, values, exact))?),
+            #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
+            Book::Ods(writer) => {
+                let cells: Vec<(Cell<'_>, Option<&str>, Option<&str>)> =
+                    typed(texts, values, exact)
+                        .iter()
+                        .map(|(cell, format)| (*cell, *format, None))
+                        .collect();
+                Ok(writer.write_cells(&cells)?)
+            }
+        }
+    }
+
+    fn finish(self) -> Result<(), ConvertError> {
+        match self {
+            Book::Rows(mut writer) => writer.flush()?,
+            #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
+            Book::Xlsx(writer) => writer.finish()?.flush()?,
+            #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
+            Book::Ods(writer) => writer.finish()?.flush()?,
+        }
+        Ok(())
+    }
+}
+
+/// A row's cells by the values they are, none with a format.
 #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
-fn number_cell(text: &str) -> Option<f64> {
-    let number: f64 = text.parse().ok()?;
+#[inline(never)]
+fn typed<'a>(
+    texts: &'a [String],
+    values: &[Value],
+    exact: &mut u64,
+) -> Vec<(Cell<'a>, Option<&'a str>)> {
+    let mut cells = Vec::with_capacity(texts.len());
+    for (text, value) in texts.iter().zip(values) {
+        let cell = match value {
+            Value::Bool(flag) => Cell::Boolean(*flag),
+            Value::Number | Value::Rounded => number_cell(text, exact),
+            _ => Cell::Text(text),
+        };
+        cells.push((cell, None));
+    }
+    cells
+}
+
+/// The text as a spreadsheet's number, unless that would change an integer
+/// or it is no number a sheet holds (`nan`, a complex one).
+#[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
+fn number_cell<'a>(text: &'a str, exact: &mut u64) -> Cell<'a> {
+    let Some(number) = text.parse::<f64>().ok().filter(|number| number.is_finite()) else {
+        return Cell::Text(text);
+    };
     let integer = !text.contains(['.', 'e']);
     if integer && number.abs() >= 9_007_199_254_740_992.0 {
-        return None;
+        *exact += 1;
+        return Cell::Text(text);
     }
-    Some(number)
+    Cell::Number(number)
 }
 
 /// One array written as nested JSON, its elements in C order.
@@ -634,19 +678,16 @@ impl Converter for NpyTo {
         output: &mut dyn Write,
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
-        let bytes = read_whole(&mut input)?;
+        let bytes = read_binary_document(&mut input)?;
         let arrays = Arrays::open(&bytes, self.npz(), self.name, context)?;
         match self.target {
             Target::Json => self.write_json(&arrays, output, context),
-            Target::Rows(delimiter) => {
-                let delimiter = crate::converters::input::written_delimiter(delimiter, context);
-                let contents = arrays.contents(0)?;
-                let array = npy::parse(&contents)?;
-                warn_trailing(&array, context);
-                self.write_rows(&Table::new(array)?, delimiter, output, context)
-            }
+            Target::Rows(_) => self.write_tables(&arrays, 0..1, output, context),
             #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
-            Target::Xlsx | Target::Ods => self.write_workbook(&arrays, output, context),
+            Target::Xlsx | Target::Ods => {
+                let all = 0..arrays.chosen.len();
+                self.write_tables(&arrays, all, output, context)
+            }
         }
     }
 
@@ -660,23 +701,15 @@ impl Converter for NpyTo {
         parts: &mut dyn Parts,
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
-        let delimiter = match self.target {
-            Target::Rows(delimiter) if self.npz() => delimiter,
-            _ => {
-                let output = parts.part("")?;
-                return self.convert(input, output, context);
-            }
-        };
-        let delimiter = crate::converters::input::written_delimiter(delimiter, context);
-        let bytes = read_whole(&mut input)?;
+        if !self.splits() {
+            let output = parts.part("")?;
+            return self.convert(input, output, context);
+        }
+        let bytes = read_binary_document(&mut input)?;
         let arrays = Arrays::open(&bytes, true, self.name, context)?;
         for (at, (name, _)) in arrays.chosen.iter().enumerate() {
-            let contents = arrays.contents(at)?;
-            let array = npy::parse(&contents)?;
-            warn_trailing(&array, context);
-            let table = Table::new(array)?;
             let output = parts.part(name)?;
-            self.write_rows(&table, delimiter, output, context)?;
+            self.write_tables(&arrays, at..at + 1, output, context)?;
         }
         Ok(())
     }
@@ -747,6 +780,7 @@ impl Holds {
     }
 }
 
+#[inline(never)]
 fn boolean(cell: &str) -> Option<bool> {
     match cell {
         "True" | "TRUE" | "true" => Some(true),
@@ -756,6 +790,7 @@ fn boolean(cell: &str) -> Option<bool> {
 }
 
 /// An empty cell is `nan`; `None` for what is not a number.
+#[inline(never)]
 fn number(cell: &str) -> Option<f64> {
     if cell.is_empty() {
         return Some(f64::NAN);
@@ -765,19 +800,21 @@ fn number(cell: &str) -> Option<f64> {
 
 /// Whether writing `cell` as a number of `code` says something else than
 /// its text did.
+#[inline(never)]
 fn changed(cell: &str, code: Code) -> bool {
     let digits = cell.strip_prefix(['+', '-']).unwrap_or(cell);
     let integer = !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
     if !integer {
-        let significant = digits
-            .split(['e', 'E'])
-            .next()
-            .unwrap_or_default()
+        let mantissa = digits.split(['e', 'E']).next().unwrap_or_default();
+        let significant = mantissa
             .bytes()
             .filter(u8::is_ascii_digit)
             .skip_while(|byte| *byte == b'0')
             .count();
-        return code == Code::Float && significant > 17;
+        // Past the range of a float a number becomes 0 or an infinity.
+        let read = number(cell).unwrap_or(0.0);
+        let beyond = significant > 0 && (read == 0.0 || read.is_infinite());
+        return code == Code::Float && (significant > 17 || beyond);
     }
     if digits.len() > 1 && digits.starts_with('0') {
         return true;
@@ -785,8 +822,6 @@ fn changed(cell: &str, code: Code) -> bool {
     if code != Code::Float {
         return false;
     }
-    let mut read = String::new();
-    push_float(&mut read, cell.parse().unwrap_or(f64::NAN));
     let exact = format!("{:.0}", cell.parse::<f64>().unwrap_or(f64::NAN));
     exact.trim_start_matches('-') != digits
 }
@@ -805,7 +840,7 @@ impl Converter for TableToNpy {
         let mut reader = CsvReader::with_delimiter(&mut input as &mut dyn std::io::Read, delimiter);
         let mut record = Record::new();
         let mut header: Option<Vec<String>> = None;
-        let mut cells: Vec<String> = Vec::new();
+        let mut cells = Cells::default();
         let mut columns: Vec<Holds> = Vec::new();
         let mut rows = 0usize;
         let mut held = limits::Budget::default();
@@ -827,7 +862,7 @@ impl Converter for TableToNpy {
                     record.len()
                 ];
                 let is_header = record.fields().any(|cell| {
-                    let cell = cell.trim();
+                    let cell = trim(cell);
                     number(cell).is_none() && boolean(cell).is_none()
                 });
                 if is_header {
@@ -849,7 +884,7 @@ impl Converter for TableToNpy {
                 });
             }
             for (column, cell) in record.fields().enumerate() {
-                let cell = cell.trim();
+                let cell = trim(cell);
                 if number(cell).is_none() && boolean(cell).is_none() {
                     return Err(ConvertError::Unsupported(format!(
                         "line {}, column {}: '{}' is not a number; an array holds numbers only",
@@ -859,9 +894,10 @@ impl Converter for TableToNpy {
                     )));
                 }
                 columns[column].take(cell);
-                held.take(cell.len() as u64 + std::mem::size_of::<String>() as u64)
+                held.take(cell.len() as u64 + std::mem::size_of::<usize>() as u64)
                     .map_err(std::io::Error::from)?;
-                cells.push(cell.to_string());
+                cells.text.push_str(cell);
+                cells.ends.push(cells.text.len());
             }
             rows += 1;
             if rows % PROGRESS_INTERVAL == 0 {
@@ -869,6 +905,24 @@ impl Converter for TableToNpy {
             }
         }
         self.write(header, &columns, &cells, rows, output, context)
+    }
+}
+
+/// A table's cells, row by row, in one text.
+#[derive(Default)]
+struct Cells {
+    text: String,
+    ends: Vec<usize>,
+}
+
+impl Cells {
+    fn iter(&self) -> impl Iterator<Item = &str> {
+        let mut start = 0;
+        self.ends.iter().map(move |end| {
+            let cell = &self.text[start..*end];
+            start = *end;
+            cell
+        })
     }
 }
 
@@ -884,11 +938,12 @@ impl TableToNpy {
         }
     }
 
+    #[inline(never)]
     fn write(
         &self,
         header: Option<Vec<String>>,
         columns: &[Holds],
-        cells: &[String],
+        cells: &Cells,
         rows: usize,
         output: &mut dyn Write,
         context: &mut Context<'_>,
@@ -946,6 +1001,11 @@ impl TableToNpy {
                 (format!("'{}'", code.descr()), shape)
             }
         };
+        if descr.len() > NUMPY_HEADER {
+            context.warning(
+                "the header is longer than the 10000 bytes NumPy reads unless np.load is given a larger max_header_size",
+            );
+        }
         writer::write_header(output, &descr, &shape)?;
         let mut data = Vec::with_capacity(1 << 16);
         for (at, cell) in cells.iter().enumerate() {
@@ -968,7 +1028,7 @@ impl TableToNpy {
         }
         if altered > 0 {
             let description = format!(
-                "{altered} number(s) changed: leading zeros, or more precision than 64 bits hold"
+                "{altered} number(s) changed: leading zeros, or more precision or range than 64 bits hold"
             );
             context.loss(self.name, Location::default(), description);
         }
@@ -978,27 +1038,29 @@ impl TableToNpy {
 
 /// Field names that are all different and none empty, and how many were
 /// changed to be.
+#[inline(never)]
 fn field_names(header: Vec<String>) -> Result<(Vec<String>, usize), ConvertError> {
-    let mut taken = std::collections::HashSet::new();
-    let mut names = Vec::with_capacity(header.len());
+    let mut names: Vec<String> = Vec::with_capacity(header.len());
     let mut renamed = 0;
     for (index, cell) in header.into_iter().enumerate() {
         if cell.len() > 250 {
-            return Err(ConvertError::Unsupported(
-                "a column name is longer than 250 bytes".to_string(),
-            ));
+            return Err(ConvertError::Unsupported(owned(
+                "a column name is longer than 250 bytes",
+            )));
         }
-        let base = match cell.is_empty() {
-            true => format!("column_{}", index + 1),
-            false => cell.clone(),
-        };
-        let mut name = base.clone();
-        let mut number = 1;
-        while !taken.insert(name.clone()) {
-            number += 1;
-            name = format!("{base}_{number}");
+        let mut name = cell;
+        let mut changed = false;
+        if name.is_empty() {
+            name = format!("column_{}", index + 1);
+            changed = true;
         }
-        renamed += usize::from(name != cell);
+        // The column's number tells it from the one before; the loop goes
+        // round again only for a table that has that name too.
+        while names.contains(&name) {
+            name = format!("{name}_{}", index + 1);
+            changed = true;
+        }
+        renamed += usize::from(changed);
         names.push(name);
     }
     Ok((names, renamed))

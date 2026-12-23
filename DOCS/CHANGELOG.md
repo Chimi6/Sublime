@@ -14,7 +14,7 @@ section under a version heading.
 
 - **iCalendar** (`.ics`) to and from JSON, which keeps every component and property, and CSV and TSV, a row an event or to-do under the headers Google Calendar and Outlook use; a table under either's headers makes a file for bulk import, reminders and attendees included. Recurrence rules are kept as written. See `DOCS/formats/ics.md`.
 - **vCard** (`.vcf`, 2.1, 3.0 and 4.0) to and from JSON, which keeps every property, and CSV and TSV, a row a contact under the headers of Google Contacts' import template. Tables with those headers, Google's older ones, or Outlook's are read. See `DOCS/formats/vcf.md`.
-- **NumPy arrays** (`.npy`, `.npz`) to CSV, TSV, JSON, Excel and OpenDocument: every numeric and boolean type in either byte order, half floats, complex numbers, strings, C and Fortran order, record arrays as named columns, and an archive's arrays as sheets (`--sheet` picks one). Numeric CSV and TSV tables are written as `.npy`. Python objects are never unpickled. See `DOCS/formats/npy.md`.
+- **NumPy arrays** (`.npy`, `.npz`) to CSV, TSV, JSON, Excel and OpenDocument: every numeric and boolean type in either byte order, half floats, complex numbers, strings, C and Fortran order, record arrays as named columns, and an archive's arrays as sheets (`--sheet` picks one). Numeric CSV and TSV tables are written as `.npy`. Python objects are never unpickled. Read as NumPy itself reads them, over 672 arrays, and tables written as it writes them. See `DOCS/formats/npy.md`.
 
 ## [1.8.0] - 2026-12-22
 
