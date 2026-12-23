@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Changed
+
+- Compressed parts of tens of kilobytes (a book's chapters, a PDF's pages) inflate faster than in 1.7.1, where 1.8.0 took up to two thirds longer, and large ZIP entries read in pieces are inflated in the processor's cache. On the command line a sheet or a Word document converts with about 20% fewer instructions than in 1.7.1.
+
 ## [1.8.0] - 2026-12-22
 
 ### Changed
