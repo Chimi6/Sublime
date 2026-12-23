@@ -8,7 +8,7 @@ section under a version heading.
 
 ### Changed
 
-- Size budgets raised for NumPy, vCard and iCalendar, each to about 1% over what is built: the binary to 8,907,000 bytes (it is 8,818,080), the modules to 4,983,000, 8,441,000 and 7,936,000 (4,933,017, 8,356,955 and 7,857,207), and the `sublime-data` bundles to 791,000 and 1,307,000 (782,854 and 1,294,011).
+- Size budgets raised for NumPy, vCard and iCalendar, each to about 1% over what is built: the binary to 8,834,000 bytes (it is 8,745,904), the modules to 4,958,000, 8,359,000 and 7,862,000 (4,908,983, 8,276,258 and 7,784,060), and the `sublime-data` bundles to 758,000 and 1,218,000 (750,664 and 1,205,667).
 
 ### Added
 
