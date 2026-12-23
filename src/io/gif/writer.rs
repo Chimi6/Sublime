@@ -80,6 +80,8 @@ struct Out<'a> {
     quantizer: Quantizer,
     encoder: compress::Encoder,
     searcher: compress::Searcher,
+    /// The shared table's.
+    distances: Option<Distances>,
     /// What the viewer sees without the frame at hand, once that is not what
     /// the source has.
     shown: Vec<u32>,
@@ -213,6 +215,7 @@ impl<'a> GifWriter<'a> {
                 quantizer: Quantizer::new(),
                 encoder: compress::Encoder::new(),
                 searcher: compress::Searcher::new(),
+                distances: None,
                 shown: Vec::new(),
                 drawn: Drawn {
                     limit: lossy_limit(u32::from(options.lossy.min(200))),
@@ -326,26 +329,35 @@ impl Out<'_> {
         let mut data = Vec::new();
         // Or as its own colour wherever that makes for longer strings.
         let leave = &drawn.leave;
-        if self.options.effort != Effort::Fast && plain != drawn.indexes {
+        let lossy = u32::from(self.options.lossy.min(200));
+        if lossy == 0 && self.options.effort != Effort::Fast && plain != drawn.indexes {
             self.encoder
                 .encode_either(&drawn.indexes, |at| leave[at] == 0, clear, bits, &mut data);
             if data.len() < self.bytes.len() - start {
                 self.bytes.truncate(start);
                 self.bytes.append(&mut data);
             }
-            data.clear();
         }
-        let lossy = u32::from(self.options.lossy.min(200));
         if lossy == 0 {
             return false;
         }
-        let (costs, near) = costs(table, lossy);
+        // One palette's distances serve every frame set in it.
+        let own;
+        let distances = match local {
+            Some(table) => {
+                own = Distances::of(table, lossy);
+                &own
+            }
+            None => self
+                .distances
+                .get_or_insert_with(|| Distances::of(table, lossy)),
+        };
         let choices = compress::Choices {
             indexes: &drawn.indexes,
             leave: &drawn.leave,
             transparent,
-            costs: &costs,
-            near: &near,
+            costs: &distances.costs,
+            near: &distances.near,
             worth: lossy_worth(lossy),
         };
         let mut chosen = Vec::new();
@@ -546,27 +558,35 @@ fn is_lossy(chosen: &[u8], drawn: &Drawn, transparent: Option<u8>) -> bool {
         })
 }
 
-/// What each index of `table` costs in another's place (`compress::Choices`), up
-/// to `lossy`, and for each those that may stand for it.
-fn costs(table: &Table, lossy: u32) -> (Vec<u16>, Vec<Vec<u8>>) {
-    let limit = lossy_limit(lossy);
-    let mut costs = vec![compress::NEVER; 1 << 16];
-    let mut near = Vec::with_capacity(table.colors.len());
-    for (index, color) in table.colors.iter().enumerate() {
-        let mut row: Vec<(u32, u8)> = Vec::new();
-        for (other_index, other) in (0u8..=255).zip(&table.colors) {
-            let apart = apart(*color, *other);
-            if *color != 0 && *other != 0 && apart <= limit {
-                costs[index * 256 + usize::from(other_index)] = apart as u16;
-                row.push((apart, other_index));
+/// A table's colours held against each other for `compress::Searcher`: what
+/// each index costs in another's place, up to `lossy`'s limit, and for each
+/// those that may stand for it.
+struct Distances {
+    costs: Vec<u16>,
+    near: Vec<Vec<u8>>,
+}
+
+impl Distances {
+    fn of(table: &Table, lossy: u32) -> Distances {
+        let limit = lossy_limit(lossy);
+        let mut costs = vec![compress::NEVER; 1 << 16];
+        let mut near = Vec::with_capacity(table.colors.len() + 1);
+        for (index, color) in table.colors.iter().enumerate() {
+            let mut row: Vec<(u32, u8)> = Vec::new();
+            for (other_index, other) in (0u8..=255).zip(&table.colors) {
+                let apart = apart(*color, *other);
+                if *color != 0 && *other != 0 && apart <= limit {
+                    costs[index * 256 + usize::from(other_index)] = apart as u16;
+                    row.push((apart, other_index));
+                }
             }
+            row.sort_unstable();
+            near.push(row.into_iter().map(|(_, other)| other).collect());
         }
-        row.sort_unstable();
-        near.push(row.into_iter().map(|(_, other)| other).collect());
+        // The transparent index past the colours, which has no list.
+        near.push(Vec::new());
+        Distances { costs, near }
     }
-    // The transparent index past the colours, which has no list.
-    near.push(Vec::new());
-    (costs, near)
 }
 
 /// The farthest colour `lossy` lets stand for another: 0.6 levels a channel
@@ -693,10 +713,12 @@ impl Drawn {
         let width = self.rect.width as usize;
         let mut extent = Extent::NONE;
         for (y, row) in (0..).zip(self.leave.chunks_exact(width)) {
-            for (x, leave) in (0..).zip(row) {
-                if *leave != 0 {
-                    extent.add(x, y);
-                }
+            let drawn = |leave: &u16| *leave != 0;
+            if let (Some(first), Some(last)) =
+                (row.iter().position(drawn), row.iter().rposition(drawn))
+            {
+                extent.add(first as u32, y);
+                extent.add(last as u32, y);
             }
         }
         let mut cut = extent.rect();

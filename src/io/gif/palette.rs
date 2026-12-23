@@ -385,10 +385,13 @@ pub(super) struct Line<'r> {
 /// Sets rows of pixels in a palette, top to bottom.
 pub(super) struct Mapper {
     nearest: Nearest,
-    /// For each cell of four levels a channel, the colour nearest to its
-    /// middle and its index, once it was looked for; none are kept when every
-    /// pixel is to have its very nearest.
-    cache: Vec<Option<(u8, Rgb)>>,
+    /// For each cell of four levels a channel, 1 more than the index of the
+    /// colour nearest to its middle, zero until it is looked for, with
+    /// `HAS_OWN` where a colour of the palette lies in the cell. None are
+    /// kept when every pixel is to have its very nearest.
+    cache: Vec<u16>,
+    /// The colours by index.
+    colors: [Rgb; 256],
     /// The palette's colours, for a pixel that is one of them.
     own: ColorSet,
     dither: Dither,
@@ -406,6 +409,22 @@ pub(super) struct Mapper {
     below: Vec<[i32; 3]>,
 }
 
+/// In `Mapper::cache`: a colour of the palette lies in this cell.
+const HAS_OWN: u16 = 1 << 15;
+
+/// A colour as the planner's canvases hold it.
+#[inline]
+fn word_of([red, green, blue]: Rgb) -> u32 {
+    u32::from_le_bytes([red, green, blue, 255])
+}
+
+/// The place in `Mapper::cache` of a colour's cell.
+#[inline]
+fn cell_of(color: [i32; 3]) -> usize {
+    let [red, green, blue] = color.map(|value| (value >> 2) as usize);
+    (red << 12) | (green << 6) | blue
+}
+
 /// A pixel left as it is shown, in the place of an index.
 pub(super) const LEFT: u16 = 256;
 
@@ -419,14 +438,21 @@ impl Mapper {
         is_exact: bool,
     ) -> Mapper {
         let weights: i32 = WEIGHTS.iter().sum();
+        let mut colors = [[0; 3]; 256];
         let mut own = ColorSet::new();
-        for (index, [red, green, blue]) in &palette {
-            own.place(u32::from_le_bytes([*red, *green, *blue, 255]), *index);
+        let mut cache = vec![0; if is_exact { 0 } else { 1 << 18 }];
+        for (index, color) in &palette {
+            colors[usize::from(*index)] = *color;
+            own.place(word_of(*color), *index);
+            if let Some(cell) = cache.get_mut(cell_of(color.map(i32::from))) {
+                *cell = HAS_OWN;
+            }
         }
         Mapper {
             spread: spacing(&palette) * strength / 256,
             nearest: Nearest::new(palette),
-            cache: vec![None; if is_exact { 0 } else { 1 << 18 }],
+            cache,
+            colors,
             own,
             dither,
             strength,
@@ -436,18 +462,29 @@ impl Mapper {
         }
     }
 
+    /// The colour for `color`, which is `pixel` and the error handed to it:
+    /// itself if it is the pixel's own and the palette has it, else the
+    /// nearest to the middle of its cell.
     #[inline]
-    fn find(&mut self, color: [i32; 3]) -> (u8, Rgb) {
-        let [red, green, blue] = color.map(|value| (value >> 2) as usize);
-        let Some(cell) = self.cache.get_mut((red << 12) | (green << 6) | blue) else {
+    fn find(&mut self, color: [i32; 3], pixel: u32) -> (u8, Rgb) {
+        let cell = cell_of(color);
+        let Some(mut known) = self.cache.get(cell).copied() else {
             return self.nearest.find(color);
         };
-        if let Some(found) = cell {
-            return *found;
+        if known & HAS_OWN != 0
+            && let color = color.map(|value| value as u8)
+            && word_of(color) == pixel
+            && let Some(index) = self.own.index(pixel)
+        {
+            return (index, color);
         }
-        let found = self.nearest.find(color.map(|value| (value & !3) + 2));
-        *cell = Some(found);
-        found
+        if known & !HAS_OWN == 0 {
+            let (index, _) = self.nearest.find(color.map(|value| (value & !3) + 2));
+            known |= u16::from(index) + 1;
+            self.cache[cell] = known;
+        }
+        let index = ((known & !HAS_OWN) - 1) as u8;
+        (index, self.colors[usize::from(index)])
     }
 
     /// Makes ready for the rows of a rectangle `width` pixels wide.
@@ -499,16 +536,7 @@ impl Mapper {
                     }
                 }
             }
-            let is_as_given = color == channels(pixel);
-            let own = if is_as_given {
-                self.own.index(pixel)
-            } else {
-                None
-            };
-            let (index, mut chosen) = match own {
-                Some(index) => (index, color.map(|value| value as u8)),
-                None => self.find(color),
-            };
+            let (index, mut chosen) = self.find(color, pixel);
             indexes[at] = u16::from(index);
             let shown = line.shown[at];
             if shown != 0 {

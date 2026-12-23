@@ -140,7 +140,9 @@ impl Encoder {
         // of the pixels left are not transparent in each, and its code.
         // Runs of the transparent index are what repeats most, so of
         // strings as long the one with the most of it is written.
-        let (mut matches, mut longer) = ([(0u32, NONE); EITHER], [(0u32, NONE); EITHER]);
+        let mut held = [[(0u32, NONE); EITHER]; 2];
+        let [matches, longer] = &mut held;
+        let (mut matches, mut longer) = (matches, longer);
         let mut at = 0;
         while at < indexes.len() {
             let has_two = is_left(at) && indexes[at] != transparent;
@@ -151,17 +153,30 @@ impl Encoder {
             while at < indexes.len() {
                 let index = indexes[at];
                 let has_two = is_left(at) && index != transparent;
+                if count == 1 && !has_two {
+                    // One string and one index: nearly all of a picture
+                    // that is drawn anew.
+                    let code = self.codes[self.slot(matches[0].1, index)];
+                    if code == 0 {
+                        break;
+                    }
+                    matches[0].1 = code;
+                    at += 1;
+                    continue;
+                }
                 let mut found = 0;
+                let mut add = |cost: u32, code: u16| {
+                    if code != 0 && found < EITHER {
+                        longer[found] = (cost, code);
+                        found += 1;
+                    }
+                };
                 for (cost, code) in &matches[..count] {
-                    for (cost, index) in [(cost + u32::from(has_two), index), (*cost, transparent)]
-                        .into_iter()
-                        .take(1 + usize::from(has_two))
-                    {
-                        let code = self.codes[self.slot(*code, index)];
-                        if code != 0 && found < EITHER {
-                            longer[found] = (cost, code);
-                            found += 1;
-                        }
+                    if has_two {
+                        add(cost + 1, self.codes[self.slot(*code, index)]);
+                        add(*cost, self.codes[self.slot(*code, transparent)]);
+                    } else {
+                        add(*cost, self.codes[self.slot(*code, index)]);
                     }
                 }
                 if found == 0 {
