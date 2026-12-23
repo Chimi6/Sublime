@@ -3,8 +3,8 @@
 Binary-wide measurements, recorded once per release with `bench/run.sh
 binary` rather than in every pair document, where they would go stale
 with the next change. The size line is `size-budget` on the gnu binary
-(what CI checks); the musl static binary is the release asset and is
-recorded beside it. The WebAssembly module (`wasm/`) has its own line
+(what CI checks); the static binary is the release asset (musl through
+1.8.0, glibc since: `linux-release.md`) and is recorded beside it. The WebAssembly module (`wasm/`) has its own line
 against `wasm/size-budget`, and its gzipped size is recorded because
 that is what a browser downloads. Startup is our conversion of a 1 KB
 CSV from its spawn to its exit, less the same for `/bin/true`, the two

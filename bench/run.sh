@@ -248,10 +248,12 @@ if [ "$pair" = binary ]; then
   size_bytes="$(wc -c < "$sublime" | tr -d ' ')"
   size_budget="$(tr -d '[:space:]' < size-budget)"
   row "Binary size, gnu (bytes)" "$size_bytes" "<= ${size_budget} (size-budget, what CI checks)" "$(pass "$(echo "$size_bytes <= $size_budget" | bc -l)")"
-  if command -v rustup >/dev/null && rustup target list --installed | grep -q x86_64-unknown-linux-musl; then
-    cargo build --release --quiet --target x86_64-unknown-linux-musl
-    musl_bytes="$(wc -c < target/x86_64-unknown-linux-musl/release/sublime | tr -d ' ')"
-    row "Binary size, musl static (bytes, the release asset)" "$musl_bytes" "recorded" "n/a"
+  # The Linux download, where a static glibc is installed (libc6-dev on
+  # Ubuntu, glibc-static on Fedora). The download's own is Ubuntu 24.04's.
+  if [ "$(uname -s)" = Linux ] && [ -f "$(cc -print-file-name=libc.a)" ]; then
+    scripts/build-linux.sh > /dev/null 2>&1
+    static_bytes="$(wc -c < "target/$(uname -m)-unknown-linux-gnu/release/sublime" | tr -d ' ')"
+    row "Binary size, static glibc (bytes, as the release asset)" "$static_bytes" "recorded" "n/a"
   fi
   if command -v rustup >/dev/null && rustup target list --installed | grep -q wasm32-unknown-unknown; then
     # As scripts/check-wasm.sh builds it: without this checkout's path in it.

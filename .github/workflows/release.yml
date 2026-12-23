@@ -37,13 +37,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
+          # Static glibc, built by scripts/build-linux.sh. The downloads
+          # were musl through 1.8.0 and keep that name, which scripts
+          # fetch. The glibc that ships is this Ubuntu's: raise the
+          # version on purpose, not with `latest`.
+          - target: x86_64-unknown-linux-gnu
+            name: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
             archive: tar.gz
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            name: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
             archive: tar.gz
-            linker: aarch64-linux-gnu-gcc
           - target: x86_64-apple-darwin
             os: macos-latest
             archive: tar.gz
@@ -59,24 +64,25 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - name: install musl tools
-        if: contains(matrix.target, 'linux-musl')
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: install aarch64 cross linker
-        if: matrix.target == 'aarch64-unknown-linux-musl'
-        run: sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: update glibc and list its source
+        if: runner.os == 'Linux'
+        run: |
+          sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get update
+          sudo apt-get install -y libc6-dev dpkg-dev
       - name: build
         shell: bash
         run: |
-          if [ -n "${{ matrix.linker }}" ]; then
-            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="${{ matrix.linker }}"
+          if [ "$RUNNER_OS" = Linux ]; then
+            scripts/build-linux.sh
+          else
+            cargo build --release --target "${{ matrix.target }}"
           fi
-          cargo build --release --target "${{ matrix.target }}"
       - name: package
         shell: bash
         run: |
           version="${GITHUB_REF_NAME#v}"
-          name="sublime-${version}-${{ matrix.target }}"
+          name="sublime-${version}-${{ matrix.name || matrix.target }}"
           mkdir -p "dist/${name}"
           if [ "${{ matrix.archive }}" = "zip" ]; then
             cp "target/${{ matrix.target }}/release/sublime.exe" "dist/${name}/"
@@ -84,6 +90,9 @@ jobs:
             cp "target/${{ matrix.target }}/release/sublime" "dist/${name}/"
           fi
           cp README.md LICENSE LICENSING.md NOTICE "dist/${name}/"
+          if [ "$RUNNER_OS" = Linux ]; then
+            scripts/glibc-terms.sh "dist/${name}" dist
+          fi
           cd dist
           if [ "${{ matrix.archive }}" = "zip" ]; then
             7z a "${name}.zip" "${name}" > /dev/null
@@ -93,7 +102,7 @@ jobs:
           rm -r "${name}"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
+          name: ${{ matrix.name || matrix.target }}
           path: dist/*
 
   wasm:
@@ -136,8 +145,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          path: dist
-          merge-multiple: true
+          path: parts
+      - name: gather
+        # Both Linux builds bring glibc's source, the same file when they
+        # linked the same version.
+        run: |
+          mkdir dist
+          for part in parts/*/; do
+            cp "$part"* dist/
+          done
       - name: checksums
         run: |
           cd dist
