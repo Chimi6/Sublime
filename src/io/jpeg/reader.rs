@@ -11,6 +11,7 @@ use std::num::Wrapping;
 
 use crate::image::{ColorType, Image};
 use crate::io::png::{Collect, RowSink, RowsError};
+use crate::limits::{Budget, JPEG_SCANS};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JpegError(pub String);
@@ -453,6 +454,11 @@ struct Decoder<'a> {
     /// The end-of-band run carried between blocks of a progressive AC
     /// scan.
     eob_run: u32,
+    /// What is left of the work the buffered scans may take together
+    /// (`limits::JPEG_SCANS`), and what the last one took beyond its
+    /// blocks, charged when another follows it.
+    scan_work: Budget,
+    scan_owes: u64,
     /// A baseline image went to the sink as its one scan was read: no
     /// scan may follow.
     emitted: bool,
@@ -476,6 +482,8 @@ impl<'a> Decoder<'a> {
             notes: JpegNotes::default(),
             coefficients: Vec::new(),
             eob_run: 0,
+            scan_work: Budget::new(JPEG_SCANS),
+            scan_owes: 0,
             emitted: false,
             exif: None,
             profile_parts: Vec::new(),
@@ -1433,7 +1441,7 @@ impl Decoder<'_> {
         if self.coefficients.is_empty() {
             // Two bytes a coefficient over padded planes: the frame's size
             // check counts eight-bit output, which is less than half this.
-            let mut budget = crate::limits::Budget::default();
+            let mut budget = Budget::default();
             for component in &frame.components {
                 let blocks = (component.blocks_wide as u64) * (component.blocks_high as u64);
                 if budget.take(blocks * 128).is_err() {
@@ -1475,6 +1483,8 @@ impl Decoder<'_> {
         self.eob_run = 0;
         let interleaved = scan.members.len() > 1;
         let mut units_done = 0usize;
+        let mut since_marker = 0u32;
+        let mut past_the_end = 0u64;
         // A non-interleaved scan walks the component's own block grid,
         // which is its real size in blocks, not the MCU-padded one.
         let (units_wide, units_high) = if interleaved {
@@ -1485,6 +1495,28 @@ impl Decoder<'_> {
             let samples_high = (frame.height as usize * component.v).div_ceil(frame.v_max);
             (samples_wide.div_ceil(8), samples_high.div_ceil(8))
         };
+        // A scan of a few bytes can go over the whole image, and a file can
+        // hold any number of them.
+        let blocks: usize = if interleaved {
+            let sizes = scan
+                .members
+                .iter()
+                .map(|&position| &scan.components[position]);
+            sizes.map(|c| c.blocks_wide * c.blocks_high).sum()
+        } else {
+            units_wide * units_high
+        };
+        // A refinement looks at every coefficient of its band (which was
+        // checked above for progressive scans alone).
+        let band = if progressive && scan.high > 0 {
+            (scan.spectral_end - scan.spectral_start) as u64 / 8
+        } else {
+            0
+        };
+        let work = blocks as u64 * (1 + band) + std::mem::take(&mut self.scan_owes);
+        if self.scan_work.take(work).is_err() {
+            return fail("more scans than an image of this size may have");
+        }
         for unit_y in 0..units_high {
             for unit_x in 0..units_wide {
                 if self.restart_interval > 0
@@ -1497,9 +1529,10 @@ impl Decoder<'_> {
                     }
                     predictions = [0; 4];
                     self.eob_run = 0;
+                    since_marker = 0;
                 }
                 for position in &scan.members {
-                    let component = scan.components[*position].clone();
+                    let component = &scan.components[*position];
                     let (blocks_x, blocks_y) = if interleaved {
                         (component.h, component.v)
                     } else {
@@ -1558,9 +1591,22 @@ impl Decoder<'_> {
                     }
                 }
                 units_done += 1;
+                // Past a marker the data is zeros, which can spell a symbol
+                // for every coefficient (an end-of-band run spells none).
+                // The marker is seen up to 64 bits early and a unit takes a
+                // bit or more, so a sound scan has no more units than that
+                // after it.
+                if bits.marker.is_some() && self.eob_run == 0 {
+                    since_marker += 1;
+                    if since_marker > 64 {
+                        past_the_end += 1;
+                    }
+                }
             }
         }
         self.at = bits.end_of_scan();
+        let blocks_a_unit = blocks / (units_wide * units_high).max(1);
+        self.scan_owes = past_the_end * blocks_a_unit as u64 * 64;
         Ok(())
     }
 
@@ -1898,5 +1944,46 @@ mod tests {
         let mut bits = Bits::new(&[0b0110_0000], 0);
         ac_refine(&mut bits, &one_code(1), &band(1, 2, 1, 0), 0, &mut block).unwrap();
         assert_eq!((block[1], block[8]), (i16::MAX, 1));
+    }
+
+    /// A progressive gray image of 64 by 64 blocks with `scans` scans of
+    /// `band`, no coded data in any.
+    fn scans_of_nothing(scans: usize, band: [u8; 3]) -> Vec<u8> {
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0];
+        jpeg.extend([1; 64]);
+        jpeg.extend([0xFF, 0xC2, 0, 11, 8, 2, 0, 2, 0, 1, 1, 0x11, 0]);
+        // DC differences of zero, and AC values of one bit.
+        for (class, symbol) in [(0x00, 0x00), (0x10, 0x01)] {
+            jpeg.extend([0xFF, 0xC4, 0, 20, class, 1]);
+            jpeg.extend([0; 15]);
+            jpeg.push(symbol);
+        }
+        for _ in 0..scans {
+            jpeg.extend([0xFF, 0xDA, 0, 8, 1, 1, 0]);
+            jpeg.extend(band);
+        }
+        jpeg.extend([0xFF, 0xD9]);
+        jpeg
+    }
+
+    #[test]
+    fn scans_have_a_budget_between_them() {
+        let blocks = 64 * 64;
+        let run = |scans: usize, band: [u8; 3], units: u64| {
+            let jpeg = scans_of_nothing(scans, band);
+            let mut decoder = Decoder::new(&jpeg);
+            decoder.scan_work = Budget::new(units);
+            decoder.run(&mut Collect::default()).is_ok()
+        };
+        // A pass over the blocks is a unit for each, and what it read
+        // from nothing is charged to the scan after it.
+        assert!(run(1, [1, 63, 0], blocks));
+        assert!(!run(1, [1, 63, 0], blocks - 1));
+        let owed = (blocks - 64) * 64;
+        assert!(run(2, [1, 63, 0], blocks * 2 + owed));
+        assert!(!run(2, [1, 63, 0], blocks * 2 + owed - 1));
+        // Refinements look at the whole band.
+        assert!(run(1, [1, 63, 0x10], blocks * 8));
+        assert!(!run(1, [1, 63, 0x10], blocks * 8 - 1));
     }
 }

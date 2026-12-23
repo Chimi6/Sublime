@@ -239,3 +239,4 @@ jpeg_idct_extremes.jpg png ok
 jpeg_prog_idct_extremes.jpg png ok
 jpeg_prog_refine_past_i16.jpg png ok
 jpeg_scan_no_dc_table.jpg png error
+jpeg_scan_band_backwards.jpg png ok
