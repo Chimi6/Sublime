@@ -8,7 +8,7 @@ use std::io::Read;
 use super::lzw;
 use crate::image::ColorType;
 use crate::image::animation::{
-    AnimationNotes, Canvas, Delay, Disposal, Frame, FrameSource, Info, Rect,
+    AnimationNotes, Canvas, Delay, Disposal, Frame, FrameSource, Info, Rect, TOO_LARGE,
 };
 use crate::io::png::{PngError, RowSink, RowsError};
 
@@ -112,6 +112,8 @@ pub struct GifReader<'a> {
     indexes: Vec<u8>,
     notes: AnimationNotes,
     has_image: bool,
+    /// The most pixels held of a canvas or an image.
+    most: u64,
     /// Nothing follows `next`.
     is_ended: bool,
 }
@@ -121,10 +123,16 @@ const BLACK: [u8; 4] = [0, 0, 0, 255];
 impl<'a> GifReader<'a> {
     /// Reads up to the first image.
     pub fn new(reader: impl Read + 'a) -> Result<GifReader<'a>, RowsError> {
-        GifReader::open(Box::new(reader))
+        GifReader::open(Box::new(reader), crate::limits::CANVAS)
     }
 
-    fn open(reader: Box<dyn Read + 'a>) -> Result<GifReader<'a>, RowsError> {
+    /// As `new`, refused when the canvas has more than `most` pixels, before
+    /// room is made for any.
+    pub fn with_limit(reader: impl Read + 'a, most: u64) -> Result<GifReader<'a>, RowsError> {
+        GifReader::open(Box::new(reader), most)
+    }
+
+    fn open(reader: Box<dyn Read + 'a>, most: u64) -> Result<GifReader<'a>, RowsError> {
         let mut bytes = Bytes {
             reader,
             buffer: vec![0; PIECE],
@@ -153,11 +161,12 @@ impl<'a> GifReader<'a> {
             },
             palette,
             local: Box::new([BLACK; 256]),
-            canvas: Canvas::new(1, 1).map_err(std::io::Error::from)?,
+            canvas: Canvas::new(1, 1, 1).map_err(std::io::Error::from)?,
             next: None,
             indexes: Vec::new(),
             notes: AnimationNotes::default(),
             has_image: false,
+            most: most.min(crate::limits::CANVAS),
             is_ended: false,
         };
         gif.advance()?;
@@ -169,10 +178,13 @@ impl<'a> GifReader<'a> {
         let info = &mut gif.info;
         info.width = info.width.max(first.rect.x + first.rect.width);
         info.height = info.height.max(first.rect.y + first.rect.height);
-        gif.canvas = match Canvas::new(info.width, info.height) {
-            Ok(canvas) => canvas,
-            Err(_) => return fail("the GIF's screen has no pixels or too many"),
+        if info.width == 0 || info.height == 0 {
+            return fail("the GIF's screen has no pixels");
+        }
+        let Ok(canvas) = Canvas::new(info.width, info.height, most) else {
+            return fail(TOO_LARGE);
         };
+        gif.canvas = canvas;
         Ok(gif)
     }
 
@@ -230,11 +242,12 @@ impl<'a> GifReader<'a> {
                 Some(0x3b) => return Ok(()),
                 None if self.has_image => {
                     self.notes
-                        .odd("the GIF has no trailer: it may be cut short");
+                        .odd("no-trailer", "the GIF has no trailer: it may be cut short");
                     return Ok(());
                 }
                 Some(_) if self.has_image => {
                     self.notes.odd(
+                        "trailing-data",
                         "what follows the GIF's last whole image is not GIF data and is left out",
                     );
                     return Ok(());
@@ -327,8 +340,8 @@ impl<'a> GifReader<'a> {
             shown.height
         };
         let count = u64::from(rect.width) * u64::from(rows);
-        if count > crate::limits::CANVAS {
-            return fail("a GIF image has too many pixels to hold");
+        if count > self.most {
+            return fail(TOO_LARGE);
         }
         let length = if shown.is_empty() { 0 } else { count as usize };
         if self.indexes.len() < length {
@@ -354,8 +367,10 @@ impl<'a> GifReader<'a> {
             }
         }
         if filled < length {
-            self.notes
-                .odd("an image's data ends before its last row: the rest is not drawn");
+            self.notes.odd(
+                "short-image",
+                "an image's data ends before its last row: the rest is not drawn",
+            );
         }
 
         let palette = if has_own_palette {

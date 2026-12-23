@@ -790,9 +790,9 @@
         return {};
       },
       // Animations by frames (`sublime-animation.js` on the page).
-      animOpen: ({ bytes }) => {
+      animOpen: ({ bytes, maxPixels }) => {
         // The module takes the buffer over.
-        const handle = exports.anim_open(place(bytes), bytes.length);
+        const handle = exports.anim_open(place(bytes), bytes.length, maxPixels);
         return { handle, message: message() };
       },
       animNext: ({ handle }) => {
@@ -812,13 +812,21 @@
         const optionBytes = new TextEncoder().encode(settings.options);
         const formatPointer = place(formatBytes);
         const optionsPointer = place(optionBytes);
+        const palettePointer = place(settings.palette);
         const handle = exports.frames_open(
-          settings.width, settings.height, settings.plays, settings.frames, settings.opaque,
-          formatPointer, formatBytes.length, optionsPointer, optionBytes.length,
+          settings.width, settings.height, settings.plays, settings.frames, settings.flags, settings.colors, settings.lossy,
+          formatPointer, formatBytes.length, optionsPointer, optionBytes.length, palettePointer, settings.palette.length,
         );
+        exports.dealloc(palettePointer, settings.palette.length);
         exports.dealloc(optionsPointer, optionBytes.length);
         exports.dealloc(formatPointer, formatBytes.length);
         return { handle, message: message() };
+      },
+      framesObserve: ({ handle, bytes }) => {
+        const pointer = place(bytes);
+        const code = exports.frames_observe(handle, pointer, bytes.length);
+        exports.dealloc(pointer, bytes.length);
+        return { code, message: message() };
       },
       framesAdd: ({ handle, bytes, fraction, changed }) => {
         const pointer = place(bytes);

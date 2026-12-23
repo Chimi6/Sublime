@@ -239,16 +239,19 @@ export class Sublime {
    * Opens a GIF, an animated PNG or an animated WebP for its frames:
    * `bytes` is the file (a typed array, DataView or ArrayBuffer), its
    * format told by its content. Returns an `Animation`: `{ format, width,
-   * height, plays, frameCount, delays, duration }`, and `nextFrame()`, which
-   * gives each frame composed as a player shows it, or a `for` loop over it.
-   * Frames are decoded one at a time and never held; the file's bytes are
-   * copied into the module and held until `close()`. A still image of these
-   * formats is an animation of one frame. Throws an Error with the reason
-   * when the file cannot be read. See `sublime-animation.js`.
+   * height, plays, frameCount, delays, duration, broken, warnings }`, known
+   * before any frame is decoded, and `nextFrame()`, which gives each frame
+   * composed as a player shows it, or a `for` loop over it. Frames are
+   * decoded one at a time and never held; the file's bytes are copied into
+   * the module and held until `close()`. A still image of these formats is
+   * an animation of one frame. A file cut short or damaged gives the whole
+   * frames before the break (`broken` says why it stops). `maxPixels`
+   * refuses a larger canvas before room is made for it. Throws an
+   * `AnimationError` with a `code`. See `sublime-animation.js`.
    */
-  openAnimation(bytes) {
+  openAnimation(bytes, options = {}) {
     const backend = this.#animationBackend();
-    return this.#animationCode.openAnimation(backend, Sublime.#bytes(bytes, "the animation"));
+    return this.#animationCode.openAnimation(backend, Sublime.#bytes(bytes, "the animation"), options);
   }
 
   /**
@@ -256,8 +259,12 @@ export class Sublime {
    * `format`: "gif", "apng" or "webp" (lossless). `options`: `width` and
    * `height`; `plays` (0, the default, is without end); `effort`; for GIF
    * `quality` (1 to 100, default 90) and `dither` ("diffusion", "ordered",
-   * "none"); for APNG `alpha: false` when no frame has transparency (a
-   * smaller file) and `frameCount` when it is known; and `onData(bytes,
+   * "none"), `colors` (2 to 256) and `lossy` (0 to 200), with
+   * `observe(pixels)` for one palette over all frames; for GIF and APNG a
+   * `palette` kept in its order; for APNG `alpha: false` when no frame has
+   * transparency (a smaller file) and `frameCount` when it is known;
+   * `mergeRepeats` to leave out frames the same as the one before (which is
+   * shown for longer); and `onData(bytes,
    * position)` to be given the file as it is made. Returns an
    * `AnimationEncoder` with `addFrame(pixels, { delay })` and `finish()`.
    * The rectangle stored of each frame, its palette and its disposal are

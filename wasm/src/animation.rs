@@ -9,8 +9,8 @@ use std::io::Write;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use sublime::converters::frames::{FrameOptions, frame_sink, open_frames};
-use sublime::image::animation::{Delay, Frame, FrameSink, FrameSource, Patch, Rect};
+use sublime::converters::frames::{FrameError, FrameOptions, frame_sink, open_frames, scan_frames};
+use sublime::image::animation::{Delay, Frame, FrameSink, FrameSource, Oddity, Patch, Rect};
 
 /// The most animations and the most encoders open at once: a guard against
 /// a page that never closes them.
@@ -28,6 +28,7 @@ impl AsRef<[u8]> for File {
 
 struct Open {
     file: File,
+    most_pixels: u64,
     frames: Box<dyn FrameSource>,
 }
 
@@ -70,77 +71,102 @@ fn keep<T>(places: &mut Vec<Option<T>>, item: T) -> Result<usize, String> {
     Ok(places.len() - 1)
 }
 
-/// Opens a file; its number, and what it is as JSON: `{"format","width",
-/// "height","plays","delays":[[numerator,denominator],...]}`. The frames
-/// are counted without being decoded; a file cut short lists those before
-/// the cut and says so as `error`.
-pub fn open(bytes: Vec<u8>) -> Result<(usize, String), String> {
-    let file = File(Arc::new(bytes));
-    let (format, mut counted) = open_frames(file.clone()).map_err(|error| error.to_string())?;
-    let mut delays = String::new();
-    let mut error = None;
-    loop {
-        match counted.skip_frame() {
-            Ok(Some(delay)) => {
-                if !delays.is_empty() {
-                    delays.push(',');
-                }
-                delays.push_str(&format!("[{},{}]", delay.numerator, delay.denominator));
-            }
-            Ok(None) => break,
-            Err(failure) => {
-                error = Some(message(failure));
-                break;
-            }
-        }
-    }
-    let info = counted.info();
-    let mut json = format!(
-        "{{\"format\":\"{format}\",\"width\":{},\"height\":{},\"plays\":{},\"delays\":[{delays}],\"error\":",
-        info.width, info.height, info.plays
-    );
-    match error {
-        Some(error) => super::json_string(&mut json, &error),
-        None => json.push_str("null"),
-    }
+/// An error as JSON: `{"code","message"}`.
+pub fn error_json(code: &str, message: &str) -> String {
+    let mut json = String::from("{\"code\":");
+    super::json_string(&mut json, code);
+    json.push_str(",\"message\":");
+    super::json_string(&mut json, message);
     json.push('}');
-    drop(counted);
-    let (_, frames) = open_frames(file.clone()).map_err(|error| error.to_string())?;
-    let handle = OPEN.with(|places| keep(&mut places.borrow_mut(), Open { file, frames }))?;
+    json
+}
+
+fn failed(error: &FrameError) -> String {
+    error_json(error.code, &error.message)
+}
+
+fn oddities_json(oddities: &[Oddity]) -> String {
+    let list: Vec<String> = oddities
+        .iter()
+        .map(|oddity| error_json(oddity.code, oddity.message))
+        .collect();
+    format!("[{}]", list.join(","))
+}
+
+/// Opens a file of a canvas of at most `most_pixels`; its number, and what it
+/// is as JSON: `{"format","width","height","plays","delays":[[numerator,
+/// denominator],...],"broken","warnings":[{"code","message"},...]}`. The
+/// frames are counted without being decoded; `broken` is null, or for a file
+/// cut short why there are none after them. An error is JSON too.
+pub fn open(bytes: Vec<u8>, most_pixels: u64) -> Result<(usize, String), String> {
+    let file = File(Arc::new(bytes));
+    let scan = scan_frames(file.as_ref(), most_pixels).map_err(|error| failed(&error))?;
+    if let (true, Some(broken)) = (scan.delays.is_empty(), &scan.broken) {
+        return Err(failed(broken));
+    }
+    let (_, frames) = open_frames(file.clone(), most_pixels).map_err(|error| failed(&error))?;
+    let delays: Vec<String> = scan
+        .delays
+        .iter()
+        .map(|delay| format!("[{},{}]", delay.numerator, delay.denominator))
+        .collect();
+    let json = format!(
+        "{{\"format\":\"{}\",\"width\":{},\"height\":{},\"plays\":{},\"delays\":[{}],\"broken\":{},\"warnings\":{}}}",
+        scan.format,
+        scan.info.width,
+        scan.info.height,
+        scan.info.plays,
+        delays.join(","),
+        scan.broken.as_ref().map_or("null".to_string(), failed),
+        oddities_json(&scan.oddities),
+    );
+    let open = Open {
+        file,
+        most_pixels,
+        frames,
+    };
+    let handle = OPEN
+        .with(|places| keep(&mut places.borrow_mut(), open))
+        .map_err(|message| error_json("failed", &message))?;
     Ok((handle, json))
 }
 
-fn message(error: sublime::io::png::RowsError) -> String {
-    match error {
-        sublime::io::png::RowsError::Png(error) => error.to_string(),
-        sublime::io::png::RowsError::Io(error) => error.to_string(),
-    }
+/// What `next` came to.
+pub enum Next {
+    /// A frame: what is said of it, as JSON.
+    Frame(String),
+    End,
+    /// The file is broken here: why, as JSON.
+    Broken(String),
 }
 
-/// Composes the next frame. True with its delay and what changed as
-/// numbers between spaces (`numerator denominator x y width height`) in
-/// `text` and its pixels in `pixels`; false after the last.
-pub fn next(handle: usize, text: &mut String, pixels: &mut Vec<u8>) -> Result<bool, String> {
+/// Composes the next frame into `pixels`, with `{"delay":[numerator,
+/// denominator],"changed":[x,y,width,height],"warnings":[...]}` said of it.
+pub fn next(handle: usize, pixels: &mut Vec<u8>) -> Result<Next, String> {
     OPEN.with(|places| {
         let mut places = places.borrow_mut();
         let Some(open) = places.get_mut(handle).and_then(Option::as_mut) else {
-            return Err("this animation is closed".to_string());
+            return Err(error_json("failed", "this animation is closed"));
         };
-        let Some(frame) = open.frames.next_frame().map_err(message)? else {
-            return Ok(false);
+        let said = match open.frames.next_frame() {
+            Ok(None) => return Ok(Next::End),
+            Err(error) => return Ok(Next::Broken(failed(&FrameError::from(error)))),
+            Ok(Some(frame)) => {
+                pixels.extend_from_slice(frame.pixels);
+                let Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                } = frame.changed;
+                format!(
+                    "\"delay\":[{},{}],\"changed\":[{x},{y},{width},{height}]",
+                    frame.delay.numerator, frame.delay.denominator
+                )
+            }
         };
-        let Rect {
-            x,
-            y,
-            width,
-            height,
-        } = frame.changed;
-        *text = format!(
-            "{} {} {x} {y} {width} {height}",
-            frame.delay.numerator, frame.delay.denominator
-        );
-        pixels.extend_from_slice(frame.pixels);
-        Ok(true)
+        let warnings = oddities_json(&open.frames.notes().oddities);
+        Ok(Next::Frame(format!("{{{said},\"warnings\":{warnings}}}")))
     })
 }
 
@@ -149,10 +175,10 @@ pub fn rewind(handle: usize) -> Result<(), String> {
     OPEN.with(|places| {
         let mut places = places.borrow_mut();
         let Some(open) = places.get_mut(handle).and_then(Option::as_mut) else {
-            return Err("this animation is closed".to_string());
+            return Err(error_json("failed", "this animation is closed"));
         };
-        let (_, frames) = open_frames(open.file.clone()).map_err(|error| error.to_string())?;
-        open.frames = frames;
+        let opened = open_frames(open.file.clone(), open.most_pixels);
+        open.frames = opened.map_err(|error| failed(&error))?.1;
         Ok(())
     })
 }
@@ -167,11 +193,7 @@ pub fn close(handle: usize) {
 }
 
 /// Opens an encoder; its number.
-pub fn encoder(
-    format: &str,
-    size: (u32, u32),
-    options: &FrameOptions,
-) -> Result<usize, String> {
+pub fn encoder(format: &str, size: (u32, u32), options: &FrameOptions) -> Result<usize, String> {
     let written = Written::default();
     let sink =
         frame_sink(format, written.clone(), size, options).map_err(|error| error.to_string())?;
@@ -181,6 +203,20 @@ pub fn encoder(
         size,
     };
     ENCODERS.with(|places| keep(&mut places.borrow_mut(), encoder))
+}
+
+/// Shows an encoder a frame's pixels, for a palette of all of them.
+pub fn observe(handle: usize, pixels: &[u8]) -> Result<(), String> {
+    ENCODERS.with(|places| {
+        let mut places = places.borrow_mut();
+        let Some(encoder) = places.get_mut(handle).and_then(Option::as_mut) else {
+            return Err("this encoder is finished".to_string());
+        };
+        encoder
+            .sink
+            .observe(pixels)
+            .map_err(|error| error.to_string())
+    })
 }
 
 /// Adds a frame; the bytes of the file it completed.
@@ -201,7 +237,10 @@ pub fn add(
             delay,
             changed: changed.unwrap_or(Rect::whole(width, height)),
         };
-        encoder.sink.frame(&frame).map_err(|error| error.to_string())?;
+        encoder
+            .sink
+            .frame(&frame)
+            .map_err(|error| error.to_string())?;
         Ok(std::mem::take(&mut *encoder.written.0.borrow_mut()))
     })
 }

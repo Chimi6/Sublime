@@ -2432,20 +2432,27 @@ pub extern "C" fn aac_close(handle: u32) {
 
 #[cfg(any(feature = "images", not(feature = "trimmed")))]
 /// Opens the animation in the `len` bytes at `ptr`, which the module takes
-/// over (the host does not release them). Its number, with what it is as
-/// JSON in the message buffer (`animation::open`); or -1 and why not.
+/// over (the host does not release them), refused when its canvas has more
+/// than `most_pixels` (0: the module's own limit). Its number, with what it
+/// is as JSON in the message buffer (`animation::open`); or -1 and why not,
+/// as `{"code","message"}`.
 ///
 /// # Safety
 ///
 /// `ptr` must have come from `alloc(len)`, filled, and must not be used
 /// again.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn anim_open(ptr: *mut u8, len: usize) -> i32 {
+pub unsafe extern "C" fn anim_open(ptr: *mut u8, len: usize, most_pixels: f64) -> i32 {
     reset();
     // SAFETY: the caller upholds the contract above: this is the vector
     // `alloc` forgot, now with its bytes written.
     let bytes = unsafe { Vec::from_raw_parts(ptr, len, len.max(1)) };
-    match animation::open(bytes) {
+    let most_pixels = if most_pixels > 0.0 {
+        most_pixels as u64
+    } else {
+        image_frames::MOST_PIXELS
+    };
+    match animation::open(bytes, most_pixels) {
         Ok((handle, info)) => {
             set_message(&info);
             i32::try_from(handle).unwrap_or(-1)
@@ -2459,25 +2466,22 @@ pub unsafe extern "C" fn anim_open(ptr: *mut u8, len: usize) -> i32 {
 
 #[cfg(any(feature = "images", not(feature = "trimmed")))]
 /// The next frame of animation `handle`: 1 with its pixels in the output
-/// buffer (RGBA, the whole canvas) and `numerator denominator x y width
-/// height` in the message buffer (its delay in seconds and what changed),
-/// 0 after the last, or 2 and why not.
+/// buffer (RGBA, the whole canvas) and what is said of it as JSON in the
+/// message buffer (`animation::next`), 0 after the last, 2 where the file is
+/// broken and why, or 3 when there is no such animation.
 #[unsafe(no_mangle)]
 pub extern "C" fn anim_next(handle: u32) -> u32 {
     reset();
-    let mut text = String::new();
     let mut pixels = Vec::new();
-    match animation::next(handle as usize, &mut text, &mut pixels) {
-        Ok(is_frame) => {
-            set_message(&text);
-            OUTPUT.with(|output| *output.borrow_mut() = pixels);
-            u32::from(is_frame)
-        }
-        Err(message) => {
-            set_message(&message);
-            2
-        }
-    }
+    let (code, message) = match animation::next(handle as usize, &mut pixels) {
+        Ok(animation::Next::Frame(said)) => (1, said),
+        Ok(animation::Next::End) => (0, String::new()),
+        Ok(animation::Next::Broken(why)) => (2, why),
+        Err(message) => (3, message),
+    };
+    OUTPUT.with(|output| *output.borrow_mut() = pixels);
+    set_message(&message);
+    code
 }
 
 #[cfg(any(feature = "images", not(feature = "trimmed")))]
@@ -2505,12 +2509,15 @@ pub extern "C" fn anim_close(handle: u32) {
 /// Opens an encoder of frames `width` by `height` as the format named at
 /// `to_ptr` (`gif`, `apng` or `webp`), played `plays` times (0: without
 /// end), of `frames` frames (0: not known). `options` are as
-/// `convert_with`'s (`quality`, `dither`, `effort`); `opaque` is not 0 when
-/// no frame has transparency. Its number, or -1 and why not.
+/// `convert_with`'s (`quality`, `dither`, `effort`); of `flags`, 1 says that
+/// no frame has transparency and 2 that a frame the same as the one before
+/// is left out. For a GIF, `colors` is the most of a palette (0: 256) and
+/// `lossy` 0 to 200. The palette is RGBA, 4 bytes a colour, none for one of
+/// the encoder's choosing. Its number, or -1 and why not.
 ///
 /// # Safety
 ///
-/// The two pointer and length pairs must describe regions the host wrote
+/// The three pointer and length pairs must describe regions the host wrote
 /// into memory from `alloc` and keeps alive for the whole call.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
@@ -2519,18 +2526,23 @@ pub unsafe extern "C" fn frames_open(
     height: u32,
     plays: u32,
     frames: u32,
-    opaque: u32,
+    flags: u32,
+    colors: u32,
+    lossy: u32,
     to_ptr: *const u8,
     to_len: usize,
     options_ptr: *const u8,
     options_len: usize,
+    palette_ptr: *const u8,
+    palette_len: usize,
 ) -> i32 {
     reset();
     // SAFETY: the caller upholds the contract above.
-    let (to, options) = unsafe {
+    let (to, options, palette) = unsafe {
         (
             std::slice::from_raw_parts(to_ptr, to_len),
             std::slice::from_raw_parts(options_ptr, options_len),
+            std::slice::from_raw_parts(palette_ptr, palette_len),
         )
     };
     let opened = parse_options(options).and_then(|(options, _)| {
@@ -2539,7 +2551,14 @@ pub unsafe extern "C" fn frames_open(
             quality: options.quality,
             dither: options.dither.unwrap_or_default(),
             effort: options.effort.unwrap_or_default(),
-            opaque: opaque != 0,
+            opaque: flags & 1 != 0,
+            merges: flags & 2 != 0,
+            colors: u16::try_from(colors).ok().filter(|colors| *colors > 0),
+            lossy: lossy.min(200) as u8,
+            palette: palette
+                .chunks_exact(4)
+                .map(|color| [color[0], color[1], color[2], color[3]])
+                .collect(),
             frames: (frames > 0).then_some(frames),
         };
         let format = std::str::from_utf8(to).map_err(|error| error.to_string())?;
@@ -2550,6 +2569,29 @@ pub unsafe extern "C" fn frames_open(
         Err(message) => {
             set_message(&message);
             -1
+        }
+    }
+}
+
+#[cfg(any(feature = "images", not(feature = "trimmed")))]
+/// Shows encoder `handle` the `len` bytes of RGBA pixels of a frame before
+/// the first is added: a GIF then has one palette, for all it was shown. 0,
+/// or 1 and why not.
+///
+/// # Safety
+///
+/// `ptr` and `len` must describe a region the host wrote into memory from
+/// `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn frames_observe(handle: u32, ptr: *const u8, len: usize) -> u32 {
+    reset();
+    // SAFETY: the caller upholds the contract above.
+    let pixels = unsafe { std::slice::from_raw_parts(ptr, len) };
+    match animation::observe(handle as usize, pixels) {
+        Ok(()) => 0,
+        Err(message) => {
+            set_message(&message);
+            FAILED
         }
     }
 }

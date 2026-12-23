@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use sublime::converter::{ConvertError, ConvertOptions, Input};
-use sublime::converters::frames::{FrameOptions, frame_sink, open_frames};
+use sublime::converters::frames::{
+    FrameError, FrameOptions, MOST_PIXELS, frame_sink, open_frames, scan_frames,
+};
 use sublime::event::{CollectingSink, Context, Event};
 use sublime::format::{Dither, Effort, find_by_id};
 use sublime::image::animation::{Delay, Frame, FrameSink, FrameSource, Rect};
@@ -87,7 +89,7 @@ fn only_changed_there(last: &[u8], frame: &Frame<'_>, width: u32) {
 }
 
 fn read(bytes: &[u8]) -> Held {
-    let (_, mut source) = open_frames(bytes).unwrap();
+    let (_, mut source) = open_frames(bytes, MOST_PIXELS).unwrap();
     hold(&mut *source)
 }
 
@@ -185,7 +187,7 @@ fn skipping_counts_the_frames_and_their_time() {
         for path in fixtures(extension) {
             let bytes = std::fs::read(&path).unwrap();
             let delays: Vec<f64> = read(&bytes).frames.iter().map(|frame| frame.1).collect();
-            let (_, mut source) = open_frames(bytes).unwrap();
+            let (_, mut source) = open_frames(bytes, MOST_PIXELS).unwrap();
             let mut skipped = Vec::new();
             while let Ok(Some(delay)) = source.skip_frame() {
                 skipped.push(delay.milliseconds());
@@ -386,6 +388,10 @@ fn delays_are_kept_as_stated_and_round_without_drifting() {
     // An APNG holds any fraction of 16 bits.
     let (file, _) = write("apng", &held(1000.0 / 64.0, 2), &FrameOptions::default());
     assert_eq!(read(&file).frames[0].1, 15.625);
+    // And the nearest one to what does not fit: a 30th of a second.
+    let (file, losses) = write("apng", &held(100.0 / 3.0, 2), &FrameOptions::default());
+    assert_eq!(read(&file).frames[0].1, 1000.0 / 30.0);
+    assert!(losses.is_empty());
 }
 
 #[test]
@@ -486,7 +492,7 @@ fn every_frame_is_resized() {
 #[test]
 fn cut_and_damaged_files_end_cleanly() {
     let drain = |bytes: &[u8]| -> usize {
-        let Ok((_, mut source)) = open_frames(bytes) else {
+        let Ok((_, mut source)) = open_frames(bytes, MOST_PIXELS) else {
             return 0;
         };
         let mut count = 0;
@@ -633,4 +639,399 @@ fn writers_refuse_what_is_not_a_frame() {
         assert!(frame_sink(format, Vec::new(), (side, 1), &FrameOptions::default()).is_err());
     }
     assert!(frame_sink("bmp", Vec::new(), (1, 1), &FrameOptions::default()).is_err());
+}
+
+/// The frames of a file up to where it breaks, and why it does.
+fn read_to_break(bytes: &[u8]) -> (usize, Option<FrameError>) {
+    let (_, mut source) = open_frames(bytes, MOST_PIXELS).unwrap();
+    let mut count = 0;
+    loop {
+        match source.next_frame() {
+            Ok(Some(_)) => count += 1,
+            Ok(None) => return (count, None),
+            Err(error) => return (count, Some(FrameError::from(error))),
+        }
+    }
+}
+
+/// Every fixture cut at every byte: what a scan counts is what can be read,
+/// the code says the file was cut, and nothing is an error for all of it once
+/// a frame is there whole.
+#[test]
+fn a_cut_file_gives_its_whole_frames_and_says_it_was_cut() {
+    for extension in ["gif", "apng", "webp"] {
+        for path in fixtures(extension) {
+            let bytes = std::fs::read(&path).unwrap();
+            let whole = scan_frames(&bytes, MOST_PIXELS).unwrap();
+            assert!(whole.broken.is_none(), "{}", path.display());
+            assert_eq!(whole.info.frames, Some(whole.delays.len() as u32));
+            for end in 0..bytes.len() {
+                let what = format!("{} cut at {end}", path.display());
+                let cut = &bytes[..end];
+                let scan = match scan_frames(cut, MOST_PIXELS) {
+                    Ok(scan) => scan,
+                    Err(error) => {
+                        let expected = if end < 12 { &error.code } else { &"truncated" };
+                        assert_eq!(&error.code, expected, "{what}: {error}");
+                        continue;
+                    }
+                };
+                assert_eq!(scan.delays, whole.delays[..scan.delays.len()], "{what}");
+                assert_eq!(
+                    (scan.info.width, scan.info.height),
+                    (whole.info.width, whole.info.height)
+                );
+                let (count, broken) = read_to_break(cut);
+                assert_eq!(count, scan.delays.len(), "{what}");
+                assert_eq!(broken, scan.broken, "{what}");
+                // A GIF may end after any of its images: then only its end
+                // mark is missing.
+                let says_so = scan.broken.map(|broken| broken.code) == Some("truncated")
+                    || scan
+                        .oddities
+                        .iter()
+                        .any(|oddity| oddity.code == "no-trailer");
+                assert!(says_so || path.ends_with("no-trailer.gif"), "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn damage_inside_a_frame_is_found_there_and_not_before() {
+    let held = made(1);
+    // The LZW data of a GIF's fifth image, and the deflate data of an
+    // APNG's, with its checksum made right again.
+    let (mut gif, _) = write("gif", &held, &FrameOptions::default());
+    let image = gif
+        .windows(3)
+        .enumerate()
+        .filter(|(_, bytes)| bytes == b"\x21\xf9\x04")
+        .nth(4)
+        .unwrap()
+        .0;
+    let flags = gif[image + 17];
+    let table = if flags & 0x80 != 0 {
+        6usize << (flags & 7)
+    } else {
+        0
+    };
+    gif[image + table + 21..image + table + 24].fill(0xff);
+    let (mut apng, _) = write("apng", &held, &FrameOptions::default());
+    let chunk = apng
+        .windows(4)
+        .enumerate()
+        .filter(|(_, kind)| kind == b"fdAT")
+        .nth(3)
+        .unwrap()
+        .0;
+    let length = u32::from_be_bytes(apng[chunk - 4..chunk].try_into().unwrap()) as usize;
+    apng[chunk + 10..chunk + 14].fill(0xff);
+    let checksum = crc32(&apng[chunk..chunk + 4 + length]);
+    apng[chunk + 4 + length..chunk + 8 + length].copy_from_slice(&checksum.to_be_bytes());
+    for (file, name) in [(gif, "gif"), (apng, "apng")] {
+        assert_eq!(
+            scan_frames(&file, MOST_PIXELS).unwrap().delays.len(),
+            9,
+            "{name}"
+        );
+        let (count, broken) = read_to_break(&file);
+        assert_eq!((count, broken.unwrap().code), (4, "damaged"), "{name}");
+    }
+}
+
+#[test]
+fn a_canvas_over_the_limit_is_refused_by_name() {
+    for (extension, name) in [
+        ("gif", "keep"),
+        ("apng", "palette"),
+        ("webp", "clears0-blends0"),
+    ] {
+        let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/animation");
+        let bytes = std::fs::read(format!("{directory}/{name}.{extension}")).unwrap();
+        assert!(open_frames(&bytes[..], 320).is_ok());
+        let refused = open_frames(&bytes[..], 319).err().unwrap();
+        assert_eq!(refused.code, "too-large", "{extension}: {refused}");
+    }
+    // Three billion pixels of GIF, and of a still PNG and WebP.
+    let refused = open_frames(&hollow(55_000, 1, 1)[..], MOST_PIXELS).err();
+    assert_eq!(refused.unwrap().code, "too-large");
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\xd0\0\0\0\xd0\0\x08\x06\0\0\0".to_vec();
+    let checksum = crc32(&png[12..]);
+    png.extend_from_slice(&checksum.to_be_bytes());
+    assert_eq!(
+        open_frames(png, MOST_PIXELS).err().unwrap().code,
+        "too-large"
+    );
+    let refused = open_frames(&b"BM and what follows"[..], MOST_PIXELS).err();
+    assert_eq!(refused.unwrap().code, "not-animation");
+}
+
+/// How many colour tables a GIF of ours has after its shared one.
+fn local_tables(gif: &[u8]) -> usize {
+    gif.windows(18)
+        .filter(|bytes| bytes.starts_with(b"\x21\xf9\x04") && bytes[8] == 0x2c)
+        .filter(|bytes| bytes[17] & 0x80 != 0)
+        .count()
+}
+
+fn drifting(frames: u32) -> Held {
+    Held {
+        width: 90,
+        height: 70,
+        plays: 0,
+        frames: (0..frames)
+            .map(|step| (photographic(90, 70, step * 9, false), 50.0))
+            .collect(),
+    }
+}
+
+/// Writes a GIF of one palette over all frames.
+fn write_observed(held: &Held, options: &FrameOptions) -> Vec<u8> {
+    let mut file = Vec::new();
+    let mut sink = frame_sink("gif", &mut file, (held.width, held.height), options).unwrap();
+    for (pixels, _) in &held.frames {
+        sink.observe(pixels).unwrap();
+    }
+    for (pixels, delay) in &held.frames {
+        sink.frame(&Frame {
+            pixels,
+            delay: Delay::from_milliseconds(*delay as u32),
+            changed: Rect::whole(held.width, held.height),
+        })
+        .unwrap();
+    }
+    assert!(sink.observe(&held.frames[0].0).is_err());
+    sink.finish().unwrap();
+    drop(sink);
+    file
+}
+
+#[test]
+fn observed_frames_share_one_palette() {
+    let held = drifting(6);
+    let colors = |held: &Held| {
+        let mut colors: Vec<[u8; 4]> = held
+            .frames
+            .iter()
+            .flat_map(|(pixels, _)| pixels.chunks_exact(4))
+            .map(|pixel| pixel.try_into().unwrap())
+            .collect();
+        colors.sort_unstable();
+        colors.dedup();
+        colors
+    };
+    let (own, _) = write("gif", &held, &FrameOptions::default());
+    assert!(local_tables(&own) > 0);
+    for (most, dither) in [
+        (256, Dither::Diffusion),
+        (256, Dither::None),
+        (16, Dither::Ordered),
+    ] {
+        let options = FrameOptions {
+            colors: Some(most),
+            dither,
+            ..FrameOptions::default()
+        };
+        let file = write_observed(&held, &options);
+        assert_eq!(local_tables(&file), 0);
+        let back = read(&file);
+        assert_eq!(back.frames.len(), 6);
+        assert!(colors(&back).len() <= usize::from(most), "{most}");
+        // And a palette a frame keeps to the count too.
+        let (file, _) = write("gif", &held, &options);
+        for frame in &read(&file).frames[..1] {
+            let one = Held {
+                frames: vec![frame.clone()],
+                ..held.clone()
+            };
+            assert!(colors(&one).len() <= usize::from(most));
+        }
+    }
+    // Few colours are kept exactly.
+    for kind in 0..5 {
+        let held = made(kind);
+        assert!(
+            read(&write_observed(&held, &FrameOptions::default())) == held,
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn lossy_is_smaller_the_more_of_it_and_stays_near() {
+    let held = drifting(5);
+    let mut last = usize::MAX;
+    for lossy in [0, 20, 60, 200] {
+        let options = FrameOptions {
+            lossy,
+            dither: Dither::None,
+            ..FrameOptions::default()
+        };
+        let (file, losses) = write("gif", &held, &options);
+        assert!(file.len() < last, "{lossy}: {} of {last}", file.len());
+        last = file.len();
+        assert_eq!(
+            losses.iter().any(|loss| loss.contains("near ones")),
+            lossy > 0
+        );
+        // No error adds up over the frames.
+        let back = read(&file);
+        for (one, other) in held.frames.iter().zip(&back.frames) {
+            let sum: f64 = one
+                .0
+                .iter()
+                .zip(&other.0)
+                .map(|(one, other)| f64::from(one.abs_diff(*other)).powi(2))
+                .sum();
+            let error = (sum / one.0.len() as f64).sqrt();
+            assert!(error < 8.0 + f64::from(lossy) * 0.3, "{lossy}: {error}");
+        }
+    }
+}
+
+#[test]
+fn a_given_palette_keeps_its_order_and_its_every_colour() {
+    // Translucent colours, two alike, and the clear one in the middle.
+    let palette: Vec<[u8; 4]> = vec![
+        [200, 10, 10, 255],
+        [0, 0, 255, 128],
+        [9, 9, 9, 1],
+        [0, 0, 0, 0],
+        [0, 255, 0, 255],
+        [200, 10, 10, 255],
+        [255, 255, 255, 254],
+    ];
+    let frames: Vec<(Vec<u8>, f64)> = (0..7usize)
+        .map(|step| {
+            let pixels = (0..12 * 9)
+                .flat_map(|at| palette[(at / 3 + step * (at % 5)) % palette.len()])
+                .collect();
+            (pixels, 40.0)
+        })
+        .collect();
+    for count in [1, 7] {
+        let held = Held {
+            width: 12,
+            height: 9,
+            plays: if count == 1 { 1 } else { 0 },
+            frames: frames[..count].to_vec(),
+        };
+        let options = FrameOptions {
+            palette: palette.clone(),
+            frames: Some(count as u32),
+            ..FrameOptions::default()
+        };
+        let (file, _) = write("apng", &held, &options);
+        let mut read = read(&file);
+        // A still image has no time.
+        read.frames.iter_mut().for_each(|frame| frame.1 = 40.0);
+        assert!(read == held, "{count}");
+        let table = file.windows(4).position(|kind| kind == b"PLTE").unwrap() + 4;
+        let alphas = file.windows(4).position(|kind| kind == b"tRNS").unwrap() + 4;
+        for (index, color) in palette.iter().enumerate() {
+            assert_eq!(file[table + index * 3..table + index * 3 + 3], color[..3]);
+            assert_eq!(file[alphas + index], color[3]);
+        }
+    }
+    // A colour that is not in it is refused, not changed.
+    let options = FrameOptions {
+        palette: palette[..3].to_vec(),
+        ..FrameOptions::default()
+    };
+    let mut sink = frame_sink("apng", Vec::new(), (12, 9), &options).unwrap();
+    let whole = Rect::whole(12, 9);
+    let frame = |pixels| Frame {
+        pixels,
+        delay: Delay::ZERO,
+        changed: whole,
+    };
+    let refused = sink
+        .frame(&frame(&frames[0].0))
+        .and_then(|()| sink.finish());
+    assert!(refused.unwrap_err().to_string().contains("palette lacks"));
+
+    // A GIF's in its order too, its frames set in it.
+    let given: Vec<[u8; 4]> = vec![[255, 255, 255, 255], [0, 0, 0, 0], [0, 0, 0, 255]];
+    let options = FrameOptions {
+        palette: given,
+        ..FrameOptions::default()
+    };
+    let (file, _) = write("gif", &drifting(3), &options);
+    assert_eq!(file[13..22], [255, 255, 255, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(local_tables(&file), 0);
+    for (pixels, _) in &read(&file).frames {
+        assert!(
+            pixels
+                .chunks_exact(4)
+                .all(|pixel| matches!(pixel, [0, 0, 0, 255] | [255, 255, 255, 255]))
+        );
+    }
+}
+
+#[test]
+fn repeats_are_merged_when_asked() {
+    let mut held = made(1);
+    held.frames = [0, 0, 0, 1, 1, 2]
+        .iter()
+        .map(|index: &usize| (held.frames[*index].0.clone(), 100.0 / 3.0))
+        .collect();
+    for format in ["gif", "apng", "webp"] {
+        for (merges, count) in [(false, 6), (true, 3)] {
+            let options = FrameOptions {
+                merges,
+                ..FrameOptions::default()
+            };
+            let back = read(&write(format, &held, &options).0);
+            assert_eq!(back.frames.len(), count, "{format}");
+            let total: f64 = back.frames.iter().map(|frame| frame.1).sum();
+            assert!((total - 200.0).abs() < 1.0, "{format}: {total} ms");
+        }
+    }
+    let third = Delay::new(1, 3);
+    assert_eq!(third.plus(third), Delay::new(2, 3));
+    assert_eq!(
+        Delay::from_hundredths(7).plus(Delay::new(1, 1000)),
+        Delay::new(71, 1000)
+    );
+    let long = Delay::new(4_000_000_000, 7).plus(Delay::new(1, 4_000_000_000));
+    assert!((long.milliseconds() - 4e12 / 7.0).abs() < 1000.0);
+}
+
+#[test]
+fn a_gif_is_written_as_its_frames_come() {
+    let held = drifting(5);
+    let written = std::cell::RefCell::new(Vec::new());
+    struct Out<'a>(&'a std::cell::RefCell<Vec<u8>>);
+    impl std::io::Write for Out<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    for format in ["gif", "apng", "webp"] {
+        written.borrow_mut().clear();
+        let mut sink =
+            frame_sink(format, Out(&written), (90, 70), &FrameOptions::default()).unwrap();
+        let mut last = 0;
+        for (index, (pixels, _)) in held.frames.iter().enumerate() {
+            sink.frame(&Frame {
+                pixels,
+                delay: Delay::from_hundredths(5),
+                changed: Rect::whole(90, 70),
+            })
+            .unwrap();
+            let now = written.borrow().len();
+            // Each is written when the one after it is known.
+            assert!(
+                if index == 0 { now == 0 } else { now > last },
+                "{format} {index}"
+            );
+            last = now;
+        }
+        sink.finish().unwrap();
+    }
 }

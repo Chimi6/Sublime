@@ -13,7 +13,7 @@ use super::{PngError, RowSink, RowsError};
 use crate::format::Effort;
 use crate::image::animation::{
     AnimationNotes, Canvas, ColorSet, Delay, Disposal, Frame, FrameSink, FrameSource, Info, Patch,
-    Piece, Planner, Rect, Rules, invalid, over,
+    Piece, Planner, Rect, Rules, TOO_LARGE, invalid, over,
 };
 use crate::image::{ColorType, Image};
 use crate::io::orient::Oriented;
@@ -73,10 +73,16 @@ pub struct ApngReader<'a> {
 impl<'a> ApngReader<'a> {
     /// Reads up to the first image data.
     pub fn new(reader: impl Read + 'a) -> Result<ApngReader<'a>, RowsError> {
-        ApngReader::open(Box::new(reader))
+        ApngReader::open(Box::new(reader), crate::limits::CANVAS)
     }
 
-    fn open(reader: Box<dyn Read + 'a>) -> Result<ApngReader<'a>, RowsError> {
+    /// As `new`, refused when the canvas has more than `most` pixels, before
+    /// room is made for any.
+    pub fn with_limit(reader: impl Read + 'a, most: u64) -> Result<ApngReader<'a>, RowsError> {
+        ApngReader::open(Box::new(reader), most)
+    }
+
+    fn open(reader: Box<dyn Read + 'a>, most: u64) -> Result<ApngReader<'a>, RowsError> {
         let mut source = Source::new(reader);
         if source.exact(SIGNATURE.len())? != SIGNATURE {
             return fail("not a PNG: bad signature");
@@ -90,9 +96,8 @@ impl<'a> ApngReader<'a> {
         let crc = crc32_update(crc32_update(0, b"IHDR"), data);
         let header = parse_header(data)?;
         source.check_crc(crc, b"IHDR")?;
-        let canvas = match Canvas::new(header.width, header.height) {
-            Ok(canvas) => canvas,
-            Err(_) => return fail("the PNG has too many pixels to hold its frames"),
+        let Ok(canvas) = Canvas::new(header.width, header.height, most) else {
+            return fail(TOO_LARGE);
         };
         let info = Info {
             width: header.width,
@@ -585,10 +590,15 @@ pub struct ApngOptions {
     /// Every pixel of every frame is opaque: no alpha channel is written.
     pub opaque: bool,
     /// The colours of every frame, transparency among them, when they are
-    /// known beforehand to be 256 or fewer: they are then written as a
-    /// palette's indexes.
+    /// known beforehand to be 256 or fewer: frames are then written as
+    /// indexes into this palette, which is kept in its order, and one with
+    /// another colour is refused. With a fully transparent colour in it,
+    /// frames can leave out what did not change.
     pub palette: Vec<[u8; 4]>,
     pub effort: Effort,
+    /// Leaves out a frame the same as the one before it, which is then shown
+    /// for the time of both.
+    pub merges: bool,
 }
 
 /// An animated PNG written a frame at a time.
@@ -654,7 +664,7 @@ impl<'a> ApngWriter<'a> {
         sink: Box<dyn Write + 'a>,
         width: u32,
         height: u32,
-        mut options: ApngOptions,
+        options: ApngOptions,
     ) -> io::Result<ApngWriter<'a>> {
         let rules = Rules {
             draws_transparent: true,
@@ -665,26 +675,14 @@ impl<'a> ApngWriter<'a> {
         if options.palette.len() > 256 {
             return Err(invalid("a PNG palette holds 256 colours at most"));
         }
-        // The transparent one first (it is there for what is left as it is,
-        // if there is room), then the partly transparent ones, so that
-        // `tRNS` can stop at the last of them.
-        let is_indexed = !options.palette.is_empty();
-        let has_transparent = is_indexed
-            && (options.palette.len() < 256 || options.palette.iter().any(|color| color[3] == 0));
-        let given = std::mem::take(&mut options.palette);
-        if has_transparent {
-            options.palette.push([0; 4]);
-        }
+        // The palette is written as it is given: which index is which colour
+        // may mean something to whoever reads it.
+        let transparent = options.palette.iter().position(|color| color[3] == 0);
+        let transparent = transparent.and_then(|index| u8::try_from(index).ok());
         let mut colors = ColorSet::new();
-        for opaque in [false, true] {
-            for color in &given {
-                let count = colors.colors.len();
-                if color[3] != 0 && (color[3] == 255) == opaque {
-                    colors.add(u32::from_le_bytes(*color), 256);
-                }
-                if colors.colors.len() > count {
-                    options.palette.push(*color);
-                }
+        for (index, color) in (0u8..=255).zip(&options.palette) {
+            if color[3] != 0 {
+                colors.place(u32::from_le_bytes(*color), index);
             }
         }
         // Indexes are packed in a still image only: ffmpeg composes the
@@ -696,15 +694,17 @@ impl<'a> ApngWriter<'a> {
             5..=16 => 4,
             _ => 8,
         };
+        let mut planner = Planner::new(width, height, rules)?;
+        planner.merges = options.merges;
         Ok(ApngWriter {
-            planner: Planner::new(width, height, rules)?,
+            planner,
             out: Out {
                 sink: Counted { sink, written: 0 },
                 width,
                 height,
                 options,
                 colors,
-                transparent: has_transparent.then_some(0),
+                transparent,
                 depth,
                 frames: 0,
                 sequence: 0,
@@ -743,11 +743,10 @@ impl Out<'_> {
                 .flat_map(|color| color[..3].to_vec())
                 .collect();
             write_chunk(&mut self.sink, b"PLTE", &colors)?;
-            let alphas: Vec<u8> = palette
-                .iter()
-                .map(|color| color[3])
-                .take_while(|alpha| *alpha < 255)
-                .collect();
+            // Up to the last that is not opaque: the rest are.
+            let last = palette.iter().rposition(|color| color[3] != 255);
+            let count = last.map_or(0, |last| last + 1);
+            let alphas: Vec<u8> = palette[..count].iter().map(|color| color[3]).collect();
             if !alphas.is_empty() {
                 write_chunk(&mut self.sink, b"tRNS", &alphas)?;
             }
@@ -798,34 +797,34 @@ impl Out<'_> {
         Ok(())
     }
 
-    /// A delay as two halves of 32 bits: as it is where it fits, in lowest
-    /// terms where that does, and the nearest that fits otherwise.
+    /// A delay as two halves of 32 bits: as it is where it fits, and else the
+    /// nearest fraction that does (33,333 millionths are a 30th).
     fn delay(&mut self, delay: Delay) -> (u16, u16) {
-        let Delay {
-            mut numerator,
-            mut denominator,
-        } = delay;
-        if let (Ok(numerator), Ok(denominator)) =
-            (u16::try_from(numerator), u16::try_from(denominator))
-        {
+        if let (Ok(numerator), Ok(denominator)) = (
+            u16::try_from(delay.numerator),
+            u16::try_from(delay.denominator),
+        ) {
             return (numerator, denominator);
         }
-        let (mut one, mut other) = (numerator, denominator);
-        while other != 0 {
-            (one, other) = (other, one % other);
+        // The continued fraction's convergents, as far as they fit.
+        let (mut above, mut below) = (u64::from(delay.numerator), u64::from(delay.denominator));
+        let (mut last, mut best) = ((0u64, 1u64), (1u64, 0u64));
+        while below != 0 {
+            let whole = above / below;
+            let next = (whole * best.0 + last.0, whole * best.1 + last.1);
+            if next.0 > 65_535 || next.1 > 65_535 {
+                break;
+            }
+            (last, best) = (best, next);
+            (above, below) = (below, above % below);
         }
-        numerator /= one.max(1);
-        denominator /= one.max(1);
-        if let (Ok(numerator), Ok(denominator)) =
-            (u16::try_from(numerator), u16::try_from(denominator))
-        {
-            return (numerator, denominator);
+        if best.1 == 0 {
+            // Eighteen hours and more.
+            best = (65_535, 1);
         }
-        self.has_long_delay = true;
-        let seconds = f64::from(numerator) / f64::from(denominator.max(1));
-        let denominator = (65_535.0 / seconds.max(1.0)).floor().clamp(1.0, 1000.0);
-        let numerator = (seconds * denominator).round().min(65_535.0);
-        (numerator as u16, denominator as u16)
+        let shown = best.0 as f64 * 1000.0 / best.1 as f64;
+        self.has_long_delay |= (shown - delay.milliseconds()).abs() > 0.001;
+        (best.0 as u16, best.1 as u16)
     }
 
     /// The piece's image data, a zlib stream in parts, and whether it is
@@ -885,8 +884,7 @@ impl Out<'_> {
         if color == 0 {
             return self.transparent;
         }
-        let first = u8::from(self.transparent.is_some());
-        self.colors.index(color).map(|index| index + first)
+        self.colors.index(color)
     }
 
     fn stream(&self, piece: &Piece<'_>, blends: bool, filters: bool) -> io::Result<Vec<Vec<u8>>> {
@@ -968,7 +966,7 @@ impl FrameSink for ApngWriter<'_> {
     fn frame(&mut self, frame: &Frame<'_>) -> io::Result<()> {
         let out = &mut self.out;
         self.planner
-            .push(frame, 0, &mut |piece| out.write(piece, false))
+            .push(frame, &mut |piece| out.write(piece, false))
     }
 
     fn finish(&mut self) -> io::Result<Option<Patch>> {

@@ -47,6 +47,31 @@ impl Delay {
         Delay::new(count, 1000)
     }
 
+    /// The two one after the other: exact where a fraction of 32 bits can
+    /// be, else to the microsecond.
+    pub fn plus(self, other: Delay) -> Delay {
+        let below = u64::from(self.denominator);
+        let other_below = u64::from(other.denominator);
+        let (mut one, mut rest) = (below, other_below);
+        while rest != 0 {
+            (one, rest) = (rest, one % rest);
+        }
+        let common = below / one.max(1) * other_below;
+        let above = u64::from(self.numerator) * (common / below.max(1))
+            + u64::from(other.numerator) * (common / other_below.max(1));
+        if let (Ok(numerator), Ok(denominator)) = (u32::try_from(above), u32::try_from(common)) {
+            return Delay::new(numerator, denominator);
+        }
+        let seconds = (self.milliseconds() + other.milliseconds()) / 1000.0;
+        for denominator in [1_000_000, 1000] {
+            let numerator = (seconds * f64::from(denominator)).round();
+            if numerator <= f64::from(u32::MAX) {
+                return Delay::new(numerator as u32, denominator);
+            }
+        }
+        Delay::new(seconds.round() as u32, 1)
+    }
+
     /// The delay the file states, in milliseconds.
     pub fn milliseconds(self) -> f64 {
         f64::from(self.numerator) * 1000.0 / f64::from(self.denominator)
@@ -177,7 +202,11 @@ impl Rect {
 
     /// The items of a row that lie in it, and the rows it covers, of a
     /// canvas `width` pixels wide with `each` items a pixel.
-    fn rows(self, width: u32, each: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    pub(crate) fn rows(
+        self,
+        width: u32,
+        each: usize,
+    ) -> impl Iterator<Item = std::ops::Range<usize>> {
         let stride = width as usize * each;
         let left = self.x as usize * each;
         let length = self.width as usize * each;
@@ -231,7 +260,16 @@ pub struct AnimationNotes {
     /// What the file holds beside its frames, by name, left out.
     pub dropped: Vec<String>,
     /// What was wrong with the file and read past.
-    pub oddities: Vec<&'static str>,
+    pub oddities: Vec<Oddity>,
+}
+
+/// Something wrong with a file that its frames could be read past.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Oddity {
+    /// A short name to tell it by: `no-trailer`, `trailing-data` or
+    /// `short-image`.
+    pub code: &'static str,
+    pub message: &'static str,
 }
 
 impl AnimationNotes {
@@ -241,9 +279,10 @@ impl AnimationNotes {
         }
     }
 
-    pub(crate) fn odd(&mut self, what: &'static str) {
-        if !self.oddities.contains(&what) {
-            self.oddities.push(what);
+    pub(crate) fn odd(&mut self, code: &'static str, message: &'static str) {
+        let oddity = Oddity { code, message };
+        if !self.oddities.contains(&oddity) {
+            self.oddities.push(oddity);
         }
     }
 }
@@ -252,7 +291,12 @@ impl AnimationNotes {
 pub trait FrameSource {
     fn info(&self) -> Info;
 
-    /// The next frame, composed; `None` after the last.
+    /// The next frame, composed; `None` after the last. Its pixels are the
+    /// reader's own canvas, drawn on again by the next call (which the
+    /// borrow rules out): copy them to keep them.
+    ///
+    /// An error is about what comes next: the frames already given were
+    /// whole.
     fn next_frame(&mut self) -> Result<Option<Frame<'_>>, RowsError>;
 
     /// Passes over the next frame without decoding it and says how long it
@@ -275,6 +319,15 @@ pub struct Patch {
 
 /// An animation written a frame at a time.
 pub trait FrameSink {
+    /// Shows a frame to the sink before the first `frame`, for a GIF: its
+    /// colours count towards one palette for the whole animation. Once any
+    /// frame is observed every frame is set in that palette, so all of them
+    /// (or a sample) should be. The other formats keep every colour and
+    /// ignore it. `pixels` is a canvas as in `Frame`.
+    fn observe(&mut self, _pixels: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Takes the next frame: a canvas of the size the sink was made for.
     fn frame(&mut self, frame: &Frame<'_>) -> io::Result<()>;
 
@@ -291,11 +344,20 @@ pub(crate) fn invalid(message: &str) -> io::Error {
 
 /// Whether a canvas of this size may be held.
 pub(crate) fn canvas_fits(width: u32, height: u32) -> bool {
+    canvas_fits_in(width, height, limits::CANVAS)
+}
+
+/// Whether it may be held when at most `most` pixels are.
+fn canvas_fits_in(width: u32, height: u32, most: u64) -> bool {
     width > 0
         && height > 0
         && width.max(height) <= limits::SIDE
-        && u64::from(width) * u64::from(height) <= limits::CANVAS
+        && u64::from(width) * u64::from(height) <= most.min(limits::CANVAS)
 }
+
+/// What a reader says of a canvas past the pixels it may have: refused
+/// before room is made for any. `converters::frames` knows it by these words.
+pub(crate) const TOO_LARGE: &str = "the animation has more pixels than may be held";
 
 /// That a frame handed to a sink is a canvas of its size.
 fn check_frame(frame: &Frame<'_>, width: u32, height: u32) -> io::Result<()> {
@@ -324,9 +386,9 @@ pub(crate) struct Canvas {
 }
 
 impl Canvas {
-    /// A transparent canvas.
-    pub(crate) fn new(width: u32, height: u32) -> Result<Canvas, LimitError> {
-        if !canvas_fits(width, height) {
+    /// A transparent canvas, of at most `most` pixels.
+    pub(crate) fn new(width: u32, height: u32, most: u64) -> Result<Canvas, LimitError> {
+        if !canvas_fits_in(width, height, most) {
             return Err(LimitError::TooLarge);
         }
         let bytes = limits::bytes(u64::from(width) * u64::from(height), 4)?;
@@ -487,11 +549,14 @@ pub(crate) struct Planner {
     after: Vec<u32>,
     pending: Option<Pending>,
     is_partly_transparent: bool,
+    /// Whether a frame the same as the one before it is left out, the one
+    /// before shown for the time of both.
+    pub(crate) merges: bool,
 }
 
 /// Where a set of pixels lies and how many they are.
 #[derive(Clone, Copy)]
-struct Extent {
+pub(crate) struct Extent {
     left: u32,
     top: u32,
     right: u32,
@@ -500,7 +565,7 @@ struct Extent {
 }
 
 impl Extent {
-    const NONE: Extent = Extent {
+    pub(crate) const NONE: Extent = Extent {
         left: u32::MAX,
         top: u32::MAX,
         right: 0,
@@ -509,7 +574,7 @@ impl Extent {
     };
 
     #[inline]
-    fn add(&mut self, x: u32, y: u32) {
+    pub(crate) fn add(&mut self, x: u32, y: u32) {
         self.left = self.left.min(x);
         self.right = self.right.max(x + 1);
         self.top = self.top.min(y);
@@ -517,7 +582,7 @@ impl Extent {
         self.count += 1;
     }
 
-    fn rect(&self) -> Rect {
+    pub(crate) fn rect(&self) -> Rect {
         if self.count == 0 {
             return Rect::default();
         }
@@ -536,30 +601,6 @@ impl Extent {
     }
 }
 
-/// Whether `new` may be left as `old`: the same, or both opaque and no
-/// farther apart than `tolerance` (the channels' squared differences, times
-/// 3, 6 and 2 for red, green and blue).
-#[inline]
-fn is_near(new: u32, old: u32, tolerance: u32) -> bool {
-    if new == old {
-        return true;
-    }
-    if tolerance == 0 || new == 0 || old == 0 {
-        return false;
-    }
-    let [new_red, new_green, new_blue, new_alpha] = new.to_le_bytes();
-    let [old_red, old_green, old_blue, old_alpha] = old.to_le_bytes();
-    let square = |one: u8, other: u8| {
-        let apart = u32::from(one.abs_diff(other));
-        apart * apart
-    };
-    new_alpha == old_alpha
-        && 3 * square(new_red, old_red)
-            + 6 * square(new_green, old_green)
-            + 2 * square(new_blue, old_blue)
-            <= tolerance
-}
-
 impl Planner {
     pub(crate) fn new(width: u32, height: u32, rules: Rules) -> io::Result<Planner> {
         if !canvas_fits(width, height) {
@@ -574,6 +615,7 @@ impl Planner {
             after: vec![0; pixels],
             pending: None,
             is_partly_transparent: false,
+            merges: false,
         })
     }
 
@@ -602,15 +644,8 @@ impl Planner {
         }
     }
 
-    /// Takes the next frame. Pixels no farther than `tolerance` from what
-    /// the canvas shows are left as they are. The frame that waited is
-    /// handed to `emit`.
-    pub(crate) fn push(
-        &mut self,
-        frame: &Frame<'_>,
-        tolerance: u32,
-        emit: &mut Emit<'_>,
-    ) -> io::Result<()> {
+    /// Takes the next frame; the frame that waited is handed to `emit`.
+    pub(crate) fn push(&mut self, frame: &Frame<'_>, emit: &mut Emit<'_>) -> io::Result<()> {
         check_frame(frame, self.width, self.height)?;
         let Rules {
             draws_transparent,
@@ -620,7 +655,7 @@ impl Planner {
         } = self.rules;
         let mut is_partial = false;
         let whole = Rect::whole(self.width, self.height);
-        let Some(pending) = self.pending.take() else {
+        let Some(mut pending) = self.pending.take() else {
             // The first frame covers the canvas: a still viewer, and a
             // decoder that starts from anything but nothing, shows it right.
             for (word, pixel) in self.after.iter_mut().zip(frame.pixels.chunks_exact(4)) {
@@ -648,10 +683,10 @@ impl Planner {
             let row = row.zip(frame.pixels[bytes].chunks_exact(4));
             for (x, ((before, after), pixel)) in (region.x..).zip(row) {
                 let new = Self::word(pixel, binary_alpha, &mut is_partial);
-                if new != *after && !is_near(new, *after, tolerance) {
+                if new != *after {
                     kept.add(x, y);
                 }
-                if new != *before && !is_near(new, *before, tolerance) {
+                if new != *before {
                     restored.add(x, y);
                 }
                 if new == 0 {
@@ -665,6 +700,11 @@ impl Planner {
             }
         }
         self.is_partly_transparent |= is_partial;
+        if self.merges && kept.count == 0 && cleared.count == 0 {
+            pending.delay = pending.delay.plus(frame.delay);
+            self.pending = Some(pending);
+            return Ok(());
+        }
 
         let mut rect = pending.rect;
         let mut disposal = Disposal::Keep;
@@ -716,10 +756,8 @@ impl Planner {
             let row = row.zip(frame.pixels[bytes].chunks_exact(4));
             for (x, ((before, after), pixel)) in (region.x..).zip(row) {
                 let new = Self::word(pixel, binary_alpha, &mut is_partial);
-                if new == *before || is_near(new, *before, tolerance) {
-                    *after = *before;
-                } else {
-                    *after = new;
+                *after = new;
+                if new != *before {
                     drawn.add(x, y);
                 }
             }
@@ -801,6 +839,15 @@ impl ColorSet {
     pub(crate) fn index(&self, color: u32) -> Option<u8> {
         let slot = self.slot(color);
         (color != 0 && self.keys[slot] == color).then(|| self.indexes[slot])
+    }
+
+    /// Puts a colour at an index of the caller's, unless it has one.
+    pub(crate) fn place(&mut self, color: u32, index: u8) {
+        let slot = self.slot(color);
+        if color != 0 && self.keys[slot] == 0 {
+            self.keys[slot] = color;
+            self.indexes[slot] = index;
+        }
     }
 
     /// Adds a colour; false when it is one more than `most` (256 at most).

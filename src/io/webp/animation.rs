@@ -7,13 +7,15 @@
 use std::io::{self, Write};
 use std::ops::Range;
 
-use super::reader::{body, chunks, decode, decode_lossless, decode_lossy};
+use super::reader::{
+    body, chunks, decode, decode_lossless, decode_lossy, picture_size, whole_chunks,
+};
 use super::writer::{Effort, WebpRows};
 use super::{WebpError, to_rows};
 use crate::image::ColorType;
 use crate::image::animation::{
     AnimationNotes, Canvas, Clock, Delay, Disposal, Frame, FrameSink, FrameSource, Info, Patch,
-    Piece, Planner, Rect, Rules, invalid,
+    Piece, Planner, Rect, Rules, TOO_LARGE, invalid,
 };
 use crate::io::png::animation::draw_row;
 use crate::io::png::{Collect, RowSink, RowsError};
@@ -40,39 +42,46 @@ pub struct WebpReader<'a> {
     bytes: Box<dyn AsRef<[u8]> + 'a>,
     info: Info,
     canvas: Canvas,
-    /// Where each `ANMF` chunk's data is; none for a still image, whose
-    /// pixels are on the canvas already.
+    /// Where each `ANMF` chunk's data is; none for a still image.
     frames: Vec<Range<usize>>,
+    /// The file ends before it says it does, after those.
+    is_cut: bool,
     next: usize,
     notes: AnimationNotes,
 }
 
 impl<'a> WebpReader<'a> {
     pub fn new(file: impl AsRef<[u8]> + 'a) -> Result<WebpReader<'a>, RowsError> {
-        WebpReader::open(Box::new(file))
+        WebpReader::open(Box::new(file), crate::limits::CANVAS)
     }
 
-    fn open(file: Box<dyn AsRef<[u8]> + 'a>) -> Result<WebpReader<'a>, RowsError> {
+    /// As `new`, refused when the canvas has more than `most` pixels, before
+    /// room is made for any.
+    pub fn with_limit(file: impl AsRef<[u8]> + 'a, most: u64) -> Result<WebpReader<'a>, RowsError> {
+        WebpReader::open(Box::new(file), most)
+    }
+
+    fn open(file: Box<dyn AsRef<[u8]> + 'a>, most: u64) -> Result<WebpReader<'a>, RowsError> {
         let bytes = file.as_ref().as_ref();
         let mut notes = AnimationNotes::default();
-        let mut info = Info {
-            width: 0,
-            height: 0,
-            plays: 1,
-            frames: Some(1),
-        };
+        let (mut width, mut height, mut plays) = (0, 0, 1);
         let mut frames = Vec::new();
         let held = body(bytes).map_err(to_rows)?;
-        let list = chunks(&bytes[held.clone()]).map_err(to_rows)?;
+        let (list, is_whole) = whole_chunks(&bytes[held.clone()]);
+        let declared = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let is_cut = !is_whole || u64::from(declared) + 8 > bytes.len() as u64;
         for (at, chunk) in list.iter().enumerate() {
             match &chunk.kind {
                 b"VP8X" if at == 0 => {
-                    info.width = three(chunk.data, 4) + 1;
-                    info.height = three(chunk.data, 7) + 1;
+                    width = three(chunk.data, 4) + 1;
+                    height = three(chunk.data, 7) + 1;
+                }
+                b"VP8 " | b"VP8L" if at == 0 => {
+                    (width, height) = picture_size(chunk).unwrap_or((0, 0));
                 }
                 b"ANIM" => {
                     if let Some(&[low, high]) = chunk.data.get(4..6) {
-                        info.plays = u32::from(u16::from_le_bytes([low, high]));
+                        plays = u32::from(u16::from_le_bytes([low, high]));
                     }
                 }
                 b"ANMF" => {
@@ -85,42 +94,53 @@ impl<'a> WebpReader<'a> {
                 _ => {}
             }
         }
-        let too_large = "the WebP's canvas has too many pixels to hold";
-        if frames.is_empty() {
-            let mut image = Collect::default();
-            decode(bytes, &mut image)?;
-            let image = image.image;
-            info.width = image.width;
-            info.height = image.height;
-            info.plays = 1;
-            let Ok(mut canvas) = Canvas::new(image.width, image.height) else {
-                return fail(too_large);
-            };
-            for y in 0..image.height {
-                let span = canvas.span(0, y, image.width);
-                draw_row(span, image.row(y), image.color, None);
-            }
-            return Ok(WebpReader {
-                bytes: file,
-                info,
-                canvas,
-                frames,
-                next: 0,
-                notes,
-            });
+        if frames.is_empty() && is_cut {
+            return fail("the WebP is cut short");
         }
-        let Ok(canvas) = Canvas::new(info.width, info.height) else {
-            return fail(too_large);
+        if width == 0 || height == 0 {
+            return fail("no image in the WebP");
+        }
+        let Ok(canvas) = Canvas::new(width, height, most) else {
+            return fail(TOO_LARGE);
         };
-        info.frames = Some(frames.len() as u32);
+        let info = Info {
+            width,
+            height,
+            plays: if frames.is_empty() { 1 } else { plays },
+            frames: Some(frames.len().max(1) as u32),
+        };
         Ok(WebpReader {
             bytes: file,
             info,
             canvas,
             frames,
+            is_cut,
             next: 0,
             notes,
         })
+    }
+
+    /// Draws a still image: the whole file.
+    fn draw_still(&mut self) -> Result<(), RowsError> {
+        let mut picture = Collect::default();
+        decode(self.bytes.as_ref().as_ref(), &mut picture)?;
+        let picture = picture.image;
+        if (picture.width, picture.height) != (self.info.width, self.info.height) {
+            return fail("the WebP's picture is not the size its header says");
+        }
+        for y in 0..picture.height {
+            let span = self.canvas.span(0, y, picture.width);
+            draw_row(span, picture.row(y), picture.color, None);
+        }
+        Ok(())
+    }
+
+    /// What follows the last whole frame: nothing, or that the file was cut.
+    fn end<T>(&self) -> Result<Option<T>, RowsError> {
+        if self.is_cut {
+            return fail("the WebP is cut short");
+        }
+        Ok(None)
     }
 
     pub fn is_animated(&self) -> bool {
@@ -216,10 +236,11 @@ impl FrameSource for WebpReader<'_> {
     fn next_frame(&mut self) -> Result<Option<Frame<'_>>, RowsError> {
         let index = self.next;
         let (delay, changed) = if self.frames.is_empty() && index == 0 {
+            self.draw_still()?;
             (Delay::ZERO, Rect::whole(self.info.width, self.info.height))
         } else {
             let Some(data) = self.frames.get(index).cloned() else {
-                return Ok(None);
+                return self.end();
             };
             self.draw(data)?
         };
@@ -238,7 +259,7 @@ impl FrameSource for WebpReader<'_> {
             return Ok(Some(Delay::ZERO));
         }
         let Some(data) = self.frames.get(index).cloned() else {
-            return Ok(None);
+            return self.end();
         };
         self.next += 1;
         let file = self.bytes.as_ref().as_ref();
@@ -249,6 +270,17 @@ impl FrameSource for WebpReader<'_> {
     fn notes(&self) -> &AnimationNotes {
         &self.notes
     }
+}
+
+/// How an animated WebP is written.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WebpOptions {
+    /// How many times it plays; 0 is without end.
+    pub plays: u32,
+    pub effort: Effort,
+    /// Leaves out a frame the same as the one before it, which is then shown
+    /// for the time of both.
+    pub merges: bool,
 }
 
 /// An animated WebP written a frame at a time, lossless; one frame is
@@ -273,13 +305,11 @@ struct Out<'a> {
 const MOST_PLAYS: u32 = 65_535;
 
 impl<'a> WebpAnimationWriter<'a> {
-    /// `plays` is how many times it plays; 0 is without end.
     pub fn new(
         sink: impl Write + 'a,
         width: u32,
         height: u32,
-        plays: u32,
-        effort: Effort,
+        options: WebpOptions,
     ) -> io::Result<WebpAnimationWriter<'a>> {
         if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
             return Err(invalid("WebP holds 1 to 16384 pixels on a side"));
@@ -290,14 +320,16 @@ impl<'a> WebpAnimationWriter<'a> {
             step: 2,
             binary_alpha: false,
         };
+        let mut planner = Planner::new(width, height, rules)?;
+        planner.merges = options.merges;
         Ok(WebpAnimationWriter {
-            planner: Planner::new(width, height, rules)?,
+            planner,
             out: Out {
                 sink: Box::new(sink),
                 width,
                 height,
-                plays,
-                effort,
+                plays: options.plays,
+                effort: options.effort,
                 clock: Clock::new(1000, 0xff_ffff),
                 size: 0,
             },
@@ -403,7 +435,7 @@ impl Out<'_> {
 impl FrameSink for WebpAnimationWriter<'_> {
     fn frame(&mut self, frame: &Frame<'_>) -> io::Result<()> {
         let out = &mut self.out;
-        self.planner.push(frame, 0, &mut |piece| out.write(piece))
+        self.planner.push(frame, &mut |piece| out.write(piece))
     }
 
     fn finish(&mut self) -> io::Result<Option<Patch>> {

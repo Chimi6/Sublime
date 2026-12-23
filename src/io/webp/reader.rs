@@ -66,6 +66,15 @@ pub(super) struct Chunk<'a> {
 }
 
 pub(super) fn chunks(body: &[u8]) -> Result<Vec<Chunk<'_>>, WebpError> {
+    let (chunks, is_whole) = whole_chunks(body);
+    if !is_whole {
+        return fail("chunk runs past the file");
+    }
+    Ok(chunks)
+}
+
+/// The chunks that are there whole, and whether that is all of them.
+pub(super) fn whole_chunks(body: &[u8]) -> (Vec<Chunk<'_>>, bool) {
     let mut out = Vec::new();
     let mut at = 0;
     while let Some(head) = body.get(at..at + 8) {
@@ -73,12 +82,27 @@ pub(super) fn chunks(body: &[u8]) -> Result<Vec<Chunk<'_>>, WebpError> {
         let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
         at += 8;
         let Some(data) = body[at..].get(..size) else {
-            return fail("chunk runs past the file");
+            return (out, false);
         };
         out.push(Chunk { kind, at, data });
         at = (at + size + (size & 1)).min(body.len());
     }
-    Ok(out)
+    (out, true)
+}
+
+/// The size of the picture in a `VP8 ` or `VP8L` chunk, from its header.
+pub(super) fn picture_size(chunk: &Chunk<'_>) -> Option<(u32, u32)> {
+    match (&chunk.kind, chunk.data) {
+        (b"VP8 ", [_, _, _, 0x9d, 0x01, 0x2a, a, b, c, d, ..]) => {
+            let side = |low: u8, high: u8| u32::from(u16::from_le_bytes([low, high]) & 0x3fff);
+            Some((side(*a, *b), side(*c, *d)))
+        }
+        (b"VP8L", [0x2f, a, b, c, d, ..]) => {
+            let bits = u32::from_le_bytes([*a, *b, *c, *d]);
+            Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+        }
+        _ => None,
+    }
 }
 
 /// The part of a WebP file its chunks are in, after the RIFF header.

@@ -763,13 +763,14 @@ export class SublimeThreads {
     };
     return {
       asynchronous: true,
-      animOpen: (bytes) => call("animOpen", { bytes }),
+      animOpen: (bytes, maxPixels) => call("animOpen", { bytes, maxPixels }),
       animNext: (handle) => call("animNext", { handle }),
       animRewind: (handle) => call("animRewind", { handle }),
       animClose: (handle) => {
         call("animClose", { handle }).catch(() => {});
       },
       framesOpen: (settings) => call("framesOpen", { settings }),
+      framesObserve: (handle, bytes) => call("framesObserve", { handle, bytes }),
       framesAdd: (handle, bytes, fraction, changed) => call("framesAdd", { handle, bytes, fraction, changed }),
       framesFinish: (handle) => call("framesFinish", { handle }),
       framesClose: (handle) => {
@@ -783,10 +784,10 @@ export class SublimeThreads {
    * `Sublime.openAnimation`. Resolves to the `Animation`, whose `nextFrame`
    * and `rewind` return promises (`for await` goes over the frames).
    */
-  async openAnimation(bytes) {
+  async openAnimation(bytes, options = {}) {
     await this.#starting;
     const backend = this.#animationBackend();
-    return this.#animationCode.openAnimation(backend, bytesOf(bytes, "the animation"));
+    return this.#animationCode.openAnimation(backend, bytesOf(bytes, "the animation"), options);
   }
 
   /**

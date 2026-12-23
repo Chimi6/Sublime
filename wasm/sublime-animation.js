@@ -14,6 +14,20 @@ export function shownDelay(delay) {
   return delay <= 10 ? 100 : delay;
 }
 
+/**
+ * Why an animation is not to be read, or not further. `code`:
+ * "not-animation" (no GIF, PNG or WebP file), "too-large" (more pixels than
+ * `maxPixels`), "truncated" (the file ends before it should), "damaged", or
+ * "failed" (the animation was closed, or the module reloaded).
+ */
+export class AnimationError extends Error {
+  constructor({ code, message }) {
+    super(message);
+    this.name = "AnimationError";
+    this.code = code;
+  }
+}
+
 /** Takes calls in order: at once on the plain loader, one after another on the threaded one. */
 class Turns {
   #asynchronous;
@@ -43,6 +57,7 @@ export class Animation {
   #turns;
   #index = 0;
   #closed = false;
+  #ended = false;
 
   constructor(backend, handle, info) {
     this.#backend = backend;
@@ -60,8 +75,20 @@ export class Animation {
     this.frameCount = this.delays.length;
     /** The sum of the delays, in milliseconds. */
     this.duration = this.delays.reduce((total, delay) => total + delay, 0);
-    /** Why the frames after the last counted are not to be had (a file cut short), or null. */
-    this.error = info.error;
+    /**
+     * Null, or where the file breaks and why: `{ code, message, frame }`,
+     * `code` "truncated" or "damaged", `frame` the index of the first frame
+     * that is not to be had. Known from the start for a file cut short;
+     * damage inside a frame's image data is found when the frames before it
+     * have been read.
+     */
+    this.broken = info.broken && { ...info.broken, frame: this.frameCount };
+    /**
+     * What was wrong and read past, `[{ code, message }]`: "no-trailer" (the
+     * file has no end mark: it may be cut at a frame's end), "trailing-data",
+     * and, once the frame is read, "short-image".
+     */
+    this.warnings = info.warnings;
   }
 
   /**
@@ -73,20 +100,33 @@ export class Animation {
    * browsers show it for; `delayFraction` is `[numerator, denominator]` in
    * seconds, exact. `changed` (`{ x, y, width, height }`) is the part that
    * may differ from the frame before. A promise on the threaded loader.
+   *
+   * At a break in the file (`broken`) it is null too, not an error: every
+   * frame before it was whole.
    */
   nextFrame() {
     return this.#turns.run(() => {
       if (this.#closed) {
-        throw new Error("the animation is closed");
+        throw new AnimationError({ code: "failed", message: "the animation is closed" });
+      }
+      if (this.#ended) {
+        return null;
       }
       return then(this.#backend.animNext(this.#handle), ({ code, message, bytes }) => {
-        if (code === 2) {
-          throw new Error(message);
+        if (code === 3) {
+          throw new AnimationError(JSON.parse(message));
         }
-        if (code === 0) {
+        if (code !== 1) {
+          this.#ended = true;
+          if (code === 2) {
+            this.broken = { ...JSON.parse(message), frame: this.#index };
+          }
           return null;
         }
-        const [numerator, denominator, x, y, width, height] = message.split(" ").map(Number);
+        const { delay: [numerator, denominator], changed: [x, y, width, height], warnings } = JSON.parse(message);
+        for (const warning of warnings) {
+          if (!this.warnings.some((known) => known.code === warning.code)) this.warnings.push(warning);
+        }
         const delay = (numerator * 1000) / denominator;
         const index = this.#index;
         this.#index += 1;
@@ -108,13 +148,14 @@ export class Animation {
   rewind() {
     return this.#turns.run(() => {
       if (this.#closed) {
-        throw new Error("the animation is closed");
+        throw new AnimationError({ code: "failed", message: "the animation is closed" });
       }
       return then(this.#backend.animRewind(this.#handle), ({ code, message }) => {
         if (code !== 0) {
-          throw new Error(message);
+          throw new AnimationError(JSON.parse(message));
         }
         this.#index = 0;
+        this.#ended = false;
       });
     });
   }
@@ -154,10 +195,13 @@ export class Animation {
 }
 
 /** Opens an animation; see `Sublime.openAnimation`. */
-export function openAnimation(backend, bytes) {
-  return then(backend.animOpen(bytes), ({ handle, message }) => {
+export function openAnimation(backend, bytes, { maxPixels = 0 } = {}) {
+  if (!(maxPixels >= 0)) {
+    throw new TypeError("maxPixels is a number of pixels");
+  }
+  return then(backend.animOpen(bytes, maxPixels), ({ handle, message }) => {
     if (handle < 0) {
-      throw new Error(message);
+      throw new AnimationError(JSON.parse(message));
     }
     return new Animation(backend, handle, JSON.parse(message));
   });
@@ -191,6 +235,7 @@ export class AnimationEncoder {
   #position = 0;
   #failure = null;
   #finished = false;
+  #hasFrames = false;
 
   constructor(backend, handle, format, width, height, onData) {
     this.#backend = backend;
@@ -220,6 +265,50 @@ export class AnimationEncoder {
     });
   }
 
+  /** What holds the pixels given, and their bytes; throws when they are no canvas of this size. */
+  #canvas(pixels) {
+    const held = ArrayBuffer.isView(pixels) || pixels instanceof ArrayBuffer ? { data: pixels } : pixels;
+    const { data } = held;
+    if ((held.width ?? this.width) !== this.width || (held.height ?? this.height) !== this.height) {
+      throw new Error(`a frame must be ${this.width} by ${this.height}, not ${held.width} by ${held.height}`);
+    }
+    const view = data instanceof ArrayBuffer ? new Uint8Array(data)
+      : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null;
+    if (!view || view.length !== this.width * this.height * 4) {
+      throw new Error("a frame is width times height RGBA pixels");
+    }
+    return { held, view };
+  }
+
+  /** Bytes of the file made so far; see `addFrame`. */
+  get size() {
+    return this.#position;
+  }
+
+  /**
+   * Shows the encoder a frame before the first `addFrame`, for a GIF of one
+   * palette: call it with every frame (or some of them) and then add them
+   * all. The palette is chosen for every pixel shown, and every frame is set
+   * in it; without `observe` each frame has a palette of its own where it
+   * needs one. APNG and WebP keep every colour and pass over it. A promise
+   * on the threaded loader.
+   */
+  observe(pixels) {
+    if (this.#finished) {
+      throw new Error("the encoder is finished");
+    }
+    if (this.#hasFrames) {
+      throw new Error("frames are observed before the first is added");
+    }
+    const { view } = this.#canvas(pixels);
+    const bytes = this.#backend.asynchronous ? view.slice() : view;
+    return this.#step(() => then(this.#backend.framesObserve(this.#handle, bytes), (answer) => {
+      if (answer.code !== 0) {
+        throw new Error(`the frame was not observed: ${answer.message}`);
+      }
+    }));
+  }
+
   #take(bytes) {
     if (!bytes.length) {
       return undefined;
@@ -242,23 +331,20 @@ export class AnimationEncoder {
    * which part differs from the frame before, to save looking at the rest.
    * The pixels are not kept: the array can be drawn into again once this
    * returns. A promise on the threaded loader.
+   *
+   * A frame is written when the one after it is known (which decides what
+   * becomes of it): each call writes the frame before, so `onData` and
+   * `size` are always one frame behind, and `size` never shrinks. A search
+   * for a file under some size can `close()` as soon as `size` is over it.
    */
   addFrame(pixels, timing = {}) {
     if (this.#finished) {
       throw new Error("the encoder is finished");
     }
-    const held = ArrayBuffer.isView(pixels) || pixels instanceof ArrayBuffer ? { data: pixels } : pixels;
-    const { data } = held;
-    if ((held.width ?? this.width) !== this.width || (held.height ?? this.height) !== this.height) {
-      throw new Error(`a frame must be ${this.width} by ${this.height}, not ${held.width} by ${held.height}`);
-    }
-    const view = data instanceof ArrayBuffer ? new Uint8Array(data)
-      : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null;
-    if (!view || view.length !== this.width * this.height * 4) {
-      throw new Error("a frame is width times height RGBA pixels");
-    }
+    const { held, view } = this.#canvas(pixels);
     // A delay given beside a frame stands in place of the frame's own.
     const fraction = fractionOf(timing.delay === undefined && timing.delayFraction === undefined ? held : timing);
+    this.#hasFrames = true;
     const changed = timing.changed ?? { x: 0, y: 0, width: 0, height: 0 };
     // On the threaded loader the frame waits its turn: it is copied now.
     const bytes = this.#backend.asynchronous ? view.slice() : view;
@@ -317,9 +403,21 @@ export class AnimationEncoder {
   }
 }
 
+/** A palette as RGBA bytes: from those, or from a list of `[r, g, b]` or `[r, g, b, a]`. */
+function paletteOf(palette) {
+  const bytes = ArrayBuffer.isView(palette) ? new Uint8Array(palette.buffer, palette.byteOffset, palette.byteLength)
+    : Uint8Array.from(palette.flatMap(([red, green, blue, alpha = 255]) => [red, green, blue, alpha]));
+  if (!bytes.length || bytes.length % 4 || bytes.length > 1024) {
+    throw new Error("a palette is 1 to 256 colours, RGBA");
+  }
+  return bytes;
+}
+
 /** Opens an encoder; see `Sublime.createAnimationEncoder`. */
 export function createAnimationEncoder(backend, format, options = {}) {
-  const { width, height, plays = 0, alpha = true, frameCount = 0, onData = null, ...rest } = options;
+  const {
+    width, height, plays = 0, alpha = true, frameCount = 0, colors = 256, lossy = 0, palette = null, mergeRepeats = false, onData = null, ...rest
+  } = options;
   const isCount = (value) => Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
   if (!isCount(width) || !isCount(height) || !width || !height) {
     throw new Error("an animation encoder needs its width and height");
@@ -327,6 +425,13 @@ export function createAnimationEncoder(backend, format, options = {}) {
   if (!isCount(plays) || !isCount(frameCount)) {
     throw new Error("plays and frameCount are whole numbers");
   }
+  if (!isCount(colors) || colors < 2 || colors > 256) {
+    throw new Error("colors is a whole number from 2 to 256");
+  }
+  if (!isCount(lossy) || lossy > 200) {
+    throw new Error("lossy is a whole number from 0 to 200");
+  }
+  const table = palette ? paletteOf(palette) : new Uint8Array(0);
   const known = ["quality", "dither", "effort"];
   const strange = Object.keys(rest).filter((name) => !known.includes(name));
   if (strange.length) {
@@ -336,7 +441,8 @@ export function createAnimationEncoder(backend, format, options = {}) {
     .filter(([, value]) => value !== undefined && value !== null)
     .map(([name, value]) => `${name}=${value}`)
     .join("\n");
-  const settings = { width, height, plays, frames: frameCount, opaque: alpha ? 0 : 1, format: String(format), options: text };
+  const flags = (alpha ? 0 : 1) | (mergeRepeats ? 2 : 0);
+  const settings = { width, height, plays, frames: frameCount, flags, colors, lossy, format: String(format), options: text, palette: table };
   return then(backend.framesOpen(settings), ({ handle, message }) => {
     if (handle < 0) {
       throw new Error(`the encoder was not made: ${message}`);
@@ -363,9 +469,9 @@ export function exportsAnimationBackend(getExports) {
   };
   return {
     asynchronous: false,
-    animOpen: (bytes) => {
+    animOpen: (bytes, maxPixels) => {
       // The module takes the buffer over.
-      const handle = getExports().anim_open(place(bytes), bytes.length);
+      const handle = getExports().anim_open(place(bytes), bytes.length, maxPixels);
       return { handle, message: message() };
     },
     animNext: (handle) => {
@@ -377,18 +483,28 @@ export function exportsAnimationBackend(getExports) {
       return { code, message: message() };
     },
     animClose: (handle) => getExports().anim_close(handle),
-    framesOpen: ({ width, height, plays, frames, opaque, format, options }) => {
+    framesOpen: ({ width, height, plays, frames, flags, colors, lossy, format, options, palette }) => {
       const exports = getExports();
       const formatBytes = new TextEncoder().encode(format);
       const optionBytes = new TextEncoder().encode(options);
       const formatPointer = place(formatBytes);
       const optionsPointer = place(optionBytes);
+      const palettePointer = place(palette);
       const handle = exports.frames_open(
-        width, height, plays, frames, opaque, formatPointer, formatBytes.length, optionsPointer, optionBytes.length,
+        width, height, plays, frames, flags, colors, lossy,
+        formatPointer, formatBytes.length, optionsPointer, optionBytes.length, palettePointer, palette.length,
       );
+      exports.dealloc(palettePointer, palette.length);
       exports.dealloc(optionsPointer, optionBytes.length);
       exports.dealloc(formatPointer, formatBytes.length);
       return { handle, message: message() };
+    },
+    framesObserve: (handle, bytes) => {
+      const exports = getExports();
+      const pointer = place(bytes);
+      const code = exports.frames_observe(handle, pointer, bytes.length);
+      exports.dealloc(pointer, bytes.length);
+      return { code, message: message() };
     },
     framesAdd: (handle, bytes, [numerator, denominator], { x, y, width, height }) => {
       const exports = getExports();

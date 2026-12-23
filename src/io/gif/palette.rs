@@ -8,6 +8,7 @@
 //! green over red over blue, as the eye does.
 
 use crate::format::Dither;
+use crate::image::animation::ColorSet;
 
 pub(super) type Rgb = [u8; 3];
 
@@ -15,7 +16,7 @@ pub(super) type Rgb = [u8; 3];
 const WEIGHTS: [i32; 3] = [3, 6, 2];
 
 #[inline]
-fn distance(one: [i32; 3], other: Rgb) -> i32 {
+pub(super) fn distance(one: [i32; 3], other: Rgb) -> i32 {
     let mut total = 0;
     for channel in 0..3 {
         let apart = one[channel] - i32::from(other[channel]);
@@ -34,7 +35,7 @@ const MOST_CELLS: usize = 1 << 15;
 struct Cell {
     /// The cell's colour and 1 more, so that 0 is an empty slot.
     key: u32,
-    count: u32,
+    count: u64,
     sums: [u64; 3],
 }
 
@@ -178,7 +179,7 @@ impl Quantizer {
         let mut samples = Vec::with_capacity(self.used.len());
         for slot in self.used.drain(..) {
             let cell = std::mem::take(&mut self.cells[slot as usize]);
-            let count = f64::from(cell.count);
+            let count = cell.count as f64;
             samples.push(Sample {
                 color: cell.sums.map(|sum| (sum as f64 / count) as f32),
                 count: cell.count as f32,
@@ -253,11 +254,11 @@ fn settle(samples: &[Sample], colors: &mut [[f32; 3]]) {
         .iter()
         .map(|color| color.map(|value| value.round().clamp(0.0, 255.0) as u8))
         .collect();
-    let mut nearest = Nearest::new(&palette);
+    let mut nearest = Nearest::new(numbered(&palette));
     let mut sums = vec![[0.0f32; 4]; colors.len()];
     for sample in samples {
         let color = sample.color.map(|value| value.round() as i32);
-        let sum = &mut sums[nearest.index(color)];
+        let sum = &mut sums[usize::from(nearest.find(color).0)];
         for channel in 0..3 {
             sum[channel] += sample.count * sample.color[channel];
         }
@@ -270,6 +271,11 @@ fn settle(samples: &[Sample], colors: &mut [[f32; 3]]) {
     }
 }
 
+/// Colours with their places as their indexes.
+pub(super) fn numbered(palette: &[Rgb]) -> Vec<(u8, Rgb)> {
+    (0u8..=255).zip(palette.iter().copied()).collect()
+}
+
 /// Bits of a channel that tell the search's cells apart.
 const SEARCH_BITS: u32 = 4;
 const SEARCH_SIDE: i32 = 1 << (8 - SEARCH_BITS);
@@ -277,16 +283,18 @@ const SEARCH_SIDE: i32 = 1 << (8 - SEARCH_BITS);
 /// Finds the nearest colour of a palette, exactly: for each cell of colour
 /// space met, the few colours that can be nearest to anything in it are
 /// listed once.
-pub(super) struct Nearest<'a> {
-    palette: &'a [Rgb],
+pub(super) struct Nearest {
+    /// The colours, each with its index in the table they are written in.
+    palette: Vec<(u8, Rgb)>,
     /// Where each cell's list is in `lists` and how long, a length of 0
     /// until it is made.
     cells: Vec<(u32, u16)>,
     lists: Vec<(u8, Rgb)>,
 }
 
-impl<'a> Nearest<'a> {
-    pub(super) fn new(palette: &'a [Rgb]) -> Nearest<'a> {
+impl Nearest {
+    /// `palette` has a colour at least.
+    pub(super) fn new(palette: Vec<(u8, Rgb)>) -> Nearest {
         Nearest {
             palette,
             cells: vec![(0, 0); 1 << (3 * SEARCH_BITS)],
@@ -294,9 +302,9 @@ impl<'a> Nearest<'a> {
         }
     }
 
-    /// The index of the colour nearest to `color`, each channel 0 to 255.
+    /// The colour nearest to `color`, each channel 0 to 255, and its index.
     #[inline]
-    pub(super) fn index(&mut self, color: [i32; 3]) -> usize {
+    pub(super) fn find(&mut self, color: [i32; 3]) -> (u8, Rgb) {
         let shift = 8 - SEARCH_BITS;
         let [red, green, blue] = color.map(|value| (value >> shift) as usize);
         let cell = ((red << (2 * SEARCH_BITS)) | (green << SEARCH_BITS) | blue) % self.cells.len();
@@ -307,15 +315,15 @@ impl<'a> Nearest<'a> {
         let start = start as usize;
         let list = &self.lists[start..start + usize::from(length)];
         let mut least = i32::MAX;
-        let mut index = 0;
-        for (candidate, entry) in list {
-            let apart = distance(color, *entry);
+        let mut found = (0, [0; 3]);
+        for candidate in list {
+            let apart = distance(color, candidate.1);
             if apart < least {
                 least = apart;
-                index = usize::from(*candidate);
+                found = *candidate;
             }
         }
-        index
+        found
     }
 
     /// Lists the colours that may be nearest to something in `cell`: those
@@ -327,7 +335,7 @@ impl<'a> Nearest<'a> {
             .map(|value| (value & mask) as i32 * SEARCH_SIDE);
         let mut reach = i32::MAX;
         let mut nearest = [0i32; 256];
-        for (near, color) in nearest.iter_mut().zip(self.palette) {
+        for (near, (_, color)) in nearest.iter_mut().zip(&self.palette) {
             let mut far = 0;
             for channel in 0..3 {
                 let value = i32::from(color[channel]);
@@ -340,9 +348,9 @@ impl<'a> Nearest<'a> {
             reach = reach.min(far);
         }
         let start = self.lists.len();
-        for (index, color) in self.palette.iter().enumerate().take(256) {
-            if nearest[index] <= reach {
-                self.lists.push((index as u8, *color));
+        for (near, entry) in nearest.iter().zip(&self.palette) {
+            if *near <= reach {
+                self.lists.push(*entry);
             }
         }
         self.cells[cell] = (start as u32, (self.lists.len() - start) as u16);
@@ -361,101 +369,159 @@ const BAYER: [[i32; 8]; 8] = [
     [63, 31, 55, 23, 61, 29, 53, 21],
 ];
 
+/// A row of the frame to set in a palette.
+pub(super) struct Line<'r> {
+    /// The pixels without the frame and with it, as the source has them.
+    pub(super) before: &'r [u32],
+    pub(super) after: &'r [u32],
+    /// What the viewer sees there without it, zero where nothing.
+    pub(super) shown: &'r [u32],
+    /// Where the row starts on the canvas, so that the ordered pattern and
+    /// the direction of the diffusion stay put.
+    pub(super) x: usize,
+    pub(super) y: usize,
+}
+
 /// Sets rows of pixels in a palette, top to bottom.
-pub(super) struct Mapper<'a> {
-    nearest: Nearest<'a>,
-    palette: &'a [Rgb],
+pub(super) struct Mapper {
+    nearest: Nearest,
+    /// For each cell of four levels a channel, the colour nearest to its
+    /// middle and its index, once it was looked for; none are kept when every
+    /// pixel is to have its very nearest.
+    cache: Vec<Option<(u8, Rgb)>>,
+    /// The palette's colours, for a pixel that is one of them.
+    own: ColorSet,
     dither: Dither,
     /// How much of an error is handed on, of 256.
     strength: i32,
     /// How far the ordered pattern reaches, about the space between two of
     /// the palette's colours.
     spread: i32,
+    /// How much farther than the nearest colour what is shown may be from a
+    /// pixel and still be left there (`distance`).
+    tolerance: i32,
     /// The error carried to this row and to the next, sixteenths, with a
     /// pixel's room on both sides.
     here: Vec<[i32; 3]>,
     below: Vec<[i32; 3]>,
 }
 
-impl<'a> Mapper<'a> {
-    /// For rows of `width` pixels; `strength` is 0 to 256.
-    pub(super) fn new(palette: &'a [Rgb], width: usize, dither: Dither, strength: i32) -> Self {
-        let room = if dither == Dither::Diffusion {
-            width + 2
-        } else {
-            0
-        };
+/// A pixel left as it is shown, in the place of an index.
+pub(super) const LEFT: u16 = 256;
+
+impl Mapper {
+    /// `strength` is 0 to 256; `tolerance` a distance a channel.
+    pub(super) fn new(
+        palette: Vec<(u8, Rgb)>,
+        dither: Dither,
+        strength: i32,
+        tolerance: f32,
+        is_exact: bool,
+    ) -> Mapper {
+        let weights: i32 = WEIGHTS.iter().sum();
+        let mut own = ColorSet::new();
+        for (index, [red, green, blue]) in &palette {
+            own.place(u32::from_le_bytes([*red, *green, *blue, 255]), *index);
+        }
         Mapper {
+            spread: spacing(&palette) * strength / 256,
             nearest: Nearest::new(palette),
-            palette,
+            cache: vec![None; if is_exact { 0 } else { 1 << 18 }],
+            own,
             dither,
             strength,
-            spread: spacing(palette) * strength / 256,
-            here: vec![[0; 3]; room],
-            below: vec![[0; 3]; room],
+            tolerance: (tolerance * tolerance * weights as f32) as i32,
+            here: Vec::new(),
+            below: Vec::new(),
         }
     }
 
-    /// Writes the index of each pixel of `row` that `is_drawn`; the others
-    /// are left alone and end any error handed to them. `y` and `x` are the
-    /// row's place on the canvas, so that the ordered pattern stays put.
-    pub(super) fn row(
-        &mut self,
-        row: &[u32],
-        is_drawn: impl Fn(usize) -> bool,
-        (x, y): (usize, usize),
-        indexes: &mut [u8],
-    ) {
-        match self.dither {
-            Dither::None => {
-                for (at, (pixel, index)) in row.iter().zip(indexes).enumerate() {
-                    if is_drawn(at) {
-                        *index = self.nearest.index(channels(*pixel)) as u8;
-                    }
-                }
-            }
-            Dither::Ordered => {
-                let pattern = &BAYER[y % 8];
-                for (at, (pixel, index)) in row.iter().zip(indexes).enumerate() {
-                    if is_drawn(at) {
-                        let lift = (2 * pattern[(x + at) % 8] - 63) * self.spread / 128;
-                        let color = channels(*pixel).map(|value| (value + lift).clamp(0, 255));
-                        *index = self.nearest.index(color) as u8;
-                    }
-                }
-            }
-            Dither::Diffusion => self.diffuse(row, is_drawn, y % 2 == 1, indexes),
+    #[inline]
+    fn find(&mut self, color: [i32; 3]) -> (u8, Rgb) {
+        let [red, green, blue] = color.map(|value| (value >> 2) as usize);
+        let Some(cell) = self.cache.get_mut((red << 12) | (green << 6) | blue) else {
+            return self.nearest.find(color);
+        };
+        if let Some(found) = cell {
+            return *found;
+        }
+        let found = self.nearest.find(color.map(|value| (value & !3) + 2));
+        *cell = Some(found);
+        found
+    }
+
+    /// Makes ready for the rows of a rectangle `width` pixels wide.
+    pub(super) fn start(&mut self, width: usize) {
+        self.here.clear();
+        self.below.clear();
+        if self.dither == Dither::Diffusion {
+            self.here.resize(width + 2, [0; 3]);
+            self.below.resize(width + 2, [0; 3]);
         }
     }
 
-    fn diffuse(
-        &mut self,
-        row: &[u32],
-        is_drawn: impl Fn(usize) -> bool,
-        is_backwards: bool,
-        indexes: &mut [u8],
-    ) {
-        std::mem::swap(&mut self.here, &mut self.below);
-        self.below.fill([0; 3]);
+    /// Writes the index of each pixel that the frame draws, and `LEFT` for
+    /// the others: those it does not change, and those that already show as
+    /// good a colour.
+    pub(super) fn row(&mut self, line: &Line<'_>, indexes: &mut [u16]) {
+        let width = line.after.len();
+        let diffuses = self.dither == Dither::Diffusion;
+        if diffuses {
+            std::mem::swap(&mut self.here, &mut self.below);
+            self.below.fill([0; 3]);
+        }
+        // Every other row runs right to left, so that the error does not
+        // drift to one side.
+        let is_backwards = diffuses && line.y % 2 == 1;
+        let pattern = &BAYER[line.y % 8];
         let mut ahead = [0i32; 3];
-        let width = row.len();
         for step in 0..width {
-            // Every other row runs right to left, so that the error does
-            // not drift to one side.
             let at = if is_backwards { width - 1 - step } else { step };
-            if !is_drawn(at) {
+            let pixel = line.after[at];
+            if pixel == 0 || pixel == line.before[at] {
+                indexes[at] = LEFT;
                 ahead = [0; 3];
                 continue;
             }
-            let carried = self.here[at + 1];
-            let mut color = channels(row[at]);
-            for channel in 0..3 {
-                let error = (ahead[channel] + carried[channel]) * self.strength / 4096;
-                color[channel] = (color[channel] + error).clamp(0, 255);
+            let mut color = channels(pixel);
+            match self.dither {
+                Dither::None => {}
+                Dither::Ordered => {
+                    let lift = (2 * pattern[(line.x + at) % 8] - 63) * self.spread / 128;
+                    color = color.map(|value| (value + lift).clamp(0, 255));
+                }
+                Dither::Diffusion => {
+                    let carried = self.here[at + 1];
+                    for channel in 0..3 {
+                        let error = ahead[channel] + carried[channel];
+                        let error = error * self.strength / 4096;
+                        color[channel] = (color[channel] + error).clamp(0, 255);
+                    }
+                }
             }
-            let index = self.nearest.index(color);
-            indexes[at] = index as u8;
-            let chosen = self.palette[index];
+            let is_as_given = color == channels(pixel);
+            let own = if is_as_given {
+                self.own.index(pixel)
+            } else {
+                None
+            };
+            let (index, mut chosen) = match own {
+                Some(index) => (index, color.map(|value| value as u8)),
+                None => self.find(color),
+            };
+            indexes[at] = u16::from(index);
+            let shown = line.shown[at];
+            if shown != 0 {
+                let [red, green, blue, _] = shown.to_le_bytes();
+                let shown = [red, green, blue];
+                if distance(color, shown) <= distance(color, chosen) + self.tolerance {
+                    indexes[at] = LEFT;
+                    chosen = shown;
+                }
+            }
+            if !diffuses {
+                continue;
+            }
             let (before, after) = if is_backwards {
                 (at + 2, at)
             } else {
@@ -473,23 +539,22 @@ impl<'a> Mapper<'a> {
 }
 
 #[inline]
-fn channels(pixel: u32) -> [i32; 3] {
+pub(super) fn channels(pixel: u32) -> [i32; 3] {
     let [red, green, blue, _] = pixel.to_le_bytes();
     [i32::from(red), i32::from(green), i32::from(blue)]
 }
 
 /// About how far a palette's colours lie from their nearest neighbours, a
 /// channel.
-fn spacing(palette: &[Rgb]) -> i32 {
+fn spacing(palette: &[(u8, Rgb)]) -> i32 {
     if palette.len() < 2 {
         return 0;
     }
     let mut total = 0.0f64;
-    for (at, color) in palette.iter().enumerate() {
+    for (index, color) in palette {
         let near = palette
             .iter()
-            .enumerate()
-            .filter(|(other, _)| *other != at)
+            .filter(|(other, _)| other != index)
             .map(|(_, other)| distance(color.map(i32::from), *other))
             .min()
             .unwrap_or(0);
@@ -515,10 +580,10 @@ mod tests {
             (state >> 16) as u8
         };
         let palette: Vec<Rgb> = (0..200).map(|_| [next(), next(), next()]).collect();
-        let mut nearest = Nearest::new(&palette);
+        let mut nearest = Nearest::new(numbered(&palette));
         for _ in 0..20_000 {
             let wanted = [next(), next(), next()].map(i32::from);
-            let found = distance(wanted, palette[nearest.index(wanted)]);
+            let found = distance(wanted, nearest.find(wanted).1);
             let least = palette.iter().map(|entry| distance(wanted, *entry)).min();
             assert_eq!(Some(found), least);
         }
@@ -542,12 +607,20 @@ mod tests {
     #[test]
     fn diffusion_keeps_the_mean_of_a_flat_colour() {
         let palette = [[0, 0, 0], [255, 255, 255]];
-        let mut mapper = Mapper::new(&palette, 64, Dither::Diffusion, 256);
+        let mut mapper = Mapper::new(numbered(&palette), Dither::Diffusion, 256, 0.0, false);
+        mapper.start(64);
         let row = [color(64, 64, 64); 64];
         let mut white = 0;
         for y in 0..64 {
-            let mut indexes = [0u8; 64];
-            mapper.row(&row, |_| true, (0, y), &mut indexes);
+            let mut indexes = [0u16; 64];
+            let line = Line {
+                before: &[0; 64],
+                after: &row,
+                shown: &[0; 64],
+                x: 0,
+                y,
+            };
+            mapper.row(&line, &mut indexes);
             white += indexes.iter().filter(|index| **index == 1).count();
         }
         assert!((950..1100).contains(&white), "{white} of 4096");

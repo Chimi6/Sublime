@@ -9,7 +9,7 @@ pub mod reader;
 mod tables;
 pub mod writer;
 
-pub use animation::{WebpAnimationWriter, WebpReader, is_animated};
+pub use animation::{WebpAnimationWriter, WebpOptions, WebpReader, is_animated};
 pub use reader::{WebpNotes, read_webp, read_webp_bytes_rows, read_webp_from, read_webp_rows};
 pub use writer::{Effort, WebpRows, write_webp, write_webp_with};
 

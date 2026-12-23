@@ -47,7 +47,7 @@ for (const name of readdirSync(directory).filter((file) => !file.endsWith(".expe
   const [head, ...frames] = readFileSync(`${directory}/${name}.expected`, "utf8").trim().split("\n");
   const animation = await sublime.openAnimation(bytes);
   check(`${animation.width} ${animation.height} ${animation.plays}` === head, `${name}: ${animation.width} by ${animation.height}, ${animation.plays} plays`);
-  check(animation.frameCount === frames.length && animation.error === null, `${name}: ${animation.frameCount} frames, ${animation.error}`);
+  check(animation.frameCount === frames.length && animation.broken === null, `${name}: ${animation.frameCount} frames, ${JSON.stringify(animation.broken)}`);
   check(animation.delays.map((delay) => delay.toFixed(3)).join() === frames.map((line) => line.split(" ")[0]).join(), `${name}: delays ${animation.delays}`);
   check(await sums(animation) === frames.join("\n"), `${name}: its frames`);
   const isOpaqueOrNot = !/glass|gray16|interlaced\.apng|webp/.test(name);
@@ -113,12 +113,108 @@ const shown = [];
 for await (const frame of hasty) shown.push(`${frame.delay}:${frame.shownDelay}`);
 check(shown.join() === "0:100,10:100,20:20,655350:655350", `delays stated and shown: ${shown}`);
 
+// A GIF as LimeKit's tools make one: every frame observed, then added, one
+// palette of a count, a dither, lossy; and the file as it grows.
+{
+  const frames = Array.from({ length: 6 }, (_, step) => {
+    const data = new Uint8ClampedArray(width * height * 4);
+    paint(data, step);
+    return data;
+  });
+  const sizes = {};
+  for (const [name, options, observes] of [
+    ["frames", {}, false], ["shared", {}, true], ["few", { colors: 8, dither: "none" }, true], ["ordered", { dither: "ordered" }, true], ["lossy", { lossy: 80 }, true],
+  ]) {
+    const seen = [];
+    const encoder = await sublime.createAnimationEncoder("gif", { width, height, ...options, onData: (bytes, position) => { seen.push([position, bytes.length]); } });
+    if (observes) for (const data of frames) await encoder.observe(data);
+    const grown = [];
+    for (const data of frames) {
+      await encoder.addFrame(data, { delay: 40 });
+      grown.push(encoder.size);
+    }
+    check(grown[0] === 0 && grown.every((size, index) => index === 0 || size > grown[index - 1]), `${name}: the size after each frame: ${grown}`);
+    check(seen.length === 5, `${name}: onData as frames are written, ${seen.length} times before finish`);
+    check(!observes || (await refusal(() => encoder.observe(frames[0]))).includes("before the first"), `${name}: observing after a frame`);
+    await encoder.finish();
+    sizes[name] = encoder.size;
+    check(seen.at(-1)[0] + seen.at(-1)[1] === encoder.size, `${name}: the last bytes end the file`);
+  }
+  check(sizes.lossy < sizes.shared && sizes.few < sizes.shared, `sizes ${JSON.stringify(sizes)}`);
+  // A search for a size stops early.
+  const stopped = await sublime.createAnimationEncoder("gif", { width, height });
+  let added = 0;
+  for (const data of frames) {
+    await stopped.addFrame(data, { delay: 40 });
+    added += 1;
+    if (stopped.size > sizes.frames / 3) break;
+  }
+  stopped.close();
+  check(added < 6, `stopped after ${added} frames`);
+}
+
+// An APNG in a palette given: its order and every colour kept, translucent
+// ones too; repeats merged when asked.
+{
+  const palette = [[10, 200, 30, 255], [0, 0, 255, 100], [0, 0, 0, 0], [255, 0, 0, 255], [1, 2, 3, 7]];
+  const data = Uint8Array.from({ length: width * height * 4 }, (_, at) => palette[(at >> 2) % 5][at % 4]);
+  const other = Uint8Array.from({ length: width * height * 4 }, (_, at) => palette[(at >> 4) % 5][at % 4]);
+  const encoder = await sublime.createAnimationEncoder("apng", { width, height, palette, mergeRepeats: true });
+  for (const frame of [data, data, other]) await encoder.addFrame(frame, { delay: 50 });
+  const { bytes } = await encoder.finish();
+  const at = Buffer.from(bytes).indexOf("PLTE") + 4;
+  check(palette.flatMap((color) => color.slice(0, 3)).every((value, index) => bytes[at + index] === value), "the palette in its order");
+  const back = await sublime.openAnimation(bytes);
+  check(back.delays.join() === "100,50", `repeats merged: ${back.delays}`);
+  const [one, two] = [await back.nextFrame(), await back.nextFrame()];
+  check(crc32(one.data) === crc32(data) && crc32(two.data) === crc32(other), "every pixel as given");
+  back.close();
+  const strict = await sublime.createAnimationEncoder("apng", { width, height, palette: new Uint8Array([0, 0, 0, 255]) });
+  await strict.addFrame(data, { delay: 1 });
+  check((await refusal(() => strict.finish())).includes("palette lacks"), "a colour the palette lacks");
+}
+
 // Refusals, and that they leave the module working.
-check((await refusal(() => sublime.openAnimation(new Uint8Array([1, 2, 3])))).includes("not a GIF"), "bytes that are no animation");
+const code = async (work) => {
+  try {
+    await work();
+  } catch (error) {
+    return `${error.name} ${error.code}`;
+  }
+  return "";
+};
+check(await code(() => sublime.openAnimation(new Uint8Array([1, 2, 3]))) === "AnimationError not-animation", "bytes that are no animation");
 const cut = readFileSync(`${directory}/keep.gif`);
 const short = await sublime.openAnimation(cut.subarray(0, cut.length - 30));
-check(short.frameCount === 5 && short.error.includes("cut short"), `a cut file: ${short.frameCount} frames, ${short.error}`);
-short.close();
+check(short.frameCount === 5 && short.broken.code === "truncated" && short.broken.frame === 5, `a cut file: ${short.frameCount} frames, ${JSON.stringify(short.broken)}`);
+let whole = 0;
+for await (const frame of short) whole += frame.data.length === 20 * 16 * 4 ? 1 : 0;
+check(whole === 5, "its whole frames are given, then none");
+// Damage inside a frame's data shows when it is reached: the frames before
+// it are good, and there is no error.
+const spoiled = new Uint8Array(cut);
+const third = [...spoiled.keys()].filter((at) => spoiled[at] === 0x21 && spoiled[at + 1] === 0xf9)[2];
+spoiled.fill(0xff, third + 21, third + 25);
+const hurt = await sublime.openAnimation(spoiled);
+check(hurt.frameCount === 6 && hurt.broken === null, "damage inside a frame is not known before");
+const good = [];
+for (let frame = await hurt.nextFrame(); frame; frame = await hurt.nextFrame()) good.push(frame);
+check(good.length === 2 && hurt.broken.code === "damaged" && hurt.broken.frame === 2 && await hurt.nextFrame() === null, `damage: ${good.length} frames, ${JSON.stringify(hurt.broken)}`);
+// Frames held together are each their own.
+check(good[0].data.buffer !== good[1].data.buffer && crc32(good[0].data) !== crc32(good[1].data), "a frame is the caller's: the next does not write over it");
+await hurt.rewind();
+check((await hurt.nextFrame()).index === 0, "a broken animation starts again");
+hurt.close();
+const unended = await sublime.openAnimation(readFileSync(`${directory}/no-trailer.gif`));
+check(unended.broken === null && unended.warnings[0].code === "no-trailer", `no end mark: ${JSON.stringify(unended.warnings)}`);
+unended.close();
+// The limit on pixels: 20 by 16 is 320.
+check(await code(() => sublime.openAnimation(cut, { maxPixels: 319 })) === "AnimationError too-large", "a canvas over maxPixels");
+(await sublime.openAnimation(cut, { maxPixels: 320 })).close();
+const vast = new Uint8Array(cut);
+vast.set([0xff, 0xff, 0xff, 0xff], 6);
+check(await code(() => sublime.openAnimation(vast, { maxPixels: 40_000_000 })) === "AnimationError too-large", "a canvas of 4 billion pixels");
+check(await code(() => sublime.openAnimation(vast)) === "AnimationError too-large", "and without a limit given");
 check((await refusal(() => sublime.createAnimationEncoder("bmp", { width, height }))).includes("not bmp"), "an animation in no format of animations");
 check((await refusal(() => sublime.createAnimationEncoder("gif", { width, height, colour: 3 }))).includes("colour"), "an unknown option");
 check((await refusal(() => sublime.createAnimationEncoder("gif", { width: 0, height }))).includes("width"), "no width");

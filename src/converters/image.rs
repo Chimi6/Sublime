@@ -215,7 +215,7 @@ fn write_rows(
                 quality: context.options.quality.unwrap_or(GIF_QUALITY),
                 dither: context.options.dither.unwrap_or_default(),
                 effort,
-                palette: Vec::new(),
+                ..GifOptions::default()
             };
             let mut rows = GifRows::default();
             feed(&mut rows, context)?;

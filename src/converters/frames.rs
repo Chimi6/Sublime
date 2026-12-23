@@ -12,34 +12,140 @@ use super::image::{ImageFormat, rows_error};
 use crate::converter::{ConvertError, Input, Location, RewindableRead, Rewound};
 use crate::event::Context;
 use crate::format::{Dither, Effort};
-use crate::image::animation::{FrameResizer, FrameSink, FrameSource, Survey};
+use crate::image::animation::{
+    Delay, FrameResizer, FrameSink, FrameSource, Info, Oddity, Survey, TOO_LARGE,
+};
 use crate::io::gif::{DEFAULT_QUALITY, GifOptions, GifReader, GifWriter};
+use crate::io::png::RowsError;
 use crate::io::png::{ApngOptions, ApngReader, ApngWriter, peek_animation};
-use crate::io::webp::{self, WebpAnimationWriter, WebpReader};
+use crate::io::webp::{self, WebpAnimationWriter, WebpOptions, WebpReader};
+
+/// Why an animation is not to be read, or not further.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameError {
+    /// A short name to tell it by: `not-animation` (no GIF, PNG or WebP),
+    /// `too-large` (more pixels than may be held), `truncated` (the file ends
+    /// before it should) or `damaged`.
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl std::fmt::Display for FrameError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for FrameError {}
+
+impl From<RowsError> for FrameError {
+    fn from(error: RowsError) -> FrameError {
+        let message = match error {
+            RowsError::Png(error) => error.0,
+            RowsError::Io(error) => error.to_string(),
+        };
+        let says = |words: &[&str]| words.iter().any(|words| message.contains(words));
+        let code = if says(&["cut short", "runs past the file"]) {
+            "truncated"
+        } else if says(&[TOO_LARGE, "too large", "past the 2 GiB limit"]) {
+            "too-large"
+        } else {
+            "damaged"
+        };
+        FrameError { code, message }
+    }
+}
+
+/// The pixels of a canvas `open_frames` and `scan_frames` hold when no limit
+/// is given: the most they ever do.
+pub const MOST_PIXELS: u64 = crate::limits::CANVAS;
 
 /// An animation of any format, held in memory, as frames, with the id of its
 /// format (`png` for a PNG that is not animated). A still image of these
-/// formats is an animation of one frame.
+/// formats is an animation of one frame. One whose canvas has more than
+/// `most_pixels` is refused (`too-large`) before room is made for any.
+///
+/// Each frame borrows the reader's canvas until the next is asked for: copy
+/// its pixels to keep them. `FrameError::from` names what a frame's error is;
+/// the frames before it were whole.
 pub fn open_frames<'a>(
     file: impl AsRef<[u8]> + 'a,
-) -> Result<(&'static str, Box<dyn FrameSource + 'a>), ConvertError> {
+    most_pixels: u64,
+) -> Result<(&'static str, Box<dyn FrameSource + 'a>), FrameError> {
     let head = file.as_ref();
     if head.starts_with(b"GIF8") {
-        let reader = GifReader::new(Cursor::new(file)).map_err(rows_error)?;
+        let reader = GifReader::with_limit(Cursor::new(file), most_pixels)?;
         return Ok(("gif", Box::new(reader)));
     }
-    if head.starts_with(b"RIFF") {
-        let reader = WebpReader::new(file).map_err(rows_error)?;
+    if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
+        let reader = WebpReader::with_limit(file, most_pixels)?;
         return Ok(("webp", Box::new(reader)));
     }
     if head.starts_with(b"\x89PNG") {
-        let reader = ApngReader::new(Cursor::new(file)).map_err(rows_error)?;
+        let reader = ApngReader::with_limit(Cursor::new(file), most_pixels)?;
         let id = if reader.is_animated() { "apng" } else { "png" };
         return Ok((id, Box::new(reader)));
     }
-    Err(ConvertError::Unsupported(
-        "not a GIF, PNG or WebP file".to_string(),
-    ))
+    Err(FrameError {
+        code: "not-animation",
+        message: "not a GIF, PNG or WebP file".to_string(),
+    })
+}
+
+/// What a file says of its frames, found without decoding any.
+#[derive(Debug, Clone)]
+pub struct Scan {
+    /// As `open_frames` gives it.
+    pub format: &'static str,
+    /// `frames` is the count of whole ones, whatever the file says.
+    pub info: Info,
+    /// How long each is shown.
+    pub delays: Vec<Delay>,
+    /// Why there are none after them, when the file does not end there.
+    pub broken: Option<FrameError>,
+    pub oddities: Vec<Oddity>,
+}
+
+/// Goes over a file's blocks for its size, how often it plays, and each
+/// frame's time. No image data is decompressed: a GIF's blocks are stepped
+/// over, a PNG's chunks summed against their checksums, a WebP's stepped
+/// over, so it takes about as long as reading the file (a millisecond for
+/// some megabytes). Only the frames of a PNG that is cut short are decoded,
+/// to tell which are whole.
+pub fn scan_frames(file: &[u8], most_pixels: u64) -> Result<Scan, FrameError> {
+    let (format, mut source) = open_frames(file, most_pixels)?;
+    let mut delays = Vec::new();
+    let broken = loop {
+        match source.skip_frame() {
+            Ok(Some(delay)) => delays.push(delay),
+            Ok(None) => break None,
+            Err(error) => break Some(FrameError::from(error)),
+        }
+    };
+    let mut info = source.info();
+    let oddities = source.notes().oddities.clone();
+    let mut broken = broken;
+    if matches!(format, "png" | "apng") && broken.is_some() {
+        // Whether the frame a PNG was cut after is whole only its image data
+        // can tell: the frames of a broken one are decoded.
+        delays.clear();
+        source = open_frames(file, most_pixels)?.1;
+        broken = loop {
+            match source.next_frame() {
+                Ok(Some(frame)) => delays.push(frame.delay),
+                Ok(None) => break None,
+                Err(error) => break Some(FrameError::from(error)),
+            }
+        };
+    }
+    info.frames = u32::try_from(delays.len()).ok();
+    Ok(Scan {
+        format,
+        info,
+        delays,
+        broken,
+        oddities,
+    })
 }
 
 /// How `frame_sink` writes; each format takes what it has a use for.
@@ -51,6 +157,17 @@ pub struct FrameOptions {
     pub quality: Option<u8>,
     pub dither: Dither,
     pub effort: Effort,
+    /// GIF: the most colours of a palette, 2 to 256.
+    pub colors: Option<u16>,
+    /// GIF: 0 to 200, how far colours may be changed for a smaller file
+    /// (`GifOptions::lossy`).
+    pub lossy: u8,
+    /// GIF and APNG: the palette of every frame, RGBA, kept in its order. An
+    /// APNG's frames must have no other colour; a GIF's are set in it.
+    pub palette: Vec<[u8; 4]>,
+    /// Leaves out a frame the same as the one before it, which is then shown
+    /// for the time of both.
+    pub merges: bool,
     /// APNG: every frame is opaque, so no alpha channel is written.
     pub opaque: bool,
     /// APNG: how many frames there will be, when that is known.
@@ -72,7 +189,10 @@ pub fn frame_sink<'a>(
                 quality: options.quality.unwrap_or(DEFAULT_QUALITY),
                 dither: options.dither,
                 effort: options.effort,
-                palette: Vec::new(),
+                colors: options.colors.unwrap_or(256),
+                lossy: options.lossy,
+                palette: options.palette.clone(),
+                merges: options.merges,
             };
             Box::new(GifWriter::new(output, width, height, options)?)
         }
@@ -81,8 +201,9 @@ pub fn frame_sink<'a>(
                 plays: options.plays,
                 frames: options.frames,
                 opaque: options.opaque,
-                palette: Vec::new(),
+                palette: options.palette.clone(),
                 effort: options.effort,
+                merges: options.merges,
             };
             Box::new(ApngWriter::new(output, width, height, options)?)
         }
@@ -90,8 +211,11 @@ pub fn frame_sink<'a>(
             output,
             width,
             height,
-            options.plays,
-            options.effort,
+            WebpOptions {
+                plays: options.plays,
+                effort: options.effort,
+                merges: options.merges,
+            },
         )?),
         other => {
             return Err(ConvertError::Unsupported(format!(
@@ -242,25 +366,31 @@ pub(super) fn convert(
                 quality: options.quality.unwrap_or(DEFAULT_QUALITY),
                 dither: options.dither.unwrap_or_default(),
                 effort,
-                palette: palette
-                    .iter()
-                    .map(|color| {
-                        let [red, green, blue, _] = color.to_le_bytes();
-                        [red, green, blue]
-                    })
-                    .collect(),
+                palette: palette.iter().map(|color| color.to_le_bytes()).collect(),
+                ..GifOptions::default()
             };
             Box::new(GifWriter::new(target, width, height, options)?)
         }
         ImageFormat::Webp => Box::new(WebpAnimationWriter::new(
-            target, width, height, info.plays, effort,
+            target,
+            width,
+            height,
+            WebpOptions {
+                plays: info.plays,
+                effort,
+                merges: false,
+            },
         )?),
         _ => {
             let has_transparent = survey.as_ref().is_some_and(|survey| survey.has_transparent);
+            // The transparent one first, then the partly transparent ones,
+            // so that the PNG lists the fewest alphas; and a transparent one
+            // for what a frame leaves as it is, when there is room.
             let mut palette: Vec<[u8; 4]> =
                 colors.iter().map(|color| color.to_le_bytes()).collect();
-            if has_transparent && !palette.is_empty() {
-                palette.push([0; 4]);
+            palette.sort_by_key(|color| color[3] == 255);
+            if !palette.is_empty() && (has_transparent || palette.len() < 256) {
+                palette.insert(0, [0; 4]);
             }
             if palette.len() > 256 {
                 palette.clear();
@@ -275,6 +405,7 @@ pub(super) fn convert(
                     .is_some_and(|survey| survey.opaque && !survey.leaves_much),
                 palette,
                 effort,
+                merges: false,
             };
             Box::new(ApngWriter::new(target, width, height, options)?)
         }
@@ -328,6 +459,6 @@ pub(super) fn report_notes(
         context.warning(format!("{dropped} dropped (metadata is not carried)"));
     }
     for oddity in &notes.oddities {
-        context.warning(oddity.to_string());
+        context.warning(oddity.message.to_string());
     }
 }
