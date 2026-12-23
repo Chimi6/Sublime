@@ -101,7 +101,7 @@ impl XlsxToCsv {
     ) -> Result<(), ConvertError> {
         let mut writer = CsvWriter::with_delimiter(output, delimiter);
         let mut count: u64 = 0;
-        workbook.read_rows(sheet, |cells| -> Result<(), ConvertError> {
+        let left_out = workbook.read_rows(sheet, |cells| -> Result<(), ConvertError> {
             writer.write_record(cells.iter().map(String::as_str))?;
             count += 1;
             if count % PROGRESS_INTERVAL == 0 {
@@ -110,6 +110,8 @@ impl XlsxToCsv {
             Ok(())
         })?;
         writer.flush()?;
+        let name = workbook.sheet_names()[sheet];
+        crate::converters::sheets::report_left_out(self.name, name, left_out, context);
         Ok(())
     }
 }

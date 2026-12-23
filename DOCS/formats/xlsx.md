@@ -154,6 +154,15 @@ Numbers writers share one rule (`src/io/sheets.rs`), whatever the source.
   closed when it is full and the next opened, and only the first row and
   the merged ranges are kept.
 
+Read from another program's file, a sheet may go on past those ends:
+
+- **Rows** are all read. Skipped row numbers are filled with empty rows up
+  to row 2,097,152; past it (a damaged row number, as a rule) the rows
+  follow one another, and the blank ones left out are reported as a loss.
+- **Cells** past column 16,384 are read as far as the row has cells to
+  show for it. One whose reference alone points far off is left out, and
+  counted in the report; it used to take the place of the last column's.
+
 ## Known deviations
 
 - Merged cells read as their top-left value with empties elsewhere;

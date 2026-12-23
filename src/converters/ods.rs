@@ -135,6 +135,12 @@ impl Converter for OdsTo {
                     &mut |index, name| picks(selector.as_deref(), index, name),
                     &mut |sheet| -> Result<bool, ConvertError> {
                         found = true;
+                        crate::converters::sheets::report_left_out(
+                            self.name,
+                            &sheet.name,
+                            sheet.left_out(),
+                            context,
+                        );
                         write_rows(&sheet, delimiter, &mut *output)?;
                         Ok(false)
                     },
@@ -147,6 +153,12 @@ impl Converter for OdsTo {
                     Need::Text,
                     &mut |index, name| picks(selector.as_deref(), index, name),
                     &mut |sheet| -> Result<bool, ConvertError> {
+                        crate::converters::sheets::report_left_out(
+                            self.name,
+                            &sheet.name,
+                            sheet.left_out(),
+                            context,
+                        );
                         let mut csv = Vec::new();
                         write_rows(&sheet, b',', &mut csv)?;
                         tables.push((sheet.name, csv));
@@ -169,6 +181,12 @@ impl Converter for OdsTo {
                     Need::Typed,
                     &mut |index, name| picks(selector.as_deref(), index, name),
                     &mut |sheet| -> Result<bool, ConvertError> {
+                        crate::converters::sheets::report_left_out(
+                            self.name,
+                            &sheet.name,
+                            sheet.left_out(),
+                            context,
+                        );
                         let writer = match &mut writer {
                             Some(writer) => {
                                 writer.next_sheet(&sheet.name)?;
@@ -209,6 +227,12 @@ impl Converter for OdsTo {
                     Need::Typed,
                     &mut |index, name| picks(selector.as_deref(), index, name),
                     &mut |sheet| -> Result<bool, ConvertError> {
+                        crate::converters::sheets::report_left_out(
+                            self.name,
+                            &sheet.name,
+                            sheet.left_out(),
+                            context,
+                        );
                         sheets.push(NumbersSheet {
                             name: sheet.name.clone(),
                             tables: vec![numbers_table(&book, &sheet)?],
@@ -249,6 +273,12 @@ impl Converter for OdsTo {
             &mut |index, name| picks(selector.as_deref(), index, name),
             &mut |sheet| -> Result<bool, ConvertError> {
                 found = true;
+                crate::converters::sheets::report_left_out(
+                    self.name,
+                    &sheet.name,
+                    sheet.left_out(),
+                    context,
+                );
                 write_rows(&sheet, delimiter, parts.part(&sheet.name)?)?;
                 Ok(true)
             },
@@ -515,36 +545,42 @@ impl Converter for ToOds {
                     for (row, column, rows, columns) in workbook.merges(sheet) {
                         writer.merge(row, column, rows, columns);
                     }
-                    workbook.read_sheet_kinds(
-                        sheet,
-                        &mut |cells: &[String],
-                              styles: &[Option<usize>],
-                              texts: &[bool]|
-                         -> Result<(), ConvertError> {
-                            let typed: Vec<(XlsxCell<'_>, Option<&str>, Option<&str>)> = cells
-                                .iter()
-                                .zip(styles)
-                                .zip(texts)
-                                .map(|((text, style), &is_text)| {
-                                    if is_text {
-                                        // A string cell stays a string, whatever it looks like.
-                                        return match text.is_empty() {
-                                            true => (XlsxCell::Empty, None, None),
-                                            false => {
-                                                (XlsxCell::Text(text), None, Some(text.as_str()))
-                                            }
-                                        };
-                                    }
-                                    typed_xlsx_cell(
-                                        text,
-                                        style.and_then(|style| workbook.style_format(style)),
-                                    )
-                                })
-                                .collect();
-                            writer.write_cells(&typed)?;
-                            Ok(())
-                        },
-                    )?;
+                    let read = workbook.read_sheet_kinds(sheet, &mut |cells: &[String],
+                                                                       styles: &[Option<
+                        usize,
+                    >],
+                                                                       texts: &[bool]|
+                     -> Result<
+                        (),
+                        ConvertError,
+                    > {
+                        let typed: Vec<(XlsxCell<'_>, Option<&str>, Option<&str>)> = cells
+                            .iter()
+                            .zip(styles)
+                            .zip(texts)
+                            .map(|((text, style), &is_text)| {
+                                if is_text {
+                                    // A string cell stays a string, whatever it looks like.
+                                    return match text.is_empty() {
+                                        true => (XlsxCell::Empty, None, None),
+                                        false => (XlsxCell::Text(text), None, Some(text.as_str())),
+                                    };
+                                }
+                                typed_xlsx_cell(
+                                    text,
+                                    style.and_then(|style| workbook.style_format(style)),
+                                )
+                            })
+                            .collect();
+                        writer.write_cells(&typed)?;
+                        Ok(())
+                    })?;
+                    crate::converters::sheets::report_left_out(
+                        self.name,
+                        &names[sheet],
+                        read.left_out,
+                        context,
+                    );
                 }
                 let (_, overflows) = writer.finish()?;
                 crate::converters::sheets::report(self.name, overflows, context);

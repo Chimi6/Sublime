@@ -15,6 +15,7 @@
 //! XML it came in.
 
 use crate::io::digits::Digits;
+use crate::io::sheets::{EXCEL_COLUMNS, EXCEL_ROWS, FURTHEST_ROW, LeftOut};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
@@ -107,13 +108,14 @@ pub enum Need {
     Typed,
 }
 
-/// The most rows and columns LibreOffice keeps; content past them is
-/// dropped on loading, so it is not read.
-const MAX_ROWS: usize = 1_048_576;
-const MAX_COLUMNS: usize = 16_384;
+/// LibreOffice's last row and column. It drops what is past them on
+/// loading; here rows past the last are read while the sheet stays within
+/// `MAX_CELLS`, and what is not read is counted (`Sheet::left_out`).
+const MAX_ROWS: usize = EXCEL_ROWS;
+const MAX_COLUMNS: usize = EXCEL_COLUMNS;
 
-/// The most cells a sheet's repeats may make: each axis is capped above,
-/// but one cell repeated across both would be billions.
+/// The most cells a sheet's repeats may make: one cell repeated across
+/// both axes would be billions.
 const MAX_CELLS: usize = 1 << 27;
 
 /// How much of `content.xml` is inflated at a time, and how large a row
@@ -171,9 +173,15 @@ pub struct Sheet {
     width: usize,
     height: usize,
     merges: Vec<(usize, usize, usize, usize)>,
+    left_out: LeftOut,
 }
 
 impl Sheet {
+    /// What of the sheet was not read.
+    pub fn left_out(&self) -> LeftOut {
+        self.left_out
+    }
+
     /// The rows and columns up to the sheet's last content.
     pub fn extent(&self) -> (usize, usize) {
         (self.height, self.width)
@@ -263,6 +271,8 @@ struct Building {
     row: usize,
     /// The open row's content's end column.
     row_width: usize,
+    /// The open row's cells with content past the last column.
+    row_past: usize,
 }
 
 impl Building {
@@ -279,6 +289,7 @@ impl Building {
                 width: 0,
                 height: 0,
                 merges: Vec::new(),
+                left_out: LeftOut::default(),
             },
             need,
             columns: Vec::new(),
@@ -288,6 +299,7 @@ impl Building {
             column: 0,
             row: 0,
             row_width: 0,
+            row_past: 0,
         }
     }
 
@@ -299,9 +311,14 @@ impl Building {
                 .merges
                 .push((self.row, self.column, rows.max(1), columns.max(1)));
         }
-        if self.row < MAX_ROWS && self.column < MAX_COLUMNS {
+        let end = self.column.saturating_add(repeat);
+        if cell.has_content() && end > MAX_COLUMNS {
+            let past = end - self.column.max(MAX_COLUMNS);
+            self.row_past = self.row_past.saturating_add(past);
+        }
+        if self.column < MAX_COLUMNS {
             if cell.has_content() {
-                self.row_width = (self.column + repeat).min(MAX_COLUMNS);
+                self.row_width = end.min(MAX_COLUMNS);
             }
             let repeat = repeat.min(MAX_COLUMNS - self.column) as u32;
             let sheet = &mut self.sheet;
@@ -316,10 +333,48 @@ impl Building {
                 });
             }
         }
-        self.column += repeat;
+        self.column = end;
+    }
+
+    /// How many of the open row's repeats are read. Up to the last row,
+    /// all; past it, as many as keep the sheet within `MAX_CELLS`, a
+    /// blank or repeated row counting only up to `FURTHEST_ROW` or as far
+    /// as the file has rows to show for it.
+    fn rows_read(&self) -> usize {
+        let width = self.sheet.width.max(self.row_width).max(1);
+        let furthest = FURTHEST_ROW.saturating_add(self.sheet.rows.len());
+        let most = furthest.min(MAX_CELLS / width).max(MAX_ROWS);
+        self.row_repeat.min(most.saturating_sub(self.row))
+    }
+
+    /// Takes the open row's cells back out.
+    fn drop_row(&mut self) {
+        let sheet = &mut self.sheet;
+        let last = self.row_first.checked_sub(1);
+        sheet.cells.truncate(self.row_first);
+        sheet.typed.truncate(self.row_first);
+        let text_end = last.and_then(|last| sheet.cells.get(last));
+        sheet
+            .text
+            .truncate(text_end.map_or(0, |cell| cell.0 as usize));
+        let raw_end = last.and_then(|last| sheet.typed.get(last));
+        sheet
+            .raw
+            .truncate(raw_end.map_or(0, |cell| cell.raw_end as usize));
     }
 
     fn end_row(&mut self) {
+        let read = self.rows_read();
+        if self.row_width > 0 || self.row_past > 0 {
+            let left_out = &mut self.sheet.left_out;
+            let unread = (self.row_repeat - read) as u64;
+            left_out.rows = left_out.rows.saturating_add(unread);
+            let cells = (self.row_past as u64).saturating_mul(read as u64);
+            left_out.cells = left_out.cells.saturating_add(cells);
+        }
+        if read == 0 {
+            self.drop_row();
+        }
         let sheet = &mut self.sheet;
         // Trailing empty cells are padding, added back when handed out.
         while sheet.cells.len() > self.row_first {
@@ -340,8 +395,8 @@ impl Building {
             sheet.cells.pop();
             sheet.typed.pop();
         }
-        if self.row < MAX_ROWS {
-            let repeat = self.row_repeat.min(MAX_ROWS - self.row) as u32;
+        if read > 0 {
+            let repeat = read as u32;
             // An empty row after an empty row run joins it.
             let empty = sheet.cells.len() == self.row_first;
             let previous_empty = match sheet.rows.as_slice() {
@@ -355,12 +410,13 @@ impl Building {
             }
             if self.row_width > 0 {
                 sheet.width = sheet.width.max(self.row_width);
-                sheet.height = (self.row + self.row_repeat).min(MAX_ROWS);
+                sheet.height = self.row + read;
             }
         }
-        self.row += self.row_repeat;
+        self.row = self.row.saturating_add(self.row_repeat);
         self.column = 0;
         self.row_width = 0;
+        self.row_past = 0;
         self.row_first = sheet.cells.len();
     }
 
@@ -651,7 +707,8 @@ impl<'a> Spreadsheet<'a> {
             } => match name {
                 "table:table-column" => {
                     let repeat = number(&attributes, "table:number-columns-repeated");
-                    let end = building.columns.last().map_or(0, |(end, _)| *end) + repeat;
+                    let start = building.columns.last().map_or(0, |(end, _)| *end);
+                    let end = start.saturating_add(repeat);
                     building.columns.push((
                         end,
                         attribute(&attributes, "table:default-cell-style-name").map(str::to_string),
@@ -674,6 +731,7 @@ impl<'a> Spreadsheet<'a> {
                     );
                     let own = attribute(&attributes, "table:style-name");
                     let column = building.column;
+                    let cell_end = column.saturating_add(repeat);
                     self.cell_value(&attributes, Some(style_at(own, building, column)), cell);
                     if !self_closing {
                         read_cell_text(reader, name, &mut cell.text);
@@ -693,15 +751,15 @@ impl<'a> Spreadsheet<'a> {
                         && building
                             .columns
                             .iter()
-                            .any(|(end, _)| *end > column && *end < column + repeat);
+                            .any(|(end, _)| *end > column && *end < cell_end);
                     if varies {
                         let mut at = column;
-                        while at < column + repeat {
+                        while at < cell_end {
                             let run_end = building
                                 .columns
                                 .iter()
                                 .find(|(end, _)| *end > at)
-                                .map_or(column + repeat, |(end, _)| (*end).min(column + repeat));
+                                .map_or(cell_end, |(end, _)| (*end).min(cell_end));
                             // Shown from the value under this column's
                             // format, not the text the file stored.
                             self.cell_value(&attributes, Some(style_at(own, building, at)), cell);

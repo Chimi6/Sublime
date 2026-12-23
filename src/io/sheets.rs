@@ -24,8 +24,8 @@ impl SheetSize {
     /// Excel's and LibreOffice's: a last cell of `XFD1048576`.
     pub fn excel() -> SheetSize {
         SheetSize {
-            rows: 1_048_576,
-            columns: 16_384,
+            rows: EXCEL_ROWS,
+            columns: EXCEL_COLUMNS,
         }
         .or_small()
     }
@@ -81,6 +81,28 @@ pub enum FirstRow {
     /// header not repeated is only missed.
     #[default]
     Unknown,
+}
+
+/// Excel's and LibreOffice's last row and column as a file of another
+/// program may pass them (`XFD1048576`).
+pub const EXCEL_ROWS: usize = 1_048_576;
+pub const EXCEL_COLUMNS: usize = 16_384;
+
+/// The furthest row a reader makes blank or repeated rows up to: past
+/// `EXCEL_ROWS`, so that a longer sheet reads as it is, and few enough
+/// that one row number or repeat in a damaged file does not make billions.
+pub const FURTHEST_ROW: usize = 1 << 21;
+
+/// What a reader left out of a sheet that goes on past the last row and
+/// column of Excel and LibreOffice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LeftOut {
+    /// Rows with content.
+    pub rows: u64,
+    /// Cells with content past the last column, in the rows read.
+    pub cells: u64,
+    /// Blank rows between rows that were read.
+    pub blank_rows: u64,
 }
 
 /// What did not fit one sheet of a table.
