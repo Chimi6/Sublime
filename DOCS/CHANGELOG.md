@@ -10,6 +10,11 @@ section under a version heading.
 
 - `--no-subtitles` (`noSubtitles` in the browser) leaves the subtitle tracks out of a copy, beside `--no-audio` and `--no-video`: in `convert`, `remux` and every container, each track left out reported as a loss. A copy refused for a subtitle track now names it ("leave the track out (--no-subtitles)"; `noSubtitles` in the browser). Chapters are not subtitles and stay where the target holds them.
 
+### Changed
+
+- An MP3 track of an MP4, MOV, M4A, 3GP, Matroska or MPEG-TS file into `.mp3` is copied frame for frame, where it was decoded and encoded again with loss. The container's gapless information (edit list, codec delay, discard padding) goes into the file's description frame, so it plays the same samples; tags go into an ID3 tag. `--start` and `--end` cut at whole frames, the times said, and the description has a player play the exact stretch. `--quality`, `--bitrate` and `--effort` do nothing to a copy, with a warning. What cannot be copied (another codec, a change of sample rate on the way, uneven free format) is encoded as before, which is now reported as a loss each time. See `DOCS/formats/mp3.md`.
+- `m4a` to `mp3` takes `--start`, `--end` and `--strip-metadata`, whatever the track's codec.
+
 ### Fixed
 
 - A sound's last packet in Matroska and WebM loses as many samples as its DiscardPadding says: a value rounded up to the nanosecond, as ffmpeg writes it, cut one sample too many (MP3 and Opus, at some lengths; `convert` and `decodeAudio`).

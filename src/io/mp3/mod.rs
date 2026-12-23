@@ -9,6 +9,8 @@ mod codes;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod decode;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub mod description;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod encoder;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod filter;

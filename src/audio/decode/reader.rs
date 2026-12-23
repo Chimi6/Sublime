@@ -51,10 +51,14 @@ pub struct Options {
     /// Hand out the stream's packets as they are, not decoded
     /// (`Step::Packet`): what a stream copy of the codec takes. Every
     /// packet from the start to the last, or with `start` and `end`
-    /// those that hold the frames asked for and the one before the
+    /// those that hold the frames asked for and the `preroll` before the
     /// first of them (whose overlap the first decodes with); the
     /// priming, the padding and a link's trims are not cut.
     pub packets: bool,
+    /// With `packets` and `start`, the packets handed out before the one
+    /// the start falls in: one, or more for a codec whose packets need
+    /// more before them, at most the decoder's `warmup`.
+    pub preroll: u32,
     /// Makes every read of the file wait once (`Window::reluctant`):
     /// for tests.
     #[doc(hidden)]
@@ -71,6 +75,7 @@ impl Default for Options {
             source_chunk: SOURCE_CHUNK,
             track: None,
             packets: false,
+            preroll: 1,
             reluctant: false,
         }
     }
@@ -190,6 +195,7 @@ pub struct Reading {
     packet: Vec<u8>,
     packet_at: u64,
     packet_frames: u64,
+    packet_trim: u64,
 }
 
 fn kind_of(head: &[u8]) -> Option<Kind> {
@@ -260,6 +266,7 @@ impl Reading {
             packet: Vec::new(),
             packet_at: 0,
             packet_frames: 0,
+            packet_trim: 0,
         }
     }
 
@@ -305,6 +312,12 @@ impl Reading {
     /// to (zero when there is no decoder to say).
     pub fn packet(&self) -> (&[u8], u64, u64) {
         (&self.packet, self.packet_at, self.packet_frames)
+    }
+
+    /// The frames the file says to drop from the end of what the packet
+    /// `Step::Packet` announced decodes to (`Packet::trim_end`).
+    pub fn packet_trim(&self) -> u64 {
+        self.packet_trim
     }
 
     /// Bytes of the file fed so far, and the most held at once.
@@ -797,13 +810,15 @@ impl Reading {
         let from = self.position;
         self.position += frames;
         // The packet that holds the first frame asked for is kept, and
-        // the one before it.
-        let wanted = self.first == 0 || from + frames.saturating_mul(2) > self.first;
+        // those before it that were asked for.
+        let kept = frames.saturating_mul(u64::from(self.options.preroll) + 1);
+        let wanted = self.first == 0 || from.saturating_add(kept) > self.first;
         if wanted {
             self.packet.clear();
             self.packet.extend_from_slice(packet.data);
             self.packet_at = from;
             self.packet_frames = frames;
+            self.packet_trim = packet.trim_end;
         }
         let taken = packet.data.len();
         source.advance(taken)?;

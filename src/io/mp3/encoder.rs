@@ -24,6 +24,7 @@
 use std::collections::VecDeque;
 
 use super::bits::BitWriter;
+use super::description::{Description, Extension, Tally, header_for};
 use super::filter::{self, Analysis, BLOCK_NORMAL, BLOCK_SHORT, BLOCK_START, BLOCK_STOP};
 use super::header::{BITRATES_MPEG1, BITRATES_MPEG2, Header, MODE_JOINT, MODE_MONO, Version};
 use super::huffman;
@@ -663,23 +664,6 @@ pub fn analyse(setup: &Setup, input: &FrameInput) -> FrameWork {
     work
 }
 
-/// The check LAME's description carries: CRC-16 with the polynomial
-/// 0xA001 (reflected), begun at zero.
-fn crc_update(crc: u16, bytes: &[u8]) -> u16 {
-    let mut crc = crc;
-    for byte in bytes {
-        crc ^= u16::from(*byte);
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xA001
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    crc
-}
-
 /// The sequential last step: frames into bytes.
 pub struct Back {
     /// Frames whose main-data space is not yet full, header first.
@@ -695,12 +679,8 @@ pub struct Back {
     remainder: u32,
     /// The bits frames have needed of late, for rationing.
     usual: f32,
-    pub frames_written: u64,
-    pub bytes_written: u64,
-    /// The byte each `seek_stride`th frame starts at.
-    seek: Vec<u64>,
-    seek_stride: u64,
-    crc: u16,
+    /// The frames given out, for the description.
+    tally: Tally,
 }
 
 impl Default for Back {
@@ -712,11 +692,7 @@ impl Default for Back {
             reservoir: 0,
             remainder: 0,
             usual: 0.0,
-            frames_written: 0,
-            bytes_written: 0,
-            seek: Vec::new(),
-            seek_stride: 1,
-            crc: 0,
+            tally: Tally::default(),
         }
     }
 }
@@ -897,28 +873,13 @@ impl Back {
             if !all && self.cursor < end {
                 break;
             }
-            if self.frames_written % self.seek_stride == 0 {
-                self.seek.push(self.bytes_written);
-                if self.seek.len() > 1024 {
-                    // Keep every other entry: the table stays small
-                    // however long the stream is.
-                    let mut index = 0;
-                    self.seek.retain(|_| {
-                        index += 1;
-                        index % 2 == 1
-                    });
-                    self.seek_stride *= 2;
-                }
-            }
-            self.frames_written += 1;
-            self.bytes_written += (end - start) as u64;
+            self.tally.add(&self.pending[start..end]);
             self.frames.pop_front();
             done = end;
         }
         if done == 0 {
             return;
         }
-        self.crc = crc_update(self.crc, &self.pending[..done]);
         out.extend_from_slice(&self.pending[..done]);
         self.pending.drain(..done);
         self.cursor = self.cursor.saturating_sub(done);
@@ -938,76 +899,30 @@ impl Back {
     /// `samples` is the stream's length when it is over; before that
     /// the frame is written with the counts absent.
     pub fn description(&self, setup: &Setup, samples: Option<u64>) -> Vec<u8> {
-        // A frame large enough for the 156 bytes after the side
-        // information, at a rate every sample rate of its standard has.
-        let wanted = if setup.mpeg1() { 9 } else { 8 };
-        let index = setup.constant.map_or(wanted, |index| index.max(wanted));
-        let header = setup.header(index, false, false);
-        let frame_bytes = header.frame_bytes().unwrap_or(0);
-        let mut frame = vec![0u8; frame_bytes];
-        frame[..4].copy_from_slice(&header.to_bytes());
-        let mut at = header.main_offset();
-        let marker: &[u8; 4] = if setup.constant.is_some() {
-            b"Info"
-        } else {
-            b"Xing"
-        };
-        frame[at..at + 4].copy_from_slice(marker);
-        at += 4;
-        let total_bytes = self.bytes_written + frame_bytes as u64;
-        let mut padding = 0u64;
-        if let Some(samples) = samples {
-            frame[at..at + 4].copy_from_slice(&0x0Fu32.to_be_bytes());
-            let frames = self.frames_written.min(u64::from(u32::MAX)) as u32;
-            frame[at + 4..at + 8].copy_from_slice(&frames.to_be_bytes());
-            let bytes = total_bytes.min(u64::from(u32::MAX)) as u32;
-            frame[at + 8..at + 12].copy_from_slice(&bytes.to_be_bytes());
-            for (percent, entry) in frame[at + 12..at + 112].iter_mut().enumerate() {
-                let place = percent as u64 * self.frames_written / 100 / self.seek_stride;
-                let offset = self.seek.get(place as usize).copied().unwrap_or(0);
-                let offset = offset + frame_bytes as u64;
-                *entry = (offset * 256 / total_bytes.max(1)).min(255) as u8;
-            }
-            let quality = (100.0 - setup.level * 10.0).clamp(0.0, 100.0) as u32;
-            frame[at + 112..at + 116].copy_from_slice(&quality.to_be_bytes());
-            at += 116;
-            let coded = self.frames_written * setup.frame_samples() as u64;
-            padding = coded.saturating_sub(samples + ENCODER_DELAY).min(4095);
-        } else {
-            at += 4;
-        }
-        // LAME's extension. The name starts with the four letters
-        // decoders look for before they believe the delays.
-        let extension = &mut frame[at..at + 36];
-        extension[..9].copy_from_slice(b"LAMESubl1");
-        extension[9] = if setup.constant.is_some() { 1 } else { 4 };
-        extension[10] = (setup.lowpass_hertz() / 100).min(255) as u8;
+        let first = setup.header(setup.constant.unwrap_or(0), false, false);
+        let (header, length) = header_for(&first, setup.constant.is_some(), None);
         let rates = if setup.mpeg1() {
             &BITRATES_MPEG1
         } else {
             &BITRATES_MPEG2
         };
-        extension[20] = setup
-            .constant
-            .map_or(rates[1], |index| rates[usize::from(index)]) as u8;
-        extension[21] = (ENCODER_DELAY >> 4) as u8;
-        extension[22] = ((ENCODER_DELAY & 15) << 4) as u8 | (padding >> 8) as u8;
-        extension[23] = padding as u8;
-        // Stereo mode (joint) and the source's sample rate.
-        let mode = if setup.channels == 1 { 0 } else { 3 };
-        let source = match setup.sample_rate {
-            0..=32000 => 0,
-            44100 => 1,
-            48000 => 2,
-            _ => 3,
+        let coded = self.tally.frames * setup.frame_samples() as u64;
+        let padding = samples.map_or(0, |samples| coded.saturating_sub(samples + ENCODER_DELAY));
+        let quality = (100.0 - setup.level * 10.0).clamp(0.0, 100.0) as u32;
+        let description = Description {
+            header,
+            length,
+            constant: setup.constant.is_some(),
+            kilobits: rates[setup.constant.map_or(1, usize::from)],
+            tally: samples.map(|_| &self.tally),
+            quality: Some(quality),
+            extension: Some(Extension {
+                delay: ENCODER_DELAY,
+                padding,
+                lowpass: (setup.lowpass_hertz() / 100).min(255) as u8,
+            }),
         };
-        extension[24] = (source << 6) | (mode << 2);
-        extension[28..32]
-            .copy_from_slice(&(total_bytes.min(u64::from(u32::MAX)) as u32).to_be_bytes());
-        extension[32..34].copy_from_slice(&self.crc.to_be_bytes());
-        let check = crc_update(0, &frame[..at + 34]);
-        frame[at + 34..at + 36].copy_from_slice(&check.to_be_bytes());
-        frame
+        description.frame()
     }
 }
 

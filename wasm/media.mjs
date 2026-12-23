@@ -539,6 +539,12 @@ check(await rejects(async () => {
       check(copied.status === made.status && same(new Uint8Array(await copied.blob.arrayBuffer()), made.bytes), `remux ${what} makes convert's file: ${copied.status} ${copied.message}`);
     }
   }
+  // An MP3 track into MP3 is copied: the settings of an encoder are not
+  // used, and the length is the container's to the sample.
+  const sung = await sublime.convert(fixture("h264-mp3.mp4"), "mp4", "mp3", { quality: 50 });
+  check(sung.status === "converted-with-loss" && sung.losses.length === 1 && sung.warnings.some((warning) => warning.startsWith("the MP3 is copied as it is")), `an MP3 track is copied: ${sung.status} ${JSON.stringify(sung.losses)} ${JSON.stringify(sung.warnings)} ${sung.message}`);
+  const heard = await sublime.convert(sung.bytes, "mp3", "wav");
+  check(heard.bytes.length >= 44144 && heard.bytes.length < 44400, `the copy plays one second of 22.05 kHz: ${heard.bytes.length} bytes of WAV`);
   // Dropping what the target cannot hold may leave nothing: a failure
   // with its own code and the streams dropped, from convert and remux.
   for (const [bytes, from, to, options, dropped] of [

@@ -21,7 +21,8 @@ a stream copy. The model it converts through is `DOCS/formats/media.md`.
 - Benchmarks against `ffmpeg -c copy`, MP4Box and the `mp4` and
   `mp4parse` crates: `DOCS/benchmarks/mp4-remux.md`.
 - The sound decoded, with both the audio and the media family: `mp4`,
-  `mov` and `3gp` to `wav`, `aiff`, `flac` and `mp3`
+  `mov` and `3gp` to `wav`, `aiff`, `flac` and `mp3` (an MP3 track into
+  `mp3` is copied: `DOCS/formats/mp3.md`)
   (`converters::decode`, through `audio::decode` as `decodeAudio`
   decodes it: the first audio track or `--audio-track`'s, of AAC, ALAC,
   FLAC, MP3, Opus or uncompressed samples, the edit list applied; video
