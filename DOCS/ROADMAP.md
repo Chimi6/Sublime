@@ -153,7 +153,7 @@ formats.
 | ASN.1 DER, PEM | der, pem, crt, cer | [ ] | A | M | PEM <-> DER is base64 with armor (trivial). DER to JSON (a readable dump of a certificate) needs the ASN.1 keystone. No cryptography. |
 | JWK, JWT | jwk, jwt | [ ] | B | S | Decode to JSON; no signing or verification. |
 | BibTeX, RIS, EndNote | bib, ris, enw | [ ] | B | S | Citation formats; academics convert these constantly. To and from JSON and each other. |
-| vCard | vcf | [ ] | A | S | Contacts to CSV/JSON and back. |
+| vCard | vcf | [x] | A | S | Shipped: 2.1, 3.0 and 4.0 to and from JSON (nothing lost) and CSV. Notes in `formats/vcf.md`. |
 | iCalendar | ics | [ ] | A | S | Events to CSV/JSON; also CSV to ICS for bulk imports. |
 | Chess PGN and FEN | pgn | [ ] | B | S | Games to JSON; novelty with a real audience. |
 | GraphQL, OpenAPI | graphql, yaml | [ ] | D | — | Schema languages, not data; out of scope unless as YAML/JSON. |

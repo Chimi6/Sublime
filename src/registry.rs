@@ -141,6 +141,8 @@ use crate::converters::to_numbers;
     not(feature = "trimmed")
 ))]
 use crate::converters::to_pdf;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+use crate::converters::vcard;
 #[cfg(any(
     all(feature = "data", feature = "spreadsheets"),
     all(feature = "spreadsheets", feature = "documents"),
@@ -380,6 +382,18 @@ static CONVERTERS: &[Entry] = &[
         not(feature = "trimmed")
     ))]
     npy::NPZ_TO_ODS.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    vcard::VCF_TO_JSON.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    vcard::VCF_TO_CSV.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    vcard::VCF_TO_TSV.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    vcard::JSON_TO_VCF.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    vcard::CSV_TO_VCF.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    vcard::TSV_TO_VCF.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
     hub::TOML_TO_JSON.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
@@ -1109,6 +1123,7 @@ mod tests {
                 "ts",
                 "tsv",
                 "v64",
+                "vcf",
                 "wav",
                 "webm",
                 "webp",

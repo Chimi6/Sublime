@@ -426,6 +426,18 @@ pub static NPZ: Format = Format {
     write_options: &[],
 };
 
+/// Contacts (vCard 2.1, 3.0, 4.0).
+pub static VCF: Format = Format {
+    id: "vcf",
+    display_name: "vCard",
+    extensions: &["vcf", "vcard"],
+    magic: Some(b"BEGIN:VCARD"),
+    category: Category::Data,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[],
+};
+
 pub static XML: Format = Format {
     id: "xml",
     display_name: "XML",

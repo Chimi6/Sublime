@@ -21,6 +21,8 @@ pub mod cbor;
     not(feature = "trimmed")
 ))]
 pub mod cjk;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod contentline;
 pub mod csv;
 pub mod deflate;
 pub mod digits;
@@ -176,3 +178,6 @@ pub mod font;
 #[cfg(not(any(feature = "pdf", not(feature = "trimmed"))))]
 #[path = "absent/pdf.rs"]
 pub mod pdf;
+
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod vcard;

@@ -47,6 +47,7 @@ pub static FAMILIES: [Family; 11] = [
             &formats::BPLIST,
             &formats::NPY,
             &formats::NPZ,
+            &formats::VCF,
         ],
         carries: &[],
         present: cfg!(any(feature = "data", not(feature = "trimmed"))),

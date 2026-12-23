@@ -243,3 +243,6 @@ npy-wide-field.npy json error
 npy-object.npy json error
 npy-deep-descr.npy json error
 npz-size-lies.npz json error
+# vCard: cut short, and cards nested past the limit.
+vcf-no-end.vcf json error
+vcf-deep-agent.vcf json error

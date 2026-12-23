@@ -150,6 +150,8 @@ pub mod pdf_to_document;
 #[cfg(any(all(feature = "documents", feature = "pdf"), not(feature = "trimmed")))]
 pub mod pdf_to_text;
 #[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod properties;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
 pub mod rows;
 #[cfg(any(
     feature = "data",
@@ -199,6 +201,9 @@ pub mod to_pdf;
     not(feature = "trimmed")
 ))]
 pub mod xlsx_to_csv;
+
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod vcard;
 
 // Without the audio family, what stands in for the audio converter: what
 // the WebAssembly module asks before it writes samples, which finds no
