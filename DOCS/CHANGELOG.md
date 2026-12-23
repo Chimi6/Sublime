@@ -13,6 +13,7 @@ section under a version heading.
 ### Changed
 
 - An MP3 track of an MP4, MOV, M4A, 3GP, Matroska or MPEG-TS file into `.mp3` is copied frame for frame, where it was decoded and encoded again with loss. The container's gapless information (edit list, codec delay, discard padding) goes into the file's description frame, so it plays the same samples; tags go into an ID3 tag. `--start` and `--end` cut at whole frames, the times said, and the description has a player play the exact stretch. `--quality`, `--bitrate` and `--effort` do nothing to a copy, with a warning. What cannot be copied (another codec, a change of sample rate on the way, uneven free format) is encoded as before, which is now reported as a loss each time. See `DOCS/formats/mp3.md`.
+- Size budgets of the `sublime-audio` and `sublime-media` bundles raised to about 1% over what is built: 1,556,000, 2,694,000 and 2,632,000 bytes (they are 1,540,963, 2,667,211 and 2,606,191), and 827,000, 1,387,000 and 1,299,000 (818,624, 1,373,298 and 1,286,139).
 - `m4a` to `mp3` takes `--start`, `--end` and `--strip-metadata`, whatever the track's codec.
 
 ### Fixed
