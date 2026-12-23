@@ -136,6 +136,66 @@ fn paths_are_filled_stroked_and_clipped() {
     assert_eq!(pixel(&image, 30, 1), WHITE);
 }
 
+/// The rules of tables and forms: thinner than a pixel, they are drawn a
+/// pixel wide in their full colour, lines and rectangles alike.
+#[test]
+fn thin_rules_are_a_pixel_wide_and_dark() {
+    // Two lines and two rectangles, across and down, of 0.1 to 0.5 of a
+    // pixel, none on a pixel's edge; a frame; a dashed line.
+    let image = draw(&pdf(
+        "",
+        "0.1 w 2 35.6 m 12 35.6 l S 0.5 w 4.7 20 m 4.7 30 l S \
+         20 35.6 10 0.3 re f 25.2 20 0.2 10 re f \
+         0.25 w 4.3 4.3 10 10 re S \
+         0 0 1 RG 0.4 w [4 4] 0 d 20 10.4 m 36 10.4 l S",
+        &[],
+    ));
+    let across = |x: u32| (0..10).filter(|y| pixel(&image, x, *y) == BLACK).count();
+    let down = |from: u32, to: u32| {
+        (from..to)
+            .filter(|x| pixel(&image, *x, 15) == BLACK)
+            .count()
+    };
+    assert_eq!((across(6), across(25)), (1, 1));
+    assert_eq!((down(0, 15), down(20, 30)), (1, 1));
+    // Nothing gray beside them.
+    for x in [6, 25] {
+        assert!((0..10).all(|y| [WHITE, BLACK].contains(&pixel(&image, x, y))));
+    }
+    for x in 0..40 {
+        assert!([WHITE, BLACK].contains(&pixel(&image, x, 15)));
+    }
+    // The frame, by its left and lower sides and its inside.
+    assert_eq!(pixel(&image, 4, 30), BLACK);
+    assert_eq!(pixel(&image, 9, 36), BLACK);
+    assert_eq!(pixel(&image, 9, 30), WHITE);
+    // The dashes are as long as they were.
+    assert_eq!(pixel(&image, 22, 29), BLUE);
+    assert_eq!(pixel(&image, 26, 29), WHITE);
+    assert_eq!(pixel(&image, 30, 29), BLUE);
+}
+
+/// A slanting line keeps its place and gains the width; a letter's
+/// outline, a hair drawn to thicken it, does not.
+#[test]
+fn thin_slanting_lines_gain_width_and_letters_do_not() {
+    let ink = |content: &str| -> u64 {
+        let image = draw(&pdf(
+            "/Resources<</Font<</F1<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>>>",
+            content,
+            &[],
+        ));
+        let light: u64 = image.pixels.iter().map(|value| u64::from(*value)).sum();
+        image.pixels.len() as u64 * 255 - light
+    };
+    let thin = ink("0.05 w 5 5 m 35 30 l S");
+    let whole = ink("1 w 5 5 m 35 30 l S");
+    assert!(thin.abs_diff(whole) * 100 < whole, "{thin} and {whole}");
+    let letter = ink("BT /F1 30 Tf 10 10 Td (H) Tj ET");
+    let thickened = ink("0.05 w BT /F1 30 Tf 2 Tr 10 10 Td (H) Tj ET");
+    assert!(thickened < letter * 105 / 100, "{thickened} and {letter}");
+}
+
 #[test]
 fn a_page_is_cropped_turned_and_scaled() {
     let content = "1 0 0 rg 10 10 10 20 re f";
