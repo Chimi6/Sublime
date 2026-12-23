@@ -310,7 +310,9 @@ GIF, animated PNG and animated WebP convert into each other like any files
 (`convert(bytes, "gif", "apng")`; `png` is a still image, `apng` an
 animation). For a page that edits them, `openAnimation` gives an
 animation's frames one at a time and `createAnimationEncoder` takes frames
-one at a time, in a module with the images family. No more than one canvas
+one at a time, in a module with the animation family (the full modules and
+`sublime-images-animation`; the other image bundles read an animation's first
+frame and report the others as a loss). No more than one canvas
 is held on the way in and two on the way out, however long the animation is.
 
 ```js
@@ -2208,7 +2210,7 @@ has the measurements.
 ## Bundles
 
 A page that converts one kind of file can load a module with only those
-formats. The zip holds seven bundles beside the full modules, each small
+formats. The zip holds eight bundles beside the full modules, each small
 and fast like them, and threaded where threads pay (the image and audio
 writers run on threads; the data and document converters barely do) and
 for media, so that a page on the threaded loader has one (a stream copy
@@ -2219,7 +2221,7 @@ and `sublime-<bundle>-threads.wasm`:
 | Bundle | Families (formats) | Small: bytes, gzip, brotli | Fast | Threaded |
 |---|---|---|---|---|
 | `sublime` | every one | 3,695,287, 1,587,983, 1,257,416 | 6,045,007, 2,222,868, 1,673,327 | 5,731,348, 2,232,978, 1,688,539 |
-| `sublime-images` | images: PNG, APNG, GIF, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 537,110, 236,554, 199,941 | 770,800, 300,806, 242,966 | 764,801, 312,496, 254,299 |
+| `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF, and a GIF's first frame | 537,110, 236,554, 199,941 | 770,800, 300,806, 242,966 | 764,801, 312,496, 254,299 |
 | `sublime-images-heic` | images and heic: the same and HEIC | 843,865, 361,246, 298,099 | 1,313,673, 489,162, 385,380 | 1,399,345, 544,582, 424,781 |
 | `sublime-images-svg` | images and svg: the raster formats and SVG drawn into them | 998,500, 434,988, 356,046 | 1,531,869, 588,328, 460,895 | 1,468,490, 591,312, 466,973 |
 | `sublime-audio` | audio and media: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 826,616, 379,187, 317,352 | 1,352,399, 515,742, 404,652 | 1,370,233, 552,286, 433,921 |

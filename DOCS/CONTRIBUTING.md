@@ -113,9 +113,10 @@ switch the code reads.
 | `documents` | Markdown, Markdown events (markdown-json), HTML, text, Word (docx), OpenDocument text (odt), RTF, EPUB |
 | `pdf` | PDF (and the fonts it is set in) |
 | `iwork` | Pages, pages-json, Numbers |
-| `images` | PNG, APNG, GIF, JPEG, WebP, BMP, TGA, QOI, PBM, PGM, PPM, PAM, ICO, CUR, TIFF |
+| `images` | PNG, GIF (read, its first frame), JPEG, WebP, BMP, TGA, QOI, PBM, PGM, PPM, PAM, ICO, CUR, TIFF |
 | `heic` | HEIC (turns `images` on) |
 | `svg` | SVG, drawn by our own renderer (turns `images` on; shares the font reader with `pdf`) |
+| `animation` | APNG, and GIF, WebP and PNG with every frame, read and written, the GIF writer among them (turns `images` on) |
 | `audio` | WAV, AIFF, FLAC, MP3, AAC (ADTS); and the ALAC, Vorbis and Opus decoders (no format of their own: they are the sound of M4A, Ogg and Matroska files, decoded when `media` is in the build too) |
 | `media` | The video and audio containers, copied stream for stream: MP4, MOV, M4A, 3GP, Matroska (mkv), WebM, Ogg, Opus, MPEG-TS; and FLAC files as streams (carried: `audio`'s format, no codec) |
 | `game` | z64, v64, n64 |
@@ -145,6 +146,19 @@ compiled with `media` or `heic`, and its other modules (`demux`, `entry`,
 reads the same switches (`wasm/Cargo.toml`): its media exports (`file_*`,
 `mux_*`, `demux_*`, `aux_*`) are in modules with media only, and the loaders
 import `sublime-media.js` only for a module that has them.
+
+### Images and animation
+
+A page that converts photos should not carry palettes, dithering and an
+encoder of frames, so `images` has only what reads an animation as a still
+image: `io::gif::{reader, lzw}`, `io::webp::animation`, and the model and
+canvas they share (`image::animation`). It takes the first frame of a GIF, a
+WebP or a PNG and reports the others as a loss. `animation` adds the rest:
+`image::planner`, `io::gif::{compress, palette, writer}`,
+`io::png::animation`, `io::webp::frames`, `converters::frames`, the `apng`
+format, and in the module `openAnimation` and `createAnimationEncoder`. GIF
+is `images`' format, read there and not written: the codec table has no writer
+for it without `animation`, and `png -> gif` says which family brings one.
 
 ### Audio and media
 

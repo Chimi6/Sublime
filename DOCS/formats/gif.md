@@ -6,6 +6,14 @@ of animations shares (`src/image/animation.rs`): GIF, APNG
 This is the living map of what is read and written, tied to the tests that
 prove it.
 
+## Families
+
+Everything here is in the `animation` family, which the full product and the
+bundle `sublime-images-animation` have. A build with `images` alone opens a
+GIF, an animated WebP or an animated PNG as its first frame, reports the
+frames it drops as a loss, and writes none of them animated
+(`DOCS/CONTRIBUTING.md`, Images and animation).
+
 ## Status
 
 - `gif -> apng`, `gif -> webp`: every frame, exact. `apng -> gif`,
