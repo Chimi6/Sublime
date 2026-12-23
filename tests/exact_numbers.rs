@@ -319,3 +319,75 @@ fn toml_integers_past_64_bits_are_read_in_full() {
     assert_eq!(String::from_utf8(json).expect("utf-8"), expected);
     assert!(said.is_empty(), "{said:?}");
 }
+
+#[test]
+fn yaml_hexadecimal_and_octal_are_read_in_full() {
+    let read = |yaml: &str| {
+        let (json, said) = convert("yaml", "json", yaml.as_bytes());
+        assert!(said.is_empty(), "{said:?}");
+        String::from_utf8(json).expect("utf-8")
+    };
+    let long = format!("0x1{}", "0".repeat(32));
+    for (written, expected) in [
+        ("0x7fffffffffffffff", "9223372036854775807"),
+        ("0xffffffffffffffff", "18446744073709551615"),
+        ("0x10000000000000000", "18446744073709551616"),
+        (long.as_str(), "340282366920938463463374607431768211456"),
+        ("0o2000000000000000000000", "18446744073709551616"),
+        ("!!int 0xfffffffffffffffe", "18446744073709551614"),
+        ("!!float 0xffffffffffffffff", "18446744073709551615.0"),
+        ("\"0xffffffffffffffff\"", "\"0xffffffffffffffff\""),
+        ("0xfffffffffffffffg", "\"0xfffffffffffffffg\""),
+    ] {
+        assert_eq!(read(&format!("- {written}\n")), format!("[{expected}]"));
+    }
+    // A string that reads as one is quoted.
+    let (yaml, _) = convert("json", "yaml", b"[\"0xffffffffffffffff\"]");
+    assert_eq!(yaml, b"- \"0xffffffffffffffff\"\n");
+}
+
+/// The formats that came beside the hub: arrays, and the text of cards and
+/// calendars.
+#[test]
+fn arrays_cards_and_calendars_keep_their_digits() {
+    let text = |bytes: Vec<u8>| String::from_utf8(bytes).expect("utf-8");
+    let quiet = |from: &str, to: &str, input: &[u8]| {
+        let (output, said) = convert(from, to, input);
+        assert!(said.is_empty(), "{from} -> {to}: {said:?}");
+        output
+    };
+    for table in [
+        "18446744073709551615\n9007199254740993\n0\n",
+        "-9223372036854775808\n9223372036854775807\n",
+        "0.30000000000000004\n123456789012345680.0\n5e-324\n1.7976931348623157e308\n",
+    ] {
+        let array = quiet("csv", "npy", table.as_bytes());
+        assert_eq!(text(quiet("npy", "csv", &array)), table);
+        let json = text(quiet("npy", "json", &array));
+        assert_eq!(json, format!("[{}]", table.trim_end().replace('\n', ",")));
+        // A cell whose number would not do is text: the digits are there.
+        let sheet = convert("npy", "xlsx", &array).0;
+        let back = text(quiet("xlsx", "csv", &sheet));
+        for number in table.lines().filter(|number| !number.contains("e308")) {
+            let number = number.strip_suffix(".0").unwrap_or(number);
+            assert!(back.lines().any(|cell| cell == number), "{number}: {back}");
+        }
+    }
+    let (_, said) = convert("csv", "npy", b"0.12345678901234567890123\n0.5\n");
+    assert!(matches!(said.as_slice(), [(true, _)]), "{said:?}");
+    let property = |value: &str| format!("[{{\"name\":\"X-A\",\"value\":{value}}}]");
+    for number in ["12345678901234567890", "0.12345678901234567890123", "1.10"] {
+        let card = format!(
+            "[{{\"version\":\"4.0\",\"properties\":{}}}]",
+            property(number)
+        );
+        let written = text(convert("json", "vcf", card.as_bytes()).0);
+        assert!(written.contains(&format!("X-A:{number}\r\n")), "{written}");
+        let calendar = format!(
+            "[{{\"component\":\"VCALENDAR\",\"properties\":{}}}]",
+            property(number)
+        );
+        let written = text(convert("json", "ics", calendar.as_bytes()).0);
+        assert!(written.contains(&format!("X-A:{number}\r\n")), "{written}");
+    }
+}

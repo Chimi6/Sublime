@@ -78,7 +78,8 @@ section under a version heading.
   - The text formats write them as they are, and CBOR in full (big numbers and decimal fractions, which are read now too).
   - An integer past 64 bits is a string in TOML (signed), property lists and MessagePack (unsigned), as is a number past a double's range in TOML, MessagePack and a binary property list: a **warning**, with the count and the first number.
   - A decimal longer than a double holds is rounded in MessagePack and binary property lists: a **loss** (exit code 2). `1.10` is 1.1 there and in CBOR: a warning.
-  - TOML with integers past 64 bits is read, where it was refused. JSON to YAML, MessagePack and CBOR were called lossless; they are conditional.
+  - TOML with integers past 64 bits is read, where it was refused. YAML's hexadecimal and octal integers past 64 bits are numbers, where they were strings with nothing said.
+  - NumPy arrays and SQLite tables keep every 64-bit integer and double; those so small that Excel makes them zero are text cells in a workbook (a warning). JSON to YAML, MessagePack and CBOR were called lossless; they are conditional.
 - `-0` and numbers so small that Excel makes them zero are text cells in Excel, OpenDocument and Numbers sheets, as other numbers a cell would change were already: Numbers dropped the sign.
 - Two losses that were declared but not reported when they happened are reported now (exit code 2): transparent pixels laid on white in JPEG, PPM, PGM and PBM; and the text around the tables of a document made into CSV, TSV, JSON, Excel, ODS or Numbers. Nothing is said of an image whose every pixel is opaque, alpha channel or not, or a document that is only headed tables.
 - A JSON, MessagePack, CBOR or property list object with the same key twice became YAML or TOML that no reader takes. The last value is kept, as JSON readers keep it, and the others are reported as a loss.

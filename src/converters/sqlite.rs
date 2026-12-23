@@ -307,7 +307,7 @@ const LOSSES: [(Loss, &str); 6] = [
     ),
     (
         Loss::Large,
-        "integers of more than 15 digits written as text, which a spreadsheet's numbers would round",
+        "numbers written as text that a spreadsheet would round (integers of more than 15 digits) or take for zero",
     ),
     (Loss::Infinite, "infinity written as text"),
     (
@@ -962,6 +962,13 @@ fn held<'a>(value: Value<'a>, column: usize, lost: &mut Lost) -> Held<'a> {
         Value::Real(number) if number.is_infinite() => {
             lost.note(column, Loss::Infinite);
             Held::Text(infinite(number).into())
+        }
+        // Excel takes a number of fewer bits than a double's for zero.
+        Value::Real(number) if number.is_subnormal() => {
+            lost.note(column, Loss::Large);
+            let mut text = String::new();
+            push_float(&mut text, number);
+            Held::Text(text.into())
         }
         Value::Real(number) => Held::Number(number),
         Value::Text(text) => Held::Text(text),

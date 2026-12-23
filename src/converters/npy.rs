@@ -25,6 +25,7 @@ use crate::io::xlsx::{XlsxCell as Cell, XlsxWriter};
 use crate::io::zip::ZipArchive;
 use crate::limits;
 use crate::value::note_once;
+use crate::value::number::{Double, as_double, canonical};
 
 /// The longest `descr` for which `np.load` takes the header as it is, the
 /// rest of the header counted.
@@ -444,7 +445,7 @@ impl NpyTo {
         }
         if exact > 0 {
             let message = format!(
-                "{exact} integer(s) a spreadsheet's numbers cannot hold exactly were written as text"
+                "{exact} number(s) a spreadsheet's cannot hold exactly were written as text"
             );
             context.warning(message);
         }
@@ -621,7 +622,8 @@ fn number_cell<'a>(text: &'a str, exact: &mut u64) -> Cell<'a> {
         return Cell::Text(text);
     };
     let integer = !text.contains(['.', 'e']);
-    if integer && number.abs() >= 9_007_199_254_740_992.0 {
+    // Excel takes a number of fewer bits than a double's for zero.
+    if number.is_subnormal() || (integer && number.abs() >= 9_007_199_254_740_992.0) {
         *exact += 1;
         return Cell::Text(text);
     }
@@ -854,16 +856,12 @@ fn changed(cell: &str, code: Code) -> bool {
     let digits = cell.strip_prefix(['+', '-']).unwrap_or(cell);
     let integer = !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
     if !integer {
-        let mantissa = digits.split(['e', 'E']).next().unwrap_or_default();
-        let significant = mantissa
-            .bytes()
-            .filter(u8::is_ascii_digit)
-            .skip_while(|byte| *byte == b'0')
-            .count();
-        // Past the range of a float a number becomes 0 or an infinity.
-        let read = number(cell).unwrap_or(0.0);
-        let beyond = significant > 0 && (read == 0.0 || read.is_infinite());
-        return code == Code::Float && (significant > 17 || beyond);
+        // `nan` and `inf` are what they say.
+        let has_digits = digits.starts_with(|first: char| first == '.' || first.is_ascii_digit());
+        let held = || as_double(&canonical(cell));
+        return code == Code::Float
+            && has_digits
+            && matches!(held(), Double::Rounded(_) | Double::Beyond);
     }
     if digits.len() > 1 && digits.starts_with('0') {
         return true;

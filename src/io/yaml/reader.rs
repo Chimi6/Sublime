@@ -18,6 +18,7 @@ use crate::io::json::from_tree::compact_text;
 use crate::limits::{BUDGET, Budget, Depth, LimitError};
 use crate::value::number::{self, canonical, is_integer};
 use crate::value::{Data, MemberIndex, Scalar, Span, Tree, push_float};
+use std::borrow::Cow;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct YamlError {
@@ -1076,7 +1077,7 @@ impl<'a> Parser<'a> {
 
     /// The text of a `Plain::Number` as the node that keeps it.
     fn number_leaf(&mut self, text: &str) -> u32 {
-        let number = self.tree.number(&canonical(text));
+        let number = self.tree.number(&decimal(text));
         self.leaf(number)
     }
 
@@ -1093,13 +1094,16 @@ impl<'a> Parser<'a> {
             "!!null" => Ok(self.null()),
             "!!int" => match resolve_plain(&text) {
                 Plain::Integer(number) => Ok(self.leaf(Data::Integer(number))),
-                Plain::Number if is_integer(&text) => Ok(self.number_leaf(&text)),
+                Plain::Number if is_integer(&decimal(&text)) => Ok(self.number_leaf(&text)),
                 _ => self.error("tagged !!int is not an integer"),
             },
             "!!float" => match resolve_plain(&text) {
                 Plain::Integer(number) => Ok(self.number_leaf(&format!("{number}.0"))),
                 Plain::Float(number) => Ok(self.leaf(Data::Float(number))),
-                Plain::Number if is_integer(&text) => Ok(self.number_leaf(&format!("{text}.0"))),
+                Plain::Number if is_integer(&decimal(&text)) => {
+                    let whole = format!("{}.0", decimal(&text));
+                    Ok(self.number_leaf(&whole))
+                }
                 Plain::Number => Ok(self.number_leaf(&text)),
                 _ => self.error("tagged !!float is not a float"),
             },
@@ -1658,6 +1662,23 @@ enum Chomp {
     Keep,
 }
 
+/// A `Plain::Number`'s text in JSON's grammar.
+fn decimal(text: &str) -> Cow<'_, str> {
+    match number::from_prefixed(text) {
+        Some(digits) => Cow::Owned(digits),
+        None => canonical(text),
+    }
+}
+
+/// What starts as a hexadecimal or octal number and is not one of 64 bits.
+#[cold]
+fn prefixed(text: &str) -> Plain {
+    match number::from_prefixed(text) {
+        Some(_) => Plain::Number,
+        None => Plain::Str,
+    }
+}
+
 /// Core schema resolution of a plain scalar.
 pub fn resolve_plain(text: &str) -> Plain {
     match text {
@@ -1678,7 +1699,7 @@ pub fn resolve_plain(text: &str) -> Plain {
                 return Plain::Integer(number);
             }
         }
-        return Plain::Str;
+        return prefixed(text);
     }
     if let Some(rest) = text.strip_prefix("0o") {
         if !rest.is_empty() && rest.bytes().all(|byte| (b'0'..=b'7').contains(&byte)) {
@@ -1686,7 +1707,7 @@ pub fn resolve_plain(text: &str) -> Plain {
                 return Plain::Integer(number);
             }
         }
-        return Plain::Str;
+        return prefixed(text);
     }
     let unsigned = match bytes.first() {
         Some(b'+') | Some(b'-') => &text[1..],

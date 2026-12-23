@@ -35,11 +35,18 @@ Each line is said once, with the count and the first such number.
   digits: `0.30000000000000004` and `0.10000000000000001` (as C prints 0.1)
   are kept, `0.12345678901234567890123` is not.
 - **Exponents.** `1e3` is written `1000.0`: the same number in the hub's
-  spelling. An exponent is never written out past a double's range, so
+  spelling, which YAML 1.1 readers take for a number too (`1e3` is a string
+  to them). An exponent is never written out past a double's range, so
   `1e999999999` stays that long.
 - **Long numbers.** Text formats take any length. For CBOR a number of more
   than 4,096 digits is a string: turning digits into bytes takes the square
   of their number.
+- **YAML's hexadecimal and octal integers** past 64 bits (`0x`, `0o`) are
+  integers in decimal, up to 4,096 digits; a longer one stays a string.
+- **NumPy, SQLite, vCard, iCalendar.** Arrays keep 64-bit integers, signed
+  and unsigned, and doubles exactly; a table's number an array's type rounds is
+  a loss. SQLite's values are 64-bit integers, doubles and text, each as it is.
+  Cards and calendars are text.
 - **Minus zero** keeps its sign: `-0` in text, a float in the binary formats.
 
 ## Cost

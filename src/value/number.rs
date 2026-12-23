@@ -418,7 +418,6 @@ fn to_bytes(digits: &str) -> Vec<u8> {
 
 /// Big-endian bytes as a decimal integer. `None` past `MOST_BYTES`.
 fn to_digits(bytes: &[u8]) -> Option<String> {
-    use std::fmt::Write;
     if bytes.len() > MOST_BYTES {
         return None;
     }
@@ -428,13 +427,49 @@ fn to_digits(bytes: &[u8]) -> Option<String> {
         word.iter()
             .fold(0, |number, byte| number << 8 | u64::from(*byte))
     });
-    let groups = change_base::<FOUR_BYTES, NINE_DIGITS>(words);
+    Some(joined(&change_base::<FOUR_BYTES, NINE_DIGITS>(words)))
+}
+
+/// Groups of nine digits, the lowest first, as one number.
+fn joined(groups: &[u32]) -> String {
+    use std::fmt::Write;
     let mut groups = groups.iter().rev();
     let mut digits = groups.next().unwrap_or(&0).to_string();
     for group in groups {
         let _ = write!(digits, "{group:09}");
     }
-    Some(digits)
+    digits
+}
+
+/// The hexadecimal (`0x`) or octal (`0o`) integer `text` in decimal.
+/// `None` for anything else, and past `MOST_DIGITS`.
+pub fn from_prefixed(text: &str) -> Option<String> {
+    const SEVEN_HEX_DIGITS: u64 = 1 << 28;
+    const NINE_OCTAL_DIGITS: u64 = 1 << 27;
+    let (digits, radix, group) = match text.split_at_checked(2)? {
+        ("0x", digits) => (digits, 16, 7),
+        ("0o", digits) => (digits, 8, 9),
+        _ => return None,
+    };
+    let is_number = digits.bytes().all(|byte| char::from(byte).is_digit(radix));
+    if digits.is_empty() || digits.len() > MOST_DIGITS || !is_number {
+        return None;
+    }
+    let (head, rest) = digits.as_bytes().split_at(digits.len() % group);
+    let groups = std::iter::once(head)
+        .chain(rest.chunks(group))
+        .map(|group| {
+            let values = group
+                .iter()
+                .map(|byte| char::from(*byte).to_digit(radix).unwrap_or(0));
+            values.fold(0, |number, digit| {
+                number * u64::from(radix) + u64::from(digit)
+            })
+        });
+    Some(joined(&match radix {
+        16 => change_base::<SEVEN_HEX_DIGITS, NINE_DIGITS>(groups),
+        _ => change_base::<NINE_OCTAL_DIGITS, NINE_DIGITS>(groups),
+    }))
 }
 
 /// The integer of a CBOR big number: `bytes`, or `-1 - bytes`.
