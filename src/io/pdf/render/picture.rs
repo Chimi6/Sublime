@@ -576,6 +576,10 @@ impl<'a> Painter<'_, 'a> {
         let space = dictionary
             .get(b"ColorSpace")
             .and_then(|space| self.space(space));
+        if space.is_none() && dictionary.get(b"ColorSpace").is_some() {
+            self.notes
+                .add("an image whose colour space cannot be read is drawn in gray, RGB or CMYK");
+        }
         let space = space
             .filter(|space| space.components() == coded.components)
             .or_else(|| coded.space.clone())
