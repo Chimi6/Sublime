@@ -1335,11 +1335,14 @@ impl<'p, 'a> Painter<'p, 'a> {
             ));
         }
         let Some(outline) = font.outline(code, &mut self.sources.stand_ins) else {
-            let is_blank = font
-                .character(code.code)
-                .is_none_or(|char| char.is_whitespace() || char.is_control());
+            // A code of a composite font that nothing makes a character of
+            // is one all the same.
+            let is_blank = match font.character(code.code) {
+                Some(character) => character.is_whitespace() || character.is_control(),
+                None => !font.text.is_composite(),
+            };
             if !is_blank {
-                self.notes.add("a character no font has is not drawn");
+                self.notes.add("a character no font here has is not drawn");
             }
             return;
         };
