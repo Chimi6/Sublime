@@ -15,7 +15,7 @@ use crate::converter::Location;
 use crate::io::digits::Digits;
 use crate::io::json::from_tree::compact_text;
 use crate::limits::{BUDGET, Budget, Depth, LimitError};
-use crate::value::{Data, MemberIndex, Span, Tree, push_float};
+use crate::value::{Data, MemberIndex, ROUNDED, Span, Tree, push_float, rounds};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct YamlError {
@@ -1051,7 +1051,14 @@ impl<'a> Parser<'a> {
             Plain::Null => self.null(),
             Plain::Bool(flag) => self.leaf(Data::Bool(flag)),
             Plain::Integer(number) => self.leaf(Data::Integer(number)),
-            Plain::Float(number) => self.leaf(Data::Float(number)),
+            Plain::Float(number) => {
+                let digits = text.trim_start_matches(['+', '-']);
+                let is_integer = digits.bytes().all(|byte| byte.is_ascii_digit());
+                if is_integer && rounds(text, number) {
+                    self.note(ROUNDED.to_string());
+                }
+                self.leaf(Data::Float(number))
+            }
             Plain::Str => self.text_leaf(text),
         }
     }

@@ -99,6 +99,11 @@ pub trait RowSink {
     fn exif(&mut self, _exif: &[u8]) -> bool {
         false
     }
+    /// Whether the format written has no transparency, so that pixels
+    /// that have some are laid on white: a loss to report.
+    fn lays_on_white(&self) -> bool {
+        false
+    }
     /// The image's stored pixels are shown turned or mirrored, as Exif
     /// orientation `orientation` (1 to 8) says, and the rows to come are
     /// already upright: `start` names the size as displayed. Readers call

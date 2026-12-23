@@ -6,7 +6,7 @@ use crate::io::digits::Digits;
 use std::io::Read;
 
 use crate::io::json::tokenizer::{JsonError, JsonTokenizer, Token};
-use crate::value::{Scalar, Tree, TreeSink, ValueSink};
+use crate::value::{ROUNDED, Scalar, Tree, TreeSink, ValueSink, rounds};
 
 /// Parses one JSON document from `source` into a tree.
 pub fn parse<R: Read>(source: R) -> Result<Tree, JsonError> {
@@ -41,7 +41,17 @@ fn push_value<R: Read>(
         Token::Null => sink.scalar(Scalar::Null)?,
         Token::True => sink.scalar(Scalar::Bool(true))?,
         Token::False => sink.scalar(Scalar::Bool(false))?,
-        Token::Number => sink.scalar(number_scalar(tokens.text()))?,
+        Token::Number => {
+            let text = tokens.text();
+            let number = number_scalar(text);
+            if let Scalar::Float(float) = number
+                && !text.contains(['.', 'e', 'E'])
+                && rounds(text, float)
+            {
+                sink.note(ROUNDED);
+            }
+            sink.scalar(number)?
+        }
         Token::String => sink.scalar(Scalar::String(tokens.text()))?,
         Token::BeginArray => push_array(tokens, sink)?,
         Token::BeginObject => push_object(tokens, sink)?,

@@ -142,10 +142,17 @@ fn every_image_format_takes_a_drawing() {
             convert_to(svg, to, &ConvertOptions::default()).unwrap_or_else(|error| {
                 panic!("svg to {to}: {error}");
             });
-        // A GIF has no partly transparent pixels for the circle's edge.
-        let expected = usize::from(to == "gif");
+        // What is not drawn is transparent, where the format can say so.
+        let expected: &[&str] = match to {
+            "jpeg" | "ppm" | "pgm" | "pbm" => {
+                &["transparent pixels are laid on white: the format has no transparency"]
+            }
+            // Nor has a GIF partly transparent pixels for the circle's edge.
+            "gif" => &["partly transparent pixels made opaque or fully transparent"],
+            _ => &[],
+        };
         assert!(!bytes.is_empty(), "{to}");
-        assert_eq!(losses.len(), expected, "{to}: {losses:?}");
+        assert_eq!(losses, expected, "{to}");
     }
 }
 

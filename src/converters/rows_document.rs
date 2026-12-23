@@ -112,6 +112,18 @@ pub(crate) fn without_table(
     Err(no_table())
 }
 
+/// Reports the text of a document that is in none of its tables.
+pub(crate) fn report_text_outside(
+    is_there: bool,
+    converter: &'static str,
+    context: &mut Context<'_>,
+) {
+    if is_there {
+        let message = "the document's text outside its tables is dropped";
+        context.loss(converter, Location::default(), message);
+    }
+}
+
 /// Markdown -> rows: the document's first table.
 pub struct MarkdownToRows {
     pub name: &'static str,
@@ -144,9 +156,14 @@ impl Converter for MarkdownToRows {
         let mut rows = TableRows::new(output, self.delimiter);
         parse_into(&text, Options::default(), &mut rows);
         let found = rows.found_table();
+        let is_partial = rows.text_outside();
         rows.finish()?;
         if !found {
             without_table(&text, "the output is empty", context)?;
+        }
+        if is_partial {
+            let message = "the first table is kept; the rest of the document is dropped";
+            context.loss(self.name, Location::default(), message);
         }
         Ok(())
     }
@@ -170,6 +187,7 @@ impl Converter for MarkdownToRows {
         };
         let mut tables = StreamedTables::new(&mut rows as &mut dyn TableSink);
         parse_into(&text, Options::default(), &mut tables);
+        report_text_outside(tables.text_outside, self.name, context);
         let found = tables.finish()?;
         if found == 0 {
             without_table(&text, "the output is empty", context)?;
@@ -244,6 +262,7 @@ impl Converter for MarkdownToXlsx {
         if tables.tables.is_empty() {
             without_table(&text, "the workbook has one empty sheet", context)?;
         }
+        report_text_outside(tables.text_outside, "markdown-to-xlsx", context);
         let first = tables
             .tables
             .first()
@@ -382,6 +401,7 @@ impl Converter for MarkdownTablesToJson {
             output.write_all(b"[]")?;
             return Ok(());
         }
+        report_text_outside(collected.text_outside, "markdown-tables-to-json", context);
         let mut tables: Vec<(String, Vec<u8>)> = Vec::new();
         for (name, rows) in &collected.tables {
             let mut csv = Vec::new();

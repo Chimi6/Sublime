@@ -75,6 +75,9 @@ pub struct Tree {
     pub text: String,
     /// The document's node, or `NONE` while nothing has been placed.
     pub root: u32,
+    /// What the reader could not keep, each said once, for a reader that
+    /// hands back a tree alone.
+    pub notes: Vec<String>,
 }
 
 impl Tree {
@@ -83,6 +86,7 @@ impl Tree {
             nodes: Vec::new(),
             text: String::new(),
             root: NONE,
+            notes: Vec::new(),
         }
     }
 
@@ -92,6 +96,7 @@ impl Tree {
             nodes: Vec::with_capacity(bytes / 16),
             text: String::with_capacity(bytes / 2),
             root: NONE,
+            notes: Vec::new(),
         }
     }
 
@@ -364,6 +369,10 @@ impl TreeSink {
 }
 
 impl ValueSink for TreeSink {
+    fn note(&mut self, note: &str) {
+        super::note_once(&mut self.tree.notes, note);
+    }
+
     fn begin_table(&mut self) -> io::Result<()> {
         self.nest()?;
         let id = self.place(Data::Table(Children::EMPTY));

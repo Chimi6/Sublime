@@ -6,6 +6,9 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- Three losses that were declared but not reported when they happened are reported now (exit code 2): transparent pixels laid on white in JPEG, PPM, PGM and PBM; the text around the tables of a document made into CSV, TSV, JSON, Excel, ODS or Numbers; and integers of JSON and YAML past 64 bits, rounded to floats. JSON to YAML, MessagePack and CBOR were called lossless and are conditional for the last. Nothing is said of an image whose every pixel is opaque, alpha channel or not, a document that is only headed tables, or a number a float holds exactly.
 ### Changed
 
 - Size budgets raised for NumPy, vCard and iCalendar, each to about 1% over what is built: the binary to 8,834,000 bytes (it is 8,745,904), the modules to 4,958,000, 8,359,000 and 7,862,000 (4,908,983, 8,276,258 and 7,784,060), and the `sublime-data` bundles to 758,000 and 1,218,000 (750,664 and 1,205,667).

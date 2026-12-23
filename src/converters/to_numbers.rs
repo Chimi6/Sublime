@@ -151,6 +151,11 @@ impl Converter for ToNumbers {
                         context,
                     )?;
                 }
+                crate::converters::rows_document::report_text_outside(
+                    found.text_outside,
+                    self.name,
+                    context,
+                );
                 vec![NumbersSheet {
                     name: "Sheet 1".to_string(),
                     tables: found

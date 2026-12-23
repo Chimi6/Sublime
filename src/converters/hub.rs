@@ -80,7 +80,10 @@ fn read(
 ) -> Result<(Tree, u32), ConvertError> {
     match format {
         HubFormat::Json => {
-            let tree = json::parse(input)?;
+            let mut tree = json::parse(input)?;
+            for note in std::mem::take(&mut tree.notes) {
+                context.loss(name, Location::default(), note);
+            }
             let root = tree.root;
             Ok((tree, root))
         }
@@ -415,14 +418,15 @@ pub static YAML_TO_JSON: HubPair = HubPair {
     ),
 };
 
-/// JSON is a subset of YAML, so nothing is lost.
+/// JSON is a subset of YAML, so nothing is lost but what the tree cannot
+/// hold.
 pub static JSON_TO_YAML: HubPair = HubPair {
     name: "json-to-yaml",
     from: &formats::JSON,
     to: &formats::YAML,
     read: HubFormat::Json,
     write: HubFormat::Yaml,
-    fidelity: Fidelity::Lossless,
+    fidelity: Fidelity::Conditional("integers beyond 64 bits become floats"),
 };
 
 pub static XML_TO_JSON: HubPair = HubPair {
@@ -543,7 +547,7 @@ pub static JSON_TO_MSGPACK: HubPair = HubPair {
     to: &formats::MSGPACK,
     read: HubFormat::Json,
     write: HubFormat::Msgpack,
-    fidelity: Fidelity::Lossless,
+    fidelity: Fidelity::Conditional("integers beyond 64 bits become floats"),
 };
 
 pub static CBOR_TO_JSON: HubPair = HubPair {
@@ -564,7 +568,7 @@ pub static JSON_TO_CBOR: HubPair = HubPair {
     to: &formats::CBOR,
     read: HubFormat::Json,
     write: HubFormat::Cbor,
-    fidelity: Fidelity::Lossless,
+    fidelity: Fidelity::Conditional("integers beyond 64 bits become floats"),
 };
 
 pub static CBOR_TO_MSGPACK: HubPair = HubPair {
@@ -788,11 +792,7 @@ mod tests {
         for pair in pairs {
             let entry = pair.entry();
             assert_eq!(entry.name, format!("{}-to-{}", entry.from.id, entry.to.id));
-            if ["json-to-yaml", "json-to-msgpack", "json-to-cbor"].contains(&entry.name) {
-                assert_eq!(entry.fidelity, Fidelity::Lossless);
-            } else {
-                assert!(matches!(entry.fidelity, Fidelity::Conditional(_)));
-            }
+            assert!(matches!(entry.fidelity, Fidelity::Conditional(_)));
         }
     }
 }

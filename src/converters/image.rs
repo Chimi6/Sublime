@@ -393,7 +393,11 @@ pub fn encode_pixels(
         ColorType::GrayAlpha => is_opaque::<2>(pixels),
         ColorType::Gray | ColorType::Rgb => false,
     };
+    let has_alpha = matches!(color, ColorType::Rgba | ColorType::GrayAlpha) && !opaque;
     write_rows(write, output, context, &mut |sink, context| {
+        if has_alpha && sink.lays_on_white() {
+            context.loss("pixels", Location::default(), LAID_ON_WHITE);
+        }
         // Resized on the way, as a file's pixels are, when the options ask.
         let options = context.options;
         if !options.resize.resizes() || write == ImageFormat::Svg {
@@ -473,6 +477,8 @@ fn check_pixels(
     }
     Ok(())
 }
+
+const LAID_ON_WHITE: &str = "transparent pixels are laid on white: the format has no transparency";
 
 /// Hands the rows of pixels in hand to `sink`, without their alpha when
 /// it is 255 throughout.
@@ -689,6 +695,9 @@ fn read_rows(
         (None, Ok(())) => checked.finish().err(),
         (None, Err(_)) => None,
     };
+    if checked.laid_on_white() {
+        context.loss(name, Location::default(), LAID_ON_WHITE);
+    }
     match refused {
         Some(message) => Err(ConvertError::Malformed {
             location: Location::default(),

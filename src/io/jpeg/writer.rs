@@ -1033,6 +1033,10 @@ fn magnitude(value: i32) -> (u32, u32) {
 }
 
 impl RowSink for JpegRows<'_> {
+    fn lays_on_white(&self) -> bool {
+        true
+    }
+
     fn icc_profile(&mut self, profile: &[u8]) -> bool {
         // At most 255 segments of a profile.
         let fits = profile.len() <= 255 * 65_519;

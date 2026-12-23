@@ -33,6 +33,21 @@ pub trait ValueSink {
     fn begin_array(&mut self) -> io::Result<()>;
     fn end_array(&mut self) -> io::Result<()>;
     fn scalar(&mut self, scalar: Scalar<'_>) -> io::Result<()>;
+    /// Says what the reader could not keep; a sink with nobody to tell
+    /// passes it over.
+    fn note(&mut self, _note: &str) {}
+}
+
+/// What readers say of an integer `rounds` finds.
+pub const ROUNDED: &str = "integers past 64 bits became floats, rounded to about 17 digits";
+
+/// Whether an integer written as `digits`, too long for 64 bits, is another
+/// number as the float it is read as.
+pub fn rounds(digits: &str, float: f64) -> bool {
+    let unsigned = digits
+        .trim_start_matches(['+', '-'])
+        .trim_start_matches('0');
+    format!("{:.0}", float.abs()) != unsigned
 }
 
 /// Keeps each distinct note once: a reader or writer says what it lost the
@@ -161,6 +176,19 @@ impl fmt::Write for ChunkedText<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_integers_round_unless_a_float_is_exact() {
+        for (digits, is_rounded) in [
+            ("123456789012345678901234567890", true),
+            ("-18446744073709551615", true),
+            ("18446744073709551616", false),
+            ("10000000000000000000", false),
+        ] {
+            let float: f64 = digits.parse().unwrap();
+            assert_eq!(rounds(digits, float), is_rounded, "{digits}");
+        }
+    }
 
     #[test]
     fn floats_always_carry_a_fraction_or_exponent() {
