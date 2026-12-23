@@ -86,13 +86,13 @@
 //! - Animations (GIF, APNG, WebP) are read and written a frame at a time
 //!   (`anim_open`, `anim_next`, `anim_rewind`, `anim_close`;
 //!   `frames_open`, `frames_add`, `frames_finish`, `frames_close`), in a
-//!   build with the images family: `animation.rs`.
+//!   build with the animation family: `animation.rs`.
 //!
 //! This is the one place in Sublime with `unsafe`: the lines that turn the
 //! host's pointers and lengths into slices, and the one that reclaims a
 //! buffer the host was given. Everything past them is safe library code.
 
-#[cfg(any(feature = "images", not(feature = "trimmed")))]
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
 mod animation;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 mod bitstream;
@@ -109,7 +109,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use sublime::converter::{ConvertOptions, Fidelity};
-#[cfg(any(feature = "images", not(feature = "trimmed")))]
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
 use sublime::converters::frames as image_frames;
 use sublime::converters::image;
 use sublime::event::{Context, Event, Sink};
@@ -2430,7 +2430,7 @@ pub extern "C" fn aac_close(handle: u32) {
     encode::close(handle as usize);
 }
 
-#[cfg(any(feature = "images", not(feature = "trimmed")))]
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
 /// Opens the animation in the `len` bytes at `ptr`, which the module takes
 /// over (the host does not release them), refused when its canvas has more
 /// than `most_pixels` (0: the module's own limit). Its number, with what it
@@ -2464,7 +2464,7 @@ pub unsafe extern "C" fn anim_open(ptr: *mut u8, len: usize, most_pixels: f64) -
     }
 }
 
-#[cfg(any(feature = "images", not(feature = "trimmed")))]
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
 /// The next frame of animation `handle`: 1 with its pixels in the output
 /// buffer (RGBA, the whole canvas) and what is said of it as JSON in the
 /// message buffer (`animation::next`), 0 after the last, 2 where the file is
@@ -2484,7 +2484,7 @@ pub extern "C" fn anim_next(handle: u32) -> u32 {
     code
 }
 
-#[cfg(any(feature = "images", not(feature = "trimmed")))]
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
 /// Starts animation `handle` again. 0, or 1 and why not.
 #[unsafe(no_mangle)]
 pub extern "C" fn anim_rewind(handle: u32) -> u32 {
@@ -2498,14 +2498,14 @@ pub extern "C" fn anim_rewind(handle: u32) -> u32 {
     }
 }
 
-#[cfg(any(feature = "images", not(feature = "trimmed")))]
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
 /// Drops animation `handle`.
 #[unsafe(no_mangle)]
 pub extern "C" fn anim_close(handle: u32) {
     animation::close(handle as usize);
 }
 
-#[cfg(any(feature = "images", not(feature = "trimmed")))]
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
 /// Opens an encoder of frames `width` by `height` as the format named at
 /// `to_ptr` (`gif`, `apng` or `webp`), played `plays` times (0: without
 /// end), of `frames` frames (0: not known). `options` are as
@@ -2573,7 +2573,7 @@ pub unsafe extern "C" fn frames_open(
     }
 }
 
-#[cfg(any(feature = "images", not(feature = "trimmed")))]
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
 /// Shows encoder `handle` the `len` bytes of RGBA pixels of a frame before
 /// the first is added: a GIF then has one palette, for all it was shown. 0,
 /// or 1 and why not.
@@ -2596,7 +2596,7 @@ pub unsafe extern "C" fn frames_observe(handle: u32, ptr: *const u8, len: usize)
     }
 }
 
-#[cfg(any(feature = "images", not(feature = "trimmed")))]
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
 /// Adds a frame to encoder `handle`: `len` bytes of RGBA pixels, shown for
 /// `numerator / denominator` seconds, the same as the frame before outside
 /// the rectangle given (a width of 0: not known). The bytes of the file it
@@ -2642,7 +2642,7 @@ pub unsafe extern "C" fn frames_add(
     }
 }
 
-#[cfg(any(feature = "images", not(feature = "trimmed")))]
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
 /// Ends encoder `handle`'s file: its last bytes in the output buffer, and
 /// in the message buffer `{"patch":{"offset","bytes":[...]},"losses":[...]}`:
 /// what to write over the file's start (null when nothing) and what the
@@ -2679,7 +2679,7 @@ pub extern "C" fn frames_finish(handle: u32) -> u32 {
     }
 }
 
-#[cfg(any(feature = "images", not(feature = "trimmed")))]
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
 /// Drops encoder `handle` without ending its file.
 #[unsafe(no_mangle)]
 pub extern "C" fn frames_close(handle: u32) {

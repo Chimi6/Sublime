@@ -6,13 +6,11 @@
 
 use std::io::{self, Write};
 
-use super::lzw;
+use super::compress;
 use super::palette::{LEFT, Line, Mapper, Quantizer, Rgb, channels, distance, numbered};
 use crate::format::{Dither, Effort};
-use crate::image::animation::{
-    Clock, ColorSet, Disposal, Extent, Frame, FrameSink, Patch, Piece, Planner, Rect, Rules,
-    invalid,
-};
+use crate::image::animation::{Disposal, Frame, FrameSink, Patch, Rect};
+use crate::image::planner::{Clock, ColorSet, Extent, Piece, Planner, Rules, invalid};
 
 /// How a GIF is written.
 #[derive(Debug, Clone)]
@@ -80,8 +78,8 @@ struct Out<'a> {
     mapper: Option<Mapper>,
     is_started: bool,
     quantizer: Quantizer,
-    encoder: lzw::Encoder,
-    searcher: lzw::Searcher,
+    encoder: compress::Encoder,
+    searcher: compress::Searcher,
     /// What the viewer sees without the frame at hand, once that is not what
     /// the source has.
     shown: Vec<u32>,
@@ -92,7 +90,7 @@ struct Out<'a> {
 }
 
 /// The frame at hand: its rectangle, and for each pixel the index it is
-/// drawn as and what leaving it costs (`lzw::Choices`).
+/// drawn as and what leaving it costs (`compress::Choices`).
 #[derive(Default)]
 struct Drawn {
     /// How near what is shown must be to a drawn pixel's colour to do for
@@ -213,8 +211,8 @@ impl<'a> GifWriter<'a> {
                 clock: Clock::new(100, 65_535),
                 is_started: false,
                 quantizer: Quantizer::new(),
-                encoder: lzw::Encoder::new(),
-                searcher: lzw::Searcher::new(),
+                encoder: compress::Encoder::new(),
+                searcher: compress::Searcher::new(),
                 shown: Vec::new(),
                 drawn: Drawn {
                     limit: lossy_limit(u32::from(options.lossy.min(200))),
@@ -342,7 +340,7 @@ impl Out<'_> {
             return false;
         }
         let (costs, near) = costs(table, lossy);
-        let choices = lzw::Choices {
+        let choices = compress::Choices {
             indexes: &drawn.indexes,
             leave: &drawn.leave,
             transparent,
@@ -548,11 +546,11 @@ fn is_lossy(chosen: &[u8], drawn: &Drawn, transparent: Option<u8>) -> bool {
         })
 }
 
-/// What each index of `table` costs in another's place (`lzw::Choices`), up
+/// What each index of `table` costs in another's place (`compress::Choices`), up
 /// to `lossy`, and for each those that may stand for it.
 fn costs(table: &Table, lossy: u32) -> (Vec<u16>, Vec<Vec<u8>>) {
     let limit = lossy_limit(lossy);
-    let mut costs = vec![lzw::NEVER; 1 << 16];
+    let mut costs = vec![compress::NEVER; 1 << 16];
     let mut near = Vec::with_capacity(table.colors.len());
     for (index, color) in table.colors.iter().enumerate() {
         let mut row: Vec<(u32, u8)> = Vec::new();
@@ -606,7 +604,7 @@ impl Drawn {
         let cost = Some(apart(color, shown)).filter(|cost| near && *cost <= self.limit);
         self.leaves |= cost.is_some();
         self.leave
-            .push(cost.map_or(lzw::NEVER, |cost| cost.max(1) as u16));
+            .push(cost.map_or(compress::NEVER, |cost| cost.max(1) as u16));
     }
 
     /// Adds a pixel left as it is shown: as the transparent index, or the
@@ -621,7 +619,7 @@ impl Drawn {
             }
             (None, Some(own)) => {
                 self.indexes.push(own);
-                self.leave.push(lzw::NEVER);
+                self.leave.push(compress::NEVER);
             }
             (None, None) => {
                 return Err(invalid(

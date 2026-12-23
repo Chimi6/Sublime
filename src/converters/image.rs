@@ -12,7 +12,7 @@ use crate::converter::{
 use crate::event::Context;
 use crate::format::Format;
 use crate::format::formats;
-use crate::image::animation::{Delay, Frame, FrameSink, Rect, canvas_fits, invalid};
+use crate::image::animation::AnimationNotes;
 use crate::image::checked::Checked;
 use crate::image::resample::Resized;
 use crate::image::size::ResizeOptions;
@@ -20,7 +20,7 @@ use crate::image::{ColorType, Image};
 use crate::io::bmp::{BmpError, BmpRows, BmpRowsError, read_bmp_rows, read_bmp_rows_seekable};
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
 use crate::io::font::Font;
-use crate::io::gif::{DEFAULT_QUALITY as GIF_QUALITY, GifOptions, GifWriter, read_gif_rows};
+use crate::io::gif::read_gif_rows;
 #[cfg(any(feature = "heic", not(feature = "trimmed")))]
 use crate::io::heif::{HeifNotes, HeifRowsError, read_heif_rows, read_heif_rows_from};
 use crate::io::ico::{IcoNotes, IcoRows, read_ico_rows};
@@ -30,7 +30,6 @@ use crate::io::netpbm::{Kind, NetpbmNotes, NetpbmRows, read_netpbm_rows};
 use crate::io::pdf::{PdfDocument, PdfNotes, page_jpeg, read_pdf_rows};
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
 use crate::io::png::Collect;
-use crate::io::png::animation::draw_row;
 use crate::io::png::{PngError, PngNotes, PngRows, RowSink, RowsError, read_png_rows};
 use crate::io::qoi::{QoiRows, read_qoi_rows};
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
@@ -85,6 +84,7 @@ impl Converter for ImagePair {
         output: &mut dyn Write,
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
+        #[cfg(any(feature = "animation", not(feature = "trimmed")))]
         if super::frames::holds_frames(self.read, self.write, self.from == self.to) {
             return self.convert_told(input, output, context);
         }
@@ -171,6 +171,7 @@ impl Converter for ImagePair {
     }
 }
 
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
 impl ImagePair {
     /// Converts between two formats that hold animations: frame by frame
     /// when the file is one, and as the still image it is when not.
@@ -209,20 +210,16 @@ fn write_rows(
     let quality = context.options.quality.unwrap_or(DEFAULT_QUALITY);
     let effort = context.options.effort.unwrap_or_default();
     match write {
+        #[cfg(not(any(feature = "animation", not(feature = "trimmed"))))]
+        ImageFormat::Gif => Err(ConvertError::Unsupported(
+            "GIF is read, not written, in this build: writing comes with the animation family"
+                .to_string(),
+        )),
+        #[cfg(any(feature = "animation", not(feature = "trimmed")))]
         ImageFormat::Gif => {
-            let options = GifOptions {
-                plays: 1,
-                quality: context.options.quality.unwrap_or(GIF_QUALITY),
-                dither: context.options.dither.unwrap_or_default(),
-                effort,
-                ..GifOptions::default()
-            };
-            let mut rows = GifRows::default();
+            let mut rows = super::frames::GifRows::default();
             feed(&mut rows, context)?;
-            for loss in rows.write(output, options)? {
-                context.loss("gif", Location::default(), loss);
-            }
-            Ok(())
+            rows.write(output, context)
         }
         ImageFormat::Png | ImageFormat::Apng => {
             let mut rows = PngRows::new(output).with_effort(effort);
@@ -292,53 +289,6 @@ fn write_rows(
         ImageFormat::Svg => Err(ConvertError::Unsupported(
             "SVG is read, not written".to_string(),
         )),
-    }
-}
-
-/// A still image on its way into a GIF: held whole, since its palette
-/// comes before its pixels.
-#[derive(Default)]
-struct GifRows {
-    width: u32,
-    height: u32,
-    color: ColorType,
-    pixels: Vec<u8>,
-}
-
-impl RowSink for GifRows {
-    fn start(&mut self, width: u32, height: u32, color: ColorType) -> std::io::Result<()> {
-        if width > 65_535 || height > 65_535 {
-            return Err(invalid("a GIF holds 1 to 65535 pixels on a side"));
-        }
-        if !canvas_fits(width, height) {
-            return Err(crate::limits::LimitError::TooLarge.into());
-        }
-        self.width = width;
-        self.height = height;
-        self.color = color;
-        self.pixels = Vec::new();
-        Ok(())
-    }
-
-    fn row(&mut self, pixels: &[u8]) -> std::io::Result<()> {
-        let start = self.pixels.len();
-        self.pixels.resize(start + self.width as usize * 4, 0);
-        draw_row(&mut self.pixels[start..], pixels, self.color, None);
-        Ok(())
-    }
-}
-
-impl GifRows {
-    /// Writes the image; returns what the format could not hold of it.
-    fn write(&self, output: &mut dyn Write, options: GifOptions) -> std::io::Result<Vec<String>> {
-        let mut writer = GifWriter::new(output, self.width, self.height, options)?;
-        writer.frame(&Frame {
-            pixels: &self.pixels,
-            delay: Delay::ZERO,
-            changed: Rect::whole(self.width, self.height),
-        })?;
-        writer.finish()?;
-        Ok(writer.losses())
     }
 }
 
@@ -641,7 +591,7 @@ fn read_unguarded(
             if others > 0 {
                 report_dropped_frames(others as usize, name, context);
             }
-            super::frames::report_notes(&notes, name, context);
+            report_frame_notes(&notes, name, context);
         }
         ImageFormat::Png | ImageFormat::Apng => {
             let notes = read_png_rows(input, sink).map_err(rows_error)?;
@@ -993,6 +943,27 @@ fn report_webp_notes(notes: WebpNotes, name: &'static str, context: &mut Context
     }
 }
 
+/// Reports what a reader of frames left out.
+pub(super) fn report_frame_notes(
+    notes: &AnimationNotes,
+    name: &'static str,
+    context: &mut Context<'_>,
+) {
+    if notes.sixteen_bit {
+        context.loss(
+            name,
+            Location::default(),
+            "16-bit samples reduced to 8 bits",
+        );
+    }
+    for dropped in &notes.dropped {
+        context.warning(format!("{dropped} dropped (metadata is not carried)"));
+    }
+    for oddity in &notes.oddities {
+        context.warning(oddity.message.to_string());
+    }
+}
+
 fn report_dropped_frames(count: usize, name: &'static str, context: &mut Context<'_>) {
     context.loss(
         name,
@@ -1071,10 +1042,14 @@ const GIF_FRAMES_READ: &str = "comments and application data are dropped";
 
 const GIF_WRITE: &str = "256 colors a frame: a frame with more is reduced to a palette chosen for it and dithered (--dither), partly transparent pixels become opaque or fully transparent, and frame delays are rounded to hundredths of a second";
 
-/// How many codecs the build has: the image family's fifteen, PDF, and
+/// How many codecs the build has: the image family's fourteen, APNG, PDF, and
 /// HEIC, each when its family is in.
 const CODEC_COUNT: usize = if cfg!(any(feature = "images", not(feature = "trimmed"))) {
-    15
+    14
+} else {
+    0
+} + if cfg!(any(feature = "animation", not(feature = "trimmed"))) {
+    1
 } else {
     0
 } + if cfg!(any(feature = "pdf", not(feature = "trimmed"))) {
@@ -1100,7 +1075,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
         read_frames: Some(Fidelity::Conditional(PNG_READ)),
         write: Some(Fidelity::Lossless),
     },
-    #[cfg(any(feature = "images", not(feature = "trimmed")))]
+    #[cfg(any(feature = "animation", not(feature = "trimmed")))]
     Codec {
         format: &formats::APNG,
         kind: ImageFormat::Apng,
@@ -1114,7 +1089,11 @@ static CODECS: [Codec; CODEC_COUNT] = [
         kind: ImageFormat::Gif,
         read: Some(Fidelity::Conditional(GIF_READ)),
         read_frames: Some(Fidelity::Conditional(GIF_FRAMES_READ)),
-        write: Some(Fidelity::Conditional(GIF_WRITE)),
+        write: if cfg!(any(feature = "animation", not(feature = "trimmed"))) {
+            Some(Fidelity::Conditional(GIF_WRITE))
+        } else {
+            None
+        },
     },
     #[cfg(any(feature = "images", not(feature = "trimmed")))]
     Codec {
@@ -1312,6 +1291,7 @@ pub fn pairs() -> &'static [ImagePair] {
                 let name = format!("{}-to-{}", from.format.id, to.format.id);
                 let (reads, writes) = (read_kind(from.kind), to.kind);
                 let read = match &from.read_frames {
+                    #[cfg(any(feature = "animation", not(feature = "trimmed")))]
                     Some(frames) if super::frames::holds_frames(reads, writes, false) => frames,
                     _ => read,
                 };
@@ -1351,6 +1331,7 @@ pub fn same_format(format: &'static Format) -> Option<&'static Entry> {
                 continue;
             }
             let id = codec.format.id;
+            #[cfg(any(feature = "animation", not(feature = "trimmed")))]
             let read = codec.read_frames.as_ref().unwrap_or(read);
             let pair: &'static ImagePair = Box::leak(Box::new(ImagePair {
                 name: Box::leak(format!("{id}-to-{id}").into_boxed_str()),

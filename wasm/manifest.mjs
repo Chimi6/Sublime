@@ -43,7 +43,7 @@ for (const { path, families, variant } of parsed) {
 const bundles = parsed.map(({ path, file, families, variant }) => {
   const bytes = readFileSync(path);
   const named = families === "all" ? Object.keys(FAMILIES) : families.split(",");
-  if ((named.includes("heic") || named.includes("svg")) && !named.includes("images")) named.push("images");
+  if (["heic", "svg", "animation"].some((family) => named.includes(family)) && !named.includes("images")) named.push("images");
   const exported = WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map((entry) => entry.name);
   const threads = variant === "threads";
   // Whether `decodeAudio` and `probeAudio` are to be had (the audio
@@ -53,7 +53,7 @@ const bundles = parsed.map(({ path, file, families, variant }) => {
   const media = exported.includes("mux_open");
   // What `createAudioEncoder` takes (the audio or the media family).
   const audioEncoders = exported.includes("aac_open") ? ["aac"] : [];
-  // Whether animations are read and written by frames (the images family;
+  // Whether animations are read and written by frames (the animation family;
   // `sublime-animation.js`).
   const animation = exported.includes("anim_open");
   const loader = threads ? "sublime-threads.js" : "sublime.js";

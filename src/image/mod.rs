@@ -4,6 +4,8 @@
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod animation;
 pub mod checked;
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
+pub(crate) mod planner;
 pub mod resample;
 pub mod resize;
 pub mod size;

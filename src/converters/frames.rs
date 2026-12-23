@@ -8,16 +8,18 @@
 
 use std::io::{self, Cursor, Read, Write};
 
-use super::image::{ImageFormat, rows_error};
+use super::image::{ImageFormat, report_frame_notes, rows_error};
 use crate::converter::{ConvertError, Input, Location, RewindableRead, Rewound};
 use crate::event::Context;
 use crate::format::{Dither, Effort};
+use crate::image::ColorType;
 use crate::image::animation::{
-    Delay, FrameResizer, FrameSink, FrameSource, Info, Oddity, Survey, TOO_LARGE,
+    Delay, Frame, FrameSink, FrameSource, Info, Oddity, Rect, TOO_LARGE, draw_row,
 };
+use crate::image::planner::{FrameResizer, Survey, canvas_fits, invalid};
 use crate::io::gif::{DEFAULT_QUALITY, GifOptions, GifReader, GifWriter};
-use crate::io::png::RowsError;
 use crate::io::png::{ApngOptions, ApngReader, ApngWriter, peek_animation};
+use crate::io::png::{RowSink, RowsError};
 use crate::io::webp::{self, WebpAnimationWriter, WebpOptions, WebpReader};
 
 /// Why an animation is not to be read, or not further.
@@ -438,27 +440,67 @@ pub(super) fn convert(
     for loss in losses {
         context.loss(name, Location::default(), loss);
     }
-    report_notes(source.notes(), name, context);
+    report_frame_notes(source.notes(), name, context);
     Ok(())
 }
 
-/// Reports what a reader of frames left out.
-pub(super) fn report_notes(
-    notes: &crate::image::animation::AnimationNotes,
-    name: &'static str,
-    context: &mut Context<'_>,
-) {
-    if notes.sixteen_bit {
-        context.loss(
-            name,
-            Location::default(),
-            "16-bit samples reduced to 8 bits",
-        );
+/// A still image on its way into a GIF: held whole, since its palette
+/// comes before its pixels.
+#[derive(Default)]
+pub(super) struct GifRows {
+    width: u32,
+    height: u32,
+    color: ColorType,
+    pixels: Vec<u8>,
+}
+
+impl RowSink for GifRows {
+    fn start(&mut self, width: u32, height: u32, color: ColorType) -> std::io::Result<()> {
+        if width > 65_535 || height > 65_535 {
+            return Err(invalid("a GIF holds 1 to 65535 pixels on a side"));
+        }
+        if !canvas_fits(width, height) {
+            return Err(crate::limits::LimitError::TooLarge.into());
+        }
+        self.width = width;
+        self.height = height;
+        self.color = color;
+        self.pixels = Vec::new();
+        Ok(())
     }
-    for dropped in &notes.dropped {
-        context.warning(format!("{dropped} dropped (metadata is not carried)"));
+
+    fn row(&mut self, pixels: &[u8]) -> std::io::Result<()> {
+        let start = self.pixels.len();
+        self.pixels.resize(start + self.width as usize * 4, 0);
+        draw_row(&mut self.pixels[start..], pixels, self.color, None);
+        Ok(())
     }
-    for oddity in &notes.oddities {
-        context.warning(oddity.message.to_string());
+}
+
+impl GifRows {
+    /// Writes the image, and reports what the format could not hold of it.
+    pub(super) fn write(
+        &self,
+        output: &mut dyn Write,
+        context: &mut Context<'_>,
+    ) -> Result<(), ConvertError> {
+        let options = GifOptions {
+            plays: 1,
+            quality: context.options.quality.unwrap_or(DEFAULT_QUALITY),
+            dither: context.options.dither.unwrap_or_default(),
+            effort: context.options.effort.unwrap_or_default(),
+            ..GifOptions::default()
+        };
+        let mut writer = GifWriter::new(output, self.width, self.height, options)?;
+        writer.frame(&Frame {
+            pixels: &self.pixels,
+            delay: Delay::ZERO,
+            changed: Rect::whole(self.width, self.height),
+        })?;
+        writer.finish()?;
+        for loss in writer.losses() {
+            context.loss("gif", Location::default(), loss);
+        }
+        Ok(())
     }
 }

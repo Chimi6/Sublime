@@ -2,7 +2,7 @@
 //! Pillow and ffmpeg compose of it (`scripts/gen-animation-fixtures.py`),
 //! frames through each writer and back, whole conversions, and files made to
 //! mislead.
-#![cfg(any(feature = "images", not(feature = "trimmed")))]
+#![cfg(any(feature = "animation", not(feature = "trimmed")))]
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};

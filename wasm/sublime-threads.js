@@ -67,7 +67,7 @@ const NO_MEDIA = "video and audio containers are not in this build: remux, probe
 const NO_DECODE = "audio is not decoded in this build: decodeAudio and probeAudio come with the audio family";
 const NO_ENCODER = "there is no AAC encoder in this build: createAudioEncoder comes with the audio or the media family";
 
-const NO_ANIMATION = "animations are not in this build: openAnimation and createAnimationEncoder come with the images family";
+const NO_ANIMATION = "animations are not in this build: openAnimation and createAnimationEncoder come with the animation family";
 
 const MODULE_NAMES = ["sublime-threads.wasm", "sublime-fast.wasm", "sublime.wasm"];
 
@@ -212,7 +212,7 @@ export class SublimeThreads {
     if (this.#hasDecode || this.#hasEncoder) {
       this.#decodeCode = await import("./sublime-decode.js");
     }
-    // `sublime-animation.js`, for a module with the images family.
+    // `sublime-animation.js`, for a module with the animation family.
     if (exported.includes("anim_open")) {
       this.#animationCode = await import("./sublime-animation.js");
     }

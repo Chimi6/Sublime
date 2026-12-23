@@ -86,7 +86,8 @@
 //   encoder.addFrame(rgba, { delay: 40 }); ... const { bytes } = encoder.finish();
 //
 // That is in `sublime-animation.js`, which `load` imports for a module with
-// the images family: ship it beside this file with those.
+// the animation family (the full modules and `sublime-images-animation`):
+// ship it beside this file with those.
 //
 // A conversion that traps (the engine's stack or memory ran out) leaves the
 // module's state broken, so the instance is dropped and a fresh one made
@@ -115,12 +116,12 @@ function hasEncoder(module) {
 
 const NO_ENCODER = "there is no AAC encoder in this build: createAudioEncoder comes with the audio or the media family";
 
-/** Whether a compiled module reads and writes animations by frames: the images family. */
+/** Whether a compiled module reads and writes animations by frames: the animation family. */
 function hasAnimation(module) {
   return WebAssembly.Module.exports(module).some((entry) => entry.name === "anim_open");
 }
 
-const NO_ANIMATION = "animations are not in this build: openAnimation and createAnimationEncoder come with the images family";
+const NO_ANIMATION = "animations are not in this build: openAnimation and createAnimationEncoder come with the animation family";
 
 const STATUS = ["converted", "failed", "converted-with-loss", "no-path", "unknown-format"];
 
@@ -179,7 +180,7 @@ export class Sublime {
    * video and audio containers; `load` passes it. `decoding` is
    * `sublime-decode.js` likewise, for a module with the audio or the
    * media family, and `animating` `sublime-animation.js`, for one with the
-   * images family.
+   * animation family.
    */
   constructor(instance, module, media = null, decoding = null, host = { progress: null }, animating = null) {
     this.#host = host;

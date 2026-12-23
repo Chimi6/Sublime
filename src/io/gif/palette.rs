@@ -8,7 +8,7 @@
 //! green over red over blue, as the eye does.
 
 use crate::format::Dither;
-use crate::image::animation::ColorSet;
+use crate::image::planner::ColorSet;
 
 pub(super) type Rgb = [u8; 3];
 

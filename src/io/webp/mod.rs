@@ -3,13 +3,17 @@
 //! bitstreams live in `lossless` (VP8L) and `lossy` (VP8).
 
 pub mod animation;
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
+pub mod frames;
 pub(crate) mod lossless;
 pub(crate) mod lossy;
 pub mod reader;
 mod tables;
 pub mod writer;
 
-pub use animation::{WebpAnimationWriter, WebpOptions, WebpReader, is_animated};
+pub use animation::{WebpReader, is_animated};
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
+pub use frames::{WebpAnimationWriter, WebpOptions};
 pub use reader::{WebpNotes, read_webp, read_webp_bytes_rows, read_webp_from, read_webp_rows};
 pub use writer::{Effort, WebpRows, write_webp, write_webp_with};
 

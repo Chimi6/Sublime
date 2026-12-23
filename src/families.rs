@@ -29,7 +29,7 @@ pub struct Family {
 }
 
 /// Every family of the full product, in the order `Cargo.toml` lists them.
-pub static FAMILIES: [Family; 11] = [
+pub static FAMILIES: [Family; 12] = [
     Family {
         name: "data",
         formats: &[
@@ -86,7 +86,6 @@ pub static FAMILIES: [Family; 11] = [
         name: "images",
         formats: &[
             &formats::PNG,
-            &formats::APNG,
             &formats::GIF,
             &formats::JPEG,
             &formats::WEBP,
@@ -115,6 +114,14 @@ pub static FAMILIES: [Family; 11] = [
         formats: &[&formats::SVG],
         carries: &[],
         present: cfg!(any(feature = "svg", not(feature = "trimmed"))),
+    },
+    // Animations read and written by frames. The images family reads a GIF,
+    // a WebP and a PNG with frames as the first of them.
+    Family {
+        name: "animation",
+        formats: &[&formats::APNG],
+        carries: &[],
+        present: cfg!(any(feature = "animation", not(feature = "trimmed"))),
     },
     Family {
         name: "audio",

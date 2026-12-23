@@ -129,11 +129,16 @@ impl fmt::Display for PlanError {
             PlanError::NoPath { from, to, pruned } => {
                 #[cfg(feature = "trimmed")]
                 if pruned.is_empty() {
-                    return write!(
+                    write!(
                         formatter,
                         "no conversion path from '{from}' to '{to}' in this build, which has {}",
                         crate::families::this_build()
-                    );
+                    )?;
+                    if *to == "gif" && !cfg!(feature = "animation") {
+                        // The images family reads GIF.
+                        formatter.write_str("; writing GIF comes with the animation family")?;
+                    }
+                    return Ok(());
                 }
                 if pruned.is_empty() {
                     write!(formatter, "no conversion path from '{from}' to '{to}'")

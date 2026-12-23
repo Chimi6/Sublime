@@ -1,7 +1,7 @@
 // Animations a frame at a time (GIF, APNG, animated WebP), for a page that
 // edits them: `sublime.openAnimation` reads frames and
 // `sublime.createAnimationEncoder` writes them, on both loaders. The
-// loaders import this file for a module with the images family;
+// loaders import this file for a module with the animation family;
 // wasm/README.md, "Animations a frame at a time", has the whole of it.
 
 /** Runs `next` on `value`: at once, or when the promise it is settles. */

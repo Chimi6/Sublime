@@ -12,9 +12,10 @@ use super::writer::{FilteredZlib, write_chunk};
 use super::{PngError, RowSink, RowsError};
 use crate::format::Effort;
 use crate::image::animation::{
-    AnimationNotes, Canvas, ColorSet, Delay, Disposal, Frame, FrameSink, FrameSource, Info, Patch,
-    Piece, Planner, Rect, Rules, TOO_LARGE, invalid, over,
+    AnimationNotes, Canvas, Delay, Disposal, Frame, FrameSink, FrameSource, Info, Patch, Rect,
+    TOO_LARGE, draw_row, over,
 };
+use crate::image::planner::{ColorSet, Piece, Planner, Rules, invalid};
 use crate::image::{ColorType, Image};
 use crate::io::orient::Oriented;
 use crate::io::zip::crc32::crc32_update;
@@ -465,42 +466,6 @@ impl RowSink for Drawing<'_> {
             draw_row(span, pixels, color, blends.then_some(over));
         }
         Ok(())
-    }
-}
-
-/// How a pixel goes over another.
-pub(crate) type Over = fn([u8; 4], [u8; 4]) -> [u8; 4];
-
-/// Puts a row of `color` pixels on a span of an RGBA canvas, over what is
-/// there or in its place.
-pub(crate) fn draw_row(span: &mut [u8], pixels: &[u8], color: ColorType, over: Option<Over>) {
-    let targets = span.chunks_exact_mut(4);
-    match color {
-        ColorType::Gray => {
-            for (target, gray) in targets.zip(pixels) {
-                target.copy_from_slice(&[*gray, *gray, *gray, 255]);
-            }
-        }
-        ColorType::Rgb => {
-            for (target, rgb) in targets.zip(pixels.chunks_exact(3)) {
-                target.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
-            }
-        }
-        ColorType::GrayAlpha | ColorType::Rgba => {
-            let sources = pixels.chunks_exact(color.channels());
-            for (target, source) in targets.zip(sources) {
-                let source = match *source {
-                    [gray, alpha] => [gray, gray, gray, alpha],
-                    [red, green, blue, alpha] => [red, green, blue, alpha],
-                    _ => [0; 4],
-                };
-                let pixel = match over {
-                    None => source,
-                    Some(over) => over(source, [target[0], target[1], target[2], target[3]]),
-                };
-                target.copy_from_slice(&pixel);
-            }
-        }
     }
 }
 
