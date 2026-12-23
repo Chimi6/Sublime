@@ -156,12 +156,38 @@ at four times its size; `sprite`, 64 by 64 on transparency.
 | sprite | one, lossy 40 | 3,555 | 3,489 | 0.000 | 0.000 | 3 | 2 |
 | sprite | a palette a frame | 3,555 | 4,521 | 0.000 | 0.000 | 2 | 2 |
 
+The times above are from before the change that follows.
+
+### One palette, sooner (2026-12-23)
+
+The choice between a pixel's own index and the transparent one follows a
+single string without copying the others; a pixel's colour is looked up in a
+table of bytes, and searched for by itself only in cells that hold a colour of
+the palette; the distances `lossy` needs are worked out once a palette. The
+files are the same to the byte but for `pixel4x` lossy (252,515 to 252,704).
+Processor time in milliseconds, the least of the runs (3 before, 8 after);
+`pixel` is `pixel4x` at its own size.
+
+| Clip | Mode | Before | After | imagefx | After over imagefx |
+|---|---|---|---|---|---|
+| bunny | one palette | 425 | 357 | 328 | 1.09 |
+| bunny | one, no dither | 355 | 307 | 231 | 1.33 |
+| bunny | one, lossy 40 | 1533 | 1379 | 822 | 1.68 |
+| mandel | one palette | 274 | 258 | 198 | 1.30 |
+| mandel | one, no dither | 244 | 223 | 127 | 1.76 |
+| mandel | one, lossy 40 | 521 | 434 | 331 | 1.31 |
+| pixel4x | one palette | 194 | 130 | 86 | 1.51 |
+| pixel4x | one, lossy 40 | 254 | 175 | 137 | 1.28 |
+| pixel | one palette | 18 | 12 | 7 | 1.7 |
+| screen | one palette | 166 | 147 | 362 | 0.41 |
+| screen | one, no dither | 163 | 141 | 190 | 0.74 |
+| screen | one, lossy 40 | 327 | 268 | 517 | 0.52 |
+
 Where imagefx is still ahead:
 
-- **Time with one palette**: ours takes 1.2 to 1.9 times as long on film and
-  the zoom (8 ms a frame against 7 on film, undithered 7 against 6, lossy 31
-  against 18), and 1.5 to 3.4 times on enlarged pixel art. With a palette a
-  frame, and on the screen recordings, ours is the faster.
+- **Time with one palette**, on film, the zoom and pixel art: 1.1 to 1.8 times
+  imagefx's (the table below; it was 1.3 to 2.5). With a palette a frame, and
+  on the screen recordings, ours is the faster.
 - **Size with `lossy` at the same number**, on flat pictures (`screen` 9%,
   `page` 33%) and with a palette a frame (6 to 9%): the numbers are not the
   same strength. imagefx's colours are then 1.5 to 44 times
