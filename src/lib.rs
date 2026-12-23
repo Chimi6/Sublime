@@ -11,7 +11,7 @@ pub mod cli;
 pub mod converter;
 pub mod converters;
 pub mod document;
-#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+#[cfg(any(feature = "svg", feature = "pdf-render", not(feature = "trimmed")))]
 pub mod draw;
 pub mod event;
 pub mod families;
@@ -40,4 +40,6 @@ pub mod registry;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod simd;
 pub mod threads;
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+pub mod trace;
 pub mod value;

@@ -1,5 +1,5 @@
 //! Markdown -> plain text. Parses with `io::markdown` and renders with
-//! `io::text`. Lossy: markup, raw HTML, and image sources are dropped.
+//! `io::text`. Lossy: markup and image sources are dropped, and raw HTML is read as HTML is, to its text.
 
 use std::io::Write;
 
@@ -7,11 +7,13 @@ use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Tier};
 use crate::converters::input::read_text_document;
 use crate::event::Context;
 use crate::format::formats;
-use crate::io::markdown::{Options, parse_into};
+use crate::io::html::inside::parse_markdown_into;
+use crate::io::markdown::Options;
 use crate::io::text::TextWriter;
 
 const NAME: &str = "markdown-to-text";
-const FIDELITY_NOTE: &str = "markup, raw HTML, and image sources are dropped";
+const FIDELITY_NOTE: &str =
+    "markup and image sources are dropped, and raw HTML is read as HTML is, to its text";
 
 pub struct MarkdownToText;
 
@@ -20,11 +22,12 @@ impl Converter for MarkdownToText {
         &self,
         mut input: Input<'_>,
         output: &mut dyn Write,
-        _context: &mut Context<'_>,
+        context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
         let text = read_text_document(&mut input)?;
         let mut writer = TextWriter::streaming(output);
-        parse_into(&text, Options::default(), &mut writer);
+        let left_out = parse_markdown_into(&text, Options::default(), &mut writer);
+        left_out.report(NAME, context);
         writer.finish()?;
         output.flush()?;
         Ok(())

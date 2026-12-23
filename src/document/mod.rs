@@ -16,6 +16,7 @@ use crate::io::digits::Digits;
 use std::collections::HashMap;
 
 pub mod from_events;
+pub mod left_out;
 pub mod markdown;
 
 /// Index of a style in its table.
@@ -69,6 +70,10 @@ pub struct Document {
     pub tab_sets: Vec<Vec<TabStop>>,
     /// Shape outlines floating shapes name by index.
     pub paths: Vec<ShapePath>,
+    /// What the reader met and this model has no place for.
+    pub left_out: left_out::LeftOut,
+    /// Set by `push_math`: some run is an equation.
+    has_equations: bool,
 }
 
 /// A tab stop: where it is, how text aligns to it, and what fills the gap.
@@ -170,6 +175,23 @@ pub struct Chart {
     pub kind: ChartKind,
     pub categories: Vec<String>,
     pub series: Vec<ChartSeries>,
+}
+
+impl Chart {
+    /// The chart as a table: a row naming the series, then one of each
+    /// category's name and values.
+    pub fn rows(&self) -> impl Iterator<Item = Vec<String>> + '_ {
+        let names = self.series.iter().map(|series| series.name.clone());
+        let head = std::iter::once(String::new()).chain(names).collect();
+        let body = self.categories.iter().enumerate().map(|(index, category)| {
+            let values = self.series.iter().map(move |series| {
+                let value = series.values.get(index).copied().flatten();
+                value.map(|value| value.to_string()).unwrap_or_default()
+            });
+            std::iter::once(category.clone()).chain(values).collect()
+        });
+        std::iter::once(head).chain(body)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -798,6 +820,9 @@ pub struct EmbeddedFont {
 pub struct Media {
     /// File name inside the package, unique.
     pub name: String,
+    /// Its path in the source; empty when it is no file of its own there
+    /// (RTF, `data:` URIs).
+    pub path: String,
     pub bytes: Vec<u8>,
 }
 
@@ -912,6 +937,12 @@ impl Document {
             start,
             end: self.text.len() as u32,
         }
+    }
+
+    /// Appends an equation's MathML to the arena, as a run's content.
+    pub fn push_math(&mut self, mathml: &str) -> Inline {
+        self.has_equations = true;
+        Inline::Math(self.push_text(mathml))
     }
 
     pub fn text(&self, span: Span) -> &str {

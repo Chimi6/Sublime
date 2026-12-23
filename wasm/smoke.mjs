@@ -21,7 +21,7 @@ const quality = formats.find(f => f.id === "jpeg").write_options.find(option => 
 check(quality && quality.flag === "--quality" && quality.type === "integer" && quality.min === 1 && quality.max === 100 && quality.default > 0 && quality.description.length > 10, `jpeg quality option: ${JSON.stringify(quality)}`);
 const effort = formats.find(f => f.id === "png").write_options.find(option => option.name === "effort");
 check(effort && effort.type === "choice" && effort.values.join(",") === "fast,balanced,max" && effort.default === "balanced", `png effort option: ${JSON.stringify(effort)}`);
-check(optionNames("pdf", "read_options") === "page", `pdf read options: ${optionNames("pdf", "read_options")}`);
+check(optionNames("pdf", "read_options") === "page,pages,dpi", `pdf read options: ${optionNames("pdf", "read_options")}`);
 // --font names a file; the module takes fonts through addFont instead.
 check(!optionNames("pdf", "write_options").split(",").includes("font"), `pdf write options leave font out: ${optionNames("pdf", "write_options")}`);
 check(optionNames("csv", "read_options") === "delimiter" && optionNames("xlsx", "read_options") === "sheet", "csv and xlsx read options");
@@ -60,6 +60,14 @@ check(new TextDecoder().decode(fromWord.bytes).startsWith("# Lists"), "docx -> m
 check(new TextDecoder().decode(fromWord.bytes).includes("  - Nested bullet under the second\n"), "docx -> markdown keeps nested lists");
 
 // EPUB: a book written (its modification time without a clock) and read back.
+// Pictures into HTML: by file name from a book unless asked, by path or in the page.
+const pictureBook = new Uint8Array(readFileSync("tests/fixtures/epub/pandoc-images.epub"));
+const pictureSource = (options) => /<img src="([^"]*)/.exec(new TextDecoder().decode(sublime.convert(pictureBook, "epub", "html", options).bytes))[1];
+check(pictureSource() === "file0.png", `epub -> html names pictures: ${pictureSource().slice(0, 60)}`);
+check(pictureSource({ images: "names" }) === "EPUB/media/file0.png", "images: names gives the path in the book");
+check(pictureSource({ images: "embed" }).startsWith("data:image/png;base64,"), "images: embed puts the picture in the page");
+check(sublime.convert(pictureBook, "epub", "html", { images: "names" }).losses.some((loss) => loss.includes("3 pictures were left out")), "pictures only named are a loss");
+check(sublime.formats().find((format) => format.id === "html").write_options.some((option) => option.name === "images" && option.values.join() === "embed,names"), "html lists images");
 const book = sublime.convert(word, "docx", "epub");
 check(book.status === "converted-with-loss" && new TextDecoder().decode(book.bytes.slice(38, 58)) === "application/epub+zip", `docx -> epub: ${book.status} ${book.message}`);
 const fromBook = sublime.convert(book.bytes, "epub", "markdown");
@@ -71,6 +79,12 @@ const spreadsheet = sublime.convert(sheetCsv, "csv", "ods");
 check(new TextDecoder().decode(spreadsheet.bytes.slice(38, 84)) === "application/vnd.oasis.opendocument.spreadsheet", `csv -> ods: ${spreadsheet.status} ${spreadsheet.message}`);
 const fromSheet = sublime.convert(spreadsheet.bytes, "ods", "csv");
 check(new TextDecoder().decode(fromSheet.bytes) === "name,amount,day\nAnn,1234.5,2024-01-05\n", `ods -> csv: ${fromSheet.status} ${fromSheet.message}`);
+
+// SQLite: a table picked by name; and one file where there may be two.
+const database = new Uint8Array(readFileSync("tests/fixtures/sqlite/logged.db"));
+const databaseTable = sublime.convert(database, "sqlite", "csv", { sheet: "T" });
+check(new TextDecoder().decode(databaseTable.bytes).startsWith("id,x\n1,first 0\n"), `sqlite -> csv: ${databaseTable.status} ${databaseTable.message}`);
+check(databaseTable.warnings.length === 1 && databaseTable.warnings[0].includes("write-ahead log mode"), `a database without its log is warned of: ${JSON.stringify(databaseTable.warnings)}`);
 
 // N64: a ROM's bytes reordered, and a byte-swapped ROM given as z64
 // read by its header.

@@ -58,8 +58,18 @@ AAC-LC with its own encoder (`src/io/aacenc`).
   not say how much priming it has, so the file has no edit list (a
   warning) and plays the priming as the ADTS stream does. `aac -> m4a
   -> aac` gives back the same access units. A stream of frames of
-  several raw data blocks is encoded instead. `aac` to `mp4`, `mov` and
-  `mkv` still go through FLAC (decoded).
+  several raw data blocks is encoded instead.
+- `aac` to `mkv`, `mp4` and `mov` copies them the same way
+  (`src/converters/sound_copy.rs`, which `m4a` goes through too;
+  `tests/sound_copy.rs`); a stream of frames of several raw data blocks
+  is decoded and held as FLAC, a loss. Tags go into the container's.
+  `--start` and `--end`, into all four, keep whole frames from the one
+  before the start (six before with band replication, whose filters take
+  that long to settle) and have the edit list or codec delay leave out
+  what is over: the stretch to the sample. Noise substitution makes other
+  noise from a cut on, and band replication may take its first frames to
+  come to what the whole stream gives. Bytes that are no frame and a last
+  frame cut short are left out, a loss each.
 - AAC-LC: every tool of the profile (block switching, both window
   shapes, TNS, mid/side and intensity stereo, PNS, pulse data), one to
   eight channels in the numbered arrangements (1 to 7, 11, 12) or a

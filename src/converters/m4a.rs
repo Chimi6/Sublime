@@ -77,7 +77,7 @@ pub fn convert(
     };
     if shared {
         crate::converter::RewindableRead::rewind(&mut rewound)?;
-        return crate::converters::decode::decode_into(&mut rewound, write, name, output, context);
+        return crate::converters::decoded::decode_into(&mut rewound, write, name, output, context);
     }
     // A FLAC track into a FLAC file: its frames are copied, not decoded
     // and encoded again.

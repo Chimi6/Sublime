@@ -2,11 +2,13 @@
 //! revision, or rebuilt by scanning when broken), objects resolved on
 //! demand (from object streams too), and its pages in order.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::io::pdf::PdfError;
+use crate::io::pdf::crypt::Decryptor;
 use crate::io::pdf::filter;
 use crate::io::pdf::object::{Dictionary, Object, Parser};
 
@@ -24,9 +26,32 @@ enum Entry {
 }
 
 /// A page and the resources it inherits.
+#[derive(Clone)]
 pub struct Page {
     pub dictionary: Dictionary,
     pub resources: Option<Dictionary>,
+    /// Its media box, crop box and rotation, its own or inherited.
+    pub media_box: Option<Object>,
+    pub crop_box: Option<Object>,
+    pub rotate: Option<Object>,
+}
+
+/// What a page takes from the nodes above it when it has none of its own.
+#[derive(Clone, Default)]
+struct Inherited {
+    resources: Option<Dictionary>,
+    media_box: Option<Object>,
+    crop_box: Option<Object>,
+    rotate: Option<Object>,
+}
+
+/// A document's cross-references and object streams without its bytes, so
+/// that an open file can be put down and taken up again.
+pub struct Index {
+    entries: HashMap<u32, Entry>,
+    trailer: Dictionary,
+    object_streams: HashMap<u32, ObjectStream>,
+    decryptor: Option<Decryptor>,
 }
 
 /// The objects of one object stream, with their numbers.
@@ -42,12 +67,19 @@ pub struct Document<'a> {
     /// Lookups under way: a stream's `/Length` or an object stream that
     /// leads back to itself is refused instead of overflowing the stack.
     lookups: std::cell::Cell<u32>,
+    /// For an encrypted file: what decrypts it, and the object each stream
+    /// met so far is, by where its data starts.
+    decryptor: Option<Decryptor>,
+    streams: RefCell<HashMap<usize, (u32, u16)>>,
 }
 
 impl<'a> Document<'a> {
     pub fn open(bytes: &'a [u8]) -> Result<Document<'a>, PdfError> {
         if !bytes.starts_with(b"%PDF-") && find(bytes, b"%PDF-", 0).is_none_or(|at| at > 1024) {
-            return Err(fail("not a PDF"));
+            // Some have lost their first line and nothing else.
+            if find(bytes, b" obj", 0).is_none_or(|at| at > 1024) {
+                return Err(fail("not a PDF"));
+            }
         }
         let mut document = Document {
             bytes,
@@ -55,15 +87,100 @@ impl<'a> Document<'a> {
             trailer: Dictionary::default(),
             lookups: std::cell::Cell::new(0),
             object_streams: RefCell::new(HashMap::new()),
+            decryptor: None,
+            streams: RefCell::new(HashMap::new()),
         };
         let read = document.read_cross_references();
         if read.is_err() || document.trailer.get(b"Root").is_none() || document.catalog().is_err() {
             document.rebuild()?;
         }
         if document.trailer.get(b"Encrypt").is_some() {
-            return Err(fail("encrypted PDFs are not supported"));
+            document.unlock()?;
         }
         Ok(document)
+    }
+
+    /// Takes up a document put down by `into_index`, over the same bytes.
+    pub fn resume(bytes: &'a [u8], index: Index) -> Document<'a> {
+        Document {
+            bytes,
+            entries: index.entries,
+            trailer: index.trailer,
+            object_streams: RefCell::new(index.object_streams),
+            lookups: std::cell::Cell::new(0),
+            decryptor: index.decryptor,
+            streams: RefCell::new(HashMap::new()),
+        }
+    }
+
+    pub fn into_index(self) -> Index {
+        Index {
+            entries: self.entries,
+            trailer: self.trailer,
+            object_streams: self.object_streams.into_inner(),
+            decryptor: self.decryptor,
+        }
+    }
+
+    /// Finds the key of an encrypted file that opens with no password.
+    fn unlock(&mut self) -> Result<(), PdfError> {
+        let encrypt = self.trailer.get(b"Encrypt").cloned();
+        let encrypt = self.resolve(&encrypt.unwrap_or(Object::Null))?;
+        let Some(encrypt) = encrypt.as_dictionary() else {
+            return Err(fail("the PDF's encryption dictionary is damaged"));
+        };
+        let encrypt = self.settled(encrypt, 0);
+        let id = self
+            .trailer
+            .get(b"ID")
+            .and_then(|id| self.resolve(id).ok())
+            .and_then(|id| id.as_array().and_then(|ids| ids.first().cloned()));
+        let id = match id {
+            Some(Object::String(id)) => id,
+            _ => Vec::new(),
+        };
+        self.decryptor = Some(Decryptor::new(&encrypt, &id)?);
+        // What was read on the way here was read as it lies in the file.
+        self.object_streams.borrow_mut().clear();
+        self.streams.borrow_mut().clear();
+        Ok(())
+    }
+
+    /// A dictionary with the references in it followed, a few levels down.
+    fn settled(&self, dictionary: &Dictionary, depth: usize) -> Dictionary {
+        let entries = dictionary.0.iter().map(|(key, value)| {
+            let value = self.resolve(value).unwrap_or(Object::Null);
+            let value = match value {
+                Object::Dictionary(inner) if depth < 4 => {
+                    Object::Dictionary(self.settled(&inner, depth + 1))
+                }
+                other => other,
+            };
+            (key.clone(), value)
+        });
+        Dictionary(entries.collect())
+    }
+
+    /// A stream's data as it is before its filters: decrypted, in a file
+    /// that is encrypted.
+    pub fn raw(&self, dictionary: &Dictionary, range: std::ops::Range<usize>) -> Cow<'a, [u8]> {
+        let bytes = &self.bytes[range.clone()];
+        let Some(decryptor) = &self.decryptor else {
+            return Cow::Borrowed(bytes);
+        };
+        let owner = self.streams.borrow().get(&range.start).copied();
+        match owner {
+            Some((number, generation)) if !decryptor.leaves(dictionary) => {
+                Cow::Owned(decryptor.stream(bytes, number, generation))
+            }
+            _ => Cow::Borrowed(bytes),
+        }
+    }
+
+    /// The document's trailer dictionary entry `key`, followed.
+    pub fn catalog_entry(&self, key: &[u8]) -> Option<Object> {
+        let catalog = self.catalog().ok()?;
+        self.resolve(catalog.get(key)?).ok()
     }
 
     /// Reads the cross-reference sections from the last back through
@@ -295,7 +412,7 @@ impl<'a> Document<'a> {
         let Object::Stream(dictionary, range) = self.get(stream)? else {
             return Err(fail("object stream is not a stream"));
         };
-        let data = filter::decode(&dictionary, &self.bytes[range])?;
+        let data = filter::decode(&dictionary, &self.raw(&dictionary, range))?;
         let count = dictionary
             .get(b"N")
             .and_then(Object::as_integer)
@@ -359,7 +476,16 @@ impl<'a> Document<'a> {
                         _ => None,
                     }
                 };
-                let (_, _, object) = Parser::new(bytes, *offset).indirect(&mut length)?;
+                let (own, generation, mut object) =
+                    Parser::new(bytes, *offset).indirect(&mut length)?;
+                if let Some(decryptor) = &self.decryptor {
+                    decryptor.strings(&mut object, own, generation);
+                    if let Object::Stream(_, range) = &object {
+                        self.streams
+                            .borrow_mut()
+                            .insert(range.start, (own, generation));
+                    }
+                }
                 Ok(object)
             }
             Some(Entry::InStream { stream, index }) => {
@@ -392,10 +518,39 @@ impl<'a> Document<'a> {
     pub fn stream_data(&self, object: &Object) -> Result<(Dictionary, Vec<u8>), PdfError> {
         match self.resolve(object)? {
             Object::Stream(dictionary, range) => {
-                let data = filter::decode(&dictionary, &self.bytes[range])?;
+                let data = filter::decode(&dictionary, &self.raw(&dictionary, range))?;
                 Ok((dictionary, data))
             }
             _ => Err(fail("expected a PDF stream")),
+        }
+    }
+
+    /// A dictionary with the references in it followed, not those further
+    /// down.
+    #[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+    pub fn shallow(&self, dictionary: &Dictionary) -> Dictionary {
+        let entries = dictionary.0.iter().map(|(key, value)| {
+            let value = match value {
+                // Upwards is a way round, and nothing looks there.
+                Object::Reference(..) if key == b"Parent" => Object::Null,
+                Object::Reference(..) => self.resolve(value).unwrap_or(Object::Null),
+                other => other.clone(),
+            };
+            (key.clone(), value)
+        });
+        Dictionary(entries.collect())
+    }
+
+    /// A stream's data with its filters applied, as much of it as there is
+    /// when it is damaged.
+    #[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+    pub fn whole_stream(&self, object: &Object) -> Option<Vec<u8>> {
+        match self.resolve(object).ok()? {
+            Object::Stream(dictionary, range) => {
+                let raw = self.raw(&dictionary, range);
+                filter::unwrap(&dictionary, &raw).ok().map(|part| part.data)
+            }
+            _ => None,
         }
     }
 
@@ -418,14 +573,32 @@ impl<'a> Document<'a> {
             .ok_or_else(|| fail("PDF has no pages"))?;
         let mut pages = Vec::new();
         let mut visited = Vec::new();
-        self.walk(root, None, &mut pages, &mut visited, 0)?;
+        let walked = self.walk(root, &Inherited::default(), &mut pages, &mut visited, 0);
+        if pages.is_empty() {
+            // A tree that leads nowhere: the pages there are, in the order
+            // of their numbers.
+            let mut numbers: Vec<u32> = self.entries.keys().copied().collect();
+            numbers.sort_unstable();
+            for number in numbers {
+                let Ok(Object::Dictionary(dictionary)) = self.get(number) else {
+                    continue;
+                };
+                if dictionary.get(b"Type").and_then(Object::as_name) == Some(b"Page") {
+                    let node = Object::Reference(number, 0);
+                    let _ = self.walk(&node, &Inherited::default(), &mut pages, &mut visited, 0);
+                }
+            }
+        }
+        if pages.is_empty() {
+            walked?;
+        }
         Ok(pages)
     }
 
     fn walk(
         &self,
         node: &Object,
-        inherited: Option<&Dictionary>,
+        inherited: &Inherited,
         pages: &mut Vec<Page>,
         visited: &mut Vec<u32>,
         depth: usize,
@@ -445,17 +618,35 @@ impl<'a> Document<'a> {
         };
         let resources = match dictionary.get(b"Resources") {
             Some(resources) => self.resolve(resources)?.as_dictionary().cloned(),
-            None => inherited.cloned(),
+            None => inherited.resources.clone(),
         };
+        let own = |key: &[u8], above: &Option<Object>| {
+            dictionary
+                .get(key)
+                .and_then(|object| self.resolve(object).ok())
+                .or_else(|| above.clone())
+        };
+        let media_box = own(b"MediaBox", &inherited.media_box);
+        let crop_box = own(b"CropBox", &inherited.crop_box);
+        let rotate = own(b"Rotate", &inherited.rotate);
         match dictionary.get(b"Kids").map(|kids| self.resolve(kids)) {
             Some(Ok(Object::Array(kids))) => {
+                let inherited = Inherited {
+                    resources,
+                    media_box,
+                    crop_box,
+                    rotate,
+                };
                 for kid in &kids {
-                    self.walk(kid, resources.as_ref(), pages, visited, depth + 1)?;
+                    self.walk(kid, &inherited, pages, visited, depth + 1)?;
                 }
             }
             _ => pages.push(Page {
                 dictionary,
                 resources,
+                media_box,
+                crop_box,
+                rotate,
             }),
         }
         Ok(())

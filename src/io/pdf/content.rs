@@ -38,6 +38,8 @@ pub struct Glyph {
 pub struct PageText {
     pub glyphs: Vec<Glyph>,
     pub text: String,
+    /// Pictures drawn, which the text does not hold.
+    pub pictures: usize,
 }
 
 type Matrix = [f64; 6];
@@ -244,7 +246,10 @@ impl<'d, 'a> Interpreter<'d, 'a> {
                         self.form(&name, resources, &state, depth);
                     }
                 }
-                b"BI" => skip_inline_image(&mut lexer),
+                b"BI" => {
+                    self.out.pictures += 1;
+                    skip_inline_image(&mut lexer);
+                }
                 b"BMC" => self.marked.push(None),
                 b"BDC" => {
                     let properties = match operands.get(1) {
@@ -299,7 +304,9 @@ impl<'d, 'a> Interpreter<'d, 'a> {
         let Ok(Object::Stream(dictionary, _)) = document.resolve(&object) else {
             return;
         };
-        if dictionary.get(b"Subtype").and_then(Object::as_name) != Some(b"Form") {
+        let kind = dictionary.get(b"Subtype").and_then(Object::as_name);
+        if kind != Some(b"Form") {
+            self.out.pictures += usize::from(kind == Some(b"Image"));
             return;
         }
         let Ok((_, content)) = document.stream_data(&object) else {
@@ -429,7 +436,7 @@ impl<'d, 'a> Interpreter<'d, 'a> {
 
 /// A PDF text string: UTF-16 after its byte-order mark, UTF-8 after its
 /// (PDF 2.0), and otherwise PDFDocEncoding, read here as Latin-1.
-fn text_string(bytes: &[u8]) -> String {
+pub(super) fn text_string(bytes: &[u8]) -> String {
     if let Some(units) = bytes.strip_prefix(&[0xFE, 0xFF]) {
         let units = units
             .chunks(2)

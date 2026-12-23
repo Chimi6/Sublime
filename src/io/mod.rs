@@ -8,11 +8,15 @@ pub mod aacenc;
 pub mod aiff;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod alac;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub mod asf;
 pub mod base64;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod bmp;
 #[cfg(any(feature = "data", not(feature = "trimmed")))]
 pub mod cbor;
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+pub mod ccitt;
 #[cfg(any(
     feature = "data",
     feature = "spreadsheets",
@@ -21,6 +25,8 @@ pub mod cbor;
     not(feature = "trimmed")
 ))]
 pub mod cjk;
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+pub mod contentline;
 pub mod csv;
 pub mod deflate;
 pub mod digits;
@@ -37,6 +43,8 @@ pub mod epub;
 pub mod flac;
 #[cfg(any(feature = "pdf", feature = "svg", not(feature = "trimmed")))]
 pub mod font;
+#[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
+pub mod gif;
 #[cfg(any(feature = "heic", not(feature = "trimmed")))]
 pub mod heif;
 #[cfg(any(feature = "heic", not(feature = "trimmed")))]
@@ -47,6 +55,8 @@ pub mod hevc;
     not(feature = "trimmed")
 ))]
 pub mod html;
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+pub mod ical;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod ico;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
@@ -62,8 +72,12 @@ pub mod isobmff;
     not(feature = "trimmed")
 ))]
 pub mod iwa;
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+pub mod jbig2;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod jpeg;
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+pub mod jpx;
 pub mod json;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod lzw;
@@ -80,6 +94,8 @@ pub mod msgpack;
 pub mod n64;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod netpbm;
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+pub mod npy;
 #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
 pub mod ods;
 #[cfg(any(
@@ -126,12 +142,22 @@ pub mod qoi;
 pub mod rtf;
 pub mod scan;
 #[cfg(any(
+    feature = "data",
+    feature = "spreadsheets",
+    feature = "documents",
+    feature = "iwork",
+    not(feature = "trimmed")
+))]
+pub mod sheets;
+#[cfg(any(
     feature = "spreadsheets",
     feature = "documents",
     feature = "iwork",
     not(feature = "trimmed")
 ))]
 pub mod snappy;
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+pub mod sqlite;
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
 pub mod svg;
 #[cfg(any(
@@ -153,6 +179,8 @@ pub mod vorbis;
 pub mod wav;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod webp;
+#[cfg(any(feature = "wma", not(feature = "trimmed")))]
+pub mod wma;
 #[cfg(any(
     feature = "data",
     feature = "spreadsheets",
@@ -174,3 +202,13 @@ pub mod font;
 #[cfg(not(any(feature = "pdf", not(feature = "trimmed"))))]
 #[path = "absent/pdf.rs"]
 pub mod pdf;
+// Without the wma family, what stands in for the codec where the streaming
+// decoder names it: nothing is decoded, and the refusal says what would.
+#[cfg(all(feature = "audio", not(feature = "wma")))]
+#[path = "absent/wma.rs"]
+pub mod wma;
+
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+pub mod vcard;
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+pub(crate) mod words;

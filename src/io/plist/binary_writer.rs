@@ -5,11 +5,14 @@
 use std::collections::HashMap;
 
 use crate::io::plist::{EPOCH_2001, uid};
+use crate::value::number::{Place, Tally, place};
 use crate::value::{Data, Tree, note_once, time};
 
 enum Object<'a> {
     Bool(bool),
     Integer(i64),
+    /// Past `i64`.
+    Unsigned(u64),
     Float(u64),
     Date(u64),
     Text(&'a str),
@@ -24,6 +27,8 @@ enum Object<'a> {
 enum Shared<'a> {
     Bool(bool),
     Integer(i64),
+    /// Past `i64`.
+    Unsigned(u64),
     Float(u64),
     Date(u64),
     Text(&'a str),
@@ -33,15 +38,23 @@ enum Shared<'a> {
 
 struct Table<'a> {
     tree: &'a Tree,
+    numbers: &'a mut Tally,
     objects: Vec<Object<'a>>,
     shared: HashMap<Shared<'a>, usize>,
 }
 
 /// Appends a whole file holding the value at `node`, which must not be
 /// null; `losses` gets what did not survive.
-pub fn write_binary(tree: &Tree, node: u32, out: &mut Vec<u8>, losses: &mut Vec<String>) {
+pub fn write_binary(
+    tree: &Tree,
+    node: u32,
+    out: &mut Vec<u8>,
+    losses: &mut Vec<String>,
+    numbers: &mut Tally,
+) {
     let mut table = Table {
         tree,
+        numbers,
         objects: Vec::new(),
         shared: HashMap::new(),
     };
@@ -55,6 +68,7 @@ impl<'a> Table<'a> {
         let object = match key {
             Shared::Bool(flag) => Object::Bool(flag),
             Shared::Integer(number) => Object::Integer(number),
+            Shared::Unsigned(number) => Object::Unsigned(number),
             Shared::Float(bits) => Object::Float(bits),
             Shared::Date(bits) => Object::Date(bits),
             Shared::Text(text) => Object::Text(text),
@@ -90,6 +104,15 @@ impl<'a> Table<'a> {
             Data::Bool(flag) => self.scalar(Shared::Bool(flag)),
             Data::Integer(number) => self.scalar(Shared::Integer(number)),
             Data::Float(number) => self.scalar(Shared::Float(number.to_bits())),
+            Data::Number(span) => {
+                let text = tree.str(span);
+                let scalar = match place(text, self.numbers) {
+                    Place::Unsigned(number) => Shared::Unsigned(number),
+                    Place::Double(number) => Shared::Float(number.to_bits()),
+                    Place::Text => Shared::Text(text),
+                };
+                self.scalar(scalar)
+            }
             Data::Text(span) => self.scalar(Shared::Text(tree.str(span))),
             Data::Datetime(span) => self.date(tree.str(span), losses),
             Data::Binary(span) => self.scalar(Shared::Bytes(tree.str(span))),
@@ -184,6 +207,12 @@ fn emit(objects: &[Object<'_>], out: &mut Vec<u8>) {
         match object {
             Object::Bool(flag) => out.push(if *flag { 0x09 } else { 0x08 }),
             Object::Integer(number) => integer(*number, out),
+            Object::Unsigned(number) => {
+                // Eight bytes are signed, so this takes sixteen.
+                out.push(0x14);
+                big_endian(0, 8, out);
+                big_endian(*number, 8, out);
+            }
             Object::Float(bits) => {
                 out.push(0x23);
                 big_endian(*bits, 8, out);

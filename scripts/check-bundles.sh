@@ -20,9 +20,13 @@ bundles=(
   "images images threads"
   "images-heic heic threads"
   "images-svg svg threads"
-  "audio audio,media threads"
+  "images-animation animation threads"
+  "pdf pdf-render threads"
+  # Without Windows Media Audio: take `,wma` out (NOTICE says why one might).
+  "audio audio,media,wma threads"
   "media media threads"
   "data data,spreadsheets -"
+  "data-extra data-extra,spreadsheets -"
   "documents documents,pdf,iwork -"
 )
 # As scripts/check-wasm.sh builds the full modules: the checkout's path
@@ -80,7 +84,13 @@ for bundle in "${bundles[@]}"; do
     listed+=("$out/sublime-${name}-threads.wasm:sublime-${name}-threads.wasm:${features}:threads")
     tested=(--threads "$out/sublime-${name}-threads.wasm" "$full_threads")
   fi
+  if [ "$features" = animation ]; then node wasm/animation.mjs "$out/sublime-${name}.wasm"; fi
   node wasm/bundle.mjs "$features" "$out/sublime-${name}.wasm" "$out/sublime-${name}-fast.wasm" "${tested[@]}"
+  if [ "$features" = svg ]; then
+    node wasm/trace.mjs "$out/sublime-${name}.wasm"
+    node wasm/trace.mjs "$out/sublime-${name}-fast.wasm"
+    node wasm/trace.mjs "$out/sublime-${name}-threads.wasm" threads
+  fi
   fits "$out/sublime-${name}.wasm" "wasm/size-budget-${name}"
   fits "$out/sublime-${name}-fast.wasm" "wasm/size-budget-${name}-fast"
   if [ "$threads" = threads ]; then

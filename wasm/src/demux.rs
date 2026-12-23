@@ -537,19 +537,8 @@ fn video_json(json: &mut String, video: &VideoInfo, whole: bool) {
         Some(range) => {
             json.push_str(&format!(",\"hdr\":{{\"kind\":\"{}\"", range.kind));
             if let Some(display) = range.mastering {
-                let values = [
-                    display.red[0],
-                    display.red[1],
-                    display.green[0],
-                    display.green[1],
-                    display.blue[0],
-                    display.blue[1],
-                    display.white[0],
-                    display.white[1],
-                    display.brightest,
-                    display.darkest,
-                ];
-                let values: Vec<String> = values.iter().map(|value| real(*value)).collect();
+                let values: Vec<String> =
+                    display.values().iter().map(|value| real(*value)).collect();
                 json.push_str(&format!(",\"masteringDisplay\":[{}]", values.join(",")));
             }
             if let Some(light) = range.light {

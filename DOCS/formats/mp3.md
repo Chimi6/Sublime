@@ -15,6 +15,11 @@ and writes it with its own decoder and encoder (`src/io/mp3`).
 - `wav`, `aiff` and `flac` to `mp3`: shipped, with `--quality` (variable
   bitrate), `--bitrate` (constant) and `--effort`. Measured against LAME:
   `DOCS/benchmarks/wav-mp3.md` (decoding: `mp3-wav.md`).
+- MP3 copied, not decoded, out of a container (`src/converters/mp3_copy.rs`,
+  with the audio and media families): "Copied out of a container", below.
+- `mp3` into `mkv`, `mp4` and `mov`, and into `m4a` with `--codec copy`:
+  copied, not decoded (`src/converters/sound_copy.rs`, the same
+  families): "Copied into a container", below.
 
 Oracles for the decoder (`tests/mp3_suite.rs`):
 
@@ -74,6 +79,91 @@ dense material more.
 not used: 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256 or
 320 kbps at 32, 44.1 and 48 kHz; 8, 16, 24, 32, 40, 48, 56, 64, 80, 96,
 112, 128, 144 or 160 at the lower rates.
+
+## Copied into a container
+
+An `.mp3` file into Matroska, MP4 or QuickTime is its frames byte for byte
+(`tests/sound_copy.rs`), a packet each. The description frame is not one of
+them: what it says is said the container's way.
+
+- **Gapless.** The samples its `delay` (and the decoder's 529) and `padding`
+  have a player leave out become an MP4's edit list, counted in samples, or
+  Matroska's CodecDelay and DiscardPadding (over as many of the last frames
+  as the padding is long: up to seven at the lower rates). A file that
+  states none has none cut. A file that ends before its stated length has
+  nothing cut from the end; one with more frames than it states (files
+  joined) keeps them all, with a warning.
+- **Tags** and pictures (ID3v2, ID3v1 and APE) become the container's.
+  QuickTime has no place for cover art nor for a tag without an atom of its
+  own: a loss.
+- **`--start` and `--end`** keep whole frames, with those before the start
+  that decoding it needs, and the container's edges have a player play the
+  exact stretch: a container can leave out any number of samples, so no cut
+  plays early.
+- **Damage**: bytes between the frames and a last frame cut short are left
+  out, a loss each.
+- **Declined**: free format, which FFmpeg's decoder does not take from a
+  container. It is decoded and held as FLAC, which is said as a loss.
+
+FFmpeg decodes the Matroska file to what it decodes the `.mp3` to, bit for
+bit. Out of MP4 and MOV it plays the last frame to its end, past where the
+edit list stops, as it does with the files it writes itself; our decoder
+stops at the list.
+
+**Into `m4a`** the default stays AAC, encoded. ISO/IEC 14496-3 lets an MP4
+describe MP3 (object type 0x6B, 0x69 below 32 kHz), but what plays `.m4a`
+expects AAC or Apple Lossless there. We found no statement of Apple's that
+its players take MP3 in one, only scattered reports of MP3 in MP4 silent on
+iPhones, and have not tried it on Apple's devices. `--codec copy` copies
+the frames for whoever knows their player takes them; the browser's
+`remux`, which never encodes, copies them too.
+
+## Copied out of a container
+
+The MP3 track of an MP4, MOV, M4A, 3GP, Matroska or MPEG-TS file (and of a
+file named WebM that has one) into `.mp3` is its frames byte for byte
+(`tests/mp3_copy.rs`). What goes before them is made:
+
+- **Tags** go into an ID3v2 tag, unless `--strip-metadata`.
+- **The description frame** (below) states the frame and byte counts, a
+  seek table, and the container's gapless information: an MP4's edit list,
+  or Matroska's CodecDelay and last DiscardPadding. `delay` is the samples
+  cut from the start less the decoder's 529, `padding` those cut from the
+  end plus 529. The field holds 4095, so a cut of 529 to 4624 samples at
+  the start and up to 3566 at the end can be stated. A shorter one at the
+  start, or one at the end with none at the start, cannot, and is a loss.
+  A file that states none (every transport stream) gets a description
+  without LAME's extension, so that nothing is cut. An edit list that
+  starts further into the track than 4624 samples leaves whole frames out.
+- A description frame the container itself holds as its first packet is
+  copied as the silent frame the container's players play it as.
+
+`--start` and `--end` keep whole frames, with a warning that gives the times
+they span, and have the description cut to the exact stretch: a player that
+reads it plays the container's own samples over the stretch, bit for bit.
+Before the start go the frames its decoding needs: the granule before it,
+whose filters it overlaps, and as many as hold that granule's data (up to
+511 bytes back). At low bitrates that is more than 4624 samples (48 kb/s of
+stereo: five frames), and the copy then plays up to a few frames early,
+which it says.
+
+Declined, and so decoded and encoded, with the reason as a loss: a track of
+another codec; one that changes sample rate or MPEG version on the way (an
+MP3 file's readers take one); a free-format one whose frames are not of one
+length, which is how a reader finds them (one that is even is copied, its
+description of the same length). Layer I and II are refused by name, as they
+are not decoded either. A variable bitrate, and mono and stereo frames
+mixed, are copied.
+
+Damage: bytes that are no frame are left out, as is a frame whose header
+belongs to no such stream; a frame cut short is filled out with zeros, so
+that the next one is found. Each is a loss. `--quality`, `--bitrate` and
+`--effort` do nothing to a copy (a warning): to make a smaller file, go by
+WAV.
+
+The file is read twice, first to count and choose the frames, so that a
+stream is declined before anything is written and a pipe gets a finished
+description.
 
 ## The description frame and gapless playback
 

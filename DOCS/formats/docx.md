@@ -83,7 +83,7 @@ it). Fast is the same as balanced.
 
 Into Word from Markdown (`markdown -> docx`, declared conditional):
 
-- Raw HTML is dropped. Images given as `data:` URIs are embedded; any
+- Raw HTML is read as HTML (`io::html::inside`). Images given as `data:` URIs are embedded; any
   other image becomes a link named by its alt text.
 - Loose lists come out tight; a list item's later paragraphs sit under
   the item as indented paragraphs and read back outside the list.
@@ -97,13 +97,13 @@ Into Word from Markdown (`markdown -> docx`, declared conditional):
 
 Out of Word:
 
-- Comments are not read (Apple exports mark their ranges with an empty
-  line break at the paragraph end, which the projection drops).
+- What a target cannot hold, and what the reader has no place for, is
+  counted and said (`document::left_out`).
 - A paragraph style's own `numPr` (Word's "List Bullet" styles) does not
   make its paragraphs list items; only direct `numPr` does.
 - Endnotes are footnotes in the model.
 - Office Math loses its structure; the text is kept.
-- Pictures Word cannot show inline (VML `w:pict`, embedded objects) are
-  dropped; the fallback branch of `mc:AlternateContent` is never read.
+- Of an embedded object its picture is kept, of a diagram (SmartArt) its
+  words, and of a VML drawing its picture or its text; the fallback branch of `mc:AlternateContent` is never read.
 - Character spacing, kerning, shadow, outline, emboss, and text effects
   have no model fields and are dropped.

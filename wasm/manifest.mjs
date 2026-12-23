@@ -10,7 +10,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { brotliCompressSync, constants } from "node:zlib";
 import { Sublime } from "./sublime.js";
 import { fallbackNames } from "./sublime-threads.js";
-import { FAMILIES } from "./families.mjs";
+import { FAMILIES, familiesOf } from "./families.mjs";
 
 const [outPath, ...entries] = process.argv.slice(2);
 const version = /^version = "([^"]+)"/m.exec(readFileSync(new URL("./Cargo.toml", import.meta.url), "utf8"))[1];
@@ -42,8 +42,7 @@ for (const { path, families, variant } of parsed) {
 }
 const bundles = parsed.map(({ path, file, families, variant }) => {
   const bytes = readFileSync(path);
-  const named = families === "all" ? Object.keys(FAMILIES) : families.split(",");
-  if ((named.includes("heic") || named.includes("svg")) && !named.includes("images")) named.push("images");
+  const named = families === "all" ? Object.keys(FAMILIES) : familiesOf(families.split(","));
   const exported = WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map((entry) => entry.name);
   const threads = variant === "threads";
   // Whether `decodeAudio` and `probeAudio` are to be had (the audio
@@ -51,8 +50,15 @@ const bundles = parsed.map(({ path, file, families, variant }) => {
   // calls (the media family; `sublime-media.js`).
   const decodeAudio = exported.includes("decode_open");
   const media = exported.includes("mux_open");
+  // `openTracer` (the svg family; `sublime-trace.js`).
+  const tracing = exported.includes("trace_open");
+  // Whether `openPdf` draws a PDF's pages (the pdf-render family).
+  const pages = exported.includes("pdf_open");
   // What `createAudioEncoder` takes (the audio or the media family).
   const audioEncoders = exported.includes("aac_open") ? ["aac"] : [];
+  // Whether animations are read and written by frames (the animation family;
+  // `sublime-animation.js`).
+  const animation = exported.includes("anim_open");
   const loader = threads ? "sublime-threads.js" : "sublime.js";
   return {
     file,
@@ -66,7 +72,10 @@ const bundles = parsed.map(({ path, file, families, variant }) => {
       loader,
       ...(threads ? ["sublime-threads-worker.js"] : []),
       ...(media ? ["sublime-media.js"] : []),
+      ...(tracing ? ["sublime-trace.js"] : []),
       ...(decodeAudio || audioEncoders.length ? ["sublime-decode.js"] : []),
+      ...(animation ? ["sublime-animation.js"] : []),
+      ...(pages ? ["sublime-pdf.js"] : []),
     ],
     // The modules a threaded one falls back to on a page that is not
     // cross-origin isolated, from beside it (`fallbackNames`).
@@ -74,10 +83,13 @@ const bundles = parsed.map(({ path, file, families, variant }) => {
     formats: formatsOf.get(families),
     decodeAudio,
     media,
+    tracing,
+    animation,
     // The audio formats `encodeAudio` writes (`m4a` and `aac` for AAC).
     encodeAudio: encodesOf.get(families),
     // The codecs `createAudioEncoder` makes packets of.
     audioEncoders,
+    pages,
     bytes: bytes.length,
     brotli: brotli(bytes),
   };

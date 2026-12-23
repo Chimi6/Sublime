@@ -152,6 +152,16 @@ fn read_meta(meta: &[u8], metadata: &mut Metadata) -> Option<()> {
         }
     }
     for item in boxes(list.payload).ok()? {
+        if &item.kind == b"covr" {
+            // One item holds every picture, a `data` box each.
+            for part in boxes(item.payload).unwrap_or_default() {
+                let value = part.payload.get(8..).filter(|_| &part.kind == b"data");
+                if let Some(value) = value {
+                    read_cover(value, metadata);
+                }
+            }
+            continue;
+        }
         let Some(data) = find(item.payload, b"data").ok().flatten() else {
             continue;
         };
@@ -159,20 +169,6 @@ fn read_meta(meta: &[u8], metadata: &mut Metadata) -> Option<()> {
             continue;
         };
         let kind = u32::from_be_bytes([kind[0], kind[1], kind[2], kind[3]]) & 0x00FF_FFFF;
-        if &item.kind == b"covr" {
-            if metadata.bytes() + value.len() as u64 > MAX_BYTES {
-                continue;
-            }
-            let mut picture = Picture {
-                kind: Picture::FRONT_COVER,
-                mime: sniff_mime(value).to_string(),
-                data: value.to_vec(),
-                ..Picture::default()
-            };
-            picture.measure();
-            metadata.pictures.push(picture);
-            continue;
-        }
         let name: String = if &item.kind == b"----" {
             let Some(name) = find(item.payload, b"name").ok().flatten() else {
                 continue;
@@ -222,11 +218,48 @@ fn read_meta(meta: &[u8], metadata: &mut Metadata) -> Option<()> {
     Some(())
 }
 
+fn read_cover(value: &[u8], metadata: &mut Metadata) {
+    if metadata.bytes() + value.len() as u64 > MAX_BYTES {
+        return;
+    }
+    let mut picture = Picture {
+        kind: Picture::FRONT_COVER,
+        mime: sniff_mime(value).to_string(),
+        data: value.to_vec(),
+        ..Picture::default()
+    };
+    picture.measure();
+    metadata.pictures.push(picture);
+}
+
 /// What `write` could not put in the file.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Unwritten {
     pub tags: usize,
     pub pictures: usize,
+}
+
+impl Unwritten {
+    /// What was not written to a file of `flavor`, a loss each.
+    pub fn losses(&self, flavor: Flavor) -> Vec<String> {
+        let file = match flavor {
+            Flavor::Iso => "an MP4",
+            Flavor::QuickTime => "a QuickTime",
+        };
+        let mut losses = Vec::new();
+        if self.tags > 0 {
+            losses.push(format!(
+                "{} tags have no place in {file} file and were left out",
+                self.tags
+            ));
+        }
+        if self.pictures > 0 {
+            losses.push(format!(
+                "cover art has no place in {file} file and was left out"
+            ));
+        }
+        losses
+    }
 }
 
 fn data_box(writer: &mut BoxWriter, kind: u32, value: &[u8]) {
@@ -378,6 +411,12 @@ mod tests {
             data: b"\x89PNG\r\n\x1a\n".to_vec(),
             ..Picture::default()
         });
+        metadata.pictures.push(Picture {
+            kind: Picture::FRONT_COVER,
+            mime: "image/gif".into(),
+            data: b"GIF89a".to_vec(),
+            ..Picture::default()
+        });
         let (udta, unwritten) = write(&metadata, Flavor::Iso);
         assert_eq!(unwritten, Unwritten::default());
         assert_eq!(read(&movie_with(udta)), metadata);
@@ -387,7 +426,7 @@ mod tests {
             unwritten,
             Unwritten {
                 tags: 2,
-                pictures: 1
+                pictures: 2
             }
         );
         let back = read(&movie_with(udta));

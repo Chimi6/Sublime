@@ -387,6 +387,7 @@ impl Builder<'_, '_> {
                     clip: None,
                     mask: None,
                     bounds,
+                    isolated: true,
                 })];
             }
             Some(PatternPaint::Copies(copies))

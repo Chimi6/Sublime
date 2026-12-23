@@ -444,6 +444,14 @@ impl RowSink for Resized<'_> {
         }
     }
 
+    fn lays_on_white(&self) -> bool {
+        self.sink.lays_on_white()
+    }
+
+    fn keeps_density(&self) -> bool {
+        self.sink.keeps_density()
+    }
+
     /// The resolution is kept, so a page sized from it (PDF) follows the
     /// new pixel size.
     fn density(&mut self, across: f64, down: f64) {

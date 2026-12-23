@@ -412,6 +412,86 @@ fn tracks_are_left_out_on_request() {
     assert_eq!(read(&output).unwrap().tracks.len(), 2);
 }
 
+/// `--no-subtitles` leaves the subtitle track out of a copy, with its
+/// loss, where the copy is otherwise refused too; the text track that
+/// names the chapters is no subtitle, and stays linked to the picture.
+#[test]
+fn subtitles_are_left_out_on_request_and_chapters_stay() {
+    let bytes = fixture("subtitle.mp4");
+    let source = read(&bytes).unwrap();
+    let without = || CopyOptions {
+        no_subtitles: true,
+        ..CopyOptions::default()
+    };
+    let said = "the subtitle track (text) was left out".to_string();
+    for to in ["mp4", "mov"] {
+        let (output, losses, _) = convert(&bytes, "mp4", to, without()).unwrap();
+        let found = read(&output).unwrap();
+        assert_eq!(found.tracks, source.tracks[..2], "{to}");
+        assert!(losses.contains(&said), "{to}: {losses:?}");
+    }
+    assert!(convert(&bytes, "mp4", "mov", CopyOptions::default()).is_err());
+
+    // The same movie with chapters.
+    let mut from: &[u8] = &bytes;
+    let mut demuxer = Mp4Demuxer::open(&mut from).unwrap();
+    let options = WriterOptions {
+        brand: Brand::Mp4,
+        layout: Layout::End,
+        metadata: Default::default(),
+    };
+    let mut writer = Mp4Writer::new(demuxer.media().tracks.clone(), options).unwrap();
+    writer.set_chapters(vec![sublime::media::stream::Chapter {
+        start: 0,
+        end: None,
+        title: "One".to_string(),
+        language: String::new(),
+    }]);
+    let mut chaptered = Vec::new();
+    while let Some(packet) = demuxer.next_packet().unwrap() {
+        let Data::Range { offset, length } = packet.data else {
+            panic!("ranges");
+        };
+        let time = PacketTime {
+            dts: packet.dts,
+            pts: packet.pts,
+            duration: Some(packet.duration),
+            keyframe: packet.keyframe,
+        };
+        let data = &bytes[offset as usize..(offset + length) as usize];
+        writer
+            .write(packet.track, time, data, &mut chaptered)
+            .unwrap();
+    }
+    for patch in writer.finish(&mut chaptered).unwrap().patches {
+        let start = patch.offset as usize;
+        chaptered[start..start + patch.bytes.len()].copy_from_slice(&patch.bytes);
+    }
+    let linked = |file: &[u8]| {
+        let mut source: &[u8] = file;
+        let movie = demux::read(&mut source).unwrap();
+        let ids: Vec<u32> = movie.tracks.iter().map(|table| table.track.id).collect();
+        let chapters: Vec<u32> = movie
+            .tracks
+            .iter()
+            .filter_map(|table| table.tref.as_deref())
+            .map(|tref| {
+                assert_eq!(&tref[4..8], b"chap");
+                u32::from_be_bytes(tref[8..12].try_into().unwrap())
+            })
+            .collect();
+        (ids, chapters)
+    };
+    let (ids, chapters) = linked(&chaptered);
+    assert_eq!(ids.len(), 4);
+    assert!(!chapters.is_empty() && chapters.iter().all(|id| *id == 4));
+    let (output, losses, _) = convert(&chaptered, "mp4", "mp4", without()).unwrap();
+    let (ids, still) = linked(&output);
+    assert_eq!(ids, [1, 2, 4], "{losses:?}");
+    assert!(!still.is_empty() && still.iter().all(|id| *id == 4));
+    assert_eq!(losses.iter().filter(|loss| **loss == said).count(), 1);
+}
+
 #[test]
 fn tags_cross_and_are_removed_on_request() {
     let location = TagKey::Other("LOCATION".to_string());

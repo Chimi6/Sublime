@@ -43,6 +43,8 @@ use crate::converters::html_to_pages::HtmlToPages;
 use crate::converters::html_to_text::HtmlToText;
 #[cfg(any(feature = "data", not(feature = "trimmed")))]
 use crate::converters::hub;
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+use crate::converters::ics;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 use crate::converters::image;
 #[cfg(any(feature = "data", not(feature = "trimmed")))]
@@ -68,6 +70,8 @@ use crate::converters::markdown_to_text::MarkdownToText;
 use crate::converters::media;
 #[cfg(any(feature = "game", not(feature = "trimmed")))]
 use crate::converters::n64;
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+use crate::converters::npy;
 #[cfg(any(
     all(feature = "data", feature = "iwork"),
     all(feature = "spreadsheets", feature = "iwork"),
@@ -115,6 +119,10 @@ use crate::converters::rows;
 use crate::converters::rows_document;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::rtf;
+#[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+use crate::converters::sound_copy;
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+use crate::converters::sqlite;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::text_to_docx::TextToDocx;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
@@ -139,6 +147,8 @@ use crate::converters::to_numbers;
     not(feature = "trimmed")
 ))]
 use crate::converters::to_pdf;
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+use crate::converters::vcard;
 #[cfg(any(
     all(feature = "data", feature = "spreadsheets"),
     all(feature = "spreadsheets", feature = "documents"),
@@ -342,6 +352,66 @@ static CONVERTERS: &[Entry] = &[
     rtf::HTML_TO_RTF.entry(),
     #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     rtf::TEXT_TO_RTF.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    npy::NPY_TO_CSV.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    npy::NPY_TO_TSV.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    npy::NPY_TO_JSON.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    npy::NPZ_TO_CSV.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    npy::NPZ_TO_TSV.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    npy::NPZ_TO_JSON.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    npy::CSV_TO_NPY.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    npy::TSV_TO_NPY.entry(),
+    #[cfg(any(
+        all(feature = "data-extra", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
+    npy::NPY_TO_XLSX.entry(),
+    #[cfg(any(
+        all(feature = "data-extra", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
+    npy::NPZ_TO_XLSX.entry(),
+    #[cfg(any(
+        all(feature = "data-extra", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
+    npy::NPY_TO_ODS.entry(),
+    #[cfg(any(
+        all(feature = "data-extra", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
+    npy::NPZ_TO_ODS.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    hub::VCF_TO_JSON.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    vcard::VCF_TO_CSV.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    vcard::VCF_TO_TSV.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    hub::JSON_TO_VCF.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    vcard::CSV_TO_VCF.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    vcard::TSV_TO_VCF.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    hub::ICS_TO_JSON.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    ics::ICS_TO_CSV.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    ics::ICS_TO_TSV.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    hub::JSON_TO_ICS.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    ics::CSV_TO_ICS.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    ics::TSV_TO_ICS.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
     hub::TOML_TO_JSON.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
@@ -430,6 +500,34 @@ static CONVERTERS: &[Entry] = &[
     rows::JsonlToJson.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
     rows::JsonToJsonl.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    sqlite::SQLITE_TO_CSV.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    sqlite::SQLITE_TO_TSV.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    sqlite::SQLITE_TO_JSON.entry(),
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    sqlite::SQLITE_TO_JSONL.entry(),
+    #[cfg(any(
+        all(feature = "data-extra", feature = "documents"),
+        not(feature = "trimmed")
+    ))]
+    sqlite::SQLITE_TO_MARKDOWN.entry(),
+    #[cfg(any(
+        all(feature = "data-extra", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
+    sqlite::SQLITE_TO_XLSX.entry(),
+    #[cfg(any(
+        all(feature = "data-extra", feature = "spreadsheets"),
+        not(feature = "trimmed")
+    ))]
+    sqlite::SQLITE_TO_ODS.entry(),
+    #[cfg(any(
+        all(feature = "data-extra", feature = "iwork"),
+        not(feature = "trimmed")
+    ))]
+    sqlite::SQLITE_TO_NUMBERS.entry(),
     #[cfg(any(
         all(feature = "data", feature = "spreadsheets"),
         not(feature = "trimmed")
@@ -640,6 +738,10 @@ pub fn all_converters() -> &'static [Entry] {
         for pair in decode::pairs() {
             all.push(pair.entry());
         }
+        #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+        for pair in sound_copy::pairs() {
+            all.push(pair.entry());
+        }
         all
     })
 }
@@ -790,12 +892,31 @@ fn codec_plan(
         }
         return Ok(None);
     }
+    #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+    if let Some(entry) = sound_copy::into_m4a(from) {
+        // An ADTS stream is copied by any choice but FLAC; an MP3 when a
+        // copy is asked for, or by a copy that never encodes: MP3 is not
+        // what players take an M4A file to hold, so a conversion's own
+        // choice is AAC.
+        let adts = from.id == formats::AAC.id;
+        let copied = match codec {
+            AudioCodec::Copy => true,
+            AudioCodec::Auto => copying,
+            AudioCodec::Aac => copying && adts,
+            AudioCodec::Flac => false,
+        };
+        if copied {
+            return Ok(Some(Plan { hops: vec![entry] }));
+        }
+        if copying && codec == AudioCodec::Aac {
+            return refuse(
+                "codec aac encodes the MP3 as AAC, and a copy (remux) never encodes: convert does it, or codec copy copies the MP3 frames into M4A".to_string(),
+            );
+        }
+    }
     #[cfg(any(feature = "audio", not(feature = "trimmed")))]
     if audio::is_audio_format(from) {
         match codec {
-            // The pair from ADTS copies its frames, and refuses rather
-            // than encode with `copy`.
-            AudioCodec::Copy if from.id == formats::AAC.id => {}
             AudioCodec::Copy => {
                 return refuse(format!(
                     "codec copy: a {} file holds samples, not a stream an M4A file holds as it is; codec aac or flac encodes them",
@@ -916,8 +1037,10 @@ mod tests {
                 }
                 let planned = plan(all_converters(), from, to, &options);
                 let either_is_pdf = *from == &PDF || *to == &PDF;
-                // Nothing is written as a cursor or a drawing, from PDF included.
-                let writable = to.id != "cur" && to.id != "svg";
+                // Nothing is written as a cursor, a database or a NumPy
+                // archive, and no PDF is traced.
+                let writable =
+                    !matches!(to.id, "cur" | "sqlite" | "npz") && (*from != &PDF || to.id != "svg");
                 let tables_from_pdf = *from == &PDF && to.category == Category::Data;
                 let expected = writable
                     && !tables_from_pdf
@@ -1021,6 +1144,7 @@ mod tests {
                 "3gp",
                 "aac",
                 "aiff",
+                "apng",
                 "bmp",
                 "bplist",
                 "cbor",
@@ -1029,9 +1153,11 @@ mod tests {
                 "docx",
                 "epub",
                 "flac",
+                "gif",
                 "heic",
                 "html",
                 "ico",
+                "ics",
                 "ini",
                 "jpeg",
                 "json",
@@ -1045,6 +1171,8 @@ mod tests {
                 "mp4",
                 "msgpack",
                 "n64",
+                "npy",
+                "npz",
                 "numbers",
                 "ods",
                 "odt",
@@ -1061,6 +1189,7 @@ mod tests {
                 "ppm",
                 "qoi",
                 "rtf",
+                "sqlite",
                 "svg",
                 "text",
                 "tga",
@@ -1069,9 +1198,11 @@ mod tests {
                 "ts",
                 "tsv",
                 "v64",
+                "vcf",
                 "wav",
                 "webm",
                 "webp",
+                "wma",
                 "xlsx",
                 "xml",
                 "yaml",

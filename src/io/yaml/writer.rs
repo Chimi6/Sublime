@@ -7,6 +7,7 @@
 use std::fmt::Write;
 
 use crate::io::yaml::reader::{Plain, resolve_plain};
+use crate::value::number::{Double, as_double};
 use crate::value::{ChunkedText, Data, NONE, Tree, push_double_quoted, push_float};
 
 /// Writes the subtree at `root` as one document (no `---`).
@@ -116,6 +117,7 @@ fn write_scalar(tree: &Tree, node: u32, out: &mut ChunkedText<'_>) {
                 out.push_str(&text);
             }
         }
+        Data::Number(span) => write_number(tree.str(span), out),
         Data::Text(span) | Data::Binary(span) => {
             let text = tree.str(span);
             if is_plain_safe(text) {
@@ -127,6 +129,27 @@ fn write_scalar(tree: &Tree, node: u32, out: &mut ChunkedText<'_>) {
         Data::Datetime(span) => out.push_str(tree.str(span)),
         Data::Table(_) => out.push_str("{}"),
         Data::Array(_) => out.push_str("[]"),
+    }
+}
+
+/// A number as written. YAML 1.1 readers (PyYAML, Psych) take one with an
+/// exponent for a string unless it has a point and a signed exponent, so
+/// it gets them, but not where the number would become infinity or zero.
+fn write_number(text: &str, out: &mut ChunkedText<'_>) {
+    let is_in_range = || as_double(text) != Double::Beyond;
+    match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) if is_in_range() => {
+            out.push_str(mantissa);
+            if !mantissa.contains('.') {
+                out.push_str(".0");
+            }
+            out.push('e');
+            if !exponent.starts_with(['+', '-']) {
+                out.push('+');
+            }
+            out.push_str(exponent);
+        }
+        _ => out.push_str(text),
     }
 }
 

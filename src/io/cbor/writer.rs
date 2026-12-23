@@ -4,16 +4,24 @@
 //! 1004 (a date alone).
 
 use crate::io::cbor::reader::half;
+use crate::value::binary::big_endian;
+use crate::value::number::{self, Double, Fraction, Tally, as_double, is_integer};
 use crate::value::{Data, Tree, note_once, time};
 
 /// Appends the subtree at `node`; `losses` gets what did not survive.
-pub fn write_document(tree: &Tree, node: u32, out: &mut Vec<u8>, losses: &mut Vec<String>) {
+pub fn write_document(
+    tree: &Tree,
+    node: u32,
+    out: &mut Vec<u8>,
+    losses: &mut Vec<String>,
+    numbers: &mut Tally,
+) {
     match tree.data(node) {
         Data::Null => out.push(0xf6),
         Data::Bool(flag) => out.push(if flag { 0xf5 } else { 0xf4 }),
-        Data::Integer(number) if number >= 0 => head(0, number as u64, out),
-        Data::Integer(number) => head(1, !(number as u64), out),
+        Data::Integer(number) => integer(number, out),
         Data::Float(number) => float(number, out),
+        Data::Number(span) => number(tree.str(span), out, numbers),
         Data::Text(span) => text(tree.str(span), out),
         Data::Datetime(span) => datetime(tree.str(span), out, losses),
         Data::Binary(span) => {
@@ -24,17 +32,78 @@ pub fn write_document(tree: &Tree, node: u32, out: &mut Vec<u8>, losses: &mut Ve
         Data::Array(_) => {
             head(4, tree.child_count(node) as u64, out);
             for item in tree.children(node) {
-                write_document(tree, item, out, losses);
+                write_document(tree, item, out, losses, numbers);
             }
         }
         Data::Table(_) => {
             head(5, tree.child_count(node) as u64, out);
             for member in tree.children(node) {
                 text(tree.key(member), out);
-                write_document(tree, member, out, losses);
+                write_document(tree, member, out, losses, numbers);
             }
         }
     }
+}
+
+/// A number the hub holds as text: an integer of any length, a double
+/// where that is the same number, otherwise a decimal fraction (tag 4).
+fn number(written: &str, out: &mut Vec<u8>, numbers: &mut Tally) {
+    if is_integer(written) {
+        if written == "-0" {
+            return float(-0.0, out);
+        }
+    } else {
+        match as_double(written) {
+            Double::Same(number) => return float(number, out),
+            Double::WithoutZeros(number) => {
+                numbers.without_zeros.add(written);
+                return float(number, out);
+            }
+            Double::Rounded(_) | Double::Beyond => {}
+        }
+    }
+    let Some(parts) = number::fraction(written) else {
+        numbers.as_text.add(written);
+        return text(written, out);
+    };
+    if !is_integer(written) {
+        head(6, 4, out);
+        head(4, 2, out);
+        integer(parts.exponent, out);
+    }
+    big_integer(parts, out);
+}
+
+fn integer(number: i64, out: &mut Vec<u8>) {
+    if number >= 0 {
+        head(0, number as u64, out);
+    } else {
+        head(1, !(number as u64), out);
+    }
+}
+
+/// The mantissa in the shortest head that holds it, or a big number (tag 2
+/// or 3). A negative number is written as how far it is below -1.
+fn big_integer(parts: Fraction, out: &mut Vec<u8>) {
+    let mut bytes = parts.mantissa;
+    let negative = parts.negative && !bytes.is_empty();
+    if negative {
+        for byte in bytes.iter_mut().rev() {
+            *byte = byte.wrapping_sub(1);
+            if *byte != 0xff {
+                break;
+            }
+        }
+    }
+    let start = bytes.iter().take_while(|byte| **byte == 0).count();
+    let bytes = &bytes[start..];
+    let major = u8::from(negative);
+    if bytes.len() <= 8 {
+        return head(major, big_endian(bytes), out);
+    }
+    head(6, u64::from(2 + major), out);
+    head(2, bytes.len() as u64, out);
+    out.extend_from_slice(bytes);
 }
 
 fn head(major: u8, argument: u64, out: &mut Vec<u8>) {

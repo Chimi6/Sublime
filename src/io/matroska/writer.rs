@@ -11,7 +11,7 @@ use super::ids;
 use crate::io::ebml;
 use crate::media::stream::slices::Claim;
 use crate::media::stream::{
-    Codec, Header, Kind, MediaSink, Notes, Packet, TagKey, Track, cannot_hold, rescale,
+    Codec, Header, Kind, MediaSink, Notes, Packet, TagKey, Track, Video, cannot_hold, rescale,
 };
 
 /// A cluster ends once it spans this many milliseconds.
@@ -271,6 +271,37 @@ fn languages(language: &str) -> (&str, Option<&str>) {
     ("und", Some(language))
 }
 
+/// The body of a track's Colour element: what is stated, and nothing
+/// for what is not.
+fn colour_fields(video: &Video) -> Vec<u8> {
+    let mut fields = Vec::new();
+    let colour = video.colour.unwrap_or_default();
+    let [matrix, transfer, primaries] = colour.codes();
+    let codes = [
+        (ids::MATRIX_COEFFICIENTS, matrix),
+        (ids::RANGE, Some(colour.range).filter(|range| *range != 0)),
+        (ids::TRANSFER_CHARACTERISTICS, transfer),
+        (ids::PRIMARIES, primaries),
+    ];
+    for (id, code) in codes {
+        if let Some(code) = code {
+            ebml::uint_element(&mut fields, id, u64::from(code));
+        }
+    }
+    if let Some(light) = video.light {
+        ebml::uint_element(&mut fields, ids::MAX_CLL, u64::from(light.max_cll));
+        ebml::uint_element(&mut fields, ids::MAX_FALL, u64::from(light.max_fall));
+    }
+    if let Some(mastering) = video.mastering {
+        let mut body = Vec::new();
+        for (id, value) in (ids::PRIMARY_R_X..).zip(mastering.values()) {
+            ebml::float_element(&mut body, id, value);
+        }
+        ebml::element(&mut fields, ids::MASTERING_METADATA, &body);
+    }
+    fields
+}
+
 fn track_entry(track: &Track, number: usize) -> io::Result<Vec<u8>> {
     let Some(codec_id) = track.codec.matroska() else {
         return Err(cannot_hold(format!(
@@ -336,25 +367,9 @@ fn track_entry(track: &Track, number: usize) -> io::Result<Vec<u8>> {
                 u64::from(video.display_height),
             );
         }
-        if let Some(colour) = &video.colour {
-            let mut fields = Vec::new();
-            let codes = [
-                (ids::MATRIX_COEFFICIENTS, colour.matrix),
-                (ids::RANGE, colour.range),
-                (ids::TRANSFER_CHARACTERISTICS, colour.transfer),
-                (ids::PRIMARIES, colour.primaries),
-            ];
-            for (id, code) in codes {
-                // Zero is "not stated" for the range and reserved for
-                // the rest; 2 is "not stated" for the rest.
-                let stated = code != 0 && (id == ids::RANGE || code != 2);
-                if stated {
-                    ebml::uint_element(&mut fields, id, u64::from(code));
-                }
-            }
-            if !fields.is_empty() {
-                ebml::element(&mut body, ids::COLOUR, &fields);
-            }
+        let fields = colour_fields(video);
+        if !fields.is_empty() {
+            ebml::element(&mut body, ids::COLOUR, &fields);
         }
         ebml::element(&mut entry, ids::VIDEO, &body);
     }
@@ -416,6 +431,9 @@ impl MatroskaMuxer {
                     "{}: {container} does not hold the codec",
                     track.describe()
                 )));
+            }
+            if track.video.is_some_and(|video| video.rotation != 0) {
+                self.notes.lose("the picture's rotation is left out");
             }
             let entry = track_entry(track, index + 1)?;
             ebml::element(&mut entries, ids::TRACK_ENTRY, &entry);

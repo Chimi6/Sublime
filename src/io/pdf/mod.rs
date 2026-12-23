@@ -4,6 +4,7 @@
 
 pub mod compose;
 pub mod content;
+pub mod crypt;
 pub mod document;
 pub mod filter;
 pub mod font;
@@ -11,6 +12,8 @@ pub mod lexer;
 pub mod markdown;
 pub mod object;
 pub mod reader;
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+pub mod render;
 pub mod tables;
 pub mod text;
 pub mod writer;

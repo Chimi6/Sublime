@@ -354,6 +354,7 @@ pub(super) fn configuration(sets: &Sets) -> Result<Config, String> {
             display_width,
             display_height: if display_width == 0 { 0 } else { set.height },
             colour: set.usability.colour,
+            ..Video::default()
         }),
         audio: None,
     })

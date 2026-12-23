@@ -5,7 +5,8 @@ each image, at the image's own size) and reads a page's image back out
 (`src/io/pdf`), and reads its text as plain text, Markdown, HTML, and
 Word, and writes PDF from Markdown, HTML, text, Word, and Pages, in the
 standard fonts with the machine's own fonts embedded for other scripts,
-with the documents' pictures. Rendering vector pages is not planned.
+with the documents' pictures. It draws pages as pictures (How a page is
+drawn), into every image format and, in the browser, for a viewer.
 
 ## Status
 
@@ -17,10 +18,17 @@ with the documents' pictures. Rendering vector pages is not planned.
   PDF in the order given, a page each. Anything other than an image is
   refused before a byte is written, and the PDF appears only when every
   page is in (a `.part` file renamed into place).
-- `pdf` to every image format: shipped, conditional. The chosen page's
-  largest image (`--page N`, 1-based, the first by default); other
-  pages and images are reported as dropped. PDF to JPEG copies a plain
-  JPEG image's bytes rather than re-encoding them.
+- `pdf` to every image format: shipped, lossy. The page is drawn at 150
+  dots an inch, or as `--dpi`, `--width`, `--height`, `--fit` or
+  `--scale` ask; the first page, the one `--page N` names, or those
+  `--pages 1-3,7,9-` (or `all`) name, a file each (`pages.png` becomes
+  `pages/page-1.png` and on). A page that is one picture set over the
+  whole of it (a scan, or an image made a PDF) and nothing else keeps
+  that picture's own pixels when no size is asked, and into JPEG the
+  bytes of a plain JPEG.
+- Encrypted files (the standard handler, RC4 and AES, 40 to 256 bits)
+  open when they ask for no password, for every conversion; one that asks
+  for a password is refused, saying so.
 - `pdf` to `text`: shipped, lossy. Every page (or `--page N`), laid out
   as pdftotext lays it out without `-layout`: a line per line of the
   page, a blank line between blocks, a form feed after each page. A page
@@ -77,7 +85,7 @@ are at any effort). Fast is the same as balanced (deflate's default is near the 
 | Text | paragraphs 11/15 pt, broken first fit on real widths (a word wider than the line is split by characters; Japanese breaks between characters, kept from starting a line with closing brackets, punctuation, small kana, or the long-vowel mark, and from ending one with an opening bracket: kinsoku); headings 20, 16, 13 pt bold (4 to 6 at 11), kept with the two lines after them; soft breaks are spaces, hard breaks end the line |
 | Inline | bold, italic, and code change the font; links are blue and carry a URI annotation over each piece; footnote references as `[n]`; task markers as `[x]`/`[ ]` |
 | Blocks | lists indented 18 pt a level with `•` or `n.`, tight ones close; block quotes indented 16 pt with a gray bar; code 9.5 pt Courier on a gray band, lines kept, long ones wrapped; rules; tables sized from their content (natural widths when they fit, else the longest word plus a share of the rest, else a character's width plus a share by the longest word, words broken by characters; a table of more columns than a character each fits is set as lines of text, cells between bars), cells wrapped and aligned, header bold, a grid, rows kept whole across pages (a row taller than a page breaks between its lines) |
-| Images | each picture a block of its own at its size, scaled down to the text width and the page, on a new page when it does not fit: Word, Pages, and RTF pictures from the document, at the size it shows each (a picture shown twice at two sizes takes each); Markdown and HTML pictures by path from the input's folder (on the command line; `ConvertOptions::base`) or by `data:` URI, at their recorded resolution or 96 pixels to the inch. A JPEG is embedded unchanged (`/DCTDecode`); PNG, WebP, BMP, TIFF, QOI, and ICO are read whole first (a picture that fails leaves nothing behind) and deflated with PNG predictors, alpha as a soft mask. A picture not found, unreadable (GIF has no reader yet), in a table cell, or by web address (not fetched) keeps its alt text in brackets, and is counted |
+| Images | each picture a block of its own at its size, scaled down to the text width and the page, on a new page when it does not fit: Word, Pages, and RTF pictures from the document, at the size it shows each (a picture shown twice at two sizes takes each); Markdown and HTML pictures by path from the input's folder (on the command line; `ConvertOptions::base`) or by `data:` URI, at their recorded resolution or 96 pixels to the inch. A JPEG is embedded unchanged (`/DCTDecode`); PNG, WebP, BMP, TIFF, QOI, and ICO are read whole first (a picture that fails leaves nothing behind) and deflated with PNG predictors, alpha as a soft mask. A picture not found, unreadable, in a table cell, or by web address (not fetched) keeps its alt text in brackets, and is counted |
 | Document | the first heading is the `/Title` in the information dictionary, `/Producer` Sublime |
 
 The font reader (`src/io/font`): table directories of fonts and
@@ -106,6 +114,48 @@ and symbols set from this machine's fonts read back through pdftotext
 as written. Every
 Pages and Word fixture converts, and poppler's pdfinfo, pdftotext, and
 pdftoppm read and render each without an error.
+
+## How a page is drawn
+
+`src/io/pdf/render` runs a page's content into the display list
+`src/draw` draws (the same that draws SVG), a band of rows at a time, on
+white paper. `OpenPdf` keeps a file open (its cross references, fonts,
+colour spaces and small pictures), so that pages follow one another
+without reading it again; `PageDrawing` is a page under way and can be
+dropped between two bands.
+
+| Part | Drawn |
+|---|---|
+| Page | the crop box within the media box, `/Rotate`, `/UserUnit`; content streams joined; damaged streams as far as they go |
+| Paths | fills (both rules), strokes with caps, joins, miter limits and dashes, clips; a line thinner than a pixel, or a shape of no width, is a pixel wide, and one along the rows or columns, or a lone upright rectangle thinner than a pixel, is a whole pixel in its full colour (as Poppler sets the rules of tables and forms; several rectangles in one path, and the outlines of letters, keep their width). A clip that is an upright rectangle is whole pixels, as other viewers have it |
+| Colour | DeviceGray, DeviceRGB, DeviceCMYK (mixed between the sixteen colours solid inks make, as Poppler does), CalGray, CalRGB, Lab, ICCBased (gray and matrix profiles, and tables: `mft1`, `mft2`, `mAB`), Indexed, Separation and DeviceN through their tint functions (types 0, 2, 3, 4) |
+| Text | the fonts in the file: TrueType, OpenType, CFF (by name and by CID), Type 1, Type 3; codes to glyphs by encoding, glyph names, character maps, CMaps and `/CIDToGIDMap`; every rendering mode, clipping ones included; vertical writing with `/W2` |
+| Text whose font is not in the file | the 14 standard fonts, Arial, Times New Roman and Courier New from outlines in the program (Liberation and DejaVu, `standard.bin`), the same everywhere; another font by its name among those given and installed, else the standard one most like it, squeezed to the file's widths; a character those lack from any font that has it. Reported by the font's name |
+| Images | Flate, LZW, RunLength, JPEG (gray, RGB, CMYK, YCCK), JPEG 2000, JBIG2, CCITT fax; 1 to 16 bits, `/Decode`, soft masks with `/Matte`, stencils, colour keys, inline images. Shrunk by the mean of the area each pixel covers as the rows come, so a large scan is never held whole; enlarged smoothly, or as squares from four times on; an upright image is set on whole pixels, so strips meet |
+| Forms, groups | form XObjects; transparency groups, isolated or not, with opacity, all sixteen blend modes, and soft masks by alpha or luminosity with a backdrop and a transfer function |
+| Shadings, patterns | function-based, axial, radial, free and lattice triangle meshes, Coons and tensor patches; tiling patterns, coloured or not, copied while few cells show and drawn once as pixels when many do |
+| Layers | as the default configuration has them on or off, with membership policies and expressions |
+| Annotations, fields | their normal appearances; without one, highlights, underlines, strike-outs, lines, shapes and ink by their own entries, and a field's one line of text |
+
+Not drawn as the file has it, and reported by name: fonts drawn in
+another; characters no font has; knockout groups (drawn as plain ones);
+annotations and fields without an appearance beyond those above; images
+that cannot be read or whose data breaks off; JPEG 2000 with packed packet
+headers and JBIG2 dictionaries that go on with another's contexts;
+PostScript. Not simulated and not reported, as in other viewers: overprint,
+halftones, rendering intents, black point compensation, font hinting.
+
+Limits, all counted (`src/limits.rs`): 400 megapixels and 2^20 a side; the
+drawing work and layers SVG has; 50 megapixels of pictures; 1.5 million
+things painted; 5 million operators, forms counting for 32; forms, patterns
+and glyphs 24 deep.
+
+The JPEG 2000 reader stops at the size nearest above what is drawn. The
+fixtures in `tests/fixtures/pdf/render` (`scripts/gen-pdf-render-fixtures.py`)
+hold a known picture in each coding and under each cipher;
+`tests/pdf_render.rs` checks them and the rest by pixels worked out by
+hand. `DOCS/benchmarks/pdf-png.md` has the comparison with Poppler and
+MuPDF over 1,443 files, the speed and the memory.
 
 ## What the reader does
 

@@ -8,11 +8,11 @@ pub mod inspect;
 pub mod merge;
 pub mod paths;
 
-/// The options a conversion runs with, from its flags; `base` is the
-/// folder of a single input file.
+/// The options a conversion runs with, from its flags; `file` is a
+/// single input file.
 pub(crate) fn convert_options(
     args: &crate::cli::args::ConvertArgs,
-    base: Option<std::path::PathBuf>,
+    file: Option<std::path::PathBuf>,
 ) -> Result<crate::converter::ConvertOptions, crate::cli::CliError> {
     Ok(crate::converter::ConvertOptions {
         strict: args.strict,
@@ -20,14 +20,23 @@ pub(crate) fn convert_options(
         quality: args.quality,
         bitrate: args.bitrate,
         effort: args.effort,
+        dither: args.dither,
         delimiter: args.delimiter,
-        base,
+        base: file
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .map(std::path::Path::to_path_buf),
+        file,
         page: args.page,
+        pages: args.drawn.pages.clone(),
+        dpi: args.drawn.dpi.map(|dpi| dpi.0),
         font: font_option(args.font.as_deref())?,
         fonts: Vec::new(),
         resize: (*args.resize).clone(),
+        trace: args.trace.clone(),
         copy: (*args.copy).clone(),
         adts_tags: args.adts_tags,
+        images: args.images,
     })
 }
 
@@ -41,6 +50,9 @@ fn given_settings(args: &crate::cli::args::ConvertArgs) -> Vec<crate::format::Se
     if args.effort.is_some() {
         given.push(Setting::Effort);
     }
+    if args.dither.is_some() {
+        given.push(Setting::Dither);
+    }
     if args.bitrate.is_some() {
         given.push(Setting::Bitrate);
     }
@@ -49,6 +61,12 @@ fn given_settings(args: &crate::cli::args::ConvertArgs) -> Vec<crate::format::Se
     }
     if args.page.is_some() {
         given.push(Setting::Page);
+    }
+    if args.drawn.pages.is_some() {
+        given.push(Setting::Pages);
+    }
+    if args.drawn.dpi.is_some() {
+        given.push(Setting::Dpi);
     }
     if args.font.is_some() {
         given.push(Setting::Font);
@@ -70,8 +88,12 @@ fn given_settings(args: &crate::cli::args::ConvertArgs) -> Vec<crate::format::Se
         }
     }
     given.extend(copy_settings(&args.copy));
+    given.extend(args.trace.given());
     if args.adts_tags {
         given.push(Setting::AdtsTags);
+    }
+    if args.images.is_some() {
+        given.push(Setting::Images);
     }
     given
 }
@@ -84,6 +106,7 @@ pub(crate) fn copy_settings(
     let given = [
         (copy.no_audio, Setting::NoAudio),
         (copy.no_video, Setting::NoVideo),
+        (copy.no_subtitles, Setting::NoSubtitles),
         (copy.audio_track.is_some(), Setting::AudioTrack),
         (copy.strip_metadata, Setting::StripMetadata),
         (copy.rotate.is_some(), Setting::Rotate),

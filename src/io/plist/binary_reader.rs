@@ -205,13 +205,7 @@ impl<'a> Reader<'a> {
         };
         Ok(match i64::try_from(number) {
             Ok(number) => Data::Integer(number),
-            Err(_) => {
-                note_once(
-                    &mut self.notes,
-                    "an integer beyond 64-bit signed became a float",
-                );
-                Data::Float(number as f64)
-            }
+            Err(_) => Data::Number(self.tree.intern(&number.to_string())),
         })
     }
 
@@ -283,6 +277,7 @@ impl<'a> Reader<'a> {
             self.tree.append(table, value);
         }
         self.depth.leave();
+        self.tree.close_table(table);
         Ok(table)
     }
 }

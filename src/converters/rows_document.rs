@@ -112,6 +112,18 @@ pub(crate) fn without_table(
     Err(no_table())
 }
 
+/// Reports the text of a document that is in none of its tables.
+pub(crate) fn report_text_outside(
+    is_there: bool,
+    converter: &'static str,
+    context: &mut Context<'_>,
+) {
+    if is_there {
+        let message = "the document's text outside its tables is dropped";
+        context.loss(converter, Location::default(), message);
+    }
+}
+
 /// Markdown -> rows: the document's first table.
 pub struct MarkdownToRows {
     pub name: &'static str,
@@ -144,9 +156,14 @@ impl Converter for MarkdownToRows {
         let mut rows = TableRows::new(output, self.delimiter);
         parse_into(&text, Options::default(), &mut rows);
         let found = rows.found_table();
+        let is_partial = rows.text_outside();
         rows.finish()?;
         if !found {
             without_table(&text, "the output is empty", context)?;
+        }
+        if is_partial {
+            let message = "the first table is kept; the rest of the document is dropped";
+            context.loss(self.name, Location::default(), message);
         }
         Ok(())
     }
@@ -170,6 +187,7 @@ impl Converter for MarkdownToRows {
         };
         let mut tables = StreamedTables::new(&mut rows as &mut dyn TableSink);
         parse_into(&text, Options::default(), &mut tables);
+        report_text_outside(tables.text_outside, self.name, context);
         let found = tables.finish()?;
         if found == 0 {
             without_table(&text, "the output is empty", context)?;
@@ -222,7 +240,9 @@ pub struct MarkdownToXlsx;
 
 pub static MARKDOWN_TO_XLSX: MarkdownToXlsx = MarkdownToXlsx;
 
-const MARKDOWN_TO_XLSX_NOTE: &str = "each of the document's tables a sheet, named after the heading before it, inline formatting flattened to text, decimals as numbers, ISO dates as dates, and TRUE and FALSE as booleans; everything else in the document is dropped";
+const MARKDOWN_TO_XLSX_NOTE: &str = crate::converters::sheets::sheet_note!(
+    "each of the document's tables a sheet, named after the heading before it, inline formatting flattened to text, decimals as numbers, ISO dates as dates, and TRUE and FALSE as booleans; everything else in the document is dropped"
+);
 
 impl Converter for MarkdownToXlsx {
     /// Sheets are named after the headings, not `--sheet`.
@@ -242,6 +262,7 @@ impl Converter for MarkdownToXlsx {
         if tables.tables.is_empty() {
             without_table(&text, "the workbook has one empty sheet", context)?;
         }
+        report_text_outside(tables.text_outside, "markdown-to-xlsx", context);
         let first = tables
             .tables
             .first()
@@ -251,6 +272,11 @@ impl Converter for MarkdownToXlsx {
             first,
             context.options.effort.unwrap_or_default(),
         )?;
+        writer.set_first_row(crate::io::sheets::FirstRow::Header);
+        writer.expect_sheets(
+            &mut std::iter::once(first)
+                .chain(tables.tables.iter().skip(1).map(|(name, _)| name.as_str())),
+        );
         for (index, (name, rows)) in tables.tables.iter().enumerate() {
             if index > 0 {
                 writer.next_sheet(name)?;
@@ -259,8 +285,9 @@ impl Converter for MarkdownToXlsx {
                 writer.write_row(row.iter().map(String::as_str))?;
             }
         }
-        writer.finish()?;
+        let (_, overflows) = writer.finish()?;
         output.flush()?;
+        crate::converters::sheets::report("markdown-to-xlsx", overflows, context);
         Ok(())
     }
 }
@@ -292,22 +319,28 @@ pub fn tables_to_markdown(
             output.write_all(b"\n")?;
         }
         if headed {
-            let mut heading = String::from("# ");
-            for character in name.chars() {
-                // Characters Markdown would read as markup.
-                if "\\`*_[]#<>|".contains(character) {
-                    heading.push('\\');
-                }
-                heading.push(character);
-            }
-            heading.push_str("\n\n");
-            output.write_all(heading.as_bytes())?;
+            write_heading(name, output)?;
         }
         let mut source: &[u8] = csv;
         CSV_TO_MARKDOWN.convert(Input::Stream(&mut source), output, context)?;
     }
     output.flush()?;
     Ok(())
+}
+
+/// The heading a table's name makes, the name kept from being markup.
+#[cfg(any(feature = "documents", not(feature = "trimmed")))]
+pub(crate) fn write_heading(name: &str, output: &mut dyn Write) -> std::io::Result<()> {
+    let mut heading = String::from("# ");
+    for character in name.chars() {
+        // Characters Markdown would read as markup.
+        if "\\`*_[]#<>|".contains(character) {
+            heading.push('\\');
+        }
+        heading.push(character);
+    }
+    heading.push_str("\n\n");
+    output.write_all(heading.as_bytes())
 }
 
 /// JSON -> Markdown: an array of objects as one table, an object of such
@@ -368,6 +401,7 @@ impl Converter for MarkdownTablesToJson {
             output.write_all(b"[]")?;
             return Ok(());
         }
+        report_text_outside(collected.text_outside, "markdown-tables-to-json", context);
         let mut tables: Vec<(String, Vec<u8>)> = Vec::new();
         for (name, rows) in &collected.tables {
             let mut csv = Vec::new();

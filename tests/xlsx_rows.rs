@@ -26,14 +26,20 @@ fn convert_with(
         quality: None,
         bitrate: None,
         effort: None,
+        dither: None,
         delimiter: None,
         base: None,
+        file: None,
         page: None,
+        pages: None,
+        dpi: None,
         font: None,
         fonts: Vec::new(),
         resize: Default::default(),
         copy: Default::default(),
         adts_tags: false,
+        trace: Default::default(),
+        images: None,
     };
     let mut sink = NullSink;
     let mut context = Context::new(&mut sink, &options);

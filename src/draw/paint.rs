@@ -72,6 +72,8 @@ pub struct Gradient {
     pub inverse: Transform,
     pub shape: Ramp,
     pub spread: Spread,
+    /// Whether a padded ramp paints before its start and past its end.
+    pub extend: [bool; 2],
     /// The ramp's colours, shared by every element the gradient paints.
     pub table: std::rc::Rc<[Rgba; 256]>,
 }
@@ -168,6 +170,7 @@ impl Gradient {
             inverse,
             shape,
             spread,
+            extend: [true, true],
             table,
         }
     }
@@ -207,7 +210,15 @@ impl Gradient {
         }
     }
 
+    /// Whether anything is painted at `t`.
+    fn reaches(&self, t: f64) -> bool {
+        (self.extend[0] || t >= 0.0) && (self.extend[1] || t <= 1.0)
+    }
+
     fn color(&self, t: f64) -> Rgba {
+        if !self.reaches(t) {
+            return [0.0; 4];
+        }
         let t = match self.spread {
             Spread::Pad => t.clamp(0.0, 1.0),
             Spread::Repeat => t.rem_euclid(1.0),
@@ -258,7 +269,8 @@ impl GradientRow<'_> {
                 else {
                     return [0.0; 4];
                 };
-                match radial_t(point, center, radius, focal, focal_radius) {
+                let reaches = |t: f64| self.gradient.reaches(t);
+                match radial_t(point, center, radius, focal, focal_radius, reaches) {
                     Some(t) => self.gradient.color(t),
                     // Outside the cone the circles sweep nothing is painted.
                     None => [0.0; 4],
@@ -310,6 +322,7 @@ fn radial_t(
     radius: f64,
     focal: Point,
     focal_radius: f64,
+    reaches: impl Fn(f64) -> bool,
 ) -> Option<f64> {
     let toward = center.minus(focal);
     let from_focal = point.minus(focal);
@@ -321,7 +334,7 @@ fn radial_t(
         // Two circles in one: before the first, and past the last.
         return Some(if c < 0.0 { 0.0 } else { 1.0 });
     }
-    let grown = |t: &f64| focal_radius + t * growth >= 0.0;
+    let grown = |t: &f64| focal_radius + t * growth >= 0.0 && reaches(*t);
     if a.abs() < 1e-9 * (radius * radius) {
         // The focal point lies on the outer circle.
         return Some(c / (2.0 * b)).filter(|t| t.is_finite() && grown(t));

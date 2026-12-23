@@ -6,7 +6,7 @@
 //! subtitle track the target cannot hold is not dropped unasked: the
 //! copy is refused, naming each such track and the containers that
 //! hold it (`StreamsUnsupported`), unless the track was left out
-//! (`--no-video`, `--no-audio`, `--audio-track`) or dropping was asked
+//! (`--no-video`, `--no-audio`, `--no-subtitles`, `--audio-track`) or dropping was asked
 //! for (`--drop-unsupported`), which reports each as a loss. A target
 //! that is sound alone (Ogg as written here, Opus, FLAC, M4A) leaves
 //! pictures and text out by its nature, with a loss each.
@@ -489,11 +489,11 @@ impl Demuxer for Carried<'_> {
 }
 
 const INTO_ISO: Fidelity = Fidelity::Conditional(
-    "streams are copied bit for bit, never re-encoded, into an MP4, QuickTime or M4A file with its index after the media; a file with a track MP4 has no description for (Vorbis, Theora, MPEG-2 video) or with a subtitle track is refused unless the track is left out or --drop-unsupported drops it (a loss), and M4A leaves pictures and subtitles out; chapters and attachments are dropped; video decode times are worked out from the order of the frames where the source has none; a cut (--start, --end) is refused",
+    "streams are copied bit for bit, never re-encoded, into an MP4, QuickTime or M4A file with its index after the media; a file with a track MP4 has no description for (Vorbis, Theora, MPEG-2 video) or with a subtitle track is refused unless the track is left out or --drop-unsupported drops it (a loss), and M4A leaves pictures and subtitles out; chapters and attached files other than pictures are dropped; video decode times are worked out from the order of the frames where the source has none; a cut (--start, --end) is refused",
 );
 
 const FROM_ISO: Fidelity = Fidelity::Conditional(
-    "streams are copied bit for bit, never re-encoded; a file with a video, audio or subtitle track the target container does not hold is refused unless the track is left out or --drop-unsupported drops it (a loss), and a target that is sound alone leaves pictures and subtitles out; timecode and timed-metadata tracks are dropped, as are the picture's rotation and what only the MP4 sample entry stated (colour, pixel aspect); an edit list becomes a start offset and a codec delay; times are kept to the target's precision (a millisecond in Matroska and WebM)",
+    "streams are copied bit for bit, never re-encoded; a file with a video, audio or subtitle track the target container does not hold is refused unless the track is left out or --drop-unsupported drops it (a loss), and a target that is sound alone leaves pictures and subtitles out; timecode and timed-metadata tracks are dropped, as are the picture's rotation and what only the MP4 sample entry stated (pixel aspect, an ICC profile, a Dolby Vision configuration; the colour's code points and the HDR10 metadata are carried); an edit list becomes a start offset and a codec delay; times are kept to the target's precision (a millisecond in Matroska and WebM)",
 );
 
 /// The warning of a copy into MP4, MOV or M4A from another family
@@ -572,7 +572,7 @@ impl Converter for IntoIso {
         let input = match input {
             Input::Rewindable(reader) if self.brand == Brand::M4a => {
                 if vorbis_alone(self.read, reader)? {
-                    crate::converters::decode::decode_into(
+                    crate::converters::decoded::decode_into(
                         reader,
                         crate::converters::audio::AudioFormat::M4a,
                         self.name,
@@ -621,6 +621,7 @@ impl Converter for IntoIso {
             options.push(Setting::Rotate);
             options.push(Setting::NoAudio);
             options.push(Setting::NoVideo);
+            options.push(Setting::NoSubtitles);
         }
         // A FLAC file's frames are what `--codec copy` and `flac` keep.
         if self.brand == Brand::M4a && self.read == Container::Flac {
@@ -688,7 +689,7 @@ impl FromIso {
                             .audio_track
                             .is_none_or(|wanted| wanted == audio_number)
                 }
-                TrackKind::Subtitle => !sound_alone,
+                TrackKind::Subtitle => !sound_alone && !options.no_subtitles,
                 TrackKind::Other => false,
             };
             if asked {
@@ -808,6 +809,7 @@ impl Converter for FromIso {
         if from.id != formats::M4A.id {
             options.push(Setting::NoAudio);
             options.push(Setting::NoVideo);
+            options.push(Setting::NoSubtitles);
         }
         options
     }
@@ -964,6 +966,7 @@ impl Converter for MediaPair {
         if reads & (codecs::WEB_VIDEO | codecs::THEORA | codecs::BROADCAST) != 0 {
             options.push(Setting::NoAudio);
             options.push(Setting::NoVideo);
+            options.push(Setting::NoSubtitles);
         }
         if self.read != Container::Flac {
             options.push(Setting::AudioTrack);

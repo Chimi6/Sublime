@@ -7,7 +7,7 @@ use std::io::Write;
 use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Tier};
 use crate::converters::input::read_text_document;
 use crate::event::Context;
-use crate::format::formats;
+use crate::format::{Format, Setting, formats};
 use crate::io::html::HtmlWriter;
 use crate::io::markdown::{Options, parse_into};
 
@@ -16,6 +16,11 @@ const NAME: &str = "markdown-to-html";
 pub struct MarkdownToHtml;
 
 impl Converter for MarkdownToHtml {
+    /// No pictures to place: `--images` means nothing here.
+    fn options(&self, from: &'static Format, _to: &'static Format) -> Vec<Setting> {
+        from.read_options.to_vec()
+    }
+
     fn convert(
         &self,
         mut input: Input<'_>,

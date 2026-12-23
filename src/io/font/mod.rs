@@ -10,13 +10,17 @@
 //! and coverage only.
 
 pub mod cff;
-#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+pub mod embedded;
+#[cfg(any(feature = "svg", feature = "pdf-render", not(feature = "trimmed")))]
 pub mod layout;
-#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+#[cfg(any(feature = "svg", feature = "pdf-render", not(feature = "trimmed")))]
 pub mod outline;
 pub mod script;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod system;
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+pub mod type1;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -132,8 +136,11 @@ impl CharMap {
 
     /// The glyph for a character; `None` for the missing glyph (0).
     fn glyph(&self, char: char) -> Option<u16> {
-        let code = u32::from(char);
-        let table = &self.table;
+        self.glyph_in(&self.table, u32::from(char))
+    }
+
+    /// The glyph of a code in `table`, a subtable of this map's format.
+    fn glyph_in(&self, table: &[u8], code: u32) -> Option<u16> {
         let glyph = if self.format == 12 {
             let groups = u32_at(table, 12).ok()? as usize;
             let (mut low, mut high) = (0usize, groups);
@@ -436,8 +443,13 @@ impl Font {
                 u16_at(loca, 2 * index + 2).ok()? as usize * 2,
             )
         };
-        if end <= start {
+        if end == start {
             return Some(&[]);
+        }
+        if end < start {
+            // Glyphs written out of order: this one says itself where it
+            // ends.
+            return glyf.get(start..);
         }
         glyf.get(start..end)
     }

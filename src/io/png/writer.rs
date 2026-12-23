@@ -9,11 +9,11 @@ use std::io::{self, Write};
 use crate::image::{ColorType, Image};
 use crate::io::deflate::Level;
 use crate::io::deflate::compress::deflate_part;
-use crate::io::png::RowSink;
+use crate::io::png::{RowSink, chosen_density};
 use crate::io::png::{adler32_combine, adler32_update};
 use crate::io::zip::crc32::crc32_update;
 
-const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+pub(super) const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
 const PART_SIZE: usize = 256 * 1024;
 
 pub fn write_png(image: &Image, sink: &mut dyn Write) -> io::Result<()> {
@@ -84,7 +84,8 @@ pub(crate) struct FilteredZlib {
     trial: Vec<u8>,
     adler: u32,
     first_part: bool,
-    /// Rows between filter trials, and the deflate level (`--effort`).
+    /// Rows between filter trials (0: no row is filtered), and the deflate
+    /// level (`--effort`).
     trial_every: u64,
     level: Level,
 }
@@ -136,6 +137,14 @@ impl FilteredZlib {
             crate::format::Effort::Fast => Level::Quick,
             _ => Level::for_effort(Level::Default, effort),
         };
+        self
+    }
+
+    /// Leaves every row unfiltered: for a palette's indexes, whose
+    /// differences mean nothing.
+    pub(crate) fn without_filters(mut self) -> FilteredZlib {
+        self.trial_every = 0;
+        self.starts[0].1 = 0;
         self
     }
 
@@ -207,6 +216,10 @@ impl FilteredZlib {
             self.starts[next] = (first_row, filter);
             return;
         };
+        if self.trial_every == 0 {
+            self.starts[next] = (first_row + rows as u64, 0);
+            return;
+        }
         let last_seen = first_row + last as u64;
         let trial_seen = last_seen - last_seen % self.trial_every;
         if trial_seen >= first_row {
@@ -327,6 +340,10 @@ fn filter_part(
     (stride, unit, trial_every): (usize, usize, u64),
     scratch: &mut Scratch,
 ) {
+    if trial_every == 0 {
+        // Each row's filter byte is 0 as it was put.
+        return;
+    }
     scratch.row.resize(stride, 0);
     scratch.trial.resize(stride, 0);
     for (seen, slot) in (first_row..).zip(part.chunks_exact_mut(stride + 1)) {
@@ -355,6 +372,7 @@ pub struct PngRows<'a> {
     stream: Option<FilteredZlib>,
     icc_profile: Option<Vec<u8>>,
     exif: Option<Vec<u8>>,
+    density: Option<(f64, f64)>,
     /// Rows of 16-bit samples, as a deep reader hands them.
     deep: bool,
     effort: crate::format::Effort,
@@ -374,6 +392,7 @@ impl<'a> PngRows<'a> {
             stream: None,
             icc_profile: None,
             exif: None,
+            density: None,
             deep: false,
             effort: crate::format::Effort::default(),
         }
@@ -391,7 +410,24 @@ impl<'a> PngRows<'a> {
     }
 }
 
+/// The resolution as a `pHYs` chunk: pixels per metre, and that unit.
+#[inline(never)]
+fn write_density(sink: &mut dyn Write, density: (f64, f64)) -> io::Result<()> {
+    let per_metre = |per_inch: f64| ((per_inch / 0.0254).round() as u32).to_be_bytes();
+    let [a, b, c, d] = per_metre(density.0);
+    let [e, f, g, h] = per_metre(density.1);
+    write_chunk(sink, b"pHYs", &[a, b, c, d, e, f, g, h, 1])
+}
+
 impl RowSink for PngRows<'_> {
+    fn keeps_density(&self) -> bool {
+        true
+    }
+
+    fn density(&mut self, across: f64, down: f64) {
+        self.density = chosen_density(across, down);
+    }
+
     fn icc_profile(&mut self, profile: &[u8]) -> bool {
         self.icc_profile = Some(profile.to_vec());
         true
@@ -421,6 +457,9 @@ impl RowSink for PngRows<'_> {
         });
         header.extend_from_slice(&[0, 0, 0]);
         write_chunk(self.sink, b"IHDR", &header)?;
+        if let Some(density) = self.density {
+            write_density(self.sink, density)?;
+        }
         if let Some(profile) = self.icc_profile.take() {
             // iCCP: a name, a compression method of 0, the zlib profile.
             let mut chunk = b"ICC Profile\0\0".to_vec();
@@ -614,7 +653,7 @@ fn paeth(left: u8, up: u8, up_left: u8) -> u8 {
     }
 }
 
-fn write_chunk(sink: &mut dyn Write, kind: &[u8; 4], data: &[u8]) -> io::Result<()> {
+pub(super) fn write_chunk(sink: &mut dyn Write, kind: &[u8; 4], data: &[u8]) -> io::Result<()> {
     sink.write_all(&(data.len() as u32).to_be_bytes())?;
     sink.write_all(kind)?;
     sink.write_all(data)?;

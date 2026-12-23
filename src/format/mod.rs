@@ -6,6 +6,8 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 
+use crate::image::tracing::{DEFAULT_CORNERS, DEFAULT_DESPECKLE, DEFAULT_SMOOTHING};
+
 /// A loose grouping of formats for listings and docs. Not a hierarchy:
 /// code is organized by format, never by category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -63,6 +65,59 @@ impl Effort {
     }
 }
 
+/// How the colours a palette lacks are made from the ones it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Dither {
+    /// Each pixel takes its nearest colour: flat areas, visible bands,
+    /// the smallest file.
+    None,
+    /// A fixed eight by eight pattern: it does not move between frames.
+    Ordered,
+    /// Floyd and Steinberg's error diffusion: the closest to the picture.
+    #[default]
+    Diffusion,
+}
+
+impl Dither {
+    pub const ALL: [Dither; 3] = [Dither::None, Dither::Ordered, Dither::Diffusion];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Dither::None => "none",
+            Dither::Ordered => "ordered",
+            Dither::Diffusion => "diffusion",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Dither> {
+        Dither::ALL.into_iter().find(|dither| dither.name() == text)
+    }
+}
+
+/// How a document's pictures are written into HTML (`--images`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Images {
+    /// In the text itself, as `data:` URIs.
+    Embed,
+    /// By their paths in the source, whose files the reader has.
+    Names,
+}
+
+impl Images {
+    pub const ALL: [Images; 2] = [Images::Embed, Images::Names];
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Images::Embed => "embed",
+            Images::Names => "names",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Images> {
+        Images::ALL.into_iter().find(|images| images.name() == text)
+    }
+}
+
 /// A conversion option a format honours when it is read or written: the
 /// one place that says which flags mean something for which formats.
 /// Help, `sublime paths`, the docs, and the warning for a flag that does
@@ -74,12 +129,18 @@ pub enum Setting {
     Quality { default: u8 },
     /// `--effort`: the work a writer spends on size (`Effort`).
     Effort,
+    /// `--dither`: how a palette's missing colours are made (`Dither`).
+    Dither,
     /// `--bitrate`: the constant bitrate a lossy audio writer keeps to.
     Bitrate,
     /// `--sheet`: the worksheet read, or the name of the one written.
     Sheet,
     /// `--page`: the page read.
     Page,
+    /// `--pages`: the pages drawn, a picture each.
+    Pages,
+    /// `--dpi`: the dots an inch a page is drawn at.
+    Dpi,
     /// `--font`: the font a document is set in.
     Font,
     /// `--delimiter`: the field delimiter read and written.
@@ -98,6 +159,8 @@ pub enum Setting {
     NoAudio,
     /// `--no-video`: leave the video tracks out.
     NoVideo,
+    /// `--no-subtitles`: leave the subtitle tracks out.
+    NoSubtitles,
     /// `--audio-track`: the one audio track kept.
     AudioTrack,
     /// `--strip-metadata`: leave out tags, dates and timed metadata.
@@ -117,6 +180,18 @@ pub enum Setting {
     AdtsTags,
     /// `--codec`: what the sound of an M4A file is written as.
     Codec,
+    /// `--colors`: how many colours a traced drawing is made in.
+    Colors,
+    /// `--threshold`: the lightness that parts black from white.
+    Threshold,
+    /// `--smoothing`: how freely a traced edge leaves the pixels'.
+    Smoothing,
+    /// `--corners`: how readily a turn is a corner.
+    Corners,
+    /// `--despeckle`: the area below which a speck is left out.
+    Despeckle,
+    /// `--images`: how a document's pictures go into HTML (`Images`).
+    Images,
 }
 
 impl Setting {
@@ -124,9 +199,12 @@ impl Setting {
         match self {
             Setting::Quality { .. } => "--quality",
             Setting::Effort => "--effort",
+            Setting::Dither => "--dither",
             Setting::Bitrate => "--bitrate",
             Setting::Sheet => "--sheet",
             Setting::Page => "--page",
+            Setting::Pages => "--pages",
+            Setting::Dpi => "--dpi",
             Setting::Font => "--font",
             Setting::Delimiter => "--delimiter",
             Setting::Width => "--width",
@@ -136,6 +214,7 @@ impl Setting {
             Setting::Sizes => "--sizes",
             Setting::NoAudio => "--no-audio",
             Setting::NoVideo => "--no-video",
+            Setting::NoSubtitles => "--no-subtitles",
             Setting::AudioTrack => "--audio-track",
             Setting::StripMetadata => "--strip-metadata",
             Setting::Rotate => "--rotate",
@@ -145,6 +224,12 @@ impl Setting {
             Setting::DropUnsupported => "--drop-unsupported",
             Setting::AdtsTags => "--adts-tags",
             Setting::Codec => "--codec",
+            Setting::Colors => "--colors",
+            Setting::Threshold => "--threshold",
+            Setting::Smoothing => "--smoothing",
+            Setting::Corners => "--corners",
+            Setting::Despeckle => "--despeckle",
+            Setting::Images => "--images",
         }
     }
 
@@ -163,13 +248,22 @@ impl Setting {
             Setting::Effort => {
                 "How much work goes into a smaller file: fast, balanced, or max. The content is the same."
             }
+            Setting::Dither => {
+                "How a frame of more than 256 colours is set in its palette: diffusion (closest to the picture), ordered (a fixed pattern), or none (flat colours, the smallest file)."
+            }
             Setting::Bitrate => {
                 "A constant bitrate in kilobits a second (MP3: 128, 192, 320 and the format's others; AAC: any from 8 a channel), in place of a quality."
             }
             Setting::Sheet => {
-                "The worksheet to read, by name or number from 1, or the name of the one written."
+                "The worksheet (of a database, the table) to read, by name or number from 1, or the name of the one written."
             }
             Setting::Page => "The page to read from a paged document, from 1.",
+            Setting::Pages => {
+                "The pages to draw, a picture each: numbers from 1 and ranges between commas (1-3,7,9-), or all."
+            }
+            Setting::Dpi => {
+                "How finely a page is drawn, in dots an inch; 150 when neither this nor a size is given."
+            }
             Setting::Font => {
                 "A font file to set the body text in (the standard fonts when absent)."
             }
@@ -197,6 +291,9 @@ impl Setting {
             Setting::NoVideo => {
                 "Leave the video out: the audio is copied as it is (what writing M4A does by itself)."
             }
+            Setting::NoSubtitles => {
+                "Leave the subtitles out: the other tracks are copied as they are, and chapters are kept where the target holds them."
+            }
             Setting::AudioTrack => {
                 "The one audio track to keep, from 1; every audio track is kept when absent."
             }
@@ -221,8 +318,26 @@ impl Setting {
             Setting::AdtsTags => {
                 "Write the tags in an ID3 tag ahead of the ADTS frames. Off by default: some players (Firefox) refuse an ADTS stream that starts with one, so the tags are dropped (a loss)."
             }
+            Setting::Images => {
+                "How a document's pictures go into HTML: embed (in the page, as data URIs), or names (each src is the picture's path in the source, percent-encoded, and the picture is not carried). When absent they are embedded, but from EPUB given by file name alone."
+            }
             Setting::Codec => {
                 "What the sound of an M4A file is: aac (encoded; an ADTS stream's AAC copied), flac (lossless: a FLAC file's frames copied, other sound encoded as FLAC), copy (the source's stream as it is, never encoded), or auto (AAC encoded where the build has the encoder, else a FLAC file's frames copied)."
+            }
+            Setting::Colors => {
+                "How many colours the drawing has: auto (as many as the picture is found to have), 2 to 64, or bw (black on white)."
+            }
+            Setting::Threshold => {
+                "With bw, the lightness from 0 to 255 below which the picture is black; found from the picture when absent."
+            }
+            Setting::Smoothing => {
+                "How freely the curves leave the picture's edges: 0 (every wobble kept) to 100 (the fewest, roundest curves)."
+            }
+            Setting::Corners => {
+                "How readily a turn is a sharp corner: 0 (all rounded) to 100 (the most corners)."
+            }
+            Setting::Despeckle => {
+                "Specks of fewer pixels than this take the colour around them; 0 keeps them all."
             }
         }
     }
@@ -233,8 +348,14 @@ impl Setting {
             Setting::Quality { default } => format!("--quality (default {default})"),
             Setting::Effort => "--effort (default balanced)".to_string(),
             Setting::Fit => "--fit (default contain)".to_string(),
+            Setting::Dither => "--dither (default diffusion)".to_string(),
+            Setting::Dpi => "--dpi (default 150)".to_string(),
             Setting::Layout => "--layout (default faststart)".to_string(),
             Setting::Codec => "--codec (default auto)".to_string(),
+            Setting::Colors => "--colors (default auto)".to_string(),
+            Setting::Smoothing => format!("--smoothing (default {DEFAULT_SMOOTHING})"),
+            Setting::Corners => format!("--corners (default {DEFAULT_CORNERS})"),
+            Setting::Despeckle => format!("--despeckle (default {DEFAULT_DESPECKLE})"),
             other => other.flag().to_string(),
         }
     }

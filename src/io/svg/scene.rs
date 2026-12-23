@@ -141,6 +141,17 @@ impl Ledger {
     }
 }
 
+/// A fill with nothing but its paint.
+fn plain_fill(shape: Shape, rule: FillRule, paint: Paint) -> Item {
+    Item::Fill(Fill {
+        shape,
+        rule,
+        paint,
+        clip: None,
+        blend: Default::default(),
+    })
+}
+
 /// The work of going over a document's elements: each is met a few times
 /// (drawn, measured for a paint, a clip, and a mask).
 pub fn own_work(document: &Document<'_>) -> u64 {
@@ -386,6 +397,8 @@ fn root_items(
                 shape: Shape::rect(area, placement),
                 rule: FillRule::NonZero,
                 paint: Paint::Solid(crate::draw::paint::premultiply(color, 1.0)),
+                clip: None,
+                blend: Default::default(),
             }));
         }
         builder.wrapped(
@@ -660,6 +673,7 @@ impl<'d, 'a> Builder<'d, 'a> {
             clip,
             mask,
             bounds,
+            isolated: true,
         }));
     }
 
@@ -929,14 +943,14 @@ impl<'d, 'a> Builder<'d, 'a> {
                     return;
                 }
                 Some(PatternPaint::Paint(paint)) => {
-                    out.push(Item::Fill(Fill { shape, rule, paint }));
+                    out.push(plain_fill(shape, rule, paint));
                     return;
                 }
                 None => {}
             }
         }
         if let Some(paint) = self.paint(spec, opacity, bounds, context) {
-            out.push(Item::Fill(Fill { shape, rule, paint }));
+            out.push(plain_fill(shape, rule, paint));
         }
     }
 
@@ -1277,6 +1291,7 @@ impl<'d, 'a> Builder<'d, 'a> {
                 _ => node.property("mask-type") != Some("alpha"),
             },
             linear,
+            transfer: None,
             mask: outer,
         })
     }

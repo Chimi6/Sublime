@@ -1,6 +1,6 @@
 //! The adapter between a demuxer and a muxer that carries out what a
 //! conversion was asked for beside the change of container: which tracks
-//! are kept (`--no-audio`, `--no-video`, `--audio-track`, and whatever the
+//! are kept (`--no-audio`, `--no-video`, `--no-subtitles`, `--audio-track`, and whatever the
 //! target cannot
 //! hold), whether tags travel (`--strip-metadata`), and the span of time
 //! (`--start`, `--end`). Nothing is decoded, so a cut falls where the
@@ -23,6 +23,7 @@ use crate::media::{carried, said};
 pub struct MediaOptions {
     pub no_audio: bool,
     pub no_video: bool,
+    pub no_subtitles: bool,
     /// The one audio track kept, counted from 1 among the audio tracks.
     pub audio_track: Option<u32>,
     pub strip_metadata: bool,
@@ -42,6 +43,7 @@ impl MediaOptions {
         MediaOptions {
             no_audio: copy.no_audio,
             no_video: copy.no_video,
+            no_subtitles: copy.no_subtitles,
             audio_track: copy.audio_track,
             strip_metadata: copy.strip_metadata,
             start: copy.start.map(nanoseconds),
@@ -231,7 +233,8 @@ impl<'a> Filter<'a> {
                         .is_none_or(|wanted| wanted == audio_number)
             }
             Kind::Video => !self.options.no_video,
-            Kind::Subtitle | Kind::Other => true,
+            Kind::Subtitle => !self.options.no_subtitles,
+            Kind::Other => true,
         }
     }
 
@@ -614,8 +617,15 @@ impl MediaSink for Filter<'_> {
             metadata: header.metadata.clone(),
             chapters: header.chapters.clone(),
             attachments: header.attachments.clone(),
+            created: header.created,
             duration: header.duration,
         };
+        // Only Matroska attaches files; anywhere else a cover is a tag.
+        if !matches!(self.target_id, "mkv" | "webm") {
+            let (metadata, attached) = header.pictures_as_tags();
+            output.attachments = attached.into_iter().cloned().collect();
+            output.metadata = metadata;
+        }
         if self.foreign {
             carried::keep_what_crosses(&mut output.metadata);
             for track in &mut output.tracks {

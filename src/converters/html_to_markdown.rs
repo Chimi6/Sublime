@@ -11,7 +11,7 @@ use crate::io::html::reader::parse_into;
 use crate::io::markdown::MarkdownWriter;
 
 const NAME: &str = "html-to-markdown";
-const FIDELITY_NOTE: &str = "scripts, styles, forms, and layout are dropped; elements without a Markdown form keep their text";
+const FIDELITY_NOTE: &str = "scripts, styles, layout, drawings, videos, and embedded pages are dropped; form fields become the text filled in; elements without a Markdown form keep their text";
 
 pub struct HtmlToMarkdown;
 
@@ -20,11 +20,12 @@ impl Converter for HtmlToMarkdown {
         &self,
         mut input: Input<'_>,
         output: &mut dyn Write,
-        _context: &mut Context<'_>,
+        context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
         let text = read_text_document(&mut input)?;
         let mut writer = MarkdownWriter::streaming(output);
-        parse_into(&text, &mut writer);
+        let left_out = parse_into(&text, &mut writer);
+        left_out.report(NAME, context);
         writer.finish()?;
         output.flush()?;
         Ok(())

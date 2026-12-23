@@ -87,7 +87,9 @@ pub fn budgeted_key(tree: &Tree, node: u32, budget: &mut Budget) -> Result<Strin
 /// text.
 fn key_text(tree: &Tree, node: u32) -> String {
     match tree.data(node) {
-        Data::Text(span) | Data::Datetime(span) | Data::Binary(span) => tree.str(span).to_string(),
+        Data::Text(span) | Data::Number(span) | Data::Datetime(span) | Data::Binary(span) => {
+            tree.str(span).to_string()
+        }
         Data::Float(number) => {
             let mut text = String::new();
             if number.is_finite() {

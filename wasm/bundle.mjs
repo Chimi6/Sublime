@@ -26,7 +26,7 @@
 // family when the module has not, and nothing else; and a threaded
 // module's `fallback` must be on the list.
 import { copyFileSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { CARRIES, FAMILIES } from "./families.mjs";
+import { CARRIES, FAMILIES, familiesOf } from "./families.mjs";
 
 if (process.argv[2] === "--manifest") {
   const { bundles } = JSON.parse(readFileSync(process.argv[3], "utf8"));
@@ -53,7 +53,10 @@ if (process.argv[2] === "--manifest") {
   // What a loader imports only for a module that has these calls.
   const onlyFor = {
     "sublime-media.js": (bundle) => bundle.media,
+    "sublime-trace.js": (bundle) => bundle.tracing,
+    "sublime-pdf.js": (bundle) => bundle.pages,
     "sublime-decode.js": (bundle) => bundle.decodeAudio || bundle.audioEncoders.length > 0,
+    "sublime-animation.js": (bundle) => bundle.animation,
   };
   const listedFiles = new Set(bundles.map((bundle) => bundle.file));
   for (const bundle of bundles) {
@@ -88,10 +91,7 @@ const threadsAt = args.indexOf("--threads");
 const [threadedPath, fullThreadedPath] = threadsAt >= 0 ? args.slice(threadsAt + 1, threadsAt + 3) : [];
 const [familyList, smallPath, fastArgument] = threadsAt >= 0 ? args.slice(0, threadsAt) : args;
 const fastPath = fastArgument && fastArgument !== "-" ? fastArgument : null;
-const families = familyList.split(",");
-for (const family of ["heic", "svg"]) {
-  if (families.includes(family) && !families.includes("images")) families.push("images");
-}
+const families = familiesOf(familyList.split(","));
 for (const family of families) {
   if (!FAMILIES[family]) throw new Error(`no family ${family}`);
 }
@@ -104,8 +104,15 @@ if (!has("media")) {
   loaders = new URL("./target/bundles-build/without-media/", import.meta.url);
   rmSync(loaders, { recursive: true, force: true });
   mkdirSync(loaders, { recursive: true });
-  for (const name of ["sublime.js", "sublime-threads.js", "sublime-threads-worker.js"]) {
+  // The animation family ships `sublime-animation.js`.
+  const animation = has("animation") ? ["sublime-animation.js"] : [];
+  const pages = has("pdf-render") ? ["sublime-pdf.js"] : [];
+  for (const name of ["sublime.js", "sublime-threads.js", "sublime-threads-worker.js", ...animation, ...pages]) {
     copyFileSync(new URL(name, import.meta.url), new URL(name, loaders));
+  }
+  // Its loaders do ask for this one, and only with the svg family.
+  if (has("svg")) {
+    copyFileSync(new URL("sublime-trace.js", import.meta.url), new URL("sublime-trace.js", loaders));
   }
 }
 const { Sublime } = await import(new URL("sublime.js", loaders));
@@ -122,7 +129,7 @@ const same = (one, other) => one.length === other.length && one.every((byte, ind
 const listed = small.formats().map((format) => format.id);
 const inFamilies = new Set(families.flatMap((family) => [...FAMILIES[family], ...(CARRIES[family] ?? [])]));
 for (const id of listed) check(inFamilies.has(id), `lists ${id}, of a family left out`);
-for (const family of families) {
+for (const family of families.filter((name) => FAMILIES[name].length)) {
   check(FAMILIES[family].some((id) => listed.includes(id)), `lists nothing of ${family}`);
 }
 check(small.paths().every((path) => listed.includes(path.from) && listed.includes(path.to)), "paths name only listed formats");
@@ -198,6 +205,31 @@ if (has("images")) {
   convert("edges", read("jpeg/edges-100x75-q100-444.jpg"), "jpeg", "webp");
   convert("edges", read("jpeg/edges-100x75-q100-444.jpg"), "jpeg", "png", { width: 50 });
 }
+if (has("images")) {
+  // A GIF opens as its first frame wherever images do, and says what it
+  // leaves out; its frames, and writing one, are the animation family's.
+  const gif = read("animation/keep.gif");
+  convert("keep", gif, "gif", "png");
+  const { losses } = small.convert(gif, "gif", "png");
+  check(losses.some((loss) => loss.includes("5 more are dropped")), `gif -> png says what it drops: ${losses}`);
+  let refused = "";
+  try {
+    small.openAnimation(gif).close();
+  } catch (error) {
+    refused = error.message;
+  }
+  const written = small.convert(read("png/basn6a08.png"), "png", "gif");
+  if (has("animation")) {
+    check(refused === "", `openAnimation: ${refused}`);
+    const apng = convert("keep", gif, "gif", "apng");
+    check(decode(apng).includes("acTL"), "gif -> apng is animated");
+    convert("keep", apng, "apng", "gif");
+    convert("keep", gif, "gif", "webp");
+  } else {
+    check(refused.includes("animation family"), `openAnimation without the family: ${refused}`);
+    check(written.status === "no-path" && written.message.includes("animation family"), `png -> gif without the family: ${written.status} ${written.message}`);
+  }
+}
 if (has("heic")) {
   const heic = read("heic/apple-photo.heic");
   const png = convert("apple-photo", heic, "heic", "png");
@@ -212,6 +244,22 @@ if (has("svg")) {
   check(width === 200, `svg -> png at 200 wide is ${width} wide`);
   convert("circle", drawing, "svg", "webp", { scale: 3 });
   convert("circle", drawing, "svg", "ico");
+  const traced = decode(convert("circle", png, "png", "svg", { colors: 2 }));
+  check(traced.startsWith("<svg") && traced.includes('fill="#f00"'), `png -> svg: ${traced.slice(0, 200)}`);
+}
+if (has("pdf-render")) {
+  const page = read("pdf/render/jbig2-text.pdf");
+  const png = convert("jbig2-text", page, "pdf", "png", { dpi: 144 });
+  const width = new DataView(png.buffer, png.byteOffset).getUint32(16);
+  check(width === 122, `a page 61 points wide at 144 dots an inch is ${width} wide`);
+  const open = await small.openPdf(page);
+  const drawn = await open.render(1, { width: 61 });
+  check(drawn.data.length === 61 * 47 * 4 && drawn.losses.length === 0, `openPdf draws a page: ${drawn.losses}`);
+  await open.close();
+} else {
+  let refused = null;
+  await small.openPdf(new Uint8Array(4)).catch((error) => { refused = error.message; });
+  check(refused?.includes("pdf-render"), `openPdf names the family it comes with: ${refused}`);
 }
 if (has("images", "pdf")) {
   const pdf = convert("basn6a08", read("png/basn6a08.png"), "png", "pdf");
@@ -457,6 +505,15 @@ if (has("media", "audio")) {
   check(decode(ogg.slice(0, 4)) === "OggS", "wav -> ogg is an Ogg file");
   check(same(convert("pcm16-stereo", ogg, "ogg", "wav"), wave), "wav -> ogg -> wav gives the WAV back");
 }
+if (has("audio")) {
+  const song = read("wma/ffmpeg-v2-44100-2-128k.wma");
+  if (has("wma")) {
+    check(decode(convert("tone", song, "wma", "wav").slice(0, 4)) === "RIFF", "wma -> wav is a WAV file");
+  } else {
+    const refused = small.convert(song, "wma", "wav");
+    check(refused.message.includes("it comes with the wma family"), `wma names its family: ${refused.message}`);
+  }
+}
 await encodesAsFull(small, "small");
 if (fast) {
   await encodesAsFull(fast, "fast");
@@ -479,6 +536,20 @@ if (has("data")) {
   convert("rows", json, "json", "xml");
   convert("rows", encode("a,b\n1,2\n"), "csv", "tsv");
 }
+if (has("data") && !has("data-extra")) {
+  const refused = small.convert(read("sqlite/one-table.db"), "sqlite", "json");
+  check(refused.message.includes("it comes with the data-extra family"), `sqlite names its family: ${refused.message}`);
+}
+if (has("data-extra")) {
+  check(decode(convert("one-table", read("sqlite/one-table.db"), "sqlite", "json")) === decode(read("sqlite/one-table.json")), "sqlite -> json");
+  convert("kinds", read("sqlite/kinds.db"), "sqlite", "csv");
+  const array = convert("numbers", encode("a,b\n1,2.5\n3,4\n"), "csv", "npy");
+  check(decode(convert("numbers", array, "npy", "csv")).startsWith("a,b\n"), "csv -> npy -> csv keeps the names");
+  const card = encode("BEGIN:VCARD\r\nVERSION:3.0\r\nN:Lind;Ann;;;\r\nFN:Ann Lind\r\nEND:VCARD\r\n");
+  check(decode(convert("card", card, "vcf", "csv")).includes("Ann Lind"), "vcf -> csv");
+  const event = encode("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:1\r\nDTSTART:20240105T090000Z\r\nSUMMARY:Tea\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+  check(decode(convert("event", event, "ics", "csv")).includes("Tea"), "ics -> csv");
+}
 if (has("data", "spreadsheets")) {
   const rows = encode("name,amount,day\nAnn,1234.5,2024-01-05\n");
   for (const book of ["xlsx", "ods"]) {
@@ -486,6 +557,7 @@ if (has("data", "spreadsheets")) {
     check(decode(convert("rows", bytes, book, "csv")) === decode(rows), `csv -> ${book} -> csv keeps the rows`);
   }
   convert("date1904", read("xlsx/date1904.xlsx"), "xlsx", "json");
+  if (has("data-extra")) convert("kinds", read("sqlite/kinds.db"), "sqlite", "xlsx");
   convert("sheets", read("ods/sheets.ods"), "ods", "xlsx");
 }
 if (has("documents")) {
@@ -542,7 +614,7 @@ for (const line of readFileSync(`${directory}/cases.txt`, "utf8").split("\n")) {
   if (result.status === "no-path") continue;
   hostileCases.push({ name, bytes, from, to: target, expect });
   const ended = result.status.startsWith("converted") ? "ok" : "error";
-  check(!result.crashed && ended === expect, `hostile ${name} -> ${to}: ${result.status} ${result.message}, expected ${expect}`);
+  check(!result.crashed && (ended === expect || expect === "any"), `hostile ${name} -> ${to}: ${result.status} ${result.message}, expected ${expect}`);
 }
 
 // The threaded bundle, and the full threaded module on the same cases.
@@ -566,7 +638,7 @@ if (threadedPath) {
   for (const { name, bytes, from, to, expect } of hostileCases) {
     const result = await threaded.convert(bytes, from, to);
     const ended = result.status.startsWith("converted") ? "ok" : "error";
-    check(!result.crashed && ended === expect, `threaded hostile ${name} -> ${to}: ${result.status} ${result.message}, expected ${expect}`);
+    check(!result.crashed && (ended === expect || expect === "any"), `threaded hostile ${name} -> ${to}: ${result.status} ${result.message}, expected ${expect}`);
   }
   if (has("images")) {
     const pixels = await threaded.encodeRGBA(wide, high, rgba, "png");

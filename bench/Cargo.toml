@@ -21,7 +21,7 @@ calamine = { version = "0.26", features = ["dates"] }
 rust_xlsxwriter = "0.79"
 calamine36 = { package = "calamine", version = "0.36.1" }
 png = "0.17"
-image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "webp", "pnm", "tga", "ico", "png", "tiff"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "webp", "pnm", "tga", "ico", "png", "tiff", "gif"] }
 jpeg-encoder = "0.6"
 qoi = "0.4"
 tiff = "0.11"

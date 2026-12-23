@@ -1,6 +1,7 @@
 # Hostile inputs from the November 2026 audit (ids in each name): the file,
 # the extension to convert it to, and how it must end: "error" (exit 1,
-# a clean refusal) or "ok" (exit 0 or 2). Never a signal or a hang.
+# a clean refusal), "ok" (exit 0 or 2), or "any" of the two where builds
+# differ. Never a signal or a hang.
 # Read by tests/hostile.rs (the binary) and wasm/hostile.mjs (the module).
 1a-c1-startxref_past.pdf txt ok
 1a-c1-entry_past.pdf txt error
@@ -16,11 +17,11 @@
 1a-c6-f_pred_cols_2e40.pdf txt ok
 1a-c7-f_flate_bomb_double.pdf txt ok
 1a-c7-f_rl_bomb.pdf txt ok
-1a-c15-i_cs_indexed_self.pdf png error
-1a-c16-i_cs_indexed_indexed.pdf png error
-1a-c17-i_w_2e62.pdf png error
-1a-c17-i_w_i64max.pdf png error
-1a-c17-i_w_wrap3.pdf png error
+1a-c15-i_cs_indexed_self.pdf png any
+1a-c16-i_cs_indexed_indexed.pdf png any
+1a-c17-i_w_2e62.pdf png any
+1a-c17-i_w_i64max.pdf png any
+1a-c17-i_w_wrap3.pdf png any
 1b-c1-xml-cdata-unterminated.docx md ok
 1b-c1-xml-lt-at-eof.docx md ok
 1b-c1-xml-tag-eof-multibyte.docx md ok
@@ -137,6 +138,18 @@ audio-mp3-layer-two.mp3 wav error
 audio-mp3-free-format-alone.mp3 wav error
 audio-mp3-description-lies.mp3 wav ok
 audio-mp3-one-header.mp3 wav error
+audio-wma-header-exabytes.wma wav error
+audio-wma-object-of-nothing.wma wav error
+audio-wma-packets-of-4gib.wma wav error
+audio-wma-packets-of-nothing.wma wav error
+audio-wma-packets-of-one-byte.wma wav error
+audio-wma-data-exabytes.wma wav ok
+audio-wma-plays-for-ages.wma wav ok
+audio-wma-codec-packet-of-nothing.wma wav error
+audio-wma-no-rate.wma wav error
+audio-wma-255-channels.wma flac error
+audio-wma-bitrate-32gib.wma wav error
+audio-wma-ends-in-its-header.wma wav error
 # Containers (scripts/gen-container-hostile.py): EBML sizes and nesting that lie,
 # lacing past its block, seek indexes astray, Ogg pages and headers that are
 # not what they say.
@@ -240,3 +253,36 @@ jpeg_prog_idct_extremes.jpg png ok
 jpeg_prog_refine_past_i16.jpg png ok
 jpeg_scan_no_dc_table.jpg png error
 jpeg_scan_band_backwards.jpg png ok
+# SQLite (scripts/sqlite-check/make.py --hostile): pages in circles, pointers
+# and lengths past the file, a cut file, headers that lie.
+sqlite-circle.db csv error
+sqlite-fan.db csv error
+sqlite-outside.db csv error
+sqlite-nowhere.db csv error
+sqlite-count.db csv error
+sqlite-cell-outside.db csv error
+sqlite-row-of-2e55.db csv error
+sqlite-overflow-circle.db csv error
+sqlite-schema-as-table.db csv error
+sqlite-cut.db csv error
+sqlite-page-size.db csv error
+sqlite-all-reserved.db csv error
+sqlite-encoding.db csv error
+# NumPy: lengths, shapes and sizes past the file, and a pickle.
+npy-header-past-end.npy json error
+npy-header-4gib.npy json error
+npy-shape-overflow.npy json error
+npy-shape-past-end.npy json error
+npy-empty-rows.npy json error
+npy-empty-strings.npy json error
+npy-wide-field.npy json error
+npy-object.npy json error
+npy-deep-descr.npy json error
+npz-size-lies.npz json error
+# vCard: cut short, and cards nested past the limit.
+vcf-no-end.vcf json error
+vcf-deep-agent.vcf json error
+# iCalendar: cut short, nested past the limit, and a duration past any calendar.
+ics-no-end.ics csv error
+ics-deep.ics json error
+ics-huge-duration.ics csv ok

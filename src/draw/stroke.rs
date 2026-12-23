@@ -172,7 +172,14 @@ impl Outline<'_> {
         for index in first..last {
             let incoming = direction((index + count - 1) % count);
             let outgoing = direction(index % count);
-            self.turn(points[index], incoming, outgoing, smooth[index], out);
+            let point = points[index];
+            // How far the inside of the turn may be cut back: half of the
+            // shorter side, the other half being the next turn's.
+            let shorter = point
+                .minus(points[(index + count - 1) % count])
+                .length()
+                .min(points[(index + 1) % count].minus(point).length());
+            self.turn(point, incoming, outgoing, smooth[index], shorter / 2.0, out);
         }
         if !closed {
             out.push(points[count - 1].plus(left(direction(count - 2), self.half)));
@@ -186,6 +193,7 @@ impl Outline<'_> {
         incoming: Point,
         outgoing: Point,
         smooth: bool,
+        room: f64,
         out: &mut Vec<Point>,
     ) {
         let before = point.plus(left(incoming, self.half));
@@ -197,8 +205,17 @@ impl Outline<'_> {
             return;
         }
         if cross > 0.0 {
-            // A turn to the left side's... other side: the left is inside.
-            // Through the vertex, so the overlap winds positive.
+            // The left is the inside of the turn. Where its two edges meet
+            // is the corner, when they are long enough to.
+            let sum = before.minus(point).plus(after.minus(point));
+            let square = sum.dot(sum);
+            if dot > -1.0 && self.half * cross / (1.0 + dot) <= room && square > 0.0 {
+                let reach = 2.0 * self.half * self.half / square;
+                out.push(point.plus(sum.scale(reach)));
+                return;
+            }
+            // Else through the vertex, so the overlap winds positive: what
+            // lies under it counts twice in the pixels at its edge.
             out.push(before);
             out.push(point);
             out.push(after);
@@ -620,5 +637,37 @@ mod tests {
         assert_eq!(polygons.len(), 1);
         let area = signed_area(&polygons[0]).abs();
         assert!((area - std::f64::consts::PI * 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_stroked_circle_covers_each_place_once() {
+        // Its pieces overlapped on the inside, and pixels at the edge there
+        // came out too dark: the area is the ring's, with nothing twice.
+        let mut path = crate::draw::geom::Path::ellipse(Point::new(0.0, 0.0), 20.0, 20.0);
+        path.close();
+        let lines = path.flatten(&crate::draw::geom::Transform::IDENTITY, 0.01);
+        let style = StrokeStyle {
+            width: 6.0,
+            cap: LineCap::Butt,
+            join: LineJoin::Miter,
+            miter_limit: 4.0,
+            dashes: Vec::new(),
+            dash_offset: 0.0,
+        };
+        let polygons = stroke(&lines, &style, 0.01).unwrap();
+        let inner = polygons
+            .iter()
+            .min_by(|a, b| signed_area(a).abs().total_cmp(&signed_area(b).abs()))
+            .unwrap();
+        // No edge of the inner loop turns back on the one before it.
+        let count = inner.len();
+        for index in 0..count {
+            let a = inner[(index + 1) % count].minus(inner[index]);
+            let b = inner[(index + 2) % count].minus(inner[(index + 1) % count]);
+            assert!(a.dot(b) > 0.0, "at {index} of {count}");
+        }
+        let area = signed_area(inner).abs();
+        let true_area = PI * 17.0 * 17.0;
+        assert!((area - true_area).abs() < 1.5, "{area} {true_area}");
     }
 }

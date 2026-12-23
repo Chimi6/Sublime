@@ -78,6 +78,17 @@
 // encoder (`createAudioEncoder`) is there too: ship it beside this file
 // with those.
 //
+// Animations (GIF, APNG, WebP) are read and written a frame at a time, for
+// a page that edits them:
+//
+//   for (const frame of sublime.openAnimation(gif)) { ... frame.data, frame.delay ... }
+//   const encoder = sublime.createAnimationEncoder("gif", { width, height });
+//   encoder.addFrame(rgba, { delay: 40 }); ... const { bytes } = encoder.finish();
+//
+// That is in `sublime-animation.js`, which `load` imports for a module with
+// the animation family (the full modules and `sublime-images-animation`):
+// ship it beside this file with those.
+//
 // A conversion that traps (the engine's stack or memory ran out) leaves the
 // module's state broken, so the instance is dropped and a fresh one made
 // from the compiled module; that call returns `status: "failed"` with
@@ -105,6 +116,25 @@ function hasEncoder(module) {
 
 const NO_ENCODER = "there is no AAC encoder in this build: createAudioEncoder comes with the audio or the media family";
 
+/** Whether a compiled module traces pictures: the svg family. */
+function hasTrace(module) {
+  return WebAssembly.Module.exports(module).some((entry) => entry.name === "trace_open");
+}
+
+const NO_TRACE = "pictures are not traced in this build: openTracer comes with the svg family";
+
+/** Whether a compiled module reads and writes animations by frames: the animation family. */
+function hasAnimation(module) {
+  return WebAssembly.Module.exports(module).some((entry) => entry.name === "anim_open");
+}
+
+const NO_ANIMATION = "animations are not in this build: openAnimation and createAnimationEncoder come with the animation family";
+
+/** Whether a compiled module draws PDF pages: the pdf-render family. */
+function hasPages(module) {
+  return WebAssembly.Module.exports(module).some((entry) => entry.name === "pdf_open");
+}
+
 const STATUS = ["converted", "failed", "converted-with-loss", "no-path", "unknown-format"];
 
 export class Sublime {
@@ -125,7 +155,10 @@ export class Sublime {
     // Only a module with the containers needs the media code.
     const media = hasMedia(module) ? await import("./sublime-media.js") : null;
     const decoding = hasDecode(module) || hasEncoder(module) ? await import("./sublime-decode.js") : null;
-    return new Sublime(instance, module, media, decoding, host);
+    const tracing = hasTrace(module) ? await import("./sublime-trace.js") : null;
+    const animating = hasAnimation(module) ? await import("./sublime-animation.js") : null;
+    const pages = hasPages(module) ? await import("./sublime-pdf.js") : null;
+    return new Sublime(instance, module, media, decoding, host, tracing, animating, pages);
   }
 
   /**
@@ -160,9 +193,15 @@ export class Sublime {
    * (`await import("./sublime-media.js")`), for a module that has the
    * video and audio containers; `load` passes it. `decoding` is
    * `sublime-decode.js` likewise, for a module with the audio or the
-   * media family.
+   * media family, `tracing` is `sublime-trace.js` for one with the svg
+   * family, `animating` `sublime-animation.js` for one with the
+   * animation family, and `pages` `sublime-pdf.js` for one that draws PDF
+   * pages.
    */
-  constructor(instance, module, media = null, decoding = null, host = { progress: null }) {
+  constructor(
+    instance, module, media = null, decoding = null, host = { progress: null }, tracing = null, animating = null, pages = null,
+  ) {
+    this.#pagesCode = pages;
     this.#host = host;
     this.exports = instance.exports;
     this.module = module;
@@ -172,6 +211,170 @@ export class Sublime {
     this.#decodeCode = decoding;
     this.#hasDecode = "decode_open" in instance.exports;
     this.#hasEncoder = "aac_open" in instance.exports;
+    this.#traceCode = tracing;
+    this.#animationCode = animating;
+    this.#hasAnimation = "anim_open" in instance.exports;
+  }
+
+  #traceCode = null;
+
+  /**
+   * Holds a picture to trace it into SVG, and trace it again as options
+   * change, without reading it again: `input` is a file's bytes with
+   * `from`, its format id ("png", "jpeg", ...), or an `ImageData` alone.
+   * Resolves to a `Tracer` (`sublime-trace.js`):
+   *
+   *   const tracer = await sublime.openTracer(bytes, "png");
+   *   const { status, svg } = await tracer.trace({ colors: 4, smoothing: 60 });
+   *   tracer.close();
+   *
+   * `trace(options, { signal })` resolves with `status: "cancelled"` when
+   * a later `trace` on the same tracer (or the signal) has made it stale,
+   * so a slider can call it at every move. The options are `convert`'s
+   * into "svg": `colors` ("auto", 2 to 64, or "bw"), `threshold` (0 to
+   * 255, with "bw"), `smoothing`, `corners` (0 to 100) and `despeckle`
+   * (pixels). Rejects when the picture cannot be read. Comes with the
+   * svg family.
+   */
+  async openTracer(input, from) {
+    if (!hasTrace(this.module)) {
+      throw new Error(NO_TRACE);
+    }
+    if (!this.#traceCode) {
+      throw new Error("sublime-trace.js is not loaded: use Sublime.load, or pass it to the constructor");
+    }
+    if (!this.exports) {
+      throw new Error("Sublime is reloading after a crash; await ready() and retry");
+    }
+    // The picture is in this instance's memory and in no other's.
+    const own = this.exports;
+    const backend = this.#traceCode.exportsTraceBackend(() => {
+      if (this.exports !== own) {
+        throw new Error("Sublime was reloaded after a crash; open the picture again");
+      }
+      return own;
+    });
+    const guarded = {};
+    for (const [name, call] of Object.entries(backend)) {
+      guarded[name] = (fields) => {
+        try {
+          return call(fields);
+        } catch (error) {
+          if (!(error instanceof WebAssembly.RuntimeError)) {
+            throw error;
+          }
+          this.#restart();
+          throw new Error(`the tracing crashed (${error.message}); Sublime was reloaded`);
+        }
+      };
+    }
+    return this.#traceCode.openTracer(guarded, input, from);
+  }
+
+  #animationCode = null;
+  #hasAnimation = false;
+
+  /** The module's animation calls on the instance there is now; a trap reloads the module, and what was open is gone. */
+  #animationBackend() {
+    if (!this.#hasAnimation) {
+      throw new Error(NO_ANIMATION);
+    }
+    if (!this.#animationCode) {
+      throw new Error("sublime-animation.js is not loaded: use Sublime.load, or pass it to the constructor");
+    }
+    const mine = this.exports;
+    const backend = this.#animationCode.exportsAnimationBackend(() => {
+      if (!mine || this.exports !== mine) {
+        throw new Error("Sublime was reloaded after a crash; open the animation or the encoder again");
+      }
+      return mine;
+    });
+    for (const [name, call] of Object.entries(backend)) {
+      if (typeof call !== "function") {
+        continue;
+      }
+      backend[name] = (...args) => {
+        if (name.endsWith("Close") && this.exports !== mine) {
+          return undefined;
+        }
+        try {
+          return call(...args);
+        } catch (error) {
+          if (!(error instanceof WebAssembly.RuntimeError)) {
+            throw error;
+          }
+          this.#restart();
+          throw new Error(`the animation crashed (${error.message}); Sublime was reloaded`);
+        }
+      };
+    }
+    return backend;
+  }
+
+  /**
+   * Opens a GIF, an animated PNG or an animated WebP for its frames:
+   * `bytes` is the file (a typed array, DataView or ArrayBuffer), its
+   * format told by its content. Returns an `Animation`: `{ format, width,
+   * height, plays, frameCount, delays, duration, broken, warnings }`, known
+   * before any frame is decoded, and `nextFrame()`, which gives each frame
+   * composed as a player shows it, or a `for` loop over it. Frames are
+   * decoded one at a time and never held; the file's bytes are copied into
+   * the module and held until `close()`. A still image of these formats is
+   * an animation of one frame. A file cut short or damaged gives the whole
+   * frames before the break (`broken` says why it stops). `maxPixels`
+   * refuses a larger canvas before room is made for it. Throws an
+   * `AnimationError` with a `code`. See `sublime-animation.js`.
+   */
+  openAnimation(bytes, options = {}) {
+    const backend = this.#animationBackend();
+    return this.#animationCode.openAnimation(backend, Sublime.#bytes(bytes, "the animation"), options);
+  }
+
+  /**
+   * An encoder that takes whole RGBA frames one at a time and writes
+   * `format`: "gif", "apng" or "webp" (lossless). `options`: `width` and
+   * `height`; `plays` (0, the default, is without end); `effort`; for GIF
+   * `quality` (1 to 100, default 90) and `dither` ("diffusion", "ordered",
+   * "none"), `colors` (2 to 256) and `lossy` (0 to 200), with
+   * `observe(pixels)` for one palette over all frames; for GIF and APNG a
+   * `palette` kept in its order; for APNG `alpha: false` when no frame has
+   * transparency (a smaller file) and `frameCount` when it is known;
+   * `mergeRepeats` to leave out frames the same as the one before (which is
+   * shown for longer); and `onData(bytes,
+   * position)` to be given the file as it is made. Returns an
+   * `AnimationEncoder` with `addFrame(pixels, { delay })` and `finish()`.
+   * The rectangle stored of each frame, its palette and its disposal are
+   * the encoder's work. See `sublime-animation.js`.
+   */
+  createAnimationEncoder(format, options = {}) {
+    const backend = this.#animationBackend();
+    return this.#animationCode.createAnimationEncoder(backend, format, options);
+  }
+
+  #pagesCode = null;
+
+  /**
+   * Opens a PDF to draw its pages from, one after another or one again at
+   * another size, without reading the file anew: `bytes` a Uint8Array or
+   * ArrayBuffer, copied. Resolves to a `PdfDocument`: `pageCount`,
+   * `pageSize(page)` in points, `render(page, { width, signal, ... })` to
+   * RGBA pixels, `close()`. Fonts added with `addFont` set text whose own
+   * font is not in the file and is not one of the standard ones. Rejects
+   * for what is not a PDF, or asks for a password. wasm/README.md has the
+   * whole of it ("PDF pages").
+   */
+  async openPdf(bytes) {
+    if (!this.exports) {
+      throw new Error("Sublime is reloading after a failed conversion; await ready() and retry");
+    }
+    if (!("pdf_open" in this.exports)) {
+      throw new Error("PDF pages are not drawn in this build: openPdf comes with the pdf-render family");
+    }
+    if (!this.#pagesCode) {
+      throw new Error("sublime-pdf.js is not loaded: use Sublime.load, or pass it to the constructor");
+    }
+    const backend = this.#pagesCode.exportsPdfBackend(() => this.exports, () => this.#restart());
+    return this.#pagesCode.openPdf(backend, Sublime.#bytes(bytes, "the PDF"));
   }
 
   #decodeCode = null;
@@ -350,8 +553,8 @@ export class Sublime {
    * `{ code: "stream-unsupported", target, streams: [{ index, kind,
    * codec, holdableIn }] }`: every such stream, by its index in what
    * `probe` lists, and the containers that hold it. Leave the stream
-   * out (`noVideo`, `noAudio`), pass `dropUnsupported: true` to drop
-   * each with a loss, or convert to one of `holdableIn`.
+   * out (`noVideo`, `noAudio`, `noSubtitles`), pass
+   * `dropUnsupported: true` to drop each with a loss, or convert to one of `holdableIn`.
    *
    * `input` is a Uint8Array, any other typed array or DataView, or an
    * ArrayBuffer. It is copied into the module's memory once and read
@@ -595,7 +798,7 @@ export class Sublime {
    * `from` and `to` are "mp4", "mov", "m4a" (and "3gp" to read). `options`
    * are `convert`'s for these formats: `{ "no-audio": true }` (mute),
    * `{ "no-video": true }` or `to: "m4a"` (the audio alone),
-   * `{ "audio-track": 2 }`, `{ "strip-metadata": true }`,
+   * `{ "no-subtitles": true }`, `{ "audio-track": 2 }`, `{ "strip-metadata": true }`,
    * `{ rotate: 90 }`, `{ start: 12.5, end: "1:30" }` (a cut, from the key
    * frame before `start`), `{ layout: "end" }` (the index after the
    * media; the default puts it first, so the file plays while it

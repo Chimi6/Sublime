@@ -820,9 +820,20 @@ impl Packets for StreamPackets {
         if !header.chapters.is_empty() {
             left.push("the chapters are dropped".to_string());
         }
-        let mut metadata = header.metadata.clone();
-        if metadata.tags.is_empty() {
-            metadata.tags = header.tracks[index].tags.clone();
+        let (mut metadata, attached) = header.pictures_as_tags();
+        if !attached.is_empty() {
+            let names = attached.iter().map(|attachment| attachment.name.as_str());
+            left.push(media::said::attachments_left_out(names));
+        }
+        // The track's own tags beside the file's, but for those that
+        // say how the track was coded and stored where it was.
+        let untagged = metadata.tags.is_empty();
+        for tag in &header.tracks[index].tags {
+            let of_content =
+                media::carried::track_tag_crosses(&tag.key) && tag.key.name() != "ENCODER";
+            if untagged || of_content {
+                metadata.add(tag.key.clone(), tag.value.clone());
+            }
         }
         self.beside = Beside {
             metadata,
@@ -992,11 +1003,13 @@ impl Packets for StreamPackets {
         Ok(Some(Packet {
             data: &queued.data,
             open: false,
-            // Rounded up, as the conversion drops them.
-            trim_end: u64::try_from(
-                (u128::from(queued.discard) * u128::from(rate)).div_ceil(u128::from(timescale)),
-            )
-            .unwrap_or(u64::MAX),
+            // To the nearest frame: Matroska's nanoseconds are a whole
+            // number of frames rounded, down or up as the muxer does it.
+            trim_end: rescale(
+                queued.discard.saturating_add(timescale / rate.max(1) / 2),
+                timescale,
+                rate,
+            ),
             restart: queued.restart.as_deref(),
             trim_start,
         }))

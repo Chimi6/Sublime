@@ -3,15 +3,19 @@
 use std::fmt;
 use std::path::Path;
 
+use crate::image::tracing::TraceOptions;
+
 pub const HELP: &str = "\
 sublime: universal efficient file conversion
 
 USAGE
-  sublime convert <input> [output] [--to <format>] [--from <format>] [--strict] [--via <format>] [--sheet <name|number>] [--page <n>] [--font <file.ttf>] [--quality <1-100>] [--bitrate <kbps>] [--effort <level>] [--delimiter <char>]
+  sublime convert <input> [output] [--to <format>] [--from <format>] [--strict] [--via <format>] [--sheet <name|number>] [--page <n>] [--pages <list>] [--dpi <n>] [--font <file.ttf>] [--quality <1-100>] [--bitrate <kbps>] [--effort <level>] [--dither <mode>] [--delimiter <char>]
                   [--width <px>] [--height <px>] [--fit <mode>] [--scale <factor>] [--sizes <list>]
                   [--no-audio] [--strip-metadata] [--start <time>] [--end <time>]
-                  [--track <audio|video|n>] [--no-audio] [--no-video] [--audio-track <n>] [--drop-unsupported] [--strip-metadata] [--rotate <degrees>]
+                  [--track <audio|video|n>] [--no-audio] [--no-video] [--no-subtitles] [--audio-track <n>] [--drop-unsupported] [--strip-metadata] [--rotate <degrees>]
                   [--start <time>] [--end <time>] [--layout <where>] [--codec <codec>] [--adts-tags]
+                  [--colors <n>] [--threshold <n>] [--smoothing <n>] [--corners <n>] [--despeckle <px>]
+                  [--images <how>]
   sublime convert <inputs...> [out-dir/] --to <format> [--out-dir <dir>] [-r] [--jobs <n>] [--dry-run]
   sublime convert <images...> <output.pdf>
   sublime check <from> <to> [--strict]
@@ -32,8 +36,12 @@ COMMANDS
 
 FLAGS
   --strict            Refuse any path that is lossy or conditional.
-  --sheet <name|n>    The worksheet to read from a workbook (a name or a 1-based number; the first when absent), or the name to give the sheet written.
+  --sheet <name|n>    The worksheet to read from a workbook, or the table from a database (a name or a 1-based number; the first when absent), or the name to give the sheet written.
   --page <n>          The page to read from a PDF (1-based; the first when absent).
+  --pages <list>      PDF to pictures: the pages to draw (1-3,7,9- or all), a picture each. More than one
+                      go into a folder named after the output: pages.png gives pages/page-1.png and on.
+  --dpi <n>           PDF to pictures: how finely a page is drawn (150 dots an inch when neither this
+                      nor a size is given). A page that is one scan and nothing else keeps its own pixels.
   --font <file.ttf>   The font to set a written PDF's text in (the standard fonts,
                       with this machine's fonts for other scripts, when absent).
   --quality <1-100>   The fidelity a lossy format keeps when written; each format's own default when absent.
@@ -41,6 +49,8 @@ FLAGS
   --effort <level>    fast, balanced (the default), or max: how much work a writer spends on smaller output at the same fidelity.
                       A flag the conversion does not use is warned about, and refused under --strict;
                       'sublime formats' lists the options each format honours, 'sublime check' a path's.
+  --dither <mode>     GIF: how a frame of more than 256 colours is set in its palette: diffusion (the
+                      default), ordered (a fixed pattern), or none (flat colours, the smallest file).
   --width <px>        Images: resize to this width; alone, the height keeps the aspect ratio.
   --height <px>       Images: resize to this height; alone, the width keeps the aspect ratio.
   --fit <mode>        Images, with --width and --height: contain (the default; inside the box,
@@ -55,6 +65,7 @@ FLAGS
   --drop-unsupported  Video and audio: drop each track the target cannot hold (H.264 into WebM, Vorbis or
                       subtitles into MP4) and report it as a loss, instead of refusing the copy.
   --no-video          Video: leave the picture out and keep the audio (writing .m4a does this by itself).
+  --no-subtitles      Video: leave the subtitle tracks out; chapters stay where the target holds them.
   --audio-track <n>   Video and audio: keep only the nth audio track (from 1).
   --strip-metadata    Video and audio: leave out tags, cover art, dates, track names and timed metadata
                       (where and on what it was recorded).
@@ -67,10 +78,20 @@ FLAGS
                       downloads), end (the index last), or fragmented (in pieces, for streaming).
                       With any of these a file converts to its own format too (clip.mp4 to cut.mp4).
   --codec <codec>     M4A: aac (encode AAC), flac (lossless: a FLAC file's frames copied, other sound
-                      encoded as FLAC), copy (the stream as it is, never encoded), or auto (the default:
-                      AAC encoded, or with only the media family a FLAC file's frames copied).
+                      encoded as FLAC), copy (the stream as it is, never encoded: a FLAC, MP3 or AAC file's
+                      frames), or auto (the default: AAC encoded, an AAC file's frames copied, or with only
+                      the media family a FLAC file's). Few players take MP3 in an M4A file.
+  --colors <n>        SVG from a picture (a logo, an icon, line art: its shapes are traced): how many
+                      colours, 2 to 64, auto (the default: as many as it has), or bw (black on white).
+  --threshold <n>     With --colors bw: the lightness, 0 to 255, below which the picture is black.
+  --smoothing <n>     SVG from a picture: 0 (every wobble of an edge kept) to 100 (the fewest curves); 50.
+  --corners <n>       SVG from a picture: 0 (every corner rounded) to 100 (the most kept sharp); 50.
+  --despeckle <px>    SVG from a picture: areas of fewer pixels take the colour around them; 4.
   --adts-tags         AAC (.aac): write the tags in an ID3 tag ahead of the frames. Off by default, the
                       tags dropped (a loss): some players (Firefox) refuse a stream that starts with one.
+  --images <how>      HTML from Word, OpenDocument, RTF, Pages and EPUB: embed (pictures in the page, as data
+                      URIs) or names (each src is the picture's path in the source; the picture is not
+                      carried, a loss). Embedded when absent, but from EPUB given by file name alone.
   --delimiter <char>  CSV: the delimiter read and written (; | or tab). Read CSV finds its own (a semicolon export reads as one) when absent; written CSV uses commas.
   --out-dir <dir>     Batch: write outputs into this directory (created if needed), keeping each input's name with the new extension. A trailing positional ending in / does the same. Without it, outputs go beside their inputs.
   -r, --recursive     Batch: descend into directories given as inputs, mirroring their structure under --out-dir.
@@ -126,6 +147,19 @@ pub struct GlobalArgs {
     pub no_color: bool,
 }
 
+/// Dots an inch, checked to be a number, so that it equals itself.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Dpi(pub f64);
+
+impl Eq for Dpi {}
+
+/// Which pages are drawn as pictures, one each, and how finely.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DrawnArgs {
+    pub pages: Option<crate::image::size::PageRanges>,
+    pub dpi: Option<Dpi>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvertArgs {
     /// Files, directories, or glob patterns; one file may be `-` for stdin.
@@ -145,9 +179,12 @@ pub struct ConvertArgs {
     /// A constant bitrate for lossy audio, in kilobits a second.
     pub bitrate: Option<u32>,
     pub effort: Option<crate::format::Effort>,
+    pub dither: Option<crate::format::Dither>,
     /// The delimiter of CSV read and written.
     pub delimiter: Option<u8>,
     pub page: Option<u32>,
+    /// How pages are drawn as pictures.
+    pub drawn: Box<DrawnArgs>,
     /// A font file to set written PDFs' body text in.
     pub font: Option<String>,
     /// The size images are resized to, and an icon's sizes.
@@ -157,6 +194,8 @@ pub struct ConvertArgs {
     pub copy: Box<crate::media::options::CopyOptions>,
     /// Tags written in an ID3 tag ahead of ADTS frames.
     pub adts_tags: bool,
+    pub trace: TraceOptions,
+    pub images: Option<crate::format::Images>,
     pub via: Option<String>,
     /// The inputs are images merged into `output`, a page each (the last
     /// of three or more positionals names a PDF).
@@ -230,9 +269,13 @@ impl fmt::Display for ArgsError {
                 let expected = match flag.as_str() {
                     "--log-format" => "human or json",
                     "--page" => "a page number from 1",
+                    "--pages" => "page numbers and ranges between commas, such as 1-3,7, or all",
+                    "--dpi" => "a number from 1 to 10000, such as 150",
                     "--quality" => "a number from 1 to 100",
                     "--bitrate" => "kilobits a second, such as 128 or 320",
                     "--effort" => "fast, balanced, or max",
+                    "--dither" => "none, ordered, or diffusion",
+                    "--images" => "embed or names",
                     "--jobs" => "a number from 1",
                     "--delimiter" => "one character (such as ; or |) or tab",
                     "--audio-track" => "a track number from 1",
@@ -240,6 +283,9 @@ impl fmt::Display for ArgsError {
                     "--start" | "--end" => "seconds (12.5) or [hours:]minutes:seconds (1:30)",
                     "--layout" => "faststart, end, or fragmented",
                     "--codec" => "auto, copy, aac, or flac",
+                    "--colors" | "--threshold" | "--smoothing" | "--corners" | "--despeckle" => {
+                        TraceOptions::expected(flag.trim_start_matches('-'))
+                    }
                     "--width" | "--height" => "a whole number of pixels from 1 to 1048576",
                     "--fit" => "contain, cover, fill, or inside",
                     "--scale" => "a number above 0, such as 0.5",
@@ -368,8 +414,10 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
     let mut quality: Option<u8> = None;
     let mut bitrate: Option<u32> = None;
     let mut effort: Option<crate::format::Effort> = None;
+    let mut dither: Option<crate::format::Dither> = None;
     let mut delimiter: Option<u8> = None;
     let mut page: Option<u32> = None;
+    let mut drawn = DrawnArgs::default();
     let mut font: Option<String> = None;
     let mut resize = crate::image::size::ResizeOptions::default();
     let mut copy = crate::media::options::CopyOptions::default();
@@ -379,6 +427,8 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
     let mut dry_run = false;
     let mut strict = false;
     let mut adts_tags = false;
+    let mut trace = TraceOptions::default();
+    let mut images = None;
     let mut iterator = rest.into_iter();
     while let Some(arg) = iterator.next() {
         match arg.as_str() {
@@ -398,6 +448,23 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
                         });
                     }
                 });
+            }
+            "--pages" => {
+                let value = take_value(&mut iterator, "--pages")?;
+                drawn.pages = Some(crate::image::size::PageRanges::parse(&value).ok_or(
+                    ArgsError::InvalidValue {
+                        flag: "--pages".to_string(),
+                        value,
+                    },
+                )?);
+            }
+            "--dpi" => {
+                let value = take_value(&mut iterator, "--dpi")?;
+                let parsed = crate::image::size::parse_dpi(&value).map(Dpi);
+                drawn.dpi = Some(parsed.ok_or(ArgsError::InvalidValue {
+                    flag: "--dpi".to_string(),
+                    value,
+                })?);
             }
             "--quality" => {
                 let value = take_value(&mut iterator, "--quality")?;
@@ -432,6 +499,15 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
                     },
                 )?);
             }
+            "--dither" => {
+                let value = take_value(&mut iterator, "--dither")?;
+                dither = Some(crate::format::Dither::parse(&value).ok_or(
+                    ArgsError::InvalidValue {
+                        flag: "--dither".to_string(),
+                        value,
+                    },
+                )?);
+            }
             "--delimiter" => {
                 let value = take_value(&mut iterator, "--delimiter")?;
                 delimiter = Some(match value.as_str() {
@@ -460,14 +536,30 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
             }
             "--no-audio" => copy.no_audio = true,
             "--no-video" => copy.no_video = true,
+            "--no-subtitles" => copy.no_subtitles = true,
             "--strip-metadata" => copy.strip_metadata = true,
             "--drop-unsupported" => copy.drop_unsupported = true,
             "--adts-tags" => adts_tags = true,
+            "--images" => {
+                let flag = arg;
+                let value = take_value(&mut iterator, &flag)?;
+                images = crate::format::Images::parse(&value);
+                if images.is_none() {
+                    return Err(ArgsError::InvalidValue { flag, value });
+                }
+            }
             "--audio-track" | "--rotate" | "--start" | "--end" | "--layout" | "--codec" => {
                 let flag = arg;
                 let value = take_value(&mut iterator, &flag)?;
                 let parsed = parse_copy(&flag, &value, &mut copy);
                 if parsed.is_none() {
+                    return Err(ArgsError::InvalidValue { flag, value });
+                }
+            }
+            "--colors" | "--threshold" | "--smoothing" | "--corners" | "--despeckle" => {
+                let flag = arg;
+                let value = take_value(&mut iterator, &flag)?;
+                if trace.set(flag.trim_start_matches('-'), &value).is_none() {
                     return Err(ArgsError::InvalidValue { flag, value });
                 }
             }
@@ -492,10 +584,18 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
             _ => positionals.push(arg),
         }
     }
+    if page.is_some() && drawn.pages.is_some() {
+        return Err(ArgsError::Conflict(
+            "--page and --pages both choose the pages: give one",
+        ));
+    }
     if let Some(conflict) = resize.conflict() {
         return Err(ArgsError::Conflict(conflict));
     }
     if let Some(conflict) = copy.conflict() {
+        return Err(ArgsError::Conflict(conflict));
+    }
+    if let Some(conflict) = trace.conflict() {
         return Err(ArgsError::Conflict(conflict));
     }
     if positionals.is_empty() {
@@ -543,12 +643,16 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
         quality,
         bitrate,
         effort,
+        dither,
         delimiter,
         page,
+        drawn: Box::new(drawn),
         font,
         resize: Box::new(resize),
         copy: Box::new(copy),
         adts_tags,
+        trace,
+        images,
     })
 }
 

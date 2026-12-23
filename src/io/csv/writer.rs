@@ -45,6 +45,12 @@ impl<W: Write> CsvWriter<W> {
         self.sink
     }
 
+    /// What the records are written to: a buffer, for a caller that hands
+    /// it on in pieces.
+    pub fn sink_mut(&mut self) -> &mut W {
+        &mut self.sink
+    }
+
     fn write_field(&mut self, field: &str) -> io::Result<()> {
         if !needs_quoting(field, self.delimiter) {
             return self.sink.write_all(field.as_bytes());

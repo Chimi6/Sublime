@@ -184,7 +184,7 @@ fn push_scalar_text(tree: &Tree, node: u32, out: &mut String) {
                 push_float(out, number);
             }
         }
-        Data::Text(span) | Data::Datetime(span) | Data::Binary(span) => {
+        Data::Text(span) | Data::Number(span) | Data::Datetime(span) | Data::Binary(span) => {
             out.push_str(tree.str(span))
         }
         Data::Table(_) | Data::Array(_) => {}

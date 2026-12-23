@@ -60,7 +60,7 @@ pub struct Track {
     pub language: String,        // ISO 639-2 ("eng") or BCP 47; "und" when unstated
     pub name: String,
     pub enabled: bool,
-    pub video: Option<Video>,    // width, height, rotation (0/90/180/270 clockwise)
+    pub video: Option<Video>,    // width, height, rotation (0/90/180/270 clockwise), colour, mastering, light
     pub audio: Option<Audio>,    // sample_rate, channels, bits (0 when unstated)
     pub edits: Vec<Edit>,        // the edit list; empty: the media plays from 0
     pub frame: Option<ConstantFrame>, // uncompressed audio: bytes and ticks of one frame
@@ -158,8 +158,8 @@ An `Unknown` codec is carried to a container of the same family (through
 
 `Native::SampleEntry(bytes)` (ISO BMFF) or `Native::TrackEntry(bytes)`
 (Matroska): the track's description exactly as the source stored it. A
-muxer of the **same family** may copy it, which is how colour
-information, pixel aspect ratio, bit rates and whatever else the model
+muxer of the **same family** may copy it, which is how
+pixel aspect ratio, an ICC profile, bit rates and whatever else the model
 does not name survive an MP4-to-MOV copy. A muxer of another family
 ignores it and builds its description from `codec`, `config`, `video`
 and `audio`; whatever only `native` held is then lost, and the converter
@@ -175,6 +175,7 @@ for every container:
 |---|---|---|
 | `--no-audio` | `no_audio` | leave the audio tracks out |
 | `--no-video` | `no_video` | leave the video tracks out |
+| `--no-subtitles` | `no_subtitles` | leave the subtitle tracks out; the text track that names an MP4's chapters is not one of them and stays, linked to the tracks kept |
 | `--audio-track <n>` | `audio_track` | keep only the nth audio track, from 1 |
 | `--strip-metadata` | `strip_metadata` | no tags, cover art, dates, names, timed-metadata tracks |
 | `--rotate <90\|180\|270>` | `rotate` | turn the picture, on top of any turn it has (metadata only) |
@@ -188,8 +189,8 @@ not go used to be one more loss line under `converted-with-loss`
 (Matroska with H.264 into WebM gave a WebM of the sound alone; WebM with
 Vorbis into MP4 a silent MP4). Now every pair refuses such a copy before
 it writes anything, for every video, audio and subtitle track that was
-asked for (not left out by `--no-video`, `--no-audio` or
-`--audio-track`) and that the target cannot hold, and says so twice: the
+asked for (not left out by `--no-video`, `--no-audio`,
+`--no-subtitles` or `--audio-track`) and that the target cannot hold, and says so twice: the
 converter's error is `ConvertError::Unsupported` with the words
 (`StreamsUnsupported`'s `Display`: each track, the containers that hold
 it, and the three ways on), and beside it goes
@@ -436,7 +437,7 @@ codec delay has its first packet before zero.
   `media_time` a `CodecDelay` for audio (for Opus the pre-skip of its
   `OpusHead`, rewritten to match) and a shift for video, and an edit
   list of more pieces is flattened and reported. Chapters, attachments,
-  tags of single tracks, display size and colour have no place in
+  tags of single tracks and display size have no place in
   `Media`; rotation, subtitle and data tracks and whatever only `native`
   held have none in `Header`: each is reported as a loss by the pair
   that crosses. Not a loss, and not carried either way between the two
@@ -582,7 +583,8 @@ conversion runs, with two things changed under them
 `converters::sliced::Sliced` is the copy: `open(from, to, options,
 length, settings)` for a pair of `converters::media` (out of Matroska,
 WebM, Ogg, Opus, MPEG-TS or FLAC, and out of MP4, MOV, M4A or 3GP
-into those; only the pair the registry plans for the two formats, so
+into those, and of an MP3 or ADTS file into MP4, MOV, M4A or Matroska,
+which `converters::sound_copy` reads itself, twice; only the pair the registry plans for the two formats, so
 M4A into FLAC, the audio pair's with the audio family, is not one;
 `MediaPair` is run as `stream::run` a step at a time, `IntoIso` as
 `Pull` into `Mp4Writer` a packet at a time, `FromIso` as `bridge::Drain`

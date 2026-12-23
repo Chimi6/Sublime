@@ -22,6 +22,18 @@ src/io/ods/builtin.rs holds date format codes taken from LibreOffice's
 locale data (Copyright The Document Foundation and contributors), under the
 Mozilla Public License 2.0; that file is also available under it.
 
+src/io/wma/tables.rs holds the constants of the Windows Media Audio 1 and 2
+bit stream (prefix codes, band widths, line spectral pairs), numbers every
+decoder of the format must have. scripts/gen-wma-tables.py reads them out of
+FFmpeg's libavcodec/wmadata.h (Copyright 2002 The FFmpeg Project), under the
+GNU Lesser General Public License, version 2.1 or (at your option) any later
+version, and restates them; that file is also available under that license.
+The decoder beside it (src/io/wma) is written anew here; FFmpeg's was the
+reference for how the format behaves. All of src/io/wma is the `wma` family,
+which a build can leave out: it then holds none of those constants, and says
+of a .wma file that it is not in the build. How is in DOCS/CONTRIBUTING.md
+("Leaving Windows Media Audio out"). Nothing else in Sublime uses the file.
+
 src/io/deflate/inflate.rs follows techniques of libdeflate (Copyright 2016
 Eric Biggers, Copyright 2024 Google LLC; MIT License) in its fast loop: a
 table entry whose low bits are every bit a symbol consumes, the count of
@@ -45,6 +57,18 @@ not be used to endorse products derived from it without permission. Its
 arithmetic is written anew in Rust; src/io/opus/tables.rs holds the
 reference's constant tables, read out of the RFC's own text by
 scripts/gen-opus-tables.py.
+
+src/io/pdf/render/standard.bin holds outlines cut by
+scripts/gen-pdf-fonts.py from two sets of fonts, to stand for the 14
+standard PDF fonts:
+- Liberation Sans, Serif and Mono, Copyright 2012 Red Hat, Inc., digitized
+  data Copyright 2010 Google Corporation, with Reserved Font Names
+  Liberation, Arimo, Tinos and Cousine, under the SIL Open Font
+  License 1.1 (DOCS/licenses/OFL-1.1.txt). The cut outlines remain under
+  it and are not named by a reserved name.
+- DejaVu Sans, Copyright 2003 Bitstream, Inc. and 2006 Tavmjong Bah, DejaVu's
+  own changes in the public domain, under the Bitstream Vera and Arev licences
+  (DOCS/licenses/DejaVu.txt).
 
 The Linux downloads (not a build from source, unless made with
 scripts/build-linux.sh) contain the GNU C Library, glibc, linked

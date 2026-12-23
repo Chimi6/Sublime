@@ -38,7 +38,7 @@
     conversion, recorded with the rejected ones in
     `DOCS/benchmarks/wasm.md`. No relaxed-SIMD instructions: Firefox
     does not have them on.
-- `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`
+- `cargo fmt` (here and in `wasm/`), `cargo clippy --all-targets -- -D warnings`, and `cargo test`
   must pass before every commit. A change that touches the library also
   runs `scripts/check-wasm.sh` (the three modules build, their smoke
   tests pass, they convert to the same bytes, and they fit
@@ -109,15 +109,19 @@ switch the code reads.
 | Family | Formats |
 |---|---|
 | `data` | CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists (XML and binary) |
+| `data-extra` | SQLite (read), NumPy arrays (npy, npz), vCard, iCalendar: apart from `data` for the size of its bundle (turns `data` on) |
 | `spreadsheets` | Excel (xlsx), OpenDocument spreadsheet (ods) |
 | `documents` | Markdown, Markdown events (markdown-json), HTML, text, Word (docx), OpenDocument text (odt), RTF, EPUB |
 | `pdf` | PDF (and the fonts it is set in) |
 | `iwork` | Pages, pages-json, Numbers |
-| `images` | PNG, JPEG, WebP, BMP, TGA, QOI, PBM, PGM, PPM, PAM, ICO, CUR, TIFF |
+| `images` | PNG, GIF (read, its first frame), JPEG, WebP, BMP, TGA, QOI, PBM, PGM, PPM, PAM, ICO, CUR, TIFF |
 | `heic` | HEIC (turns `images` on) |
-| `svg` | SVG, drawn by our own renderer (turns `images` on; shares the font reader with `pdf`) |
+| `pdf-render` | no format of its own: PDF pages drawn as pictures (turns `pdf` and `images` on; without it a PDF gives only the largest image on a page) |
+| `svg` | SVG, drawn by our own renderer, and pictures traced into it (turns `images` on; shares the font reader with `pdf`) |
+| `animation` | APNG, and GIF, WebP and PNG with every frame, read and written, the GIF writer among them (turns `images` on) |
 | `audio` | WAV, AIFF, FLAC, MP3, AAC (ADTS); and the ALAC, Vorbis and Opus decoders (no format of their own: they are the sound of M4A, Ogg and Matroska files, decoded when `media` is in the build too) |
 | `media` | The video and audio containers, copied stream for stream: MP4, MOV, M4A, 3GP, Matroska (mkv), WebM, Ogg, Opus, MPEG-TS; and FLAC files as streams (carried: `audio`'s format, no codec) |
+| `wma` | Windows Media Audio 1 and 2 (`.wma`, and the sound of `.asf` and `.wmv`), read (turns `audio` and `media` on; see Leaving Windows Media Audio out) |
 | `game` | z64, v64, n64 |
 
 The rule is one line: a converter is in a build when the families of
@@ -145,6 +149,19 @@ compiled with `media` or `heic`, and its other modules (`demux`, `entry`,
 reads the same switches (`wasm/Cargo.toml`): its media exports (`file_*`,
 `mux_*`, `demux_*`, `aux_*`) are in modules with media only, and the loaders
 import `sublime-media.js` only for a module that has them.
+
+### Images and animation
+
+A page that converts photos should not carry palettes, dithering and an
+encoder of frames, so `images` has only what reads an animation as a still
+image: `io::gif::{reader, lzw}`, `io::webp::animation`, and the model and
+canvas they share (`image::animation`). It takes the first frame of a GIF, a
+WebP or a PNG and reports the others as a loss. `animation` adds the rest:
+`image::planner`, `io::gif::{compress, palette, writer}`,
+`io::png::animation`, `io::webp::frames`, `converters::frames`, the `apng`
+format, and in the module `openAnimation` and `createAnimationEncoder`. GIF
+is `images`' format, read there and not written: the codec table has no writer
+for it without `animation`, and `png -> gif` says which family brings one.
 
 ### Audio and media
 
@@ -177,7 +194,7 @@ Audio only (`any(feature = "audio", not(feature = "trimmed"))`), and so
 not in a media-only build: `audio::{samples, checked, fit, pcm}` (`Spec`,
 `Block`, `AudioSink`, `Collect`, the adapters, PCM packing),
 `io::flac::{bits, decode, encode, lpc, rice, sign, reader, writer}`
-(`read_flac`, `FlacWriter`), `io::{wav, aiff, id3, mp3, aac, alac}` but for what the AAC
+(`read_flac`, `FlacWriter`), `io::{wav, aiff, id3, mp3, aac, alac, asf}` but for what the AAC
 encoder reads (MP3 reads and writes ID3, which no container does here), `converters::audio`; without
 it `converters/absent/audio.rs` stands in for the last, with what the
 WebAssembly module asks before it encodes samples.
@@ -211,7 +228,11 @@ read a container (`ogg`, `opus`, `mkv`, `webm`, `ts`, `mp4`, `mov`,
 `3gp`) and write an audio format but M4A, the sound decoded by
 `audio::decode`, the streaming decoder the browser's `decodeAudio`
 runs, so the two decode a file alike. The decoders are `audio`'s,
-compiled without `media` but used by nothing there but `.aac` files.
+compiled without `media` but used by nothing there but `.aac` and
+Windows Media files (`io::asf`, the container, is `audio`'s, `io::wma`,
+the codec, the `wma` family's: the
+pairs from `wma` read through `converters::decoded`, which feeds
+`audio::decode` a file for the container pairs too).
 With both, the pairs from `m4a` and from those containers into FLAC
 stand in for the stream copies of the same names (the registry leaves
 the copies out) and hand a FLAC track to the copy, which they look up
@@ -239,6 +260,30 @@ tests the bundles' sets and each of `audio` and `media` alone (`ci.yml`, job fam
 builds the browser bundles. Run `cargo clippy --all-targets --features
 <set> -- -D warnings` for a set your change touches.
 
+### Leaving Windows Media Audio out
+
+One file carries constants that are not our own: `src/io/wma/tables.rs`,
+numbers of the Windows Media Audio bit stream that
+`scripts/gen-wma-tables.py` reads out of FFmpeg's `libavcodec/wmadata.h`,
+under the LGPL 2.1 or later (NOTICE). The decoder that uses it, the rest of
+`src/io/wma`, is written here, and nothing outside that folder uses the
+file. The folder is the `wma` family; the container, `src/io/asf`, is
+written from Microsoft's specification, holds nothing of FFmpeg's, and is
+`audio`'s.
+
+A plain `cargo build`, the full modules and `sublime-audio` have the family.
+To build without it, name the others:
+
+    cargo build --release --features data-extra,spreadsheets,documents,iwork,heic,svg,animation,pdf-render,audio,media,game
+
+(for the module, the same with `--manifest-path wasm/Cargo.toml --target
+wasm32-unknown-unknown`), and for the `sublime-audio` bundle take `,wma` out
+of its line in `scripts/check-bundles.sh`. Such a build does not compile
+the folder. It refuses `.wma`, `.asf` and `.wmv` by name ("it comes with the
+wma family"), and `decodeAudio` and `probeAudio` describe such a file and
+refuse its codec (`src/io/absent/wma.rs`). CI builds and tests that set, so
+it keeps working.
+
 ## Fidelity contract
 
 - `Lossless`: the output carries everything the input did for every valid input.
@@ -262,6 +307,52 @@ PDF's). A hop from a document format into a data format carries the
 document's tables and nothing else, so the planner never puts one after
 such a converter, however many document formats lie between. Take the
 declaration away when the reader learns tables and the paths come back.
+
+## What to report
+
+People convert Word to Markdown to get the text. A line about fonts on
+every file would teach them to read none of the lines, so what a file
+loses is one of three things:
+
+1. **A loss** (`context.loss`, exit code 2, `converted-with-loss`): the
+   file held words, data or a picture that are not in the output, or
+   something said about them that is not: deleted text, a header, hidden
+   text, a picture, a filled-in field that is dropped, a comment, the
+   formula behind a value, the fact that a sheet or row was hidden. Ask
+   whether a reader who had only the output would be missing something
+   the author put there. Transparent pixels laid on white are a loss by
+   this: what was to show through is gone, and cannot be got back.
+2. **A warning** (`context.warning`, no change of status): nothing of that
+   is missing, but the reader should know. The thing is there in another
+   form or place (an equation as text, a chart as its numbers, a text box
+   after the body, several YAML documents as an array), or what went is
+   about the content without being it (a highlight, a shape with no text,
+   a data validation rule, metadata, a resolution).
+3. **Nothing**: what the format has no place for by its nature, in every
+   file: fonts, sizes, colours, alignment and page setup into Markdown,
+   the scripts and styles of a web page. The declared fidelity says it, and
+   the command line prints that with the path; that is the one line.
+
+Then:
+
+- Keep rather than report, where keeping is little work.
+- Say each kind once, with its count, never once per occurrence, and say
+  nothing when there is none: a header that holds only a page number, an
+  empty form field and an icon marked as decoration are none.
+- Say what became of the thing, not only that it went, where a reader
+  would ask: "12 formulas were saved as their values".
+- The declared fidelity names every loss that can be reported.
+
+Documents and spreadsheets share one list of what can be left out,
+`Item` in `src/document/left_out.rs`, with the words and the weight of
+each, so a thing is called the same whatever the pair. A reader counts
+what it meets and the model has no place for (`Document::left_out`, or a
+`LeftOut` of its own); `left_out::of` adds what the model holds and the
+target does not, from the model alone, so a new writer adds a `Target`
+there and a new reader adds nothing; the converter calls
+`left_out::report` once. A new pair gets its lines in
+`tests/left_out.rs`: a small file with each such thing, and every line
+that is said of it.
 
 ## Tiers
 

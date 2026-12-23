@@ -39,8 +39,8 @@ The API (`sublime.js`):
   also converts to its own format (`convert(png, "png", "png", { width:
   64 })`), and the resize is reported in `losses`.
   An option the conversion does not use comes back in `warnings`, along
-  with anything the converters warned of in this file (an image not
-  found, raw HTML dropped); a value out of range fails the conversion.
+  with anything the converters warned of in this file (a text box
+  written after the text, a cell's validation rule left out); a value out of range fails the conversion.
   `status` is `converted`, `converted-with-loss`, `failed` (the message
   is the error), `no-path`, or `unknown-format`. It is
   `converted-with-loss` when this file lost something (`losses` is not
@@ -128,7 +128,7 @@ Each entry of a format's `read_options` and `write_options`:
   are listed in camel case: `expectedDuration` or
   `"expected-duration"`). `probe` takes none.
 - `type`: `integer` (with `min`, and `max` when there is one), `number`
-  (`scale`: with `min`, which the value must be above), `choice` (with
+  (`scale`: with `min`, which the value must be above; `dpi`, 1 to 10,000), `choice` (with
   `values`, the strings allowed), or `text` (`sizes` is sizes between
   commas; an array of numbers is joined so).
 - `default`: what is used when the option is absent, where that is one
@@ -137,13 +137,23 @@ Each entry of a format's `read_options` and `write_options`:
   part, and `delimiter` is detected when read and a comma when written.
 - `description`: one line for a label or tooltip.
 
-The options are `quality`, `effort`, `sheet`, `page`, and `delimiter`,
+The options are `quality`, `effort`, `sheet`, `page`, `pages` and `dpi`
+(PDF pages drawn, below), and `delimiter`,
 the resize options every image writer takes: `width`, `height`,
 `fit` (`contain`, `cover`, `fill`, `inside`), `scale`, and for ICO
 `sizes` (see `DOCS/RESIZING.md`), and those of the media containers:
-`no-audio`, `no-video`, `audio-track`, `strip-metadata`, `rotate`,
+`no-audio`, `no-video`, `no-subtitles`, `audio-track`, `strip-metadata`, `rotate`,
 `start`, `end`, `layout` and `drop-unsupported` (see Video and audio
-files below), ADTS's `adts-tags` and M4A's `codec` (see AAC and M4A). Two more
+files below), ADTS's `adts-tags` and M4A's `codec` (see AAC and M4A), and
+SVG's `colors`, `threshold`, `smoothing`, `corners` and `despeckle` (see
+Tracing a picture into SVG), and
+HTML's `images`, for a document's pictures: `embed` puts them in the page
+as `data:` URIs, `names` makes each `src` the picture's path in the source
+file, percent-encoded (`decodeURIComponent` gives the entry's name in the
+EPUB, Word, OpenDocument or Pages package; RTF has no files in it, and its
+pictures are numbered), and says in `losses` that they are not carried. When
+absent, pictures are embedded, except from EPUB, where `src` is the file
+name alone: a picture book as one string takes far more memory. Two more
 types come with them: `boolean`, and `time` (seconds as a number, or
 `[hours:]minutes:seconds` as text).
 For a conversion, offer the source format's `read_options` and the
@@ -182,6 +192,153 @@ font covers is left out, a loss, and `result.uncovered` says in which
 scripts, as for a PDF, so a page can fetch a font and convert again. Fonts
 the file itself embeds (`@font-face` with a `data:` URL; TrueType, OpenType
 or WOFF) are used without asking.
+
+## Tracing a picture into SVG: `openTracer`
+
+`convert(png, "png", "svg", options)` traces any raster picture the module
+reads into a drawing: flat areas of colour with lines and curves for
+edges, a view box, and no bitmap in it. It is made for logos, icons and
+line art; a photo comes out, in bounded time and size, with a warning that
+it is not. For a page with sliders, open the picture once and trace it as
+often as the options change:
+
+```js
+const tracer = await sublime.openTracer(bytes, "png"); // or an ImageData alone
+slider.oninput = async () => {
+  const drawn = await tracer.trace({ colors: 6, smoothing: Number(slider.value) });
+  if (drawn.status === "converted-with-loss") preview.innerHTML = drawn.svg;
+};
+// ... when the page is done with it
+tracer.close();
+```
+
+The same code runs on the three loaders. In a build with the svg family:
+the full modules and `sublime-images-svg`; ship `sublime-trace.js` beside
+the loader (`bundles.json` lists it in `files`, and says `tracing: true`).
+
+| Option | Values | Default | |
+|---|---|---|---|
+| `colors` | `"auto"`, 2 to 64, `"bw"` | `"auto"` | How many colours, transparency not counted; fewer, with a warning, when no more cover an area of their own. `auto`: as many as the picture is found to have, 24 at most by its flat areas. `bw`: black shapes on white. |
+| `threshold` | 0 to 255 | found from the picture | With `bw` only (refused otherwise): what is darker is black. |
+| `smoothing` | 0 to 100 | 50 | How far a curve may pass from the picture's edge. 0 keeps every wobble; 100 gives the fewest curves. |
+| `corners` | 0 to 100 | 50 | How readily a turn is a sharp corner. 0 rounds them all. |
+| `despeckle` | 0 to 10,000 | 4 | Areas of fewer pixels take the colour around them. |
+
+`formats()` lists them under `svg`'s `write_options` (`colors` as an
+`integer` with `values` for the two words it takes besides).
+
+- **`trace(options, { signal })`** resolves to `{ status, svg, bytes,
+  message, width, height, colors, nodes, warnings, losses }`: `svg` the
+  drawing as a string and `bytes` the same as UTF-8; `colors` the fills in
+  it, `"#rrggbb"` (`"#rrggbbaa"` when see-through), the bottom first;
+  `nodes` how many points its lines and curves join at. `status` is
+  `"converted-with-loss"` (a tracing always is), `"failed"` with the reason
+  in `message` for an option it does not take, or `"cancelled"`.
+- **Stale runs end by themselves.** A call to `trace` cancels the run
+  before it on the same tracer; so do `close()` and an aborted `signal`.
+  The cancelled call resolves with `status: "cancelled"`: nothing is
+  thrown. Work is done in steps of some milliseconds with the page's events
+  let in between; a run ends at the next step.
+- **What a run finds is kept for the next**: with only `smoothing` or
+  `corners` changed, the colours and edges are not looked for again, and
+  with only `despeckle` changed the colours are not. At 1000 by 1000
+  pixels in the fast module a change takes 5 to 20 ms
+  (`DOCS/benchmarks/trace.md`); a JPEG's colours, told from what its compression
+  leaves, 50 to 150.
+- **Memory**: a picture held takes about 15 bytes a pixel, 20 once it was
+  traced with `bw`; at most 16 are held at once.
+- `openTracer` rejects a picture it cannot read, and an SVG. After a crash
+  the picture is gone with the module's memory: `trace` rejects, and the
+  page opens it again.
+
+With an opaque picture the first path is a rectangle of the background's
+colour, which a page can leave out for a drawing without one: the shapes
+have holes where it shows through. How it is done, and what traces badly:
+`DOCS/formats/svg.md`, "Tracing a picture".
+
+## PDF pages
+
+`convert(pdf, "pdf", "png", options)` draws a page into any image format:
+the first, or `{ page: 3 }`, or several with `{ pages: "1-3,7,9-" }` or
+`{ pages: "all" }`, which come back as a ZIP of a file each. The size is
+`dpi` (150 when nothing is asked), `width`, `height` and `fit`, or `scale`.
+
+For a viewer, `openPdf` reads the file once and draws its pages as they
+are asked for, to pixels, in all three loaders alike:
+
+```js
+const pdf = await sublime.openPdf(bytes);       // a Uint8Array or ArrayBuffer, copied
+pdf.pageCount;                                  // 14
+pdf.pageSize(1);                                // { width: 612, height: 792 }, in points
+
+const stale = new AbortController();
+const page = await pdf.render(1, { width: 900 * devicePixelRatio, signal: stale.signal });
+context.putImageData(new ImageData(page.data, page.width, page.height), 0, 0);
+page.losses;                                    // what was not drawn as the file has it, by name
+
+await pdf.close();                              // lets the file go
+```
+
+`pageSize(page)` is the page as it is shown, cropped and turned; pages
+count from 1. `render(page, options)` resolves to `{ page, width, height,
+data, losses }`: `data` is a `Uint8ClampedArray` of opaque RGBA that is the
+caller's own. Its size is one of
+
+- `width` or `height` in pixels, the other following from the page's shape;
+  with both, `fit` as for `convert` (`contain` when not said);
+- `scale`, a factor on points, as PDF.js has it: `scale: 1` is 72 dots an
+  inch, `scale: devicePixelRatio * 96 / 72` a page at its paper size;
+- `dpi`; 150 when no size is asked.
+
+An option it does not know is refused by name. The page is drawn from the
+file at each size, so zooming is a new `render` and always sharp; the file,
+its fonts, its colour spaces and its small pictures are not read again.
+
+**Abandoning a drawing.** `signal` is an `AbortSignal`. A drawing runs in
+steps of a quarter of a megapixel (some milliseconds each), and between two
+of them the signal is looked at: an aborted one rejects with the signal's
+reason (an `AbortError`) and its memory is free at once. So a viewer aborts
+the last page's or the last zoom's drawing when the next is wanted:
+
+```js
+let last = null;
+async function show(number, width) {
+  last?.abort();
+  last = new AbortController();
+  try {
+    return await pdf.render(number, { width, signal: last.signal });
+  } catch (error) {
+    if (error.name !== "AbortError") throw error;
+    return null;                                // a newer one took its place
+  }
+}
+```
+
+The first step runs the page's content (reading fonts and decoding images)
+and is the one that is not cut short: some milliseconds for most pages, up
+to a second for one full of large scans. Under `sublime.js` the steps run
+where the caller does, giving other events a turn every 12 ms: use it in a
+worker for a page that must not stutter. Under `sublime-threads.js` they run
+in its worker, and other calls run between them.
+
+Several drawings, of one file or more, may be under way at once and take
+turns; at most 64 files are open and 64 drawings under way. `close()` lets a
+file go, its drawings finishing. After a crash (`Sublime was reloaded`) open
+the file again.
+
+Text in the file's own fonts is drawn in them, and text in the 14 standard
+ones (and Arial, Times New Roman, Courier New) in outlines the module
+carries. Another font that is not in the file is looked for by name among
+those added with `addFont`, then drawn in the standard one most like it (a
+loss, by name); characters those lack, Chinese or Arabic say, come from any
+font added that has them, and are left out, a loss, when none has. Fonts may
+be added after the file is opened.
+
+`openPdf` rejects for what is not a PDF and for one that asks for a password
+(the message says `password`); encrypted files that ask for none open. It is
+in the full modules and the `sublime-pdf` bundle; ship `sublime-pdf.js`
+beside the loader with those (`files` in `bundles.json` lists it).
+`DOCS/formats/pdf.md` says what is drawn and how.
 
 ## Image size and orientation: `probeImage`
 
@@ -303,6 +460,120 @@ A page that used to build a PAM file around `ImageData` to hand to
 (for JPEG) about 30 ms. Inside the module the PAM header and its row
 copies cost under 5 ms; the rest of the difference to `encodeRGBA` is
 the alpha channel.
+
+## Animations a frame at a time
+
+GIF, animated PNG and animated WebP convert into each other like any files
+(`convert(bytes, "gif", "apng")`; `png` is a still image, `apng` an
+animation). For a page that edits them, `openAnimation` gives an
+animation's frames one at a time and `createAnimationEncoder` takes frames
+one at a time, in a module with the animation family (the full modules and
+`sublime-images-animation`; the other image bundles read an animation's first
+frame and report the others as a loss). No more than one canvas
+is held on the way in and two on the way out, however long the animation is.
+
+```js
+const animation = sublime.openAnimation(bytes, { maxPixels: 40_000_000 });   // Uint8Array or ArrayBuffer; the format is told by its content
+// { format, width, height, plays, frameCount, delays, duration, broken, warnings }
+const { width, height, plays } = animation;
+const encoder = sublime.createAnimationEncoder("gif", { width, height, plays, quality: 90 });
+for (const frame of animation) {
+  // frame.data: Uint8ClampedArray, RGBA, the whole canvas as a player shows it
+  context.putImageData(new ImageData(frame.data, width), 0, 0);
+  context.fillText("hello", 10, 20);
+  encoder.addFrame(context.getImageData(0, 0, width, height), { delay: frame.delay });
+}
+const { bytes: gif, losses } = encoder.finish();
+```
+
+On the threaded loader every call returns a promise: `await
+sublime.openAnimation(bytes)`, `for await (const frame of animation)`,
+`await encoder.addFrame(...)`. Calls are taken in order whether or not each
+is awaited. `for await` works on the plain loader too. The small and the
+fast module share `sublime.js`, so all three modules have the same calls. The
+loaders import `sublime-animation.js` for them: ship it beside the loader.
+
+**An animation** has `format` ("gif", "apng", "webp", or "png" for a PNG
+without frames, which is an animation of one), `width` and `height`, `plays`
+(how often it plays in all, 0 without end), `frameCount`, `delays` (every
+frame's, in milliseconds) and `duration` (their sum). All of it is known when
+`openAnimation` returns, before any frame is decoded: the file's blocks are
+stepped over once, nothing decompressed, which takes about as long as copying
+the file. (Only a PNG that is cut short has its frames decoded, to tell which
+are whole.)
+
+**Broken files give what they have.** A file cut short or damaged is not an
+error: `nextFrame()` gives every whole frame before the break and then `null`,
+and `broken` says why: `{ code, message, frame }`, `code` "truncated" or
+"damaged", `frame` the first that is not to be had. It is null for a sound
+file. A cut is known at once, and `frameCount` counts the whole frames;
+damage inside a frame's image data is found when it is reached. `warnings`
+(`[{ code, message }]`) is what was wrong and read past: "no-trailer" (a GIF
+without its end mark, perhaps cut after a frame), "trailing-data" and
+"short-image". Only a file with no whole frame, no animation, or too large a
+canvas makes `openAnimation` throw, an `AnimationError` whose `code` is
+"truncated", "damaged", "not-animation" or "too-large".
+
+**`maxPixels`** is the most pixels (width times height) a canvas may have. It
+is compared with the size in the file's header, before room is made for any
+pixels; the file's own bytes are in the module by then. Without it the limit
+is 134,217,728.
+
+- `nextFrame()`: the next frame, or `null` after the last: `{ index, width,
+  height, data, delay, shownDelay, delayFraction, changed }`. `data` belongs
+  to the caller: each frame has an array of its own, which no later call
+  touches, so several can be held, changed or transferred. `changed` is the rectangle `{ x, y, width,
+  height }` outside which the frame is the one before it: what a page has to
+  draw again.
+- `rewind()`: starts again from the first frame. A frame is drawn over the
+  ones before it, so there is no stepping back but through the start.
+- `close()`: lets go of the file, whose bytes the module holds. A loop over
+  the frames closes the animation when it ends or is left.
+
+**Timing** is what the file says: `delay` in milliseconds, and
+`delayFraction`, `[numerator, denominator]` in seconds, exact. Browsers show a
+frame whose delay is 10 ms or less for 100 ms; `shownDelay` is the delay with
+that rule applied. Play frames by `shownDelay`, write them with `delay` (or
+hand the frame over as it is, which keeps the fraction).
+
+**An encoder** is made by `createAnimationEncoder(format, options)`, `format`
+"gif", "apng" or "webp" (lossless):
+
+| Option | Meaning |
+|---|---|
+| `width`, `height` | the canvas: every frame is this size |
+| `plays` | how often it plays; 0, the default, is without end |
+| `effort` | `"fast"`, `"balanced"` or `"max"`, as for `convert` |
+| `quality`, `dither` | GIF, for frames of more than 256 colours: 1 to 100 (default 90), and `"diffusion"`, `"ordered"` or `"none"` |
+| `colors` | GIF: the most colours of a palette, 2 to 256, transparency not counted |
+| `lossy` | GIF: 0 (none, the default) to 200: how much colours may change for a smaller file. 40 halves a film clip |
+| `palette` | GIF and APNG: the palette of every frame, kept in its order: RGBA bytes or a list of `[r, g, b, a]`, 256 at most. An APNG keeps every pixel exact, translucent ones too, and refuses a frame with another colour; a GIF's frames are set in it. With a fully transparent colour in it, frames can leave out what did not change |
+| `mergeRepeats` | `true` leaves out a frame the same as the one before it, which is shown for the time of both |
+| `alpha` | APNG: `false` when no frame has transparency, for a smaller file |
+| `frameCount` | APNG: how many frames there will be, when it is known; then nothing is written over at the end |
+| `onData(bytes, position)` | gives the file as it is made instead of keeping it; a promise it returns is waited for on the threaded loader. The last call may be for a position already written (the count of frames, the size) |
+
+- `observe(pixels)`: before the first `addFrame`, for a GIF of one palette. Show
+  it every frame (or some), then add them all: the palette is chosen for
+  everything shown and no frame has another, so nothing flickers. Without it
+  a frame that needs a palette of its own gets one: larger for few changes,
+  closer in colour. Takes what `addFrame` takes.
+- `addFrame(pixels, { delay })`: the whole canvas as RGBA, not
+  premultiplied: a typed array, an `ImageData`, or a frame of `nextFrame`,
+  which brings its delay. `delayFraction` gives the delay as a fraction
+  instead. The rectangle that changed, how the frame is disposed of and its
+  palette are worked out here; `changed` may say what to compare, when the
+  page knows. The array can be used again when the call returns.
+- `size`: the bytes made so far. A frame is written when the next one is
+  given, which decides what becomes of it, so `size` and `onData` run one
+  frame behind and every `addFrame` but the first adds to them. A search for
+  a file under some size can `close()` as soon as `size` is past it.
+- `finish()`: `{ bytes, losses }`, the file (null with `onData`) and what the
+  format could not hold of the frames, in words.
+- `close()`: drops an encoder that is not to be finished.
+
+What is dropped, blended and rounded, and the odd files that are read, are in
+`DOCS/formats/gif.md`.
 
 ## MP3 and samples from an AudioBuffer
 
@@ -455,14 +726,14 @@ const m4a = sublime.convert(wavBytes, "wav", "m4a", { bitrate: 192 });
   |---|---|
   | `"aac"` | AAC: the sound encoded (an ADTS stream's frames copied, as they are AAC already) |
   | `"flac"` | FLAC in M4A, lossless: a FLAC file's frames copied as they are, other sound decoded and encoded as FLAC |
-  | `"copy"` | the source's stream as it is, never encoded: a FLAC file's frames, an ADTS stream's AAC; refused for anything else (WAV, AIFF, MP3) |
+  | `"copy"` | the source's stream as it is, never encoded: a FLAC file's frames, an ADTS stream's AAC, an MP3's frames (few players take MP3 in an M4A file); refused for samples (WAV, AIFF) |
   | `"auto"` (or absent) | the module's default, below |
 
   The defaults, and what each module can do:
 
   | Module | `convert` into `m4a`, `codec` absent | `remux` into `m4a`, `codec` absent | `codec: "aac"` | `codec: "flac"` |
   |---|---|---|---|---|
-  | full modules (`sublime*.wasm`) and `sublime-audio` | AAC encoded (WAV, AIFF, FLAC, MP3), an ADTS stream's AAC copied | the FLAC frames of a FLAC file copied | `convert` encodes; `remux` is `no-path` (it never encodes) | FLAC: copied from a FLAC file (`convert` and `remux`), encoded from WAV, AIFF, MP3 or ADTS (`convert`) |
+  | full modules (`sublime*.wasm`) and `sublime-audio` | AAC encoded (WAV, AIFF, FLAC, MP3), an ADTS stream's AAC copied | the frames of a FLAC, MP3 or ADTS file copied | `convert` encodes; `remux` is `no-path` (it never encodes), but for an ADTS stream, copied | FLAC: copied from a FLAC file (`convert` and `remux`), encoded from WAV, AIFF, MP3 or ADTS (`convert`) |
   | `sublime-media` (no audio family) | the FLAC frames of a FLAC file copied | the same | `no-path`: this module converts nothing into AAC (the message says so; `createAudioEncoder` is what encodes there) | the FLAC frames of a FLAC file copied |
 
   A FLAC cut (`start`, `end`) on the media module keeps whole frames, while the audio module cuts exactly to the sample.
@@ -494,7 +765,7 @@ const decoding = sublime.decodeAudio(file, { start: 30, end: 90 });
 // whether or not the loop below has begun.
 const { sampleRate, channels: count, decodable, codec } = await decoding.info;
 if (!decodable) {
-  // Described, but no decoder here for `codec` (WMA in ASF, AC-3, ...):
+  // Described, but no decoder here for `codec` (AC-3, protected WMA, ...):
   // the loop below would reject with codec-unsupported. Check first.
 }
 for await (const { channels, frameOffset } of decoding) {
@@ -510,7 +781,8 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
 - **What is decoded.** WAV (RIFF, RF64, the extensible format) and AIFF
   and AIFF-C with 8, 16, 24 and 32-bit integers and 32 and 64-bit
   floats; FLAC; MP3 (MPEG-1, 2 and 2.5 Layer III); AAC in ADTS frames
-  (a `.aac` file); and the first audio track of a container:
+  (a `.aac` file); Windows Media Audio 1 and 2 (`.wma`, `.asf`, and the
+  sound of `.wmv`); and the first audio track of a container:
 
   | Codec | MP4, MOV, M4A, 3GP | Matroska, WebM | Ogg (`.ogg`, `.opus`) | MPEG-TS |
   |---|---|---|---|---|
@@ -525,14 +797,16 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   Anything else is described (`probeAudio`, `decodable: false`) and
   refused by name; check `decodable` (in `probeAudio`'s answer, or
   `await decoding.info`) before counting on the samples, since a file
-  whose header reads (an ASF file's, say) is described before its codec
+  whose header reads is described before its codec
   is found to have no decoder here, and its decoding then rejects: `AudioDecodeError` with `code: "codec-unsupported"`
   and `codec` (`ac3`, `eac3`, ...). That includes files of a codec of
   their own there is no decoder for: MPEG audio Layer II and I (`.mp2`,
-  `.mp1`; `codec` `mp2`, `mp1`, also in MPEG-TS) and ASF (`.wma`;
-  `container` `asf`, `codec` `wma`, the message naming WMA 1, 2, 9
-  Professional, Lossless or Voice from the stream's format tag, and
-  `codec` `asf` for another codec in ASF). `not-audio` is for a file
+  `.mp1`; `codec` `mp2`, `mp1`, also in MPEG-TS), and what else an ASF
+  file (`container` `asf`) may hold: Windows Media Audio 9 Professional,
+  Lossless and Voice (`codec` `wma`, the message naming which; `wma` with
+  `decodable: true` is version 1 or 2), another codec (`asf`), and a file
+  protected by DRM (`wma-drm`), which can be decoded nowhere but in the
+  player that holds its licence. `not-audio` is for a file
   that holds no audio at all, or none of a format told apart here.
 - **Warnings.** `warnings` (in `probeAudio`'s answer and the summary)
   is an array of `{ code, message }`: `code` a short name to match on,
@@ -545,14 +819,17 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   | `aac-channel-left-out` | an AAC channel the stream's setup does not list |
   | `aac-coupling-left-out` | an AAC coupling channel (it adds to others) |
   | `aac-damaged-silence` | damaged AAC packets, made silence (the message counts them) |
-  | `packets-dropped` | Vorbis or Opus packets whose framing is damaged, dropped |
+  | `wma-damaged-silence` | damaged WMA frames, made silence (the message counts them) |
+  | `packets-dropped` | Vorbis or Opus packets, or an ASF file's, whose framing is damaged, dropped |
+  | `asf-cut-short` | an ASF file with fewer data packets than its header counts |
   | `opus-concealed` | Opus frames the reference decoder would conceal, silence or started cold here |
   | `ogg-links-dropped` | a later link of a chained Ogg file coded otherwise than the first (another codec, rate or channels): it and the links after it |
   | `decoder-note` | anything else a decoder says (read `message`) |
 
   `notes`, in the summary only, has the same shape and says how the
-  work was done when nothing is known to be wrong. One code so far:
-  `ogg-start-by-position`, a span of an Ogg file was jumped to. If the
+  work was done when nothing is known to be wrong:
+  `ogg-start-by-position`, a span of an Ogg file was jumped to, and
+  `asf-start-by-time`, one of an ASF file (`.wma`). If the
   file is damaged and a page is missing in the part not read (rare),
   the span lies later than in a whole decode.
 
@@ -648,12 +925,13 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   on the thread that called.
 - **`probeAudio`.** Reads the file's start only, and its end where the
   length is told there (an Ogg file's last page, an MPEG-TS file's last
-  PES packet of the audio, a fragmented MP4's last fragment), and answers:
+  PES packet of the audio, a fragmented MP4's last fragment, an ASF
+  file's last packets when its header does not say), and answers:
 
   | Field | What it is |
   |---|---|
-  | `container` | the file's format: `wav`, `aiff`, `flac`, `mp3`, `aac` (ADTS), `mp4`, `mov`, `matroska` (WebM too), `ogg`, `mpegts`, and for the refused ones `mp2`, `mp1`, `asf` |
-  | `codec` | `pcm`, `flac`, `mp3`, `aac`, `alac`, `vorbis`, `opus`, or the name of one not decoded (`ac3`, `eac3`, `mp2`, `wma`, ...) |
+  | `container` | the file's format: `wav`, `aiff`, `flac`, `mp3`, `aac` (ADTS), `mp4`, `mov`, `matroska` (WebM too), `ogg`, `mpegts`, `asf` (`.wma`, `.asf`, `.wmv`), and for the refused ones `mp2`, `mp1` |
+  | `codec` | `pcm`, `flac`, `mp3`, `aac`, `alac`, `vorbis`, `opus`, `wma`, or the name of one not decoded (`ac3`, `eac3`, `mp2`, `wma-drm`, ...; `wma` too for its later codecs: see `decodable`) |
   | `sampleRate` | frames a second of what `decodeAudio` gives: the decoder's rate where it differs from the container's (Opus at 48,000; HE-AAC at twice its core's rate, found from the first frame where the setup does not say) |
   | `channels` | channels of what `decodeAudio` gives |
   | `bitDepth` | bits a sample of the source, for the codecs that keep them: PCM (as stored: 8 to 32 for integers, 32 or 64 for floats, a WAV's valid bits when it states fewer), FLAC and ALAC. `null` for every lossy codec (MP3, AAC, Vorbis, Opus, AC-3, ...), which has none: its samples are the decoder's floats |
@@ -662,7 +940,7 @@ const summary = await sublime.decodeAudio(file, { chunkFrames: 8192, onChunk: (c
   | `estimated` | `frames` and `duration` are worked out from the file's size, or (Matroska and WebM, but for FLAC, which states its length) from the segment's Duration, which is kept to a millisecond and counts the last block whole: the decoding may give more or fewer frames (an hour of ffmpeg's AAC in Matroska said 54 more than it decodes to) |
   | `decodable` | whether `decodeAudio` decodes the codec in this build |
   | `warnings` | `{ code, message }` for what the setup says will not be decoded as it was made (HE-AAC whose band replication keeps the core's rate); see **Warnings** |
-  | `startOffsetUs` | where frame 0 sits on the file's own clock, in microseconds: 0 for a file that is audio alone; for MP4, MOV, M4A and 3GP the gaps the track's edit list starts with and a late first sample folded in, the same number `openDemuxer` gives the track as `startUs` (a phone's recording whose sound starts 200 ms after its picture says 200000); `null` for Matroska, WebM, Ogg and MPEG-TS, where only the packets' times would say |
+  | `startOffsetUs` | where frame 0 sits on the file's own clock, in microseconds: 0 for a file that is audio alone; for MP4, MOV, M4A and 3GP the gaps the track's edit list starts with and a late first sample folded in, the same number `openDemuxer` gives the track as `startUs` (a phone's recording whose sound starts 200 ms after its picture says 200000); for ASF the first packet's time; `null` for Matroska, WebM, Ogg and MPEG-TS, where only the packets' times would say |
 - **Which track.** `decodeAudio(source, { track })` and
   `probeAudio(source, { track })` take the audio track of a file that
   has several by its place among the audio tracks, from 0 (the default:
@@ -846,7 +1124,7 @@ is written: `status` is `failed` and `error` says which streams and what
 holds each (see Errors below). A whole stream does not vanish unasked: a
 page that only checks `status.startsWith("converted")` never ships a
 video without its picture or its sound. To go ahead anyway, leave the
-stream out (`noVideo`, `noAudio`, `audioTrack`) or pass
+stream out (`noVideo`, `noAudio`, `noSubtitles`, `audioTrack`) or pass
 `dropUnsupported: true`, which drops each such stream and reports it in
 `losses` ("track 2 (audio, vorbis) was dropped: mp4 does not hold it").
 Two things are left out without being asked, each with its loss, because
@@ -863,6 +1141,7 @@ each, as for any format; a name may be written `noAudio` or
 |---|---|---|---|
 | `no-audio` | boolean | leaves the audio tracks out | every container that holds video |
 | `no-video` | boolean | leaves the video tracks out (writing `m4a` does it by itself) | the same |
+| `no-subtitles` | boolean | leaves the subtitle tracks out (a film with subtitles into `mp4`, which cannot hold them); chapters are not subtitles and stay where the target holds them | the same |
 | `audio-track` | integer, from 1 | keeps only that audio track | all |
 | `drop-unsupported` | boolean | drops each video, audio or subtitle stream the target cannot hold, with a loss, where the copy is otherwise refused | all |
 | `strip-metadata` | boolean | leaves out tags, cover art, creation dates, names, chapter titles, timed-metadata tracks | all |
@@ -898,7 +1177,8 @@ if (out.error?.code === "stream-unsupported") {
   // Offer what holds everything, or to go ahead without those streams:
   const kinds = new Set(out.error.streams.map((stream) => stream.kind));
   const dropped = sublime.convert(bytes, "mkv", "webm", { dropUnsupported: true });
-  // or { noVideo: kinds.has("video"), noAudio: kinds.has("audio") }; or re-encode.
+  // or { noVideo: kinds.has("video"), noAudio: kinds.has("audio"),
+  //      noSubtitles: kinds.has("subtitle") }; or re-encode.
 }
 ```
 
@@ -918,7 +1198,8 @@ if (out.error?.code === "stream-unsupported") {
   stream as it is, empty when none does.
 
 Nothing is written of a refused copy. The message names the options
-as a page passes them (`noVideo`, `noAudio`, `dropUnsupported`). On the
+as a page passes them (`noVideo`, `noAudio`, `noSubtitles`,
+`dropUnsupported`). On the
 command line the same refusal, naming its flags (`--no-video`), is exit
 code 1 with the message, and with `--log-format json` an
 event beside the error: `{"event":"streams_unsupported","converter":
@@ -1055,7 +1336,13 @@ await sublime.remux(file, "mp4", "mkv");                      // MP4 into Matros
 await sublime.remux(file, "mov", "webm", { noAudio: true });  // a phone's VP9 into WebM
 await sublime.remux(file, "flac", "mkv");                     // a FLAC file into Matroska
 await sublime.remux(file, "flac", "m4a");                     // ... or into M4A (the FLAC frames, in every module)
+await sublime.remux(file, "mp3", "mp4");                      // an MP3 file's frames into MP4, MOV, M4A or Matroska
+await sublime.remux(file, "aac", "mkv");                      // an ADTS stream's too
 ```
+
+An MP3 or ADTS file (modules with the audio family) is read twice before
+the first byte is written out, once to count its frames: `out.read` is
+about twice its size.
 
 An MP4, MOV, M4A or 3GP file is read by its index: its boxes where
 they lie (the index may be at the end), 64 KB at a time, then its
@@ -1446,9 +1733,9 @@ What each container states, and what is made of the rest:
 | `keyframeCount` | sync samples | blocks marked key | access units with an IDR picture, a recovery point or a random access picture |
 | `offset` | every sample's | every sample's (a laced frame's own bytes too), or -1 for a whole track that is stripped or deflated | -1 |
 | `description`, packets | as stored | as stored (`CodecPrivate`); VP9 has none (`null`), and its `codecString`, bit depth, chroma and size are read from the first key frame, with the least level its picture's size allows | **converted:** see below |
-| `edits`, `rotation`, `matrix`, `creationTime`, `name` of a handler | stated | `edits` is empty, `rotation` 0, `creationTime` `null`: not read (Matroska's projection and date) | not stated |
+| `edits`, `rotation`, `matrix`, `creationTime`, `name` of a handler | stated | `edits` is empty; `rotation` from Projection's roll (quarter turns of a flat picture; else 0), `matrix` never; `creationTime` from DateUTC | not stated |
 | `encoderDelay`, `padding` | edit list, `iTunSMPB` | `CodecDelay`, and the last block's `DiscardPadding`; else Opus's pre-skip | 0: not stated |
-| `colour`, `hdr` | `colr`, `mdcv`, `clli`, else the stream | Matroska's `Colour` code points, else the stream; mastering display and light levels from the stream's first key picture | the stream |
+| `colour`, `hdr` | `colr`, `mdcv`, `clli`, else the stream | Matroska's `Colour` (the code points, MasteringMetadata, MaxCLL, MaxFALL), else the stream (its first key picture). In every container what the container states wins over the stream, field by field, and the stream fills in what it leaves out | the stream |
 | cut short | the index stops at the last whole sample, with a `truncated` warning | the same | the last PES packet is taken as it is |
 
 **A transport stream's packets are converted, not passed as stored.**
@@ -1649,7 +1936,7 @@ The muxer:
 - `addVideoChunk(chunk, metadata)`, `addAudioChunk(chunk, metadata)`: an
   encoder's output callback, as it is.
 - `addTrack(config, { timescale, language, name, rotation, encoderDelay,
-  padding, colorSpace, pixelAspect, sampleEntry })`: a track from a decoder
+  padding, colorSpace, hdr, pixelAspect, sampleEntry })`: a track from a decoder
   config;
   returns its number. Before the first chunk. `encoderDelay` and
   `padding` (samples of a channel, or a video track's ticks) are what
@@ -1671,9 +1958,16 @@ The muxer:
   `bt2020-ncl`; or H.273 numbers) is written as a `colr` box, `nclx` with
   `fullRange` in MP4, `nclc` in MOV; `pixelAspect` (`{ num, den }`, or from
   the config's `displayAspectWidth` and `displayAspectHeight`) as `pasp`
-  when it is not square. Every video track gets a `btrt` (its largest
+  when it is not square. In WebM and Matroska the same goes into the
+  track's Colour element; what is null or left out is not stated, but
+  for `fullRange`, which is then limited (in every format, when anything
+  else is given). `hdr` (`{ masteringDisplay, maxCll, maxFall }`, as a
+  demuxer's track has it) is written as `mdcv` and `clli` (`SmDm` and
+  `CoLL` for VP8 and VP9), or in Colour. Give `colorSpace` whenever you
+  know it: Firefox's VP9 encoder leaves the stream's colour unknown and
+  VP8 has no field for BT.709, and a player then guesses. Every video track gets a `btrt` (its largest
   sample, its highest bit rate over a second, its mean).
-- `addDescription(track, config, { colorSpace, pixelAspect })` and
+- `addDescription(track, config, { colorSpace, hdr, pixelAspect })` and
   `copySamples(track, demuxer, sourceTrackId, first, count, { atTicks, dtsAtTicks })`:
   see "Samples copied beside encoded ones".
 - `addChunk(track, chunk, meta)`: `chunk` is an `EncodedVideoChunk` or
@@ -1736,6 +2030,12 @@ const { endTicks } = await mux.copySamples(video, demuxer, source.id, from, coun
   next chunk and before `finish`; copy a second or two at a time and let
   the sound take turns. Sound is copied the same way: take the packet
   before the cut too, and give `encoderDelay` the samples to skip.
+- **The colour of copied samples.** One description speaks for a whole
+  WebM or Matroska track (and for any track with its sets in band, or of
+  VP8, VP9 or AV1): give `addTrack` the source's, `{ colorSpace:
+  source.colour, hdr: source.hdr }`. Where the samples copied are of
+  another colour than the track states, or are VP8 or VP9 and it states
+  none, `finish` says so in `warnings`.
 - **Decode times, one of two ways a track.** Left out everywhere (no
   `dtsAtTicks`, no `meta.dts` on the track's chunks), they are worked out
   over the whole track, across the joins, with one delay. Or give them
@@ -1882,7 +2182,7 @@ await writable.close();
   bit depth are written from its codec string.
 - **Layout.** There is one: leave `layout`, `faststart`, `fragmented`,
   `reserve` and `fragmentDuration` out (any but `end` is refused).
-  `rotation` has no place in these files and is not written.
+  `rotation` is not written in these files.
 - **`onData` and `finish`.** Pieces come in order: the header, a
   cluster at a time, then the seek index (Cues). `finish` then calls
   `onData` three more times with positions near the file's start: the
@@ -1908,7 +2208,8 @@ await writable.close();
   which are decoded with them. Padding given when the other tracks have
   gone on for more than two seconds after the sound's last chunks comes
   too late to be written: `finish` says so. `colorSpace` and
-  `pixelAspect` are not written in these files.
+  `hdr` are the track's Colour element; `pixelAspect` is not written in
+  these files.
 - **Seeking and duration** come at `finish`, written back through
   `onData` at their places (the three calls above): no room is reserved
   at the front. A file whose sink went no further back plays from the
@@ -2096,7 +2397,7 @@ has the measurements.
 ## Bundles
 
 A page that converts one kind of file can load a module with only those
-formats. The zip holds seven bundles beside the full modules, each small
+formats. The zip holds ten bundles beside the full modules, each small
 and fast like them, and threaded where threads pay (the image and audio
 writers run on threads; the data and document converters barely do) and
 for media, so that a page on the threaded loader has one (a stream copy
@@ -2106,14 +2407,17 @@ and `sublime-<bundle>-threads.wasm`:
 
 | Bundle | Families (formats) | Small: bytes, gzip, brotli | Fast | Threaded |
 |---|---|---|---|---|
-| `sublime` | every one | 3,695,287, 1,587,983, 1,257,416 | 6,045,007, 2,222,868, 1,673,327 | 5,731,348, 2,232,978, 1,688,539 |
-| `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 537,110, 236,554, 199,941 | 770,800, 300,806, 242,966 | 764,801, 312,496, 254,299 |
-| `sublime-images-heic` | images and heic: the same and HEIC | 843,865, 361,246, 298,099 | 1,313,673, 489,162, 385,380 | 1,399,345, 544,582, 424,781 |
-| `sublime-images-svg` | images and svg: the raster formats and SVG drawn into them | 998,500, 434,988, 356,046 | 1,531,869, 588,328, 460,895 | 1,468,490, 591,312, 466,973 |
-| `sublime-audio` | audio and media: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 826,616, 379,187, 317,352 | 1,352,399, 515,742, 404,652 | 1,370,233, 552,286, 433,921 |
-| `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (of the audio codecs, only `createAudioEncoder`'s AAC encoder) | 735,426, 341,202, 287,408 | 1,216,036, 468,384, 370,047 | 1,145,268, 471,884, 374,523 |
-| `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists, Excel, OpenDocument spreadsheet | 568,033, 249,053, 207,179 | 882,086, 336,944, 265,428 | none |
-| `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,633,275, 1,139,365, 909,351 | 4,136,100, 1,545,043, 1,177,339 | none |
+| `sublime` | every one | 5,932,522, 2,654,658, 2,108,027 | 9,974,869, 3,749,411, 2,829,046 | 9,319,924, 3,712,863, 2,815,102 |
+| `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF, and a GIF's first frame | 588,081, 258,661, 217,613 | 843,113, 328,685, 264,088 | 827,357, 338,578, 273,982 |
+| `sublime-images-heic` | images and heic: the same and HEIC | 894,832, 383,262, 315,651 | 1,384,766, 516,916, 405,720 | 1,459,378, 569,611, 444,395 |
+| `sublime-images-svg` | images and svg: the raster formats, SVG drawn into them, and pictures traced into SVG | 1,168,522, 508,455, 416,179 | 1,799,669, 691,817, 540,703 | 1,704,638, 689,531, 544,054 |
+| `sublime-images-animation` | images and animation: the same, and GIF, APNG and WebP with every frame, read and written (`openAnimation`, `createAnimationEncoder`) | 710,817, 310,634, 257,339 | 1,070,256, 411,305, 324,488 | 1,036,581, 418,957, 333,737 |
+| `sublime-pdf` | pdf-render, pdf and images: PDF pages drawn into the raster formats and, with `openPdf`, for a viewer; images set as PDFs | 1,505,438, 755,943, 639,893 | 2,227,794, 956,931, 775,538 | 2,102,502, 952,884, 780,602 |
+| `sublime-audio` | audio, media and wma: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), WMA (read), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 1,648,442, 750,245, 611,782 | 2,844,429, 1,060,021, 814,168 | 2,768,514, 1,084,563, 835,812 |
+| `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (of the audio codecs, only `createAudioEncoder`'s AAC encoder) | 838,618, 385,443, 321,139 | 1,407,801, 537,268, 416,650 | 1,318,554, 539,288, 421,201 |
+| `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists, Excel, OpenDocument spreadsheet | 696,163, 299,281, 247,183 | 1,117,469, 416,276, 324,194 | none |
+| `sublime-data-extra` | data-extra, data and spreadsheets: the same, and SQLite (read), NumPy, vCard, iCalendar | 860,342, 368,043, 301,919 | 1,401,418, 515,362, 397,207 | none |
+| `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,749,821, 1,189,761, 949,689 | 4,326,919, 1,617,602, 1,231,027 | none |
 
 A bundle converts between its own formats exactly as the full module
 does, byte for byte, and loads the same way:
@@ -2142,9 +2446,11 @@ what the bundle converts (so `formatFor("photo.heic")` is `null` in
 back `unknown-format` with a message naming the bundle's families:
 `'heic' (HEIC image) is not in this build: it comes with the heic family,
 and this build has the images family`. `encodeRGBA` and `encodeRGB` in a
-bundle without images (`audio`, `media`, `data`) come back the same way for any
-image format. A bundle with neither PDF nor SVG (`images`, `images-heic`, `audio`,
-`media`, `data`) has no fonts to take: `addFont` throws "fonts are for writing
+bundle without images (`audio`, `media`, `data`, `data-extra`) come back the same way for any
+image format. In `sublime-documents.wasm` a PDF is read for its
+text and written, and its pages are not drawn: `openPdf` throws "PDF pages
+are not drawn in this build". A bundle with neither PDF nor SVG (`images`, `images-heic`, `audio`,
+`media`, `data`, `data-extra`) has no fonts to take: `addFont` throws "fonts are for writing
 PDF and drawing SVG, which are not in this build" and `uncovered(text)` finds nothing.
 The video and audio containers are the `media` family, which
 `sublime-audio.wasm` is built with beside `audio`: it, its fast and its
@@ -2207,7 +2513,8 @@ for a page that picks the smallest module covering a conversion:
   page). `loader`: the script that loads it.
 - `files`: every script to ship beside the module, the loader first:
   for `sublime-threads.js` its worker, `sublime-threads-worker.js`;
-  `sublime-media.js` for a module with the media family, and
+  `sublime-media.js` for a module with the media family,
+  `sublime-trace.js` for one with the svg family, and
   `sublime-decode.js` for one with the audio or the media family (it
   holds `decodeAudio`'s and `createAudioEncoder`'s code; the loaders import
   each only for a module that has it). An updater that installs the
@@ -2226,6 +2533,8 @@ for a page that picks the smallest module covering a conversion:
   `sublime-decode.js`). `media`: whether it has the video and audio
   containers (`remux`, `probe`, `createMuxer`: the media family; its
   loaders then import `sublime-media.js`).
+- `tracing`: whether it traces pictures into SVG (`openTracer`: the svg
+  family; its loaders then import `sublime-trace.js`).
 - `encodeAudio`: the audio formats `encodeAudio` writes in the module:
   `wav`, `aiff`, `flac`, `mp3` and `aac` with the audio family, and
   `m4a` (AAC in an M4A file) with media too; empty without audio.

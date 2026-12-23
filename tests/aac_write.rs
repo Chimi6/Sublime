@@ -56,6 +56,7 @@ fn options(quality: Option<u8>, bitrate: Option<u32>, effort: Effort) -> Convert
         quality,
         bitrate,
         effort: Some(effort),
+        dither: None,
         ..ConvertOptions::default()
     }
 }

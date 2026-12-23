@@ -26,7 +26,7 @@ impl std::fmt::Display for PngError {
 
 impl std::error::Error for PngError {}
 
-const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+pub(super) const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
 
 /// What the reader dropped, one note per kind.
 #[derive(Debug, Default)]
@@ -36,15 +36,17 @@ pub struct PngNotes {
     /// when it gives one from 1 to 8: the rows are turned upright.
     pub orientation: Option<u16>,
     pub dropped_chunks: Vec<[u8; 4]>,
+    /// Frames of an animation (`acTL`) that are not the image read.
+    pub other_frames: u32,
 }
 
 #[derive(Clone)]
-struct Header {
-    width: u32,
-    height: u32,
-    depth: u8,
-    color: u8,
-    interlaced: bool,
+pub(super) struct Header {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) depth: u8,
+    pub(super) color: u8,
+    pub(super) interlaced: bool,
 }
 
 impl Header {
@@ -74,6 +76,17 @@ pub fn read_png(bytes: &[u8]) -> Result<(Image, PngNotes), PngError> {
     read_png_from(&mut source)
 }
 
+/// The resolution, when it is one someone chose: not the 72 or 96 per inch
+/// that writers put where they know none, nor a broken header's.
+#[inline(never)]
+pub fn chosen_density(across: f64, down: f64) -> Option<(f64, f64)> {
+    let is_plausible = |value: f64| (1.0..=10_000.0).contains(&value);
+    let is_screens = [72.0, 96.0]
+        .iter()
+        .any(|screen| (across - screen).abs() < 1.0 && (down - screen).abs() < 1.0);
+    (is_plausible(across) && is_plausible(down) && !is_screens).then_some((across, down))
+}
+
 /// Where rows go when a PNG is read row by row: `start` once with the
 /// dimensions, then `row` with each row's pixels in the hub layout, top
 /// to bottom.
@@ -81,9 +94,15 @@ pub trait RowSink {
     fn start(&mut self, width: u32, height: u32, color: ColorType) -> std::io::Result<()>;
     fn row(&mut self, pixels: &[u8]) -> std::io::Result<()>;
     /// The resolution the file records, in pixels per inch across and
-    /// down, when it records one; readers call it before `start`. Only
-    /// a sink with a physical size (a PDF page) uses it.
+    /// down, when it records one; readers call it before `start`. A
+    /// sink with a physical size (a PDF page) sizes the image by it, and
+    /// one whose format records it writes it.
     fn density(&mut self, _across: f64, _down: f64) {}
+    /// Whether the sink does something with `density`; when not, a
+    /// resolution someone chose is said to be dropped.
+    fn keeps_density(&self) -> bool {
+        false
+    }
     /// The ICC colour profile the image is in, when the file carries
     /// one; readers call it before `start`. Sinks that can embed a
     /// profile (PNG, JPEG) keep it, so the colours stay what they were,
@@ -95,6 +114,11 @@ pub trait RowSink {
     /// mark on), when it carries one; readers call it before `start`.
     /// True when the sink keeps it.
     fn exif(&mut self, _exif: &[u8]) -> bool {
+        false
+    }
+    /// Whether the format written has no transparency, so that pixels
+    /// that have some are laid on white: a loss to report.
+    fn lays_on_white(&self) -> bool {
         false
     }
     /// The image's stored pixels are shown turned or mirrored, as Exif
@@ -197,7 +221,7 @@ const PIECE: usize = 256 * 1024;
 const OUTPUT_STEP: usize = 256 * 1024;
 /// The longest chunk read whole (IHDR, PLTE, tRNS); IDAT and ancillary
 /// chunks stream through the piece buffer.
-const MAX_WHOLE_CHUNK: usize = PIECE;
+pub(super) const MAX_WHOLE_CHUNK: usize = PIECE;
 
 /// Reads a PNG from a stream: chunks are pulled in pieces, the image
 /// data is inflated as it arrives, and each row is unfiltered into the
@@ -232,7 +256,7 @@ fn read_png_inner(
     reader: &mut dyn Read,
     mut sink: Option<&mut Oriented<'_>>,
 ) -> Result<(Image, PngNotes), RowsError> {
-    let mut source = Source::new(reader);
+    let mut source = Source::new(Box::new(reader));
     if source.exact(SIGNATURE.len())? != SIGNATURE {
         return Err(PngError("not a PNG: bad signature".to_string()).into());
     }
@@ -242,6 +266,9 @@ fn read_png_inner(
     let mut notes = PngNotes::default();
     let mut decoder: Option<Decoder> = None;
     let mut deep_rows = false;
+    // An animation's frames, and whether the image read is the first.
+    let mut frames = 0u32;
+    let mut is_frame = false;
     let mut chunks = || -> Result<(), RowsError> {
         loop {
             let head = source.exact(8)?;
@@ -353,6 +380,11 @@ fn read_png_inner(
                         notes.dropped_chunks.push(kind);
                     }
                 }
+                b"acTL" if decoder.is_none() && length == 8 => {
+                    let data = source.whole_chunk(length, &kind)?;
+                    crc = crc32_update(crc, data);
+                    frames = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                }
                 b"IEND" => {
                     if length != 0 {
                         return Err(PngError("IEND chunk with data".to_string()).into());
@@ -368,7 +400,9 @@ fn read_png_inner(
                         ))
                         .into());
                     }
-                    if !notes.dropped_chunks.contains(other) {
+                    is_frame |= other == b"fcTL" && decoder.is_none();
+                    let is_animation = matches!(other, b"acTL" | b"fcTL" | b"fdAT");
+                    if !is_animation && !notes.dropped_chunks.contains(other) {
                         notes.dropped_chunks.push(*other);
                     }
                     let mut remaining = length;
@@ -398,25 +432,29 @@ fn read_png_inner(
     let decoder = decoder.ok_or_else(|| PngError("no IDAT chunk".to_string()))?;
     let image = decoder.finish()?;
     notes.sixteen_bit = header.depth == 16 && !deep_rows;
+    notes.other_frames = frames.saturating_sub(u32::from(is_frame));
     Ok((image, notes))
 }
 
 /// Buffered input read in pieces; chunk headers and small chunks come
 /// out whole, long chunks come out piece by piece.
-struct Source<'a> {
-    reader: &'a mut dyn Read,
+pub(super) struct Source<'a> {
+    reader: Box<dyn Read + 'a>,
     buffer: Vec<u8>,
     start: usize,
     end: usize,
+    /// How much was read of the input.
+    pub(super) read: u64,
 }
 
 impl<'a> Source<'a> {
-    fn new(reader: &'a mut dyn Read) -> Source<'a> {
+    pub(super) fn new(reader: Box<dyn Read + 'a>) -> Source<'a> {
         Source {
             reader,
             buffer: vec![0; PIECE],
             start: 0,
             end: 0,
+            read: 0,
         }
     }
 
@@ -432,6 +470,7 @@ impl<'a> Source<'a> {
                 Ok(0) => return Ok(false),
                 Ok(count) => {
                     self.end += count;
+                    self.read += count as u64;
                     return Ok(true);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -441,7 +480,7 @@ impl<'a> Source<'a> {
     }
 
     /// Exactly `count` bytes, which must fit the buffer.
-    fn exact(&mut self, count: usize) -> Result<&[u8], PngError> {
+    pub(super) fn exact(&mut self, count: usize) -> Result<&[u8], PngError> {
         while self.end - self.start < count {
             if !self.fill()? {
                 return Err(PngError("chunk cut short".to_string()));
@@ -453,7 +492,7 @@ impl<'a> Source<'a> {
     }
 
     /// Up to `max` bytes, at least one unless the input has ended.
-    fn take(&mut self, max: usize) -> Result<&[u8], PngError> {
+    pub(super) fn take(&mut self, max: usize) -> Result<&[u8], PngError> {
         if self.start == self.end && !self.fill()? {
             return Ok(&[]);
         }
@@ -463,7 +502,7 @@ impl<'a> Source<'a> {
         Ok(slice)
     }
 
-    fn whole_chunk(&mut self, length: usize, kind: &[u8; 4]) -> Result<&[u8], PngError> {
+    pub(super) fn whole_chunk(&mut self, length: usize, kind: &[u8; 4]) -> Result<&[u8], PngError> {
         if length > MAX_WHOLE_CHUNK {
             return Err(PngError(format!(
                 "{} chunk too long",
@@ -473,7 +512,7 @@ impl<'a> Source<'a> {
         self.exact(length)
     }
 
-    fn check_crc(&mut self, computed: u32, kind: &[u8; 4]) -> Result<(), PngError> {
+    pub(super) fn check_crc(&mut self, computed: u32, kind: &[u8; 4]) -> Result<(), PngError> {
         let stored = self.exact(4)?;
         let stored = u32::from_be_bytes([stored[0], stored[1], stored[2], stored[3]]);
         if stored != computed {
@@ -501,7 +540,7 @@ const THREADS: bool = crate::threads::AVAILABLE;
 /// A large image's inflater runs on a thread of its own, fed the pieces
 /// as they are read and handing back what they inflate to, so reading,
 /// checking, unfiltering, and the sink run beside it instead of after.
-struct Decoder {
+pub(super) struct Decoder {
     zlib_header: Vec<u8>,
     inflater: Inflater,
     rows: Rows,
@@ -612,7 +651,7 @@ fn inflate_pieces(mut inflater: Inflater, shared: &Shared) -> Result<(), Inflate
 }
 
 impl Decoder {
-    fn new(
+    pub(super) fn new(
         header: &Header,
         palette: &[[u8; 3]],
         transparency: &[u8],
@@ -655,7 +694,7 @@ impl Decoder {
         decoder
     }
 
-    fn feed(
+    pub(super) fn feed(
         &mut self,
         mut piece: &[u8],
         mut sink: Option<&mut (dyn RowSink + '_)>,
@@ -760,7 +799,10 @@ impl Decoder {
 
     /// Waits for the inflating thread to finish what it was given and
     /// takes its rows; nothing to do for an image decoded here.
-    fn settle(&mut self, mut sink: Option<&mut (dyn RowSink + '_)>) -> Result<(), RowsError> {
+    pub(super) fn settle(
+        &mut self,
+        mut sink: Option<&mut (dyn RowSink + '_)>,
+    ) -> Result<(), RowsError> {
         if !THREADS {
             return Ok(());
         }
@@ -843,7 +885,7 @@ impl Decoder {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Image, PngError> {
+    pub(super) fn finish(mut self) -> Result<Image, PngError> {
         if !self.rows.done {
             return Err(PngError("image data cut short".to_string()));
         }
@@ -1087,7 +1129,7 @@ impl From<InflateError> for PngError {
     }
 }
 
-fn parse_header(data: &[u8]) -> Result<Header, PngError> {
+pub(super) fn parse_header(data: &[u8]) -> Result<Header, PngError> {
     if data.len() != 13 {
         return Err(PngError("bad IHDR length".to_string()));
     }
@@ -1380,7 +1422,7 @@ fn paeth(left: u8, up: u8, up_left: u8) -> u8 {
 }
 
 /// The hub color type the file's pixels become.
-fn output_color(header: &Header, transparency: &[u8]) -> ColorType {
+pub(super) fn output_color(header: &Header, transparency: &[u8]) -> ColorType {
     let keyed = !transparency.is_empty();
     match header.color {
         0 => {

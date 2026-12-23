@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 
 use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Location, Tier};
 use crate::converters::pages_to_json::package_error;
+use crate::document::left_out::{Target, report};
 use crate::event::Context;
 use crate::format::formats;
 use crate::io::docx::read_docx;
@@ -20,7 +21,7 @@ impl Converter for DocxToPages {
         &self,
         mut input: Input<'_>,
         output: &mut dyn Write,
-        _context: &mut Context<'_>,
+        context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
         let mut bytes = Vec::new();
         input.read_to_end(&mut bytes)?;
@@ -29,6 +30,7 @@ impl Converter for DocxToPages {
             message: error.to_string(),
         })?;
         drop(bytes);
+        report(&document, Target::Pages, NAME, context);
         let mut sink = std::io::BufWriter::with_capacity(64 * 1024, &mut *output);
         write_owned_package_to(document, &mut sink).map_err(package_error)?;
         sink.flush()?;

@@ -21,6 +21,7 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::io;
 
 use super::{Audio, Codec, Header, Kind, MediaError, MediaSink, Notes, Packet, Steps, Track};
+use crate::io::isobmff;
 use crate::io::ogg::codecs::opus_samples;
 use crate::media::{self, Data, Demuxer, Edit, Media, TrackKind};
 
@@ -253,7 +254,10 @@ pub fn shared_track(track: &Track, index: usize, presentation: Option<u64>) -> m
     shared.video = track.video.map(|video| media::Video {
         width: video.width,
         height: video.height,
-        rotation: 0,
+        rotation: video.rotation,
+        colour: video.colour,
+        mastering: video.mastering,
+        light: video.light,
     });
     shared.audio = track.audio.map(|audio| media::Audio {
         sample_rate: audio.sample_rate.round().clamp(0.0, f64::from(u32::MAX)) as u32,
@@ -291,8 +295,10 @@ pub fn shared_media(header: &Header) -> (Media, Vec<String>) {
     if !header.chapters.is_empty() {
         losses.push("chapters are left out: the target has no place for them".to_string());
     }
-    if !header.attachments.is_empty() {
-        losses.push("attached files are left out: the target has no place for them".to_string());
+    let (metadata, attached) = header.pictures_as_tags();
+    if !attached.is_empty() {
+        let names = attached.iter().map(|attachment| attachment.name.as_str());
+        losses.push(media::said::attachments_left_out(names));
     }
     // Tags that only restate the track entry of an older file are no
     // loss; the others are named.
@@ -314,27 +320,18 @@ pub fn shared_media(header: &Header) -> (Media, Vec<String>) {
         .iter()
         .filter_map(|track| track.video)
         .any(|video| {
-            let anamorphic = video.display_width > 0
+            video.display_width > 0
                 && video.display_height > 0
-                && (video.display_width, video.display_height) != (video.width, video.height);
-            // Zero and 2 are "not stated", as they are in H.273.
-            let stated = video.colour.is_some_and(|colour| {
-                let codes = [colour.matrix, colour.transfer, colour.primaries];
-                colour.range != 0 || codes.iter().any(|code| *code != 0 && *code != 2)
-            });
-            anamorphic || stated
+                && (video.display_width, video.display_height) != (video.width, video.height)
         });
     if shaped {
-        losses.push(
-            "the display size and colour description of the video are left to the stream itself"
-                .to_string(),
-        );
+        losses.push("the display size of the video is left to the stream itself".to_string());
     }
     let media = Media {
         timescale: 1000,
         duration,
         tracks,
-        metadata: header.metadata.clone(),
+        metadata,
     };
     (media, losses)
 }
@@ -353,6 +350,25 @@ pub struct Lane {
     /// last packet decodes past it.
     opus_end: Option<i64>,
     is_opus: bool,
+}
+
+/// What a copy says when it leaves a Dolby Vision configuration behind.
+pub const DOLBY_LEFT_OUT: &str = "the Dolby Vision configuration is left out";
+
+/// What a video track's MP4 sample `entry` says of its colour that the
+/// stream model has no place for.
+fn entry_losses(entry: &[u8]) -> Vec<String> {
+    let mut losses = Vec::new();
+    for found in isobmff::index::entry_children(entry) {
+        if isobmff::colour::DOLBY.contains(&&found.kind) {
+            losses.push(DOLBY_LEFT_OUT.to_string());
+        }
+        let profile = matches!(found.payload.get(..4), Some(b"prof" | b"rICC"));
+        if &found.kind == b"colr" && profile {
+            losses.push("the video's colour profile (ICC) is left out".to_string());
+        }
+    }
+    losses
 }
 
 /// The stream model's track for a shared one, and how its packets'
@@ -386,8 +402,16 @@ pub fn stream_track(
     track.video = shared.video.map(|video| super::Video {
         width: video.width,
         height: video.height,
+        colour: video.colour,
+        mastering: video.mastering,
+        light: video.light,
         ..Default::default()
     });
+    if let Some(media::Native::SampleEntry(entry)) = &shared.native
+        && kind == Kind::Video
+    {
+        losses.extend(entry_losses(entry));
+    }
     if shared.video.is_some_and(|video| video.rotation != 0) {
         losses
             .push("the picture's rotation is left out: the target has no place for it".to_string());

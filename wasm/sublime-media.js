@@ -73,9 +73,9 @@ const MUXER_OPTIONS = [
   "video", "audio", "tracks", "chapters", "cover",
 ];
 const TRACK_OPTIONS = [
-  "timescale", "language", "name", "rotation", "encoderDelay", "padding", "colorSpace", "pixelAspect", "sampleEntry",
+  "timescale", "language", "name", "rotation", "encoderDelay", "padding", "colorSpace", "hdr", "pixelAspect", "sampleEntry",
 ];
-const DESCRIPTION_OPTIONS = ["colorSpace", "pixelAspect"];
+const DESCRIPTION_OPTIONS = ["colorSpace", "hdr", "pixelAspect"];
 const COPY_OPTIONS = ["atTicks", "dtsAtTicks"];
 /** A chunk's `meta`: its own, and what WebCodecs hands an output callback beside a chunk. */
 const CHUNK_OPTIONS = ["timestamp", "duration", "type", "key", "dts", "description", "decoderConfig", "svc", "alphaSideData"];
@@ -87,7 +87,7 @@ function chain(value, next) {
 }
 
 // WebCodecs' names for colours (`VideoColorSpaceInit`) as the H.273 code
-// points a `colr` box holds.
+// points a `colr` box and Matroska's Colour hold.
 const PRIMARIES = { bt709: 1, bt470bg: 5, smpte170m: 6, bt2020: 9, smpte432: 12 };
 const TRANSFERS = { bt709: 1, smpte170m: 6, linear: 8, "iec61966-2-1": 13, pq: 16, hlg: 18 };
 const MATRICES = { rgb: 0, bt709: 1, bt470bg: 5, smpte170m: 6, "bt2020-ncl": 9 };
@@ -108,6 +108,21 @@ function colourLine(space) {
     return undefined;
   }
   return `${codes.join(",")},${space.fullRange ? 1 : 0}`;
+}
+
+/** High dynamic range metadata as `openDemuxer` gives a track's `hdr`, as the module's `mastering` and `light` lines. */
+function hdrLines(hdr) {
+  if (!hdr) {
+    return {};
+  }
+  const { masteringDisplay, maxCll, maxFall } = hdr;
+  if (masteringDisplay != null && masteringDisplay.length !== 10) {
+    throw new TypeError("hdr.masteringDisplay is ten numbers: x and y of red, green, blue and white, then the brightest and darkest light");
+  }
+  return {
+    mastering: masteringDisplay != null ? Array.from(masteringDisplay).join(",") : undefined,
+    light: maxCll != null || maxFall != null ? `${maxCll ?? 0},${maxFall ?? 0}` : undefined,
+  };
 }
 
 /** The pixel aspect ratio as `h:v`: given (`{ num, den }` or `[h, v]`), or from a display aspect; nothing when square. */
@@ -1029,6 +1044,8 @@ export class Muxer {
   #batch = [];
   #batchLimit;
   #work = Promise.resolve();
+  /** What `finish` says beside the module's warnings. */
+  #notes = [];
   #failure = null;
   #asynchronous;
 
@@ -1161,7 +1178,9 @@ export class Muxer {
    * last: an edit list leaves them out, so sound starts with picture; for
    * Opus in WebM and Matroska the delay is its pre-skip and CodecDelay;
    * a video track's `encoderDelay` is ignored, with a warning at `finish`),
-   * `colorSpace` (the config's own is taken otherwise: a `colr` box) and
+   * `colorSpace` (the config's own is taken otherwise: a `colr` box, or
+   * Colour in WebM and Matroska), `hdr` (a mastering display and light
+   * levels, as `openDemuxer` gives a track's) and
    * `pixelAspect` (`{ num, den }`; otherwise from `displayAspectWidth` and
    * `displayAspectHeight`: a `pasp` box). `sampleEntry: "avc3"` (H.264)
    * or `"hev1"` (HEVC) keeps the parameter sets in band: every key chunk
@@ -1203,14 +1222,18 @@ export class Muxer {
       encoderDelay: extra.encoderDelay,
       padding: extra.padding,
       colour: colourLine(extra.colorSpace ?? config.colorSpace),
+      ...hdrLines(extra.hdr),
       pixelAspect: pixelAspectLine(config, extra.pixelAspect),
     });
     const number = this.#tracks.length;
+    const colour = colourLine(extra.colorSpace ?? config.colorSpace);
     // AV1 without a description: the module reads the configuration from
     // the first key chunk's bytes.
     const needsBytes = /^av01/i.test(config.codec ?? "") && description.length === 0;
     this.#tracks.push({
       needsBytes, codec, isVideo, inBand,
+      /** What the file says of its colour, for all of it where it has one description. */
+      colour,
       /** Ticks a second of the track's times, as the module picks them. */
       timescale: extra.timescale || (isVideo ? 90_000 : codec === "opus" ? 48_000 : config.sampleRate),
       /** What its chunks are coded as: its own description, then those added. */
@@ -1245,7 +1268,7 @@ export class Muxer {
   /**
    * Adds a description to video track `track`, for chunks another encoder
    * made than the track's own: a decoder config as `addTrack` takes it,
-   * with its `colorSpace` and `extra.pixelAspect`. Returns its index for
+   * with its `colorSpace`, `extra.hdr` and `extra.pixelAspect`. Returns its index for
    * `addChunk`'s `meta.description`; 0 is the track's own, and a
    * description the track has already gives the index it has. In a track
    * with parameter sets in band (`sampleEntry`) its sets go before its key
@@ -1291,6 +1314,7 @@ export class Muxer {
       width: config.codedWidth ?? config.width,
       height: config.codedHeight ?? config.height,
       colour: colourLine(extra.colorSpace ?? config.colorSpace),
+      ...hdrLines(extra.hdr),
       pixelAspect: pixelAspectLine(config, extra.pixelAspect),
     });
     // The chunks before it go first: a fragmented file may be under way.
@@ -1375,6 +1399,25 @@ export class Muxer {
     }
   }
 
+  /**
+   * Notes for `finish` where the source's colour is not what the file
+   * says of the track the samples go to: one description speaks for all
+   * of it. H.264, HEVC and AV1 say their colour themselves, so only a
+   * colour that contradicts theirs is noted; VP8 and VP9 may not.
+   */
+  #checkColour(track, state, source) {
+    const own = colourLine(source.colour);
+    const silent = state.colour === undefined;
+    // A limited range alone says nothing a player would not take.
+    if (own === undefined || own === "2,2,2,0" || own === state.colour || (silent && !/^vp[89]$/.test(state.codec))) {
+      return;
+    }
+    const note = `track ${track}: samples were copied whose colour is ${colourWords(source.colour)}, and the track ${silent ? "states none" : "states another"}: give addTrack the source's (colorSpace: source.colour)`;
+    if (!this.#notes.includes(note)) {
+      this.#notes.push(note);
+    }
+  }
+
   async #copy(track, state, demuxer, source, index, first, count, atTicks, dtsAtTicks) {
     const end = first + count;
     if (end > index.count) {
@@ -1435,9 +1478,12 @@ export class Muxer {
         codedWidth: source.codedWidth,
         codedHeight: source.codedHeight,
         colorSpace: source.colour,
-      }, { pixelAspect: source.pixelAspect });
+      }, { hdr: source.hdr, pixelAspect: source.pixelAspect });
     } else if (!state.isVideo && !sameSound(state.codec, state.descriptions[0].bytes, source.description ?? new Uint8Array(0))) {
       throw new Error(`the source's ${state.codec} is set up differently from track ${track}'s (their descriptions differ): it has to be encoded again`);
+    }
+    if ((state.isVideo && which === 0) || state.inBand) {
+      this.#checkColour(track, state, source);
     }
     const described = state.descriptions[which];
     const wantsSets = state.inBand && types !== null;
@@ -1963,7 +2009,7 @@ export class Muxer {
         }
         const named = { end: "end", reserve: "faststart", front: "faststart", fragmented: "fragmented" };
         const layout = indexLast ? "end" : (named[this.#layout] ?? "end");
-        const made = { size: this.#position, warnings: answer.warnings ? answer.warnings.split("\n") : [], bytes, blob, layout };
+        const made = { size: this.#position, warnings: [...(answer.warnings ? answer.warnings.split("\n") : []), ...this.#notes], bytes, blob, layout };
         return this.#deliver(gone, () => made);
       });
     });

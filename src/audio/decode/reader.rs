@@ -15,6 +15,7 @@ use crate::audio::window::Window;
 use crate::audio::{MAX_BLOCK_SAMPLES, MAX_CHANNELS};
 use crate::io::aac::packets::{self as adts, AdtsPackets};
 use crate::io::aiff::locate::AiffLocate;
+use crate::io::asf::{self, AsfPackets};
 use crate::io::flac::packets::FlacPackets;
 use crate::io::id3;
 use crate::io::mp3::packets::{self as mp3, Mp3Packets};
@@ -51,10 +52,14 @@ pub struct Options {
     /// Hand out the stream's packets as they are, not decoded
     /// (`Step::Packet`): what a stream copy of the codec takes. Every
     /// packet from the start to the last, or with `start` and `end`
-    /// those that hold the frames asked for and the one before the
+    /// those that hold the frames asked for and the `preroll` before the
     /// first of them (whose overlap the first decodes with); the
     /// priming, the padding and a link's trims are not cut.
     pub packets: bool,
+    /// With `packets` and `start`, the packets handed out before the one
+    /// the start falls in: one, or more for a codec whose packets need
+    /// more before them, at most the decoder's `warmup`.
+    pub preroll: u32,
     /// Makes every read of the file wait once (`Window::reluctant`):
     /// for tests.
     #[doc(hidden)]
@@ -71,6 +76,7 @@ impl Default for Options {
             source_chunk: SOURCE_CHUNK,
             track: None,
             packets: false,
+            preroll: 1,
             reluctant: false,
         }
     }
@@ -80,7 +86,7 @@ impl Default for Options {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Info {
     /// The file's format: `wav`, `aiff`, `flac`, `mp3`, `mp4`, `mov`,
-    /// `matroska`, `webm`, `ogg`, `mpegts`.
+    /// `matroska`, `webm`, `ogg`, `mpegts`, `asf`.
     pub container: &'static str,
     /// The codec's name: `pcm`, `flac`, `mp3`, `aac`, `opus`, ...
     pub codec: String,
@@ -141,6 +147,8 @@ enum Kind {
     Mp3,
     /// AAC in ADTS frames: a `.aac` file.
     Adts,
+    /// Windows Media: `.wma`, `.asf`, `.wmv`.
+    Asf,
     Carried(&'static str),
 }
 
@@ -190,6 +198,7 @@ pub struct Reading {
     packet: Vec<u8>,
     packet_at: u64,
     packet_frames: u64,
+    packet_trim: u64,
 }
 
 fn kind_of(head: &[u8]) -> Option<Kind> {
@@ -206,6 +215,9 @@ fn kind_of(head: &[u8]) -> Option<Kind> {
     }
     if adts::sniff(head) {
         return Some(Kind::Adts);
+    }
+    if asf::sniff(head) {
+        return Some(Kind::Asf);
     }
     if at(0, b"OggS") {
         return Some(Kind::Carried("ogg"));
@@ -260,6 +272,7 @@ impl Reading {
             packet: Vec::new(),
             packet_at: 0,
             packet_frames: 0,
+            packet_trim: 0,
         }
     }
 
@@ -307,6 +320,20 @@ impl Reading {
         (&self.packet, self.packet_at, self.packet_frames)
     }
 
+    /// Bytes passed over so far that are no packet, and whether the
+    /// file ends inside its last (`Packets::passed`).
+    pub fn passed(&self) -> (u64, bool) {
+        self.source
+            .as_ref()
+            .map_or((0, false), |source| source.passed())
+    }
+
+    /// The frames the file says to drop from the end of what the packet
+    /// `Step::Packet` announced decodes to (`Packet::trim_end`).
+    pub fn packet_trim(&self) -> u64 {
+        self.packet_trim
+    }
+
     /// Bytes of the file fed so far, and the most held at once.
     pub fn read(&self) -> (u64, u64) {
         let window = self.window.borrow();
@@ -352,7 +379,7 @@ impl Reading {
         Bytes::new(self.window.clone(), self.options.source_chunk)
     }
 
-    /// Audio that is refused by name (MPEG audio of Layer I or II, ASF):
+    /// Audio that is refused by name (MPEG audio of Layer I or II):
     /// its description made the reading's source. False when `head` (the
     /// file's start past any tag, `length` bytes from there on) is none
     /// of those, or is an MP3.
@@ -372,7 +399,7 @@ impl Reading {
     }
 
     fn source_of(&self, kind: Kind) -> Result<Box<dyn Packets>, DecodeError> {
-        let alone = !matches!(kind, Kind::Carried(_));
+        let alone = !matches!(kind, Kind::Carried(_) | Kind::Asf);
         if alone && self.options.track.is_some_and(|track| track != 1) {
             return Err(DecodeError::RangeInvalid(
                 "the file holds one audio stream: no other track can be chosen".to_string(),
@@ -384,6 +411,7 @@ impl Reading {
             Kind::Flac => Box::new(FlacPackets::new(self.bytes())),
             Kind::Mp3 => Box::new(Mp3Packets::new(self.window.clone())),
             Kind::Adts => Box::new(AdtsPackets::new(self.bytes())),
+            Kind::Asf => Box::new(AsfPackets::new(self.bytes(), self.options.track)),
             #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
             Kind::Carried(container) => {
                 super::carried::open(container, self.bytes(), self.options.track)?
@@ -555,7 +583,7 @@ impl Reading {
                         self.scratch.clear();
                     }
                     self.position = source.seek(self.first, decoder.as_ref())?;
-                    decoder.reset();
+                    decoder.reset_at(self.position);
                 }
                 self.stage = Stage::Decode;
                 Ok(None)
@@ -797,13 +825,15 @@ impl Reading {
         let from = self.position;
         self.position += frames;
         // The packet that holds the first frame asked for is kept, and
-        // the one before it.
-        let wanted = self.first == 0 || from + frames.saturating_mul(2) > self.first;
+        // those before it that were asked for.
+        let kept = frames.saturating_mul(u64::from(self.options.preroll) + 1);
+        let wanted = self.first == 0 || from.saturating_add(kept) > self.first;
         if wanted {
             self.packet.clear();
             self.packet.extend_from_slice(packet.data);
             self.packet_at = from;
             self.packet_frames = frames;
+            self.packet_trim = packet.trim_end;
         }
         let taken = packet.data.len();
         source.advance(taken)?;

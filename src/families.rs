@@ -29,7 +29,7 @@ pub struct Family {
 }
 
 /// Every family of the full product, in the order `Cargo.toml` lists them.
-pub static FAMILIES: [Family; 11] = [
+pub static FAMILIES: [Family; 15] = [
     Family {
         name: "data",
         formats: &[
@@ -48,6 +48,20 @@ pub static FAMILIES: [Family; 11] = [
         ],
         carries: &[],
         present: cfg!(any(feature = "data", not(feature = "trimmed"))),
+    },
+    // Data formats fewer pages want, apart from `data` for the size of its
+    // bundle: they are read into rows and JSON (it turns `data` on).
+    Family {
+        name: "data-extra",
+        formats: &[
+            &formats::SQLITE,
+            &formats::NPY,
+            &formats::NPZ,
+            &formats::VCF,
+            &formats::ICS,
+        ],
+        carries: &[],
+        present: cfg!(any(feature = "data-extra", not(feature = "trimmed"))),
     },
     Family {
         name: "spreadsheets",
@@ -76,6 +90,14 @@ pub static FAMILIES: [Family; 11] = [
         carries: &[],
         present: cfg!(any(feature = "pdf", not(feature = "trimmed"))),
     },
+    // Pages drawn as pictures: no format of its own, but what `pdf` reads
+    // turned into what `images` writes (it turns both on).
+    Family {
+        name: "pdf-render",
+        formats: &[],
+        carries: &[],
+        present: cfg!(any(feature = "pdf-render", not(feature = "trimmed"))),
+    },
     Family {
         name: "iwork",
         formats: &[&formats::PAGES, &formats::PAGES_JSON, &formats::NUMBERS],
@@ -86,6 +108,7 @@ pub static FAMILIES: [Family; 11] = [
         name: "images",
         formats: &[
             &formats::PNG,
+            &formats::GIF,
             &formats::JPEG,
             &formats::WEBP,
             &formats::BMP,
@@ -114,6 +137,14 @@ pub static FAMILIES: [Family; 11] = [
         carries: &[],
         present: cfg!(any(feature = "svg", not(feature = "trimmed"))),
     },
+    // Animations read and written by frames. The images family reads a GIF,
+    // a WebP and a PNG with frames as the first of them.
+    Family {
+        name: "animation",
+        formats: &[&formats::APNG],
+        carries: &[],
+        present: cfg!(any(feature = "animation", not(feature = "trimmed"))),
+    },
     Family {
         name: "audio",
         formats: &[
@@ -125,6 +156,15 @@ pub static FAMILIES: [Family; 11] = [
         ],
         carries: &[],
         present: cfg!(any(feature = "audio", not(feature = "trimmed"))),
+    },
+    // Apart so that a build can leave it out: `io::wma` rests on constants
+    // taken from FFmpeg's header, under the LGPL (NOTICE). It turns `audio`
+    // and `media` on.
+    Family {
+        name: "wma",
+        formats: &[&formats::WMA],
+        carries: &[],
+        present: cfg!(any(feature = "wma", not(feature = "trimmed"))),
     },
     // The containers, copied stream for stream and never decoded. A FLAC
     // file is `audio`'s, which has its codec; this family carries its

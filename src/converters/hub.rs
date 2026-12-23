@@ -8,12 +8,20 @@ use std::io::{Read, Write};
 
 use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Location, Tier};
 use crate::converters::input::{decoded_input, read_text_document};
+use crate::document::left_out::Item;
 use crate::event::Context;
 use crate::format::Format;
 use crate::format::formats;
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+use crate::io::contentline::{self, Dialect};
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+use crate::io::ical::ICALENDAR;
 use crate::io::json::{self, JsonWriter, from_tree};
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+use crate::io::vcard::VCARD;
 use crate::io::{cbor, ini, msgpack, plist, toml, xml, yaml};
 use crate::limits;
+use crate::value::number::Tally;
 use crate::value::{ChunkedText, Data, Span, Tree};
 
 #[derive(Clone, Copy)]
@@ -29,6 +37,9 @@ pub enum HubFormat {
     Plist,
     /// Read in either form, written as binary.
     Bplist,
+    /// vCard or iCalendar.
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+    ContentLines(&'static Dialect),
 }
 
 pub struct HubPair {
@@ -48,6 +59,7 @@ impl Converter for HubPair {
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
         let (tree, node) = read(self.read, input, self.name, context)?;
+        tree.left_out.report(self.name, context);
         write(self.write, &tree, node, output, self.name, context)
     }
 }
@@ -75,7 +87,10 @@ fn read(
 ) -> Result<(Tree, u32), ConvertError> {
     match format {
         HubFormat::Json => {
-            let tree = json::parse(input)?;
+            let mut tree = json::parse(input)?;
+            for note in std::mem::take(&mut tree.notes) {
+                context.loss(name, Location::default(), note);
+            }
             let root = tree.root;
             Ok((tree, root))
         }
@@ -109,6 +124,12 @@ fn read(
             }
             Ok((parsed.tree, parsed.root))
         }
+        #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+        HubFormat::ContentLines(dialect) => {
+            let tree = read_content_lines(&mut input, dialect, name, context)?;
+            let root = tree.root;
+            Ok((tree, root))
+        }
         HubFormat::Toml => {
             let text = read_text_document(&mut input)?;
             let tree = toml::parse(&text)?;
@@ -123,6 +144,10 @@ fn read(
                 context.loss(name, Location::default(), note);
             }
             let mut tree = parsed.tree;
+            if parsed.documents.len() > 1 {
+                let count = parsed.documents.len();
+                tree.left_out.add_many(Item::Documents, count);
+            }
             let node = match parsed.documents.as_slice() {
                 [] => tree.push(Span::default(), Data::Null),
                 [single] => *single,
@@ -160,6 +185,21 @@ fn write(
     name: &'static str,
     context: &mut Context<'_>,
 ) -> Result<(), ConvertError> {
+    let mut numbers = Tally::default();
+    write_format(format, tree, node, output, name, context, &mut numbers)?;
+    numbers.report(name, context);
+    Ok(())
+}
+
+fn write_format(
+    format: HubFormat,
+    tree: &Tree,
+    node: u32,
+    output: &mut dyn Write,
+    name: &'static str,
+    context: &mut Context<'_>,
+    numbers: &mut Tally,
+) -> Result<(), ConvertError> {
     match format {
         HubFormat::Json => {
             let mut writer = JsonWriter::new(output);
@@ -175,7 +215,7 @@ fn write(
             }
             let mut losses = Vec::new();
             let mut text = ChunkedText::new(output);
-            toml::write_document(tree, node, &mut text, &mut losses);
+            toml::write_document(tree, node, &mut text, &mut losses, numbers);
             text.finish()?;
             for path in losses {
                 context.loss(
@@ -204,20 +244,20 @@ fn write(
         HubFormat::Msgpack => {
             let mut bytes = Vec::new();
             let mut losses = Vec::new();
-            msgpack::write_document(tree, node, &mut bytes, &mut losses);
+            msgpack::write_document(tree, node, &mut bytes, &mut losses, numbers);
             write_binary_document(&bytes, losses, output, name, context)
         }
         HubFormat::Cbor => {
             let mut bytes = Vec::new();
             let mut losses = Vec::new();
-            cbor::write_document(tree, node, &mut bytes, &mut losses);
+            cbor::write_document(tree, node, &mut bytes, &mut losses, numbers);
             write_binary_document(&bytes, losses, output, name, context)
         }
         HubFormat::Plist => {
             require_value(tree, node)?;
             let mut losses = Vec::new();
             let mut text = ChunkedText::new(output);
-            plist::write_xml(tree, node, &mut text, &mut losses);
+            plist::write_xml(tree, node, &mut text, &mut losses, numbers);
             text.finish()?;
             for loss in losses {
                 context.loss(name, Location::default(), loss);
@@ -228,8 +268,14 @@ fn write(
             require_value(tree, node)?;
             let mut bytes = Vec::new();
             let mut losses = Vec::new();
-            plist::write_binary(tree, node, &mut bytes, &mut losses);
+            plist::write_binary(tree, node, &mut bytes, &mut losses, numbers);
             write_binary_document(&bytes, losses, output, name, context)
+        }
+        #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+        HubFormat::ContentLines(dialect) => {
+            let written = contentline::write(tree, node, dialect)
+                .map_err(|message| ConvertError::Unsupported(message.into_owned()))?;
+            write_binary_document(written.out.as_bytes(), written.notes, output, name, context)
         }
         HubFormat::Yaml => {
             let mut text = ChunkedText::new(output);
@@ -254,13 +300,36 @@ fn write(
 }
 
 /// Reads a binary document whole, within the budget every reader keeps.
-fn read_binary_document(input: &mut Input<'_>) -> Result<Vec<u8>, ConvertError> {
+pub fn read_binary_document(input: &mut Input<'_>) -> Result<Vec<u8>, ConvertError> {
     let mut bytes = Vec::new();
     input.take(limits::BUDGET + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limits::BUDGET {
         return Err(std::io::Error::from(limits::LimitError::OverBudget).into());
     }
     Ok(bytes)
+}
+
+/// Contacts or a calendar.
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+pub fn read_content_lines(
+    input: &mut Input<'_>,
+    dialect: &Dialect,
+    name: &'static str,
+    context: &mut Context<'_>,
+) -> Result<Tree, ConvertError> {
+    let parsed = contentline::parse(&read_binary_document(input)?, dialect).map_err(|error| {
+        ConvertError::Malformed {
+            location: Location {
+                line: error.line,
+                column: 0,
+            },
+            message: error.message.into_owned(),
+        }
+    })?;
+    for note in parsed.notes {
+        context.loss(name, Location::default(), note);
+    }
+    Ok(parsed.tree)
 }
 
 fn write_binary_document(
@@ -303,9 +372,53 @@ fn not_a_table(what: &str) -> ConvertError {
     ConvertError::Unsupported(format!("a TOML document is a table; the input is {what}"))
 }
 
-const TOML_READ: &str = "dates and times become strings";
+const TOML_READ: &str = "comments are dropped; dates and times become strings";
 const XML_READ: &str = "attributes become @-keys, text #text, repeated elements arrays, every value a string; comments, processing instructions, the doctype, and the order of text against elements in mixed content are dropped";
 const XML_WRITE: &str = "a document without one root member is wrapped in <root>, and numbers, booleans, and dates become text";
+
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+pub static VCF_TO_JSON: HubPair = HubPair {
+    name: "vcf-to-json",
+    from: &formats::VCF,
+    to: &formats::JSON,
+    read: HubFormat::ContentLines(&VCARD),
+    write: HubFormat::Json,
+    fidelity: Fidelity::Conditional(
+        "every card and property is kept; quoted-printable and charsets are decoded, and lines that are not properties are dropped",
+    ),
+};
+
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+pub static JSON_TO_VCF: HubPair = HubPair {
+    name: "json-to-vcf",
+    from: &formats::JSON,
+    to: &formats::VCF,
+    read: HubFormat::Json,
+    write: HubFormat::ContentLines(&VCARD),
+    fidelity: Fidelity::Conditional("the JSON must be cards as vcf-to-json writes them"),
+};
+
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+pub static ICS_TO_JSON: HubPair = HubPair {
+    name: "ics-to-json",
+    from: &formats::ICS,
+    to: &formats::JSON,
+    read: HubFormat::ContentLines(&ICALENDAR),
+    write: HubFormat::Json,
+    fidelity: Fidelity::Conditional(
+        "every component and property is kept, recurrence rules as written; lines that are not properties are dropped",
+    ),
+};
+
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
+pub static JSON_TO_ICS: HubPair = HubPair {
+    name: "json-to-ics",
+    from: &formats::JSON,
+    to: &formats::ICS,
+    read: HubFormat::Json,
+    write: HubFormat::ContentLines(&ICALENDAR),
+    fidelity: Fidelity::Conditional("the JSON must be calendars as ics-to-json writes them"),
+};
 
 pub static TOML_TO_JSON: HubPair = HubPair {
     name: "toml-to-json",
@@ -313,7 +426,9 @@ pub static TOML_TO_JSON: HubPair = HubPair {
     to: &formats::JSON,
     read: HubFormat::Toml,
     write: HubFormat::Json,
-    fidelity: Fidelity::Conditional("dates, times, infinities, and NaN become strings"),
+    fidelity: Fidelity::Conditional(
+        "comments are dropped; dates, times, infinities, and NaN become strings",
+    ),
 };
 
 pub static JSON_TO_TOML: HubPair = HubPair {
@@ -323,7 +438,7 @@ pub static JSON_TO_TOML: HubPair = HubPair {
     read: HubFormat::Json,
     write: HubFormat::Toml,
     fidelity: Fidelity::Conditional(
-        "the root must be an object; nulls are dropped; integers beyond 64 bits become floats",
+        "the root must be an object; nulls are dropped; integers beyond 64-bit signed become text; of a key given twice the last value is kept",
     ),
 };
 
@@ -334,18 +449,19 @@ pub static YAML_TO_JSON: HubPair = HubPair {
     read: HubFormat::Yaml,
     write: HubFormat::Json,
     fidelity: Fidelity::Conditional(
-        "anchors are expanded, tags outside the core schema are dropped, keys become strings, infinities and NaN become strings, a multi-document stream becomes an array",
+        "comments are dropped, anchors are expanded, tags outside the core schema are dropped, keys become strings, infinities and NaN become strings, a multi-document stream becomes an array",
     ),
 };
 
-/// JSON is a subset of YAML, so nothing is lost.
+/// JSON is a subset of YAML, so nothing is lost but what the tree cannot
+/// hold.
 pub static JSON_TO_YAML: HubPair = HubPair {
     name: "json-to-yaml",
     from: &formats::JSON,
     to: &formats::YAML,
     read: HubFormat::Json,
     write: HubFormat::Yaml,
-    fidelity: Fidelity::Lossless,
+    fidelity: Fidelity::Conditional("of a key given twice the last value is kept"),
 };
 
 pub static XML_TO_JSON: HubPair = HubPair {
@@ -384,7 +500,7 @@ pub static YAML_TO_TOML: HubPair = HubPair {
     read: HubFormat::Yaml,
     write: HubFormat::Toml,
     fidelity: Fidelity::Conditional(
-        "anchors are expanded, tags outside the core schema are dropped, keys become strings; the document must be a mapping and nulls are dropped",
+        "comments are dropped, anchors are expanded, tags outside the core schema are dropped, keys become strings; the document must be a mapping and nulls are dropped",
     ),
 };
 
@@ -415,7 +531,7 @@ pub static YAML_TO_XML: HubPair = HubPair {
     read: HubFormat::Yaml,
     write: HubFormat::Xml,
     fidelity: Fidelity::Conditional(
-        "anchors are expanded, tags outside the core schema are dropped, keys become strings; a document without one root member is wrapped in <root>, and numbers, booleans, and nulls become text",
+        "comments are dropped, anchors are expanded, tags outside the core schema are dropped, keys become strings; a document without one root member is wrapped in <root>, and numbers, booleans, and nulls become text",
     ),
 };
 
@@ -455,7 +571,7 @@ pub static MSGPACK_TO_JSON: HubPair = HubPair {
     read: HubFormat::Msgpack,
     write: HubFormat::Json,
     fidelity: Fidelity::Conditional(
-        "binary becomes base64 strings, timestamps, infinities, and NaN become strings, extension types are dropped, keys become strings, integers beyond 64-bit signed become floats",
+        "binary becomes base64 strings, timestamps, infinities, and NaN become strings, extension types are dropped, keys become strings",
     ),
 };
 
@@ -466,7 +582,9 @@ pub static JSON_TO_MSGPACK: HubPair = HubPair {
     to: &formats::MSGPACK,
     read: HubFormat::Json,
     write: HubFormat::Msgpack,
-    fidelity: Fidelity::Lossless,
+    fidelity: Fidelity::Conditional(
+        "decimals of more digits than a 64-bit float holds are rounded, integers beyond 64 bits become text, zeros at the end of a decimal are dropped; of a key given twice the last value is kept",
+    ),
 };
 
 pub static CBOR_TO_JSON: HubPair = HubPair {
@@ -476,7 +594,7 @@ pub static CBOR_TO_JSON: HubPair = HubPair {
     read: HubFormat::Cbor,
     write: HubFormat::Json,
     fidelity: Fidelity::Conditional(
-        "byte strings become base64 strings, dates, infinities, and NaN become strings, other tags are dropped, undefined becomes null, keys become strings, integers beyond 64-bit signed become floats",
+        "byte strings become base64 strings, dates, infinities, and NaN become strings, other tags are dropped, undefined becomes null, keys become strings",
     ),
 };
 
@@ -487,7 +605,9 @@ pub static JSON_TO_CBOR: HubPair = HubPair {
     to: &formats::CBOR,
     read: HubFormat::Json,
     write: HubFormat::Cbor,
-    fidelity: Fidelity::Lossless,
+    fidelity: Fidelity::Conditional(
+        "numbers of more than 4096 digits become text, zeros at the end of a decimal are dropped; of a key given twice the last value is kept",
+    ),
 };
 
 pub static CBOR_TO_MSGPACK: HubPair = HubPair {
@@ -497,7 +617,7 @@ pub static CBOR_TO_MSGPACK: HubPair = HubPair {
     read: HubFormat::Cbor,
     write: HubFormat::Msgpack,
     fidelity: Fidelity::Conditional(
-        "tags other than dates and big numbers are dropped, undefined becomes null, keys become strings, a date's offset is not kept, a date without a time becomes a string, integers beyond 64-bit signed become floats",
+        "tags other than dates, big numbers, and decimal fractions are dropped, undefined becomes null, keys become strings, a date's offset is not kept, a date without a time becomes a string, integers beyond 64 bits become text, decimals of more digits than a 64-bit float holds are rounded, zeros at the end of a decimal are dropped",
     ),
 };
 
@@ -507,9 +627,7 @@ pub static MSGPACK_TO_CBOR: HubPair = HubPair {
     to: &formats::CBOR,
     read: HubFormat::Msgpack,
     write: HubFormat::Cbor,
-    fidelity: Fidelity::Conditional(
-        "extension types are dropped, keys become strings, integers beyond 64-bit signed become floats",
-    ),
+    fidelity: Fidelity::Conditional("extension types are dropped, keys become strings"),
 };
 
 pub static PLIST_TO_JSON: HubPair = HubPair {
@@ -519,7 +637,7 @@ pub static PLIST_TO_JSON: HubPair = HubPair {
     read: HubFormat::Plist,
     write: HubFormat::Json,
     fidelity: Fidelity::Conditional(
-        "data becomes base64 strings, dates, infinities, and NaN become strings, sets become arrays, keys that are not strings become strings, integers beyond 64-bit signed become floats",
+        "data becomes base64 strings, dates, infinities, and NaN become strings, sets become arrays, keys that are not strings become strings",
     ),
 };
 
@@ -530,7 +648,7 @@ pub static BPLIST_TO_JSON: HubPair = HubPair {
     read: HubFormat::Bplist,
     write: HubFormat::Json,
     fidelity: Fidelity::Conditional(
-        "data becomes base64 strings, dates, infinities, and NaN become strings, sets become arrays, keys that are not strings become strings, integers beyond 64-bit signed become floats",
+        "data becomes base64 strings, dates, infinities, and NaN become strings, sets become arrays, keys that are not strings become strings",
     ),
 };
 
@@ -541,7 +659,7 @@ pub static JSON_TO_PLIST: HubPair = HubPair {
     read: HubFormat::Json,
     write: HubFormat::Plist,
     fidelity: Fidelity::Conditional(
-        "nulls are dropped (the document cannot be null); characters XML cannot hold are dropped, and a date keeps whole seconds",
+        "nulls are dropped (the document cannot be null); characters XML cannot hold are dropped, and a date keeps whole seconds, integers beyond 64 bits become text",
     ),
 };
 
@@ -551,7 +669,9 @@ pub static JSON_TO_BPLIST: HubPair = HubPair {
     to: &formats::BPLIST,
     read: HubFormat::Json,
     write: HubFormat::Bplist,
-    fidelity: Fidelity::Conditional("nulls are dropped (the document cannot be null)"),
+    fidelity: Fidelity::Conditional(
+        "nulls are dropped (the document cannot be null), integers beyond 64 bits become text, decimals of more digits than a 64-bit float holds are rounded, zeros at the end of a decimal are dropped",
+    ),
 };
 
 pub static PLIST_TO_BPLIST: HubPair = HubPair {
@@ -561,7 +681,7 @@ pub static PLIST_TO_BPLIST: HubPair = HubPair {
     read: HubFormat::Plist,
     write: HubFormat::Bplist,
     fidelity: Fidelity::Conditional(
-        "sets become arrays, keys that are not strings become strings, integers beyond 64-bit signed become floats",
+        "sets become arrays, keys that are not strings become strings, integers beyond 64 bits become text, decimals of more digits than a 64-bit float holds are rounded, zeros at the end of a decimal are dropped",
     ),
 };
 
@@ -572,7 +692,7 @@ pub static BPLIST_TO_PLIST: HubPair = HubPair {
     read: HubFormat::Bplist,
     write: HubFormat::Plist,
     fidelity: Fidelity::Conditional(
-        "sets become arrays, keys that are not strings become strings, integers beyond 64-bit signed become floats, characters XML cannot hold are dropped, and a date keeps whole seconds",
+        "sets become arrays, keys that are not strings become strings, characters XML cannot hold are dropped, and a date keeps whole seconds, integers beyond 64 bits become text",
     ),
 };
 
@@ -583,7 +703,7 @@ pub static MSGPACK_TO_PLIST: HubPair = HubPair {
     read: HubFormat::Msgpack,
     write: HubFormat::Plist,
     fidelity: Fidelity::Conditional(
-        "extension types are dropped, nulls are dropped, keys become strings, integers beyond 64-bit signed become floats, characters XML cannot hold are dropped, and a date keeps whole seconds",
+        "extension types are dropped, nulls are dropped, keys become strings, characters XML cannot hold are dropped, and a date keeps whole seconds",
     ),
 };
 
@@ -594,7 +714,7 @@ pub static MSGPACK_TO_BPLIST: HubPair = HubPair {
     read: HubFormat::Msgpack,
     write: HubFormat::Bplist,
     fidelity: Fidelity::Conditional(
-        "extension types are dropped, nulls are dropped, keys become strings, integers beyond 64-bit signed become floats",
+        "extension types are dropped, nulls are dropped, keys become strings",
     ),
 };
 
@@ -605,7 +725,7 @@ pub static PLIST_TO_MSGPACK: HubPair = HubPair {
     read: HubFormat::Plist,
     write: HubFormat::Msgpack,
     fidelity: Fidelity::Conditional(
-        "sets become arrays, keys that are not strings become strings, integers beyond 64-bit signed become floats",
+        "sets become arrays, keys that are not strings become strings, integers beyond 64 bits become text, decimals of more digits than a 64-bit float holds are rounded, zeros at the end of a decimal are dropped",
     ),
 };
 
@@ -616,7 +736,7 @@ pub static BPLIST_TO_MSGPACK: HubPair = HubPair {
     read: HubFormat::Bplist,
     write: HubFormat::Msgpack,
     fidelity: Fidelity::Conditional(
-        "sets become arrays, keys that are not strings become strings, integers beyond 64-bit signed become floats",
+        "sets become arrays, keys that are not strings become strings, integers beyond 64 bits become text",
     ),
 };
 
@@ -627,7 +747,7 @@ pub static CBOR_TO_PLIST: HubPair = HubPair {
     read: HubFormat::Cbor,
     write: HubFormat::Plist,
     fidelity: Fidelity::Conditional(
-        "tags other than dates and big numbers are dropped, undefined and simple values change, nulls are dropped, keys become strings, integers beyond 64-bit signed become floats, characters XML cannot hold are dropped, and a date keeps whole seconds, a date without a time becomes a string",
+        "tags other than dates, big numbers, and decimal fractions are dropped, undefined and simple values change, nulls are dropped, keys become strings, characters XML cannot hold are dropped, and a date keeps whole seconds, a date without a time becomes a string, integers beyond 64 bits become text",
     ),
 };
 
@@ -638,7 +758,7 @@ pub static CBOR_TO_BPLIST: HubPair = HubPair {
     read: HubFormat::Cbor,
     write: HubFormat::Bplist,
     fidelity: Fidelity::Conditional(
-        "tags other than dates and big numbers are dropped, undefined and simple values change, nulls are dropped, keys become strings, integers beyond 64-bit signed become floats, a date without a time becomes a string",
+        "tags other than dates, big numbers, and decimal fractions are dropped, undefined and simple values change, nulls are dropped, keys become strings, a date without a time becomes a string, integers beyond 64 bits become text, decimals of more digits than a 64-bit float holds are rounded, zeros at the end of a decimal are dropped",
     ),
 };
 
@@ -648,9 +768,7 @@ pub static PLIST_TO_CBOR: HubPair = HubPair {
     to: &formats::CBOR,
     read: HubFormat::Plist,
     write: HubFormat::Cbor,
-    fidelity: Fidelity::Conditional(
-        "sets become arrays, keys that are not strings become strings, integers beyond 64-bit signed become floats",
-    ),
+    fidelity: Fidelity::Conditional("sets become arrays, keys that are not strings become strings"),
 };
 
 pub static BPLIST_TO_CBOR: HubPair = HubPair {
@@ -659,9 +777,7 @@ pub static BPLIST_TO_CBOR: HubPair = HubPair {
     to: &formats::CBOR,
     read: HubFormat::Bplist,
     write: HubFormat::Cbor,
-    fidelity: Fidelity::Conditional(
-        "sets become arrays, keys that are not strings become strings, integers beyond 64-bit signed become floats",
-    ),
+    fidelity: Fidelity::Conditional("sets become arrays, keys that are not strings become strings"),
 };
 
 #[cfg(test)]
@@ -711,11 +827,7 @@ mod tests {
         for pair in pairs {
             let entry = pair.entry();
             assert_eq!(entry.name, format!("{}-to-{}", entry.from.id, entry.to.id));
-            if ["json-to-yaml", "json-to-msgpack", "json-to-cbor"].contains(&entry.name) {
-                assert_eq!(entry.fidelity, Fidelity::Lossless);
-            } else {
-                assert!(matches!(entry.fidelity, Fidelity::Conditional(_)));
-            }
+            assert!(matches!(entry.fidelity, Fidelity::Conditional(_)));
         }
     }
 }

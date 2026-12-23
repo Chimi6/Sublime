@@ -6,12 +6,19 @@
 
 use std::fmt::Write;
 
+use crate::value::number::{Tally, is_integer};
 use crate::value::{ChunkedText, Data, Tree, push_double_quoted, push_float};
 
 /// Writes the table at `root` as a TOML document.
-pub fn write_document(tree: &Tree, root: u32, out: &mut ChunkedText<'_>, losses: &mut Vec<String>) {
+pub fn write_document(
+    tree: &Tree,
+    root: u32,
+    out: &mut ChunkedText<'_>,
+    losses: &mut Vec<String>,
+    numbers: &mut Tally,
+) {
     let mut path: Vec<&str> = Vec::new();
-    write_table(tree, root, &mut path, out, losses);
+    write_table(tree, root, &mut path, out, losses, numbers);
 }
 
 fn write_table<'t>(
@@ -20,6 +27,7 @@ fn write_table<'t>(
     path: &mut Vec<&'t str>,
     out: &mut ChunkedText<'_>,
     losses: &mut Vec<String>,
+    numbers: &mut Tally,
 ) {
     for member in tree.children(table) {
         if is_deferred(tree, member) {
@@ -35,7 +43,7 @@ fn write_table<'t>(
         write_key(out, key);
         out.push_str(" = ");
         path.push(key);
-        write_inline(tree, member, path, out, losses);
+        write_inline(tree, member, path, out, losses, numbers);
         path.pop();
         out.push('\n');
     }
@@ -48,13 +56,13 @@ fn write_table<'t>(
             Data::Table(_) => {
                 separate(out);
                 write_header(out, path, "[", "]");
-                write_table(tree, member, path, out, losses);
+                write_table(tree, member, path, out, losses, numbers);
             }
             Data::Array(_) => {
                 for item in tree.children(member) {
                     separate(out);
                     write_header(out, path, "[[", "]]");
-                    write_table(tree, item, path, out, losses);
+                    write_table(tree, item, path, out, losses, numbers);
                 }
             }
             _ => {}
@@ -113,6 +121,7 @@ fn write_inline<'t>(
     path: &mut Vec<&'t str>,
     out: &mut ChunkedText<'_>,
     losses: &mut Vec<String>,
+    numbers: &mut Tally,
 ) {
     match tree.data(node) {
         Data::Null => losses.push(path.join(".")),
@@ -121,6 +130,7 @@ fn write_inline<'t>(
             let _ = write!(out, "{number}");
         }
         Data::Float(number) => write_float(out, number),
+        Data::Number(span) => write_number(out, tree.str(span), numbers),
         Data::Text(span) | Data::Binary(span) => write_string(out, tree.str(span)),
         Data::Datetime(span) => out.push_str(tree.str(span)),
         Data::Array(_) => {
@@ -139,7 +149,7 @@ fn write_inline<'t>(
                 if written > 0 {
                     out.push_str(", ");
                 }
-                write_inline(tree, item, path, out, losses);
+                write_inline(tree, item, path, out, losses, numbers);
                 written += 1;
             }
             out.push(']');
@@ -172,12 +182,29 @@ fn write_inline<'t>(
                 }
                 write_key(out, key);
                 out.push_str(" = ");
-                write_inline(tree, member, path, out, losses);
+                write_inline(tree, member, path, out, losses, numbers);
                 path.pop();
                 written += 1;
             }
             out.push_str(" }");
         }
+    }
+}
+
+/// A number as written, or as a string where readers refuse the whole file
+/// for it: an integer past 64 bits signed, by the specification, and a
+/// float past the largest double.
+fn write_number(out: &mut ChunkedText<'_>, text: &str, numbers: &mut Tally) {
+    let is_refused = if is_integer(text) {
+        text != "-0"
+    } else {
+        !text.parse::<f64>().is_ok_and(f64::is_finite)
+    };
+    if is_refused {
+        numbers.as_text.add(text);
+        write_string(out, text);
+    } else {
+        out.push_str(text);
     }
 }
 
@@ -210,7 +237,13 @@ mod tests {
         let mut losses = Vec::new();
         {
             let mut out = ChunkedText::new(&mut bytes);
-            write_document(&tree, tree.root, &mut out, &mut losses);
+            write_document(
+                &tree,
+                tree.root,
+                &mut out,
+                &mut losses,
+                &mut Tally::default(),
+            );
             out.finish().unwrap();
         }
         (String::from_utf8(bytes).unwrap(), losses)

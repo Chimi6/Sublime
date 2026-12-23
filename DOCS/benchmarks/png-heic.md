@@ -1,14 +1,15 @@
 # PNG -> HEIC
 
-**Latest** (2026-10-21, 1.0.0 release run: the default effort codes
-the 12 photographs of 4032 pixels faster than libheif's `heif-enc` (x265,
-19.1 against 18.5 MB/s) and still in fewer bytes at equal quality (PSNR
-of luma -1.4% and of RGB -1.8%, SSIMULACRA2 -0.5%; a tie at SSIM),
-`--effort fast` 22.2 MB/s; the synthetic photo 39.3 against 13.6 MB/s
-and the flat 194.5 against 58.7; Kodak's SSIMULACRA2 (+1.0%) is the one
-failing line; a fifth to a quarter of x265's memory (71.4 against 325.2
-MB on the photo); 12 to 17% smaller than Apple's hardware encoder
-(`sips`, context), which is far faster)
+**Latest** (2026-12-23, Linux, i7-13700K, x265 4.3: smaller than libheif's
+`heif-enc` at equal quality by every measure on every set of photographs.
+Kodak, by PSNR of luma, SSIM, PSNR of RGB, and SSIMULACRA2: -0.8%, -1.1%,
+-1.1%, -1.5%, so the line that failed since the first writer (SSIMULACRA2,
++1.0%) passes; the 12 photographs of 4032 pixels -2.6%, -1.2%, -4.2%,
+-1.5%, coded at 10.7 against 9.5 MB/s. Kodak's speed line
+fails there (6.8 against 6.9 MB/s), as it would have before: 1.8.0 is no
+faster. The synthetic photo 27.9 against
+9.0 MB/s in 76.9 against 361.1 MB. On the M1 Max of the
+2026-10-21 block the default effort is faster on every input)
 
 ## Purpose
 
@@ -89,13 +90,13 @@ by up to 10% at equal RGB PSNR.
 
 ## Threats to validity
 
-- Kodak's SSIMULACRA2 line fails (+1.0%): on small, grainy film scans
-  x265's tuning for perceived quality wins where our search, which
-  minimizes squared error, does not; it is not the 16-pixel CTBs (32-pixel
-  ones lose there too, +0.8%). The larger and held-out photographs do not
-  show it.
-- The SSIM margins are thin: a tie on the 12 photographs (-0.0%) at the
-  default effort, -0.7% on the 32 held out.
+- The constants of 2026-12-23 were chosen on half of Kodak and half of
+  CLIC, but the choice of what to try was made looking at whole-set means
+  too; the 12 photographs and the scaled CLIC pictures were scored once,
+  after it was made.
+- Pages of text are 3.4% larger than `heif-enc`'s at equal SSIMULACRA2 on
+  three pages rendered for that run (2.0% before it), 6.9 to 10.2%
+  smaller by PSNR and SSIM.
 - `sips` scales the 12 photographs; another macOS might scale them
   differently. Their sources are pinned by hash.
 - Our encoder works on every core, `heif-enc` on about two and a half on
@@ -109,6 +110,88 @@ by up to 10% at equal RGB PSNR.
 - Peak resident memory counts what the allocator keeps of freed blocks.
 
 ## Results
+
+### 2026-12-23, chroma's error weighed, detail by blocks
+
+Two changes to where the bits go, none to the search. (1) Chroma's
+squared error now counts against luma's by the ratio of their quantizer
+steps (`2^((QP - chroma QP) / 3)`, times 1.1), in every choice and in
+RDOQ; it was counted as luma's, though from QP 30 up chroma is quantized
+finer, so the search zeroed the levels the finer steps paid for. (2) A
+CTB's detail, which sets its QP, is the mean of its 8x8 luma blocks' log
+energies over a floor, less a little where it is dark; it was the log of
+the CTB's summed energy.
+
+BD-rate against `heif-enc` (libheif 1.23.7, x265 4.3) at the default
+effort, 1.8.0 -> this. Six qualities on the pictures of 768 pixels, four
+(30, 45, 60, 80) on the larger; SSIMULACRA2 and Butteraugli (3-norm) by
+libjxl 0.11.1's tools:
+
+| Set | PSNR of luma | SSIM | PSNR of RGB | SSIMULACRA2 | Butteraugli |
+|---|---|---|---|---|---|
+| Kodak, 24 | -1.4 -> -0.8% | -0.3 -> -1.1% | -0.2 -> -1.1% | +1.4 -> -1.5% | -0.3 -> -1.8% |
+| Kodak, 12 tuned on (odd numbers) | -1.5 -> -0.7% | -0.2 -> -0.8% | -0.3 -> -1.2% | +2.0 -> -1.0% | +0.4 -> -1.2% |
+| Kodak, 12 held out (even numbers) | -1.4 -> -1.0% | -0.5 -> -1.4% | -0.2 -> -1.1% | +0.7 -> -2.0% | -1.0 -> -2.5% |
+| CLIC 2020, 21 tuned on (odd places by name) | -4.8 -> -5.1% | -3.9 -> -4.2% | -4.8 -> -7.4% | -3.0 -> -5.7% | -5.1 -> -6.4% |
+| CLIC 2020, 20 held out (even places) | -2.7 -> -3.2% | -2.1 -> -2.2% | -2.8 -> -5.7% | -0.7 -> -4.0% | -1.9 -> -4.0% |
+| Those 20 scaled to 768 pixels, held out | -7.6 -> -6.9% | -5.9 -> -6.3% | -7.6 -> -8.7% | -7.6 -> -9.8% | -8.5 -> -9.0% |
+| 12 photographs of 4032 pixels, held out | -1.5 -> -2.6% | -0.6 -> -1.2% | -1.2 -> -4.2% | +0.9 -> -1.5% | +1.3 -> +0.5% |
+| 10 graphics (4 icons, 3 pages of text, 3 wallpapers), held out | -3.3 -> -8.6% | -3.6 -> -6.0% | -4.5 -> -10.4% | -4.4 -> -6.5% | -6.5 -> -9.7% |
+| Kodak, 24, `--effort fast` | +0.2 -> +0.8% | +1.6 -> +0.7% | +0.9 -> 0.0% | +2.7 -> -0.1% | +1.6 -> -0.4% |
+
+The 12 photographs were scaled here by ffmpeg (Lanczos), not `sips`, so
+their rows do not continue the older blocks'. What each part does alone
+on Kodak (24, same order of measures, by the Rust port of SSIMULACRA2):
+the chroma weight without its 1.1 -1.3, -0.2, -0.8, +0.2%; with half of
+the detail by blocks added -1.6, -0.5, -1.2, -0.1%; all of it without the
+brightness term -1.0, -1.1, -1.3, -1.1%.
+
+Tried on Kodak and not kept: other lambdas (0.5 and 0.65 for 0.57), RDOQ
+at 0.8 and 1.2 of lambda, chroma QP offsets of -1, 1, and 2 (the weight
+does it better), a stronger or weaker AQ of the old form (each trades PSNR
+for SSIM), x265's power law for it, energies by 4x4 or 16x16 blocks,
+chroma priced from the CU's contexts (moves bits to luma, no gain),
+8x8 quantization groups (1.3 to 3.4% larger), deblocking offsets of -2 and -3
+(0.2 to 0.3% at SSIMULACRA2, nothing elsewhere), and 32-pixel CTBs.
+
+Sizes at one quality number move, as the level each CTB gets does. At
+quality 50 Kodak's files are 1.5% larger than 1.8.0's on average, at 45
+the photographs' 9%, each set at higher scores; a subject on a large
+plain background grows most (one photograph by 43% at 45 and 63% at 30).
+Against `heif-enc` at the same number the sets' files are still 0.59 to
+0.81 of its size there.
+
+Speed, one run a photograph, median of three rounds (seven on Kodak), old
+and new and `heif-enc` in turn, cpus 0-15, MB/s of pixels: Kodak 6.7 -> 6.6 against
+7.3 (processor seconds 21.0 -> 21.0 against 9.0);
+the 12 photographs 10.5 -> 10.7 against 9.5 (processor seconds 169 -> 173
+against 187); `--effort fast` 14.6 -> 14.6.
+
+The pair's own run (the photographs' rows need `sips`):
+
+| Target | Ours | Reference (heif-enc) | Context (sips) | Result |
+|---|---|---|---|---|
+| png -> heic, jphoto (45.8 MB of pixels, quality 50): throughput (MB/s of pixels) [cpus 0-15] | 27.9 | 9.0 | n/a | PASS |
+| png -> heic, jphoto: peak memory (MB) | 76.9 | 361.1 | n/a | PASS |
+| png -> heic, jflat (45.8 MB of pixels, quality 50): throughput (MB/s of pixels) [cpus 0-15] | 102.3 | 46.7 | n/a | PASS |
+| png -> heic, jflat: peak memory (MB) | 72.3 | 342.1 | n/a | PASS |
+| png -> heic, Kodak (24 photographs): BD-rate at equal PSNR of luma (negative: ours smaller) | -0.8% | 0% (itself) | n/a | PASS |
+| png -> heic, Kodak (24 photographs): BD-rate at equal SSIM (negative: ours smaller) | -1.1% | 0% (itself) | n/a | PASS |
+| png -> heic, Kodak (24 photographs): BD-rate at equal PSNR of RGB (negative: ours smaller) | -1.1% | 0% (itself) | n/a | PASS |
+| png -> heic, Kodak (24 photographs): BD-rate at equal SSIMULACRA2 (negative: ours smaller) | -1.5% | 0% (itself) | n/a | PASS |
+| png -> heic, Kodak (24 photographs of 0.4 megapixels, quality 50): throughput (MB/s of pixels) [cpus 0-15] | 6.8 | 6.9 | n/a | FAIL |
+
+pinning: cpus 0-15 (bench_pin=set); runs a command: 3, or 9 when it takes under 0.1 s
+commit: a2174c76 (plus the `perf/heic-kodak` working tree)
+machine: Linux 7.2.7-ogc1.1.fc44.x86_64 x86_64, 13th Gen Intel(R) Core(TM) i7-13700K
+
+The one FAIL is Kodak's speed, a line only ever recorded on the M1 Max:
+x265 has AVX2 here, and 1.8.0 is no faster than this (the speed paragraph
+above). The machine was in use (load average 7 to 14).
+
+Decoding: 264 of these files (44 pictures at qualities 30, 50, and 85,
+default effort and fast) give the same planes, to the bit, in libheif,
+ffmpeg, and the decoder here.
 
 ### 2026-10-21, 1.0.0 release
 

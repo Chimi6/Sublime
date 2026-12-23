@@ -312,12 +312,20 @@ pub struct ConvertOptions {
     pub quality: Option<u8>,
     /// The work a writer spends on size; balanced when absent.
     pub effort: Option<crate::format::Effort>,
+    /// How a GIF frame of more than 256 colours is set in its palette;
+    /// error diffusion when absent.
+    pub dither: Option<crate::format::Dither>,
     /// A constant bitrate in kilobits a second for a lossy audio writer
     /// (`Setting::Bitrate`); the quality decides when absent.
     pub bitrate: Option<u32>,
     /// The page to read from a paged document (PDF): 1-based, the first
     /// when absent.
     pub page: Option<u32>,
+    /// The pages of a paged document drawn as pictures, one each; the one
+    /// `page` names when absent.
+    pub pages: Option<crate::image::size::PageRanges>,
+    /// The dots an inch pages are drawn at (`Setting::Dpi`).
+    pub dpi: Option<f64>,
     /// A font file (TrueType, `.ttf`) to set a written document's body
     /// text in (PDF); the standard fonts, with the machine's fonts for
     /// other scripts, when absent.
@@ -334,9 +342,15 @@ pub struct ConvertOptions {
     /// The folder the input is in, when it is a file: where a document's
     /// images given by path (Markdown, HTML) are found.
     pub base: Option<std::path::PathBuf>,
+    /// The input itself, when it is a file: a SQLite database's newest
+    /// rows may be in a file beside it, named after it.
+    pub file: Option<std::path::PathBuf>,
     /// The size an image written is resized to, and an icon's sizes;
     /// nothing when empty.
     pub resize: crate::image::size::ResizeOptions,
+    /// How a picture written as SVG is traced: its colours, how smooth,
+    /// how sharp, and the specks left out.
+    pub trace: crate::image::tracing::TraceOptions,
     /// What a stream copy between media containers does on the way:
     /// tracks left out, tags removed, the picture turned, a stretch cut.
     pub copy: crate::media::options::CopyOptions,
@@ -344,6 +358,9 @@ pub struct ConvertOptions {
     /// (`--adts-tags`); dropped, a loss, when false: some players refuse
     /// an ADTS stream that does not start with a frame.
     pub adts_tags: bool,
+    /// How a document's pictures go into HTML (`--images`): embedded when
+    /// absent, but from EPUB by file name alone.
+    pub images: Option<crate::format::Images>,
 }
 
 impl ConvertOptions {
@@ -465,6 +482,15 @@ pub trait Converter: Sync {
     /// that ADTS cannot say, played). A constant; it runs none of the
     /// conversion.
     fn ends_plans(&self) -> bool {
+        false
+    }
+
+    /// Whether this converter is only ever a whole plan: nothing is put
+    /// before it or after it. For one whose output is a guess at what its
+    /// input was made from (a picture traced into a drawing), which
+    /// nobody asks for on the way to something else. A constant; it runs
+    /// none of the conversion.
+    fn stands_alone(&self) -> bool {
         false
     }
 

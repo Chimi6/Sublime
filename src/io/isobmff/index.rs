@@ -13,10 +13,11 @@ use crate::media::index::{
     AudioInfo, DAMAGED, DISPOSABLE, EditInfo, HighRange, LEADING, Level, OPEN, SYNC, SampleIndex,
     TrackInfo, VideoInfo, closed_by_time, gcd, leading_by_time, reorder_depth,
 };
-use crate::media::params::{self, Colour, Light, Mastering, SampleBytes};
+use crate::media::params::{self, Colour, SampleBytes};
 use crate::media::{Codec, MediaError, Native, Source, TrackKind, rescale};
 
 use super::boxes::{BoxRef, Reader, boxes, find};
+use super::colour::DOLBY;
 use super::demux::{self, Flavor, Movie, TrackTable};
 
 /// Seconds from 1904, where the format's clock starts, to 1970.
@@ -64,7 +65,7 @@ fn warning_code(message: &str) -> &'static str {
 
 /// The boxes after the fixed fields of a video sample entry (`entry`
 /// whole, its header included).
-fn entry_children(entry: &[u8]) -> Vec<BoxRef<'_>> {
+pub fn entry_children(entry: &[u8]) -> Vec<BoxRef<'_>> {
     let rest = entry.get(86..).unwrap_or_default();
     boxes(rest).unwrap_or_default()
 }
@@ -402,37 +403,10 @@ fn describe_video(
         }
     }
     let stretched = clean.0 * f64::from(pixel_aspect.0) / f64::from(pixel_aspect.1);
-    let mut colour = stream.colour;
-    if let Some(colr) = child(b"colr") {
-        let mut reader = Reader::new(colr);
-        let kind = reader.four().unwrap_or_default();
-        if matches!(&kind, b"nclx" | b"nclc")
-            && let (Ok(primaries), Ok(transfer), Ok(matrix)) =
-                (reader.u16(), reader.u16(), reader.u16())
-        {
-            let full_range = &kind == b"nclx" && reader.u8().is_ok_and(|byte| byte & 0x80 != 0);
-            colour = Some(Colour {
-                primaries: primaries.min(255) as u8,
-                transfer: transfer.min(255) as u8,
-                matrix: matrix.min(255) as u8,
-                full_range,
-            });
-        }
-    }
-    if let Some(mdcv) = child(b"mdcv") {
-        stream.mastering = Mastering::from_sei(mdcv).or(stream.mastering);
-    }
-    if let Some(smdm) = child(b"SmDm") {
-        let fields = smdm.get(4..).unwrap_or_default();
-        stream.mastering = Mastering::from_fixed(fields).or(stream.mastering);
-    }
-    if let Some(clli) = child(b"clli") {
-        stream.light = Light::from_bytes(clli).or(stream.light);
-    }
-    if let Some(coll) = child(b"CoLL") {
-        stream.light = Light::from_bytes(coll.get(4..).unwrap_or_default()).or(stream.light);
-    }
-    let dolby = [b"dvcC", b"dvvC", b"dvwC"]
+    let colour = Colour::settle(size.colour, stream.colour);
+    stream.mastering = size.mastering.or(stream.mastering);
+    stream.light = size.light.or(stream.light);
+    let dolby = DOLBY
         .into_iter()
         .find_map(child)
         .and_then(|record| record.get(2..5))

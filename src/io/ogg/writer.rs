@@ -235,8 +235,9 @@ impl MediaSink for OggWriter<'_> {
                 .lose("chapters are dropped: Ogg does not hold them");
         }
         if !header.attachments.is_empty() {
+            let names = header.attachments.iter().map(|file| file.name.as_str());
             self.notes
-                .lose("attachments are dropped: Ogg does not hold them");
+                .lose(crate::media::said::attachments_left_out(names));
         }
         let mut waiting = Waiting::default();
         for (index, track) in header.tracks.iter().enumerate() {

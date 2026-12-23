@@ -78,6 +78,18 @@ impl Table {
         }
     }
 
+    /// The code of the scale factor differences, plus 60: Windows Media
+    /// Audio's too.
+    pub fn scalefactors() -> Table {
+        let codes: Vec<(u32, u8, u16)> = tables::SCALEFACTOR_CODES
+            .iter()
+            .zip(&tables::SCALEFACTOR_BITS)
+            .enumerate()
+            .map(|(index, (code, bits))| (*code, *bits, index as u16))
+            .collect();
+        Table::build(&codes, 9)
+    }
+
     /// Reads one symbol. None where the bits are no code.
     #[inline]
     pub fn read(&self, reader: &mut BitReader<'_>) -> Option<u32> {
@@ -136,12 +148,6 @@ fn pack(book: usize, index: usize) -> u16 {
 pub fn books() -> &'static Books {
     static BOOKS: OnceLock<Books> = OnceLock::new();
     BOOKS.get_or_init(|| {
-        let scalefactor: Vec<(u32, u8, u16)> = tables::SCALEFACTOR_CODES
-            .iter()
-            .zip(&tables::SCALEFACTOR_BITS)
-            .enumerate()
-            .map(|(index, (code, bits))| (*code, *bits, index as u16))
-            .collect();
         let mut spectral = Vec::with_capacity(11);
         for book in 1..=11 {
             let (codes, bits) = tables::spectral_book(book);
@@ -154,7 +160,7 @@ pub fn books() -> &'static Books {
             spectral.push(Table::build(&listed, 9));
         }
         Books {
-            scalefactor: Table::build(&scalefactor, 9),
+            scalefactor: Table::scalefactors(),
             spectral,
         }
     })

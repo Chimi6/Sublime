@@ -17,6 +17,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 
+use crate::document::left_out::Item;
 use crate::document::{
     Alignment, Anchor, AnchorBase, Baseline, Block, Border, Caps, Cell, CellBorders, CellMargins,
     CharacterStyle, Chart, Color, Document, FloatingContent, FloatingObject, Id, Inline,
@@ -100,6 +101,7 @@ pub fn read_docx(bytes: &[u8]) -> Result<Document, DocxError> {
         in_body_part: false,
         table_depth: 0,
         depth: crate::limits::Depth::default(),
+        diagrams: crate::limits::Budget::new(crate::limits::SHOWN_AGAIN),
     };
     // The theme first: styles name its fonts and colours.
     reader.rels = reader.relationships(&document_part);
@@ -316,6 +318,8 @@ struct Reader<'a> {
     /// Tables in cells and text boxes in paragraphs: past the nesting
     /// limit the inner one is skipped.
     depth: crate::limits::Depth,
+    /// The bytes of diagrams that may still be read.
+    diagrams: crate::limits::Budget,
 }
 
 impl Reader<'_> {
@@ -954,6 +958,9 @@ impl Reader<'_> {
                     self_closing: false,
                     ..
                 } => skip_element(&mut reader, "mc:Fallback"),
+                XmlEvent::Start {
+                    name: "w:altChunk", ..
+                } => self.document.left_out.add(Item::Embedded),
                 XmlEvent::End { name: "w:body" } => break,
                 _ => {}
             }
@@ -1232,10 +1239,12 @@ impl Reader<'_> {
                             });
                         }
                     }
-                    "w:ins" if !self_closing => {
+                    // Moved text is in the file twice: where it was, as a
+                    // deletion, and where it went.
+                    "w:ins" | "w:moveTo" if !self_closing => {
                         revision = Some(self.push_revision(RevisionKind::Insertion, &attributes));
                     }
-                    "w:del" if !self_closing => {
+                    "w:del" | "w:moveFrom" if !self_closing => {
                         revision = Some(self.push_revision(RevisionKind::Deletion, &attributes));
                     }
                     "w:fldSimple" if !self_closing => {
@@ -1259,7 +1268,7 @@ impl Reader<'_> {
                 XmlEvent::End { name } => match name {
                     "w:p" => break,
                     "w:hyperlink" => link = None,
-                    "w:ins" | "w:del" => revision = None,
+                    "w:ins" | "w:del" | "w:moveTo" | "w:moveFrom" => revision = None,
                     "w:fldSimple" => fields.link = None,
                     _ => {}
                 },
@@ -1653,6 +1662,20 @@ impl Reader<'_> {
                             }
                         }
                     }
+                    "w:ffData" => self.document.left_out.add(Item::FieldText),
+                    // A legacy form's list: its choice is kept as text.
+                    "w:ddList" if !self_closing => {
+                        let span = self.read_choice(reader);
+                        if span.start != span.end {
+                            paragraph.runs.push(Run {
+                                style,
+                                properties,
+                                link,
+                                revision,
+                                content: Inline::Text(span),
+                            });
+                        }
+                    }
                     "w:checkBox" if !self_closing => checkbox = Some(false),
                     // `w:checked` (the state) overrides `w:default` (the initial one).
                     "w:default" | "w:checked" if checkbox.is_some() => {
@@ -1716,6 +1739,33 @@ impl Reader<'_> {
         }
     }
 
+    /// The entry a `w:ddList` shows, pushed to the arena: the one chosen,
+    /// or the default, or the first.
+    fn read_choice(&mut self, reader: &mut XmlReader<'_>) -> Span {
+        let mut chosen = None;
+        let mut default = None;
+        let mut entries: Vec<String> = Vec::new();
+        while let Some(event) = reader.next() {
+            match event {
+                XmlEvent::Start {
+                    name, attributes, ..
+                } => {
+                    let value = attribute(&attributes, "w:val").unwrap_or("");
+                    match name {
+                        "w:result" => chosen = value.unsigned::<usize>(),
+                        "w:default" => default = value.unsigned::<usize>(),
+                        "w:listEntry" => entries.push(value.to_string()),
+                        _ => {}
+                    }
+                }
+                XmlEvent::End { name: "w:ddList" } => break,
+                _ => {}
+            }
+        }
+        let shown = entries.get(chosen.or(default).unwrap_or(0));
+        self.document.push_text(shown.map_or("", String::as_str))
+    }
+
     /// The text of a `w:t`-like element, pushed to the arena.
     fn read_text_element(&mut self, reader: &mut XmlReader<'_>, element: &str) -> Span {
         let start = self.document.text.len() as u32;
@@ -1771,6 +1821,7 @@ impl Reader<'_> {
         }
         let end = self.document.text.len() as u32;
         if start != end {
+            self.document.left_out.add(Item::Equation);
             paragraph.runs.push(Run {
                 style: None,
                 properties: None,
@@ -2445,6 +2496,9 @@ impl Reader<'_> {
         let mut media: Option<MediaId> = None;
         let mut shapes: Vec<ShapeRead> = Vec::new();
         let mut chart: Option<String> = None;
+        let mut has_chart = false;
+        let mut diagram: Option<String> = None;
+        let mut pictures = 0usize;
         let mut crop: Option<[f32; 4]> = None;
         // The shape being read (a `wps:wsp`).
         let mut shape = ShapeRead::default();
@@ -2580,7 +2634,13 @@ impl Reader<'_> {
                             crop = Some(edges);
                         }
                     }
+                    "pic:pic" => pictures += 1,
+                    "dgm:relIds" => {
+                        diagram = attribute(&attributes, "r:dm").map(str::to_string);
+                    }
+                    "cx:chart" => has_chart = true,
                     "c:chart" => {
+                        has_chart = true;
                         chart = attribute(&attributes, "r:id").map(str::to_string);
                     }
                     // A drawing may offer its picture twice (a PDF or
@@ -2842,8 +2902,20 @@ impl Reader<'_> {
                     vertical.from,
                 )];
             }
+            self.document.left_out.add(Item::ChartTable);
             return vec![Drawn::Blocks(self.chart_blocks(&title, &chart, width))];
         }
+        if has_chart {
+            self.document.left_out.add(Item::Chart);
+        }
+        if let Some(id) = diagram {
+            return self.read_diagram(&id);
+        }
+        // One picture is shown, and none beside shapes with text.
+        let shown = usize::from(media.is_some() && shapes.is_empty());
+        self.document
+            .left_out
+            .add_many(Item::Picture, pictures.saturating_sub(shown));
         if !shapes.is_empty() {
             // A child's frame maps from the group's child space onto the
             // drawing's extent; a lone shape fills the drawing.
@@ -2936,6 +3008,53 @@ impl Reader<'_> {
             placement,
             crop,
         })]
+    }
+
+    /// A diagram (SmartArt) keeps its text, a paragraph for each of its
+    /// shapes'.
+    fn read_diagram(&mut self, relationship_id: &str) -> Vec<Drawn> {
+        let text = self
+            .target(relationship_id)
+            .filter(|part| {
+                let entry = self.archive.find(part);
+                let size = entry.map_or(0, |entry| entry.uncompressed_size);
+                self.diagrams.take(size).is_ok()
+            })
+            .and_then(|part| self.part_text(&part))
+            .unwrap_or_default();
+        let mut blocks = Vec::new();
+        let mut start = self.document.text.len();
+        let mut in_text = false;
+        for event in XmlReader::new(&text) {
+            match event {
+                XmlEvent::Start {
+                    name, self_closing, ..
+                } => in_text = name == "a:t" && !self_closing,
+                XmlEvent::Text(piece) if in_text => self.document.text.push_str(&piece),
+                XmlEvent::Text(_) => {}
+                XmlEvent::End { name } => {
+                    in_text = false;
+                    let end = self.document.text.len();
+                    if name == "a:p" && end > start {
+                        let span = Span {
+                            start: start as u32,
+                            end: end as u32,
+                        };
+                        blocks.push(Block::Paragraph(Paragraph {
+                            runs: vec![plain_run(Inline::Text(span))],
+                            ..Paragraph::default()
+                        }));
+                        start = end;
+                    }
+                }
+            }
+        }
+        if blocks.is_empty() {
+            self.document.left_out.add(Item::Drawing);
+            return Vec::new();
+        }
+        self.document.left_out.add(Item::Diagram);
+        vec![Drawn::Blocks(blocks)]
     }
 
     /// A chart part's cached data: its title, and its series over their
@@ -3124,6 +3243,8 @@ impl Reader<'_> {
         let mut media: Option<MediaId> = None;
         let mut size: Option<(f32, f32)> = None;
         let mut blocks: Vec<Block> = Vec::new();
+        // What it is when nothing of it can be kept.
+        let mut dropped: Option<Item> = None;
         while let Some(event) = reader.next() {
             match event {
                 XmlEvent::Start {
@@ -3151,6 +3272,19 @@ impl Reader<'_> {
                         "v:imagedata" if media.is_none() => {
                             media =
                                 attribute(&attributes, "r:id").and_then(|id| self.load_media(id));
+                            dropped = Some(Item::Picture);
+                        }
+                        "o:OLEObject" => self.document.left_out.add(Item::Embedded),
+                        "w:control" => self.document.left_out.add(Item::Field),
+                        // Words drawn as a shape (a watermark).
+                        "v:textpath" if attribute(&attributes, "string").is_some() => {
+                            dropped = Some(Item::Drawing);
+                        }
+                        "v:shape" | "v:rect" | "v:oval" | "v:line" | "v:roundrect"
+                        | "v:polyline"
+                            if dropped.is_none() =>
+                        {
+                            dropped = Some(Item::Shape);
                         }
                         "w:txbxContent" if !self_closing => {
                             let anchoring = std::mem::replace(&mut self.anchoring, false);
@@ -3179,7 +3313,12 @@ impl Reader<'_> {
                 placement: Placement::Inline,
                 crop: None,
             }),
-            _ => Pict::None,
+            _ => {
+                if let Some(item) = dropped {
+                    self.document.left_out.add(item);
+                }
+                Pict::None
+            }
         }
     }
 
@@ -3257,7 +3396,11 @@ impl Reader<'_> {
         self.archive.read(entry, &mut bytes).ok()?;
         let name = part.rsplit('/').next().unwrap_or(&part).to_string();
         let id = self.document.media.len();
-        self.document.media.push(Media { name, bytes });
+        self.document.media.push(Media {
+            name,
+            path: part.clone(),
+            bytes,
+        });
         self.media.push((part, id));
         Some(id)
     }

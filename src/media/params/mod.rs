@@ -57,6 +57,29 @@ pub struct Colour {
     pub full_range: bool,
 }
 
+impl Colour {
+    /// A track's colour from its container's word (`stated`) and its
+    /// stream's (`own`). The container's wins, field by field, whatever
+    /// the container: it is what players take first, and what a file
+    /// is corrected with when its stream is wrong. The stream's stands
+    /// for each field the container leaves out.
+    pub fn settle(stated: Option<super::stream::Colour>, own: Option<Colour>) -> Option<Colour> {
+        let Some(stated) = stated.filter(|stated| stated.states()) else {
+            return own;
+        };
+        let [matrix, transfer, primaries] = stated.codes();
+        Some(Colour {
+            primaries: primaries.or(own.map(|own| own.primaries)).unwrap_or(2),
+            transfer: transfer.or(own.map(|own| own.transfer)).unwrap_or(2),
+            matrix: matrix.or(own.map(|own| own.matrix)).unwrap_or(2),
+            full_range: stated
+                .full_range()
+                .or(own.map(|own| own.full_range))
+                .unwrap_or(false),
+        })
+    }
+}
+
 /// The display a picture was graded on (SMPTE ST 2086): the chromaticity
 /// of its red, green and blue primaries and of its white point, and its
 /// brightest and darkest light in candelas a square metre.
@@ -116,6 +139,84 @@ impl Mastering {
             darkest: light(20, 16384.0)?,
         })
     }
+
+    /// The ten numbers in the order a page and Matroska have them: red,
+    /// green, blue and white (x, then y), the brightest and the darkest
+    /// light. `None` where one is not a number, or a chromaticity or a
+    /// light is outside what the boxes hold.
+    pub fn from_values(values: [f64; 10]) -> Option<Mastering> {
+        let [
+            red_x,
+            red_y,
+            green_x,
+            green_y,
+            blue_x,
+            blue_y,
+            white_x,
+            white_y,
+            brightest,
+            darkest,
+        ] = values;
+        let chromaticities = values
+            .iter()
+            .take(8)
+            .all(|value| (0.0..=1.0).contains(value));
+        let lights = [brightest, darkest]
+            .iter()
+            .all(|value| (0.0..=100_000.0).contains(value));
+        (chromaticities && lights).then_some(Mastering {
+            red: [red_x, red_y],
+            green: [green_x, green_y],
+            blue: [blue_x, blue_y],
+            white: [white_x, white_y],
+            brightest,
+            darkest,
+        })
+    }
+
+    /// `from_values`' ten numbers.
+    pub fn values(&self) -> [f64; 10] {
+        [
+            self.red[0],
+            self.red[1],
+            self.green[0],
+            self.green[1],
+            self.blue[0],
+            self.blue[1],
+            self.white[0],
+            self.white[1],
+            self.brightest,
+            self.darkest,
+        ]
+    }
+
+    /// The payload `from_sei` reads (`mdcv`).
+    pub fn to_sei(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(24);
+        for point in [self.green, self.blue, self.red, self.white] {
+            for value in point {
+                out.extend_from_slice(&((value * 50000.0).round() as u16).to_be_bytes());
+            }
+        }
+        for light in [self.brightest, self.darkest] {
+            out.extend_from_slice(&((light * 10000.0).round() as u32).to_be_bytes());
+        }
+        out
+    }
+
+    /// The payload `from_fixed` reads (`SmDm`, after its version and
+    /// flags).
+    pub fn to_fixed(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(24);
+        for point in [self.red, self.green, self.blue, self.white] {
+            for value in point {
+                out.extend_from_slice(&((value * 65536.0).round() as u16).to_be_bytes());
+            }
+        }
+        out.extend_from_slice(&((self.brightest * 256.0).round() as u32).to_be_bytes());
+        out.extend_from_slice(&((self.darkest * 16384.0).round() as u32).to_be_bytes());
+        out
+    }
 }
 
 /// The brightest pixel and the brightest frame average of a stream, in
@@ -133,6 +234,13 @@ impl Light {
             max_cll: u16::from_be_bytes([bytes[0], bytes[1]]),
             max_fall: u16::from_be_bytes([bytes[2], bytes[3]]),
         })
+    }
+
+    /// The four bytes `from_bytes` reads.
+    pub fn to_bytes(&self) -> [u8; 4] {
+        let [cll_high, cll_low] = self.max_cll.to_be_bytes();
+        let [fall_high, fall_low] = self.max_fall.to_be_bytes();
+        [cll_high, cll_low, fall_high, fall_low]
     }
 }
 
