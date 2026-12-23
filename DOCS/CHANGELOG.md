@@ -6,6 +6,8 @@ section under a version heading.
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-12-23
+
 ### Added
 
 - The `wma` family: the Windows Media Audio decoder rests on constants from FFmpeg's LGPL header, so a build can leave it out whole and keep everything else (`DOCS/CONTRIBUTING.md`, "Leaving Windows Media Audio out"). The downloads, the full modules and `sublime-audio` have it.
