@@ -696,7 +696,13 @@ fn a_workbook_into_csv_is_a_folder_of_sheets() {
         input.to_str().unwrap(),
         output_path.to_str().unwrap(),
     ]);
-    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    // Its formulas are a loss.
+    assert_eq!(code(&output), 2, "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("2 formulas: only the last result is kept"),
+        "{}",
+        stderr(&output)
+    );
     assert!(
         stderr(&output).contains("2 files in"),
         "{}",

@@ -34,7 +34,7 @@ impl Converter for PdfToText {
                 message: failure.0,
             }
         })?;
-        report_text_notes(&notes, context.options.page, context)?;
+        report_text_notes(NAME, &notes, context.options.page, context)?;
         output.flush()?;
         Ok(())
     }
@@ -53,12 +53,13 @@ impl PdfToText {
     }
 }
 
-/// Warnings for what the text left out, and a failure when it left out
+/// Losses and warnings for what the text left out, and a failure when it left out
 /// everything: a PDF whose pages are pictures or drawings (a scan, an
 /// image set on a page) has nothing for a document to hold, and an empty
 /// one would pass for a conversion. Blank pages alone are an empty
 /// document, which converts to one.
 pub(crate) fn report_text_notes(
+    converter: &'static str,
     notes: &TextNotes,
     page: Option<u32>,
     context: &mut Context<'_>,
@@ -84,6 +85,7 @@ pub(crate) fn report_text_notes(
         };
         return Err(ConvertError::Unsupported(message));
     }
+    notes.left_out.report(converter, context);
     if notes.pages_without_text > 0 {
         context.warning(format!(
             "{} of {} pages drew no text (scanned pages are pictures; their text is not read)",

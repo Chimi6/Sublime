@@ -5,14 +5,15 @@ use std::io::{Read, Write};
 
 use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Tier};
 use crate::converters::pages_to_json::package_error;
-use crate::document::markdown::emit_events;
+use crate::document::left_out::{Target, report};
+use crate::document::markdown::emit_with_pictures;
 use crate::event::Context;
 use crate::format::formats;
 use crate::io::html::HtmlWriter;
 use crate::io::pages::{Package, Scope, read_document};
 
 const NAME: &str = "pages-to-html";
-const FIDELITY_NOTE: &str = "page layout, headers and footers, fonts, sizes, and colors are dropped; text boxes follow the body";
+const FIDELITY_NOTE: &str = "page layout, headers and footers, fonts, sizes, and colors are dropped, and so are text deleted under tracked changes and hidden text; pictures browsers show go in as data URIs (others by name), comments become footnotes, and text boxes follow the body";
 
 pub struct PagesToHtml;
 
@@ -21,14 +22,15 @@ impl Converter for PagesToHtml {
         &self,
         mut input: Input<'_>,
         output: &mut dyn Write,
-        _context: &mut Context<'_>,
+        context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
         let mut bytes = Vec::new();
         input.read_to_end(&mut bytes)?;
         let package = Package::read_scope(&bytes, Scope::Document).map_err(package_error)?;
         let document = read_document(&package);
         let mut writer = HtmlWriter::streaming(output);
-        emit_events(&document, &mut writer);
+        report(&document, Target::Html, NAME, context);
+        emit_with_pictures(&document, &mut writer, NAME, context);
         writer.finish()?;
         output.flush()?;
         Ok(())

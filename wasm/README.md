@@ -39,8 +39,8 @@ The API (`sublime.js`):
   also converts to its own format (`convert(png, "png", "png", { width:
   64 })`), and the resize is reported in `losses`.
   An option the conversion does not use comes back in `warnings`, along
-  with anything the converters warned of in this file (an image not
-  found, raw HTML dropped); a value out of range fails the conversion.
+  with anything the converters warned of in this file (a text box
+  written after the text, a cell's validation rule left out); a value out of range fails the conversion.
   `status` is `converted`, `converted-with-loss`, `failed` (the message
   is the error), `no-path`, or `unknown-format`. It is
   `converted-with-loss` when this file lost something (`losses` is not

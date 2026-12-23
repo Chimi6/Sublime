@@ -15,6 +15,7 @@ use super::styles::{
     CellStyle, PageLayout, attribute, cell_properties, display_name, hot_attribute, length,
     list_level, page_layout, paragraph_properties, skip, tab_stops, text_properties,
 };
+use crate::document::left_out::Item;
 use crate::document::{
     Alignment, Anchor, AnchorBase, Block, Cell, CharacterStyle, Comment, Document, Id, Inline,
     InlineImage, ListItem, ListLabel, ListStyle, Media, Merge, Note, PageVariants, Paragraph,
@@ -1395,10 +1396,16 @@ impl Reader<'_> {
             }
             _ if name.starts_with("draw:") => {
                 // A shape: its text follows the paragraph.
-                if !self_closing {
-                    let blocks = self.read_blocks(reader, name);
-                    self.pending.extend(blocks);
+                let blocks = match self_closing {
+                    true => Vec::new(),
+                    false => self.read_blocks(reader, name),
+                };
+                if name == "draw:control" {
+                    self.document.left_out.add(Item::Field);
+                } else if blocks.is_empty() && name != "draw:g" {
+                    self.document.left_out.add(Item::Shape);
                 }
+                self.pending.extend(blocks);
             }
             _ if name.starts_with("text:") || name.starts_with("office:") => {
                 // Fields and marks with shown text keep their text.
@@ -1636,6 +1643,8 @@ impl Reader<'_> {
         let mut description: Option<String> = None;
         let mut picture: Option<usize> = None;
         let mut formula: Option<String> = None;
+        // What the frame is when nothing of it can be kept.
+        let mut dropped: Option<Item> = None;
         while let Some(event) = reader.next() {
             match event {
                 XmlEvent::Start {
@@ -1646,6 +1655,7 @@ impl Reader<'_> {
                     if picture.is_none() {
                         picture = attribute(&attributes, "xlink:href")
                             .and_then(|path| self.load_media(path));
+                        dropped = dropped.or(Some(Item::Picture));
                     }
                     if !self_closing {
                         skip(reader, "draw:image");
@@ -1658,9 +1668,30 @@ impl Reader<'_> {
                 } => {
                     if let Some(path) = attribute(&attributes, "xlink:href") {
                         formula = self.load_formula(path);
+                        if formula.is_none() {
+                            // Its picture, when it has one, comes after it.
+                            dropped = Some(Item::Embedded);
+                        }
                     }
                     if !self_closing {
                         skip(reader, "draw:object");
+                    }
+                }
+                XmlEvent::Start {
+                    name:
+                        name @ ("draw:object-ole"
+                        | "draw:plugin"
+                        | "draw:applet"
+                        | "draw:floating-frame"),
+                    self_closing,
+                    ..
+                } => {
+                    dropped = Some(match name {
+                        "draw:object-ole" => Item::Embedded,
+                        _ => Item::Player,
+                    });
+                    if !self_closing {
+                        skip(reader, name);
                     }
                 }
                 XmlEvent::Start {
@@ -1693,10 +1724,13 @@ impl Reader<'_> {
             }
         }
         if let Some(mathml) = formula {
-            let span = self.document.push_text(&mathml);
-            self.push_run(para, style, Inline::Math(span));
+            let equation = self.document.push_math(&mathml);
+            self.push_run(para, style, equation);
             para.space = false;
             return;
+        }
+        if let Some(item) = dropped.filter(|item| picture.is_none() || *item != Item::Picture) {
+            self.document.left_out.add(item);
         }
         let Some(media) = picture else {
             return;

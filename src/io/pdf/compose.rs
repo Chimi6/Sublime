@@ -83,8 +83,6 @@ pub struct ComposeNotes {
     pub images: usize,
     /// Images set on the page.
     pub images_placed: usize,
-    /// Raw HTML, dropped.
-    pub html: usize,
 }
 
 pub use crate::io::font::script::Uncovered;
@@ -1147,7 +1145,8 @@ impl<'a> EventSink<'a> for Composer<'_, '_> {
                 None => self.push_text(&text, false),
             },
             Event::Code(text) => self.push_text(&text, true),
-            Event::Html(_) | Event::InlineHtml(_) => self.notes.html += 1,
+            // Read as HTML before it gets here (`io::html::inside`).
+            Event::Html(_) | Event::InlineHtml(_) => {}
             Event::SoftBreak => self.push_text(" ", false),
             Event::HardBreak => self.push_text("\n", false),
             Event::Rule => {

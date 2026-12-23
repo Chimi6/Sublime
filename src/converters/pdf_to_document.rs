@@ -134,7 +134,7 @@ impl Converter for PdfToDocument {
                 notes
             }
         };
-        report_text_notes(&notes, page, context)?;
+        report_text_notes(self.name, &notes, page, context)?;
         output.flush()?;
         Ok(())
     }

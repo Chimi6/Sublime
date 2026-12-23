@@ -22,12 +22,15 @@ use crate::io::digits::Digits;
 use crate::io::scan::AsciiSearch;
 use std::borrow::Cow;
 
+use crate::document::left_out::{Item, LeftOut};
 use crate::io::markdown::entities;
 use crate::io::markdown::{Alignment, CodeBlockKind, Event, EventSink, Tag, TagEnd};
 use crate::io::scan::find_byte;
 
-/// Parses `html` and pushes every event into `sink`.
-pub fn parse_into<'a>(html: &'a str, sink: &mut dyn EventSink<'a>) {
+/// Parses `html` and pushes every event into `sink`; what the events
+/// have no form for is counted.
+#[must_use = "what was left out is to be reported"]
+pub fn parse_into<'a>(html: &'a str, sink: &mut dyn EventSink<'a>) -> LeftOut {
     let mut reader = Reader {
         html,
         position: 0,
@@ -38,8 +41,10 @@ pub fn parse_into<'a>(html: &'a str, sink: &mut dyn EventSink<'a>) {
         table: None,
         scratch: String::new(),
         filler: crate::limits::Budget::new(crate::limits::FILLER_CELLS),
+        left_out: LeftOut::default(),
     };
     reader.run();
+    reader.left_out
 }
 
 /// An open element and what closing it emits.
@@ -119,6 +124,7 @@ struct Reader<'a, 's> {
     /// hundred bytes of `colspan` and `rowspan` would otherwise make
     /// billions.
     filler: crate::limits::Budget,
+    left_out: LeftOut,
 }
 
 /// A parsed start tag's attributes: (name, raw value).
@@ -150,6 +156,7 @@ impl<'a> Reader<'a, '_> {
         let rest = &html[self.position..];
         let after = &rest[1..];
         if let Some(comment) = after.strip_prefix("!--") {
+            self.left_out.add(Item::MarkupComment);
             let end = comment.find("-->").map_or(after.len(), |index| index + 6);
             self.position += 1 + end;
             return;
@@ -184,9 +191,11 @@ impl<'a> Reader<'a, '_> {
         self.start_tag(name, &attributes, self_closing);
     }
 
-    /// Skips to the end tag of a raw-text element such as `script`.
-    fn skip_raw_text(&mut self, name: &str) {
-        let rest = &self.html[self.position..];
+    /// Skips to the end tag of a raw-text element such as `script`, and
+    /// returns what it holds.
+    fn skip_raw_text(&mut self, name: &str) -> &'a str {
+        let html = self.html;
+        let rest = &html[self.position..];
         let bytes = rest.as_bytes();
         let mut index = 0usize;
         while let Some(found) = find_byte(&bytes[index..], b'<') {
@@ -201,11 +210,28 @@ impl<'a> Reader<'a, '_> {
                     .find_ascii(b'>')
                     .map_or(after_slash.len(), |i| i + 1);
                 self.position += at + 2 + close;
-                return;
+                return &rest[..at];
             }
             index = at + 1;
         }
-        self.position = self.html.len();
+        self.position = html.len();
+        rest
+    }
+
+    /// Text that stands in for an element, in the line.
+    fn stand_in(&mut self, text: Cow<'a, str>, item: Item) {
+        if text.trim().is_empty() {
+            return;
+        }
+        self.left_out.add(item);
+        self.ensure_phrasing();
+        self.flush_space();
+        self.at_start = false;
+        let text = match text.contains_ascii(b'\n') {
+            true => Cow::Owned(text.replace('\n', " ")),
+            false => text,
+        };
+        self.emit(Event::Text(text));
     }
 
     // ----- elements -----
@@ -232,6 +258,9 @@ impl<'a> Reader<'a, '_> {
                 // picture; drawn SVG has no Markdown form.
                 let picture = self.peek_svg_picture();
                 self.skip_raw_text(name);
+                if picture.is_none() && !is_decoration(attributes) {
+                    self.left_out.add(Item::Drawing);
+                }
                 if let Some(destination) = picture {
                     self.ensure_phrasing();
                     self.flush_space();
@@ -242,8 +271,31 @@ impl<'a> Reader<'a, '_> {
                     self.emit(Event::End(TagEnd::Image));
                 }
             }
-            "script" | "style" | "head" | "template" | "svg" | "iframe" | "noscript" | "select"
-            | "textarea" | "canvas" | "video" | "audio" | "object" | "title" | "math" => {
+            // An equation keeps its text, without the source beside it.
+            "math" if !self_closing => {
+                let equation = self.skip_raw_text(name);
+                let end = equation.find("<annotation").unwrap_or(equation.len());
+                let text = crate::document::mathml_text(&equation[..end]);
+                self.stand_in(Cow::Owned(text), Item::Equation);
+            }
+            // What was filled in or chosen in a form is text; an empty
+            // field is not.
+            "textarea" if !self_closing => {
+                let text = self.skip_raw_text(name);
+                self.stand_in(decode_attribute(text.trim()), Item::FieldText);
+            }
+            "select" if !self_closing => {
+                let options = self.skip_raw_text(name);
+                self.stand_in(decode_attribute(chosen_option(options)), Item::FieldText);
+            }
+            "iframe" | "video" | "audio" | "object" | "embed" => {
+                self.left_out.add(Item::Player);
+                if !self_closing && !lower.is("embed") {
+                    self.skip_raw_text(name);
+                }
+            }
+            "script" | "style" | "head" | "template" | "svg" | "noscript" | "canvas" | "title"
+            | "math" | "select" | "textarea" => {
                 if !self_closing {
                     self.skip_raw_text(name);
                 }
@@ -534,14 +586,20 @@ impl<'a> Reader<'a, '_> {
                 self.skip_raw_text(name);
             }
             "input" => {
-                if attribute(attributes, "type")
-                    .is_some_and(|kind| kind.eq_ignore_ascii_case("checkbox"))
-                {
-                    self.ensure_phrasing();
-                    let checked = attribute(attributes, "checked").is_some();
-                    self.emit(Event::TaskListMarker(checked));
-                    self.pending_space = false;
-                    self.at_start = true;
+                let kind = attribute(attributes, "type").unwrap_or("text");
+                match LowerName::of(kind).as_str() {
+                    "checkbox" => {
+                        self.ensure_phrasing();
+                        let checked = attribute(attributes, "checked").is_some();
+                        self.emit(Event::TaskListMarker(checked));
+                        self.pending_space = false;
+                        self.at_start = true;
+                    }
+                    "text" | "email" | "number" | "date" | "tel" | "url" | "search" | "time" => {
+                        let value = attribute(attributes, "value").unwrap_or("");
+                        self.stand_in(decode_attribute(value), Item::FieldText);
+                    }
+                    _ => {}
                 }
             }
             "div" | "section" | "article" | "main" | "header" | "footer" | "nav" | "aside"
@@ -1271,6 +1329,29 @@ fn attribute<'a>(attributes: &[(&'a str, &'a str)], name: &str) -> Option<&'a st
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case(name))
         .map(|(_, value)| *value)
+}
+
+/// A drawing said to be only for the eye: an icon beside its words.
+fn is_decoration(attributes: &[(&str, &str)]) -> bool {
+    has_word(attributes, "aria-hidden", &["true"])
+        || has_word(attributes, "role", &["presentation", "none"])
+}
+
+/// The text of the option marked `selected` in a `select`'s content.
+fn chosen_option(options: &str) -> &str {
+    let mut rest = options;
+    while let Some(at) = rest.find_ascii(b'<') {
+        rest = &rest[at + 1..];
+        let Some(option) = strip_prefix_ignore_case(rest, "option") else {
+            continue;
+        };
+        let (attributes, _, consumed) = parse_attributes(option);
+        if attribute(&attributes, "selected").is_some() {
+            let text = &option[consumed..];
+            return text[..text.find_ascii(b'<').unwrap_or(text.len())].trim();
+        }
+    }
+    ""
 }
 
 fn cell_alignment(attributes: &[(&str, &str)]) -> Alignment {

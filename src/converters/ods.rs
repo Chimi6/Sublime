@@ -123,7 +123,7 @@ impl Converter for OdsTo {
         let bytes = read_all(&mut input)?;
         let book = Spreadsheet::open(&bytes)?;
         let selector = context.options.sheet.clone();
-        match self.target {
+        let result = match self.target {
             Target::Rows(delimiter) => {
                 // One output holds one sheet: the first, or the one picked.
                 let delimiter = crate::converters::input::written_delimiter(delimiter, context);
@@ -217,7 +217,9 @@ impl Converter for OdsTo {
                 output.flush()?;
                 Ok(())
             }
-        }
+        };
+        book.left_out().report(self.name, context);
+        result
     }
 
     fn splits(&self) -> bool {
@@ -248,6 +250,7 @@ impl Converter for OdsTo {
                 Ok(true)
             },
         )?;
+        book.left_out().report(self.name, context);
         missing(found, selector.as_deref(), names)
     }
 }
@@ -533,6 +536,7 @@ impl Converter for ToOds {
                         },
                     )?;
                 }
+                workbook.left_out().report(self.name, context);
                 writer.finish()?;
             }
             Source::Json => {
@@ -643,6 +647,7 @@ impl Converter for ToOds {
                     })?;
                 }
                 writer.finish()?;
+                workbook.left_out().report(self.name, context);
             }
         }
         output.flush()?;

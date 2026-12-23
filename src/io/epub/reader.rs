@@ -125,7 +125,8 @@ pub fn read_epub(bytes: &[u8]) -> Result<Document, EpubError> {
             builder: &mut builder,
             kept: Vec::new(),
         };
-        crate::io::html::reader::parse_into(text, &mut sink);
+        let left_out = crate::io::html::reader::parse_into(text, &mut sink);
+        builder.leave_out(&left_out);
     }
     Ok(builder.finish())
 }

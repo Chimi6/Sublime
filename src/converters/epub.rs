@@ -9,7 +9,8 @@ use crate::converters::input::read_text_document;
 use crate::converters::pages_to_json::package_error;
 use crate::document::Document;
 use crate::document::from_events::DocumentBuilder;
-use crate::document::markdown::emit_events;
+use crate::document::left_out::{Target, report};
+use crate::document::markdown::{emit_events, emit_with_pictures};
 use crate::event::Context;
 use crate::format::Format;
 use crate::format::formats;
@@ -24,6 +25,7 @@ use crate::io::text::TextWriter;
 
 const TO_DOCUMENT_NOTE: &str = "chapters (each starting a new page), headings, paragraphs, emphasis, lists, tables, links out of the book, footnotes and endnotes (as footnotes), and pictures carry over; the book's style sheets, its metadata, and links between its own pages do not";
 const TO_MARKDOWN_NOTE: &str = "chapters, headings, paragraphs, emphasis, lists, tables, links out of the book, footnotes and endnotes, and images by name carry over; the book's style sheets and metadata do not";
+const TO_HTML_NOTE: &str = "chapters, headings, paragraphs, emphasis, lists, tables, links out of the book, footnotes and endnotes, and pictures (as data URIs) carry over; the book's style sheets and metadata do not";
 const TO_TEXT_NOTE: &str =
     "the text of chapters, lists, tables, and notes; all formatting and pictures are dropped";
 
@@ -74,7 +76,7 @@ from_epub!(
     Markdown,
     TO_MARKDOWN_NOTE
 );
-from_epub!(EPUB_TO_HTML, "epub-to-html", HTML, Html, TO_MARKDOWN_NOTE);
+from_epub!(EPUB_TO_HTML, "epub-to-html", HTML, Html, TO_HTML_NOTE);
 from_epub!(EPUB_TO_TEXT, "epub-to-text", TEXT, Text, TO_TEXT_NOTE);
 
 /// Reads the whole input as an EPUB.
@@ -101,7 +103,17 @@ impl Converter for FromEpub {
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
         let document = read_input(&mut input)?;
-        write_other(self.target, &document, output, context)
+        let written = match self.target {
+            Other::Docx => Target::Docx,
+            Other::Pages => Target::Pages,
+            Other::Rtf => Target::Rtf,
+            Other::Odt => Target::Odt,
+            Other::Markdown => Target::Markdown,
+            Other::Html => Target::Html,
+            Other::Text => Target::Text,
+        };
+        report(&document, written, self.name, context);
+        write_other(self.target, &document, output, self.name, context)
     }
 }
 
@@ -123,6 +135,7 @@ fn write_other(
     target: Other,
     document: &Document,
     output: &mut dyn Write,
+    name: &'static str,
     context: &mut Context<'_>,
 ) -> Result<(), ConvertError> {
     let effort = context.options.effort.unwrap_or_default();
@@ -150,7 +163,7 @@ fn write_other(
         }
         Other::Html => {
             let mut writer = HtmlWriter::streaming(&mut *output);
-            emit_events(document, &mut writer);
+            emit_with_pictures(document, &mut writer, name, context);
             writer.finish()?;
         }
         Other::Text => {
@@ -183,21 +196,25 @@ fn read_other(source: Other, input: &mut Input<'_>) -> Result<Document, ConvertE
             let text = read_text_document(input)?;
             let mut builder = DocumentBuilder::new();
             builder.reserve_text(text.len());
-            match source {
-                Other::Markdown => crate::io::markdown::parse_into(
+            let left_out = match source {
+                Other::Markdown => crate::io::html::inside::parse_markdown_into(
                     &text,
                     crate::io::markdown::Options::default(),
                     &mut builder,
                 ),
                 Other::Html => crate::io::html::reader::parse_into(&text, &mut builder),
-                _ => crate::io::text::reader::parse_into(&text, &mut builder),
-            }
+                _ => {
+                    crate::io::text::reader::parse_into(&text, &mut builder);
+                    Default::default()
+                }
+            };
+            builder.leave_out(&left_out);
             builder.finish()
         }
     })
 }
 
-const FROM_DOCUMENT_NOTE: &str = "chapters split at page breaks and top headings, with a table of contents; named styles (as CSS), run and paragraph formatting, lists, tables (merged cells, shading), links, footnotes (as EPUB pop-up notes), pictures, equations (as MathML), text boxes, and embedded fonts carry over; pages, headers and footers, comments, and deleted text do not";
+const FROM_DOCUMENT_NOTE: &str = "chapters split at page breaks and top headings, with a table of contents; named styles (as CSS), run and paragraph formatting, lists, tables (merged cells, shading), links, footnotes (as EPUB pop-up notes), pictures, equations (as MathML), text boxes, charts (as tables of their numbers), and embedded fonts carry over; pages, headers and footers, comments, hidden text, and deleted text do not";
 const FROM_TEXT_NOTE: &str = "chapters split at top headings, with a table of contents; headings, paragraphs, emphasis, lists, tables, links, footnotes, and code carry over; images are kept only when the source holds their bytes";
 
 pub struct ToEpub {
@@ -246,6 +263,7 @@ impl Converter for ToEpub {
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
         let document = read_other(self.source, &mut input)?;
+        report(&document, Target::Epub, self.name, context);
         write_epub(
             &document,
             &mut *output,

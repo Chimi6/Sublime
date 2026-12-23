@@ -111,6 +111,7 @@ impl Converter for ToNumbers {
                         tables: vec![workbook_table(&workbook, sheet)?],
                     });
                 }
+                workbook.left_out().report(self.name, context);
                 sheets
             }
             Source::Json => {

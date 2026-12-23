@@ -4580,8 +4580,13 @@ impl Walk {
                 }
                 continue;
             }
+            let equation;
             let raw = match run.content {
                 Inline::Text(span) => document.text(span),
+                Inline::Math(span) => {
+                    equation = crate::document::mathml_text(document.text(span));
+                    equation.as_str()
+                }
                 Inline::Tab => "\t",
                 Inline::LineBreak => "\u{2028}",
                 Inline::PageBreak | Inline::ColumnBreak => {
@@ -4941,8 +4946,13 @@ fn flatten_lines(
                 offset += 1;
                 continue;
             }
+            let equation;
             let raw = match run.content {
                 Inline::Text(span) => document.text(span),
+                Inline::Math(span) => {
+                    equation = crate::document::mathml_text(document.text(span));
+                    equation.as_str()
+                }
                 Inline::Tab => "\t",
                 Inline::LineBreak => "\u{2028}",
                 _ => continue,
@@ -10080,29 +10090,7 @@ fn text_box(document: &Document, floating: &crate::document::FloatingObject) -> 
         // tab-separated lines, a series per column.
         crate::document::FloatingContent::Chart(chart) => {
             let line_ends = (None, None);
-            let mut lines = vec![
-                std::iter::once(String::new())
-                    .chain(chart.series.iter().map(|series| series.name.clone()))
-                    .collect::<Vec<_>>()
-                    .join("\t"),
-            ];
-            for (index, category) in chart.categories.iter().enumerate() {
-                let values = chart.series.iter().map(|series| {
-                    series
-                        .values
-                        .get(index)
-                        .copied()
-                        .flatten()
-                        .map(|value| value.to_string())
-                        .unwrap_or_default()
-                });
-                lines.push(
-                    std::iter::once(category.clone())
-                        .chain(values)
-                        .collect::<Vec<_>>()
-                        .join("\t"),
-                );
-            }
+            let lines: Vec<String> = chart.rows().map(|row| row.join("\t")).collect();
             let mut text = String::new();
             let mut paragraphs = Vec::new();
             for line in &lines {

@@ -9,6 +9,7 @@
 //! projection in `markdown.rs` recognizes the same names, so a document
 //! built here reads back to the Markdown it came from.
 
+use crate::document::left_out::LeftOut;
 use crate::document::{
     Alignment, Block, Cell, CharacterStyle, Document, Inline, InlineImage, ListItem, ListLabel,
     ListLevel, ListStyle, Media, Note, NumberFormat, NumberKind, Paragraph, ParagraphProperties,
@@ -78,7 +79,6 @@ pub struct DocumentBuilder<'s> {
     /// run's formatting is one table entry however many text events it
     /// spans.
     property_ids: [Option<Option<u32>>; 8],
-    dropped_html: bool,
     other_images: bool,
     /// Resolves an image source that is not a data URI (a path inside a
     /// package) to its file name and bytes.
@@ -154,7 +154,6 @@ impl<'s> DocumentBuilder<'s> {
             image: None,
             code_text: String::new(),
             property_ids: [None; 8],
-            dropped_html: false,
             other_images: false,
             images: None,
             resolved: Vec::new(),
@@ -209,9 +208,9 @@ impl<'s> DocumentBuilder<'s> {
         self.page_break = true;
     }
 
-    /// Whether raw HTML was dropped on the way.
-    pub fn dropped_html(&self) -> bool {
-        self.dropped_html
+    /// Counts what the reader of the events left out as the document's.
+    pub fn leave_out(&mut self, left_out: &LeftOut) {
+        self.document.left_out.add_all(left_out);
     }
 
     /// Whether an image not given as a data URI became a link.
@@ -558,7 +557,6 @@ impl<'s> DocumentBuilder<'s> {
             }
             Tag::HtmlBlock => {
                 self.close_paragraph();
-                self.dropped_html = true;
             }
             Tag::List { start, .. } => {
                 self.close_paragraph();
@@ -759,7 +757,8 @@ impl<'a> EventSink<'a> for DocumentBuilder<'_> {
             Event::End(tag) => self.end(tag),
             Event::Text(text) => self.push_text(&text),
             Event::Code(text) => self.push_code_span(&text),
-            Event::Html(_) | Event::InlineHtml(_) => self.dropped_html = true,
+            // Read as HTML before it gets here (`io::html::inside`).
+            Event::Html(_) | Event::InlineHtml(_) => {}
             Event::SoftBreak => self.push_text(" "),
             Event::HardBreak => {
                 if self.current_kind == ParagraphKind::Code {

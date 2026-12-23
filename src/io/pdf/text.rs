@@ -13,10 +13,12 @@
 
 use std::io::Write;
 
+use crate::document::left_out::{Item, LeftOut};
 use crate::io::pdf::PdfError;
 use crate::io::pdf::content::{Glyph, Interpreter, PageText};
 use crate::io::pdf::document::Document;
 use crate::io::pdf::font::FontCache;
+use crate::io::pdf::object::{Dictionary, Object};
 use crate::io::pdf::reader::page_content;
 
 /// A line of text and how it was set.
@@ -49,6 +51,8 @@ pub struct TextNotes {
     pub blank_pages: usize,
     /// Glyphs set along a slant or vertically, read in drawing order.
     pub rotated_glyphs: usize,
+    /// Pictures, comments and filled-in form fields.
+    pub left_out: LeftOut,
 }
 
 /// A gap wider than this share of the font size is a word break.
@@ -303,6 +307,8 @@ pub fn for_each_page(
         }
         let text = Interpreter::new(&document, &mut fonts).run(&content, page.resources.as_ref());
         notes.rotated_glyphs += text.glyphs.iter().filter(|glyph| !glyph.upright).count();
+        notes.left_out.add_many(Item::Picture, text.pictures);
+        count_annotations(&document, &page.dictionary, &mut notes.left_out);
         let page_blocks = blocks(&text);
         if page_blocks.is_empty() {
             notes.pages_without_text += 1;
@@ -310,6 +316,50 @@ pub fn for_each_page(
         each(index, &page_blocks)?;
     }
     Ok(notes)
+}
+
+/// Counts what a page holds over its content: comments with something
+/// written in them, and form fields with something filled in.
+fn count_annotations(document: &Document<'_>, page: &Dictionary, left_out: &mut LeftOut) {
+    let Some(Object::Array(annotations)) = page
+        .get(b"Annots")
+        .and_then(|annotations| document.resolve(annotations).ok())
+    else {
+        return;
+    };
+    let is_filled = |value: Option<&Object>| {
+        let value = value.and_then(|value| document.resolve(value).ok());
+        match value {
+            Some(Object::String(text)) => !text.is_empty(),
+            Some(Object::Name(name)) => name != b"Off",
+            _ => false,
+        }
+    };
+    for annotation in &annotations {
+        let Ok(annotation) = document.resolve(annotation) else {
+            continue;
+        };
+        let Some(annotation) = annotation.as_dictionary() else {
+            continue;
+        };
+        match annotation.get(b"Subtype").and_then(Object::as_name) {
+            Some(b"Widget") => {
+                // A field of several widgets keeps its value in their parent.
+                let parent = annotation
+                    .get(b"Parent")
+                    .and_then(|parent| document.resolve(parent).ok());
+                let above = parent.as_ref().and_then(Object::as_dictionary);
+                if is_filled(annotation.get(b"V"))
+                    || is_filled(above.and_then(|parent| parent.get(b"V")))
+                {
+                    left_out.add(Item::Field);
+                }
+            }
+            Some(b"Link" | b"Popup") | None => {}
+            Some(_) if is_filled(annotation.get(b"Contents")) => left_out.add(Item::Comment),
+            Some(_) => {}
+        }
+    }
 }
 
 /// Whether `line` continues a word `before` broke with a hyphen: a

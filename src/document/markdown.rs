@@ -8,18 +8,68 @@ use crate::io::scan::AsciiSearch;
 use std::borrow::Cow;
 
 use super::from_events::{StyleKind, is_code_character_style, paragraph_kind_of};
+use super::left_out::{Item, LeftOut, web_picture_type};
 use super::{
     Block, Document, FloatingContent, FloatingObject, Inline, Merge, Paragraph,
     ParagraphProperties, Run, RunProperties, Table, mathml_text,
 };
+use crate::event::Context;
 use crate::io::markdown::{Alignment, CodeBlockKind, Event, EventSink, Tag, TagEnd};
 use crate::io::scan;
+use crate::limits::{Budget, SHOWN_AGAIN};
 
 /// Points of indent per block quote level, as the builder writes them.
 const QUOTE_INDENT: f32 = 36.0;
 
-/// Pushes `document` into `sink` as Markdown events.
+/// Pushes `document` into `sink` as Markdown events, its pictures named by
+/// their files' names.
 pub fn emit_events<'a>(document: &'a Document, sink: &mut dyn EventSink<'a>) {
+    emit(document, sink, None);
+}
+
+/// As `emit_events`, with the pictures a browser shows in the events
+/// themselves, as `data:` URIs: for HTML, which holds them. One shown so
+/// often that it is named instead, past `SHOWN_AGAIN`, is a loss.
+pub fn emit_with_pictures<'a>(
+    document: &'a Document,
+    sink: &mut dyn EventSink<'a>,
+    converter: &'static str,
+    context: &mut Context<'_>,
+) {
+    let mut left_out = LeftOut::default();
+    let embeds = Embeds {
+        shown: vec![false; document.media.len()],
+        again: Budget::new(SHOWN_AGAIN),
+        named: 0,
+    };
+    let named = emit(document, sink, Some(embeds));
+    left_out.add_many(Item::PictureNamed, named);
+    left_out.report(converter, context);
+}
+
+/// The pictures put into the events.
+struct Embeds {
+    /// Per media file, whether it was put in once.
+    shown: Vec<bool>,
+    again: Budget,
+    /// Showings that were only named.
+    named: usize,
+}
+
+impl Embeds {
+    /// Whether this showing of a file of `bytes` goes in.
+    fn take(&mut self, media: usize, bytes: usize) -> bool {
+        let fits = match self.shown.get_mut(media) {
+            Some(shown) => !std::mem::replace(shown, true) || self.again.take(bytes as u64).is_ok(),
+            None => false,
+        };
+        self.named += usize::from(!fits);
+        fits
+    }
+}
+
+/// Returns how many pictures `embeds` had no room for.
+fn emit<'a>(document: &'a Document, sink: &mut dyn EventSink<'a>, embeds: Option<Embeds>) -> usize {
     let mut emitter = Emitter {
         document,
         sink,
@@ -42,6 +92,7 @@ pub fn emit_events<'a>(document: &'a Document, sink: &mut dyn EventSink<'a>) {
         mark_scratch: Vec::new(),
         lists: Vec::new(),
         quote_depth: 0,
+        embeds,
     };
     for section in &document.sections {
         emitter.blocks(&section.blocks);
@@ -108,6 +159,7 @@ pub fn emit_events<'a>(document: &'a Document, sink: &mut dyn EventSink<'a>) {
         sink.event(Event::End(TagEnd::Paragraph));
         sink.event(Event::End(TagEnd::FootnoteDefinition));
     }
+    emitter.embeds.map_or(0, |embeds| embeds.named)
 }
 
 struct Emitter<'a, 's> {
@@ -132,6 +184,8 @@ struct Emitter<'a, 's> {
     lists: Vec<bool>,
     /// Block quotes open around the paragraphs being emitted.
     quote_depth: u32,
+    /// Pictures go into the events, not their names.
+    embeds: Option<Embeds>,
 }
 
 /// Inline formatting a run carries.
@@ -699,8 +753,20 @@ impl<'a> Emitter<'a, '_> {
         let Some(file) = self.document.media.get(media) else {
             return;
         };
+        let embedded = web_picture_type(&file.name).filter(|_| {
+            let embeds = self.embeds.as_mut();
+            embeds.is_some_and(|embeds| embeds.take(media, file.bytes.len()))
+        });
+        let destination = match embedded {
+            Some(kind) => {
+                let mut uri = format!("data:{kind};base64,");
+                crate::io::base64::encode(&file.bytes, &mut uri);
+                Cow::Owned(uri)
+            }
+            None => Cow::Borrowed(file.name.as_str()),
+        };
         self.sink.event(Event::Start(Tag::Image {
-            destination: Cow::Borrowed(file.name.as_str()),
+            destination,
             title: Cow::Borrowed(""),
         }));
         if let Some(description) = description {
@@ -716,35 +782,22 @@ impl<'a> Emitter<'a, '_> {
     /// category.
     fn chart(&mut self, chart: &super::Chart) {
         let columns = chart.series.len() + 1;
-        let cell = |emitter: &mut Self, text: String| {
-            emitter.sink.event(Event::Start(Tag::TableCell));
-            if !text.is_empty() {
-                emitter.sink.event(Event::Text(Cow::Owned(text)));
-            }
-            emitter.sink.event(Event::End(TagEnd::TableCell));
-        };
         self.sink
             .event(Event::Start(Tag::Table(vec![Alignment::None; columns])));
-        self.sink.event(Event::Start(Tag::TableHead));
-        cell(self, String::new());
-        for series in &chart.series {
-            cell(self, series.name.clone());
-        }
-        self.sink.event(Event::End(TagEnd::TableHead));
-        for (index, category) in chart.categories.iter().enumerate() {
-            self.sink.event(Event::Start(Tag::TableRow));
-            cell(self, category.clone());
-            for series in &chart.series {
-                let value = series
-                    .values
-                    .get(index)
-                    .copied()
-                    .flatten()
-                    .map(|value| value.to_string())
-                    .unwrap_or_default();
-                cell(self, value);
+        for (index, row) in chart.rows().enumerate() {
+            let (start, end) = match index {
+                0 => (Tag::TableHead, TagEnd::TableHead),
+                _ => (Tag::TableRow, TagEnd::TableRow),
+            };
+            self.sink.event(Event::Start(start));
+            for text in row {
+                self.sink.event(Event::Start(Tag::TableCell));
+                if !text.is_empty() {
+                    self.sink.event(Event::Text(Cow::Owned(text)));
+                }
+                self.sink.event(Event::End(TagEnd::TableCell));
             }
-            self.sink.event(Event::End(TagEnd::TableRow));
+            self.sink.event(Event::End(end));
         }
         self.sink.event(Event::End(TagEnd::Table));
     }

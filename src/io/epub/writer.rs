@@ -16,6 +16,7 @@ use std::io;
 
 use super::is_external;
 use crate::document::from_events::{StyleKind, is_code_character_style, paragraph_kind_of};
+use crate::document::left_out::web_picture_type;
 use crate::document::{
     Alignment, Baseline, Block, Caps, Color, Document, FloatingContent, Inline, LineSpacing,
     ListLabel, Merge, NoteId, NumberKind, Paragraph, ParagraphProperties, Run, RunProperties,
@@ -717,7 +718,20 @@ impl<'d> EpubWriter<'d> {
                 out.push_str("</div>");
                 self.lists = lists;
             }
-            _ => {}
+            // A chart keeps its numbers.
+            FloatingContent::Chart(chart) => {
+                out.push_str("<table class=\"grid\">");
+                for row in chart.rows() {
+                    out.push_str("<tr>");
+                    for cell in row {
+                        out.push_str("<td>");
+                        escape_text(out, &clean(&cell));
+                        out.push_str("</td>");
+                    }
+                    out.push_str("</tr>");
+                }
+                out.push_str("</table>");
+            }
         }
     }
 
@@ -861,7 +875,7 @@ impl<'d> EpubWriter<'d> {
             return path.clone();
         }
         let name = &self.document.media.get(media)?.name;
-        let path = media_type(name).map(|_| {
+        let path = web_picture_type(name).map(|_| {
             let clean: String = name
                 .rsplit('/')
                 .next()
@@ -1133,7 +1147,7 @@ impl<'d> EpubWriter<'d> {
             );
         }
         for (index, (path, media)) in self.media_paths.iter().enumerate() {
-            let kind = media_type(&self.document.media[*media].name).unwrap_or("image/png");
+            let kind = web_picture_type(&self.document.media[*media].name).unwrap_or("image/png");
             let _ = write!(out, "<item id=\"img{}\" href=\"", index + 1);
             escape_attribute(&mut out, path);
             let _ = write!(out, "\" media-type=\"{kind}\"/>");
@@ -1462,20 +1476,6 @@ fn math(mathml: &str, out: &mut String) {
         out.push_str(rest);
     } else {
         out.push_str(trimmed);
-    }
-}
-
-/// The media type of a picture EPUB carries (its core media types), by
-/// its file name.
-fn media_type(name: &str) -> Option<&'static str> {
-    let extension = name.rsplit('.').next()?.to_ascii_lowercase();
-    match extension.as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "gif" => Some("image/gif"),
-        "svg" => Some("image/svg+xml"),
-        "webp" => Some("image/webp"),
-        _ => None,
     }
 }
 

@@ -4,14 +4,15 @@
 use std::io::{Read, Write};
 
 use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Location, Tier};
-use crate::document::markdown::emit_events;
+use crate::document::left_out::{Target, report};
+use crate::document::markdown::emit_with_pictures;
 use crate::event::Context;
 use crate::format::formats;
 use crate::io::docx::read_docx;
 use crate::io::html::HtmlWriter;
 
 const NAME: &str = "docx-to-html";
-const FIDELITY_NOTE: &str = "page layout, headers and footers, fonts, sizes, and colors are dropped; text boxes follow the body";
+const FIDELITY_NOTE: &str = "page layout, headers and footers, fonts, sizes, and colors are dropped, and so are text deleted under tracked changes and hidden text; pictures browsers show go in as data URIs (others by name), comments become footnotes, and text boxes follow the body";
 
 pub struct DocxToHtml;
 
@@ -20,7 +21,7 @@ impl Converter for DocxToHtml {
         &self,
         mut input: Input<'_>,
         output: &mut dyn Write,
-        _context: &mut Context<'_>,
+        context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
         let mut bytes = Vec::new();
         input.read_to_end(&mut bytes)?;
@@ -29,7 +30,8 @@ impl Converter for DocxToHtml {
             message: error.to_string(),
         })?;
         let mut writer = HtmlWriter::streaming(output);
-        emit_events(&document, &mut writer);
+        report(&document, Target::Html, NAME, context);
+        emit_with_pictures(&document, &mut writer, NAME, context);
         writer.finish()?;
         output.flush()?;
         Ok(())

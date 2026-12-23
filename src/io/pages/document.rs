@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use super::format::{self as cell_format, CustomFormat, Format};
 use super::package::{Entry, Package, Stream};
+use crate::document::left_out::{Item, LeftOut};
 use crate::document::{
     Alignment, Anchor, AnchorBase, Baseline, Block, Caps, Cell, CharacterStyle, Color, Document,
     Inline, InlineImage, LineSpacing, ListItem, ListLabel, ListLevel, ListStyle, Media, MediaId,
@@ -832,6 +833,8 @@ struct CellRecord {
     rich_text: Option<u32>,
     cell_style: Option<u32>,
     text_style: Option<u32>,
+    formula: bool,
+    comment: bool,
     /// A formula's result whose date format is Numbers' automatic one (the
     /// record's explicit-format mask, byte 6, leaves out dates: 0x08).
     automatic_date: bool,
@@ -873,6 +876,19 @@ fn record_text<'a>(record: &'a CellRecord, lists: &TableLists<'a>) -> Option<Cow
     made.map(Cow::Owned)
 }
 
+impl CellRecord {
+    /// Counts the cell's formula and comment, of which its value says
+    /// nothing.
+    fn leave_out(&self, left_out: &mut LeftOut) {
+        if self.formula {
+            left_out.add(Item::Formula);
+        }
+        if self.comment {
+            left_out.add(Item::Comment);
+        }
+    }
+}
+
 /// Decodes one cell record (storage version 5).
 fn cell_record(bytes: &[u8]) -> Option<CellRecord> {
     if bytes.len() < 12 || bytes[0] != 5 {
@@ -881,6 +897,8 @@ fn cell_record(bytes: &[u8]) -> Option<CellRecord> {
     let flags = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
     let mut record = CellRecord {
         kind: bytes[1],
+        formula: flags & 0x200 != 0,
+        comment: flags & 0x80000 != 0,
         automatic_date: flags & 0x200 != 0 && bytes[6] & 0x08 == 0,
         ..CellRecord::default()
     };
@@ -2533,7 +2551,7 @@ impl<'p> Reader<'p> {
         }
         // An equation is an image object carrying its MathML source.
         if let Some(mathml) = view.string("equation_source_text") {
-            return Some(Inline::Math(self.document.push_text(mathml)));
+            return Some(self.document.push_math(mathml));
         }
         if view.message("data").is_some() {
             let image = self.image(view, attachment)?;
@@ -2845,6 +2863,7 @@ impl<'p> Reader<'p> {
             let Some(record) = buffer.get(offset..).and_then(cell_record) else {
                 continue;
             };
+            record.leave_out(&mut self.document.left_out);
             self.fill_cell(cell, &record, lists, default_text_style);
         }
     }
@@ -4049,6 +4068,8 @@ fn iso_from_2001(seconds: f64) -> String {
 pub struct WorkbookSheet {
     pub name: String,
     pub tables: Vec<WorkbookTable>,
+    /// What lies on the sheet beside its tables, until one of them is read.
+    beside: LeftOut,
 }
 
 /// A Numbers table: its name and its size (as Numbers shows it).
@@ -4246,7 +4267,9 @@ impl<'p> WorkbookReader<'p> {
                 .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
                 .unwrap_or_default();
             let mut models = Vec::new();
+            let mut beside = LeftOut::default();
             for drawable in view.raw_bytes(2).filter_map(raw_reference) {
+                reader.count_drawable(drawable, &mut beside, 0);
                 reader.collect_table_models(drawable, &mut models, 0);
             }
             let tables = models
@@ -4270,7 +4293,11 @@ impl<'p> WorkbookReader<'p> {
                     })
                 })
                 .collect();
-            sheets.push(WorkbookSheet { name, tables });
+            sheets.push(WorkbookSheet {
+                name,
+                tables,
+                beside,
+            });
         }
         let mut customs = HashMap::new();
         for (_, list) in reader.graph.objects_of_type(CUSTOM_FORMAT_LIST) {
@@ -4320,6 +4347,12 @@ impl<'p> WorkbookReader<'p> {
         &self.sheets
     }
 
+    /// What the tables read so far, and the sheets they are on, hold
+    /// beside the values of their cells.
+    pub fn left_out(&self) -> &LeftOut {
+        &self.reader.document.left_out
+    }
+
     /// A table's merged ranges as (row, column, rows, columns) from 0,
     /// from the calculation engine: none when the package was read without
     /// it (`Scope::Workbook` skips it).
@@ -4359,12 +4392,12 @@ impl<'p> WorkbookReader<'p> {
         table: usize,
         each: &mut dyn FnMut(&[WorkbookCell]) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
-        let Some(table) = self
-            .sheets
-            .get(sheet)
-            .and_then(|sheet| sheet.tables.get(table))
-            .cloned()
-        else {
+        let Some(sheet) = self.sheets.get_mut(sheet) else {
+            return Ok(());
+        };
+        let beside = std::mem::take(&mut sheet.beside);
+        self.reader.document.left_out.add_all(&beside);
+        let Some(table) = sheet.tables.get(table).cloned() else {
             return Ok(());
         };
         let Some(layout) = table.view.as_deref() else {
@@ -4587,6 +4620,7 @@ impl Reader<'_> {
             let Some(record) = buffer.get(offset..).and_then(cell_record) else {
                 continue;
             };
+            record.leave_out(&mut self.document.left_out);
             if record.kind == 9 {
                 if let Some(text) = self.rich_cell_text(&record, lists) {
                     *cell = WorkbookCell {
@@ -4620,6 +4654,38 @@ impl Reader<'_> {
             text.push('\n');
         }
         Some(text)
+    }
+
+    /// Counts a sheet's drawable, or a group's, when it is not a table.
+    fn count_drawable(&self, drawable: u64, left_out: &mut LeftOut, depth: u32) {
+        let Some(message) = self.graph.object(drawable) else {
+            return;
+        };
+        let view = View::of(message);
+        let children = view.references("children");
+        if !children.is_empty() {
+            for child in children.into_iter().filter(|_| depth < 8) {
+                self.count_drawable(child, left_out, depth + 1);
+            }
+            return;
+        }
+        if view.message("unity").is_some() {
+            left_out.add(Item::Chart);
+        } else if view.message("data").is_some() {
+            left_out.add(Item::Picture);
+        } else if let Some(shape) = view.message("super")
+            && shape.message("pathsource").is_some()
+        {
+            let text = view
+                .reference("owned_storage")
+                .and_then(|storage| self.graph.object(storage))
+                .map(|storage| View::of(storage).strings("text").concat())
+                .unwrap_or_default();
+            left_out.add(match text.trim().is_empty() {
+                true => Item::Shape,
+                false => Item::Drawing,
+            });
+        }
     }
 
     /// The table models a sheet's drawable holds: a table, or the tables

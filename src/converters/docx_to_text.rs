@@ -4,6 +4,7 @@
 use std::io::{Read, Write};
 
 use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Location, Tier};
+use crate::document::left_out::{Target, report};
 use crate::document::markdown::emit_events;
 use crate::event::Context;
 use crate::format::formats;
@@ -11,8 +12,7 @@ use crate::io::docx::read_docx;
 use crate::io::text::TextWriter;
 
 const NAME: &str = "docx-to-text";
-const FIDELITY_NOTE: &str =
-    "formatting, images, page layout, headers and footers are dropped; text boxes follow the body";
+const FIDELITY_NOTE: &str = "formatting, images, page layout, headers and footers, text deleted under tracked changes, and hidden text are dropped; comments become footnotes, and text boxes follow the body";
 
 pub struct DocxToText;
 
@@ -21,7 +21,7 @@ impl Converter for DocxToText {
         &self,
         mut input: Input<'_>,
         output: &mut dyn Write,
-        _context: &mut Context<'_>,
+        context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
         let mut bytes = Vec::new();
         input.read_to_end(&mut bytes)?;
@@ -30,6 +30,7 @@ impl Converter for DocxToText {
             message: error.to_string(),
         })?;
         let mut writer = TextWriter::streaming(output);
+        report(&document, Target::Text, NAME, context);
         emit_events(&document, &mut writer);
         writer.finish()?;
         output.flush()?;

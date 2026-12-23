@@ -16,10 +16,12 @@
 
 use crate::io::digits::Digits;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 
 use super::numfmt::{self, DataStyle, OdsStyles};
+use crate::document::left_out::{Item, LeftOut};
 use crate::io::xml::{XmlEvent, XmlReader};
 use crate::io::zip::{ZipArchive, ZipError};
 
@@ -384,7 +386,15 @@ pub struct Spreadsheet<'a> {
     formats: Vec<(DataStyle, String)>,
     /// Cell style name -> its data style, if any.
     cell_formats: HashMap<String, Option<usize>>,
+    /// The table styles that hide their sheet.
+    hidden_styles: Vec<String>,
+    /// What the sheets read so far hold that their cells' values do not.
+    left_out: RefCell<LeftOut>,
 }
+
+/// More hidden rows or columns at once than this are the empty ones to a
+/// sheet's edge.
+const MOST_HIDDEN: usize = 1000;
 
 /// A cell style as declared: its data style and the style it inherits.
 struct CellStyle {
@@ -404,6 +414,27 @@ struct Pass {
 
 impl<'a> Spreadsheet<'a> {
     /// Opens the package and reads its styles: `styles.xml`, and
+    /// What the sheets read so far hold beside the values of their cells.
+    pub fn left_out(&self) -> LeftOut {
+        self.left_out.borrow().clone()
+    }
+
+    fn leave_out(&self, item: Item, count: usize) {
+        self.left_out.borrow_mut().add_many(item, count);
+    }
+
+    /// Rows or columns, hidden when they say so (`collapse`, `filter`).
+    fn count_hidden(&self, attributes: &[(&str, Cow<'_, str>)], item: Item, repeat: usize) {
+        if repeat < MOST_HIDDEN
+            && matches!(
+                attribute(attributes, "table:visibility"),
+                Some("collapse" | "filter")
+            )
+        {
+            self.leave_out(item, repeat);
+        }
+    }
+
     /// `content.xml` up to its body.
     pub fn open(bytes: &'a [u8]) -> Result<Spreadsheet<'a>, OdsError> {
         let archive = ZipArchive::parse(bytes)?;
@@ -422,8 +453,11 @@ impl<'a> Spreadsheet<'a> {
             archive,
             formats: Vec::new(),
             cell_formats: HashMap::new(),
+            hidden_styles: Vec::new(),
+            left_out: RefCell::default(),
         };
         let (prelude, _, _) = spreadsheet.content_body()?;
+        spreadsheet.hidden_styles = hidden_table_styles(&prelude);
         read_styles(&prelude, &mut data_styles, &mut cell_styles, &mut language);
         // Every cell style's data style, following parents.
         let mut by_data_style: HashMap<String, Option<usize>> = HashMap::new();
@@ -590,6 +624,11 @@ impl<'a> Spreadsheet<'a> {
                             }
                             continue;
                         }
+                        if attribute(&attributes, "table:style-name")
+                            .is_some_and(|style| self.hidden_styles.iter().any(|it| it == style))
+                        {
+                            self.leave_out(Item::HiddenSheet, 1);
+                        }
                         let building = Building::new(index, name, need);
                         if self_closing {
                             if !on_sheet(building.finish()?)? {
@@ -614,14 +653,22 @@ impl<'a> Spreadsheet<'a> {
                         if let Some(building) = &mut pass.building {
                             self.sheet_event(building, event, &mut reader, cell);
                         } else if let XmlEvent::Start {
-                            name,
-                            self_closing: false,
-                            ..
+                            name, self_closing, ..
                         } = event
                         {
                             // Outside the sheets (named ranges, databases):
                             // nothing to read, but the containers.
-                            if !matches!(name, "office:body" | "office:spreadsheet") {
+                            if name == "table:content-validation" {
+                                self.leave_out(Item::Validation, 1);
+                            }
+                            if !self_closing
+                                && !matches!(
+                                    name,
+                                    "office:body"
+                                        | "office:spreadsheet"
+                                        | "table:content-validations"
+                                )
+                            {
                                 skip(&mut reader, name);
                             }
                         }
@@ -651,6 +698,7 @@ impl<'a> Spreadsheet<'a> {
             } => match name {
                 "table:table-column" => {
                     let repeat = number(&attributes, "table:number-columns-repeated");
+                    self.count_hidden(&attributes, Item::HiddenColumn, repeat);
                     let end = building.columns.last().map_or(0, |(end, _)| *end) + repeat;
                     building.columns.push((
                         end,
@@ -659,6 +707,7 @@ impl<'a> Spreadsheet<'a> {
                 }
                 "table:table-row" => {
                     building.row_repeat = number(&attributes, "table:number-rows-repeated");
+                    self.count_hidden(&attributes, Item::HiddenRow, building.row_repeat);
                     building.row_style =
                         attribute(&attributes, "table:default-cell-style-name").map(str::to_string);
                     building.column = 0;
@@ -676,9 +725,12 @@ impl<'a> Spreadsheet<'a> {
                     let column = building.column;
                     self.cell_value(&attributes, Some(style_at(own, building, column)), cell);
                     if !self_closing {
-                        read_cell_text(reader, name, &mut cell.text);
+                        read_cell_text(reader, name, &mut cell.text, &self.left_out);
                     }
                     let formula = attribute(&attributes, "table:formula").is_some();
+                    if formula {
+                        self.leave_out(Item::Formula, repeat);
+                    }
                     self.finish_cell(cell, formula);
                     // A value repeated across columns whose default styles
                     // differ shows in each column's own format.
@@ -719,10 +771,16 @@ impl<'a> Spreadsheet<'a> {
                 | "table:table-row-group"
                 | "table:table-header-columns"
                 | "table:table-columns"
-                | "table:table-column-group" => {}
+                | "table:table-column-group"
+                // Drawings placed on the sheet.
+                | "table:shapes"
+                | "calcext:conditional-formats" => {}
                 _ => {
+                    if name == "calcext:conditional-format" {
+                        self.leave_out(Item::Conditional, 1);
+                    }
                     if !self_closing {
-                        skip(reader, name);
+                        skip_counting(reader, name, &self.left_out);
                     }
                 }
             },
@@ -1097,7 +1155,12 @@ fn read_styles(
 /// The text a cell shows: its paragraphs joined by line breaks, its text
 /// as written (LibreOffice keeps a cell's spaces), annotations and
 /// drawings left out.
-fn read_cell_text(reader: &mut XmlReader<'_>, cell: &str, out: &mut String) {
+fn read_cell_text(
+    reader: &mut XmlReader<'_>,
+    cell: &str,
+    out: &mut String,
+    left_out: &RefCell<LeftOut>,
+) {
     let mut paragraphs = 0usize;
     let mut in_paragraph = 0usize;
     while let Some(event) = reader.next() {
@@ -1150,7 +1213,7 @@ fn read_cell_text(reader: &mut XmlReader<'_>, cell: &str, out: &mut String) {
                 _ => {
                     // Annotations, drawings, and anything else: not shown.
                     if !self_closing {
-                        skip(reader, name);
+                        skip_counting(reader, name, left_out);
                     }
                 }
             },
@@ -1169,6 +1232,71 @@ fn read_cell_text(reader: &mut XmlReader<'_>, cell: &str, out: &mut String) {
             }
         }
     }
+}
+
+/// Skips an element as `skip` does, counting it when it is a comment, a
+/// picture, a chart or a shape.
+fn skip_counting(reader: &mut XmlReader<'_>, name: &str, left_out: &RefCell<LeftOut>) {
+    if name == "office:annotation" {
+        left_out.borrow_mut().add(Item::Comment);
+    }
+    if !name.starts_with("draw:") {
+        return skip(reader, name);
+    }
+    let mut depth = 1usize;
+    let mut found = Item::Shape;
+    for event in reader.by_ref() {
+        match event {
+            XmlEvent::Start {
+                name: inner,
+                self_closing,
+                ..
+            } => {
+                match inner {
+                    "draw:object" => found = Item::Chart,
+                    // A chart's frame has a picture of it too.
+                    "draw:image" if found != Item::Chart => found = Item::Picture,
+                    _ => {}
+                }
+                depth += usize::from(!self_closing && inner == name);
+            }
+            XmlEvent::Text(text) if found == Item::Shape && !text.trim().is_empty() => {
+                found = Item::Drawing;
+            }
+            XmlEvent::End { name: inner } if inner == name => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    left_out.borrow_mut().add(found);
+}
+
+/// The automatic table styles that hide the sheet they are on.
+fn hidden_table_styles(xml: &str) -> Vec<String> {
+    let mut hidden = Vec::new();
+    if !xml.contains("table:display=\"false\"") {
+        return hidden;
+    }
+    let mut style = String::new();
+    for event in XmlReader::new(xml) {
+        if let XmlEvent::Start {
+            name, attributes, ..
+        } = event
+        {
+            if name == "style:style" {
+                style = attribute(&attributes, "style:name")
+                    .unwrap_or("")
+                    .to_string();
+            } else if attribute(&attributes, "table:display") == Some("false") {
+                hidden.push(style.clone());
+            }
+        }
+    }
+    hidden
 }
 
 /// Skips to the end of the element `name` just started.

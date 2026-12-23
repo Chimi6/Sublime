@@ -35,6 +35,12 @@ pub const SIDE: u32 = 1 << 20;
 /// autocompletion, so a ragged table cannot grow quadratically.
 pub const FILLER_CELLS: u64 = 0x80000;
 
+/// The bytes that showing one part of a document again and again may read
+/// or write beyond the first time (a picture put into HTML at each
+/// showing, a diagram's text): a hundred bytes can name a part that is
+/// megabytes.
+pub const SHOWN_AGAIN: u64 = 64 << 20;
+
 /// How deep EBML master elements may nest in what a Matroska reader
 /// holds whole. The specification's recursive elements (nested
 /// SimpleTags, chapter atoms) stay under ten levels in real files.
