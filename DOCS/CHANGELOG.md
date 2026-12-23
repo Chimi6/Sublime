@@ -14,6 +14,7 @@ section under a version heading.
 
 ### Changed
 
+- Size budgets raised for Windows Media Audio, each to about 1% over what is built: the binary to 8,753,000 bytes (it is 8,666,536; 8,562,992 in 1.8.0), the modules to 4,914,000, 8,279,000 and 7,808,000 (4,865,691, 8,196,968 and 7,731,012), and the `sublime-audio` bundles to 1,601,000, 2,761,000 and 2,694,000 (1,585,194, 2,733,929 and 2,667,530).
 - AAC in Matroska, MP4 and MPEG-TS files is rounded to 16 bits by the faster code the M4A conversions have: the same samples.
 
 ## [1.8.0] - 2026-12-22
