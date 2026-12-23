@@ -9,6 +9,12 @@ section under a version heading.
 ### Added
 
 - `--no-subtitles` (`noSubtitles` in the browser) leaves the subtitle tracks out of a copy, beside `--no-audio` and `--no-video`: in `convert`, `remux` and every container, each track left out reported as a loss. A copy refused for a subtitle track now names it ("leave the track out (--no-subtitles)"; `noSubtitles` in the browser). Chapters are not subtitles and stay where the target holds them.
+- **Any raster picture into SVG, by tracing** (`sublime convert logo.png logo.svg --colors 4`), for logos, icons and line art: flat areas of colour with lines and curves for edges, never a bitmap inside. Edges are placed from how far they cover the pixels they cross, so a circle comes out as four curves and a square as four corners where they were; neighbouring colours overlap out of sight, so that no hairline shows between them; transparency is kept. `--colors` (2 to 64, `bw`, or as many as the picture has), `--threshold` (with `bw`), `--smoothing`, `--corners` (0 to 100 each) and `--despeckle` (pixels). The colours are found in JPEGs and enlarged pictures too, whose edges carry shades that are no colour of the picture's; when fewer are found than were asked for, a warning says so. Pixel art comes out in rounded shapes, with a warning that a larger picture does better. A photo is traced too, in bounded time and size, with a warning that it is not what tracing is for. No other conversion goes through a tracing, and PDF pages are not traced. What traces badly is in `DOCS/formats/svg.md`, the comparison with potrace and vtracer in `DOCS/benchmarks/trace.md`.
+- In the browser, `sublime.openTracer(bytes, "png")` (or an `ImageData`) holds a picture for a page with sliders: `tracer.trace({ colors, smoothing, ... }, { signal })` traces it again without reading it again, 5 to 20 ms a change at 1000 by 1000 pixels in the fast module, and a run made stale by the next ends by itself with `status: "cancelled"`. In the full modules and the `sublime-images-svg` bundles, on the three loaders; ship the new `sublime-trace.js` beside them (`bundles.json` lists it in `files`, and says `tracing`).
+
+### Changed
+
+- Size budgets raised for tracing, each to about 1% over what is built: the binary to 8,844,000 bytes (it is 8,780,920), the modules to 4,969,000, 8,369,000 and 7,879,000 (4,933,079, 8,312,036 and 7,822,186), and the `sublime-images-svg` bundles to 1,141,000, 1,762,000 and 1,672,000 (1,129,615, 1,744,404 and 1,655,432).
 
 ### Changed
 

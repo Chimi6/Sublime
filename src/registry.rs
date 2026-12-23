@@ -965,9 +965,10 @@ mod tests {
                 }
                 let planned = plan(all_converters(), from, to, &options);
                 let either_is_pdf = *from == &PDF || *to == &PDF;
-                // Nothing is written as a cursor, a drawing or a database,
-                // from PDF included.
-                let writable = !matches!(to.id, "cur" | "svg" | "sqlite");
+                // Nothing is written as a cursor or a database, and no PDF is
+                // traced.
+                let writable = !matches!(to.id, "cur" | "sqlite")
+                    && (*from != &PDF || to.id != "svg");
                 let tables_from_pdf = *from == &PDF && to.category == Category::Data;
                 let expected = writable
                     && !tables_from_pdf

@@ -215,7 +215,7 @@ lossless and universal.
 | PCX | pcx | [ ] | C | S | DOS-era; RLE. |
 | ICO, CUR | ico, cur | [x] | A | S | Shipped 0.22.0 (`DOCS/formats/ico.md`): the largest entry read, icons written with the standard sizes. |
 | ICNS | icns | [ ] | A | S | Apple's icon container (PNG and JPEG 2000 inside). |
-| SVG | svg | [x] | B | XL | Merged (`DOCS/formats/svg.md`): our own renderer, to every image format, with text, filters, masks and patterns, drawn at the size asked for. Not yet: vertical text, colour fonts, contextual shaping (Indic), GIF inside. `src/draw` is the rasteriser a PDF page renderer will use. |
+| SVG | svg | [x] | B | XL | Merged (`DOCS/formats/svg.md`): our own renderer, to every image format, with text, filters, masks and patterns, drawn at the size asked for. Not yet: vertical text, colour fonts, contextual shaping (Indic), GIF inside. Written by tracing a picture (`src/trace`): logos, icons, line art; not yet gradients. `src/draw` is the rasteriser a PDF page renderer will use. |
 | PSD | psd | [ ] | B | M | Composite image extraction is straightforward; layers to PNGs is a step more. |
 | GIMP XCF | xcf | [ ] | C | M | Layers and tiles; composite export. |
 | OpenRaster, Krita | ora, kra | [ ] | C | S | ZIP of PNGs plus XML. |

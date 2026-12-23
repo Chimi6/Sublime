@@ -53,6 +53,7 @@ if (process.argv[2] === "--manifest") {
   // What a loader imports only for a module that has these calls.
   const onlyFor = {
     "sublime-media.js": (bundle) => bundle.media,
+    "sublime-trace.js": (bundle) => bundle.tracing,
     "sublime-decode.js": (bundle) => bundle.decodeAudio || bundle.audioEncoders.length > 0,
   };
   const listedFiles = new Set(bundles.map((bundle) => bundle.file));
@@ -106,6 +107,10 @@ if (!has("media")) {
   mkdirSync(loaders, { recursive: true });
   for (const name of ["sublime.js", "sublime-threads.js", "sublime-threads-worker.js"]) {
     copyFileSync(new URL(name, import.meta.url), new URL(name, loaders));
+  }
+  // Its loaders do ask for this one, and only with the svg family.
+  if (has("svg")) {
+    copyFileSync(new URL("sublime-trace.js", import.meta.url), new URL("sublime-trace.js", loaders));
   }
 }
 const { Sublime } = await import(new URL("sublime.js", loaders));
@@ -212,6 +217,8 @@ if (has("svg")) {
   check(width === 200, `svg -> png at 200 wide is ${width} wide`);
   convert("circle", drawing, "svg", "webp", { scale: 3 });
   convert("circle", drawing, "svg", "ico");
+  const traced = decode(convert("circle", png, "png", "svg", { colors: 2 }));
+  check(traced.startsWith("<svg") && traced.includes('fill="#f00"'), `png -> svg: ${traced.slice(0, 200)}`);
 }
 if (has("images", "pdf")) {
   const pdf = convert("basn6a08", read("png/basn6a08.png"), "png", "pdf");

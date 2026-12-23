@@ -79,6 +79,9 @@
 //!   held (`decode_open`, `decode_feed`, `decode_advance`, the chunk's
 //!   `decode_chunk_*`, `decode_close`), in a build with the audio
 //!   family: `decode.rs`.
+//! - A picture is held and traced into SVG as often as its options change
+//!   (`trace_open`, `trace_open_pixels`, `trace_begin`, `trace_step`,
+//!   `trace_close`), in a build with the svg family: `trace.rs`.
 //! - AAC is encoded a piece at a time into raw packets for a host that
 //!   muxes them itself (`aac_open`, `aac_encode`, `aac_finish`,
 //!   `aac_close`), in a build with the audio or the media family:
@@ -98,6 +101,8 @@ mod demux;
 mod encode;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 mod media;
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+mod trace;
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -108,6 +113,7 @@ use sublime::event::{Context, Event, Sink};
 use sublime::format::{Effort, Setting, find_by_id};
 use sublime::image::ColorType;
 use sublime::image::size;
+use sublime::image::tracing::{self, TraceOptions};
 use sublime::io::font::Font;
 use sublime::io::pdf::compose::Uncovered;
 use sublime::media::options as copy_options;
@@ -536,6 +542,12 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 options.copy.layout = Some(layout);
                 given.push(Setting::Layout);
             }
+            "colors" | "threshold" | "smoothing" | "corners" | "despeckle" => {
+                options
+                    .trace
+                    .set(key, value)
+                    .ok_or_else(|| invalid(TraceOptions::expected(key)))?;
+            }
             "font" => {
                 return Err(
                     "font is not an option here: the module reads no files; add fonts with addFont (add_font)"
@@ -552,6 +564,10 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
     if let Some(conflict) = options.copy.conflict() {
         return Err(conflict.replace("--", ""));
     }
+    if let Some(conflict) = options.trace.conflict() {
+        return Err(conflict.replace("--", ""));
+    }
+    given.extend(options.trace.given());
     Ok((options, given))
 }
 
@@ -2570,6 +2586,158 @@ pub extern "C" fn decode_close(handle: u32) {
     decode::close(handle as usize);
 }
 
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+/// What `trace_step` answers while a run has more to do.
+const TRACE_MORE: u32 = 5;
+
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+/// Reads a picture and holds it for tracing. Its number, with what its
+/// reader warned of and lost in the warnings and the report as `convert`
+/// leaves them; or -1 and why not in the message buffer.
+///
+/// # Safety
+///
+/// Both pointer and length pairs must describe regions the host wrote
+/// into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trace_open(
+    from_ptr: *const u8,
+    from_len: usize,
+    input_ptr: *const u8,
+    input_len: usize,
+) -> i32 {
+    // SAFETY: the caller upholds the contract above.
+    let (from, input) = unsafe {
+        (
+            std::slice::from_raw_parts(from_ptr, from_len),
+            std::slice::from_raw_parts(input_ptr, input_len),
+        )
+    };
+    reset();
+    let options = ConvertOptions::default();
+    let mut sink = Report::default();
+    let mut context = Context::new(&mut sink, &options);
+    let opened = std::str::from_utf8(from)
+        .map_err(|_| "format ids must be UTF-8".to_string())
+        .and_then(|from| {
+            find_by_id(from, &registry::all_formats()).map_err(|error| error.to_string())
+        })
+        .and_then(|from| {
+            image::reader_for(from.id)
+                .ok_or_else(|| format!("{} is not an image format that is read", from.id))
+        })
+        .and_then(|reader| {
+            image::open_tracer(reader, input, &mut context).map_err(|error| error.to_string())
+        });
+    WARNINGS.with(|warnings| *warnings.borrow_mut() = sink.warnings.join("\n").into_bytes());
+    REPORT.with(|report| *report.borrow_mut() = sink.json().into_bytes());
+    tracer_number(opened)
+}
+
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+/// `trace_open` for pixels the host holds, as `encode_pixels` takes them.
+///
+/// # Safety
+///
+/// `pixels_ptr` and `pixels_len` must describe a region the host wrote
+/// into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trace_open_pixels(
+    width: u32,
+    height: u32,
+    channels: u32,
+    pixels_ptr: *const u8,
+    pixels_len: usize,
+) -> i32 {
+    // SAFETY: the caller upholds the contract above.
+    let pixels = unsafe { std::slice::from_raw_parts(pixels_ptr, pixels_len) };
+    reset();
+    let color = match channels {
+        1 => ColorType::Gray,
+        2 => ColorType::GrayAlpha,
+        3 => ColorType::Rgb,
+        4 => ColorType::Rgba,
+        _ => {
+            set_message("a pixel has 1 to 4 channels");
+            return -1;
+        }
+    };
+    let opened = image::open_tracer_of_pixels(pixels, width, height, color)
+        .map_err(|error| error.to_string());
+    tracer_number(opened)
+}
+
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+fn tracer_number(opened: Result<sublime::trace::Tracer, String>) -> i32 {
+    match opened.and_then(trace::open) {
+        Ok(handle) => i32::try_from(handle).unwrap_or(-1),
+        Err(message) => {
+            set_message(&message);
+            -1
+        }
+    }
+}
+
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+/// Starts a run of tracer `handle` with `options` as `convert_with` takes
+/// them (`colors`, `threshold`, `smoothing`, `corners`, `despeckle`), in
+/// place of one under way. 0, or 1 and why not.
+///
+/// # Safety
+///
+/// `options_ptr` and `options_len` must describe a region the host wrote
+/// into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trace_begin(
+    handle: u32,
+    options_ptr: *const u8,
+    options_len: usize,
+) -> u32 {
+    // SAFETY: the caller upholds the contract above.
+    let options = unsafe { std::slice::from_raw_parts(options_ptr, options_len) };
+    reset();
+    let begun = parse_options(options)
+        .and_then(|(options, _)| trace::begin(handle as usize, &options.trace));
+    match begun {
+        Ok(()) => 0,
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+/// Carries tracer `handle`'s run on by some milliseconds' work:
+/// `TRACE_MORE` (5) while there is more to do; 2 once it is done, with
+/// the SVG in the output buffer, its size, colours and count of nodes as
+/// JSON in the message buffer and its warnings in theirs; 1 and why not.
+#[unsafe(no_mangle)]
+pub extern "C" fn trace_step(handle: u32) -> u32 {
+    reset();
+    match trace::step(handle as usize) {
+        Ok(None) => TRACE_MORE,
+        Ok(Some(traced)) => {
+            OUTPUT.with(|output| *output.borrow_mut() = traced.svg);
+            let warnings = traced.warnings.join("\n").into_bytes();
+            WARNINGS.with(|buffer| *buffer.borrow_mut() = warnings);
+            set_message(&traced.facts);
+            CONVERTED_WITH_LOSS
+        }
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+/// Lets go of tracer `handle`'s picture.
+#[unsafe(no_mangle)]
+pub extern "C" fn trace_close(handle: u32) {
+    trace::close(handle as usize);
+}
+
 /// An option as JSON, for a host to build its controls from: `name` (the
 /// key `convert_with` takes), `flag` (the command line's), `type`
 /// (`integer` with `min` and `max`, `number` with `min`, which it must be
@@ -2645,6 +2813,26 @@ fn option_json(json: &mut String, option: &Setting) {
             json.push_str("],\"default\":");
             json_string(json, copy_options::Layout::default().name());
         }
+        // `auto`, `bw`, or a count from `min` to `max`.
+        Setting::Colors => json.push_str(&format!(
+            ",\"type\":\"integer\",\"min\":{},\"max\":{},\"values\":[\"auto\",\"bw\"],\"default\":\"auto\"",
+            tracing::MIN_COLORS,
+            tracing::MAX_COLORS
+        )),
+        Setting::Threshold => json.push_str(",\"type\":\"integer\",\"min\":0,\"max\":255"),
+        Setting::Smoothing => json.push_str(&format!(
+            ",\"type\":\"integer\",\"min\":0,\"max\":100,\"default\":{}",
+            tracing::DEFAULT_SMOOTHING
+        )),
+        Setting::Corners => json.push_str(&format!(
+            ",\"type\":\"integer\",\"min\":0,\"max\":100,\"default\":{}",
+            tracing::DEFAULT_CORNERS
+        )),
+        Setting::Despeckle => json.push_str(&format!(
+            ",\"type\":\"integer\",\"min\":0,\"max\":{},\"default\":{}",
+            tracing::MAX_DESPECKLE,
+            tracing::DEFAULT_DESPECKLE
+        )),
         Setting::Codec => {
             json.push_str(",\"type\":\"choice\",\"values\":[");
             for (index, codec) in copy_options::AudioCodec::ALL.iter().enumerate() {

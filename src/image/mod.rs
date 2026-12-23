@@ -5,6 +5,7 @@ pub mod checked;
 pub mod resample;
 pub mod resize;
 pub mod size;
+pub mod tracing;
 
 /// The channels a pixel has.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]

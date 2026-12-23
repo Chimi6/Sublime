@@ -3,7 +3,8 @@
 Scalable Vector Graphics: shapes, text, and effects described in XML. A
 raster image is asked of it, so Sublime draws it, with its own renderer:
 `svg` (and gzip-compressed `svgz`) to every image format, PDF and HEIC
-included. SVG is read, not written.
+included. The other way, a raster picture is traced into a drawing: a
+guess at the shapes it was made from (below, "Tracing a picture").
 
 SVG is a family of its own (`svg`, which turns `images` on): with its
 fonts, text and filters the renderer is over half the size of all the raster
@@ -89,6 +90,73 @@ format can use it.
   The steps design tools write that change nothing are passed over.
 - A pattern a few of whose tiles show is drawn as copies of its content; more
   are drawn once as pixels and repeated.
+
+## Tracing a picture
+
+Every raster format to SVG (`sublime convert logo.png logo.svg --colors 4`),
+for logos, icons and line art. `src/trace` does it and knows no SVG;
+`io::svg::write` writes the paths.
+
+- **Colours** (`palette`). Pixels like their neighbours are gathered into
+  clusters by Oklab distance, merged until the eye tells the rest apart, or
+  to the number asked. A colour found only in lines too thin to have such a
+  pixel is added when no mixture of the others explains it.
+- **What is no colour** (`labels`). Where flat areas are uneven beside the
+  edges, compression or enlarging has been at the picture. A colour of it
+  that lies only in slivers between two others, near the line between those
+  or just past its ends, or in specks little different from what is round
+  them, is left out; an outline is far from both its sides, and a thin line
+  has one colour on both. `--colors 8` then gives as many as there are, and
+  a warning when that is fewer. Such a picture is fitted, and its specks left
+  out, as loosely as its edges are wide.
+- **Whose a pixel is** (`labels`). A pixel on an edge is a mixture of the
+  colours on its two sides, not a colour of its own: it goes to the side
+  that covers more of it, more being less where a line is too thin to cover
+  any pixel whole.
+- **What lies over what** (`order`). Every edge is drawn once, by the shape
+  on top, and the shape below runs on under it, so no renderer shows a gap
+  between them. A shape inside another lies on it. Where the background
+  shows inside a shape, that has a hole.
+- **Where an edge runs** (`edge`). Summed along a line across the edge, how
+  far each pixel is covered says where the edge crosses, for a straight edge
+  exactly: within 0.02 pixels of the truth on a circle.
+- **Lines and curves** (`fit`). Corners are where two straight stretches
+  meet; between them, long straight stretches are lines and the rest as few
+  cubic curves as pass within a tenth of a pixel (more for pictures over 300
+  pixels, for a JPEG's uneven edges, and by `--smoothing`).
+
+A picture with hard edges (no half-covered pixels) is told by those edges
+and fitted by the middles of its steps. A small one (65,536 pixels at most)
+with a shade of its own at every other pixel is traced twice, as it is and as
+pixel art: its pixels sorted into colours, then made four times larger with
+each new pixel going to the colour that has most of what is round it. The
+second drawing is taken when it is about as near to the picture, with a
+warning that a larger picture traces better. Transparency is an area like any
+other, not painted; areas that are see-through keep their opacity.
+
+What traces badly:
+
+- Gradients become bands of flat colour, and soft shadows bands of opacity.
+- Pixel art and sprites: round shapes in the right colours, but a guess;
+  details of a pixel or two are lost.
+- Thin coloured lines in a JPEG that keeps colours at half the resolution may
+  come out in the colour of a darker line near them.
+- Text under about 12 pixels tall: strokes a pixel wide come out uneven.
+- Thin bars of a shade between two others in the picture (gray rules on a
+  white page with black text) may be drawn thinner in the darker one.
+- Round corners under two pixels in radius become sharp.
+- Two see-through areas side by side meet edge to edge, so a faint seam may
+  show between them.
+- Photos. One is traced at a megapixel at most, specks under 12 pixels left
+  out, and the warning says that tracing is not meant for it.
+
+A picture of more than 16 megapixels is traced at a half or a third of its
+size, its drawing the size of the picture. At most 20,000 areas are drawn:
+larger specks are left out until there are no more, which is reported.
+
+No other conversion goes through a tracing, PDF pages are not traced (their
+vectors are not read), and SVG is not traced into itself. A name ending in
+`.svgz` is written uncompressed all the same.
 
 ## Limits
 

@@ -114,6 +114,9 @@ pub const JPEG_SCANS: u64 = 1 << 31;
 /// The most bytes a SQLite database's schema (the names and the SQL of
 /// its tables) may take: it is held whole. Real ones are kilobytes.
 pub const SQLITE_SCHEMA: u64 = 64 << 20;
+/// The most pixels a picture is traced at: a larger one is held at a
+/// half, a third and so on of its size (its paths keep the whole one's).
+pub const TRACE_PIXELS: u64 = 1 << 24;
 
 /// Why a guard refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

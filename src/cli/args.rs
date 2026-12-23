@@ -3,6 +3,8 @@
 use std::fmt;
 use std::path::Path;
 
+use crate::image::tracing::TraceOptions;
+
 pub const HELP: &str = "\
 sublime: universal efficient file conversion
 
@@ -12,6 +14,7 @@ USAGE
                   [--no-audio] [--strip-metadata] [--start <time>] [--end <time>]
                   [--track <audio|video|n>] [--no-audio] [--no-video] [--no-subtitles] [--audio-track <n>] [--drop-unsupported] [--strip-metadata] [--rotate <degrees>]
                   [--start <time>] [--end <time>] [--layout <where>] [--codec <codec>] [--adts-tags]
+                  [--colors <n>] [--threshold <n>] [--smoothing <n>] [--corners <n>] [--despeckle <px>]
   sublime convert <inputs...> [out-dir/] --to <format> [--out-dir <dir>] [-r] [--jobs <n>] [--dry-run]
   sublime convert <images...> <output.pdf>
   sublime check <from> <to> [--strict]
@@ -71,6 +74,12 @@ FLAGS
                       encoded as FLAC), copy (the stream as it is, never encoded: a FLAC, MP3 or AAC file's
                       frames), or auto (the default: AAC encoded, an AAC file's frames copied, or with only
                       the media family a FLAC file's). Few players take MP3 in an M4A file.
+  --colors <n>        SVG from a picture (a logo, an icon, line art: its shapes are traced): how many
+                      colours, 2 to 64, auto (the default: as many as it has), or bw (black on white).
+  --threshold <n>     With --colors bw: the lightness, 0 to 255, below which the picture is black.
+  --smoothing <n>     SVG from a picture: 0 (every wobble of an edge kept) to 100 (the fewest curves); 50.
+  --corners <n>       SVG from a picture: 0 (every corner rounded) to 100 (the most kept sharp); 50.
+  --despeckle <px>    SVG from a picture: areas of fewer pixels take the colour around them; 4.
   --adts-tags         AAC (.aac): write the tags in an ID3 tag ahead of the frames. Off by default, the
                       tags dropped (a loss): some players (Firefox) refuse a stream that starts with one.
   --delimiter <char>  CSV: the delimiter read and written (; | or tab). Read CSV finds its own (a semicolon export reads as one) when absent; written CSV uses commas.
@@ -159,6 +168,7 @@ pub struct ConvertArgs {
     pub copy: Box<crate::media::options::CopyOptions>,
     /// Tags written in an ID3 tag ahead of ADTS frames.
     pub adts_tags: bool,
+    pub trace: TraceOptions,
     pub via: Option<String>,
     /// The inputs are images merged into `output`, a page each (the last
     /// of three or more positionals names a PDF).
@@ -242,6 +252,9 @@ impl fmt::Display for ArgsError {
                     "--start" | "--end" => "seconds (12.5) or [hours:]minutes:seconds (1:30)",
                     "--layout" => "faststart, end, or fragmented",
                     "--codec" => "auto, copy, aac, or flac",
+                    "--colors" | "--threshold" | "--smoothing" | "--corners" | "--despeckle" => {
+                        TraceOptions::expected(flag.trim_start_matches('-'))
+                    }
                     "--width" | "--height" => "a whole number of pixels from 1 to 1048576",
                     "--fit" => "contain, cover, fill, or inside",
                     "--scale" => "a number above 0, such as 0.5",
@@ -381,6 +394,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
     let mut dry_run = false;
     let mut strict = false;
     let mut adts_tags = false;
+    let mut trace = TraceOptions::default();
     let mut iterator = rest.into_iter();
     while let Some(arg) = iterator.next() {
         match arg.as_str() {
@@ -474,6 +488,13 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
                     return Err(ArgsError::InvalidValue { flag, value });
                 }
             }
+            "--colors" | "--threshold" | "--smoothing" | "--corners" | "--despeckle" => {
+                let flag = arg;
+                let value = take_value(&mut iterator, &flag)?;
+                if trace.set(flag.trim_start_matches('-'), &value).is_none() {
+                    return Err(ArgsError::InvalidValue { flag, value });
+                }
+            }
             "--out-dir" => out_dir = Some(take_value(&mut iterator, "--out-dir")?),
             "--jobs" => {
                 let value = take_value(&mut iterator, "--jobs")?;
@@ -499,6 +520,9 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
         return Err(ArgsError::Conflict(conflict));
     }
     if let Some(conflict) = copy.conflict() {
+        return Err(ArgsError::Conflict(conflict));
+    }
+    if let Some(conflict) = trace.conflict() {
         return Err(ArgsError::Conflict(conflict));
     }
     if positionals.is_empty() {
@@ -552,6 +576,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
         resize: Box::new(resize),
         copy: Box::new(copy),
         adts_tags,
+        trace,
     })
 }
 

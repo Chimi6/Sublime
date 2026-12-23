@@ -143,7 +143,9 @@ the resize options every image writer takes: `width`, `height`,
 `sizes` (see `DOCS/RESIZING.md`), and those of the media containers:
 `no-audio`, `no-video`, `no-subtitles`, `audio-track`, `strip-metadata`, `rotate`,
 `start`, `end`, `layout` and `drop-unsupported` (see Video and audio
-files below), ADTS's `adts-tags` and M4A's `codec` (see AAC and M4A). Two more
+files below), ADTS's `adts-tags` and M4A's `codec` (see AAC and M4A), and
+SVG's `colors`, `threshold`, `smoothing`, `corners` and `despeckle` (see
+Tracing a picture into SVG). Two more
 types come with them: `boolean`, and `time` (seconds as a number, or
 `[hours:]minutes:seconds` as text).
 For a conversion, offer the source format's `read_options` and the
@@ -182,6 +184,69 @@ font covers is left out, a loss, and `result.uncovered` says in which
 scripts, as for a PDF, so a page can fetch a font and convert again. Fonts
 the file itself embeds (`@font-face` with a `data:` URL; TrueType, OpenType
 or WOFF) are used without asking.
+
+## Tracing a picture into SVG: `openTracer`
+
+`convert(png, "png", "svg", options)` traces any raster picture the module
+reads into a drawing: flat areas of colour with lines and curves for
+edges, a view box, and no bitmap in it. It is made for logos, icons and
+line art; a photo comes out, in bounded time and size, with a warning that
+it is not. For a page with sliders, open the picture once and trace it as
+often as the options change:
+
+```js
+const tracer = await sublime.openTracer(bytes, "png"); // or an ImageData alone
+slider.oninput = async () => {
+  const drawn = await tracer.trace({ colors: 6, smoothing: Number(slider.value) });
+  if (drawn.status === "converted-with-loss") preview.innerHTML = drawn.svg;
+};
+// ... when the page is done with it
+tracer.close();
+```
+
+The same code runs on the three loaders. In a build with the svg family:
+the full modules and `sublime-images-svg`; ship `sublime-trace.js` beside
+the loader (`bundles.json` lists it in `files`, and says `tracing: true`).
+
+| Option | Values | Default | |
+|---|---|---|---|
+| `colors` | `"auto"`, 2 to 64, `"bw"` | `"auto"` | How many colours, transparency not counted; fewer, with a warning, when no more cover an area of their own. `auto`: as many as the picture is found to have, 24 at most by its flat areas. `bw`: black shapes on white. |
+| `threshold` | 0 to 255 | found from the picture | With `bw` only (refused otherwise): what is darker is black. |
+| `smoothing` | 0 to 100 | 50 | How far a curve may pass from the picture's edge. 0 keeps every wobble; 100 gives the fewest curves. |
+| `corners` | 0 to 100 | 50 | How readily a turn is a sharp corner. 0 rounds them all. |
+| `despeckle` | 0 to 10,000 | 4 | Areas of fewer pixels take the colour around them. |
+
+`formats()` lists them under `svg`'s `write_options` (`colors` as an
+`integer` with `values` for the two words it takes besides).
+
+- **`trace(options, { signal })`** resolves to `{ status, svg, bytes,
+  message, width, height, colors, nodes, warnings, losses }`: `svg` the
+  drawing as a string and `bytes` the same as UTF-8; `colors` the fills in
+  it, `"#rrggbb"` (`"#rrggbbaa"` when see-through), the bottom first;
+  `nodes` how many points its lines and curves join at. `status` is
+  `"converted-with-loss"` (a tracing always is), `"failed"` with the reason
+  in `message` for an option it does not take, or `"cancelled"`.
+- **Stale runs end by themselves.** A call to `trace` cancels the run
+  before it on the same tracer; so do `close()` and an aborted `signal`.
+  The cancelled call resolves with `status: "cancelled"`: nothing is
+  thrown. Work is done in steps of some milliseconds with the page's events
+  let in between; a run ends at the next step.
+- **What a run finds is kept for the next**: with only `smoothing` or
+  `corners` changed, the colours and edges are not looked for again, and
+  with only `despeckle` changed the colours are not. At 1000 by 1000
+  pixels in the fast module a change takes 5 to 20 ms
+  (`DOCS/benchmarks/trace.md`); a JPEG's colours, told from what its compression
+  leaves, 50 to 150.
+- **Memory**: a picture held takes about 15 bytes a pixel, 20 once it was
+  traced with `bw`; at most 16 are held at once.
+- `openTracer` rejects a picture it cannot read, and an SVG. After a crash
+  the picture is gone with the module's memory: `trace` rejects, and the
+  page opens it again.
+
+With an opaque picture the first path is a rectangle of the background's
+colour, which a page can leave out for a drawing without one: the shapes
+have holes where it shows through. How it is done, and what traces badly:
+`DOCS/formats/svg.md`, "Tracing a picture".
 
 ## Image size and orientation: `probeImage`
 
@@ -2132,7 +2197,7 @@ and `sublime-<bundle>-threads.wasm`:
 | `sublime` | every one | 3,695,287, 1,587,983, 1,257,416 | 6,045,007, 2,222,868, 1,673,327 | 5,731,348, 2,232,978, 1,688,539 |
 | `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 537,110, 236,554, 199,941 | 770,800, 300,806, 242,966 | 764,801, 312,496, 254,299 |
 | `sublime-images-heic` | images and heic: the same and HEIC | 843,865, 361,246, 298,099 | 1,313,673, 489,162, 385,380 | 1,399,345, 544,582, 424,781 |
-| `sublime-images-svg` | images and svg: the raster formats and SVG drawn into them | 998,500, 434,988, 356,046 | 1,531,869, 588,328, 460,895 | 1,468,490, 591,312, 466,973 |
+| `sublime-images-svg` | images and svg: the raster formats, SVG drawn into them, and pictures traced into SVG | 1,129,615, 493,652, 403,254 | 1,744,404, 669,722, 523,992 | 1,655,432, 668,396, 527,955 |
 | `sublime-audio` | audio and media: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 826,616, 379,187, 317,352 | 1,352,399, 515,742, 404,652 | 1,370,233, 552,286, 433,921 |
 | `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (of the audio codecs, only `createAudioEncoder`'s AAC encoder) | 735,426, 341,202, 287,408 | 1,216,036, 468,384, 370,047 | 1,145,268, 471,884, 374,523 |
 | `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists, SQLite (read), Excel, OpenDocument spreadsheet | 568,033, 249,053, 207,179 | 882,086, 336,944, 265,428 | none |
@@ -2230,7 +2295,8 @@ for a page that picks the smallest module covering a conversion:
   page). `loader`: the script that loads it.
 - `files`: every script to ship beside the module, the loader first:
   for `sublime-threads.js` its worker, `sublime-threads-worker.js`;
-  `sublime-media.js` for a module with the media family, and
+  `sublime-media.js` for a module with the media family,
+  `sublime-trace.js` for one with the svg family, and
   `sublime-decode.js` for one with the audio or the media family (it
   holds `decodeAudio`'s and `createAudioEncoder`'s code; the loaders import
   each only for a module that has it). An updater that installs the
@@ -2249,6 +2315,8 @@ for a page that picks the smallest module covering a conversion:
   `sublime-decode.js`). `media`: whether it has the video and audio
   containers (`remux`, `probe`, `createMuxer`: the media family; its
   loaders then import `sublime-media.js`).
+- `tracing`: whether it traces pictures into SVG (`openTracer`: the svg
+  family; its loaders then import `sublime-trace.js`).
 - `encodeAudio`: the audio formats `encodeAudio` writes in the module:
   `wav`, `aiff`, `flac`, `mp3` and `aac` with the audio family, and
   `m4a` (AAC in an M4A file) with media too; empty without audio.

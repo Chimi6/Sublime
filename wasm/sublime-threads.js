@@ -209,8 +209,37 @@ export class SublimeThreads {
     if (this.#hasDecode || this.#hasEncoder) {
       this.#decodeCode = await import("./sublime-decode.js");
     }
+    // `sublime-trace.js`, for a module with the svg family.
+    if (exported.includes("trace_open")) {
+      this.#traceCode = await import("./sublime-trace.js");
+    }
     this.#starting = this.#start();
     await this.#starting;
+  }
+
+  #traceCode = null;
+
+  /**
+   * Holds a picture on the conversion worker to trace it into SVG as its
+   * options change; `Sublime.openTracer`. Each step of a run is a call of
+   * its own, so other calls go between them and a stale run ends at the
+   * next. Rejects, as `trace` does, after a crash: open the picture again.
+   */
+  async openTracer(input, from) {
+    if (!this.#traceCode) {
+      throw new Error("pictures are not traced in this build: openTracer comes with the svg family");
+    }
+    const generation = this.#generation;
+    const backend = { asynchronous: true };
+    for (const kind of ["traceOpen", "traceOpenPixels", "traceBegin", "traceStep", "traceClose"]) {
+      backend[kind] = (fields) => this.#alone(() => {
+        if (generation !== this.#generation) {
+          throw new Error("Sublime was reloaded after a crash; open the picture again");
+        }
+        return this.#send(kind, fields);
+      });
+    }
+    return this.#traceCode.openTracer(backend, input, from);
   }
 
   /** Without threads: the first of the unthreaded modules that compiles. */

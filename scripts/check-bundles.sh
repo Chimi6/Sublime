@@ -81,6 +81,11 @@ for bundle in "${bundles[@]}"; do
     tested=(--threads "$out/sublime-${name}-threads.wasm" "$full_threads")
   fi
   node wasm/bundle.mjs "$features" "$out/sublime-${name}.wasm" "$out/sublime-${name}-fast.wasm" "${tested[@]}"
+  if [ "$features" = svg ]; then
+    node wasm/trace.mjs "$out/sublime-${name}.wasm"
+    node wasm/trace.mjs "$out/sublime-${name}-fast.wasm"
+    node wasm/trace.mjs "$out/sublime-${name}-threads.wasm" threads
+  fi
   fits "$out/sublime-${name}.wasm" "wasm/size-budget-${name}"
   fits "$out/sublime-${name}-fast.wasm" "wasm/size-budget-${name}-fast"
   if [ "$threads" = threads ]; then

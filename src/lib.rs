@@ -40,4 +40,6 @@ pub mod registry;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod simd;
 pub mod threads;
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+pub mod trace;
 pub mod value;

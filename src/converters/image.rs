@@ -31,10 +31,15 @@ use crate::io::png::Collect;
 use crate::io::png::{PngError, PngNotes, PngRows, RowSink, RowsError, read_png_rows};
 use crate::io::qoi::{QoiRows, read_qoi_rows};
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
+use crate::io::svg::write::write_svg;
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
 use crate::io::svg::{SvgOptions, read_svg_rows};
 use crate::io::tga::{TgaRows, read_tga_rows};
 use crate::io::tiff::{TiffNotes, TiffRows, read_tiff_rows};
 use crate::io::webp::{WebpNotes, WebpRows, read_webp_bytes_rows, read_webp_rows};
+
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+use crate::trace::{Tracer, raster::Gather};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ImageFormat {
@@ -62,6 +67,11 @@ pub struct ImagePair {
 }
 
 impl Converter for ImagePair {
+    /// A tracing is never a step on the way to something else.
+    fn stands_alone(&self) -> bool {
+        self.write == ImageFormat::Svg
+    }
+
     /// Images set on a PDF page have no text, so no `--font`.
     fn options(&self, _from: &'static Format, _to: &'static Format) -> Vec<crate::format::Setting> {
         let mut options = self.from.read_options.to_vec();
@@ -152,6 +162,14 @@ impl Converter for ImagePair {
                     draw_svg(&mut input, &mut checked, &resize, name, context)
                 })
             }
+            // A drawing has no pixels to resize, and says so when asked.
+            #[cfg(any(feature = "svg", not(feature = "trimmed")))]
+            (_, ImageFormat::Svg, _) => {
+                let (read, name) = (self.read, self.name);
+                write_rows(self.write, output, context, &mut |sink, context| {
+                    read_rows(read, &mut input, sink, name, context)
+                })
+            }
             _ => {
                 let (read, name) = (self.read, self.name);
                 write_rows(self.write, output, context, &mut |sink, context| {
@@ -240,10 +258,21 @@ fn write_rows(
                 crate::io::heif::write::HeicRows::new(output, quality).with_effort(effort);
             feed(&mut rows, context)
         }
-        // No pair writes SVG: the codec table gives it no writer.
+        #[cfg(not(any(feature = "svg", not(feature = "trimmed"))))]
         ImageFormat::Svg => Err(ConvertError::Unsupported(
-            "SVG is read, not written".to_string(),
+            "SVG is not in this build".to_string(),
         )),
+        #[cfg(any(feature = "svg", not(feature = "trimmed")))]
+        ImageFormat::Svg => {
+            let mut gather = Gather::default();
+            feed(&mut gather, context)?;
+            let drawing = Tracer::new(gather).trace(&context.options.trace);
+            for warning in drawing.notes.warnings() {
+                context.warning(warning);
+            }
+            write_svg(&drawing, output)?;
+            Ok(())
+        }
     }
 }
 
@@ -272,6 +301,73 @@ pub fn encode_pixels(
     output: &mut dyn Write,
     context: &mut Context<'_>,
 ) -> Result<(), ConvertError> {
+    check_pixels(pixels, width, height, color)?;
+    let opaque = match color {
+        ColorType::Rgba => is_opaque::<4>(pixels),
+        ColorType::GrayAlpha => is_opaque::<2>(pixels),
+        ColorType::Gray | ColorType::Rgb => false,
+    };
+    write_rows(write, output, context, &mut |sink, context| {
+        // Resized on the way, as a file's pixels are, when the options ask.
+        let options = context.options;
+        if !options.resize.resizes() || write == ImageFormat::Svg {
+            return feed_pixels(sink, pixels, width, height, color, opaque);
+        }
+        let mut resized = Resized::new(sink, &options.resize);
+        feed_pixels(&mut resized, pixels, width, height, color, opaque)?;
+        if let Some(note) = resized.note() {
+            context.loss("pixels", Location::default(), note.to_string());
+        }
+        Ok(())
+    })
+}
+
+/// Reads a picture held in memory to trace it, and trace it again
+/// (`trace::Tracer`), reporting what its reader dropped.
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+pub fn open_tracer(
+    format: ImageFormat,
+    bytes: &[u8],
+    context: &mut Context<'_>,
+) -> Result<Tracer, ConvertError> {
+    if matches!(format, ImageFormat::Svg | ImageFormat::Pdf) {
+        return Err(ConvertError::Unsupported(
+            "only a raster picture is traced: PNG, JPEG, WebP and the like".to_string(),
+        ));
+    }
+    let mut gather = Gather::default();
+    let mut source = bytes;
+    read_rows(
+        format,
+        &mut Input::Stream(&mut source),
+        &mut gather,
+        "trace",
+        context,
+    )?;
+    Ok(Tracer::new(gather))
+}
+
+/// `open_tracer` for pixels in hand, as `encode_pixels` takes them.
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+pub fn open_tracer_of_pixels(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    color: ColorType,
+) -> Result<Tracer, ConvertError> {
+    check_pixels(pixels, width, height, color)?;
+    let mut gather = Gather::default();
+    feed_pixels(&mut gather, pixels, width, height, color, false)?;
+    Ok(Tracer::new(gather))
+}
+
+/// Whether there are as many pixels as the size and the channels say.
+fn check_pixels(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    color: ColorType,
+) -> Result<(), ConvertError> {
     let channels = color.channels();
     let wrong = |message: &str| ConvertError::Malformed {
         location: Location::default(),
@@ -289,24 +385,7 @@ pub fn encode_pixels(
             "the pixels are not width times height times the channels long",
         ));
     }
-    let opaque = match color {
-        ColorType::Rgba => is_opaque::<4>(pixels),
-        ColorType::GrayAlpha => is_opaque::<2>(pixels),
-        ColorType::Gray | ColorType::Rgb => false,
-    };
-    write_rows(write, output, context, &mut |sink, context| {
-        // Resized on the way, as a file's pixels are, when the options ask.
-        let options = context.options;
-        if !options.resize.resizes() {
-            return feed_pixels(sink, pixels, width, height, color, opaque);
-        }
-        let mut resized = Resized::new(sink, &options.resize);
-        feed_pixels(&mut resized, pixels, width, height, color, opaque)?;
-        if let Some(note) = resized.note() {
-            context.loss("pixels", Location::default(), note.to_string());
-        }
-        Ok(())
-    })
+    Ok(())
 }
 
 /// Hands the rows of pixels in hand to `sink`, without their alpha when
@@ -943,6 +1022,9 @@ struct Codec {
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
 const SVG_LOSS: &str = "the drawing becomes pixels, drawn at its own size or the one --width, --height or --scale asks for, transparent where nothing is drawn; text is set in the fonts named when they are embedded, given or installed and in others when not; animation, scripts, and foreign (HTML) content are left out, and nothing is fetched: linked pictures are not drawn; each is reported when found";
 
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+const TRACE_LOSS: &str = "the picture is traced: its flat areas become shapes in a few colours (--colors) with lines and curves for edges, and what lies between colours, gradients and texture among them, is not kept; made for logos, icons and line art, not photos";
+
 const JPEG_LOSS: &str = "JPEG is lossy: the image is re-encoded at the quality given (85 by default, 4:2:0 chroma below 90) and alpha is flattened onto white";
 
 /// How many codecs the build has: the image family's thirteen, PDF, and
@@ -1093,7 +1175,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
         format: &formats::SVG,
         kind: ImageFormat::Svg,
         read: Some(Fidelity::Lossy(SVG_LOSS)),
-        write: None,
+        write: Some(Fidelity::Lossy(TRACE_LOSS)),
     },
     #[cfg(any(feature = "images", not(feature = "trimmed")))]
     Codec {
@@ -1145,6 +1227,11 @@ pub fn pairs() -> &'static [ImagePair] {
                 if from.format.id == to.format.id {
                     continue;
                 }
+                // A page's vectors are not read, and a tracing of its
+                // largest picture is not what a drawing of it means.
+                if from.kind == ImageFormat::Pdf && to.kind == ImageFormat::Svg {
+                    continue;
+                }
                 let name = format!("{}-to-{}", from.format.id, to.format.id);
                 pairs.push(ImagePair {
                     name: Box::leak(name.into_boxed_str()),
@@ -1167,7 +1254,8 @@ pub fn pairs() -> &'static [ImagePair] {
 
 /// The pair that reads and writes `format` itself, for an image resized
 /// into its own format (`photo.jpg` to `thumb.jpg`); `None` for a format
-/// with no reader or no writer, and for PDF, whose pages are not images.
+/// with no reader or no writer, for PDF, whose pages are not images, and
+/// for SVG, which would be drawn and traced again.
 /// These are not in the registry: with nothing resized there is nothing
 /// to convert.
 pub fn same_format(format: &'static Format) -> Option<&'static Entry> {
@@ -1178,7 +1266,7 @@ pub fn same_format(format: &'static Format) -> Option<&'static Entry> {
             let (Some(read), Some(write)) = (&codec.read, &codec.write) else {
                 continue;
             };
-            if codec.kind == ImageFormat::Pdf {
+            if matches!(codec.kind, ImageFormat::Pdf | ImageFormat::Svg) {
                 continue;
             }
             let id = codec.format.id;
@@ -1299,7 +1387,11 @@ mod tests {
             .iter()
             .filter(|codec| codec.read.is_some() && codec.write.is_some())
             .count();
-        assert_eq!(pairs().len(), readers * writers - both);
+        // But PDF into SVG: its pages are not traced.
+        let traces = CODECS.iter().any(|codec| codec.kind == ImageFormat::Svg);
+        let reads_pdf = CODECS.iter().any(|codec| codec.kind == ImageFormat::Pdf);
+        let untraced = usize::from(traces && reads_pdf);
+        assert_eq!(pairs().len(), readers * writers - both - untraced);
     }
 
     /// A test image: a gradient with noise, `channels` bytes a pixel,
