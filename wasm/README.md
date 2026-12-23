@@ -2407,17 +2407,17 @@ and `sublime-<bundle>-threads.wasm`:
 
 | Bundle | Families (formats) | Small: bytes, gzip, brotli | Fast | Threaded |
 |---|---|---|---|---|
-| `sublime` | every one | 5,930,756, 2,653,840, 2,107,833 | 9,972,501, 3,748,785, 2,828,626 | 9,317,830, 3,712,117, 2,814,086 |
+| `sublime` | every one | 5,932,522, 2,654,658, 2,108,027 | 9,974,869, 3,749,411, 2,829,046 | 9,319,924, 3,712,863, 2,815,102 |
 | `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF, and a GIF's first frame | 588,081, 258,661, 217,613 | 843,113, 328,685, 264,088 | 827,357, 338,578, 273,982 |
 | `sublime-images-heic` | images and heic: the same and HEIC | 894,832, 383,262, 315,651 | 1,384,766, 516,916, 405,720 | 1,459,378, 569,611, 444,395 |
 | `sublime-images-svg` | images and svg: the raster formats, SVG drawn into them, and pictures traced into SVG | 1,168,522, 508,455, 416,179 | 1,799,669, 691,817, 540,703 | 1,704,638, 689,531, 544,054 |
-| `sublime-images-animation` | images and animation: the same, and GIF, APNG and WebP with every frame, read and written (`openAnimation`, `createAnimationEncoder`) | 710,817, 310,635, 257,358 | 1,070,256, 411,305, 324,488 | 1,036,581, 418,957, 333,737 |
+| `sublime-images-animation` | images and animation: the same, and GIF, APNG and WebP with every frame, read and written (`openAnimation`, `createAnimationEncoder`) | 710,817, 310,634, 257,339 | 1,070,256, 411,305, 324,488 | 1,036,581, 418,957, 333,737 |
 | `sublime-pdf` | pdf-render, pdf and images: PDF pages drawn into the raster formats and, with `openPdf`, for a viewer; images set as PDFs | 1,505,438, 755,943, 639,893 | 2,227,794, 956,931, 775,538 | 2,102,502, 952,884, 780,602 |
-| `sublime-audio` | audio, media and wma: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), WMA (read), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 1,648,426, 750,226, 611,350 | 2,844,413, 1,059,971, 814,055 | 2,768,514, 1,084,575, 835,689 |
-| `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (of the audio codecs, only `createAudioEncoder`'s AAC encoder) | 838,618, 385,438, 321,128 | 1,407,801, 537,298, 416,659 | 1,318,554, 539,271, 421,017 |
-| `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists, Excel, OpenDocument spreadsheet | 694,548, 298,724, 246,369 | 1,114,963, 415,480, 323,709 | none |
-| `sublime-data-extra` | data-extra, data and spreadsheets: the same, and SQLite (read), NumPy, vCard, iCalendar | 858,636, 367,151, 301,568 | 1,399,101, 514,533, 396,823 | none |
-| `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,749,757, 1,189,723, 949,913 | 4,326,802, 1,617,543, 1,231,333 | none |
+| `sublime-audio` | audio, media and wma: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), WMA (read), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 1,648,442, 750,245, 611,782 | 2,844,429, 1,060,021, 814,168 | 2,768,514, 1,084,563, 835,812 |
+| `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (of the audio codecs, only `createAudioEncoder`'s AAC encoder) | 838,618, 385,443, 321,139 | 1,407,801, 537,268, 416,650 | 1,318,554, 539,288, 421,201 |
+| `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists, Excel, OpenDocument spreadsheet | 696,163, 299,281, 247,183 | 1,117,469, 416,276, 324,194 | none |
+| `sublime-data-extra` | data-extra, data and spreadsheets: the same, and SQLite (read), NumPy, vCard, iCalendar | 860,342, 368,043, 301,919 | 1,401,418, 515,362, 397,207 | none |
+| `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,749,821, 1,189,761, 949,689 | 4,326,919, 1,617,602, 1,231,027 | none |
 
 A bundle converts between its own formats exactly as the full module
 does, byte for byte, and loads the same way:
