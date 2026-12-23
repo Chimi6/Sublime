@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Changed
+
+- Size budgets raised for NumPy, vCard and iCalendar, each to about 1% over what is built: the binary to 8,907,000 bytes (it is 8,818,080), the modules to 4,983,000, 8,441,000 and 7,936,000 (4,933,017, 8,356,955 and 7,857,207), and the `sublime-data` bundles to 791,000 and 1,307,000 (782,854 and 1,294,011).
+
 ### Added
 
 - **iCalendar** (`.ics`) to and from JSON, which keeps every component and property, and CSV and TSV, a row an event or to-do; a table (Google Calendar's headers too) makes a file for bulk import. Recurrence rules are kept as written. See `DOCS/formats/ics.md`.
