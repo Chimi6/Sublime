@@ -350,7 +350,10 @@ fn every_effort_writes_the_same_book() {
         texts.push(markdown(&read_epub(&bytes).expect("reads")));
     }
     assert!(texts.windows(2).all(|pair| pair[0] == pair[1]));
-    assert!(sizes[2] <= sizes[1], "{sizes:?}");
+    // Each book states the second it was written, and other digits may
+    // pack a few bytes larger.
+    const TIME_BYTES: usize = 20;
+    assert!(sizes[2] <= sizes[1] + TIME_BYTES, "{sizes:?}");
 }
 
 #[test]
