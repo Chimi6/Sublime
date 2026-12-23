@@ -614,6 +614,7 @@ impl MediaSink for Filter<'_> {
             metadata: header.metadata.clone(),
             chapters: header.chapters.clone(),
             attachments: header.attachments.clone(),
+            created: header.created,
             duration: header.duration,
         };
         if self.foreign {

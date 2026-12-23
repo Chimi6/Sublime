@@ -71,6 +71,22 @@ reader tells its sink where the cluster starts (`MediaSink::unit`), for
 a sink that keeps an index (`media::scan`) to come back to it by
 `jump`.
 
+- **Colour.** The track's Colour element: the four H.273 code points,
+  MaxCLL and MaxFALL, and MasteringMetadata (a number it leaves out is
+  zero, "not known"; one that cannot be, a NaN or a chromaticity past 1,
+  drops it whole). 2 is "not stated", as is the reserved zero of the
+  transfer and the primaries; a matrix of zero is RGB. **Which wins**
+  where the element and the stream's own headers disagree is one rule
+  for this container and MP4 (`params::Colour::settle`): the
+  container's word, field by field, and the stream's for each field the
+  container leaves out; the mastering display and the light levels
+  likewise. Chroma siting and the bit depths of the element are not read.
+- **Projection.** A flat picture's roll of 90, 180 or 270 degrees is the
+  track's rotation (Matroska counts it counterclockwise). Any other pose,
+  and 360-degree video, is passed over. **DateUTC** is when the file was
+  made (`Header::created`).
+- **Dolby Vision's** configuration (a BlockAdditionMapping) is dropped
+  and reported.
 - **What comes after the clusters.** Writers put Tags, Chapters,
   Attachments or even Tracks at the end. When the input can be rewound,
   the seek index says where they are and they are read before the first
@@ -135,6 +151,36 @@ start of a file, a buffer or the module's output, and left as they are
 for a pipe, where the file is what a live recording is: it plays, and
 seeks less well.
 
+A video track's Colour says what its source's container said (`colr`,
+or the VP9 record of an MP4; Colour), with MaxCLL, MaxFALL and
+MasteringMetadata, and nothing where nothing was stated: what only the
+stream says stays in the stream. From MP4 an ICC profile and a Dolby
+Vision configuration have no place here and are reported; into MOV,
+whose `colr` has no range, a full range is (but for VP8 and VP9, whose
+record has it). A rotation read is not
+written, and is reported.
+
+### Colour in players
+
+Measured on 2026-12-22, headless, with eight flat patches (red, green,
+blue, yellow, cyan, magenta, grey and a brown) coded as BT.709 in the
+limited range at 640 by 360, the stream saying nothing of it, drawn from
+a `<video>` to a canvas. The numbers are how far the patches' 24 RGB
+values are from the right ones, the mean and the most, of 255; 2.6 and
+12 are what the coding itself costs.
+
+| WebM | without Colour | Colour says BT.709 | Colour says BT.601 |
+|---|---|---|---|
+| Chrome 158, VP8 | 6.4, 22 | 2.6, 12 | |
+| Chrome 158, VP9 | 6.4, 22 | 2.6, 12 | 6.4, 22 |
+| Firefox 162, VP8 | 6.4, 22 | 6.4, 22 | |
+| Firefox 162, VP9 | 2.6, 12 | 2.6, 12 | 2.6, 12 |
+
+Chrome takes the element, and without it guesses BT.601 at this size.
+**Firefox passes over it** for both codecs: it shows VP8 as BT.601 and
+VP9 of unknown colour as BT.709 here whatever the file says. So BT.709
+in VP8 comes out off in Firefox, and nothing in the file helps it (VP8's
+own header has no code for BT.709); VP9 is right in both.
 ## WebM
 
 The writer refuses codecs outside VP8, VP9, AV1, Opus and Vorbis (the
@@ -181,8 +227,8 @@ muxer warns.
 
 - Seeking by Cues: a cut reads from the start and discards.
 - Block additions, ContentEncodings other than the two above, track
-  operations, 3D and projection metadata, mastering metadata (only the
-  four H.273 colour code points travel), editions and nested chapters.
+  operations, 3D, writing a Projection or a DateUTC, chroma siting,
+  Dolby Vision, editions and nested chapters.
 - EBML Void space is not reserved for tags edited in place; CRC-32
   elements are neither checked nor written.
 - Segment linking, several Segments (a second is read as more of the

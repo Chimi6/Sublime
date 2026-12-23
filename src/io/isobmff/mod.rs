@@ -11,6 +11,8 @@ pub mod boxes;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod chapters;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
+pub mod colour;
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod demux;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod entry;

@@ -100,6 +100,11 @@ writes the file and then rewrites it.)
   QuickTime), `moov`/`trak`/`mdia`/`minf`/`stbl` wherever `moov` lies,
   found by walking the top-level box headers: a file is never read
   through, and only the index is ever read (`media::Source`).
+- Colour: `colr` (`nclx`, `nclc`), else the VP8 or VP9 record; `mdcv`
+  or `SmDm`, `clli` or `CoLL`. What these state wins over the stream's
+  own headers, field by field, and the stream's stand for what they
+  leave out (code point 2, a range `nclc` cannot say): the same rule as
+  Matroska's (`params::Colour::settle`).
 - Sample entries: `avc1`/`avc3`, `hvc1`/`hev1` (and Dolby Vision's
   `dvh1`/`dvhe` as HEVC), `av01`, `vp09`, `vp08`; `mp4a` (AAC, and MP3
   by its object type), `.mp3`, `Opus`, `fLaC`, `alac`, `ac-3`, `ec-3`;
@@ -132,7 +137,10 @@ is read chunk by chunk (pieces of at most 1 MiB), never sample by sample.
   order: a copy reads the source front to back, and neighbouring samples
   kept together are copied as one range.
 - Video sample entries as the source had them (colour, pixel aspect and
-  the rest ride along); audio entries likewise between files of one
+  the rest ride along); for a source of another family, one made from
+  the model, with the colour its container stated as `colr` (`nclx`;
+  `nclc` in a MOV, which has no range) and in the record of VP8 and VP9,
+  and `mdcv` and `clli` (`SmDm` and `CoLL` for VP8 and VP9); audio entries likewise between files of one
   family, and rebuilt between QuickTime and ISO, whose sound
   descriptions differ (AAC and ALAC get QuickTime's `wave` form in a
   MOV; uncompressed audio becomes `ipcm`/`fpcm` in an MP4).

@@ -493,7 +493,7 @@ const INTO_ISO: Fidelity = Fidelity::Conditional(
 );
 
 const FROM_ISO: Fidelity = Fidelity::Conditional(
-    "streams are copied bit for bit, never re-encoded; a file with a video, audio or subtitle track the target container does not hold is refused unless the track is left out or --drop-unsupported drops it (a loss), and a target that is sound alone leaves pictures and subtitles out; timecode and timed-metadata tracks are dropped, as are the picture's rotation and what only the MP4 sample entry stated (colour, pixel aspect); an edit list becomes a start offset and a codec delay; times are kept to the target's precision (a millisecond in Matroska and WebM)",
+    "streams are copied bit for bit, never re-encoded; a file with a video, audio or subtitle track the target container does not hold is refused unless the track is left out or --drop-unsupported drops it (a loss), and a target that is sound alone leaves pictures and subtitles out; timecode and timed-metadata tracks are dropped, as are the picture's rotation and what only the MP4 sample entry stated (pixel aspect, an ICC profile, a Dolby Vision configuration; the colour's code points and the HDR10 metadata are carried); an edit list becomes a start offset and a codec delay; times are kept to the target's precision (a millisecond in Matroska and WebM)",
 );
 
 /// The warning of a copy into MP4, MOV or M4A from another family

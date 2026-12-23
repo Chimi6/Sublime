@@ -427,6 +427,75 @@ if (!threaded) {
   check(nclc && Buffer.from(nclc.subarray(0, 4)).toString() === "nclc" && u16(nclc, 4) === 9 && u16(nclc, 6) === 16 && u16(nclc, 8) === 9, `MOV: colr nclc: ${nclc && Buffer.from(nclc).toString("hex")}`);
 }
 
+// --- 6b. The same in WebM and Matroska, read back, and by ffprobe ---
+{
+  const key = new Uint8Array([0x10, 2, 0, 0x9D, 1, 0x2A, 64, 0, 64, 0, 0, 0]);
+  const made = async (format, extra, codec = "vp8") => {
+    const mux = sublime.createMuxer(format);
+    const track = mux.addTrack({ codec, codedWidth: 64, codedHeight: 64 }, extra);
+    mux.addChunk(track, key, { timestamp: 0, duration: 40_000, key: true });
+    return (await mux.finish()).bytes;
+  };
+  const read = async (bytes) => {
+    const demuxer = await sublime.openDemuxer(new Blob([bytes]));
+    const [track] = demuxer.tracks;
+    demuxer.close();
+    return track;
+  };
+  const hdr = { masteringDisplay: [0.68, 0.32, 0.265, 0.69, 0.15, 0.06, 0.3127, 0.329, 1000, 0.005], maxCll: 1000, maxFall: 400 };
+  for (const [colorSpace, wanted] of [
+    [{ primaries: "bt709", transfer: "bt709", matrix: "bt709", fullRange: false }, "1,1,1,false"],
+    [{ primaries: "bt709", transfer: "iec61966-2-1", matrix: "rgb", fullRange: true }, "1,13,0,true"],
+    // What is null or left out is not stated; a range left out is limited, as in MP4.
+    [{ primaries: null, transfer: null, matrix: "smpte170m", fullRange: null }, "2,2,6,false"],
+    [{ matrix: "bt709" }, "2,2,1,false"],
+    [{ primaries: null, transfer: null, matrix: null, fullRange: true }, "2,2,2,true"],
+    [{ primaries: null, transfer: null, matrix: null, fullRange: null }, null],
+    [null, null],
+  ]) {
+    for (const format of ["webm", "mkv", "mp4"]) {
+      const { colour } = await read(await made(format, { colorSpace }));
+      const said = colour && [colour.primaries, colour.transfer, colour.matrix, colour.fullRange].join();
+      check(said === wanted, `${format}: colour ${JSON.stringify(colorSpace)}: ${said}`);
+    }
+  }
+  for (const format of ["webm", "mkv", "mp4"]) {
+    const file = await made(format, { colorSpace: { primaries: "bt2020", transfer: "pq", matrix: "bt2020-ncl", fullRange: false }, hdr });
+    const back = (await read(file)).hdr;
+    const near = back?.masteringDisplay?.every((value, at) => Math.abs(value - hdr.masteringDisplay[at]) < 1e-4);
+    check(back?.kind === "pq" && near && back.maxCll === 1000 && back.maxFall === 400, `${format}: high dynamic range: ${JSON.stringify(back)}`);
+    if (hasProbe) {
+      const path = `${scratch}/high.${format}`;
+      writeFileSync(path, file);
+      const shown = JSON.parse(spawnSync("ffprobe", ["-v", "error", "-show_streams", "-of", "json", path]).stdout.toString()).streams[0];
+      check(shown.color_primaries === "bt2020" && shown.color_transfer === "smpte2084" && shown.color_space === "bt2020nc" && shown.color_range === "tv", `${format}: ffprobe reads the colour: ${JSON.stringify(shown)}`);
+      const sides = (shown.side_data_list ?? []).map((side) => side.side_data_type).join();
+      check(/Mastering display/.test(sides) && /Content light/.test(sides), `${format}: ffprobe reads the side data: ${sides}`);
+    }
+  }
+  for (const [bad, wanted] of [[{ masteringDisplay: [1, 2] }, /ten numbers/], [{ masteringDisplay: Array(10).fill(-1) }, /mastering display/]]) {
+    let said = "";
+    try {
+      await made("webm", { hdr: bad });
+    } catch (error) {
+      said = error.message;
+    }
+    check(wanted.test(said), `hdr refused: ${said}`);
+  }
+  // Samples copied: the track says the source's colour, or finish notes it.
+  const source = await sublime.openDemuxer(new Blob([await made("webm", { colorSpace: { primaries: "bt709", transfer: "bt709", matrix: "bt709", fullRange: false } })]));
+  const [picture] = source.tracks;
+  for (const [colorSpace, noted] of [[picture.colour, 0], [undefined, 1]]) {
+    const mux = sublime.createMuxer("webm");
+    const track = mux.addTrack({ codec: "vp8", codedWidth: 64, codedHeight: 64 }, { colorSpace, hdr: picture.hdr });
+    await mux.copySamples(track, source, picture.id, 0, 1, { atTicks: 0 });
+    const { warnings, bytes } = await mux.finish();
+    check(warnings.length === noted && (noted === 0 || /bt709.*states none/.test(warnings[0])), `copied: ${warnings}`);
+    check(((await read(bytes)).colour === null) === (noted === 1), "copied: the colour read back");
+  }
+  source.close();
+}
+
 // --- 7. WebM through onData: the Cues and the duration written back at finish ---
 {
   const av1 = packets("av1-opus");

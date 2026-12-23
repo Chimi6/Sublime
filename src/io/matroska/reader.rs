@@ -11,6 +11,8 @@ use crate::audio::metadata::MAX_BYTES as MAX_ATTACHMENT_BYTES;
 use crate::io::ebml::{self, Elements, UNKNOWN};
 use crate::io::ogg::codecs::{self, VorbisModes};
 use crate::limits::{Depth, EBML_HELD};
+use crate::media::params::{Light, Mastering};
+use crate::media::stream::bridge;
 use crate::media::stream::buffer::{Buffered, Held};
 use crate::media::stream::{
     Attachment, Audio, Chapter, Codec, Colour, Header, Kind, Landmarks, MAX_ENTRIES,
@@ -24,6 +26,13 @@ const RESYNC_BYTES: u64 = 64 << 20;
 /// The most bytes one zlib-compressed frame may inflate to: the tracks
 /// stored that way are subtitles and their pictures.
 const INFLATED_BYTES: usize = 32 << 20;
+
+/// Seconds from 1970 to 2001, where Matroska's dates count from.
+const EPOCH: i64 = 978_307_200;
+
+/// The types of block addition that are a Dolby Vision configuration:
+/// the names of its boxes in an MP4 file.
+const DOLBY: [u64; 3] = [0x6476_6343, 0x6476_7643, 0x6476_7743];
 
 /// Tags a writer computes from the streams (mkvmerge's statistics,
 /// ffmpeg's per-track duration): not carried, since any change to the
@@ -522,6 +531,10 @@ impl MatroskaReader<'_, '_> {
                 }
                 ids::DURATION => self.duration = Some(ebml::float(value)),
                 ids::TITLE => self.title = Some(ebml::text(value)),
+                ids::DATE_UTC if value.len() == 8 => {
+                    let seconds = ebml::int(value).div_euclid(1_000_000_000);
+                    self.header.created = Some(seconds + EPOCH);
+                }
                 _ => {}
             }
         }
@@ -581,6 +594,14 @@ impl MatroskaReader<'_, '_> {
                 ids::SEEK_PRE_ROLL => track.seek_preroll = ebml::uint(value),
                 ids::VIDEO => track.video = Some(video(value)),
                 ids::AUDIO => track.audio = Some(audio(value)),
+                ids::BLOCK_ADDITION_MAPPING => {
+                    let dolby = Elements::new(value).any(|(field, kind)| {
+                        field == ids::BLOCK_ADD_ID_TYPE && DOLBY.contains(&ebml::uint(kind))
+                    });
+                    if dolby {
+                        self.notes.lose(bridge::DOLBY_LEFT_OUT);
+                    }
+                }
                 ids::CONTENT_ENCODINGS => match content_encoding(value) {
                     Ok(found) => packing = found,
                     Err(reason) => unreadable = Some(reason),
@@ -1091,18 +1112,29 @@ fn video(body: &[u8]) -> Video {
             ids::DISPLAY_UNIT => unit = ebml::uint(value),
             ids::COLOUR => {
                 let mut colour = Colour::default();
+                let mut light = (None, None);
                 for (field, field_value) in Elements::new(value) {
-                    let code = ebml::uint(field_value).min(255) as u8;
+                    let number = ebml::uint(field_value);
+                    let code = number.min(255) as u8;
+                    let level = Some(number.min(u64::from(u16::MAX)) as u16);
                     match field {
                         ids::MATRIX_COEFFICIENTS => colour.matrix = code,
                         ids::TRANSFER_CHARACTERISTICS => colour.transfer = code,
                         ids::PRIMARIES => colour.primaries = code,
                         ids::RANGE => colour.range = code,
+                        ids::MAX_CLL => light.0 = level,
+                        ids::MAX_FALL => light.1 = level,
+                        ids::MASTERING_METADATA => video.mastering = mastering(field_value),
                         _ => {}
                     }
                 }
-                video.colour = Some(colour);
+                video.colour = Some(colour).filter(Colour::states);
+                video.light = (light != (None, None)).then_some(Light {
+                    max_cll: light.0.unwrap_or(0),
+                    max_fall: light.1.unwrap_or(0),
+                });
             }
+            ids::PROJECTION => video.rotation = rotation(value),
             _ => {}
         }
     }
@@ -1113,6 +1145,51 @@ fn video(body: &[u8]) -> Video {
         video.display_height = display.1 as u32;
     }
     video
+}
+
+/// The mastering display a MasteringMetadata element describes; zero
+/// ("not known", as in the boxes of an MP4) for each number it leaves
+/// out, and `None` when it gives none or one that cannot be.
+fn mastering(body: &[u8]) -> Option<Mastering> {
+    let mut values = [0f64; 10];
+    let mut any = false;
+    for (id, value) in Elements::new(body) {
+        if !(ids::PRIMARY_R_X..=ids::LUMINANCE_MIN).contains(&id) {
+            continue;
+        }
+        if let Some(place) = values.get_mut((id - ids::PRIMARY_R_X) as usize) {
+            *place = ebml::float(value);
+            any = true;
+        }
+    }
+    Mastering::from_values(values).filter(|_| any)
+}
+
+/// The quarter turns clockwise a flat picture's Projection asks for (its
+/// roll, which counts the other way); 0 for any other pose or projection.
+fn rotation(body: &[u8]) -> u16 {
+    let mut kind = 0;
+    let mut roll = 0.0;
+    let mut turned = false;
+    for (id, value) in Elements::new(body) {
+        match id {
+            ids::PROJECTION_TYPE => kind = ebml::uint(value),
+            ids::PROJECTION_POSE_ROLL => roll = ebml::float(value),
+            ids::PROJECTION_POSE_YAW | ids::PROJECTION_POSE_PITCH => {
+                turned |= ebml::float(value) != 0.0;
+            }
+            _ => {}
+        }
+    }
+    if kind != 0 || turned {
+        return 0;
+    }
+    match roll {
+        -90.0 | 270.0 => 90,
+        180.0 | -180.0 => 180,
+        90.0 | -270.0 => 270,
+        _ => 0,
+    }
 }
 
 fn audio(body: &[u8]) -> Audio {
