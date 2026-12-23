@@ -39,7 +39,7 @@ The formats come in families, and a build can have some of them only:
 Name the families you want; naming none (a plain `cargo build`) builds
 every one. They are `data` (CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI,
 MessagePack, CBOR, Apple
-property lists, NumPy, vCard, iCalendar, SQLite databases read),
+property lists), `data-extra` (NumPy, vCard, iCalendar, SQLite databases read; with `data`),
 `spreadsheets` (Excel, OpenDocument spreadsheet), `documents` (Markdown,
 HTML, text, Word, OpenDocument text, RTF, EPUB), `pdf`, `iwork` (Pages,
 Numbers), `images` (PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO, TIFF, and
@@ -69,13 +69,13 @@ running on the visitor's machine with nothing uploaded. Each release
 publishes `sublime-<version>-wasm.zip` with `sublime.wasm`, a small
 `sublime.js` that loads it, and a working page; `sublime-fast.wasm` in
 the same zip is the same converter built for speed (about twice as fast
-on images, 60% larger, for browsers from 2021 on and Safari 16.4). Eight
+on images, 60% larger, for browsers from 2021 on and Safari 16.4). Ten
 bundles beside them carry some formats only, for a page that needs no
 more: `sublime-images.wasm` (200 KB with brotli, against 1.26 MB for the
 whole), `sublime-images-heic.wasm`, `sublime-images-svg.wasm`, `sublime-images-animation.wasm`, `sublime-pdf.wasm` (PDF pages drawn), `sublime-audio.wasm` (audio files and
 the containers), `sublime-media.wasm` (the video and audio containers
 alone, for a page that remuxes, cuts or muxes video),
-`sublime-data.wasm` and `sublime-documents.wasm`, the image, audio and
+`sublime-data.wasm`, `sublime-data-extra.wasm` and `sublime-documents.wasm`, the image, audio and
 media ones threaded too; `bundles.json` lists them all for a page to pick from.
 See `wasm/README.md`.
 

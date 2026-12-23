@@ -69,10 +69,7 @@ pub fn open(bytes: Vec<u8>, fonts: Vec<Arc<Font>>) -> Result<usize, String> {
 }
 
 /// Runs `work` on the file of `handle`.
-fn with<T>(
-    handle: usize,
-    work: impl FnOnce(&mut Open) -> Result<T, String>,
-) -> Result<T, String> {
+fn with<T>(handle: usize, work: impl FnOnce(&mut Open) -> Result<T, String>) -> Result<T, String> {
     OPEN.with(|files| {
         let mut files = files.borrow_mut();
         match files.get_mut(handle).and_then(Option::as_mut) {

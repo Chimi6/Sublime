@@ -12,9 +12,12 @@ use crate::document::left_out::Item;
 use crate::event::Context;
 use crate::format::Format;
 use crate::format::formats;
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 use crate::io::contentline::{self, Dialect};
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 use crate::io::ical::ICALENDAR;
 use crate::io::json::{self, JsonWriter, from_tree};
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 use crate::io::vcard::VCARD;
 use crate::io::{cbor, ini, msgpack, plist, toml, xml, yaml};
 use crate::limits;
@@ -34,6 +37,7 @@ pub enum HubFormat {
     /// Read in either form, written as binary.
     Bplist,
     /// vCard or iCalendar.
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     ContentLines(&'static Dialect),
 }
 
@@ -119,6 +123,7 @@ fn read(
             }
             Ok((parsed.tree, parsed.root))
         }
+        #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
         HubFormat::ContentLines(dialect) => {
             let tree = read_content_lines(&mut input, dialect, name, context)?;
             let root = tree.root;
@@ -250,6 +255,7 @@ fn write(
             plist::write_binary(tree, node, &mut bytes, &mut losses);
             write_binary_document(&bytes, losses, output, name, context)
         }
+        #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
         HubFormat::ContentLines(dialect) => {
             let written = contentline::write(tree, node, dialect)
                 .map_err(|message| ConvertError::Unsupported(message.into_owned()))?;
@@ -288,6 +294,7 @@ pub fn read_binary_document(input: &mut Input<'_>) -> Result<Vec<u8>, ConvertErr
 }
 
 /// Contacts or a calendar.
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 pub fn read_content_lines(
     input: &mut Input<'_>,
     dialect: &Dialect,
@@ -353,6 +360,7 @@ const TOML_READ: &str = "comments are dropped; dates and times become strings";
 const XML_READ: &str = "attributes become @-keys, text #text, repeated elements arrays, every value a string; comments, processing instructions, the doctype, and the order of text against elements in mixed content are dropped";
 const XML_WRITE: &str = "a document without one root member is wrapped in <root>, and numbers, booleans, and dates become text";
 
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 pub static VCF_TO_JSON: HubPair = HubPair {
     name: "vcf-to-json",
     from: &formats::VCF,
@@ -364,6 +372,7 @@ pub static VCF_TO_JSON: HubPair = HubPair {
     ),
 };
 
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 pub static JSON_TO_VCF: HubPair = HubPair {
     name: "json-to-vcf",
     from: &formats::JSON,
@@ -373,6 +382,7 @@ pub static JSON_TO_VCF: HubPair = HubPair {
     fidelity: Fidelity::Conditional("the JSON must be cards as vcf-to-json writes them"),
 };
 
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 pub static ICS_TO_JSON: HubPair = HubPair {
     name: "ics-to-json",
     from: &formats::ICS,
@@ -384,6 +394,7 @@ pub static ICS_TO_JSON: HubPair = HubPair {
     ),
 };
 
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 pub static JSON_TO_ICS: HubPair = HubPair {
     name: "json-to-ics",
     from: &formats::JSON,

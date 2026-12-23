@@ -8,6 +8,8 @@ section under a version heading.
 
 ### Added
 
+- The `data-extra` family (SQLite, NumPy, vCard and iCalendar; it turns `data` on), and with it the bundle `sublime-data-extra`: `sublime-data` without them stays about the size it was. It refuses them by name, and says which family brings them. The command line and the full modules have everything.
+- NumPy arrays of more rows than a sheet holds continue on further sheets, as every other table does, where they were refused; a sheet that could not take its array's name is reported.
 - Documents and spreadsheets say what they leave out, each kind once with its count. **This changes the exit code from 0 to 2** (and the module's status to `converted-with-loss` where the pair is not declared lossy anyway) for files that hold it:
   - Word, OpenDocument, RTF, Pages and EPUB into Markdown, HTML, text, PDF and EPUB: text deleted under tracked changes, headers and footers with something in them, hidden text, pictures the target does not carry, comments into EPUB. Into any format: embedded objects, diagrams, drawings, form fields and equations that no reader keeps.
   - PDF into documents and text: pictures, comments, filled-in form fields. HTML into anything: drawings (SVG), videos, sounds and embedded pages.

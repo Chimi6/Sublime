@@ -25,6 +25,7 @@ bundles=(
   "audio audio,media threads"
   "media media threads"
   "data data,spreadsheets -"
+  "data-extra data-extra,spreadsheets -"
   "documents documents,pdf,iwork -"
 )
 # As scripts/check-wasm.sh builds the full modules: the checkout's path

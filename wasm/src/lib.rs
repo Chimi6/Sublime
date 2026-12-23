@@ -107,10 +107,10 @@ mod demux;
 mod encode;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 mod media;
-#[cfg(any(feature = "svg", not(feature = "trimmed")))]
-mod trace;
 #[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
 mod pages;
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+mod trace;
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -442,7 +442,8 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 given.push(Setting::Pages);
             }
             "dpi" => {
-                let dpi = size::parse_dpi(value).ok_or_else(|| invalid("a number from 1 to 10000"))?;
+                let dpi =
+                    size::parse_dpi(value).ok_or_else(|| invalid("a number from 1 to 10000"))?;
                 options.dpi = Some(dpi);
                 given.push(Setting::Dpi);
             }

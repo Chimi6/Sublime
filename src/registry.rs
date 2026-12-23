@@ -43,7 +43,7 @@ use crate::converters::html_to_pages::HtmlToPages;
 use crate::converters::html_to_text::HtmlToText;
 #[cfg(any(feature = "data", not(feature = "trimmed")))]
 use crate::converters::hub;
-#[cfg(any(feature = "data", not(feature = "trimmed")))]
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 use crate::converters::ics;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 use crate::converters::image;
@@ -70,7 +70,7 @@ use crate::converters::markdown_to_text::MarkdownToText;
 use crate::converters::media;
 #[cfg(any(feature = "game", not(feature = "trimmed")))]
 use crate::converters::n64;
-#[cfg(any(feature = "data", not(feature = "trimmed")))]
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 use crate::converters::npy;
 #[cfg(any(
     all(feature = "data", feature = "iwork"),
@@ -121,7 +121,7 @@ use crate::converters::rows_document;
 use crate::converters::rtf;
 #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
 use crate::converters::sound_copy;
-#[cfg(any(feature = "data", not(feature = "trimmed")))]
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 use crate::converters::sqlite;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
 use crate::converters::text_to_docx::TextToDocx;
@@ -147,7 +147,7 @@ use crate::converters::to_numbers;
     not(feature = "trimmed")
 ))]
 use crate::converters::to_pdf;
-#[cfg(any(feature = "data", not(feature = "trimmed")))]
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 use crate::converters::vcard;
 #[cfg(any(
     all(feature = "data", feature = "spreadsheets"),
@@ -352,65 +352,65 @@ static CONVERTERS: &[Entry] = &[
     rtf::HTML_TO_RTF.entry(),
     #[cfg(any(feature = "documents", not(feature = "trimmed")))]
     rtf::TEXT_TO_RTF.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     npy::NPY_TO_CSV.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     npy::NPY_TO_TSV.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     npy::NPY_TO_JSON.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     npy::NPZ_TO_CSV.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     npy::NPZ_TO_TSV.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     npy::NPZ_TO_JSON.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     npy::CSV_TO_NPY.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     npy::TSV_TO_NPY.entry(),
     #[cfg(any(
-        all(feature = "data", feature = "spreadsheets"),
+        all(feature = "data-extra", feature = "spreadsheets"),
         not(feature = "trimmed")
     ))]
     npy::NPY_TO_XLSX.entry(),
     #[cfg(any(
-        all(feature = "data", feature = "spreadsheets"),
+        all(feature = "data-extra", feature = "spreadsheets"),
         not(feature = "trimmed")
     ))]
     npy::NPZ_TO_XLSX.entry(),
     #[cfg(any(
-        all(feature = "data", feature = "spreadsheets"),
+        all(feature = "data-extra", feature = "spreadsheets"),
         not(feature = "trimmed")
     ))]
     npy::NPY_TO_ODS.entry(),
     #[cfg(any(
-        all(feature = "data", feature = "spreadsheets"),
+        all(feature = "data-extra", feature = "spreadsheets"),
         not(feature = "trimmed")
     ))]
     npy::NPZ_TO_ODS.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     hub::VCF_TO_JSON.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     vcard::VCF_TO_CSV.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     vcard::VCF_TO_TSV.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     hub::JSON_TO_VCF.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     vcard::CSV_TO_VCF.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     vcard::TSV_TO_VCF.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     hub::ICS_TO_JSON.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     ics::ICS_TO_CSV.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     ics::ICS_TO_TSV.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     hub::JSON_TO_ICS.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     ics::CSV_TO_ICS.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     ics::TSV_TO_ICS.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
     hub::TOML_TO_JSON.entry(),
@@ -500,27 +500,33 @@ static CONVERTERS: &[Entry] = &[
     rows::JsonlToJson.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
     rows::JsonToJsonl.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     sqlite::SQLITE_TO_CSV.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     sqlite::SQLITE_TO_TSV.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     sqlite::SQLITE_TO_JSON.entry(),
-    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
     sqlite::SQLITE_TO_JSONL.entry(),
-    #[cfg(any(all(feature = "data", feature = "documents"), not(feature = "trimmed")))]
+    #[cfg(any(
+        all(feature = "data-extra", feature = "documents"),
+        not(feature = "trimmed")
+    ))]
     sqlite::SQLITE_TO_MARKDOWN.entry(),
     #[cfg(any(
-        all(feature = "data", feature = "spreadsheets"),
+        all(feature = "data-extra", feature = "spreadsheets"),
         not(feature = "trimmed")
     ))]
     sqlite::SQLITE_TO_XLSX.entry(),
     #[cfg(any(
-        all(feature = "data", feature = "spreadsheets"),
+        all(feature = "data-extra", feature = "spreadsheets"),
         not(feature = "trimmed")
     ))]
     sqlite::SQLITE_TO_ODS.entry(),
-    #[cfg(any(all(feature = "data", feature = "iwork"), not(feature = "trimmed")))]
+    #[cfg(any(
+        all(feature = "data-extra", feature = "iwork"),
+        not(feature = "trimmed")
+    ))]
     sqlite::SQLITE_TO_NUMBERS.entry(),
     #[cfg(any(
         all(feature = "data", feature = "spreadsheets"),

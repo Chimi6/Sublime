@@ -29,7 +29,7 @@ pub struct Family {
 }
 
 /// Every family of the full product, in the order `Cargo.toml` lists them.
-pub static FAMILIES: [Family; 13] = [
+pub static FAMILIES: [Family; 14] = [
     Family {
         name: "data",
         formats: &[
@@ -45,6 +45,15 @@ pub static FAMILIES: [Family; 13] = [
             &formats::CBOR,
             &formats::PLIST,
             &formats::BPLIST,
+        ],
+        carries: &[],
+        present: cfg!(any(feature = "data", not(feature = "trimmed"))),
+    },
+    // Data formats fewer pages want, apart from `data` for the size of its
+    // bundle: they are read into rows and JSON (it turns `data` on).
+    Family {
+        name: "data-extra",
+        formats: &[
             &formats::SQLITE,
             &formats::NPY,
             &formats::NPZ,
@@ -52,7 +61,7 @@ pub static FAMILIES: [Family; 13] = [
             &formats::ICS,
         ],
         carries: &[],
-        present: cfg!(any(feature = "data", not(feature = "trimmed"))),
+        present: cfg!(any(feature = "data-extra", not(feature = "trimmed"))),
     },
     Family {
         name: "spreadsheets",

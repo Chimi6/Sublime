@@ -4,7 +4,8 @@
 // family converts too (media copies a FLAC file's frames into and out of
 // its containers, with no FLAC codec), so a bundle with either lists it.
 export const FAMILIES = {
-  data: ["csv", "tsv", "json", "jsonl", "yaml", "toml", "xml", "ini", "msgpack", "cbor", "plist", "bplist", "sqlite", "npy", "npz", "vcf", "ics"],
+  data: ["csv", "tsv", "json", "jsonl", "yaml", "toml", "xml", "ini", "msgpack", "cbor", "plist", "bplist"],
+  "data-extra": ["sqlite", "npy", "npz", "vcf", "ics"],
   spreadsheets: ["xlsx", "ods"],
   documents: ["markdown", "markdown-json", "html", "text", "docx", "odt", "rtf", "epub"],
   pdf: ["pdf"],
@@ -21,3 +22,15 @@ export const FAMILIES = {
 export const CARRIES = {
   media: ["flac"],
 };
+// The families a family turns on, as Cargo.toml's features do.
+const TURNS_ON = {
+  "data-extra": ["data"],
+  heic: ["images"],
+  svg: ["images"],
+  animation: ["images"],
+  "pdf-render": ["pdf", "images"],
+};
+/** Every family a build of the named ones has. */
+export function familiesOf(named) {
+  return [...new Set(named.flatMap((family) => [family, ...(TURNS_ON[family] ?? [])]))];
+}

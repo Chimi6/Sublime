@@ -10,7 +10,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { brotliCompressSync, constants } from "node:zlib";
 import { Sublime } from "./sublime.js";
 import { fallbackNames } from "./sublime-threads.js";
-import { FAMILIES } from "./families.mjs";
+import { FAMILIES, familiesOf } from "./families.mjs";
 
 const [outPath, ...entries] = process.argv.slice(2);
 const version = /^version = "([^"]+)"/m.exec(readFileSync(new URL("./Cargo.toml", import.meta.url), "utf8"))[1];
@@ -42,9 +42,7 @@ for (const { path, families, variant } of parsed) {
 }
 const bundles = parsed.map(({ path, file, families, variant }) => {
   const bytes = readFileSync(path);
-  const named = families === "all" ? Object.keys(FAMILIES) : families.split(",");
-  if (["heic", "svg", "animation", "pdf-render"].some((family) => named.includes(family)) && !named.includes("images")) named.push("images");
-  if (named.includes("pdf-render") && !named.includes("pdf")) named.push("pdf");
+  const named = families === "all" ? Object.keys(FAMILIES) : familiesOf(families.split(","));
   const exported = WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map((entry) => entry.name);
   const threads = variant === "threads";
   // Whether `decodeAudio` and `probeAudio` are to be had (the audio

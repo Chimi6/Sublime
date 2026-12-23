@@ -26,7 +26,7 @@
 // family when the module has not, and nothing else; and a threaded
 // module's `fallback` must be on the list.
 import { copyFileSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { CARRIES, FAMILIES } from "./families.mjs";
+import { CARRIES, FAMILIES, familiesOf } from "./families.mjs";
 
 if (process.argv[2] === "--manifest") {
   const { bundles } = JSON.parse(readFileSync(process.argv[3], "utf8"));
@@ -91,11 +91,7 @@ const threadsAt = args.indexOf("--threads");
 const [threadedPath, fullThreadedPath] = threadsAt >= 0 ? args.slice(threadsAt + 1, threadsAt + 3) : [];
 const [familyList, smallPath, fastArgument] = threadsAt >= 0 ? args.slice(0, threadsAt) : args;
 const fastPath = fastArgument && fastArgument !== "-" ? fastArgument : null;
-const families = familyList.split(",");
-if (families.includes("pdf-render") && !families.includes("pdf")) families.push("pdf");
-for (const family of ["heic", "svg", "animation", "pdf-render"]) {
-  if (families.includes(family) && !families.includes("images")) families.push("images");
-}
+const families = familiesOf(familyList.split(","));
 for (const family of families) {
   if (!FAMILIES[family]) throw new Error(`no family ${family}`);
 }
@@ -530,8 +526,20 @@ if (has("data")) {
   convert("numbers", read("toml/numbers.toml"), "toml", "json");
   convert("rows", json, "json", "xml");
   convert("rows", encode("a,b\n1,2\n"), "csv", "tsv");
+}
+if (has("data") && !has("data-extra")) {
+  const refused = small.convert(read("sqlite/one-table.db"), "sqlite", "json");
+  check(refused.message.includes("it comes with the data-extra family"), `sqlite names its family: ${refused.message}`);
+}
+if (has("data-extra")) {
   check(decode(convert("one-table", read("sqlite/one-table.db"), "sqlite", "json")) === decode(read("sqlite/one-table.json")), "sqlite -> json");
   convert("kinds", read("sqlite/kinds.db"), "sqlite", "csv");
+  const array = convert("numbers", encode("a,b\n1,2.5\n3,4\n"), "csv", "npy");
+  check(decode(convert("numbers", array, "npy", "csv")).startsWith("a,b\n"), "csv -> npy -> csv keeps the names");
+  const card = encode("BEGIN:VCARD\r\nVERSION:3.0\r\nN:Lind;Ann;;;\r\nFN:Ann Lind\r\nEND:VCARD\r\n");
+  check(decode(convert("card", card, "vcf", "csv")).includes("Ann Lind"), "vcf -> csv");
+  const event = encode("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:1\r\nDTSTART:20240105T090000Z\r\nSUMMARY:Tea\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+  check(decode(convert("event", event, "ics", "csv")).includes("Tea"), "ics -> csv");
 }
 if (has("data", "spreadsheets")) {
   const rows = encode("name,amount,day\nAnn,1234.5,2024-01-05\n");
@@ -540,7 +548,7 @@ if (has("data", "spreadsheets")) {
     check(decode(convert("rows", bytes, book, "csv")) === decode(rows), `csv -> ${book} -> csv keeps the rows`);
   }
   convert("date1904", read("xlsx/date1904.xlsx"), "xlsx", "json");
-  convert("kinds", read("sqlite/kinds.db"), "sqlite", "xlsx");
+  if (has("data-extra")) convert("kinds", read("sqlite/kinds.db"), "sqlite", "xlsx");
   convert("sheets", read("ods/sheets.ods"), "ods", "xlsx");
 }
 if (has("documents")) {

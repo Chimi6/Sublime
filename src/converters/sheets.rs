@@ -6,6 +6,7 @@ use crate::io::sheets::{Beyond, EXCEL_COLUMNS, Overflow, Overflows};
 
 /// A converter's fidelity note, with what becomes of a table larger than
 /// a sheet of Excel's or LibreOffice's.
+#[allow(unused_macros)] // not every set of families has a pair that says it
 macro_rules! sheet_note {
     ($note:literal) => {
         concat!(
@@ -16,6 +17,7 @@ macro_rules! sheet_note {
 }
 
 /// The same for Numbers.
+#[allow(unused_macros)] // not every set of families has a pair that says it
 macro_rules! numbers_note {
     ($note:literal) => {
         concat!(
@@ -25,6 +27,7 @@ macro_rules! numbers_note {
     };
 }
 
+#[allow(unused_imports)]
 pub(crate) use {numbers_note, sheet_note};
 
 /// Reports each table that took further sheets and each that lost cells.

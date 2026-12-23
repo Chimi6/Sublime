@@ -38,7 +38,7 @@
     conversion, recorded with the rejected ones in
     `DOCS/benchmarks/wasm.md`. No relaxed-SIMD instructions: Firefox
     does not have them on.
-- `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`
+- `cargo fmt` (here and in `wasm/`), `cargo clippy --all-targets -- -D warnings`, and `cargo test`
   must pass before every commit. A change that touches the library also
   runs `scripts/check-wasm.sh` (the three modules build, their smoke
   tests pass, they convert to the same bytes, and they fit
@@ -108,7 +108,8 @@ switch the code reads.
 
 | Family | Formats |
 |---|---|
-| `data` | CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists (XML and binary), SQLite (read), NumPy arrays (npy, npz), vCard, iCalendar |
+| `data` | CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists (XML and binary) |
+| `data-extra` | SQLite (read), NumPy arrays (npy, npz), vCard, iCalendar: apart from `data` for the size of its bundle (turns `data` on) |
 | `spreadsheets` | Excel (xlsx), OpenDocument spreadsheet (ods) |
 | `documents` | Markdown, Markdown events (markdown-json), HTML, text, Word (docx), OpenDocument text (odt), RTF, EPUB |
 | `pdf` | PDF (and the fonts it is set in) |

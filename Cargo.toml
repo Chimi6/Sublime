@@ -25,6 +25,7 @@ publish = false
 # `trimmed` on, the switch the code reads; it is not for naming by hand.
 # DOCS/CONTRIBUTING.md lists the formats of each family.
 data = ["trimmed"]
+data-extra = ["data"]
 spreadsheets = ["trimmed"]
 documents = ["trimmed"]
 pdf = ["trimmed"]

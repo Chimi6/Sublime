@@ -2390,7 +2390,7 @@ has the measurements.
 ## Bundles
 
 A page that converts one kind of file can load a module with only those
-formats. The zip holds eight bundles beside the full modules, each small
+formats. The zip holds ten bundles beside the full modules, each small
 and fast like them, and threaded where threads pay (the image and audio
 writers run on threads; the data and document converters barely do) and
 for media, so that a page on the threaded loader has one (a stream copy
@@ -2408,7 +2408,8 @@ and `sublime-<bundle>-threads.wasm`:
 | `sublime-pdf` | pdf-render, pdf and images: PDF pages drawn into the raster formats and, with `openPdf`, for a viewer; images set as PDFs | 1,472,349, 742,105, 629,334 | 2,181,999, 939,626, 761,928 | 2,060,850, 934,801, 767,722 |
 | `sublime-audio` | audio and media: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 826,616, 379,187, 317,352 | 1,352,399, 515,742, 404,652 | 1,370,233, 552,286, 433,921 |
 | `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (of the audio codecs, only `createAudioEncoder`'s AAC encoder) | 735,426, 341,202, 287,408 | 1,216,036, 468,384, 370,047 | 1,145,268, 471,884, 374,523 |
-| `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists, SQLite (read), NumPy, vCard, iCalendar, Excel, OpenDocument spreadsheet | 568,033, 249,053, 207,179 | 882,086, 336,944, 265,428 | none |
+| `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists, Excel, OpenDocument spreadsheet | 568,033, 249,053, 207,179 | 882,086, 336,944, 265,428 | none |
+| `sublime-data-extra` | data-extra, data and spreadsheets: the same, and SQLite (read), NumPy, vCard, iCalendar | 0, 0, 0 | 0, 0, 0 | none |
 | `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,633,275, 1,139,365, 909,351 | 4,136,100, 1,545,043, 1,177,339 | none |
 
 A bundle converts between its own formats exactly as the full module
@@ -2438,11 +2439,11 @@ what the bundle converts (so `formatFor("photo.heic")` is `null` in
 back `unknown-format` with a message naming the bundle's families:
 `'heic' (HEIC image) is not in this build: it comes with the heic family,
 and this build has the images family`. `encodeRGBA` and `encodeRGB` in a
-bundle without images (`audio`, `media`, `data`) come back the same way for any
+bundle without images (`audio`, `media`, `data`, `data-extra`) come back the same way for any
 image format. In `sublime-documents.wasm` a PDF is read for its
 text and written, and its pages are not drawn: `openPdf` throws "PDF pages
 are not drawn in this build". A bundle with neither PDF nor SVG (`images`, `images-heic`, `audio`,
-`media`, `data`) has no fonts to take: `addFont` throws "fonts are for writing
+`media`, `data`, `data-extra`) has no fonts to take: `addFont` throws "fonts are for writing
 PDF and drawing SVG, which are not in this build" and `uncovered(text)` finds nothing.
 The video and audio containers are the `media` family, which
 `sublime-audio.wasm` is built with beside `audio`: it, its fast and its

@@ -23,7 +23,7 @@ pub mod ccitt;
     not(feature = "trimmed")
 ))]
 pub mod cjk;
-#[cfg(any(feature = "data", not(feature = "trimmed")))]
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 pub mod contentline;
 pub mod csv;
 pub mod deflate;
@@ -53,7 +53,7 @@ pub mod hevc;
     not(feature = "trimmed")
 ))]
 pub mod html;
-#[cfg(any(feature = "data", not(feature = "trimmed")))]
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 pub mod ical;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod ico;
@@ -92,7 +92,7 @@ pub mod msgpack;
 pub mod n64;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod netpbm;
-#[cfg(any(feature = "data", not(feature = "trimmed")))]
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 pub mod npy;
 #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
 pub mod ods;
@@ -154,7 +154,7 @@ pub mod sheets;
     not(feature = "trimmed")
 ))]
 pub mod snappy;
-#[cfg(any(feature = "data", not(feature = "trimmed")))]
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 pub mod sqlite;
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
 pub mod svg;
@@ -199,7 +199,7 @@ pub mod font;
 #[path = "absent/pdf.rs"]
 pub mod pdf;
 
-#[cfg(any(feature = "data", not(feature = "trimmed")))]
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 pub mod vcard;
-#[cfg(any(feature = "data", not(feature = "trimmed")))]
+#[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 pub(crate) mod words;
