@@ -229,6 +229,29 @@ pub struct Unwritten {
     pub pictures: usize,
 }
 
+impl Unwritten {
+    /// What was not written to a file of `flavor`, a loss each.
+    pub fn losses(&self, flavor: Flavor) -> Vec<String> {
+        let file = match flavor {
+            Flavor::Iso => "an MP4",
+            Flavor::QuickTime => "a QuickTime",
+        };
+        let mut losses = Vec::new();
+        if self.tags > 0 {
+            losses.push(format!(
+                "{} tags have no place in {file} file and were left out",
+                self.tags
+            ));
+        }
+        if self.pictures > 0 {
+            losses.push(format!(
+                "cover art has no place in {file} file and was left out"
+            ));
+        }
+        losses
+    }
+}
+
 fn data_box(writer: &mut BoxWriter, kind: u32, value: &[u8]) {
     writer.open(b"data");
     writer.u32(kind);

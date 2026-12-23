@@ -395,17 +395,7 @@ pub fn prepare(mut movie: Movie, options: &Options) -> Result<Prepared, MediaErr
             let metadata = tags::read(&movie);
             let (written, unwritten) = tags::write(&metadata, flavor);
             udta = written;
-            if unwritten.tags > 0 {
-                notes.losses.push(format!(
-                    "{} tags have no place in a QuickTime file and were left out",
-                    unwritten.tags
-                ));
-            }
-            if unwritten.pictures > 0 {
-                notes.losses.push(
-                    "cover art has no place in a QuickTime file and was left out".to_string(),
-                );
-            }
+            notes.losses.extend(unwritten.losses(flavor));
         }
         for kind in &movie.loose {
             notes.losses.push(format!(

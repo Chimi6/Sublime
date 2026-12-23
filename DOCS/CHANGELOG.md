@@ -18,6 +18,7 @@ section under a version heading.
 
 ### Fixed
 
+- Tags and cover art that a QuickTime file has no place for are reported as a loss when a FLAC, Ogg, Opus, Matroska, WebM or MPEG-TS file is copied into MOV; they were dropped without a word.
 - A sound's last packet in Matroska and WebM loses as many samples as its DiscardPadding says: a value rounded up to the nanosecond, as ffmpeg writes it, cut one sample too many (MP3 and Opus, at some lengths; `convert` and `decodeAudio`).
 - An MP4 or MOV file copied with a track left out keeps its chapters: the picture's reference to the text track that names them was dropped with the track.
 
