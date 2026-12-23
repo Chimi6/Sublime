@@ -15,6 +15,7 @@
 use crate::io::digits::Digits;
 use std::borrow::Cow;
 
+use crate::io::sheets::{EXCEL_COLUMNS, FURTHEST_ROW, LeftOut, Merge};
 use crate::io::xml::{XmlEvent, XmlReader};
 use crate::io::zip::{ZipArchive, ZipError};
 
@@ -108,17 +109,18 @@ impl<'a> Workbook<'a> {
         })
     }
 
-    /// Hands every row of the sheet to `on_row`, as text cells.
+    /// Hands every row of the sheet to `on_row`, as text cells, and
+    /// returns what of the sheet was not read.
     pub fn read_rows<E>(
         &self,
         sheet: usize,
         mut on_row: impl FnMut(&[String]) -> Result<(), E>,
-    ) -> Result<(), E>
+    ) -> Result<LeftOut, E>
     where
         E: From<XlsxError>,
     {
         self.read_sheet(sheet, &mut |cells, _| on_row(cells))
-            .map(|_| ())
+            .map(|read| read.left_out)
     }
 
     /// The number format code of a cell style (`#,##0.00`, `d mmm yyyy`),
@@ -129,12 +131,8 @@ impl<'a> Workbook<'a> {
 
     /// Hands every row of the sheet to `on_row`, as text cells with each
     /// cell's style (its `cellXfs` index), and returns the sheet's merged
-    /// ranges as (row, column, rows, columns) from 0.
-    pub fn read_sheet<E>(
-        &self,
-        sheet: usize,
-        on_row: &mut StyledRow<'_, E>,
-    ) -> Result<Vec<(usize, usize, usize, usize)>, E>
+    /// ranges and what of it was not read.
+    pub fn read_sheet<E>(&self, sheet: usize, on_row: &mut StyledRow<'_, E>) -> Result<SheetRead, E>
     where
         E: From<XlsxError>,
     {
@@ -146,12 +144,12 @@ impl<'a> Workbook<'a> {
         &self,
         sheet: usize,
         on_row: &mut KindedRow<'_, E>,
-    ) -> Result<Vec<(usize, usize, usize, usize)>, E>
+    ) -> Result<SheetRead, E>
     where
         E: From<XlsxError>,
     {
         let mut failed: Option<E> = None;
-        let merges = self.read_sheet_part(sheet, &mut |cells, styles, texts| match on_row(
+        let read = self.read_sheet_part(sheet, &mut |cells, styles, texts| match on_row(
             cells, styles, texts,
         ) {
             Ok(()) => true,
@@ -163,23 +161,18 @@ impl<'a> Workbook<'a> {
         if let Some(error) = failed {
             return Err(error);
         }
-        Ok(merges.ok_or(XlsxError::Part("worksheet part"))?)
+        Ok(read.ok_or(XlsxError::Part("worksheet part"))?)
     }
 
     /// Reads the sheet's part, handing each row to `on_row` until it
-    /// returns false; the merged ranges, or `None` when the part cannot
-    /// be read.
-    fn read_sheet_part(
-        &self,
-        sheet: usize,
-        on_row: &mut RowTaker<'_>,
-    ) -> Option<Vec<(usize, usize, usize, usize)>> {
+    /// returns false; `None` when the part cannot be read.
+    fn read_sheet_part(&self, sheet: usize, on_row: &mut RowTaker<'_>) -> Option<SheetRead> {
         let mut pass = SheetPass::new();
         let part = &self.sheets[sheet].1;
         let readable = read_events(&self.archive, part, &mut |event| {
             pass.event(self, event, on_row)
         });
-        readable.then_some(pass.merges)
+        readable.then_some(pass.read)
     }
 
     /// The sheet's merged ranges as (row, column, rows, columns) from 0,
@@ -244,14 +237,24 @@ impl<'a> Workbook<'a> {
     }
 }
 
+/// What a worksheet read whole gives besides its rows.
+#[derive(Debug, Default)]
+pub struct SheetRead {
+    /// The merged ranges as (row, column, rows, columns) from 0.
+    pub merges: Vec<Merge>,
+    pub left_out: LeftOut,
+}
+
 /// What is known while a worksheet is read, from one piece of it to the
 /// next.
 struct SheetPass {
-    merges: Vec<(usize, usize, usize, usize)>,
+    read: SheetRead,
     /// The row's cells are the first `live` of these: the texts are kept
     /// from row to row and written over.
     cells: Vec<String>,
     live: usize,
+    /// How many cells the file has for the row.
+    placed: usize,
     styles: Vec<Option<usize>>,
     texts: Vec<bool>,
     /// A row the file skips is an empty row of the sheet's width.
@@ -268,9 +271,10 @@ struct SheetPass {
 impl SheetPass {
     fn new() -> SheetPass {
         SheetPass {
-            merges: Vec::new(),
+            read: SheetRead::default(),
             cells: Vec::new(),
             live: 0,
+            placed: 0,
             styles: Vec::new(),
             texts: Vec::new(),
             gap: Vec::new(),
@@ -305,11 +309,14 @@ impl SheetPass {
                 }
                 "sheetData" => self.in_sheet_data = !self_closing,
                 "row" if self.in_sheet_data => {
-                    // Past Excel's last row is damage, not a gap to fill.
-                    let number = attribute(&attributes, "r")
+                    // Every row is read, past Excel's last too, but a gap
+                    // is filled only so far: a row number may be damage.
+                    let declared = attribute(&attributes, "r")
                         .and_then(|text| text.unsigned::<u64>())
-                        .unwrap_or(self.next_row)
-                        .min(MAX_ROWS);
+                        .unwrap_or(self.next_row);
+                    let number = declared.min(self.next_row.max(FURTHEST_ROW as u64));
+                    let left_out = &mut self.read.left_out;
+                    left_out.blank_rows = left_out.blank_rows.max(declared - number);
                     while self.next_row < number {
                         self.no_styles.resize(self.gap.len(), None);
                         self.no_texts.resize(self.gap.len(), false);
@@ -319,10 +326,11 @@ impl SheetPass {
                         self.next_row += 1;
                     }
                     self.live = 0;
+                    self.placed = 0;
                     self.styles.clear();
                     self.texts.clear();
                     if self_closing {
-                        self.next_row = number + 1;
+                        self.next_row += 1;
                         return self.row(on_row);
                     }
                 }
@@ -346,7 +354,7 @@ impl SheetPass {
                 }
                 "mergeCell" => {
                     if let Some(range) = attribute(&attributes, "ref").and_then(merge_range) {
-                        self.merges.push(range);
+                        self.read.merges.push(range);
                     }
                 }
                 "v" | "t" if self.in_sheet_data => self.in_value = !self_closing,
@@ -394,6 +402,15 @@ impl SheetPass {
     /// column, filling the gap before it with empties.
     fn place(&mut self, workbook: &Workbook<'_>) {
         let column = self.current.column;
+        // Past the last column a row goes on as far as it has cells: a
+        // reference alone may be damage, and is not padded out to.
+        if column >= EXCEL_COLUMNS.saturating_add(self.placed).max(self.live + 1) {
+            if !self.current.value.is_empty() {
+                self.read.left_out.cells += 1;
+            }
+            return;
+        }
+        self.placed += 1;
         while self.live <= column {
             self.empty_cell();
         }
@@ -496,6 +513,7 @@ fn merge_range(reference: &str) -> Option<(usize, usize, usize, usize)> {
     };
     let (top, left) = point(start)?;
     let (bottom, right) = point(end)?;
+    let right = right.min(EXCEL_COLUMNS - 1);
     (bottom >= top && right >= left).then(|| (top, left, bottom - top + 1, right - left + 1))
 }
 
@@ -872,27 +890,30 @@ fn elapsed_text(serial: f64) -> String {
     )
 }
 
-/// Excel's last row and column (`XFD1048576`): a reference past them is
-/// damage, and rows and columns are padded out to it.
-const MAX_ROWS: u64 = 1 << 20;
-const MAX_COLUMNS: usize = 1 << 14;
+/// Further than any column is read to, and small enough to count with.
+const NO_COLUMN: usize = 1 << 30;
 
-/// `A1` -> 0, `AB12` -> 27.
+/// `A1` -> 0, `AB12` -> 27, stopping at `NO_COLUMN`.
 fn column_index(reference: &str) -> usize {
     let mut index = 0usize;
     for byte in reference.bytes() {
         if !byte.is_ascii_alphabetic() {
             break;
         }
-        index = (index * 26 + (byte.to_ascii_uppercase() - b'A') as usize + 1).min(MAX_COLUMNS);
+        let digit = (byte.to_ascii_uppercase() - b'A') as usize + 1;
+        index = index
+            .saturating_mul(26)
+            .saturating_add(digit)
+            .min(NO_COLUMN);
     }
     index.saturating_sub(1)
 }
 
-/// The column count of `A1:D10`.
+/// The column count of `A1:D10`: rows are padded to it, so no more than
+/// Excel's.
 fn dimension_width(reference: &str) -> usize {
     let last = reference.rsplit(':').next().unwrap_or(reference);
-    column_index(last) + 1
+    (column_index(last) + 1).min(EXCEL_COLUMNS)
 }
 
 /// An Excel serial as ISO 8601: a date when it has no time part, a time

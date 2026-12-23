@@ -18,7 +18,7 @@ use crate::format::formats;
 use crate::io::csv::{CsvReader, DocumentTables, Record};
 use crate::io::markdown::{Options, parse_into};
 use crate::io::pages::{NumbersRows, NumbersSheet, NumbersTable, write_numbers_to};
-use crate::io::sheets::FirstRow;
+use crate::io::sheets::{FirstRow, LeftOut};
 use crate::io::xlsx::Workbook;
 
 const NOTE: &str = crate::converters::sheets::numbers_note!(
@@ -107,9 +107,12 @@ impl Converter for ToNumbers {
                 };
                 let mut sheets = Vec::with_capacity(picked.len());
                 for sheet in picked {
+                    let (table, left_out) = workbook_table(&workbook, sheet)?;
+                    let name = &names[sheet];
+                    crate::converters::sheets::report_left_out(self.name, name, left_out, context);
                     sheets.push(NumbersSheet {
-                        name: names[sheet].clone(),
-                        tables: vec![workbook_table(&workbook, sheet)?],
+                        name: name.clone(),
+                        tables: vec![table],
                     });
                 }
                 sheets
@@ -202,8 +205,12 @@ fn one_table(sheet: &str, table: &str, rows: NumbersRows) -> NumbersSheet {
 }
 
 /// A worksheet as a table: its cells' text, the Numbers format each
-/// cell's Excel number format maps to (once per style), and its merges.
-fn workbook_table(workbook: &Workbook, sheet: usize) -> Result<NumbersTable, ConvertError> {
+/// cell's Excel number format maps to (once per style), and its merges;
+/// and what of the worksheet was not read.
+fn workbook_table(
+    workbook: &Workbook,
+    sheet: usize,
+) -> Result<(NumbersTable, LeftOut), ConvertError> {
     let mut table = NumbersTable {
         name: "Table 1".to_string(),
         ..NumbersTable::default()
@@ -213,7 +220,7 @@ fn workbook_table(workbook: &Workbook, sheet: usize) -> Result<NumbersTable, Con
     let mut formatted = false;
     let mut rows = NumbersRows::new();
     let mut cell_formats = Vec::new();
-    let merges = workbook.read_sheet(sheet, &mut |cells, styles| -> Result<(), ConvertError> {
+    let read = workbook.read_sheet(sheet, &mut |cells, styles| -> Result<(), ConvertError> {
         rows.push_row(cells.iter().map(String::as_str));
         let mut row_keys = Vec::with_capacity(styles.len());
         for style in styles {
@@ -250,8 +257,8 @@ fn workbook_table(workbook: &Workbook, sheet: usize) -> Result<NumbersTable, Con
     if formatted {
         table.cell_formats = cell_formats;
     }
-    table.merges = merges;
-    Ok(table)
+    table.merges = read.merges;
+    Ok((table, read.left_out))
 }
 
 fn read_rows(input: &mut dyn Read, delimiter: u8) -> Result<NumbersRows, ConvertError> {

@@ -8,6 +8,7 @@ section under a version heading.
 
 ### Fixed
 
+- Excel and ODS files from other programs with more rows than Excel's 1,048,576 are read whole. ODS rows past it were skipped and Excel rows after a gap moved up, with nothing said. What still cannot be read (cells far past column 16,384, rows billions down) is counted and reported as a loss (exit code 2); such cells of an Excel file overwrote the last column's.
 - A table longer than a sheet can be no longer loses its end. Excel and LibreOffice open 1,048,576 rows a sheet and Numbers 1,000,000; past that, CSV, TSV, JSON, JSON Lines and every other source were written to Excel and ODS files as one longer sheet with nothing said, and to Numbers with a warning only. The table now continues on further sheets, "Sales", "Sales (2)" and so on, each starting with the header row again, and the report says so (exit code 2). A first row that holds a number, date or boolean is not taken for a header in CSV, TSV and spreadsheets, and not repeated. Memory is what it was for the streamed formats.
 - Cells past the last column a sheet can have (16,384; 1,000 in Numbers) are left out and reported; they were written where no program reads them.
 - A sheet name with characters past U+FFFF (emoji) is cut to the 31 UTF-16 units Excel allows, not to 31 characters.

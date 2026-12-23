@@ -2,7 +2,7 @@
 
 use crate::converter::Location;
 use crate::event::Context;
-use crate::io::sheets::{Overflow, Overflows};
+use crate::io::sheets::{EXCEL_COLUMNS, LeftOut, Overflow, Overflows};
 
 /// A converter's fidelity note, with what becomes of a table larger than
 /// a sheet of Excel's or LibreOffice's.
@@ -44,6 +44,35 @@ pub fn report(converter: &'static str, overflows: Overflows, context: &mut Conte
                 grouped(overflow.most_columns as u64),
                 grouped(overflow.widest as u64)
             );
+            context.loss(converter, Location::default(), message);
+        }
+    }
+}
+
+/// Reports what a reader left out of a sheet that goes on past the last
+/// row and column of Excel and LibreOffice.
+#[inline(never)]
+pub fn report_left_out(
+    converter: &'static str,
+    sheet: &str,
+    left_out: LeftOut,
+    context: &mut Context<'_>,
+) {
+    let columns = grouped(EXCEL_COLUMNS as u64);
+    let messages = [
+        (
+            left_out.rows,
+            "row(s) past what is read of a sheet".to_string(),
+        ),
+        (left_out.cells, format!("cell(s) past column {columns}")),
+        (
+            left_out.blank_rows,
+            "blank row(s) before its last rows".to_string(),
+        ),
+    ];
+    for (count, what) in messages {
+        if count > 0 {
+            let message = format!("'{sheet}': {} {what} left out", grouped(count));
             context.loss(converter, Location::default(), message);
         }
     }
@@ -109,6 +138,7 @@ mod tests {
     use crate::format::Effort;
     use crate::io::sheets::{Merge, small};
     use crate::io::xlsx::{Workbook, XlsxCell, XlsxError, XlsxWriter};
+    use crate::io::zip::ZipWriter;
 
     /// A conversion with sheets of `rows` by `columns`, and its losses.
     fn small_sheets(
@@ -275,6 +305,142 @@ mod tests {
         assert_eq!(names[3], "a_b (2)");
     }
 
+    /// A package of these parts, as other programs write one.
+    fn package(parts: &[(&str, &str)]) -> Vec<u8> {
+        let mut zip = ZipWriter::new(Vec::new());
+        for (name, text) in parts {
+            zip.add_deflated(name, text.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap()
+    }
+
+    fn workbook_of(rows: &str) -> Vec<u8> {
+        package(&[
+            (
+                "xl/workbook.xml",
+                r#"<workbook><sheets><sheet name="Long" sheetId="1" r:id="r1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships><Relationship Id="r1" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                &format!("<worksheet><sheetData>{rows}</sheetData></worksheet>"),
+            ),
+        ])
+    }
+
+    fn spreadsheet_of(rows: &str) -> Vec<u8> {
+        package(&[(
+            "content.xml",
+            &format!(
+                r#"<office:document-content><office:body><office:spreadsheet><table:table table:name="Long">{rows}</table:table></office:spreadsheet></office:body></office:document-content>"#
+            ),
+        )])
+    }
+
+    /// The rows of the CSV that hold anything, with their numbers, how
+    /// many there are in all, and the losses.
+    fn read_long(
+        converter: &dyn Converter,
+        file: &[u8],
+    ) -> (Vec<(usize, String)>, usize, Vec<String>) {
+        let (csv, losses) = small_sheets(converter, file, 9, 9);
+        let text = String::from_utf8(csv).unwrap();
+        let mut held = Vec::new();
+        for (index, line) in text.lines().enumerate() {
+            let line = line.trim_end_matches(',');
+            if !line.is_empty() && line != "\"\"" {
+                held.push((index + 1, line.to_string()));
+            }
+        }
+        (held, text.lines().count(), losses)
+    }
+
+    fn held(expected: &[(usize, &str)]) -> Vec<(usize, String)> {
+        let owned = |(row, text): &(usize, &str)| (*row, text.to_string());
+        expected.iter().map(owned).collect()
+    }
+
+    #[test]
+    fn rows_past_the_last_of_a_sheet_are_read() {
+        let file = workbook_of(
+            r#"<row r="1"><c r="A1"><v>1</v></c></row><row r="1048576"><c r="A1048576"><v>2</v></c></row><row r="1048577"><c r="A1048577"><v>3</v></c></row><row r="1048579"><c r="A1048579"><v>4</v></c></row>"#,
+        );
+        let expected = held(&[
+            (1, "1"),
+            (1_048_576, "2"),
+            (1_048_577, "3"),
+            (1_048_579, "4"),
+        ]);
+        let (rows, count, losses) = read_long(&XLSX_TO_CSV, &file);
+        assert_eq!((rows, count), (expected.clone(), 1_048_579));
+        assert_eq!(losses, [""; 0]);
+        let file = spreadsheet_of(
+            r#"<table:table-row><table:table-cell><text:p>1</text:p></table:table-cell></table:table-row><table:table-row table:number-rows-repeated="1048574"><table:table-cell/></table:table-row><table:table-row><table:table-cell><text:p>2</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell><text:p>3</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell/></table:table-row><table:table-row><table:table-cell><text:p>4</text:p></table:table-cell></table:table-row>"#,
+        );
+        let (rows, count, losses) = read_long(&ODS_TO_CSV, &file);
+        assert_eq!((rows, count), (expected, 1_048_579));
+        assert_eq!(losses, [""; 0]);
+    }
+
+    #[test]
+    fn rows_too_far_to_read_are_a_loss() {
+        // A row number that is damage: the rows are kept, the gap is not.
+        let file = workbook_of(
+            r#"<row r="1"><c r="A1"><v>1</v></c></row><row r="4000000000"><c r="A4000000000"><v>2</v></c></row><row r="4000000001"><c r="A4000000001"><v>3</v></c></row>"#,
+        );
+        let (rows, _, losses) = read_long(&XLSX_TO_CSV, &file);
+        assert_eq!(rows, held(&[(1, "1"), (2_097_152, "2"), (2_097_153, "3")]));
+        assert_eq!(
+            losses,
+            ["'Long': 3,997,902,848 blank row(s) before its last rows left out"]
+        );
+        // Repeats without end, and a row after them.
+        let endless = usize::MAX;
+        let file = spreadsheet_of(&format!(
+            r#"<table:table-row><table:table-cell><text:p>1</text:p></table:table-cell></table:table-row><table:table-row table:number-rows-repeated="{endless}"><table:table-cell/></table:table-row><table:table-row table:number-rows-repeated="3"><table:table-cell><text:p>2</text:p></table:table-cell></table:table-row>"#,
+        ));
+        let (rows, _, losses) = read_long(&ODS_TO_CSV, &file);
+        assert_eq!(rows, held(&[(1, "1")]));
+        assert_eq!(
+            losses,
+            ["'Long': 3 row(s) past what is read of a sheet left out"]
+        );
+    }
+
+    #[test]
+    fn cells_past_the_last_column_read_or_are_a_loss() {
+        // Cells that go on one after another are read; one far off is
+        // damage, and took the place of the last column's.
+        let mut cells = String::new();
+        for column in 0..16_390 {
+            cells.push_str(&format!("<c><v>{column}</v></c>"));
+        }
+        let (csv, losses) = small_sheets(
+            &XLSX_TO_CSV,
+            &workbook_of(&format!("<row>{cells}</row>")),
+            9,
+            9,
+        );
+        assert_eq!(csv.split(|&byte| byte == b',').count(), 16_390);
+        assert_eq!(losses, [""; 0]);
+        let file = workbook_of(
+            r#"<row r="1"><c r="XFD1"><v>1</v></c><c r="XFF1"><v>2</v></c><c r="ZZZZZZZZZZZZZZZZZZ1"><v>3</v></c><c r="ZZZ1"/></row>"#,
+        );
+        let (csv, losses) = small_sheets(&XLSX_TO_CSV, &file, 9, 9);
+        assert!(csv.ends_with(b",1\n"));
+        assert_eq!(losses, ["'Long': 2 cell(s) past column 16,384 left out"]);
+        let endless = usize::MAX;
+        let file = spreadsheet_of(&format!(
+            r#"<table:table-row table:number-rows-repeated="2"><table:table-cell><text:p>1</text:p></table:table-cell><table:table-cell table:number-columns-repeated="16382"/><table:table-cell table:number-columns-repeated="3"><text:p>2</text:p></table:table-cell><table:table-cell table:number-columns-repeated="{endless}"/><table:table-cell table:number-columns-repeated="{endless}"/></table:table-row>"#,
+        ));
+        let (csv, losses) = small_sheets(&ODS_TO_CSV, &file, 9, 9);
+        assert!(csv.ends_with(b",2\n"));
+        assert_eq!(losses, ["'Long': 4 cell(s) past column 16,384 left out"]);
+    }
+
     #[test]
     fn cells_past_the_last_column_are_a_loss() {
         for (to, from, _) in ways() {
@@ -302,7 +468,7 @@ mod tests {
         let read = |sheet| {
             let mut rows = Vec::new();
             let mut format = None;
-            let mut merges = workbook
+            let read = workbook
                 .read_sheet(sheet, &mut |cells, styles| -> Result<(), XlsxError> {
                     rows.push(cells.to_vec());
                     if let Some(Some(style)) = styles.get(2) {
@@ -311,6 +477,7 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
+            let mut merges = read.merges;
             merges.sort_unstable();
             (merges, rows, format)
         };

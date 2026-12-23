@@ -409,12 +409,13 @@ fn merged_cells_carry_into_excel() {
     let workbook = convert(&NUMBERS_TO_XLSX, &fixture("formats.numbers"));
     let workbook = sublime::io::xlsx::Workbook::open(&workbook).expect("workbook");
     let sheet = workbook.select(Some("Numbers")).expect("sheet");
-    let mut merges = workbook
+    let read = workbook
         .read_sheet(
             sheet,
             &mut |_, _| -> Result<(), sublime::io::xlsx::XlsxError> { Ok(()) },
         )
         .expect("reads");
+    let mut merges = read.merges;
     merges.sort_unstable();
     // A2:A37, A38:A45, A50:A69, A70:A85, A86:A89, A90:A102, A103:A105,
     // A106:A113 (numbers-parser's ranges).
