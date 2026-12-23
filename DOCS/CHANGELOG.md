@@ -6,6 +6,8 @@ section under a version heading.
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-12-23
+
 ### Added
 
 - A fuzzer for the JPEG reader, an ignored test in `tests/jpeg_suite.rs`: it damages the fixtures by what each segment is (tables, samplings, scan headers, coded data, restart markers) and reports every panic, a million files in about 15 s.
