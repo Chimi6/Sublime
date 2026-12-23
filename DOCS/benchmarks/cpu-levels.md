@@ -137,12 +137,12 @@ the last result, not on the width of a vector.
   work.run(arguments)
   ```
 
-  Each hot function becomes a `Work`, in safe code. Passing
-  a plain function in place of the trait compiles and gains little (most of
-  the bodies were not inlined into the v3 copy). `forbid(unsafe_code)` cannot be lifted for one
-  module: it becomes `deny` with one `allow`, or the module becomes a crate
-  of its own as `wasm/` is (not built). `rust-version` goes from 1.85 to
-  1.86. `simd::check` could hold the two copies to each other.
+  Each hot function becomes a `Work`, in safe code. Passing a plain
+  function in place of the trait compiles and gains little (most of the
+  bodies were not inlined into the v3 copy). `forbid(unsafe_code)` cannot
+  be lifted for one module: it becomes `deny` with one `allow`, or the
+  module becomes a crate of its own as `wasm/` is (not built).
+  `rust-version` goes from 1.85 to 1.86. `simd::check` could hold the two copies to each other.
 - **ARM and wasm** gain nothing and lose nothing: NEON is in every 64-bit
   ARM build already, the fast wasm modules have their own kernels, and the
   detection compiles away on both.
@@ -210,7 +210,7 @@ in `NOTICE`. ARM's musl was not measured.
 1. Link the Linux download against static glibc. It is worth more than
    everything above to anyone converting documents or tables on Linux.
 2. If one `unsafe` block is acceptable, detect at run time in the ten
-   functions. It is the only way that reaches everyone who downloads.
+   functions. It reaches everyone who downloads, in the one file.
 3. No second download: 1.0x to 1.1x for most work does not pay for a file
    that dies without a word on the wrong machine.
 4. Either way, one README line for those who build it themselves:
