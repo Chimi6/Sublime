@@ -1,6 +1,7 @@
 //! HTML: escaping and rendering of Markdown events, and reading HTML into
 //! them.
 
+pub mod inside;
 pub mod reader;
 pub mod writer;
 

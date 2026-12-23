@@ -76,7 +76,7 @@ fn markdown_to_html(markdown: &str) -> String {
 fn html_to_html(html: &str) -> String {
     let mut output = Vec::new();
     let mut writer = HtmlWriter::streaming(&mut output);
-    sublime::io::html::reader::parse_into(html, &mut writer);
+    let _ = sublime::io::html::reader::parse_into(html, &mut writer);
     writer.finish().expect("writes");
     String::from_utf8(output).expect("utf-8")
 }
@@ -84,7 +84,7 @@ fn html_to_html(html: &str) -> String {
 fn html_to_markdown(html: &str) -> String {
     let mut output = Vec::new();
     let mut writer = MarkdownWriter::streaming(&mut output);
-    sublime::io::html::reader::parse_into(html, &mut writer);
+    let _ = sublime::io::html::reader::parse_into(html, &mut writer);
     writer.finish().expect("writes");
     String::from_utf8(output).expect("utf-8")
 }
@@ -92,7 +92,7 @@ fn html_to_markdown(html: &str) -> String {
 fn html_to_text(html: &str) -> String {
     let mut output = Vec::new();
     let mut writer = TextWriter::streaming(&mut output);
-    sublime::io::html::reader::parse_into(html, &mut writer);
+    let _ = sublime::io::html::reader::parse_into(html, &mut writer);
     writer.finish().expect("writes");
     String::from_utf8(output).expect("utf-8")
 }

@@ -221,7 +221,7 @@ impl FlacCut {
                 }
                 Err(error) => {
                     self.stage = Stage::Over;
-                    return Err(crate::converters::decode::convert_error(error));
+                    return Err(crate::converters::decoded::convert_error(error));
                 }
             }
         }
@@ -678,7 +678,7 @@ pub fn cut_file(
     output: &mut dyn Write,
     context: &mut crate::event::Context<'_>,
 ) -> Result<(), ConvertError> {
-    let length = crate::converters::decode::length_of(reader)?;
+    let length = crate::converters::decoded::length_of(reader)?;
     let window = Rc::new(RefCell::new(Window::new(length, FILE_CHUNK)));
     let copy = &context.options.copy;
     let seconds = |microseconds: u64| microseconds as f64 / 1_000_000.0;

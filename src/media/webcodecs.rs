@@ -84,6 +84,7 @@ pub fn track(config: &DecoderConfig<'_>, timescale: Option<u32>) -> Result<Track
             width: config.width,
             height: config.height,
             rotation: config.rotation,
+            ..Video::default()
         });
         return Ok(track);
     }

@@ -4,6 +4,7 @@
 
 #[cfg(any(feature = "data", not(feature = "trimmed")))]
 pub mod binary;
+pub mod number;
 #[cfg(any(feature = "data", not(feature = "trimmed")))]
 pub mod time;
 pub mod tree;
@@ -20,6 +21,8 @@ pub enum Scalar<'a> {
     Bool(bool),
     Integer(i64),
     Float(f64),
+    /// A number neither of those keeps, in JSON's grammar (`number`).
+    Number(&'a str),
     String(&'a str),
     Datetime(&'a str),
 }
@@ -33,6 +36,9 @@ pub trait ValueSink {
     fn begin_array(&mut self) -> io::Result<()>;
     fn end_array(&mut self) -> io::Result<()>;
     fn scalar(&mut self, scalar: Scalar<'_>) -> io::Result<()>;
+    /// Says what the reader could not keep; a sink with nobody to tell
+    /// passes it over.
+    fn note(&mut self, _note: &str) {}
 }
 
 /// Keeps each distinct note once: a reader or writer says what it lost the

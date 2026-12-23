@@ -13,8 +13,8 @@ bytes. So `sublime convert Info.plist Info.bplist` makes the binary form and
 |---|---|---|
 | dict, array | table, array, in order | object, array |
 | string (ASCII or UTF-16) | string | string |
-| integer (XML: decimal or `0x`; binary: 1 to 16 bytes) | integer; past 64-bit signed a float (reported) | number |
-| real | float | number; infinities and NaN strings (reported) |
+| integer (XML: decimal or `0x`; binary: 1 to 16 bytes) | integer, in full | number |
+| real | float; in XML its digits where a double would change them | number; infinities and NaN strings (reported) |
 | true, false | boolean | same |
 | date | date and time in UTC | string (reported) |
 | data | binary | base64 string (reported) |
@@ -49,16 +49,25 @@ in UTC (a fraction or another offset is reported), and control characters
 other than tab, newline, and carriage return are dropped (reported). A date
 without an offset becomes a string (reported).
 
+An integer is -9223372036854775808 to 18446744073709551615, the range
+`plistlib` writes and Apple's reader takes (in binary the upper half has
+sixteen bytes, as `plistlib` writes it); both refuse a file with a longer
+one, so that is a string with all its digits (a warning). A decimal in XML
+is a `<real>` as written, which readers round to a double themselves. In
+binary it is a double: rounded where it has more digits (a loss), without
+the zeros at its end (a warning), and a string past a double's range (a
+warning).
+
 ## What a trip through JSON keeps and loses
 
-`plist -> json -> plist` keeps strings, integers to 64-bit signed, reals,
+`plist -> json -> plist` keeps strings, integers, reals,
 booleans, tables, arrays, and UIDs (as their `CF$UID` table). Dates and data
 come back as strings, not `<date>` and `<data>`; infinities and NaN as
 strings. Going through MessagePack or CBOR instead keeps dates, data, and
 UIDs.
 
 `json -> plist -> json` keeps everything but nulls, control characters in the
-XML form, and integers past 64 bits (floats from the start). An object
+XML form, and the numbers above. An object
 `{"CF$UID": 3}` is written as a UID and reads back the same.
 
 Tested in `tests/data_formats.rs` against files and values made by Python's

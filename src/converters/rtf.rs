@@ -9,7 +9,8 @@ use crate::converters::input::read_text_document;
 use crate::converters::pages_to_json::package_error;
 use crate::document::Document;
 use crate::document::from_events::DocumentBuilder;
-use crate::document::markdown::emit_events;
+use crate::document::left_out::{self, report};
+use crate::document::markdown::{Pictures, emit_events, emit_with_pictures};
 use crate::event::Context;
 use crate::format::Format;
 use crate::format::formats;
@@ -21,9 +22,9 @@ use crate::io::rtf::{read_rtf, write_rtf};
 use crate::io::text::TextWriter;
 
 const TO_DOCUMENT_NOTE: &str = "paragraphs, named styles, run and paragraph formatting, lists, tables (merged cells, borders, shading, nesting), sections with page setup, columns, headers, and footers, links, page-number fields, footnotes, comments, tracked changes, pictures (PNG, JPEG, EMF, WMF, bitmaps), text boxes, and the page colour carry over; other fields keep their shown text, drawn shapes without text, OLE objects (their picture is kept), and text in double-byte code pages without Unicode escapes are not carried";
-const TO_MARKDOWN_NOTE: &str = "headings, paragraphs, emphasis, lists, tables, links, footnotes, and images by name carry over; fonts, sizes, colours, alignment, page setup, headers and footers, comments, and tracked changes (insertions kept, deletions dropped) do not";
-const TO_HTML_NOTE: &str = "headings, paragraphs, emphasis, lists, tables, links, footnotes, and images by name carry over; fonts, sizes, colours, alignment, page setup, headers and footers, comments, and tracked changes (insertions kept, deletions dropped) do not";
-const TO_TEXT_NOTE: &str = "the text of paragraphs, lists, tables, and footnotes; all formatting, pictures, and comments are dropped";
+const TO_MARKDOWN_NOTE: &str = "headings, paragraphs, emphasis, lists, tables, links, footnotes, comments (as footnotes), and images by name carry over; fonts, sizes, colours, alignment, page setup, headers and footers, hidden text, and tracked changes (insertions kept, deletions dropped) do not";
+const TO_HTML_NOTE: &str = "headings, paragraphs, emphasis, lists, tables, links, footnotes, comments (as footnotes), and pictures browsers show (as data URIs; others, and with --images names all, by name) carry over; fonts, sizes, colours, alignment, page setup, headers and footers, hidden text, and tracked changes (insertions kept, deletions dropped) do not";
+const TO_TEXT_NOTE: &str = "the text of paragraphs, lists, tables, footnotes, and comments (as footnotes); all formatting, pictures, headers and footers, hidden text, and deleted text are dropped";
 
 #[derive(Clone, Copy)]
 enum Target {
@@ -94,6 +95,15 @@ impl Converter for FromRtf {
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
         let document = read_input(&mut input)?;
+        let pictures = Pictures::asked(context.options, Pictures::Embedded);
+        let written = match self.target {
+            Target::Docx => left_out::Target::Docx,
+            Target::Pages => left_out::Target::Pages,
+            Target::Markdown => left_out::Target::Markdown,
+            Target::Html => left_out::Target::Html(pictures),
+            Target::Text => left_out::Target::Text,
+        };
+        report(&document, written, self.name, context);
         match self.target {
             Target::Docx => {
                 write_docx(
@@ -114,7 +124,7 @@ impl Converter for FromRtf {
             }
             Target::Html => {
                 let mut writer = HtmlWriter::streaming(&mut *output);
-                emit_events(&document, &mut writer);
+                emit_with_pictures(&document, &mut writer, pictures, self.name, context);
                 writer.finish()?;
             }
             Target::Text => {
@@ -201,7 +211,7 @@ impl Converter for ToRtf {
         &self,
         mut input: Input<'_>,
         output: &mut dyn Write,
-        _context: &mut Context<'_>,
+        context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
         let document = match self.source {
             Source::Docx => {
@@ -223,18 +233,20 @@ impl Converter for ToRtf {
                 let text = read_text_document(&mut input)?;
                 let mut builder = DocumentBuilder::new();
                 builder.reserve_text(text.len());
-                crate::io::markdown::parse_into(
+                let left_out = crate::io::html::inside::parse_markdown_into(
                     &text,
                     crate::io::markdown::Options::default(),
                     &mut builder,
                 );
+                builder.leave_out(&left_out);
                 builder.finish()
             }
             Source::Html => {
                 let text = read_text_document(&mut input)?;
                 let mut builder = DocumentBuilder::new();
                 builder.reserve_text(text.len());
-                crate::io::html::reader::parse_into(&text, &mut builder);
+                let left_out = crate::io::html::reader::parse_into(&text, &mut builder);
+                builder.leave_out(&left_out);
                 builder.finish()
             }
             Source::Text => {
@@ -245,6 +257,7 @@ impl Converter for ToRtf {
                 builder.finish()
             }
         };
+        report(&document, left_out::Target::Rtf, self.name, context);
         let mut sink = std::io::BufWriter::with_capacity(64 * 1024, &mut *output);
         write_rtf(&document, &mut sink)?;
         sink.flush()?;

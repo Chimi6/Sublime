@@ -35,6 +35,12 @@ pub const SIDE: u32 = 1 << 20;
 /// autocompletion, so a ragged table cannot grow quadratically.
 pub const FILLER_CELLS: u64 = 0x80000;
 
+/// The bytes that showing one part of a document again and again may read
+/// or write beyond the first time (a picture put into HTML at each
+/// showing, a diagram's text): a hundred bytes can name a part that is
+/// megabytes.
+pub const SHOWN_AGAIN: u64 = 64 << 20;
+
 /// How deep EBML master elements may nest in what a Matroska reader
 /// holds whole. The specification's recursive elements (nested
 /// SimpleTags, chapter atoms) stay under ten levels in real files.
@@ -88,6 +94,11 @@ pub const DRAW_BUILD: u64 = 48 << 20;
 /// kilobyte by the time it is drawn).
 pub const DRAW_ELEMENTS: usize = 250_000;
 
+/// The most things a page of a document may paint, and so be held to be
+/// drawn (each takes a few hundred bytes). The busiest maps seen have a
+/// quarter of a million.
+pub const DRAW_ITEMS: u64 = 1_500_000;
+
 /// The most points one shape's outline may have, its curves flattened
 /// and its dashes cut.
 pub const DRAW_POINTS: usize = 1_500_000;
@@ -111,6 +122,24 @@ pub const DRAW_TILES_PER_PIXEL: u64 = 2;
 /// scans, and the largest image a reader takes (2^24 blocks) has room
 /// for 128 plain ones.
 pub const JPEG_SCANS: u64 = 1 << 31;
+/// The most bytes a SQLite database's schema (the names and the SQL of
+/// its tables) may take: it is held whole. Real ones are kilobytes.
+pub const SQLITE_SCHEMA: u64 = 64 << 20;
+/// The most pixels a picture is traced at: a larger one is held at a
+/// half, a third and so on of its size (its paths keep the whole one's).
+pub const TRACE_PIXELS: u64 = 1 << 24;
+
+/// The most pixels an animation's canvas may have. A canvas is held whole,
+/// two or three times over, where a still image streams in rows, so it is
+/// kept under the size a picture may have (11,585 pixels square).
+pub const CANVAS: u64 = 1 << 27;
+
+/// The pixels an animation's frames may cover in all, cleared, drawn and
+/// compared: this many, and as many again for every byte of the file read
+/// as the best compression gives. A frame of a few bytes can name the whole
+/// canvas, so a small file of thousands of them could ask for hours of work.
+pub const FRAME_PIXELS: u64 = 1 << 32;
+pub const FRAME_PIXELS_PER_BYTE: u64 = 4096;
 
 /// Why a guard refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -15,11 +15,14 @@
 //! XML it came in.
 
 use crate::io::digits::Digits;
+use crate::io::sheets::{Beyond, EXCEL_COLUMNS, EXCEL_ROWS, FURTHEST_ROW};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 
 use super::numfmt::{self, DataStyle, OdsStyles};
+use crate::document::left_out::{Item, LeftOut};
 use crate::io::xml::{XmlEvent, XmlReader};
 use crate::io::zip::{ZipArchive, ZipError};
 
@@ -107,13 +110,14 @@ pub enum Need {
     Typed,
 }
 
-/// The most rows and columns LibreOffice keeps; content past them is
-/// dropped on loading, so it is not read.
-const MAX_ROWS: usize = 1_048_576;
-const MAX_COLUMNS: usize = 16_384;
+/// LibreOffice's last row and column. It drops what is past them on
+/// loading; here rows past the last are read while the sheet stays within
+/// `MAX_CELLS`, and what is not read is counted (`Sheet::left_out`).
+const MAX_ROWS: usize = EXCEL_ROWS;
+const MAX_COLUMNS: usize = EXCEL_COLUMNS;
 
-/// The most cells a sheet's repeats may make: each axis is capped above,
-/// but one cell repeated across both would be billions.
+/// The most cells a sheet's repeats may make: one cell repeated across
+/// both axes would be billions.
 const MAX_CELLS: usize = 1 << 27;
 
 /// How much of `content.xml` is inflated at a time, and how large a row
@@ -171,9 +175,15 @@ pub struct Sheet {
     width: usize,
     height: usize,
     merges: Vec<(usize, usize, usize, usize)>,
+    beyond: Beyond,
 }
 
 impl Sheet {
+    /// What of the sheet was not read.
+    pub fn beyond(&self) -> Beyond {
+        self.beyond
+    }
+
     /// The rows and columns up to the sheet's last content.
     pub fn extent(&self) -> (usize, usize) {
         (self.height, self.width)
@@ -263,6 +273,8 @@ struct Building {
     row: usize,
     /// The open row's content's end column.
     row_width: usize,
+    /// The open row's cells with content past the last column.
+    row_past: usize,
 }
 
 impl Building {
@@ -279,6 +291,7 @@ impl Building {
                 width: 0,
                 height: 0,
                 merges: Vec::new(),
+                beyond: Beyond::default(),
             },
             need,
             columns: Vec::new(),
@@ -288,6 +301,7 @@ impl Building {
             column: 0,
             row: 0,
             row_width: 0,
+            row_past: 0,
         }
     }
 
@@ -299,9 +313,14 @@ impl Building {
                 .merges
                 .push((self.row, self.column, rows.max(1), columns.max(1)));
         }
-        if self.row < MAX_ROWS && self.column < MAX_COLUMNS {
+        let end = self.column.saturating_add(repeat);
+        if cell.has_content() && end > MAX_COLUMNS {
+            let past = end - self.column.max(MAX_COLUMNS);
+            self.row_past = self.row_past.saturating_add(past);
+        }
+        if self.column < MAX_COLUMNS {
             if cell.has_content() {
-                self.row_width = (self.column + repeat).min(MAX_COLUMNS);
+                self.row_width = end.min(MAX_COLUMNS);
             }
             let repeat = repeat.min(MAX_COLUMNS - self.column) as u32;
             let sheet = &mut self.sheet;
@@ -316,10 +335,48 @@ impl Building {
                 });
             }
         }
-        self.column += repeat;
+        self.column = end;
+    }
+
+    /// How many of the open row's repeats are read. Up to the last row,
+    /// all; past it, as many as keep the sheet within `MAX_CELLS`, a
+    /// blank or repeated row counting only up to `FURTHEST_ROW` or as far
+    /// as the file has rows to show for it.
+    fn rows_read(&self) -> usize {
+        let width = self.sheet.width.max(self.row_width).max(1);
+        let furthest = FURTHEST_ROW.saturating_add(self.sheet.rows.len());
+        let most = furthest.min(MAX_CELLS / width).max(MAX_ROWS);
+        self.row_repeat.min(most.saturating_sub(self.row))
+    }
+
+    /// Takes the open row's cells back out.
+    fn drop_row(&mut self) {
+        let sheet = &mut self.sheet;
+        let last = self.row_first.checked_sub(1);
+        sheet.cells.truncate(self.row_first);
+        sheet.typed.truncate(self.row_first);
+        let text_end = last.and_then(|last| sheet.cells.get(last));
+        sheet
+            .text
+            .truncate(text_end.map_or(0, |cell| cell.0 as usize));
+        let raw_end = last.and_then(|last| sheet.typed.get(last));
+        sheet
+            .raw
+            .truncate(raw_end.map_or(0, |cell| cell.raw_end as usize));
     }
 
     fn end_row(&mut self) {
+        let read = self.rows_read();
+        if self.row_width > 0 || self.row_past > 0 {
+            let beyond = &mut self.sheet.beyond;
+            let unread = (self.row_repeat - read) as u64;
+            beyond.rows = beyond.rows.saturating_add(unread);
+            let cells = (self.row_past as u64).saturating_mul(read as u64);
+            beyond.cells = beyond.cells.saturating_add(cells);
+        }
+        if read == 0 {
+            self.drop_row();
+        }
         let sheet = &mut self.sheet;
         // Trailing empty cells are padding, added back when handed out.
         while sheet.cells.len() > self.row_first {
@@ -340,8 +397,8 @@ impl Building {
             sheet.cells.pop();
             sheet.typed.pop();
         }
-        if self.row < MAX_ROWS {
-            let repeat = self.row_repeat.min(MAX_ROWS - self.row) as u32;
+        if read > 0 {
+            let repeat = read as u32;
             // An empty row after an empty row run joins it.
             let empty = sheet.cells.len() == self.row_first;
             let previous_empty = match sheet.rows.as_slice() {
@@ -355,12 +412,13 @@ impl Building {
             }
             if self.row_width > 0 {
                 sheet.width = sheet.width.max(self.row_width);
-                sheet.height = (self.row + self.row_repeat).min(MAX_ROWS);
+                sheet.height = self.row + read;
             }
         }
-        self.row += self.row_repeat;
+        self.row = self.row.saturating_add(self.row_repeat);
         self.column = 0;
         self.row_width = 0;
+        self.row_past = 0;
         self.row_first = sheet.cells.len();
     }
 
@@ -384,7 +442,15 @@ pub struct Spreadsheet<'a> {
     formats: Vec<(DataStyle, String)>,
     /// Cell style name -> its data style, if any.
     cell_formats: HashMap<String, Option<usize>>,
+    /// The table styles that hide their sheet.
+    hidden_styles: Vec<String>,
+    /// What the sheets read so far hold that their cells' values do not.
+    left_out: RefCell<LeftOut>,
 }
+
+/// More hidden rows or columns at once than this are the empty ones to a
+/// sheet's edge.
+const MOST_HIDDEN: usize = 1000;
 
 /// A cell style as declared: its data style and the style it inherits.
 struct CellStyle {
@@ -404,6 +470,27 @@ struct Pass {
 
 impl<'a> Spreadsheet<'a> {
     /// Opens the package and reads its styles: `styles.xml`, and
+    /// What the sheets read so far hold beside the values of their cells.
+    pub fn left_out(&self) -> LeftOut {
+        self.left_out.borrow().clone()
+    }
+
+    fn leave_out(&self, item: Item, count: usize) {
+        self.left_out.borrow_mut().add_many(item, count);
+    }
+
+    /// Rows or columns, hidden when they say so (`collapse`, `filter`).
+    fn count_hidden(&self, attributes: &[(&str, Cow<'_, str>)], item: Item, repeat: usize) {
+        if repeat < MOST_HIDDEN
+            && matches!(
+                attribute(attributes, "table:visibility"),
+                Some("collapse" | "filter")
+            )
+        {
+            self.leave_out(item, repeat);
+        }
+    }
+
     /// `content.xml` up to its body.
     pub fn open(bytes: &'a [u8]) -> Result<Spreadsheet<'a>, OdsError> {
         let archive = ZipArchive::parse(bytes)?;
@@ -422,8 +509,11 @@ impl<'a> Spreadsheet<'a> {
             archive,
             formats: Vec::new(),
             cell_formats: HashMap::new(),
+            hidden_styles: Vec::new(),
+            left_out: RefCell::default(),
         };
         let (prelude, _, _) = spreadsheet.content_body()?;
+        spreadsheet.hidden_styles = hidden_table_styles(&prelude);
         read_styles(&prelude, &mut data_styles, &mut cell_styles, &mut language);
         // Every cell style's data style, following parents.
         let mut by_data_style: HashMap<String, Option<usize>> = HashMap::new();
@@ -590,6 +680,11 @@ impl<'a> Spreadsheet<'a> {
                             }
                             continue;
                         }
+                        if attribute(&attributes, "table:style-name")
+                            .is_some_and(|style| self.hidden_styles.iter().any(|it| it == style))
+                        {
+                            self.leave_out(Item::HiddenSheet, 1);
+                        }
                         let building = Building::new(index, name, need);
                         if self_closing {
                             if !on_sheet(building.finish()?)? {
@@ -614,14 +709,22 @@ impl<'a> Spreadsheet<'a> {
                         if let Some(building) = &mut pass.building {
                             self.sheet_event(building, event, &mut reader, cell);
                         } else if let XmlEvent::Start {
-                            name,
-                            self_closing: false,
-                            ..
+                            name, self_closing, ..
                         } = event
                         {
                             // Outside the sheets (named ranges, databases):
                             // nothing to read, but the containers.
-                            if !matches!(name, "office:body" | "office:spreadsheet") {
+                            if name == "table:content-validation" {
+                                self.leave_out(Item::Validation, 1);
+                            }
+                            if !self_closing
+                                && !matches!(
+                                    name,
+                                    "office:body"
+                                        | "office:spreadsheet"
+                                        | "table:content-validations"
+                                )
+                            {
                                 skip(&mut reader, name);
                             }
                         }
@@ -651,7 +754,9 @@ impl<'a> Spreadsheet<'a> {
             } => match name {
                 "table:table-column" => {
                     let repeat = number(&attributes, "table:number-columns-repeated");
-                    let end = building.columns.last().map_or(0, |(end, _)| *end) + repeat;
+                    self.count_hidden(&attributes, Item::HiddenColumn, repeat);
+                    let start = building.columns.last().map_or(0, |(end, _)| *end);
+                    let end = start.saturating_add(repeat);
                     building.columns.push((
                         end,
                         attribute(&attributes, "table:default-cell-style-name").map(str::to_string),
@@ -659,6 +764,7 @@ impl<'a> Spreadsheet<'a> {
                 }
                 "table:table-row" => {
                     building.row_repeat = number(&attributes, "table:number-rows-repeated");
+                    self.count_hidden(&attributes, Item::HiddenRow, building.row_repeat);
                     building.row_style =
                         attribute(&attributes, "table:default-cell-style-name").map(str::to_string);
                     building.column = 0;
@@ -674,11 +780,21 @@ impl<'a> Spreadsheet<'a> {
                     );
                     let own = attribute(&attributes, "table:style-name");
                     let column = building.column;
+                    let cell_end = column.saturating_add(repeat);
                     self.cell_value(&attributes, Some(style_at(own, building, column)), cell);
                     if !self_closing {
-                        read_cell_text(reader, name, &mut cell.text);
+                        read_cell_text(reader, name, &mut cell.text, &self.left_out);
                     }
                     let formula = attribute(&attributes, "table:formula").is_some();
+                    if formula {
+                        let has_value = attribute(&attributes, "office:value-type").is_some()
+                            || !cell.text.is_empty();
+                        let item = match has_value {
+                            true => Item::Formula,
+                            false => Item::UnvaluedFormula,
+                        };
+                        self.leave_out(item, repeat);
+                    }
                     self.finish_cell(cell, formula);
                     // A value repeated across columns whose default styles
                     // differ shows in each column's own format.
@@ -693,15 +809,15 @@ impl<'a> Spreadsheet<'a> {
                         && building
                             .columns
                             .iter()
-                            .any(|(end, _)| *end > column && *end < column + repeat);
+                            .any(|(end, _)| *end > column && *end < cell_end);
                     if varies {
                         let mut at = column;
-                        while at < column + repeat {
+                        while at < cell_end {
                             let run_end = building
                                 .columns
                                 .iter()
                                 .find(|(end, _)| *end > at)
-                                .map_or(column + repeat, |(end, _)| (*end).min(column + repeat));
+                                .map_or(cell_end, |(end, _)| (*end).min(cell_end));
                             // Shown from the value under this column's
                             // format, not the text the file stored.
                             self.cell_value(&attributes, Some(style_at(own, building, at)), cell);
@@ -719,10 +835,16 @@ impl<'a> Spreadsheet<'a> {
                 | "table:table-row-group"
                 | "table:table-header-columns"
                 | "table:table-columns"
-                | "table:table-column-group" => {}
+                | "table:table-column-group"
+                // Drawings placed on the sheet.
+                | "table:shapes"
+                | "calcext:conditional-formats" => {}
                 _ => {
+                    if name == "calcext:conditional-format" {
+                        self.leave_out(Item::Conditional, 1);
+                    }
                     if !self_closing {
-                        skip(reader, name);
+                        skip_counting(reader, name, &self.left_out);
                     }
                 }
             },
@@ -1097,7 +1219,12 @@ fn read_styles(
 /// The text a cell shows: its paragraphs joined by line breaks, its text
 /// as written (LibreOffice keeps a cell's spaces), annotations and
 /// drawings left out.
-fn read_cell_text(reader: &mut XmlReader<'_>, cell: &str, out: &mut String) {
+fn read_cell_text(
+    reader: &mut XmlReader<'_>,
+    cell: &str,
+    out: &mut String,
+    left_out: &RefCell<LeftOut>,
+) {
     let mut paragraphs = 0usize;
     let mut in_paragraph = 0usize;
     while let Some(event) = reader.next() {
@@ -1150,7 +1277,7 @@ fn read_cell_text(reader: &mut XmlReader<'_>, cell: &str, out: &mut String) {
                 _ => {
                     // Annotations, drawings, and anything else: not shown.
                     if !self_closing {
-                        skip(reader, name);
+                        skip_counting(reader, name, left_out);
                     }
                 }
             },
@@ -1169,6 +1296,71 @@ fn read_cell_text(reader: &mut XmlReader<'_>, cell: &str, out: &mut String) {
             }
         }
     }
+}
+
+/// Skips an element as `skip` does, counting it when it is a comment, a
+/// picture, a chart or a shape.
+fn skip_counting(reader: &mut XmlReader<'_>, name: &str, left_out: &RefCell<LeftOut>) {
+    if name == "office:annotation" {
+        left_out.borrow_mut().add(Item::Comment);
+    }
+    if !name.starts_with("draw:") {
+        return skip(reader, name);
+    }
+    let mut depth = 1usize;
+    let mut found = Item::Shape;
+    for event in reader.by_ref() {
+        match event {
+            XmlEvent::Start {
+                name: inner,
+                self_closing,
+                ..
+            } => {
+                match inner {
+                    "draw:object" => found = Item::Chart,
+                    // A chart's frame has a picture of it too.
+                    "draw:image" if found != Item::Chart => found = Item::Picture,
+                    _ => {}
+                }
+                depth += usize::from(!self_closing && inner == name);
+            }
+            XmlEvent::Text(text) if found == Item::Shape && !text.trim().is_empty() => {
+                found = Item::Drawing;
+            }
+            XmlEvent::End { name: inner } if inner == name => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    left_out.borrow_mut().add(found);
+}
+
+/// The automatic table styles that hide the sheet they are on.
+fn hidden_table_styles(xml: &str) -> Vec<String> {
+    let mut hidden = Vec::new();
+    if !xml.contains("table:display=\"false\"") {
+        return hidden;
+    }
+    let mut style = String::new();
+    for event in XmlReader::new(xml) {
+        if let XmlEvent::Start {
+            name, attributes, ..
+        } = event
+        {
+            if name == "style:style" {
+                style = attribute(&attributes, "style:name")
+                    .unwrap_or("")
+                    .to_string();
+            } else if attribute(&attributes, "table:display") == Some("false") {
+                hidden.push(style.clone());
+            }
+        }
+    }
+    hidden
 }
 
 /// Skips to the end of the element `name` just started.

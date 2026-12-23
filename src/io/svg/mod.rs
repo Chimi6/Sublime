@@ -20,6 +20,7 @@ pub mod shapes;
 pub mod style;
 pub mod text;
 pub mod values;
+pub mod write;
 
 use std::borrow::Cow;
 use std::cell::RefCell;

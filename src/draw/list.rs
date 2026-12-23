@@ -25,6 +25,21 @@ pub struct Fill {
     pub shape: Shape,
     pub rule: FillRule,
     pub paint: Paint,
+    /// Cuts the fill itself, with no layer made for it.
+    pub clip: Option<Rc<Clip>>,
+    /// How its colours combine with what is beneath it.
+    pub blend: Blend,
+}
+
+/// How a picture's pixels become the device's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sampling {
+    /// The one the device pixel's centre lies in.
+    Nearest,
+    /// Between the four around it.
+    Linear,
+    /// From the sixteen around it.
+    Cubic,
 }
 
 pub struct Picture {
@@ -34,7 +49,10 @@ pub struct Picture {
     pub inverse: Transform,
     /// Where the picture is drawn: its rectangle, mapped.
     pub area: Shape,
-    pub smooth: bool,
+    pub sampling: Sampling,
+    pub opacity: f32,
+    pub clip: Option<Rc<Clip>>,
+    pub blend: Blend,
 }
 
 pub struct Group {
@@ -45,6 +63,10 @@ pub struct Group {
     pub clip: Option<Rc<Clip>>,
     pub mask: Option<Rc<Mask>>,
     pub bounds: Rect,
+    /// Whether the group is drawn on nothing (as a drawing's groups are)
+    /// and then set on what is beneath; one that is not is drawn on a copy
+    /// of that, so blend modes inside it meet what lies under the group.
+    pub isolated: bool,
 }
 
 impl Group {
@@ -58,6 +80,7 @@ impl Group {
             clip: Some(Rc::new(clip)),
             mask: None,
             bounds,
+            isolated: true,
         })
     }
 }
@@ -112,6 +135,8 @@ pub struct Mask {
     pub luminance: bool,
     /// Whether the luminance is taken in linear light.
     pub linear: bool,
+    /// What each value of the mask becomes, in 256 steps.
+    pub transfer: Option<Rc<[f32; 256]>>,
     pub mask: Option<Rc<Mask>>,
 }
 

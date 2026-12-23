@@ -3,7 +3,7 @@
 //! tracks' samples from one file to the other and writes a new index
 //! around them (`io::isobmff::remux`), so a gigabyte converts at the
 //! speed of the disk in the memory of its index. The stream-copy options
-//! (`--no-audio`, `--strip-metadata`, `--rotate`, `--start`, `--end`,
+//! (`--no-audio`, `--no-video`, `--no-subtitles`, `--strip-metadata`, `--rotate`, `--start`, `--end`,
 //! `--layout`) are honoured by every pair, and by a format into itself.
 
 use std::io::Write;
@@ -53,6 +53,7 @@ pub fn remux_options(brand: Brand, copy: &CopyOptions) -> Options {
         brand,
         keep_video: !copy.no_video,
         keep_audio: !copy.no_audio,
+        keep_subtitles: !copy.no_subtitles,
         audio_track: copy.audio_track,
         strip: copy.strip_metadata,
         rotate: copy.rotate.filter(|turn| *turn != 0),
@@ -188,7 +189,7 @@ pub fn start_writer(
                 audio_number += 1;
                 !copy.no_audio && copy.audio_track.is_none_or(|wanted| wanted == audio_number)
             }
-            TrackKind::Subtitle => brand != Brand::M4a,
+            TrackKind::Subtitle => brand != Brand::M4a && !copy.no_subtitles,
             // Data tracks are described differently by every family;
             // none crosses.
             TrackKind::Other => false,
@@ -225,6 +226,16 @@ pub fn start_writer(
         if let (Some(turn), Some(video)) = (copy.rotate, &mut track.video) {
             video.rotation = (video.rotation + turn) % 360;
         }
+        let colour = track.video.and_then(|video| video.colour);
+        let full = colour.is_some_and(|colour| colour.full_range() == Some(true));
+        // VP8's and VP9's record states the range beside the `colr`.
+        let recorded = matches!(
+            track.codec,
+            crate::media::Codec::Vp8 | crate::media::Codec::Vp9
+        );
+        if full && brand == Brand::Mov && !recorded {
+            lose("the full range of the video's colour is left to the stream itself: a MOV file has no place for it".to_string());
+        }
         places.push(Some(kept.len()));
         kept.push(track);
     }
@@ -247,6 +258,10 @@ pub fn start_writer(
             lose(said::TAGS_REMOVED.to_string());
         }
         metadata = Default::default();
+    }
+    let (_, unwritten) = crate::io::isobmff::tags::write(&metadata, brand.flavor());
+    for loss in unwritten.losses(brand.flavor()) {
+        lose(loss);
     }
     let layout = match copy.layout {
         Some(Layout::Fragmented) => Where::Fragmented(FRAGMENT_MILLIS),

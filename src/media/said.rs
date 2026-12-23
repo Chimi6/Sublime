@@ -11,10 +11,23 @@
 pub const TAGS_REMOVED: &str = "tags and other metadata were removed";
 
 /// A track of `kind` (`video`, `audio`, `subtitle`) was left out
-/// because the copy was asked to (`--no-video`, `--no-audio`), or
+/// because the copy was asked to (`--no-video`, `--no-audio`,
+/// `--no-subtitles`), or
 /// because the target is sound alone.
 pub fn left_out(kind: &str, codec: &str) -> String {
     format!("the {kind} track ({codec}) was left out")
+}
+
+/// Files attached to the source (fonts, mostly) were left out: the
+/// format written holds none.
+pub fn attachments_left_out<'n>(names: impl Iterator<Item = &'n str>) -> String {
+    const NAMED: usize = 5;
+    let names: Vec<&str> = names.collect();
+    let mut listed = names[..names.len().min(NAMED)].join(", ");
+    if names.len() > NAMED {
+        listed.push_str(&format!(" and {} more", names.len() - NAMED));
+    }
+    format!("attached files were left out: {listed}")
 }
 
 /// The `number`th audio track, from 1, was not the one asked for

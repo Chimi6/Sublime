@@ -11,7 +11,7 @@ use crate::io::csv::CsvWriter;
 use crate::io::xlsx::{Workbook, XlsxError};
 
 const PROGRESS_INTERVAL: u64 = 4096;
-const FIDELITY_NOTE: &str = "each sheet its own file (or the one --sheet picks); numbers as stored, dates as ISO 8601, booleans as TRUE and FALSE, formulas as their last value; formatting is dropped";
+const FIDELITY_NOTE: &str = "each sheet its own file (or the one --sheet picks); numbers as stored, dates as ISO 8601, booleans as TRUE and FALSE, formulas as their last value; hidden sheets, rows, and columns are written like the rest; formatting, comments, charts, and pictures are dropped";
 
 pub struct XlsxToCsv {
     pub name: &'static str,
@@ -43,7 +43,9 @@ impl Converter for XlsxToCsv {
         let workbook = Workbook::open(&bytes)?;
         let sheet = workbook.select(context.options.sheet.as_deref())?;
         let delimiter = crate::converters::input::written_delimiter(self.delimiter, context);
-        self.write_sheet(&workbook, sheet, delimiter, output, context)
+        self.write_sheet(&workbook, sheet, delimiter, output, context)?;
+        workbook.left_out().report(self.name, context);
+        Ok(())
     }
 
     fn splits(&self) -> bool {
@@ -73,6 +75,7 @@ impl Converter for XlsxToCsv {
             let delimiter = crate::converters::input::written_delimiter(self.delimiter, context);
             self.write_sheet(&workbook, sheet, delimiter, output, context)?;
         }
+        workbook.left_out().report(self.name, context);
         Ok(())
     }
 }
@@ -101,7 +104,7 @@ impl XlsxToCsv {
     ) -> Result<(), ConvertError> {
         let mut writer = CsvWriter::with_delimiter(output, delimiter);
         let mut count: u64 = 0;
-        workbook.read_rows(sheet, |cells| -> Result<(), ConvertError> {
+        let beyond = workbook.read_rows(sheet, |cells| -> Result<(), ConvertError> {
             writer.write_record(cells.iter().map(String::as_str))?;
             count += 1;
             if count % PROGRESS_INTERVAL == 0 {
@@ -110,12 +113,14 @@ impl XlsxToCsv {
             Ok(())
         })?;
         writer.flush()?;
+        let name = workbook.sheet_names()[sheet];
+        crate::converters::sheets::report_beyond(self.name, name, beyond, context);
         Ok(())
     }
 }
 
-const JSON_NOTE: &str = "one sheet as an array of objects keyed by its header row, several as an object of such arrays keyed by sheet name (or the one --sheet picks); every value as text: numbers as stored, dates as ISO 8601, booleans as TRUE and FALSE, formulas as their last value; formatting is dropped";
-const MARKDOWN_NOTE: &str = "each sheet a table under a heading of its name (one sheet, a table alone), the first row as the header; every value as text, rows padded or cut to the header's width, line breaks inside cells as spaces; formatting is dropped";
+const JSON_NOTE: &str = "one sheet as an array of objects keyed by its header row, several as an object of such arrays keyed by sheet name (or the one --sheet picks); every value as text: numbers as stored, dates as ISO 8601, booleans as TRUE and FALSE, formulas as their last value; hidden sheets, rows, and columns are written like the rest; formatting, comments, charts, and pictures are dropped";
+const MARKDOWN_NOTE: &str = "each sheet a table under a heading of its name (one sheet, a table alone), the first row as the header; every value as text, rows padded or cut to the header's width, line breaks inside cells as spaces; hidden sheets, rows, and columns are written like the rest; formatting, formulas (their last value kept), comments, charts, and pictures are dropped";
 
 /// Writes tables (each as CSV, by name) as one document.
 type Gather =
@@ -172,6 +177,7 @@ impl Converter for XlsxWhole {
             XLSX_TO_CSV.write_sheet(&workbook, sheet, b',', &mut csv, context)?;
             tables.push((names[sheet].clone(), csv));
         }
+        workbook.left_out().report(self.name, context);
         (self.gather)(&tables, output, context)
     }
 }

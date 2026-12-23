@@ -25,6 +25,7 @@ publish = false
 # `trimmed` on, the switch the code reads; it is not for naming by hand.
 # DOCS/CONTRIBUTING.md lists the formats of each family.
 data = ["trimmed"]
+data-extra = ["data"]
 spreadsheets = ["trimmed"]
 documents = ["trimmed"]
 pdf = ["trimmed"]
@@ -32,8 +33,11 @@ iwork = ["trimmed"]
 images = ["trimmed"]
 heic = ["images"]
 svg = ["images"]
+animation = ["images"]
+pdf-render = ["pdf", "images"]
 audio = ["trimmed"]
 media = ["trimmed"]
+wma = ["audio", "media"]
 game = ["trimmed"]
 trimmed = []
 # `sublime inspect`: dumps an iWork package's object graph. Development only.

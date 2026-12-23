@@ -195,7 +195,9 @@ fn object_members(source: &mut dyn Read) -> Result<Vec<(String, Vec<u8>)>, Conve
     Ok(members)
 }
 
-const JSON_TO_XLSX_NOTE: &str = "an array of objects as one sheet, an object of such arrays as a sheet per member; keys become the header row, nested values JSON text, decimals numbers, ISO date strings dates (JSON true and false stay text: a workbook boolean reads back as TRUE), and objects with differing key sets get empty cells for missing keys";
+const JSON_TO_XLSX_NOTE: &str = crate::converters::sheets::sheet_note!(
+    "an array of objects as one sheet, an object of such arrays as a sheet per member; keys become the header row, nested values JSON text, decimals numbers, ISO date strings dates (JSON true and false stay text: a workbook boolean reads back as TRUE), and objects with differing key sets get empty cells for missing keys"
+);
 
 /// JSON -> workbook: an array of objects is a sheet; an object of arrays (a
 /// workbook as `xlsx-to-json` writes one) is a sheet per member.
@@ -228,6 +230,11 @@ impl Converter for JsonToXlsx {
             first,
             context.options.effort.unwrap_or_default(),
         )?;
+        writer.set_first_row(crate::io::sheets::FirstRow::Header);
+        writer.expect_sheets(
+            &mut std::iter::once(first)
+                .chain(sheets.parts.iter().skip(1).map(|(name, _)| name.as_str())),
+        );
         for (index, (name, csv)) in sheets.parts.iter().enumerate() {
             if index > 0 {
                 writer.next_sheet(name)?;
@@ -242,8 +249,9 @@ impl Converter for JsonToXlsx {
                 writer.write_row(record.fields())?;
             }
         }
-        writer.finish()?;
+        let (_, overflows) = writer.finish()?;
         output.flush()?;
+        crate::converters::sheets::report("json-to-xlsx", overflows, context);
         Ok(())
     }
 }

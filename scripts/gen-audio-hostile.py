@@ -154,6 +154,32 @@ described[info + 141:info + 144] = b"\xff\xff\xff"
 case("audio-mp3-description-lies.mp3", bytes(described), "wav", "ok")
 case("audio-mp3-one-header.mp3", b"\xff\xfb\x90\x64", "wav", "error")
 
+# Windows Media: a header, data and packets that say what they are not.
+# made-pairs-v1.wma's Header Object starts the file; its first object is
+# the File Properties, the packet sizes 116 bytes into it.
+wma = Path("tests/fixtures/wma/made-pairs-v1.wma").read_bytes()
+
+
+def patched(at, field):
+    return wma[:at] + field + wma[at + len(field):]
+
+
+data_at = struct.unpack("<Q", wma[16:24])[0]
+stream_at = wma.index(bytes.fromhex("9107dcb7b7a9cf118ee600c00c205365"))
+format_at = stream_at + 78
+case("audio-wma-header-exabytes.wma", patched(16, b"\xff" * 8), "wav", "error")
+case("audio-wma-object-of-nothing.wma", patched(30 + 16, bytes(8)), "wav", "error")
+case("audio-wma-packets-of-4gib.wma", patched(30 + 92, b"\xff" * 8), "wav", "error")
+case("audio-wma-packets-of-nothing.wma", patched(30 + 92, bytes(8)), "wav", "error")
+case("audio-wma-packets-of-one-byte.wma", patched(30 + 92, struct.pack("<II", 1, 1)), "wav", "error")
+case("audio-wma-data-exabytes.wma", patched(data_at + 16, b"\xff" * 7 + b"\x7f"), "wav", "ok")
+case("audio-wma-plays-for-ages.wma", patched(30 + 64, b"\xff" * 7 + b"\x7f"), "wav", "ok")
+case("audio-wma-codec-packet-of-nothing.wma", patched(format_at + 12, bytes(2)), "wav", "error")
+case("audio-wma-no-rate.wma", patched(format_at + 4, bytes(4)), "wav", "error")
+case("audio-wma-255-channels.wma", patched(format_at + 2, struct.pack("<H", 255)), "flac", "error")
+case("audio-wma-bitrate-32gib.wma", patched(format_at + 8, b"\xff" * 4), "wav", "error")
+case("audio-wma-ends-in-its-header.wma", wma[:data_at - 40], "wav", "error")
+
 print("# Hostile audio inputs (scripts/gen-audio-hostile.py): sizes the file does")
 print("# not back, shapes no stream has, damage, and declarations that lie.")
 for line in cases:

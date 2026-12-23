@@ -14,6 +14,8 @@ a stream copy. The model it converts through is `DOCS/formats/media.md`.
 
 - `mp4`, `mov`, `m4a`, `3gp` read; `mp4`, `mov`, `m4a` written; every
   pair between them, and each into itself. Shipped.
+- `mp3` and `aac` files copied into `mp4`, `mov` and `m4a` (MP3 into `m4a`
+  only when asked): `DOCS/formats/mp3.md`, "Copied into a container".
 - The stream-copy options on all of them (below). Shipped.
 - A push muxer in the library (`io::isobmff::mux::Mp4Writer`) and in the
   WebAssembly module (`createMuxer`), and a planned copy for files that
@@ -21,7 +23,8 @@ a stream copy. The model it converts through is `DOCS/formats/media.md`.
 - Benchmarks against `ffmpeg -c copy`, MP4Box and the `mp4` and
   `mp4parse` crates: `DOCS/benchmarks/mp4-remux.md`.
 - The sound decoded, with both the audio and the media family: `mp4`,
-  `mov` and `3gp` to `wav`, `aiff`, `flac` and `mp3`
+  `mov` and `3gp` to `wav`, `aiff`, `flac` and `mp3` (an MP3 track into
+  `mp3` is copied: `DOCS/formats/mp3.md`)
   (`converters::decode`, through `audio::decode` as `decodeAudio`
   decodes it: the first audio track or `--audio-track`'s, of AAC, ALAC,
   FLAC, MP3, Opus or uncompressed samples, the edit list applied; video
@@ -60,6 +63,7 @@ muxer writes. Hostile inputs: `scripts/gen-media-hostile.py`.
 |---|---|
 | `--no-audio` | leaves the audio tracks out |
 | `--no-video` | leaves the video tracks out (what writing `.m4a` does by itself) |
+| `--no-subtitles` | leaves the subtitle tracks out; the text track that names the chapters stays |
 | `--audio-track <n>` | keeps only the nth audio track, from 1 |
 | `--drop-unsupported` | drops each video, audio or subtitle track the target cannot hold, with a loss; without it a copy with such a track is refused (exit code 1), naming each track and the containers that hold it: `DOCS/formats/media.md`, "A stream the target cannot hold" |
 | `--strip-metadata` | leaves out tags, cover art, creation dates, track and handler names, timed-metadata tracks |
@@ -100,6 +104,11 @@ writes the file and then rewrites it.)
   QuickTime), `moov`/`trak`/`mdia`/`minf`/`stbl` wherever `moov` lies,
   found by walking the top-level box headers: a file is never read
   through, and only the index is ever read (`media::Source`).
+- Colour: `colr` (`nclx`, `nclc`), else the VP8 or VP9 record; `mdcv`
+  or `SmDm`, `clli` or `CoLL`. What these state wins over the stream's
+  own headers, field by field, and the stream's stand for what they
+  leave out (code point 2, a range `nclc` cannot say): the same rule as
+  Matroska's (`params::Colour::settle`).
 - Sample entries: `avc1`/`avc3`, `hvc1`/`hev1` (and Dolby Vision's
   `dvh1`/`dvhe` as HEVC), `av01`, `vp09`, `vp08`; `mp4a` (AAC, and MP3
   by its object type), `.mp3`, `Opus`, `fLaC`, `alac`, `ac-3`, `ec-3`;
@@ -132,7 +141,10 @@ is read chunk by chunk (pieces of at most 1 MiB), never sample by sample.
   order: a copy reads the source front to back, and neighbouring samples
   kept together are copied as one range.
 - Video sample entries as the source had them (colour, pixel aspect and
-  the rest ride along); audio entries likewise between files of one
+  the rest ride along); for a source of another family, one made from
+  the model, with the colour its container stated as `colr` (`nclx`;
+  `nclc` in a MOV, which has no range) and in the record of VP8 and VP9,
+  and `mdcv` and `clli` (`SmDm` and `CoLL` for VP8 and VP9); audio entries likewise between files of one
   family, and rebuilt between QuickTime and ISO, whose sound
   descriptions differ (AAC and ALAC get QuickTime's `wave` form in a
   MOV; uncompressed audio becomes `ipcm`/`fpcm` in an MP4).

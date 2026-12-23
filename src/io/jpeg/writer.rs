@@ -10,7 +10,7 @@ use std::io::{self, Write};
 
 use crate::image::{ColorType, Image};
 use crate::image::{flatten, luma_of};
-use crate::io::png::RowSink;
+use crate::io::png::{RowSink, chosen_density};
 
 /// The quality the converter uses when none is given.
 pub const DEFAULT_QUALITY: u8 = 85;
@@ -262,6 +262,7 @@ pub struct JpegRows<'a> {
     started: bool,
     icc_profile: Option<Vec<u8>>,
     exif: Option<Vec<u8>>,
+    density: Option<(f64, f64)>,
     /// A restart interval a band (a megapixel and up): bands then encode
     /// on several threads at once, each from fresh predictions.
     restart: bool,
@@ -310,6 +311,7 @@ impl<'a> JpegRows<'a> {
             started: false,
             icc_profile: None,
             exif: None,
+            density: None,
             restart: false,
             taken: Vec::new(),
             spare: Vec::new(),
@@ -329,7 +331,15 @@ impl<'a> JpegRows<'a> {
         // JFIF APP0.
         head.extend_from_slice(&[0xFF, 0xE0, 0, 16]);
         head.extend_from_slice(b"JFIF\0");
-        head.extend_from_slice(&[1, 1, 0, 0, 1, 0, 1, 0, 0]);
+        // Version 1.1, then the resolution: none, or pixels per inch.
+        let (units, across, down) = match self.density {
+            Some((across, down)) => (1, across.round() as u16, down.round() as u16),
+            None => (0, 1, 1),
+        };
+        head.extend_from_slice(&[1, 1, units]);
+        head.extend_from_slice(&across.to_be_bytes());
+        head.extend_from_slice(&down.to_be_bytes());
+        head.extend_from_slice(&[0, 0]);
         // Exif in APP1, when it fits one segment.
         if let Some(exif) = self.exif.take() {
             head.extend_from_slice(&[0xFF, 0xE1]);
@@ -1033,6 +1043,18 @@ fn magnitude(value: i32) -> (u32, u32) {
 }
 
 impl RowSink for JpegRows<'_> {
+    fn keeps_density(&self) -> bool {
+        true
+    }
+
+    fn density(&mut self, across: f64, down: f64) {
+        self.density = chosen_density(across, down);
+    }
+
+    fn lays_on_white(&self) -> bool {
+        true
+    }
+
     fn icc_profile(&mut self, profile: &[u8]) -> bool {
         // At most 255 segments of a profile.
         let fits = profile.len() <= 255 * 65_519;

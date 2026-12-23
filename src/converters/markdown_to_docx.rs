@@ -11,10 +11,11 @@ use crate::document::from_events::DocumentBuilder;
 use crate::event::Context;
 use crate::format::formats;
 use crate::io::docx::DocxStream;
-use crate::io::markdown::{Options, parse_into};
+use crate::io::html::inside::parse_markdown_into;
+use crate::io::markdown::Options;
 
 const NAME: &str = "markdown-to-docx";
-const FIDELITY_NOTE: &str = "lossless for headings, paragraphs, lists, quotes, code, tables, links, footnotes, and images given as data URIs; raw HTML is dropped, other images become links, and loose lists come out tight";
+const FIDELITY_NOTE: &str = "lossless for headings, paragraphs, lists, quotes, code, tables, links, footnotes, and images given as data URIs; raw HTML is read as HTML is, other images become links, and loose lists come out tight";
 
 pub struct MarkdownToDocx;
 
@@ -29,7 +30,8 @@ impl Converter for MarkdownToDocx {
         let mut stream = DocxStream::new(&mut *output, context.options.effort.unwrap_or_default())?;
         let mut builder = DocumentBuilder::streaming(&mut stream);
         builder.reserve_text(text.len());
-        parse_into(&text, Options::default(), &mut builder);
+        let left_out = parse_markdown_into(&text, Options::default(), &mut builder);
+        left_out.report(NAME, context);
         let document = builder.finish_streaming()?;
         stream.finish(&document)?;
         output.flush()?;

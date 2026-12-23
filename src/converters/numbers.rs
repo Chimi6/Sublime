@@ -83,7 +83,7 @@ impl Converter for NumbersTo {
         let package = Package::read_scope(&bytes, Scope::Workbook).map_err(package_error)?;
         let mut workbook = WorkbookReader::new(&package);
         let tables = pick_tables(&workbook, context)?;
-        match self.target {
+        let result = match self.target {
             Target::Rows(delimiter) => {
                 // One output holds one table: the first, the rest a loss.
                 if tables.len() > 1 {
@@ -119,6 +119,7 @@ impl Converter for NumbersTo {
                     first,
                     context.options.effort.unwrap_or_default(),
                 )?;
+                writer.expect_sheets(&mut tables.iter().map(|table| table.name.as_str()));
                 for (index, table) in tables.iter().enumerate() {
                     if index > 0 {
                         writer.next_sheet(&table.name)?;
@@ -141,11 +142,14 @@ impl Converter for NumbersTo {
                         writer.write_cells(&row)
                     })?;
                 }
-                writer.finish()?;
+                let (_, overflows) = writer.finish()?;
                 output.flush()?;
+                crate::converters::sheets::report(self.name, overflows, context);
                 Ok(())
             }
-        }
+        };
+        workbook.left_out().report(self.name, context);
+        result
     }
 
     fn splits(&self) -> bool {
@@ -169,6 +173,7 @@ impl Converter for NumbersTo {
             let delimiter = crate::converters::input::written_delimiter(delimiter, context);
             write_rows(&mut workbook, &table, delimiter, parts.part(&table.name)?)?;
         }
+        workbook.left_out().report(self.name, context);
         Ok(())
     }
 }

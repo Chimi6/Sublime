@@ -161,7 +161,8 @@ dropped with a warning.
 ## Audio (`frames.rs`)
 
 With both the audio and the media family, a transport stream's sound
-converts to `wav`, `aiff`, `flac` and `mp3` (`converters::decode`,
+converts to `wav`, `aiff`, `flac` and `mp3` (an MP3 track into `mp3` is
+copied: `DOCS/formats/mp3.md`; `converters::decode`,
 through `audio::decode` as `decodeAudio` decodes it: AAC and MP3; AC-3,
 E-AC-3 and MPEG-1 Layer II are refused by name).
 

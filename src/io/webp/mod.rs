@@ -1,13 +1,19 @@
 //! WebP: a reader into the image hub (lossless and lossy, with alpha)
-//! and a lossless writer from it. The RIFF container is parsed here; the
+//! and a lossless writer from it, and animations of either both ways. The RIFF container is parsed here; the
 //! bitstreams live in `lossless` (VP8L) and `lossy` (VP8).
 
+pub mod animation;
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
+pub mod frames;
 pub(crate) mod lossless;
 pub(crate) mod lossy;
 pub mod reader;
 mod tables;
 pub mod writer;
 
+pub use animation::{WebpReader, is_animated};
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
+pub use frames::{WebpAnimationWriter, WebpOptions};
 pub use reader::{WebpNotes, read_webp, read_webp_bytes_rows, read_webp_from, read_webp_rows};
 pub use writer::{Effort, WebpRows, write_webp, write_webp_with};
 

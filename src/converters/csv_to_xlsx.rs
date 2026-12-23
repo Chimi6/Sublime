@@ -10,7 +10,9 @@ use crate::io::csv::{CsvReader, Record};
 use crate::io::xlsx::XlsxWriter;
 
 const PROGRESS_INTERVAL: u64 = 4096;
-const FIDELITY_NOTE: &str = "plain decimals of up to fifteen digits become numbers, ISO 8601 dates, dates and times, and times become dates shown in the same form, TRUE and FALSE become booleans, everything else stays text; one sheet, named by --sheet or Sheet1";
+const FIDELITY_NOTE: &str = crate::converters::sheets::sheet_note!(
+    "plain decimals of up to fifteen digits become numbers, ISO 8601 dates, dates and times, and times become dates shown in the same form, TRUE and FALSE become booleans, everything else stays text; one sheet, named by --sheet or Sheet1"
+);
 
 pub struct CsvToXlsx {
     pub name: &'static str,
@@ -58,8 +60,9 @@ impl Converter for CsvToXlsx {
                 context.progress(self.name, reader.bytes_consumed());
             }
         }
-        let sink = writer.finish()?;
+        let (sink, overflows) = writer.finish()?;
         sink.flush()?;
+        crate::converters::sheets::report(self.name, overflows, context);
         Ok(())
     }
 }

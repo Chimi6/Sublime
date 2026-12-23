@@ -12,7 +12,8 @@ reader and writer handle, tied to the tests that prove it.
 - `toml -> json`: shipped, conditional (dates, times, infinities, and
   NaN become strings, reported once per key path).
 - `json -> toml`: shipped, conditional (the root must be an object,
-  nulls are dropped and reported, integers beyond 64 bits become floats).
+  nulls are dropped and reported, integers beyond 64 bits become strings
+  with a warning).
 - `toml -> yaml`, `toml -> xml`, and back: shipped directly (0.14.0), conditional; `toml -> csv` and `csv -> toml` reach through JSON.
 
 Oracles (`tests/toml_json.rs`, fixtures in `tests/fixtures/toml`): every
@@ -34,8 +35,8 @@ TOML beside it and reports its dropped nulls.
 | basic strings with every escape (`\b \t \n \f \r \" \\ \uXXXX \UXXXXXXXX`) | strings |
 | multi-line basic strings: first newline trimmed, line-ending backslash, up to two quotes before the closing delimiter | strings |
 | literal and multi-line literal strings | strings, verbatim |
-| integers: sign, `_` separators, `0x`, `0o`, `0b`, the full 64-bit range | integers |
-| floats: fraction, exponent, `_` separators, `inf`, `-inf`, `nan` | floats |
+| integers: sign, `_` separators, `0x`, `0o`, `0b` (these to 64 bits unsigned), any length | integers; past 64-bit signed, and `-0`, their digits (see [Numbers](numbers-exact.md)) |
+| floats: fraction, exponent, `_` separators, `inf`, `-inf`, `nan` | floats; their digits where a double would change them |
 | offset datetimes (`T`, `t`, or a space; `Z` or `+HH:MM`), local datetimes, local dates, local times, fractional seconds | datetimes, kept as written |
 | `true`, `false` | booleans |
 | comments, CRLF line endings, a leading BOM | skipped |
@@ -46,8 +47,8 @@ key or table defined twice, a
 header on a table that dotted keys defined, dotted keys into a table a
 header defined, an inline table or static array extended later, a value
 on the same line as another, leading zeros, a bare fraction (`.5`),
-control characters in strings or comments, bad escapes, integers past
-64 bits, dates and times out of range, and unterminated strings and
+control characters in strings or comments, bad escapes, prefixed
+integers past 64 bits, dates and times out of range, and unterminated strings and
 arrays.
 
 ## What the writer does

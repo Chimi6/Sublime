@@ -67,6 +67,8 @@ const NO_MEDIA = "video and audio containers are not in this build: remux, probe
 const NO_DECODE = "audio is not decoded in this build: decodeAudio and probeAudio come with the audio family";
 const NO_ENCODER = "there is no AAC encoder in this build: createAudioEncoder comes with the audio or the media family";
 
+const NO_ANIMATION = "animations are not in this build: openAnimation and createAnimationEncoder come with the animation family";
+
 const MODULE_NAMES = ["sublime-threads.wasm", "sublime-fast.wasm", "sublime.wasm"];
 
 /**
@@ -156,7 +158,9 @@ export class SublimeThreads {
   #mediaCode = null;
   #decodeCode = null;
   #hasDecode = false;
+  #pagesCode = null;
   #hasEncoder = false;
+  #animationCode = null;
   #remuxing = Promise.resolve();
   #limits = null;
   #maximumMemory = 0;
@@ -209,8 +213,97 @@ export class SublimeThreads {
     if (this.#hasDecode || this.#hasEncoder) {
       this.#decodeCode = await import("./sublime-decode.js");
     }
+    // `sublime-trace.js`, for a module with the svg family.
+    if (exported.includes("trace_open")) {
+      this.#traceCode = await import("./sublime-trace.js");
+    }
+    // `sublime-animation.js`, for a module with the animation family.
+    if (exported.includes("anim_open")) {
+      this.#animationCode = await import("./sublime-animation.js");
+    }
+    // `sublime-pdf.js`, for a module that draws PDF pages.
+    if (exported.includes("pdf_open")) {
+      this.#pagesCode = await import("./sublime-pdf.js");
+    }
     this.#starting = this.#start();
     await this.#starting;
+  }
+
+  #traceCode = null;
+
+  /**
+   * Holds a picture on the conversion worker to trace it into SVG as its
+   * options change; `Sublime.openTracer`. Each step of a run is a call of
+   * its own, so other calls go between them and a stale run ends at the
+   * next. Rejects, as `trace` does, after a crash: open the picture again.
+   */
+  async openTracer(input, from) {
+    if (!this.#traceCode) {
+      throw new Error("pictures are not traced in this build: openTracer comes with the svg family");
+    }
+    const generation = this.#generation;
+    const backend = { asynchronous: true };
+    for (const kind of ["traceOpen", "traceOpenPixels", "traceBegin", "traceStep", "traceClose"]) {
+      backend[kind] = (fields) => this.#alone(() => {
+        if (generation !== this.#generation) {
+          throw new Error("Sublime was reloaded after a crash; open the picture again");
+        }
+        return this.#send(kind, fields);
+      });
+    }
+    return this.#traceCode.openTracer(backend, input, from);
+  }
+
+  /**
+   * Opens a PDF to draw its pages from; `Sublime.openPdf`, the same but
+   * for where it runs: each step of a drawing is a message to the worker
+   * and back, so the page never waits, and other calls run between them.
+   */
+  async openPdf(bytes) {
+    if (!this.#pagesCode) {
+      throw new Error("PDF pages are not drawn in this build: openPdf comes with the pdf-render family");
+    }
+    const given = bytesOf(bytes, "the PDF");
+    let generation = null;
+    // Handles are of the memory that gave them.
+    const call = (kind, fields) => this.#alone(async () => {
+      generation ??= this.#generation;
+      if (generation !== this.#generation) {
+        throw new Error("Sublime was reloaded after a crash; open the PDF again");
+      }
+      const answer = await this.#send(kind, fields);
+      if (answer.code) {
+        throw new Error(answer.message);
+      }
+      return answer;
+    });
+    const gone = () => generation !== null && generation !== this.#generation;
+    const backend = {
+      blocks: false,
+      pdfOpen: async (input) => {
+        const { handle, message } = await call("pdfOpen", { input: input.slice() });
+        return { handle, pages: JSON.parse(message).pages };
+      },
+      pdfDraw: async (handle, page, options) => {
+        const answer = await call("pdfDraw", { handle, page, options });
+        return { handle: answer.handle, ...JSON.parse(answer.message) };
+      },
+      pdfStep: async (drawing) => {
+        const { more, bytes: pixels, message } = await call("pdfStep", { handle: drawing });
+        return more ? null : { bytes: pixels, losses: JSON.parse(message).losses };
+      },
+      pdfStop: async (drawing) => {
+        if (!gone()) {
+          await call("pdfStop", { handle: drawing });
+        }
+      },
+      pdfClose: async (handle) => {
+        if (!gone()) {
+          await call("pdfClose", { handle });
+        }
+      },
+    };
+    return this.#pagesCode.openPdf(backend, given);
   }
 
   /** Without threads: the first of the unthreaded modules that compiles. */
@@ -740,6 +833,59 @@ export class SublimeThreads {
       }
       return this.#decodeCode.createAudioEncoder(backend, codec, options);
     });
+  }
+
+  /** The module's animation calls on the conversion worker, for what is opened on the memory there is now. */
+  #animationBackend() {
+    if (!this.#animationCode) {
+      throw new Error(NO_ANIMATION);
+    }
+    const generation = this.#generation;
+    const call = (kind, fields) => {
+      if (generation !== this.#generation) {
+        return Promise.reject(new Error("Sublime was reloaded after a crash; open the animation or the encoder again"));
+      }
+      return this.#call(kind, fields);
+    };
+    return {
+      asynchronous: true,
+      animOpen: (bytes, maxPixels) => call("animOpen", { bytes, maxPixels }),
+      animNext: (handle) => call("animNext", { handle }),
+      animRewind: (handle) => call("animRewind", { handle }),
+      animClose: (handle) => {
+        call("animClose", { handle }).catch(() => {});
+      },
+      framesOpen: (settings) => call("framesOpen", { settings }),
+      framesObserve: (handle, bytes) => call("framesObserve", { handle, bytes }),
+      framesAdd: (handle, bytes, fraction, changed) => call("framesAdd", { handle, bytes, fraction, changed }),
+      framesFinish: (handle) => call("framesFinish", { handle }),
+      framesClose: (handle) => {
+        call("framesClose", { handle }).catch(() => {});
+      },
+    };
+  }
+
+  /**
+   * Opens an animation for its frames, on the conversion worker;
+   * `Sublime.openAnimation`. Resolves to the `Animation`, whose `nextFrame`
+   * and `rewind` return promises (`for await` goes over the frames).
+   */
+  async openAnimation(bytes, options = {}) {
+    await this.#starting;
+    const backend = this.#animationBackend();
+    return this.#animationCode.openAnimation(backend, bytesOf(bytes, "the animation"), options);
+  }
+
+  /**
+   * An encoder of frames, on the conversion worker;
+   * `Sublime.createAnimationEncoder`. Resolves to the `AnimationEncoder`,
+   * whose `addFrame` and `finish` return promises, taken in order whether
+   * or not each is awaited; each frame is copied when it is given.
+   */
+  async createAnimationEncoder(format, options = {}) {
+    await this.#starting;
+    const backend = this.#animationBackend();
+    return this.#animationCode.createAnimationEncoder(backend, format, options);
   }
 
   /** `sublime-decode.js`, or that the module has no audio family. */

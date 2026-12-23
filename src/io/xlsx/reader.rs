@@ -14,7 +14,10 @@
 
 use crate::io::digits::Digits;
 use std::borrow::Cow;
+use std::cell::RefCell;
 
+use crate::document::left_out::{Item, LeftOut};
+use crate::io::sheets::{Beyond, EXCEL_COLUMNS, FURTHEST_ROW, Merge};
 use crate::io::xml::{XmlEvent, XmlReader};
 use crate::io::zip::{ZipArchive, ZipError};
 
@@ -47,14 +50,22 @@ impl std::error::Error for XlsxError {}
 
 pub struct Workbook<'a> {
     archive: ZipArchive<'a>,
-    /// Sheet names and their part paths, in workbook order.
-    sheets: Vec<(String, String)>,
+    /// In workbook order.
+    sheets: Vec<Sheet>,
     shared: SharedStrings,
     /// Per cell style index: whether its number format is a date.
     date_styles: Vec<bool>,
     /// Per cell style index: its number format code, `None` for General.
     style_formats: Vec<Option<String>>,
     date1904: bool,
+    /// What the sheets read so far hold that rows of cells do not.
+    left_out: RefCell<LeftOut>,
+}
+
+struct Sheet {
+    name: String,
+    part: String,
+    hidden: bool,
 }
 
 impl<'a> Workbook<'a> {
@@ -81,11 +92,15 @@ impl<'a> Workbook<'a> {
             date_styles,
             style_formats,
             date1904,
+            left_out: RefCell::default(),
         })
     }
 
     pub fn sheet_names(&self) -> Vec<&str> {
-        self.sheets.iter().map(|(name, _)| name.as_str()).collect()
+        self.sheets
+            .iter()
+            .map(|sheet| sheet.name.as_str())
+            .collect()
     }
 
     /// The sheet index for a selector: none for the first sheet, a name,
@@ -94,7 +109,7 @@ impl<'a> Workbook<'a> {
         let Some(selector) = selector else {
             return Ok(0);
         };
-        if let Some(index) = self.sheets.iter().position(|(name, _)| name == selector) {
+        if let Some(index) = self.sheets.iter().position(|sheet| sheet.name == selector) {
             return Ok(index);
         }
         if let Some(number) = selector.unsigned::<usize>() {
@@ -104,21 +119,22 @@ impl<'a> Workbook<'a> {
         }
         Err(XlsxError::NoSuchSheet {
             wanted: selector.to_string(),
-            available: self.sheets.iter().map(|(name, _)| name.clone()).collect(),
+            available: self.sheets.iter().map(|sheet| sheet.name.clone()).collect(),
         })
     }
 
-    /// Hands every row of the sheet to `on_row`, as text cells.
+    /// Hands every row of the sheet to `on_row`, as text cells, and
+    /// returns what of the sheet was not read.
     pub fn read_rows<E>(
         &self,
         sheet: usize,
         mut on_row: impl FnMut(&[String]) -> Result<(), E>,
-    ) -> Result<(), E>
+    ) -> Result<Beyond, E>
     where
         E: From<XlsxError>,
     {
         self.read_sheet(sheet, &mut |cells, _| on_row(cells))
-            .map(|_| ())
+            .map(|read| read.beyond)
     }
 
     /// The number format code of a cell style (`#,##0.00`, `d mmm yyyy`),
@@ -129,12 +145,8 @@ impl<'a> Workbook<'a> {
 
     /// Hands every row of the sheet to `on_row`, as text cells with each
     /// cell's style (its `cellXfs` index), and returns the sheet's merged
-    /// ranges as (row, column, rows, columns) from 0.
-    pub fn read_sheet<E>(
-        &self,
-        sheet: usize,
-        on_row: &mut StyledRow<'_, E>,
-    ) -> Result<Vec<(usize, usize, usize, usize)>, E>
+    /// ranges and what of it was not read.
+    pub fn read_sheet<E>(&self, sheet: usize, on_row: &mut StyledRow<'_, E>) -> Result<SheetRead, E>
     where
         E: From<XlsxError>,
     {
@@ -146,12 +158,12 @@ impl<'a> Workbook<'a> {
         &self,
         sheet: usize,
         on_row: &mut KindedRow<'_, E>,
-    ) -> Result<Vec<(usize, usize, usize, usize)>, E>
+    ) -> Result<SheetRead, E>
     where
         E: From<XlsxError>,
     {
         let mut failed: Option<E> = None;
-        let merges = self.read_sheet_part(sheet, &mut |cells, styles, texts| match on_row(
+        let read = self.read_sheet_part(sheet, &mut |cells, styles, texts| match on_row(
             cells, styles, texts,
         ) {
             Ok(()) => true,
@@ -163,29 +175,112 @@ impl<'a> Workbook<'a> {
         if let Some(error) = failed {
             return Err(error);
         }
-        Ok(merges.ok_or(XlsxError::Part("worksheet part"))?)
+        Ok(read.ok_or(XlsxError::Part("worksheet part"))?)
     }
 
     /// Reads the sheet's part, handing each row to `on_row` until it
-    /// returns false; the merged ranges, or `None` when the part cannot
-    /// be read.
-    fn read_sheet_part(
-        &self,
-        sheet: usize,
-        on_row: &mut RowTaker<'_>,
-    ) -> Option<Vec<(usize, usize, usize, usize)>> {
+    /// returns false; `None` when the part cannot be read.
+    fn read_sheet_part(&self, sheet: usize, on_row: &mut RowTaker<'_>) -> Option<SheetRead> {
         let mut pass = SheetPass::new();
-        let part = &self.sheets[sheet].1;
-        let readable = read_events(&self.archive, part, &mut |event| {
+        let sheet = &self.sheets[sheet];
+        let readable = read_events(&self.archive, &sheet.part, &mut |event| {
             pass.event(self, event, on_row)
         });
-        readable.then_some(pass.merges)
+        if sheet.hidden {
+            pass.left_out.add(Item::HiddenSheet);
+        }
+        self.count_beside(&sheet.part, &mut pass.left_out);
+        self.left_out.borrow_mut().add_all(&pass.left_out);
+        readable.then_some(pass.read)
+    }
+
+    /// What the sheets read so far hold beside the values of their cells.
+    pub fn left_out(&self) -> LeftOut {
+        self.left_out.borrow().clone()
+    }
+
+    /// Counts what a sheet's relationships lead to: comments, and the
+    /// pictures, charts and shapes of its drawing.
+    fn count_beside(&self, part: &str, left_out: &mut LeftOut) {
+        let (directory, file) = part.rsplit_once('/').unwrap_or(("", part));
+        let Some(rels) = read_text(&self.archive, &format!("{directory}/_rels/{file}.rels")) else {
+            return;
+        };
+        // A sheet has one of each; a file that names one again is not
+        // read again.
+        let (mut has_comments, mut has_drawing) = (false, false);
+        for event in XmlReader::new(&rels) {
+            let XmlEvent::Start {
+                name, attributes, ..
+            } = &event
+            else {
+                continue;
+            };
+            let (Some(kind), Some(target)) = (
+                attribute(attributes, "Type"),
+                attribute(attributes, "Target"),
+            ) else {
+                continue;
+            };
+            if local(name) != "Relationship" {
+                continue;
+            }
+            let path = match (target.strip_prefix('/'), target.strip_prefix("../")) {
+                (Some(absolute), _) => absolute.to_string(),
+                (None, Some(beside)) => format!("xl/{beside}"),
+                (None, None) => format!("{directory}/{target}"),
+            };
+            if kind.ends_with("/comments") && !has_comments {
+                has_comments = true;
+                read_events(&self.archive, &path, &mut |event| {
+                    if let XmlEvent::Start { name, .. } = &event
+                        && local(name) == "comment"
+                    {
+                        left_out.add(Item::Comment);
+                    }
+                    true
+                });
+            } else if kind.ends_with("/drawing") && !has_drawing {
+                has_drawing = true;
+                self.count_drawing(&path, left_out);
+            }
+        }
+    }
+
+    fn count_drawing(&self, part: &str, left_out: &mut LeftOut) {
+        let mut in_fallback = false;
+        let mut has_text = false;
+        read_events(&self.archive, part, &mut |event| {
+            match event {
+                XmlEvent::Start {
+                    name, self_closing, ..
+                } if !in_fallback => match local(name) {
+                    // What an older Excel is shown instead.
+                    "Fallback" => in_fallback = !self_closing,
+                    "pic" => left_out.add(Item::Picture),
+                    "chart" => left_out.add(Item::Chart),
+                    "sp" => has_text = false,
+                    _ => {}
+                },
+                XmlEvent::Text(text) if !text.trim().is_empty() => has_text = true,
+                XmlEvent::End { name } => match local(name) {
+                    "Fallback" => in_fallback = false,
+                    "sp" if !in_fallback => left_out.add(match has_text {
+                        true => Item::Drawing,
+                        false => Item::Shape,
+                    }),
+                    _ => {}
+                },
+                _ => {}
+            }
+            true
+        });
     }
 
     /// The sheet's merged ranges as (row, column, rows, columns) from 0,
     /// without reading its rows (they follow the rows in the part).
     pub fn merges(&self, sheet: usize) -> Vec<(usize, usize, usize, usize)> {
-        let Some(xml) = read_text(&self.archive, &self.sheets[sheet].1) else {
+        let Some(xml) = read_text(&self.archive, &self.sheets[sheet].part) else {
             return Vec::new();
         };
         let Some(start) = xml.find("mergeCells").and_then(|at| xml[..at].rfind('<')) else {
@@ -244,14 +339,24 @@ impl<'a> Workbook<'a> {
     }
 }
 
+/// What a worksheet read whole gives besides its rows.
+#[derive(Debug, Default)]
+pub struct SheetRead {
+    /// The merged ranges as (row, column, rows, columns) from 0.
+    pub merges: Vec<Merge>,
+    pub beyond: Beyond,
+}
+
 /// What is known while a worksheet is read, from one piece of it to the
 /// next.
 struct SheetPass {
-    merges: Vec<(usize, usize, usize, usize)>,
+    read: SheetRead,
     /// The row's cells are the first `live` of these: the texts are kept
     /// from row to row and written over.
     cells: Vec<String>,
     live: usize,
+    /// How many cells the file has for the row.
+    placed: usize,
     styles: Vec<Option<usize>>,
     texts: Vec<bool>,
     /// A row the file skips is an empty row of the sheet's width.
@@ -263,14 +368,19 @@ struct SheetPass {
     in_sheet_data: bool,
     in_value: bool,
     current: Cell,
+    /// The open cell has a formula, and a value is stored for it.
+    has_formula: bool,
+    has_value: bool,
+    left_out: LeftOut,
 }
 
 impl SheetPass {
     fn new() -> SheetPass {
         SheetPass {
-            merges: Vec::new(),
+            read: SheetRead::default(),
             cells: Vec::new(),
             live: 0,
+            placed: 0,
             styles: Vec::new(),
             texts: Vec::new(),
             gap: Vec::new(),
@@ -281,6 +391,9 @@ impl SheetPass {
             in_sheet_data: false,
             in_value: false,
             current: Cell::default(),
+            has_formula: false,
+            has_value: false,
+            left_out: LeftOut::default(),
         }
     }
 
@@ -305,11 +418,14 @@ impl SheetPass {
                 }
                 "sheetData" => self.in_sheet_data = !self_closing,
                 "row" if self.in_sheet_data => {
-                    // Past Excel's last row is damage, not a gap to fill.
-                    let number = attribute(&attributes, "r")
+                    // Every row is read, past Excel's last too, but a gap
+                    // is filled only so far: a row number may be damage.
+                    let declared = attribute(&attributes, "r")
                         .and_then(|text| text.unsigned::<u64>())
-                        .unwrap_or(self.next_row)
-                        .min(MAX_ROWS);
+                        .unwrap_or(self.next_row);
+                    let number = declared.min(self.next_row.max(FURTHEST_ROW as u64));
+                    let beyond = &mut self.read.beyond;
+                    beyond.blank_rows = beyond.blank_rows.max(declared - number);
                     while self.next_row < number {
                         self.no_styles.resize(self.gap.len(), None);
                         self.no_texts.resize(self.gap.len(), false);
@@ -318,11 +434,15 @@ impl SheetPass {
                         }
                         self.next_row += 1;
                     }
+                    if is_set(&attributes, "hidden") {
+                        self.left_out.add(Item::HiddenRow);
+                    }
                     self.live = 0;
+                    self.placed = 0;
                     self.styles.clear();
                     self.texts.clear();
                     if self_closing {
-                        self.next_row = number + 1;
+                        self.next_row += 1;
                         return self.row(on_row);
                     }
                 }
@@ -340,17 +460,22 @@ impl SheetPass {
                     self.current.style =
                         attribute(&attributes, "s").and_then(|text| text.unsigned());
                     self.current.value.clear();
+                    self.has_formula = false;
+                    self.has_value = false;
                     if self_closing {
                         self.place(workbook);
                     }
                 }
                 "mergeCell" => {
                     if let Some(range) = attribute(&attributes, "ref").and_then(merge_range) {
-                        self.merges.push(range);
+                        self.read.merges.push(range);
                     }
                 }
-                "v" | "t" if self.in_sheet_data => self.in_value = !self_closing,
-                _ => {}
+                "v" | "t" if self.in_sheet_data => {
+                    self.in_value = !self_closing;
+                    self.has_value = true;
+                }
+                other => self.beside(other, &attributes),
             },
             XmlEvent::Text(text) => {
                 if self.in_value {
@@ -369,6 +494,29 @@ impl SheetPass {
             },
         }
         true
+    }
+
+    /// Takes an element that is no value: a formula, or what a sheet says
+    /// of its cells. Apart from `event`, which every cell goes through.
+    #[inline(never)]
+    fn beside(&mut self, name: &str, attributes: &[(&str, Cow<'_, str>)]) {
+        match name {
+            "f" if self.in_sheet_data => self.has_formula = true,
+            "col" if is_set(attributes, "hidden") => {
+                let bound = |name| {
+                    attribute(attributes, name)
+                        .and_then(|text| text.unsigned::<usize>())
+                        .unwrap_or(0)
+                };
+                // Columns past the sheet's content hide nothing.
+                let past = (bound("max") + 1).min(self.width + 1);
+                let hidden = past.saturating_sub(bound("min").max(1));
+                self.left_out.add_many(Item::HiddenColumn, hidden);
+            }
+            "cfRule" => self.left_out.add(Item::Conditional),
+            "dataValidation" => self.left_out.add(Item::Validation),
+            _ => {}
+        }
     }
 
     /// Hands over the open row, padded to the sheet's width.
@@ -393,7 +541,22 @@ impl SheetPass {
     /// Puts the cell's text, its style, and whether it is text at its
     /// column, filling the gap before it with empties.
     fn place(&mut self, workbook: &Workbook<'_>) {
+        if self.has_formula {
+            self.left_out.add(match self.has_value {
+                true => Item::Formula,
+                false => Item::UnvaluedFormula,
+            });
+        }
         let column = self.current.column;
+        // Past the last column a row goes on as far as it has cells: a
+        // reference alone may be damage, and is not padded out to.
+        if column >= EXCEL_COLUMNS.saturating_add(self.placed).max(self.live + 1) {
+            if !self.current.value.is_empty() {
+                self.read.beyond.cells += 1;
+            }
+            return;
+        }
+        self.placed += 1;
         while self.live <= column {
             self.empty_cell();
         }
@@ -496,6 +659,7 @@ fn merge_range(reference: &str) -> Option<(usize, usize, usize, usize)> {
     };
     let (top, left) = point(start)?;
     let (bottom, right) = point(end)?;
+    let right = right.min(EXCEL_COLUMNS - 1);
     (bottom >= top && right >= left).then(|| (top, left, bottom - top + 1, right - left + 1))
 }
 
@@ -596,8 +760,13 @@ fn attribute<'e>(attributes: &'e [(&str, Cow<'_, str>)], name: &str) -> Option<&
         .map(|(_, value)| value.as_ref())
 }
 
+/// Whether an attribute that is true or false is true.
+fn is_set(attributes: &[(&str, Cow<'_, str>)], name: &str) -> bool {
+    matches!(attribute(attributes, name), Some("1" | "true"))
+}
+
 /// `<sheet name= r:id=>` entries joined to the relationship targets.
-fn sheet_list(workbook_xml: &str, rels: &str) -> Vec<(String, String)> {
+fn sheet_list(workbook_xml: &str, rels: &str) -> Vec<Sheet> {
     let mut targets: Vec<(String, String)> = Vec::new();
     for event in XmlReader::new(rels) {
         if let XmlEvent::Start {
@@ -631,7 +800,11 @@ fn sheet_list(workbook_xml: &str, rels: &str) -> Vec<(String, String)> {
                 .map(|(_, path)| path.clone())
                 .unwrap_or_else(|| format!("xl/worksheets/sheet{fallback}.xml"));
             fallback += 1;
-            sheets.push((name, part));
+            let hidden = matches!(
+                attribute(attributes, "state"),
+                Some("hidden" | "veryHidden")
+            );
+            sheets.push(Sheet { name, part, hidden });
         }
     }
     sheets
@@ -872,27 +1045,30 @@ fn elapsed_text(serial: f64) -> String {
     )
 }
 
-/// Excel's last row and column (`XFD1048576`): a reference past them is
-/// damage, and rows and columns are padded out to it.
-const MAX_ROWS: u64 = 1 << 20;
-const MAX_COLUMNS: usize = 1 << 14;
+/// Further than any column is read to, and small enough to count with.
+const NO_COLUMN: usize = 1 << 30;
 
-/// `A1` -> 0, `AB12` -> 27.
+/// `A1` -> 0, `AB12` -> 27, stopping at `NO_COLUMN`.
 fn column_index(reference: &str) -> usize {
     let mut index = 0usize;
     for byte in reference.bytes() {
         if !byte.is_ascii_alphabetic() {
             break;
         }
-        index = (index * 26 + (byte.to_ascii_uppercase() - b'A') as usize + 1).min(MAX_COLUMNS);
+        let digit = (byte.to_ascii_uppercase() - b'A') as usize + 1;
+        index = index
+            .saturating_mul(26)
+            .saturating_add(digit)
+            .min(NO_COLUMN);
     }
     index.saturating_sub(1)
 }
 
-/// The column count of `A1:D10`.
+/// The column count of `A1:D10`: rows are padded to it, so no more than
+/// Excel's.
 fn dimension_width(reference: &str) -> usize {
     let last = reference.rsplit(':').next().unwrap_or(reference);
-    column_index(last) + 1
+    (column_index(last) + 1).min(EXCEL_COLUMNS)
 }
 
 /// An Excel serial as ISO 8601: a date when it has no time part, a time
@@ -999,7 +1175,7 @@ mod tests {
                 .expect("writes");
             written.push(cells);
         }
-        let bytes = writer.finish().expect("finishes");
+        let (bytes, _) = writer.finish().expect("finishes");
         let workbook = Workbook::open(&bytes).expect("reads");
         let mut rows: Vec<Vec<String>> = Vec::new();
         workbook

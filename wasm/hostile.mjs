@@ -18,7 +18,7 @@ const run = (name, bytes, to, expect) => {
   const ended = result.status.startsWith("converted") ? "ok" : "error";
   if (result.crashed) {
     failures.push(`${name} -> ${to}: ${result.message}`);
-  } else if (ended !== expect) {
+  } else if (ended !== expect && expect !== "any") {
     failures.push(`${name} -> ${to}: ${ended} (${result.message}), expected ${expect}`);
   }
 };

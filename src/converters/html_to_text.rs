@@ -11,7 +11,7 @@ use crate::io::html::reader::parse_into;
 use crate::io::text::TextWriter;
 
 const NAME: &str = "html-to-text";
-const FIDELITY_NOTE: &str = "markup, scripts, styles, and image sources are dropped";
+const FIDELITY_NOTE: &str = "markup, scripts, styles, image sources, drawings, videos, and embedded pages are dropped; form fields become the text filled in";
 
 pub struct HtmlToText;
 
@@ -20,11 +20,12 @@ impl Converter for HtmlToText {
         &self,
         mut input: Input<'_>,
         output: &mut dyn Write,
-        _context: &mut Context<'_>,
+        context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
         let text = read_text_document(&mut input)?;
         let mut writer = TextWriter::streaming(output);
-        parse_into(&text, &mut writer);
+        let left_out = parse_into(&text, &mut writer);
+        left_out.report(NAME, context);
         writer.finish()?;
         output.flush()?;
         Ok(())

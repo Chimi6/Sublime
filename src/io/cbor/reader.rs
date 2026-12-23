@@ -1,10 +1,10 @@
 //! CBOR into the value hub. Definite and indefinite lengths are read; the
-//! date tags become dates and the bignum tags numbers; any other tag is
-//! dropped and its value kept.
+//! date tags become dates, the bignum and decimal fraction tags numbers;
+//! any other tag is dropped and its value kept.
 
 use crate::limits::{Budget, Depth};
 use crate::value::binary::{BinaryError, Cursor, KEY_TEXT, budgeted_key};
-use crate::value::{Data, Span, Tree, note_once, time};
+use crate::value::{Data, Span, Tree, note_once, number, time};
 
 #[derive(Debug)]
 pub struct Parsed {
@@ -75,16 +75,14 @@ impl<'a> Reader<'a> {
     }
 
     fn number(&mut self, number: u64, negative: bool) -> Data {
+        if !negative {
+            return self.tree.unsigned(number);
+        }
         match i64::try_from(number) {
-            Ok(number) if negative => Data::Integer(-1 - number),
-            Ok(number) => Data::Integer(number),
+            Ok(number) => Data::Integer(-1 - number),
             Err(_) => {
-                note_once(
-                    &mut self.notes,
-                    "an integer beyond 64-bit signed became a float",
-                );
-                let value = number as f64;
-                Data::Float(if negative { -1.0 - value } else { value })
+                let number = -1 - i128::from(number);
+                Data::Number(self.tree.intern(&number.to_string()))
             }
         }
     }
@@ -223,6 +221,7 @@ impl<'a> Reader<'a> {
             self.tree.append(table, value);
         }
         self.depth.leave();
+        self.tree.close_table(table);
         Ok(table)
     }
 
@@ -243,8 +242,9 @@ impl<'a> Reader<'a> {
             (100, Data::Integer(days)) => self.date(time::format_date(days)),
             (2 | 3, Data::Binary(span)) => {
                 let bytes = self.tree.bytes(span);
-                Some(self.bignum(&bytes, tag == 3))
+                self.bignum(&bytes, tag == 3)
             }
+            (4, Data::Array(_)) => self.decimal(node),
             _ => None,
         };
         match replaced {
@@ -262,18 +262,36 @@ impl<'a> Reader<'a> {
         text.map(|text| Data::Datetime(self.tree.intern(&text)))
     }
 
-    fn bignum(&mut self, bytes: &[u8], negative: bool) -> Data {
+    /// `None` for one too long to turn into digits: it stays bytes.
+    fn bignum(&mut self, bytes: &[u8], negative: bool) -> Option<Data> {
         let start = bytes.iter().position(|byte| *byte != 0);
         let digits = &bytes[start.unwrap_or(bytes.len())..];
         if digits.len() <= 8 {
             let number = crate::value::binary::big_endian(digits);
-            return self.number(number, negative);
+            return Some(self.number(number, negative));
         }
-        note_once(&mut self.notes, "a big number became a float");
-        let value = digits
-            .iter()
-            .fold(0.0, |number, byte| number * 256.0 + f64::from(*byte));
-        Data::Float(if negative { -1.0 - value } else { value })
+        let text = number::big_integer(digits, negative)?;
+        Some(Data::Number(self.tree.intern(&text)))
+    }
+
+    /// A decimal fraction: an array of an exponent and a mantissa.
+    fn decimal(&mut self, array: u32) -> Option<Data> {
+        let mut parts = self.tree.children(array);
+        let (exponent, mantissa) = (parts.next()?, parts.next()?);
+        if parts.next().is_some() {
+            return None;
+        }
+        let Data::Integer(exponent) = self.tree.data(exponent) else {
+            return None;
+        };
+        let text = match self.tree.data(mantissa) {
+            Data::Integer(mantissa) => number::scaled(&mantissa.to_string(), exponent),
+            Data::Number(span) if number::is_integer(self.tree.str(span)) => {
+                number::scaled(self.tree.str(span), exponent)
+            }
+            _ => return None,
+        };
+        Some(self.tree.number(&text))
     }
 }
 

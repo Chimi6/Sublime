@@ -79,15 +79,24 @@
 //!   held (`decode_open`, `decode_feed`, `decode_advance`, the chunk's
 //!   `decode_chunk_*`, `decode_close`), in a build with the audio
 //!   family: `decode.rs`.
+//! - A picture is held and traced into SVG as often as its options change
+//!   (`trace_open`, `trace_open_pixels`, `trace_begin`, `trace_step`,
+//!   `trace_close`), in a build with the svg family: `trace.rs`.
 //! - AAC is encoded a piece at a time into raw packets for a host that
 //!   muxes them itself (`aac_open`, `aac_encode`, `aac_finish`,
 //!   `aac_close`), in a build with the audio or the media family:
 //!   `encode.rs`.
+//! - Animations (GIF, APNG, WebP) are read and written a frame at a time
+//!   (`anim_open`, `anim_next`, `anim_rewind`, `anim_close`;
+//!   `frames_open`, `frames_add`, `frames_finish`, `frames_close`), in a
+//!   build with the animation family: `animation.rs`.
 //!
 //! This is the one place in Sublime with `unsafe`: the lines that turn the
 //! host's pointers and lengths into slices, and the one that reclaims a
 //! buffer the host was given. Everything past them is safe library code.
 
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
+mod animation;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 mod bitstream;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
@@ -98,16 +107,23 @@ mod demux;
 mod encode;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 mod media;
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+mod pages;
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+mod trace;
 
 use std::cell::RefCell;
 use std::sync::Arc;
 
 use sublime::converter::{ConvertOptions, Fidelity};
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
+use sublime::converters::frames as image_frames;
 use sublime::converters::image;
 use sublime::event::{Context, Event, Sink};
-use sublime::format::{Effort, Setting, find_by_id};
+use sublime::format::{Dither, Effort, Setting, find_by_id};
 use sublime::image::ColorType;
 use sublime::image::size;
+use sublime::image::tracing::{self, TraceOptions};
 use sublime::io::font::Font;
 use sublime::io::pdf::compose::Uncovered;
 use sublime::media::options as copy_options;
@@ -206,6 +222,7 @@ fn refusal_message(refusal: &copy_options::StreamsUnsupported) -> String {
     refusal.message(|remedy| match remedy {
         Remedy::NoVideo => "noVideo",
         Remedy::NoAudio => "noAudio",
+        Remedy::NoSubtitles => "noSubtitles",
         Remedy::DropUnsupported => "dropUnsupported",
     })
 }
@@ -399,6 +416,12 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                     Some(Effort::parse(value).ok_or_else(|| invalid("fast, balanced, or max"))?);
                 given.push(Setting::Effort);
             }
+            "dither" => {
+                options.dither = Some(
+                    Dither::parse(value).ok_or_else(|| invalid("none, ordered, or diffusion"))?,
+                );
+                given.push(Setting::Dither);
+            }
             "sheet" => {
                 options.sheet = Some(value.to_string());
                 given.push(Setting::Sheet);
@@ -411,6 +434,18 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                     .ok_or_else(|| invalid("a page number from 1"))?;
                 options.page = Some(page);
                 given.push(Setting::Page);
+            }
+            "pages" => {
+                let pages = size::PageRanges::parse(value)
+                    .ok_or_else(|| invalid("page numbers and ranges, such as 1-3,7, or all"))?;
+                options.pages = Some(pages);
+                given.push(Setting::Pages);
+            }
+            "dpi" => {
+                let dpi =
+                    size::parse_dpi(value).ok_or_else(|| invalid("a number from 1 to 10000"))?;
+                options.dpi = Some(dpi);
+                given.push(Setting::Dpi);
             }
             "bitrate" => {
                 let bitrate = value
@@ -467,7 +502,7 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 };
                 given.push(parsed.ok_or_else(|| invalid(expected))?);
             }
-            "no-audio" | "no-video" | "strip-metadata" | "drop-unsupported" => {
+            "no-audio" | "no-video" | "no-subtitles" | "strip-metadata" | "drop-unsupported" => {
                 let on = match value {
                     "true" | "1" | "" => true,
                     "false" | "0" => false,
@@ -476,6 +511,7 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 let (flag, setting) = match key {
                     "no-audio" => (&mut options.copy.no_audio, Setting::NoAudio),
                     "no-video" => (&mut options.copy.no_video, Setting::NoVideo),
+                    "no-subtitles" => (&mut options.copy.no_subtitles, Setting::NoSubtitles),
                     "drop-unsupported" => {
                         (&mut options.copy.drop_unsupported, Setting::DropUnsupported)
                     }
@@ -495,6 +531,12 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 if options.adts_tags {
                     given.push(Setting::AdtsTags);
                 }
+            }
+            "images" => {
+                let images = sublime::format::Images::parse(value)
+                    .ok_or_else(|| invalid("embed or names"))?;
+                options.images = Some(images);
+                given.push(Setting::Images);
             }
             "audio-track" => {
                 let track = value
@@ -534,6 +576,12 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 options.copy.layout = Some(layout);
                 given.push(Setting::Layout);
             }
+            "colors" | "threshold" | "smoothing" | "corners" | "despeckle" => {
+                options
+                    .trace
+                    .set(key, value)
+                    .ok_or_else(|| invalid(TraceOptions::expected(key)))?;
+            }
             "font" => {
                 return Err(
                     "font is not an option here: the module reads no files; add fonts with addFont (add_font)"
@@ -550,6 +598,10 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
     if let Some(conflict) = options.copy.conflict() {
         return Err(conflict.replace("--", ""));
     }
+    if let Some(conflict) = options.trace.conflict() {
+        return Err(conflict.replace("--", ""));
+    }
+    given.extend(options.trace.given());
     Ok((options, given))
 }
 
@@ -1631,7 +1683,7 @@ fn stream_start(
     let running = plan.hops.len() == 1 && media::stream_open(from, to, &options.copy, keep, least);
     if !running {
         set_message(&format!(
-            "a copy of {} into {} is not made without holding the file: remux copies between mp4, mov, m4a and 3gp by their index, and out of mkv, webm, ogg, opus, ts, flac, mp4, mov, m4a and 3gp into the other containers by reading them through; convert this file whole",
+            "a copy of {} into {} is not made without holding the file: remux copies between mp4, mov, m4a and 3gp by their index, and out of mkv, webm, ogg, opus, ts, flac, mp3, aac, mp4, mov, m4a and 3gp into the other containers by reading them through; convert this file whole",
             from.id, to.id
         ));
         return Err(NO_PATH);
@@ -2416,6 +2468,395 @@ pub extern "C" fn aac_close(handle: u32) {
     encode::close(handle as usize);
 }
 
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
+/// Opens the animation in the `len` bytes at `ptr`, which the module takes
+/// over (the host does not release them), refused when its canvas has more
+/// than `most_pixels` (0: the module's own limit). Its number, with what it
+/// is as JSON in the message buffer (`animation::open`); or -1 and why not,
+/// as `{"code","message"}`.
+///
+/// # Safety
+///
+/// `ptr` must have come from `alloc(len)`, filled, and must not be used
+/// again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anim_open(ptr: *mut u8, len: usize, most_pixels: f64) -> i32 {
+    reset();
+    // SAFETY: the caller upholds the contract above: this is the vector
+    // `alloc` forgot, now with its bytes written.
+    let bytes = unsafe { Vec::from_raw_parts(ptr, len, len.max(1)) };
+    let most_pixels = if most_pixels > 0.0 {
+        most_pixels as u64
+    } else {
+        image_frames::MOST_PIXELS
+    };
+    match animation::open(bytes, most_pixels) {
+        Ok((handle, info)) => {
+            set_message(&info);
+            i32::try_from(handle).unwrap_or(-1)
+        }
+        Err(message) => {
+            set_message(&message);
+            -1
+        }
+    }
+}
+
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
+/// The next frame of animation `handle`: 1 with its pixels in the output
+/// buffer (RGBA, the whole canvas) and what is said of it as JSON in the
+/// message buffer (`animation::next`), 0 after the last, 2 where the file is
+/// broken and why, or 3 when there is no such animation.
+#[unsafe(no_mangle)]
+pub extern "C" fn anim_next(handle: u32) -> u32 {
+    reset();
+    let mut pixels = Vec::new();
+    let (code, message) = match animation::next(handle as usize, &mut pixels) {
+        Ok(animation::Next::Frame(said)) => (1, said),
+        Ok(animation::Next::End) => (0, String::new()),
+        Ok(animation::Next::Broken(why)) => (2, why),
+        Err(message) => (3, message),
+    };
+    OUTPUT.with(|output| *output.borrow_mut() = pixels);
+    set_message(&message);
+    code
+}
+
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
+/// Starts animation `handle` again. 0, or 1 and why not.
+#[unsafe(no_mangle)]
+pub extern "C" fn anim_rewind(handle: u32) -> u32 {
+    reset();
+    match animation::rewind(handle as usize) {
+        Ok(()) => 0,
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
+/// Drops animation `handle`.
+#[unsafe(no_mangle)]
+pub extern "C" fn anim_close(handle: u32) {
+    animation::close(handle as usize);
+}
+
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
+/// Opens an encoder of frames `width` by `height` as the format named at
+/// `to_ptr` (`gif`, `apng` or `webp`), played `plays` times (0: without
+/// end), of `frames` frames (0: not known). `options` are as
+/// `convert_with`'s (`quality`, `dither`, `effort`); of `flags`, 1 says that
+/// no frame has transparency and 2 that a frame the same as the one before
+/// is left out. For a GIF, `colors` is the most of a palette (0: 256) and
+/// `lossy` 0 to 200. The palette is RGBA, 4 bytes a colour, none for one of
+/// the encoder's choosing. Its number, or -1 and why not.
+///
+/// # Safety
+///
+/// The three pointer and length pairs must describe regions the host wrote
+/// into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn frames_open(
+    width: u32,
+    height: u32,
+    plays: u32,
+    frames: u32,
+    flags: u32,
+    colors: u32,
+    lossy: u32,
+    to_ptr: *const u8,
+    to_len: usize,
+    options_ptr: *const u8,
+    options_len: usize,
+    palette_ptr: *const u8,
+    palette_len: usize,
+) -> i32 {
+    reset();
+    // SAFETY: the caller upholds the contract above.
+    let (to, options, palette) = unsafe {
+        (
+            std::slice::from_raw_parts(to_ptr, to_len),
+            std::slice::from_raw_parts(options_ptr, options_len),
+            std::slice::from_raw_parts(palette_ptr, palette_len),
+        )
+    };
+    let opened = parse_options(options).and_then(|(options, _)| {
+        let options = image_frames::FrameOptions {
+            plays,
+            quality: options.quality,
+            dither: options.dither.unwrap_or_default(),
+            effort: options.effort.unwrap_or_default(),
+            opaque: flags & 1 != 0,
+            merges: flags & 2 != 0,
+            colors: u16::try_from(colors).ok().filter(|colors| *colors > 0),
+            lossy: lossy.min(200) as u8,
+            palette: palette
+                .chunks_exact(4)
+                .map(|color| [color[0], color[1], color[2], color[3]])
+                .collect(),
+            frames: (frames > 0).then_some(frames),
+        };
+        let format = std::str::from_utf8(to).map_err(|error| error.to_string())?;
+        animation::encoder(format, (width, height), &options)
+    });
+    match opened {
+        Ok(handle) => i32::try_from(handle).unwrap_or(-1),
+        Err(message) => {
+            set_message(&message);
+            -1
+        }
+    }
+}
+
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
+/// Shows encoder `handle` the `len` bytes of RGBA pixels of a frame before
+/// the first is added: a GIF then has one palette, for all it was shown. 0,
+/// or 1 and why not.
+///
+/// # Safety
+///
+/// `ptr` and `len` must describe a region the host wrote into memory from
+/// `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn frames_observe(handle: u32, ptr: *const u8, len: usize) -> u32 {
+    reset();
+    // SAFETY: the caller upholds the contract above.
+    let pixels = unsafe { std::slice::from_raw_parts(ptr, len) };
+    match animation::observe(handle as usize, pixels) {
+        Ok(()) => 0,
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
+/// Adds a frame to encoder `handle`: `len` bytes of RGBA pixels, shown for
+/// `numerator / denominator` seconds, the same as the frame before outside
+/// the rectangle given (a width of 0: not known). The bytes of the file it
+/// completed are left in the output buffer. 0, or 1 and why not.
+///
+/// # Safety
+///
+/// `ptr` and `len` must describe a region the host wrote into memory from
+/// `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn frames_add(
+    handle: u32,
+    ptr: *const u8,
+    len: usize,
+    numerator: u32,
+    denominator: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> u32 {
+    reset();
+    // SAFETY: the caller upholds the contract above.
+    let pixels = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let changed = sublime::image::animation::Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    let changed = (!changed.is_empty()).then_some(changed);
+    let delay = sublime::image::animation::Delay::new(numerator, denominator);
+    match animation::add(handle as usize, pixels, delay, changed) {
+        Ok(bytes) => {
+            OUTPUT.with(|output| *output.borrow_mut() = bytes);
+            0
+        }
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
+/// Ends encoder `handle`'s file: its last bytes in the output buffer, and
+/// in the message buffer `{"patch":{"offset","bytes":[...]},"losses":[...]}`:
+/// what to write over the file's start (null when nothing) and what the
+/// format could not hold. 0, or 1 and why not.
+#[unsafe(no_mangle)]
+pub extern "C" fn frames_finish(handle: u32) -> u32 {
+    reset();
+    match animation::finish(handle as usize) {
+        Ok((bytes, patch, losses)) => {
+            OUTPUT.with(|output| *output.borrow_mut() = bytes);
+            let mut json = String::from("{\"patch\":");
+            match patch {
+                Some(patch) => json.push_str(&format!(
+                    "{{\"offset\":{},\"bytes\":{:?}}}",
+                    patch.offset, patch.bytes
+                )),
+                None => json.push_str("null"),
+            }
+            json.push_str(",\"losses\":[");
+            for (index, loss) in losses.iter().enumerate() {
+                if index > 0 {
+                    json.push(',');
+                }
+                json_string(&mut json, loss);
+            }
+            json.push_str("]}");
+            set_message(&json);
+            0
+        }
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
+/// Drops encoder `handle` without ending its file.
+#[unsafe(no_mangle)]
+pub extern "C" fn frames_close(handle: u32) {
+    animation::drop_encoder(handle as usize);
+}
+
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+/// The fonts the host added, in order.
+fn added_fonts() -> Vec<Arc<Font>> {
+    FONTS.with(|fonts| {
+        let fonts = fonts.borrow();
+        fonts.iter().map(|added| Arc::clone(&added.font)).collect()
+    })
+}
+
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+/// Opens a PDF to draw pages from: a handle, or -1 and why not in the
+/// message buffer. The message buffer otherwise holds
+/// `{"pages":[[width,height],...]}`, each in points as it is shown.
+///
+/// # Safety
+///
+/// `ptr` must have come from `alloc(len)` with `len` bytes written, and
+/// the host must not use or release it afterwards: the module owns it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pdf_open(ptr: *mut u8, len: usize) -> i32 {
+    if ptr.is_null() {
+        set_message("no bytes were given");
+        return -1;
+    }
+    // SAFETY: the caller upholds the contract above; `alloc` made this
+    // buffer with exactly this length and capacity.
+    let bytes = unsafe { Vec::from_raw_parts(ptr, len, len.max(1)) };
+    let handle = match pages::open(bytes, added_fonts()) {
+        Ok(handle) => handle,
+        Err(message) => {
+            set_message(&message);
+            return -1;
+        }
+    };
+    let mut json = String::from("{\"pages\":[");
+    for page in 1..=pages::count(handle) {
+        let (width, height) = pages::size(handle, page).unwrap_or((0.0, 0.0));
+        if page > 1 {
+            json.push(',');
+        }
+        json.push_str(&format!("[{width},{height}]"));
+    }
+    json.push_str("]}");
+    set_message(&json);
+    i32::try_from(handle).unwrap_or(-1)
+}
+
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+/// Starts drawing page `page` (from 1) of an open PDF, sized by options
+/// as `convert_with` takes them (`width`, `height`, `fit`, `scale`,
+/// `dpi`): a drawing's handle, with `{"width","height"}` in pixels in the
+/// message buffer, or -1 and why not there.
+///
+/// # Safety
+///
+/// The pointer and length must describe a region the host wrote into
+/// memory from `alloc` and keeps alive for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pdf_draw(
+    handle: u32,
+    page: u32,
+    options_ptr: *const u8,
+    options_len: usize,
+) -> i32 {
+    // SAFETY: the caller upholds the contract above.
+    let options = unsafe { std::slice::from_raw_parts(options_ptr, options_len) };
+    let drawn = parse_options(options).and_then(|(options, given)| {
+        let is_sized = |setting: &&Setting| setting.resizes() || **setting == Setting::Dpi;
+        if let Some(other) = given.iter().find(|setting| !is_sized(setting)) {
+            return Err(format!("{} has no effect on a page drawn", other.name()));
+        }
+        if let Some(conflict) = options.resize.conflict() {
+            return Err(conflict.replace("--", ""));
+        }
+        pages::draw(handle as usize, page as usize, &options, added_fonts())
+    });
+    match drawn {
+        Ok((drawing, width, height)) => {
+            set_message(&format!("{{\"width\":{width},\"height\":{height}}}"));
+            i32::try_from(drawing).unwrap_or(-1)
+        }
+        Err(message) => {
+            set_message(&message);
+            -1
+        }
+    }
+}
+
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+/// Draws a drawing's next rows: 0 it is done (its RGBA pixels in the
+/// output buffer, `{"losses":[...]}` in the message buffer, and the handle
+/// free again), 1 it failed (why is in the message buffer), 2 there is
+/// more. A host that has moved on calls `pdf_stop` in place of the next.
+#[unsafe(no_mangle)]
+pub extern "C" fn pdf_step(drawing: u32) -> u32 {
+    match pages::step(drawing as usize) {
+        Ok(true) => 2,
+        Ok(false) => {
+            let (pixels, losses) = pages::take(drawing as usize).unwrap_or_default();
+            OUTPUT.with(|output| *output.borrow_mut() = pixels);
+            let mut json = String::from("{\"losses\":[");
+            for (index, loss) in losses.iter().enumerate() {
+                if index > 0 {
+                    json.push(',');
+                }
+                json_string(&mut json, loss);
+            }
+            json.push_str("]}");
+            set_message(&json);
+            CONVERTED
+        }
+        Err(message) => {
+            pages::stop(drawing as usize);
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+/// Drops a drawing that is not wanted any more.
+#[unsafe(no_mangle)]
+pub extern "C" fn pdf_stop(drawing: u32) {
+    pages::stop(drawing as usize);
+}
+
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+/// Closes a PDF. Drawings of its pages already started go on.
+#[unsafe(no_mangle)]
+pub extern "C" fn pdf_close(handle: u32) {
+    pages::close(handle as usize);
+}
+
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 /// What `decode_advance` answers: the reading wants bytes of the file
 /// (`decode_need_offset`, `decode_need_length`), it has described the
@@ -2568,6 +3009,158 @@ pub extern "C" fn decode_close(handle: u32) {
     decode::close(handle as usize);
 }
 
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+/// What `trace_step` answers while a run has more to do.
+const TRACE_MORE: u32 = 5;
+
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+/// Reads a picture and holds it for tracing. Its number, with what its
+/// reader warned of and lost in the warnings and the report as `convert`
+/// leaves them; or -1 and why not in the message buffer.
+///
+/// # Safety
+///
+/// Both pointer and length pairs must describe regions the host wrote
+/// into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trace_open(
+    from_ptr: *const u8,
+    from_len: usize,
+    input_ptr: *const u8,
+    input_len: usize,
+) -> i32 {
+    // SAFETY: the caller upholds the contract above.
+    let (from, input) = unsafe {
+        (
+            std::slice::from_raw_parts(from_ptr, from_len),
+            std::slice::from_raw_parts(input_ptr, input_len),
+        )
+    };
+    reset();
+    let options = ConvertOptions::default();
+    let mut sink = Report::default();
+    let mut context = Context::new(&mut sink, &options);
+    let opened = std::str::from_utf8(from)
+        .map_err(|_| "format ids must be UTF-8".to_string())
+        .and_then(|from| {
+            find_by_id(from, &registry::all_formats()).map_err(|error| error.to_string())
+        })
+        .and_then(|from| {
+            image::reader_for(from.id)
+                .ok_or_else(|| format!("{} is not an image format that is read", from.id))
+        })
+        .and_then(|reader| {
+            image::open_tracer(reader, input, &mut context).map_err(|error| error.to_string())
+        });
+    WARNINGS.with(|warnings| *warnings.borrow_mut() = sink.warnings.join("\n").into_bytes());
+    REPORT.with(|report| *report.borrow_mut() = sink.json().into_bytes());
+    tracer_number(opened)
+}
+
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+/// `trace_open` for pixels the host holds, as `encode_pixels` takes them.
+///
+/// # Safety
+///
+/// `pixels_ptr` and `pixels_len` must describe a region the host wrote
+/// into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trace_open_pixels(
+    width: u32,
+    height: u32,
+    channels: u32,
+    pixels_ptr: *const u8,
+    pixels_len: usize,
+) -> i32 {
+    // SAFETY: the caller upholds the contract above.
+    let pixels = unsafe { std::slice::from_raw_parts(pixels_ptr, pixels_len) };
+    reset();
+    let color = match channels {
+        1 => ColorType::Gray,
+        2 => ColorType::GrayAlpha,
+        3 => ColorType::Rgb,
+        4 => ColorType::Rgba,
+        _ => {
+            set_message("a pixel has 1 to 4 channels");
+            return -1;
+        }
+    };
+    let opened = image::open_tracer_of_pixels(pixels, width, height, color)
+        .map_err(|error| error.to_string());
+    tracer_number(opened)
+}
+
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+fn tracer_number(opened: Result<sublime::trace::Tracer, String>) -> i32 {
+    match opened.and_then(trace::open) {
+        Ok(handle) => i32::try_from(handle).unwrap_or(-1),
+        Err(message) => {
+            set_message(&message);
+            -1
+        }
+    }
+}
+
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+/// Starts a run of tracer `handle` with `options` as `convert_with` takes
+/// them (`colors`, `threshold`, `smoothing`, `corners`, `despeckle`), in
+/// place of one under way. 0, or 1 and why not.
+///
+/// # Safety
+///
+/// `options_ptr` and `options_len` must describe a region the host wrote
+/// into memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trace_begin(
+    handle: u32,
+    options_ptr: *const u8,
+    options_len: usize,
+) -> u32 {
+    // SAFETY: the caller upholds the contract above.
+    let options = unsafe { std::slice::from_raw_parts(options_ptr, options_len) };
+    reset();
+    let begun = parse_options(options)
+        .and_then(|(options, _)| trace::begin(handle as usize, &options.trace));
+    match begun {
+        Ok(()) => 0,
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+/// Carries tracer `handle`'s run on by some milliseconds' work:
+/// `TRACE_MORE` (5) while there is more to do; 2 once it is done, with
+/// the SVG in the output buffer, its size, colours and count of nodes as
+/// JSON in the message buffer and its warnings in theirs; 1 and why not.
+#[unsafe(no_mangle)]
+pub extern "C" fn trace_step(handle: u32) -> u32 {
+    reset();
+    match trace::step(handle as usize) {
+        Ok(None) => TRACE_MORE,
+        Ok(Some(traced)) => {
+            OUTPUT.with(|output| *output.borrow_mut() = traced.svg);
+            let warnings = traced.warnings.join("\n").into_bytes();
+            WARNINGS.with(|buffer| *buffer.borrow_mut() = warnings);
+            set_message(&traced.facts);
+            CONVERTED_WITH_LOSS
+        }
+        Err(message) => {
+            set_message(&message);
+            FAILED
+        }
+    }
+}
+
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+/// Lets go of tracer `handle`'s picture.
+#[unsafe(no_mangle)]
+pub extern "C" fn trace_close(handle: u32) {
+    trace::close(handle as usize);
+}
+
 /// An option as JSON, for a host to build its controls from: `name` (the
 /// key `convert_with` takes), `flag` (the command line's), `type`
 /// (`integer` with `min` and `max`, `number` with `min`, which it must be
@@ -2598,7 +3191,19 @@ fn option_json(json: &mut String, option: &Setting) {
             json.push_str("],\"default\":");
             json_string(json, Effort::default().name());
         }
+        Setting::Dither => {
+            json.push_str(",\"type\":\"choice\",\"values\":[");
+            for (index, dither) in Dither::ALL.iter().enumerate() {
+                if index > 0 {
+                    json.push(',');
+                }
+                json_string(json, dither.name());
+            }
+            json.push_str("],\"default\":");
+            json_string(json, Dither::default().name());
+        }
         Setting::Page => json.push_str(",\"type\":\"integer\",\"min\":1"),
+        Setting::Dpi => json.push_str(",\"type\":\"number\",\"min\":1,\"max\":10000,\"default\":150"),
         Setting::Width | Setting::Height => {
             json.push_str(&format!(
                 ",\"type\":\"integer\",\"min\":1,\"max\":{}",
@@ -2618,11 +3223,16 @@ fn option_json(json: &mut String, option: &Setting) {
         }
         Setting::Scale => json.push_str(",\"type\":\"number\",\"min\":0"),
         Setting::Bitrate => json.push_str(",\"type\":\"integer\",\"min\":8,\"max\":320"),
-        Setting::Sheet | Setting::Delimiter | Setting::Font | Setting::Sizes => {
+        Setting::Sheet
+        | Setting::Delimiter
+        | Setting::Font
+        | Setting::Sizes
+        | Setting::Pages => {
             json.push_str(",\"type\":\"text\"")
         }
         Setting::NoAudio
         | Setting::NoVideo
+        | Setting::NoSubtitles
         | Setting::StripMetadata
         | Setting::DropUnsupported
         | Setting::AdtsTags => json.push_str(",\"type\":\"boolean\",\"default\":false"),
@@ -2642,6 +3252,28 @@ fn option_json(json: &mut String, option: &Setting) {
             json.push_str("],\"default\":");
             json_string(json, copy_options::Layout::default().name());
         }
+        // `auto`, `bw`, or a count from `min` to `max`.
+        Setting::Colors => json.push_str(&format!(
+            ",\"type\":\"integer\",\"min\":{},\"max\":{},\"values\":[\"auto\",\"bw\"],\"default\":\"auto\"",
+            tracing::MIN_COLORS,
+            tracing::MAX_COLORS
+        )),
+        Setting::Threshold => json.push_str(",\"type\":\"integer\",\"min\":0,\"max\":255"),
+        Setting::Smoothing => json.push_str(&format!(
+            ",\"type\":\"integer\",\"min\":0,\"max\":100,\"default\":{}",
+            tracing::DEFAULT_SMOOTHING
+        )),
+        Setting::Corners => json.push_str(&format!(
+            ",\"type\":\"integer\",\"min\":0,\"max\":100,\"default\":{}",
+            tracing::DEFAULT_CORNERS
+        )),
+        Setting::Despeckle => json.push_str(&format!(
+            ",\"type\":\"integer\",\"min\":0,\"max\":{},\"default\":{}",
+            tracing::MAX_DESPECKLE,
+            tracing::DEFAULT_DESPECKLE
+        )),
+        // Its default differs by source: the description says which.
+        Setting::Images => json.push_str(",\"type\":\"choice\",\"values\":[\"embed\",\"names\"]"),
         Setting::Codec => {
             json.push_str(",\"type\":\"choice\",\"values\":[");
             for (index, codec) in copy_options::AudioCodec::ALL.iter().enumerate() {

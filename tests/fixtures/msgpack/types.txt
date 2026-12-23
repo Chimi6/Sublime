@@ -11,7 +11,7 @@ cc80 128 same
 cd0100 256 same
 ce00010000 65536 same
 cf0000000100000000 4294967296 same
-cfffffffffffffffff 18446744073709552000.0 -
+cfffffffffffffffff 18446744073709551615 same
 d0df -33 same
 d1ff7f -129 same
 d2ffff7fff -32769 same

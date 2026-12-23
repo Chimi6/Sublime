@@ -12,10 +12,13 @@
 //! next line is its own by looking ahead at the line's indentation.
 
 use crate::converter::Location;
+use crate::document::left_out::Item;
 use crate::io::digits::Digits;
 use crate::io::json::from_tree::compact_text;
 use crate::limits::{BUDGET, Budget, Depth, LimitError};
-use crate::value::{Data, MemberIndex, Span, Tree, push_float};
+use crate::value::number::{self, canonical, is_integer};
+use crate::value::{Data, MemberIndex, Scalar, Span, Tree, push_float};
+use std::borrow::Cow;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct YamlError {
@@ -51,6 +54,8 @@ pub enum Plain {
     Bool(bool),
     Integer(i64),
     Float(f64),
+    /// A number neither of those keeps.
+    Number,
     Str,
 }
 
@@ -109,6 +114,8 @@ struct Parser<'a> {
     depth: Depth,
     /// Node bytes that aliases and merges may still copy.
     copies: Budget,
+    /// Comments before here are counted.
+    comments_to: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -127,6 +134,7 @@ impl<'a> Parser<'a> {
             flow_depth: 0,
             depth: Depth::default(),
             copies: Budget::new(BUDGET / 16),
+            comments_to: 0,
         }
     }
 
@@ -211,6 +219,14 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Counts the comment at `at`, once however often it is passed.
+    fn leave_out_comment(&mut self, at: usize) {
+        if at >= self.comments_to {
+            self.comments_to = at + 1;
+            self.tree.left_out.add(Item::Comment);
+        }
+    }
+
     fn note(&mut self, note: String) {
         if !self.notes.contains(&note) {
             self.notes.push(note);
@@ -257,6 +273,7 @@ impl<'a> Parser<'a> {
     fn end_of_inline(&mut self) -> Result<(), YamlError> {
         self.skip_spaces();
         if self.peek() == Some(b'#') {
+            self.leave_out_comment(self.pos);
             while !self.at_eol() {
                 self.pos += 1;
             }
@@ -482,6 +499,7 @@ impl<'a> Parser<'a> {
                     has_tab = false;
                 }
                 Some(b'#') => {
+                    self.leave_out_comment(at);
                     while let Some(byte) = self.bytes.get(at) {
                         if *byte == b'\n' || *byte == b'\r' {
                             break;
@@ -891,7 +909,7 @@ impl<'a> Parser<'a> {
     /// compact JSON (noted as a loss).
     fn key_text(&mut self, key: u32) -> String {
         match self.tree.data(key) {
-            Data::Text(span) | Data::Datetime(span) | Data::Binary(span) => {
+            Data::Text(span) | Data::Number(span) | Data::Datetime(span) | Data::Binary(span) => {
                 self.tree.str(span).to_string()
             }
             Data::Null => "null".to_string(),
@@ -1052,8 +1070,15 @@ impl<'a> Parser<'a> {
             Plain::Bool(flag) => self.leaf(Data::Bool(flag)),
             Plain::Integer(number) => self.leaf(Data::Integer(number)),
             Plain::Float(number) => self.leaf(Data::Float(number)),
+            Plain::Number => self.number_leaf(text),
             Plain::Str => self.text_leaf(text),
         }
+    }
+
+    /// The text of a `Plain::Number` as the node that keeps it.
+    fn number_leaf(&mut self, text: &str) -> u32 {
+        let number = self.tree.number(&decimal(text));
+        self.leaf(number)
     }
 
     /// The scalar `node` re-read under `tag`.
@@ -1069,11 +1094,17 @@ impl<'a> Parser<'a> {
             "!!null" => Ok(self.null()),
             "!!int" => match resolve_plain(&text) {
                 Plain::Integer(number) => Ok(self.leaf(Data::Integer(number))),
+                Plain::Number if is_integer(&decimal(&text)) => Ok(self.number_leaf(&text)),
                 _ => self.error("tagged !!int is not an integer"),
             },
             "!!float" => match resolve_plain(&text) {
-                Plain::Integer(number) => Ok(self.leaf(Data::Float(number as f64))),
+                Plain::Integer(number) => Ok(self.number_leaf(&format!("{number}.0"))),
                 Plain::Float(number) => Ok(self.leaf(Data::Float(number))),
+                Plain::Number if is_integer(&decimal(&text)) => {
+                    let whole = format!("{}.0", decimal(&text));
+                    Ok(self.number_leaf(&whole))
+                }
+                Plain::Number => Ok(self.number_leaf(&text)),
                 _ => self.error("tagged !!float is not a float"),
             },
             "!!bool" => match resolve_plain(&text) {
@@ -1489,6 +1520,7 @@ impl<'a> Parser<'a> {
             self.skip_spaces();
             match self.peek() {
                 Some(b'#') => {
+                    self.leave_out_comment(self.pos);
                     while !self.at_eol() {
                         self.pos += 1;
                     }
@@ -1630,6 +1662,23 @@ enum Chomp {
     Keep,
 }
 
+/// A `Plain::Number`'s text in JSON's grammar.
+fn decimal(text: &str) -> Cow<'_, str> {
+    match number::from_prefixed(text) {
+        Some(digits) => Cow::Owned(digits),
+        None => canonical(text),
+    }
+}
+
+/// What starts as a hexadecimal or octal number and is not one of 64 bits.
+#[cold]
+fn prefixed(text: &str) -> Plain {
+    match number::from_prefixed(text) {
+        Some(_) => Plain::Number,
+        None => Plain::Str,
+    }
+}
+
 /// Core schema resolution of a plain scalar.
 pub fn resolve_plain(text: &str) -> Plain {
     match text {
@@ -1650,7 +1699,7 @@ pub fn resolve_plain(text: &str) -> Plain {
                 return Plain::Integer(number);
             }
         }
-        return Plain::Str;
+        return prefixed(text);
     }
     if let Some(rest) = text.strip_prefix("0o") {
         if !rest.is_empty() && rest.bytes().all(|byte| (b'0'..=b'7').contains(&byte)) {
@@ -1658,27 +1707,24 @@ pub fn resolve_plain(text: &str) -> Plain {
                 return Plain::Integer(number);
             }
         }
-        return Plain::Str;
+        return prefixed(text);
     }
     let unsigned = match bytes.first() {
         Some(b'+') | Some(b'-') => &text[1..],
         _ => text,
     };
     if !unsigned.is_empty() && unsigned.bytes().all(|byte| byte.is_ascii_digit()) {
-        let digits = text.strip_prefix('+').unwrap_or(text);
-        if let Some(number) = digits.signed::<i64>() {
-            return Plain::Integer(number);
-        }
-        if let Ok(number) = digits.parse::<f64>() {
-            return Plain::Float(number);
-        }
-        return Plain::Str;
+        return match text.signed::<i64>() {
+            Some(0) if text.starts_with('-') => Plain::Number,
+            Some(number) => Plain::Integer(number),
+            None => Plain::Number,
+        };
     }
     if looks_like_float(unsigned) {
-        let digits = text.strip_prefix('+').unwrap_or(text);
-        if let Ok(number) = digits.parse::<f64>() {
-            return Plain::Float(number);
-        }
+        return match number::read(&canonical(text)) {
+            Scalar::Float(number) => Plain::Float(number),
+            _ => Plain::Number,
+        };
     }
     Plain::Str
 }

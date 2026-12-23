@@ -31,27 +31,54 @@ pub fn emit_table<R: Read>(
     if !reader.read_record(&mut record)? {
         return Ok(notes);
     }
-    let width = record.len();
-    sink.event(Event::Start(Tag::Table(vec![Alignment::None; width])));
-    sink.event(Event::Start(Tag::TableHead));
-    emit_cells(&record, width, sink, &mut notes);
-    sink.event(Event::End(TagEnd::TableHead));
+    let mut table = RowsAsTable::open(record.len(), sink);
+    table.row(record.fields(), &mut notes);
     while reader.read_record(&mut record)? {
-        sink.event(Event::Start(Tag::TableRow));
-        emit_cells(&record, width, sink, &mut notes);
-        sink.event(Event::End(TagEnd::TableRow));
+        table.row(record.fields(), &mut notes);
     }
-    sink.event(Event::End(TagEnd::Table));
+    table.close();
     Ok(notes)
 }
 
-fn emit_cells(record: &Record, width: usize, sink: &mut dyn EventSink<'_>, notes: &mut TableNotes) {
-    if record.len() > width {
-        notes.trimmed_rows += 1;
+/// Rows pushed as one table as they come: the first the header, every
+/// other padded or trimmed to the table's width.
+pub struct RowsAsTable<'s, 'e> {
+    sink: &'s mut dyn EventSink<'e>,
+    width: usize,
+    in_body: bool,
+}
+
+impl<'s, 'e> RowsAsTable<'s, 'e> {
+    pub fn open(width: usize, sink: &'s mut dyn EventSink<'e>) -> RowsAsTable<'s, 'e> {
+        sink.event(Event::Start(Tag::Table(vec![Alignment::None; width])));
+        RowsAsTable {
+            sink,
+            width,
+            in_body: false,
+        }
     }
-    for index in 0..width {
+
+    pub fn row<'c>(&mut self, cells: impl Iterator<Item = &'c str>, notes: &mut TableNotes) {
+        let (start, end) = if self.in_body {
+            (Tag::TableRow, TagEnd::TableRow)
+        } else {
+            (Tag::TableHead, TagEnd::TableHead)
+        };
+        self.in_body = true;
+        self.sink.event(Event::Start(start));
+        let mut cells = cells.fuse();
+        for _ in 0..self.width {
+            self.cell(cells.next().unwrap_or(""), notes);
+        }
+        if cells.next().is_some() {
+            notes.trimmed_rows += 1;
+        }
+        self.sink.event(Event::End(end));
+    }
+
+    fn cell(&mut self, cell: &str, notes: &mut TableNotes) {
+        let sink = &mut *self.sink;
         sink.event(Event::Start(Tag::TableCell));
-        let cell = record.field(index).unwrap_or("");
         if !cell.is_empty() {
             let has_break = cell.bytes().any(|byte| byte == b'\n' || byte == b'\r');
             if has_break {
@@ -63,6 +90,10 @@ fn emit_cells(record: &Record, width: usize, sink: &mut dyn EventSink<'_>, notes
             }
         }
         sink.event(Event::End(TagEnd::TableCell));
+    }
+
+    pub fn close(self) {
+        self.sink.event(Event::End(TagEnd::Table));
     }
 }
 
@@ -97,6 +128,8 @@ pub struct TableRows<W: Write> {
     depth: u32,
     in_table: bool,
     done: bool,
+    /// Whether the document holds text outside its first table.
+    text_outside: bool,
     failure: Option<io::Error>,
 }
 
@@ -110,8 +143,14 @@ impl<W: Write> TableRows<W> {
             depth: 0,
             in_table: false,
             done: false,
+            text_outside: false,
             failure: None,
         }
+    }
+
+    /// True when the document has text outside the table written.
+    pub fn text_outside(&self) -> bool {
+        self.text_outside
     }
 
     /// True when a table was written.
@@ -157,6 +196,9 @@ impl<W: Write> EventSink<'_> for TableRows<W> {
     }
 
     fn event(&mut self, event: Event<'_>) {
+        if !self.in_table && matches!(event, Event::Text(_) | Event::Code(_)) {
+            self.text_outside = true;
+        }
         if self.done {
             return;
         }
@@ -214,6 +256,9 @@ pub struct StreamedTables<S: TableSink> {
     tables: usize,
     heading: Option<String>,
     in_heading: bool,
+    /// Whether the document holds text outside its tables, but for the
+    /// headings that name them.
+    pub text_outside: bool,
     depth: u32,
     /// Cell buffers reused row after row; `count` says how many are live.
     cells: Vec<String>,
@@ -229,6 +274,7 @@ impl<S: TableSink> StreamedTables<S> {
             tables: 0,
             heading: None,
             in_heading: false,
+            text_outside: false,
             depth: 0,
             cells: Vec::new(),
             count: 0,
@@ -316,6 +362,7 @@ impl<S: TableSink> EventSink<'_> for StreamedTables<S> {
                     heading.push_str(&text);
                 }
             }
+            Event::Text(_) | Event::Code(_) if self.depth == 0 => self.text_outside = true,
             _ if self.depth != 1 => {}
             Event::Start(Tag::TableCell) => self.current.clear(),
             Event::End(TagEnd::TableCell) => self.end_cell(),
@@ -334,6 +381,9 @@ pub struct DocumentTables {
     pub tables: Vec<(String, Vec<Vec<String>>)>,
     heading: Option<String>,
     in_heading: bool,
+    /// Whether the document holds text outside its tables, but for the
+    /// headings that name them.
+    pub text_outside: bool,
     depth: u32,
     rows: Vec<Vec<String>>,
     row: Vec<String>,
@@ -382,6 +432,7 @@ impl EventSink<'_> for DocumentTables {
                     heading.push_str(&text);
                 }
             }
+            Event::Text(_) | Event::Code(_) if self.depth == 0 => self.text_outside = true,
             _ if self.depth != 1 => {}
             Event::Start(Tag::TableCell) => self.cell.clear(),
             Event::End(TagEnd::TableCell) => self.row.push(std::mem::take(&mut self.cell)),

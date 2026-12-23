@@ -69,13 +69,7 @@ pub fn run(
     )?;
     let convert_options = super::convert_options(
         args,
-        (!reads_stdin)
-            .then(|| {
-                std::path::Path::new(&input_name)
-                    .parent()
-                    .map(std::path::Path::to_path_buf)
-            })
-            .flatten(),
+        (!reads_stdin).then(|| std::path::PathBuf::from(&input_name)),
     )?;
     let mut collector = CollectingSink::new();
     let mut multi = MultiSink::new(vec![renderer, &mut collector]);

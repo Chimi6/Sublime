@@ -20,6 +20,10 @@ pub mod xiph;
 
 use std::io;
 
+use super::params::{Light, Mastering};
+use crate::audio::Picture;
+use crate::audio::metadata::sniff_mime;
+
 pub use crate::audio::{AudioError as MediaError, Metadata, Notes, Tag, TagKey};
 pub use codec::Codec;
 
@@ -60,8 +64,9 @@ impl Kind {
 
 /// How a video track's samples map to light: the four code points of
 /// ITU-T H.273, which Matroska's `Colour` and MP4's `colr nclx` both
-/// store. Zero and 2 mean "not stated", as they do there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// store. 2 means "not stated", and so does the reserved zero of the
+/// transfer and the primaries; a matrix of zero is RGB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Colour {
     pub matrix: u8,
     pub transfer: u8,
@@ -70,8 +75,44 @@ pub struct Colour {
     pub range: u8,
 }
 
+impl Default for Colour {
+    fn default() -> Colour {
+        Colour {
+            matrix: 2,
+            transfer: 2,
+            primaries: 2,
+            range: 0,
+        }
+    }
+}
+
+impl Colour {
+    /// The matrix, transfer and primaries, each where it is stated.
+    pub fn codes(&self) -> [Option<u8>; 3] {
+        [
+            Some(self.matrix).filter(|code| *code != 2),
+            Some(self.transfer).filter(|code| !matches!(code, 0 | 2)),
+            Some(self.primaries).filter(|code| !matches!(code, 0 | 2)),
+        ]
+    }
+
+    /// Whether the range is stated, and is the full one.
+    pub fn full_range(&self) -> Option<bool> {
+        match self.range {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Whether anything is stated.
+    pub fn states(&self) -> bool {
+        self.full_range().is_some() || self.codes().iter().any(Option::is_some)
+    }
+}
+
 /// The picture of a video track.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Video {
     /// The coded size in pixels.
     pub width: u32,
@@ -80,7 +121,14 @@ pub struct Video {
     /// size (anamorphic video); zero when it does not.
     pub display_width: u32,
     pub display_height: u32,
+    /// Quarter turns clockwise a player gives the picture: 0, 90, 180
+    /// or 270 (Matroska's projection, read and not written).
+    pub rotation: u16,
     pub colour: Option<Colour>,
+    /// The display the picture was graded on and its light levels, as
+    /// the container states them.
+    pub mastering: Option<Mastering>,
+    pub light: Option<Light>,
 }
 
 /// The sound of an audio track.
@@ -214,6 +262,45 @@ pub struct Header {
     pub attachments: Vec<Attachment>,
     /// Nanoseconds the file lasts, when its source states it.
     pub duration: Option<u64>,
+    /// When the file was made, in seconds from 1970, when its source
+    /// states it (Matroska's date; read and not written).
+    pub created: Option<i64>,
+}
+
+impl Header {
+    /// The metadata as a file without attachments holds it, and the
+    /// attachments it has no place for. Matroska keeps cover art as
+    /// attached files: those that are pictures a tag carries join the
+    /// metadata's, one named `cover` as the front cover.
+    pub fn pictures_as_tags(&self) -> (Metadata, Vec<&Attachment>) {
+        let mut metadata = self.metadata.clone();
+        let mut left = Vec::new();
+        for attachment in &self.attachments {
+            let mime = sniff_mime(&attachment.data);
+            if mime.is_empty() || !attachment.mime.starts_with("image/") {
+                left.push(attachment);
+                continue;
+            }
+            let is_cover = attachment.name.to_ascii_lowercase().starts_with("cover");
+            let described = is_cover || !attachment.description.is_empty();
+            let mut picture = Picture {
+                kind: if is_cover { Picture::FRONT_COVER } else { 0 },
+                mime: mime.to_string(),
+                description: if described {
+                    attachment.description.clone()
+                } else {
+                    attachment.name.clone()
+                },
+                data: attachment.data.clone(),
+                ..Picture::default()
+            };
+            picture.measure();
+            if !metadata.pictures.contains(&picture) {
+                metadata.pictures.push(picture);
+            }
+        }
+        (metadata, left)
+    }
 }
 
 /// One coded frame (or, for audio, one codec packet) of one track.

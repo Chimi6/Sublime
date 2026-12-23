@@ -9,6 +9,8 @@ mod codes;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod decode;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
+pub mod description;
+#[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod encoder;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub mod filter;
@@ -34,6 +36,6 @@ mod writer;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub use encoder::{Options, Rate};
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
-pub use reader::{DECODER_DELAY, Trim, read_mp3, read_mp3_with};
+pub use reader::{DECODER_DELAY, Trim, read_mp3, read_mp3_with, read_tags};
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]
 pub use writer::Mp3Writer;

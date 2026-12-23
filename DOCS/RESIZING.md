@@ -1,9 +1,9 @@
 # Resizing images
 
-Every image writer (PNG, JPEG, WebP, HEIC, TIFF, BMP, TGA, QOI, PBM, PGM,
+Every image writer (PNG, APNG, GIF, JPEG, WebP, HEIC, TIFF, BMP, TGA, QOI, PBM, PGM,
 PPM, PAM, ICO) resizes the picture it writes when asked, and so does a
 PDF page made from an image; a picture read out of a PDF is resized the
-same way. The options are the same on the command line and in the
+same way. Every frame of an animation is resized. The options are the same on the command line and in the
 WebAssembly module (without the dashes there).
 
 | Option | Meaning |

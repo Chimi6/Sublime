@@ -35,6 +35,18 @@ pub static JSONL: Format = Format {
     write_options: &[],
 };
 
+/// A SQLite 3 database, a table to a sheet. Read only.
+pub static SQLITE: Format = Format {
+    id: "sqlite",
+    display_name: "SQLite database",
+    extensions: &["sqlite", "sqlite3", "db", "db3"],
+    magic: Some(b"SQLite format 3\0"),
+    category: Category::Data,
+    also_pictures: false,
+    read_options: &[Setting::Sheet],
+    write_options: &[],
+};
+
 pub static XLSX: Format = Format {
     id: "xlsx",
     display_name: "Excel Workbook",
@@ -73,6 +85,44 @@ pub static JPEG: Format = Format {
     read_options: &[],
     write_options: &[
         Setting::Quality { default: 85 },
+        Setting::Width,
+        Setting::Height,
+        Setting::Fit,
+        Setting::Scale,
+    ],
+};
+
+/// A PNG with frames. Its signature is a plain PNG's, so a file is one by
+/// its name; a `.png` with frames is read as the animation it is too.
+pub static APNG: Format = Format {
+    id: "apng",
+    display_name: "Animated PNG image",
+    extensions: &["apng"],
+    magic: None,
+    category: Category::Image,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[
+        Setting::Effort,
+        Setting::Width,
+        Setting::Height,
+        Setting::Fit,
+        Setting::Scale,
+    ],
+};
+
+pub static GIF: Format = Format {
+    id: "gif",
+    display_name: "GIF image",
+    extensions: &["gif"],
+    magic: Some(b"GIF8"),
+    category: Category::Image,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[
+        Setting::Quality { default: 90 },
+        Setting::Dither,
+        Setting::Effort,
         Setting::Width,
         Setting::Height,
         Setting::Fit,
@@ -241,7 +291,13 @@ pub static SVG: Format = Format {
         Setting::Fit,
         Setting::Scale,
     ],
-    write_options: &[],
+    write_options: &[
+        Setting::Colors,
+        Setting::Threshold,
+        Setting::Smoothing,
+        Setting::Corners,
+        Setting::Despeckle,
+    ],
 };
 
 pub static TIFF: Format = Format {
@@ -269,7 +325,7 @@ pub static PDF: Format = Format {
     magic: Some(b"%PDF-"),
     category: Category::Document,
     also_pictures: true,
-    read_options: &[Setting::Page],
+    read_options: &[Setting::Page, Setting::Pages, Setting::Dpi],
     write_options: &[
         Setting::Font,
         Setting::Effort,
@@ -402,6 +458,54 @@ pub static BPLIST: Format = Format {
     write_options: &[],
 };
 
+/// One NumPy array.
+pub static NPY: Format = Format {
+    id: "npy",
+    display_name: "NumPy array",
+    extensions: &["npy"],
+    magic: Some(b"\x93NUMPY"),
+    category: Category::Data,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[],
+};
+
+/// A ZIP of named NumPy arrays; `--sheet` picks one.
+pub static NPZ: Format = Format {
+    id: "npz",
+    display_name: "NumPy archive",
+    extensions: &["npz"],
+    magic: None,
+    category: Category::Data,
+    also_pictures: false,
+    read_options: &[Setting::Sheet],
+    write_options: &[],
+};
+
+/// Contacts (vCard 2.1, 3.0, 4.0).
+pub static VCF: Format = Format {
+    id: "vcf",
+    display_name: "vCard",
+    extensions: &["vcf", "vcard"],
+    magic: Some(b"BEGIN:VCARD"),
+    category: Category::Data,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[],
+};
+
+/// A calendar (iCalendar, RFC 5545).
+pub static ICS: Format = Format {
+    id: "ics",
+    display_name: "iCalendar",
+    extensions: &["ics", "ical", "ifb"],
+    magic: Some(b"BEGIN:VCALENDAR"),
+    category: Category::Data,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[],
+};
+
 pub static XML: Format = Format {
     id: "xml",
     display_name: "XML",
@@ -432,7 +536,7 @@ pub static HTML: Format = Format {
     category: Category::Document,
     also_pictures: false,
     read_options: &[],
-    write_options: &[],
+    write_options: &[Setting::Images],
 };
 
 pub static TEXT: Format = Format {
@@ -624,6 +728,7 @@ pub static AIFF: Format = Format {
 const COPY_READ: &[Setting] = &[
     Setting::NoAudio,
     Setting::NoVideo,
+    Setting::NoSubtitles,
     Setting::AudioTrack,
     Setting::Start,
     Setting::End,
@@ -718,6 +823,28 @@ pub static AAC: Format = Format {
         Setting::Effort,
         Setting::AdtsTags,
     ],
+};
+
+/// Windows Media Audio in ASF, Microsoft's container, and the sound of
+/// the same container's other files: `.asf`, and video (`.wmv`), of which
+/// the sound alone is read. All start with the same GUID. Read only.
+pub static WMA: Format = Format {
+    id: "wma",
+    display_name: "Windows Media Audio",
+    extensions: &["wma", "asf", "wmv"],
+    magic: Some(&[
+        0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE,
+        0x6C,
+    ]),
+    category: Category::Audio,
+    also_pictures: false,
+    read_options: &[
+        Setting::AudioTrack,
+        Setting::Start,
+        Setting::End,
+        Setting::StripMetadata,
+    ],
+    write_options: &[],
 };
 
 /// MPEG audio Layer III. A file starts with a frame or with an ID3 tag,

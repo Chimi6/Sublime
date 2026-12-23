@@ -18,14 +18,15 @@ use crate::format::formats;
 use crate::io::csv::{CsvReader, DocumentTables, Record};
 use crate::io::markdown::{Options, parse_into};
 use crate::io::pages::{NumbersRows, NumbersSheet, NumbersTable, write_numbers_to};
+use crate::io::sheets::{Beyond, FirstRow};
 use crate::io::xlsx::Workbook;
 
-const NOTE: &str = "a sheet per worksheet (delimited rows one sheet, JSON a sheet per table), each one table with its first row the header; plain decimals become numbers, ISO 8601 dates and dates with times dates, TRUE and FALSE booleans, everything else text; a workbook's number and date formats where Numbers has the same (decimals, currency, percent, scientific, fraction, date patterns) and its merged cells; Numbers' default table style otherwise";
-const DOCUMENT_NOTE: &str = "the document's tables as tables of one sheet, each named after the heading before it, its first row the header; plain decimals become numbers, ISO 8601 dates and dates with times dates, TRUE and FALSE booleans, everything else text; everything but the tables is dropped";
-
-/// The largest table Numbers opens.
-const NUMBERS_MAX_ROWS: usize = 1_000_000;
-const NUMBERS_MAX_COLUMNS: usize = 1_000;
+const NOTE: &str = crate::converters::sheets::numbers_note!(
+    "a sheet per worksheet (delimited rows one sheet, JSON a sheet per table), each one table with its first row the header; plain decimals become numbers, ISO 8601 dates and dates with times dates, TRUE and FALSE booleans, everything else text; a workbook's number and date formats where Numbers has the same (decimals, currency, percent, scientific, fraction, date patterns) and its merged cells; Numbers' default table style otherwise"
+);
+const DOCUMENT_NOTE: &str = crate::converters::sheets::numbers_note!(
+    "the document's tables as tables of one sheet, each named after the heading before it, its first row the header; plain decimals become numbers, ISO 8601 dates and dates with times dates, TRUE and FALSE booleans, everything else text; everything but the tables is dropped"
+);
 
 #[derive(Clone, Copy)]
 enum Source {
@@ -79,7 +80,7 @@ impl Converter for ToNumbers {
         output: &mut dyn Write,
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
-        let sheets = match self.source {
+        let mut sheets = match self.source {
             Source::Delimited(delimiter) => {
                 let mut rest = None;
                 let (delimiter, mut input) = crate::converters::input::delimited_input(
@@ -106,11 +107,15 @@ impl Converter for ToNumbers {
                 };
                 let mut sheets = Vec::with_capacity(picked.len());
                 for sheet in picked {
+                    let (table, beyond) = workbook_table(&workbook, sheet)?;
+                    let name = &names[sheet];
+                    crate::converters::sheets::report_beyond(self.name, name, beyond, context);
                     sheets.push(NumbersSheet {
-                        name: names[sheet].clone(),
-                        tables: vec![workbook_table(&workbook, sheet)?],
+                        name: name.clone(),
+                        tables: vec![table],
                     });
                 }
+                workbook.left_out().report(self.name, context);
                 sheets
             }
             Source::Json => {
@@ -147,6 +152,11 @@ impl Converter for ToNumbers {
                         context,
                     )?;
                 }
+                crate::converters::rows_document::report_text_outside(
+                    found.text_outside,
+                    self.name,
+                    context,
+                );
                 vec![NumbersSheet {
                     name: "Sheet 1".to_string(),
                     tables: found
@@ -161,18 +171,14 @@ impl Converter for ToNumbers {
                 }]
             }
         };
-        for table in sheets.iter().flat_map(|sheet| &sheet.tables) {
-            if table.rows.len() > NUMBERS_MAX_ROWS || table.rows.width() > NUMBERS_MAX_COLUMNS {
-                context.warning(format!(
-                    "table '{}' is {} rows by {} columns, past the 1,000,000 rows and 1,000 columns Numbers opens",
-                    table.name,
-                    table.rows.len(),
-                    table.rows.width()
-                ));
+        if matches!(self.source, Source::Json | Source::Document) {
+            for table in sheets.iter_mut().flat_map(|sheet| &mut sheet.tables) {
+                table.first_row = FirstRow::Header;
             }
         }
-        write_numbers_to(sheets, output).map_err(package_error)?;
+        let overflows = write_numbers_to(sheets, output).map_err(package_error)?;
         output.flush()?;
+        crate::converters::sheets::report(self.name, overflows, context);
         Ok(())
     }
 }
@@ -205,8 +211,12 @@ fn one_table(sheet: &str, table: &str, rows: NumbersRows) -> NumbersSheet {
 }
 
 /// A worksheet as a table: its cells' text, the Numbers format each
-/// cell's Excel number format maps to (once per style), and its merges.
-fn workbook_table(workbook: &Workbook, sheet: usize) -> Result<NumbersTable, ConvertError> {
+/// cell's Excel number format maps to (once per style), and its merges;
+/// and what of the worksheet was not read.
+fn workbook_table(
+    workbook: &Workbook,
+    sheet: usize,
+) -> Result<(NumbersTable, Beyond), ConvertError> {
     let mut table = NumbersTable {
         name: "Table 1".to_string(),
         ..NumbersTable::default()
@@ -216,7 +226,7 @@ fn workbook_table(workbook: &Workbook, sheet: usize) -> Result<NumbersTable, Con
     let mut formatted = false;
     let mut rows = NumbersRows::new();
     let mut cell_formats = Vec::new();
-    let merges = workbook.read_sheet(sheet, &mut |cells, styles| -> Result<(), ConvertError> {
+    let read = workbook.read_sheet(sheet, &mut |cells, styles| -> Result<(), ConvertError> {
         rows.push_row(cells.iter().map(String::as_str));
         let mut row_keys = Vec::with_capacity(styles.len());
         for style in styles {
@@ -253,8 +263,8 @@ fn workbook_table(workbook: &Workbook, sheet: usize) -> Result<NumbersTable, Con
     if formatted {
         table.cell_formats = cell_formats;
     }
-    table.merges = merges;
-    Ok(table)
+    table.merges = read.merges;
+    Ok((table, read.beyond))
 }
 
 fn read_rows(input: &mut dyn Read, delimiter: u8) -> Result<NumbersRows, ConvertError> {

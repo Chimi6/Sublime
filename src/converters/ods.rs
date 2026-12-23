@@ -110,7 +110,9 @@ pub static ODS_TO_NUMBERS: OdsTo = OdsTo {
     name: "ods-to-numbers",
     to: &formats::NUMBERS,
     target: Target::Numbers,
-    note: "each sheet a sheet of one table, its first row the header; numbers, dates, and booleans typed, with the number and date formats Numbers has (decimals, currency, percent, scientific, fraction, date patterns); merged cells kept; formatting, formulas (their last value kept), comments, charts, and pictures are dropped",
+    note: crate::converters::sheets::numbers_note!(
+        "each sheet a sheet of one table, its first row the header; numbers, dates, and booleans typed, with the number and date formats Numbers has (decimals, currency, percent, scientific, fraction, date patterns); merged cells kept; formatting, formulas (their last value kept), comments, charts, and pictures are dropped"
+    ),
 };
 
 impl Converter for OdsTo {
@@ -123,7 +125,7 @@ impl Converter for OdsTo {
         let bytes = read_all(&mut input)?;
         let book = Spreadsheet::open(&bytes)?;
         let selector = context.options.sheet.clone();
-        match self.target {
+        let result = match self.target {
             Target::Rows(delimiter) => {
                 // One output holds one sheet: the first, or the one picked.
                 let delimiter = crate::converters::input::written_delimiter(delimiter, context);
@@ -133,6 +135,12 @@ impl Converter for OdsTo {
                     &mut |index, name| picks(selector.as_deref(), index, name),
                     &mut |sheet| -> Result<bool, ConvertError> {
                         found = true;
+                        crate::converters::sheets::report_beyond(
+                            self.name,
+                            &sheet.name,
+                            sheet.beyond(),
+                            context,
+                        );
                         write_rows(&sheet, delimiter, &mut *output)?;
                         Ok(false)
                     },
@@ -145,6 +153,12 @@ impl Converter for OdsTo {
                     Need::Text,
                     &mut |index, name| picks(selector.as_deref(), index, name),
                     &mut |sheet| -> Result<bool, ConvertError> {
+                        crate::converters::sheets::report_beyond(
+                            self.name,
+                            &sheet.name,
+                            sheet.beyond(),
+                            context,
+                        );
                         let mut csv = Vec::new();
                         write_rows(&sheet, b',', &mut csv)?;
                         tables.push((sheet.name, csv));
@@ -167,6 +181,12 @@ impl Converter for OdsTo {
                     Need::Typed,
                     &mut |index, name| picks(selector.as_deref(), index, name),
                     &mut |sheet| -> Result<bool, ConvertError> {
+                        crate::converters::sheets::report_beyond(
+                            self.name,
+                            &sheet.name,
+                            sheet.beyond(),
+                            context,
+                        );
                         let writer = match &mut writer {
                             Some(writer) => {
                                 writer.next_sheet(&sheet.name)?;
@@ -190,7 +210,9 @@ impl Converter for OdsTo {
                 )?;
                 missing(writer.is_some(), selector.as_deref(), names)?;
                 if let Some(writer) = writer {
-                    writer.finish()?.flush()?;
+                    let (output, overflows) = writer.finish()?;
+                    output.flush()?;
+                    crate::converters::sheets::report(self.name, overflows, context);
                 }
                 Ok(())
             }
@@ -205,6 +227,12 @@ impl Converter for OdsTo {
                     Need::Typed,
                     &mut |index, name| picks(selector.as_deref(), index, name),
                     &mut |sheet| -> Result<bool, ConvertError> {
+                        crate::converters::sheets::report_beyond(
+                            self.name,
+                            &sheet.name,
+                            sheet.beyond(),
+                            context,
+                        );
                         sheets.push(NumbersSheet {
                             name: sheet.name.clone(),
                             tables: vec![numbers_table(&book, &sheet)?],
@@ -213,11 +241,14 @@ impl Converter for OdsTo {
                     },
                 )?;
                 missing(!sheets.is_empty(), selector.as_deref(), names)?;
-                write_numbers_to(sheets, output).map_err(package_error)?;
+                let overflows = write_numbers_to(sheets, output).map_err(package_error)?;
                 output.flush()?;
+                crate::converters::sheets::report(self.name, overflows, context);
                 Ok(())
             }
-        }
+        };
+        book.left_out().report(self.name, context);
+        result
     }
 
     fn splits(&self) -> bool {
@@ -244,10 +275,17 @@ impl Converter for OdsTo {
             &mut |index, name| picks(selector.as_deref(), index, name),
             &mut |sheet| -> Result<bool, ConvertError> {
                 found = true;
+                crate::converters::sheets::report_beyond(
+                    self.name,
+                    &sheet.name,
+                    sheet.beyond(),
+                    context,
+                );
                 write_rows(&sheet, delimiter, parts.part(&sheet.name)?)?;
                 Ok(true)
             },
         )?;
+        book.left_out().report(self.name, context);
         missing(found, selector.as_deref(), names)
     }
 }
@@ -394,7 +432,9 @@ pub struct ToOds {
     note: &'static str,
 }
 
-const DELIMITED_NOTE: &str = "plain decimals become numbers, ISO 8601 dates, dates and times, and times become dates and durations shown in the same form, TRUE and FALSE become booleans, everything else stays text; one sheet, named by --sheet or Sheet1";
+const DELIMITED_NOTE: &str = crate::converters::sheets::sheet_note!(
+    "plain decimals become numbers, ISO 8601 dates, dates and times, and times become dates and durations shown in the same form, TRUE and FALSE become booleans, everything else stays text; one sheet, named by --sheet or Sheet1"
+);
 
 pub static CSV_TO_ODS: ToOds = ToOds {
     name: "csv-to-ods",
@@ -421,14 +461,18 @@ pub static JSON_TO_ODS: ToOds = ToOds {
     name: "json-to-ods",
     from: &formats::JSON,
     source: Source::Json,
-    note: "an array of objects as one sheet, an object of such arrays as a sheet per member; keys become the header row, nested values JSON text, decimals numbers, ISO date strings dates, and objects with differing key sets get empty cells for missing keys",
+    note: crate::converters::sheets::sheet_note!(
+        "an array of objects as one sheet, an object of such arrays as a sheet per member; keys become the header row, nested values JSON text, decimals numbers, ISO date strings dates, and objects with differing key sets get empty cells for missing keys"
+    ),
 };
 
 pub static MARKDOWN_TO_ODS: ToOds = ToOds {
     name: "markdown-to-ods",
     from: &formats::MARKDOWN,
     source: Source::Document,
-    note: "each of the document's tables a sheet, named after the heading before it, inline formatting flattened to text, decimals as numbers, ISO dates as dates, and TRUE and FALSE as booleans; everything else in the document is dropped",
+    note: crate::converters::sheets::sheet_note!(
+        "each of the document's tables a sheet, named after the heading before it, inline formatting flattened to text, decimals as numbers, ISO dates as dates, and TRUE and FALSE as booleans; everything else in the document is dropped"
+    ),
 };
 
 pub static NUMBERS_TO_ODS: ToOds = ToOds {
@@ -480,7 +524,8 @@ impl Converter for ToOds {
                         context.progress(self.name, reader.bytes_consumed());
                     }
                 }
-                writer.finish()?;
+                let (_, overflows) = writer.finish()?;
+                crate::converters::sheets::report(self.name, overflows, context);
             }
             Source::Xlsx => {
                 let bytes = read_all(&mut input)?;
@@ -495,6 +540,7 @@ impl Converter for ToOds {
                     None => (0..names.len()).collect(),
                 };
                 let mut writer = OdsWriter::new(&mut *output, &names[picked[0]], effort)?;
+                writer.expect_sheets(&mut picked.iter().map(|&sheet| names[sheet].as_str()));
                 for (index, &sheet) in picked.iter().enumerate() {
                     if index > 0 {
                         writer.next_sheet(&names[sheet])?;
@@ -502,38 +548,46 @@ impl Converter for ToOds {
                     for (row, column, rows, columns) in workbook.merges(sheet) {
                         writer.merge(row, column, rows, columns);
                     }
-                    workbook.read_sheet_kinds(
-                        sheet,
-                        &mut |cells: &[String],
-                              styles: &[Option<usize>],
-                              texts: &[bool]|
-                         -> Result<(), ConvertError> {
-                            let typed: Vec<(XlsxCell<'_>, Option<&str>, Option<&str>)> = cells
-                                .iter()
-                                .zip(styles)
-                                .zip(texts)
-                                .map(|((text, style), &is_text)| {
-                                    if is_text {
-                                        // A string cell stays a string, whatever it looks like.
-                                        return match text.is_empty() {
-                                            true => (XlsxCell::Empty, None, None),
-                                            false => {
-                                                (XlsxCell::Text(text), None, Some(text.as_str()))
-                                            }
-                                        };
-                                    }
-                                    typed_xlsx_cell(
-                                        text,
-                                        style.and_then(|style| workbook.style_format(style)),
-                                    )
-                                })
-                                .collect();
-                            writer.write_cells(&typed)?;
-                            Ok(())
-                        },
-                    )?;
+                    let read = workbook.read_sheet_kinds(sheet, &mut |cells: &[String],
+                                                                       styles: &[Option<
+                        usize,
+                    >],
+                                                                       texts: &[bool]|
+                     -> Result<
+                        (),
+                        ConvertError,
+                    > {
+                        let typed: Vec<(XlsxCell<'_>, Option<&str>, Option<&str>)> = cells
+                            .iter()
+                            .zip(styles)
+                            .zip(texts)
+                            .map(|((text, style), &is_text)| {
+                                if is_text {
+                                    // A string cell stays a string, whatever it looks like.
+                                    return match text.is_empty() {
+                                        true => (XlsxCell::Empty, None, None),
+                                        false => (XlsxCell::Text(text), None, Some(text.as_str())),
+                                    };
+                                }
+                                typed_xlsx_cell(
+                                    text,
+                                    style.and_then(|style| workbook.style_format(style)),
+                                )
+                            })
+                            .collect();
+                        writer.write_cells(&typed)?;
+                        Ok(())
+                    })?;
+                    crate::converters::sheets::report_beyond(
+                        self.name,
+                        &names[sheet],
+                        read.beyond,
+                        context,
+                    );
                 }
-                writer.finish()?;
+                let (_, overflows) = writer.finish()?;
+                crate::converters::sheets::report(self.name, overflows, context);
+                workbook.left_out().report(self.name, context);
             }
             Source::Json => {
                 let mut parts = MemoryParts::default();
@@ -546,6 +600,11 @@ impl Converter for ToOds {
                     .filter(|name| !name.is_empty())
                     .unwrap_or("Sheet1");
                 let mut writer = OdsWriter::new(&mut *output, first, effort)?;
+                writer.set_first_row(crate::io::sheets::FirstRow::Header);
+                writer.expect_sheets(
+                    &mut std::iter::once(first)
+                        .chain(parts.parts.iter().skip(1).map(|(name, _)| name.as_str())),
+                );
                 // As `JSON_TO_CSV` wrote it, `--delimiter` and all.
                 let delimiter = crate::converters::input::written_delimiter(b',', context);
                 for (index, (name, csv)) in parts.parts.iter().enumerate() {
@@ -560,7 +619,8 @@ impl Converter for ToOds {
                         writer.write_row(record.fields())?;
                     }
                 }
-                writer.finish()?;
+                let (_, overflows) = writer.finish()?;
+                crate::converters::sheets::report(self.name, overflows, context);
             }
             #[cfg(not(any(feature = "documents", not(feature = "trimmed"))))]
             Source::Document => {
@@ -584,11 +644,21 @@ impl Converter for ToOds {
                         context,
                     )?;
                 }
+                crate::converters::rows_document::report_text_outside(
+                    found.text_outside,
+                    self.name,
+                    context,
+                );
                 let first = found
                     .tables
                     .first()
                     .map_or("Sheet1", |(name, _)| name.as_str());
                 let mut writer = OdsWriter::new(&mut *output, first, effort)?;
+                writer.set_first_row(crate::io::sheets::FirstRow::Header);
+                writer.expect_sheets(
+                    &mut std::iter::once(first)
+                        .chain(found.tables.iter().skip(1).map(|(name, _)| name.as_str())),
+                );
                 for (index, (name, rows)) in found.tables.iter().enumerate() {
                     if index > 0 {
                         writer.next_sheet(name)?;
@@ -597,7 +667,8 @@ impl Converter for ToOds {
                         writer.write_row(row.iter().map(String::as_str))?;
                     }
                 }
-                writer.finish()?;
+                let (_, overflows) = writer.finish()?;
+                crate::converters::sheets::report(self.name, overflows, context);
             }
             #[cfg(not(any(feature = "iwork", not(feature = "trimmed"))))]
             Source::Numbers => {
@@ -614,6 +685,7 @@ impl Converter for ToOds {
                 let tables = pick_tables(&workbook, context)?;
                 let first = tables.first().map_or("Sheet1", |table| table.name.as_str());
                 let mut writer = OdsWriter::new(&mut *output, first, effort)?;
+                writer.expect_sheets(&mut tables.iter().map(|table| table.name.as_str()));
                 for (index, table) in tables.iter().enumerate() {
                     if index > 0 {
                         writer.next_sheet(&table.name)?;
@@ -637,7 +709,9 @@ impl Converter for ToOds {
                         writer.write_cells(&row)
                     })?;
                 }
-                writer.finish()?;
+                let (_, overflows) = writer.finish()?;
+                crate::converters::sheets::report(self.name, overflows, context);
+                workbook.left_out().report(self.name, context);
             }
         }
         output.flush()?;

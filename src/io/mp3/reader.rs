@@ -116,6 +116,12 @@ pub(super) fn header_at(bytes: &[u8], at: usize) -> Option<Header> {
 }
 
 impl Framer {
+    /// Bytes passed over that were neither frames nor tags, and whether
+    /// the last frame is cut short.
+    pub(super) fn passed(&self) -> (u64, bool) {
+        (self.passed, self.cut_short)
+    }
+
     /// The header of the next frame and its length; the frame's bytes
     /// are then the first held. None at the end of the file.
     pub(super) fn next(
@@ -322,6 +328,30 @@ fn read_tail(source: &mut Source<'_>, metadata: &mut Metadata) -> Result<(), Aud
         metadata.add_if_absent(tag.key, tag.value);
     }
     Ok(())
+}
+
+/// The tags and pictures of a sound file that is framed as it goes: the
+/// ID3 tag it starts with and, with `tail`, the ID3v1 and APE tags an MP3
+/// file ends with.
+pub fn read_tags(
+    source: &mut Source<'_>,
+    tail: bool,
+    notes: &mut Notes,
+) -> Result<Metadata, AudioError> {
+    let mut metadata = Metadata::default();
+    let mut front = [0u8; 10];
+    source.seek_to(0)?;
+    let got = source.fill(&mut front)?;
+    if let Some(length) = id3::tag_length(&front[..got]) {
+        let rest = source.read_bytes((length - 10) as u64, MAX_BYTES)?;
+        let mut tag = front.to_vec();
+        tag.extend_from_slice(&rest);
+        metadata = id3::read_id3(&tag, notes);
+    }
+    if tail {
+        read_tail(source, &mut metadata)?;
+    }
+    Ok(metadata)
 }
 
 /// How the reader treats the samples an encoder added around the audio.

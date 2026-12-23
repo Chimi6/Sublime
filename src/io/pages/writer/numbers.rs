@@ -7,9 +7,13 @@
 //! under the workbook writer's read-back rule: plain decimals are numbers,
 //! ISO 8601 dates and dates with times are dates, `TRUE` and `FALSE` are
 //! booleans, everything else is text. A table may name its cells' number
-//! and date formats (from a workbook's), and its merged ranges.
+//! and date formats (from a workbook's), and its merged ranges. A table
+//! larger than Numbers opens continues on further sheets (`io::sheets`).
 
 use super::*;
+use crate::io::sheets::{
+    Extent, FirstRow, Merge, Overflows, SheetSize, clip_columns, split_merges,
+};
 
 const NUMBERS_TEMPLATE: &[u8] = include_bytes!("../numbers_template.numbers");
 /// `TN.DocumentArchive` and `TN.SheetArchive`, which the Pages registry
@@ -47,8 +51,33 @@ pub struct NumbersTable {
     /// for none. A number takes a number format, a date a date format;
     /// another pairing is left unformatted. Empty when no cell has one.
     pub cell_formats: Vec<Vec<u16>>,
+    /// The cells whose text does not say what they are, by (row, column)
+    /// from 0: for a source with types of its own.
+    pub kinds: HashMap<(usize, usize), CellKind>,
     /// Merged ranges as (row, column, rows, columns) from 0.
     pub merges: Vec<(usize, usize, usize, usize)>,
+    /// What is known of the first row, should the table need further
+    /// sheets.
+    pub first_row: FirstRow,
+    /// The rows of a further sheet that has no header row.
+    pub(crate) headless: bool,
+}
+
+/// What a cell is, whatever its text looks like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellKind {
+    /// Text, though it reads as a number, a date or a boolean (`007` does
+    /// not, `2024` does).
+    Text,
+    /// A number of more digits than text is taken for one with, or one
+    /// written with an exponent.
+    Number,
+}
+
+/// Whether the writer would type a cell of this text as something else
+/// than text.
+pub fn reads_as_value(text: &str) -> bool {
+    typed_value(text, None).is_some()
 }
 
 /// Rows of cell text, held compactly: every cell's text in one buffer and
@@ -113,6 +142,22 @@ impl NumbersRows {
         widest
     }
 
+    /// Appends the rows of `other` from `first` on.
+    fn append_from(&mut self, other: &NumbersRows, first: usize) {
+        for row in first..other.len() {
+            self.push_row(other.row(row));
+        }
+    }
+
+    /// Drops the rows from `rows` on.
+    fn truncate(&mut self, rows: usize) {
+        self.row_ends.truncate(rows);
+        self.cell_ends
+            .truncate(self.row_ends.last().copied().unwrap_or(0));
+        self.text
+            .truncate(self.cell_ends.last().copied().unwrap_or(0));
+    }
+
     /// Every cell's text, in order (the output identity's digest).
     fn text(&self) -> &str {
         &self.text
@@ -129,11 +174,157 @@ impl From<Vec<Vec<String>>> for NumbersRows {
     }
 }
 
-/// Writes `sheets` as a Numbers package into `sink`.
+/// The tables of `sheets` as Numbers can open them: one of more rows than
+/// `size` goes on on further sheets, after its own. They are sheets, as in
+/// a workbook, and not tables below it, which would lie some twenty
+/// million points down the same canvas. A cell past the last column is
+/// left out.
+fn fit(sheets: Vec<NumbersSheet>, size: SheetSize) -> (Vec<NumbersSheet>, Overflows) {
+    let mut extent = Extent::new(size);
+    let mut taken: HashSet<String> = sheets
+        .iter()
+        .map(|sheet| sheet.name.to_lowercase())
+        .collect();
+    let mut fitted = Vec::with_capacity(sheets.len());
+    for mut sheet in sheets {
+        let alone = sheet.tables.len() == 1;
+        let mut further = Vec::new();
+        for table in &mut sheet.tables {
+            let width = table.rows.width();
+            if table.rows.len() <= size.rows && width <= size.columns {
+                continue;
+            }
+            // A sheet of several tables: each goes on under its own name.
+            extent.begin(if alone { &sheet.name } else { &table.name });
+            extent.first_row = table.first_row;
+            for row in 0..table.rows.len() {
+                extent.row();
+                if row > 0 && width <= size.columns {
+                    continue;
+                }
+                for (column, cell) in table.rows.row(row).enumerate() {
+                    if !cell.is_empty() {
+                        let is_text = match table.kinds.get(&(row, column)) {
+                            Some(CellKind::Text) => true,
+                            Some(CellKind::Number) => false,
+                            None => !reads_as_value(cell),
+                        };
+                        extent.cell(column, is_text);
+                    }
+                }
+            }
+            if width > size.columns {
+                let mut narrow = NumbersRows::new();
+                for row in 0..table.rows.len() {
+                    narrow.push_row(table.rows.row(row).take(size.columns));
+                }
+                table.rows = narrow;
+                table.merges = std::mem::take(&mut table.merges)
+                    .into_iter()
+                    .filter_map(|merge| clip_columns(merge, size.columns))
+                    .collect();
+            }
+            let header = extent.repeats();
+            for (merges, part) in split_table(table, size.rows, header) {
+                let name = extent.further(merges, &mut taken, |name, number| {
+                    format!("{name} ({number})")
+                });
+                further.push(NumbersSheet {
+                    name,
+                    tables: vec![part],
+                });
+            }
+        }
+        fitted.push(sheet);
+        fitted.append(&mut further);
+    }
+    (fitted, extent.finish())
+}
+
+/// Cuts `table` to its first `most` rows, and gives the tables the rest
+/// makes, each with the merged ranges cut to begin it.
+fn split_table(table: &mut NumbersTable, most: usize, header: bool) -> Vec<(usize, NumbersTable)> {
+    let offset = usize::from(header);
+    let each = most.saturating_sub(offset).max(1);
+    let mut starts = Vec::new();
+    let mut start = most;
+    while start < table.rows.len() {
+        starts.push(start);
+        start += each;
+    }
+    // From the last on, so that each part's rows are freed as they move.
+    let mut parts: Vec<(usize, NumbersTable)> = Vec::with_capacity(starts.len());
+    for &start in starts.iter().rev() {
+        let mut part = NumbersTable {
+            name: table.name.clone(),
+            formats: table.formats.clone(),
+            first_row: table.first_row,
+            headless: !header,
+            ..NumbersTable::default()
+        };
+        if header {
+            part.rows.push_row(table.rows.row(0));
+        }
+        part.rows.append_from(&table.rows, start);
+        table.rows.truncate(start);
+        if !table.cell_formats.is_empty() {
+            let rest = table
+                .cell_formats
+                .split_off(start.min(table.cell_formats.len()));
+            if header {
+                part.cell_formats
+                    .extend(table.cell_formats.first().cloned());
+            }
+            part.cell_formats.extend(rest);
+        }
+        parts.push((0, part));
+    }
+    parts.reverse();
+    if !parts.is_empty() {
+        let kinds = std::mem::take(&mut table.kinds);
+        for ((row, column), kind) in kinds {
+            if header && row == 0 {
+                for (_, part) in &mut parts {
+                    part.kinds.insert((0, column), kind);
+                }
+            }
+            match row.checked_sub(most) {
+                None => {
+                    table.kinds.insert((row, column), kind);
+                }
+                Some(past) => {
+                    if let Some((_, part)) = parts.get_mut(past / each) {
+                        part.kinds.insert((past % each + offset, column), kind);
+                    }
+                }
+            }
+        }
+        let mut merges: Vec<Merge> = std::mem::take(&mut table.merges);
+        let mut previous: Option<&mut NumbersTable> = None;
+        for (cut, part) in &mut parts {
+            let (here, next, across) = split_merges(merges, most, header);
+            match previous {
+                None => table.merges = here,
+                Some(previous) => previous.merges = here,
+            }
+            merges = next;
+            *cut = across;
+            previous = Some(part);
+        }
+        if let Some(last) = previous {
+            last.merges = merges;
+        }
+    }
+    parts
+}
+
+/// Writes `sheets` as a Numbers package into `sink`; gives back what did
+/// not fit the size Numbers opens.
 pub fn write_numbers_to(
-    mut sheets: Vec<NumbersSheet>,
+    sheets: Vec<NumbersSheet>,
     sink: &mut dyn std::io::Write,
-) -> Result<(), PackageError> {
+) -> Result<Overflows, PackageError> {
+    let (mut sheets, overflows) = fit(sheets, SheetSize::numbers());
     // Identities vary with the content, as the Pages writer's do.
     let digest = sheets
         .iter()
@@ -244,7 +435,7 @@ pub fn write_numbers_to(
     set_last_object_identifier(&mut package, highest)?;
     renew_document_identity(&mut package);
     package.write(sink)?;
-    Ok(())
+    Ok(overflows)
 }
 
 /// A table's cells as a data table mark: typed where the text reads back
@@ -254,6 +445,7 @@ fn data_mark(package: &Package, template: &TemplateTable, table: &mut NumbersTab
     let mut named = std::mem::take(&mut table.formats);
     let cell_formats = std::mem::take(&mut table.cell_formats);
     let merges = std::mem::take(&mut table.merges);
+    let kinds = std::mem::take(&mut table.kinds);
     let rows = source.len().max(1);
     let columns = source.width().max(1);
     let width = object_message(package, template.model_id)
@@ -295,6 +487,20 @@ fn data_mark(package: &Package, template: &TemplateTable, table: &mut NumbersTab
                 data.push(DataCell::Empty);
                 continue;
             }
+            match kinds.get(&(row, column)) {
+                Some(CellKind::Text) => {
+                    data.push(DataCell::Text(text.to_string()));
+                    continue;
+                }
+                Some(CellKind::Number) => {
+                    data.push(match decimal128(text) {
+                        Some(decimal) => DataCell::Value(Typed::Number(decimal, 0)),
+                        None => DataCell::Text(text.to_string()),
+                    });
+                    continue;
+                }
+                None => {}
+            }
             let key = cell_formats
                 .get(row)
                 .and_then(|keys| keys.get(column))
@@ -335,7 +541,7 @@ fn data_mark(package: &Package, template: &TemplateTable, table: &mut NumbersTab
         offset: 0,
         rows,
         columns,
-        header_rows: u32::from(rows > 1),
+        header_rows: u32::from(rows > 1 && !table.headless),
         // A data table's cells are `data`.
         cells: Vec::new(),
         widths: vec![width; columns],

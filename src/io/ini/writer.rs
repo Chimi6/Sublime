@@ -128,6 +128,10 @@ fn write_line(
             }
             Some(text.as_str())
         }
+        Data::Number(span) => {
+            note_once(losses, "numbers become text");
+            Some(tree.str(span))
+        }
         Data::Datetime(span) => {
             note_once(losses, "dates and times become text");
             Some(tree.str(span))

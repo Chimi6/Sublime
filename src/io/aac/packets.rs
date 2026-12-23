@@ -64,6 +64,10 @@ pub struct AdtsPackets {
     /// The frames a raw data block decodes to: 2048 with band
     /// replication.
     block_frames: u64,
+    /// Bytes between the frames handed out, and whether the file ends
+    /// inside a frame.
+    passed: u64,
+    cut_short: bool,
 }
 
 impl AdtsPackets {
@@ -78,6 +82,8 @@ impl AdtsPackets {
             pending: 0,
             recent: VecDeque::new(),
             block_frames: FRAME as u64,
+            passed: 0,
+            cut_short: false,
         }
     }
 
@@ -324,6 +330,7 @@ impl Packets for AdtsPackets {
                 };
                 self.first = Some((header, offset));
                 self.offset = offset;
+                self.passed = offset - start;
                 (header, offset)
             }
         };
@@ -408,9 +415,21 @@ impl Packets for AdtsPackets {
     }
 
     fn next(&mut self) -> Result<Option<Packet<'_>>, DecodeError> {
-        let Some((at, header)) = self.frame_from(self.offset)? else {
+        let from = self.offset;
+        let Some((at, header)) = self.frame_from(from)? else {
+            let first = self.first.map(|(header, _)| header);
+            let rest = self.bytes_at(from, AdtsHeader::BYTES)?;
+            let begun = AdtsHeader::parse(rest)
+                .is_some_and(|header| first.is_none_or(|first| first.same_stream(&header)));
+            if begun {
+                self.cut_short = true;
+            } else {
+                self.passed += self.bytes.length().saturating_sub(from);
+            }
+            self.offset = self.bytes.length();
             return Ok(None);
         };
+        self.passed += at - from;
         self.offset = at;
         self.pending = header.frame_bytes;
         let bytes = self.bytes_at(at, header.frame_bytes)?;
@@ -421,6 +440,10 @@ impl Packets for AdtsPackets {
             restart: None,
             trim_start: 0,
         }))
+    }
+
+    fn passed(&self) -> (u64, bool) {
+        (self.passed, self.cut_short)
     }
 
     fn advance(&mut self, _taken: usize) -> Result<(), DecodeError> {

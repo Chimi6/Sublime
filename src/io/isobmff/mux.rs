@@ -2046,7 +2046,7 @@ mod tests {
         track.video = Some(Video {
             width: 64,
             height: 64,
-            rotation: 0,
+            ..Video::default()
         });
         track
     }

@@ -34,6 +34,7 @@ pub mod ids {
     pub const TIMESTAMP_SCALE: u32 = 0x2A_D7B1;
     pub const DURATION: u32 = 0x4489;
     pub const TITLE: u32 = 0x7BA9;
+    pub const DATE_UTC: u32 = 0x4461;
     pub const MUXING_APP: u32 = 0x4D80;
     pub const WRITING_APP: u32 = 0x5741;
 
@@ -74,6 +75,20 @@ pub mod ids {
     pub const RANGE: u32 = 0x55B9;
     pub const TRANSFER_CHARACTERISTICS: u32 = 0x55BA;
     pub const PRIMARIES: u32 = 0x55BB;
+    pub const MAX_CLL: u32 = 0x55BC;
+    pub const MAX_FALL: u32 = 0x55BD;
+    pub const MASTERING_METADATA: u32 = 0x55D0;
+    /// The ten numbers of the mastering display, in the order of
+    /// `Mastering::values`: their ids follow one another from here.
+    pub const PRIMARY_R_X: u32 = 0x55D1;
+    pub const LUMINANCE_MIN: u32 = 0x55DA;
+    pub const PROJECTION: u32 = 0x7670;
+    pub const PROJECTION_TYPE: u32 = 0x7671;
+    pub const PROJECTION_POSE_YAW: u32 = 0x7673;
+    pub const PROJECTION_POSE_PITCH: u32 = 0x7674;
+    pub const PROJECTION_POSE_ROLL: u32 = 0x7675;
+    pub const BLOCK_ADDITION_MAPPING: u32 = 0x41E4;
+    pub const BLOCK_ADD_ID_TYPE: u32 = 0x41E7;
     pub const AUDIO: u32 = 0xE1;
     pub const SAMPLING_FREQUENCY: u32 = 0xB5;
     pub const CHANNELS: u32 = 0x9F;
@@ -122,6 +137,7 @@ pub mod ids {
     pub const SIMPLE_TAG: u32 = 0x67C8;
     pub const TAG_NAME: u32 = 0x45A3;
     pub const TAG_STRING: u32 = 0x4487;
+    pub const TAG_BINARY: u32 = 0x4485;
 }
 
 /// Nanoseconds a tick of the timestamps written: a millisecond, as every

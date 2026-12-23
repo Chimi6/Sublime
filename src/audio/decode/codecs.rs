@@ -1,6 +1,6 @@
 //! The packet decoders there are: each codec's own decoder
 //! (`io::flac::decode`, `io::mp3::decode`, `audio::pcm`, `io::aac`,
-//! `io::alac`, `io::vorbis`, `io::opus`) behind
+//! `io::alac`, `io::wma`, `io::vorbis`, `io::opus`) behind
 //! `PacketDecoder`. A new codec's lines go here and in
 //! `super::decoder_for`.
 
@@ -16,6 +16,7 @@ use crate::io::mp3::decode::Decoder as Mp3Frames;
 use crate::io::mp3::header::Header as Mp3Header;
 use crate::io::opus;
 use crate::io::vorbis::wav_order;
+use crate::io::wma;
 
 /// Uncompressed samples: a packet is whole frames.
 pub struct PcmDecoder {
@@ -683,6 +684,62 @@ impl PacketDecoder for OpusDecoder {
             ));
         }
         notes
+    }
+}
+
+/// The packets before a seek point a WMA decoder is run through: past
+/// the frame cut by the seek and the one its overlap starts from, and far
+/// enough for a short block that goes by an earlier one's envelope to
+/// have it.
+const WMA_WARMUP: u32 = 4;
+
+/// Windows Media Audio 1 and 2. A frame that cannot be decoded is silence
+/// of its length.
+pub struct WmaDecoder {
+    decoder: wma::Decoder,
+}
+
+impl PacketDecoder for WmaDecoder {
+    fn new(setup: &Setup<'_>) -> Result<WmaDecoder, DecodeError> {
+        let decoder =
+            wma::Decoder::new(setup.private).map_err(|error| codec_error("wma", error))?;
+        Ok(WmaDecoder { decoder })
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.decoder.setup().sample_rate
+    }
+
+    fn channels(&self) -> u16 {
+        self.decoder.setup().channels as u16
+    }
+
+    fn decode(&mut self, packet: &[u8], out: &mut Planar) -> Result<usize, DecodeError> {
+        self.decoder.decode(packet, &mut out.channels);
+        Ok(packet.len())
+    }
+
+    fn frames_in(&self, packet: &[u8]) -> Option<u32> {
+        u32::try_from(self.decoder.setup().samples_in(packet)).ok()
+    }
+
+    fn reset(&mut self) {
+        self.decoder.reset(0);
+    }
+
+    fn reset_at(&mut self, frame: u64) {
+        self.decoder.reset(frame);
+    }
+
+    fn warmup(&self) -> u32 {
+        WMA_WARMUP
+    }
+
+    fn notes(&self) -> Vec<String> {
+        match self.decoder.damaged() {
+            0 => Vec::new(),
+            damaged => vec![format!("{damaged} damaged WMA frames are silence")],
+        }
     }
 }
 

@@ -119,6 +119,50 @@ are otherwise written with greedy matching for speed). Fast is the same
 as balanced.
 
 
+## Tables larger than a sheet
+
+Excel and LibreOffice open 1,048,576 rows and 16,384 columns a sheet,
+Numbers 1,000,000 rows and 1,000 columns a table. The Excel, ODS and
+Numbers writers share one rule (`src/io/sheets.rs`), whatever the source.
+
+- **Rows.** The table continues on further sheets right after its own:
+  `Sales`, `Sales (2)`, `Sales (3)`. No row is lost. The number skips a
+  name another sheet of the source has, so those keep theirs, and in Excel
+  the name is cut to leave room for it within 31 characters (counted in
+  UTF-16, as Excel counts).
+- **The header.** Each further sheet starts with the first row again when
+  that row is a header. JSON, SQLite and document tables always have one.
+  CSV, TSV and spreadsheets do not say, so their first row is taken for one
+  when it holds text and no number, date or boolean. A header such as
+  `region,2019,2020` is therefore not repeated: a header missed costs
+  less than a row of data that appears twice. The first row of a file
+  without a header whose cells are all text is repeated, and the report
+  says that it was.
+- **Columns.** A cell with content past the last column is left out and
+  counted in the report: columns cannot go on elsewhere without parting
+  rows from their keys. CSV, JSON and SQLite have no such limit.
+- **Merged cells.** A range across the end of a sheet is cut in two, both
+  parts merged; its content stays in the first. The header's ranges are
+  repeated with it, one row tall.
+- **Number formats** are each cell's own and go with it. Column widths and
+  frozen panes are not read from any source, so there are none to carry.
+- **The report.** Both are losses (exit code 2). Rows are all there after a
+  split, but the file no longer says that its sheets are one table.
+- **Reading back** does not join the sheets: `Sales (2)` may as well be a
+  sheet somebody named so, with its own header. To CSV they are a file each.
+- **Memory** is as for a small table in the streaming writers: the sheet is
+  closed when it is full and the next opened, and only the first row and
+  the merged ranges are kept.
+
+Read from another program's file, a sheet may go on past those ends:
+
+- **Rows** are all read. Skipped row numbers are filled with empty rows up
+  to row 2,097,152; past it (a damaged row number, as a rule) the rows
+  follow one another, and the blank ones left out are reported as a loss.
+- **Cells** past column 16,384 are read as far as the row has cells to
+  show for it. One whose reference alone points far off is left out, and
+  counted in the report; it used to take the place of the last column's.
+
 ## Known deviations
 
 - Merged cells read as their top-left value with empties elsewhere;

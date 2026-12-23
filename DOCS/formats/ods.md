@@ -88,8 +88,12 @@ Numbers get the value with its format.
 
 Times are cut to the smallest unit shown, as LibreOffice cuts them
 (18:04:59.99 is 6:04 PM). A sheet's extent is its last row and column
-with content, capped at LibreOffice's 1,048,576 rows and 16,384 columns;
-every row is padded to its width.
+with content; every row is padded to its width. LibreOffice opens no more
+than 1,048,576 rows and 16,384 columns. Rows past that, from another
+program, are read all the same, as long as the sheet stays within 2^27
+cells and blank or repeated rows do not take it past row 2,097,152. Rows
+further on, and cells past the last column, are not read; those that hold
+something are counted and reported as a loss.
 
 ## Reading
 
@@ -122,6 +126,9 @@ past a day stays a duration. From Excel and Numbers, values keep their types and
 style's language) and merged ranges become spanned and covered cells.
 Sheet names are cleaned to what LibreOffice accepts (none of
 `[ ] * ? : / \`) and made unique. `--effort` applies to the compression.
+
+A table of more than 1,048,576 rows continues on further sheets, as in
+Excel (`xlsx.md`, "Tables larger than a sheet").
 
 ## Not carried
 

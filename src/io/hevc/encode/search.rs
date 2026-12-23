@@ -493,7 +493,14 @@ pub struct Level {
     lambda_satd: f64,
     luma: Quantizer,
     chroma: Quantizer,
+    /// What a chroma sample's squared error counts for beside luma's.
+    chroma_weight: f64,
 }
+
+/// Chroma's squared error against luma's before the QPs' difference:
+/// a little over one is worth more at equal RGB PSNR and SSIMULACRA2
+/// than it costs luma's measures.
+const CHROMA_WEIGHT: f64 = 1.1;
 
 impl Level {
     fn new(settings: &Settings, qp: i32) -> Level {
@@ -513,6 +520,29 @@ impl Level {
                 qp: chroma_qp + offset,
                 bit_depth: settings.bit_depth,
             },
+            // From QP 30 up chroma is quantized finer than luma (table
+            // 8-10): its error weighs as much more as its steps are
+            // smaller, or the search would undo with zeroed levels what
+            // the finer steps are there to keep.
+            chroma_weight: CHROMA_WEIGHT * 2f64.powf(f64::from(qp - chroma_qp) / 3.0),
+        }
+    }
+
+    /// The multiplier that sets squared error in `component` against bits.
+    fn lambda_of(&self, component: usize) -> f64 {
+        if component == 0 {
+            self.lambda
+        } else {
+            self.lambda / self.chroma_weight
+        }
+    }
+
+    /// Squared error in `component` as the costs count it, in luma's.
+    fn weighted(&self, component: usize, distortion: u64) -> u64 {
+        if component == 0 {
+            distortion
+        } else {
+            (distortion as f64 * self.chroma_weight).round() as u64
         }
     }
 
@@ -564,8 +594,8 @@ impl Rd {
     }
 }
 
-/// A transform block coded: its levels, reconstruction placed, squared
-/// error, and whether anything is coded.
+/// A transform block coded: its levels, reconstruction placed, and its
+/// squared error (chroma's weighted, `Level::weighted`).
 struct BlockResult {
     coded: Option<Coded>,
     distortion: u64,
@@ -663,7 +693,7 @@ impl Picture<'_> {
                     luma: component == 0,
                     kind: syntax::scan_kind(log2, component == 0, mode),
                     quantizer,
-                    lambda: self.level.lambda,
+                    lambda: self.level.lambda_of(component),
                     sign_hiding: self.settings.sign_hiding,
                 },
                 rates,
@@ -689,6 +719,7 @@ impl Picture<'_> {
                 let d = residual + predicted - value;
                 distortion += u64::from((d * d) as u32);
             }
+            let distortion = self.level.weighted(component, distortion);
             // Bits matter here only to choose between transform skip and
             // not; otherwise the caller prices the levels.
             let choosing = try_skip && n == 4;

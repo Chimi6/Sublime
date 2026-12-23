@@ -462,6 +462,10 @@ fn each_pixel<const FROM: usize, const TO: usize>(
 }
 
 impl RowSink for NetpbmRows<'_> {
+    fn lays_on_white(&self) -> bool {
+        !matches!(self.kind, Kind::Pam)
+    }
+
     fn start(&mut self, width: u32, height: u32, color: ColorType) -> io::Result<()> {
         self.color = color;
         self.rows_left = height;

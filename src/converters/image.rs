@@ -12,6 +12,7 @@ use crate::converter::{
 use crate::event::Context;
 use crate::format::Format;
 use crate::format::formats;
+use crate::image::animation::AnimationNotes;
 use crate::image::checked::Checked;
 use crate::image::resample::Resized;
 use crate::image::size::ResizeOptions;
@@ -19,26 +20,37 @@ use crate::image::{ColorType, Image};
 use crate::io::bmp::{BmpError, BmpRows, BmpRowsError, read_bmp_rows, read_bmp_rows_seekable};
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
 use crate::io::font::Font;
+use crate::io::gif::read_gif_rows;
 #[cfg(any(feature = "heic", not(feature = "trimmed")))]
 use crate::io::heif::{HeifNotes, HeifRowsError, read_heif_rows, read_heif_rows_from};
 use crate::io::ico::{IcoNotes, IcoRows, read_ico_rows};
 use crate::io::jpeg::{DEFAULT_QUALITY, JpegError, JpegNotes, JpegRows, read_jpeg_rows};
 use crate::io::netpbm::{Kind, NetpbmNotes, NetpbmRows, read_netpbm_rows};
+#[cfg(all(feature = "pdf", not(feature = "pdf-render")))]
+use crate::io::pdf::page_jpeg;
 #[cfg(any(feature = "pdf", not(feature = "trimmed")))]
-use crate::io::pdf::{PdfDocument, PdfNotes, page_jpeg, read_pdf_rows};
+use crate::io::pdf::{PdfDocument, PdfNotes, read_pdf_rows};
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
 use crate::io::png::Collect;
 use crate::io::png::{PngError, PngNotes, PngRows, RowSink, RowsError, read_png_rows};
 use crate::io::qoi::{QoiRows, read_qoi_rows};
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+use crate::io::svg::write::write_svg;
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
 use crate::io::svg::{SvgOptions, read_svg_rows};
 use crate::io::tga::{TgaRows, read_tga_rows};
 use crate::io::tiff::{TiffNotes, TiffRows, read_tiff_rows};
 use crate::io::webp::{WebpNotes, WebpRows, read_webp_bytes_rows, read_webp_rows};
 
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+use crate::trace::{Tracer, raster::Gather};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ImageFormat {
     Png,
+    /// Written: a PNG that may be animated. Reading, `Png` is either.
+    Apng,
+    Gif,
     Bmp,
     Jpeg,
     Webp,
@@ -62,9 +74,23 @@ pub struct ImagePair {
 }
 
 impl Converter for ImagePair {
+    /// A tracing is never a step on the way to something else.
+    fn stands_alone(&self) -> bool {
+        self.write == ImageFormat::Svg
+    }
+
     /// Images set on a PDF page have no text, so no `--font`.
     fn options(&self, _from: &'static Format, _to: &'static Format) -> Vec<crate::format::Setting> {
         let mut options = self.from.read_options.to_vec();
+        // A build that draws no pages reads one page's picture out.
+        if !cfg!(any(feature = "pdf-render", not(feature = "trimmed"))) {
+            options.retain(|option| {
+                !matches!(
+                    option,
+                    crate::format::Setting::Pages | crate::format::Setting::Dpi
+                )
+            });
+        }
         options.extend(
             self.to.write_options.iter().filter(|option| {
                 !(self.to.id == "pdf" && **option == crate::format::Setting::Font)
@@ -73,12 +99,43 @@ impl Converter for ImagePair {
         options
     }
 
+    /// A PDF's pages are pictures of their own.
+    fn splits(&self) -> bool {
+        cfg!(any(feature = "pdf-render", not(feature = "trimmed"))) && self.read == ImageFormat::Pdf
+    }
+
+    #[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+    fn convert_parts(
+        &self,
+        mut input: Input<'_>,
+        parts: &mut dyn crate::converter::Parts,
+        context: &mut Context<'_>,
+    ) -> Result<(), ConvertError> {
+        if self.read != ImageFormat::Pdf {
+            let output = parts.part("")?;
+            return self.convert(input, output, context);
+        }
+        let mut bytes = Vec::new();
+        input.read_to_end(&mut bytes)?;
+        pages::convert(&bytes, self.write, parts, self.name, context)
+    }
+
     fn convert(
         &self,
         mut input: Input<'_>,
         output: &mut dyn Write,
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
+        #[cfg(any(feature = "animation", not(feature = "trimmed")))]
+        if super::frames::holds_frames(self.read, self.write, self.from == self.to) {
+            return self.convert_told(input, output, context);
+        }
+        #[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+        if self.read == ImageFormat::Pdf {
+            let mut bytes = Vec::new();
+            input.read_to_end(&mut bytes)?;
+            return pages::convert_one(&bytes, self.write, output, self.name, context);
+        }
         // A resized JPEG is decoded and coded again: it cannot be copied.
         let resizes = context.options.resize.resizes();
         // Every pair streams: the reader hands rows to the writer and no
@@ -86,7 +143,7 @@ impl Converter for ImagePair {
         // BMP's pixel data, a WebP's bitstream, an interlaced PNG).
         match (self.read, self.write, resizes) {
             // A PDF page whose image is a plain JPEG gives its bytes.
-            #[cfg(any(feature = "pdf", not(feature = "trimmed")))]
+            #[cfg(all(feature = "pdf", not(feature = "pdf-render")))]
             (ImageFormat::Pdf, ImageFormat::Jpeg, _) => {
                 let mut pdf = Vec::new();
                 input.read_to_end(&mut pdf)?;
@@ -152,6 +209,14 @@ impl Converter for ImagePair {
                     draw_svg(&mut input, &mut checked, &resize, name, context)
                 })
             }
+            // A drawing has no pixels to resize, and says so when asked.
+            #[cfg(any(feature = "svg", not(feature = "trimmed")))]
+            (_, ImageFormat::Svg, _) => {
+                let (read, name) = (self.read, self.name);
+                write_rows(self.write, output, context, &mut |sink, context| {
+                    read_rows(read, &mut input, sink, name, context)
+                })
+            }
             _ => {
                 let (read, name) = (self.read, self.name);
                 write_rows(self.write, output, context, &mut |sink, context| {
@@ -161,6 +226,34 @@ impl Converter for ImagePair {
         }
     }
 }
+
+#[cfg(any(feature = "animation", not(feature = "trimmed")))]
+impl ImagePair {
+    /// Converts between two formats that hold animations: frame by frame
+    /// when the file is one, and as the still image it is when not.
+    fn convert_told(
+        &self,
+        input: Input<'_>,
+        output: &mut dyn Write,
+        context: &mut Context<'_>,
+    ) -> Result<(), ConvertError> {
+        use super::frames::{self, Told};
+        let (read, write, name) = (self.read, self.write, self.name);
+        let mut still = |input: &mut Input<'_>, context: &mut Context<'_>| {
+            write_rows(write, output, context, &mut |sink, context| {
+                read_resized(read, input, sink, name, context)
+            })
+        };
+        match frames::tell(read, input)? {
+            Told::Animation(file) => frames::convert(read, write, file, output, name, context),
+            Told::Still(mut file) => still(&mut Input::Rewindable(&mut file), context),
+            Told::Started(head, rest) => still(&mut Input::Stream(&mut head.chain(rest)), context),
+        }
+    }
+}
+
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+mod pages;
 
 /// What fills a writer's sink with an image: a reader, or pixels in hand.
 type Feed<'a> = dyn FnMut(&mut dyn RowSink, &mut Context<'_>) -> Result<(), ConvertError> + 'a;
@@ -176,7 +269,18 @@ fn write_rows(
     let quality = context.options.quality.unwrap_or(DEFAULT_QUALITY);
     let effort = context.options.effort.unwrap_or_default();
     match write {
-        ImageFormat::Png => {
+        #[cfg(not(any(feature = "animation", not(feature = "trimmed"))))]
+        ImageFormat::Gif => Err(ConvertError::Unsupported(
+            "GIF is read, not written, in this build: writing comes with the animation family"
+                .to_string(),
+        )),
+        #[cfg(any(feature = "animation", not(feature = "trimmed")))]
+        ImageFormat::Gif => {
+            let mut rows = super::frames::GifRows::default();
+            feed(&mut rows, context)?;
+            rows.write(output, context)
+        }
+        ImageFormat::Png | ImageFormat::Apng => {
             let mut rows = PngRows::new(output).with_effort(effort);
             feed(&mut rows, context)
         }
@@ -240,10 +344,21 @@ fn write_rows(
                 crate::io::heif::write::HeicRows::new(output, quality).with_effort(effort);
             feed(&mut rows, context)
         }
-        // No pair writes SVG: the codec table gives it no writer.
+        #[cfg(not(any(feature = "svg", not(feature = "trimmed"))))]
         ImageFormat::Svg => Err(ConvertError::Unsupported(
-            "SVG is read, not written".to_string(),
+            "SVG is not in this build".to_string(),
         )),
+        #[cfg(any(feature = "svg", not(feature = "trimmed")))]
+        ImageFormat::Svg => {
+            let mut gather = Gather::default();
+            feed(&mut gather, context)?;
+            let drawing = Tracer::new(gather).trace(&context.options.trace);
+            for warning in drawing.notes.warnings() {
+                context.warning(warning);
+            }
+            write_svg(&drawing, output)?;
+            Ok(())
+        }
     }
 }
 
@@ -272,6 +387,77 @@ pub fn encode_pixels(
     output: &mut dyn Write,
     context: &mut Context<'_>,
 ) -> Result<(), ConvertError> {
+    check_pixels(pixels, width, height, color)?;
+    let opaque = match color {
+        ColorType::Rgba => is_opaque::<4>(pixels),
+        ColorType::GrayAlpha => is_opaque::<2>(pixels),
+        ColorType::Gray | ColorType::Rgb => false,
+    };
+    let has_alpha = matches!(color, ColorType::Rgba | ColorType::GrayAlpha) && !opaque;
+    write_rows(write, output, context, &mut |sink, context| {
+        if has_alpha && sink.lays_on_white() {
+            context.loss("pixels", Location::default(), LAID_ON_WHITE);
+        }
+        // Resized on the way, as a file's pixels are, when the options ask.
+        let options = context.options;
+        if !options.resize.resizes() || write == ImageFormat::Svg {
+            return feed_pixels(sink, pixels, width, height, color, opaque);
+        }
+        let mut resized = Resized::new(sink, &options.resize);
+        feed_pixels(&mut resized, pixels, width, height, color, opaque)?;
+        if let Some(note) = resized.note() {
+            context.loss("pixels", Location::default(), note.to_string());
+        }
+        Ok(())
+    })
+}
+
+/// Reads a picture held in memory to trace it, and trace it again
+/// (`trace::Tracer`), reporting what its reader dropped.
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+pub fn open_tracer(
+    format: ImageFormat,
+    bytes: &[u8],
+    context: &mut Context<'_>,
+) -> Result<Tracer, ConvertError> {
+    if matches!(format, ImageFormat::Svg | ImageFormat::Pdf) {
+        return Err(ConvertError::Unsupported(
+            "only a raster picture is traced: PNG, JPEG, WebP and the like".to_string(),
+        ));
+    }
+    let mut gather = Gather::default();
+    let mut source = bytes;
+    read_rows(
+        format,
+        &mut Input::Stream(&mut source),
+        &mut gather,
+        "trace",
+        context,
+    )?;
+    Ok(Tracer::new(gather))
+}
+
+/// `open_tracer` for pixels in hand, as `encode_pixels` takes them.
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+pub fn open_tracer_of_pixels(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    color: ColorType,
+) -> Result<Tracer, ConvertError> {
+    check_pixels(pixels, width, height, color)?;
+    let mut gather = Gather::default();
+    feed_pixels(&mut gather, pixels, width, height, color, false)?;
+    Ok(Tracer::new(gather))
+}
+
+/// Whether there are as many pixels as the size and the channels say.
+fn check_pixels(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    color: ColorType,
+) -> Result<(), ConvertError> {
     let channels = color.channels();
     let wrong = |message: &str| ConvertError::Malformed {
         location: Location::default(),
@@ -289,25 +475,10 @@ pub fn encode_pixels(
             "the pixels are not width times height times the channels long",
         ));
     }
-    let opaque = match color {
-        ColorType::Rgba => is_opaque::<4>(pixels),
-        ColorType::GrayAlpha => is_opaque::<2>(pixels),
-        ColorType::Gray | ColorType::Rgb => false,
-    };
-    write_rows(write, output, context, &mut |sink, context| {
-        // Resized on the way, as a file's pixels are, when the options ask.
-        let options = context.options;
-        if !options.resize.resizes() {
-            return feed_pixels(sink, pixels, width, height, color, opaque);
-        }
-        let mut resized = Resized::new(sink, &options.resize);
-        feed_pixels(&mut resized, pixels, width, height, color, opaque)?;
-        if let Some(note) = resized.note() {
-            context.loss("pixels", Location::default(), note.to_string());
-        }
-        Ok(())
-    })
+    Ok(())
 }
+
+const LAID_ON_WHITE: &str = "transparent pixels are laid on white: the format has no transparency";
 
 /// Hands the rows of pixels in hand to `sink`, without their alpha when
 /// it is 255 throughout.
@@ -380,7 +551,7 @@ impl ImagePair {
     }
 }
 
-fn rows_error(error: RowsError) -> ConvertError {
+pub(super) fn rows_error(error: RowsError) -> ConvertError {
     match error {
         RowsError::Png(error) => error.into(),
         RowsError::Io(error) => error.into(),
@@ -392,7 +563,7 @@ pub fn reader_for(format_id: &str) -> Option<ImageFormat> {
     CODECS
         .iter()
         .find(|codec| codec.format.id == format_id && codec.read.is_some())
-        .map(|codec| codec.kind)
+        .map(|codec| read_kind(codec.kind))
 }
 
 /// Reads `format` from the input into `sink`, reporting what the reader
@@ -524,6 +695,16 @@ fn read_rows(
         (None, Ok(())) => checked.finish().err(),
         (None, Err(_)) => None,
     };
+    if checked.laid_on_white() {
+        context.loss(name, Location::default(), LAID_ON_WHITE);
+    }
+    if let Some((across, _)) = checked.dropped_density() {
+        // As an integer: no image build formats floats otherwise.
+        let across = across.round() as u32;
+        context.warning(format!(
+            "the resolution ({across} pixels per inch) is dropped (metadata is not carried)"
+        ));
+    }
     match refused {
         Some(message) => Err(ConvertError::Malformed {
             location: Location::default(),
@@ -541,7 +722,14 @@ fn read_unguarded(
     context: &mut Context<'_>,
 ) -> Result<(), ConvertError> {
     match format {
-        ImageFormat::Png => {
+        ImageFormat::Gif => {
+            let (notes, others) = read_gif_rows(input, sink).map_err(rows_error)?;
+            if others > 0 {
+                report_dropped_frames(others as usize, name, context);
+            }
+            report_frame_notes(&notes, name, context);
+        }
+        ImageFormat::Png | ImageFormat::Apng => {
             let notes = read_png_rows(input, sink).map_err(rows_error)?;
             report_png_notes(notes, name, context);
         }
@@ -568,7 +756,7 @@ fn read_unguarded(
                 None => read_webp_rows(input, sink),
             };
             let notes = read.map_err(rows_error)?;
-            report_webp_notes(notes, context);
+            report_webp_notes(notes, name, context);
         }
         ImageFormat::Qoi => read_qoi_rows(input, sink).map_err(rows_error)?,
         ImageFormat::Tga => read_tga_rows(input, sink).map_err(rows_error)?,
@@ -765,6 +953,9 @@ fn report_png_notes(notes: PngNotes, name: &'static str, context: &mut Context<'
             "16-bit samples reduced to 8 bits",
         );
     }
+    if notes.other_frames > 0 {
+        report_dropped_frames(notes.other_frames as usize, name, context);
+    }
     for chunk in notes.dropped_chunks {
         let kind = String::from_utf8_lossy(&chunk).to_string();
         context.warning(format!("{kind} chunk dropped (metadata is not carried)"));
@@ -825,16 +1016,18 @@ fn report_tiff_notes(notes: TiffNotes, name: &'static str, context: &mut Context
 #[cfg(any(feature = "pdf", not(feature = "trimmed")))]
 fn report_pdf_notes(notes: PdfNotes, name: &'static str, context: &mut Context<'_>) {
     if notes.pages > 1 && context.options.page.is_none() {
-        context.warning(format!(
-            "page 1 of {} is read (choose another with --page)",
+        let what = format!(
+            "page 1 of {} is read and the rest are left out (choose another with --page)",
             notes.pages
-        ));
+        );
+        context.loss(name, Location::default(), what);
     }
     if notes.other_images > 0 {
-        context.warning(format!(
+        let what = format!(
             "the page's largest image is kept and {} other images are dropped",
             notes.other_images
-        ));
+        );
+        context.loss(name, Location::default(), what);
     }
     if notes.sixteen_bit {
         context.loss(
@@ -879,16 +1072,42 @@ fn report_heif_notes(notes: HeifNotes, name: &'static str, context: &mut Context
     }
 }
 
-fn report_webp_notes(notes: WebpNotes, context: &mut Context<'_>) {
-    for name in notes.dropped {
-        context.warning(format!("{name} chunk dropped (metadata is not carried)"));
+fn report_webp_notes(notes: WebpNotes, name: &'static str, context: &mut Context<'_>) {
+    for dropped in notes.dropped {
+        context.warning(format!("{dropped} chunk dropped (metadata is not carried)"));
     }
     if notes.frames_dropped > 0 {
-        context.warning(format!(
-            "an animation: the first frame is kept and {} more are dropped",
-            notes.frames_dropped
-        ));
+        report_dropped_frames(notes.frames_dropped, name, context);
     }
+}
+
+/// Reports what a reader of frames left out.
+pub(super) fn report_frame_notes(
+    notes: &AnimationNotes,
+    name: &'static str,
+    context: &mut Context<'_>,
+) {
+    if notes.sixteen_bit {
+        context.loss(
+            name,
+            Location::default(),
+            "16-bit samples reduced to 8 bits",
+        );
+    }
+    for dropped in &notes.dropped {
+        context.warning(format!("{dropped} dropped (metadata is not carried)"));
+    }
+    for oddity in &notes.oddities {
+        context.warning(oddity.message.to_string());
+    }
+}
+
+fn report_dropped_frames(count: usize, name: &'static str, context: &mut Context<'_>) {
+    context.loss(
+        name,
+        Location::default(),
+        format!("an animation: the first frame is kept and {count} more are dropped"),
+    );
 }
 
 impl From<JpegError> for ConvertError {
@@ -936,6 +1155,9 @@ struct Codec {
     kind: ImageFormat,
     /// What the reader loses; `None` for a format only written.
     read: Option<Fidelity>,
+    /// What it loses into a format that holds animations, for one that is
+    /// itself such a format.
+    read_frames: Option<Fidelity>,
     /// What the writer loses; `None` for a format only read.
     write: Option<Fidelity>,
 }
@@ -943,12 +1165,41 @@ struct Codec {
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
 const SVG_LOSS: &str = "the drawing becomes pixels, drawn at its own size or the one --width, --height or --scale asks for, transparent where nothing is drawn; text is set in the fonts named when they are embedded, given or installed and in others when not; animation, scripts, and foreign (HTML) content are left out, and nothing is fetched: linked pictures are not drawn; each is reported when found";
 
+#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+const TRACE_LOSS: &str = "the picture is traced: its flat areas become shapes in a few colours (--colors) with lines and curves for edges, and what lies between colours, gradients and texture among them, is not kept; made for logos, icons and line art, not photos";
+
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+const PDF_READ: Fidelity = Fidelity::Lossy(
+    "a page becomes pixels on white paper, drawn at 150 dots an inch or as --dpi, --width, --height or --scale ask (a page that is one picture and nothing else keeps its own pixels); the first page, or those --page and --pages name, a file each; text is set in the fonts the file holds and in stand-ins for those it does not; what cannot be drawn is reported by name",
+);
+#[cfg(all(feature = "pdf", feature = "trimmed", not(feature = "pdf-render")))]
+const PDF_READ: Fidelity = Fidelity::Conditional(
+    "the chosen page's largest image is read (--page, the first by default); a page's vector content is not rendered, and other pages and images are dropped",
+);
+
 const JPEG_LOSS: &str = "JPEG is lossy: the image is re-encoded at the quality given (85 by default, 4:2:0 chroma below 90) and alpha is flattened onto white";
 
-/// How many codecs the build has: the image family's thirteen, PDF, and
+const PNG_STILL_READ: &str = "pixels turned upright by the orientation of an eXIf chunk before the image data; 16-bit samples stay 16-bit into PNG, TIFF, and Netpbm and become 8-bit elsewhere (and from interlaced files); metadata (gamma, color profile, text, Exif) is dropped; an animation keeps its first frame";
+
+const PNG_READ: &str = "pixels turned upright by the orientation of an eXIf chunk before the image data; 16-bit samples stay 16-bit into PNG, TIFF, and Netpbm and become 8-bit elsewhere (and from interlaced files); metadata (gamma, color profile, text, Exif) is dropped, and an animation's delays are rounded where the target cannot hold them";
+
+const WEBP_FRAMES_READ: &str = "pixels as decoded (a lossy WebP decodes exactly as libwebp does), every frame of an animation; metadata (ICC, Exif, XMP) is dropped, and the Exif orientation is not applied, as browsers do not apply it";
+
+const GIF_READ: &str =
+    "an animation keeps its first frame; comments and application data are dropped";
+
+const GIF_FRAMES_READ: &str = "comments and application data are dropped";
+
+const GIF_WRITE: &str = "256 colors a frame: a frame with more is reduced to a palette chosen for it and dithered (--dither), partly transparent pixels become opaque or fully transparent, and frame delays are rounded to hundredths of a second";
+
+/// How many codecs the build has: the image family's fourteen, APNG, PDF, and
 /// HEIC, each when its family is in.
 const CODEC_COUNT: usize = if cfg!(any(feature = "images", not(feature = "trimmed"))) {
-    13
+    14
+} else {
+    0
+} + if cfg!(any(feature = "animation", not(feature = "trimmed"))) {
+    1
 } else {
     0
 } + if cfg!(any(feature = "pdf", not(feature = "trimmed"))) {
@@ -970,16 +1221,36 @@ static CODECS: [Codec; CODEC_COUNT] = [
     Codec {
         format: &formats::PNG,
         kind: ImageFormat::Png,
-        read: Some(Fidelity::Conditional(
-            "pixels turned upright by the orientation of an eXIf chunk before the image data; 16-bit samples stay 16-bit into PNG, TIFF, and Netpbm and become 8-bit elsewhere (and from interlaced files); metadata (gamma, color profile, text, Exif) is dropped",
-        )),
+        read: Some(Fidelity::Conditional(PNG_STILL_READ)),
+        read_frames: Some(Fidelity::Conditional(PNG_READ)),
         write: Some(Fidelity::Lossless),
+    },
+    #[cfg(any(feature = "animation", not(feature = "trimmed")))]
+    Codec {
+        format: &formats::APNG,
+        kind: ImageFormat::Apng,
+        read: Some(Fidelity::Conditional(PNG_STILL_READ)),
+        read_frames: Some(Fidelity::Conditional(PNG_READ)),
+        write: Some(Fidelity::Lossless),
+    },
+    #[cfg(any(feature = "images", not(feature = "trimmed")))]
+    Codec {
+        format: &formats::GIF,
+        kind: ImageFormat::Gif,
+        read: Some(Fidelity::Conditional(GIF_READ)),
+        read_frames: Some(Fidelity::Conditional(GIF_FRAMES_READ)),
+        write: if cfg!(any(feature = "animation", not(feature = "trimmed"))) {
+            Some(Fidelity::Conditional(GIF_WRITE))
+        } else {
+            None
+        },
     },
     #[cfg(any(feature = "images", not(feature = "trimmed")))]
     Codec {
         format: &formats::BMP,
         kind: ImageFormat::Bmp,
         read: Some(Fidelity::Lossless),
+        read_frames: None,
         write: Some(Fidelity::Lossless),
     },
     #[cfg(any(feature = "images", not(feature = "trimmed")))]
@@ -989,6 +1260,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
         read: Some(Fidelity::Conditional(
             "pixels as decoded, turned upright by their Exif orientation; the color profile and Exif are carried into PNG and JPEG and dropped elsewhere, as are XMP and comments",
         )),
+        read_frames: None,
         write: Some(Fidelity::Lossy(JPEG_LOSS)),
     },
     #[cfg(any(feature = "images", not(feature = "trimmed")))]
@@ -998,6 +1270,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
         read: Some(Fidelity::Conditional(
             "pixels as decoded (a lossy WebP decodes exactly as libwebp does); an animation keeps its first frame; metadata (ICC, Exif, XMP) is dropped, and the Exif orientation is not applied, as browsers do not apply it",
         )),
+        read_frames: Some(Fidelity::Conditional(WEBP_FRAMES_READ)),
         write: Some(Fidelity::Lossless),
     },
     #[cfg(any(feature = "images", not(feature = "trimmed")))]
@@ -1005,6 +1278,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
         format: &formats::QOI,
         kind: ImageFormat::Qoi,
         read: Some(Fidelity::Lossless),
+        read_frames: None,
         write: Some(Fidelity::Lossless),
     },
     #[cfg(any(feature = "images", not(feature = "trimmed")))]
@@ -1012,6 +1286,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
         format: &formats::PBM,
         kind: ImageFormat::Netpbm(Kind::Pbm),
         read: Some(Fidelity::Lossless),
+        read_frames: None,
         write: Some(Fidelity::Lossy(
             "black and white: color becomes luma, alpha is flattened onto white, and gray below half is black",
         )),
@@ -1021,6 +1296,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
         format: &formats::PGM,
         kind: ImageFormat::Netpbm(Kind::Pgm),
         read: Some(Fidelity::Conditional(NETPBM_READ)),
+        read_frames: None,
         write: Some(Fidelity::Conditional(
             "color becomes luma and alpha is flattened onto white",
         )),
@@ -1030,6 +1306,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
         format: &formats::PPM,
         kind: ImageFormat::Netpbm(Kind::Ppm),
         read: Some(Fidelity::Conditional(NETPBM_READ)),
+        read_frames: None,
         write: Some(Fidelity::Conditional("alpha is flattened onto white")),
     },
     #[cfg(any(feature = "images", not(feature = "trimmed")))]
@@ -1037,6 +1314,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
         format: &formats::PAM,
         kind: ImageFormat::Netpbm(Kind::Pam),
         read: Some(Fidelity::Conditional(NETPBM_READ)),
+        read_frames: None,
         write: Some(Fidelity::Lossless),
     },
     #[cfg(any(feature = "images", not(feature = "trimmed")))]
@@ -1046,6 +1324,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
         read: Some(Fidelity::Conditional(
             "the ID field and any TGA 2.0 extension area (thumbnail, author, dates) are dropped",
         )),
+        read_frames: None,
         write: Some(Fidelity::Lossless),
     },
     #[cfg(any(feature = "images", not(feature = "trimmed")))]
@@ -1055,6 +1334,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
         read: Some(Fidelity::Conditional(
             "the first page is read, turned upright by its Orientation tag; 16-bit gray and RGB stay 16-bit into PNG, TIFF, and Netpbm and become 8-bit elsewhere; CMYK becomes RGB, and metadata (resolution, EXIF, ICC, XMP) is dropped",
         )),
+        read_frames: None,
         write: Some(Fidelity::Lossless),
     },
     #[cfg(any(feature = "images", not(feature = "trimmed")))]
@@ -1064,6 +1344,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
         read: Some(Fidelity::Conditional(
             "the largest image is read and the icon's other sizes are dropped",
         )),
+        read_frames: None,
         write: Some(Fidelity::Conditional(
             "the image is the icon's largest size (scaled down to 256 pixels if larger), with the standard smaller sizes added (or the sizes --sizes names), scaled by area averaging",
         )),
@@ -1072,9 +1353,8 @@ static CODECS: [Codec; CODEC_COUNT] = [
     Codec {
         format: &formats::PDF,
         kind: ImageFormat::Pdf,
-        read: Some(Fidelity::Conditional(
-            "the chosen page's largest image is read (--page, the first by default); a page's vector content is not rendered, and other pages and images are dropped",
-        )),
+        read: Some(PDF_READ),
+        read_frames: None,
         write: Some(Fidelity::Lossless),
     },
     #[cfg(any(feature = "heic", not(feature = "trimmed")))]
@@ -1084,6 +1364,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
         read: Some(Fidelity::Conditional(
             "the primary image is read with its crop, rotation, mirroring, and alpha applied; 10-bit samples become 16-bit in PNG, TIFF, and Netpbm and 8-bit elsewhere; the color profile and Exif are carried into PNG, JPEG, and HEIC and dropped elsewhere",
         )),
+        read_frames: None,
         write: Some(Fidelity::Lossy(
             "HEIC is lossy: the image is coded with HEVC at the quality given (50 by default, as heif-enc), 4:2:0 chroma, 16-bit samples at 10 bits; the color profile and Exif are carried",
         )),
@@ -1093,7 +1374,8 @@ static CODECS: [Codec; CODEC_COUNT] = [
         format: &formats::SVG,
         kind: ImageFormat::Svg,
         read: Some(Fidelity::Lossy(SVG_LOSS)),
-        write: None,
+        read_frames: None,
+        write: Some(Fidelity::Lossy(TRACE_LOSS)),
     },
     #[cfg(any(feature = "images", not(feature = "trimmed")))]
     Codec {
@@ -1102,6 +1384,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
         read: Some(Fidelity::Conditional(
             "the largest image is read; the cursor's other sizes and its hotspot are dropped",
         )),
+        read_frames: None,
         write: None,
     },
 ];
@@ -1129,6 +1412,14 @@ fn combine(read: &Fidelity, write: &Fidelity) -> Fidelity {
     }
 }
 
+/// What reads a codec's files: an APNG is read as the PNG it is.
+fn read_kind(kind: ImageFormat) -> ImageFormat {
+    match kind {
+        ImageFormat::Apng => ImageFormat::Png,
+        other => other,
+    }
+}
+
 /// Every pair between two codecs, built once.
 pub fn pairs() -> &'static [ImagePair] {
     static PAIRS: OnceLock<Vec<ImagePair>> = OnceLock::new();
@@ -1145,13 +1436,24 @@ pub fn pairs() -> &'static [ImagePair] {
                 if from.format.id == to.format.id {
                     continue;
                 }
+                // A page's vectors are not read, and a tracing of its
+                // largest picture is not what a drawing of it means.
+                if from.kind == ImageFormat::Pdf && to.kind == ImageFormat::Svg {
+                    continue;
+                }
                 let name = format!("{}-to-{}", from.format.id, to.format.id);
+                let (reads, writes) = (read_kind(from.kind), to.kind);
+                let read = match &from.read_frames {
+                    #[cfg(any(feature = "animation", not(feature = "trimmed")))]
+                    Some(frames) if super::frames::holds_frames(reads, writes, false) => frames,
+                    _ => read,
+                };
                 pairs.push(ImagePair {
                     name: Box::leak(name.into_boxed_str()),
                     from: from.format,
                     to: to.format,
-                    read: from.kind,
-                    write: to.kind,
+                    read: reads,
+                    write: writes,
                     // A JPEG goes into a PDF as it is: nothing is decoded.
                     fidelity: if from.kind == ImageFormat::Jpeg && to.kind == ImageFormat::Pdf {
                         Fidelity::Lossless
@@ -1167,7 +1469,8 @@ pub fn pairs() -> &'static [ImagePair] {
 
 /// The pair that reads and writes `format` itself, for an image resized
 /// into its own format (`photo.jpg` to `thumb.jpg`); `None` for a format
-/// with no reader or no writer, and for PDF, whose pages are not images.
+/// with no reader or no writer, for PDF, whose pages are not images, and
+/// for SVG, which would be drawn and traced again.
 /// These are not in the registry: with nothing resized there is nothing
 /// to convert.
 pub fn same_format(format: &'static Format) -> Option<&'static Entry> {
@@ -1178,15 +1481,17 @@ pub fn same_format(format: &'static Format) -> Option<&'static Entry> {
             let (Some(read), Some(write)) = (&codec.read, &codec.write) else {
                 continue;
             };
-            if codec.kind == ImageFormat::Pdf {
+            if matches!(codec.kind, ImageFormat::Pdf | ImageFormat::Svg) {
                 continue;
             }
             let id = codec.format.id;
+            #[cfg(any(feature = "animation", not(feature = "trimmed")))]
+            let read = codec.read_frames.as_ref().unwrap_or(read);
             let pair: &'static ImagePair = Box::leak(Box::new(ImagePair {
                 name: Box::leak(format!("{id}-to-{id}").into_boxed_str()),
                 from: codec.format,
                 to: codec.format,
-                read: codec.kind,
+                read: read_kind(codec.kind),
                 write: codec.kind,
                 fidelity: combine(read, write),
             }));
@@ -1226,7 +1531,7 @@ pub fn pair(from: &str, to: &str) -> &'static ImagePair {
 }
 
 /// Reads a picture held in memory into `sink`, its format told by its
-/// first bytes (PNG, JPEG, WebP, BMP, TIFF, QOI, ICO, HEIC): the pictures a
+/// first bytes (PNG, JPEG, WebP, GIF, BMP, TIFF, QOI, ICO, HEIC): the pictures a
 /// document carries, set into a PDF.
 pub fn decode_image(bytes: &[u8], sink: &mut dyn RowSink) -> std::io::Result<()> {
     let format = if bytes.starts_with(b"\x89PNG") {
@@ -1235,6 +1540,8 @@ pub fn decode_image(bytes: &[u8], sink: &mut dyn RowSink) -> std::io::Result<()>
         ImageFormat::Jpeg
     } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
         ImageFormat::Webp
+    } else if bytes.starts_with(b"GIF8") {
+        ImageFormat::Gif
     } else if bytes.starts_with(b"BM") {
         ImageFormat::Bmp
     } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
@@ -1299,7 +1606,11 @@ mod tests {
             .iter()
             .filter(|codec| codec.read.is_some() && codec.write.is_some())
             .count();
-        assert_eq!(pairs().len(), readers * writers - both);
+        // But PDF into SVG: its pages are not traced.
+        let traces = CODECS.iter().any(|codec| codec.kind == ImageFormat::Svg);
+        let reads_pdf = CODECS.iter().any(|codec| codec.kind == ImageFormat::Pdf);
+        let untraced = usize::from(traces && reads_pdf);
+        assert_eq!(pairs().len(), readers * writers - both - untraced);
     }
 
     /// A test image: a gradient with noise, `channels` bytes a pixel,

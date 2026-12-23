@@ -448,9 +448,14 @@ impl MediaSink for FlacStreamWriter<'_> {
         };
         self.info = StreamInfo::parse(info_bytes)
             .map_err(|_| cannot_hold("the FLAC stream's description is damaged"))?;
-        if !header.chapters.is_empty() || !header.attachments.is_empty() {
+        if !header.chapters.is_empty() {
             self.notes
-                .lose("chapters and attachments are dropped: a FLAC file does not hold them");
+                .lose("chapters are dropped: a FLAC file does not hold them");
+        }
+        if !header.attachments.is_empty() {
+            let names = header.attachments.iter().map(|file| file.name.as_str());
+            self.notes
+                .lose(crate::media::said::attachments_left_out(names));
         }
         let mut tags = header.metadata.clone();
         tags.tags.extend(track.tags.iter().cloned());

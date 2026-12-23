@@ -11,12 +11,13 @@
 //!   stream in a file and says what the stream is (`Described`): the
 //!   WAV and AIFF chunk walks (`io::wav::locate`, `io::aiff::locate`
 //!   over `pcm::PcmFile`), the FLAC, MP3 and ADTS framers
-//!   (`io::flac::packets`, `io::mp3::packets`, `io::aac::packets`), and,
+//!   (`io::flac::packets`, `io::mp3::packets`, `io::aac::packets`), the
+//!   packets of an ASF file (`io::asf::packets`), and,
 //!   in a build with the media family, the
 //!   first audio track of an MP4, MOV, M4A, Matroska, WebM, Ogg or
 //!   MPEG-TS file through the containers' own demuxers (`carried`).
 //! - A **packet decoder** (`PacketDecoder`) turns one packet into
-//!   samples: PCM, FLAC, MP3, AAC, ALAC, Vorbis and Opus
+//!   samples: PCM, FLAC, MP3, AAC, ALAC, WMA, Vorbis and Opus
 //!   (`codecs`). `decoder_for` is the list of them; a codec there is no
 //!   decoder for is refused by name (`DecodeError::Unsupported`), and
 //!   adding one is an `impl PacketDecoder` and a line in that list.
@@ -186,6 +187,10 @@ pub enum Coding {
     Vorbis,
     /// Opus: the setup is the `OpusHead`.
     Opus,
+    /// Windows Media Audio 1 or 2: the setup is the WAVEFORMATEX and
+    /// what follows it. A packet is one or more of the codec's packets,
+    /// end to end; an empty one, after the last, gives the last overlap.
+    Wma,
     /// A codec there is no decoder for, by the name a host is given.
     Other(String),
 }
@@ -207,6 +212,7 @@ impl Coding {
             Coding::Alac => "alac",
             Coding::Vorbis => "vorbis",
             Coding::Opus => "opus",
+            Coding::Wma => "wma",
             Coding::Other(name) => name,
         }
     }
@@ -338,6 +344,14 @@ pub trait PacketDecoder {
     /// packet does not follow the last.
     fn reset(&mut self);
 
+    /// `reset`, told the decode-line frame the next packet starts at: for
+    /// a decoder part of whose output goes by its place in the stream
+    /// (WMA's noise), so that it is the same wherever the decoding
+    /// started.
+    fn reset_at(&mut self, _frame: u64) {
+        self.reset();
+    }
+
     /// The packets before a seek point that must be decoded, and their
     /// output thrown away, for the output from the seek point on to be
     /// what decoding from the start gives (a bit reservoir, an
@@ -378,6 +392,7 @@ pub fn decoder_for(setup: &Setup<'_>) -> Result<Box<dyn PacketDecoder>, DecodeEr
         Coding::Alac => Box::new(codecs::AlacDecoder::new(setup)?),
         Coding::Vorbis => codecs::vorbis(setup)?,
         Coding::Opus => Box::new(codecs::OpusDecoder::new(setup)?),
+        Coding::Wma => Box::new(codecs::WmaDecoder::new(setup)?),
         Coding::Other(name) => {
             let message = refused::words(name, setup.private)
                 .unwrap_or_else(|| format!("{name} audio is not decoded in this build"));
@@ -389,8 +404,9 @@ pub fn decoder_for(setup: &Setup<'_>) -> Result<Box<dyn PacketDecoder>, DecodeEr
 /// A warning's name for a host, from its words (`PacketDecoder::notes`
 /// and the reading's warnings): `he-aac-core-only`, `he-aac-ps-left-out`,
 /// `aac-channel-left-out`, `aac-coupling-left-out`,
-/// `aac-damaged-silence`, `packets-dropped`, `opus-concealed`,
-/// `ogg-links-dropped`, `ogg-start-by-position`, and
+/// `aac-damaged-silence`, `wma-damaged-silence`, `packets-dropped`,
+/// `opus-concealed`, `ogg-links-dropped`, `ogg-start-by-position`,
+/// `asf-start-by-time`, `asf-cut-short`, and
 /// `decoder-note` for any other. The words stay the decoders'; a new
 /// note gets its name here (`tests::every_note_has_a_name`).
 pub fn warning_code(message: &str) -> &'static str {
@@ -406,12 +422,18 @@ pub fn warning_code(message: &str) -> &'static str {
         "aac-coupling-left-out"
     } else if message.ends_with("damaged AAC packets are silence") {
         "aac-damaged-silence"
+    } else if message.ends_with("damaged WMA frames are silence") {
+        "wma-damaged-silence"
     } else if message.ends_with("packets whose framing is damaged are dropped") {
         "packets-dropped"
     } else if message.contains("Opus frames were empty or switched modes") {
         "opus-concealed"
     } else if message.starts_with("the start was found by the Ogg pages' positions") {
         "ogg-start-by-position"
+    } else if message.starts_with("the start was found by the times of the ASF file") {
+        "asf-start-by-time"
+    } else if message.starts_with("the file is cut short:") {
+        "asf-cut-short"
     } else {
         "decoder-note"
     }
@@ -421,7 +443,10 @@ pub fn warning_code(message: &str) -> &'static str {
 /// wrong with it. A healthy file's jump is no loss, and a warning said of
 /// every file is read by nobody.
 pub fn is_remark(message: &str) -> bool {
-    warning_code(message) == "ogg-start-by-position"
+    matches!(
+        warning_code(message),
+        "ogg-start-by-position" | "asf-start-by-time"
+    )
 }
 
 /// What a packet source says of its stream, settled before the first
@@ -429,7 +454,7 @@ pub fn is_remark(message: &str) -> bool {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Described {
     /// The file's format: `wav`, `aiff`, `flac`, `mp3`, `mp4`, `mov`,
-    /// `matroska`, `webm`, `ogg`, `mpegts`.
+    /// `matroska`, `webm`, `ogg`, `mpegts`, `asf`.
     pub container: &'static str,
     pub coding: Coding,
     /// The codec's setup, for `Setup::private`.
@@ -521,6 +546,13 @@ pub trait Packets {
     /// tags and the tracks it has besides.
     fn beside(&self) -> Beside {
         Beside::default()
+    }
+
+    /// Bytes met so far where a packet was looked for that are none (a
+    /// tag aside), and whether the last packet is cut short and dropped:
+    /// for a source that finds its packets in the file's bytes.
+    fn passed(&self) -> (u64, bool) {
+        (0, false)
     }
 
     /// What the file's reader passed over or could not read so far,
@@ -628,6 +660,15 @@ mod tests {
             (
                 "the start was found by the Ogg pages' positions without reading all before it: if pages are missing there, what is given lies later than in a whole decode",
                 "ogg-start-by-position",
+            ),
+            ("2 damaged WMA frames are silence", "wma-damaged-silence"),
+            (
+                "the start was found by the times of the ASF file's packets without reading all before it: if packets are missing there, what is given lies later than in a whole decode",
+                "asf-start-by-time",
+            ),
+            (
+                "the file is cut short: 7 of the data packets its header counts are there",
+                "asf-cut-short",
             ),
             ("anything else", "decoder-note"),
         ];
