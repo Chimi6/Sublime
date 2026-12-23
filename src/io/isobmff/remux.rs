@@ -25,6 +25,9 @@ pub struct Options {
     pub brand: Brand,
     pub keep_video: bool,
     pub keep_audio: bool,
+    /// Keep the subtitle tracks. The text track that names a kept
+    /// track's chapters is none of them.
+    pub keep_subtitles: bool,
     /// Keep only this audio track, counted from 1 among the audio
     /// tracks.
     pub audio_track: Option<u32>,
@@ -49,6 +52,7 @@ impl Options {
             brand,
             keep_video: true,
             keep_audio: true,
+            keep_subtitles: true,
             audio_track: None,
             strip: false,
             rotate: None,
@@ -127,6 +131,41 @@ fn times(table: &TrackTable, movie_scale: u32) -> Vec<(f64, f64)> {
     found
 }
 
+/// The references of a `tref` payload: each box's kind and the ids of
+/// the tracks it names.
+fn references(tref: &[u8]) -> Vec<([u8; 4], Vec<u32>)> {
+    let word = |bytes: &[u8]| -> Option<u32> { Some(u32::from_be_bytes(bytes.try_into().ok()?)) };
+    let mut found = Vec::new();
+    let mut rest = tref;
+    while let (Some(size), Some(kind)) = (rest.get(..4).and_then(word), rest.get(4..8)) {
+        let Some(body) = rest.get(8..size as usize) else {
+            break;
+        };
+        let ids = body.chunks_exact(4).filter_map(word).collect();
+        found.push(([kind[0], kind[1], kind[2], kind[3]], ids));
+        rest = &rest[size as usize..];
+    }
+    found
+}
+
+/// A `tref` payload with only its references to the tracks `ids`
+/// (sorted), when it has any.
+fn referring(tref: &[u8], ids: &[u32]) -> Option<Vec<u8>> {
+    let mut kept = Vec::new();
+    for (kind, mut named) in references(tref) {
+        named.retain(|id| ids.binary_search(id).is_ok());
+        if named.is_empty() {
+            continue;
+        }
+        kept.extend_from_slice(&(8 + 4 * named.len() as u32).to_be_bytes());
+        kept.extend_from_slice(&kind);
+        for id in named {
+            kept.extend_from_slice(&id.to_be_bytes());
+        }
+    }
+    (!kept.is_empty()).then_some(kept)
+}
+
 /// Applies `options` to `movie`: which tracks stay, where they are cut,
 /// how they are shown, and what is carried beside them.
 pub fn prepare(mut movie: Movie, options: &Options) -> Result<Prepared, MediaError> {
@@ -168,6 +207,16 @@ pub fn prepare(mut movie: Movie, options: &Options) -> Result<Prepared, MediaErr
             }
         }
     }
+
+    let mut chapter_tracks: Vec<u32> = movie
+        .tracks
+        .iter()
+        .filter_map(|table| table.tref.as_deref())
+        .flat_map(references)
+        .filter(|(kind, _)| kind == b"chap")
+        .flat_map(|(_, ids)| ids)
+        .collect();
+    crate::order::sort(&mut chapter_tracks);
 
     // Which tracks stay.
     let every_track = movie.tracks.len();
@@ -226,6 +275,12 @@ pub fn prepare(mut movie: Movie, options: &Options) -> Result<Prepared, MediaErr
                         .losses
                         .push(format!("track {id} (timed metadata) was removed"));
                     false
+                } else if table.track.kind == TrackKind::Subtitle
+                    && !options.keep_subtitles
+                    && !(described && chapter_tracks.binary_search(&id).is_ok())
+                {
+                    notes.losses.push(said::left_out("subtitle", &name));
+                    false
                 } else if options.brand == Brand::M4a || (!same_flavor && described) {
                     notes.losses.push(format!(
                         "track {id} ({name}) was left out: it does not carry over to this container"
@@ -280,7 +335,15 @@ pub fn prepare(mut movie: Movie, options: &Options) -> Result<Prepared, MediaErr
         };
         return Err(MediaError::unsupported(wanted));
     }
-    let dropped_some = kept.len() != every_track;
+    // A reference to a track left out goes with it; the others stay (a
+    // file without its subtitles keeps its chapters).
+    if kept.len() != every_track {
+        let mut ids: Vec<u32> = kept.iter().map(|table| table.track.id).collect();
+        crate::order::sort(&mut ids);
+        for table in &mut kept {
+            table.tref = table.tref.take().and_then(|tref| referring(&tref, &ids));
+        }
+    }
     movie.tracks = kept;
 
     if options.start.is_some() || options.end.is_some() {
@@ -388,7 +451,7 @@ pub fn prepare(mut movie: Movie, options: &Options) -> Result<Prepared, MediaErr
             creation: if options.strip { 0 } else { table.creation },
             modification: if options.strip { 0 } else { table.modification },
             udta: table.udta.take().filter(|_| same_flavor && !options.strip),
-            tref: table.tref.take().filter(|_| !dropped_some),
+            tref: table.tref.take(),
         };
         outs.push((entry, look));
     }

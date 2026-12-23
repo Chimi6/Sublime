@@ -78,6 +78,7 @@ impl AudioCodec {
 pub struct CopyOptions {
     pub no_audio: bool,
     pub no_video: bool,
+    pub no_subtitles: bool,
     /// The one audio track to keep, counted from 1.
     pub audio_track: Option<u32>,
     pub strip_metadata: bool,
@@ -114,7 +115,8 @@ pub struct UnsupportedStream {
 /// (`nothing_left`) it was asked for, these were dropped, and no stream
 /// was left to write.
 /// A copy never re-encodes, so the choices are another container,
-/// leaving the stream out (`--no-video`, `--no-audio`), or
+/// leaving the stream out (`--no-video`, `--no-audio`,
+/// `--no-subtitles`), or
 /// `--drop-unsupported`. The error a converter returns carries this as
 /// its message (`Display`); the event beside it
 /// (`Event::StreamsUnsupported`) carries it whole, for a caller that
@@ -164,6 +166,7 @@ impl StreamsUnsupported {
 pub enum Remedy {
     NoVideo,
     NoAudio,
+    NoSubtitles,
     DropUnsupported,
 }
 
@@ -173,6 +176,7 @@ impl Remedy {
         match self {
             Remedy::NoVideo => "--no-video",
             Remedy::NoAudio => "--no-audio",
+            Remedy::NoSubtitles => "--no-subtitles",
             Remedy::DropUnsupported => "--drop-unsupported",
         }
     }
@@ -254,7 +258,11 @@ impl StreamsUnsupported {
             );
         }
         let mut flags: Vec<&str> = Vec::new();
-        for (kind, remedy) in [("video", Remedy::NoVideo), ("audio", Remedy::NoAudio)] {
+        for (kind, remedy) in [
+            ("video", Remedy::NoVideo),
+            ("audio", Remedy::NoAudio),
+            ("subtitle", Remedy::NoSubtitles),
+        ] {
             if self.streams.iter().any(|stream| stream.kind == kind) {
                 flags.push(name(remedy));
             }
@@ -400,16 +408,17 @@ mod tests {
         };
         assert_eq!(
             two.to_string(),
-            "mp4 cannot hold track 2 (audio, vorbis; mkv, webm and ogg can) or track 3 (subtitle, text; mkv can) or track 4 (audio, mkv:A_MPEG/L2; no container written here can). Streams are copied, never re-encoded: convert to a container that holds them, leave the tracks out (--no-audio), or pass --drop-unsupported to drop what mp4 cannot hold (each reported as a loss)"
+            "mp4 cannot hold track 2 (audio, vorbis; mkv, webm and ogg can) or track 3 (subtitle, text; mkv can) or track 4 (audio, mkv:A_MPEG/L2; no container written here can). Streams are copied, never re-encoded: convert to a container that holds them, leave the tracks out (--no-audio, --no-subtitles), or pass --drop-unsupported to drop what mp4 cannot hold (each reported as a loss)"
         );
         // Another front end's names for the options.
         let named = two.message(|remedy| match remedy {
             Remedy::NoVideo => "noVideo",
             Remedy::NoAudio => "noAudio",
+            Remedy::NoSubtitles => "noSubtitles",
             Remedy::DropUnsupported => "dropUnsupported",
         });
         assert!(named.ends_with(
-            "leave the tracks out (noAudio), or pass dropUnsupported to drop what mp4 cannot hold (each reported as a loss)"
+            "leave the tracks out (noAudio, noSubtitles), or pass dropUnsupported to drop what mp4 cannot hold (each reported as a loss)"
         ));
         assert_eq!(two.code(), "stream-unsupported");
         let empty = one.left_nothing();

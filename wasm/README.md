@@ -141,7 +141,7 @@ The options are `quality`, `effort`, `sheet`, `page`, and `delimiter`,
 the resize options every image writer takes: `width`, `height`,
 `fit` (`contain`, `cover`, `fill`, `inside`), `scale`, and for ICO
 `sizes` (see `DOCS/RESIZING.md`), and those of the media containers:
-`no-audio`, `no-video`, `audio-track`, `strip-metadata`, `rotate`,
+`no-audio`, `no-video`, `no-subtitles`, `audio-track`, `strip-metadata`, `rotate`,
 `start`, `end`, `layout` and `drop-unsupported` (see Video and audio
 files below), ADTS's `adts-tags` and M4A's `codec` (see AAC and M4A). Two more
 types come with them: `boolean`, and `time` (seconds as a number, or
@@ -846,7 +846,7 @@ is written: `status` is `failed` and `error` says which streams and what
 holds each (see Errors below). A whole stream does not vanish unasked: a
 page that only checks `status.startsWith("converted")` never ships a
 video without its picture or its sound. To go ahead anyway, leave the
-stream out (`noVideo`, `noAudio`, `audioTrack`) or pass
+stream out (`noVideo`, `noAudio`, `noSubtitles`, `audioTrack`) or pass
 `dropUnsupported: true`, which drops each such stream and reports it in
 `losses` ("track 2 (audio, vorbis) was dropped: mp4 does not hold it").
 Two things are left out without being asked, each with its loss, because
@@ -863,6 +863,7 @@ each, as for any format; a name may be written `noAudio` or
 |---|---|---|---|
 | `no-audio` | boolean | leaves the audio tracks out | every container that holds video |
 | `no-video` | boolean | leaves the video tracks out (writing `m4a` does it by itself) | the same |
+| `no-subtitles` | boolean | leaves the subtitle tracks out (a film with subtitles into `mp4`, which cannot hold them); chapters are not subtitles and stay where the target holds them | the same |
 | `audio-track` | integer, from 1 | keeps only that audio track | all |
 | `drop-unsupported` | boolean | drops each video, audio or subtitle stream the target cannot hold, with a loss, where the copy is otherwise refused | all |
 | `strip-metadata` | boolean | leaves out tags, cover art, creation dates, names, chapter titles, timed-metadata tracks | all |
@@ -898,7 +899,8 @@ if (out.error?.code === "stream-unsupported") {
   // Offer what holds everything, or to go ahead without those streams:
   const kinds = new Set(out.error.streams.map((stream) => stream.kind));
   const dropped = sublime.convert(bytes, "mkv", "webm", { dropUnsupported: true });
-  // or { noVideo: kinds.has("video"), noAudio: kinds.has("audio") }; or re-encode.
+  // or { noVideo: kinds.has("video"), noAudio: kinds.has("audio"),
+  //      noSubtitles: kinds.has("subtitle") }; or re-encode.
 }
 ```
 
@@ -918,7 +920,8 @@ if (out.error?.code === "stream-unsupported") {
   stream as it is, empty when none does.
 
 Nothing is written of a refused copy. The message names the options
-as a page passes them (`noVideo`, `noAudio`, `dropUnsupported`). On the
+as a page passes them (`noVideo`, `noAudio`, `noSubtitles`,
+`dropUnsupported`). On the
 command line the same refusal, naming its flags (`--no-video`), is exit
 code 1 with the message, and with `--log-format json` an
 event beside the error: `{"event":"streams_unsupported","converter":

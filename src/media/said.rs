@@ -11,7 +11,8 @@
 pub const TAGS_REMOVED: &str = "tags and other metadata were removed";
 
 /// A track of `kind` (`video`, `audio`, `subtitle`) was left out
-/// because the copy was asked to (`--no-video`, `--no-audio`), or
+/// because the copy was asked to (`--no-video`, `--no-audio`,
+/// `--no-subtitles`), or
 /// because the target is sound alone.
 pub fn left_out(kind: &str, codec: &str) -> String {
     format!("the {kind} track ({codec}) was left out")

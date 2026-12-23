@@ -94,6 +94,8 @@ pub mod markdown_to_pages;
 pub mod markdown_to_text;
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
 pub mod media;
+#[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
+pub mod mp3_copy;
 #[cfg(any(feature = "game", not(feature = "trimmed")))]
 pub mod n64;
 #[cfg(any(

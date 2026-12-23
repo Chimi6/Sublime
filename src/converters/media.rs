@@ -6,7 +6,7 @@
 //! subtitle track the target cannot hold is not dropped unasked: the
 //! copy is refused, naming each such track and the containers that
 //! hold it (`StreamsUnsupported`), unless the track was left out
-//! (`--no-video`, `--no-audio`, `--audio-track`) or dropping was asked
+//! (`--no-video`, `--no-audio`, `--no-subtitles`, `--audio-track`) or dropping was asked
 //! for (`--drop-unsupported`), which reports each as a loss. A target
 //! that is sound alone (Ogg as written here, Opus, FLAC, M4A) leaves
 //! pictures and text out by its nature, with a loss each.
@@ -621,6 +621,7 @@ impl Converter for IntoIso {
             options.push(Setting::Rotate);
             options.push(Setting::NoAudio);
             options.push(Setting::NoVideo);
+            options.push(Setting::NoSubtitles);
         }
         // A FLAC file's frames are what `--codec copy` and `flac` keep.
         if self.brand == Brand::M4a && self.read == Container::Flac {
@@ -688,7 +689,7 @@ impl FromIso {
                             .audio_track
                             .is_none_or(|wanted| wanted == audio_number)
                 }
-                TrackKind::Subtitle => !sound_alone,
+                TrackKind::Subtitle => !sound_alone && !options.no_subtitles,
                 TrackKind::Other => false,
             };
             if asked {
@@ -808,6 +809,7 @@ impl Converter for FromIso {
         if from.id != formats::M4A.id {
             options.push(Setting::NoAudio);
             options.push(Setting::NoVideo);
+            options.push(Setting::NoSubtitles);
         }
         options
     }
@@ -964,6 +966,7 @@ impl Converter for MediaPair {
         if reads & (codecs::WEB_VIDEO | codecs::THEORA | codecs::BROADCAST) != 0 {
             options.push(Setting::NoAudio);
             options.push(Setting::NoVideo);
+            options.push(Setting::NoSubtitles);
         }
         if self.read != Container::Flac {
             options.push(Setting::AudioTrack);

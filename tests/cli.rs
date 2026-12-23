@@ -1302,6 +1302,34 @@ fn a_movie_from_a_pipe_is_read_and_written_to_one() {
     );
 }
 
+/// `--no-subtitles` lets a copy go ahead that its subtitles stop, and
+/// the refusal names the flag.
+#[test]
+fn a_copy_leaves_the_subtitles_out() {
+    let input = fixture("containers/h264-aac-srt.mkv");
+    let output = temp_path("no-subtitles.mp4");
+    let refused = run(&["convert", input.to_str().unwrap(), output.to_str().unwrap()]);
+    assert_eq!(code(&refused), 1);
+    assert!(
+        stderr(&refused).contains("leave the track out (--no-subtitles)"),
+        "{}",
+        stderr(&refused)
+    );
+    let copied = run(&[
+        "convert",
+        input.to_str().unwrap(),
+        output.to_str().unwrap(),
+        "--no-subtitles",
+    ]);
+    assert_eq!(code(&copied), 2, "{}", stderr(&copied));
+    assert!(
+        stderr(&copied).contains("the subtitle track (text) was left out"),
+        "{}",
+        stderr(&copied)
+    );
+    let _ = std::fs::remove_file(&output);
+}
+
 /// A copy that drops what the target cannot hold, as asked, and has
 /// nothing left to write fails saying so, with the dropped streams in
 /// the JSON log under their own code.

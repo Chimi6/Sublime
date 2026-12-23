@@ -14,13 +14,15 @@ and `("mkv")`, its tracks from `media::webcodecs`).
 
 - `mkv` and `webm` to each other, to `ogg`, `opus` and `flac` (the audio
   tracks those hold), and into themselves (a recording gets its index
-  and length; with `--no-audio`, `--no-video`, `--audio-track`, `--strip-metadata`,
+  and length; with `--no-audio`, `--no-video`, `--no-subtitles`,
+  `--audio-track`, `--strip-metadata`,
   `--start`, `--end`, a file is filtered or cut): shipped, streams
   copied bit for bit.
 - From `ogg`, `opus`, `flac` and `ts` into `mkv` (and `webm` where the
   codec allows): shipped.
 - The sound decoded, with both the audio and the media family: `mkv`
-  and `webm` to `wav`, `aiff`, `flac` and `mp3` (`converters::decode`,
+  and `webm` to `wav`, `aiff`, `flac` and `mp3` (an MP3 track into `mp3`
+  is copied: `DOCS/formats/mp3.md`; `converters::decode`,
   through `audio::decode` as `decodeAudio` decodes it: the first audio
   track or `--audio-track`'s, of Vorbis, Opus, FLAC, AAC, ALAC, MP3 or
   uncompressed samples; video and other tracks dropped, a loss). A FLAC

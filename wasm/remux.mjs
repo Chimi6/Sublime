@@ -84,6 +84,7 @@ const OPTIONS = [
   { "no-audio": true },
   { "no-video": true, "strip-metadata": true },
   { "audio-track": 2 },
+  { noSubtitles: true },
   { dropUnsupported: true },
   { "drop-unsupported": true, noAudio: true },
   { start: 0.2, end: 0.9 },

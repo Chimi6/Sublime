@@ -175,6 +175,7 @@ for every container:
 |---|---|---|
 | `--no-audio` | `no_audio` | leave the audio tracks out |
 | `--no-video` | `no_video` | leave the video tracks out |
+| `--no-subtitles` | `no_subtitles` | leave the subtitle tracks out; the text track that names an MP4's chapters is not one of them and stays, linked to the tracks kept |
 | `--audio-track <n>` | `audio_track` | keep only the nth audio track, from 1 |
 | `--strip-metadata` | `strip_metadata` | no tags, cover art, dates, names, timed-metadata tracks |
 | `--rotate <90\|180\|270>` | `rotate` | turn the picture, on top of any turn it has (metadata only) |
@@ -188,8 +189,8 @@ not go used to be one more loss line under `converted-with-loss`
 (Matroska with H.264 into WebM gave a WebM of the sound alone; WebM with
 Vorbis into MP4 a silent MP4). Now every pair refuses such a copy before
 it writes anything, for every video, audio and subtitle track that was
-asked for (not left out by `--no-video`, `--no-audio` or
-`--audio-track`) and that the target cannot hold, and says so twice: the
+asked for (not left out by `--no-video`, `--no-audio`,
+`--no-subtitles` or `--audio-track`) and that the target cannot hold, and says so twice: the
 converter's error is `ConvertError::Unsupported` with the words
 (`StreamsUnsupported`'s `Display`: each track, the containers that hold
 it, and the three ways on), and beside it goes

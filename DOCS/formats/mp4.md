@@ -21,7 +21,8 @@ a stream copy. The model it converts through is `DOCS/formats/media.md`.
 - Benchmarks against `ffmpeg -c copy`, MP4Box and the `mp4` and
   `mp4parse` crates: `DOCS/benchmarks/mp4-remux.md`.
 - The sound decoded, with both the audio and the media family: `mp4`,
-  `mov` and `3gp` to `wav`, `aiff`, `flac` and `mp3`
+  `mov` and `3gp` to `wav`, `aiff`, `flac` and `mp3` (an MP3 track into
+  `mp3` is copied: `DOCS/formats/mp3.md`)
   (`converters::decode`, through `audio::decode` as `decodeAudio`
   decodes it: the first audio track or `--audio-track`'s, of AAC, ALAC,
   FLAC, MP3, Opus or uncompressed samples, the edit list applied; video
@@ -60,6 +61,7 @@ muxer writes. Hostile inputs: `scripts/gen-media-hostile.py`.
 |---|---|
 | `--no-audio` | leaves the audio tracks out |
 | `--no-video` | leaves the video tracks out (what writing `.m4a` does by itself) |
+| `--no-subtitles` | leaves the subtitle tracks out; the text track that names the chapters stays |
 | `--audio-track <n>` | keeps only the nth audio track, from 1 |
 | `--drop-unsupported` | drops each video, audio or subtitle track the target cannot hold, with a loss; without it a copy with such a track is refused (exit code 1), naming each track and the containers that hold it: `DOCS/formats/media.md`, "A stream the target cannot hold" |
 | `--strip-metadata` | leaves out tags, cover art, creation dates, track and handler names, timed-metadata tracks |

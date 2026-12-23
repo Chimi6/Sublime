@@ -1879,7 +1879,7 @@ fn a_stream_the_target_cannot_hold_is_refused_unless_dropping_is_asked_for() {
     );
     assert_eq!(
         message,
-        "webm cannot hold track 1 (video, h264; mkv, mp4 and mov can) or track 2 (audio, aac; mkv, mp4, mov and m4a can) or track 3 (subtitle, text; mkv can). Streams are copied, never re-encoded: convert to a container that holds them, leave the tracks out (--no-video, --no-audio), or pass --drop-unsupported to drop what webm cannot hold (each reported as a loss)"
+        "webm cannot hold track 1 (video, h264; mkv, mp4 and mov can) or track 2 (audio, aac; mkv, mp4, mov and m4a can) or track 3 (subtitle, text; mkv can). Streams are copied, never re-encoded: convert to a container that holds them, leave the tracks out (--no-video, --no-audio, --no-subtitles), or pass --drop-unsupported to drop what webm cannot hold (each reported as a loss)"
     );
     // Left out, a stream is not what the copy is refused for.
     let muted = CopyOptions {
@@ -1922,6 +1922,32 @@ fn a_stream_the_target_cannot_hold_is_refused_unless_dropping_is_asked_for() {
     assert_eq!(lanes_of_mp4(&mp4).len(), 2);
     assert!(
         losses.contains(&"track 3 (subtitle, text) was dropped: mp4 does not hold it".to_string()),
+        "{losses:?}"
+    );
+
+    // Left out by asking, the same in every family.
+    let unsubtitled = || CopyOptions {
+        no_subtitles: true,
+        ..CopyOptions::default()
+    };
+    for to in ["mp4", "mov", "mkv"] {
+        let (made, losses, _) = cross(&mkv, "mkv", to, unsubtitled()).expect("no subtitles");
+        let left = if to == "mkv" {
+            lanes_of_stream(Container::Matroska, &made)
+        } else {
+            lanes_of_mp4(&made)
+        };
+        assert_eq!(left.len(), 2, "{to}");
+        assert!(
+            losses.contains(&"the subtitle track (text) was left out".to_string()),
+            "{to}: {losses:?}"
+        );
+    }
+    assert!(cross(&subtitled, "mp4", "mkv", plain()).is_err());
+    let (made, losses, _) = cross(&subtitled, "mp4", "mkv", unsubtitled()).expect("no subtitles");
+    assert_eq!(lanes_of_stream(Container::Matroska, &made).len(), 2);
+    assert!(
+        losses.contains(&"the subtitle track (text) was left out".to_string()),
         "{losses:?}"
     );
 

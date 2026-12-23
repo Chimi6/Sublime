@@ -52,8 +52,8 @@ pub struct DecodePair {
     fidelity: Fidelity,
 }
 
-/// Whether a file of `format` may carry AAC: Ogg, Opus and WebM files
-/// do not.
+/// Whether a file of `format` may carry AAC, and MP3: Ogg, Opus and WebM
+/// files do not.
 fn carries_aac(format: &Format) -> bool {
     let carriers = [
         &formats::MP4,
@@ -70,6 +70,14 @@ impl DecodePair {
     /// decodes and encodes only a track of another codec).
     fn copies_aac(&self) -> bool {
         self.write == AudioFormat::Aac && carries_aac(self.from)
+    }
+
+    /// Whether the pair copies an MP3 track into an MP3 file (and
+    /// decodes and encodes only a track of another codec). A WebM file
+    /// is not to hold one, but some do; Ogg has no form for it.
+    fn copies_mp3(&self) -> bool {
+        self.write == AudioFormat::Mp3
+            && (carries_aac(self.from) || self.from.id == formats::WEBM.id)
     }
 
     pub const fn entry(&'static self) -> Entry {
@@ -102,6 +110,19 @@ impl Converter for DecodePair {
             }
             rewound.rewind()?;
         }
+        if self.copies_mp3() {
+            use crate::converters::aac_copy::Copied;
+            use crate::converters::mp3_copy;
+            match mp3_copy::into_mp3(&mut rewound, self.name, output, context)? {
+                Copied::Done => return Ok(()),
+                Copied::Declined(why) => {
+                    rewound.rewind()?;
+                    decode_into(&mut rewound, self.write, self.name, output, context)?;
+                    mp3_copy::declined(self.name, why, context);
+                    return Ok(());
+                }
+            }
+        }
         if self.write == AudioFormat::Flac
             && let Some(copy) = stream_copy(self.from)
         {
@@ -126,11 +147,11 @@ impl Converter for DecodePair {
         true
     }
 
-    /// Into ADTS an AAC track is copied, its edit list left behind: a
-    /// pair after it would decode what this pair's source decodes better
-    /// directly.
+    /// Into ADTS an AAC track is copied, its edit list left behind, and
+    /// into MP3 an MP3 track (and any other encoded): a pair after it
+    /// would decode what this pair's source decodes better directly.
     fn ends_plans(&self) -> bool {
-        self.copies_aac()
+        self.copies_aac() || self.copies_mp3()
     }
 
     /// The track decoded, the stretch kept and leaving the tags out;
@@ -557,19 +578,23 @@ pub fn pairs() -> &'static [DecodePair] {
                     continue;
                 }
                 let name = format!("{}-to-{}", from.id, to.id);
-                // Into ADTS an AAC track is copied.
-                let fidelity = if write == AudioFormat::Aac && carries_aac(from) {
-                    crate::converters::aac_copy::into_adts_fidelity()
-                } else {
-                    combine(&READ, fidelity)
-                };
-                pairs.push(DecodePair {
+                let mut pair = DecodePair {
                     name: Box::leak(name.into_boxed_str()),
                     from,
                     to,
                     write,
-                    fidelity,
-                });
+                    fidelity: Fidelity::Lossless,
+                };
+                // Into ADTS an AAC track is copied, into MP3 an MP3 one.
+                pair.fidelity = if pair.copies_aac() {
+                    crate::converters::aac_copy::into_adts_fidelity()
+                } else if pair.copies_mp3() {
+                    let decoded = combine(&READ, fidelity);
+                    crate::converters::mp3_copy::fidelity(&decoded, carries_aac(from))
+                } else {
+                    combine(&READ, fidelity)
+                };
+                pairs.push(pair);
             }
         }
         pairs

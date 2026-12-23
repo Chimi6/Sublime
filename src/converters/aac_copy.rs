@@ -82,9 +82,11 @@ pub enum Copied {
 }
 
 /// The packets of `reader`'s audio track as the conversion's options
-/// choose and cut them.
-fn reading(
+/// choose and cut them, `preroll` of them before the one a start falls
+/// in.
+pub(crate) fn reading(
     reader: &mut dyn RewindableRead,
+    preroll: u32,
     context: &Context<'_>,
 ) -> Result<Reading, ConvertError> {
     let copy = &context.options.copy;
@@ -94,6 +96,7 @@ fn reading(
         end: copy.end.map(seconds),
         track: copy.audio_track,
         packets: true,
+        preroll,
         ..Options::default()
     };
     let length = length_of(reader)?;
@@ -102,7 +105,10 @@ fn reading(
 }
 
 /// Runs `reading` to its next step that is not a request for bytes.
-fn next_step(reading: &mut Reading, reader: &mut dyn RewindableRead) -> Result<Step, ConvertError> {
+pub(crate) fn next_step(
+    reading: &mut Reading,
+    reader: &mut dyn RewindableRead,
+) -> Result<Step, ConvertError> {
     loop {
         match reading.advance().map_err(convert_error)? {
             Step::Need { offset, length } => feed(reading, reader, offset, length)?,
@@ -111,15 +117,14 @@ fn next_step(reading: &mut Reading, reader: &mut dyn RewindableRead) -> Result<S
     }
 }
 
-/// Says that the encoding options do nothing to a copy.
-fn unused_settings(context: &mut Context<'_>) {
+/// Says that the encoding options do nothing to a copy of `codec`.
+pub(crate) fn unused_settings(codec: &str, context: &mut Context<'_>) {
     let options = &context.options;
     let set = options.quality.is_some() || options.bitrate.is_some() || options.effort.is_some();
     if set {
-        context.warning(
-            "the AAC is copied as it is, not encoded: the quality, bitrate and effort are not used"
-                .to_string(),
-        );
+        context.warning(format!(
+            "the {codec} is copied as it is, not encoded: the quality, bitrate and effort are not used"
+        ));
     }
 }
 
@@ -131,7 +136,7 @@ pub fn into_adts(
     output: &mut dyn Write,
     context: &mut Context<'_>,
 ) -> Result<Copied, ConvertError> {
-    let mut reading = reading(reader, context)?;
+    let mut reading = reading(reader, 1, context)?;
     let malformed = |message: String| ConvertError::Malformed {
         location: Location::default(),
         message,
@@ -166,7 +171,7 @@ pub fn into_adts(
                 rate = info.sample_rate.max(1);
                 lead = described.lead;
                 stated = described.frames;
-                unused_settings(context);
+                unused_settings("AAC", context);
                 let beside = reading.beside();
                 for left in beside.left_out {
                     // The reading words it for a decoding.
@@ -336,7 +341,7 @@ pub fn into_m4a(
     // Every frame is looked at first: one of several raw data blocks
     // cannot be one sample, and the copy is declined before anything is
     // written.
-    let mut reading = reading(reader, context)?;
+    let mut reading = reading(reader, 1, context)?;
     let mut checksums = false;
     loop {
         match next_step(&mut reading, reader)? {
@@ -383,7 +388,7 @@ pub fn into_m4a(
         tracks: vec![track],
         metadata,
     };
-    unused_settings(context);
+    unused_settings("AAC", context);
     if checksums {
         context.warning(
             "the ADTS frames' checksums are dropped: an M4A file does not keep them".to_string(),
@@ -414,7 +419,7 @@ fn reading_described(
     reader: &mut dyn RewindableRead,
     context: &Context<'_>,
 ) -> Result<Reading, ConvertError> {
-    let mut reading = reading(reader, context)?;
+    let mut reading = reading(reader, 1, context)?;
     loop {
         match next_step(&mut reading, reader)? {
             Step::Info => return Ok(reading),

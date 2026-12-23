@@ -98,6 +98,8 @@ pub enum Setting {
     NoAudio,
     /// `--no-video`: leave the video tracks out.
     NoVideo,
+    /// `--no-subtitles`: leave the subtitle tracks out.
+    NoSubtitles,
     /// `--audio-track`: the one audio track kept.
     AudioTrack,
     /// `--strip-metadata`: leave out tags, dates and timed metadata.
@@ -136,6 +138,7 @@ impl Setting {
             Setting::Sizes => "--sizes",
             Setting::NoAudio => "--no-audio",
             Setting::NoVideo => "--no-video",
+            Setting::NoSubtitles => "--no-subtitles",
             Setting::AudioTrack => "--audio-track",
             Setting::StripMetadata => "--strip-metadata",
             Setting::Rotate => "--rotate",
@@ -196,6 +199,9 @@ impl Setting {
             }
             Setting::NoVideo => {
                 "Leave the video out: the audio is copied as it is (what writing M4A does by itself)."
+            }
+            Setting::NoSubtitles => {
+                "Leave the subtitles out: the other tracks are copied as they are, and chapters are kept where the target holds them."
             }
             Setting::AudioTrack => {
                 "The one audio track to keep, from 1; every audio track is kept when absent."

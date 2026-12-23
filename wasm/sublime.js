@@ -350,8 +350,8 @@ export class Sublime {
    * `{ code: "stream-unsupported", target, streams: [{ index, kind,
    * codec, holdableIn }] }`: every such stream, by its index in what
    * `probe` lists, and the containers that hold it. Leave the stream
-   * out (`noVideo`, `noAudio`), pass `dropUnsupported: true` to drop
-   * each with a loss, or convert to one of `holdableIn`.
+   * out (`noVideo`, `noAudio`, `noSubtitles`), pass
+   * `dropUnsupported: true` to drop each with a loss, or convert to one of `holdableIn`.
    *
    * `input` is a Uint8Array, any other typed array or DataView, or an
    * ArrayBuffer. It is copied into the module's memory once and read
@@ -595,7 +595,7 @@ export class Sublime {
    * `from` and `to` are "mp4", "mov", "m4a" (and "3gp" to read). `options`
    * are `convert`'s for these formats: `{ "no-audio": true }` (mute),
    * `{ "no-video": true }` or `to: "m4a"` (the audio alone),
-   * `{ "audio-track": 2 }`, `{ "strip-metadata": true }`,
+   * `{ "no-subtitles": true }`, `{ "audio-track": 2 }`, `{ "strip-metadata": true }`,
    * `{ rotate: 90 }`, `{ start: 12.5, end: "1:30" }` (a cut, from the key
    * frame before `start`), `{ layout: "end" }` (the index after the
    * media; the default puts it first, so the file plays while it
