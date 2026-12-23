@@ -132,20 +132,27 @@ impl Bands {
         self.composer.clips.clear();
         self.composer.draw(items, pixels, frame, frame);
         self.composer.finished()?;
-        if self.on_paper {
-            for pixel in pixels.chunks_exact_mut(4) {
-                let bare = 1.0 - pixel[3];
-                for channel in pixel {
-                    *channel += bare;
-                }
-            }
-        }
         for source in pixels.chunks_exact(width * 4) {
-            unpremultiply(source, &mut self.out);
+            if self.on_paper {
+                set_on_white(source, &mut self.out);
+            } else {
+                unpremultiply(source, &mut self.out);
+            }
             sink.row(&self.out)?;
         }
         self.top += band_rows;
         Ok(self.top < self.height)
+    }
+}
+
+/// A row of premultiplied floats on white, as opaque eight-bit RGBA.
+fn set_on_white(source: &[f32], out: &mut [u8]) {
+    for (pixel, bytes) in source.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+        let bare = 1.0 - pixel[3];
+        bytes[0] = ((pixel[0] + bare) * 255.0 + 0.5) as u8;
+        bytes[1] = ((pixel[1] + bare) * 255.0 + 0.5) as u8;
+        bytes[2] = ((pixel[2] + bare) * 255.0 + 0.5) as u8;
+        bytes[3] = 255;
     }
 }
 
