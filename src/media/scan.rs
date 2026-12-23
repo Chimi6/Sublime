@@ -1353,7 +1353,7 @@ impl Scanned {
                 String::new()
             },
             fragmented: false,
-            created: None,
+            created: header.created,
             index_first: self
                 .landmarks
                 .cues
@@ -1404,30 +1404,7 @@ fn describe_video(track: &stream::Track, lane: &Lane, index: &SampleIndex) -> Vi
             (down / divisor).min(limit) as u32,
         );
     }
-    // Matroska's own word on the colour, where it gives one; the
-    // stream's for what it leaves out.
-    let said = |value: u8| !matches!(value, 0 | 2);
-    let mut colour = stream.colour;
-    if let Some(given) = stated.colour
-        && (said(given.primaries) || said(given.transfer) || said(given.matrix))
-    {
-        let own = stream.colour.unwrap_or(Colour {
-            primaries: 2,
-            transfer: 2,
-            matrix: 2,
-            full_range: false,
-        });
-        let pick = |value: u8, other: u8| if said(value) { value } else { other };
-        colour = Some(Colour {
-            primaries: pick(given.primaries, own.primaries),
-            transfer: pick(given.transfer, own.transfer),
-            matrix: pick(given.matrix, own.matrix),
-            full_range: match given.range {
-                0 => own.full_range,
-                range => range == 2,
-            },
-        });
-    }
+    let colour = Colour::settle(stated.colour, stream.colour);
     let kind = match colour.map(|colour| colour.transfer) {
         Some(16) => Some("pq"),
         Some(18) => Some("hlg"),
@@ -1435,8 +1412,8 @@ fn describe_video(track: &stream::Track, lane: &Lane, index: &SampleIndex) -> Vi
     };
     let high_range = kind.map(|kind| HighRange {
         kind,
-        mastering: stream.mastering,
-        light: stream.light,
+        mastering: stated.mastering.or(stream.mastering),
+        light: stated.light.or(stream.light),
         dolby: None,
     });
     // Frame lengths, the last left out, as for an MP4 file.
@@ -1480,7 +1457,7 @@ fn describe_video(track: &stream::Track, lane: &Lane, index: &SampleIndex) -> Vi
         display_width: display.0.min(limit) as u32,
         display_height: display.1.min(limit) as u32,
         pixel_aspect,
-        rotation: 0,
+        rotation: stated.rotation,
         flip: false,
         matrix: None,
         frame_rate,

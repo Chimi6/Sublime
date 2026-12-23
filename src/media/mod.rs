@@ -165,7 +165,7 @@ impl Codec {
 }
 
 /// What a video track states about its pictures.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Video {
     /// The coded picture's size in pixels.
     pub width: u32,
@@ -173,6 +173,14 @@ pub struct Video {
     /// Quarter turns clockwise a player gives the picture before showing
     /// it: 0, 90, 180 or 270. The pictures themselves are not turned.
     pub rotation: u16,
+    /// The colour the container states (MP4's `colr`, else the VP9
+    /// record; Matroska's `Colour`): what only the stream says is not
+    /// here.
+    pub colour: Option<stream::Colour>,
+    /// The display the picture was graded on and its light levels, as
+    /// the container states them.
+    pub mastering: Option<params::Mastering>,
+    pub light: Option<params::Light>,
 }
 
 /// What an audio track states about its samples.
@@ -198,7 +206,7 @@ pub struct Edit {
 }
 
 /// One track.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Track {
     /// The container's own number for the track, unique in the file and
     /// never zero. A muxer keeps it when its container can.
@@ -228,7 +236,7 @@ pub struct Track {
     pub frame: Option<ConstantFrame>,
     /// The track's description exactly as the source container stored
     /// it, for a muxer of the same family to copy: what the model above
-    /// does not name (colour, pixel aspect, bit rates) rides here. A
+    /// does not name (pixel aspect, bit rates) rides here. A
     /// muxer of another family ignores it.
     pub native: Option<Native>,
 }
@@ -273,7 +281,7 @@ impl Track {
 }
 
 /// What a file holds: its tracks and what it carries beside them.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Media {
     /// Ticks a second of the presentation's own clock, in which edits
     /// and `duration` are counted. A container without one says 1000.

@@ -241,6 +241,7 @@ pub(super) fn configuration(sets: &Sets) -> Result<Config, String> {
                 _ => set.height,
             },
             colour: set.usability.colour,
+            ..Video::default()
         }),
         audio: None,
     })

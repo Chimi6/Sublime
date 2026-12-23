@@ -60,7 +60,7 @@ pub struct Track {
     pub language: String,        // ISO 639-2 ("eng") or BCP 47; "und" when unstated
     pub name: String,
     pub enabled: bool,
-    pub video: Option<Video>,    // width, height, rotation (0/90/180/270 clockwise)
+    pub video: Option<Video>,    // width, height, rotation (0/90/180/270 clockwise), colour, mastering, light
     pub audio: Option<Audio>,    // sample_rate, channels, bits (0 when unstated)
     pub edits: Vec<Edit>,        // the edit list; empty: the media plays from 0
     pub frame: Option<ConstantFrame>, // uncompressed audio: bytes and ticks of one frame
@@ -158,8 +158,8 @@ An `Unknown` codec is carried to a container of the same family (through
 
 `Native::SampleEntry(bytes)` (ISO BMFF) or `Native::TrackEntry(bytes)`
 (Matroska): the track's description exactly as the source stored it. A
-muxer of the **same family** may copy it, which is how colour
-information, pixel aspect ratio, bit rates and whatever else the model
+muxer of the **same family** may copy it, which is how
+pixel aspect ratio, an ICC profile, bit rates and whatever else the model
 does not name survive an MP4-to-MOV copy. A muxer of another family
 ignores it and builds its description from `codec`, `config`, `video`
 and `audio`; whatever only `native` held is then lost, and the converter
@@ -436,7 +436,7 @@ codec delay has its first packet before zero.
   `media_time` a `CodecDelay` for audio (for Opus the pre-skip of its
   `OpusHead`, rewritten to match) and a shift for video, and an edit
   list of more pieces is flattened and reported. Chapters, attachments,
-  tags of single tracks, display size and colour have no place in
+  tags of single tracks and display size have no place in
   `Media`; rotation, subtitle and data tracks and whatever only `native`
   held have none in `Header`: each is reported as a loss by the pair
   that crosses. Not a loss, and not carried either way between the two

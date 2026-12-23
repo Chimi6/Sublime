@@ -22,7 +22,7 @@ rules of its filter.
 - `Track`: `id` (the number in the source), `kind` (video, audio,
   subtitle, other), `codec`, `private` (the codec configuration),
   `timescale` (ticks a second of its packets' times), `language`, `name`,
-  `video` (coded size, display size, the four H.273 colour code points),
+  `video` (coded size, display size, the four H.273 colour code points, the mastering display and light levels, a rotation),
   `audio` (sample rate, channels, bit depth), `default_duration`,
   `codec_delay`, `seek_preroll` (nanoseconds, as Matroska stores them),
   `default`, `forced`.

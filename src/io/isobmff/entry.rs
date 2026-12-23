@@ -6,6 +6,7 @@
 use crate::media::{Audio, Codec, MediaError, Native, Track, TrackKind, Video};
 
 use super::boxes::{BoxWriter, Reader, boxes};
+use super::colour;
 use super::demux::{Described, Flavor};
 
 /// Reads the first entry of a `stsd` payload.
@@ -63,11 +64,15 @@ fn read_video(
     let width = u32::from(reader.u16()?);
     let height = u32::from(reader.u16()?);
     reader.skip(50)?;
-    described.video = Some(Video {
+    // Extensions after the fixed fields; an entry cut short has none.
+    let children = boxes(reader.rest()).unwrap_or_default();
+    let mut video = Video {
         width,
         height,
-        rotation: 0,
-    });
+        ..Video::default()
+    };
+    colour::read(&children, &mut video);
+    described.video = Some(video);
     let (codec, config_box): (Codec, &[u8; 4]) = match fourcc {
         b"avc1" | b"avc3" => (Codec::H264, b"avcC"),
         b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" => (Codec::Hevc, b"hvcC"),
@@ -77,8 +82,6 @@ fn read_video(
         _ => return Ok(()),
     };
     described.codec = codec;
-    // Extensions after the fixed fields; an entry cut short has none.
-    let children = boxes(reader.rest()).unwrap_or_default();
     if let Some(found) = children.iter().find(|found| &found.kind == config_box) {
         described.config = match fourcc {
             // A full box: the record follows its version and flags.
@@ -451,12 +454,14 @@ pub fn write(track: &Track, flavor: Flavor, same_flavor: bool) -> Result<Vec<u8>
                     // Profile 0, level 3.1, 8 bits 4:2:0, colour
                     // unspecified, when the source gave no record.
                     let default = [0, 31, 0x82, 2, 2, 2, 0, 0];
-                    writer.open_full(config_box, 1, 0);
-                    if track.config.len() >= 6 {
-                        writer.raw(&track.config);
+                    let mut record = if track.config.len() >= 6 {
+                        track.config.clone()
                     } else {
-                        writer.raw(&default);
-                    }
+                        default.to_vec()
+                    };
+                    colour::into_record(&mut record, video.colour);
+                    writer.open_full(config_box, 1, 0);
+                    writer.raw(&record);
                     writer.close();
                 }
                 _ => {
@@ -469,6 +474,7 @@ pub fn write(track: &Track, flavor: Flavor, same_flavor: bool) -> Result<Vec<u8>
                     writer.leaf(config_box, &track.config);
                 }
             }
+            colour::write(&mut writer, &video, &track.codec, flavor);
             writer.close();
         }
         TrackKind::Audio => {
@@ -623,7 +629,7 @@ mod tests {
         video.video = Some(Video {
             width: 1920,
             height: 1080,
-            rotation: 0,
+            ..Video::default()
         });
         let entry = write(&video, Flavor::Iso, false).unwrap();
         let mut stsd = vec![0, 0, 0, 0, 0, 0, 0, 1];

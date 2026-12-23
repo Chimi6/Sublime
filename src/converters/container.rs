@@ -225,6 +225,16 @@ pub fn start_writer(
         if let (Some(turn), Some(video)) = (copy.rotate, &mut track.video) {
             video.rotation = (video.rotation + turn) % 360;
         }
+        let colour = track.video.and_then(|video| video.colour);
+        let full = colour.is_some_and(|colour| colour.full_range() == Some(true));
+        // VP8's and VP9's record states the range beside the `colr`.
+        let recorded = matches!(
+            track.codec,
+            crate::media::Codec::Vp8 | crate::media::Codec::Vp9
+        );
+        if full && brand == Brand::Mov && !recorded {
+            lose("the full range of the video's colour is left to the stream itself: a MOV file has no place for it".to_string());
+        }
         places.push(Some(kept.len()));
         kept.push(track);
     }

@@ -6,6 +6,10 @@ describes.
 
 ## Now
 
+- 2026-12-22: Colour in Matroska and WebM (branch `feat/matroska-colour`, from 1.8.0), asked by LimeKit's Video Studio.
+  - **What is where.** The shared model's `media::Video` holds what the container states (`colour`, `mastering`, `light`); `io::isobmff::colour` reads and writes it for MP4, `io::matroska` for its Colour element. `params::Colour::settle` is the one rule for a container and a stream that disagree.
+  - **Measured** in Chrome and Firefox (`DOCS/formats/matroska.md`, Colour in players).
+  - **Open.** Writing a rotation (Projection) and DateUTC, chroma siting, Dolby Vision's configuration in Matroska.
 - 2026-12-21: SVG drawn to every image format, our own renderer (branch `feat/svg`; begun in October on 1.0.0, rebuilt on main at 1.7.1).
   - **What is where.** `src/draw` is the drawing half and knows no SVG: paths, strokes, area coverage, paints, blends, filters, a display list and the band-by-band compositor. The PDF page renderer is meant to build the same list. `src/io/svg` reads the file into it (`DOCS/formats/svg.md`, How it is drawn). `io::font` gained `outline` (glyf and CFF outlines, face descriptions) and `layout` (GSUB and GPOS without contextual lookups), for drawing text.
   - **Kept from October.** The rasteriser, stroker, gradients, blend modes and path parsing. Rewritten: the tree (borrowed, with limits), CSS matching (indexed, no longer a power of the depth), the scene. New: text, filters, limits, sizes. Dropped: reading pictures from the SVG's folder; nothing a file names is opened.

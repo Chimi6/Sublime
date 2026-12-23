@@ -6,6 +6,19 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- `openDemuxer` reads a Matroska or WebM track's MasteringMetadata, MaxCLL and MaxFALL into `hdr`, a Projection's quarter turns into `rotation` (which a copy into MP4 or MOV keeps), and DateUTC into `creationTime`.
+- `convert` and `remux` between MP4 or MOV and Matroska or WebM carry the colour's code points, the mastering display and the light levels both ways; they were lost. MPEG-TS into MP4 gets a `colr` too. Reported as lost: a full range into MOV (but for VP8 and VP9), an ICC profile and a Dolby Vision configuration out of MP4 or Matroska, and a rotation read from Matroska and written to it.
+
+### Changed
+
+- Where a file's container and its stream disagree on the colour, one rule holds for MP4, MOV, Matroska and WebM: the container's word wins, field by field, and the stream's stands for each field the container leaves out. In MP4 a `colr` that left a field unspecified used to hide the stream's, and MOV's `nclc`, which has no range, read as limited.
+
+### Fixed
+
+- A Matroska track whose Colour names the RGB matrix (code 0) or only a range is read as such, and written so; both were taken for nothing stated.
+
 ## [1.8.0] - 2026-12-22
 
 ### Changed
