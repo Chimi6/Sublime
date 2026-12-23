@@ -456,9 +456,8 @@ fn tags_and_cover_art_go_along() {
                 let mut source = sublime::audio::Source::seekable(&mut cursor);
                 read_media(Container::Matroska, &mut source, &mut collect).expect("demuxes");
                 assert!(collect.header.attachments[0].data == *cover, "{from}");
-            } else {
-                assert!(found.pictures[0].data == *cover, "{from} -> {to}");
             }
+            assert!(found.pictures[0].data == *cover, "{from} -> {to}");
             assert!(made.losses.is_empty(), "{from} -> {to}: {:?}", made.losses);
             let mut options = plain();
             options.copy.strip_metadata = true;

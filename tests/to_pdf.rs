@@ -301,8 +301,9 @@ fn images_are_set_on_the_page() {
 }
 
 /// A GIF in a document is set as its first frame, whatever the document:
-/// read back out of the page, it is that frame's pixels.
-#[cfg(any(feature = "images", not(feature = "trimmed")))]
+/// where the page is drawn at the picture's own resolution, it shows that
+/// frame's pixels.
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
 #[test]
 fn a_gif_is_set_on_the_page_as_its_first_frame() {
     use sublime::converters::image::pair;
@@ -322,8 +323,38 @@ fn a_gif_is_set_on_the_page_as_its_first_frame() {
     ] {
         let raw = String::from_utf8_lossy(&pdf);
         assert_eq!(raw.matches("/Subtype /Image").count(), 1, "{name}");
-        assert!(convert(pair("pdf", "ppm"), &pdf) == first, "{name}");
+        let options = ConvertOptions {
+            dpi: Some(96.0),
+            ..ConvertOptions::default()
+        };
+        let page = convert_with(pair("pdf", "ppm"), &pdf, options);
+        assert!(shows(&page, &first), "{name}");
     }
+}
+
+/// Whether the picture `small` stands anywhere in `large`, pixel for
+/// pixel; both binary PPMs as we write them.
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+fn shows(large: &[u8], small: &[u8]) -> bool {
+    /// The bytes of a row, and the pixels.
+    fn rows(ppm: &[u8]) -> (usize, &[u8]) {
+        let mut fields = ppm.splitn(4, |byte| byte.is_ascii_whitespace());
+        assert_eq!(fields.next(), Some(&b"P6"[..]));
+        let width = std::str::from_utf8(fields.next().unwrap()).unwrap();
+        let rest = fields.nth(1).unwrap();
+        let pixels = rest.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        (width.parse::<usize>().unwrap() * 3, &rest[pixels..])
+    }
+    let (large_row, large) = rows(large);
+    let (small_row, small) = rows(small);
+    let height = small.len() / small_row;
+    let holds = |at: usize| {
+        at % large_row + small_row <= large_row
+            && small.chunks(small_row).enumerate().all(|(row, pixels)| {
+                large.get(at + row * large_row..at + row * large_row + small_row) == Some(pixels)
+            })
+    };
+    height > 0 && (0..large.len()).step_by(3).any(holds)
 }
 
 /// Every line a PDF's pages hold starts inside the one-inch margins of a

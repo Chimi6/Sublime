@@ -129,6 +129,7 @@ mod tests {
     use crate::converter::{ConvertOptions, Converter, Input, MemoryParts};
     use crate::converters::csv_to_xlsx::CSV_TO_XLSX;
     use crate::converters::json_to_csv::JSON_TO_XLSX;
+    use crate::converters::npy::{CSV_TO_NPY, NPY_TO_ODS, NPY_TO_XLSX};
     use crate::converters::numbers::{NUMBERS_TO_CSV, NUMBERS_TO_XLSX};
     use crate::converters::ods::{CSV_TO_ODS, JSON_TO_ODS, ODS_TO_CSV, ODS_TO_XLSX, XLSX_TO_ODS};
     use crate::converters::rows_document::MARKDOWN_TO_XLSX;
@@ -562,6 +563,22 @@ mod tests {
             let header = whole.lines().next().unwrap();
             assert!(split.iter().all(|(_, csv)| csv.starts_with(header)));
             assert!(losses.iter().any(|loss| loss.contains("further sheet")));
+        }
+        // A NumPy array of numbers has no header to repeat; a record array
+        // has its fields' names.
+        let array = |table: &[u8]| small_sheets(&CSV_TO_NPY, table, 100, 100).0;
+        for to in [&NPY_TO_XLSX, &NPY_TO_ODS] {
+            let from: &dyn Converter = match to.entry().to.id {
+                "ods" => &ODS_TO_CSV,
+                _ => &XLSX_TO_CSV,
+            };
+            let (plain, losses) = small_sheets(to, &array(b"1,2\n3,4\n5,6\n"), 2, 9);
+            let expected = named(&[("Sheet1", "1,2\n3,4\n"), ("Sheet1 (2)", "5,6\n")]);
+            assert_eq!(sheets(from, &plain), expected);
+            assert_eq!(losses.len(), 1, "{losses:?}");
+            let (record, _) = small_sheets(to, &array(b"a,b\n1,2.5\n3,4\n"), 2, 9);
+            let expected = named(&[("Sheet1", "a,b\n1,2.5\n"), ("Sheet1 (2)", "a,b\n3,4\n")]);
+            assert_eq!(sheets(from, &record), expected);
         }
         let markdown = b"# One\n\n|a|\n|-|\n|1|\n|2|\n\n# Two\n\n|b|\n|-|\n|3|\n";
         let expected = named(&[("One", "a\n1\n"), ("One (2)", "a\n2\n"), ("Two", "b\n3\n")]);
