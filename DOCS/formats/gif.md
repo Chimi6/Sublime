@@ -159,8 +159,11 @@ Read: `acTL`, `fcTL`, `fdAT`, every colour type and depth, interlaced frames,
 all three disposals and both blends (rounded as the specification's sample
 does); a still image that is not part of the animation is left out of it, and
 is what a still format gets. 16-bit samples become 8-bit. An `eXIf`
-orientation turns every frame. Written: RGBA, RGB when every frame is opaque,
-or a palette; each frame plain or blended over, whichever is smaller. One
+orientation turns every frame. Written: a palette when 256 colours do; RGB
+when every frame is opaque and most of what changes changes wholly; else
+RGBA, which can leave out what did not change. Each frame is tried with and
+without PNG's row filters, plain and blended over, and the smallest is kept
+(dithered frames want no filters: half the size). One
 frame is written as a plain PNG. An animation's indexes are never packed
 under 8 bits: ffmpeg composes such files wrongly.
 

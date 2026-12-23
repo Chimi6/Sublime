@@ -268,7 +268,11 @@ pub(super) fn convert(
             let options = ApngOptions {
                 plays: info.plays,
                 frames: survey.as_ref().map(|survey| survey.frames),
-                opaque: survey.as_ref().is_some_and(|survey| survey.opaque),
+                // An alpha channel that is opaque throughout costs little and
+                // lets a frame leave out what did not change.
+                opaque: survey
+                    .as_ref()
+                    .is_some_and(|survey| survey.opaque && !survey.leaves_much),
                 palette,
                 effort,
             };

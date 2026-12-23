@@ -831,6 +831,9 @@ pub(crate) struct Survey {
     /// fewer (and were asked for).
     pub(crate) colors: Option<Vec<u32>>,
     pub(crate) has_transparent: bool,
+    /// Of the pixels in what changes from frame to frame, a quarter or more
+    /// stay as they were (while every pixel was opaque).
+    pub(crate) leaves_much: bool,
 }
 
 impl Survey {
@@ -847,9 +850,13 @@ impl Survey {
             opaque: true,
             colors: None,
             has_transparent: false,
+            leaves_much: false,
         };
+        let (mut left_alone, mut looked_at) = (0u64, 0u64);
+        let mut before: Vec<u8> = Vec::new();
         while colors.is_some() || survey.opaque {
             let Some(frame) = source.next_frame()? else {
+                survey.leaves_much = looked_at > 0 && left_alone >= looked_at / 4;
                 survey.colors = colors.map(|colors| colors.colors);
                 return Ok(survey);
             };
@@ -858,6 +865,20 @@ impl Survey {
             let right = left + frame.changed.width as usize * 4;
             let rows = frame.pixels.chunks_exact(stride);
             let rows = rows.skip(frame.changed.y as usize);
+            if survey.opaque {
+                let top = frame.changed.y as usize * stride;
+                let held = before.chunks_exact(stride);
+                let held = held.skip(frame.changed.y as usize);
+                for (row, held) in rows.clone().take(frame.changed.height as usize).zip(held) {
+                    let pixels = row[left..right].chunks_exact(4);
+                    let same = pixels.zip(held[left..right].chunks_exact(4));
+                    left_alone += same.filter(|(new, old)| new == old).count() as u64;
+                    looked_at += u64::from(frame.changed.width);
+                }
+                let length = frame.changed.height as usize * stride;
+                before.resize(frame.pixels.len(), 0);
+                before[top..top + length].copy_from_slice(&frame.pixels[top..top + length]);
+            }
             let mut last = 0;
             for row in rows.take(frame.changed.height as usize) {
                 for pixel in row.get(left..right).unwrap_or_default().chunks_exact(4) {

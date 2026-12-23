@@ -849,17 +849,36 @@ impl Out<'_> {
                 }
             }
         }
-        let plain = self.stream(piece, false)?;
-        if !can_blend || left == 0 {
-            return Ok((plain, false));
-        }
-        let blended = self.stream(piece, true)?;
         let size = |parts: &[Vec<u8>]| parts.iter().map(Vec::len).sum::<usize>();
-        if size(&blended) < size(&plain) {
-            Ok((blended, true))
-        } else {
-            Ok((plain, false))
+        let is_fast = self.options.effort == Effort::Fast;
+        // A photograph wants the rows filtered. A dithered frame repeats its
+        // pixels, which filters hide: half the size without. Only trying
+        // tells (indexes are never filtered).
+        let mut filters = self.options.palette.is_empty();
+        let mut best = self.stream(piece, false, filters)?;
+        if filters && !is_fast {
+            let unfiltered = self.stream(piece, false, false)?;
+            if size(&unfiltered) < size(&best) {
+                best = unfiltered;
+                filters = false;
+            }
         }
+        if !can_blend || left == 0 {
+            return Ok((best, false));
+        }
+        let mut blends = false;
+        let tries_other = self.options.effort == Effort::Max && self.options.palette.is_empty();
+        for filters in [filters, !filters]
+            .into_iter()
+            .take(1 + usize::from(tries_other))
+        {
+            let blended = self.stream(piece, true, filters)?;
+            if size(&blended) < size(&best) {
+                best = blended;
+                blends = true;
+            }
+        }
+        Ok((best, blends))
     }
 
     fn index(&self, color: u32) -> Option<u8> {
@@ -870,7 +889,7 @@ impl Out<'_> {
         self.colors.index(color).map(|index| index + first)
     }
 
-    fn stream(&self, piece: &Piece<'_>, blends: bool) -> io::Result<Vec<Vec<u8>>> {
+    fn stream(&self, piece: &Piece<'_>, blends: bool, filters: bool) -> io::Result<Vec<Vec<u8>>> {
         let width = piece.rect.width as usize;
         let is_indexed = !self.options.palette.is_empty();
         let (stride, unit) = match (is_indexed, self.options.opaque) {
@@ -879,7 +898,7 @@ impl Out<'_> {
             (false, false) => (width * 4, 4),
         };
         let mut stream = FilteredZlib::new(stride, unit).with_effort(self.options.effort);
-        if is_indexed {
+        if !filters {
             stream = stream.without_filters();
         }
         let mut parts = Vec::new();
