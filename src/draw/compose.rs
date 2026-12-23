@@ -3,10 +3,12 @@
 //! rasterized again for each band it touches. Colours are premultiplied
 //! floats while drawing and straight eight-bit RGBA when written.
 
+use std::rc::Rc;
+
 use super::blend::{Blend, blend};
 use super::filter::{self, Filtered, Worked, to_linear};
 use super::geom::{Point, Rect, Transform};
-use super::list::{Clip, Group, Item, Mask, Picture};
+use super::list::{Clip, Group, Item, Mask, Picture, Sampling};
 use super::paint::{Paint, Rgba};
 use super::raster::{Edges, FillRule, Rasterizer, Region};
 use super::shape::{Geometry, Shape};
@@ -63,38 +65,70 @@ pub fn render_items(
 /// within `budget`, its layers and filters holding at most `floats`.
 pub fn render(
     items: &[Item],
-    (canvas_width, canvas_height): (u32, u32),
+    canvas: (u32, u32),
     budget: Budget,
     floats: usize,
     sink: &mut dyn RowSink,
 ) -> Result<(), DrawError> {
-    let width = canvas_width as usize;
-    let height = canvas_height as usize;
-    sink.start(canvas_width, canvas_height, ColorType::Rgba)?;
-    let rows = (BAND_FLOATS / (width * 4).max(1)).clamp(1, height.max(1));
-    let mut composer = Composer::new(budget, floats);
-    let mut canvas = vec![0.0f32; width * rows * 4];
-    let mut out = vec![0u8; width * 4];
-    let mut top = 0;
-    while top < height {
-        let band_rows = rows.min(height - top);
+    sink.start(canvas.0, canvas.1, ColorType::Rgba)?;
+    let mut bands = Bands::new(canvas, budget, floats);
+    while bands.next(items, sink)? {}
+    Ok(())
+}
+
+/// A drawing under way, a band of rows at a time, so that its caller can
+/// stop between two of them.
+pub struct Bands {
+    composer: Composer,
+    width: usize,
+    height: usize,
+    /// Rows in a whole band.
+    rows: usize,
+    top: usize,
+    canvas: Vec<f32>,
+    out: Vec<u8>,
+}
+
+impl Bands {
+    pub fn new(canvas: (u32, u32), budget: Budget, floats: usize) -> Bands {
+        let (width, height) = (canvas.0 as usize, canvas.1 as usize);
+        let rows = (BAND_FLOATS / (width * 4).max(1)).clamp(1, height.max(1));
+        Bands {
+            composer: Composer::new(budget, floats),
+            width,
+            height,
+            rows,
+            top: 0,
+            canvas: vec![0.0f32; width * rows * 4],
+            out: vec![0u8; width * 4],
+        }
+    }
+
+    /// Draws the next band's rows into `sink`; false once all are.
+    pub fn next(&mut self, items: &[Item], sink: &mut dyn RowSink) -> Result<bool, DrawError> {
+        if self.top >= self.height {
+            return Ok(false);
+        }
+        let width = self.width;
+        let band_rows = self.rows.min(self.height - self.top);
         let frame = Region {
             left: 0,
-            top: top as i32,
+            top: self.top as i32,
             width,
             height: band_rows,
         };
-        let pixels = &mut canvas[..width * band_rows * 4];
+        let pixels = &mut self.canvas[..width * band_rows * 4];
         pixels.fill(0.0);
-        composer.draw(items, pixels, frame, frame);
-        composer.finished()?;
+        self.composer.clips.clear();
+        self.composer.draw(items, pixels, frame, frame);
+        self.composer.finished()?;
         for source in pixels.chunks_exact(width * 4) {
-            unpremultiply(source, &mut out);
-            sink.row(&out)?;
+            unpremultiply(source, &mut self.out);
+            sink.row(&self.out)?;
         }
-        top += band_rows;
+        self.top += band_rows;
+        Ok(self.top < self.height)
     }
-    Ok(())
 }
 
 /// A row of premultiplied floats as straight eight-bit RGBA.
@@ -157,7 +191,13 @@ struct Composer {
     kept: usize,
     /// The most of both together.
     most: usize,
+    /// The last clips worked out for shapes that carry one, each with the
+    /// region it was worked out over: neighbours mostly share theirs.
+    clips: Vec<(Rc<Clip>, Region, Coverage)>,
 }
+
+/// How many clips are kept.
+const CLIPS: usize = 4;
 
 impl Composer {
     fn new(budget: Budget, most: usize) -> Composer {
@@ -171,6 +211,7 @@ impl Composer {
             held: 0,
             kept: 0,
             most,
+            clips: Vec::new(),
         }
     }
 
@@ -216,6 +257,57 @@ impl Composer {
         self.work(crossed);
         let painted = coverage.painted();
         self.work(painted);
+    }
+
+    /// Cuts `coverage` (laid out as `region`) by a clip, which is worked
+    /// out over the whole of `limit` and kept for the next shape.
+    fn cut(&mut self, clip: &Rc<Clip>, region: Region, limit: Region, coverage: &mut Coverage) {
+        let bounds = clip.bounds();
+        let whole = limit.intersect(&Region::around(
+            bounds.left,
+            bounds.top,
+            bounds.right,
+            bounds.bottom,
+        ));
+        let known = self
+            .clips
+            .iter()
+            .position(|(known, over, _)| Rc::ptr_eq(known, clip) && *over == whole);
+        let kept = match known {
+            Some(at) => self.clips.remove(at),
+            None => {
+                let mut made = if self.clips.len() >= CLIPS {
+                    self.clips.remove(0).2
+                } else {
+                    self.coverage_buffer()
+                };
+                self.clip_coverage(clip, whole, &mut made);
+                (Rc::clone(clip), whole, made)
+            }
+        };
+        let shared = region.intersect(&whole);
+        self.work(region.width * region.height / 8);
+        let columns = (shared.left - region.left) as usize;
+        for row in 0..region.height {
+            let line = &mut coverage.values[row * region.width..(row + 1) * region.width];
+            let y = region.top + row as i32;
+            if shared.is_empty() || y < shared.top || y >= shared.bottom() {
+                line.fill(0.0);
+                coverage.spans[row] = (0, 0);
+                continue;
+            }
+            let from = (y - whole.top) as usize * whole.width + (shared.left - whole.left) as usize;
+            let cuts = &kept.2.values[from..from + shared.width];
+            line[..columns].fill(0.0);
+            line[columns + shared.width..].fill(0.0);
+            for (value, cut) in line[columns..].iter_mut().zip(cuts) {
+                *value *= cut;
+            }
+            let (first, past) = coverage.spans[row];
+            let first = first.max(columns);
+            coverage.spans[row] = (first, past.min(columns + shared.width).max(first));
+        }
+        self.clips.push(kept);
     }
 
     fn coverage_buffer(&mut self) -> Coverage {
@@ -279,15 +371,30 @@ impl Composer {
                     if self.exhausted {
                         return;
                     }
-                    self.work(coverage.painted() * paint_cost(&fill.paint));
-                    paint_region(&fill.paint, &coverage, target, frame, region);
+                    if let Some(clip) = &fill.clip {
+                        self.cut(clip, region, limit, &mut coverage);
+                    }
+                    let mixing = if fill.blend == Blend::Normal { 0 } else { 8 };
+                    self.work(coverage.painted() * (paint_cost(&fill.paint) + mixing));
+                    if fill.blend == Blend::Normal {
+                        paint_region(&fill.paint, &coverage, target, frame, region);
+                    } else {
+                        blend_region(fill.blend, &fill.paint, &coverage, target, frame, region);
+                    }
                     self.spare_coverage.push(coverage);
                 }
                 Item::Picture(picture) => {
                     let mut coverage = self.coverage_buffer();
                     self.cover(&picture.area, FillRule::NonZero, region, &mut coverage);
+                    if let Some(clip) = &picture.clip {
+                        self.cut(clip, region, limit, &mut coverage);
+                    }
                     // Sixteen texels are mixed for each smooth pixel.
-                    let cost = if picture.smooth { 40 } else { 8 };
+                    let cost = match picture.sampling {
+                        Sampling::Nearest => 8,
+                        Sampling::Linear => 14,
+                        Sampling::Cubic => 40,
+                    };
                     if !self.work(coverage.painted() * cost) {
                         return;
                     }
@@ -417,6 +524,12 @@ impl Composer {
         let Some(mut layer) = self.layer(region) else {
             return;
         };
+        let is_on_backdrop = !group.isolated && group.blend == Blend::Normal;
+        if is_on_backdrop {
+            for (row, line) in layer.chunks_exact_mut(region.width * 4).enumerate() {
+                line.copy_from_slice(row_of(target, frame, region, row));
+            }
+        }
         self.draw(&group.items, &mut layer, region, region);
         // What lets the layer through, pixel by pixel over the region.
         let mut factors = self.coverage_buffer();
@@ -443,6 +556,19 @@ impl Composer {
             let source = &layer[row * region.width * 4..(row + 1) * region.width * 4];
             let destination = row_of(target, frame, region, row);
             let factors = &factor[row * region.width..(row + 1) * region.width];
+            if is_on_backdrop {
+                // The layer began as what is beneath: it takes its place.
+                for ((src, dst), amount) in source
+                    .chunks_exact(4)
+                    .zip(destination.chunks_exact_mut(4))
+                    .zip(factors)
+                {
+                    for (value, made) in dst.iter_mut().zip(src) {
+                        *value += (made - *value) * amount;
+                    }
+                }
+                continue;
+            }
             for ((src, dst), amount) in source
                 .chunks_exact(4)
                 .zip(destination.chunks_exact_mut(4))
@@ -523,7 +649,12 @@ impl Composer {
                     light(pixel[0], pixel[1], pixel[2])
                 };
                 let index = row * region.width + column;
-                out[index] = value.clamp(0.0, 1.0) * inside.values[index];
+                let value = value.clamp(0.0, 1.0);
+                let value = match &mask.transfer {
+                    Some(transfer) => transfer[(value * 255.0 + 0.5) as usize],
+                    None => value,
+                };
+                out[index] = value * inside.values[index];
             }
         }
         self.spare_coverage.push(inside);
@@ -618,6 +749,38 @@ fn paint_region(
                     }
                 }
             }
+        }
+    }
+}
+
+/// As `paint_region`, combining colours by a blend mode.
+fn blend_region(
+    mode: Blend,
+    paint: &Paint,
+    coverage: &Coverage,
+    target: &mut [f32],
+    frame: Region,
+    region: Region,
+) {
+    for (row, (first, past)) in coverage.spans.iter().copied().enumerate() {
+        if first >= past {
+            continue;
+        }
+        let destination = &mut row_of(target, frame, region, row)[first * 4..past * 4];
+        let covers = &coverage.values[row * region.width + first..row * region.width + past];
+        let center_y = (region.top + row as i32) as f32 + 0.5;
+        let start_x = (region.left + first as i32) as f32 + 0.5;
+        for (column, (dst, cover)) in destination.chunks_exact_mut(4).zip(covers).enumerate() {
+            if *cover <= 0.0 {
+                continue;
+            }
+            let x = start_x + column as f32;
+            let color = match paint {
+                Paint::Solid(color) => *color,
+                Paint::Gradient(gradient) => gradient.at(x, center_y),
+                Paint::Pattern(pattern) => pattern.at(x, center_y),
+            };
+            blend(mode, color.map(|channel| channel * cover), dst);
         }
     }
 }
@@ -740,7 +903,29 @@ fn draw_picture(
             }
             let x = (region.left + column as i32) as f64 + 0.5;
             let point = picture.inverse.apply(Point::new(x, f64::from(y) + 0.5));
-            let color = if picture.smooth {
+            let color = if picture.sampling == Sampling::Linear {
+                let u = point.x - 0.5;
+                let v = point.y - 0.5;
+                let (x0, y0) = (u.floor(), v.floor());
+                let (across, down) = ((u - x0) as f32, (v - y0) as f32);
+                let clamp = |value: f64, limit: usize| -> usize {
+                    value.clamp(0.0, (limit - 1) as f64) as usize
+                };
+                let (left, right) = (clamp(x0, width), clamp(x0 + 1.0, width));
+                let (top, bottom) = (clamp(y0, height), clamp(y0 + 1.0, height));
+                let corners = [
+                    texel(left, top),
+                    texel(right, top),
+                    texel(left, bottom),
+                    texel(right, bottom),
+                ];
+                std::array::from_fn(|channel| {
+                    let [a, b, c, d] = corners.map(|corner| corner[channel]);
+                    let above = a + (b - a) * across;
+                    let below = c + (d - c) * across;
+                    above + (below - above) * down
+                })
+            } else if picture.sampling == Sampling::Cubic {
                 // Bicubic over the sixteen nearest texel centres (the
                 // Mitchell-Netravali filter, B = C = 1/3, as resvg uses).
                 let u = point.x - 0.5;
@@ -774,7 +959,12 @@ fn draw_picture(
                 let v = (point.y.floor().max(0.0) as usize).min(height - 1);
                 texel(u, v)
             };
-            paint_over(dst, &color, *cover);
+            if picture.blend == Blend::Normal {
+                paint_over(dst, &color, *cover * picture.opacity);
+            } else {
+                let amount = *cover * picture.opacity;
+                blend(picture.blend, color.map(|channel| channel * amount), dst);
+            }
         }
     }
 }
@@ -811,6 +1001,8 @@ mod tests {
             shape: Shape::rect(Rect::new(0.0, 0.0, 10.0, 10.0), &Transform::IDENTITY),
             rule: FillRule::NonZero,
             paint: Paint::Solid([0.0, 0.0, 0.0, 1.0]),
+            clip: None,
+            blend: Blend::Normal,
         })];
         let mut budget = Budget::new(300);
         assert!(render_items(&items, 10, 10, &mut budget, 0).is_ok());

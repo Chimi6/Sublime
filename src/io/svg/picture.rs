@@ -9,7 +9,7 @@ use super::scene::{Builder, TOO_MANY_PIXELS, TOO_MUCH};
 use super::style::{Axis, Context, view_box_transform};
 use super::values;
 use crate::draw::geom::{Rect, Transform};
-use crate::draw::list::{Item, Picture};
+use crate::draw::list::{Item, Picture, Sampling};
 use crate::draw::shape::Shape;
 use crate::image::{ColorType, Image};
 
@@ -167,7 +167,14 @@ impl Builder<'_, '_> {
             image,
             inverse,
             area,
-            smooth: context.style.smooth_images,
+            sampling: if context.style.smooth_images {
+                Sampling::Cubic
+            } else {
+                Sampling::Nearest
+            },
+            opacity: 1.0,
+            clip: None,
+            blend: Default::default(),
         }));
     }
 }
