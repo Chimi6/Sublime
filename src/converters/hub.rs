@@ -21,6 +21,7 @@ use crate::io::json::{self, JsonWriter, from_tree};
 use crate::io::vcard::VCARD;
 use crate::io::{cbor, ini, msgpack, plist, toml, xml, yaml};
 use crate::limits;
+use crate::value::number::Tally;
 use crate::value::{ChunkedText, Data, Span, Tree};
 
 #[derive(Clone, Copy)]
@@ -184,6 +185,21 @@ fn write(
     name: &'static str,
     context: &mut Context<'_>,
 ) -> Result<(), ConvertError> {
+    let mut numbers = Tally::default();
+    write_format(format, tree, node, output, name, context, &mut numbers)?;
+    numbers.report(name, context);
+    Ok(())
+}
+
+fn write_format(
+    format: HubFormat,
+    tree: &Tree,
+    node: u32,
+    output: &mut dyn Write,
+    name: &'static str,
+    context: &mut Context<'_>,
+    numbers: &mut Tally,
+) -> Result<(), ConvertError> {
     match format {
         HubFormat::Json => {
             let mut writer = JsonWriter::new(output);
@@ -199,7 +215,7 @@ fn write(
             }
             let mut losses = Vec::new();
             let mut text = ChunkedText::new(output);
-            toml::write_document(tree, node, &mut text, &mut losses);
+            toml::write_document(tree, node, &mut text, &mut losses, numbers);
             text.finish()?;
             for path in losses {
                 context.loss(
@@ -228,20 +244,20 @@ fn write(
         HubFormat::Msgpack => {
             let mut bytes = Vec::new();
             let mut losses = Vec::new();
-            msgpack::write_document(tree, node, &mut bytes, &mut losses);
+            msgpack::write_document(tree, node, &mut bytes, &mut losses, numbers);
             write_binary_document(&bytes, losses, output, name, context)
         }
         HubFormat::Cbor => {
             let mut bytes = Vec::new();
             let mut losses = Vec::new();
-            cbor::write_document(tree, node, &mut bytes, &mut losses);
+            cbor::write_document(tree, node, &mut bytes, &mut losses, numbers);
             write_binary_document(&bytes, losses, output, name, context)
         }
         HubFormat::Plist => {
             require_value(tree, node)?;
             let mut losses = Vec::new();
             let mut text = ChunkedText::new(output);
-            plist::write_xml(tree, node, &mut text, &mut losses);
+            plist::write_xml(tree, node, &mut text, &mut losses, numbers);
             text.finish()?;
             for loss in losses {
                 context.loss(name, Location::default(), loss);
@@ -252,7 +268,7 @@ fn write(
             require_value(tree, node)?;
             let mut bytes = Vec::new();
             let mut losses = Vec::new();
-            plist::write_binary(tree, node, &mut bytes, &mut losses);
+            plist::write_binary(tree, node, &mut bytes, &mut losses, numbers);
             write_binary_document(&bytes, losses, output, name, context)
         }
         #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
@@ -422,7 +438,7 @@ pub static JSON_TO_TOML: HubPair = HubPair {
     read: HubFormat::Json,
     write: HubFormat::Toml,
     fidelity: Fidelity::Conditional(
-        "the root must be an object; nulls are dropped; integers beyond 64 bits become floats; of a key given twice the last value is kept",
+        "the root must be an object; nulls are dropped; integers beyond 64-bit signed become text; of a key given twice the last value is kept",
     ),
 };
 
@@ -445,9 +461,7 @@ pub static JSON_TO_YAML: HubPair = HubPair {
     to: &formats::YAML,
     read: HubFormat::Json,
     write: HubFormat::Yaml,
-    fidelity: Fidelity::Conditional(
-        "integers beyond 64 bits become floats; of a key given twice the last value is kept",
-    ),
+    fidelity: Fidelity::Conditional("of a key given twice the last value is kept"),
 };
 
 pub static XML_TO_JSON: HubPair = HubPair {
@@ -557,7 +571,7 @@ pub static MSGPACK_TO_JSON: HubPair = HubPair {
     read: HubFormat::Msgpack,
     write: HubFormat::Json,
     fidelity: Fidelity::Conditional(
-        "binary becomes base64 strings, timestamps, infinities, and NaN become strings, extension types are dropped, keys become strings, integers beyond 64-bit signed become floats",
+        "binary becomes base64 strings, timestamps, infinities, and NaN become strings, extension types are dropped, keys become strings",
     ),
 };
 
@@ -569,7 +583,7 @@ pub static JSON_TO_MSGPACK: HubPair = HubPair {
     read: HubFormat::Json,
     write: HubFormat::Msgpack,
     fidelity: Fidelity::Conditional(
-        "integers beyond 64 bits become floats; of a key given twice the last value is kept",
+        "decimals of more digits than a 64-bit float holds are rounded, integers beyond 64 bits become text, zeros at the end of a decimal are dropped; of a key given twice the last value is kept",
     ),
 };
 
@@ -580,7 +594,7 @@ pub static CBOR_TO_JSON: HubPair = HubPair {
     read: HubFormat::Cbor,
     write: HubFormat::Json,
     fidelity: Fidelity::Conditional(
-        "byte strings become base64 strings, dates, infinities, and NaN become strings, other tags are dropped, undefined becomes null, keys become strings, integers beyond 64-bit signed become floats",
+        "byte strings become base64 strings, dates, infinities, and NaN become strings, other tags are dropped, undefined becomes null, keys become strings",
     ),
 };
 
@@ -592,7 +606,7 @@ pub static JSON_TO_CBOR: HubPair = HubPair {
     read: HubFormat::Json,
     write: HubFormat::Cbor,
     fidelity: Fidelity::Conditional(
-        "integers beyond 64 bits become floats; of a key given twice the last value is kept",
+        "numbers of more than 4096 digits become text, zeros at the end of a decimal are dropped; of a key given twice the last value is kept",
     ),
 };
 
@@ -603,7 +617,7 @@ pub static CBOR_TO_MSGPACK: HubPair = HubPair {
     read: HubFormat::Cbor,
     write: HubFormat::Msgpack,
     fidelity: Fidelity::Conditional(
-        "tags other than dates and big numbers are dropped, undefined becomes null, keys become strings, a date's offset is not kept, a date without a time becomes a string, integers beyond 64-bit signed become floats",
+        "tags other than dates, big numbers, and decimal fractions are dropped, undefined becomes null, keys become strings, a date's offset is not kept, a date without a time becomes a string, integers beyond 64 bits become text, decimals of more digits than a 64-bit float holds are rounded, zeros at the end of a decimal are dropped",
     ),
 };
 
@@ -613,9 +627,7 @@ pub static MSGPACK_TO_CBOR: HubPair = HubPair {
     to: &formats::CBOR,
     read: HubFormat::Msgpack,
     write: HubFormat::Cbor,
-    fidelity: Fidelity::Conditional(
-        "extension types are dropped, keys become strings, integers beyond 64-bit signed become floats",
-    ),
+    fidelity: Fidelity::Conditional("extension types are dropped, keys become strings"),
 };
 
 pub static PLIST_TO_JSON: HubPair = HubPair {
@@ -625,7 +637,7 @@ pub static PLIST_TO_JSON: HubPair = HubPair {
     read: HubFormat::Plist,
     write: HubFormat::Json,
     fidelity: Fidelity::Conditional(
-        "data becomes base64 strings, dates, infinities, and NaN become strings, sets become arrays, keys that are not strings become strings, integers beyond 64-bit signed become floats",
+        "data becomes base64 strings, dates, infinities, and NaN become strings, sets become arrays, keys that are not strings become strings",
     ),
 };
 
@@ -636,7 +648,7 @@ pub static BPLIST_TO_JSON: HubPair = HubPair {
     read: HubFormat::Bplist,
     write: HubFormat::Json,
     fidelity: Fidelity::Conditional(
-        "data becomes base64 strings, dates, infinities, and NaN become strings, sets become arrays, keys that are not strings become strings, integers beyond 64-bit signed become floats",
+        "data becomes base64 strings, dates, infinities, and NaN become strings, sets become arrays, keys that are not strings become strings",
     ),
 };
 
@@ -647,7 +659,7 @@ pub static JSON_TO_PLIST: HubPair = HubPair {
     read: HubFormat::Json,
     write: HubFormat::Plist,
     fidelity: Fidelity::Conditional(
-        "nulls are dropped (the document cannot be null); characters XML cannot hold are dropped, and a date keeps whole seconds",
+        "nulls are dropped (the document cannot be null); characters XML cannot hold are dropped, and a date keeps whole seconds, integers beyond 64 bits become text",
     ),
 };
 
@@ -657,7 +669,9 @@ pub static JSON_TO_BPLIST: HubPair = HubPair {
     to: &formats::BPLIST,
     read: HubFormat::Json,
     write: HubFormat::Bplist,
-    fidelity: Fidelity::Conditional("nulls are dropped (the document cannot be null)"),
+    fidelity: Fidelity::Conditional(
+        "nulls are dropped (the document cannot be null), integers beyond 64 bits become text, decimals of more digits than a 64-bit float holds are rounded, zeros at the end of a decimal are dropped",
+    ),
 };
 
 pub static PLIST_TO_BPLIST: HubPair = HubPair {
@@ -667,7 +681,7 @@ pub static PLIST_TO_BPLIST: HubPair = HubPair {
     read: HubFormat::Plist,
     write: HubFormat::Bplist,
     fidelity: Fidelity::Conditional(
-        "sets become arrays, keys that are not strings become strings, integers beyond 64-bit signed become floats",
+        "sets become arrays, keys that are not strings become strings, integers beyond 64 bits become text, decimals of more digits than a 64-bit float holds are rounded, zeros at the end of a decimal are dropped",
     ),
 };
 
@@ -678,7 +692,7 @@ pub static BPLIST_TO_PLIST: HubPair = HubPair {
     read: HubFormat::Bplist,
     write: HubFormat::Plist,
     fidelity: Fidelity::Conditional(
-        "sets become arrays, keys that are not strings become strings, integers beyond 64-bit signed become floats, characters XML cannot hold are dropped, and a date keeps whole seconds",
+        "sets become arrays, keys that are not strings become strings, characters XML cannot hold are dropped, and a date keeps whole seconds, integers beyond 64 bits become text",
     ),
 };
 
@@ -689,7 +703,7 @@ pub static MSGPACK_TO_PLIST: HubPair = HubPair {
     read: HubFormat::Msgpack,
     write: HubFormat::Plist,
     fidelity: Fidelity::Conditional(
-        "extension types are dropped, nulls are dropped, keys become strings, integers beyond 64-bit signed become floats, characters XML cannot hold are dropped, and a date keeps whole seconds",
+        "extension types are dropped, nulls are dropped, keys become strings, characters XML cannot hold are dropped, and a date keeps whole seconds",
     ),
 };
 
@@ -700,7 +714,7 @@ pub static MSGPACK_TO_BPLIST: HubPair = HubPair {
     read: HubFormat::Msgpack,
     write: HubFormat::Bplist,
     fidelity: Fidelity::Conditional(
-        "extension types are dropped, nulls are dropped, keys become strings, integers beyond 64-bit signed become floats",
+        "extension types are dropped, nulls are dropped, keys become strings",
     ),
 };
 
@@ -711,7 +725,7 @@ pub static PLIST_TO_MSGPACK: HubPair = HubPair {
     read: HubFormat::Plist,
     write: HubFormat::Msgpack,
     fidelity: Fidelity::Conditional(
-        "sets become arrays, keys that are not strings become strings, integers beyond 64-bit signed become floats",
+        "sets become arrays, keys that are not strings become strings, integers beyond 64 bits become text, decimals of more digits than a 64-bit float holds are rounded, zeros at the end of a decimal are dropped",
     ),
 };
 
@@ -722,7 +736,7 @@ pub static BPLIST_TO_MSGPACK: HubPair = HubPair {
     read: HubFormat::Bplist,
     write: HubFormat::Msgpack,
     fidelity: Fidelity::Conditional(
-        "sets become arrays, keys that are not strings become strings, integers beyond 64-bit signed become floats",
+        "sets become arrays, keys that are not strings become strings, integers beyond 64 bits become text",
     ),
 };
 
@@ -733,7 +747,7 @@ pub static CBOR_TO_PLIST: HubPair = HubPair {
     read: HubFormat::Cbor,
     write: HubFormat::Plist,
     fidelity: Fidelity::Conditional(
-        "tags other than dates and big numbers are dropped, undefined and simple values change, nulls are dropped, keys become strings, integers beyond 64-bit signed become floats, characters XML cannot hold are dropped, and a date keeps whole seconds, a date without a time becomes a string",
+        "tags other than dates, big numbers, and decimal fractions are dropped, undefined and simple values change, nulls are dropped, keys become strings, characters XML cannot hold are dropped, and a date keeps whole seconds, a date without a time becomes a string, integers beyond 64 bits become text",
     ),
 };
 
@@ -744,7 +758,7 @@ pub static CBOR_TO_BPLIST: HubPair = HubPair {
     read: HubFormat::Cbor,
     write: HubFormat::Bplist,
     fidelity: Fidelity::Conditional(
-        "tags other than dates and big numbers are dropped, undefined and simple values change, nulls are dropped, keys become strings, integers beyond 64-bit signed become floats, a date without a time becomes a string",
+        "tags other than dates, big numbers, and decimal fractions are dropped, undefined and simple values change, nulls are dropped, keys become strings, a date without a time becomes a string, integers beyond 64 bits become text, decimals of more digits than a 64-bit float holds are rounded, zeros at the end of a decimal are dropped",
     ),
 };
 
@@ -754,9 +768,7 @@ pub static PLIST_TO_CBOR: HubPair = HubPair {
     to: &formats::CBOR,
     read: HubFormat::Plist,
     write: HubFormat::Cbor,
-    fidelity: Fidelity::Conditional(
-        "sets become arrays, keys that are not strings become strings, integers beyond 64-bit signed become floats",
-    ),
+    fidelity: Fidelity::Conditional("sets become arrays, keys that are not strings become strings"),
 };
 
 pub static BPLIST_TO_CBOR: HubPair = HubPair {
@@ -765,9 +777,7 @@ pub static BPLIST_TO_CBOR: HubPair = HubPair {
     to: &formats::CBOR,
     read: HubFormat::Bplist,
     write: HubFormat::Cbor,
-    fidelity: Fidelity::Conditional(
-        "sets become arrays, keys that are not strings become strings, integers beyond 64-bit signed become floats",
-    ),
+    fidelity: Fidelity::Conditional("sets become arrays, keys that are not strings become strings"),
 };
 
 #[cfg(test)]

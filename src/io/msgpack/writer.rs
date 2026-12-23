@@ -1,18 +1,30 @@
 //! MessagePack from the value hub, each value in its shortest form (floats
 //! always as float 64). A date and time with an offset is a timestamp.
 
+use crate::value::number::{Place, Tally, place};
 use crate::value::{Data, Tree, note_once, time};
 
 /// Appends the subtree at `node`; `losses` gets what did not survive.
-pub fn write_document(tree: &Tree, node: u32, out: &mut Vec<u8>, losses: &mut Vec<String>) {
+pub fn write_document(
+    tree: &Tree,
+    node: u32,
+    out: &mut Vec<u8>,
+    losses: &mut Vec<String>,
+    numbers: &mut Tally,
+) {
     match tree.data(node) {
         Data::Null => out.push(0xc0),
         Data::Bool(flag) => out.push(if flag { 0xc3 } else { 0xc2 }),
         Data::Integer(number) => integer(number, out),
-        Data::Float(number) => {
-            out.push(0xcb);
-            out.extend_from_slice(&number.to_bits().to_be_bytes());
-        }
+        Data::Float(number) => float(number, out),
+        Data::Number(span) => match place(tree.str(span), numbers) {
+            Place::Unsigned(number) => {
+                out.push(0xcf);
+                out.extend_from_slice(&number.to_be_bytes());
+            }
+            Place::Double(number) => float(number, out),
+            Place::Text => string(tree.str(span), out),
+        },
         Data::Text(span) => string(tree.str(span), out),
         Data::Datetime(span) => datetime(tree.str(span), out, losses),
         Data::Binary(span) => {
@@ -23,17 +35,22 @@ pub fn write_document(tree: &Tree, node: u32, out: &mut Vec<u8>, losses: &mut Ve
         Data::Array(_) => {
             container(tree.child_count(node), 0x90, [0xdc, 0xdd], out);
             for item in tree.children(node) {
-                write_document(tree, item, out, losses);
+                write_document(tree, item, out, losses, numbers);
             }
         }
         Data::Table(_) => {
             container(tree.child_count(node), 0x80, [0xde, 0xdf], out);
             for member in tree.children(node) {
                 string(tree.key(member), out);
-                write_document(tree, member, out, losses);
+                write_document(tree, member, out, losses, numbers);
             }
         }
     }
+}
+
+fn float(number: f64, out: &mut Vec<u8>) {
+    out.push(0xcb);
+    out.extend_from_slice(&number.to_bits().to_be_bytes());
 }
 
 fn integer(number: i64, out: &mut Vec<u8>) {

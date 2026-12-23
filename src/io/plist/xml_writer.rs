@@ -3,16 +3,24 @@
 
 use std::fmt::Write;
 
+use crate::io::digits::Digits;
 use crate::io::plist::{UID_KEY, uid};
+use crate::value::number::{Tally, is_integer};
 use crate::value::{ChunkedText, Data, Tree, note_once, push_float, time};
 
 const HEADER: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n";
 
 /// Writes the value at `node`, which must not be null; `losses` gets what
 /// did not survive.
-pub fn write_xml(tree: &Tree, node: u32, out: &mut ChunkedText<'_>, losses: &mut Vec<String>) {
+pub fn write_xml(
+    tree: &Tree,
+    node: u32,
+    out: &mut ChunkedText<'_>,
+    losses: &mut Vec<String>,
+    numbers: &mut Tally,
+) {
     out.push_str(HEADER);
-    value(tree, node, 0, out, losses);
+    value(tree, node, 0, out, losses, numbers);
     out.push_str("</plist>\n");
 }
 
@@ -52,6 +60,7 @@ fn value(
     level: usize,
     out: &mut ChunkedText<'_>,
     losses: &mut Vec<String>,
+    numbers: &mut Tally,
 ) {
     match tree.data(node) {
         // Containers leave nulls out before they get here.
@@ -72,6 +81,7 @@ fn value(
             }
             element(level, "real", &text, out);
         }
+        Data::Number(span) => number(tree.str(span), level, out, numbers),
         Data::Text(span) => {
             let text = escape(tree.str(span), losses);
             element(level, "string", &text, out);
@@ -95,13 +105,27 @@ fn value(
                 if tree.data(item) == Data::Null {
                     note_once(losses, "nulls have no plist form and are dropped");
                 }
-                value(tree, item, level + 1, out, losses);
+                value(tree, item, level + 1, out, losses, numbers);
             }
             indent(level, out);
             out.push_str("</array>\n");
         }
-        Data::Table(_) => dictionary(tree, node, level, out, losses),
+        Data::Table(_) => dictionary(tree, node, level, out, losses, numbers),
     }
+}
+
+/// A number as written. An `<integer>` is 64 bits, signed or unsigned;
+/// Apple's reader and `plistlib` refuse a file with a longer one.
+fn number(text: &str, level: usize, out: &mut ChunkedText<'_>, numbers: &mut Tally) {
+    let name = if !is_integer(text) {
+        "real"
+    } else if text == "-0" || text.unsigned::<u64>().is_some() {
+        "integer"
+    } else {
+        numbers.as_text.add(text);
+        "string"
+    };
+    element(level, name, text, out);
 }
 
 fn dictionary(
@@ -110,6 +134,7 @@ fn dictionary(
     level: usize,
     out: &mut ChunkedText<'_>,
     losses: &mut Vec<String>,
+    numbers: &mut Tally,
 ) {
     if let Some(number) = uid(tree, node) {
         // The XML form of a UID is this dictionary.
@@ -142,7 +167,7 @@ fn dictionary(
         }
         let key = escape(tree.key(member), losses);
         element(level + 1, "key", &key, out);
-        value(tree, member, level + 1, out, losses);
+        value(tree, member, level + 1, out, losses, numbers);
     }
     indent(level, out);
     out.push_str("</dict>\n");

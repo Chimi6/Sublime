@@ -1,4 +1,4 @@
-//! The value tree written as JSON. Integers and floats stay numbers; dates,
+//! The value tree written as JSON. Numbers stay numbers; dates,
 //! times, infinities, and NaN become strings and are reported once per key
 //! path with array indices elided (`record[].created`), so a column of
 //! dates is one loss, not one per row.
@@ -90,6 +90,7 @@ fn walk(
                 );
             }
         }
+        Data::Number(span) => writer.raw(tree.str(span))?,
         Data::Text(span) => writer.string(tree.str(span))?,
         Data::Datetime(span) => {
             writer.string(tree.str(span))?;

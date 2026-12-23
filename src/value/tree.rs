@@ -41,6 +41,9 @@ pub enum Data {
     Bool(bool),
     Integer(i64),
     Float(f64),
+    /// A number neither of those keeps, as its text in JSON's grammar
+    /// (`value::number`).
+    Number(Span),
     Text(Span),
     /// A date, time, or datetime as written (TOML's four forms).
     Datetime(Span),
@@ -536,6 +539,7 @@ impl ValueSink for TreeSink {
             Scalar::Bool(flag) => Data::Bool(flag),
             Scalar::Integer(number) => Data::Integer(number),
             Scalar::Float(number) => Data::Float(number),
+            Scalar::Number(text) => Data::Number(self.tree.intern(text)),
             Scalar::String(text) => Data::Text(self.tree.intern(text)),
             Scalar::Datetime(text) => Data::Datetime(self.tree.intern(text)),
         };

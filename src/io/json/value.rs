@@ -2,11 +2,10 @@
 //! and `parse`, which builds the whole tree. For converters that can stream
 //! (JSON -> CSV), the tokenizer is used directly instead.
 
-use crate::io::digits::Digits;
 use std::io::Read;
 
 use crate::io::json::tokenizer::{JsonError, JsonTokenizer, Token};
-use crate::value::{ROUNDED, Scalar, Tree, TreeSink, ValueSink, rounds};
+use crate::value::{Scalar, Tree, TreeSink, ValueSink, number};
 
 /// Parses one JSON document from `source` into a tree.
 pub fn parse<R: Read>(source: R) -> Result<Tree, JsonError> {
@@ -41,17 +40,7 @@ fn push_value<R: Read>(
         Token::Null => sink.scalar(Scalar::Null)?,
         Token::True => sink.scalar(Scalar::Bool(true))?,
         Token::False => sink.scalar(Scalar::Bool(false))?,
-        Token::Number => {
-            let text = tokens.text();
-            let number = number_scalar(text);
-            if let Scalar::Float(float) = number
-                && !text.contains(['.', 'e', 'E'])
-                && rounds(text, float)
-            {
-                sink.note(ROUNDED);
-            }
-            sink.scalar(number)?
-        }
+        Token::Number => sink.scalar(number::read(tokens.text()))?,
         Token::String => sink.scalar(Scalar::String(tokens.text()))?,
         Token::BeginArray => push_array(tokens, sink)?,
         Token::BeginObject => push_object(tokens, sink)?,
@@ -113,21 +102,6 @@ fn push_object<R: Read>(
     }
 }
 
-/// A JSON number as written becomes an integer when it has no fraction or
-/// exponent and fits in 64 bits, otherwise a float.
-fn number_scalar(text: &str) -> Scalar<'_> {
-    let has_fraction_or_exponent = text.contains(['.', 'e', 'E']);
-    if !has_fraction_or_exponent {
-        if let Some(integer) = text.signed::<i64>() {
-            return Scalar::Integer(integer);
-        }
-    }
-    match text.parse::<f64>() {
-        Ok(float) => Scalar::Float(float),
-        Err(_) => Scalar::String(text),
-    }
-}
-
 #[cold]
 #[inline(never)]
 fn unexpected<R: Read>(tokens: &JsonTokenizer<R>, token: Token) -> JsonError {
@@ -148,10 +122,10 @@ mod tests {
     }
 
     #[test]
-    fn numbers_split_into_integers_and_floats() {
+    fn numbers_are_integers_floats_or_their_text() {
         assert_eq!(
-            round("[1, -2, 1.5, 1e3, 99999999999999999999]"),
-            "[1,-2,1.5,1000.0,100000000000000000000.0]"
+            round("[1, -2, 1.5, 1e3, 1.10, 99999999999999999999]"),
+            "[1,-2,1.5,1000.0,1.10,99999999999999999999]"
         );
     }
 

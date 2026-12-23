@@ -11,6 +11,7 @@ use sublime::converter::{ConvertError, ConvertOptions, Converter, Input};
 use sublime::converters::hub;
 use sublime::event::{CollectingSink, Context, Event};
 use sublime::io::{cbor, msgpack};
+use sublime::value::number::Tally;
 
 fn fixture(path: &str) -> Vec<u8> {
     let full = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -101,7 +102,13 @@ fn msgpack_reads_every_format_of_the_specification() {
         if same {
             let parsed = msgpack::parse(&bytes).expect("parses");
             let mut written = Vec::new();
-            msgpack::write_document(&parsed.tree, parsed.root, &mut written, &mut Vec::new());
+            msgpack::write_document(
+                &parsed.tree,
+                parsed.root,
+                &mut written,
+                &mut Vec::new(),
+                &mut Tally::default(),
+            );
             assert_eq!(written, bytes, "{expected}");
         }
     }
@@ -148,7 +155,13 @@ fn cbor_reads_and_writes_the_examples_of_rfc_8949() {
         if same {
             let parsed = cbor::parse(&bytes).expect("parses");
             let mut written = Vec::new();
-            cbor::write_document(&parsed.tree, parsed.root, &mut written, &mut Vec::new());
+            cbor::write_document(
+                &parsed.tree,
+                parsed.root,
+                &mut written,
+                &mut Vec::new(),
+                &mut Tally::default(),
+            );
             assert_eq!(written, bytes, "{expected}");
         }
     }

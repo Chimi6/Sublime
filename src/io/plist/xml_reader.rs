@@ -6,12 +6,12 @@ use crate::io::plist::Parsed;
 use crate::io::xml::XmlError;
 use crate::io::xml::reader::{XmlEvent, XmlReader};
 use crate::limits::Depth;
-use crate::value::{Data, Span, Tree, note_once, time};
+use crate::value::number::{canonical, is_integer};
+use crate::value::{Data, Span, Tree, time};
 
 struct Reader<'a> {
     events: XmlReader<'a>,
     tree: Tree,
-    notes: Vec<String>,
     depth: Depth,
 }
 
@@ -22,7 +22,6 @@ pub fn parse(text: &str) -> Result<Parsed, XmlError> {
     let mut reader = Reader {
         events: XmlReader::new(text.strip_prefix('\u{feff}').unwrap_or(text)),
         tree: Tree::with_capacity(text.len()),
-        notes: Vec::new(),
         depth: Depth::default(),
     };
     let Some(("plist", false)) = reader.open("plist")? else {
@@ -45,7 +44,7 @@ pub fn parse(text: &str) -> Result<Parsed, XmlError> {
     Ok(Parsed {
         tree: reader.tree,
         root,
-        notes: reader.notes,
+        notes: Vec::new(),
     })
 }
 
@@ -110,10 +109,10 @@ impl<'a> Reader<'a> {
                 let text = self.content(opening)?;
                 self.integer(text.trim())?
             }
-            "real" => match self.content(opening)?.trim().parse::<f64>() {
-                Ok(number) => Data::Float(number),
-                Err(_) => return self.error("a <real> that is not a number"),
-            },
+            "real" => {
+                let text = self.content(opening)?;
+                self.real(text.trim())?
+            }
             "true" | "false" => {
                 let flag = opening.0 == "true";
                 if !self.content(opening)?.trim().is_empty() {
@@ -145,26 +144,34 @@ impl<'a> Reader<'a> {
 
     fn integer(&mut self, text: &str) -> Result<Data, XmlError> {
         let hex = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"));
-        let number = match hex {
-            Some(hex) => u64::from_str_radix(hex, 16).ok().map(i128::from),
-            None => text
-                .signed::<i64>()
-                .map(i128::from)
-                .or_else(|| text.unsigned::<u64>().map(i128::from)),
+        let magnitude = match hex {
+            Some(hex) => u64::from_str_radix(hex, 16).ok(),
+            None => text.unsigned::<u64>(),
         };
-        let Some(number) = number else {
-            return self.error("an <integer> that is not a 64-bit number");
+        match (magnitude, text.signed::<i64>()) {
+            (Some(number), _) => Ok(self.tree.unsigned(number)),
+            (None, Some(0)) => Ok(self.tree.number("-0")),
+            (None, Some(number)) => Ok(Data::Integer(number)),
+            (None, None) => self.error("an <integer> that is not a 64-bit number"),
+        }
+    }
+
+    fn real(&mut self, text: &str) -> Result<Data, XmlError> {
+        let Ok(number) = text.parse::<f64>() else {
+            return self.error("a <real> that is not a number");
         };
-        Ok(match i64::try_from(number) {
-            Ok(number) => Data::Integer(number),
-            Err(_) => {
-                note_once(
-                    &mut self.notes,
-                    "an integer beyond 64-bit signed became a float",
-                );
-                Data::Float(number as f64)
-            }
-        })
+        let is_word = text
+            .bytes()
+            .any(|byte| byte.is_ascii_alphabetic() && !matches!(byte, b'e' | b'E'));
+        if is_word || is_integer(text) && number.abs() < 1e15 {
+            return Ok(Data::Float(number));
+        }
+        // A whole number in a <real> is a float all the same.
+        let text = canonical(text);
+        if is_integer(&text) {
+            return Ok(self.tree.number(&format!("{text}.0")));
+        }
+        Ok(self.tree.number(&text))
     }
 
     fn enter(&mut self) -> Result<(), XmlError> {
