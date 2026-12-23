@@ -463,6 +463,15 @@ impl<'p, 'a> Painter<'p, 'a> {
 
     fn fill_path(&mut self, path: &Rc<Path>, rule: FillRule, state: &State) {
         let mut shape = Shape::fill(Rc::clone(path), state.ctm);
+        // A rectangle thinner than a pixel is a rule: a whole pixel wide,
+        // as Poppler and PDFium draw one.
+        if let Some(area) = rectangle(path, &state.ctm)
+            && (area.width() < 1.0 || area.height() < 1.0)
+        {
+            shape = Shape::rect(at_least_a_pixel(&area), &Transform::IDENTITY);
+            self.paint(shape, rule, &state.fill, state.fill_alpha, state);
+            return;
+        }
         // A shape with no width or height still marks the pixels it is on.
         let bounds = shape.bounds;
         if bounds.width() < 1e-3 || bounds.height() < 1e-3 {
@@ -487,9 +496,38 @@ impl<'p, 'a> Painter<'p, 'a> {
         self.paint(shape, rule, &state.fill, state.fill_alpha, state);
     }
 
+    /// Strokes a path. A line thinner than a pixel is drawn a pixel wide,
+    /// as Acrobat, Chrome and Poppler show the rules of tables and forms:
+    /// by its true width it would be a pale gray. One that runs along the
+    /// rows or columns lies on whole pixels, as Poppler sets it, so that
+    /// it is as dark as its colour and not two pixels of half of it.
     fn stroke_path(&mut self, path: &Rc<Path>, state: &State) {
-        let style = Rc::new(self.style(state));
-        let shape = Shape::stroke(Rc::clone(path), state.ctm, style);
+        let mut style = self.style(state);
+        let scale = state.ctm.mean_scale();
+        let width = state.width * scale;
+        if scale <= 0.0 || width > 1.0 {
+            let shape = Shape::stroke(Rc::clone(path), state.ctm, Rc::new(style));
+            self.paint_stroke(shape, state);
+            return;
+        }
+        let shape = match on_pixels(path, &state.ctm, width) {
+            Some(upright) => {
+                style.width = 1.0;
+                for dash in &mut style.dashes {
+                    *dash *= scale;
+                }
+                style.dash_offset *= scale;
+                Shape::stroke(Rc::new(upright), Transform::IDENTITY, Rc::new(style))
+            }
+            None => {
+                style.width = 1.0 / scale;
+                Shape::stroke(Rc::clone(path), state.ctm, Rc::new(style))
+            }
+        };
+        self.paint_stroke(shape, state);
+    }
+
+    fn paint_stroke(&mut self, shape: Shape, state: &State) {
         self.paint(
             shape,
             FillRule::NonZero,
@@ -1368,7 +1406,10 @@ impl<'p, 'a> Painter<'p, 'a> {
             if let Some(inverse) = state.ctm.invert() {
                 let mut path = Path::default();
                 path.append(&outline.path, &inverse.then(&transform));
-                self.stroke_path(&Rc::new(path), state);
+                // A letter's outline keeps its width: files thicken
+                // letters by a hair, and a pixel would make them bold.
+                let style = Rc::new(self.style(state));
+                self.paint_stroke(Shape::stroke(Rc::new(path), state.ctm, style), state);
             }
         }
         if mode >= 4 {
@@ -1544,6 +1585,58 @@ fn rectangle(path: &Path, transform: &Transform) -> Option<Rect> {
         area.include(corner);
     }
     Some(area)
+}
+
+/// The pixel a rule thinner than one is drawn in, from where its left or
+/// upper edge is: that edge to the nearest one between pixels.
+fn rule_pixel(edge: f64) -> f64 {
+    (edge + 0.5).floor()
+}
+
+/// An upright rectangle with each side that is shorter than a pixel made
+/// a whole one.
+fn at_least_a_pixel(area: &Rect) -> Rect {
+    let side = |from: f64, to: f64| {
+        if to - from >= 1.0 {
+            (from, to - from)
+        } else {
+            (rule_pixel(from), 1.0)
+        }
+    };
+    let (left, width) = side(area.left, area.right);
+    let (top, height) = side(area.top, area.bottom);
+    Rect::new(left, top, width, height)
+}
+
+/// A path of nothing but lines along the device's rows and columns, its
+/// points moved to the middles of the pixels a stroke `width` pixels wide
+/// is drawn in; `None` for any other path.
+fn on_pixels(path: &Path, transform: &Transform, width: f64) -> Option<Path> {
+    let mut moved = Path::default();
+    let mut last = Point::new(0.0, 0.0);
+    let middle = |at: f64| rule_pixel(at - width / 2.0) + 0.5;
+    let on_middles = |point: Point| Point::new(middle(point.x), middle(point.y));
+    for segment in &path.segments {
+        let segment = match segment {
+            Segment::Move(point) => {
+                last = transform.apply(*point);
+                Segment::Move(on_middles(last))
+            }
+            Segment::Line(point) => {
+                let point = transform.apply(*point);
+                let is_upright = (point.x - last.x).abs() < 0.01 || (point.y - last.y).abs() < 0.01;
+                if !is_upright {
+                    return None;
+                }
+                last = point;
+                Segment::Line(on_middles(point))
+            }
+            Segment::Close => Segment::Close,
+            Segment::Quad(..) | Segment::Cubic(..) => return None,
+        };
+        moved.segments.push(segment);
+    }
+    Some(moved)
 }
 
 fn cap(value: i64) -> LineCap {

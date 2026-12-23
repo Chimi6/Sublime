@@ -80,6 +80,42 @@ wrong (JBIG2 refinement, JPEG 2000 with odd channels, clips pending over a
 pattern). Twenty of pdf.js's files are refused: ten ask for a password, and
 the rest hold no page that can be found or are larger than is drawn.
 
+### Thin rules, 2026-12-23
+
+Rules thinner than a pixel were drawn as pale as they are thin, as MuPDF
+draws them. Poppler, Acrobat and Chrome give them a pixel. A rule of black at
+100 dots an inch, a mean of six places (the ink of a line is 1.00 when it adds
+up to one solid pixel across; a peak of 1.00 is a solid pixel):
+
+| Rule | Poppler: ink, peak | MuPDF | Before | Now |
+|---|---|---|---|---|
+| line, 0.1 pt | 1.00, 1.00 | 0.21, 0.21 | 0.14, 0.14 | 1.00, 1.00 |
+| line, 0.25 pt | 1.00, 1.00 | 0.34, 0.32 | 0.35, 0.33 | 1.00, 1.00 |
+| line, 0.5 pt | 1.00, 1.00 | 0.69, 0.57 | 0.69, 0.57 | 1.00, 1.00 |
+| filled rectangle, 0.25 pt | 1.00, 1.00 | 0.34, 0.31 | 0.35, 0.30 | 1.00, 1.00 |
+| rectangles, many in one path, 0.25 pt | 0.47, 0.43 | 0.34, 0.31 | 0.35, 0.30 | 0.35, 0.30 |
+
+The comparison above again, before (e8a2bba6) and after, on the PDFs at hand:
+34 of this system's (`/usr/share`, 58 pages), 90 of the repository's (105) and
+141 written by us (231). Share of pages of which at most 1% and 3% of the
+pixels differ from Poppler's, and the mean share that does:
+
+| Files | Before | Now | 3 by 3 means, before | 3 by 3 means, now |
+|---|---|---|---|---|
+| System | 46.6%, 72.4%; 2.167% | 46.6%, 72.4%; 2.076% | 69.0%, 91.4%; 0.933% | 72.4%, 93.1%; 0.886% |
+| Repository | 42.9%, 68.6%; 7.046% | 45.7%, 68.6%; 7.028% | 92.4%, 96.2%; 2.586% | 92.4%, 96.2%; 2.586% |
+| Written by us | 14.7%, 40.7%; 4.267% | 17.7%, 44.2%; 3.945% | 36.8%, 78.4%; 1.851% | 36.8%, 78.4%; 1.846% |
+
+Of the pages that changed 121 are nearer Poppler's and 2 farther (by 0.04% of
+their pixels). From MuPDF, whose thin rules stay pale, every set is a
+little farther (means of 1.041% to 1.152%, 3.131% to 3.150%, 2.985% to
+3.313%), and so is the measure of the tables above, the nearer of the two
+(1.041% to 1.101%, 1.749% to 1.763%, 2.985% to 3.226%): that is the choice
+made, not a gain. Chrome and Acrobat were not run.
+
+No SVG changed: 263 (this system's icons and the fixtures) are the same to
+the byte.
+
 No SVG changed with what `src/draw` gained: 260 icons are the same to the byte
 as 1.8.0 draws them. (The strokes fixed since then differ, on purpose.)
 
