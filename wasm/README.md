@@ -2407,17 +2407,17 @@ and `sublime-<bundle>-threads.wasm`:
 
 | Bundle | Families (formats) | Small: bytes, gzip, brotli | Fast | Threaded |
 |---|---|---|---|---|
-| `sublime` | every one | 5,326,128, 2,387,848, 1,903,523 | 8,907,501, 3,356,698, 2,539,341 | 8,387,243, 3,340,898, 2,543,352 |
-| `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF, and a GIF's first frame | 575,241, 253,402, 213,163 | 827,181, 322,086, 259,319 | 811,050, 332,342, 269,496 |
-| `sublime-images-heic` | images and heic: the same and HEIC | 882,479, 377,107, 311,627 | 1,370,086, 510,627, 401,757 | 1,444,147, 563,973, 440,066 |
-| `sublime-images-svg` | images and svg: the raster formats, SVG drawn into them, and pictures traced into SVG | 1,129,615, 493,652, 403,254 | 1,744,404, 669,722, 523,992 | 1,655,432, 668,396, 527,955 |
-| `sublime-images-animation` | images and animation: the same, and GIF, APNG and WebP with every frame, read and written (`openAnimation`, `createAnimationEncoder`) | 698,005, 305,412, 253,071 | 1,054,150, 404,505, 319,744 | 1,020,103, 412,497, 328,710 |
-| `sublime-pdf` | pdf-render, pdf and images: PDF pages drawn into the raster formats and, with `openPdf`, for a viewer; images set as PDFs | 1,472,349, 742,105, 629,334 | 2,181,999, 939,626, 761,928 | 2,060,850, 934,801, 767,722 |
-| `sublime-audio` | audio, media and wma: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), WMA (read), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 826,616, 379,187, 317,352 | 1,352,399, 515,742, 404,652 | 1,370,233, 552,286, 433,921 |
-| `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (of the audio codecs, only `createAudioEncoder`'s AAC encoder) | 735,426, 341,202, 287,408 | 1,216,036, 468,384, 370,047 | 1,145,268, 471,884, 374,523 |
-| `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists, Excel, OpenDocument spreadsheet | 568,033, 249,053, 207,179 | 882,086, 336,944, 265,428 | none |
-| `sublime-data-extra` | data-extra, data and spreadsheets: the same, and SQLite (read), NumPy, vCard, iCalendar | 0, 0, 0 | 0, 0, 0 | none |
-| `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,633,275, 1,139,365, 909,351 | 4,136,100, 1,545,043, 1,177,339 | none |
+| `sublime` | every one | 5,918,992, 2,649,764, 2,106,489 | 9,950,951, 3,740,972, 2,824,518 | 9,297,952, 3,704,834, 2,809,218 |
+| `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF, and a GIF's first frame | 588,081, 258,661, 217,613 | 843,113, 328,685, 264,088 | 827,357, 338,578, 273,982 |
+| `sublime-images-heic` | images and heic: the same and HEIC | 895,055, 383,397, 315,620 | 1,386,026, 517,541, 406,104 | 1,460,431, 570,153, 445,557 |
+| `sublime-images-svg` | images and svg: the raster formats, SVG drawn into them, and pictures traced into SVG | 1,168,522, 508,455, 416,179 | 1,799,669, 691,817, 540,703 | 1,704,638, 689,531, 544,054 |
+| `sublime-images-animation` | images and animation: the same, and GIF, APNG and WebP with every frame, read and written (`openAnimation`, `createAnimationEncoder`) | 710,817, 310,635, 257,358 | 1,070,256, 411,305, 324,488 | 1,036,581, 418,957, 333,737 |
+| `sublime-pdf` | pdf-render, pdf and images: PDF pages drawn into the raster formats and, with `openPdf`, for a viewer; images set as PDFs | 1,505,438, 755,943, 639,893 | 2,227,794, 956,931, 775,538 | 2,102,502, 952,884, 780,602 |
+| `sublime-audio` | audio, media and wma: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), WMA (read), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 1,648,426, 750,226, 611,350 | 2,844,413, 1,059,971, 814,055 | 2,768,514, 1,084,575, 835,689 |
+| `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (of the audio codecs, only `createAudioEncoder`'s AAC encoder) | 838,618, 385,438, 321,128 | 1,407,801, 537,298, 416,659 | 1,318,554, 539,271, 421,017 |
+| `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists, Excel, OpenDocument spreadsheet | 680,586, 293,165, 241,727 | 1,090,750, 407,333, 317,307 | none |
+| `sublime-data-extra` | data-extra, data and spreadsheets: the same, and SQLite (read), NumPy, vCard, iCalendar | 845,339, 361,115, 297,285 | 1,374,795, 505,175, 390,055 | none |
+| `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,749,757, 1,189,723, 949,913 | 4,326,802, 1,617,543, 1,231,333 | none |
 
 A bundle converts between its own formats exactly as the full module
 does, byte for byte, and loads the same way:

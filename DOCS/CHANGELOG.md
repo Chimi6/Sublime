@@ -56,6 +56,7 @@ section under a version heading.
 
 ### Changed
 
+- Size budgets are set to about 1% over what the release is with all of the above. The binary is 10,358,264 bytes (8,562,992 in 1.8.0), the small, fast and threaded modules 5,918,992, 9,950,951 and 9,297,952 (4,804,602, 8,097,024 and 7,637,966); every bundle's size is in `wasm/README.md`.
 - AAC in Matroska, MP4 and MPEG-TS files is rounded to 16 bits by the faster code the M4A conversions have: the same samples.
 
 ### Changed
