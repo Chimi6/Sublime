@@ -66,6 +66,35 @@ fn transparent_pixels_laid_on_white() {
     }
 }
 
+/// An alpha channel alone is no loss: only a pixel that is not opaque is,
+/// wherever in the picture it comes.
+#[test]
+fn an_alpha_channel_is_no_loss_without_a_transparent_pixel() {
+    let (width, height) = (300u32, 200u32);
+    let picture = |color: ColorType, transparent: Option<usize>| {
+        let mut image = Image::new(width, height, color);
+        let channels = image.pixels.len() / (width * height) as usize;
+        image.pixels.fill(255);
+        if let Some(pixel) = transparent {
+            image.pixels[pixel * channels + channels - 1] = 254;
+        }
+        image
+    };
+    let last = (width * height) as usize - 1;
+    for color in [ColorType::Rgba, ColorType::GrayAlpha] {
+        for transparent in [None, Some(0), Some(last)] {
+            let image = picture(color, transparent);
+            let expected = usize::from(transparent.is_some());
+            let mut png = Vec::new();
+            sublime::io::png::write_png(&image, &mut png).expect("writes");
+            for to in ["jpeg", "ppm"] {
+                let said = losses("png", to, &png);
+                assert_eq!(said.len(), expected, "{color:?} {transparent:?} {to}");
+            }
+        }
+    }
+}
+
 #[test]
 fn integers_too_long_for_64_bits() {
     let said = "integers past 64 bits became floats, rounded to about 17 digits";
