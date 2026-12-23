@@ -125,7 +125,7 @@ const same = (one, other) => one.length === other.length && one.every((byte, ind
 const listed = small.formats().map((format) => format.id);
 const inFamilies = new Set(families.flatMap((family) => [...FAMILIES[family], ...(CARRIES[family] ?? [])]));
 for (const id of listed) check(inFamilies.has(id), `lists ${id}, of a family left out`);
-for (const family of families) {
+for (const family of families.filter((name) => FAMILIES[name].length)) {
   check(FAMILIES[family].some((id) => listed.includes(id)), `lists nothing of ${family}`);
 }
 check(small.paths().every((path) => listed.includes(path.from) && listed.includes(path.to)), "paths name only listed formats");
@@ -215,6 +215,20 @@ if (has("svg")) {
   check(width === 200, `svg -> png at 200 wide is ${width} wide`);
   convert("circle", drawing, "svg", "webp", { scale: 3 });
   convert("circle", drawing, "svg", "ico");
+}
+if (has("pdf-render")) {
+  const page = read("pdf/render/jbig2-text.pdf");
+  const png = convert("jbig2-text", page, "pdf", "png", { dpi: 144 });
+  const width = new DataView(png.buffer, png.byteOffset).getUint32(16);
+  check(width === 122, `a page 61 points wide at 144 dots an inch is ${width} wide`);
+  const open = await small.openPdf(page);
+  const drawn = await open.render(1, { width: 61 });
+  check(drawn.data.length === 61 * 47 * 4 && drawn.losses.length === 0, `openPdf draws a page: ${drawn.losses}`);
+  await open.close();
+} else {
+  let refused = null;
+  await small.openPdf(new Uint8Array(4)).catch((error) => { refused = error.message; });
+  check(refused?.includes("pdf-render"), `openPdf names the family it comes with: ${refused}`);
 }
 if (has("images", "pdf")) {
   const pdf = convert("basn6a08", read("png/basn6a08.png"), "png", "pdf");
