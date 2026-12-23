@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Fails when the release binary is larger than the byte count in size-budget.
+# That is a plain build for this machine: the Linux download has about
+# 1.3 MB of glibc on top (scripts/build-linux.sh), which is not ours to trim.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo build --release --quiet

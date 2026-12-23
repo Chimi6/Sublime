@@ -21,11 +21,14 @@ build from source with `cargo install --path .` (Rust 1.85 or newer).
 
 | Archive | Platform |
 |---|---|
-| `x86_64-unknown-linux-musl` | Linux, Intel or AMD, static |
-| `aarch64-unknown-linux-musl` | Linux, ARM, static |
+| `x86_64-unknown-linux-musl` | Linux, Intel or AMD: one static file for any distribution |
+| `aarch64-unknown-linux-musl` | Linux, ARM: the same |
 | `x86_64-apple-darwin`, `aarch64-apple-darwin` | macOS Intel, Apple silicon |
-| `x86_64-pc-windows-msvc` | Windows |
+| `x86_64-pc-windows-msvc` | Windows, nothing else to install |
 | `wasm` | any browser (see below) |
+
+The Linux names say musl because they did through 1.8.0; the binaries
+are linked with glibc since, which is faster (`NOTICE` has its licence).
 
 ### A smaller binary
 
