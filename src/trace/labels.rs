@@ -8,8 +8,10 @@
 use crate::image::tracing::{Colors, TraceOptions};
 
 use super::color::{Mixed, Seen};
+use super::math::exponential;
 use super::palette::{self, Bins, Cluster, Survey, differs};
 use super::raster::{Pixel, Raster};
+use super::regions::Regions;
 
 /// A pixel no colour is found for yet.
 const UNSET: u8 = u8::MAX;
@@ -21,6 +23,10 @@ const NEAR: f32 = 14.0;
 /// how much further for each step they are apart.
 const OFF_LINE: f32 = 18.0;
 const OFF_LINE_SHARE: f32 = 0.07;
+
+/// How much of a pixel a thin line covers at its darkest, at least, where
+/// compression or enlarging has been at the picture.
+const FAINTEST_LINE: f32 = 0.45;
 
 /// The most colours a pixel is looked at as a mixture of, the nearest.
 const MOST_AROUND: usize = 6;
@@ -49,33 +55,137 @@ pub struct Labels {
     pub labels: Vec<u8>,
     /// How many pixels each colour has.
     pub counts: Vec<u32>,
+    /// How much wider the edges are than one drawn at this size has
+    /// them, in a picture that compression or enlarging has been at; 1 in
+    /// any other.
+    pub blur: f64,
 }
 
 impl Labels {
     pub fn new(raster: &Raster, survey: &Survey, options: &TraceOptions) -> Labels {
-        let palette = match options.colors {
-            Colors::BlackAndWhite => BLACK_AND_WHITE.to_vec(),
+        let sorted = |palette: Vec<Mixed>| {
+            let labels = Sorter::new(raster, survey, &palette).sorted();
+            Labels::of(raster, palette, labels)
+        };
+        match options.colors {
+            Colors::BlackAndWhite => sorted(BLACK_AND_WHITE.to_vec()),
             Colors::Auto => {
                 let mut clusters = survey.clusters();
+                if survey.is_shaded {
+                    clusters.extend(shades(raster, survey));
+                }
                 palette::merge_alike(&mut clusters);
                 let mut found = drawn(&clusters);
                 Sorter::new(raster, survey, &found).edge_colors(&mut clusters, &mut found);
                 clusters.extend(survey.bar_colors(&found));
-                drawn(&clusters)
+                without_fringes(raster, survey, drawn(&clusters), &sorted)
             }
             Colors::Count(count) => {
+                let count = usize::from(count);
                 let mut clusters = survey.clusters();
                 let mut alike = clusters.clone();
                 palette::merge_alike(&mut alike);
                 let mut found = drawn(&alike);
                 Sorter::new(raster, survey, &found).edge_colors(&mut clusters, &mut found);
                 clusters.extend(survey.bar_colors(&found));
-                palette::merge_to(&mut clusters, usize::from(count));
-                drawn(&clusters)
+                clusters.extend(shades(raster, survey));
+                // Some may turn out to be fringes: then as many more are
+                // looked at, while that gives any.
+                let mut wanted = count;
+                let mut best: Option<Labels> = None;
+                for _ in 0..2 {
+                    let mut chosen = clusters.clone();
+                    palette::merge_to(&mut chosen, wanted);
+                    let labels = without_fringes(raster, survey, drawn(&chosen), &sorted);
+                    let found = labels.colored();
+                    let is_better = best.as_ref().is_none_or(|best| found > best.colored());
+                    if is_better && found <= count {
+                        best = Some(labels);
+                    }
+                    if found >= count || !is_better {
+                        break;
+                    }
+                    wanted += count - found;
+                }
+                best.unwrap_or_else(|| sorted(drawn(&clusters)))
             }
+        }
+    }
+
+    /// The same picture `scale` times as large, its areas' edges rounded:
+    /// each pixel goes to the colour that has most of what lies around it.
+    /// For pixel art, whose edges between shades say nothing of where they
+    /// run, and whose steps are not meant to be seen as such.
+    pub fn enlarged(&self, scale: usize) -> (Raster, Labels) {
+        let (width, height) = (self.width * scale, self.height * scale);
+        // How much the pixels around weigh at each place across one: a
+        // bell, wide enough that steps of a pixel run together and narrow
+        // enough that a line one pixel wide stays.
+        let weights: Vec<[f32; AROUND]> = (0..scale)
+            .map(|place| {
+                let across = (place as f64 + 0.5) / scale as f64 - 0.5;
+                std::array::from_fn(|step| {
+                    let away = step as f64 - (AROUND / 2) as f64 - across;
+                    exponential(-away * away / (2.0 * BELL * BELL)) as f32
+                })
+            })
+            .collect();
+        let near = |at: usize, step: usize, count: usize| {
+            (at + step).saturating_sub(AROUND / 2).min(count - 1)
         };
-        let sorter = Sorter::new(raster, survey, &palette);
-        let labels = sorter.sorted();
+        let mut labels = Vec::with_capacity(width * height);
+        let mut votes = vec![0.0f32; self.palette.len()];
+        for row in 0..height {
+            let (own_row, down) = (row / scale, weights[row % scale]);
+            for column in 0..width {
+                let (own_column, across) = (column / scale, weights[column % scale]);
+                let own = self.labels[own_row * self.width + own_column];
+                let mut around = [own; AROUND * AROUND];
+                for step in 0..around.len() {
+                    let at_row = near(own_row, step / AROUND, self.height);
+                    let at_column = near(own_column, step % AROUND, self.width);
+                    let label = self.labels[at_row * self.width + at_column];
+                    around[step] = label;
+                    votes[usize::from(label)] += down[step / AROUND] * across[step % AROUND];
+                }
+                let mut best = own;
+                for label in around {
+                    if votes[usize::from(label)] > votes[usize::from(best)] {
+                        best = label;
+                    }
+                }
+                for label in around {
+                    votes[usize::from(label)] = 0.0;
+                }
+                labels.push(best);
+            }
+        }
+        let raster = Raster {
+            width,
+            height,
+            pixels: labels
+                .iter()
+                .map(|label| {
+                    self.palette[usize::from(*label)]
+                        .0
+                        .map(|part| part.round() as u8)
+                })
+                .collect(),
+        };
+        let mut labels = Labels::of(&raster, self.palette.clone(), labels);
+        labels.blur = ROUNDED;
+        (raster, labels)
+    }
+
+    /// How many colours it has, transparency aside.
+    pub fn colored(&self) -> usize {
+        let colors = self.palette.iter().zip(&self.counts);
+        colors
+            .filter(|(color, count)| color.0[3] > 0.0 && **count > 0)
+            .count()
+    }
+
+    fn of(raster: &Raster, palette: Vec<Mixed>, labels: Vec<u8>) -> Labels {
         let mut counts = vec![0; palette.len()];
         for label in &labels {
             counts[usize::from(*label)] += 1;
@@ -87,9 +197,226 @@ impl Labels {
             palette,
             labels,
             counts,
+            blur: 1.0,
+        }
+    }
+
+    /// The colours that are only what compression or enlarging leaves
+    /// along the edge of two others: in slivers no wider than a few times
+    /// what an edge takes, with one colour on one side and another on the
+    /// other, and near the line between those two or a little past its
+    /// ends; or in specks of a shade little different from what is all
+    /// round them. A thin line has the same colour on both its sides and
+    /// is longer than a speck, and an outline is far from both of its own.
+    /// `blurred` pixels in all are on edges.
+    fn fringes(&self, raster: &Raster, blurred: usize) -> Vec<bool> {
+        let count = self.palette.len();
+        let blur = self.edge_width(blurred);
+        let widest = (WIDEST_FRINGE * blur + 1.0) as u32;
+        let regions = Regions::new(raster, self);
+        let is_speck = regions.within(LONGEST_SPECK * widest);
+        // For each colour, whether two others are such as its fringe
+        // would lie between.
+        let lies_between = |own: usize, start: usize, end: usize| {
+            let whole = self.palette[end].minus(self.palette[start]);
+            let from_start = self.palette[own].minus(self.palette[start]);
+            let square = whole.dot(whole);
+            if square <= 0.0 {
+                return false;
+            }
+            let along = from_start.dot(whole) / square;
+            let mut off = from_start.0;
+            for (value, step) in off.iter_mut().zip(whole.0) {
+                *value -= along * step;
+            }
+            let off = Mixed(off).length() / square.sqrt();
+            (-PAST_ENDS..=1.0 + PAST_ENDS).contains(&along) && off <= PAST_ENDS
+        };
+        let mut between = vec![false; count * count * count];
+        for own in 0..count {
+            for pair in 0..count * count {
+                let (start, end) = (pair / count, pair % count);
+                let is_other = start != own && end != own && start != end;
+                between[own * count * count + pair] = is_other && lies_between(own, start, end);
+            }
+        }
+        // How many pixels of each colour are in such slivers, across the
+        // picture and down it.
+        let mut slivers = vec![0u64; count];
+        self.runs(|run| {
+            let (Some(before), Some(after)) = (run.before, run.after) else {
+                return;
+            };
+            if run.length > widest {
+                return;
+            }
+            let own = usize::from(run.own);
+            let is_fringe = if before == after {
+                let around = self.palette[usize::from(before)];
+                is_speck[regions.of[run.last] as usize]
+                    && around.distance(self.palette[own]) <= SPECK_SHADE
+            } else {
+                between[(own * count + usize::from(before)) * count + usize::from(after)]
+            };
+            if is_fringe {
+                slivers[own] += u64::from(run.length);
+            }
+        });
+        slivers
+            .iter()
+            .zip(&self.counts)
+            .map(|(sliver, all)| *all > 0 && 2 * sliver >= u64::from(*all))
+            .collect()
+    }
+
+    /// How many of the `blurred` pixels the edges take there are across an
+    /// edge.
+    fn edge_width(&self, blurred: usize) -> f64 {
+        let mut length = 0usize;
+        self.runs(|_| length += 1);
+        2.0 * blurred as f64 / length.max(1) as f64
+    }
+
+    /// Every run of pixels of one label, across the picture and down it.
+    fn runs(&self, mut each: impl FnMut(LabelRun)) {
+        for row in 0..self.height {
+            let first = row * self.width;
+            let line = &self.labels[first..first + self.width];
+            let mut before = None;
+            let mut end = 0;
+            for piece in line.chunk_by(|left, right| left == right) {
+                end += piece.len();
+                each(LabelRun {
+                    before,
+                    own: piece[0],
+                    after: line.get(end).copied(),
+                    length: piece.len() as u32,
+                    last: first + end - 1,
+                });
+                before = Some(piece[0]);
+            }
+        }
+        // Down, a row at a time: the run each column is in.
+        let mut before: Vec<Option<u8>> = vec![None; self.width];
+        let mut lengths = vec![1u32; self.width];
+        for last in 0..self.labels.len() {
+            let column = last % self.width;
+            let own = self.labels[last];
+            let after = self.labels.get(last + self.width).copied();
+            if after == Some(own) {
+                lengths[column] += 1;
+                continue;
+            }
+            each(LabelRun {
+                before: before[column],
+                own,
+                after,
+                length: lengths[column],
+                last,
+            });
+            before[column] = Some(own);
+            lengths[column] = 1;
         }
     }
 }
+
+/// Pixels of one label in a row, and the labels at its two ends.
+struct LabelRun {
+    before: Option<u8>,
+    own: u8,
+    after: Option<u8>,
+    length: u32,
+    /// The index of its last pixel.
+    last: usize,
+}
+
+/// How many times as long as a fringe is wide a speck may be.
+const LONGEST_SPECK: u32 = 4;
+
+/// How far a speck's shade may be from what is round it.
+const SPECK_SHADE: f32 = 70.0;
+
+/// The pixels each way that have a say in `Labels::enlarged`, and how wide
+/// the bell is that weighs them, in pixels.
+const AROUND: usize = 5;
+const BELL: f64 = 0.75;
+
+/// How much looser than hard edges the rounded ones are fitted.
+const ROUNDED: f64 = 1.5;
+
+/// How many pixels an edge drawn at the picture's size takes.
+const DRAWN_WIDTH: f64 = 3.5;
+
+/// How many times as wide as an edge is blurred a fringe may be.
+const WIDEST_FRINGE: f64 = 2.0;
+
+/// How far past the colours of its two sides, and off the line between
+/// them, a fringe's own may be, as a share of how far they are apart.
+const PAST_ENDS: f32 = 0.3;
+
+/// The picture sorted into `palette`, without the colours of it that turn
+/// out to be fringes; again without them, others may be.
+fn without_fringes(
+    raster: &Raster,
+    survey: &Survey,
+    mut palette: Vec<Mixed>,
+    sorted: &dyn Fn(Vec<Mixed>) -> Labels,
+) -> Labels {
+    let blurred = survey.flat.len() - survey.flat_count;
+    loop {
+        let mut labels = sorted(palette.clone());
+        if !survey.is_uneven {
+            return labels;
+        }
+        labels.blur = (labels.edge_width(blurred) / DRAWN_WIDTH).max(1.0);
+        if palette.len() <= 2 {
+            return labels;
+        }
+        let fringes = labels.fringes(raster, blurred);
+        // The rarest first; the colour a fringe's pixels go to stays, or
+        // two shades that lie in one another would both be gone.
+        let mut order: Vec<usize> = (0..palette.len()).filter(|own| fringes[*own]).collect();
+        crate::order::sort_by_key(&mut order, |own| labels.counts[*own]);
+        let mut is_gone = vec![false; palette.len()];
+        let mut is_kept = vec![false; palette.len()];
+        for own in order {
+            let nearest = (0..palette.len())
+                .filter(|other| *other != own && !is_gone[*other])
+                .min_by(|left, right| {
+                    let distance = |other: usize| labels.seen[own].distance(labels.seen[other]);
+                    distance(*left).total_cmp(&distance(*right))
+                });
+            if let Some(nearest) = nearest
+                && !is_kept[own]
+            {
+                is_gone[own] = true;
+                is_kept[nearest] = true;
+            }
+        }
+        if !is_gone.contains(&true) {
+            return labels;
+        }
+        let mut gone = is_gone.into_iter();
+        palette.retain(|_| !gone.next().unwrap_or(false));
+    }
+}
+
+/// The colours of pixels that are neither flat nor a step between their
+/// neighbours: areas shaded by hand, or too small to be flat.
+fn shades(raster: &Raster, survey: &Survey) -> Vec<Cluster> {
+    let mut bins = Bins::new();
+    for (index, pixel) in raster.pixels.iter().enumerate() {
+        if !survey.flat[index] && !is_ramp(raster, index) {
+            bins.add(*pixel, 1);
+        }
+    }
+    let mut found = bins.clusters(EDGE_RADIUS);
+    found.retain(|cluster| cluster.weight >= LEAST_SHADE && !cluster.is_clear());
+    found
+}
+
+/// The fewest pixels that make such a colour.
+const LEAST_SHADE: f64 = 4.0;
 
 /// The clusters' colours; one of a few pixels is not the picture's own.
 fn drawn(clusters: &[Cluster]) -> Vec<Mixed> {
@@ -170,6 +497,7 @@ struct Sorter<'a> {
     labels: Vec<u8>,
     /// The other pixels.
     edges: Vec<u32>,
+    is_uneven: bool,
 }
 
 impl<'a> Sorter<'a> {
@@ -202,6 +530,7 @@ impl<'a> Sorter<'a> {
             palette: palette.to_vec(),
             labels,
             edges,
+            is_uneven: survey.is_uneven,
         }
     }
 
@@ -373,6 +702,11 @@ impl<'a> Sorter<'a> {
                 least = least.min(share);
                 most = most.max(share);
             }
+        }
+        // Beside an edge compression goes past both its colours, towards
+        // a third as it happens: no thin line of that.
+        if self.is_uneven && (most < FAINTEST_LINE || least > 1.0 - FAINTEST_LINE) {
+            return 0.5;
         }
         most / (most + 1.0 - least)
     }

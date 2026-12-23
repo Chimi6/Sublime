@@ -101,6 +101,14 @@ for logos, icons and line art. `src/trace` does it and knows no SVG;
   clusters by Oklab distance, merged until the eye tells the rest apart, or
   to the number asked. A colour found only in lines too thin to have such a
   pixel is added when no mixture of the others explains it.
+- **What is no colour** (`labels`). Where flat areas are uneven beside the
+  edges, compression or enlarging has been at the picture. A colour of it
+  that lies only in slivers between two others, near the line between those
+  or just past its ends, or in specks little different from what is round
+  them, is left out; an outline is far from both its sides, and a thin line
+  has one colour on both. `--colors 8` then gives as many as there are, and
+  a warning when that is fewer. Such a picture is fitted, and its specks left
+  out, as loosely as its edges are wide.
 - **Whose a pixel is** (`labels`). A pixel on an edge is a mixture of the
   colours on its two sides, not a colour of its own: it goes to the side
   that covers more of it, more being less where a line is too thin to cover
@@ -118,12 +126,21 @@ for logos, icons and line art. `src/trace` does it and knows no SVG;
   pixels, for a JPEG's uneven edges, and by `--smoothing`).
 
 A picture with hard edges (no half-covered pixels) is told by those edges
-and fitted by the middles of its steps. Transparency is an area like any
+and fitted by the middles of its steps. A small one (65,536 pixels at most)
+with a shade of its own at every other pixel is traced twice, as it is and as
+pixel art: its pixels sorted into colours, then made four times larger with
+each new pixel going to the colour that has most of what is round it. The
+second drawing is taken when it is about as near to the picture, with a
+warning that a larger picture traces better. Transparency is an area like any
 other, not painted; areas that are see-through keep their opacity.
 
 What traces badly:
 
 - Gradients become bands of flat colour, and soft shadows bands of opacity.
+- Pixel art and sprites: round shapes in the right colours, but a guess;
+  details of a pixel or two are lost.
+- Thin coloured lines in a JPEG that keeps colours at half the resolution may
+  come out in the colour of a darker line near them.
 - Text under about 12 pixels tall: strokes a pixel wide come out uneven.
 - Thin bars of a shade between two others in the picture (gray rules on a
   white page with black text) may be drawn thinner in the darker one.

@@ -40,7 +40,17 @@ pub struct Survey {
     bins: Bins,
     /// The colours of bars too thin to have a flat pixel.
     bars: Bins,
+    /// Whether flat areas are uneven beside the edges, as compression and
+    /// enlarging leave them, and a drawing's own never are.
+    pub is_uneven: bool,
+    /// Whether less than half of what is not transparent is flat: a small
+    /// picture shaded pixel by pixel.
+    pub is_shaded: bool,
 }
+
+/// How many flat pixels unlike the next, for each on an edge, make the
+/// flat areas uneven.
+const UNEVEN: f64 = 0.06;
 
 /// Colours counted in bins 8 wide (alpha 32), each with its mean.
 #[derive(Default)]
@@ -299,11 +309,41 @@ impl Survey {
             bins.add(run.0, run.1);
         }
         let bars = bars(raster, &flat);
+        let mut uneven = 0usize;
+        for (line, flat) in raster
+            .pixels
+            .chunks_exact(width.max(1))
+            .zip(flat.chunks_exact(width.max(1)))
+        {
+            // Up and down again (or the reverse): a gradient only goes on.
+            let threes = line.windows(3).zip(flat.windows(3));
+            uneven += threes
+                .filter(|(pixels, flat)| {
+                    flat.iter().all(|is_flat| *is_flat)
+                        && pixels[0] != pixels[1]
+                        && (0..4).any(|part| {
+                            let [before, own, after] = [0, 1, 2].map(|at| pixels[at][part]);
+                            (own > before && own > after) || (own < before && own < after)
+                        })
+                })
+                .count();
+        }
+        let edges = flat.len() - flat_count;
+        let is_shaded = {
+            let seen = raster.pixels.iter().zip(&flat);
+            let seen = seen.filter(|(pixel, _)| pixel[3] >= 12);
+            let (all, flat) = seen.fold((0usize, 0usize), |(all, flat), (_, is_flat)| {
+                (all + 1, flat + usize::from(*is_flat))
+            });
+            2 * flat < all
+        };
         Survey {
             flat,
             flat_count,
             bins,
             bars,
+            is_shaded,
+            is_uneven: uneven as f64 > UNEVEN * edges as f64,
         }
     }
 

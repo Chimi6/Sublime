@@ -210,7 +210,7 @@ the loader (`bundles.json` lists it in `files`, and says `tracing: true`).
 
 | Option | Values | Default | |
 |---|---|---|---|
-| `colors` | `"auto"`, 2 to 64, `"bw"` | `"auto"` | How many colours, transparency not counted. `auto`: as many as the picture is found to have, 24 at most by its flat areas. `bw`: black shapes on white. |
+| `colors` | `"auto"`, 2 to 64, `"bw"` | `"auto"` | How many colours, transparency not counted; fewer, with a warning, when no more cover an area of their own. `auto`: as many as the picture is found to have, 24 at most by its flat areas. `bw`: black shapes on white. |
 | `threshold` | 0 to 255 | found from the picture | With `bw` only (refused otherwise): what is darker is black. |
 | `smoothing` | 0 to 100 | 50 | How far a curve may pass from the picture's edge. 0 keeps every wobble; 100 gives the fewest curves. |
 | `corners` | 0 to 100 | 50 | How readily a turn is a sharp corner. 0 rounds them all. |
@@ -235,7 +235,8 @@ the loader (`bundles.json` lists it in `files`, and says `tracing: true`).
   `corners` changed, the colours and edges are not looked for again, and
   with only `despeckle` changed the colours are not. At 1000 by 1000
   pixels in the fast module a change takes 5 to 20 ms
-  (`DOCS/benchmarks/trace.md`).
+  (`DOCS/benchmarks/trace.md`); a JPEG's colours, told from what its compression
+  leaves, 50 to 150.
 - **Memory**: a picture held takes about 15 bytes a pixel, 20 once it was
   traced with `bw`; at most 16 are held at once.
 - `openTracer` rejects a picture it cannot read, and an SVG. After a crash
@@ -2173,7 +2174,7 @@ and `sublime-<bundle>-threads.wasm`:
 | `sublime` | every one | 3,695,287, 1,587,983, 1,257,416 | 6,045,007, 2,222,868, 1,673,327 | 5,731,348, 2,232,978, 1,688,539 |
 | `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF | 537,110, 236,554, 199,941 | 770,800, 300,806, 242,966 | 764,801, 312,496, 254,299 |
 | `sublime-images-heic` | images and heic: the same and HEIC | 843,865, 361,246, 298,099 | 1,313,673, 489,162, 385,380 | 1,399,345, 544,582, 424,781 |
-| `sublime-images-svg` | images and svg: the raster formats, SVG drawn into them, and pictures traced into SVG | 1,116,597, 487,389, 398,572 | 1,719,148, 660,645, 516,566 | 1,634,603, 659,923, 521,450 |
+| `sublime-images-svg` | images and svg: the raster formats, SVG drawn into them, and pictures traced into SVG | 1,129,615, 493,652, 403,254 | 1,744,404, 669,722, 523,992 | 1,655,432, 668,396, 527,955 |
 | `sublime-audio` | audio and media: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 826,616, 379,187, 317,352 | 1,352,399, 515,742, 404,652 | 1,370,233, 552,286, 433,921 |
 | `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (of the audio codecs, only `createAudioEncoder`'s AAC encoder) | 735,426, 341,202, 287,408 | 1,216,036, 468,384, 370,047 | 1,145,268, 471,884, 374,523 |
 | `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists, Excel, OpenDocument spreadsheet | 568,033, 249,053, 207,179 | 882,086, 336,944, 265,428 | none |

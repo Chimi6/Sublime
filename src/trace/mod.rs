@@ -24,8 +24,17 @@ pub mod raster;
 pub mod regions;
 pub mod shapes;
 
-use crate::draw::geom::{Path, Segment};
+use std::rc::Rc;
+
+use crate::draw::compose::render_items;
+use crate::draw::geom::{Path, Segment, Transform};
+use crate::draw::list::{Fill, Item};
+use crate::draw::paint::Paint;
+use crate::draw::raster::FillRule;
+use crate::draw::shape::Shape;
 use crate::image::tracing::{Colors, DEFAULT_DESPECKLE, TraceOptions};
+
+use crate::limits::{Budget, DRAW_HELD, DRAW_WORK};
 
 use edge::Crossing;
 use labels::Labels;
@@ -49,6 +58,11 @@ const PHOTO_DESPECKLE: u32 = 12;
 
 /// The most areas drawn: past them larger and larger specks are left out.
 const MOST_REGIONS: usize = 20_000;
+
+/// The most pixels of a picture that may be pixel art, and how many times
+/// larger it is made before its edges are looked for.
+const SMALL_PIXELS: usize = 1 << 16;
+const ENLARGED: usize = 4;
 
 /// The sides of pixels one step of a run fits lines and curves to.
 const STEP_SIDES: usize = 40_000;
@@ -89,6 +103,11 @@ pub struct Notes {
     pub shrunk: usize,
     /// Areas of fewer pixels were left out, more than was asked.
     pub despeckled: Option<u32>,
+    /// It is drawn in fewer colours than were asked for: how many, and
+    /// how many those were.
+    pub fewer_colors: Option<(usize, u8)>,
+    /// It is a small picture shaded pixel by pixel, its edges guessed.
+    pub is_art: bool,
 }
 
 impl Notes {
@@ -106,6 +125,17 @@ impl Notes {
                 "the picture is traced at 1/{} of its size, for its detail or its pixels",
                 self.shrunk
             ));
+        }
+        if let Some((found, asked)) = self.fewer_colors {
+            warnings.push(format!(
+                "drawn in {found} colours, not the {asked} asked for: no more cover an area of their own (what compression or smoothing leaves along an edge is not counted)"
+            ));
+        }
+        if self.is_art {
+            warnings.push(
+                "the picture is small and shaded pixel by pixel, which says little of where its edges run: they are rounded, and a larger picture traces better"
+                    .to_string(),
+            );
         }
         if let Some(area) = self.despeckled {
             warnings.push(format!(
@@ -135,6 +165,8 @@ struct Sorted {
 struct Outlined {
     palette: Palette,
     despeckle: Option<u32>,
+    /// Pixel art made larger (`Labels::enlarged`), `ENLARGED` times.
+    enlarged: Option<Raster>,
     labels: Labels,
     regions: Regions,
     outlines: Outlines,
@@ -142,6 +174,66 @@ struct Outlined {
     crossings: Vec<Crossing>,
     despeckled: Option<u32>,
 }
+
+impl Outlined {
+    /// How many times larger than the picture its edges were found.
+    fn scale(&self) -> f64 {
+        if self.enlarged.is_some() {
+            ENLARGED as f64
+        } else {
+            1.0
+        }
+    }
+
+    fn shapes<'a>(&'a self, raster: &'a Raster) -> Shapes<'a> {
+        Shapes {
+            raster: self.enlarged.as_ref().unwrap_or(raster),
+            labels: &self.labels,
+            regions: &self.regions,
+            outlines: &self.outlines,
+            order: &self.order,
+            crossings: &self.crossings,
+        }
+    }
+
+    /// How far a drawing of it is from the picture itself, drawn at its
+    /// size: the mean square difference, or as far as can be when it is
+    /// too much to draw.
+    fn off(&self, raster: &Raster) -> f64 {
+        let (width, height) = (raster.width, raster.height);
+        let shapes = self.shapes(raster);
+        let mut draft = shapes.draft(
+            &TraceOptions::default(),
+            1.0 / self.scale(),
+            0.0,
+            (width as u32, height as u32),
+        );
+        while !shapes.advance(&mut draft, usize::MAX) {}
+        let paint = |layer: Layer| {
+            let [red, green, blue, alpha] = layer.color.map(|part| f32::from(part) / 255.0);
+            Item::Fill(Fill {
+                shape: Shape::fill(Rc::new(layer.path), Transform::IDENTITY),
+                rule: FillRule::NonZero,
+                paint: Paint::Solid([red * alpha, green * alpha, blue * alpha, alpha]),
+            })
+        };
+        let items: Vec<Item> = draft.layers.into_iter().map(paint).collect();
+        let mut budget = Budget::new(DRAW_WORK);
+        let Ok(drawn) = render_items(&items, width, height, &mut budget, DRAW_HELD) else {
+            return f64::MAX;
+        };
+        let parts = raster.pixels.iter().flatten().zip(&drawn);
+        let squares = parts.map(|(part, drawn)| {
+            let off = f64::from(*part) / 255.0 - f64::from(*drawn);
+            off * off
+        });
+        squares.sum::<f64>() / drawn.len().max(1) as f64
+    }
+}
+
+/// How much farther from the picture its rounded drawing may be than the
+/// plain one, as mean squares.
+const ROUNDED_OFF: f64 = 1.2;
 
 /// A run under way.
 struct Run {
@@ -277,23 +369,32 @@ impl Tracer {
                 let least = run.options.despeckle.unwrap_or(if is_photo {
                     PHOTO_DESPECKLE
                 } else {
-                    DEFAULT_DESPECKLE
+                    // What enlarging made of a speck of that size.
+                    let blur = sorted.labels.blur;
+                    (f64::from(DEFAULT_DESPECKLE) * blur * blur) as u32
                 });
-                self.outlined = Some(outlined(raster, sorted, run.options.despeckle, least));
+                let is_art = survey.is_shaded && !is_toned && raster.pixels.len() <= SMALL_PIXELS;
+                let ask = |is_art| outlined(raster, sorted, run.options.despeckle, least, is_art);
+                let mut found = ask(false);
+                if is_art {
+                    // Whether it is pixel art, or a small picture whose
+                    // half-covered pixels say where its edges run, shows
+                    // in which drawing of it is the nearer.
+                    let rounded = ask(true);
+                    if rounded.off(raster) <= ROUNDED_OFF * found.off(raster) {
+                        found = rounded;
+                    }
+                }
+                self.outlined = Some(found);
                 return None;
             }
         };
-        let shapes = Shapes {
-            raster,
-            labels: &outlined.labels,
-            regions: &outlined.regions,
-            outlines: &outlined.outlines,
-            order: &outlined.order,
-            crossings: &outlined.crossings,
-        };
+        let enlarged = outlined.scale();
+        let shapes = outlined.shapes(raster);
         let draft = run.draft.get_or_insert_with(|| {
-            let origin = if self.is_framed { -1.0 } else { 0.0 };
-            shapes.draft(&run.options, self.factor as f64, origin, self.full)
+            let origin = if self.is_framed { -enlarged } else { 0.0 };
+            let scale = self.factor as f64 / enlarged;
+            shapes.draft(&run.options, scale, origin, self.full)
         });
         if !shapes.advance(draft, STEP_SIDES) {
             return None;
@@ -306,14 +407,26 @@ impl Tracer {
                 is_photo: is_photo && palette.colors != Colors::BlackAndWhite,
                 shrunk: self.factor,
                 despeckled: outlined.despeckled,
+                fewer_colors: match palette.colors {
+                    Colors::Count(asked) => Some((outlined.labels.colored(), asked))
+                        .filter(|(found, asked)| *found < usize::from(*asked)),
+                    _ => None,
+                },
+                is_art: outlined.enlarged.is_some(),
             },
         })
     }
 }
 
 /// The areas of `sorted` without specks of fewer pixels than `least`, and
-/// their edges.
-fn outlined(raster: &Raster, sorted: &Sorted, despeckle: Option<u32>, least: u32) -> Outlined {
+/// their edges; of pixel art (`is_art`) rounded first.
+fn outlined(
+    raster: &Raster,
+    sorted: &Sorted,
+    despeckle: Option<u32>,
+    least: u32,
+    is_art: bool,
+) -> Outlined {
     let mut labels = sorted.labels.clone();
     let mut regions: Option<Regions> = None;
     let mut least = least;
@@ -334,13 +447,22 @@ fn outlined(raster: &Raster, sorted: &Sorted, despeckle: Option<u32>, least: u32
         from.despeckle(&mut labels, least);
         regions = Some(Regions::new(raster, &labels));
     }
-    let regions = regions.unwrap_or_else(|| sorted.regions.clone());
+    let mut regions = regions.unwrap_or_else(|| sorted.regions.clone());
+    let mut enlarged = None;
+    if is_art {
+        let (larger, sorted) = labels.enlarged(ENLARGED);
+        labels = sorted;
+        regions = Regions::new(&larger, &labels);
+        enlarged = Some(larger);
+    }
+    let raster = enlarged.as_ref().unwrap_or(raster);
     let outlines = Outlines::new(raster, &labels, &regions);
     let order = Order::new(&labels, &regions, &outlines);
     let crossings = shapes::crossings(raster, &labels, &outlines, &order);
     Outlined {
         palette: sorted.palette,
         despeckle,
+        enlarged,
         labels,
         regions,
         outlines,

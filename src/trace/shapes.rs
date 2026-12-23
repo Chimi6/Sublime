@@ -258,6 +258,9 @@ impl Shapes<'_> {
             }
             (noise, 0.1 + 3.5 * (noise - 0.045))
         };
+        // An enlarged picture's edges are as uneven as before, but larger.
+        let blur = self.labels.blur.min(4.0);
+        let (noise, tolerance) = (noise * blur, tolerance * blur);
         let amount = (f64::from(smoothing) - 50.0) / 50.0;
         let sharpness = (f64::from(corners) - 50.0) / 50.0;
         // What shows at all is relative to the whole picture.
@@ -277,6 +280,7 @@ impl Shapes<'_> {
 
     /// Adds one outline to `path`.
     fn outline(&self, outline: &Outline, fitting: &Fitting, path: &mut Path) {
+        let loose = (fitting.tolerance - 0.1).clamp(0.0, 1.5) as f32;
         let sides = &self.outlines.sides[outline.sides.clone()];
         let shifts = &self.crossings[outline.sides.clone()];
         let edges: Vec<Edge> = sides
@@ -295,7 +299,7 @@ impl Shapes<'_> {
                     add(path, start, pieces.iter().map(|piece| piece.segment()));
                 }
                 Edge::Under => {
-                    let points = self.beneath(outline.region, sides, shifts, true);
+                    let points = self.beneath(outline.region, sides, shifts, true, loose);
                     add_polygon(path, &points);
                 }
                 Edge::Border => add_polygon(path, &turns(sides)),
@@ -332,7 +336,7 @@ impl Shapes<'_> {
                 }
                 Edge::Under => {
                     let own_shifts = &shifts[pair[0]..pair[1]];
-                    let mut points = self.beneath(outline.region, own, own_shifts, false);
+                    let mut points = self.beneath(outline.region, own, own_shifts, false, loose);
                     // Where the edge drawn goes under: past the corner the
                     // neighbour has there, whose tip may be cut short.
                     let next_start = pair[1] % count;
@@ -412,6 +416,7 @@ impl Shapes<'_> {
         sides: &[Side],
         shifts: &[Crossing],
         closed: bool,
+        loose: f32,
     ) -> Vec<Point> {
         let mut points: Vec<Point> = Vec::with_capacity(sides.len());
         let mut least = 3;
@@ -429,6 +434,8 @@ impl Shapes<'_> {
                 _ => 1.1,
             };
             let most = f32::from(depth.max(1)) - 0.3;
+            // And past what the neighbour's own fit may leave of it.
+            let past = past + loose;
             let shift = (shifts[index].shift + past).clamp(0.3, most);
             (Reader::point(side, shift), depth)
         };
@@ -443,7 +450,12 @@ impl Shapes<'_> {
             least = least.min(depth);
             points.push(point);
         }
-        simplified(&points, if least >= 3 { 0.5 } else { 0.25 })
+        let off = if least >= 3 {
+            0.5 + 0.6 * f64::from(loose)
+        } else {
+            0.25
+        };
+        simplified(&points, off)
     }
 
     /// A point under the neighbour that covers `region` along `hidden`,

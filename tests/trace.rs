@@ -445,3 +445,136 @@ fn options_are_checked() {
     assert!(options.set("colors", "bw").is_some());
     assert!(options.conflict().is_none());
 }
+
+/// `body` drawn at `size`, saved as a JPEG, and, when `larger` is given,
+/// enlarged that many times and saved again: a logo as people have it.
+fn as_jpeg(body: &str, size: u32, quality: u8, larger: Option<u32>) -> Vec<u8> {
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" fill="#fff"/>{body}</svg>"##
+    );
+    let mut options = ConvertOptions {
+        quality: Some(quality),
+        ..ConvertOptions::default()
+    };
+    options.resize.width = Some(size);
+    let (jpeg, _) = convert(svg.as_bytes(), "svg", "jpeg", &options);
+    let Some(larger) = larger else {
+        return jpeg;
+    };
+    options.resize.width = Some(size * larger);
+    let (png, _) = convert(&jpeg, "jpeg", "png", &options);
+    options.resize.width = None;
+    convert(&png, "png", "jpeg", &options).0
+}
+
+fn traced_jpeg(jpeg: &[u8], colors: Colors) -> Drawing {
+    let options = ConvertOptions::default();
+    let mut told = Told::default();
+    let mut context = Context::new(&mut told, &options);
+    let format = image::reader_for("jpeg").expect("a reader");
+    let mut tracer = image::open_tracer(format, jpeg, &mut context).expect("opens");
+    tracer.trace(&TraceOptions {
+        colors,
+        ..TraceOptions::default()
+    })
+}
+
+const MASK: &str = r##"<path d="M10 15C30 20 40 30 50 31C60 30 70 20 90 15C93 40 89 60 75 75C65 86 55 90 50 94C45 90 35 86 25 75C11 60 7 40 10 15z" fill="#1b3a8f"/><path d="M25 47C32 44 40 47 44 56C36 58 29 55 25 47z" fill="#fff"/>"##;
+
+const FACE: &str = r##"<g stroke="#000" stroke-width="2.4"><circle cx="50" cy="52" r="40" fill="#ffcf56"/><circle cx="50" cy="40" r="14" fill="#fff"/><path d="M28 65Q50 87 72 65Q50 72 28 65z" fill="#d62828"/></g>"##;
+
+/// What compression leaves along an edge is no colour, at any quality,
+/// with the colours at half the resolution (below 90) and without, as
+/// saved and enlarged; an outline is one.
+#[test]
+fn a_jpeg_has_the_colours_it_was_drawn_in() {
+    for quality in [50, 70, 85, 95] {
+        for larger in [None, Some(3)] {
+            for (body, size, count) in [(MASK, 200, 2), (FACE, 200, 4)] {
+                let jpeg = as_jpeg(body, size, quality, larger);
+                let drawing = traced_jpeg(&jpeg, Colors::Auto);
+                let mut colors: Vec<[u8; 4]> =
+                    drawing.layers.iter().map(|layer| layer.color).collect();
+                colors.sort_unstable();
+                colors.dedup();
+                let what = format!("quality {quality}, enlarged {larger:?}: {colors:?}");
+                assert_eq!(colors.len(), count, "{what}");
+                assert!(drawing.nodes() < 260, "{} nodes, {what}", drawing.nodes());
+            }
+        }
+    }
+}
+
+/// Fewer colours than asked are said to be, and why.
+#[test]
+fn colours_that_are_not_there_are_told() {
+    let jpeg = as_jpeg(MASK, 300, 80, None);
+    let drawing = traced_jpeg(&jpeg, Colors::Count(6));
+    assert_eq!(drawing.notes.fewer_colors, Some((2, 6)));
+    assert!(drawing.notes.warnings()[0].contains("2 colours, not the 6"));
+    let drawing = traced_jpeg(&jpeg, Colors::Count(2));
+    assert_eq!(drawing.notes.fewer_colors, None);
+    assert!(drawing.notes.warnings().is_empty());
+}
+
+/// A sprite of 40 by 40 pixels, a ball and a hat in shades that change at
+/// every pixel or two, with a small mark of a colour of its own.
+fn sprite() -> Image {
+    let mut pixels = Vec::new();
+    for row in 0..40i32 {
+        for column in 0..40i32 {
+            let from_ball = (column - 20).pow(2) + (row - 24).pow(2);
+            // A step of 17 a pixel, as a palette of 16 levels has.
+            let shade = |base: i32, by: i32| (base + 17 * by).clamp(0, 255) as u8;
+            let light = ((column - row) / 2).rem_euclid(7);
+            let color = if (18..23).contains(&column) && (24..29).contains(&row) {
+                [255, shade(170, light % 3), 51, 255]
+            } else if from_ball < 130 {
+                [0, shade(17, light % 2), shade(119, light), 255]
+            } else if from_ball < 170 {
+                [0, 0, shade(17, light % 3), 255]
+            } else if row < 14 && row > 4 && (column - 20).abs() < row {
+                [shade(136, light), shade(17, light % 3), 17, 255]
+            } else {
+                [0, 0, 0, 0]
+            };
+            pixels.extend_from_slice(&color);
+        }
+    }
+    Image {
+        width: 40,
+        height: 40,
+        color: ColorType::Rgba,
+        pixels,
+    }
+}
+
+/// Pixel art gives the colours asked for, a small mark's among them, and
+/// round shapes rather than shards.
+#[test]
+fn pixel_art_keeps_its_colours() {
+    let sprite = sprite();
+    let mut tracer = tracer(&sprite);
+    for count in [8, 12] {
+        let drawing = tracer.trace(&TraceOptions {
+            colors: Colors::Count(count),
+            ..TraceOptions::default()
+        });
+        let mut colors: Vec<[u8; 4]> = drawing.layers.iter().map(|layer| layer.color).collect();
+        colors.sort_unstable();
+        colors.dedup();
+        assert!(
+            colors.len() + 2 >= usize::from(count),
+            "{count}: {colors:?}"
+        );
+        let is_mark = |color: &[u8; 4]| color[0] > 200 && color[1] > 130 && color[2] < 120;
+        assert!(colors.iter().any(is_mark), "{count}: {colors:?}");
+    }
+    let drawing = tracer.trace(&TraceOptions::default());
+    assert!(drawing.notes.is_art);
+    let warnings = drawing.notes.warnings();
+    assert!(
+        warnings.iter().any(|warning| warning.contains("small")),
+        "{warnings:?}"
+    );
+}

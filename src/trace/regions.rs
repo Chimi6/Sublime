@@ -194,6 +194,25 @@ impl Regions {
         }
     }
 
+    /// Whether each area fits in `side` pixels each way.
+    pub fn within(&self, side: u32) -> Vec<bool> {
+        let none = (usize::MAX, 0, usize::MAX, 0);
+        let mut bounds = vec![none; self.regions.len()];
+        for (index, region) in self.of.iter().enumerate() {
+            let (column, row) = (index % self.width, index / self.width);
+            let (left, right, top, bottom) = &mut bounds[*region as usize];
+            *left = column.min(*left);
+            *right = column.max(*right);
+            *top = row.min(*top);
+            *bottom = row.max(*bottom);
+        }
+        let side = side as usize;
+        bounds
+            .iter()
+            .map(|(left, right, top, bottom)| right - left < side && bottom - top < side)
+            .collect()
+    }
+
     /// Gives every area of fewer than `least` pixels to the neighbour it
     /// shares most of its edge with, of those near its colour first.
     /// Whether any was.
