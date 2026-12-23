@@ -43,6 +43,8 @@ use crate::converters::html_to_pages::HtmlToPages;
 use crate::converters::html_to_text::HtmlToText;
 #[cfg(any(feature = "data", not(feature = "trimmed")))]
 use crate::converters::hub;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+use crate::converters::ics;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 use crate::converters::image;
 #[cfg(any(feature = "data", not(feature = "trimmed")))]
@@ -394,6 +396,18 @@ static CONVERTERS: &[Entry] = &[
     vcard::CSV_TO_VCF.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
     vcard::TSV_TO_VCF.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    ics::ICS_TO_JSON.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    ics::ICS_TO_CSV.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    ics::ICS_TO_TSV.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    ics::JSON_TO_ICS.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    ics::CSV_TO_ICS.entry(),
+    #[cfg(any(feature = "data", not(feature = "trimmed")))]
+    ics::TSV_TO_ICS.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
     hub::TOML_TO_JSON.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
@@ -1084,6 +1098,7 @@ mod tests {
                 "heic",
                 "html",
                 "ico",
+                "ics",
                 "ini",
                 "jpeg",
                 "json",

@@ -49,6 +49,8 @@ pub mod hevc;
     not(feature = "trimmed")
 ))]
 pub mod html;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod ical;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod ico;
 #[cfg(any(feature = "audio", not(feature = "trimmed")))]

@@ -63,6 +63,8 @@ pub mod html_to_pages;
 pub mod html_to_text;
 #[cfg(any(feature = "data", not(feature = "trimmed")))]
 pub mod hub;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub mod ics;
 #[cfg_attr(feature = "trimmed", allow(dead_code, unused_imports))]
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod image;

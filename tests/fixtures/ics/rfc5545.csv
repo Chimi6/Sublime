@@ -1,0 +1,6 @@
+Type,Subject,Start Date,Start Time,End Date,End Time,All Day Event,Due Date,Due Time,Time Zone,Location,Description,Categories,Status,Priority,Organizer,Attendees,URL,Recurrence Rule,Reminder Minutes,UID
+Event,Networld+Interop Conference,1996-09-18,14:30,1996-09-20,22:00,False,,,UTC,,"Networld+Interop Conference and Exhibit
+Atlanta World Congress Center
+Atlanta, Georgia",CONFERENCE,CONFIRMED,,jsmith@example.com,,,,,uid1@example.com
+Event,XYZ Project Review,1998-03-12,08:30,1998-03-12,09:30,False,,,America/New_York,1CP Conference Room 4350,Project XYZ Review Meeting,MEETING,,,mrbig@example.com,employee-A@example.com,,,,guid-1.example.com
+To-do,Submit Income Taxes,,,,,,1998-04-15,00:00,,,,,NEEDS-ACTION,,unclesam@example.com,jqpublic@example.com,,,,uid4@example.com

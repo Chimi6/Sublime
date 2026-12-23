@@ -438,6 +438,18 @@ pub static VCF: Format = Format {
     write_options: &[],
 };
 
+/// A calendar (iCalendar, RFC 5545).
+pub static ICS: Format = Format {
+    id: "ics",
+    display_name: "iCalendar",
+    extensions: &["ics", "ical", "ifb"],
+    magic: Some(b"BEGIN:VCALENDAR"),
+    category: Category::Data,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[],
+};
+
 pub static XML: Format = Format {
     id: "xml",
     display_name: "XML",

@@ -154,7 +154,7 @@ formats.
 | JWK, JWT | jwk, jwt | [ ] | B | S | Decode to JSON; no signing or verification. |
 | BibTeX, RIS, EndNote | bib, ris, enw | [ ] | B | S | Citation formats; academics convert these constantly. To and from JSON and each other. |
 | vCard | vcf | [x] | A | S | Shipped: 2.1, 3.0 and 4.0 to and from JSON (nothing lost) and CSV. Notes in `formats/vcf.md`. |
-| iCalendar | ics | [ ] | A | S | Events to CSV/JSON; also CSV to ICS for bulk imports. |
+| iCalendar | ics | [x] | A | S | Shipped: events, to-dos, time zones and alarms to and from JSON (nothing lost) and CSV; a table makes a bulk import. Notes in `formats/ics.md`. |
 | Chess PGN and FEN | pgn | [ ] | B | S | Games to JSON; novelty with a real audience. |
 | GraphQL, OpenAPI | graphql, yaml | [ ] | D | — | Schema languages, not data; out of scope unless as YAML/JSON. |
 
