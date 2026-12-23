@@ -385,25 +385,25 @@ static CONVERTERS: &[Entry] = &[
     ))]
     npy::NPZ_TO_ODS.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
-    vcard::VCF_TO_JSON.entry(),
+    hub::VCF_TO_JSON.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
     vcard::VCF_TO_CSV.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
     vcard::VCF_TO_TSV.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
-    vcard::JSON_TO_VCF.entry(),
+    hub::JSON_TO_VCF.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
     vcard::CSV_TO_VCF.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
     vcard::TSV_TO_VCF.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
-    ics::ICS_TO_JSON.entry(),
+    hub::ICS_TO_JSON.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
     ics::ICS_TO_CSV.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
     ics::ICS_TO_TSV.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
-    ics::JSON_TO_ICS.entry(),
+    hub::JSON_TO_ICS.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]
     ics::CSV_TO_ICS.entry(),
     #[cfg(any(feature = "data", not(feature = "trimmed")))]

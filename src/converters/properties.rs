@@ -1,132 +1,295 @@
-//! The JSON a property of a vCard or an iCalendar file is, both ways:
-//! `{"group": ..., "name": "TEL", "params": {"TYPE": [...]}, "value": ...}`.
+//! Contacts and calendars as tables, both ways: what the row converters of
+//! vCard (`vcard`) and iCalendar (`ics`) share. Their JSON is the value
+//! tree `io::contentline` reads, a pair of the hub (`hub`).
 
-use std::io::{self, Write};
+use std::io::Write;
 
-use crate::converter::ConvertError;
-use crate::io::contentline::Params;
-use crate::io::json::JsonWriter;
-use crate::value::{Data, Tree};
+use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Location, Tier};
+use crate::converters::input::{delimited_input, written_delimiter};
+use crate::converters::{hub, ics, vcard};
+use crate::event::Context;
+use crate::format::Format;
+use crate::io::contentline::{self, Dialect, Property, Writer};
+use crate::io::csv::{CsvReader, CsvWriter, Record};
+use crate::io::words::{add, digits, owned, position, trim};
+use crate::value::Tree;
+use crate::value::time::{civil_from_days, days_from_civil};
 
-pub fn write_params<W: Write>(writer: &mut JsonWriter<W>, params: &Params) -> io::Result<()> {
-    if params.is_empty() {
-        return Ok(());
-    }
-    writer.key("params")?;
-    writer.begin_object()?;
-    for (name, values) in params {
-        writer.key(name)?;
-        write_one_or_many(writer, values)?;
-    }
-    writer.end_object()
+/// The bytes of output gathered before they are written.
+const CHUNK: usize = 1 << 16;
+
+pub enum Rows {
+    /// Cards or components, written as rows.
+    Written,
+    /// A table, read into cards or components.
+    Read,
 }
 
-/// One value as a string, any other number of them as an array.
-pub fn write_one_or_many<W: Write>(
-    writer: &mut JsonWriter<W>,
-    values: &[String],
-) -> io::Result<()> {
-    if let [only] = values {
-        return writer.string(only);
-    }
-    write_strings(writer, values)
+/// CSV or TSV out of, or into, vCard or iCalendar.
+pub struct PropertyRows {
+    pub name: &'static str,
+    pub from: &'static Format,
+    pub to: &'static Format,
+    pub rows: Rows,
+    pub dialect: &'static Dialect,
+    /// `,` or `\t`.
+    pub delimiter: u8,
+    pub note: &'static str,
 }
 
-pub fn write_strings<W: Write>(writer: &mut JsonWriter<W>, values: &[String]) -> io::Result<()> {
-    writer.begin_array()?;
-    for value in values {
-        writer.string(value)?;
-    }
-    writer.end_array()
-}
-
-pub fn unsupported(message: impl Into<String>) -> ConvertError {
-    ConvertError::Unsupported(message.into())
-}
-
-/// A scalar as the text it stands for.
-pub fn text_of(tree: &Tree, node: u32) -> Result<String, ConvertError> {
-    match tree.data(node) {
-        Data::Text(span) => Ok(tree.str(span).to_string()),
-        Data::Integer(number) => Ok(number.to_string()),
-        Data::Float(number) => Ok(number.to_string()),
-        Data::Bool(flag) => Ok(flag.to_string()),
-        Data::Null => Ok(String::new()),
-        _ => Err(unsupported("a value that should be text is not")),
+impl PropertyRows {
+    pub const fn entry(&'static self) -> Entry {
+        Entry {
+            name: self.name,
+            from: self.from,
+            to: self.to,
+            fidelity: Fidelity::Conditional(self.note),
+            tier: Tier::Native,
+            converter: self,
+        }
     }
 }
 
-/// A string, or an array of them.
-pub fn strings_of(tree: &Tree, node: u32) -> Result<Vec<String>, ConvertError> {
-    match tree.data(node) {
-        Data::Array(_) => tree
-            .children(node)
-            .map(|item| text_of(tree, item))
-            .collect(),
-        _ => Ok(vec![text_of(tree, node)?]),
+impl Converter for PropertyRows {
+    fn convert(
+        &self,
+        mut input: Input<'_>,
+        output: &mut dyn Write,
+        context: &mut Context<'_>,
+    ) -> Result<(), ConvertError> {
+        if matches!(self.rows, Rows::Read) {
+            return self.read(input, output, context);
+        }
+        let tree = hub::read_content_lines(&mut input, self.dialect, self.name, context)?;
+        let delimiter = written_delimiter(self.delimiter, context);
+        let mut writer = CsvWriter::with_delimiter(output, delimiter);
+        let mut lost = Lost::default();
+        match self.dialect.cards {
+            true => vcard::write_rows(&tree, &mut writer, &mut lost)?,
+            false => ics::write_rows(&tree, &mut writer, &mut lost, context)?,
+        }
+        writer.flush()?;
+        lost.report(self.name, context);
+        Ok(())
     }
 }
 
-/// The member `name` of an object that must have it.
-pub fn member(tree: &Tree, node: u32, name: &str) -> Result<u32, ConvertError> {
-    if !tree.data(node).is_table() {
-        return Err(unsupported("expected an object"));
-    }
-    tree.find_member(node, name)
-        .ok_or_else(|| unsupported(format!("an object has no \"{name}\"")))
-}
-
-/// The items of the array member `name`, none when it is left out.
-pub fn items<'a>(
-    tree: &'a Tree,
-    node: u32,
-    name: &str,
-) -> Result<impl Iterator<Item = u32> + 'a, ConvertError> {
-    let array = tree.find_member(node, name);
-    if array.is_some_and(|array| !matches!(tree.data(array), Data::Array(_))) {
-        return Err(unsupported(format!("\"{name}\" is not an array")));
-    }
-    Ok(array.into_iter().flat_map(|array| tree.children(array)))
-}
-
-/// A property's or parameter's name: letters, digits and `-`, which no
-/// line can be broken with.
-pub fn token(text: &str) -> Result<String, ConvertError> {
-    let fine = !text.is_empty()
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
-    if !fine {
-        let shown: String = text.chars().take(40).collect();
-        return Err(unsupported(format!("'{shown}' cannot name a property")));
-    }
-    Ok(text.to_ascii_uppercase())
-}
-
-/// The `group`, `name` and `params` of a property object.
-pub fn head(tree: &Tree, node: u32) -> Result<(String, String, Params), ConvertError> {
-    let name = token(&text_of(tree, member(tree, node, "name")?)?)?;
-    if matches!(name.as_str(), "BEGIN" | "END") {
-        return Err(unsupported(format!("{name} cannot be a property")));
-    }
-    let group = match tree.find_member(node, "group") {
-        Some(group) => {
-            let group = text_of(tree, group)?;
-            if !group.is_empty() {
-                token(&group)?;
+impl PropertyRows {
+    #[inline(never)]
+    fn read(
+        &self,
+        input: Input<'_>,
+        output: &mut dyn Write,
+        context: &mut Context<'_>,
+    ) -> Result<(), ConvertError> {
+        let mut rest = None;
+        let (delimiter, mut input) = delimited_input(input, self.delimiter, context, &mut rest)?;
+        let mut reader = CsvReader::with_delimiter(&mut input as &mut dyn std::io::Read, delimiter);
+        let mut record = Record::new();
+        let mut writer = Writer::default();
+        if !self.dialect.cards {
+            writer.plain("BEGIN:VCALENDAR");
+            writer.plain("VERSION:2.0");
+            writer.plain("PRODID:-//Sublime//sublime//EN");
+        }
+        if reader.read_record(&mut record)? {
+            let names: Vec<String> = record.fields().map(str::to_string).collect();
+            let columns = columns(&names, self.dialect.cards);
+            if columns.iter().all(Option::is_none) {
+                let known = match self.dialect.cards {
+                    true => "contact column (First Name, E-mail 1 - Value, ...)",
+                    false => "calendar column (Subject, Start Date, ...)",
+                };
+                return Err(ConvertError::Unsupported(format!(
+                    "the header names no {known}"
+                )));
             }
-            group
+            let mut dropped = vec![false; names.len()];
+            let mut beyond = false;
+            let mut zoned = false;
+            let mut number = 0;
+            while reader.read_record(&mut record)? {
+                let mut cells: Vec<(u16, &str)> = Vec::new();
+                for (at, cell) in record.fields().enumerate() {
+                    if trim(cell).is_empty() {
+                        continue;
+                    }
+                    match columns.get(at) {
+                        Some(Some(column)) => cells.push((*column, cell)),
+                        Some(None) => dropped[at] = true,
+                        None => beyond = true,
+                    }
+                }
+                if cells.is_empty() {
+                    continue;
+                }
+                number += 1;
+                match self.dialect.cards {
+                    true => vcard::write_card(&cells, &mut writer),
+                    false => zoned |= ics::write_event(&cells, record.line(), number, &mut writer)?,
+                }
+                if writer.out.len() >= CHUNK {
+                    output.write_all(writer.out.as_bytes())?;
+                    writer.out.clear();
+                    context.progress(self.name, reader.bytes_consumed());
+                }
+            }
+            if zoned {
+                context.warning(
+                    "times name their zone by TZID with no VTIMEZONE definition; calendar apps know the IANA names (Europe/Paris)",
+                );
+            }
+            for (name, dropped) in names.iter().zip(dropped) {
+                if dropped {
+                    writer.notes.push(format!(
+                        "the column '{name}' is not one this reads, or repeats another"
+                    ));
+                }
+            }
+            if beyond {
+                writer
+                    .notes
+                    .push(owned("cells past the header's were dropped"));
+            }
         }
-        None => String::new(),
-    };
-    let mut params = Params::new();
-    if let Some(object) = tree.find_member(node, "params") {
-        if !tree.data(object).is_table() {
-            return Err(unsupported("\"params\" is not an object"));
+        if !self.dialect.cards {
+            writer.plain("END:VCALENDAR");
         }
-        for member in tree.children(object) {
-            params.push((token(tree.key(member))?, strings_of(tree, member)?));
+        output.write_all(writer.out.as_bytes())?;
+        output.flush()?;
+        for note in writer.notes {
+            context.loss(self.name, Location::default(), note);
+        }
+        Ok(())
+    }
+}
+
+/// The column each header names; none for one that names no column, or
+/// one an earlier header does.
+fn columns(names: &[String], cards: bool) -> Vec<Option<u16>> {
+    // Outlook's `Title` is the honorific, its `Job Title` the title.
+    let outlook = names
+        .iter()
+        .any(|name| position(&["job title"], trim(name)).is_some());
+    let mut columns: Vec<Option<u16>> = Vec::with_capacity(names.len());
+    // The columns there are, not the headers: a short list.
+    let mut taken: Vec<u16> = Vec::new();
+    for name in names {
+        let column = match cards {
+            true => vcard::column_of(trim(name), outlook),
+            false => ics::column_of(trim(name)),
+        };
+        let column = column.filter(|column| !taken.contains(column));
+        taken.extend(column);
+        columns.push(column);
+    }
+    columns
+}
+
+#[inline(never)]
+pub fn write_row(
+    writer: &mut CsvWriter<&mut dyn Write>,
+    cells: &[String],
+) -> Result<(), ConvertError> {
+    writer.write_record(cells.iter().map(String::as_str))?;
+    Ok(())
+}
+
+/// The most kinds of loss named.
+const NAMED: usize = 40;
+
+/// What a file has that a row has no column for, and how often.
+#[derive(Default)]
+pub struct Lost {
+    named: Vec<(String, u32)>,
+    more: u32,
+}
+
+impl Lost {
+    #[inline(never)]
+    pub fn note(&mut self, what: &str) {
+        if let Some((_, count)) = self.named.iter_mut().find(|(known, _)| known == what) {
+            *count += 1;
+        } else if self.named.len() < NAMED {
+            self.named.push((owned(what), 1));
+        } else {
+            self.more = self.more.saturating_add(1);
         }
     }
-    Ok((group, name, params))
+
+    /// `a further TITLE`, `the LANGUAGE parameter of NOTE`.
+    #[inline(never)]
+    pub fn note_of(&mut self, what: &str, name: &str) {
+        self.note(&format!("{what} {name}"));
+    }
+
+    #[inline(never)]
+    fn report(self, name: &'static str, context: &mut Context<'_>) {
+        if self.named.is_empty() {
+            return;
+        }
+        let mut description = owned("no column for: ");
+        for (index, (what, count)) in self.named.iter().enumerate() {
+            if index > 0 {
+                add(&mut description, ", ");
+            }
+            add(&mut description, &format!("{what} ({count})"));
+        }
+        if self.more > 0 {
+            add(&mut description, &format!(", and {} more", self.more));
+        }
+        context.loss(name, Location::default(), description);
+    }
+}
+
+/// The parameters of a property by name, their values joined by commas.
+#[inline(never)]
+pub fn params(tree: &Tree, property: &Property<'_>) -> Vec<(String, String)> {
+    let mut params = Vec::new();
+    if let Some(table) = property.params {
+        for param in tree.children(table) {
+            let values = contentline::joined(tree, param, &[","]);
+            params.push((owned(tree.key(param)), values));
+        }
+    }
+    params
+}
+
+/// The parameter `name`, empty when there is none.
+#[inline(never)]
+pub fn param<'a>(params: &'a [(String, String)], name: &str) -> &'a str {
+    params
+        .iter()
+        .find(|(known, _)| known == name)
+        .map_or("", |(_, value)| value)
+}
+
+/// The days since 1970 of a date that there is.
+#[inline(never)]
+pub fn date(year: u32, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || year > 9999 {
+        return None;
+    }
+    let days = days_from_civil(i64::from(year), month, day);
+    (civil_from_days(days) == (i64::from(year), month, day)).then_some(days)
+}
+
+/// `2024-01-31`, `2024/1/31`, or month first, `1/31/2024`.
+pub fn row_date(cell: &str) -> Option<i64> {
+    let mut parts = [0; 3];
+    let mut count = 0;
+    let mut year_first = false;
+    let mut year_last = false;
+    for part in trim(cell).split(['-', '/']) {
+        *parts.get_mut(count)? = digits(part)?;
+        year_first |= count == 0 && part.len() == 4;
+        year_last = part.len() == 4;
+        count += 1;
+    }
+    let [first, second, third] = parts;
+    match (count, year_first, year_last) {
+        (3, true, _) => date(first, second, third),
+        (3, _, true) => date(third, first, second),
+        _ => None,
+    }
 }

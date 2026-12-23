@@ -1,13 +1,14 @@
 # iCalendar
 
-Calendars (RFC 5545), read and written by `src/io/ical`, its content lines
-shared with vCard (`src/io/contentline.rs`).
+Calendars (RFC 5545), read into the value tree and written from it by
+`src/io/contentline.rs`, the reader and writer vCard shares; `src/io/ical.rs`
+names the properties that are text or lists.
 
 ## Reading
 
 Components nest as they are written. `SUMMARY`, `DESCRIPTION`, `LOCATION`,
-`COMMENT`, `CONTACT`, `UID`, `TZNAME`, `TZID`, `PRODID` and `RELATED-TO` are
-unescaped, `CATEGORIES` and `RESOURCES` split into lists; every other value,
+`COMMENT`, `CONTACT`, `UID`, `TZNAME`, `TZID`, `PRODID`, `RELATED-TO` and
+`NAME` are unescaped (`\:` and `\"` too, which some apps write), `CATEGORIES` and `RESOURCES` split into lists; every other value,
 dates, durations and recurrence rules among them, is kept as written.
 Recurrences are not expanded. A file with no `VCALENDAR`, with `END`s that do
 not match, or that ends inside a component is refused.
@@ -26,38 +27,59 @@ Nothing is lost, and `json-to-ics` writes it back.
 
 ## CSV and TSV
 
-A row an event or to-do:
+A row an event or to-do. The first columns have the names Google Calendar's
+import documents (support.google.com/calendar/answer/37118) and Outlook's
+calendar files have (neither tried with an account):
 
-`Type` (`Event` or `To-do`), `Subject`, `Start Date`, `Start Time`,
-`End Date`, `End Time`, `All Day Event`, `Due Date`, `Due Time`,
-`Time Zone`, `Location`, `Description`, `Categories` (joined by `;`),
-`Status`, `Priority`, `Organizer`, `Attendees` (`Name <address>`, joined by
-`; `), `URL`, `Recurrence Rule` (as written), `Reminder Minutes`, `UID`.
+`Subject`, `Start Date`, `Start Time`, `End Date`, `End Time`,
+`All Day Event`, `Reminder on/off`, `Reminder Date`, `Reminder Time`,
+`Meeting Organizer`, `Required Attendees`, `Optional Attendees`,
+`Categories`, `Description`, `Location`, `Priority`, `Private`.
 
-Dates are `2024-01-31`, times `13:30`, the zone `UTC`, a `TZID`, or empty
-for local time. An all-day event's `End Date` is its last day (the file's
-`DTEND` is the day after). A `DURATION` becomes an end.
+Then come ours, which are not among theirs: `Type` (`Event` or `To-do`),
+`Due Date`, `Due Time`, `Time Zone`, `Status`, `URL`, `Recurrence Rule` (as
+written) and `UID`.
+
+Dates are `01/31/2024` and times `1:30 PM`, the only forms Google's page
+shows. Attendees are `Name <address>` joined by `; `, categories joined by
+`;`. `Private` is `True` for any `CLASS` but `PUBLIC`. An all-day event's
+`End Date` is its last day (the file's `DTEND` is the day after). A
+`DURATION` becomes an end. `Time Zone` is `UTC`, a `TZID`, or empty for local
+time; **both apps read a table's times in the zone they are set to**, so times
+that name a zone bring a warning. Recurrence is not something a CSV import
+takes: the event arrives once.
 
 Lost, and reported by name: time zone definitions, other components, a second
-alarm or one not set before the start, `EXDATE`, `RDATE`, `RECURRENCE-ID`,
-other properties (`DTSTAMP` and the like), parameters other than `TZID` and
-`CN`, a second zone on one row (its times are kept as written).
+alarm or one set by the clock, `EXDATE`, `RDATE`, `RECURRENCE-ID`, other
+properties (`DTSTAMP` and the like), parameters other than `TZID`, `CN` and an
+attendee's required or optional `ROLE`, a second zone on one row (its times are
+kept as written).
 
 ### Importing a table
 
-`csv-to-ics` takes these columns, and Google Calendar's CSV headers
-(`Private` too), without case; `Title` or `Summary` for `Subject`. Dates are
-`2024-01-31` or month first `1/31/2024`; times `13:30` or `1:30 PM`. An
-event needs a `Start Date`; without a `Start Time`, or with
-`All Day Event` true, it is all day. A row with no `UID` gets one made from
-its content, `DTSTAMP` is the start's date, so the same table gives the same
-file. A named time zone is written as `TZID` with no `VTIMEZONE` definition
-(there is no zone database here; a warning says so). Other columns are
-dropped (reported).
+`csv-to-ics` takes these columns without case; `Title` or `Summary` for
+`Subject`. Dates are month first or `2024-01-31`; times `1:30 PM` or `13:30`.
+An event needs a `Start Date`; without a `Start Time`, or with `All Day Event`
+true, it is all day (an end at midnight, as Outlook writes one, is the day
+before's). An end before its start is refused. `Priority` may be Outlook's
+`High`, `Normal` or `Low`. A person with a name and no address, which is how
+Outlook exports them, gets the address `invalid:nomail`, as Outlook itself
+writes it. A row with no `UID` gets one made from its content, `DTSTAMP` is the
+start's date, so the same table gives the same file. A named time zone is
+written as `TZID` with no `VTIMEZONE` definition (there is no zone database
+here; a warning says so). Other columns are dropped (reported).
 
 ## Writing
 
-CRLF, folded at 75 octets.
+CRLF, folded at 75 octets. A parameter's value is quoted when it has a colon,
+semicolon, comma, equals sign or space.
 
-Tested in `tests/ics.rs` against the examples of RFC 5545; no other
-iCalendar library was available to compare with.
+## Checked against
+
+`icalendar` 7.3 (`scripts/data-check`): 178 of its own test files and 15 made
+with it, every text property holding every escape. Of the 184 both read, every
+text value is the same but one, which has `\"`; 176 written back by us read the
+same there. What differs: `icalendar` reads backslash escapes in parameters,
+which RFC 5545 does not have, drops a property whose value it cannot read, and
+splits `FREEBUSY` at commas. It also mends files whose `END`s are missing, which
+are refused here.

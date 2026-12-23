@@ -7,7 +7,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use sublime::converter::{ConvertError, ConvertOptions, Converter, Input};
-use sublime::converters::ics;
+use sublime::converters::{hub, ics};
 use sublime::event::{CollectingSink, Context, Event};
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -48,10 +48,10 @@ const FILES: [&str; 2] = ["rfc5545", "small"];
 #[test]
 fn json_keeps_everything_through_a_round_trip() {
     for name in FILES {
-        let json = text(&ics::ICS_TO_JSON, &fixture(&format!("{name}.ics")));
-        let written = text(&ics::JSON_TO_ICS, json.as_bytes());
+        let json = text(&hub::ICS_TO_JSON, &fixture(&format!("{name}.ics")));
+        let written = text(&hub::JSON_TO_ICS, json.as_bytes());
         assert!(written.lines().all(|line| line.len() <= 75), "{written}");
-        assert_eq!(text(&ics::ICS_TO_JSON, written.as_bytes()), json, "{name}");
+        assert_eq!(text(&hub::ICS_TO_JSON, written.as_bytes()), json, "{name}");
     }
 }
 
@@ -93,11 +93,37 @@ fn a_google_calendar_table_imports() {
 }
 
 #[test]
+fn an_outlook_table_imports() {
+    let table = "Subject,Start Date,Start Time,End Date,End Time,All day event,Reminder on/off,Reminder Date,Reminder Time,Meeting Organizer,Required Attendees,Optional Attendees,Priority,Private\n\
+                 Review,1/31/2024,1:30:00 PM,1/31/2024,2:30:00 PM,False,True,1/31/2024,1:15:00 PM,Ann Lee,Bob <b@x.org>;c@x.org,d@x.org,High,False\n\
+                 Trip,2/1/2024,12:00:00 AM,2/3/2024,12:00:00 AM,True,False,,,,,,Normal,True\n";
+    let (calendar, losses) = convert(&ics::CSV_TO_ICS, table.as_bytes()).expect("imports");
+    assert!(losses.is_empty(), "{losses:?}");
+    for line in [
+        "TRIGGER:-PT15M",
+        "ORGANIZER;CN=\"Ann Lee\":invalid:nomail",
+        "ATTENDEE;CN=Bob:mailto:b@x.org",
+        "ATTENDEE;ROLE=OPT-PARTICIPANT:mailto:d@x.org",
+        "PRIORITY:1",
+        // Outlook ends a day at the next one's midnight.
+        "DTEND;VALUE=DATE:20240203",
+        "CLASS:PRIVATE",
+    ] {
+        assert!(
+            calendar.contains(&format!("{line}\r\n")),
+            "{line} in {calendar}"
+        );
+    }
+    let backwards = "Subject,Start Date,Start Time,End Time\nx,2024-01-31,14:00,13:00\n";
+    assert!(convert(&ics::CSV_TO_ICS, backwards.as_bytes()).is_err());
+}
+
+#[test]
 fn truncated_anywhere_ends_cleanly() {
     let bytes = fixture("small.ics");
     for length in 0..bytes.len() - 2 {
         assert!(
-            convert(&ics::ICS_TO_JSON, &bytes[..length]).is_err(),
+            convert(&hub::ICS_TO_JSON, &bytes[..length]).is_err(),
             "{length}"
         );
     }
@@ -111,7 +137,7 @@ fn truncated_anywhere_ends_cleanly() {
 fn folding_without_end_stays_bounded() {
     let mut folded = b"BEGIN:VCALENDAR\r\nCOMMENT:".to_vec();
     folded.extend(b"a\r\n ".repeat(500_000));
-    assert!(convert(&ics::ICS_TO_JSON, &folded).is_err());
+    assert!(convert(&hub::ICS_TO_JSON, &folded).is_err());
     folded.extend(b"\r\nEND:VCALENDAR\r\n");
-    assert!(text(&ics::ICS_TO_JSON, &folded).len() > 500_000);
+    assert!(text(&hub::ICS_TO_JSON, &folded).len() > 500_000);
 }

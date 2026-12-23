@@ -1,276 +1,161 @@
-//! vCard to and from JSON (every property, as it is) and CSV or TSV (a row
-//! a contact, the columns an address book's import knows).
+//! vCard to and from CSV or TSV: a row a contact, under the headers of
+//! Google Contacts' own import template. Tables under Outlook's headers
+//! and Google's older ones are read too.
 
-use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Write;
 
-use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Location, Tier};
-use crate::converters::properties::{self, items, member, text_of, unsupported};
-use crate::event::Context;
-use crate::format::Format;
+use crate::converter::ConvertError;
+use crate::converters::properties::{Lost, PropertyRows, Rows, param, params, row_date, write_row};
 use crate::format::formats;
-use crate::io::contentline::{self, Params, param};
-use crate::io::csv::{CsvReader, CsvWriter, Record};
-use crate::io::json::{self, JsonWriter};
-use crate::io::vcard::{self, Card, Property, Shape, Value};
-use crate::limits::{self, Depth};
-use crate::value::{Data, Tree};
+use crate::io::contentline::{Property, Writer, joined, property, push_escaped, scalar};
+use crate::io::csv::CsvWriter;
+use crate::io::vcard::VCARD;
+use crate::io::words::{
+    add, add_after, cut, digits, lookup, owned, pieces, position, position_first, put, same, trim,
+};
+use crate::value::Tree;
+use crate::value::time::civil_from_days;
+
+const WRITTEN_NOTE: &str = "a row a contact, under Google Contacts' import headers: names, organization, emails, phones, addresses, websites, birthday, one other date, notes, and labels; photos, other properties, and other parameters are dropped";
+const READ_NOTE: &str = "a card (3.0) a row, from the columns vcf-to-csv writes, Google Contacts' or Outlook's; other columns are dropped";
+
+const WRITTEN: PropertyRows = PropertyRows {
+    name: "vcf-to-csv",
+    from: &formats::VCF,
+    to: &formats::CSV,
+    rows: Rows::Written,
+    dialect: &VCARD,
+    delimiter: b',',
+    note: WRITTEN_NOTE,
+};
+
+const READ: PropertyRows = PropertyRows {
+    name: "csv-to-vcf",
+    from: &formats::CSV,
+    to: &formats::VCF,
+    rows: Rows::Read,
+    dialect: &VCARD,
+    delimiter: b',',
+    note: READ_NOTE,
+};
+
+pub static VCF_TO_CSV: PropertyRows = WRITTEN;
+
+pub static VCF_TO_TSV: PropertyRows = PropertyRows {
+    name: "vcf-to-tsv",
+    to: &formats::TSV,
+    delimiter: b'\t',
+    ..WRITTEN
+};
+
+pub static CSV_TO_VCF: PropertyRows = READ;
+
+pub static TSV_TO_VCF: PropertyRows = PropertyRows {
+    name: "tsv-to-vcf",
+    from: &formats::TSV,
+    delimiter: b'\t',
+    ..READ
+};
+
+/// The single columns, in order; the numbered groups follow. All but the
+/// first and `Role` are Google Contacts'.
+const SINGLE: [&str; 16] = [
+    "Full Name",
+    "Name Prefix",
+    "First Name",
+    "Middle Name",
+    "Last Name",
+    "Name Suffix",
+    "Nickname",
+    "Organization Name",
+    "Organization Title",
+    "Organization Department",
+    "Role",
+    "Birthday",
+    "Event 1 - Label",
+    "Event 1 - Value",
+    "Notes",
+    "Labels",
+];
+const FULL_NAME: usize = 0;
+const FIRST_NAME: usize = 2;
+const NICKNAME: usize = 6;
+const ORGANIZATION: usize = 7;
+const TITLE: usize = 8;
+const DEPARTMENT: usize = 9;
+const ROLE: usize = 10;
+const BIRTHDAY: usize = 11;
+const EVENT_LABEL: usize = 12;
+const EVENT: usize = 13;
+const NOTES: usize = 14;
+const LABELS: usize = 15;
+
+/// The columns of `N`'s components: family, given, middle, prefix, suffix.
+const NAME_PARTS: [usize; 5] = [4, 2, 3, 1, 5];
+
+/// The names other tables give the single columns: Outlook's, Google's
+/// older ones, and plain words.
+const ALIASES: [(&str, u8); 25] = [
+    ("name", FULL_NAME as u8),
+    ("display name", FULL_NAME as u8),
+    ("prefix", 1),
+    ("given name", FIRST_NAME as u8),
+    ("additional name", 3),
+    ("family name", 4),
+    ("suffix", 5),
+    ("company", ORGANIZATION as u8),
+    ("organization", ORGANIZATION as u8),
+    ("organization 1 - name", ORGANIZATION as u8),
+    ("job title", TITLE as u8),
+    ("title", TITLE as u8),
+    ("organization 1 - title", TITLE as u8),
+    ("department", DEPARTMENT as u8),
+    ("organization 1 - department", DEPARTMENT as u8),
+    ("anniversary", EVENT as u8),
+    ("event 1 - type", EVENT_LABEL as u8),
+    ("note", NOTES as u8),
+    ("categories", LABELS as u8),
+    ("group membership", LABELS as u8),
+    ("surname", 4),
+    ("forename", FIRST_NAME as u8),
+    ("birth date", BIRTHDAY as u8),
+    ("organisation", ORGANIZATION as u8),
+    ("nick name", NICKNAME as u8),
+];
+
+/// The properties that have single columns of their own.
+const PROPERTIES: [(&str, u8); 12] = [
+    ("FN", FULL_NAME as u8),
+    ("N", FIRST_NAME as u8),
+    ("NICKNAME", NICKNAME as u8),
+    ("ORG", ORGANIZATION as u8),
+    ("TITLE", TITLE as u8),
+    ("ROLE", ROLE as u8),
+    ("BDAY", BIRTHDAY as u8),
+    ("ANNIVERSARY", EVENT as u8),
+    ("X-ANNIVERSARY", EVENT as u8),
+    ("X-ABDATE", EVENT as u8),
+    ("NOTE", NOTES as u8),
+    ("CATEGORIES", LABELS as u8),
+];
+
+/// The numbered groups: `Phone 1 - Label`, `Phone 1 - Value`.
+const KIND_NAMES: [(&str, &str); 4] = [
+    ("EMAIL", "E-mail"),
+    ("TEL", "Phone"),
+    ("ADR", "Address"),
+    ("URL", "Website"),
+];
+const PHONES: usize = 1;
+const ADDRESSES: usize = 2;
 
 /// The most numbered columns of one kind.
 const NUMBERED: usize = 32;
 
-#[derive(Clone, Copy)]
-enum Target {
-    Json,
-    Rows(u8),
-}
-
-pub struct VcfTo {
-    name: &'static str,
-    to: &'static Format,
-    target: Target,
-    note: &'static str,
-}
-
-const JSON_NOTE: &str = "every card and property is kept; quoted-printable and charsets are decoded, and lines that are not properties are dropped";
-const ROWS_NOTE: &str = "a row a contact: names, organization, titles, emails, phones, addresses, URLs, birthday, note, and categories have columns; photos, other properties, and other parameters are dropped";
-
-pub static VCF_TO_JSON: VcfTo = VcfTo {
-    name: "vcf-to-json",
-    to: &formats::JSON,
-    target: Target::Json,
-    note: JSON_NOTE,
-};
-
-pub static VCF_TO_CSV: VcfTo = VcfTo {
-    name: "vcf-to-csv",
-    to: &formats::CSV,
-    target: Target::Rows(b','),
-    note: ROWS_NOTE,
-};
-
-pub static VCF_TO_TSV: VcfTo = VcfTo {
-    name: "vcf-to-tsv",
-    to: &formats::TSV,
-    target: Target::Rows(b'\t'),
-    note: ROWS_NOTE,
-};
-
-fn read_whole(input: &mut Input<'_>) -> Result<Vec<u8>, ConvertError> {
-    let mut bytes = Vec::new();
-    input.take(limits::BUDGET + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limits::BUDGET {
-        return Err(std::io::Error::from(limits::LimitError::OverBudget).into());
-    }
-    Ok(bytes)
-}
-
-impl VcfTo {
-    pub const fn entry(&'static self) -> Entry {
-        Entry {
-            name: self.name,
-            from: &formats::VCF,
-            to: self.to,
-            fidelity: Fidelity::Conditional(self.note),
-            tier: Tier::Native,
-            converter: self,
-        }
-    }
-}
-
-impl Converter for VcfTo {
-    fn convert(
-        &self,
-        mut input: Input<'_>,
-        output: &mut dyn Write,
-        context: &mut Context<'_>,
-    ) -> Result<(), ConvertError> {
-        let parsed =
-            vcard::parse(&read_whole(&mut input)?).map_err(|error| ConvertError::Malformed {
-                location: Location {
-                    line: error.line,
-                    column: 0,
-                },
-                message: error.message,
-            })?;
-        for note in parsed.notes {
-            context.loss(self.name, Location::default(), note);
-        }
-        match self.target {
-            Target::Json => {
-                let mut writer = JsonWriter::new(output);
-                writer.begin_array()?;
-                for card in &parsed.cards {
-                    write_card(&mut writer, card)?;
-                }
-                writer.end_array()?;
-                writer.flush()?;
-            }
-            Target::Rows(delimiter) => {
-                let delimiter = crate::converters::input::written_delimiter(delimiter, context);
-                let mut lost = Lost::default();
-                let rows: Vec<Contact> = parsed
-                    .cards
-                    .iter()
-                    .map(|card| Contact::from_card(card, &mut lost))
-                    .collect();
-                write_rows(&rows, delimiter, output)?;
-                lost.report(self.name, context);
-            }
-        }
-        Ok(())
-    }
-}
-
-/// A card's JSON; cards nest only as deep as the reader let them.
-fn write_card<W: Write>(writer: &mut JsonWriter<W>, card: &Card) -> std::io::Result<()> {
-    writer.begin_object()?;
-    writer.key("version")?;
-    writer.string(&card.version)?;
-    writer.key("properties")?;
-    writer.begin_array()?;
-    for property in &card.properties {
-        writer.begin_object()?;
-        if !property.group.is_empty() {
-            writer.key("group")?;
-            writer.string(&property.group)?;
-        }
-        writer.key("name")?;
-        writer.string(&property.name)?;
-        properties::write_params(writer, &property.params)?;
-        writer.key("value")?;
-        match &property.value {
-            Value::Text(text) => writer.string(text)?,
-            Value::Structured(components) => {
-                writer.begin_array()?;
-                for values in components {
-                    properties::write_one_or_many(writer, values)?;
-                }
-                writer.end_array()?;
-            }
-            Value::List(values) => properties::write_strings(writer, values)?,
-            Value::Card(inner) => write_card(writer, inner)?,
-        }
-        writer.end_object()?;
-    }
-    writer.end_array()?;
-    writer.end_object()
-}
-
-/// A card from its JSON.
-fn card_of(tree: &Tree, node: u32, depth: &mut Depth) -> Result<Card, ConvertError> {
-    depth
-        .enter()
-        .map_err(|error| unsupported(error.to_string()))?;
-    member(tree, node, "properties")?;
-    let version = match tree.find_member(node, "version") {
-        Some(version) => text_of(tree, version)?,
-        None => String::new(),
-    };
-    let mut card = Card {
-        version,
-        properties: Vec::new(),
-    };
-    for item in items(tree, node, "properties")? {
-        let (group, name, params) = properties::head(tree, item)?;
-        if name == "VERSION" {
-            continue;
-        }
-        let value = member(tree, item, "value")?;
-        let shape = vcard::shape(&name, &params);
-        let value = match tree.data(value) {
-            Data::Table(_) => Value::Card(Box::new(card_of(tree, value, depth)?)),
-            Data::Array(_) if shape == Shape::List => {
-                Value::List(properties::strings_of(tree, value)?)
-            }
-            Data::Array(_) if shape == Shape::Structured => Value::Structured(
-                tree.children(value)
-                    .map(|component| properties::strings_of(tree, component))
-                    .collect::<Result<_, _>>()?,
-            ),
-            Data::Array(_) => {
-                return Err(unsupported(format!("{name} takes one value, not a list")));
-            }
-            _ => match shape {
-                Shape::Structured => Value::Structured(vec![vec![text_of(tree, value)?]]),
-                Shape::List => Value::List(vec![text_of(tree, value)?]),
-                Shape::Text | Shape::Raw => Value::Text(text_of(tree, value)?),
-            },
-        };
-        card.properties.push(Property {
-            group,
-            name,
-            params,
-            value,
-        });
-    }
-    depth.leave();
-    Ok(card)
-}
-
-/// Something a contact has that a row has no column for, and in how many.
-#[derive(Default)]
-struct Lost(BTreeMap<String, usize>);
-
-impl Lost {
-    fn note(&mut self, what: impl Into<String>) {
-        *self.0.entry(what.into()).or_default() += 1;
-    }
-
-    fn report(self, name: &'static str, context: &mut Context<'_>) {
-        if self.0.is_empty() {
-            return;
-        }
-        let shown = 40;
-        let more = self.0.len().saturating_sub(shown);
-        let mut list: Vec<String> = self
-            .0
-            .into_iter()
-            .take(shown)
-            .map(|(what, count)| format!("{what} ({count})"))
-            .collect();
-        if more > 0 {
-            list.push(format!("and {more} more"));
-        }
-        let description = format!("no column for: {}", list.join(", "));
-        context.loss(name, Location::default(), description);
-    }
-}
-
-/// The single columns, in order; the numbered groups follow.
-const SINGLE: [&str; 15] = [
-    "Full Name",
-    "Family Name",
-    "Given Name",
-    "Middle Name",
-    "Prefix",
-    "Suffix",
-    "Nickname",
-    "Organization",
-    "Department",
-    "Title",
-    "Role",
-    "Birthday",
-    "Anniversary",
-    "Note",
-    "Categories",
-];
-const FULL_NAME: usize = 0;
-const FAMILY: usize = 1;
-const NICKNAME: usize = 6;
-const ORGANIZATION: usize = 7;
-const DEPARTMENT: usize = 8;
-const TITLE: usize = 9;
-const ROLE: usize = 10;
-const BIRTHDAY: usize = 11;
-const ANNIVERSARY: usize = 12;
-const NOTE: usize = 13;
-const CATEGORIES: usize = 14;
-
 /// An address's parts, as `ADR` orders them.
 const ADDRESS: [&str; 7] = [
     "PO Box",
-    "Extended",
+    "Extended Address",
     "Street",
     "City",
     "Region",
@@ -278,620 +163,580 @@ const ADDRESS: [&str; 7] = [
     "Country",
 ];
 
-/// The numbered groups: `Email 1`, `Email 1 Type`.
-const KINDS: [(&str, &str); 4] = [
-    ("Email", "EMAIL"),
-    ("Phone", "TEL"),
-    ("Address", "ADR"),
-    ("URL", "URL"),
+/// Google's labels and the types they are.
+const TYPES: [(&str, &str); 8] = [
+    ("Home", "HOME"),
+    ("Work", "WORK"),
+    ("Mobile", "CELL"),
+    ("Home Fax", "HOME,FAX"),
+    ("Work Fax", "WORK,FAX"),
+    ("Main", "MAIN"),
+    ("Pager", "PAGER"),
+    ("Other", "OTHER"),
 ];
-const ADDRESSES: usize = 2;
 
-/// An email, phone or URL (one part) or an address (seven), and its types.
-#[derive(Default)]
-struct Numbered {
-    types: String,
-    parts: Vec<String>,
-}
+/// Outlook's columns for phones and addresses, and the types they are.
+const OUTLOOK_PHONES: [(&str, &str); 14] = [
+    ("Business Phone", "WORK"),
+    ("Business Phone 2", "WORK"),
+    ("Home Phone", "HOME"),
+    ("Home Phone 2", "HOME"),
+    ("Mobile Phone", "CELL"),
+    ("Business Fax", "WORK,FAX"),
+    ("Home Fax", "HOME,FAX"),
+    ("Other Fax", "FAX"),
+    ("Company Main Phone", "WORK,MAIN"),
+    ("Primary Phone", "PREF"),
+    ("Other Phone", "OTHER"),
+    ("Car Phone", "CAR"),
+    ("Pager", "PAGER"),
+    ("ISDN", "ISDN"),
+];
+const OUTLOOK_PLACES: [(&str, &str); 3] = [
+    ("Business ", "WORK"),
+    ("Home ", "HOME"),
+    ("Other ", "OTHER"),
+];
+const OUTLOOK_PARTS: [&str; 7] = [
+    "Address PO Box",
+    "Street 2",
+    "Street",
+    "City",
+    "State",
+    "Postal Code",
+    "Country/Region",
+];
 
-/// One row.
-#[derive(Default)]
-struct Contact {
-    single: [String; SINGLE.len()],
-    numbered: [Vec<Numbered>; KINDS.len()],
-}
+/// What joins labels in one cell, and values under one label.
+const JOINER: &str = " ::: ";
 
-/// The label an Apple `X-ABLabel` of the same group gives.
-fn label<'a>(card: &'a Card, group: &str) -> Option<&'a str> {
+/// The label the `X-ABLabel` of the same group gives (Apple's).
+#[inline(never)]
+fn group_label<'a>(tree: &'a Tree, properties: u32, group: &str) -> Option<&'a str> {
     if group.is_empty() {
         return None;
     }
-    card.properties.iter().find_map(|property| {
-        let labels = property.name == "X-ABLABEL" && property.group.eq_ignore_ascii_case(group);
-        match &property.value {
-            Value::Text(text) if labels => Some(
-                text.strip_prefix("_$!<")
-                    .and_then(|rest| rest.strip_suffix(">!$_"))
-                    .unwrap_or(text),
-            ),
-            _ => None,
-        }
-    })
-}
-
-/// A value as a list of components.
-fn components(value: &Value) -> Vec<String> {
-    match value {
-        Value::Structured(components) => components.iter().map(|values| values.join(",")).collect(),
-        Value::List(values) => values.clone(),
-        Value::Text(text) => vec![text.clone()],
-        Value::Card(_) => Vec::new(),
-    }
-}
-
-impl Contact {
-    fn set(&mut self, column: usize, value: String, name: &str, lost: &mut Lost) {
-        if value.is_empty() {
-            return;
-        }
-        if self.single[column].is_empty() {
-            self.single[column] = value;
-        } else {
-            lost.note(format!("a further {name}"));
-        }
-    }
-
-    fn from_card(card: &Card, lost: &mut Lost) -> Contact {
-        let mut contact = Contact::default();
-        for property in &card.properties {
-            let name = property.name.as_str();
-            if let Value::Card(_) = property.value {
-                lost.note("a card inside the card");
-                continue;
-            }
-            // A label is kept as its property's type.
-            if name == "X-ABLABEL" && label(card, &property.group).is_some() {
-                continue;
-            }
-            if let Some(kind) = KINDS.iter().position(|(_, property)| *property == name) {
-                contact.add_numbered(card, property, kind, lost);
-                continue;
-            }
-            let values = components(&property.value);
-            let first = values.first().cloned().unwrap_or_default();
-            let column = match name {
-                "FN" => FULL_NAME,
-                "TITLE" => TITLE,
-                "ROLE" => ROLE,
-                "BDAY" => BIRTHDAY,
-                "ANNIVERSARY" => ANNIVERSARY,
-                "NOTE" => NOTE,
-                "N" => {
-                    if contact.single[FAMILY..FAMILY + 5]
-                        .iter()
-                        .all(String::is_empty)
-                    {
-                        for (offset, part) in values.iter().take(5).enumerate() {
-                            contact.single[FAMILY + offset] = part.clone();
-                        }
-                        if values.iter().skip(5).any(|part| !part.is_empty()) {
-                            lost.note("name parts past the fifth");
-                        }
-                    } else {
-                        lost.note("a further N");
-                    }
-                    lose_params(property, lost);
-                    continue;
-                }
-                "ORG" => {
-                    contact.set(ORGANIZATION, first, name, lost);
-                    let units: Vec<&str> = values
-                        .iter()
-                        .skip(1)
-                        .map(String::as_str)
-                        .filter(|unit| !unit.is_empty())
-                        .collect();
-                    contact.set(DEPARTMENT, units.join("; "), name, lost);
-                    lose_params(property, lost);
-                    continue;
-                }
-                "NICKNAME" | "CATEGORIES" => {
-                    let column = if name == "NICKNAME" {
-                        NICKNAME
-                    } else {
-                        CATEGORIES
-                    };
-                    if !contact.single[column].is_empty() && !first.is_empty() {
-                        contact.single[column].push(';');
-                        contact.single[column].push_str(&values.join(";"));
-                    } else {
-                        contact.single[column] = values.join(";");
-                    }
-                    lose_params(property, lost);
-                    continue;
-                }
-                _ => {
-                    let empty = values.iter().all(String::is_empty);
-                    if !empty {
-                        lost.note(name);
-                    }
-                    continue;
-                }
-            };
-            let text = match &property.value {
-                Value::Text(text) => text.clone(),
-                _ => values.join(";"),
-            };
-            contact.set(column, text, name, lost);
-            lose_params(property, lost);
-        }
-        contact
-    }
-
-    fn add_numbered(&mut self, card: &Card, property: &Property, kind: usize, lost: &mut Lost) {
-        let mut parts = match &property.value {
-            Value::Text(text) => vec![text.clone()],
-            value => components(value),
+    for node in tree.children(properties) {
+        let Some(property) = property(tree, node) else {
+            continue;
         };
-        if parts.iter().all(String::is_empty) {
-            return;
+        if property.name == "X-ABLABEL" && same(property.group, group) {
+            let label = scalar(tree, property.value);
+            let built_in = label
+                .strip_prefix("_$!<")
+                .and_then(|rest| rest.strip_suffix(">!$_"));
+            return Some(built_in.unwrap_or(label));
         }
-        if kind == ADDRESSES {
-            if parts
-                .iter()
-                .skip(ADDRESS.len())
-                .any(|part| !part.is_empty())
-            {
-                lost.note("address parts past the seventh");
-            }
-            parts.resize(ADDRESS.len(), String::new());
+    }
+    None
+}
+
+/// A date as the tables write it: `1996-04-15`, `--04-15`. What is not a
+/// whole date stays as it is.
+fn dashed(value: &str) -> String {
+    let day = match cut(value, "T") {
+        // Midnight is how some writers say a date.
+        Some((day, time)) if time.bytes().all(|byte| matches!(byte, b'0' | b':' | b'Z')) => day,
+        _ => value,
+    };
+    if day.is_ascii() && day.len() == 8 && digits(day).is_some() {
+        return format!("{}-{}-{}", &day[..4], &day[4..6], &day[6..]);
+    }
+    match day.strip_prefix("--") {
+        Some(rest) if rest.len() == 4 && digits(rest).is_some() => {
+            format!("--{}-{}", &rest[..2], &rest[2..])
         }
-        let mut types: Vec<&str> = Vec::new();
-        match label(card, &property.group) {
-            Some(label) => types.push(label),
-            None => {
-                for (name, values) in &property.params {
-                    if name == "TYPE" {
-                        types.extend(values.iter().map(String::as_str));
-                    }
-                }
-            }
-        }
-        let preferred = types.iter().any(|kind| kind.eq_ignore_ascii_case("pref"));
-        if param(&property.params, "PREF").is_some() && !preferred {
-            types.push("pref");
-        }
-        let types = types.join(",");
-        lose_params(property, lost);
-        if self.numbered[kind].len() >= NUMBERED {
-            lost.note(format!("{} past the {NUMBERED}th", property.name));
-            return;
-        }
-        self.numbered[kind].push(Numbered { types, parts });
+        _ => owned(day),
     }
 }
 
-/// The parameters a row cannot say; `TYPE` and `PREF` are the type column,
-/// `VALUE` only how the value is spelled.
-fn lose_params(property: &Property, lost: &mut Lost) {
-    let typed = matches!(property.name.as_str(), "EMAIL" | "TEL" | "ADR" | "URL");
-    for (name, values) in &property.params {
-        let said = match name.as_str() {
-            "VALUE" => true,
-            "TYPE" => {
-                typed
-                    || values
-                        .iter()
-                        .all(|value| value.eq_ignore_ascii_case("internet"))
-            }
-            "PREF" => typed && values.iter().all(|value| value == "1"),
-            _ => false,
-        };
+/// Reports the parameters a row cannot say; `TYPE` and `PREF` are a
+/// label's, `VALUE` is only how the value is spelled.
+#[inline(never)]
+fn lose_params(params: &[(String, String)], name: &str, typed: bool, lost: &mut Lost) {
+    for (param, _) in params {
+        let said = param == "VALUE" || (typed && matches!(param.as_str(), "TYPE" | "PREF"));
         if !said {
-            lost.note(format!("the {name} parameter of {}", property.name));
+            lost.note(&format!("the {param} parameter of {name}"));
         }
     }
 }
 
-fn write_rows(
-    contacts: &[Contact],
-    delimiter: u8,
-    output: &mut dyn Write,
-) -> Result<(), ConvertError> {
-    let mut counts = [0usize; KINDS.len()];
-    for (kind, count) in counts.iter_mut().enumerate() {
-        let most = contacts
-            .iter()
-            .map(|contact| contact.numbered[kind].len())
-            .max()
-            .unwrap_or(0);
-        // There is always a column for an email, a phone and an address.
-        *count = most.max(usize::from(kind <= ADDRESSES));
+/// The rows of a file's cards.
+struct Contacts<'t, 'l> {
+    tree: &'t Tree,
+    lost: &'l mut Lost,
+    /// The numbered groups each kind has columns for.
+    counts: [usize; 4],
+    /// The row of the card being written.
+    cells: Vec<String>,
+}
+
+/// The columns of a kind's group: its label and its parts.
+fn width(kind: usize) -> usize {
+    if kind == ADDRESSES {
+        1 + ADDRESS.len()
+    } else {
+        2
     }
-    let mut header: Vec<String> = SINGLE.iter().map(|name| name.to_string()).collect();
-    for (kind, (title, _)) in KINDS.iter().enumerate() {
-        for number in 1..=counts[kind] {
-            if kind == ADDRESSES {
-                header.push(format!("{title} {number} Type"));
-                header.extend(
-                    ADDRESS
-                        .iter()
-                        .map(|part| format!("{title} {number} {part}")),
-                );
-            } else {
-                header.push(format!("{title} {number}"));
-                header.push(format!("{title} {number} Type"));
-            }
-        }
-    }
-    let mut writer = CsvWriter::with_delimiter(output, delimiter);
-    writer.write_record(header.iter().map(String::as_str))?;
-    for contact in contacts {
-        let mut row: Vec<&str> = contact.single.iter().map(String::as_str).collect();
-        for (kind, count) in counts.iter().enumerate() {
-            for number in 0..*count {
-                let entry = contact.numbered[kind].get(number);
-                let types = entry.map_or("", |entry| entry.types.as_str());
-                let part = |at: usize| {
-                    entry
-                        .and_then(|entry| entry.parts.get(at))
-                        .map_or("", String::as_str)
+}
+
+/// Whether the types or the `PREF` parameter say to use this one first.
+fn is_preferred(params: &[(String, String)]) -> bool {
+    !param(params, "PREF").is_empty()
+        || position(&pieces(param(params, "TYPE"), ","), "pref").is_some()
+}
+
+impl Contacts<'_, '_> {
+    /// The group kinds' columns are numbered as they come, but that the
+    /// preferred ones are first: apps take the first as the main one.
+    fn card(&mut self, properties: u32) {
+        let mut taken = [0usize; 4];
+        self.cells.clear();
+        let groups: usize = (0..4).map(|kind| self.counts[kind] * width(kind)).sum();
+        self.cells.resize(SINGLE.len() + groups, String::new());
+        for preferred in [true, false] {
+            for node in self.tree.children(properties) {
+                let Some(property) = property(self.tree, node) else {
+                    continue;
                 };
-                if kind == ADDRESSES {
-                    row.push(types);
-                    row.extend((0..ADDRESS.len()).map(part));
-                } else {
-                    row.push(part(0));
-                    row.push(types);
+                let params = params(self.tree, &property);
+                let kind = position_first(&KIND_NAMES, property.name);
+                if preferred != (kind.is_some() && is_preferred(&params)) {
+                    continue;
                 }
+                let Some(kind) = kind else {
+                    self.single(properties, &property, &params);
+                    continue;
+                };
+                if self.group(properties, &property, kind, taken[kind], &params) {
+                    taken[kind] += 1;
+                }
+                lose_params(&params, property.name, true, self.lost);
             }
         }
-        writer.write_record(row)?;
+        let name = NAME_PARTS.iter().all(|part| self.cells[*part].is_empty());
+        if name && self.cells[FULL_NAME] != self.cells[ORGANIZATION] {
+            // Google Contacts takes a name from its parts only.
+            self.cells[FIRST_NAME] = owned(&self.cells[FULL_NAME]);
+        }
     }
-    writer.flush()?;
+
+    fn single(&mut self, properties: u32, property: &Property<'_>, params: &[(String, String)]) {
+        let name = property.name;
+        // The label of its group's other property.
+        if name == "X-ABLABEL" && !property.group.is_empty() {
+            return;
+        }
+        if self.tree.data(property.value).is_table() {
+            return self.lost.note("a card inside the card");
+        }
+        let column = lookup(&PROPERTIES, name).map(usize::from);
+        let joiner = if column == Some(LABELS) { JOINER } else { ";" };
+        let mut value = joined(self.tree, property.value, &[joiner, ","]);
+        if pieces(&value, ";").iter().all(|part| part.is_empty()) {
+            return;
+        }
+        let Some(column) = column else {
+            return self.lost.note(name);
+        };
+        lose_params(params, name, false, self.lost);
+        if matches!(column, NICKNAME | LABELS) {
+            return add_after(&mut self.cells[column], joiner, &value);
+        }
+        let named = NAME_PARTS.iter().any(|part| !self.cells[*part].is_empty());
+        if !self.cells[column].is_empty() || (column == FIRST_NAME && named) {
+            return self.lost.note_of("a further", name);
+        }
+        if column == EVENT {
+            let label = group_label(self.tree, properties, property.group);
+            self.cells[EVENT_LABEL] = owned(label.unwrap_or("Anniversary"));
+        }
+        if column == BIRTHDAY || column == EVENT {
+            value = dashed(&value);
+        }
+        if column != FIRST_NAME && column != ORGANIZATION {
+            self.cells[column] = value;
+            return;
+        }
+        for (index, part) in self.tree.children(property.value).enumerate() {
+            let part = joined(self.tree, part, &[","]);
+            let column = match (column, NAME_PARTS.get(index)) {
+                (FIRST_NAME, Some(column)) => *column,
+                (ORGANIZATION, _) if index == 0 => ORGANIZATION,
+                (ORGANIZATION, _) => DEPARTMENT,
+                _ if part.is_empty() => continue,
+                _ => {
+                    self.lost.note("name parts past the fifth");
+                    continue;
+                }
+            };
+            if !part.is_empty() {
+                add_after(&mut self.cells[column], "; ", &part);
+            }
+        }
+    }
+
+    /// Writes an email, phone, address or website to the columns of the
+    /// group `number` counts; whether it says anything.
+    fn group(
+        &mut self,
+        properties: u32,
+        property: &Property<'_>,
+        kind: usize,
+        number: usize,
+        params: &[(String, String)],
+    ) -> bool {
+        let value = joined(self.tree, property.value, &["", ""]);
+        if value.is_empty() {
+            return false;
+        }
+        if number >= self.counts[kind] {
+            self.lost.note_of("more than 32 of", property.name);
+            return false;
+        }
+        let mut at = SINGLE.len() + number * width(kind);
+        for (before, count) in self.counts.iter().enumerate().take(kind) {
+            at += count * width(before);
+        }
+        self.cells[at] = match group_label(self.tree, properties, property.group) {
+            Some(label) => owned(label),
+            None => label_of(param(params, "TYPE")),
+        };
+        if kind != ADDRESSES {
+            let bare = ["mailto:", "tel:"]
+                .iter()
+                .find_map(|scheme| value.strip_prefix(*scheme));
+            // Google writes a URL as `http\://`.
+            self.cells[at + 1] = pieces(bare.unwrap_or(&value), "\\:").join(":");
+            return true;
+        }
+        for (index, part) in self.tree.children(property.value).enumerate() {
+            let part = joined(self.tree, part, &[","]);
+            if index < ADDRESS.len() {
+                self.cells[at + 1 + index] = part;
+            } else if !part.is_empty() {
+                self.lost.note("address parts past the seventh");
+            }
+        }
+        true
+    }
+}
+
+/// The label of a property's types: Google's word where it has one. The
+/// types every email and phone is by default say nothing.
+#[inline(never)]
+fn label_of(types: &str) -> String {
+    let mut kept = String::new();
+    for kind in pieces(types, ",") {
+        if position(&["internet", "voice", "pref", ""], kind).is_some() {
+            continue;
+        }
+        add_after(&mut kept, ",", kind);
+    }
+    let swapped = cut(&kept, ",")
+        .map(|(first, second)| format!("{second},{first}"))
+        .unwrap_or_default();
+    TYPES
+        .iter()
+        .find(|(_, types)| same(types, &kept) || same(types, &swapped))
+        .map_or(kept, |(label, _)| owned(label))
+}
+
+pub fn write_rows(
+    tree: &Tree,
+    writer: &mut CsvWriter<&mut dyn Write>,
+    lost: &mut Lost,
+) -> Result<(), ConvertError> {
+    let mut contacts = Contacts {
+        tree,
+        lost,
+        // There is always a column for an email, a phone and an address.
+        counts: [1, 1, 1, 0],
+        cells: Vec::new(),
+    };
+    for card in tree.children(tree.root) {
+        let mut held = [0usize; 4];
+        let properties = tree.find_member(card, "properties");
+        for node in properties.into_iter().flat_map(|node| tree.children(node)) {
+            let name = property(tree, node).map_or("", |property| property.name);
+            if let Some(kind) = position_first(&KIND_NAMES, name) {
+                held[kind] += 1;
+                contacts.counts[kind] = contacts.counts[kind].max(held[kind].min(NUMBERED));
+            }
+        }
+    }
+    let mut header: Vec<String> = SINGLE.iter().map(|name| owned(name)).collect();
+    for (kind, (_, title)) in KIND_NAMES.iter().enumerate() {
+        let parts: &[&str] = match kind {
+            ADDRESSES => &ADDRESS,
+            _ => &["Value"],
+        };
+        for number in 1..=contacts.counts[kind] {
+            header.push(format!("{title} {number} - Label"));
+            for part in parts {
+                header.push(format!("{title} {number} - {part}"));
+            }
+        }
+    }
+    write_row(writer, &header)?;
+    for card in tree.children(tree.root) {
+        if let Some(properties) = tree.find_member(card, "properties") {
+            contacts.card(properties);
+            write_row(writer, &contacts.cells)?;
+        }
+    }
     Ok(())
 }
 
-/// Where a CSV column's cells go.
-#[derive(Clone, Copy)]
-enum Column {
-    Single(usize),
-    Value {
-        kind: usize,
-        number: usize,
-        part: usize,
-    },
-    Type {
-        kind: usize,
-        number: usize,
-    },
-    Unknown,
+/// A group's column: which group it is of, and the part of it, `LABEL` for
+/// its label. Numbered groups are slots 1 to 32, Outlook's named ones the
+/// slots from `NAMED`.
+const GROUPED: u16 = 0x8000;
+const LABEL: usize = 7;
+const NAMED: usize = 64;
+
+fn group_column(kind: usize, slot: usize, part: usize) -> Option<u16> {
+    Some(GROUPED | (kind << 12 | slot << 4 | part) as u16)
 }
 
-/// The column a header names, in any case; a few other apps' names too.
-fn column_of(header: &str) -> Column {
-    let header = header.trim();
-    let header = [
-        ("name", "Full Name"),
-        ("first name", "Given Name"),
-        ("last name", "Family Name"),
-        ("company", "Organization"),
-        ("job title", "Title"),
-        ("notes", "Note"),
-        ("email", "Email 1"),
-        ("e-mail address", "Email 1"),
-        ("phone", "Phone 1"),
-    ]
-    .iter()
-    .find(|(alias, _)| header.eq_ignore_ascii_case(alias))
-    .map_or(header, |(_, name)| name);
-    if let Some(at) = SINGLE
-        .iter()
-        .position(|name| header.eq_ignore_ascii_case(name))
-    {
-        return Column::Single(at);
+#[inline(never)]
+fn strip<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    same(head, prefix).then(|| &text[prefix.len()..])
+}
+
+/// The column a header names, in any case. `outlook`: the table is
+/// Outlook's, whose `Title` is the honorific.
+pub fn column_of(header: &str, outlook: bool) -> Option<u16> {
+    if let Some(at) = position(&SINGLE, header) {
+        return Some(at as u16);
     }
-    let mut words = header.splitn(3, ' ');
-    let title = words.next().unwrap_or_default();
-    let Some(kind) = KINDS
-        .iter()
-        .position(|(name, _)| title.eq_ignore_ascii_case(name))
-    else {
-        return Column::Unknown;
-    };
-    let number = words.next().and_then(|word| word.parse::<usize>().ok());
-    let Some(number) = number.filter(|number| (1..=NUMBERED).contains(number)) else {
-        return Column::Unknown;
-    };
-    let number = number - 1;
-    let rest = words.next();
-    match rest {
-        Some(rest) if rest.eq_ignore_ascii_case("type") => Column::Type { kind, number },
-        None if kind != ADDRESSES => Column::Value {
-            kind,
-            number,
-            part: 0,
-        },
-        Some(rest) if kind == ADDRESSES => ADDRESS
-            .iter()
-            .position(|part| rest.eq_ignore_ascii_case(part))
-            .map_or(Column::Unknown, |part| Column::Value { kind, number, part }),
-        _ => Column::Unknown,
+    if let Some(column) = lookup(&ALIASES, header) {
+        let honorific = outlook && header.len() == 5;
+        return Some(if honorific { 1 } else { column.into() });
+    }
+    if let Some(slot) = position_first(&OUTLOOK_PHONES, header) {
+        return group_column(PHONES, NAMED + slot, 0);
+    }
+    for (slot, (place, _)) in OUTLOOK_PLACES.iter().enumerate() {
+        if let Some(part) = strip(header, place).and_then(|rest| position(&OUTLOOK_PARTS, rest)) {
+            return group_column(ADDRESSES, NAMED + slot, part);
+        }
+    }
+    for (title, kind) in [
+        ("e-mail", 0),
+        ("email", 0),
+        ("phone", PHONES),
+        ("address", ADDRESSES),
+        ("website", 3),
+        ("web page", 3),
+        ("url", 3),
+    ] {
+        let Some(rest) = strip(header, title) else {
+            continue;
+        };
+        let (number, part) = match cut(rest, " - ") {
+            Some((number, part)) => (number, part),
+            // Outlook's `E-mail 2 Address`.
+            None => match strip(rest, " address") {
+                Some(_) => ("", "value"),
+                None => match rest.split_at_checked(2) {
+                    Some((number, part)) if kind == 0 && !trim(part).is_empty() => {
+                        (number, trim(part))
+                    }
+                    _ => (rest, "value"),
+                },
+            },
+        };
+        let slot = match trim(number) {
+            "" => 1,
+            number => digits(number)? as usize,
+        };
+        if !(1..=NUMBERED).contains(&slot) {
+            return None;
+        }
+        let part = match position(&["label", "type"], part) {
+            Some(_) => LABEL,
+            None if kind == ADDRESSES => position(&ADDRESS, part)?,
+            None => position(&["value", "address"], part).map(|_| 0)?,
+        };
+        return group_column(kind, slot, part);
+    }
+    None
+}
+
+/// Appends `text`'s `,` values with the rest of it escaped.
+#[inline(never)]
+fn push_list(out: &mut String, text: &str) {
+    for (index, value) in pieces(text, ",").into_iter().enumerate() {
+        if index > 0 {
+            put(out, ',');
+        }
+        push_escaped(out, value);
     }
 }
 
-/// The card a row is; `None` for a row with nothing in it.
-fn card_of_row(columns: &[Column], record: &Record) -> Option<Card> {
-    let mut contact = Contact::default();
-    for (at, column) in columns.iter().enumerate() {
-        let cell = record.field(at).unwrap_or_default();
+/// Writes a row as a 3.0 card, the version every address book reads.
+pub fn write_card(cells: &[(u16, &str)], writer: &mut Writer) {
+    let mut single = [""; SINGLE.len()];
+    let mut groups: Vec<(u16, &str, [&str; 7])> = Vec::new();
+    for (column, cell) in cells {
+        if let Some(slot) = single.get_mut(usize::from(*column)) {
+            *slot = cell;
+            continue;
+        }
+        let key = column & 0xFFF0;
+        let at = match groups.iter().position(|(known, ..)| *known == key) {
+            Some(at) => at,
+            None => {
+                groups.push((key, "", [""; 7]));
+                groups.len() - 1
+            }
+        };
+        match groups[at].2.get_mut(usize::from(column & 0xF)) {
+            Some(part) => *part = cell,
+            None => groups[at].1 = cell,
+        }
+    }
+    writer.plain("BEGIN:VCARD");
+    writer.plain("VERSION:3.0");
+    let mut full = owned(single[FULL_NAME]);
+    if full.is_empty() {
+        for part in &single[1..=5] {
+            if !part.is_empty() {
+                add_after(&mut full, " ", part);
+            }
+        }
+    }
+    if full.is_empty() {
+        add(&mut full, single[ORGANIZATION]);
+    }
+    if full.is_empty() {
+        let first = groups.iter().find(|(_, _, parts)| !parts[0].is_empty());
+        add(&mut full, first.map_or("", |(_, _, parts)| parts[0]));
+    }
+    writer.text("FN", &full);
+    let mut value = String::new();
+    for (index, part) in NAME_PARTS.iter().enumerate() {
+        if index > 0 {
+            put(&mut value, ';');
+        }
+        push_list(&mut value, single[*part]);
+    }
+    writer.raw("N", &value);
+    for (column, name) in [(NICKNAME, "NICKNAME"), (LABELS, "CATEGORIES")] {
+        value.clear();
+        let separator = match cut(single[column], ":::").is_some() {
+            true => ":::",
+            false => ";",
+        };
+        for item in pieces(single[column], separator) {
+            // Google marks its own labels so.
+            let item = trim(item);
+            let item = item.strip_prefix("* ").unwrap_or(item);
+            if !item.is_empty() {
+                add_after(&mut value, ",", "");
+                push_escaped(&mut value, item);
+            }
+        }
+        if !value.is_empty() {
+            writer.raw(name, &value);
+        }
+    }
+    if !single[ORGANIZATION].is_empty() || !single[DEPARTMENT].is_empty() {
+        value.clear();
+        push_escaped(&mut value, single[ORGANIZATION]);
+        for unit in pieces(single[DEPARTMENT], "; ") {
+            if !unit.is_empty() {
+                put(&mut value, ';');
+                push_escaped(&mut value, unit);
+            }
+        }
+        writer.raw("ORG", &value);
+    }
+    for (column, name) in [(TITLE, "TITLE"), (ROLE, "ROLE"), (NOTES, "NOTE")] {
+        if !single[column].is_empty() {
+            writer.text(name, single[column]);
+        }
+    }
+    let mut items = 0;
+    let label = single[EVENT_LABEL];
+    for (column, name) in [(BIRTHDAY, "BDAY"), (EVENT, "ANNIVERSARY")] {
+        let cell = trim(single[column]);
         if cell.is_empty() {
             continue;
         }
-        let (kind, number) = match *column {
-            Column::Single(single) => {
-                contact.single[single] = cell.to_string();
-                continue;
+        // Outlook writes `1/20/1981`.
+        let day = match row_date(cell) {
+            Some(days) => {
+                let (year, month, day) = civil_from_days(days);
+                format!("{year:04}-{month:02}-{day:02}")
             }
-            Column::Value { kind, number, .. } | Column::Type { kind, number } => (kind, number),
-            Column::Unknown => continue,
+            None => owned(cell),
         };
-        let entries = &mut contact.numbered[kind];
-        if entries.len() <= number {
-            entries.resize_with(number + 1, Numbered::default);
-        }
-        let entry = &mut entries[number];
-        match *column {
-            Column::Value { part, .. } => {
-                if entry.parts.len() <= part {
-                    entry.parts.resize(part + 1, String::new());
-                }
-                entry.parts[part] = cell.to_string();
-            }
-            _ => entry.types = cell.to_string(),
+        if column == BIRTHDAY || label.is_empty() || same(label, name) {
+            writer.raw(name, &day);
+        } else {
+            items += 1;
+            writer.raw(&format!("item{items}.X-ABDATE"), &day);
+            writer.text(&format!("item{items}.X-ABLabel"), label);
         }
     }
-    let empty =
-        contact.single.iter().all(String::is_empty) && contact.numbered.iter().all(Vec::is_empty);
-    (!empty).then(|| contact.into_card())
-}
-
-fn property(name: &str, params: Params, value: Value) -> Property {
-    Property {
-        group: String::new(),
-        name: name.to_string(),
-        params,
-        value,
-    }
-}
-
-impl Contact {
-    /// The row as a 3.0 card, the version every address book reads.
-    fn into_card(self) -> Card {
-        let mut properties = Vec::new();
-        // Each part may list several names or honorifics.
-        let name: Vec<Vec<String>> = self.single[FAMILY..FAMILY + 5]
-            .iter()
-            .map(|part| part.split(',').map(str::to_string).collect())
-            .collect();
-        let mut full = self.single[FULL_NAME].clone();
-        if full.is_empty() {
-            // Prefix, given, middle, family, suffix.
-            let parts: Vec<&str> = [4, 2, 3, 1, 5]
-                .iter()
-                .map(|column| self.single[*column].as_str())
-                .filter(|part| !part.is_empty())
-                .collect();
-            full = parts.join(" ");
+    for (key, label, parts) in groups {
+        let kind = usize::from(key >> 12 & 7);
+        let slot = usize::from(key >> 4 & 0xFF);
+        let name = KIND_NAMES[kind].0;
+        if parts.iter().all(|part| part.is_empty()) {
+            continue;
         }
-        if full.is_empty() {
-            full = self.single[ORGANIZATION].clone();
-        }
-        if full.is_empty() {
-            full = self.numbered[..2]
-                .iter()
-                .flatten()
-                .find_map(|entry| entry.parts.first().cloned())
-                .unwrap_or_default();
-        }
-        properties.push(property("FN", Params::new(), Value::Text(full)));
-        properties.push(property("N", Params::new(), Value::Structured(name)));
-        for (column, name) in [(NICKNAME, "NICKNAME"), (CATEGORIES, "CATEGORIES")] {
-            if !self.single[column].is_empty() {
-                let values = self.single[column].split(';').map(str::to_string).collect();
-                properties.push(property(name, Params::new(), Value::List(values)));
-            }
-        }
-        if !self.single[ORGANIZATION].is_empty() || !self.single[DEPARTMENT].is_empty() {
-            let mut units = vec![vec![self.single[ORGANIZATION].clone()]];
-            if !self.single[DEPARTMENT].is_empty() {
-                units.extend(
-                    self.single[DEPARTMENT]
-                        .split("; ")
-                        .map(|unit| vec![unit.to_string()]),
-                );
-            }
-            properties.push(property("ORG", Params::new(), Value::Structured(units)));
-        }
-        for (column, name) in [
-            (TITLE, "TITLE"),
-            (ROLE, "ROLE"),
-            (BIRTHDAY, "BDAY"),
-            (ANNIVERSARY, "ANNIVERSARY"),
-            (NOTE, "NOTE"),
-        ] {
-            if !self.single[column].is_empty() {
-                let value = Value::Text(self.single[column].clone());
-                properties.push(property(name, Params::new(), value));
-            }
-        }
-        for (kind, entries) in self.numbered.into_iter().enumerate() {
-            for mut entry in entries {
-                if entry.parts.iter().all(String::is_empty) {
-                    continue;
-                }
-                let mut params = Params::new();
-                if !entry.types.is_empty() {
-                    let types = entry.types.split(',').map(|kind| kind.trim().to_string());
-                    contentline::add_param(&mut params, "TYPE", types);
-                }
-                let value = if kind == ADDRESSES {
-                    entry.parts.resize(ADDRESS.len(), String::new());
-                    Value::Structured(entry.parts.into_iter().map(|part| vec![part]).collect())
-                } else {
-                    Value::Text(entry.parts.swap_remove(0))
-                };
-                properties.push(property(KINDS[kind].1, params, value));
-            }
-        }
-        Card {
-            version: "3.0".to_string(),
-            properties,
-        }
-    }
-}
-
-pub struct ToVcf {
-    name: &'static str,
-    from: &'static Format,
-    /// The delimiter of rows; `None` for JSON.
-    delimiter: Option<u8>,
-    note: &'static str,
-}
-
-const FROM_JSON_NOTE: &str = "the JSON must be cards as vcf-to-json writes them";
-const FROM_ROWS_NOTE: &str =
-    "a card (3.0) a row, from the columns vcf-to-csv writes; other columns are dropped";
-
-pub static JSON_TO_VCF: ToVcf = ToVcf {
-    name: "json-to-vcf",
-    from: &formats::JSON,
-    delimiter: None,
-    note: FROM_JSON_NOTE,
-};
-
-pub static CSV_TO_VCF: ToVcf = ToVcf {
-    name: "csv-to-vcf",
-    from: &formats::CSV,
-    delimiter: Some(b','),
-    note: FROM_ROWS_NOTE,
-};
-
-pub static TSV_TO_VCF: ToVcf = ToVcf {
-    name: "tsv-to-vcf",
-    from: &formats::TSV,
-    delimiter: Some(b'\t'),
-    note: FROM_ROWS_NOTE,
-};
-
-impl ToVcf {
-    pub const fn entry(&'static self) -> Entry {
-        Entry {
-            name: self.name,
-            from: self.from,
-            to: &formats::VCF,
-            fidelity: Fidelity::Conditional(self.note),
-            tier: Tier::Native,
-            converter: self,
-        }
-    }
-
-    fn read_rows(
-        &self,
-        input: Input<'_>,
-        delimiter: u8,
-        context: &mut Context<'_>,
-    ) -> Result<Vec<Card>, ConvertError> {
-        let mut rest = None;
-        let (delimiter, input) =
-            crate::converters::input::delimited_input(input, delimiter, context, &mut rest)?;
-        let mut input = input;
-        let mut reader = CsvReader::with_delimiter(&mut input as &mut dyn std::io::Read, delimiter);
-        let mut record = Record::new();
-        if !reader.read_record(&mut record)? {
-            return Ok(Vec::new());
-        }
-        let columns: Vec<Column> = record.fields().map(column_of).collect();
-        let names: Vec<String> = record.fields().map(str::to_string).collect();
-        if !columns
-            .iter()
-            .any(|column| !matches!(column, Column::Unknown))
-        {
-            return Err(unsupported(
-                "the header names no contact column (Full Name, Email 1, Phone 1, ...)",
-            ));
-        }
-        let mut used = vec![false; columns.len()];
-        let mut cards = Vec::new();
-        let mut budget = limits::Budget::default();
-        while reader.read_record(&mut record)? {
-            let size: usize = record.fields().map(str::len).sum();
-            budget
-                .take(size as u64 + 512)
-                .map_err(std::io::Error::from)?;
-            for (at, cell) in record.fields().enumerate() {
-                match used.get_mut(at) {
-                    Some(used) => *used |= !cell.is_empty(),
-                    None if !cell.is_empty() => {
-                        context.loss(
-                            self.name,
-                            Location {
-                                line: record.line(),
-                                column: at as u64 + 1,
-                            },
-                            "a cell past the header was dropped",
-                        );
-                    }
-                    None => {}
-                }
-            }
-            cards.extend(card_of_row(&columns, &record));
-        }
-        for ((column, name), used) in columns.iter().zip(&names).zip(used) {
-            if used && matches!(column, Column::Unknown) {
-                let description = format!("the column '{name}' has no vCard property");
-                context.loss(self.name, Location::default(), description);
-            }
-        }
-        Ok(cards)
-    }
-}
-
-impl Converter for ToVcf {
-    fn convert(
-        &self,
-        input: Input<'_>,
-        output: &mut dyn Write,
-        context: &mut Context<'_>,
-    ) -> Result<(), ConvertError> {
-        let cards = match self.delimiter {
-            Some(delimiter) => self.read_rows(input, delimiter, context)?,
-            None => {
-                let tree = json::parse(input)?;
-                let mut depth = Depth::default();
-                match tree.data(tree.root) {
-                    Data::Array(_) => tree
-                        .children(tree.root)
-                        .map(|card| card_of(&tree, card, &mut depth))
-                        .collect::<Result<_, _>>()?,
-                    _ => vec![card_of(&tree, tree.root, &mut depth)?],
-                }
-            }
+        // Google marks the main one so.
+        let (label, main) = match label.strip_prefix("* ") {
+            Some(label) => (trim(label), true),
+            None => (trim(label), false),
         };
-        let mut notes = Vec::new();
-        let mut text = String::new();
-        for card in &cards {
-            vcard::write(&mut text, card, &mut notes);
-            if text.len() >= 1 << 16 {
-                output.write_all(text.as_bytes())?;
-                text.clear();
+        let named = match kind {
+            ADDRESSES => OUTLOOK_PLACES.get(slot.wrapping_sub(NAMED)),
+            _ => OUTLOOK_PHONES.get(slot.wrapping_sub(NAMED)),
+        };
+        let known = TYPES.iter().find(|(known, _)| same(known, label));
+        let types = named.or(known).map_or(label, |(_, types)| *types);
+        let word = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b',');
+        let custom = !types.bytes().all(word);
+        let mut head = String::new();
+        if custom {
+            items += 1;
+            head = format!("item{items}.");
+        }
+        add(&mut head, name);
+        if !custom && !types.is_empty() {
+            add(&mut head, ";TYPE=");
+            add(&mut head, types);
+        }
+        if main {
+            add(&mut head, ";TYPE=PREF");
+        }
+        if kind == ADDRESSES {
+            value.clear();
+            for (index, part) in parts.iter().enumerate() {
+                if index > 0 {
+                    put(&mut value, ';');
+                }
+                push_escaped(&mut value, part);
+            }
+            writer.raw(&head, &value);
+        } else {
+            // Google puts the values of one label in one cell.
+            for item in pieces(parts[0], JOINER) {
+                match name {
+                    "URL" => writer.raw(&head, trim(item)),
+                    _ => writer.text(&head, trim(item)),
+                }
             }
         }
-        output.write_all(text.as_bytes())?;
-        output.flush()?;
-        for note in notes {
-            context.loss(self.name, Location::default(), note);
+        if custom {
+            writer.text(&format!("item{items}.X-ABLabel"), label);
         }
-        Ok(())
     }
+    writer.plain("END:VCARD");
 }

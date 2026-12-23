@@ -183,3 +183,5 @@ pub mod pdf;
 
 #[cfg(any(feature = "data", not(feature = "trimmed")))]
 pub mod vcard;
+#[cfg(any(feature = "data", not(feature = "trimmed")))]
+pub(crate) mod words;

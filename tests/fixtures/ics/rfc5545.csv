@@ -1,6 +1,6 @@
-Type,Subject,Start Date,Start Time,End Date,End Time,All Day Event,Due Date,Due Time,Time Zone,Location,Description,Categories,Status,Priority,Organizer,Attendees,URL,Recurrence Rule,Reminder Minutes,UID
-Event,Networld+Interop Conference,1996-09-18,14:30,1996-09-20,22:00,False,,,UTC,,"Networld+Interop Conference and Exhibit
+Subject,Start Date,Start Time,End Date,End Time,All Day Event,Reminder on/off,Reminder Date,Reminder Time,Meeting Organizer,Required Attendees,Optional Attendees,Categories,Description,Location,Priority,Private,Type,Due Date,Due Time,Time Zone,Status,URL,Recurrence Rule,UID
+Networld+Interop Conference,09/18/1996,2:30 PM,09/20/1996,10:00 PM,False,False,,,jsmith@example.com,,,CONFERENCE,"Networld+Interop Conference and Exhibit
 Atlanta World Congress Center
-Atlanta, Georgia",CONFERENCE,CONFIRMED,,jsmith@example.com,,,,,uid1@example.com
-Event,XYZ Project Review,1998-03-12,08:30,1998-03-12,09:30,False,,,America/New_York,1CP Conference Room 4350,Project XYZ Review Meeting,MEETING,,,mrbig@example.com,employee-A@example.com,,,,guid-1.example.com
-To-do,Submit Income Taxes,,,,,,1998-04-15,00:00,,,,,NEEDS-ACTION,,unclesam@example.com,jqpublic@example.com,,,,uid4@example.com
+Atlanta, Georgia",,,False,Event,,,UTC,CONFIRMED,,,uid1@example.com
+XYZ Project Review,03/12/1998,8:30 AM,03/12/1998,9:30 AM,False,False,,,mrbig@example.com,employee-A@example.com,,MEETING,Project XYZ Review Meeting,1CP Conference Room 4350,,False,Event,,,America/New_York,,,,guid-1.example.com
+Submit Income Taxes,,,,,,,,,unclesam@example.com,jqpublic@example.com,,,,,,,To-do,04/15/1998,12:00 AM,,NEEDS-ACTION,,,uid4@example.com
