@@ -98,7 +98,14 @@ fn every_fixture_reads_as_sqlite_reads_it() {
             "{name}: {}",
             converted.parts[0].1
         );
-        assert!(converted.warnings.is_empty(), "{:?}", converted.warnings);
+        // Nothing is wrong with the file or its log: views and triggers
+        // are named, no more.
+        let named = |warning: &String| warning.contains(", left out: ");
+        assert!(
+            converted.warnings.iter().all(named),
+            "{:?}",
+            converted.warnings
+        );
     }
 }
 
@@ -249,7 +256,7 @@ fn losses_are_named() {
     assert_eq!(
         rows.losses,
         [
-            "table 'größe': NULL written as an empty cell, as empty text is (été, n)",
+            "table 'größe': NULL and empty text are both written as an empty cell (été)",
             "table 'größe': binary data written as base64 text (n)"
         ]
     );

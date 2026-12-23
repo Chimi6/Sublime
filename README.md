@@ -1,8 +1,11 @@
 # Sublime
 
 Universal efficient file conversion. One binary, zero runtime dependencies.
-Apple Pages and Numbers, Word, Excel, Markdown, HTML, RTF, PDF, plain text,
-CSV, JSON, and images today; the formats and a map are in
+Apple Pages and Numbers, Word, Excel, OpenDocument, EPUB, Markdown, HTML,
+RTF, PDF (its text, and its pages drawn as pictures), plain text, CSV, JSON,
+YAML and other data, SQLite databases, NumPy arrays, contacts and calendars,
+images (animations, HEIC and SVG among them), sound, and video containers
+today; the formats and a map are in
 `DOCS/FORMATS.md`, and every path with its fidelity in
 `DOCS/CONVERSIONS.md`, and language and script support in
 `DOCS/LANGUAGES.md`.
