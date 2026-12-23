@@ -78,6 +78,15 @@ impl<'a> GifWriter<'a> {
         height: u32,
         options: GifOptions,
     ) -> io::Result<GifWriter<'a>> {
+        GifWriter::open(Box::new(sink), width, height, options)
+    }
+
+    fn open(
+        sink: Box<dyn Write + 'a>,
+        width: u32,
+        height: u32,
+        options: GifOptions,
+    ) -> io::Result<GifWriter<'a>> {
         if width == 0 || height == 0 || width > 65_535 || height > 65_535 {
             return Err(invalid("a GIF holds 1 to 65535 pixels on a side"));
         }
@@ -101,7 +110,7 @@ impl<'a> GifWriter<'a> {
             planner: Planner::new(width, height, rules)?,
             quality: options.quality.clamp(1, 100),
             out: Out {
-                sink: Box::new(sink),
+                sink,
                 width,
                 height,
                 options,

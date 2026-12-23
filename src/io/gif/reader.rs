@@ -121,8 +121,12 @@ const BLACK: [u8; 4] = [0, 0, 0, 255];
 impl<'a> GifReader<'a> {
     /// Reads up to the first image.
     pub fn new(reader: impl Read + 'a) -> Result<GifReader<'a>, RowsError> {
+        GifReader::open(Box::new(reader))
+    }
+
+    fn open(reader: Box<dyn Read + 'a>) -> Result<GifReader<'a>, RowsError> {
         let mut bytes = Bytes {
-            reader: Box::new(reader),
+            reader,
             buffer: vec![0; PIECE],
             at: 0,
             end: 0,

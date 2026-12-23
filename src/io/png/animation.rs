@@ -73,7 +73,11 @@ pub struct ApngReader<'a> {
 impl<'a> ApngReader<'a> {
     /// Reads up to the first image data.
     pub fn new(reader: impl Read + 'a) -> Result<ApngReader<'a>, RowsError> {
-        let mut source = Source::new(Box::new(reader));
+        ApngReader::open(Box::new(reader))
+    }
+
+    fn open(reader: Box<dyn Read + 'a>) -> Result<ApngReader<'a>, RowsError> {
+        let mut source = Source::new(reader);
         if source.exact(SIGNATURE.len())? != SIGNATURE {
             return fail("not a PNG: bad signature");
         }
@@ -643,6 +647,15 @@ impl<'a> ApngWriter<'a> {
         height: u32,
         options: ApngOptions,
     ) -> io::Result<ApngWriter<'a>> {
+        ApngWriter::open(Box::new(sink), width, height, options)
+    }
+
+    fn open(
+        sink: Box<dyn Write + 'a>,
+        width: u32,
+        height: u32,
+        mut options: ApngOptions,
+    ) -> io::Result<ApngWriter<'a>> {
         let rules = Rules {
             draws_transparent: true,
             restores: true,
@@ -652,27 +665,27 @@ impl<'a> ApngWriter<'a> {
         if options.palette.len() > 256 {
             return Err(invalid("a PNG palette holds 256 colours at most"));
         }
-        let mut options = options;
-        for color in &mut options.palette {
-            if color[3] == 0 {
-                *color = [0; 4];
-            }
-        }
-        // Not opaque first, so that `tRNS` can stop at the last of them;
-        // and a transparent one, if there is room, for what is left as it is.
-        if !options.palette.is_empty() && options.palette.len() < 256 {
+        // The transparent one first (it is there for what is left as it is,
+        // if there is room), then the partly transparent ones, so that
+        // `tRNS` can stop at the last of them.
+        let is_indexed = !options.palette.is_empty();
+        let has_transparent = is_indexed
+            && (options.palette.len() < 256 || options.palette.iter().any(|color| color[3] == 0));
+        let given = std::mem::take(&mut options.palette);
+        if has_transparent {
             options.palette.push([0; 4]);
         }
-        options
-            .palette
-            .sort_unstable_by_key(|color| (color[3], *color));
-        options.palette.dedup();
-        // Transparent sorts first: were it anywhere else, the indexes the
-        // set gives would not be the palette's.
-        let first = u8::from(options.palette.first() == Some(&[0; 4]));
         let mut colors = ColorSet::new();
-        for color in &options.palette[usize::from(first)..] {
-            colors.add(u32::from_le_bytes(*color), 256);
+        for opaque in [false, true] {
+            for color in &given {
+                let count = colors.colors.len();
+                if color[3] != 0 && (color[3] == 255) == opaque {
+                    colors.add(u32::from_le_bytes(*color), 256);
+                }
+                if colors.colors.len() > count {
+                    options.palette.push(*color);
+                }
+            }
         }
         // Indexes are packed in a still image only: ffmpeg composes the
         // frames of a packed animation wrongly.
@@ -686,15 +699,12 @@ impl<'a> ApngWriter<'a> {
         Ok(ApngWriter {
             planner: Planner::new(width, height, rules)?,
             out: Out {
-                sink: Counted {
-                    sink: Box::new(sink),
-                    written: 0,
-                },
+                sink: Counted { sink, written: 0 },
                 width,
                 height,
                 options,
                 colors,
-                transparent: (first == 1).then_some(0),
+                transparent: has_transparent.then_some(0),
                 depth,
                 frames: 0,
                 sequence: 0,

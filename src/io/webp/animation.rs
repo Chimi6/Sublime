@@ -49,7 +49,11 @@ pub struct WebpReader<'a> {
 
 impl<'a> WebpReader<'a> {
     pub fn new(file: impl AsRef<[u8]> + 'a) -> Result<WebpReader<'a>, RowsError> {
-        let bytes = file.as_ref();
+        WebpReader::open(Box::new(file))
+    }
+
+    fn open(file: Box<dyn AsRef<[u8]> + 'a>) -> Result<WebpReader<'a>, RowsError> {
+        let bytes = file.as_ref().as_ref();
         let mut notes = AnimationNotes::default();
         let mut info = Info {
             width: 0,
@@ -97,7 +101,7 @@ impl<'a> WebpReader<'a> {
                 draw_row(span, image.row(y), image.color, None);
             }
             return Ok(WebpReader {
-                bytes: Box::new(file),
+                bytes: file,
                 info,
                 canvas,
                 frames,
@@ -110,7 +114,7 @@ impl<'a> WebpReader<'a> {
         };
         info.frames = Some(frames.len() as u32);
         Ok(WebpReader {
-            bytes: Box::new(file),
+            bytes: file,
             info,
             canvas,
             frames,
