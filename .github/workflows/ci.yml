@@ -1,9 +1,16 @@
 name: ci
 
+# A pull request is tested once, as it would be merged; main after each
+# merge. A push to a branch with no pull request is not tested.
 on:
   push:
-    branches: ["**"]
+    branches: [main]
   pull_request:
+
+# Newer commits on a pull request stop the run of the older ones.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
