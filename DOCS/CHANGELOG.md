@@ -8,6 +8,7 @@ section under a version heading.
 
 ### Added
 
+- The `wma` family: the Windows Media Audio decoder rests on constants from FFmpeg's LGPL header, so a build can leave it out whole and keep everything else (`DOCS/CONTRIBUTING.md`, "Leaving Windows Media Audio out"). The downloads, the full modules and `sublime-audio` have it.
 - The `data-extra` family (SQLite, NumPy, vCard and iCalendar; it turns `data` on), and with it the bundle `sublime-data-extra`: `sublime-data` without them stays about the size it was. It refuses them by name, and says which family brings them. The command line and the full modules have everything.
 - NumPy arrays of more rows than a sheet holds continue on further sheets, as every other table does, where they were refused; a sheet that could not take its array's name is reported.
 - Documents and spreadsheets say what they leave out, each kind once with its count. **This changes the exit code from 0 to 2** (and the module's status to `converted-with-loss` where the pair is not declared lossy anyway) for files that hold it:

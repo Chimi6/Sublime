@@ -22,7 +22,8 @@ bundles=(
   "images-svg svg threads"
   "images-animation animation threads"
   "pdf pdf-render threads"
-  "audio audio,media threads"
+  # Without Windows Media Audio: take `,wma` out (NOTICE says why one might).
+  "audio audio,media,wma threads"
   "media media threads"
   "data data,spreadsheets -"
   "data-extra data-extra,spreadsheets -"

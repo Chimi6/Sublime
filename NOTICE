@@ -29,7 +29,10 @@ FFmpeg's libavcodec/wmadata.h (Copyright 2002 The FFmpeg Project), under the
 GNU Lesser General Public License, version 2.1 or (at your option) any later
 version, and restates them; that file is also available under that license.
 The decoder beside it (src/io/wma) is written anew here; FFmpeg's was the
-reference for how the format behaves.
+reference for how the format behaves. All of src/io/wma is the `wma` family,
+which a build can leave out: it then holds none of those constants, and says
+of a .wma file that it is not in the build. How is in DOCS/CONTRIBUTING.md
+("Leaving Windows Media Audio out"). Nothing else in Sublime uses the file.
 
 src/io/deflate/inflate.rs follows techniques of libdeflate (Copyright 2016
 Eric Biggers, Copyright 2024 Google LLC; MIT License) in its fast loop: a

@@ -611,6 +611,25 @@ fn mpeg_layer_two_and_later_wma_files_are_refused_by_name_not_as_no_audio() {
         assert_eq!((info.sample_rate, info.decodable), (48_000, false));
         assert!(error.to_string().contains(words), "{tag:#06x}: {error}");
     }
+    // Without the wma family, Windows Media Audio 2 is refused likewise,
+    // and the message says what would decode it.
+    #[cfg(all(feature = "trimmed", not(feature = "wma")))]
+    {
+        let error = decode_with(&wma, Options::default())
+            .err()
+            .expect("refused");
+        assert_eq!(error.code(), "codec-unsupported", "{error}");
+        assert_eq!(error.codec(), Some("wma"));
+        assert!(
+            error
+                .to_string()
+                .contains("Windows Media Audio 2 (WMA) is not decoded in this build: it comes with the wma family"),
+            "{error}"
+        );
+        let info = decode::probe_slice(&wma).expect("probe");
+        assert_eq!((info.codec.as_str(), info.container), ("wma", "asf"));
+        assert_eq!((info.sample_rate, info.decodable), (48_000, false));
+    }
     // A Layer II frame or two in noise is not taken for a file of them.
     let mut noise: Vec<u8> = (0..4096u32).map(|index| (index * 7 % 251) as u8).collect();
     noise[100..104].copy_from_slice(&[0xFF, 0xFD, 0x84, 0x04]);

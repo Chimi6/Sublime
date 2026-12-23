@@ -26,10 +26,11 @@ use std::collections::VecDeque;
 
 use super::header::{DATA, DATA_HEAD, Header, Kind, OBJECT_HEAD, SIMPLE_INDEX, Spread, Stream};
 use super::payload::{self, Payload};
+use super::wave::{WaveFormat, codec_name};
 use crate::audio::decode::{
     Beside, Bytes, Coding, DecodeError, Described, Packet, PacketDecoder, Packets,
 };
-use crate::io::wma::{Setup, WaveFormat, codec_name};
+use crate::io::wma::Setup;
 
 /// The bytes of the Header Object before the objects in it.
 const HEADER_HEAD: u64 = 30;

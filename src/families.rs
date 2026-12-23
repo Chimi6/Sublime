@@ -29,7 +29,7 @@ pub struct Family {
 }
 
 /// Every family of the full product, in the order `Cargo.toml` lists them.
-pub static FAMILIES: [Family; 14] = [
+pub static FAMILIES: [Family; 15] = [
     Family {
         name: "data",
         formats: &[
@@ -153,10 +153,18 @@ pub static FAMILIES: [Family; 14] = [
             &formats::FLAC,
             &formats::MP3,
             &formats::AAC,
-            &formats::WMA,
         ],
         carries: &[],
         present: cfg!(any(feature = "audio", not(feature = "trimmed"))),
+    },
+    // Apart so that a build can leave it out: `io::wma` rests on constants
+    // taken from FFmpeg's header, under the LGPL (NOTICE). It turns `audio`
+    // and `media` on.
+    Family {
+        name: "wma",
+        formats: &[&formats::WMA],
+        carries: &[],
+        present: cfg!(any(feature = "wma", not(feature = "trimmed"))),
     },
     // The containers, copied stream for stream and never decoded. A FLAC
     // file is `audio`'s, which has its codec; this family carries its

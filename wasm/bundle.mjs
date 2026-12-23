@@ -505,6 +505,15 @@ if (has("media", "audio")) {
   check(decode(ogg.slice(0, 4)) === "OggS", "wav -> ogg is an Ogg file");
   check(same(convert("pcm16-stereo", ogg, "ogg", "wav"), wave), "wav -> ogg -> wav gives the WAV back");
 }
+if (has("audio")) {
+  const song = read("wma/ffmpeg-v2-44100-2-128k.wma");
+  if (has("wma")) {
+    check(decode(convert("tone", song, "wma", "wav").slice(0, 4)) === "RIFF", "wma -> wav is a WAV file");
+  } else {
+    const refused = small.convert(song, "wma", "wav");
+    check(refused.message.includes("it comes with the wma family"), `wma names its family: ${refused.message}`);
+  }
+}
 await encodesAsFull(small, "small");
 if (fast) {
   await encodesAsFull(fast, "fast");

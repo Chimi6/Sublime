@@ -39,6 +39,7 @@ animation = ["images", "sublime/animation"]
 pdf-render = ["pdf", "images", "sublime/pdf-render"]
 audio = ["sublime/audio", "trimmed"]
 media = ["sublime/media", "trimmed"]
+wma = ["audio", "media", "sublime/wma"]
 game = ["sublime/game", "trimmed"]
 trimmed = []
 

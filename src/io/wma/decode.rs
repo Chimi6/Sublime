@@ -11,9 +11,10 @@
 //! one frame more: what the last block's overlap leaves.
 
 use super::block::{Damaged, Spectra};
-use super::setup::{Setup, WaveFormat};
+use super::setup::Setup;
 use crate::audio::AudioError;
 use crate::io::aac::transform::{Imdct, sine_window};
+use crate::io::asf::WaveFormat;
 use crate::io::mp3::bits::BitReader;
 
 /// The most bytes a frame may run over several packets; no real one

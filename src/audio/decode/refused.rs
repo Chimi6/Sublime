@@ -8,8 +8,8 @@
 //! file (`io::asf`) may hold that are not decoded.
 
 use super::{Coding, DecodeError, Described, Packet, PacketDecoder, Packets};
+use crate::io::asf::{WaveFormat, codec_name};
 use crate::io::mp3::header::{Header, Version};
-use crate::io::wma::{WaveFormat, codec_name};
 
 /// Bits a second of a Layer I frame, by bitrate index: MPEG-1, then
 /// MPEG-2 and 2.5 (ISO/IEC 11172-3, 2.4.2.3; 13818-3, 2.4.2.3).

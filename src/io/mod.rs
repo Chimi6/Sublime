@@ -179,7 +179,7 @@ pub mod vorbis;
 pub mod wav;
 #[cfg(any(feature = "pdf", feature = "images", not(feature = "trimmed")))]
 pub mod webp;
-#[cfg(any(feature = "audio", not(feature = "trimmed")))]
+#[cfg(any(feature = "wma", not(feature = "trimmed")))]
 pub mod wma;
 #[cfg(any(
     feature = "data",
@@ -202,6 +202,11 @@ pub mod font;
 #[cfg(not(any(feature = "pdf", not(feature = "trimmed"))))]
 #[path = "absent/pdf.rs"]
 pub mod pdf;
+// Without the wma family, what stands in for the codec where the streaming
+// decoder names it: nothing is decoded, and the refusal says what would.
+#[cfg(all(feature = "audio", not(feature = "wma")))]
+#[path = "absent/wma.rs"]
+pub mod wma;
 
 #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 pub mod vcard;

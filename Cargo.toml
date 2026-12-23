@@ -37,6 +37,7 @@ animation = ["images"]
 pdf-render = ["pdf", "images"]
 audio = ["trimmed"]
 media = ["trimmed"]
+wma = ["audio", "media"]
 game = ["trimmed"]
 trimmed = []
 # `sublime inspect`: dumps an iWork package's object graph. Development only.

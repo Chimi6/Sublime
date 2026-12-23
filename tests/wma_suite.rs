@@ -5,7 +5,7 @@
 //! decodes otherwise (`DOCS/formats/wma.md`) has no reference and is held
 //! to what must be true of it.
 
-#![cfg(any(feature = "audio", not(feature = "trimmed")))]
+#![cfg(any(feature = "wma", not(feature = "trimmed")))]
 
 use std::fs;
 use std::path::PathBuf;

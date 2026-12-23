@@ -30,4 +30,4 @@ mod setup;
 mod tables;
 
 pub use decode::Decoder;
-pub use setup::{Setup, WaveFormat, codec_name};
+pub use setup::Setup;

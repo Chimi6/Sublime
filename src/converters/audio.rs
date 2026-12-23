@@ -695,6 +695,7 @@ static CODECS: &[Codec] = &[
         )),
         write: Some(Fidelity::Lossy(AAC_WRITE)),
     },
+    #[cfg(any(feature = "wma", not(feature = "trimmed")))]
     Codec {
         format: &formats::WMA,
         kind: AudioFormat::Wma,

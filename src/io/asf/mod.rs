@@ -9,6 +9,8 @@
 mod header;
 mod packets;
 mod payload;
+mod wave;
 
 pub use header::sniff;
 pub use packets::AsfPackets;
+pub use wave::{WaveFormat, codec_name};
