@@ -1565,7 +1565,14 @@ fn describe_track(track: &stream::Track, lane: &Lane, index: &SampleIndex) -> Tr
         TrackKind::Video => shown.min(),
         _ => shown.take(1).next(),
     };
-    let late = first.unwrap_or(0).saturating_sub(index.start_ticks).max(0);
+    // Block times are `CodecDelay` later than their packets play. A sound
+    // track's first packet begins with that much lead-in, which is thrown
+    // away, so what is heard first plays at the block's own time.
+    let lead_in = match kind {
+        TrackKind::Audio => 0,
+        _ => index.start_ticks,
+    };
+    let late = first.unwrap_or(0).saturating_sub(lead_in).max(0);
     TrackInfo {
         id: track.id,
         kind,

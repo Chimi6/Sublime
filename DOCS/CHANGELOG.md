@@ -6,6 +6,9 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- `openDemuxer` gives the `startUs` of a Matroska or WebM sound track that starts late as the time it is heard from; it was early by the codec's delay (6.5 ms for Opus).
 ### Changed
 
 - ODS reads as fast as in 1.7.1 again, and faster: 1.8.0 took up to 21% more processor time for a sheet in the fast browser module (14% more instructions on the command line), because its XML reader looked for quoted `>` byte by byte. Excel, Word, ODT and EPUB gain too: a tag's end is found eight bytes at a time. Output is the same.

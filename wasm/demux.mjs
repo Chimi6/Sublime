@@ -203,7 +203,7 @@ const opened = async (name) => sublime.openDemuxer(new Blob([readFileSync(`${dir
 
 // Matroska, WebM and MPEG-TS: no index in the file, so it is read through.
 const streamNames = readdirSync(directory).filter((name) => /\.(mkv|webm|ts)$/.test(name)).sort();
-check(streamNames.length === 11, `the Matroska, WebM and MPEG-TS fixtures are all here (${streamNames.length})`);
+check(streamNames.length === 12, `the Matroska, WebM and MPEG-TS fixtures are all here (${streamNames.length})`);
 for (const name of streamNames) {
   const bytes = new Uint8Array(readFileSync(`${directory}/${name}`));
   const streams = expectedOf(name);
