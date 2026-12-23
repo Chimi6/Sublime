@@ -422,8 +422,7 @@ pub fn into_mp3(
         // The reading words it for a decoding.
         *left = left.replace("one audio track is decoded", "one is copied");
     }
-    let known = first_pass.info().map_or(0, |info| info.warnings.len());
-    losses.extend(first_pass.warnings().iter().skip(known).cloned());
+    losses.extend(first_pass.warnings().iter().cloned());
     say_damage(&splitter, &choice, trimmed, &mut losses);
 
     unused_settings("MP3", context);

@@ -705,6 +705,16 @@ fn damage_is_copied_around_and_said() {
             copied.losses
         );
     }
+    // A file cut short is copied as far as it goes, which is said.
+    let file = carried("cbr-320-32-stereo").2;
+    let short = convert(&file[..file.len() * 2 / 3], "mkv", "mp3", &plain());
+    let (_, some) = mp3_frames(&short.bytes);
+    assert!(!some.is_empty() && carried("cbr-320-32-stereo").1.starts_with(&some));
+    assert!(
+        short.losses.iter().any(|loss| loss.contains("ends inside")),
+        "{:?}",
+        short.losses
+    );
     // Files cut anywhere and with bytes changed: an MP3 or an error.
     let whole_file = carried("vbr-v7-44-mono").2;
     let movie = fixture("mp4/h264-mp3.mp4");
