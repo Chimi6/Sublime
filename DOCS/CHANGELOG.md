@@ -12,6 +12,7 @@ section under a version heading.
 
 ### Fixed
 
+- A sound's last packet in Matroska and WebM loses as many samples as its DiscardPadding says: a value rounded up to the nanosecond, as ffmpeg writes it, cut one sample too many (MP3 and Opus, at some lengths; `convert` and `decodeAudio`).
 - An MP4 or MOV file copied with a track left out keeps its chapters: the picture's reference to the text track that names them was dropped with the track.
 
 ## [1.8.0] - 2026-12-22
