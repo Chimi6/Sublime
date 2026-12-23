@@ -21,6 +21,7 @@ section under a version heading.
 
 ### Fixed
 
+- Stroked circles, curves and corners in drawings are no longer too dark here and there along the inside of a turn, where the stroke's pieces overlapped: over 40 random circles, 219 pixels are more than 40 of 255 from resvg's, not 787. Fills and straight strokes are what they were.
 - Text in Zapf Dingbats named by its glyphs (`a20`) reads as the check marks and arrows it is, not as letters and digits.
 - PDFs whose first line is missing, whose page tree leads nowhere, or that write spaces after `stream` or numbers like `--5` open.
 
