@@ -89,6 +89,30 @@ fn fail(message: &str) -> PdfError {
     PdfError(message.to_string())
 }
 
+/// A number written wrongly, as viewers read it: signs beyond the first
+/// are passed over, and so is what follows a second sign or point; a sign
+/// or point alone is 0.
+fn damaged_number(text: &str) -> Option<f64> {
+    let digits = text.trim_start_matches(['+', '-']);
+    let is_number = digits
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'+'));
+    if !is_number {
+        return None;
+    }
+    let whole = digits.find(['+', '-']).unwrap_or(digits.len());
+    let digits = &digits[..whole];
+    let point = digits.find('.').map_or(digits.len(), |at| at + 1);
+    let end = digits[point..]
+        .find('.')
+        .map_or(digits.len(), |at| point + at);
+    let value: f64 = match &digits[..end] {
+        "" | "." => 0.0,
+        digits => digits.parse().ok()?,
+    };
+    Some(if text.starts_with('-') { -value } else { value })
+}
+
 /// Reads objects from `bytes` starting at a position.
 pub struct Parser<'a> {
     pub bytes: &'a [u8],
@@ -244,7 +268,9 @@ impl<'a> Parser<'a> {
             Ok(real) => Ok(Object::Real(real)),
             Err(_) => {
                 self.at = start + word.len();
-                Err(fail("unexpected word in PDF"))
+                damaged_number(text)
+                    .map(Object::Real)
+                    .ok_or_else(|| fail("unexpected word in PDF"))
             }
         }
     }

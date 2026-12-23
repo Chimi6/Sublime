@@ -443,8 +443,13 @@ impl Font {
                 u16_at(loca, 2 * index + 2).ok()? as usize * 2,
             )
         };
-        if end <= start {
+        if end == start {
             return Some(&[]);
+        }
+        if end < start {
+            // Glyphs written out of order: this one says itself where it
+            // ends.
+            return glyf.get(start..);
         }
         glyf.get(start..end)
     }

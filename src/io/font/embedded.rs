@@ -37,7 +37,7 @@ impl Font {
         }
         if let Some(head) = font.table(b"head") {
             let units = u16_at(head, 18).unwrap_or(1000).max(16);
-            let long_loca = i16_at(head, 50).unwrap_or(0) == 1;
+            let long_loca = i16_at(head, 50).unwrap_or(0) != 0;
             (font.units_per_em, font.long_loca) = (units, long_loca);
         }
         let count = font.table(b"maxp").and_then(|maxp| u16_at(maxp, 4).ok());

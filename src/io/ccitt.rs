@@ -232,6 +232,9 @@ pub fn decode(data: &[u8], coding: &Coding, each: &mut dyn FnMut(&[u8])) -> (usi
         rows += 1;
         std::mem::swap(&mut above, &mut changes);
     }
+    if coding.k < 0 && rows == most && bits.peek(24) == 0x00_1001 {
+        bits.at += 24;
+    }
     (rows, bits.at.div_ceil(8).min(data.len()))
 }
 

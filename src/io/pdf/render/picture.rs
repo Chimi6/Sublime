@@ -191,6 +191,10 @@ impl<'a> Painter<'_, 'a> {
                 None => 0,
             }
         };
+        let space = dictionary.get(b"ColorSpace");
+        let is_indexed = space
+            .and_then(|space| self.space(space))
+            .is_some_and(|space| matches!(*space, Space::Indexed { .. }));
         let chain = filter::filters(&dictionary);
         let last = chain.last().map(|(name, _)| name.as_slice());
         let is_plain = !matches!(
@@ -268,6 +272,7 @@ impl<'a> Painter<'_, 'a> {
                     globals,
                     (width, height),
                     shown,
+                    is_indexed,
                 )
             }
         }
@@ -282,6 +287,7 @@ impl<'a> Painter<'_, 'a> {
         globals: Option<Object>,
         (width, height): (Option<usize>, Option<usize>),
         shown: (f64, f64),
+        is_indexed: bool,
     ) -> Option<Coded<'a>> {
         let whole = |width: usize, height: usize| {
             let (width, height) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
@@ -308,8 +314,10 @@ impl<'a> Painter<'_, 'a> {
             b"JPXDecode" => {
                 let (width, height, _) = jpx::shape(&data)?;
                 whole(width, height)?;
-                // As far down its own sizes as the page still has pixels.
-                let reduce = (0..5)
+                // As far down its own sizes as the page still has pixels;
+                // the numbers of a palette's colours have none between.
+                let most = if is_indexed { 0 } else { 5 };
+                let reduce = (0..most)
                     .take_while(|step| {
                         let halved = |side: usize| (side >> (step + 1)) as f64;
                         halved(width) >= shown.0 && halved(height) >= shown.1

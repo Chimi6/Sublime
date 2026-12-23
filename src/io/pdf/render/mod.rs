@@ -30,9 +30,6 @@ use std::sync::Arc;
 use crate::draw::compose::{Bands, DrawError};
 use crate::draw::geom::{Rect, Transform};
 use crate::draw::list::Item;
-use crate::draw::paint::Paint;
-use crate::draw::raster::FillRule;
-use crate::draw::shape::Shape;
 use crate::image::ColorType;
 use crate::image::size::ResizeOptions;
 use crate::io::font::Font;
@@ -263,12 +260,6 @@ impl<B: AsRef<[u8]>> OpenPdf<B> {
             let (canvas, placed) = placement(&sheet, size)?;
             let mut painter = Painter::new(document, sources, layers, canvas);
             let (width, height) = canvas;
-            let paper = Shape::rect(painter.canvas, &Transform::IDENTITY);
-            let mut items = vec![interpret::filled(
-                paper,
-                FillRule::NonZero,
-                Paint::Solid([1.0; 4]),
-            )];
             painter.base = placed;
             let area = sheet.area.transformed(&placed);
             let state = State::new(placed, interpret::whole_pixels(&area));
@@ -276,16 +267,15 @@ impl<B: AsRef<[u8]>> OpenPdf<B> {
             let content = page_content(document, page);
             painter.stream(&content, state.clone());
             painter.annotations(page, &state);
-            let (drawn, notes, budget, failed) = painter.finish();
+            let (items, notes, budget, failed) = painter.finish();
             if let Some(why) = failed {
                 return Err(fail(why));
             }
-            items.extend(drawn);
             Ok(PageDrawing {
                 width,
                 height,
                 items,
-                bands: Bands::new(canvas, budget, limits::DRAW_HELD),
+                bands: Bands::new(canvas, budget, limits::DRAW_HELD).on_paper(),
                 notes,
             })
         })?

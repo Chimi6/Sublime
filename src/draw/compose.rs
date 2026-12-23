@@ -87,6 +87,8 @@ pub struct Bands {
     top: usize,
     canvas: Vec<f32>,
     out: Vec<u8>,
+    /// Whether what is drawn is set on white in the end.
+    on_paper: bool,
 }
 
 impl Bands {
@@ -101,7 +103,15 @@ impl Bands {
             top: 0,
             canvas: vec![0.0f32; width * rows * 4],
             out: vec![0u8; width * 4],
+            on_paper: false,
         }
+    }
+
+    /// Sets the drawing on white once each band of it is done: what is
+    /// drawn first meets nothing beneath it, and the rows are opaque.
+    pub fn on_paper(mut self) -> Bands {
+        self.on_paper = true;
+        self
     }
 
     /// Draws the next band's rows into `sink`; false once all are.
@@ -122,6 +132,14 @@ impl Bands {
         self.composer.clips.clear();
         self.composer.draw(items, pixels, frame, frame);
         self.composer.finished()?;
+        if self.on_paper {
+            for pixel in pixels.chunks_exact_mut(4) {
+                let bare = 1.0 - pixel[3];
+                for channel in pixel {
+                    *channel += bare;
+                }
+            }
+        }
         for source in pixels.chunks_exact(width * 4) {
             unpremultiply(source, &mut self.out);
             sink.row(&self.out)?;

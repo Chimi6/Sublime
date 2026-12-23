@@ -142,6 +142,8 @@ ALIASES = {
     0xF8F7: 0x239F, 0xF8F8: 0x23A0, 0xF8F9: 0x23A4, 0xF8FA: 0x23A5, 0xF8FB: 0x23A6, 0xF8FC: 0x23AB,
     0xF8FD: 0x23AC, 0xF8FE: 0x23AD,
 }
+# Zapf Dingbats' ornamental brackets, which Unicode took in later.
+ALIASES.update({0xF8D7 + step: 0x2768 + step for step in range(14)})
 
 
 def packed(contours):
@@ -245,6 +247,14 @@ def characters_of(name):
     return {int(code, 0) for code in re.findall(r"\((0x[0-9A-Fa-f]+|\d+),", body) if int(code, 0) >= 0x20}
 
 
+def dingbats():
+    """The characters Zapf Dingbats' codes stand for."""
+    text = (ROOT / "src/io/pdf/tables.rs").read_text()
+    start = text.index("= [", text.index("pub static ZAPF_DINGBATS:"))
+    codes = {int(code) for code in re.findall(r"\d+", text[start : text.index("];", start)])}
+    return {code for code in codes if code == 0x20 or code > 0xFF}
+
+
 def main():
     liberation, dejavu = pathlib.Path(sys.argv[1]), Font(sys.argv[2])
     named = lambda name: Font(next(liberation.rglob(f"Liberation{name}.ttf")))
@@ -257,7 +267,7 @@ def main():
         )
     ]
     faces.append(face(characters_of("SYMBOL_WIDTHS"), [named("Serif-Regular"), dejavu]))
-    faces.append(face(characters_of("ZAPF_DINGBATS_WIDTHS"), [dejavu]))
+    faces.append(face(dingbats(), [dejavu]))
     packed_faces = []
     for data in faces:
         squeeze = zlib.compressobj(9, zlib.DEFLATED, -15)

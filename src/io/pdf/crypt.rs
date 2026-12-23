@@ -119,19 +119,25 @@ impl Decryptor {
                 metadata,
             });
         }
+        // Of the lengths a file of version 4 may mean, the one that fits.
+        let lengths: &[usize] = if version == 4 { &[length, 16, 5] } else { &[length] };
         let key = if revision >= 5 {
             modern_key(string(b"U"), string(b"UE"), revision)?
         } else {
             let permissions = integer(b"P").unwrap_or(0) as i32;
-            legacy_key(
-                string(b"O"),
-                string(b"U"),
-                permissions,
-                id,
-                revision,
-                length,
-                metadata,
-            )?
+            let attempt = |length: &usize| {
+                legacy_key(
+                    string(b"O"),
+                    string(b"U"),
+                    permissions,
+                    id,
+                    revision,
+                    *length,
+                    metadata,
+                )
+            };
+            let found = lengths.iter().find_map(|length| attempt(length).ok());
+            found.ok_or_else(|| fail(NEEDS_PASSWORD))?
         };
         Ok(Decryptor {
             key,

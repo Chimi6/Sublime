@@ -173,14 +173,18 @@ impl Wanted {
 pub struct StandIns {
     standard: HashMap<usize, Option<Rc<Drawable>>>,
     given: Vec<Arc<FontFile>>,
-    /// Faces for characters nothing asked for has, by character.
-    found: HashMap<char, Option<Rc<Drawable>>>,
+    /// Faces for characters nothing asked for has, by character and the
+    /// standard face the font is most like.
+    found: HashMap<(char, usize), Option<Rc<Drawable>>>,
     loaded: Vec<(Arc<FontFile>, Rc<Drawable>)>,
     /// Whether the machine's fonts are looked through.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     installed: bool,
     #[cfg(not(target_arch = "wasm32"))]
     system: crate::io::font::system::SystemFonts,
+    /// Font files read, by path and face.
+    #[cfg(not(target_arch = "wasm32"))]
+    read: HashMap<(std::path::PathBuf, u32), Arc<FontFile>>,
     #[cfg(not(target_arch = "wasm32"))]
     listed: Option<Vec<crate::io::font::system::Installed>>,
 }
@@ -195,6 +199,8 @@ impl StandIns {
             installed,
             #[cfg(not(target_arch = "wasm32"))]
             system: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            read: HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             listed: None,
         }
@@ -265,6 +271,35 @@ impl StandIns {
         None
     }
 
+    /// An installed font of the common families with `character`, in the
+    /// weight and slant wanted.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn in_style(&mut self, character: char, like: usize, wanted: &Wanted) -> Option<Arc<FontFile>> {
+        let families: &[&str] = match like {
+            SERIF..MONO => &["liberation serif", "times new roman", "dejavu serif", "noto serif"],
+            MONO..SYMBOL => &["liberation mono", "courier new", "dejavu sans mono", "menlo"],
+            _ => &["liberation sans", "arial", "noto sans", "dejavu sans"],
+        };
+        let listed = self
+            .listed
+            .get_or_insert_with(crate::io::font::system::installed);
+        families.iter().find_map(|family| {
+            let face = listed.iter().find(|face| {
+                (face.description.weight >= 600) == wanted.bold
+                    && face.description.italic == wanted.italic
+                    && face.description.families.iter().any(|name| name == family)
+            })?;
+            let known = self.read.get(&(face.path.clone(), face.face)).cloned();
+            let font = known.or_else(|| {
+                let data = std::fs::read(&face.path).ok()?;
+                FontFile::parse(Arc::new(data), face.face).ok().map(Arc::new)
+            })?;
+            self.read
+                .insert((face.path.clone(), face.face), Arc::clone(&font));
+            font.glyph(character).is_some().then_some(font)
+        })
+    }
+
     fn loaded(&mut self, font: Arc<FontFile>) -> Option<Rc<Drawable>> {
         let known = self
             .loaded
@@ -281,15 +316,16 @@ impl StandIns {
     /// A face with `character`: the standard one like the font wanted, or
     /// any that has it.
     pub fn with(&mut self, character: char, wanted: &Wanted) -> Option<Rc<Drawable>> {
-        let (index, _) = wanted.standard();
-        for index in [index, SANS, SYMBOL, DINGBATS] {
+        let (like, _) = wanted.standard();
+        let key = (character, like);
+        for index in [like, SANS, SYMBOL, DINGBATS] {
             if let Some(face) = self.standard(index)
                 && face.font.glyph(character).is_some()
             {
                 return Some(face);
             }
         }
-        if let Some(known) = self.found.get(&character) {
+        if let Some(known) = self.found.get(&key) {
             return known.clone();
         }
         let mut font = self
@@ -299,10 +335,14 @@ impl StandIns {
             .cloned();
         #[cfg(not(target_arch = "wasm32"))]
         if font.is_none() && self.installed {
+            font = self.in_style(character, like, wanted);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if font.is_none() && self.installed {
             font = self.system.font_for(character).map(|(_, font)| font);
         }
         let face = font.take().and_then(|font| self.loaded(font));
-        self.found.insert(character, face.clone());
+        self.found.insert(key, face.clone());
         face
     }
 }

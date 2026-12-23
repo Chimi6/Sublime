@@ -182,7 +182,11 @@ impl Font {
         };
         if let FontWidths::Core(table) = &font.widths {
             for (width, unicode) in font.core_widths.iter_mut().zip(font.encoding) {
-                *width = core_width(table, unicode);
+                *width = if std::ptr::eq(*table, &tables::ZAPF_DINGBATS_WIDTHS) {
+                    dingbat_width(table, unicode)
+                } else {
+                    core_width(table, unicode)
+                };
             }
         }
         font
@@ -686,6 +690,40 @@ fn core_widths(lower: &str) -> Option<FontWidths> {
     Some(FontWidths::Core(table))
 }
 
+/// What Zapf Dingbats calls the glyphs of its codes from 0x21 on: the
+/// number after the `a` of each name, 0 where there is none.
+const DINGBATS: [u8; 222] = [
+    1, 2, 202, 3, 4, 5, 119, 118, 117, 11, 12, 13, 14, 15, 16, 105, 17, 18, 19, 20, 21, 22, 23,
+    24, 25, 26, 27, 28, 6, 7, 8, 9, 10, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42,
+    43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65,
+    66, 67, 68, 69, 70, 71, 72, 73, 74, 203, 75, 204, 76, 77, 78, 79, 81, 82, 83, 84, 97, 98, 99,
+    100, 0, 89, 90, 93, 94, 91, 92, 205, 85, 206, 86, 87, 88, 95, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 101, 102, 103, 104, 106, 107, 108, 112, 111, 110, 109, 120, 121,
+    122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140,
+    141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159,
+    160, 161, 163, 164, 196, 165, 192, 166, 167, 168, 169, 170, 171, 172, 173, 162, 174, 175, 176,
+    177, 178, 179, 193, 180, 199, 181, 200, 182, 0, 201, 183, 184, 197, 185, 194, 198, 186, 195,
+    187, 188, 189, 190, 191,
+];
+
+/// The character of a Zapf Dingbats glyph by its number.
+fn dingbat(number: &str) -> Option<u16> {
+    let number = number.unsigned::<u8>().filter(|number| *number > 0)?;
+    let at = DINGBATS.iter().position(|known| *known == number)?;
+    Some(tables::ZAPF_DINGBATS[0x21 + at])
+}
+
+/// A Zapf Dingbats character's width: the table has them by number.
+fn dingbat_width(table: &Widths, unicode: u16) -> u16 {
+    let at = tables::ZAPF_DINGBATS[0x21..]
+        .iter()
+        .position(|known| *known == unicode && unicode > 0x7F);
+    match at.and_then(|at| DINGBATS.get(at)) {
+        Some(number) if *number > 0 => core_width(table, u16::from(*number)),
+        _ => 278,
+    }
+}
+
 /// A core font's width for a character.
 fn core_width(table: &Widths, unicode: u16) -> u16 {
     let unicode = match unicode {
@@ -982,6 +1020,10 @@ pub(super) fn glyph_unicode(name: &[u8]) -> Glyph {
     let name = name.split('.').next().unwrap_or(name);
     if let Some((_, text)) = tables::LIGATURES.iter().find(|(glyph, _)| *glyph == name) {
         return Glyph::Spelled(text);
+    }
+    // Zapf Dingbats' names are numbers after an `a`.
+    if let Some(value) = name.strip_prefix('a').and_then(dingbat) {
+        return Glyph::One(value);
     }
     if let Some(code) = lookup_glyph(name) {
         return Glyph::One(code);

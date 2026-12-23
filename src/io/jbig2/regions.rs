@@ -177,20 +177,14 @@ pub fn fax(data: &[u8], width: usize, height: usize) -> Result<(Bitmap, usize)> 
         byte_aligned: false,
     };
     let mut row = 0;
+    // The codes that end the picture are among the bytes, when there.
     let (_, taken) = ccitt::decode(data, &coding, &mut |packed| {
         for column in 0..width {
             out.bits[row * width + column] = packed[column / 8] >> (7 - column % 8) & 1;
         }
         row += 1;
     });
-    // The codes that end the picture, when they are there.
-    let rest = &data[taken.min(data.len())..];
-    let end = if rest.starts_with(&[0x00, 0x10, 0x01]) {
-        3
-    } else {
-        0
-    };
-    Ok((out, taken + end))
+    Ok((out, taken))
 }
 
 pub fn generic_segment(reader: &mut Reader<'_>, place: &Place) -> Result<Bitmap> {
