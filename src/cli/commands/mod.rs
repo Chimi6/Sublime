@@ -23,8 +23,8 @@ pub(crate) fn convert_options(
         delimiter: args.delimiter,
         base,
         page: args.page,
-        pages: args.pages.clone(),
-        dpi: args.dpi.map(|dpi| dpi.0),
+        pages: args.drawn.pages.clone(),
+        dpi: args.drawn.dpi.map(|dpi| dpi.0),
         font: font_option(args.font.as_deref())?,
         fonts: Vec::new(),
         resize: (*args.resize).clone(),
@@ -52,10 +52,10 @@ fn given_settings(args: &crate::cli::args::ConvertArgs) -> Vec<crate::format::Se
     if args.page.is_some() {
         given.push(Setting::Page);
     }
-    if args.pages.is_some() {
+    if args.drawn.pages.is_some() {
         given.push(Setting::Pages);
     }
-    if args.dpi.is_some() {
+    if args.drawn.dpi.is_some() {
         given.push(Setting::Dpi);
     }
     if args.font.is_some() {

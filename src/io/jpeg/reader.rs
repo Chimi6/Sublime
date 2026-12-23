@@ -1615,7 +1615,7 @@ impl Decoder<'_> {
             .frame
             .as_ref()
             .ok_or_else(|| JpegError("no frame".to_string()))?;
-        let color = color_of(&frame);
+        let color = color_of(frame);
         sink.start(frame.width, frame.height, color)?;
         let rows_per_mcu = frame.v_max * 8;
         let stride = frame.width as usize * color.channels();

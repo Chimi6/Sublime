@@ -943,11 +943,12 @@ fn read_packets(tile: &Tile, resolutions: &mut [Vec<Resolution>], blocks: &mut [
     for progression in progressions {
         let mut places: Vec<(Place, (usize, usize))> = Vec::new();
         let last = progression.components.1.min(resolutions.len());
-        for component in progression.components.0.min(last)..last {
-            let levels = &resolutions[component];
+        let components = resolutions.iter().enumerate().take(last);
+        for (component, levels) in components.skip(progression.components.0) {
             let end = progression.resolutions.1.min(levels.len());
-            for level in progression.resolutions.0.min(end)..end {
-                for (precinct, corner) in levels[level].corners.iter().enumerate() {
+            let levels = levels.iter().enumerate().take(end);
+            for (level, resolution) in levels.skip(progression.resolutions.0) {
+                for (precinct, corner) in resolution.corners.iter().enumerate() {
                     places.push(((component, level, precinct), *corner));
                 }
             }
@@ -972,12 +973,7 @@ fn read_packets(tile: &Tile, resolutions: &mut [Vec<Resolution>], blocks: &mut [
                 return Some(());
             }
             resolution.layers[precinct] += 1;
-            let Some(style) = settings.coding[component]
-                .as_ref()
-                .map(|coding| coding.style)
-            else {
-                return None;
-            };
+            let style = settings.coding[component].as_ref()?.style;
             let cells = &mut resolution.precincts[precinct];
             at = packet(&tile.data, at, layer, cells, blocks, settings, style)?;
             Some(())

@@ -286,18 +286,14 @@ impl<'a> Painter<'_, 'a> {
                     alpha: None,
                 })
             }
-            _ => {
-                let globals = parameter(b"JBIG2Globals").cloned();
-                self.uncommon(
-                    &codec,
-                    data,
-                    parameters.as_ref(),
-                    globals,
-                    (width, height),
-                    shown,
-                    is_indexed,
-                )
-            }
+            _ => self.uncommon(
+                &codec,
+                data,
+                parameters.as_ref(),
+                (width, height),
+                shown,
+                is_indexed,
+            ),
         }
     }
 
@@ -307,7 +303,6 @@ impl<'a> Painter<'_, 'a> {
         codec: &[u8],
         data: Vec<u8>,
         parameters: Option<&Dictionary>,
-        globals: Option<Object>,
         (width, height): (Option<usize>, Option<usize>),
         shown: (f64, f64),
         is_indexed: bool,
@@ -373,8 +368,9 @@ impl<'a> Painter<'_, 'a> {
             b"JBIG2Decode" => {
                 let (width, height) = (width?, height?);
                 whole(width, height)?;
-                let globals = globals
-                    .and_then(|globals| self.document.whole_stream(&globals))
+                let globals = parameters
+                    .and_then(|dictionary| dictionary.get(b"JBIG2Globals"))
+                    .and_then(|globals| self.document.whole_stream(globals))
                     .unwrap_or_default();
                 let picture = match jbig2::decode(&data, &globals, width, height) {
                     Ok(picture) => picture,

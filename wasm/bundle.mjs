@@ -106,7 +106,8 @@ if (!has("media")) {
   loaders = new URL("./target/bundles-build/without-media/", import.meta.url);
   rmSync(loaders, { recursive: true, force: true });
   mkdirSync(loaders, { recursive: true });
-  for (const name of ["sublime.js", "sublime-threads.js", "sublime-threads-worker.js"]) {
+  const pages = has("pdf-render") ? ["sublime-pdf.js"] : [];
+  for (const name of ["sublime.js", "sublime-threads.js", "sublime-threads-worker.js", ...pages]) {
     copyFileSync(new URL(name, import.meta.url), new URL(name, loaders));
   }
 }

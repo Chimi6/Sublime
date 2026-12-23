@@ -136,6 +136,13 @@ pub struct Dpi(pub f64);
 
 impl Eq for Dpi {}
 
+/// Which pages are drawn as pictures, one each, and how finely.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DrawnArgs {
+    pub pages: Option<crate::image::size::PageRanges>,
+    pub dpi: Option<Dpi>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvertArgs {
     /// Files, directories, or glob patterns; one file may be `-` for stdin.
@@ -158,9 +165,8 @@ pub struct ConvertArgs {
     /// The delimiter of CSV read and written.
     pub delimiter: Option<u8>,
     pub page: Option<u32>,
-    /// The pages drawn as pictures, one each.
-    pub pages: Option<crate::image::size::PageRanges>,
-    pub dpi: Option<Dpi>,
+    /// How pages are drawn as pictures.
+    pub drawn: Box<DrawnArgs>,
     /// A font file to set written PDFs' body text in.
     pub font: Option<String>,
     /// The size images are resized to, and an icon's sizes.
@@ -385,8 +391,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
     let mut effort: Option<crate::format::Effort> = None;
     let mut delimiter: Option<u8> = None;
     let mut page: Option<u32> = None;
-    let mut pages: Option<crate::image::size::PageRanges> = None;
-    let mut dpi: Option<Dpi> = None;
+    let mut drawn = DrawnArgs::default();
     let mut font: Option<String> = None;
     let mut resize = crate::image::size::ResizeOptions::default();
     let mut copy = crate::media::options::CopyOptions::default();
@@ -418,7 +423,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
             }
             "--pages" => {
                 let value = take_value(&mut iterator, "--pages")?;
-                pages = Some(crate::image::size::PageRanges::parse(&value).ok_or(
+                drawn.pages = Some(crate::image::size::PageRanges::parse(&value).ok_or(
                     ArgsError::InvalidValue {
                         flag: "--pages".to_string(),
                         value,
@@ -428,7 +433,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
             "--dpi" => {
                 let value = take_value(&mut iterator, "--dpi")?;
                 let parsed = crate::image::size::parse_dpi(&value).map(Dpi);
-                dpi = Some(parsed.ok_or(ArgsError::InvalidValue {
+                drawn.dpi = Some(parsed.ok_or(ArgsError::InvalidValue {
                     flag: "--dpi".to_string(),
                     value,
                 })?);
@@ -526,7 +531,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
             _ => positionals.push(arg),
         }
     }
-    if page.is_some() && pages.is_some() {
+    if page.is_some() && drawn.pages.is_some() {
         return Err(ArgsError::Conflict(
             "--page and --pages both choose the pages: give one",
         ));
@@ -584,8 +589,7 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
         effort,
         delimiter,
         page,
-        pages,
-        dpi,
+        drawn: Box::new(drawn),
         font,
         resize: Box::new(resize),
         copy: Box::new(copy),

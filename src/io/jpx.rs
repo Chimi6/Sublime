@@ -147,7 +147,7 @@ pub fn shape(data: &[u8]) -> Option<(usize, usize, usize)> {
         .windows(4)
         .position(|marker| marker == [0xFF, 0x4F, 0xFF, 0x51])?;
     let size = &data[start + 4..];
-    let sides = |at: usize| Some(u32_at(size, at)?.checked_sub(u32_at(size, at + 8)?)?);
+    let sides = |at: usize| u32_at(size, at)?.checked_sub(u32_at(size, at + 8)?);
     Some((sides(4)?, sides(8)?, u16_at(size, 36)?))
 }
 

@@ -112,8 +112,10 @@ impl PageRanges {
                     *last
                 });
             }
-            for page in *first as usize..=(*last as usize).min(count) {
-                if !std::mem::replace(&mut is_taken[page], true) {
+            let last = (*last as usize).min(count);
+            let named = is_taken.iter_mut().enumerate().take(last + 1);
+            for (page, is_taken) in named.skip(*first as usize) {
+                if !std::mem::replace(is_taken, true) {
                     pages.push(page);
                 }
             }

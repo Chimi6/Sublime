@@ -290,8 +290,8 @@ fn sampled(
         samples.push((value as f64 / most) as f32);
     }
     let mut encode = pairs(&list(b"Encode"));
-    for index in encode.len()..size.len() {
-        encode.push([0.0, (size[index] - 1) as f64]);
+    for side in size.iter().skip(encode.len()) {
+        encode.push([0.0, (side - 1) as f64]);
     }
     let mut decode = pairs(&list(b"Decode"));
     for limits in range.iter().skip(decode.len()) {
