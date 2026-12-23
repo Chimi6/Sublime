@@ -132,6 +132,13 @@ pub fn mac_name(index: usize) -> &'static str {
     name.unwrap_or(".notdef")
 }
 
+/// Where the standard order has a name.
+pub fn mac_index(name: &str) -> Option<u16> {
+    let known = MAC_ASCII.split(' ').chain(MAC_REST.split(' '));
+    let at = known.into_iter().position(|known| known == name)?;
+    u16::try_from(at + 3).ok()
+}
+
 /// One character map, from codes to glyphs.
 pub struct NumberedMap<'a> {
     table: &'a [u8],

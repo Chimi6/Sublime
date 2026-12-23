@@ -120,7 +120,11 @@ impl Decryptor {
             });
         }
         // Of the lengths a file of version 4 may mean, the one that fits.
-        let lengths: &[usize] = if version == 4 { &[length, 16, 5] } else { &[length] };
+        let lengths: &[usize] = if version == 4 {
+            &[length, 16, 5]
+        } else {
+            &[length]
+        };
         let key = if revision >= 5 {
             modern_key(string(b"U"), string(b"UE"), revision)?
         } else {

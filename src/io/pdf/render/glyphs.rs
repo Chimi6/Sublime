@@ -17,6 +17,7 @@ use super::stand_in::{Drawable, StandIns, Wanted};
 use crate::draw::geom::{Path, Transform};
 use crate::io::font::Font as FontFile;
 use crate::io::font::cff::{self, Charstrings, Naming};
+use crate::io::font::embedded::{mac_index, mac_name};
 use crate::io::font::type1::Type1;
 use crate::io::pdf::document::Document;
 use crate::io::pdf::font::{Code, Font, Glyph as Named, glyph_unicode};
@@ -123,17 +124,17 @@ fn standard_name(code: u8) -> Option<String> {
     name_of(character)
 }
 
-/// The first name the glyph list has for a character.
+/// The first name the glyph list has for a character, those of Zapf
+/// Dingbats (`a48`) passed over.
 fn name_of(character: u16) -> Option<String> {
-    let at = tables::GLYPH_CODES
-        .iter()
-        .position(|known| *known == character)?;
-    let start = match at {
-        0 => 0,
-        _ => usize::from(tables::GLYPH_ENDS[at - 1]),
-    };
-    let end = usize::from(tables::GLYPH_ENDS[at]);
-    Some(tables::GLYPH_NAMES[start..end].to_string())
+    let mut start = 0;
+    let ends = tables::GLYPH_ENDS.iter().map(|end| usize::from(*end));
+    ends.zip(tables::GLYPH_CODES).find_map(|(end, code)| {
+        let name = &tables::GLYPH_NAMES[start..end];
+        start = end;
+        let is_numbered = name.len() > 1 && name[1..].bytes().all(|byte| byte.is_ascii_digit());
+        (code == character && !is_numbered).then(|| name.to_string())
+    })
 }
 
 impl CffProgram {
@@ -436,6 +437,7 @@ impl DrawFont {
     /// The character a code stands for, for finding it in another font.
     pub fn character(&self, code: u32) -> Option<char> {
         if let Some(symbols) = self.symbols
+            && !self.text.is_composite()
             && let Ok(byte) = u8::try_from(code)
             && !self.names.contains_key(&byte)
         {
@@ -457,13 +459,21 @@ impl DrawFont {
         if spelled.is_empty() && self.is_numbered {
             // Glyphs of a font that is not here: the first few hundred are
             // in the same order in every font of Microsoft's.
-            let name = crate::io::font::embedded::mac_name(code as usize);
+            let name = mac_name(code as usize);
             return character_of(name).and_then(|value| char::from_u32(u32::from(value)));
         }
         let mut parts = spelled.chars();
         match (parts.next(), parts.next()) {
             (Some('f'), Some('i')) => Some('\u{FB01}'),
             (Some('f'), Some('l')) => Some('\u{FB02}'),
+            // Symbol fonts of Windows give their codes in a private area.
+            (Some(private @ '\u{F000}'..='\u{F0FF}'), None) => match self.symbols {
+                Some(symbols) => {
+                    let character = symbols[private as usize & 0xFF];
+                    char::from_u32(u32::from(character))
+                }
+                None => Some(private),
+            },
             (first, _) => first,
         }
     }
@@ -539,8 +549,18 @@ impl DrawFont {
             .or_else(by_name)
             .or_else(by_code)
             .or_else(|| font.any_map()?.glyph(number))
-            // With no map at all, codes are glyphs.
-            .or_else(|| font.any_map().is_none().then_some(u16::from(code)))
+            .or_else(|| {
+                // With no map at all, glyphs are in the usual order of
+                // their names, or codes are glyphs.
+                if font.any_map().is_some() {
+                    return None;
+                }
+                let own = name.cloned().or_else(|| name_of(character?));
+                let named = own.filter(|_| is_encoded);
+                named
+                    .and_then(|name| mac_index(&name))
+                    .or(Some(u16::from(code)))
+            })
     }
 
     fn cff_glyph(&self, program: &CffProgram, code: u8) -> Option<u16> {

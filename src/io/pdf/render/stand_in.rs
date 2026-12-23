@@ -133,7 +133,7 @@ impl Wanted {
         if self.name.contains("dingbats") || self.name == "zadb" {
             return (DINGBATS, true);
         }
-        if is(&["symbol"]) {
+        if is(&["symbol", "symbolmt"]) {
             return (SYMBOL, true);
         }
         let bold = usize::from(self.bold);
@@ -276,8 +276,18 @@ impl StandIns {
     #[cfg(not(target_arch = "wasm32"))]
     fn in_style(&mut self, character: char, like: usize, wanted: &Wanted) -> Option<Arc<FontFile>> {
         let families: &[&str] = match like {
-            SERIF..MONO => &["liberation serif", "times new roman", "dejavu serif", "noto serif"],
-            MONO..SYMBOL => &["liberation mono", "courier new", "dejavu sans mono", "menlo"],
+            SERIF..MONO => &[
+                "liberation serif",
+                "times new roman",
+                "dejavu serif",
+                "noto serif",
+            ],
+            MONO..SYMBOL => &[
+                "liberation mono",
+                "courier new",
+                "dejavu sans mono",
+                "menlo",
+            ],
             _ => &["liberation sans", "arial", "noto sans", "dejavu sans"],
         };
         let listed = self
@@ -292,7 +302,9 @@ impl StandIns {
             let known = self.read.get(&(face.path.clone(), face.face)).cloned();
             let font = known.or_else(|| {
                 let data = std::fs::read(&face.path).ok()?;
-                FontFile::parse(Arc::new(data), face.face).ok().map(Arc::new)
+                FontFile::parse(Arc::new(data), face.face)
+                    .ok()
+                    .map(Arc::new)
             })?;
             self.read
                 .insert((face.path.clone(), face.face), Arc::clone(&font));
@@ -333,12 +345,15 @@ impl StandIns {
             .iter()
             .find(|font| font.glyph(character).is_some())
             .cloned();
+        // What a private character is only its own font knows.
         #[cfg(not(target_arch = "wasm32"))]
-        if font.is_none() && self.installed {
+        let is_private = ('\u{E000}'..='\u{F8FF}').contains(&character);
+        #[cfg(not(target_arch = "wasm32"))]
+        if font.is_none() && self.installed && !is_private {
             font = self.in_style(character, like, wanted);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if font.is_none() && self.installed {
+        if font.is_none() && self.installed && !is_private {
             font = self.system.font_for(character).map(|(_, font)| font);
         }
         let face = font.take().and_then(|font| self.loaded(font));
