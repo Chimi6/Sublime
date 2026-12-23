@@ -6,6 +6,10 @@ describes.
 
 ## Now
 
+- 2026-12-23: What newer x86-64 processors would bring, measured (branch `bench/cpu-levels`; `DOCS/benchmarks/cpu-levels.md`). Nothing in the code or the release changed.
+  - **Gain.** Built for x86-64-v3 (AVX2, BMI2, FMA): images 1.09x in cycles (median; JPEG 1.5x), audio 1.07x (FLAC writing 1.4x), documents, tables and ZIP none. Outputs and tests are the same.
+  - **For the owner to decide.** Run-time detection in ten functions brings about half of it for 44 KB and one `unsafe` block (`forbid` becomes `deny` with one `allow`, `rust-version` 1.86). A second download is not recommended.
+  - **Found on the way.** The static musl download spends up to 70% of its time in musl's `memcpy`: CSV to JSON takes 4.9x the cycles of a glibc build, XLSX and ODS 1.7 to 1.9x. A static glibc build has none of that; it needs the release workflow changed.
 - 2026-12-21: SVG drawn to every image format, our own renderer (branch `feat/svg`; begun in October on 1.0.0, rebuilt on main at 1.7.1).
   - **What is where.** `src/draw` is the drawing half and knows no SVG: paths, strokes, area coverage, paints, blends, filters, a display list and the band-by-band compositor. The PDF page renderer is meant to build the same list. `src/io/svg` reads the file into it (`DOCS/formats/svg.md`, How it is drawn). `io::font` gained `outline` (glyf and CFF outlines, face descriptions) and `layout` (GSUB and GPOS without contextual lookups), for drawing text.
   - **Kept from October.** The rasteriser, stroker, gradients, blend modes and path parsing. Rewritten: the tree (borrowed, with limits), CSS matching (indexed, no longer a power of the depth), the scene. New: text, filters, limits, sizes. Dropped: reading pictures from the SVG's folder; nothing a file names is opened.
