@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- A fuzzer for the JPEG reader, an ignored test in `tests/jpeg_suite.rs`: it damages the fixtures by what each segment is (tables, samplings, scan headers, coded data, restart markers) and reports every panic, a million files in about 15 s.
+
 ### Fixed
 
 - A damaged JPEG whose numbers run past an integer (coefficients times 16-bit quantization tables, DC differences adding up, refinements of a progressive file) decodes to the same wrong pixels in every build; builds with overflow checks stopped with a panic.

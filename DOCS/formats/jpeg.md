@@ -31,7 +31,8 @@ each as `.pix`): all 140 images decode bit for bit to libjpeg-turbo's
 pixels, across seven sizes from 1 by 1, four kinds of content, 4:4:4,
 4:2:2, and 4:2:0 chroma, qualities 10 to 100, grayscale, optimized
 Huffman tables, restart intervals, and progressive scans; all 6 corrupt
-files are refused; our writer's files read back close to the source,
+files are refused; damaged ones by the million (an ignored test, run by
+hand) are read or refused without a panic; our writer's files read back close to the source,
 closer as quality rises within each subsampling, and Pillow reads
 them. At quality 85 on a real photograph our file is the same size
 and PSNR as libjpeg-turbo's.

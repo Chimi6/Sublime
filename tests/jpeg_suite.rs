@@ -281,3 +281,257 @@ fn ycbcr_rows_encode_as_they_come() {
         );
     }
 }
+
+/// A small deterministic generator (xorshift64*), so a failure repeats.
+struct Noise(u64);
+
+impl Noise {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 16
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        (self.next() % bound.max(1) as u64) as usize
+    }
+
+    fn pick<T: Copy>(&mut self, choices: &[T]) -> T {
+        choices[self.below(choices.len())]
+    }
+}
+
+/// A file cut where its segments begin: each piece is a marker and its
+/// payload, with the entropy-coded data after a scan header a piece of
+/// its own.
+fn pieces(jpeg: &[u8]) -> Vec<Vec<u8>> {
+    let mut found = vec![jpeg[..2].to_vec()];
+    let mut at = 2;
+    while at + 4 <= jpeg.len() {
+        let length = usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+        let end = (at + 2 + length).min(jpeg.len());
+        found.push(jpeg[at..end].to_vec());
+        let was_scan = jpeg[at + 1] == 0xDA;
+        at = end;
+        if was_scan {
+            while at + 1 < jpeg.len()
+                && !(jpeg[at] == 0xFF && !matches!(jpeg[at + 1], 0 | 0xD0..=0xD7 | 0xFF))
+            {
+                at += 1;
+            }
+            found.push(jpeg[end..at].to_vec());
+        }
+    }
+    found.push(jpeg[at.min(jpeg.len())..].to_vec());
+    found
+}
+
+/// One change to one piece, by what the piece is: extreme tables, other
+/// samplings and bands, noise in the coded data, restart markers.
+fn damage(noise: &mut Noise, pieces: &mut Vec<Vec<u8>>) {
+    let index = 1 + noise.below(pieces.len() - 1);
+    let marker = match pieces[index].get(..2) {
+        Some([0xFF, marker]) if pieces[index].len() > 4 => *marker,
+        _ => 0,
+    };
+    let length = pieces[index].len();
+    match noise.below(12) {
+        0 => {
+            pieces.remove(index);
+            return;
+        }
+        1 => {
+            let copy = pieces[index].clone();
+            let to = 1 + noise.below(pieces.len() - 1);
+            pieces.insert(to, copy);
+            return;
+        }
+        2 if length > 0 => {
+            let at = noise.below(length);
+            pieces[index][at] = noise.next() as u8;
+            return;
+        }
+        3 => {
+            let to = noise.below(length + 1);
+            pieces[index].truncate(to);
+            return;
+        }
+        _ => {}
+    }
+    let piece = &mut pieces[index];
+    match marker {
+        // Quantisation: one table of sixteen-bit entries, or bytes.
+        0xDB => {
+            let id = noise.below(4) as u8;
+            let extreme = noise.pick(&[0xFFFFu16, 0x8000, 0x7FFF, 255, 1, 0]);
+            let mut table = vec![0xFF, 0xDB, 0, 131, 0x10 | id];
+            for _ in 0..64 {
+                let entry = if noise.below(8) == 0 {
+                    noise.next() as u16
+                } else {
+                    extreme
+                };
+                table.extend(entry.to_be_bytes());
+            }
+            pieces.insert(index + 1, table);
+        }
+        // Huffman: another symbol, or every symbol the same.
+        0xC4 if length > 21 => {
+            if noise.below(4) == 0 {
+                let symbol = noise.pick(&[0x0Bu8, 0x0F, 0xF0, 0xE0, 0x01, 0xF1, 0xFF, 0x1F]);
+                piece[21..].fill(symbol);
+            } else {
+                let at = 4 + noise.below(length - 4);
+                piece[at] = noise.pick(&[0, 1, 0x0B, 0x0F, 0x10, 0x11, 0xF0, 0xE0, 0xFF]);
+            }
+        }
+        0xC0..=0xC2 if length > 11 => match noise.below(4) {
+            0 => piece[1] = noise.pick(&[0xC0, 0xC1, 0xC2]),
+            1 => {
+                let side = 1 + noise.below(300) as u16;
+                let at = noise.pick(&[5usize, 7]);
+                piece[at..at + 2].copy_from_slice(&side.to_be_bytes());
+            }
+            _ => {
+                let component = noise.below(usize::from(piece[9]));
+                let sampling = noise.pick(&[0x11u8, 0x21, 0x12, 0x22, 0x41, 0x14, 0x44, 0x42]);
+                if let Some(slot) = piece.get_mut(11 + component * 3) {
+                    *slot = sampling;
+                }
+            }
+        },
+        // A scan header: the band, the bit position, the tables, or one
+        // component of the three.
+        0xDA if length > 9 => match noise.below(5) {
+            0 => piece[length - 1] = noise.next() as u8,
+            1 => piece[length - 1] = noise.pick(&[0x0D, 0x0A, 0x10, 0x1D, 0xD0, 0x21]),
+            2 => {
+                let start = noise.below(64) as u8;
+                piece[length - 3] = start;
+                piece[length - 2] = start + noise.below(64 - usize::from(start)) as u8;
+            }
+            3 => piece[6] = noise.pick(&[0x00, 0x11, 0x01, 0x10, 0x22, 0x33]),
+            _ => {
+                let component = piece[5];
+                *piece = vec![0xFF, 0xDA, 0, 8, 1, component, 0x00, 0, 63, 0];
+                piece[9] = noise.pick(&[0, 0, 0x10, 0x01]);
+            }
+        },
+        0xDD if length > 5 => piece[4..6].copy_from_slice(&(noise.below(9) as u16).to_be_bytes()),
+        0xE1 => {
+            let at = noise.below(length);
+            piece[at] = noise.pick(&[0, 0xFF, 0x7F, 0x80]);
+        }
+        // Coded data: runs of one bit or the other, noise, markers.
+        _ if length > 0 => {
+            let from = noise.below(length);
+            let to = (from + 1 + noise.below(64)).min(length);
+            match noise.below(5) {
+                0 => piece[from..to].fill(0),
+                1 => piece[from..to].fill(0xFE),
+                2 => {
+                    let marker = 0xD0 + noise.below(8) as u8;
+                    piece.splice(from..from, [0xFF, marker]);
+                }
+                3 => pieces.insert(index, vec![0xFF, 0xDD, 0, 4, 0, 1 + noise.below(5) as u8]),
+                _ => {
+                    for byte in &mut piece[from..to] {
+                        *byte = noise.next() as u8;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Fixtures damaged a million ways: each is read or refused, and none
+/// panics. Run it with overflow checks and optimised:
+///
+///     cargo test --test jpeg_suite --config profile.test.opt-level=2 \
+///         -- --ignored --nocapture damaged
+///
+/// `JPEG_FUZZ_SEED` starts it elsewhere, `JPEG_FUZZ_ROUNDS` sets how long
+/// it goes on, and `JPEG_FUZZ_KEEP` names a folder for one file of each
+/// panic and the slowest.
+#[test]
+#[ignore = "a fuzzer: about a minute, optimised"]
+fn damaged_files_are_read_or_refused_and_never_panic() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    let number = |name: &str, default: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(default)
+    };
+    let mut noise = Noise(number("JPEG_FUZZ_SEED", 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let mut seeds = Vec::new();
+    for sub in ["", "../hostile", "../dpi"] {
+        let small = fixtures(sub)
+            .into_iter()
+            .filter(|(_, jpeg)| jpeg.len() < 6000);
+        for (_, jpeg) in small {
+            let mut parts = pieces(&jpeg);
+            // An Exif directory of one entry: orientation 6.
+            let mut exif = vec![0xFF, 0xE1, 0, 34];
+            exif.extend(b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0");
+            parts.insert(1, exif);
+            seeds.push(parts);
+        }
+    }
+    let place = Arc::new(Mutex::new(String::new()));
+    let noted = Arc::clone(&place);
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        *noted.lock().unwrap() = format!("{panic}");
+        if !panic
+            .location()
+            .is_some_and(|at| at.file().starts_with("src"))
+        {
+            eprintln!("{panic}");
+        }
+    }));
+    let mut panics: BTreeMap<String, usize> = BTreeMap::new();
+    let (mut read, mut slowest) = (0u64, std::time::Duration::ZERO);
+    let rounds = number("JPEG_FUZZ_ROUNDS", 1_000_000);
+    for _ in 0..rounds {
+        let mut parts = seeds[noise.below(seeds.len())].clone();
+        for _ in 0..1 + noise.below(6) {
+            if parts.len() > 2 {
+                damage(&mut noise, &mut parts);
+            }
+        }
+        // Sides of at most 511, so that a file takes microseconds.
+        for part in &mut parts {
+            if part.len() > 9 && part[0] == 0xFF && matches!(part[1], 0xC0..=0xC2) {
+                part[5] &= 1;
+                part[7] &= 1;
+            }
+        }
+        let jpeg = parts.concat();
+        let started = std::time::Instant::now();
+        match std::panic::catch_unwind(|| read_jpeg(&jpeg).is_ok()) {
+            Ok(done) => read += u64::from(done),
+            Err(_) => {
+                let place = place.lock().unwrap().clone();
+                let count = panics.entry(place).or_default();
+                *count += 1;
+                if let (1, Ok(folder)) = (*count, std::env::var("JPEG_FUZZ_KEEP")) {
+                    let name = format!("{folder}/panic-{}.jpg", panics.len());
+                    fs::write(name, &jpeg).unwrap();
+                }
+            }
+        }
+        if started.elapsed() > slowest {
+            slowest = started.elapsed();
+            if let Ok(folder) = std::env::var("JPEG_FUZZ_KEEP") {
+                fs::write(format!("{folder}/slowest.jpg"), &jpeg).unwrap();
+            }
+        }
+    }
+    std::panic::set_hook(before);
+    println!("{read} of {rounds} read, the slowest in {slowest:?}");
+    assert!(panics.is_empty(), "{panics:#?}");
+}
