@@ -19,24 +19,10 @@ section under a version heading.
 - Raw HTML in Markdown is read as HTML on the way to Word, OpenDocument, RTF, Pages, EPUB, PDF and text: its headings, tables, pictures and text are kept, where the block was dropped.
 - HTML form fields keep what was filled in or chosen, and equations their text; so do Word's drop-down fields and the words of its diagrams (SmartArt), equations into Pages, and charts into EPUB (as a table).
 - The resolution of a PNG, JPEG, BMP or TIFF is kept into PNG, JPEG, BMP and TIFF, unless it is the 72 or 96 per inch written for want of one.
-
-### Fixed
-
-- Three losses that were declared but not reported when they happened are reported now (exit code 2): transparent pixels laid on white in JPEG, PPM, PGM and PBM; the text around the tables of a document made into CSV, TSV, JSON, Excel, ODS or Numbers; and integers of JSON and YAML past 64 bits, rounded to floats. JSON to YAML, MessagePack and CBOR were called lossless and are conditional for the last. Nothing is said of an image whose every pixel is opaque, alpha channel or not, a document that is only headed tables, or a number a float holds exactly.
-- A JSON, MessagePack, CBOR or property list object with the same key twice became YAML or TOML that no reader takes. The last value is kept, as JSON readers keep it, and the others are reported as a loss.
-- Text moved under Word's tracked changes came out twice, where it was and where it went. Where it was is a deletion now.
-### Changed
-
-- Size budgets raised for NumPy, vCard and iCalendar, each to about 1% over what is built: the binary to 8,834,000 bytes (it is 8,745,904), the modules to 4,958,000, 8,359,000 and 7,862,000 (4,908,983, 8,276,258 and 7,784,060), and the `sublime-data` bundles to 758,000 and 1,218,000 (750,664 and 1,205,667).
-
-### Added
-
 - `scripts/data-check`: NumPy arrays, contacts and calendars held against NumPy, vobject and icalendar; not run in CI.
 - **iCalendar** (`.ics`) to and from JSON, which keeps every component and property, and CSV and TSV, a row an event or to-do under the headers Google Calendar and Outlook use; a table under either's headers makes a file for bulk import, reminders and attendees included. Recurrence rules are kept as written. See `DOCS/formats/ics.md`.
 - **vCard** (`.vcf`, 2.1, 3.0 and 4.0) to and from JSON, which keeps every property, and CSV and TSV, a row a contact under the headers of Google Contacts' import template. Tables with those headers, Google's older ones, or Outlook's are read. See `DOCS/formats/vcf.md`.
 - **NumPy arrays** (`.npy`, `.npz`) to CSV, TSV, JSON, Excel and OpenDocument: every numeric and boolean type in either byte order, half floats, complex numbers, strings, C and Fortran order, record arrays as named columns, and an archive's arrays as sheets (`--sheet` picks one). Numeric CSV and TSV tables are written as `.npy`. Python objects are never unpickled. Read as NumPy itself reads them, over 672 arrays, and tables written as it writes them. See `DOCS/formats/npy.md`.
-### Added
-
 - `--no-subtitles` (`noSubtitles` in the browser) leaves the subtitle tracks out of a copy, beside `--no-audio` and `--no-video`: in `convert`, `remux` and every container, each track left out reported as a loss. A copy refused for a subtitle track now names it ("leave the track out (--no-subtitles)"; `noSubtitles` in the browser). Chapters are not subtitles and stay where the target holds them.
 - **Any raster picture into SVG, by tracing** (`sublime convert logo.png logo.svg --colors 4`), for logos, icons and line art: flat areas of colour with lines and curves for edges, never a bitmap inside. Edges are placed from how far they cover the pixels they cross, so a circle comes out as four curves and a square as four corners where they were; neighbouring colours overlap out of sight, so that no hairline shows between them; transparency is kept. `--colors` (2 to 64, `bw`, or as many as the picture has), `--threshold` (with `bw`), `--smoothing`, `--corners` (0 to 100 each) and `--despeckle` (pixels). The colours are found in JPEGs and enlarged pictures too, whose edges carry shades that are no colour of the picture's; when fewer are found than were asked for, a warning says so. Pixel art comes out in rounded shapes, with a warning that a larger picture does better. A photo is traced too, in bounded time and size, with a warning that it is not what tracing is for. No other conversion goes through a tracing, and PDF pages are not traced. What traces badly is in `DOCS/formats/svg.md`, the comparison with potrace and vtracer in `DOCS/benchmarks/trace.md`.
 - In the browser, `sublime.openTracer(bytes, "png")` (or an `ImageData`) holds a picture for a page with sliders: `tracer.trace({ colors, smoothing, ... }, { signal })` traces it again without reading it again, 5 to 20 ms a change at 1000 by 1000 pixels in the fast module, and a run made stale by the next ends by itself with `status: "cancelled"`. In the full modules and the `sublime-images-svg` bundles, on the three loaders; ship the new `sublime-trace.js` beside them (`bundles.json` lists it in `files`, and says `tracing`).
@@ -53,64 +39,9 @@ section under a version heading.
 - The `pdf-render` family, and with it the bundle `sublime-pdf` (small, fast and threaded: PDF pages drawn, and the image formats). The `pdf` family alone, and `sublime-documents`, do not carry the renderer: there a PDF still gives only its page's largest image.
 - Encrypted PDFs that open without a password are read, by the text converters too (RC4 and AES, 40 to 256 bits). One that asks for a password is refused by name.
 - JPEG 2000, JBIG2 and CCITT fax images inside PDFs are read, by our own decoders.
-
-### Changed
-
-- Size budgets raised for PDF pages, each to about 1% over what is built: the binary to 9,448,000 bytes (it is 9,354,392), the modules to 5,380,000, 8,997,000 and 8,472,000 (5,326,128, 8,907,501 and 8,387,243), `sublime-images-svg` to 1,019,000, 1,565,000 and 1,500,000 (1,009,056, 1,549,251 and 1,484,624); the new `sublime-pdf` bundles have 1,487,000, 2,204,000 and 2,081,000 (1,472,349, 2,181,999 and 2,060,850).
-- A PDF converted to an image gives the page as it is drawn; it gave the page's largest image and dropped the rest. A page that is one picture and nothing else (a scan, or an image made a PDF) still gives that picture's own pixels, and a plain JPEG its own bytes.
-
-### Fixed
-
-- Stroked circles, curves and corners in drawings are no longer too dark here and there along the inside of a turn, where the stroke's pieces overlapped: over 40 random circles, 219 pixels are more than 40 of 255 from resvg's, not 787. Fills and straight strokes are what they were.
-- Text in Zapf Dingbats named by its glyphs (`a20`) reads as the check marks and arrows it is, not as letters and digits.
-- PDFs whose first line is missing, whose page tree leads nowhere, or that write spaces after `stream` or numbers like `--5` open.
-
-### Changed
-
-- Size budgets for GIF, APNG and animated WebP, each to about 1% over what is built: the binary to 8,795,000 bytes (it is 8,755,944), the modules to 4,955,000, 8,370,000 and 7,887,000 (4,937,532, 8,347,049 and 7,861,034), and the new `sublime-images-animation` 705,000, 1,065,000 and 1,031,000 (698,005, 1,054,150 and 1,020,103). For reading a GIF's first frame, `sublime-images` to 581,000, 836,000 and 820,000 (575,241, 827,181 and 811,050: about 4% over 1.8.0's), `sublime-images-heic` to 892,000, 1,384,000 and 1,459,000 (882,479, 1,370,086 and 1,444,147) and `sublime-images-svg` to 1,031,000, 1,582,000 and 1,513,000 (1,020,523, 1,565,605 and 1,497,485).
-- An animated WebP converted to a format of still images reports the frames it drops as a loss; it was a warning. So does an animated PNG, whose frames were passed over as unknown chunks. Exit codes follow: 2, not 0.
-
-### Changed
-
-- Size budgets raised for tracing, each to about 1% over what is built: the binary to 8,844,000 bytes (it is 8,780,920), the modules to 4,969,000, 8,369,000 and 7,879,000 (4,933,079, 8,312,036 and 7,822,186), and the `sublime-images-svg` bundles to 1,141,000, 1,762,000 and 1,672,000 (1,129,615, 1,744,404 and 1,655,432).
-
-### Changed
-
-- An MP3 file or an AAC stream (`.aac`) into MKV, MP4 and MOV is copied frame for frame, where it was decoded and stored as FLAC, several times the size. An MP3's gapless information becomes the container's (an edit list counted in samples, or CodecDelay and DiscardPadding), so it plays the same samples; an AAC stream states none, and none is cut (a warning). Tags and cover art go along (not a cover into MOV: a loss). `--start` and `--end` work there now, into MP4 and MOV too: whole frames are kept and the container has a player play the exact stretch. Bytes between frames and a last frame cut short are left out, a loss each. A free-format MP3, or an AAC stream of several blocks a frame, is still stored as FLAC, which is now said. The same in the browser's `convert` and, new for these files, `remux`. See `DOCS/formats/mp3.md`, "Copied into a container".
-- `--codec copy` (`codec: "copy"`) copies an MP3 file's frames into M4A, where it was refused, and so does `remux`. Without it an MP3 into M4A is encoded as AAC as before: few players take MP3 in an M4A file.
-- `aac` to `m4a` takes `--start` and `--end`.
-- An MP3 track of an MP4, MOV, M4A, 3GP, Matroska or MPEG-TS file into `.mp3` is copied frame for frame, where it was decoded and encoded again with loss. The container's gapless information (edit list, codec delay, discard padding) goes into the file's description frame, so it plays the same samples; tags go into an ID3 tag. `--start` and `--end` cut at whole frames, the times said, and the description has a player play the exact stretch. `--quality`, `--bitrate` and `--effort` do nothing to a copy, with a warning. What cannot be copied (another codec, a change of sample rate on the way, uneven free format) is encoded as before, which is now reported as a loss each time. See `DOCS/formats/mp3.md`.
-- Size budgets of the `sublime-audio` bundles raised for the copies of sound files, to about 1% over what is built: 1,578,000, 2,732,000 and 2,665,000 bytes (they are 1,561,696, 2,704,764 and 2,637,838).
-- Size budgets of the `sublime-audio` and `sublime-media` bundles raised to about 1% over what is built: 1,556,000, 2,694,000 and 2,632,000 bytes (they are 1,540,963, 2,667,211 and 2,606,191), and 827,000, 1,387,000 and 1,299,000 (818,624, 1,373,298 and 1,286,139).
-- `m4a` to `mp3` takes `--start`, `--end` and `--strip-metadata`, whatever the track's codec.
-
-### Fixed
-
-- Cover art attached to a Matroska file is kept: into MP3, WAV, AIFF, FLAC, Ogg, Opus, M4A and MP4, copied or decoded, where it was dropped with nothing said into the sound formats and with a word into the others. Fonts and other attached files are reported by name, and so are tags that hold bytes; a track's own tags no longer vanish when the file has tags too.
-- An M4A or MP4 file with several covers keeps them all; only the first was read.
-- Tags and cover art that a QuickTime file has no place for are reported as a loss when a FLAC, Ogg, Opus, Matroska, WebM or MPEG-TS file is copied into MOV; they were dropped without a word.
-- An MP3 track of 24 kHz or less is described in MP4, MOV and M4A as MPEG-2 audio (object type 0x69), as the standard has it, not as MPEG-1 (0x6B).
-- A sound's last packet in Matroska and WebM loses as many samples as its DiscardPadding says: a value rounded up to the nanosecond, as ffmpeg writes it, cut one sample too many (MP3 and Opus, at some lengths; `convert` and `decodeAudio`).
-- An MP4 or MOV file copied with a track left out keeps its chapters: the picture's reference to the text track that names them was dropped with the track.
-### Fixed
-
-- Excel and ODS files from other programs with more rows than Excel's 1,048,576 are read whole. ODS rows past it were skipped and Excel rows after a gap moved up, with nothing said. What still cannot be read (cells far past column 16,384, rows billions down) is counted and reported as a loss (exit code 2); such cells of an Excel file overwrote the last column's.
-- A table longer than a sheet can be no longer loses its end. Excel and LibreOffice open 1,048,576 rows a sheet and Numbers 1,000,000; past that, CSV, TSV, JSON, JSON Lines and every other source were written to Excel and ODS files as one longer sheet with nothing said, and to Numbers with a warning only. The table now continues on further sheets, "Sales", "Sales (2)" and so on, each starting with the header row again, and the report says so (exit code 2). A first row that holds a number, date or boolean is not taken for a header in CSV, TSV and spreadsheets, and not repeated. Memory is what it was for the streamed formats.
-- Cells past the last column a sheet can have (16,384; 1,000 in Numbers) are left out and reported; they were written where no program reads them.
-- A sheet name with characters past U+FFFF (emoji) is cut to the 31 UTF-16 units Excel allows, not to 31 characters.
-
-### Changed
-
-- Size budgets of `sublime-data` raised for tables longer than a sheet, to about 1% over what is built: 711,000 bytes and 1,149,000 for the fast one (704,257 and 1,137,909).
-- Size budgets raised for SQLite, each to about 1% over what is built: the binary to 8,759,000 bytes (it is 8,671,960), the modules to 4,913,000, 8,283,000 and 7,805,000 (4,864,000, 8,200,951 and 7,727,756), and `sublime-data` to 703,000 and 1,132,000 (695,401 and 1,120,123).
-
-### Added
-
 - **SQLite databases** (`.sqlite`, `.sqlite3`, `.db`, `.db3`) to CSV, TSV, JSON, JSON Lines, Excel, OpenDocument spreadsheets, Numbers, and Markdown (and through it every document format): `sublime convert app.db app.xlsx`. The file is read directly, with no SQL engine and no locks, and never written to; rows are streamed, so a gigabyte takes about 5 MB of memory. A table is what a sheet is: a file each in CSV, TSV and JSON Lines, a sheet each in a workbook, and `--sheet orders` picks one. Every page size and text encoding is read, `WITHOUT ROWID` and `STRICT` tables, columns added or dropped later, and the rows still in a `-wal` file beside the database. NULL, numbers, text and binary keep their types where the target has them, and dates are not guessed. Views, virtual tables and triggers are reported by name. Notes in `formats/sqlite.md`.
 - In the browser: `convert(bytes, "sqlite", "csv")` in the full modules and `sublime-data`, with a warning when the database's newest rows may be in a `-wal` file it was not given.
 - The library: `ConvertOptions::file`, the path of an input that is a file.
-### Added
-
 - A fuzzer for the JPEG reader, an ignored test in `tests/jpeg_suite.rs`: it damages the fixtures by what each segment is (tables, samplings, scan headers, coded data, restart markers) and reports every panic, a million files in about 15 s.
 - `createMuxer("webm")` and `("mkv")` write a video track's `colorSpace` into its Colour element (matrix, transfer, primaries, range), as MP4 has it in `colr`. A player no longer guesses the colours of VP8, or of the VP9 Firefox encodes, from the picture's size.
 - `addTrack` and `addDescription` take `hdr` (`{ masteringDisplay, maxCll, maxFall }`, as `openDemuxer` gives it): `mdcv` and `clli` in MP4 and MOV (`SmDm` and `CoLL` for VP8 and VP9), MasteringMetadata, MaxCLL and MaxFALL in WebM and Matroska. `copySamples` carries it with the source's description, and `finish` warns when samples were copied into a track that states another colour, or none for VP8 and VP9.
@@ -119,21 +50,46 @@ section under a version heading.
 
 ### Changed
 
+- Size budgets raised for NumPy, vCard and iCalendar, each to about 1% over what is built: the binary to 8,834,000 bytes (it is 8,745,904), the modules to 4,958,000, 8,359,000 and 7,862,000 (4,908,983, 8,276,258 and 7,784,060), and the `sublime-data` bundles to 758,000 and 1,218,000 (750,664 and 1,205,667).
+- Size budgets raised for PDF pages, each to about 1% over what is built: the binary to 9,448,000 bytes (it is 9,354,392), the modules to 5,380,000, 8,997,000 and 8,472,000 (5,326,128, 8,907,501 and 8,387,243), `sublime-images-svg` to 1,019,000, 1,565,000 and 1,500,000 (1,009,056, 1,549,251 and 1,484,624); the new `sublime-pdf` bundles have 1,487,000, 2,204,000 and 2,081,000 (1,472,349, 2,181,999 and 2,060,850).
+- A PDF converted to an image gives the page as it is drawn; it gave the page's largest image and dropped the rest. A page that is one picture and nothing else (a scan, or an image made a PDF) still gives that picture's own pixels, and a plain JPEG its own bytes.
+- Size budgets for GIF, APNG and animated WebP, each to about 1% over what is built: the binary to 8,795,000 bytes (it is 8,755,944), the modules to 4,955,000, 8,370,000 and 7,887,000 (4,937,532, 8,347,049 and 7,861,034), and the new `sublime-images-animation` 705,000, 1,065,000 and 1,031,000 (698,005, 1,054,150 and 1,020,103). For reading a GIF's first frame, `sublime-images` to 581,000, 836,000 and 820,000 (575,241, 827,181 and 811,050: about 4% over 1.8.0's), `sublime-images-heic` to 892,000, 1,384,000 and 1,459,000 (882,479, 1,370,086 and 1,444,147) and `sublime-images-svg` to 1,031,000, 1,582,000 and 1,513,000 (1,020,523, 1,565,605 and 1,497,485).
+- An animated WebP converted to a format of still images reports the frames it drops as a loss; it was a warning. So does an animated PNG, whose frames were passed over as unknown chunks. Exit codes follow: 2, not 0.
+- Size budgets raised for tracing, each to about 1% over what is built: the binary to 8,844,000 bytes (it is 8,780,920), the modules to 4,969,000, 8,369,000 and 7,879,000 (4,933,079, 8,312,036 and 7,822,186), and the `sublime-images-svg` bundles to 1,141,000, 1,762,000 and 1,672,000 (1,129,615, 1,744,404 and 1,655,432).
+- An MP3 file or an AAC stream (`.aac`) into MKV, MP4 and MOV is copied frame for frame, where it was decoded and stored as FLAC, several times the size. An MP3's gapless information becomes the container's (an edit list counted in samples, or CodecDelay and DiscardPadding), so it plays the same samples; an AAC stream states none, and none is cut (a warning). Tags and cover art go along (not a cover into MOV: a loss). `--start` and `--end` work there now, into MP4 and MOV too: whole frames are kept and the container has a player play the exact stretch. Bytes between frames and a last frame cut short are left out, a loss each. A free-format MP3, or an AAC stream of several blocks a frame, is still stored as FLAC, which is now said. The same in the browser's `convert` and, new for these files, `remux`. See `DOCS/formats/mp3.md`, "Copied into a container".
+- `--codec copy` (`codec: "copy"`) copies an MP3 file's frames into M4A, where it was refused, and so does `remux`. Without it an MP3 into M4A is encoded as AAC as before: few players take MP3 in an M4A file.
+- `aac` to `m4a` takes `--start` and `--end`.
+- An MP3 track of an MP4, MOV, M4A, 3GP, Matroska or MPEG-TS file into `.mp3` is copied frame for frame, where it was decoded and encoded again with loss. The container's gapless information (edit list, codec delay, discard padding) goes into the file's description frame, so it plays the same samples; tags go into an ID3 tag. `--start` and `--end` cut at whole frames, the times said, and the description has a player play the exact stretch. `--quality`, `--bitrate` and `--effort` do nothing to a copy, with a warning. What cannot be copied (another codec, a change of sample rate on the way, uneven free format) is encoded as before, which is now reported as a loss each time. See `DOCS/formats/mp3.md`.
+- Size budgets of the `sublime-audio` bundles raised for the copies of sound files, to about 1% over what is built: 1,578,000, 2,732,000 and 2,665,000 bytes (they are 1,561,696, 2,704,764 and 2,637,838).
+- Size budgets of the `sublime-audio` and `sublime-media` bundles raised to about 1% over what is built: 1,556,000, 2,694,000 and 2,632,000 bytes (they are 1,540,963, 2,667,211 and 2,606,191), and 827,000, 1,387,000 and 1,299,000 (818,624, 1,373,298 and 1,286,139).
+- `m4a` to `mp3` takes `--start`, `--end` and `--strip-metadata`, whatever the track's codec.
+- Size budgets of `sublime-data` raised for tables longer than a sheet, to about 1% over what is built: 711,000 bytes and 1,149,000 for the fast one (704,257 and 1,137,909).
+- Size budgets raised for SQLite, each to about 1% over what is built: the binary to 8,759,000 bytes (it is 8,671,960), the modules to 4,913,000, 8,283,000 and 7,805,000 (4,864,000, 8,200,951 and 7,727,756), and `sublime-data` to 703,000 and 1,132,000 (695,401 and 1,120,123).
 - Where a file's container and its stream disagree on the colour, one rule holds for MP4, MOV, Matroska and WebM: the container's word wins, field by field, and the stream's stands for each field the container leaves out. In MP4 a `colr` that left a field unspecified used to hide the stream's, and MOV's `nclc`, which has no range, read as limited.
 - Size budgets of the `sublime-media` bundles raised for the above, to about 1% over what is built: 825,000, 1,385,000 and 1,299,000 bytes (they are 816,913, 1,371,559 and 1,285,698).
-
-### Fixed
-
-- A Matroska track whose Colour names the RGB matrix (code 0) or only a range is read as such, and written so; both were taken for nothing stated.
-
-### Changed
-
 - The Linux downloads are as fast as a build from source: linked with static glibc in place of musl, whose `memcpy` and allocator held them back. On x86-64, CSV to JSON takes 4.1x less processor time, spreadsheets 1.8x to 2.1x, Markdown to PDF 2.2x, writing HEIC on many threads 2.3x, a folder of small Markdown files to Word 9x (`DOCS/benchmarks/linux-release.md`). Still one file that runs on any distribution, 1.1 MB larger; the names of the archives are unchanged. They now carry glibc's licence, and releases its source.
 - ODS reads as fast as in 1.7.1 again, and faster: 1.8.0 took up to 21% more processor time for a sheet in the fast browser module (14% more instructions on the command line), because its XML reader looked for quoted `>` byte by byte. Excel, Word, ODT and EPUB gain too: a tag's end is found eight bytes at a time. Output is the same.
 - Compressed parts of tens of kilobytes (a book's chapters, a PDF's pages) inflate faster than in 1.7.1, where 1.8.0 took up to two thirds longer, and large ZIP entries read in pieces are inflated in the processor's cache. On the command line a sheet or a Word document converts with about 20% fewer instructions than in 1.7.1.
 
 ### Fixed
 
+- Three losses that were declared but not reported when they happened are reported now (exit code 2): transparent pixels laid on white in JPEG, PPM, PGM and PBM; the text around the tables of a document made into CSV, TSV, JSON, Excel, ODS or Numbers; and integers of JSON and YAML past 64 bits, rounded to floats. JSON to YAML, MessagePack and CBOR were called lossless and are conditional for the last. Nothing is said of an image whose every pixel is opaque, alpha channel or not, a document that is only headed tables, or a number a float holds exactly.
+- A JSON, MessagePack, CBOR or property list object with the same key twice became YAML or TOML that no reader takes. The last value is kept, as JSON readers keep it, and the others are reported as a loss.
+- Text moved under Word's tracked changes came out twice, where it was and where it went. Where it was is a deletion now.
+- Stroked circles, curves and corners in drawings are no longer too dark here and there along the inside of a turn, where the stroke's pieces overlapped: over 40 random circles, 219 pixels are more than 40 of 255 from resvg's, not 787. Fills and straight strokes are what they were.
+- Text in Zapf Dingbats named by its glyphs (`a20`) reads as the check marks and arrows it is, not as letters and digits.
+- PDFs whose first line is missing, whose page tree leads nowhere, or that write spaces after `stream` or numbers like `--5` open.
+- Cover art attached to a Matroska file is kept: into MP3, WAV, AIFF, FLAC, Ogg, Opus, M4A and MP4, copied or decoded, where it was dropped with nothing said into the sound formats and with a word into the others. Fonts and other attached files are reported by name, and so are tags that hold bytes; a track's own tags no longer vanish when the file has tags too.
+- An M4A or MP4 file with several covers keeps them all; only the first was read.
+- Tags and cover art that a QuickTime file has no place for are reported as a loss when a FLAC, Ogg, Opus, Matroska, WebM or MPEG-TS file is copied into MOV; they were dropped without a word.
+- An MP3 track of 24 kHz or less is described in MP4, MOV and M4A as MPEG-2 audio (object type 0x69), as the standard has it, not as MPEG-1 (0x6B).
+- A sound's last packet in Matroska and WebM loses as many samples as its DiscardPadding says: a value rounded up to the nanosecond, as ffmpeg writes it, cut one sample too many (MP3 and Opus, at some lengths; `convert` and `decodeAudio`).
+- An MP4 or MOV file copied with a track left out keeps its chapters: the picture's reference to the text track that names them was dropped with the track.
+- Excel and ODS files from other programs with more rows than Excel's 1,048,576 are read whole. ODS rows past it were skipped and Excel rows after a gap moved up, with nothing said. What still cannot be read (cells far past column 16,384, rows billions down) is counted and reported as a loss (exit code 2); such cells of an Excel file overwrote the last column's.
+- A table longer than a sheet can be no longer loses its end. Excel and LibreOffice open 1,048,576 rows a sheet and Numbers 1,000,000; past that, CSV, TSV, JSON, JSON Lines and every other source were written to Excel and ODS files as one longer sheet with nothing said, and to Numbers with a warning only. The table now continues on further sheets, "Sales", "Sales (2)" and so on, each starting with the header row again, and the report says so (exit code 2). A first row that holds a number, date or boolean is not taken for a header in CSV, TSV and spreadsheets, and not repeated. Memory is what it was for the streamed formats.
+- Cells past the last column a sheet can have (16,384; 1,000 in Numbers) are left out and reported; they were written where no program reads them.
+- A sheet name with characters past U+FFFF (emoji) is cut to the 31 UTF-16 units Excel allows, not to 31 characters.
+- A Matroska track whose Colour names the RGB matrix (code 0) or only a range is read as such, and written so; both were taken for nothing stated.
 - `openDemuxer` gives the `startUs` of a Matroska or WebM sound track that starts late as the time it is heard from; it was early by the codec's delay (6.5 ms for Opus).
 - The Windows download starts on a Windows without the Visual C++ runtime installed (`VCRUNTIME140.dll`): the runtime is linked in, for 174,592 bytes more.
 - A damaged JPEG whose numbers run past an integer (coefficients times 16-bit quantization tables, DC differences adding up, refinements of a progressive file) decodes to the same wrong pixels in every build; builds with overflow checks stopped with a panic.
