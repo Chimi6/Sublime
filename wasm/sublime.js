@@ -105,6 +105,13 @@ function hasEncoder(module) {
 
 const NO_ENCODER = "there is no AAC encoder in this build: createAudioEncoder comes with the audio or the media family";
 
+/** Whether a compiled module traces pictures: the svg family. */
+function hasTrace(module) {
+  return WebAssembly.Module.exports(module).some((entry) => entry.name === "trace_open");
+}
+
+const NO_TRACE = "pictures are not traced in this build: openTracer comes with the svg family";
+
 const STATUS = ["converted", "failed", "converted-with-loss", "no-path", "unknown-format"];
 
 export class Sublime {
@@ -125,7 +132,8 @@ export class Sublime {
     // Only a module with the containers needs the media code.
     const media = hasMedia(module) ? await import("./sublime-media.js") : null;
     const decoding = hasDecode(module) || hasEncoder(module) ? await import("./sublime-decode.js") : null;
-    return new Sublime(instance, module, media, decoding, host);
+    const tracing = hasTrace(module) ? await import("./sublime-trace.js") : null;
+    return new Sublime(instance, module, media, decoding, host, tracing);
   }
 
   /**
@@ -160,9 +168,10 @@ export class Sublime {
    * (`await import("./sublime-media.js")`), for a module that has the
    * video and audio containers; `load` passes it. `decoding` is
    * `sublime-decode.js` likewise, for a module with the audio or the
-   * media family.
+   * media family, and `tracing` is `sublime-trace.js` for one with the
+   * svg family.
    */
-  constructor(instance, module, media = null, decoding = null, host = { progress: null }) {
+  constructor(instance, module, media = null, decoding = null, host = { progress: null }, tracing = null) {
     this.#host = host;
     this.exports = instance.exports;
     this.module = module;
@@ -172,6 +181,62 @@ export class Sublime {
     this.#decodeCode = decoding;
     this.#hasDecode = "decode_open" in instance.exports;
     this.#hasEncoder = "aac_open" in instance.exports;
+    this.#traceCode = tracing;
+  }
+
+  #traceCode = null;
+
+  /**
+   * Holds a picture to trace it into SVG, and trace it again as options
+   * change, without reading it again: `input` is a file's bytes with
+   * `from`, its format id ("png", "jpeg", ...), or an `ImageData` alone.
+   * Resolves to a `Tracer` (`sublime-trace.js`):
+   *
+   *   const tracer = await sublime.openTracer(bytes, "png");
+   *   const { status, svg } = await tracer.trace({ colors: 4, smoothing: 60 });
+   *   tracer.close();
+   *
+   * `trace(options, { signal })` resolves with `status: "cancelled"` when
+   * a later `trace` on the same tracer (or the signal) has made it stale,
+   * so a slider can call it at every move. The options are `convert`'s
+   * into "svg": `colors` ("auto", 2 to 64, or "bw"), `threshold` (0 to
+   * 255, with "bw"), `smoothing`, `corners` (0 to 100) and `despeckle`
+   * (pixels). Rejects when the picture cannot be read. Comes with the
+   * svg family.
+   */
+  async openTracer(input, from) {
+    if (!hasTrace(this.module)) {
+      throw new Error(NO_TRACE);
+    }
+    if (!this.#traceCode) {
+      throw new Error("sublime-trace.js is not loaded: use Sublime.load, or pass it to the constructor");
+    }
+    if (!this.exports) {
+      throw new Error("Sublime is reloading after a crash; await ready() and retry");
+    }
+    // The picture is in this instance's memory and in no other's.
+    const own = this.exports;
+    const backend = this.#traceCode.exportsTraceBackend(() => {
+      if (this.exports !== own) {
+        throw new Error("Sublime was reloaded after a crash; open the picture again");
+      }
+      return own;
+    });
+    const guarded = {};
+    for (const [name, call] of Object.entries(backend)) {
+      guarded[name] = (fields) => {
+        try {
+          return call(fields);
+        } catch (error) {
+          if (!(error instanceof WebAssembly.RuntimeError)) {
+            throw error;
+          }
+          this.#restart();
+          throw new Error(`the tracing crashed (${error.message}); Sublime was reloaded`);
+        }
+      };
+    }
+    return this.#traceCode.openTracer(guarded, input, from);
   }
 
   #decodeCode = null;

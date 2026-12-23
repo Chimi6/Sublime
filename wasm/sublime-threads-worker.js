@@ -789,6 +789,50 @@
         exports.aac_close(handle);
         return {};
       },
+      // A picture held and traced (`openTracer`, `sublime-trace.js`).
+      traceOpen: ({ bytes, from }) => {
+        const name = new TextEncoder().encode(from);
+        const namePointer = place(name);
+        const pointer = place(bytes);
+        const handle = exports.trace_open(namePointer, name.length, pointer, bytes.length);
+        exports.dealloc(pointer, bytes.length);
+        exports.dealloc(namePointer, name.length);
+        return {
+          handle,
+          message: message(),
+          warnings: text(exports.warnings_ptr(), exports.warnings_len()),
+          report: text(exports.report_ptr(), exports.report_len()),
+        };
+      },
+      traceOpenPixels: ({ bytes, width, height, channels }) => {
+        const pointer = place(bytes);
+        const handle = exports.trace_open_pixels(width, height, channels, pointer, bytes.length);
+        exports.dealloc(pointer, bytes.length);
+        return { handle, message: message(), warnings: "", report: "" };
+      },
+      traceBegin: ({ handle, options }) => {
+        const bytes = new TextEncoder().encode(options);
+        const pointer = place(bytes);
+        const code = exports.trace_begin(handle, pointer, bytes.length);
+        exports.dealloc(pointer, bytes.length);
+        return { code, message: message() };
+      },
+      traceStep: ({ handle }) => {
+        const code = exports.trace_step(handle);
+        if (code === 5) {
+          return { code };
+        }
+        return {
+          code,
+          message: message(),
+          warnings: text(exports.warnings_ptr(), exports.warnings_len()),
+          bytes: copy(exports.output_ptr(), exports.output_len()),
+        };
+      },
+      traceClose: ({ handle }) => {
+        exports.trace_close(handle);
+        return {};
+      },
       // For the tests: a real trap, on a thread (which this call then waits
       // for, as a conversion waits for its threads) or here.
       crash: ({ where }) => {

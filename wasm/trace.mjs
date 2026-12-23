@@ -1,0 +1,117 @@
+// A picture traced into SVG (`convert` into "svg", `openTracer`), on the
+// plain loader or the threaded one:
+//   node wasm/trace.mjs <module.wasm> [threads]
+// scripts/check-wasm.sh runs it on the three full modules and
+// scripts/check-bundles.sh on the images-svg bundles.
+import { readFileSync } from "node:fs";
+import { Sublime } from "./sublime.js";
+import { SublimeThreads } from "./sublime-threads.js";
+
+const [path, loader] = process.argv.slice(2);
+const isThreaded = loader === "threads";
+const sublime = isThreaded ? await SublimeThreads.load(readFileSync(path)) : await Sublime.load(readFileSync(path));
+let failures = 0;
+const check = (condition, what) => {
+  if (!condition) {
+    failures += 1;
+    console.error(`FAIL ${what}`);
+  }
+};
+const text = (bytes) => new TextDecoder().decode(bytes);
+
+// A thousand pixels square: a disc, a bar and a triangle on white, their
+// edges as soft as a renderer's (sixteen samples a pixel).
+const SIDE = 1000;
+const inside = [
+  [(x, y) => Math.hypot(x - 400, y - 420) < 300, [226, 60, 50]],
+  [(x, y) => x > 520.4 && x < 900.7 && y > 600.2 && y < 700.6, [20, 80, 160]],
+  [(x, y) => y > 120 && y < 520 && Math.abs(x - 760) < (y - 120) / 3, [250, 200, 40]],
+];
+const pixels = new Uint8ClampedArray(SIDE * SIDE * 4).fill(255);
+for (let row = 0; row < SIDE; row += 1) {
+  for (let column = 0; column < SIDE; column += 1) {
+    const at = 4 * (row * SIDE + column);
+    for (const [holds, color] of inside) {
+      const corners = [0, 1].map((down) => [0, 1].map((across) => holds(column + across, row + down))).flat();
+      let covered = corners.every(Boolean) ? 16 : 0;
+      if (!covered && corners.some(Boolean)) {
+        for (let sample = 0; sample < 16; sample += 1) {
+          covered += holds(column + (sample % 4) / 4 + 0.125, row + Math.floor(sample / 4) / 4 + 0.125) ? 1 : 0;
+        }
+      }
+      for (let channel = 0; covered && channel < 3; channel += 1) {
+        pixels[at + channel] += (color[channel] - pixels[at + channel]) * covered / 16;
+      }
+    }
+  }
+}
+const picture = { width: SIDE, height: SIDE, data: pixels };
+const png = (await sublime.encodeRGBA(SIDE, SIDE, pixels, "png")).bytes;
+
+const converted = await sublime.convert(png, "png", "svg");
+check(converted.status === "converted-with-loss", `png -> svg: ${converted.status} ${converted.message}`);
+check(converted.warnings.length === 0, `a logo is not warned of: ${converted.warnings}`);
+check(/viewBox="0 0 1000 1000"/.test(text(converted.bytes)) && !text(converted.bytes).includes("<image"), "a view box and no picture");
+
+const tracer = await sublime.openTracer(png, "png");
+const first = await tracer.trace();
+check(first.status === "converted-with-loss" && first.svg === text(converted.bytes), "trace() writes what convert does");
+check(first.colors.length === 4 && first.width === SIDE && first.nodes > 4 && first.nodes < 60, `its facts: ${first.colors} ${first.nodes}`);
+const options = { colors: 3, smoothing: 80, corners: 20, despeckle: 9 };
+const asked = await tracer.trace(options);
+check(asked.colors.length === 3, `colors: 3 gives ${asked.colors}`);
+check(asked.svg === text((await sublime.convert(png, "png", "svg", options)).bytes), "the options are convert's");
+const twoTone = await tracer.trace({ colors: "bw", threshold: 90 });
+check(twoTone.colors.join() === "#ffffff,#000000", `bw: ${twoTone.colors}`);
+const again = await tracer.trace();
+check(again.svg === first.svg, "a run does not depend on those before");
+
+// A slider dragged: only the last of the runs is carried through.
+const dragged = [10, 30, 50, 70].map((smoothing) => tracer.trace({ smoothing }));
+const ends = (await Promise.all(dragged)).map((run) => run.status);
+check(ends.join() === "cancelled,cancelled,cancelled,converted-with-loss", `dragged: ${ends}`);
+const controller = new AbortController();
+const aborted = tracer.trace({ colors: 6 }, { signal: controller.signal });
+controller.abort();
+check((await aborted).status === "cancelled", "an aborted run is cancelled");
+check((await tracer.trace()).svg === first.svg, "a cancelled run leaves nothing behind");
+
+for (const [bad, why] of [[{ colors: 1 }, "colors"], [{ threshold: 20 }, "threshold"], [{ sharpness: 1 }, "sharpness"]]) {
+  const refused = await tracer.trace(bad);
+  check(refused.status === "failed" && refused.message.includes(why), `${JSON.stringify(bad)}: ${refused.status} ${refused.message}`);
+}
+const fromPixels = await sublime.openTracer(picture);
+check((await fromPixels.trace()).svg === first.svg, "an ImageData traces as its PNG does");
+const closing = fromPixels.trace({ colors: 5 });
+fromPixels.close();
+check((await closing).status === "cancelled", "closing cancels the run");
+check(await fromPixels.trace().then(() => false, () => true), "a closed tracer throws");
+for (const [bytes, from] of [[png.subarray(0, 40), "png"], [new Uint8Array(converted.bytes), "svg"], [png, "nothing"]]) {
+  check(await sublime.openTracer(bytes, from).then(() => false, (error) => error.message.length > 0), `${from} that cannot be traced is refused`);
+}
+
+const formats = await sublime.formats();
+const names = formats.find((format) => format.id === "svg").write_options.map((option) => option.name).join();
+check(names === "colors,threshold,smoothing,corners,despeckle", `svg's options: ${names}`);
+const paths = await sublime.paths();
+check(paths.some((path) => path.from === "png" && path.to === "svg"), "png -> svg is a path");
+
+// How long a slider's step takes, once the engine has warmed up.
+const times = {};
+for (const [name, values] of [["colors", [3, 4]], ["despeckle", [4, 5]], ["smoothing", [40, 60]]]) {
+  let least = Infinity;
+  for (let round = 0; round < 8; round += 1) {
+    const start = performance.now();
+    await tracer.trace({ [name]: values[round % 2] });
+    least = Math.min(least, performance.now() - start);
+  }
+  times[name] = `${least.toFixed(0)} ms`;
+}
+tracer.close();
+if (isThreaded) {
+  sublime.close();
+}
+if (failures) {
+  process.exit(1);
+}
+console.log(`trace: ok (a change at 1000 x 1000: ${Object.entries(times).map(([name, time]) => `${name} ${time}`).join(", ")})`);

@@ -75,6 +75,10 @@ node wasm/decode.mjs "$fast_module"
 # trace of the packets' headers say (tests/fixtures/demux/*.expected).
 node wasm/demux.mjs "$module"
 node wasm/demux.mjs "$fast_module"
+# A picture traced into SVG (`openTracer`): the options, runs made stale
+# by the next, and the same drawing as `convert` makes.
+node wasm/trace.mjs "$module"
+node wasm/trace.mjs "$fast_module"
 # The threaded module runs on workers behind an asynchronous loader, so it
 # has a test of its own for what smoke.mjs and hostile.mjs cover, and for
 # its pool, its crashes and its fallback to the other two.
@@ -84,6 +88,7 @@ node wasm/muxer.mjs "$threads_module" threads
 node wasm/remux.mjs "$threads_module" threads
 node wasm/decode.mjs "$threads_module" threads
 node wasm/demux.mjs "$threads_module" threads
+node wasm/trace.mjs "$threads_module" threads
 # The crash of a thread that had not seen the memory grow: 200 first
 # conversions on new instances, several at once (about 25 s on four cores),
 # then the module's allocator stressed on 60 more (`stressMemory`).

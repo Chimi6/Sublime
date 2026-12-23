@@ -52,6 +52,9 @@ await same("apple-photo", png, "png", "heic", { quality: 80 });
 await same("apple-photo", png, "png", "tiff");
 await same("apple-photo", png, "png", "pdf");
 await same("apple-photo", png, "png", "webp");
+// Curves are fitted with functions of our own, not a platform's.
+await same("apple-photo", png, "png", "svg");
+await same("apple-photo", png, "png", "svg", { colors: "bw", smoothing: 80, corners: 90 });
 await same("apple-photo", jpeg, "jpeg", "png", { effort: "fast" });
 // Pixels in hand, through each module's encodeRGBA.
 {
