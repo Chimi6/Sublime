@@ -20,6 +20,9 @@ pub mod xiph;
 
 use std::io;
 
+use crate::audio::Picture;
+use crate::audio::metadata::sniff_mime;
+
 pub use crate::audio::{AudioError as MediaError, Metadata, Notes, Tag, TagKey};
 pub use codec::Codec;
 
@@ -214,6 +217,42 @@ pub struct Header {
     pub attachments: Vec<Attachment>,
     /// Nanoseconds the file lasts, when its source states it.
     pub duration: Option<u64>,
+}
+
+impl Header {
+    /// The metadata as a file without attachments holds it, and the
+    /// attachments it has no place for. Matroska keeps cover art as
+    /// attached files: those that are pictures a tag carries join the
+    /// metadata's, one named `cover` as the front cover.
+    pub fn pictures_as_tags(&self) -> (Metadata, Vec<&Attachment>) {
+        let mut metadata = self.metadata.clone();
+        let mut left = Vec::new();
+        for attachment in &self.attachments {
+            let mime = sniff_mime(&attachment.data);
+            if mime.is_empty() || !attachment.mime.starts_with("image/") {
+                left.push(attachment);
+                continue;
+            }
+            let is_cover = attachment.name.to_ascii_lowercase().starts_with("cover");
+            let described = is_cover || !attachment.description.is_empty();
+            let mut picture = Picture {
+                kind: if is_cover { Picture::FRONT_COVER } else { 0 },
+                mime: mime.to_string(),
+                description: if described {
+                    attachment.description.clone()
+                } else {
+                    attachment.name.clone()
+                },
+                data: attachment.data.clone(),
+                ..Picture::default()
+            };
+            picture.measure();
+            if !metadata.pictures.contains(&picture) {
+                metadata.pictures.push(picture);
+            }
+        }
+        (metadata, left)
+    }
 }
 
 /// One coded frame (or, for audio, one codec packet) of one track.

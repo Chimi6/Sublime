@@ -22,6 +22,8 @@ section under a version heading.
 
 ### Fixed
 
+- Cover art attached to a Matroska file is kept: into MP3, WAV, AIFF, FLAC, Ogg, Opus, M4A and MP4, copied or decoded, where it was dropped with nothing said into the sound formats and with a word into the others. Fonts and other attached files are reported by name, and so are tags that hold bytes; a track's own tags no longer vanish when the file has tags too.
+- An M4A or MP4 file with several covers keeps them all; only the first was read.
 - Tags and cover art that a QuickTime file has no place for are reported as a loss when a FLAC, Ogg, Opus, Matroska, WebM or MPEG-TS file is copied into MOV; they were dropped without a word.
 - An MP3 track of 24 kHz or less is described in MP4, MOV and M4A as MPEG-2 audio (object type 0x69), as the standard has it, not as MPEG-1 (0x6B).
 - A sound's last packet in Matroska and WebM loses as many samples as its DiscardPadding says: a value rounded up to the nanosecond, as ffmpeg writes it, cut one sample too many (MP3 and Opus, at some lengths; `convert` and `decodeAudio`).

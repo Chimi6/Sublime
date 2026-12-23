@@ -291,8 +291,10 @@ pub fn shared_media(header: &Header) -> (Media, Vec<String>) {
     if !header.chapters.is_empty() {
         losses.push("chapters are left out: the target has no place for them".to_string());
     }
-    if !header.attachments.is_empty() {
-        losses.push("attached files are left out: the target has no place for them".to_string());
+    let (metadata, attached) = header.pictures_as_tags();
+    if !attached.is_empty() {
+        let names = attached.iter().map(|attachment| attachment.name.as_str());
+        losses.push(media::said::attachments_left_out(names));
     }
     // Tags that only restate the track entry of an older file are no
     // loss; the others are named.
@@ -334,7 +336,7 @@ pub fn shared_media(header: &Header) -> (Media, Vec<String>) {
         timescale: 1000,
         duration,
         tracks,
-        metadata: header.metadata.clone(),
+        metadata,
     };
     (media, losses)
 }

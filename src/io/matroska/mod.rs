@@ -122,6 +122,7 @@ pub mod ids {
     pub const SIMPLE_TAG: u32 = 0x67C8;
     pub const TAG_NAME: u32 = 0x45A3;
     pub const TAG_STRING: u32 = 0x4487;
+    pub const TAG_BINARY: u32 = 0x4485;
 }
 
 /// Nanoseconds a tick of the timestamps written: a millisecond, as every

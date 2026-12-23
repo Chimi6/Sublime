@@ -11,7 +11,7 @@ describes.
   - `mp3` into `m4a` stays AAC unless `--codec copy` (or `remux`): `DOCS/formats/mp3.md` says why. **Not tried on Apple's players.**
   - Checked and left as they were: `flac`, `ogg` and `opus` into the containers copy already, sample for sample. A cut (`--start`, `--end`) of them into MP4, MOV and M4A is still refused.
   - **Sizes.** Release binary 8,592,992 -> 8,623,056 bytes, inside its budget; `sublime-audio` 1,540,963 -> 1,561,696, fast 2,667,211 -> 2,704,764, threaded 2,606,191 -> 2,637,838 (three budgets raised); the full modules are inside theirs.
-  - Found and not done: a cover attached to a Matroska file is not read back as a picture, so `mkv` to an audio format drops it without a word.
+  - Found, and done on `fix/matroska-covers`: a cover attached to a Matroska file was not read back as a picture. `stream::Header::pictures_as_tags` makes pictures of attachments for every target but Matroska; the rest are reported by name.
 - 2026-12-23: MP3 tracks copied out of containers, and `--no-subtitles` (branch `feat/track-copies`, from main at 1.8.0).
   - **MP3.** `converters::mp3_copy` over the packet mode of `audio::decode::Reading`, as `aac_copy`; two passes, so that a stream is declined before anything is written. `io::mp3::description` builds the description frame for the encoder and the copy. `Options::preroll` hands out more packets before a cut. Rules and limits: `DOCS/formats/mp3.md`, "Copied out of a container".
   - **`--no-subtitles`** (`CopyOptions::no_subtitles`, `Remedy::NoSubtitles`) in every copy. An MP4's `tref` now keeps its references to the tracks kept, so chapters survive a track left out.
