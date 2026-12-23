@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- `openDemuxer` gives the `startUs` of a Matroska or WebM sound track that starts late as the time it is heard from; it was early by the codec's delay (6.5 ms for Opus).
+
 ## [1.8.0] - 2026-12-22
 
 ### Changed

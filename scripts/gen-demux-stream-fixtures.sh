@@ -70,6 +70,11 @@ mkvmerge -q -o "$out/laced.mkv" --engage no_variable_data --cluster-length 1000m
 mkvmerge -q -o "$out/laced-groups.mkv" --engage no_variable_data --engage lacing_xiph \
   --engage no_simpleblocks --compression 0:zlib --cluster-length 1000ms "$work/source.mkv"
 
+# Sound that starts a second after the picture, with a codec delay.
+ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=s=64x48:r=10:d=1.5" \
+  -itsoffset 1 -f lavfi -i "sine=440:d=0.4:r=48000" -map 0:v -map 1:a -c:v libvpx-vp9 -b:v 30k \
+  -c:a libopus -b:a 24k -fflags +bitexact -flags:v +bitexact -flags:a +bitexact "$out/late-opus.webm"
+
 # MPEG-TS: H.264 with B-frames and open groups and AAC in ADTS; HEVC
 # with open groups; and a stream whose 33-bit time stamps wrap a second
 # into it.
