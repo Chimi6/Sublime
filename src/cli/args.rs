@@ -7,7 +7,7 @@ pub const HELP: &str = "\
 sublime: universal efficient file conversion
 
 USAGE
-  sublime convert <input> [output] [--to <format>] [--from <format>] [--strict] [--via <format>] [--sheet <name|number>] [--page <n>] [--font <file.ttf>] [--quality <1-100>] [--bitrate <kbps>] [--effort <level>] [--delimiter <char>]
+  sublime convert <input> [output] [--to <format>] [--from <format>] [--strict] [--via <format>] [--sheet <name|number>] [--page <n>] [--pages <list>] [--dpi <n>] [--font <file.ttf>] [--quality <1-100>] [--bitrate <kbps>] [--effort <level>] [--delimiter <char>]
                   [--width <px>] [--height <px>] [--fit <mode>] [--scale <factor>] [--sizes <list>]
                   [--no-audio] [--strip-metadata] [--start <time>] [--end <time>]
                   [--track <audio|video|n>] [--no-audio] [--no-video] [--audio-track <n>] [--drop-unsupported] [--strip-metadata] [--rotate <degrees>]
@@ -34,6 +34,10 @@ FLAGS
   --strict            Refuse any path that is lossy or conditional.
   --sheet <name|n>    The worksheet to read from a workbook (a name or a 1-based number; the first when absent), or the name to give the sheet written.
   --page <n>          The page to read from a PDF (1-based; the first when absent).
+  --pages <list>      PDF to pictures: the pages to draw (1-3,7,9- or all), a picture each. More than one
+                      go into a folder named after the output: pages.png gives pages/page-1.png and on.
+  --dpi <n>           PDF to pictures: how finely a page is drawn (150 dots an inch when neither this
+                      nor a size is given). A page that is one scan and nothing else keeps its own pixels.
   --font <file.ttf>   The font to set a written PDF's text in (the standard fonts,
                       with this machine's fonts for other scripts, when absent).
   --quality <1-100>   The fidelity a lossy format keeps when written; each format's own default when absent.
@@ -126,6 +130,12 @@ pub struct GlobalArgs {
     pub no_color: bool,
 }
 
+/// Dots an inch, checked to be a number, so that it equals itself.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Dpi(pub f64);
+
+impl Eq for Dpi {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvertArgs {
     /// Files, directories, or glob patterns; one file may be `-` for stdin.
@@ -148,6 +158,9 @@ pub struct ConvertArgs {
     /// The delimiter of CSV read and written.
     pub delimiter: Option<u8>,
     pub page: Option<u32>,
+    /// The pages drawn as pictures, one each.
+    pub pages: Option<crate::image::size::PageRanges>,
+    pub dpi: Option<Dpi>,
     /// A font file to set written PDFs' body text in.
     pub font: Option<String>,
     /// The size images are resized to, and an icon's sizes.
@@ -230,6 +243,8 @@ impl fmt::Display for ArgsError {
                 let expected = match flag.as_str() {
                     "--log-format" => "human or json",
                     "--page" => "a page number from 1",
+                    "--pages" => "page numbers and ranges between commas, such as 1-3,7, or all",
+                    "--dpi" => "a number from 1 to 10000, such as 150",
                     "--quality" => "a number from 1 to 100",
                     "--bitrate" => "kilobits a second, such as 128 or 320",
                     "--effort" => "fast, balanced, or max",
@@ -370,6 +385,8 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
     let mut effort: Option<crate::format::Effort> = None;
     let mut delimiter: Option<u8> = None;
     let mut page: Option<u32> = None;
+    let mut pages: Option<crate::image::size::PageRanges> = None;
+    let mut dpi: Option<Dpi> = None;
     let mut font: Option<String> = None;
     let mut resize = crate::image::size::ResizeOptions::default();
     let mut copy = crate::media::options::CopyOptions::default();
@@ -398,6 +415,23 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
                         });
                     }
                 });
+            }
+            "--pages" => {
+                let value = take_value(&mut iterator, "--pages")?;
+                pages = Some(crate::image::size::PageRanges::parse(&value).ok_or(
+                    ArgsError::InvalidValue {
+                        flag: "--pages".to_string(),
+                        value,
+                    },
+                )?);
+            }
+            "--dpi" => {
+                let value = take_value(&mut iterator, "--dpi")?;
+                let parsed = crate::image::size::parse_dpi(&value).map(Dpi);
+                dpi = Some(parsed.ok_or(ArgsError::InvalidValue {
+                    flag: "--dpi".to_string(),
+                    value,
+                })?);
             }
             "--quality" => {
                 let value = take_value(&mut iterator, "--quality")?;
@@ -492,6 +526,11 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
             _ => positionals.push(arg),
         }
     }
+    if page.is_some() && pages.is_some() {
+        return Err(ArgsError::Conflict(
+            "--page and --pages both choose the pages: give one",
+        ));
+    }
     if let Some(conflict) = resize.conflict() {
         return Err(ArgsError::Conflict(conflict));
     }
@@ -545,6 +584,8 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
         effort,
         delimiter,
         page,
+        pages,
+        dpi,
         font,
         resize: Box::new(resize),
         copy: Box::new(copy),

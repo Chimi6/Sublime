@@ -80,6 +80,10 @@ pub enum Setting {
     Sheet,
     /// `--page`: the page read.
     Page,
+    /// `--pages`: the pages drawn, a picture each.
+    Pages,
+    /// `--dpi`: the dots an inch a page is drawn at.
+    Dpi,
     /// `--font`: the font a document is set in.
     Font,
     /// `--delimiter`: the field delimiter read and written.
@@ -127,6 +131,8 @@ impl Setting {
             Setting::Bitrate => "--bitrate",
             Setting::Sheet => "--sheet",
             Setting::Page => "--page",
+            Setting::Pages => "--pages",
+            Setting::Dpi => "--dpi",
             Setting::Font => "--font",
             Setting::Delimiter => "--delimiter",
             Setting::Width => "--width",
@@ -170,6 +176,12 @@ impl Setting {
                 "The worksheet to read, by name or number from 1, or the name of the one written."
             }
             Setting::Page => "The page to read from a paged document, from 1.",
+            Setting::Pages => {
+                "The pages to draw, a picture each: numbers from 1 and ranges between commas (1-3,7,9-), or all."
+            }
+            Setting::Dpi => {
+                "How finely a page is drawn, in dots an inch; 150 when neither this nor a size is given."
+            }
             Setting::Font => {
                 "A font file to set the body text in (the standard fonts when absent)."
             }
@@ -233,6 +245,7 @@ impl Setting {
             Setting::Quality { default } => format!("--quality (default {default})"),
             Setting::Effort => "--effort (default balanced)".to_string(),
             Setting::Fit => "--fit (default contain)".to_string(),
+            Setting::Dpi => "--dpi (default 150)".to_string(),
             Setting::Layout => "--layout (default faststart)".to_string(),
             Setting::Codec => "--codec (default auto)".to_string(),
             other => other.flag().to_string(),

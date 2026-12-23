@@ -238,7 +238,7 @@ impl SystemFonts {
 
 /// A face installed on the machine: its file, its place in it, and how it
 /// is asked for.
-#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+#[cfg(any(feature = "svg", feature = "pdf-render", not(feature = "trimmed")))]
 pub struct Installed {
     pub path: PathBuf,
     pub face: u32,
@@ -246,7 +246,7 @@ pub struct Installed {
 }
 
 /// Every face installed, preferred files first; only names are read.
-#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+#[cfg(any(feature = "svg", feature = "pdf-render", not(feature = "trimmed")))]
 pub fn installed() -> Vec<Installed> {
     let mut faces = Vec::new();
     for path in SystemFonts::default().files() {

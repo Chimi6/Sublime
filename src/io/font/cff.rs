@@ -101,6 +101,29 @@ enum Operand {
 }
 
 impl Operand {
+    /// The operand's value, a real's nibbles read as text.
+    #[cfg(any(feature = "svg", feature = "pdf-render", not(feature = "trimmed")))]
+    fn number(&self) -> f64 {
+        match self {
+            Operand::Integer(value) => f64::from(*value),
+            Operand::Real(bytes) => {
+                let nibbles = bytes[1..].iter().flat_map(|byte| [byte >> 4, byte & 15]);
+                let mut text = String::new();
+                for nibble in nibbles {
+                    match nibble {
+                        0..=9 => text.push(char::from(b'0' + nibble)),
+                        10 => text.push('.'),
+                        11 => text.push('E'),
+                        12 => text.push_str("E-"),
+                        14 => text.push('-'),
+                        _ => break,
+                    }
+                }
+                text.parse().unwrap_or(0.0)
+            }
+        }
+    }
+
     fn integer(&self) -> Option<i32> {
         match self {
             Operand::Integer(value) => Some(*value),
@@ -385,7 +408,7 @@ pub fn registry_ordering(cff: &[u8]) -> Option<(String, String, i32)> {
 
 /// What drawing a CFF font's glyphs needs, read once: where each
 /// charstring and subroutine lies.
-#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+#[cfg(any(feature = "svg", feature = "pdf-render", not(feature = "trimmed")))]
 pub struct Charstrings {
     glyphs: Vec<std::ops::Range<usize>>,
     global: Vec<std::ops::Range<usize>>,
@@ -394,9 +417,12 @@ pub struct Charstrings {
     local: Vec<Vec<std::ops::Range<usize>>>,
     /// Where FDSelect lies, in a CID-keyed font.
     select: Option<usize>,
+    /// Each font DICT's matrix (with the font's own), from its units to
+    /// the em; `None` for the usual thousandth.
+    matrices: Vec<Option<[f64; 6]>>,
 }
 
-#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+#[cfg(any(feature = "svg", feature = "pdf-render", not(feature = "trimmed")))]
 impl Charstrings {
     pub fn read(cff: &[u8]) -> Result<Charstrings, FontError> {
         let header_size = usize::from(*cff.get(2).ok_or_else(|| fail("CFF cut short"))?);
@@ -428,19 +454,39 @@ impl Charstrings {
             read().unwrap_or_default()
         };
         let mut local = Vec::new();
+        let own = matrix_of(&top);
+        let mut matrices = Vec::new();
         if let Some(array) = offset_of(FD_ARRAY) {
             for range in read_index(cff, array)?.items {
-                local.push(subroutines(&read_dict(&cff[range])?));
+                let dict = read_dict(&cff[range])?;
+                local.push(subroutines(&dict));
+                matrices.push(match (own, matrix_of(&dict)) {
+                    (Some(own), Some(inner)) => Some(joined(own, inner)),
+                    (own, inner) => own.or(inner),
+                });
             }
         } else {
             local.push(subroutines(&top));
+            matrices.push(own);
         }
         Ok(Charstrings {
             glyphs: read_index(cff, glyphs)?.items,
             global: global.items,
             local,
             select: offset_of(FD_SELECT),
+            matrices,
         })
+    }
+
+    pub fn glyph_count(&self) -> usize {
+        self.glyphs.len()
+    }
+
+    /// A glyph's own map from its units to the em, when it is not the
+    /// usual thousandth.
+    pub fn matrix(&self, cff: &[u8], glyph: u16) -> Option<[f64; 6]> {
+        let font = self.font_of(cff, usize::from(glyph))?;
+        self.matrices.get(font).copied().flatten()
     }
 
     /// Which font DICT a glyph is of.
@@ -469,6 +515,16 @@ impl Charstrings {
 
     /// The outline of a glyph in font units, y up.
     pub fn outline(&self, cff: &[u8], glyph: u16) -> Option<crate::draw::geom::Path> {
+        self.drawn(cff, glyph).map(|(path, _)| path)
+    }
+
+    /// A glyph's outline, and when it is a letter and an accent, which: the
+    /// accent's place and the two's codes in the Standard encoding.
+    pub fn drawn(
+        &self,
+        cff: &[u8],
+        glyph: u16,
+    ) -> Option<(crate::draw::geom::Path, Option<[f64; 4]>)> {
         let glyph = usize::from(glyph);
         let range = self.glyphs.get(glyph)?.clone();
         let none = Vec::new();
@@ -483,15 +539,142 @@ impl Charstrings {
             is_open: false,
             is_done: false,
             steps: 0,
+            accented: None,
         };
         pen.run(range, 0)?;
         pen.close();
-        Some(pen.path)
+        Some((pen.path, pen.accented))
     }
 }
 
+/// A DICT's FontMatrix, `None` when it is the usual one or not there.
+#[cfg(any(feature = "svg", feature = "pdf-render", not(feature = "trimmed")))]
+fn matrix_of(dict: &Dict) -> Option<[f64; 6]> {
+    let operands = get(dict, 1207)?;
+    let values: Vec<f64> = operands.iter().map(Operand::number).collect();
+    let matrix = <[f64; 6]>::try_from(values).ok()?;
+    (matrix != [0.001, 0.0, 0.0, 0.001, 0.0, 0.0]).then_some(matrix)
+}
+
+/// `inner`, then `outer`.
+#[cfg(any(feature = "svg", feature = "pdf-render", not(feature = "trimmed")))]
+fn joined(outer: [f64; 6], inner: [f64; 6]) -> [f64; 6] {
+    let [a, b, c, d, e, f] = inner;
+    let point = |x: f64, y: f64| [x * outer[0] + y * outer[2], x * outer[1] + y * outer[3]];
+    let ([a, b], [c, d], [e, f]) = (point(a, b), point(c, d), point(e, f));
+    [a, b, c, d, e + outer[4], f + outer[5]]
+}
+
+/// What a CFF font calls its glyphs, and which its own encoding gives
+/// each code.
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+pub struct Naming {
+    /// Whether glyphs go by number (CIDs) rather than name.
+    pub is_cid: bool,
+    /// Each glyph's name; empty in a CID-keyed font.
+    pub names: Vec<String>,
+    /// Each glyph's CID; empty in a font of names.
+    pub cids: Vec<u16>,
+    /// The built-in encoding's glyphs; `None` when it is the Standard one.
+    pub encoding: Option<Vec<(u8, u16)>>,
+}
+
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+pub fn naming(cff: &[u8]) -> Option<Naming> {
+    let header_size = usize::from(*cff.get(2)?);
+    let names = read_index(cff, header_size).ok()?;
+    let tops = read_index(cff, names.end).ok()?;
+    let strings = read_index(cff, tops.end).ok()?;
+    let top = read_dict(&cff[tops.items.first()?.clone()]).ok()?;
+    let is_cid = get(&top, ROS).is_some();
+    let offset = |operator: u16| -> Option<usize> {
+        let value = get(&top, operator).map_or(Some(0), |operands| operands.last()?.integer())?;
+        usize::try_from(value).ok()
+    };
+    let (encoding_at, charset_at) = (offset(ENCODING)?, offset(CHARSET)?);
+    let count = read_index(cff, offset(CHAR_STRINGS)?).ok()?.items.len();
+    let byte = |at: usize| cff.get(at).copied();
+    let word = |at: usize| Some(u16::from_be_bytes([byte(at)?, byte(at + 1)?]));
+    let mut sids: Vec<u16> = vec![0];
+    if charset_at <= 2 {
+        // A charset known beforehand: glyphs in the standard strings' order.
+        sids.extend(1..count.min(usize::from(u16::MAX)) as u16);
+    } else {
+        let format = byte(charset_at)?;
+        let mut at = charset_at + 1;
+        while sids.len() < count {
+            let (Some(first), true) = (word(at), format <= 2) else {
+                break;
+            };
+            let left = match format {
+                0 => 0,
+                1 => u16::from(byte(at + 2)?),
+                _ => word(at + 2)?,
+            };
+            at += [2, 3, 4][usize::from(format)];
+            sids.extend((0..=left).map(|step| first.wrapping_add(step)));
+        }
+        sids.truncate(count);
+    }
+    if is_cid {
+        return Some(Naming {
+            is_cid,
+            names: Vec::new(),
+            cids: sids,
+            encoding: None,
+        });
+    }
+    let standard: Vec<&str> = STANDARD_STRINGS.split_ascii_whitespace().collect();
+    let name = |sid: &u16| {
+        let sid = usize::from(*sid);
+        match sid.checked_sub(STANDARD_STRINGS_COUNT) {
+            None => standard.get(sid).copied().unwrap_or("").to_string(),
+            Some(index) => strings
+                .items
+                .get(index)
+                .map(|range| String::from_utf8_lossy(&cff[range.clone()]).into_owned())
+                .unwrap_or_default(),
+        }
+    };
+    let encoding = (encoding_at > 1).then(|| {
+        let mut codes = Vec::new();
+        let mut read = || {
+            let format = byte(encoding_at)?;
+            let count = usize::from(byte(encoding_at + 1)?);
+            let mut at = encoding_at + 2;
+            let mut glyph = 1u16;
+            for _ in 0..count {
+                let first = byte(at)?;
+                let left = if format & 0x7F == 0 { 0 } else { byte(at + 1)? };
+                at += if format & 0x7F == 0 { 1 } else { 2 };
+                for step in 0..=left {
+                    codes.push((first.wrapping_add(step), glyph));
+                    glyph = glyph.saturating_add(1);
+                }
+            }
+            if format & 0x80 != 0 {
+                let supplements = usize::from(byte(at)?);
+                for index in 0..supplements {
+                    let sid = word(at + 2 + 3 * index)?;
+                    let glyph = sids.iter().position(|known| *known == sid)?;
+                    codes.push((byte(at + 1 + 3 * index)?, glyph as u16));
+                }
+            }
+            Some(())
+        };
+        read();
+        codes
+    });
+    Some(Naming {
+        is_cid,
+        names: sids.iter().map(name).collect(),
+        cids: Vec::new(),
+        encoding,
+    })
+}
+
 /// Draws a Type 2 charstring.
-#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+#[cfg(any(feature = "svg", feature = "pdf-render", not(feature = "trimmed")))]
 struct Pen<'a> {
     data: &'a [u8],
     global: &'a [std::ops::Range<usize>],
@@ -504,9 +687,10 @@ struct Pen<'a> {
     is_done: bool,
     /// Operators and numbers read, bounded: subroutines can multiply.
     steps: usize,
+    accented: Option<[f64; 4]>,
 }
 
-#[cfg(any(feature = "svg", not(feature = "trimmed")))]
+#[cfg(any(feature = "svg", feature = "pdf-render", not(feature = "trimmed")))]
 impl Pen<'_> {
     fn close(&mut self) {
         if self.is_open {
@@ -677,7 +861,12 @@ impl Pen<'_> {
                     self.run(subroutine.clone(), depth + 1)?;
                 }
                 11 => return Some(()),
-                14 => self.is_done = true,
+                14 => {
+                    if let [.., dx, dy, base, accent] = self.stack[..] {
+                        self.accented = Some([dx, dy, base, accent]);
+                    }
+                    self.is_done = true;
+                }
                 12 => {
                     let operator = next(0);
                     at += 1;

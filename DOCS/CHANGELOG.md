@@ -6,6 +6,12 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- **PDF pages drawn as pictures** (`sublime convert paper.pdf page.png`), into every image format, with a renderer of our own: paths, clips, strokes and dashes, the device, CIE, ICC, Indexed and Separation colour spaces, text in the file's TrueType, CFF, Type 1 and Type 3 fonts, images with their masks, forms, transparency groups, blend modes and soft masks, all seven kinds of shading, tiling patterns, layers, annotations and form fields. What is not drawn as the file has it is reported by name.
+- Encrypted PDFs that open without a password are read, by the text converters too (RC4 and AES, 40 to 256 bits). One that asks for a password is refused by name.
+- JPEG 2000, JBIG2 and CCITT fax images inside PDFs are read, by our own decoders.
+
 ## [1.8.0] - 2026-12-22
 
 ### Changed

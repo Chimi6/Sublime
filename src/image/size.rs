@@ -65,6 +65,63 @@ pub fn parse_scale(text: &str) -> Option<f64> {
         .filter(|scale| scale.is_finite() && *scale > 0.0 && *scale <= f64::from(SIDE))
 }
 
+/// Dots an inch: a number from 1 to 10,000.
+pub fn parse_dpi(text: &str) -> Option<f64> {
+    text.parse::<f64>()
+        .ok()
+        .filter(|dpi| (1.0..=10_000.0).contains(dpi))
+}
+
+/// The pages asked for: ranges of numbers from 1, in the order given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageRanges(Vec<(u32, u32)>);
+
+impl PageRanges {
+    /// Numbers and ranges between commas (`1-3,7,9-`), or `all`.
+    pub fn parse(text: &str) -> Option<PageRanges> {
+        if text == "all" {
+            return Some(PageRanges(vec![(1, u32::MAX)]));
+        }
+        let number = |text: &str| text.trim().unsigned::<u32>().filter(|page| *page > 0);
+        let ranges: Option<Vec<(u32, u32)>> = text
+            .split(',')
+            .take(10_000)
+            .map(|part| match part.split_once('-') {
+                None => number(part).map(|page| (page, page)),
+                Some((first, "")) => number(first).map(|first| (first, u32::MAX)),
+                Some((first, last)) => {
+                    let (first, last) = (number(first)?, number(last)?);
+                    (first <= last).then_some((first, last))
+                }
+            })
+            .collect();
+        ranges.map(PageRanges)
+    }
+
+    /// The pages of a document of `count` they name, each once; the first
+    /// number that is not there otherwise.
+    pub fn of(&self, count: usize) -> Result<Vec<usize>, u32> {
+        let mut pages = Vec::new();
+        let mut is_taken = vec![false; count + 1];
+        for (first, last) in &self.0 {
+            let is_open = *last == u32::MAX;
+            if *first as usize > count || (!is_open && *last as usize > count) {
+                return Err(if *first as usize > count {
+                    *first
+                } else {
+                    *last
+                });
+            }
+            for page in *first as usize..=(*last as usize).min(count) {
+                if !std::mem::replace(&mut is_taken[page], true) {
+                    pages.push(page);
+                }
+            }
+        }
+        Ok(pages)
+    }
+}
+
 /// Icon sizes: whole numbers from 1 to 256 between commas, smallest first
 /// and each once.
 pub fn parse_sizes(text: &str) -> Option<Vec<u32>> {
@@ -241,6 +298,18 @@ impl Geometry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_ranges_name_pages_once_and_in_order() {
+        let pages = |text: &str, count| PageRanges::parse(text).unwrap().of(count);
+        assert_eq!(pages("3,1-2,2", 5), Ok(vec![3, 1, 2]));
+        assert_eq!(pages("4-", 5), Ok(vec![4, 5]));
+        assert_eq!(pages("all", 2), Ok(vec![1, 2]));
+        assert_eq!(pages("2-7", 5), Err(7));
+        for wrong in ["", "0", "3-1", "a", "1,,2", "-3"] {
+            assert!(PageRanges::parse(wrong).is_none(), "{wrong}");
+        }
+    }
 
     fn size(options: ResizeOptions, width: u32, height: u32) -> Option<(u32, u32)> {
         options

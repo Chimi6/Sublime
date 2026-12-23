@@ -412,6 +412,17 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 options.page = Some(page);
                 given.push(Setting::Page);
             }
+            "pages" => {
+                let pages = size::PageRanges::parse(value)
+                    .ok_or_else(|| invalid("page numbers and ranges, such as 1-3,7, or all"))?;
+                options.pages = Some(pages);
+                given.push(Setting::Pages);
+            }
+            "dpi" => {
+                let dpi = size::parse_dpi(value).ok_or_else(|| invalid("a number from 1 to 10000"))?;
+                options.dpi = Some(dpi);
+                given.push(Setting::Dpi);
+            }
             "bitrate" => {
                 let bitrate = value
                     .parse::<u32>()
@@ -2599,6 +2610,7 @@ fn option_json(json: &mut String, option: &Setting) {
             json_string(json, Effort::default().name());
         }
         Setting::Page => json.push_str(",\"type\":\"integer\",\"min\":1"),
+        Setting::Dpi => json.push_str(",\"type\":\"number\",\"min\":1,\"max\":10000,\"default\":150"),
         Setting::Width | Setting::Height => {
             json.push_str(&format!(
                 ",\"type\":\"integer\",\"min\":1,\"max\":{}",
@@ -2618,7 +2630,11 @@ fn option_json(json: &mut String, option: &Setting) {
         }
         Setting::Scale => json.push_str(",\"type\":\"number\",\"min\":0"),
         Setting::Bitrate => json.push_str(",\"type\":\"integer\",\"min\":8,\"max\":320"),
-        Setting::Sheet | Setting::Delimiter | Setting::Font | Setting::Sizes => {
+        Setting::Sheet
+        | Setting::Delimiter
+        | Setting::Font
+        | Setting::Sizes
+        | Setting::Pages => {
             json.push_str(",\"type\":\"text\"")
         }
         Setting::NoAudio

@@ -188,6 +188,33 @@ impl Font {
         font
     }
 
+    /// The CID a composite font's code selects.
+    #[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+    pub fn cid(&self, code: u32) -> Option<u32> {
+        match &self.code_map {
+            // Two-byte codes of a map not known here are taken as they are.
+            CodeMap::Unknown => Some(code),
+            map => map.cid(code),
+        }
+    }
+
+    #[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+    pub fn is_composite(&self) -> bool {
+        self.composite
+    }
+
+    #[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+    pub fn is_japan1(&self) -> bool {
+        self.japan1
+    }
+
+    /// The character a simple font's encoding gives a code.
+    #[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+    pub fn encoded(&self, code: u8) -> Option<char> {
+        let value = self.encoding[usize::from(code)];
+        char::from_u32(u32::from(value)).filter(|char| *char != '\0')
+    }
+
     /// The codes a string holds, in order.
     pub fn codes(&self, bytes: &[u8], out: &mut Vec<Code>) {
         out.clear();
@@ -937,7 +964,7 @@ fn type1_encoding(program: &[u8]) -> Option<Vec<(u8, String)>> {
     (!names.is_empty()).then_some(names)
 }
 
-enum Glyph {
+pub(super) enum Glyph {
     One(u16),
     Spelled(&'static str),
     Unknown,
@@ -945,7 +972,7 @@ enum Glyph {
 
 /// A glyph name's Unicode: the glyph list, a ligature, `uniXXXX`, or
 /// `uXXXX`; a suffix after a period (`a.sc`) is dropped first.
-fn glyph_unicode(name: &[u8]) -> Glyph {
+pub(super) fn glyph_unicode(name: &[u8]) -> Glyph {
     let name = std::str::from_utf8(name).unwrap_or("");
     let name = name.split('.').next().unwrap_or(name);
     if let Some((_, text)) = tables::LIGATURES.iter().find(|(glyph, _)| *glyph == name) {

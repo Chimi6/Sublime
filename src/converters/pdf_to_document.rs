@@ -8,8 +8,8 @@ use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Location
 use crate::converters::pdf_to_text::report_text_notes;
 use crate::document::from_events::DocumentBuilder;
 use crate::event::Context;
-use crate::format::Format;
 use crate::format::formats;
+use crate::format::{Format, Setting};
 use crate::io::docx::DocxStream;
 use crate::io::html::HtmlWriter;
 use crate::io::markdown::{EventSink, MarkdownWriter};
@@ -69,6 +69,15 @@ impl Converter for PdfToDocument {
     /// formats again.
     fn drops_tables(&self) -> bool {
         true
+    }
+
+    /// The text of pages, not pictures of them.
+    fn options(&self, from: &'static Format, to: &'static Format) -> Vec<Setting> {
+        let read = from
+            .read_options
+            .iter()
+            .filter(|option| **option == Setting::Page);
+        read.chain(to.write_options).copied().collect()
     }
 
     fn convert(

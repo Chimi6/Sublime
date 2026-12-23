@@ -24,8 +24,10 @@ use crate::io::heif::{HeifNotes, HeifRowsError, read_heif_rows, read_heif_rows_f
 use crate::io::ico::{IcoNotes, IcoRows, read_ico_rows};
 use crate::io::jpeg::{DEFAULT_QUALITY, JpegError, JpegNotes, JpegRows, read_jpeg_rows};
 use crate::io::netpbm::{Kind, NetpbmNotes, NetpbmRows, read_netpbm_rows};
+#[cfg(all(feature = "pdf", not(feature = "pdf-render")))]
+use crate::io::pdf::page_jpeg;
 #[cfg(any(feature = "pdf", not(feature = "trimmed")))]
-use crate::io::pdf::{PdfDocument, PdfNotes, page_jpeg, read_pdf_rows};
+use crate::io::pdf::{PdfDocument, PdfNotes, read_pdf_rows};
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
 use crate::io::png::Collect;
 use crate::io::png::{PngError, PngNotes, PngRows, RowSink, RowsError, read_png_rows};
@@ -65,6 +67,15 @@ impl Converter for ImagePair {
     /// Images set on a PDF page have no text, so no `--font`.
     fn options(&self, _from: &'static Format, _to: &'static Format) -> Vec<crate::format::Setting> {
         let mut options = self.from.read_options.to_vec();
+        // A build that draws no pages reads one page's picture out.
+        if !cfg!(any(feature = "pdf-render", not(feature = "trimmed"))) {
+            options.retain(|option| {
+                !matches!(
+                    option,
+                    crate::format::Setting::Pages | crate::format::Setting::Dpi
+                )
+            });
+        }
         options.extend(
             self.to.write_options.iter().filter(|option| {
                 !(self.to.id == "pdf" && **option == crate::format::Setting::Font)
@@ -73,12 +84,39 @@ impl Converter for ImagePair {
         options
     }
 
+    /// A PDF's pages are pictures of their own.
+    fn splits(&self) -> bool {
+        cfg!(any(feature = "pdf-render", not(feature = "trimmed"))) && self.read == ImageFormat::Pdf
+    }
+
+    #[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+    fn convert_parts(
+        &self,
+        mut input: Input<'_>,
+        parts: &mut dyn crate::converter::Parts,
+        context: &mut Context<'_>,
+    ) -> Result<(), ConvertError> {
+        if self.read != ImageFormat::Pdf {
+            let output = parts.part("")?;
+            return self.convert(input, output, context);
+        }
+        let mut bytes = Vec::new();
+        input.read_to_end(&mut bytes)?;
+        pages::convert(&bytes, self.write, parts, self.name, context)
+    }
+
     fn convert(
         &self,
         mut input: Input<'_>,
         output: &mut dyn Write,
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
+        #[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+        if self.read == ImageFormat::Pdf {
+            let mut bytes = Vec::new();
+            input.read_to_end(&mut bytes)?;
+            return pages::convert_one(&bytes, self.write, output, self.name, context);
+        }
         // A resized JPEG is decoded and coded again: it cannot be copied.
         let resizes = context.options.resize.resizes();
         // Every pair streams: the reader hands rows to the writer and no
@@ -86,7 +124,7 @@ impl Converter for ImagePair {
         // BMP's pixel data, a WebP's bitstream, an interlaced PNG).
         match (self.read, self.write, resizes) {
             // A PDF page whose image is a plain JPEG gives its bytes.
-            #[cfg(any(feature = "pdf", not(feature = "trimmed")))]
+            #[cfg(all(feature = "pdf", not(feature = "pdf-render")))]
             (ImageFormat::Pdf, ImageFormat::Jpeg, _) => {
                 let mut pdf = Vec::new();
                 input.read_to_end(&mut pdf)?;
@@ -161,6 +199,9 @@ impl Converter for ImagePair {
         }
     }
 }
+
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+mod pages;
 
 /// What fills a writer's sink with an image: a reader, or pixels in hand.
 type Feed<'a> = dyn FnMut(&mut dyn RowSink, &mut Context<'_>) -> Result<(), ConvertError> + 'a;
@@ -943,6 +984,15 @@ struct Codec {
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
 const SVG_LOSS: &str = "the drawing becomes pixels, drawn at its own size or the one --width, --height or --scale asks for, transparent where nothing is drawn; text is set in the fonts named when they are embedded, given or installed and in others when not; animation, scripts, and foreign (HTML) content are left out, and nothing is fetched: linked pictures are not drawn; each is reported when found";
 
+#[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
+const PDF_READ: Fidelity = Fidelity::Lossy(
+    "a page becomes pixels on white paper, drawn at 150 dots an inch or as --dpi, --width, --height or --scale ask (a page that is one picture and nothing else keeps its own pixels); the first page, or those --page and --pages name, a file each; text is set in the fonts the file holds and in stand-ins for those it does not; what cannot be drawn is reported by name",
+);
+#[cfg(all(feature = "pdf", feature = "trimmed", not(feature = "pdf-render")))]
+const PDF_READ: Fidelity = Fidelity::Conditional(
+    "the chosen page's largest image is read (--page, the first by default); a page's vector content is not rendered, and other pages and images are dropped",
+);
+
 const JPEG_LOSS: &str = "JPEG is lossy: the image is re-encoded at the quality given (85 by default, 4:2:0 chroma below 90) and alpha is flattened onto white";
 
 /// How many codecs the build has: the image family's thirteen, PDF, and
@@ -1072,9 +1122,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
     Codec {
         format: &formats::PDF,
         kind: ImageFormat::Pdf,
-        read: Some(Fidelity::Conditional(
-            "the chosen page's largest image is read (--page, the first by default); a page's vector content is not rendered, and other pages and images are dropped",
-        )),
+        read: Some(PDF_READ),
         write: Some(Fidelity::Lossless),
     },
     #[cfg(any(feature = "heic", not(feature = "trimmed")))]
