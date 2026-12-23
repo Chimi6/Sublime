@@ -545,7 +545,7 @@ for (const line of readFileSync(`${directory}/cases.txt`, "utf8").split("\n")) {
   if (result.status === "no-path") continue;
   hostileCases.push({ name, bytes, from, to: target, expect });
   const ended = result.status.startsWith("converted") ? "ok" : "error";
-  check(!result.crashed && ended === expect, `hostile ${name} -> ${to}: ${result.status} ${result.message}, expected ${expect}`);
+  check(!result.crashed && (ended === expect || expect === "any"), `hostile ${name} -> ${to}: ${result.status} ${result.message}, expected ${expect}`);
 }
 
 // The threaded bundle, and the full threaded module on the same cases.
@@ -569,7 +569,7 @@ if (threadedPath) {
   for (const { name, bytes, from, to, expect } of hostileCases) {
     const result = await threaded.convert(bytes, from, to);
     const ended = result.status.startsWith("converted") ? "ok" : "error";
-    check(!result.crashed && ended === expect, `threaded hostile ${name} -> ${to}: ${result.status} ${result.message}, expected ${expect}`);
+    check(!result.crashed && (ended === expect || expect === "any"), `threaded hostile ${name} -> ${to}: ${result.status} ${result.message}, expected ${expect}`);
   }
   if (has("images")) {
     const pixels = await threaded.encodeRGBA(wide, high, rgba, "png");

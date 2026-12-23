@@ -7,6 +7,7 @@ use super::{ImageFormat, report_pdf_notes, rows_error, write_rows};
 use crate::converter::{ConvertError, Location, Parts};
 use crate::event::Context;
 use crate::image::checked::Checked;
+use crate::image::resample::Resized;
 use crate::image::size::{Fit, ResizeOptions};
 use crate::io::font::Font;
 use crate::io::pdf::PdfError;
@@ -129,10 +130,13 @@ fn page_to(
         dpi: options.dpi,
         resize: options.resize.clone(),
     };
-    if options.dpi.is_none() && !options.resize.resizes() {
-        // A page that is one picture gives it as it is.
+    if options.dpi.is_none() {
+        // A page that is one picture gives it as it is, or resized from
+        // its own pixels.
+        let resizes = options.resize.resizes();
         if let Some(picture) = pdf.only_picture(page) {
             if write == ImageFormat::Jpeg
+                && !resizes
                 && let Some(jpeg) = pdf.picture_jpeg(&picture)
             {
                 output.write_all(&jpeg)?;
@@ -143,25 +147,52 @@ fn page_to(
                 written: false,
             };
             let given = write_rows(write, &mut counted, context, &mut |sink, context| {
-                let mut checked = Checked::new(sink);
+                if !resizes {
+                    let mut checked = Checked::new(sink);
+                    let read = pdf.picture_rows(&picture, &mut checked);
+                    report_pdf_notes(read.map_err(rows_error)?, name, context);
+                    return Ok(());
+                }
+                let mut resized = Resized::new(sink, &options.resize);
+                let mut checked = Checked::new(&mut resized);
                 let read = pdf.picture_rows(&picture, &mut checked);
                 report_pdf_notes(read.map_err(rows_error)?, name, context);
+                if let Some(note) = resized.note() {
+                    context.loss(name, Location::default(), note.to_string());
+                }
                 Ok(())
             });
             match given {
                 Ok(()) => return Ok(()),
                 Err(error) if counted.written => return Err(error),
-                // Its coding is one only drawing knows: at its own size.
+                // Its coding is one only drawing knows: at its own size, or
+                // the one asked for from that.
                 Err(_) => {
-                    size.resize = ResizeOptions {
-                        width: Some(picture.width),
-                        height: Some(picture.height),
-                        fit: Some(Fit::Fill),
-                        ..ResizeOptions::default()
+                    let geometry = options.resize.geometry(picture.width, picture.height);
+                    let geometry = geometry.map_err(|error| malformed(PdfError(error)))?;
+                    let whole = [
+                        0.0,
+                        0.0,
+                        f64::from(picture.width),
+                        f64::from(picture.height),
+                    ];
+                    let (width, height) = match geometry {
+                        // Cropped: the page's own shape says of what.
+                        Some(geometry) if geometry.window != whole => (None, None),
+                        Some(geometry) => (Some(geometry.width), Some(geometry.height)),
+                        None => (Some(picture.width), Some(picture.height)),
                     };
+                    if width.is_some() {
+                        size.resize = ResizeOptions {
+                            width,
+                            height,
+                            fit: Some(Fit::Fill),
+                            ..ResizeOptions::default()
+                        };
+                    }
                 }
             }
-        } else if write == ImageFormat::Ico {
+        } else if write == ImageFormat::Ico && !resizes {
             // An icon is scaled down from its largest size.
             let sizes = options.resize.sizes.as_ref();
             let side = sizes.and_then(|sizes| sizes.last()).copied().unwrap_or(256);

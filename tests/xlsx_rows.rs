@@ -29,6 +29,8 @@ fn convert_with(
         delimiter: None,
         base: None,
         page: None,
+        pages: None,
+        dpi: None,
         font: None,
         fonts: Vec::new(),
         resize: Default::default(),

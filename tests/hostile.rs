@@ -99,7 +99,9 @@ fn audit_inputs_end_cleanly() {
         }
         let code = convert(&hostile(name), extension, &output);
         let ended = if code == 1 { "error" } else { "ok" };
-        if ended != expect {
+        // `any`: refused by a build that reads a page's image out, drawn
+        // without it (a loss) by one that draws pages.
+        if ended != expect && expect != "any" {
             failures.push(format!("{name} -> {extension}: {ended}, expected {expect}"));
         }
     }
@@ -168,7 +170,9 @@ fn generated_inputs_end_cleanly() {
         std::fs::write(&input, text).expect("input written");
         let code = convert(&input, extension, &directory);
         let ended = if code == 1 { "error" } else { "ok" };
-        if ended != expect {
+        // `any`: refused by a build that reads a page's image out, drawn
+        // without it (a loss) by one that draws pages.
+        if ended != expect && expect != "any" {
             failures.push(format!("{name} -> {extension}: {ended}, expected {expect}"));
         }
     }

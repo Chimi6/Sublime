@@ -558,7 +558,9 @@ fn chosen_pages_are_a_picture_each() {
         pages: PageRanges::parse("9-13"),
         ..ConvertOptions::default()
     };
-    let error = convert(&bytes, "png", &missing).err().expect("refused");
+    let Err(error) = convert(&bytes, "png", &missing) else {
+        panic!("a page that is not there is refused");
+    };
     assert!(error.to_string().contains("there is no page 13"), "{error}");
 }
 
