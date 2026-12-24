@@ -155,6 +155,6 @@ pub fn cues(track: &Track, sampled: bool, packets: &[u8]) -> Result<Vec<u8>, Str
         reader.finish(&mut found);
     }
     found.retain(|cue| !cue.runs.is_empty() && cue.end > cue.start);
-    found.sort_by_key(|cue| cue.start);
+    sublime::order::sort_by_key(&mut found, |cue| cue.start);
     Ok(write(&found))
 }

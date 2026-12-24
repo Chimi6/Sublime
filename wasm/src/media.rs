@@ -963,7 +963,7 @@ pub fn mux_open(text: &str) -> Result<usize, String> {
             _ => return Err(format!("unknown muxer option '{key}'")),
         }
     }
-    chapters.sort_by_key(|chapter| chapter.start);
+    sublime::order::sort_by_key(&mut chapters, |chapter| chapter.start);
     let layout = match layout {
         "end" => Layout::End,
         "reserve" => Layout::Reserve(reserve),
@@ -1107,7 +1107,7 @@ pub fn mux_subtitles(handle: usize, text: &str) -> Result<usize, String> {
 /// the chunks of their time.
 pub fn mux_cues(handle: usize, track: usize, bytes: &[u8]) -> Result<(), String> {
     let mut cues = text::read(bytes)?;
-    cues.sort_by_key(|cue| cue.start);
+    sublime::order::sort_by_key(&mut cues, |cue| cue.start);
     with_muxer(handle, |muxer| {
         if !muxer.texts.contains(&track) {
             return Err(format!("track {track} is no subtitle track"));
