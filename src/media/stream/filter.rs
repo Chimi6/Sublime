@@ -11,6 +11,7 @@ use std::io;
 use super::bridge::shared_codec;
 use super::xiph;
 use super::{Codec, Header, Kind, MAX_PACKET_BYTES, MediaSink, Notes, Packet, Track, rescale};
+use crate::io::subtitle::{self, Dialect, Lost};
 use crate::media::options::CopyOptions;
 use crate::media::{carried, said};
 
@@ -136,6 +137,10 @@ pub struct Filter<'a> {
     cut: i64,
     /// Per source track: nothing more is kept.
     ended: Vec<bool>,
+    /// Per source track: the form its cues are in, where the target
+    /// holds subtitles in another (WebM: as WebVTT alone).
+    rewritten: Vec<Option<Dialect>>,
+    lost: Lost,
     /// Nanoseconds: the latest end of any packet seen before the cut.
     latest: i64,
     notes: Notes,
@@ -179,6 +184,8 @@ impl<'a> Filter<'a> {
             holds_keyframe: false,
             cut: 0,
             ended: Vec::new(),
+            rewritten: Vec::new(),
+            lost: Lost::default(),
             latest: i64::MIN,
             notes: Notes::default(),
         }
@@ -233,7 +240,7 @@ impl<'a> Filter<'a> {
                         .is_none_or(|wanted| wanted == audio_number)
             }
             Kind::Video => !self.options.no_video,
-            Kind::Subtitle => !self.options.no_subtitles,
+            Kind::Subtitle => track.added || !self.options.no_subtitles,
             Kind::Other => true,
         }
     }
@@ -312,6 +319,32 @@ impl<'a> Filter<'a> {
             return Ok(());
         };
         let mut discard_end = packet.discard_end;
+        let mut packet = Packet { ..*packet };
+        if track.kind == Kind::Subtitle && self.options.trims() {
+            // A cue on the screen at the cut starts with it, and one on
+            // it at the end ends with it.
+            let from = track.from_nanoseconds(self.cut);
+            let ends = packet.duration.map(|duration| {
+                let ends = packet.pts.saturating_add(duration as i64);
+                match self.options.end {
+                    Some(end) => ends.min(track.from_nanoseconds(end.min(i64::MAX as u64) as i64)),
+                    None => ends,
+                }
+            });
+            packet.pts = packet.pts.max(from);
+            packet.dts = None;
+            packet.duration = ends.map(|ends| ends.saturating_sub(packet.pts).max(0) as u64);
+        }
+        let rewritten;
+        if let Some(dialect) = self.rewritten.get(packet.track).copied().flatten() {
+            let cue = subtitle::decode(dialect, packet.data, 0, 0, &mut self.lost);
+            if cue.runs.is_empty() {
+                return Ok(());
+            }
+            rewritten = subtitle::encode_webvtt(&cue, &mut self.lost);
+            packet.data = &rewritten;
+            packet.origin = None;
+        }
         if let Some(end) = self.options.end {
             let end_ticks = track.from_nanoseconds(end.min(i64::MAX as u64) as i64);
             if packet.pts >= end_ticks {
@@ -368,6 +401,10 @@ impl<'a> Filter<'a> {
             let end = pts.saturating_add(duration.unwrap_or(0) as i64);
             let threshold = cut.saturating_sub(OPUS_PREROLL as i64);
             return track.to_nanoseconds(end) > threshold;
+        }
+        if track.kind == Kind::Subtitle {
+            let end = pts.saturating_add(duration.unwrap_or(0) as i64);
+            return track.to_nanoseconds(end) > cut;
         }
         track.to_nanoseconds(pts) >= cut
     }
@@ -501,6 +538,7 @@ impl MediaSink for Filter<'_> {
     fn start(&mut self, header: &Header) -> io::Result<()> {
         let mut tracks = Vec::new();
         self.map = Vec::with_capacity(header.tracks.len());
+        self.rewritten = vec![None; header.tracks.len()];
         if let Some(conflict) = self.options.conflict() {
             return Err(super::cannot_hold(conflict));
         }
@@ -557,7 +595,16 @@ impl MediaSink for Filter<'_> {
                 continue;
             }
             self.map.push(Some(tracks.len()));
-            tracks.push(track.clone());
+            let mut track = track.clone();
+            if self.target_id == "webm"
+                && let Some(dialect) = track.codec.dialect()
+                && dialect != Dialect::WebVtt
+            {
+                self.rewritten[place] = Some(dialect);
+                track.codec = Codec::WebVtt;
+                track.private = Vec::new();
+            }
+            tracks.push(track);
         }
         if let Some(wanted) = self.options.audio_track
             && !self.options.no_audio
@@ -714,6 +761,10 @@ impl MediaSink for Filter<'_> {
         self.inner.finish()
     }
 
+    fn wants(&self, track: usize) -> bool {
+        self.takes(track)
+    }
+
     fn done(&self) -> bool {
         if self.inner.done() {
             return true;
@@ -729,6 +780,9 @@ impl MediaSink for Filter<'_> {
 
     fn notes(&mut self, notes: &mut Notes) {
         notes.append(std::mem::take(&mut self.notes));
+        for loss in std::mem::take(&mut self.lost).sentences() {
+            notes.lose(loss);
+        }
         self.inner.notes(notes);
     }
 }

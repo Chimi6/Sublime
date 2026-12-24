@@ -958,7 +958,7 @@ export class Sublime {
    *   const { size } = mux.finish();
    *
    * `format` is "mp4", "mov", "m4a", "webm" or "mkv". WebM holds VP8,
-   * VP9, AV1, Opus and Vorbis, and a track of anything else is refused
+   * VP9, AV1, Opus, Vorbis and WebVTT, and a track of anything else is refused
    * when it is added; WebM and Matroska have one layout (leave `layout`
    * out) and take no `rotation`. `options`:
    *
@@ -990,6 +990,9 @@ export class Sublime {
    * - `chapters`: `[{ atUs, title }]`, microseconds from the start of the
    *   file: in MP4 and MOV a list (`chpl`) and the text track QuickTime
    *   reads, in Matroska and WebM their Chapters.
+   * - `subtitles`: `[{ language, name, default, forced, codec, cues }]`, a
+   *   subtitle track each, `cues` being `{ startUs, endUs, text }`: what
+   *   `addSubtitleTrack` takes. Not in M4A.
    * - `cover`: `{ bytes }`, a JPEG or a PNG, in MP4, M4A and Matroska.
    * - `onData(bytes, position)`: called with each piece of the file and
    *   where it belongs. Positions go up, except at `finish`, which goes
@@ -1004,7 +1007,7 @@ export class Sublime {
    * See `Muxer` in `sublime-media.js` for `addTrack`, `addChunk`,
    * `addDescription` and `copySamples` (a source's samples as they are,
    * which come to `onData` as `{ blob, start, end, position }`),
-   * `addVideoChunk`, `addAudioChunk`, `finish` and `close`. Chunks are
+   * `addSubtitleTrack`, `addCues`, `addVideoChunk`, `addAudioChunk`, `finish` and `close`. Chunks are
    * written in the order they are given: interleave the tracks by time
    * (encoders running side by side do).
    */

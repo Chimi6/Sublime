@@ -109,6 +109,8 @@ mod encode;
 mod media;
 #[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
 mod pages;
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+mod text;
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
 mod trace;
 
@@ -538,14 +540,19 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 options.images = Some(images);
                 given.push(Setting::Images);
             }
-            "audio-track" => {
+            "audio-track" | "subtitle-track" => {
                 let track = value
                     .parse::<u32>()
                     .ok()
                     .filter(|track| *track > 0)
                     .ok_or_else(|| invalid("a track number from 1"))?;
-                options.copy.audio_track = Some(track);
-                given.push(Setting::AudioTrack);
+                if key == "audio-track" {
+                    options.copy.audio_track = Some(track);
+                    given.push(Setting::AudioTrack);
+                } else {
+                    options.copy.subtitle_track = Some(track);
+                    given.push(Setting::SubtitleTrack);
+                }
             }
             "rotate" => {
                 let turn =
@@ -581,6 +588,12 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                     .trace
                     .set(key, value)
                     .ok_or_else(|| invalid(TraceOptions::expected(key)))?;
+            }
+            "subtitles" => {
+                return Err(
+                    "subtitles is not an option here: the module reads no files; createMuxer takes subtitle tracks and their cues"
+                        .to_string(),
+                );
             }
             "font" => {
                 return Err(
@@ -1899,6 +1912,62 @@ pub unsafe extern "C" fn mux_track(
         )
     };
     handle_or_message(text.and_then(|text| media::mux_track(handle as usize, text, description)))
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Adds a subtitle track to muxer `handle`, before its first chunk:
+/// lines of `codec=` (`text`, the default, or `webvtt`), `language=`,
+/// `name=`, `default=true`, `forced=true`. Returns the track's number, or
+/// -1 and why not.
+///
+/// # Safety
+///
+/// The pointer and length must describe a region the host wrote into
+/// memory from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mux_subtitles(
+    handle: u32,
+    options_ptr: *const u8,
+    options_len: usize,
+) -> i32 {
+    // SAFETY: the caller upholds the contract above.
+    let text = unsafe { host_text(options_ptr, options_len) };
+    handle_or_message(text.and_then(|text| media::mux_subtitles(handle as usize, text)))
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// Gives subtitle track `track` of muxer `handle` cues, laid out as
+/// `text.rs` says; any time before `mux_finish`, in order of their start
+/// from one call to the next. Nothing is written by it. 0, or 1 and why
+/// not.
+///
+/// # Safety
+///
+/// `ptr` and `len` must describe a region the host wrote into memory
+/// from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mux_cues(handle: u32, track: u32, ptr: *const u8, len: usize) -> u32 {
+    // SAFETY: the caller upholds the contract above.
+    let cues = unsafe { std::slice::from_raw_parts(ptr, len) };
+    done_or_message(media::mux_cues(handle as usize, track as usize, cues))
+}
+
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+/// The cues of subtitle track `track` (its place among the tracks) of
+/// opened file `handle`, from its packets as the host read them: both
+/// laid out as `text.rs` says, the cues in the output buffer. 0, or 1 and
+/// why not.
+///
+/// # Safety
+///
+/// `ptr` and `len` must describe a region the host wrote into memory
+/// from `alloc` and keeps alive for the whole call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn demux_text(handle: u32, track: u32, ptr: *const u8, len: usize) -> u32 {
+    // SAFETY: the caller upholds the contract above.
+    let packets = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let cues = demux::text(handle as usize, track as usize, packets);
+    done_or_message(cues.map(|cues| OUTPUT.with(|buffer| *buffer.borrow_mut() = cues)))
 }
 
 #[cfg(any(feature = "media", not(feature = "trimmed")))]
@@ -3227,6 +3296,7 @@ fn option_json(json: &mut String, option: &Setting) {
         | Setting::Delimiter
         | Setting::Font
         | Setting::Sizes
+        | Setting::Subtitles
         | Setting::Pages => {
             json.push_str(",\"type\":\"text\"")
         }
@@ -3236,7 +3306,9 @@ fn option_json(json: &mut String, option: &Setting) {
         | Setting::StripMetadata
         | Setting::DropUnsupported
         | Setting::AdtsTags => json.push_str(",\"type\":\"boolean\",\"default\":false"),
-        Setting::AudioTrack => json.push_str(",\"type\":\"integer\",\"min\":1"),
+        Setting::AudioTrack | Setting::SubtitleTrack => {
+            json.push_str(",\"type\":\"integer\",\"min\":1")
+        }
         Setting::Rotate => {
             json.push_str(",\"type\":\"choice\",\"values\":[\"90\",\"180\",\"270\"]")
         }
@@ -3325,7 +3397,10 @@ pub extern "C" fn formats() -> usize {
             ("write_options", format.write_options),
         ] {
             json.push_str(&format!(",\"{key}\":["));
-            let offered = options.iter().filter(|option| **option != Setting::Font);
+            // Both name a file on disk, which a page has none of.
+            let offered = options
+                .iter()
+                .filter(|option| !matches!(option, Setting::Font | Setting::Subtitles));
             for (position, option) in offered.enumerate() {
                 if position > 0 {
                     json.push(',');

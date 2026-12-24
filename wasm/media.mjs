@@ -41,6 +41,13 @@ const counting = (bytes) => {
   };
   return source;
 };
+/** The Matroska fixture with subtitles, which it now says are pictures (PGS): what no container but Matroska holds. */
+const pictured = () => {
+  const bytes = new Uint8Array(readFileSync("tests/fixtures/containers/h264-aac-srt.mkv"));
+  const at = Buffer.from(bytes).indexOf("S_TEXT/UTF8");
+  bytes.set(new TextEncoder().encode("S_HDMV/PGS\0"), at);
+  return bytes;
+};
 const rejects = async (run) => {
   try {
     await run();
@@ -104,11 +111,10 @@ check(inTransport.brand === "mpegts" && inTransport.tracks.map((track) => track.
 check(await rejects(() => sublime.probe(new Blob([container("h264-aac-srt.mkv").slice(0, 40)]))), "probe rejects a Matroska file cut in its header");
 // A file without an index is copied by reading it through, and comes
 // out as convert writes it (wasm/remux.mjs holds every pair to that).
-// (Its subtitle track is not something MP4 takes from Matroska: dropped
-// here, on request. Without the request the copy is refused: below.)
-const whole = await sublime.convert(container("h264-aac-srt.mkv"), "mkv", "mp4", { dropUnsupported: true });
-check(whole.status === "converted-with-loss" && new TextDecoder().decode(whole.bytes.slice(4, 8)) === "ftyp", `mkv -> mp4, whole: ${whole.status} ${whole.message}`);
-const through = await sublime.remux(new Blob([container("h264-aac-srt.mkv")]), "mkv", "mp4", { dropUnsupported: true });
+// (Its subtitle track is rewritten as MP4's timed text.)
+const whole = await sublime.convert(container("h264-aac-srt.mkv"), "mkv", "mp4");
+check(whole.status.startsWith("converted") && new TextDecoder().decode(whole.bytes.slice(4, 8)) === "ftyp", `mkv -> mp4, whole: ${whole.status} ${whole.message}`);
+const through = await sublime.remux(new Blob([container("h264-aac-srt.mkv")]), "mkv", "mp4");
 check(through.status === whole.status && through.message === whole.message && through.blob !== null && through.pieces.length === 0, `a Matroska file is copied by reading it through: ${through.status} ${through.message}`);
 check(through.blob && same(new Uint8Array(await through.blob.arrayBuffer()), whole.bytes), "mkv -> mp4 read through is convert's bytes");
 // A run of the source handed over in many rounds (a pass reads four
@@ -172,7 +178,7 @@ const unplanned = await sublime.remux(new Blob([clip]), "mp4", "mkv");
 const unplannedWanted = await sublime.convert(clip, "mp4", "mkv");
 check(unplanned.status === unplannedWanted.status && unplanned.pieces.length === 0 && unplanned.blob && same(new Uint8Array(await unplanned.blob.arrayBuffer()), unplannedWanted.bytes), `mp4 -> mkv is read through: ${unplanned.status} ${unplanned.message}`);
 const fromWhole = await sublime.probe(new Blob([whole.bytes]));
-check(fromWhole.tracks.length === 2 && fromWhole.tracks[0].samples === 50 && fromWhole.tracks[1].samples === 95, `the MP4 made from it holds its packets: ${JSON.stringify(fromWhole.tracks)}`);
+check(fromWhole.tracks.length === 3 && fromWhole.tracks[2].kind === "subtitle" && fromWhole.tracks[0].samples === 50 && fromWhole.tracks[1].samples === 95, `the MP4 made from it holds its packets: ${JSON.stringify(fromWhole.tracks)}`);
 const backAgain = await sublime.convert(whole.bytes, "mp4", "webm");
 check(backAgain.status === "failed" || backAgain.status === "no-path" || backAgain.status.startsWith("converted"), "mp4 -> webm ends cleanly");
 const toMatroska = await sublime.convert(clip, "mp4", "mkv");
@@ -492,21 +498,21 @@ check(await rejects(async () => {
 
 // --- a stream the target cannot hold: refused, with an error a page can act on ---
 {
-  const matroska = container("h264-aac-srt.mkv");
+  const matroska = pictured();
   const vorbis = container("vp9-vorbis.webm");
   // Every stream WebM cannot hold, not the first alone.
   const refused = await sublime.convert(matroska, "mkv", "webm");
-  check(refused.status === "failed" && refused.bytes.length === 0 && refused.crashed === false, `mkv (H.264, AAC, SubRip) -> webm is refused: ${refused.status} ${refused.message}`);
+  check(refused.status === "failed" && refused.bytes.length === 0 && refused.crashed === false, `mkv (H.264, AAC, PGS) -> webm is refused: ${refused.status} ${refused.message}`);
   check(JSON.stringify(refused.error) === JSON.stringify({
     code: "stream-unsupported",
     target: "webm",
     streams: [
       { index: 0, kind: "video", codec: "h264", holdableIn: ["mkv", "mp4", "mov"] },
       { index: 1, kind: "audio", codec: "aac", holdableIn: ["mkv", "mp4", "mov", "m4a"] },
-      { index: 2, kind: "subtitle", codec: "text", holdableIn: ["mkv"] },
+      { index: 2, kind: "subtitle", codec: "mkv:S_HDMV/PGS", holdableIn: ["mkv"] },
     ],
   }), `the refusal lists every stream: ${JSON.stringify(refused.error)}`);
-  check(refused.message === "webm cannot hold track 1 (video, h264; mkv, mp4 and mov can) or track 2 (audio, aac; mkv, mp4, mov and m4a can) or track 3 (subtitle, text; mkv can). Streams are copied, never re-encoded: convert to a container that holds them, leave the tracks out (noVideo, noAudio, noSubtitles), or pass dropUnsupported to drop what webm cannot hold (each reported as a loss)", `the message names the options as a page passes them: ${refused.message}`);
+  check(refused.message === "webm cannot hold track 1 (video, h264; mkv, mp4 and mov can) or track 2 (audio, aac; mkv, mp4, mov and m4a can) or track 3 (subtitle, mkv:S_HDMV/PGS; mkv can). Streams are copied, never re-encoded: convert to a container that holds them, leave the tracks out (noVideo, noAudio, noSubtitles), or pass dropUnsupported to drop what webm cannot hold (each reported as a loss)", `the message names the options as a page passes them: ${refused.message}`);
   // A copy read through says the same, in the same words.
   const refusedThrough = await sublime.remux(new Blob([matroska]), "mkv", "webm");
   check(refusedThrough.status === "failed" && refusedThrough.message === refused.message && JSON.stringify(refusedThrough.error) === JSON.stringify(refused.error), `remux read through refuses in a page's words: ${refusedThrough.message}`);
@@ -529,7 +535,7 @@ check(await rejects(async () => {
   }
   // The subtitles left out, by either name, from convert and remux.
   for (const options of [{ noSubtitles: true }, { "no-subtitles": true }]) {
-    for (const [bytes, from, to] of [[matroska, "mkv", "mp4"], [fixture("subtitle.mp4"), "mp4", "mkv"], [fixture("subtitle.mp4"), "mp4", "mp4"]]) {
+    for (const [bytes, from, to] of [[container("h264-aac-srt.mkv"), "mkv", "mp4"], [fixture("subtitle.mp4"), "mp4", "mkv"], [fixture("subtitle.mp4"), "mp4", "mp4"]]) {
       const what = `${from} -> ${to} ${JSON.stringify(options)}`;
       const made = await sublime.convert(bytes, from, to, options);
       check(made.status === "converted-with-loss" && made.losses.includes("the subtitle track (text) was left out"), `${what}: ${made.status} ${JSON.stringify(made.losses)} ${made.message}`);
@@ -551,7 +557,6 @@ check(await rejects(async () => {
     [vorbis, "webm", "m4a", { dropUnsupported: true }, [1]],
     [vorbis, "webm", "mp4", { dropUnsupported: true, noVideo: true }, [1]],
     [matroska, "mkv", "webm", { dropUnsupported: true }, [0, 1, 2]],
-    [fixture("subtitle.mp4"), "mp4", "mov", { dropUnsupported: true, noVideo: true, noAudio: true }, [2]],
   ]) {
     const what = `${from} -> ${to} ${JSON.stringify(options)}`;
     const empty = await sublime.convert(bytes, from, to, options);
@@ -583,17 +588,12 @@ check(await rejects(async () => {
   check(sound.status === "converted-with-loss" && sound.error === null && sound.losses.join() === "the video track (vp8) was left out", `webm -> ogg leaves the picture out: ${sound.status} ${JSON.stringify(sound.losses)}`);
   const noSound = await sublime.convert(clip, "mp4", "ogg");
   check(noSound.status === "failed" && JSON.stringify(noSound.error?.streams) === JSON.stringify([{ index: 1, kind: "audio", codec: "aac", holdableIn: ["mkv", "mp4", "mov", "m4a"] }]), `mp4 (H.264, AAC) -> ogg is refused for the sound alone: ${noSound.status} ${JSON.stringify(noSound.error)}`);
-  // The planned copy says the same as the conversion.
+  // Subtitles cross between MP4 and MOV, planned as converted.
   const subtitled = fixture("subtitle.mp4");
   const whole = await sublime.convert(subtitled, "mp4", "mov");
   const planned = await sublime.remux(new Blob([subtitled]), "mp4", "mov");
-  check(whole.status === "failed" && whole.error?.code === "stream-unsupported" && whole.error.target === "mov" && whole.error.streams.length === 1 && whole.error.streams[0].kind === "subtitle" && whole.error.streams[0].holdableIn.join() === "mp4", `mp4 with subtitles -> mov is refused: ${whole.status} ${JSON.stringify(whole.error)}`);
-  check(planned.status === "failed" && planned.blob === null && planned.pieces.length === 0 && JSON.stringify(planned.error) === JSON.stringify(whole.error) && planned.message === whole.message, `remux refuses as convert does: ${planned.status} ${planned.message} ${JSON.stringify(planned.error)}`);
-  for (const options of [{ dropUnsupported: true }, { "drop-unsupported": true }]) {
-    const dropped = await sublime.remux(new Blob([subtitled]), "mp4", "mov", options);
-    const converted = await sublime.convert(subtitled, "mp4", "mov", options);
-    check(dropped.status === "converted-with-loss" && dropped.error === null && dropped.losses.some((loss) => loss.includes("(subtitle, text) was dropped: mov does not hold it")) && same(new Uint8Array(await dropped.blob.arrayBuffer()), converted.bytes), `remux ${JSON.stringify(options)} drops the subtitles and says so: ${dropped.status} ${JSON.stringify(dropped.losses)}`);
-  }
+  check(whole.status === "converted" && planned.status === whole.status && same(new Uint8Array(await planned.blob.arrayBuffer()), whole.bytes), `mp4 with subtitles -> mov: ${whole.status} ${whole.message}, ${planned.status} ${planned.message}`);
+  check((await sublime.probe(new Blob([whole.bytes]))).tracks.map((track) => track.kind).join() === "video,audio,subtitle", "the MOV holds the subtitles");
   check((await sublime.remux(new Blob([clip]), "mp4", "mov")).error === null, "a planned copy that worked has no error");
 }
 

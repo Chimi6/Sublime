@@ -125,6 +125,17 @@ pub const JPEG_SCANS: u64 = 1 << 31;
 /// The most bytes a SQLite database's schema (the names and the SQL of
 /// its tables) may take: it is held whole. Real ones are kilobytes.
 pub const SQLITE_SCHEMA: u64 = 64 << 20;
+
+/// The most bytes of subtitle cues held at once: a file put into a video
+/// (its cues are sorted by time), one in UTF-16, the cues a page adds. A
+/// film's are a tenth of a megabyte.
+pub const SUBTITLES_HELD: u64 = 256 << 20;
+
+/// The bytes that cues shown at the same time as others may add to an
+/// MP4's text track, whose samples each hold all that is shown at once:
+/// past them a cue is cut short where the next one starts.
+pub const SUBTITLES_REPEATED: u64 = 64 << 20;
+
 /// The most pixels a picture is traced at: a larger one is held at a
 /// half, a third and so on of its size (its paths keep the whole one's).
 pub const TRACE_PIXELS: u64 = 1 << 24;

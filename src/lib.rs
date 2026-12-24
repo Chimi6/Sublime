@@ -32,6 +32,7 @@ pub mod media;
 // name in every build.
 #[cfg(not(any(feature = "media", not(feature = "trimmed"))))]
 pub mod media {
+    pub mod language;
     pub mod options;
 }
 pub mod order;

@@ -13,6 +13,7 @@ use std::io;
 
 use super::MatroskaMuxer;
 use crate::audio::Metadata;
+use crate::io::subtitle::{self, Cue, Dialect, Loss, Lost};
 use crate::media::stream::bridge;
 use crate::media::stream::{Chapter, Codec, Header, Kind, Packet, Track, cannot_hold, rescale};
 
@@ -49,7 +50,7 @@ pub fn track_from(shared: &crate::media::Track, number: u32, webm: bool) -> Resu
     track.timescale = TIMESCALE;
     if !super::holds(&track, webm) {
         let held = if webm {
-            "WebM does not hold it (it holds VP8, VP9, AV1, Opus and Vorbis)"
+            "WebM does not hold it (it holds VP8, VP9, AV1, Opus, Vorbis and WebVTT)"
         } else {
             "Matroska has no name for it"
         };
@@ -162,6 +163,12 @@ pub struct PushMuxer {
     discard: Vec<u64>,
     /// How long each track's last written chunk lasted.
     lasted: Vec<u64>,
+    /// The form of each subtitle track's cues. They wait for the other
+    /// tracks' chunks, which do not wait for them.
+    texts: Vec<Option<Dialect>>,
+    /// The time each track's last cue starts at.
+    last_cue: Vec<i64>,
+    lost: Lost,
     output: Vec<u8>,
     /// Bytes handed out by `take` so far.
     taken: u64,
@@ -210,6 +217,13 @@ impl PushMuxer {
             held,
             discard: vec![0; header.tracks.len()],
             lasted: vec![0; header.tracks.len()],
+            texts: header
+                .tracks
+                .iter()
+                .map(|track| track.codec.dialect())
+                .collect(),
+            last_cue: vec![i64::MIN; header.tracks.len()],
+            lost: Lost::default(),
             output,
             taken: 0,
             finished: false,
@@ -243,6 +257,50 @@ impl PushMuxer {
         self.release(false)
     }
 
+    /// Takes a cue of subtitle track `track`, its times in microseconds
+    /// on the other tracks' clock, in order of their start. It is
+    /// written among the other tracks' chunks of its time; a cue given
+    /// after them goes where the file is then.
+    pub fn add_cue(&mut self, track: usize, cue: &Cue) -> io::Result<()> {
+        if self.finished {
+            return Err(cannot_hold("the muxer is finished"));
+        }
+        let Some(dialect) = self.texts.get(track).copied().flatten() else {
+            return Err(cannot_hold(format!("there is no subtitle track {track}")));
+        };
+        if cue.start.abs() > subtitle::LATEST || cue.end.abs() > subtitle::LATEST {
+            return Err(cannot_hold("a subtitle cue's time is out of range"));
+        }
+        self.lost.next_cue();
+        let start = cue.start.max(0);
+        let blank = cue.runs.iter().all(|run| run.text.trim().is_empty());
+        if blank || cue.end <= start {
+            self.lost.mark(Loss::Empty);
+            return Ok(());
+        }
+        if start < self.last_cue[track] {
+            return Err(cannot_hold(
+                "a subtitle cue starts before the one given last: cues come in order of their start",
+            ));
+        }
+        self.last_cue[track] = start;
+        let data = subtitle::encode(dialect, cue, &mut self.lost);
+        self.queued_bytes[track] += data.len();
+        self.queues[track].push_back(Queued {
+            time: start,
+            // Shown for a millisecond at the least: what a block says.
+            duration: Some((cue.end - start).max(1000) as u64),
+            keyframe: true,
+            data,
+        });
+        Ok(())
+    }
+
+    /// What the subtitles lost on their way in.
+    pub fn losses(&self) -> Vec<String> {
+        self.lost.sentences()
+    }
+
     /// Writes queued chunks in order of time: while every track has one
     /// waiting, or a track has waited long enough, or all of them at
     /// the end.
@@ -251,7 +309,16 @@ impl PushMuxer {
             let mut earliest: Option<(usize, i64)> = None;
             let mut every_track_waits = true;
             let mut overdue = false;
+            let mut earliest_cue: Option<(usize, i64)> = None;
             for (index, queue) in self.queues.iter().enumerate() {
+                if self.texts[index].is_some() {
+                    if let Some(first) = queue.front()
+                        && earliest_cue.is_none_or(|(_, time)| first.time < time)
+                    {
+                        earliest_cue = Some((index, first.time));
+                    }
+                    continue;
+                }
                 let (Some(first), Some(last)) = (queue.front(), queue.back()) else {
                     every_track_waits = false;
                     continue;
@@ -263,12 +330,13 @@ impl PushMuxer {
                 overdue |=
                     last.time - first.time > QUEUE_SPAN || self.queued_bytes[index] > QUEUE_BYTES;
             }
-            let Some((index, _)) = earliest else {
-                return Ok(());
+            let index = match (earliest, earliest_cue) {
+                (Some(_), _) if !(all || every_track_waits || overdue) => return Ok(()),
+                (Some((_, time)), Some((cue, shown))) if shown <= time => cue,
+                (Some((index, _)), _) => index,
+                (None, Some((cue, _))) if all => cue,
+                _ => return Ok(()),
             };
-            if !(all || every_track_waits || overdue) {
-                return Ok(());
-            }
             let Some(chunk) = self.queues[index].pop_front() else {
                 return Ok(());
             };
@@ -277,6 +345,7 @@ impl PushMuxer {
             // by itself, or by the one before it.
             let lasts = self.queues[index]
                 .front()
+                .filter(|_| self.texts[index].is_none())
                 .and_then(|next| u64::try_from(next.time - chunk.time).ok())
                 .filter(|gap| *gap > 0)
                 .or(chunk.duration)

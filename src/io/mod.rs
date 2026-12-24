@@ -158,6 +158,8 @@ pub mod sheets;
 pub mod snappy;
 #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 pub mod sqlite;
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+pub mod subtitle;
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
 pub mod svg;
 #[cfg(any(

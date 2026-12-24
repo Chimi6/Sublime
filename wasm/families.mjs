@@ -17,7 +17,7 @@ export const FAMILIES = {
   animation: ["apng"],
   audio: ["wav", "aiff", "flac", "mp3", "aac"],
   wma: ["wma"],
-  media: ["mp4", "mov", "m4a", "3gp", "mkv", "webm", "ogg", "opus", "ts"],
+  media: ["mp4", "mov", "m4a", "3gp", "mkv", "webm", "ogg", "opus", "ts", "srt", "vtt", "ass"],
   game: ["z64", "v64", "n64"],
 };
 export const CARRIES = {

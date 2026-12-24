@@ -64,6 +64,7 @@ muxer writes. Hostile inputs: `scripts/gen-media-hostile.py`.
 | `--no-audio` | leaves the audio tracks out |
 | `--no-video` | leaves the video tracks out (what writing `.m4a` does by itself) |
 | `--no-subtitles` | leaves the subtitle tracks out; the text track that names the chapters stays |
+| `--subtitles <file>` | puts a subtitle file (srt, vtt, ass) in as a timed-text track: `DOCS/formats/subtitles.md` |
 | `--audio-track <n>` | keeps only the nth audio track, from 1 |
 | `--drop-unsupported` | drops each video, audio or subtitle track the target cannot hold, with a loss; without it a copy with such a track is refused (exit code 1), naming each track and the containers that hold it: `DOCS/formats/media.md`, "A stream the target cannot hold" |
 | `--strip-metadata` | leaves out tags, cover art, creation dates, track and handler names, timed-metadata tracks |
@@ -286,8 +287,9 @@ reads both back.
   (media in another file) is refused. A track whose samples use more
   than one sample description is refused by the reader, though the push
   muxer writes such files.
-- Between QuickTime and ISO: subtitle, timecode and timed-metadata
-  tracks are left out (a loss); a codec with no description in the
+- Between QuickTime and ISO: timed text (`tx3g`) is copied, other text
+  rewritten as it, closed captions refused, chapters' text copied;
+  timecode and timed-metadata tracks are left out (a loss); a codec with no description in the
   other family is refused (ProRes into MP4); QuickTime holds no cover
   art and no free-form tags.
 - Boxes the reader does not model are left behind: top-level `uuid` and

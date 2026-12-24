@@ -179,6 +179,10 @@ pub struct TrackInfo {
     pub language: String,
     pub name: String,
     pub enabled: bool,
+    /// As `media::Track` says them, of subtitles.
+    pub default: bool,
+    pub forced: bool,
+    pub chapters: bool,
     pub edits: Vec<EditInfo>,
     /// Where the track's first presented sample sits on the movie's
     /// clock, in microseconds.

@@ -1112,13 +1112,16 @@ sublime.convert(bytes, "mp4", "mp4", { stripMetadata: true }); // no GPS, device
 sublime.convert(bytes, "mp4", "mp4", { rotate: 90 });          // turn the picture (metadata only)
 sublime.convert(bytes, "mkv", "webm", { start: 12.5, end: "1:30" }); // cut, from the key frame before
 sublime.convert(bytes, "mov", "mp4", { layout: "fragmented" }); // for Media Source Extensions
+sublime.convert(bytes, "mkv", "vtt");                          // its subtitles, for a <track> beside the video
+sublime.convert(bytes, "srt", "vtt");                          // a subtitle file into the other kind
 sublime.convert(recording, "webm", "webm");                    // a MediaRecorder file gets its index and length
 ```
 
 Not every container holds every codec: WebM holds VP8, VP9, AV1, Opus
 and Vorbis; an Opus file one Opus stream; MP4 has no place for Vorbis,
-Theora or MPEG-2 video; subtitle tracks do not cross between MP4 and the
-others yet. A copy never re-encodes, so a file with a video, audio or
+Theora or MPEG-2 video. Subtitles of text go with the video between all of
+them, rewritten as the target holds them (`DOCS/formats/subtitles.md`);
+subtitles that are pictures (PGS, VobSub) stay in Matroska. A copy never re-encodes, so a file with a video, audio or
 subtitle stream the target cannot hold is **refused**, before anything
 is written: `status` is `failed` and `error` says which streams and what
 holds each (see Errors below). A whole stream does not vanish unasked: a
@@ -1141,9 +1144,10 @@ each, as for any format; a name may be written `noAudio` or
 |---|---|---|---|
 | `no-audio` | boolean | leaves the audio tracks out | every container that holds video |
 | `no-video` | boolean | leaves the video tracks out (writing `m4a` does it by itself) | the same |
-| `no-subtitles` | boolean | leaves the subtitle tracks out (a film with subtitles into `mp4`, which cannot hold them); chapters are not subtitles and stay where the target holds them | the same |
+| `no-subtitles` | boolean | leaves the subtitle tracks out; chapters are not subtitles and stay where the target holds them | the same |
 | `audio-track` | integer, from 1 | keeps only that audio track | all |
 | `drop-unsupported` | boolean | drops each video, audio or subtitle stream the target cannot hold, with a loss, where the copy is otherwise refused | all |
+| `subtitle-track` | integer, from 1 | which text subtitle track to take out; the first when absent | a video into `srt` or `vtt` |
 | `strip-metadata` | boolean | leaves out tags, cover art, creation dates, names, chapter titles, timed-metadata tracks | all |
 | `start`, `end` | time: seconds, or `"[h:]m:s"` | the stretch kept; the picture starts at the key frame at or before `start` (up to one group of pictures early), Opus is cut to the sample, and the output's times start at zero | all, but not into MP4, MOV or M4A from another family: convert first, then cut |
 | `rotate` | `90`, `180`, `270` | turns the picture clockwise, on top of any turn it has; no frame is touched | into MP4 and MOV |
@@ -1216,11 +1220,10 @@ M4A, 3GP, Matroska, WebM, Ogg, Opus files and MPEG-TS:
 
 ```js
 // Matroska to MP4: streams copied, the file never in the module's memory.
-const out = await sublime.remux(file, "mkv", "mp4", { dropUnsupported: true });
+const out = await sublime.remux(file, "mkv", "mp4");
 if (out.status.startsWith("converted")) {
   download(out.blob, "film.mp4"); // in Firefox, a large file: blob: false and writeTo (below)
-  // out.losses: the subtitle track, chapters and attachments, when it had any
-  // (without dropUnsupported a file with subtitles is refused: see Errors)
+  // out.losses: chapters, attachments, where subtitles stood, when it had any
 }
 ```
 
@@ -1540,6 +1543,8 @@ A track (`DemuxTrack`):
 | `language`, `name` | when stated (`language` is left out for `und`; `name` is the track's `name` atom or its handler's name) |
 | `enabled` | the track header's flag |
 | `edits` | the edit list: `{ mediaTicks, durationTicks, rate }`, all in the track's timescale; `mediaTicks` is -1 for a gap |
+| `default`, `forced` | a subtitle track's: shown unasked; shown with subtitles off |
+| `chapters` | a subtitle track's: it is the text that names an MP4's chapters, not subtitles |
 | `startUs` | where the track's first presented sample sits on the movie's clock, in microseconds: the gaps its edit list starts with, and how far its first sample lies past the media time the list plays from. A track without an edit list starts at its first sample's time. What `probeAudio` gives as `startOffsetUs` for the same track |
 
 A video track also has:
@@ -1641,6 +1646,15 @@ OBUs, VP8 and VP9 frames (superframes whole), raw AAC access units, Opus
 packets. Samples that lie within 64 KB of one another are read with one
 read of the source and cut apart.
 
+- **Subtitles.** `cues(trackId)` resolves to the cues of a subtitle track
+  in order of their start: `{ startUs, endUs, text, markup, id, settings }`,
+  on the movie's clock. `text` is plain; `markup` is the same as WebVTT cue
+  text, with its bold, italic, underlined and coloured parts; `id` and
+  `settings` are WebVTT's, empty from anything else. Timed text (`tx3g`,
+  QuickTime's `text`), WebVTT, SubRip and, for its text, SubStation Alpha
+  are read; a track of pictures rejects with `codec-unsupported`. They are
+  what a muxer's `addCues` takes. `read` gives a track's packets as they are
+  stored, but a Matroska WebVTT track's as WebM has them.
 - **Memory.** The module keeps the file's index, 25 bytes a sample (to
   check flags and to say where packets lie): 7 MB for an hour of 30
   frames a second with its sound. A `SampleIndex` is 29 bytes a sample
@@ -1652,9 +1666,10 @@ read of the source and cut apart.
   index, boxes that do not add up, a Matroska file without tracks, a
   transport stream without a program), `not-video` (not a file told
   apart here), `container-unsupported` (with `container`: `ogg`,
-  `flac`) or `failed` (an encrypted file, a reference movie, a
+  `flac`), `codec-unsupported` (with `codec`: `cues` of a track that is
+  not text) or `failed` (an encrypted file, a reference movie, a
   track whose samples change description part way, a file none of whose
-  tracks can be read, a demuxer that is closed). `codec-unsupported` is not raised here: a track of any codec
+  tracks can be read, a demuxer that is closed). A track of any codec
   is handed out as it is stored, and `VideoDecoder.isConfigSupported`
   says what the browser decodes. A track id the file does not have and a
   `first` or `count` that is not a whole number are `RangeError`s.
@@ -1865,7 +1880,7 @@ differs for WebM and Matroska is said under "WebM and Matroska" below.
   of video at 30 frames a second with its audio; `expectedDuration`
   reserves 64 KiB and 3 KiB a second, enough at 60 frames a second.
   `sublime.estimateIndexBytes({ videoSamples, audioSamples, keyframes,
-  chunks, reordered, variableFrameRate, descriptions, chapters })` gives the most the index can
+  chunks, reordered, variableFrameRate, descriptions, chapters, cues })` gives the most the index can
   take for a file of so many samples (4 bytes a sample, 4 a key frame,
   20 a chunk, 8 a video sample for each of `reordered` and
   `variableFrameRate`, an eighth to spare; `keyframes` and `chunks`
@@ -1887,6 +1902,8 @@ differs for WebM and Matroska is said under "WebM and Matroska" below.
   `chpl` list (its first 255) and QuickTime's text track, which the other
   tracks refer to; a fragmented file has the list alone, and `finish`
   says so. Matroska and WebM get Chapters.
+- `subtitles`: `[{ language, name, default, forced, codec, cues }]`, a
+  subtitle track each: see "Subtitle tracks".
 - `cover`: `{ bytes }`, a JPEG or a PNG of up to 32 MiB: `covr` in MP4
   and M4A, an attachment in Matroska. MOV and WebM have no place for
   one: `finish` says it was left out.
@@ -1976,6 +1993,8 @@ The muxer:
   microseconds, and `"key"` or `"delta"` (`key: true` is taken too).
   `meta.dts` is the decode time in microseconds, for reordered frames
   (optional: see B-frames).
+- `addSubtitleTrack(options)` and `addCues(track, cues)`: see "Subtitle
+  tracks".
 - `finish()`: writes what is left and returns `{ size, warnings, bytes,
   blob, layout }` (`bytes` null with `onData`; `blob` the file instead of
   `bytes` when samples of a `Blob` were copied into it; `layout` where the index went:
@@ -1984,6 +2003,53 @@ The muxer:
 - `setPadding(track, padding)`: the padding of `addTrack`, given later:
   any time before `finish` (a streaming encoder knows it at its end).
 - `size`: the bytes written so far.
+
+#### Subtitle tracks
+
+```js
+const mux = sublime.createMuxer("mp4", {
+  video: true, audio: true, faststart: true,
+  subtitles: [{
+    language: "en", name: "English", default: true,
+    cues: [
+      { startUs: 500_000, endUs: 2_000_000, text: "Hello.\nTwo lines." },
+      { startUs: 2_500_000, endUs: 4_000_000, markup: "<i>slanted</i>" },
+    ],
+  }],
+});
+// or, once the muxer is made and before the first chunk:
+const french = mux.addSubtitleTrack({ language: "fr", name: "Français" });
+mux.addCues(french, cues); // any time before finish()
+```
+
+In every format but M4A and every layout. MP4 and MOV get timed text
+(`tx3g`), Matroska SubRip, WebM WebVTT; `codec: "webvtt"` asks for WebVTT
+in Matroska or MP4 (`wvtt`, which few players show). Times are the chunks'
+clock, in microseconds, kept to the millisecond. `text` is plain, so a `<`
+is a `<`; `markup` is WebVTT cue text, of which bold, italic, underline and
+colour go into every file. `id` and `settings` (`"line:0 align:start"`) are
+kept where the file holds WebVTT. `language` is a code or a tag (`"en"`,
+`"pt-BR"`), `default` a track shown unasked, `forced` one shown with
+subtitles off.
+
+Cues may leave gaps and overlap; timed text joins those shown at once.
+Those of one `addCues` come in any order, but none starts before the last
+of the call before (an error). Give them ahead of the chunks of their time,
+all at the start when they are known: they are written among the chunks,
+and the calls themselves write nothing. A cue that comes after its time has
+been written still goes in, further on in the file. `finish`'s `warnings`
+say what of the cues the file does not hold. A cue past the end of the
+picture and the sound makes the file that long.
+
+A source's subtitles go along with `copySamples`: `mux.addCues(track,
+(await demuxer.cues(id)).map(...))`, moved to where the stretch lands.
+
+**No browser shows them.** Chrome 158 and Firefox 162 play these files and
+pass over their subtitles, whatever the container: `video.textTracks` stays
+empty. On a page, put the cues beside the video, as a `.vtt` in a
+`<track>`; a file meant to show its captions in any browser or feed has
+them burned into its pictures. `DOCS/formats/subtitles.md` has the players
+that were tried.
 
 #### Samples copied beside encoded ones
 
@@ -2407,17 +2473,17 @@ and `sublime-<bundle>-threads.wasm`:
 
 | Bundle | Families (formats) | Small: bytes, gzip, brotli | Fast | Threaded |
 |---|---|---|---|---|
-| `sublime` | every one | 5,932,522, 2,654,658, 2,108,027 | 9,974,869, 3,749,411, 2,829,046 | 9,319,924, 3,712,863, 2,815,102 |
-| `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF, and a GIF's first frame | 588,081, 258,661, 217,613 | 843,113, 328,685, 264,088 | 827,357, 338,578, 273,982 |
-| `sublime-images-heic` | images and heic: the same and HEIC | 894,832, 383,262, 315,651 | 1,384,766, 516,916, 405,720 | 1,459,378, 569,611, 444,395 |
-| `sublime-images-svg` | images and svg: the raster formats, SVG drawn into them, and pictures traced into SVG | 1,168,522, 508,455, 416,179 | 1,799,669, 691,817, 540,703 | 1,704,638, 689,531, 544,054 |
-| `sublime-images-animation` | images and animation: the same, and GIF, APNG and WebP with every frame, read and written (`openAnimation`, `createAnimationEncoder`) | 710,817, 310,634, 257,339 | 1,070,256, 411,305, 324,488 | 1,036,581, 418,957, 333,737 |
-| `sublime-pdf` | pdf-render, pdf and images: PDF pages drawn into the raster formats and, with `openPdf`, for a viewer; images set as PDFs | 1,505,438, 755,943, 639,893 | 2,227,794, 956,931, 775,538 | 2,102,502, 952,884, 780,602 |
-| `sublime-audio` | audio, media and wma: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), WMA (read), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS | 1,648,442, 750,245, 611,782 | 2,844,429, 1,060,021, 814,168 | 2,768,514, 1,084,563, 835,812 |
-| `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and FLAC files as streams (of the audio codecs, only `createAudioEncoder`'s AAC encoder) | 838,618, 385,443, 321,139 | 1,407,801, 537,268, 416,650 | 1,318,554, 539,288, 421,201 |
-| `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists, Excel, OpenDocument spreadsheet | 696,163, 299,281, 247,183 | 1,117,469, 416,276, 324,194 | none |
-| `sublime-data-extra` | data-extra, data and spreadsheets: the same, and SQLite (read), NumPy, vCard, iCalendar | 860,342, 368,043, 301,919 | 1,401,418, 515,362, 397,207 | none |
-| `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,749,821, 1,189,761, 949,689 | 4,326,919, 1,617,602, 1,231,027 | none |
+| `sublime` | every one | 6,041,137, 2,699,670, 2,139,663 | 10,189,643, 3,826,200, 2,885,820 | 9,509,467, 3,786,027, 2,866,294 |
+| `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF, and a GIF's first frame | 589,822, 259,411, 218,158 | 847,567, 330,158, 264,908 | 829,899, 339,724, 275,381 |
+| `sublime-images-heic` | images and heic: the same and HEIC | 896,573, 384,360, 316,472 | 1,389,204, 518,320, 406,670 | 1,461,935, 570,656, 445,536 |
+| `sublime-images-svg` | images and svg: the raster formats, SVG drawn into them, and pictures traced into SVG | 1,170,318, 509,790, 417,113 | 1,804,167, 693,125, 541,399 | 1,707,255, 690,686, 544,817 |
+| `sublime-images-animation` | images and animation: the same, and GIF, APNG and WebP with every frame, read and written (`openAnimation`, `createAnimationEncoder`) | 712,567, 311,316, 258,032 | 1,074,693, 412,609, 325,559 | 1,039,139, 419,903, 334,561 |
+| `sublime-pdf` | pdf-render, pdf and images: PDF pages drawn into the raster formats and, with `openPdf`, for a viewer; images set as PDFs | 1,507,162, 756,827, 640,915 | 2,232,240, 958,124, 775,778 | 2,105,060, 954,039, 781,713 |
+| `sublime-audio` | audio, media and wma: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), WMA (read), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and subtitle files | 1,761,714, 799,162, 646,935 | 3,064,102, 1,138,654, 871,489 | 2,963,772, 1,160,354, 890,821 |
+| `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, subtitle files (SubRip, WebVTT, SubStation Alpha read), and FLAC files as streams (of the audio codecs, only `createAudioEncoder`'s AAC encoder) | 953,161, 436,594, 357,985 | 1,628,310, 617,423, 475,430 | 1,513,932, 615,560, 476,620 |
+| `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists, Excel, OpenDocument spreadsheet | 697,871, 300,100, 247,934 | 1,121,975, 417,778, 325,274 | none |
+| `sublime-data-extra` | data-extra, data and spreadsheets: the same, and SQLite (read), NumPy, vCard, iCalendar | 862,050, 368,664, 302,750 | 1,405,925, 516,709, 398,505 | none |
+| `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,751,556, 1,190,498, 949,756 | 4,331,380, 1,619,067, 1,231,605 | none |
 
 A bundle converts between its own formats exactly as the full module
 does, byte for byte, and loads the same way:

@@ -44,6 +44,10 @@ pub mod ids {
     pub const BLOCK_GROUP: u32 = 0xA0;
     pub const BLOCK: u32 = 0xA1;
     pub const BLOCK_ADDITIONS: u32 = 0x75A1;
+    pub const BLOCK_MORE: u32 = 0xA6;
+    pub const BLOCK_ADDITIONAL: u32 = 0xA5;
+    pub const BLOCK_ADD_ID: u32 = 0xEE;
+    pub const MAX_BLOCK_ADDITION_ID: u32 = 0x55EE;
     pub const BLOCK_DURATION: u32 = 0x9B;
     pub const REFERENCE_BLOCK: u32 = 0xFB;
     pub const DISCARD_PADDING: u32 = 0x75A2;

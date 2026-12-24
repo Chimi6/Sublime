@@ -734,6 +734,8 @@ pub fn all_converters() -> &'static [Entry] {
         for pair in container::pairs() {
             all.push(pair.entry());
         }
+        #[cfg(any(feature = "media", not(feature = "trimmed")))]
+        all.extend(crate::converters::subtitles::entries());
         #[cfg(any(all(feature = "audio", feature = "media"), not(feature = "trimmed")))]
         for pair in decode::pairs() {
             all.push(pair.entry());
@@ -778,7 +780,9 @@ pub fn converters_for(
             #[cfg(not(any(feature = "audio", not(feature = "trimmed"))))]
             let sound = false;
             #[cfg(any(feature = "media", not(feature = "trimmed")))]
-            let held = media::is_media_format(format) || container::is_container(format);
+            let held = media::is_media_format(format)
+                || container::is_container(format)
+                || crate::converters::subtitles::is_subtitle_format(format);
             #[cfg(not(any(feature = "media", not(feature = "trimmed"))))]
             let held = false;
             pictures || sound || held
@@ -965,6 +969,10 @@ pub fn all_formats() -> Vec<&'static Format> {
     for format in container::formats() {
         push_unique(&mut formats, format);
     }
+    #[cfg(any(feature = "media", not(feature = "trimmed")))]
+    for format in crate::converters::subtitles::formats() {
+        push_unique(&mut formats, format);
+    }
     formats.sort_by(|left, right| left.id.cmp(right.id));
     formats
 }
@@ -1145,6 +1153,7 @@ mod tests {
                 "aac",
                 "aiff",
                 "apng",
+                "ass",
                 "bmp",
                 "bplist",
                 "cbor",
@@ -1190,6 +1199,7 @@ mod tests {
                 "qoi",
                 "rtf",
                 "sqlite",
+                "srt",
                 "svg",
                 "text",
                 "tga",
@@ -1199,6 +1209,7 @@ mod tests {
                 "tsv",
                 "v64",
                 "vcf",
+                "vtt",
                 "wav",
                 "webm",
                 "webp",

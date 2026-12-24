@@ -34,7 +34,7 @@ pub(crate) fn convert_options(
         fonts: Vec::new(),
         resize: (*args.resize).clone(),
         trace: args.trace.clone(),
-        copy: (*args.copy).clone(),
+        copy: with_subtitles(&args.copy)?,
         adts_tags: args.adts_tags,
         images: args.images,
     })
@@ -108,6 +108,8 @@ pub(crate) fn copy_settings(
         (copy.no_video, Setting::NoVideo),
         (copy.no_subtitles, Setting::NoSubtitles),
         (copy.audio_track.is_some(), Setting::AudioTrack),
+        (copy.subtitle_track.is_some(), Setting::SubtitleTrack),
+        (!copy.subtitles.is_empty(), Setting::Subtitles),
         (copy.strip_metadata, Setting::StripMetadata),
         (copy.rotate.is_some(), Setting::Rotate),
         (copy.start.is_some(), Setting::Start),
@@ -144,6 +146,26 @@ pub(crate) fn check_unused_options(
         renderer.emit(&crate::event::Event::Warning { message });
     }
     Ok(())
+}
+
+/// The most bytes read of a `--subtitles` file.
+const SUBTITLE_BYTES: u64 = crate::limits::SUBTITLES_HELD;
+
+/// The stream-copy options, with the `--subtitles` files read.
+fn with_subtitles(
+    copy: &crate::media::options::CopyOptions,
+) -> Result<crate::media::options::CopyOptions, crate::cli::CliError> {
+    use std::io::Read;
+    let mut copy = copy.clone();
+    for file in &mut copy.subtitles {
+        std::fs::File::open(&file.file)
+            .and_then(|opened| opened.take(SUBTITLE_BYTES).read_to_end(&mut file.bytes))
+            .map_err(|error| crate::cli::CliError::Io {
+                action: format!("reading the subtitles {}", file.file),
+                error,
+            })?;
+    }
+    Ok(copy)
 }
 
 /// The `--font` file, read once for every conversion that sets text.

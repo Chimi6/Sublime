@@ -16,6 +16,8 @@ use crate::format::{Format, Setting};
 use crate::io::isobmff::demux;
 use crate::io::isobmff::mux::Brand;
 use crate::io::isobmff::remux::{self, Notes, Options, Plan};
+use crate::io::isobmff::text;
+use crate::io::subtitle::{Dialect, Lost};
 use crate::media::options::{CopyOptions, Layout, StreamsUnsupported};
 use crate::media::{FileSource, MediaError, Source, said};
 
@@ -116,6 +118,20 @@ fn prepared(
     }
 }
 
+/// Rewrites the subtitles of `movie` that a file of `brand` cannot
+/// describe as they are, where they are kept: what that loses.
+fn cross_text(
+    movie: &mut demux::Movie,
+    source: &mut dyn Source,
+    brand: Brand,
+    copy: &CopyOptions,
+) -> Result<Vec<String>, MediaError> {
+    if copy.no_subtitles || brand == Brand::M4a {
+        return Ok(Vec::new());
+    }
+    text::cross(movie, brand.flavor(), source)
+}
+
 /// The file to write for `source` copied into `brand` with `copy`'s
 /// options, as pieces (bytes made here and ranges of the source), and
 /// what the copy leaves out. For a host that does the copying itself:
@@ -131,9 +147,12 @@ pub fn plan(
         )
         .into());
     }
-    let movie = demux::read(source)?;
-    let prepared = prepared(movie, brand, copy)?;
+    let mut movie = demux::read(source)?;
+    let mut losses = cross_text(&mut movie, source, brand, copy)?;
+    let mut prepared = prepared(movie, brand, copy)?;
     let plan = prepared.plan(copy.layout == Some(Layout::End));
+    losses.append(&mut prepared.notes.losses);
+    prepared.notes.losses = losses;
     Ok((plan, prepared.notes))
 }
 
@@ -180,6 +199,7 @@ pub fn start_writer(
     let mut kept = Vec::new();
     let mut unheld = Vec::new();
     let mut dropped = Vec::new();
+    let mut texts = Vec::new();
     let mut audio_number = 0u32;
     for (index, track) in media.tracks.iter().enumerate() {
         let asked = match track.kind {
@@ -189,7 +209,7 @@ pub fn start_writer(
                 audio_number += 1;
                 !copy.no_audio && copy.audio_track.is_none_or(|wanted| wanted == audio_number)
             }
-            TrackKind::Subtitle => brand != Brand::M4a && !copy.no_subtitles,
+            TrackKind::Subtitle => brand != Brand::M4a && (track.added || !copy.no_subtitles),
             // Data tracks are described differently by every family;
             // none crosses.
             TrackKind::Other => false,
@@ -205,11 +225,12 @@ pub fn start_writer(
             places.push(None);
             continue;
         }
-        // Text tracks are described differently by every family; none
-        // crosses yet.
-        let streams = matches!(track.kind, TrackKind::Video | TrackKind::Audio);
-        let described =
-            streams && crate::io::isobmff::entry::write(track, brand.flavor(), false).is_ok();
+        // Text is written as `tx3g`, whatever it was: the one form of it
+        // that MP4's players and QuickTime show.
+        let described = match track.kind {
+            TrackKind::Subtitle => track.codec.dialect().is_some(),
+            _ => crate::io::isobmff::entry::write(track, brand.flavor(), false).is_ok(),
+        };
         if !described {
             if copy.drop_unsupported {
                 let said = said::dropped(index + 1, track.kind.name(), track.codec.name(), target);
@@ -223,6 +244,24 @@ pub fn start_writer(
         }
         let mut track = track.clone();
         track.native = None;
+        if let Some(dialect) = track
+            .codec
+            .dialect()
+            .filter(|_| track.kind == TrackKind::Subtitle)
+        {
+            let private = String::from_utf8_lossy(&track.config);
+            let styled =
+                dialect == Dialect::Ass || private.contains("STYLE") || private.contains("REGION");
+            if styled {
+                lose("the style sheets of the subtitles are left out".to_string());
+            }
+            texts.push((kept.len(), dialect));
+            track.codec = crate::media::Codec::Text;
+            track.config = Vec::new();
+            if copy.strip_metadata {
+                track.name = String::new();
+            }
+        }
         if let (Some(turn), Some(video)) = (copy.rotate, &mut track.video) {
             video.rotation = (video.rotation + turn) % 360;
         }
@@ -289,6 +328,9 @@ pub fn start_writer(
     for (track, ticks) in priming.into_iter().enumerate() {
         writer.set_priming(track, ticks);
     }
+    for (track, dialect) in texts {
+        writer.read_cues_as(track, dialect);
+    }
     Ok((writer, places))
 }
 
@@ -314,6 +356,14 @@ pub fn write_from(
     use crate::io::isobmff::mux::PacketTime;
     use crate::media::Data;
     let copy = context.options.copy.clone();
+    let mut with;
+    let demuxer: &mut dyn crate::media::Demuxer = if copy.subtitles.is_empty() {
+        demuxer
+    } else {
+        let added = crate::converters::subtitles::read_added(&copy.subtitles, name, context)?;
+        with = crate::converters::subtitles::WithCues::new(demuxer, added);
+        &mut with
+    };
     let media = demuxer.media().clone();
     let started = start_writer(&media, brand, &copy, &mut |loss| {
         context.loss(name, Location::default(), loss);
@@ -352,6 +402,9 @@ pub fn write_from(
     for warning in finished.warnings {
         context.warning(warning);
     }
+    for loss in finished.losses {
+        context.loss(name, Location::default(), loss);
+    }
     for patch in finished.patches {
         context.amend(patch.offset, patch.bytes, patch.what);
     }
@@ -384,8 +437,27 @@ impl Converter for ContainerPair {
                 &mut memory
             }
         };
-        let copy = &context.options.copy;
-        let movie = demux::read(source)?;
+        let copy = context.options.copy.clone();
+        let mut movie = demux::read(source)?;
+        let mut losses = cross_text(&mut movie, source, self.brand, &copy)?;
+        if !copy.subtitles.is_empty() && self.brand != Brand::M4a {
+            let flavor = self.brand.flavor();
+            let mut lost = Lost::default();
+            let files =
+                crate::converters::subtitles::read_added(&copy.subtitles, self.name, context)?;
+            for file in files {
+                let mut track = file.shared();
+                track.codec = crate::media::Codec::Text;
+                track.config = Vec::new();
+                let last = movie.tracks.iter().map(|table| table.track.id).max();
+                track.id = last.unwrap_or(0).saturating_add(1);
+                let cues = file.cues(&mut lost);
+                let table = text::add_track(&mut movie, track, cues, flavor, &mut lost)?;
+                movie.tracks.push(table);
+            }
+            losses.extend(lost.sentences());
+        }
+        let copy = &copy;
         let prepared = match prepared(movie, self.brand, copy) {
             Ok(prepared) => prepared,
             Err(NotPlanned::Error(error)) => return Err(error.into()),
@@ -395,7 +467,6 @@ impl Converter for ContainerPair {
                 ));
             }
         };
-        let copy = &context.options.copy;
         let notes = if copy.layout == Some(Layout::Fragmented) {
             prepared.write_fragmented(source, FRAGMENT_MILLIS, output)?
         } else {
@@ -406,7 +477,7 @@ impl Converter for ContainerPair {
         for warning in notes.warnings {
             context.warning(warning);
         }
-        for loss in notes.losses {
+        for loss in losses.into_iter().chain(notes.losses) {
             context.loss(self.name, Location::default(), loss);
         }
         Ok(())
@@ -455,7 +526,7 @@ fn fidelity(from: &Format, to: &Format) -> Fidelity {
         )
     } else if (from.id == "mov") != (to.id == "mov") {
         format!(
-            "{KEPT}; a file with a codec or a subtitle track the other container has no description for is refused unless the track is left out or --drop-unsupported drops it (a loss); timecode and timed-metadata tracks do not cross between QuickTime and MP4, and QuickTime holds neither cover art nor tags without an atom of their own; {UNKNOWN}"
+            "{KEPT}; a file with a codec, or subtitles that are no text, the other container has no description for is refused unless the track is left out or --drop-unsupported drops it (a loss); QuickTime's own text and WebVTT are rewritten as the timed text (tx3g) both hold; timecode and timed-metadata tracks do not cross between QuickTime and MP4, and QuickTime holds neither cover art nor tags without an atom of their own; {UNKNOWN}"
         )
     } else {
         format!("{KEPT}; {UNKNOWN}")

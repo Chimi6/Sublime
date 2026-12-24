@@ -114,6 +114,19 @@ fn expectations() -> Vec<Expected> {
         .collect()
 }
 
+/// The fixture with subtitles, which it now says are pictures (PGS): what
+/// no container but Matroska holds.
+fn with_pictures_for_text() -> Vec<u8> {
+    let mut bytes = fixture("h264-aac-srt.mkv");
+    let id = b"S_TEXT/UTF8";
+    let at = bytes
+        .windows(id.len())
+        .position(|found| found == id)
+        .expect("the subtitles' codec");
+    bytes[at..at + id.len()].copy_from_slice(b"S_HDMV/PGS\0");
+    bytes
+}
+
 /// ffmpeg's name for a codec.
 fn ffmpeg_name(codec: &Codec) -> &'static str {
     match codec {
@@ -242,6 +255,11 @@ fn every_fixture_survives_every_container() {
             ..MediaOptions::default()
         };
         for to in TARGETS {
+            // Subtitles are rewritten for WebM: `tests/subtitle_suite.rs`.
+            let dropping = MediaOptions {
+                no_subtitles: to == Container::WebM,
+                ..dropping
+            };
             let converted = convert(from, to, &bytes, dropping);
             let (output, _) = match converted {
                 Ok(converted) => converted,
@@ -949,8 +967,10 @@ fn every_fixture_mp4_holds_crosses_into_mp4_and_back() {
             .iter()
             .filter(|lane| mp4_holds(&lane.codec))
             .count();
+        // Subtitles are rewritten, not copied: `tests/subtitle_suite.rs`.
         let dropping = CopyOptions {
             drop_unsupported: true,
+            no_subtitles: true,
             ..CopyOptions::default()
         };
         let converted = cross(&bytes, id_of(&file), "mp4", dropping);
@@ -1128,19 +1148,13 @@ fn mp4_fixtures_cross_into_matroska_webm_ogg_and_back() {
 
 #[test]
 fn what_does_not_cross_is_said() {
-    // A subtitle track, a turned picture: neither has a place on the
-    // other side yet.
+    // Subtitles that are pictures, a turned picture: neither has a place
+    // on the other side.
     let plain = CopyOptions::default;
     let dropping = || CopyOptions {
         drop_unsupported: true,
         ..CopyOptions::default()
     };
-    let (_, losses, _) =
-        cross(&mp4_fixture("subtitle.mp4"), "mp4", "mkv", dropping()).expect("mp4 to mkv");
-    assert!(
-        losses.iter().any(|loss| loss.contains("subtitle")),
-        "{losses:?}"
-    );
     let (_, losses, _) =
         cross(&mp4_fixture("rotated-270.mp4"), "mp4", "mkv", plain()).expect("mp4 to mkv");
     assert!(
@@ -1148,7 +1162,7 @@ fn what_does_not_cross_is_said() {
         "{losses:?}"
     );
     let (_, losses, _) =
-        cross(&fixture("h264-aac-srt.mkv"), "mkv", "mp4", dropping()).expect("mkv to mp4");
+        cross(&with_pictures_for_text(), "mkv", "mp4", dropping()).expect("mkv to mp4");
     assert!(
         losses.iter().any(|loss| loss.contains("subtitle")),
         "{losses:?}"
@@ -1177,11 +1191,11 @@ fn what_does_not_cross_is_said() {
 #[test]
 fn the_shared_options_mean_the_same_across_the_families() {
     let mkv = fixture("h264-aac-srt.mkv");
-    // The file has a subtitle track, which MP4 does not take from
-    // Matroska: dropped, here, so the other options can be seen.
+    // The file has a subtitle track, which MP4 holds rewritten: left
+    // out, here, so the other options can be seen.
     let muted = CopyOptions {
         no_audio: true,
-        drop_unsupported: true,
+        no_subtitles: true,
         ..CopyOptions::default()
     };
     let (mp4, _, _) = cross(&mkv, "mkv", "mp4", muted).expect("muted");
@@ -1190,7 +1204,7 @@ fn the_shared_options_mean_the_same_across_the_families() {
     assert!(lanes[0].video);
     let sound = CopyOptions {
         no_video: true,
-        drop_unsupported: true,
+        no_subtitles: true,
         ..CopyOptions::default()
     };
     let (mp4, _, _) = cross(&mkv, "mkv", "mp4", sound).expect("sound alone");
@@ -1200,7 +1214,7 @@ fn the_shared_options_mean_the_same_across_the_families() {
     let turned = CopyOptions {
         rotate: Some(90),
         strip_metadata: true,
-        drop_unsupported: true,
+        no_subtitles: true,
         ..CopyOptions::default()
     };
     let (mp4, _, _) = cross(&mkv, "mkv", "mp4", turned).expect("turned");
@@ -1226,7 +1240,7 @@ fn the_shared_options_mean_the_same_across_the_families() {
     // In pieces, for streaming: read back, the same packets.
     let pieces = CopyOptions {
         layout: Some(sublime::media::options::Layout::Fragmented),
-        drop_unsupported: true,
+        no_subtitles: true,
         ..CopyOptions::default()
     };
     let (fragmented, _, _) = cross(&mkv, "mkv", "mp4", pieces).expect("fragmented");
@@ -1860,13 +1874,13 @@ fn a_stream_the_target_cannot_hold_is_refused_unless_dropping_is_asked_for() {
         drop_unsupported: true,
         ..CopyOptions::default()
     };
-    let mkv = fixture("h264-aac-srt.mkv");
+    let mkv = with_pictures_for_text();
     let webm = fixture("vp9-vorbis.webm");
     let ogv = fixture("theora-vorbis.ogv");
     let transport = fs::read(fixture_dir().join("../ts/mpeg2-mp2.ts")).expect("a transport stream");
     let subtitled = mp4_fixture("subtitle.mp4");
 
-    // Matroska into WebM: H.264, AAC and SubRip are none of them WebM's.
+    // Matroska into WebM: H.264, AAC and PGS are none of them WebM's.
     // Every stream is listed, not the first alone.
     let (message, refusal) = refused(&mkv, "mkv", "webm", plain());
     assert_eq!(
@@ -1874,12 +1888,12 @@ fn a_stream_the_target_cannot_hold_is_refused_unless_dropping_is_asked_for() {
         [
             "0 video h264: mkv mp4 mov",
             "1 audio aac: mkv mp4 mov m4a",
-            "2 subtitle text: mkv",
+            "2 subtitle mkv:S_HDMV/PGS: mkv",
         ]
     );
     assert_eq!(
         message,
-        "webm cannot hold track 1 (video, h264; mkv, mp4 and mov can) or track 2 (audio, aac; mkv, mp4, mov and m4a can) or track 3 (subtitle, text; mkv can). Streams are copied, never re-encoded: convert to a container that holds them, leave the tracks out (--no-video, --no-audio, --no-subtitles), or pass --drop-unsupported to drop what webm cannot hold (each reported as a loss)"
+        "webm cannot hold track 1 (video, h264; mkv, mp4 and mov can) or track 2 (audio, aac; mkv, mp4, mov and m4a can) or track 3 (subtitle, mkv:S_HDMV/PGS; mkv can). Streams are copied, never re-encoded: convert to a container that holds them, leave the tracks out (--no-video, --no-audio, --no-subtitles), or pass --drop-unsupported to drop what webm cannot hold (each reported as a loss)"
     );
     // Left out, a stream is not what the copy is refused for.
     let muted = CopyOptions {
@@ -1889,13 +1903,16 @@ fn a_stream_the_target_cannot_hold_is_refused_unless_dropping_is_asked_for() {
     let (_, refusal) = refused(&mkv, "mkv", "webm", muted);
     assert_eq!(
         listed(&refusal),
-        ["0 video h264: mkv mp4 mov", "2 subtitle text: mkv"]
+        [
+            "0 video h264: mkv mp4 mov",
+            "2 subtitle mkv:S_HDMV/PGS: mkv"
+        ]
     );
 
     // Matroska into MP4: the subtitle track. Vorbis in WebM into MP4:
     // the sound, which would otherwise be a silent MP4.
     let (_, refusal) = refused(&mkv, "mkv", "mp4", plain());
-    assert_eq!(listed(&refusal), ["2 subtitle text: mkv"]);
+    assert_eq!(listed(&refusal), ["2 subtitle mkv:S_HDMV/PGS: mkv"]);
     let (_, refusal) = refused(&webm, "webm", "mp4", plain());
     assert_eq!(listed(&refusal), ["1 audio vorbis: mkv webm ogg"]);
     let (_, refusal) = refused(&webm, "webm", "mov", plain());
@@ -1921,7 +1938,9 @@ fn a_stream_the_target_cannot_hold_is_refused_unless_dropping_is_asked_for() {
     let (mp4, losses, _) = cross(&mkv, "mkv", "mp4", dropping()).expect("dropping");
     assert_eq!(lanes_of_mp4(&mp4).len(), 2);
     assert!(
-        losses.contains(&"track 3 (subtitle, text) was dropped: mp4 does not hold it".to_string()),
+        losses.contains(
+            &"track 3 (subtitle, mkv:S_HDMV/PGS) was dropped: mp4 does not hold it".to_string()
+        ),
         "{losses:?}"
     );
 
@@ -1939,11 +1958,10 @@ fn a_stream_the_target_cannot_hold_is_refused_unless_dropping_is_asked_for() {
         };
         assert_eq!(left.len(), 2, "{to}");
         assert!(
-            losses.contains(&"the subtitle track (text) was left out".to_string()),
+            losses.contains(&"the subtitle track (mkv:S_HDMV/PGS) was left out".to_string()),
             "{to}: {losses:?}"
         );
     }
-    assert!(cross(&subtitled, "mp4", "mkv", plain()).is_err());
     let (made, losses, _) = cross(&subtitled, "mp4", "mkv", unsubtitled()).expect("no subtitles");
     assert_eq!(lanes_of_stream(Container::Matroska, &made).len(), 2);
     assert!(
@@ -1976,7 +1994,7 @@ fn a_stream_the_target_cannot_hold_is_refused_unless_dropping_is_asked_for() {
     assert_eq!(lanes_of_mp4(&m4a).len(), 1);
     for left_out in [
         "the video track (h264) was left out",
-        "the subtitle track (text) was left out",
+        "the subtitle track (mkv:S_HDMV/PGS) was left out",
     ] {
         assert!(losses.contains(&left_out.to_string()), "{losses:?}");
     }
@@ -1998,19 +2016,6 @@ fn a_stream_the_target_cannot_hold_is_refused_unless_dropping_is_asked_for() {
     let (_, refusal) = refused(&transport, "ts", "m4a", plain());
     assert_eq!(listed(&refusal), ["1 audio mkv:A_MPEG/L2: mkv"]);
 
-    // Out of MP4: a subtitle track has no form in Matroska yet, and
-    // what holds it is the family it came from.
-    let (_, refusal) = refused(&subtitled, "mp4", "mkv", plain());
-    assert_eq!(refusal.streams.len(), 1);
-    assert_eq!(refusal.streams[0].kind, "subtitle");
-    assert_eq!(refusal.streams[0].holdable_in, ["mp4"]);
-    let index = refusal.streams[0].index;
-    let (output, losses, _) = cross(&subtitled, "mp4", "mkv", dropping()).expect("dropping");
-    assert!(!lanes_of_stream(Container::Matroska, &output).is_empty());
-    assert!(
-        losses.iter().any(|loss| loss.contains("subtitle")),
-        "{losses:?}"
-    );
     // H.264 and AAC out of MP4 into WebM: both, by their places.
     let (_, refusal) = refused(&mp4_fixture("h264-aac.mp4"), "mp4", "webm", plain());
     assert_eq!(
@@ -2021,26 +2026,21 @@ fn a_stream_the_target_cannot_hold_is_refused_unless_dropping_is_asked_for() {
     let (_, refusal) = refused(&mp4_fixture("h264-aac.mp4"), "mp4", "ogg", plain());
     assert_eq!(listed(&refusal), ["1 audio aac: mkv mp4 mov m4a"]);
 
-    // Between MP4 and QuickTime: the subtitle track does not cross
-    // either, and within MP4 it is copied.
-    let (_, refusal) = refused(&subtitled, "mp4", "mov", plain());
-    assert_eq!(refusal.streams.len(), 1);
-    assert_eq!(
-        (refusal.streams[0].index, refusal.streams[0].kind),
-        (index, "subtitle")
-    );
-    assert_eq!(refusal.streams[0].holdable_in, ["mp4"]);
-    let (mov, losses, _) = cross(&subtitled, "mp4", "mov", dropping()).expect("dropping");
-    assert_eq!(
-        lanes_of_mp4(&mov).len(),
-        lanes_of_mp4(&subtitled).len() - 1,
-        "the video and the sound go over"
-    );
-    let dropped = format!(
-        "track {} (subtitle, text) was dropped: mov does not hold it",
-        index + 1
-    );
-    assert!(losses.contains(&dropped), "{losses:?}");
+    // Subtitles of text go everywhere pictures do.
+    for (bytes, from, targets) in [
+        (&subtitled, "mp4", ["mkv", "mov", "mp4"]),
+        (&fixture("h264-aac-srt.mkv"), "mkv", ["mkv", "mov", "mp4"]),
+    ] {
+        for to in targets {
+            let (made, _, _) = cross(bytes, from, to, plain()).expect("text crosses");
+            let lanes = if to == "mkv" {
+                lanes_of_stream(Container::Matroska, &made)
+            } else {
+                lanes_of_mp4(&made)
+            };
+            assert_eq!(lanes.len(), 3, "{from} to {to}");
+        }
+    }
     let (_, losses, _) = cross(&subtitled, "mp4", "mp4", dropping()).expect("within MP4");
     assert!(
         !losses.iter().any(|loss| loss.contains("dropped")),

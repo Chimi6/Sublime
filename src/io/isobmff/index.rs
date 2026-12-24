@@ -274,7 +274,7 @@ fn container_flags(table: &TrackTable, present: &[i64]) -> Vec<u8> {
 }
 
 /// The first `name` box of a track's `udta`.
-fn track_name(table: &TrackTable) -> String {
+pub(super) fn track_name(table: &TrackTable) -> String {
     let named = table
         .udta
         .as_deref()
@@ -606,6 +606,9 @@ fn describe_track(table: &TrackTable, movie: &Movie, present: &[i64], flags: &[u
         language: track.language.clone(),
         name: track_name(table),
         enabled: track.enabled,
+        default: track.default,
+        forced: track.forced,
+        chapters: track.chapters,
         edits,
         start_us: start_us(table, movie, first),
         video,

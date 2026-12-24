@@ -120,6 +120,9 @@ pub struct TrackTable {
     /// The rate of each entry of the edit list (16.16 fixed point), in
     /// the order of `track.edits`.
     pub edit_rates: Vec<i32>,
+    /// The samples are not the file's: their offsets are places in
+    /// `Movie::made` (subtitles rewritten or put in, `io::isobmff::text`).
+    pub made: bool,
 }
 
 /// Which family of files a movie is from: they differ in tags, in audio
@@ -155,6 +158,8 @@ pub struct Movie {
     /// The index (`moov`) lies before the media: the file can play
     /// while it arrives.
     pub index_first: bool,
+    /// The bytes of samples made here (`TrackTable::made`).
+    pub made: Vec<u8>,
 }
 
 impl Movie {
@@ -598,6 +603,7 @@ fn read_description(
             .iter()
             .find(|found| matches!(&found.kind, b"moov" | b"mdat"))
             .is_some_and(|found| &found.kind == b"moov"),
+        made: Vec::new(),
     };
     for found in top {
         if matches!(&found.kind, b"uuid" | b"meta") && !movie.loose.contains(&found.kind) {
@@ -639,6 +645,11 @@ fn read_description(
         }
     }
     drop(moov);
+    let chapters = super::remux::chapter_tracks(&movie.tracks);
+    for table in &mut movie.tracks {
+        table.track.chapters = table.track.kind == TrackKind::Subtitle
+            && chapters.binary_search(&table.track.id).is_ok();
+    }
     Ok((movie, defaults, budget))
 }
 
@@ -811,7 +822,14 @@ fn read_trak(
     track.native = Some(Native::SampleEntry(described.entry));
     track.duration = Some(duration);
     track.language = language_text(language_code);
+    if let Some(tag) = media_child(b"elng").and_then(|found| found.payload.get(4..)) {
+        let tag = String::from_utf8_lossy(tag);
+        if let Some(tag) = crate::media::language::tidy(tag.trim_end_matches('\0')) {
+            track.language = tag;
+        }
+    }
     track.enabled = flags & 1 != 0;
+    track.default = track.enabled;
     if let Some(video) = &mut track.video {
         match matrix_rotation(&matrix) {
             Some(rotation) => video.rotation = rotation,
@@ -847,7 +865,20 @@ fn read_trak(
         constant_size: 0,
         extra: extra.finish(),
         edit_rates,
+        made: false,
     };
+    if kind == TrackKind::Subtitle {
+        table.track.forced = super::text::is_forced(&table.track)
+            || table
+                .udta
+                .as_deref()
+                .is_some_and(super::text::has_forced_role);
+        let name = super::index::track_name(&table);
+        // What a muxer calls a handler is no name.
+        if !name.ends_with("Handler") {
+            table.track.name = name;
+        }
+    }
     read_samples(&tables, &mut table, described.frame_bytes, budget)?;
     if table.track.frame.is_none()
         && let Some(sdtp) = find(&table.extra, b"sdtp")?
@@ -1513,9 +1544,15 @@ impl Demuxer for Mp4Demuxer {
             pts: dts + i64::from(sample.composition),
             duration: sample.duration,
             keyframe: sample.sync,
-            data: Data::Range {
-                offset: sample.offset,
-                length: u64::from(sample.size),
+            data: if self.movie.tracks[index].made {
+                let start = sample.offset as usize;
+                let bytes = self.movie.made.get(start..start + sample.size as usize);
+                Data::Bytes(bytes.unwrap_or_default().to_vec())
+            } else {
+                Data::Range {
+                    offset: sample.offset,
+                    length: u64::from(sample.size),
+                }
             },
         };
         self.cursors[index] = (self.cursors[index].0 + 1, dts + i64::from(sample.duration));

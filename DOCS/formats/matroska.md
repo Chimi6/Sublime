@@ -37,8 +37,9 @@ and `("mkv")`, its tracks from `media::webcodecs`).
   pulled as a `media::Demuxer`: video decode times are worked out from
   the order of the frames (Matroska stores only when a frame is shown),
   sound is put back on its sample grid, a `CodecDelay` becomes an edit,
-  and a VP9 track's feature list becomes its `vpcC`. Vorbis and subtitle
-  tracks, chapters and attachments but pictures do not go into MP4
+  and a VP9 track's feature list becomes its `vpcC`. Text subtitles become
+  timed text (`DOCS/formats/subtitles.md`). Vorbis, subtitles that are
+  pictures, chapters and attachments but pictures do not go into MP4
   (reported); a cut
   into MP4 is refused. Checked against ffmpeg by hand: every Matroska
   and WebM fixture converted to MP4 decodes without a message and its
