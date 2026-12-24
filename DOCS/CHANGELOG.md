@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- Hidden columns of an Excel file are reported (each is written like the others, no longer hidden) when the file does not say how far its sheet goes, as many programs leave out, or says too little. They came out without a word.
+
 ## [1.10.0] - 2026-12-24
 
 ### Added
