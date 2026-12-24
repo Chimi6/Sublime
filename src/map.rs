@@ -184,11 +184,25 @@ impl Hasher for Folded {
         for word in &mut words {
             self.add(u64::from_le_bytes(word.try_into().unwrap_or([0; 8])));
         }
-        // What is left with its length, so that a zero byte more tells.
+        // What is left as two pieces of four bytes that may share some, or
+        // as three bytes that may be the same; with its length, so that a
+        // zero byte more tells.
         let rest = words.remainder();
-        let last = rest
-            .iter()
-            .fold(rest.len() as u64, |last, byte| last << 8 | u64::from(*byte));
+        let piece = |start: usize| {
+            let four = rest
+                .get(start..start + 4)
+                .and_then(|four| four.try_into().ok());
+            u64::from(u32::from_le_bytes(four.unwrap_or([0; 4])))
+        };
+        let last = match rest {
+            [] => return,
+            [first, .., last] if rest.len() < 4 => {
+                u64::from(u32::from_le_bytes([*first, rest[1], *last, 0]))
+            }
+            [only] => u64::from(*only),
+            _ => piece(0) << 32 | piece(rest.len() - 4),
+        };
+        self.state = self.state.wrapping_add(rest.len() as u64);
         self.add(last);
     }
 
