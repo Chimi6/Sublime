@@ -4,10 +4,14 @@
 //! from the converter's own code.
 #![cfg(any(feature = "game", not(feature = "trimmed")))]
 
+mod scratch;
+
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+
+use scratch::Scratch;
 
 fn binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_sublime"))
@@ -26,10 +30,8 @@ fn stderr(output: &Output) -> String {
     String::from_utf8(output.stderr.clone()).expect("utf8 stderr")
 }
 
-fn temp_dir(name: &str) -> PathBuf {
-    let mut path = std::env::temp_dir();
-    path.push(format!("sublime-n64-{}-{name}", std::process::id()));
-    let _ = fs::remove_dir_all(&path);
+fn temp_dir(name: &str) -> Scratch {
+    let path = Scratch::new(&format!("n64-{name}"));
     fs::create_dir_all(&path).expect("temp dir");
     path
 }
