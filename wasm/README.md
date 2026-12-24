@@ -2039,7 +2039,10 @@ all at the start when they are known: they are written among the chunks,
 and the calls themselves write nothing. A cue that comes after its time has
 been written still goes in, further on in the file. `finish`'s `warnings`
 say what of the cues the file does not hold. A cue past the end of the
-picture and the sound makes the file that long.
+picture and the sound makes the file that long. In MP4 and MOV the file
+starts with its picture or its sound: a cue that starts before loses what
+is ahead of them, and one that is over by then is left out (`warnings` says
+so).
 
 A source's subtitles go along with `copySamples`: `mux.addCues(track,
 (await demuxer.cues(id)).map(...))`, moved to where the stretch lands.

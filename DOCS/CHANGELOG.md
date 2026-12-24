@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- An MP4 or MOV cut inside a subtitle cue (`--start`, `--end`) keeps that cue and the times of those after it in FFmpeg, mpv and what is built on them: they dropped it and showed the rest early, by as much as was cut off it. The text track's first sample is now as long as what is left of it, where the edit list started partway into it. The same goes for a cue the end falls in, for the text that names chapters (FFmpeg gave a chapter before zero), and for cues given to `createMuxer`, or put into an MP4, that start before the picture and the sound; one that is over by then is reported as left out.
+
 ## [1.10.0] - 2026-12-24
 
 ### Added

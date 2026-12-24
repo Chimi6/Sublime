@@ -284,6 +284,210 @@ fn a_cut_takes_the_subtitles_with_it() {
     }
 }
 
+fn stamp(millis: i64) -> String {
+    let (seconds, millis) = (millis / 1000, millis % 1000);
+    format!("00:00:{seconds:02},{millis:03}")
+}
+
+/// A SubRip file of cues in milliseconds.
+fn subrip(cues: &[(i64, i64, &str)]) -> String {
+    let mut srt = String::new();
+    for (index, (start, end, text)) in cues.iter().enumerate() {
+        let (start, end) = (stamp(*start), stamp(*end));
+        srt.push_str(&format!("{}\n{start} --> {end}\n{text}\n\n", index + 1));
+    }
+    srt
+}
+
+/// `video` with `cues` as its one subtitle track, cut or not.
+fn with_cues(video: &str, from: &str, to: &str, cues: &str, cut: CopyOptions) -> (Vec<u8>, Said) {
+    let copy = CopyOptions {
+        no_subtitles: true,
+        subtitles: vec![SubtitleFile {
+            file: "a.srt".to_string(),
+            bytes: cues.as_bytes().to_vec(),
+            ..SubtitleFile::default()
+        }],
+        ..cut
+    };
+    convert(&fixture(video), from, to, copy).expect("put in")
+}
+
+/// Of the first text track: the edit list, as (milliseconds, media time),
+/// and each sample's milliseconds. The other tracks: every sample's bytes.
+type Laid = (Vec<(u64, Option<i64>)>, Vec<u32>, Vec<Vec<u8>>);
+
+fn laid_out(bytes: &[u8]) -> Laid {
+    let movie = sublime::io::isobmff::demux::read(&mut &bytes[..]).expect("reads");
+    let is_text = |kind: TrackKind| kind == TrackKind::Subtitle;
+    let table = movie.tracks.iter().find(|table| is_text(table.track.kind));
+    let table = table.expect("a text track");
+    let scale = u64::from(movie.timescale);
+    let edits = table.track.edits.iter();
+    let ticks = table.track.timescale / 1000;
+    let others = movie
+        .tracks
+        .iter()
+        .filter(|table| !is_text(table.track.kind));
+    let sample = |offset: u64, size: u32| bytes[offset as usize..][..size as usize].to_vec();
+    (
+        edits
+            .map(|edit| (edit.duration * 1000 / scale, edit.media_time))
+            .collect(),
+        table
+            .samples
+            .iter()
+            .map(|each| each.duration / ticks)
+            .collect(),
+        others
+            .flat_map(|table| &table.samples)
+            .map(|each| sample(each.offset, each.size))
+            .collect(),
+    )
+}
+
+/// An edit list that enters a text sample partway has players drop its cue
+/// and show the rest early: a cut makes the first sample shorter instead.
+#[test]
+fn no_cut_enters_a_text_sample_partway() {
+    let equal = [
+        (0, 1000, "a"),
+        (1000, 2000, "b"),
+        (2000, 3000, "c"),
+        (3000, 4000, "d"),
+    ];
+    let gaps = [(400, 1200, "a"), (1700, 2600, "b"), (3000, 3900, "c")];
+    // The cues, the cut, and the edits and samples it leaves.
+    type Case<'c> = (
+        &'c [(i64, i64, &'c str)],
+        (u64, Option<u64>),
+        &'c [(u64, Option<i64>)],
+        &'c [u32],
+    );
+    let cases: [Case; 8] = [
+        // Inside a cue among equal ones, which share an entry of `stts`.
+        (&equal, (1300, None), &[(2700, Some(0))], &[700, 1000, 1000]),
+        (
+            &equal,
+            (1000, None),
+            &[(3000, Some(0))],
+            &[1000, 1000, 1000],
+        ),
+        (&equal, (1300, Some(2500)), &[(1200, Some(0))], &[700, 500]),
+        (&equal, (1300, Some(1600)), &[(300, Some(0))], &[300]),
+        // In the gap ahead of the first cue, in one between two, on a cue's
+        // end.
+        (
+            &gaps,
+            (100, None),
+            &[(300, None), (3500, Some(0))],
+            &[800, 500, 900, 400, 900],
+        ),
+        (
+            &gaps,
+            (1500, None),
+            &[(2400, Some(0))],
+            &[200, 900, 400, 900],
+        ),
+        (
+            &gaps,
+            (1200, None),
+            &[(2700, Some(0))],
+            &[500, 900, 400, 900],
+        ),
+        (
+            &gaps,
+            (0, Some(2800)),
+            &[(400, None), (2400, Some(0))],
+            &[800, 500, 900, 200],
+        ),
+    ];
+    let video = "subtitle/mp4box-tx3g.mp4";
+    let layouts = [Layout::FastStart, Layout::End, Layout::Fragmented];
+    for (cues, (start, end), edits, samples) in cases {
+        let cut = |layout| CopyOptions {
+            start: (start > 0).then_some(start * 1000),
+            end: end.map(|end| end * 1000),
+            layout,
+            ..CopyOptions::default()
+        };
+        let until = end.map_or(i64::MAX, |end| end as i64);
+        let start = start as i64;
+        let left: Vec<(i64, i64, &str)> = cues
+            .iter()
+            .filter(|(from, to, _)| *to > start && *from < until)
+            .map(|(from, to, text)| ((*from).max(start) - start, (*to).min(until) - start, *text))
+            .collect();
+        let wanted = subrip(&left);
+        let srt = subrip(cues);
+        for to in ["mp4", "mov"] {
+            for layout in layouts {
+                let what = format!("{to} {layout:?} from {start} to {end:?} of {cues:?}");
+                let (made, _) = with_cues(video, "mp4", to, &srt, cut(Some(layout)));
+                let (found, lengths, others) = laid_out(&made);
+                assert_eq!((&found[..], &lengths[..]), (edits, samples), "{what}");
+                assert_eq!(text(plain(&made, to, "srt").0), wanted, "{what}");
+                // The sound is what it is without the subtitles.
+                let alone = CopyOptions {
+                    no_subtitles: true,
+                    ..cut(Some(layout))
+                };
+                let (alone, _) = convert(&fixture(video), "mp4", to, alone).expect("cut");
+                let movie = sublime::io::isobmff::demux::read(&mut &alone[..]).expect("reads");
+                let same = movie.tracks[0]
+                    .samples
+                    .iter()
+                    .zip(&others)
+                    .all(|(each, other)| {
+                        alone[each.offset as usize..][..each.size as usize] == other[..]
+                    });
+                assert!(
+                    same && movie.tracks[0].samples.len() == others.len(),
+                    "{what}"
+                );
+            }
+        }
+        // A file cut after it is made, whole or in pieces, is the same.
+        for layout in layouts {
+            let whole = CopyOptions {
+                layout: Some(layout),
+                ..CopyOptions::default()
+            };
+            let (made, _) = with_cues(video, "mp4", "mp4", &srt, whole);
+            let (made, _) = convert(&made, "mp4", "mp4", cut(None)).expect("cut");
+            let (found, lengths, _) = laid_out(&made);
+            assert_eq!(
+                (&found[..], &lengths[..]),
+                (edits, samples),
+                "{layout:?} then cut"
+            );
+        }
+        // Into Matroska, and from there into MP4, by way of its cut.
+        let (made, _) = with_cues(video, "mp4", "mkv", &srt, cut(None));
+        assert_eq!(text(plain(&made, "mkv", "srt").0), wanted, "into mkv");
+    }
+}
+
+/// WebVTT's samples are cut alike, and a cue in several stays one.
+#[test]
+fn a_cut_shortens_webvtt_samples_too() {
+    let bytes = fixture("subtitle/mp4box-wvtt.mp4");
+    let cut = CopyOptions {
+        start: Some(800_000),
+        end: Some(3_500_000),
+        ..CopyOptions::default()
+    };
+    let (made, _) = convert(&bytes, "mp4", "mp4", cut).expect("cut");
+    let (edits, samples, _) = laid_out(&made);
+    assert_eq!(edits, [(2700, Some(0))]);
+    assert_eq!(samples, [450, 750, 1000, 500]);
+    let vtt = text(plain(&made, "mp4", "vtt").0);
+    assert!(
+        vtt.contains("intro\n00:00:00.000 --> 00:00:00.450 line:0 align:start\n"),
+        "{vtt}"
+    );
+}
+
 #[test]
 fn cues_shown_at_once_are_joined_in_mp4_and_said_to_be() {
     let srt = b"1\n00:00:00,000 --> 00:00:02,000\na\n\n2\n00:00:01,000 --> 00:00:03,000\nb\n";

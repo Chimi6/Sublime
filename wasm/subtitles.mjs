@@ -79,7 +79,7 @@ const plain = (cues) => cues.map(({ startUs, endUs, text, markup }) => [startUs,
 const sources = { webm: await chunksOf("containers/vp8-opus.webm"), mp4: await chunksOf("demux/h264-aac.mkv") };
 
 /** A file of `format` with the source's chunks and `subtitles`; `late`: the cues are added among the chunks. */
-async function mux(format, options, subtitles, { stream = false, late = false } = {}) {
+async function mux(format, options, subtitles, { stream = false, late = false, from } = {}) {
   const pieces = [];
   let size = 0;
   const muxer = sublime.createMuxer(format, {
@@ -87,7 +87,7 @@ async function mux(format, options, subtitles, { stream = false, late = false } 
     ...(stream ? { onData: (bytes, position) => { pieces.push([bytes.slice(), position]); size = Math.max(size, position + bytes.length); } } : {}),
     subtitles: late ? subtitles.map(({ cues, ...rest }) => rest) : subtitles,
   });
-  const source = sources[format === "webm" ? "webm" : "mp4"].filter(({ track }) => track.kind !== "subtitle");
+  const source = (from ?? sources[format === "webm" ? "webm" : "mp4"]).filter(({ track }) => track.kind !== "subtitle");
   const numbers = source.map(({ config }) => muxer.addTrack(config));
   const queue = source.flatMap(({ chunks }, at) => chunks.map((chunk) => ({ at, ...chunk })));
   queue.sort((left, right) => left.meta.dts - right.meta.dts);
@@ -221,6 +221,76 @@ for (const [name, from, to] of [
     check(cues.length === many.length && cues[9_999].text === "cue 9999" && cues[9_999].startUs === many[9_999].startUs, `${format}: ${cues.length} cues of ${many.length}`);
     check(format !== "mp4" || layout === "faststart", "room is left for the index of the cues");
   }
+}
+
+// Cuts inside, at the edge of and between cues, and with their end inside
+// one: `remux` makes convert's file, the edit list plays the text from its
+// first tick, and the times are the source's less the cut, for this reader
+// and ffmpeg's.
+{
+  const equal = [0, 1, 2, 3].map((at) => ({ startUs: at * 200_000, endUs: (at + 1) * 200_000, text: `cue ${at}` }));
+  const gaps = [{ startUs: 100_000, endUs: 700_000, text: "over" }, { startUs: 800_000, endUs: 950_000, text: "after" }];
+  const cutTo = (cues, start, end) => cues
+    .filter(({ startUs, endUs }) => endUs > start && startUs < end)
+    .map(({ startUs, endUs, text }) => [Math.max(startUs, start) - start, Math.min(endUs, end) - start, text]);
+  // The picture's key frames are half a second apart; without it the cut is where it is asked for.
+  const from = await chunksOf("mp4/h264-aac.mp4");
+  for (const { meta } of from[0].chunks) {
+    // Shown from zero on, as the source's edit list has it.
+    meta.timestamp -= 166_667;
+    meta.dts -= 166_667;
+  }
+  for (const [name, cues] of [["equal", equal], ["gaps", gaps]]) {
+    for (const codec of [undefined, "webvtt"]) {
+      for (const options of [{ faststart: true }, { fragmented: true, fragmentDuration: 0.3 }]) {
+        const { bytes: source } = await mux("mp4", options, [{ codec, cues }], { from });
+        for (const [to, start, end, noVideo] of [["mp4", 0.5, undefined, false], ["mp4", 0.5, 0.85, false], ["mp4", 0.2, undefined, true], ["mp4", 0.75, undefined, true], ["mov", 0.5, undefined, false], ["mkv", 0.5, undefined, false], ["mkv", 0.3, undefined, true]]) {
+          const what = `cut ${name} ${codec ?? "text"} ${JSON.stringify(options)} -> ${to} ${start}-${end ?? ""}${noVideo ? " without the picture" : ""}`;
+          const how = { start, ...(end ? { end } : {}), ...(noVideo ? { noVideo } : {}) };
+          const whole = await sublime.convert(source, "mp4", to, how);
+          check(whole.status === "converted-with-loss", `${what}: ${whole.status} ${whole.message}`);
+          const copied = await sublime.remux(new Blob([source]), "mp4", to, how);
+          check(copied.blob && Buffer.compare(new Uint8Array(await copied.blob.arrayBuffer()), whole.bytes) === 0, `${what}: remux is convert's file`);
+          const demuxer = await sublime.openDemuxer(new Blob([whole.bytes]));
+          const track = demuxer.tracks.find(({ kind }) => kind === "subtitle");
+          const wanted = cutTo(cues, start * 1e6, (end ?? 1e3) * 1e6);
+          const found = plain(await demuxer.cues(track.id));
+          check(JSON.stringify(found) === JSON.stringify(wanted), `${what}: ${JSON.stringify(found)}, not ${JSON.stringify(wanted)}`);
+          check(track.edits.every(({ mediaTicks }) => mediaTicks <= 0), `${what}: ${JSON.stringify(track.edits)}`);
+          demuxer.close();
+          if (ffmpeg && !(codec && to !== "mov")) {
+            const path = join(work, `cut.${to}`);
+            writeFileSync(path, whole.bytes);
+            const read = spawnSync("ffmpeg", ["-v", "error", "-copyts", "-i", path, "-map", "0:s:0", "-f", "srt", "-"], { encoding: "utf8" });
+            const times = [...read.stdout.matchAll(/00:00:(\d\d),(\d{3}) --> 00:00:(\d\d),(\d{3})/g)].map((row) => row.slice(1).map(Number)).map(([a, b, c, d]) => [(a * 1000 + b) * 1000, (c * 1000 + d) * 1000]);
+            check(JSON.stringify(times) === JSON.stringify(wanted.map(([from, until]) => [from, until])), `${what}: ffmpeg reads ${JSON.stringify(times)} ${read.stderr}`);
+          }
+        }
+      }
+    }
+  }
+}
+
+// A stretch copied out of a source whose first sample lands past a cue's
+// start: the cue is cut there, and the edit list says nothing of it.
+{
+  const demuxer = await sublime.openDemuxer(new Blob([fixture("mp4/h264-aac.mp4")]));
+  const source = demuxer.tracks.find(({ kind }) => kind === "video");
+  const index = await demuxer.index(source.id);
+  for (const options of [{}, { faststart: true }, { fragmented: true, fragmentDuration: 0.2 }]) {
+    const muxer = sublime.createMuxer("mp4", options);
+    const track = muxer.addTrack({ codec: source.codecString, description: source.description, codedWidth: source.codedWidth, codedHeight: source.codedHeight }, { timescale: source.timescale });
+    const text = muxer.addSubtitleTrack({ language: "en" });
+    muxer.addCues(text, [{ startUs: 0, endUs: 700_000, text: "one" }, { startUs: 700_000, endUs: 1_400_000, text: "two" }]);
+    await muxer.copySamples(track, demuxer, source.id, 0, index.count, { atTicks: source.timescale / 2 });
+    const { bytes, blob } = await muxer.finish();
+    const made = await sublime.openDemuxer(blob ?? new Blob([bytes]));
+    const found = made.tracks.find(({ kind }) => kind === "subtitle");
+    const cues = plain(await made.cues(found.id));
+    check(JSON.stringify(cues) === JSON.stringify([[0, 200_000, "one"], [200_000, 900_000, "two"]]) && found.edits.every(({ mediaTicks }) => mediaTicks === 0), `copySamples past a cue's start ${JSON.stringify(options)}: ${JSON.stringify(cues)} ${JSON.stringify(found.edits)}`);
+    made.close();
+  }
+  demuxer.close();
 }
 
 // What is refused, and how.
