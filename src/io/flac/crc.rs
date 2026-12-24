@@ -2,6 +2,8 @@
 //! and CRC-16 (polynomial 0x8005) over the whole frame, both starting at
 //! zero, most significant bit first.
 
+use crate::io::tables::table;
+
 const fn crc8_table() -> [u8; 256] {
     let mut table = [0u8; 256];
     let mut index = 0;
@@ -56,7 +58,11 @@ const fn crc16_tables() -> [[u16; 256]; 16] {
 }
 
 static CRC8: [u8; 256] = crc8_table();
-static CRC16: [[u16; 256]; 16] = crc16_tables();
+
+table! {
+    /// CRC-16's tables, for sixteen bytes a step.
+    fn tables() -> [[u16; 256]; 16] = crc16_tables();
+}
 
 pub fn crc8(bytes: &[u8]) -> u8 {
     let mut crc = 0u8;
@@ -68,12 +74,13 @@ pub fn crc8(bytes: &[u8]) -> u8 {
 
 /// The CRC-16 of `bytes`, continuing from `crc`.
 pub fn crc16_update(mut crc: u16, bytes: &[u8]) -> u16 {
+    let tables = tables();
     let mut chunks = bytes.chunks_exact(16);
     for chunk in &mut chunks {
         let Ok(chunk): Result<&[u8; 16], _> = chunk.try_into() else {
             break;
         };
-        let at = |table: usize, byte: u8| CRC16[table][usize::from(byte)];
+        let at = |table: usize, byte: u8| tables[table][usize::from(byte)];
         crc = at(15, (crc >> 8) as u8 ^ chunk[0])
             ^ at(14, crc as u8 ^ chunk[1])
             ^ at(13, chunk[2])
@@ -92,7 +99,7 @@ pub fn crc16_update(mut crc: u16, bytes: &[u8]) -> u16 {
             ^ at(0, chunk[15]);
     }
     for byte in chunks.remainder() {
-        crc = (crc << 8) ^ CRC16[0][usize::from((crc >> 8) as u8 ^ byte)];
+        crc = (crc << 8) ^ tables[0][usize::from((crc >> 8) as u8 ^ byte)];
     }
     crc
 }

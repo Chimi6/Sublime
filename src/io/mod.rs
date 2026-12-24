@@ -162,6 +162,7 @@ pub mod sqlite;
 pub mod subtitle;
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
 pub mod svg;
+mod tables;
 #[cfg(any(
     feature = "data",
     feature = "spreadsheets",

@@ -3,6 +3,8 @@
 
 use std::io::{self, Write};
 
+use crate::io::tables::table;
+
 /// The four bytes every page starts with.
 pub const CAPTURE: &[u8; 4] = b"OggS";
 
@@ -52,25 +54,29 @@ const fn crc_tables() -> [[u32; 256]; 8] {
     tables
 }
 
-static CRC: [[u32; 256]; 8] = crc_tables();
+table! {
+    /// The checksum's tables, for eight bytes a step.
+    fn tables() -> [[u32; 256]; 8] = crc_tables();
+}
 
 /// Ogg's checksum (the polynomial 0x04C11DB7, no reflection, zero at
 /// the start and the end) of `bytes`, continuing from `crc`.
 pub fn crc_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    let tables = tables();
     let mut chunks = bytes.chunks_exact(8);
     for chunk in &mut chunks {
         let head = crc ^ u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        crc = CRC[7][(head >> 24) as usize]
-            ^ CRC[6][((head >> 16) & 0xFF) as usize]
-            ^ CRC[5][((head >> 8) & 0xFF) as usize]
-            ^ CRC[4][(head & 0xFF) as usize]
-            ^ CRC[3][usize::from(chunk[4])]
-            ^ CRC[2][usize::from(chunk[5])]
-            ^ CRC[1][usize::from(chunk[6])]
-            ^ CRC[0][usize::from(chunk[7])];
+        crc = tables[7][(head >> 24) as usize]
+            ^ tables[6][((head >> 16) & 0xFF) as usize]
+            ^ tables[5][((head >> 8) & 0xFF) as usize]
+            ^ tables[4][(head & 0xFF) as usize]
+            ^ tables[3][usize::from(chunk[4])]
+            ^ tables[2][usize::from(chunk[5])]
+            ^ tables[1][usize::from(chunk[6])]
+            ^ tables[0][usize::from(chunk[7])];
     }
     for byte in chunks.remainder() {
-        crc = (crc << 8) ^ CRC[0][((crc >> 24) as u8 ^ byte) as usize];
+        crc = (crc << 8) ^ tables[0][((crc >> 24) as u8 ^ byte) as usize];
     }
     crc
 }
