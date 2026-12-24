@@ -6,7 +6,6 @@
 //! `draw::compose`'s.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use super::document::{Document, Node, TEXT_NODE};
@@ -30,6 +29,7 @@ use crate::image::Image;
 use crate::image::size::ResizeOptions;
 use crate::io::font::script::Uncovered;
 use crate::limits::{self, Budget, Depth, LimitError, SIDE};
+use crate::map::HashMap;
 
 /// What one element drawn takes of the work of building.
 const ELEMENT_WORK: u64 = 256;
@@ -48,7 +48,7 @@ pub const TOO_MANY_PIXELS: &str = "the pictures in the drawing hold more than 50
 /// report: each by name, with how many times.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Notes {
-    counts: BTreeMap<String, usize>,
+    counts: HashMap<String, usize>,
     /// The characters no font had.
     pub unset: Uncovered,
 }
@@ -71,9 +71,11 @@ impl Notes {
         self.unset.merge(other.unset);
     }
 
-    /// Each loss in words.
+    /// Each loss in words, by name.
     pub fn losses(self) -> impl Iterator<Item = String> {
-        self.counts.into_iter().map(|(what, count)| match count {
+        let mut counts: Vec<(String, usize)> = self.counts.into_iter().collect();
+        crate::order::sort(&mut counts);
+        counts.into_iter().map(|(what, count)| match count {
             1 => what,
             _ => format!("{what} ({count} times)"),
         })
@@ -198,19 +200,19 @@ pub struct Builder<'d, 'a> {
     /// Whether the document paints with those at all.
     has_context_paints: bool,
     /// Gradient colour tables made so far, by gradient and opacity.
-    pub tables: crate::map::HashMap<(usize, u32), Rc<[Rgba; 256]>>,
+    pub tables: HashMap<(usize, u32), Rc<[Rgba; 256]>>,
     /// The part of the device that shows.
     pub canvas: Rect,
     /// Raster pictures decoded so far, by element.
-    pub pictures: BTreeMap<usize, Option<Rc<Image>>>,
+    pub pictures: HashMap<usize, Option<Rc<Image>>>,
     /// Those drawn small, by element and how often each side was halved.
-    pub halved: BTreeMap<(usize, u32, u32), Rc<Image>>,
+    pub halved: HashMap<(usize, u32, u32), Rc<Image>>,
     /// The fonts already noted as set in another's place.
     pub substitutions: std::collections::BTreeSet<(String, String)>,
     /// How many filters what is being built is inside of.
     pub filters_open: usize,
     /// The gradients' stops read so far, by the element that holds them.
-    pub stops: BTreeMap<usize, Rc<Vec<Stop>>>,
+    pub stops: HashMap<usize, Rc<Vec<Stop>>>,
     depth: Depth,
     failure: Option<String>,
 }
@@ -430,13 +432,13 @@ impl<'d, 'a> Builder<'d, 'a> {
             active_clips: Vec::new(),
             context_paints: Vec::new(),
             has_context_paints,
-            tables: crate::map::HashMap::new(),
+            tables: HashMap::new(),
             canvas,
-            pictures: BTreeMap::new(),
-            halved: BTreeMap::new(),
+            pictures: HashMap::new(),
+            halved: HashMap::new(),
             substitutions: Default::default(),
             filters_open: 0,
-            stops: BTreeMap::new(),
+            stops: HashMap::new(),
             depth: Depth::default(),
             failure: None,
         }
