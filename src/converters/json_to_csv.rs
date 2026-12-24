@@ -178,7 +178,7 @@ fn object_members(source: &mut dyn Read) -> Result<Vec<(String, Vec<u8>)>, Conve
                 }
                 let mut bytes = Vec::new();
                 {
-                    let mut writer = JsonWriter::new(&mut bytes);
+                    let mut writer = JsonWriter::to(&mut bytes);
                     crate::io::json::copy::copy_value(&mut tokens, value, &mut writer)?;
                     writer.flush()?;
                 }
@@ -546,7 +546,7 @@ fn render_value<R: Read>(
     out: &mut String,
 ) -> Result<(), ConvertError> {
     let mut buffer: Vec<u8> = Vec::new();
-    let mut writer = JsonWriter::new(&mut buffer);
+    let mut writer = JsonWriter::to(&mut buffer);
     let mut frames: Vec<Frame> = Vec::new();
     let mut token = first;
     loop {

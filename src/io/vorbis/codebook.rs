@@ -92,11 +92,11 @@ impl Codebook {
     /// of `SETUP_BUDGET`.
     pub fn read(reader: &mut BitReader<'_>, budget: &mut u64) -> Result<Codebook, AudioError> {
         let cut = || damaged("it ends inside a codebook");
-        if reader.read(24).ok_or_else(cut)? != 0x56_4342 {
+        if reader.field(24).ok_or_else(cut)? != 0x56_4342 {
             return Err(damaged("a codebook does not start with its mark"));
         }
-        let dimensions = reader.read(16).ok_or_else(cut)? as usize;
-        let entries = reader.read(24).ok_or_else(cut)?;
+        let dimensions = reader.field(16).ok_or_else(cut)? as usize;
+        let entries = reader.field(24).ok_or_else(cut)?;
         if dimensions == 0 {
             return Err(damaged("a codebook of no dimensions"));
         }
@@ -111,12 +111,12 @@ impl Codebook {
         };
         take(u64::from(entries))?;
         let mut lengths = vec![0u8; entries as usize];
-        let ordered = reader.flag().ok_or_else(cut)?;
+        let ordered = reader.mark().ok_or_else(cut)?;
         if ordered {
             let mut entry = 0u32;
-            let mut length = reader.read(5).ok_or_else(cut)? + 1;
+            let mut length = reader.field(5).ok_or_else(cut)? + 1;
             while entry < entries {
-                let count = reader.read(ilog(entries - entry)).ok_or_else(cut)?;
+                let count = reader.field(ilog(entries - entry)).ok_or_else(cut)?;
                 if count > entries - entry || length > MAX_LENGTH {
                     return Err(damaged("a codebook's lengths run past its entries"));
                 }
@@ -126,7 +126,7 @@ impl Codebook {
                 length += 1;
             }
         } else {
-            let sparse = reader.flag().ok_or_else(cut)?;
+            let sparse = reader.mark().ok_or_else(cut)?;
             for length in &mut lengths {
                 let used = !sparse || reader.flag().ok_or_else(cut)?;
                 if used {
@@ -134,13 +134,13 @@ impl Codebook {
                 }
             }
         }
-        let lookup = reader.read(4).ok_or_else(cut)?;
+        let lookup = reader.field(4).ok_or_else(cut)?;
         let mut vectors = Vec::new();
         if lookup == 1 || lookup == 2 {
-            let minimum = unpack_float(reader.read(32).ok_or_else(cut)?);
-            let delta = unpack_float(reader.read(32).ok_or_else(cut)?);
-            let value_bits = reader.read(4).ok_or_else(cut)? + 1;
-            let sequence = reader.flag().ok_or_else(cut)?;
+            let minimum = unpack_float(reader.field(32).ok_or_else(cut)?);
+            let delta = unpack_float(reader.field(32).ok_or_else(cut)?);
+            let value_bits = reader.field(4).ok_or_else(cut)? + 1;
+            let sequence = reader.mark().ok_or_else(cut)?;
             let total = u64::from(entries) * dimensions as u64;
             let values = if lookup == 1 {
                 u64::from(lookup1_values(entries, dimensions))
@@ -235,7 +235,7 @@ impl Codebook {
 /// the bits of an unused codeword end the packet they are met in.
 fn assign_codewords(lengths: &[u8]) -> Result<(Vec<u32>, Vec<Long>), AudioError> {
     let mut fast = vec![0u32; FAST_SIZE];
-    let mut long = Vec::new();
+    let mut long: Vec<Long> = Vec::new();
     // For each length, the one free codeword of that length (the tree
     // never has two), left-aligned; `is_free` tells the codeword of all
     // zeros from none.
@@ -294,8 +294,16 @@ fn assign_codewords(lengths: &[u8]) -> Result<(Vec<u32>, Vec<Long>), AudioError>
             });
         }
     }
-    crate::order::sort_by_key(&mut long, |code| code.aligned);
-    Ok((fast, long))
+    // In the order of the tree: sorted as words of codeword and place, the
+    // sort every list of numbers shares.
+    let mut order: Vec<u64> = long
+        .iter()
+        .enumerate()
+        .map(|(place, code)| u64::from(code.aligned) << 32 | place as u64)
+        .collect();
+    order.sort_unstable();
+    let long = order.iter().map(|word| long[*word as u32 as usize]);
+    Ok((fast, long.collect()))
 }
 
 #[cfg(test)]

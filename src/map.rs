@@ -93,12 +93,34 @@ impl Slots {
         }
     }
 
-    /// Empties the slot `at`, and moves back those after it that would no
-    /// longer be found. The place it held.
+    /// The slot of the entry at `place`, which there is.
+    fn slot_of(&self, hash: u32, place: usize) -> Option<usize> {
+        let mut at = hash as usize;
+        loop {
+            let (slot, held) = self.next(hash, at)?;
+            if held == place {
+                return Some(slot);
+            }
+            at = slot + 1;
+        }
+    }
+
+    /// Notes that the entry at `from` is at `to` now.
     #[inline(never)]
-    fn remove(&mut self, mut at: usize) -> usize {
+    fn renumber(&mut self, hash: u32, from: usize, to: usize) {
+        if let Some(slot) = self.slot_of(hash, from) {
+            self.slots[slot].place = to as u32 + 1;
+        }
+    }
+
+    /// Empties the slot of the entry at `place`, and moves back those after
+    /// it that would no longer be found.
+    #[inline(never)]
+    fn remove(&mut self, hash: u32, place: usize) {
+        let Some(mut at) = self.slot_of(hash, place) else {
+            return;
+        };
         let mask = self.slots.len() - 1;
-        let place = self.slots[at].place as usize - 1;
         let mut next = at;
         loop {
             next = (next + 1) & mask;
@@ -114,7 +136,6 @@ impl Slots {
             }
         }
         self.slots[at] = Slot::default();
-        place
     }
 }
 
@@ -246,20 +267,22 @@ impl<Key: Hash + Eq, Value> HashMap<Key, Value> {
         map
     }
 
-    /// The slot of a key.
-    fn slot<Asked>(&self, hash: u32, key: &Asked) -> Option<usize>
+    /// The hash of a key, and where its entry is.
+    #[inline(never)]
+    fn find<Asked>(&self, key: &Asked) -> (u32, Option<usize>)
     where
         Key: Borrow<Asked>,
         Asked: Hash + Eq + ?Sized,
     {
+        let hash = hash_of(key);
         let mut at = hash as usize;
-        loop {
-            let (slot, place) = self.slots.next(hash, at)?;
+        while let Some((slot, place)) = self.slots.next(hash, at) {
             if self.entries[place].0.borrow() == key {
-                return Some(slot);
+                return (hash, Some(place));
             }
             at = slot + 1;
         }
+        (hash, None)
     }
 
     /// Where the entry of a key is.
@@ -271,8 +294,7 @@ impl<Key: Hash + Eq, Value> HashMap<Key, Value> {
         if self.entries.is_empty() {
             return None;
         }
-        let slot = self.slot(hash_of(key), key)?;
-        Some(self.slots.slots[slot].place as usize - 1)
+        self.find(key).1
     }
 
     /// Adds the entry of a key that is not there. Its place.
@@ -339,27 +361,22 @@ impl<Key: Hash + Eq, Value> HashMap<Key, Value> {
         Key: Borrow<Asked>,
         Asked: Hash + Eq + ?Sized,
     {
-        let slot = self.slot(hash_of(key), key)?;
+        let (hash, place) = self.find(key);
+        let place = place?;
+        self.slots.remove(hash, place);
         // The last entry takes the place of the one removed.
         let last = self.entries.len() - 1;
-        let moved = self.slot::<Key>(hash_of(&self.entries[last].0), &self.entries[last].0);
-        let place = self.slots.slots[slot].place;
-        if let Some(moved) = moved {
-            self.slots.slots[moved].place = place;
+        if place < last {
+            self.slots
+                .renumber(hash_of(&self.entries[last].0), last, place);
         }
-        self.slots.slots[slot].place = last as u32 + 1;
-        self.slots.remove(slot);
-        Some(self.entries.swap_remove(place as usize - 1).1)
+        Some(self.entries.swap_remove(place).1)
     }
 
     pub fn entry(&mut self, key: Key) -> Entry<'_, Key, Value> {
-        let hash = hash_of(&key);
-        match self.slot(hash, &key) {
-            Some(slot) => {
-                let place = self.slots.slots[slot].place as usize - 1;
-                Entry::Occupied(OccupiedEntry { map: self, place })
-            }
-            None => Entry::Vacant(VacantEntry {
+        match self.find(&key) {
+            (_, Some(place)) => Entry::Occupied(OccupiedEntry { map: self, place }),
+            (hash, None) => Entry::Vacant(VacantEntry {
                 map: self,
                 hash,
                 key,

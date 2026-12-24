@@ -43,16 +43,16 @@ impl Identification {
         };
         let cut = || not_vorbis("the identification header is cut short");
         let mut reader = BitReader::new(body);
-        let version = reader.read(32).ok_or_else(cut)?;
-        let channels = reader.read(8).ok_or_else(cut)? as usize;
-        let sample_rate = reader.read(32).ok_or_else(cut)?;
+        let version = reader.field(32).ok_or_else(cut)?;
+        let channels = reader.field(8).ok_or_else(cut)? as usize;
+        let sample_rate = reader.field(32).ok_or_else(cut)?;
         // The three bitrates: hints only.
         for _ in 0..3 {
-            reader.read(32).ok_or_else(cut)?;
+            reader.field(32).ok_or_else(cut)?;
         }
-        let short_exponent = reader.read(4).ok_or_else(cut)?;
-        let long_exponent = reader.read(4).ok_or_else(cut)?;
-        let framing = reader.flag().ok_or_else(cut)?;
+        let short_exponent = reader.field(4).ok_or_else(cut)?;
+        let long_exponent = reader.field(4).ok_or_else(cut)?;
+        let framing = reader.mark().ok_or_else(cut)?;
         if version != 0 {
             return Err(AudioError::unsupported(format!(
                 "the stream is Vorbis version {version}; only version 0 (Vorbis I) is decoded"
@@ -119,7 +119,7 @@ impl Setup {
         let mut reader = BitReader::new(body);
         let reader = &mut reader;
 
-        let codebook_count = reader.read(8).ok_or_else(cut)? as usize + 1;
+        let codebook_count = reader.field(8).ok_or_else(cut)? as usize + 1;
         let mut budget = SETUP_BUDGET;
         let mut codebooks = Vec::with_capacity(codebook_count);
         for _ in 0..codebook_count {
@@ -127,14 +127,14 @@ impl Setup {
         }
 
         // Time-domain transforms: a count of placeholders, all zero.
-        let time_count = reader.read(6).ok_or_else(cut)? + 1;
+        let time_count = reader.field(6).ok_or_else(cut)? + 1;
         for _ in 0..time_count {
-            if reader.read(16).ok_or_else(cut)? != 0 {
+            if reader.field(16).ok_or_else(cut)? != 0 {
                 return Err(damaged("a time-domain transform Vorbis I does not have"));
             }
         }
 
-        let floor_count = reader.read(6).ok_or_else(cut)? as usize + 1;
+        let floor_count = reader.field(6).ok_or_else(cut)? as usize + 1;
         let mut floors = Vec::with_capacity(floor_count);
         for _ in 0..floor_count {
             floors.push(Floor::read(
@@ -144,13 +144,13 @@ impl Setup {
             )?);
         }
 
-        let residue_count = reader.read(6).ok_or_else(cut)? as usize + 1;
+        let residue_count = reader.field(6).ok_or_else(cut)? as usize + 1;
         let mut residues = Vec::with_capacity(residue_count);
         for _ in 0..residue_count {
             residues.push(Residue::read(reader, codebooks.len())?);
         }
 
-        let mapping_count = reader.read(6).ok_or_else(cut)? as usize + 1;
+        let mapping_count = reader.field(6).ok_or_else(cut)? as usize + 1;
         let mut mappings = Vec::with_capacity(mapping_count);
         for _ in 0..mapping_count {
             let mapping =
@@ -158,13 +158,13 @@ impl Setup {
             mappings.push(mapping);
         }
 
-        let mode_count = reader.read(6).ok_or_else(cut)? as usize + 1;
+        let mode_count = reader.field(6).ok_or_else(cut)? as usize + 1;
         let mut modes = Vec::with_capacity(mode_count);
         for _ in 0..mode_count {
-            let long = reader.flag().ok_or_else(cut)?;
-            let window = reader.read(16).ok_or_else(cut)?;
-            let transform = reader.read(16).ok_or_else(cut)?;
-            let mapping = reader.read(8).ok_or_else(cut)? as usize;
+            let long = reader.mark().ok_or_else(cut)?;
+            let window = reader.field(16).ok_or_else(cut)?;
+            let transform = reader.field(16).ok_or_else(cut)?;
+            let mapping = reader.field(8).ok_or_else(cut)? as usize;
             if window != 0 || transform != 0 {
                 return Err(damaged("a window or transform Vorbis I does not have"));
             }
@@ -176,7 +176,7 @@ impl Setup {
                 mapping: mapping as u8,
             });
         }
-        if !reader.flag().ok_or_else(cut)? {
+        if !reader.mark().ok_or_else(cut)? {
             return Err(damaged("it does not end as one"));
         }
         Ok(Setup {
@@ -196,34 +196,34 @@ fn read_mapping(
     residues: usize,
 ) -> Result<Mapping, AudioError> {
     let cut = || damaged("it ends inside a mapping");
-    if reader.read(16).ok_or_else(cut)? != 0 {
+    if reader.field(16).ok_or_else(cut)? != 0 {
         return Err(damaged("a mapping of an unknown type"));
     }
-    let submap_count = if reader.flag().ok_or_else(cut)? {
-        reader.read(4).ok_or_else(cut)? as usize + 1
+    let submap_count = if reader.mark().ok_or_else(cut)? {
+        reader.field(4).ok_or_else(cut)? as usize + 1
     } else {
         1
     };
     let mut coupling = Vec::new();
-    if reader.flag().ok_or_else(cut)? {
-        let steps = reader.read(8).ok_or_else(cut)? + 1;
+    if reader.mark().ok_or_else(cut)? {
+        let steps = reader.field(8).ok_or_else(cut)? + 1;
         let bits = ilog(channels as u32 - 1);
         for _ in 0..steps {
-            let magnitude = reader.read(bits).ok_or_else(cut)? as usize;
-            let angle = reader.read(bits).ok_or_else(cut)? as usize;
+            let magnitude = reader.field(bits).ok_or_else(cut)? as usize;
+            let angle = reader.field(bits).ok_or_else(cut)? as usize;
             if magnitude == angle || magnitude >= channels || angle >= channels {
                 return Err(damaged("a channel coupled with itself or with none"));
             }
             coupling.push((magnitude as u8, angle as u8));
         }
     }
-    if reader.read(2).ok_or_else(cut)? != 0 {
+    if reader.field(2).ok_or_else(cut)? != 0 {
         return Err(damaged("a mapping with its reserved bits set"));
     }
     let mut mux = vec![0u8; channels];
     if submap_count > 1 {
         for submap in &mut mux {
-            let stated = reader.read(4).ok_or_else(cut)? as usize;
+            let stated = reader.field(4).ok_or_else(cut)? as usize;
             if stated >= submap_count {
                 return Err(damaged("a channel in a submap the mapping does not have"));
             }
@@ -233,9 +233,9 @@ fn read_mapping(
     let mut submaps = Vec::with_capacity(submap_count);
     for _ in 0..submap_count {
         // A placeholder for a time-domain configuration.
-        reader.read(8).ok_or_else(cut)?;
-        let floor = reader.read(8).ok_or_else(cut)? as usize;
-        let residue = reader.read(8).ok_or_else(cut)? as usize;
+        reader.field(8).ok_or_else(cut)?;
+        let floor = reader.field(8).ok_or_else(cut)? as usize;
+        let residue = reader.field(8).ok_or_else(cut)? as usize;
         if floor >= floors || residue >= residues {
             return Err(damaged(
                 "a submap names a floor or residue the stream does not have",

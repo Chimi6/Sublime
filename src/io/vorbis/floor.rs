@@ -32,7 +32,7 @@ impl Floor {
         blocksizes: [usize; 2],
     ) -> Result<Floor, AudioError> {
         let cut = || damaged("it ends inside a floor");
-        match reader.read(16).ok_or_else(cut)? {
+        match reader.field(16).ok_or_else(cut)? {
             0 => Floor0::read(reader, books, blocksizes).map(Floor::Zero),
             1 => Floor1::read(reader, books).map(Floor::One),
             _ => Err(damaged("a floor of an unknown type")),
@@ -96,10 +96,10 @@ impl Floor1 {
                 Err(damaged("a floor names a codebook the stream does not have"))
             }
         };
-        let partitions = reader.read(5).ok_or_else(cut)? as usize;
+        let partitions = reader.field(5).ok_or_else(cut)? as usize;
         let mut partition_classes = Vec::with_capacity(partitions);
         for _ in 0..partitions {
-            partition_classes.push(reader.read(4).ok_or_else(cut)? as u8);
+            partition_classes.push(reader.field(4).ok_or_else(cut)? as u8);
         }
         let class_count = partition_classes
             .iter()
@@ -108,34 +108,39 @@ impl Floor1 {
         let mut classes = Vec::with_capacity(class_count);
         for _ in 0..class_count {
             let mut class = Class {
-                dimensions: reader.read(3).ok_or_else(cut)? as u8 + 1,
-                subclass_bits: reader.read(2).ok_or_else(cut)? as u8,
+                dimensions: reader.field(3).ok_or_else(cut)? as u8 + 1,
+                subclass_bits: reader.field(2).ok_or_else(cut)? as u8,
                 ..Class::default()
             };
             if class.subclass_bits != 0 {
-                class.masterbook = book(reader.read(8).ok_or_else(cut)?)?;
+                class.masterbook = book(reader.field(8).ok_or_else(cut)?)?;
             }
             for subclass in 0..1usize << class.subclass_bits {
-                let stated = reader.read(8).ok_or_else(cut)?;
+                let stated = reader.field(8).ok_or_else(cut)?;
                 if stated != 0 {
                     class.books[subclass] = Some(book(stated - 1)?);
                 }
             }
             classes.push(class);
         }
-        let multiplier = reader.read(2).ok_or_else(cut)? as i32 + 1;
-        let range_bits = reader.read(4).ok_or_else(cut)?;
+        let multiplier = reader.field(2).ok_or_else(cut)? as i32 + 1;
+        let range_bits = reader.field(4).ok_or_else(cut)?;
         let mut positions: Vec<u16> = vec![0, (1u32 << range_bits).min(65535) as u16];
         for class in &partition_classes {
             for _ in 0..classes[usize::from(*class)].dimensions {
-                positions.push(reader.read(range_bits).ok_or_else(cut)? as u16);
+                positions.push(reader.field(range_bits).ok_or_else(cut)? as u16);
             }
         }
         if positions.len() > MAX_POINTS {
             return Err(damaged("a floor of more than 65 points"));
         }
-        let mut sorted: Vec<u8> = (0..positions.len() as u8).collect();
-        crate::order::sort_by_key(&mut sorted, |point| positions[usize::from(*point)]);
+        // Sorted as words of position and point.
+        let mut order: Vec<u32> = (0..)
+            .zip(&positions)
+            .map(|(point, position)| u32::from(*position) << 8 | point)
+            .collect();
+        order.sort_unstable();
+        let sorted: Vec<u8> = order.into_iter().map(|word| word as u8).collect();
         let repeated = sorted
             .windows(2)
             .any(|pair| positions[usize::from(pair[0])] == positions[usize::from(pair[1])]);
@@ -347,15 +352,15 @@ impl Floor0 {
         blocksizes: [usize; 2],
     ) -> Result<Floor0, AudioError> {
         let cut = || damaged("it ends inside a floor");
-        let order = reader.read(8).ok_or_else(cut)? as usize;
-        let rate = reader.read(16).ok_or_else(cut)?;
-        let map_size = reader.read(16).ok_or_else(cut)? as usize;
-        let amplitude_bits = reader.read(6).ok_or_else(cut)?;
-        let amplitude_offset = reader.read(8).ok_or_else(cut)? as f32;
-        let book_count = reader.read(4).ok_or_else(cut)? as usize + 1;
+        let order = reader.field(8).ok_or_else(cut)? as usize;
+        let rate = reader.field(16).ok_or_else(cut)?;
+        let map_size = reader.field(16).ok_or_else(cut)? as usize;
+        let amplitude_bits = reader.field(6).ok_or_else(cut)?;
+        let amplitude_offset = reader.field(8).ok_or_else(cut)? as f32;
+        let book_count = reader.field(4).ok_or_else(cut)? as usize + 1;
         let mut book_list = Vec::with_capacity(book_count);
         for _ in 0..book_count {
-            let book = reader.read(8).ok_or_else(cut)? as usize;
+            let book = reader.field(8).ok_or_else(cut)? as usize;
             if book >= books {
                 return Err(damaged("a floor names a codebook the stream does not have"));
             }

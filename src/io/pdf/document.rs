@@ -101,6 +101,7 @@ impl<'a> Document<'a> {
     }
 
     /// Takes up a document put down by `into_index`, over the same bytes.
+    #[inline(never)]
     pub fn resume(bytes: &'a [u8], index: Index) -> Document<'a> {
         Document {
             bytes,
@@ -113,6 +114,7 @@ impl<'a> Document<'a> {
         }
     }
 
+    #[inline(never)]
     pub fn into_index(self) -> Index {
         Index {
             entries: self.entries,

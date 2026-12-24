@@ -96,6 +96,7 @@ struct Token<'a> {
 }
 
 impl Token<'_> {
+    #[inline(never)]
     fn is(&self, word: &str) -> bool {
         self.kind == Kind::Word && self.text.eq_ignore_ascii_case(word)
     }

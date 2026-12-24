@@ -752,6 +752,7 @@ pub fn read_document(package: &Package) -> Document {
 }
 
 impl<'p> Reader<'p> {
+    #[inline(never)]
     fn new(package: &'p Package) -> Reader<'p> {
         Reader {
             package,

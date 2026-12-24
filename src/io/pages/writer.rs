@@ -6670,6 +6670,8 @@ fn tree_error(error: TreeError) -> PackageError {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn malformed(what: &'static str) -> PackageError {
     PackageError::Malformed {
         stream: "writer".to_string(),

@@ -98,6 +98,7 @@ impl Element {
     /// Reads a fill element's band replication payload: `bits` of it
     /// after the extension type, `crc` when it starts with a checksum.
     /// The reader is left past the payload whatever is read.
+    #[inline(never)]
     pub fn read(&mut self, reader: &mut BitReader<'_>, bits: usize, crc: bool) {
         let start = reader.position();
         self.reset = false;

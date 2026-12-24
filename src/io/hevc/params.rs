@@ -392,6 +392,7 @@ impl Sps {
         }
     }
 
+    #[inline(never)]
     pub fn parse(rbsp: &[u8]) -> Result<Sps, HevcError> {
         let mut reader = BitReader::new(rbsp);
         reader.skip(4)?;
@@ -661,6 +662,7 @@ pub struct Pps {
 }
 
 impl Pps {
+    #[inline(never)]
     pub fn parse(rbsp: &[u8]) -> Result<Pps, HevcError> {
         let mut reader = BitReader::new(rbsp);
         let id = reader.ue()?;
@@ -849,6 +851,7 @@ impl SliceHeader {
     /// The header of a slice segment. `previous` is the picture's last
     /// independent segment header, which a dependent segment takes its
     /// fields from.
+    #[inline(never)]
     pub fn parse(
         rbsp: &[u8],
         nal_kind: u8,
