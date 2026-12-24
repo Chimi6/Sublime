@@ -18,13 +18,13 @@ gives.
 
 ## Method
 
-- **Base**: 1.10.0 (a7e69b70) against 5d60af8a, built here with the release
-  profile and the scripts' flags. Speeds are of rustc 1.100.1, sizes of
+- **Base**: 1.10.0 (a7e69b70) against this branch, built here with the release
+  profile and the scripts' flags. Sizes and speeds are of rustc
   1.101.0, which the release is built with. Machine: i7-13700K, Linux 7.2.7.
 - **The compiler alone**: 1.101.0 for 1.100.1 changes 1.10.0 by -5,104 bytes
   (the binary) and -0.3% to +0.2% (the modules), and its speed by nothing
   that can be told (instructions within 0.9% either way, 1.000 in the
-  middle). The savings are the same with both.
+  middle). Savings and speeds came out the same with both.
 - **What to look at.** An unstripped build with line tables; every sixteenth
   byte of code asked of `addr2line -i`, and the bytes credited to each
   function along the inlined chain, by how many places it was compiled into.
@@ -37,11 +37,12 @@ gives.
   pinned P-core, the two binaries in turn, the least of 15 rounds (120 for
   the small files). 65 conversions of large files (0.2 to 16 MB) and 55 of
   small ones (a page, a card, a second of sound), so that starting up counts.
-  Threads: wall and processor time of alternated runs.
+  A run that other work on the machine disturbed was taken again. Threads:
+  wall and processor time of alternated runs.
 - **Moving code moves the clock.** 1.10.0 built twice from sources that
   differ in the version number alone differs by up to 3.3% in cycles on XML
   and JSON Lines with the same instructions to the last. In the table
-  below the same two shapes and XLSX to JSON read up to 1.06; with every
+  below JSON Lines reads 1.04 (1.02 to 1.08 over ten builds); with every
   function and loop aligned, for the test only, XML and JSON Lines read
   0.97. So instructions are the measure, and cycles the check.
 - **The modules.** Node 26 with the optimising compiler alone
@@ -54,7 +55,7 @@ gives.
 
 | | 1.10.0 | now | | gzip | now | brotli | now | |
 |---|---|---|---|---|---|---|---|---|
-| Command line | 10,578,056 | 9,841,304 | -7.0% | 5,226,398 | 4,942,612 | | | |
+| Command line | 10,578,056 | 9,839,304 | -7.0% | 5,226,398 | 4,941,326 | | | |
 | `sublime` | 6,039,034 | 5,682,090 | -5.9% | 2,694,654 | 2,550,383 | 2,141,812 | 2,060,608 | -3.8% |
 | `sublime-fast` | 10,194,006 | 9,462,342 | -7.2% | 3,825,391 | 3,612,087 | 2,887,742 | 2,744,829 | -4.9% |
 | `sublime-threads` | 9,515,351 | 8,744,762 | -8.1% | 3,784,687 | 3,555,840 | 2,868,539 | 2,729,889 | -4.8% |
@@ -92,30 +93,28 @@ New over old: under 1 is faster.
 
 | Conversions | How many | Instructions, mean | highest | Cycles, mean | lowest to highest |
 |---|---|---|---|---|---|
-| Images, large files | 17 | 0.998 | 1.000 | 0.996 | 0.96 to 1.01 |
-| Images, small files | 4 | 0.999 | 0.999 | 0.987 | 0.98 to 1.00 |
-| Audio, large files | 8 | 1.000 | 1.000 | 1.009 | 0.99 to 1.03 |
-| Audio, small files | 7 | 1.000 | 1.002 | 0.993 | 0.98 to 1.00 |
-| Video copies and subtitles, large files | 5 | 1.007 | 1.032 | 0.991 | 0.98 to 1.00 |
-| Video copies and subtitles, small files | 4 | 1.001 | 1.003 | 0.985 | 0.98 to 0.99 |
-| SVG and PDF drawing, large files | 3 | 0.994 | 0.996 | 0.981 | 0.96 to 0.99 |
-| SVG and PDF drawing, small files | 2 | 0.998 | 0.999 | 0.986 | 0.98 to 0.99 |
-| Spreadsheets, large files | 7 | 0.988 | 0.999 | 1.002 | 0.97 to 1.06 |
-| Spreadsheets, small files | 8 | 0.949 | 0.999 | 0.970 | 0.96 to 0.98 |
-| Data, large files | 9 | 0.988 | 1.003 | 1.004 | 0.97 to 1.06 |
-| Data, small files | 11 | 0.999 | 1.000 | 0.979 | 0.96 to 0.99 |
-| Pages, large files | 3 | 0.926 | 0.934 | 0.957 | 0.92 to 0.98 |
-| Pages, small files | 6 | 0.943 | 0.994 | 0.984 | 0.96 to 1.00 |
-| Word, OpenDocument, RTF, large files | 10 | 0.977 | 0.999 | 0.988 | 0.95 to 1.00 |
-| Word, OpenDocument, RTF, small files | 6 | 0.982 | 0.998 | 0.983 | 0.98 to 0.99 |
-| Markdown, HTML, EPUB, PDF text, large files | 5 | 0.976 | 1.000 | 0.987 | 0.94 to 1.02 |
-| Markdown, HTML, EPUB, PDF text, small files | 5 | 0.992 | 1.000 | 0.977 | 0.96 to 1.00 |
+| Images, large files | 17 | 0.998 | 1.000 | 0.996 | 0.97 to 1.02 |
+| Images, small files | 4 | 0.999 | 0.999 | 0.982 | 0.97 to 1.00 |
+| Audio, large files | 8 | 1.000 | 1.000 | 1.000 | 0.99 to 1.01 |
+| Audio, small files | 7 | 1.001 | 1.002 | 0.993 | 0.98 to 1.00 |
+| Video copies and subtitles, large files | 5 | 1.001 | 1.005 | 0.991 | 0.97 to 1.01 |
+| Video copies and subtitles, small files | 4 | 1.001 | 1.002 | 0.979 | 0.97 to 0.99 |
+| SVG and PDF drawing, large files | 3 | 0.994 | 0.996 | 1.005 | 1.00 to 1.01 |
+| SVG and PDF drawing, small files | 2 | 0.999 | 1.001 | 0.975 | 0.96 to 0.99 |
+| Spreadsheets, large files | 7 | 0.989 | 0.999 | 1.002 | 0.96 to 1.05 |
+| Spreadsheets, small files | 8 | 0.949 | 1.000 | 0.958 | 0.94 to 0.97 |
+| Data, large files | 9 | 0.988 | 1.003 | 0.988 | 0.97 to 1.03 |
+| Data, small files | 11 | 1.001 | 1.002 | 0.967 | 0.95 to 0.98 |
+| Pages, large files | 3 | 0.926 | 0.934 | 0.942 | 0.92 to 0.97 |
+| Pages, small files | 6 | 0.943 | 0.995 | 0.952 | 0.94 to 0.96 |
+| Word, OpenDocument, RTF, large files | 10 | 0.977 | 0.999 | 0.991 | 0.94 to 1.02 |
+| Word, OpenDocument, RTF, small files | 6 | 0.983 | 1.000 | 0.970 | 0.96 to 0.98 |
+| Markdown, HTML, EPUB, PDF text, large files | 5 | 0.976 | 1.000 | 0.990 | 0.97 to 1.01 |
+| Markdown, HTML, EPUB, PDF text, small files | 5 | 0.993 | 1.001 | 0.978 | 0.97 to 1.00 |
 
-Highest in instructions: MPEG-TS to MP4 at 1.032 (0.3 ms of 9 on 6.5 MB of
-video, if they were all felt; cycles 0.97 to 1.02 over five runs), Matroska
-to MP4 at 1.005, everything else at 1.003 or under. Peak memory (anonymous)
-is the same within 2%. With threads, HEIC and FLAC (40 to 250 alternated
-runs) are within the error of the mean.
+No conversion takes over 0.5% more instructions. Peak memory (anonymous) is
+the same within 2%. With threads, HEIC and FLAC (40 to 250 alternated runs)
+are within the error of the mean.
 
 ### Speed, the modules
 
@@ -123,24 +122,24 @@ Time, new over old: the mean, and the highest in brackets.
 
 | Conversions | How many | small | fast | threaded |
 |---|---|---|---|---|
-| Images, large files | 12 | 1.000 (1.05) | 0.996 (1.03) | 0.997 (1.05) |
-| Images, small files | 3 | 0.916 (0.99) | 0.832 (0.90) | 0.891 (0.94) |
-| Audio, large files | 8 | 1.001 (1.02) | 0.999 (1.03) | 0.983 (1.04) |
-| Audio, small files | 4 | 0.990 (1.00) | 0.958 (0.99) | 0.956 (0.98) |
-| Video copies and subtitles, large files | 3 | 1.010 (1.04) | 0.979 (1.06) | 1.017 (1.04) |
-| Video copies and subtitles, small files | 1 | 0.887 (0.89) | 0.849 (0.85) | 0.949 (0.95) |
-| SVG and PDF drawing, large files | 3 | 0.997 (1.00) | 0.996 (1.00) | 0.953 (1.00) |
-| SVG and PDF drawing, small files | 1 | 0.923 (0.92) | 0.765 (0.77) | 0.617 (0.62) |
-| Spreadsheets, large files | 6 | 0.965 (1.01) | 0.995 (1.05) | 0.999 (1.02) |
-| Spreadsheets, small files | 7 | 0.922 (0.98) | 0.857 (0.96) | 0.879 (0.94) |
-| Data, large files | 5 | 0.982 (1.02) | 0.992 (1.01) | 0.967 (1.01) |
-| Data, small files | 4 | 0.566 (0.82) | 0.470 (0.65) | 0.779 (0.85) |
-| Pages, large files | 2 | 0.988 (1.00) | 0.942 (0.96) | 0.961 (0.98) |
-| Pages, small files | 3 | 0.951 (0.98) | 0.935 (0.96) | 0.932 (1.00) |
-| Word, OpenDocument, RTF, large files | 6 | 0.993 (1.01) | 0.977 (1.00) | 0.978 (1.02) |
-| Word, OpenDocument, RTF, small files | 4 | 0.949 (0.98) | 0.891 (0.94) | 0.882 (0.93) |
-| Markdown, HTML, EPUB, PDF text, large files | 5 | 0.988 (1.00) | 0.982 (1.00) | 0.983 (1.01) |
-| Markdown, HTML, EPUB, PDF text, small files | 4 | 0.821 (0.94) | 0.705 (0.85) | 0.914 (1.00) |
+| Images, large files | 12 | 0.999 (1.05) | 1.000 (1.03) | 0.995 (1.05) |
+| Images, small files | 3 | 0.915 (0.98) | 0.818 (0.92) | 0.882 (0.93) |
+| Audio, large files | 8 | 0.990 (1.02) | 0.991 (1.01) | 0.993 (1.06) |
+| Audio, small files | 4 | 0.989 (1.01) | 0.936 (0.97) | 0.961 (0.99) |
+| Video copies and subtitles, large files | 3 | 0.994 (1.04) | 0.846 (0.90) | 0.989 (1.01) |
+| Video copies and subtitles, small files | 1 | 0.944 (0.94) | 0.852 (0.85) | 0.947 (0.95) |
+| SVG and PDF drawing, large files | 3 | 1.004 (1.01) | 0.987 (0.99) | 0.943 (0.99) |
+| SVG and PDF drawing, small files | 1 | 0.895 (0.90) | 0.790 (0.79) | 0.860 (0.86) |
+| Spreadsheets, large files | 6 | 0.982 (1.03) | 0.989 (1.04) | 0.996 (1.02) |
+| Spreadsheets, small files | 7 | 0.912 (0.98) | 0.852 (0.96) | 0.827 (0.99) |
+| Data, large files | 5 | 1.019 (1.05) | 0.988 (1.08) | 0.995 (1.03) |
+| Data, small files | 4 | 0.571 (0.82) | 0.482 (0.68) | 0.777 (0.86) |
+| Pages, large files | 2 | 0.977 (1.00) | 0.954 (0.97) | 0.981 (0.99) |
+| Pages, small files | 3 | 0.955 (0.99) | 0.903 (0.96) | 0.908 (0.97) |
+| Word, OpenDocument, RTF, large files | 6 | 0.991 (1.02) | 0.977 (1.01) | 0.979 (1.04) |
+| Word, OpenDocument, RTF, small files | 4 | 0.922 (0.95) | 0.884 (0.92) | 0.905 (0.92) |
+| Markdown, HTML, EPUB, PDF text, large files | 5 | 1.000 (1.05) | 0.976 (1.00) | 0.970 (1.01) |
+| Markdown, HTML, EPUB, PDF text, small files | 4 | 0.793 (0.88) | 0.731 (0.90) | 0.819 (0.93) |
 
 A module measured against its own copy moves by 1.5%, the short video
 copies by up to 7%; the ones over 1.03 above did not repeat with the two
