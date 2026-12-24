@@ -1079,7 +1079,7 @@ fn excel_parts(out: &mut String, section: &Section) {
 /// (condition, target style name) unresolved.
 #[derive(Default)]
 pub struct OdsStyles {
-    pub styles: std::collections::HashMap<String, (Section, Vec<Map>)>,
+    pub styles: crate::map::HashMap<String, (Section, Vec<Map>)>,
 }
 
 /// A style's map: the condition and the style it applies.

@@ -5,8 +5,8 @@
 //! setting the text and one paragraph-style run per paragraph. Everything the
 //! template already holds (the named styles, page setup) is reused.
 
+use crate::map::{HashMap, HashSet};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 
 mod numbers;
 pub use numbers::{
@@ -4063,8 +4063,8 @@ impl TableMark {
 
     /// Row-major indices of the cells merged regions cover (every cell of a
     /// region but its top-left origin).
-    fn covered(&self) -> std::collections::HashSet<usize> {
-        let mut covered = std::collections::HashSet::new();
+    fn covered(&self) -> crate::map::HashSet<usize> {
+        let mut covered = crate::map::HashSet::new();
         for &(row, column, rows, columns) in &self.merges {
             for r in row..row + rows {
                 for c in column..column + columns {

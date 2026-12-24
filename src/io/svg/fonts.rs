@@ -3,7 +3,7 @@
 //! family, weight, and slant as CSS asks. Nothing is fetched: a font
 //! named by an address counts as missing.
 
-use std::collections::HashMap;
+use crate::map::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 

@@ -2,7 +2,7 @@
 //! names, turned into the steps `draw::filter` runs, with every length in
 //! device pixels.
 
-use std::collections::HashMap;
+use crate::map::HashMap;
 
 use super::document::{Node, TEXT_NODE};
 use super::scene::Builder;

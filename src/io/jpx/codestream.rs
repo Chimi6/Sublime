@@ -1059,7 +1059,7 @@ fn packet(
     if settings.has_ends && data.get(at..at + 2) == Some(&[0xFF, 0x92]) {
         at += 2;
     }
-    let mut done: std::collections::HashMap<usize, usize> = Default::default();
+    let mut done: crate::map::HashMap<usize, usize> = Default::default();
     for (number, passes, length) in pieces {
         let block = &mut blocks[number];
         let end = at.checked_add(length)?;

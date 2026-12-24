@@ -15,7 +15,7 @@
 
 use crate::io::digits::Digits;
 use crate::io::scan::AsciiSearch;
-use std::collections::HashMap;
+use crate::map::HashMap;
 
 use crate::io::pdf::PdfError;
 use crate::io::pdf::document::Document;

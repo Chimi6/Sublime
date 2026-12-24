@@ -3,8 +3,8 @@
 //! links, footnotes, breaks, tables, images, page-number fields, and the
 //! sections with their page setup, columns, headers, and footers.
 
+use crate::map::HashMap;
 use std::borrow::Cow;
-use std::collections::HashMap;
 
 use super::format::{self as cell_format, CustomFormat, Format};
 use super::package::{Entry, Package, Stream};

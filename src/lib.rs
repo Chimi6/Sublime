@@ -35,6 +35,7 @@ pub mod media {
     pub mod language;
     pub mod options;
 }
+pub mod map;
 pub mod order;
 pub mod planner;
 pub mod registry;

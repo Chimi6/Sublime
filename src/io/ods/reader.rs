@@ -16,9 +16,9 @@
 
 use crate::io::digits::Digits;
 use crate::io::sheets::{Beyond, EXCEL_COLUMNS, EXCEL_ROWS, FURTHEST_ROW};
+use crate::map::HashMap;
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::fmt;
 
 use super::numfmt::{self, DataStyle, OdsStyles};

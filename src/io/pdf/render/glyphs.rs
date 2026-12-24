@@ -7,8 +7,8 @@
 //! font that is not in the file is drawn in one of `stand_in`'s, squeezed
 //! to the widths the file gives.
 
+use crate::map::HashMap;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 

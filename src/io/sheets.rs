@@ -8,7 +8,7 @@
 //! will be, and hand back what they did (`Overflows`), which the converter
 //! reports.
 
-use std::collections::HashSet;
+use crate::map::HashSet;
 
 /// A merged range as (row, column, rows, columns), from 0.
 pub type Merge = (usize, usize, usize, usize);

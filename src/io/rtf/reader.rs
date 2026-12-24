@@ -16,7 +16,7 @@
 
 use crate::io::digits::Digits;
 use crate::io::scan::AsciiSearch;
-use std::collections::HashMap;
+use crate::map::HashMap;
 
 use super::codepage;
 use super::lexer::{Lexer, Token};

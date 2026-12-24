@@ -1,7 +1,7 @@
 //! Optional content: which layers are on when the document is opened, as
 //! its default configuration has it.
 
-use std::collections::HashSet;
+use crate::map::HashSet;
 
 use crate::io::pdf::document::Document;
 use crate::io::pdf::object::{Dictionary, Object};

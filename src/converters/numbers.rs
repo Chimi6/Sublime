@@ -193,7 +193,7 @@ impl NumbersTo {
 
 /// Each cell format's Excel form, worked out once per format.
 pub(crate) type ExcelCodes =
-    std::collections::HashMap<*const CellFormat, (Excel, Option<std::rc::Rc<str>>)>;
+    crate::map::HashMap<*const CellFormat, (Excel, Option<std::rc::Rc<str>>)>;
 
 /// Days from Excel's day zero (1899-12-30) to 2001-01-01, Numbers' epoch.
 const EXCEL_DAYS_TO_2001: f64 = 36_892.0;

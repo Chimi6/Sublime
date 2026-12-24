@@ -535,7 +535,7 @@ pub fn part_file_stem(name: &str, index: usize, taken: &[String]) -> String {
 #[derive(Default)]
 pub struct PartNames {
     /// Each name taken, in lower case.
-    taken: std::collections::HashSet<String>,
+    taken: crate::map::HashSet<String>,
 }
 
 impl PartNames {

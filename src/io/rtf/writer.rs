@@ -7,7 +7,7 @@
 //! shading, nested tables as Word nests them.
 
 use crate::io::digits::Digits;
-use std::collections::HashMap;
+use crate::map::HashMap;
 use std::fmt::Write as _;
 use std::io;
 

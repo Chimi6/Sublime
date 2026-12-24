@@ -1,7 +1,7 @@
 //! Renders Markdown events to HTML in the form the CommonMark and GFM
 //! specifications expect, byte for byte. Footnotes follow cmark-gfm.
 
-use std::collections::HashMap;
+use crate::map::HashMap;
 use std::fmt::Write as _;
 use std::io;
 

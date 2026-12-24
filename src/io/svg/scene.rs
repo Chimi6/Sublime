@@ -198,7 +198,7 @@ pub struct Builder<'d, 'a> {
     /// Whether the document paints with those at all.
     has_context_paints: bool,
     /// Gradient colour tables made so far, by gradient and opacity.
-    pub tables: std::collections::HashMap<(usize, u32), Rc<[Rgba; 256]>>,
+    pub tables: crate::map::HashMap<(usize, u32), Rc<[Rgba; 256]>>,
     /// The part of the device that shows.
     pub canvas: Rect,
     /// Raster pictures decoded so far, by element.
@@ -430,7 +430,7 @@ impl<'d, 'a> Builder<'d, 'a> {
             active_clips: Vec::new(),
             context_paints: Vec::new(),
             has_context_paints,
-            tables: std::collections::HashMap::new(),
+            tables: crate::map::HashMap::new(),
             canvas,
             pictures: BTreeMap::new(),
             halved: BTreeMap::new(),

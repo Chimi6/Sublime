@@ -4,8 +4,8 @@
 //! exact bytes of the streams they came from (the ZIP and Snappy layers
 //! are rebuilt, so those bytes differ, their contents do not).
 
+use crate::map::{HashMap, HashSet};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use super::schema::SCHEMA;

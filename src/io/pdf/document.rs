@@ -2,9 +2,9 @@
 //! revision, or rebuilt by scanning when broken), objects resolved on
 //! demand (from object streams too), and its pages in order.
 
+use crate::map::HashMap;
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::io::pdf::PdfError;

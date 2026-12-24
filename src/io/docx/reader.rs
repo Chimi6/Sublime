@@ -13,8 +13,8 @@
 
 use crate::io::digits::Digits;
 use crate::io::scan::AsciiSearch;
+use crate::map::HashMap;
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::fmt;
 
 use crate::document::left_out::Item;

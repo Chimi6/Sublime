@@ -3,7 +3,7 @@
 //! charstrings drawn as paths. Multiple master blends and the counter
 //! hints are stepped over; hints do nothing here.
 
-use std::collections::HashMap;
+use crate::map::HashMap;
 
 use super::{FontError, fail};
 use crate::draw::geom::{Path, Point};

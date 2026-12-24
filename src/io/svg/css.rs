@@ -5,7 +5,7 @@
 //! light screen would match, `@font-face` is kept for the text, and other
 //! pseudo-classes and at-rules match nothing.
 
-use std::collections::HashMap;
+use crate::map::HashMap;
 use std::rc::Rc;
 
 use crate::limits::{Budget, LimitError};

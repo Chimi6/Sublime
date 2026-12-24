@@ -10,7 +10,7 @@
 //! A table of more rows than a sheet holds continues on further sheets
 //! (`io::sheets`).
 
-use std::collections::HashSet;
+use crate::map::HashSet;
 use std::io::{self, Write};
 
 use crate::io::deflate::Level;

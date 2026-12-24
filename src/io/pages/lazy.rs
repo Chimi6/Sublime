@@ -6,8 +6,8 @@
 //! objects asked for: a document's tables are read one after another, and
 //! the largest decides the peak, not their sum.
 
+use crate::map::HashSet;
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::rc::Rc;
 
 use super::package::{
