@@ -590,7 +590,7 @@ fn in_order(times: &[i64]) -> Vec<(i64, u32)> {
         .map(|(at, time)| (*time, at as u32))
         .collect();
     if times.windows(2).any(|pair| pair[1] < pair[0]) {
-        crate::order::sort(&mut order);
+        order.sort_unstable();
     }
     order
 }

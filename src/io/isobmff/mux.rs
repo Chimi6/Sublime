@@ -2039,8 +2039,7 @@ fn derive_times(
     delay: Option<i64>,
     last: Option<u32>,
 ) -> Result<(i64, i64, SampleTimes), MediaError> {
-    let mut sorted = shown.to_vec();
-    crate::order::sort(&mut sorted);
+    let sorted = crate::order::sorted(shown);
     let delay = delay.unwrap_or_else(|| {
         shown
             .iter()

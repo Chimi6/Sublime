@@ -1699,7 +1699,7 @@ fn build_column_row_uids(
                 (upper, lower, index)
             })
             .collect();
-        crate::order::sort(&mut uids);
+        uids.sort();
         let mut position = vec![0usize; count];
         for (sorted, (_, _, index)) in uids.iter().enumerate() {
             position[*index] = sorted;

@@ -18,12 +18,17 @@ pub fn sort_by<T>(items: &mut [T], mut compare: impl FnMut(&T, &T) -> Ordering) 
     if items.len() < 2 {
         return;
     }
-    let order = {
-        let view: &[T] = items;
-        sorted_positions(view.len(), &mut |left, right| {
-            compare(&view[left], &view[right])
-        })
+    let mut few = [0; FEW];
+    let mut many = Vec::new();
+    let order = match few.get_mut(..items.len()) {
+        Some(few) => few,
+        None => {
+            many.resize(items.len(), 0);
+            &mut many[..]
+        }
     };
+    let view: &[T] = items;
+    sort_positions(order, &mut |left, right| compare(&view[left], &view[right]));
     place(items, order);
 }
 
@@ -38,18 +43,45 @@ pub fn sort<T: Ord>(items: &mut [T]) {
     sort_by(items, T::cmp);
 }
 
-/// The positions `0..count` in the order `compare` puts them, equal ones
-/// ascending. The one place the standard sort is compiled for this module.
+/// The numbers in rising order, through the sort the lists of whole words
+/// share: with the sign turned over they order as unsigned ones.
+pub fn sorted(numbers: &[i64]) -> Vec<i64> {
+    let turned = |number: i64| number as u64 ^ 1 << 63;
+    let mut words: Vec<u64> = numbers.iter().map(|number| turned(*number)).collect();
+    words.sort_unstable();
+    words
+        .into_iter()
+        .map(|word| (word ^ 1 << 63) as i64)
+        .collect()
+}
+
+/// Up to this many items are sorted without asking for memory.
+const FEW: usize = 20;
+
+/// Fills `order` with its own positions in the order `compare` puts them,
+/// equal ones ascending. The one place the standard sort is compiled for
+/// this module.
 #[inline(never)]
-fn sorted_positions(count: usize, compare: &mut dyn FnMut(usize, usize) -> Ordering) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..count).collect();
-    order.sort_by(|left, right| compare(*left, *right));
-    order
+fn sort_positions(order: &mut [usize], compare: &mut dyn FnMut(usize, usize) -> Ordering) {
+    for (position, slot) in order.iter_mut().enumerate() {
+        *slot = position;
+    }
+    if order.len() > FEW {
+        order.sort_by(|left, right| compare(*left, *right));
+        return;
+    }
+    for end in 1..order.len() {
+        let mut at = end;
+        while at > 0 && compare(order[at - 1], order[at]) == Ordering::Greater {
+            order.swap(at - 1, at);
+            at -= 1;
+        }
+    }
 }
 
 /// Moves the items so that the one that was at `order[position]` ends at
 /// `position`, following each cycle of the permutation once.
-fn place<T>(items: &mut [T], mut order: Vec<usize>) {
+fn place<T>(items: &mut [T], order: &mut [usize]) {
     for start in 0..items.len() {
         let mut position = start;
         loop {
@@ -92,6 +124,12 @@ mod tests {
             sort_by_key(&mut by_key, |item| item.0);
             assert_eq!(by_key, expected);
         }
+    }
+
+    #[test]
+    fn sorts_numbers_below_zero_first() {
+        let numbers = [3, -1, i64::MIN, 0, i64::MAX, -1];
+        assert_eq!(sorted(&numbers), [i64::MIN, -1, -1, 0, 3, i64::MAX]);
     }
 
     #[test]
