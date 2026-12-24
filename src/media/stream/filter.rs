@@ -465,6 +465,12 @@ impl<'a> Filter<'a> {
         Ok(())
     }
 
+    /// Whether a track that is kept is more than subtitles.
+    fn has_sound(&self) -> bool {
+        let tracks = &self.header.tracks;
+        tracks.iter().any(|track| track.kind != Kind::Subtitle)
+    }
+
     fn seek(&mut self, packet: &Packet<'_>) -> io::Result<()> {
         let start = self.options.start.unwrap_or(0).min(i64::MAX as u64) as i64;
         let Some(output) = self.map.get(packet.track).copied().flatten() else {
@@ -483,9 +489,11 @@ impl<'a> Filter<'a> {
             if !self.starts_within(packet.track, packet.pts, packet.duration, start) {
                 return Ok(());
             }
-            self.cut = start;
-            self.begin(&[(packet.track, packet.pts)])?;
-            return self.pass(packet);
+            // A cue on the screen at the cut comes ahead of sound that is
+            // over by then: it waits for the first that is not.
+            let waits = track.kind == Kind::Subtitle && self.has_sound();
+            self.hold(packet)?;
+            return if waits { Ok(()) } else { self.release(start) };
         };
         if packet.track != reference {
             return self.hold(packet);
@@ -755,6 +763,9 @@ impl MediaSink for Filter<'_> {
                     })
                     .unwrap_or(0);
                 self.release(cut)?;
+            } else if self.reference.is_none() && !self.held.is_empty() {
+                // Cues that outlast the sound.
+                self.release(start)?;
             } else {
                 return Err(super::cannot_hold(
                     "the start time is at or past the end of the file: nothing is left",
@@ -845,6 +856,51 @@ mod tests {
         filter.finish().unwrap();
         drop(filter);
         collect
+    }
+
+    /// Sound that is over at the cut stays out though a cue that is shown
+    /// there came before it.
+    #[test]
+    fn a_cue_over_the_start_lets_no_earlier_sound_in() {
+        let mut collect = Collect::default();
+        let accepts = |_: &Track| true;
+        let options = MediaOptions {
+            start: Some(1_000_000_000),
+            ..MediaOptions::default()
+        };
+        let mut filter = Filter::new(&mut collect, options, &accepts, "Matroska", 10);
+        let mut sound = Track::new(1, Kind::Audio, Codec::Aac, 1000);
+        sound.audio = Some(Default::default());
+        let text = Track::new(2, Kind::Subtitle, Codec::SubRip, 1000);
+        let header = Header {
+            tracks: vec![sound, text],
+            ..Header::default()
+        };
+        filter.start(&header).unwrap();
+        let packet = |track, pts, duration| Packet {
+            track,
+            pts,
+            dts: None,
+            duration: Some(duration),
+            keyframe: true,
+            discard_end: 0,
+            data: b"x",
+            origin: None,
+        };
+        filter.packet(&packet(1, 0, 1500)).unwrap();
+        for start in (0..2000).step_by(100) {
+            filter.packet(&packet(0, start, 100)).unwrap();
+        }
+        filter.finish().unwrap();
+        drop(filter);
+        let times: Vec<(usize, i64, Option<u64>)> = collect
+            .packets
+            .iter()
+            .map(|packet| (packet.track, packet.pts, packet.duration))
+            .collect();
+        assert_eq!(times[0], (1, 0, Some(500)));
+        let sound: Vec<i64> = times[1..].iter().map(|(_, pts, _)| *pts).collect();
+        assert_eq!(sound, (0..1000).step_by(100).collect::<Vec<i64>>());
     }
 
     #[test]

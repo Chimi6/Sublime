@@ -479,6 +479,74 @@ pub fn prepare(mut movie: Movie, options: &Options) -> Result<Prepared, MediaErr
     })
 }
 
+fn said_of_nothing(id: u32) -> String {
+    format!("track {id} has nothing in the stretch kept and was left out")
+}
+
+fn said_of_parts(id: u32) -> String {
+    format!("track {id}'s edit list had several parts; the cut keeps the first")
+}
+
+/// Whether an edit list plays more than one stretch of the media.
+fn several_parts(table: &TrackTable) -> bool {
+    let parts = table
+        .track
+        .edits
+        .iter()
+        .filter(|edit| edit.media_time.is_some())
+        .count();
+    parts > 1
+}
+
+/// Cuts a text track to `start` until `end` (seconds). A sample holds the
+/// whole of what it shows whatever its length, so the first and the last
+/// kept are made as long as what is left of them, and the edit list plays
+/// the track from its first tick. An edit that starts within a sample says
+/// the same, but ffmpeg and mpv drop that sample, and show those after it
+/// early. `false`: nothing of the track lies in the stretch.
+fn cut_text(table: &mut TrackTable, movie_scale: u32, start: f64, end: f64) -> bool {
+    let (lead, media_offset) = origin(table, movie_scale);
+    let scale = f64::from(table.track.timescale);
+    let from = start.max(lead);
+    let place = |time: f64| media_offset.saturating_add(((time - lead) * scale).round() as i64);
+    let (first_tick, end_tick) = (place(from), place(end));
+    let mut samples = Vec::new();
+    let mut shown = 0i64;
+    let mut sample_start = 0i64;
+    for sample in &table.samples {
+        let sample_end = sample_start.saturating_add(i64::from(sample.duration));
+        let kept = sample_end.min(end_tick) - sample_start.max(first_tick);
+        sample_start = sample_end;
+        if kept > 0 {
+            shown += kept;
+            samples.push(Sample {
+                duration: kept as u32,
+                ..*sample
+            });
+        }
+    }
+    if samples.is_empty() {
+        return false;
+    }
+    let mut edits = Vec::new();
+    let gap = ((from - start) * f64::from(movie_scale)).round() as u64;
+    if gap > 0 {
+        edits.push(Edit {
+            duration: gap,
+            media_time: None,
+        });
+    }
+    edits.push(Edit {
+        duration: rescale(shown, table.track.timescale, movie_scale) as u64,
+        media_time: Some(0),
+    });
+    table.track.edits = edits;
+    table.samples = samples;
+    // Tables that number the samples no longer fit them.
+    table.extra.clear();
+    true
+}
+
 /// Cuts every track to the stretch asked for.
 fn trim(movie: &mut Movie, options: &Options, notes: &mut Notes) -> Result<(), MediaError> {
     let asked_start = options.start.unwrap_or(0.0).max(0.0);
@@ -515,6 +583,18 @@ fn trim(movie: &mut Movie, options: &Options, notes: &mut Notes) -> Result<(), M
     }
     let mut cut = Vec::new();
     for mut table in std::mem::take(&mut movie.tracks) {
+        if text::is_rewritable(&table.track) {
+            let id = table.track.id;
+            if several_parts(&table) {
+                notes.losses.push(said_of_parts(id));
+            }
+            if cut_text(&mut table, movie_scale, start, end) {
+                cut.push(table);
+            } else {
+                notes.losses.push(said_of_nothing(id));
+            }
+            continue;
+        }
         let found = times(&table, movie_scale);
         let scale = table.track.timescale;
         let reordered = table.samples.iter().any(|sample| !sample.sync);
@@ -537,10 +617,7 @@ fn trim(movie: &mut Movie, options: &Options, notes: &mut Notes) -> Result<(), M
             .rposition(|(time, _)| *time < end - 1e-9)
             .map_or(0, |at| at + 1);
         if first >= last {
-            notes.losses.push(format!(
-                "track {} has nothing in the stretch kept and was left out",
-                table.track.id
-            ));
+            notes.losses.push(said_of_nothing(table.track.id));
             continue;
         }
         // A lossy audio frame leans on the one before it (the two
@@ -626,18 +703,8 @@ fn trim(movie: &mut Movie, options: &Options, notes: &mut Notes) -> Result<(), M
             duration: (shown * f64::from(movie_scale)).round() as u64,
             media_time: Some(media_time.max(0)),
         });
-        if table
-            .track
-            .edits
-            .iter()
-            .filter(|edit| edit.media_time.is_some())
-            .count()
-            > 1
-        {
-            notes.losses.push(format!(
-                "track {}'s edit list had several parts; the cut keeps the first",
-                table.track.id
-            ));
+        if several_parts(&table) {
+            notes.losses.push(said_of_parts(table.track.id));
         }
         table.track.edits = edits;
         table.samples = samples;

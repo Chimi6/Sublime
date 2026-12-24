@@ -493,7 +493,7 @@ fn stream_info(
 /// `describe`: `{"brand","fragmented","duration" (seconds, or null when
 /// the file does not state one),"tracks":[{"id","kind","codec",
 /// "enabled","language", and "width","height","rotation" or
-/// "sampleRate","channels"}],"tags":{...},"pictures":n}`. A track's
+/// "sampleRate","channels" or "chapters"}],"tags":{...},"pictures":n}`. A track's
 /// own duration and its sample and key frame counts are not here: they
 /// are known only by reading the whole file.
 fn describe_media(brand: &str, media: &sublime::media::Media) -> String {
@@ -526,9 +526,12 @@ fn describe_media(brand: &str, media: &sublime::media::Media) -> String {
     json
 }
 
-/// A track's picture or sound, as `describe` and `describe_media` say
-/// it.
+/// A track's picture or sound, or of a text track whether it names the
+/// file's chapters, as `describe` and `describe_media` say it.
 fn track_shape(json: &mut String, track: &Track) {
+    if track.kind == TrackKind::Subtitle {
+        json.push_str(&format!(",\"chapters\":{}", track.chapters));
+    }
     if let Some(video) = track.video {
         json.push_str(&format!(
             ",\"width\":{},\"height\":{},\"rotation\":{}",
@@ -581,7 +584,7 @@ pub fn json_text(out: &mut String, text: &str) {
 /// A movie as JSON for a page: `{"brand","fragmented","duration"
 /// (seconds),"tracks":[{"id","kind","codec","duration","samples",
 /// "keyframes","language","enabled", and "width","height","rotation" or
-/// "sampleRate","channels"}],"tags":{...},"pictures":n}`.
+/// "sampleRate","channels" or "chapters"}],"tags":{...},"pictures":n}`.
 fn describe(movie: &demux::Movie) -> String {
     let media = movie.media();
     let mut json = String::from("{\"brand\":");

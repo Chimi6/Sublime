@@ -29,7 +29,7 @@ use crate::io::ebml::{self, UNKNOWN};
 use crate::io::flac::decode::parse_header;
 use crate::io::matroska::{cues, ids};
 use crate::io::mpegts::seek as ts;
-use crate::media::stream::Landmarks;
+use crate::media::stream::{Kind, Landmarks};
 
 /// The bytes read at each point of a bisection.
 const PROBE_BYTES: u64 = 64 << 10;
@@ -282,11 +282,22 @@ impl StreamPackets {
         if read? < body.len() {
             return Ok(None);
         }
+        // A subtitle's point says where it lies, which is no place to
+        // start: its cluster may begin after it, and after the sound.
+        let texts: Vec<u64> = self
+            .catch
+            .header
+            .iter()
+            .flat_map(|header| &header.tracks)
+            .filter(|track| track.kind == Kind::Subtitle)
+            .map(|track| u64::from(track.id))
+            .collect();
         // Each point's time and cluster, and whether it is the audio
         // track's.
         let track = u64::from(self.track_id);
         let points: Vec<(u64, u64, bool)> = cues::points(&body, landmarks.segment, MAX_CUE_POINTS)
             .iter()
+            .filter(|point| !texts.contains(&point.track))
             .map(|point| (point.time, point.cluster, point.track == track))
             .collect();
         let own = points.iter().any(|(_, _, own)| *own);
