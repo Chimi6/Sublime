@@ -57,7 +57,18 @@ const NPZ_ROWS_NOTE: &str = "each array its own file (or the one --sheet picks);
 const JSON_NOTE: &str = "dimensions nest as arrays and records are objects; complex numbers, nan, and infinities become strings, untyped bytes base64; the dtype is not kept";
 const NPZ_JSON_NOTE: &str = "one array as itself, several an object keyed by array name; dimensions nest as arrays and records are objects; complex numbers, nan, and infinities become strings; the dtype is not kept";
 #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
-const SHEET_NOTE: &str = "a sheet per array (or the one --sheet picks), named after it as far as a sheet can be; a 1-D array is one column, a 2-D array a table, a record array its fields under a header row; more dimensions are refused; the dtype is not kept; past 1,048,576 rows an array continues on further sheets (a record array's under its header row again)";
+macro_rules! arrays_note {
+    () => {
+        "a sheet per array (or the one --sheet picks), named after it as far as a sheet can be; a 1-D array is one column, a 2-D array a table, a record array its fields under a header row; more dimensions are refused; the dtype is not kept; past 1,048,576 rows an array continues on further sheets (a record array's under its header row again)"
+    };
+}
+#[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
+const SHEET_NOTE: &str = arrays_note!();
+#[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
+const WORKBOOK_NOTE: &str = concat!(
+    arrays_note!(),
+    "; text of more than 32,767 characters in a cell is cut there"
+);
 
 macro_rules! npy_to {
     ($constant:ident, $name:literal, $from:ident, $to:ident, $target:expr, $note:expr) => {
@@ -126,7 +137,7 @@ npy_to!(
     NPY,
     XLSX,
     Target::Xlsx,
-    SHEET_NOTE
+    WORKBOOK_NOTE
 );
 #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
 npy_to!(
@@ -135,7 +146,7 @@ npy_to!(
     NPZ,
     XLSX,
     Target::Xlsx,
-    SHEET_NOTE
+    WORKBOOK_NOTE
 );
 #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
 npy_to!(NPY_TO_ODS, "npy-to-ods", NPY, ODS, Target::Ods, SHEET_NOTE);

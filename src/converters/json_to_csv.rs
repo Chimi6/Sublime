@@ -195,7 +195,7 @@ fn object_members(source: &mut dyn Read) -> Result<Vec<(String, Vec<u8>)>, Conve
     Ok(members)
 }
 
-const JSON_TO_XLSX_NOTE: &str = crate::converters::sheets::sheet_note!(
+const JSON_TO_XLSX_NOTE: &str = crate::converters::sheets::workbook_note!(
     "an array of objects as one sheet, an object of such arrays as a sheet per member; keys become the header row, nested values JSON text, decimals numbers, ISO date strings dates (JSON true and false stay text: a workbook boolean reads back as TRUE), and objects with differing key sets get empty cells for missing keys"
 );
 

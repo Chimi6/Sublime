@@ -11,6 +11,10 @@ section under a version heading.
 - Smaller downloads, with the same output and nothing slower: the command line is 7% smaller, `sublime.wasm` 6%, the fast and threaded modules 7% and 8%, and the bundles 3% to 8% (4% to 10% as a browser fetches them). Code that was compiled many times over is there once (`DOCS/benchmarks/size.md`).
 - Faster on the way: Pages, Numbers, and RTF read and write with 6% to 9% less work, Markdown and Word to PDF 10%, JSON to CSV 9%; in the browser a small file converts in 10% to 60% less time.
 
+### Fixed
+
+- Text of more than 32,767 characters in a cell is cut there on every way into Excel (CSV, TSV, JSON, Markdown, OpenDocument, Numbers, NumPy, SQLite and what goes through them), and the cells cut are counted as a loss (exit code 2). Excel repairs or refuses a file with more, which was written without a word, or from SQLite with a warning and exit code 0. OpenDocument and Numbers files keep such text whole.
+
 ## [1.10.0] - 2026-12-24
 
 ### Added

@@ -103,7 +103,7 @@ pub static ODS_TO_XLSX: OdsTo = OdsTo {
     name: "ods-to-xlsx",
     to: &formats::XLSX,
     target: Target::Xlsx,
-    note: "each sheet a worksheet (or the one --sheet picks); numbers, dates, times, and booleans as cells of their type with their number formats, everything else as text; merged cells kept; fonts, fills, borders, formulas (their last value kept), comments, charts, and pictures are dropped",
+    note: "each sheet a worksheet (or the one --sheet picks); numbers, dates, times, and booleans as cells of their type with their number formats, everything else as text; merged cells kept; fonts, fills, borders, formulas (their last value kept), comments, charts, and pictures are dropped; text of more than 32,767 characters in a cell is cut there",
 };
 
 pub static ODS_TO_NUMBERS: OdsTo = OdsTo {

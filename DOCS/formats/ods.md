@@ -128,7 +128,8 @@ Sheet names are cleaned to what LibreOffice accepts (none of
 `[ ] * ? : / \`) and made unique. `--effort` applies to the compression.
 
 A table of more than 1,048,576 rows continues on further sheets, as in
-Excel (`xlsx.md`, "Tables larger than a sheet").
+Excel (`xlsx.md`, "Tables larger than a sheet"). A cell's text is written
+whole, however long: the format states no limit.
 
 ## Not carried
 

@@ -2,7 +2,7 @@
 
 use crate::converter::Location;
 use crate::event::Context;
-use crate::io::sheets::{Beyond, EXCEL_COLUMNS, Overflow, Overflows};
+use crate::io::sheets::{Beyond, EXCEL_CELL_UNITS, EXCEL_COLUMNS, Overflow, Overflows};
 
 /// A converter's fidelity note, with what becomes of a table larger than
 /// a sheet of Excel's or LibreOffice's.
@@ -12,6 +12,17 @@ macro_rules! sheet_note {
         concat!(
             $note,
             "; past 1,048,576 rows a table continues on further sheets under its header row again, and cells past column 16,384 are left out"
+        )
+    };
+}
+
+/// `sheet_note` for a workbook, whose cells have a longest text too.
+#[allow(unused_macros)] // not every set of families has a pair that says it
+macro_rules! workbook_note {
+    ($note:literal) => {
+        concat!(
+            crate::converters::sheets::sheet_note!($note),
+            "; text of more than 32,767 characters in a cell is cut there"
         )
     };
 }
@@ -28,10 +39,10 @@ macro_rules! numbers_note {
 }
 
 #[allow(unused_imports)]
-pub(crate) use {numbers_note, sheet_note};
+pub(crate) use {numbers_note, sheet_note, workbook_note};
 
-/// Reports each table that took further sheets and each that lost cells.
-/// Both are losses. No row is lost in the first, but the file no longer
+/// Reports each table that took further sheets, each that lost cells and
+/// each whose text was cut. All are losses. No row is lost in the first, but the file no longer
 /// says that the sheets are one table, and reading it back gives several.
 #[inline(never)]
 pub fn report(converter: &'static str, overflows: Overflows, context: &mut Context<'_>) {
@@ -46,6 +57,15 @@ pub fn report(converter: &'static str, overflows: Overflows, context: &mut Conte
                 grouped(overflow.left_out),
                 grouped(overflow.most_columns as u64),
                 grouped(overflow.widest as u64)
+            );
+            context.loss(converter, Location::default(), message);
+        }
+        if overflow.cut_cells > 0 {
+            let message = format!(
+                "'{}': the text of {} cell(s) was cut to {} characters, the most Excel opens in a cell",
+                overflow.sheet,
+                grouped(overflow.cut_cells),
+                grouped(EXCEL_CELL_UNITS as u64)
             );
             context.loss(converter, Location::default(), message);
         }
@@ -292,6 +312,59 @@ mod tests {
                     ("sales (2)", "x\nd\n")
                 ])
             );
+        }
+    }
+
+    /// Every writer of a workbook is `XlsxWriter`, by one of its two ways
+    /// in: text to type (`write_row`) and typed cells (`write_cells`).
+    #[test]
+    fn a_text_longer_than_a_cell_is_cut_in_a_workbook_alone() {
+        let most = EXCEL_CELL_UNITS;
+        let fits = "a".repeat(most);
+        // Three bytes and one unit each, and four bytes and two units, the
+        // last of them across the end.
+        let wide = "\u{5b57}".repeat(most);
+        let paired = "\u{1f600}".repeat(most / 2 + 1);
+        let csv = format!("x,y\n{fits},{fits}b\n{wide},{paired}\n");
+        let held = format!(
+            "x,y\n{fits},{fits}\n{wide},{}\n",
+            "\u{1f600}".repeat(most / 2)
+        );
+        let said = "'Sheet1': the text of 2 cell(s) was cut to 32,767 characters, the most Excel opens in a cell";
+        let (file, losses) = small_sheets(&CSV_TO_XLSX, csv.as_bytes(), 9, 9);
+        assert_eq!(sheets(&XLSX_TO_CSV, &file), named(&[("Sheet1", &held)]));
+        assert_eq!(losses, [said]);
+        // OpenDocument and Numbers state no such limit.
+        let (ods, losses) = small_sheets(&CSV_TO_ODS, csv.as_bytes(), 9, 9);
+        assert_eq!(sheets(&ODS_TO_CSV, &ods), named(&[("Sheet1", &csv)]));
+        assert_eq!(losses, [""; 0]);
+        let (numbers, losses) = small_sheets(&CSV_TO_NUMBERS, csv.as_bytes(), 9, 9);
+        assert_eq!(
+            sheets(&NUMBERS_TO_CSV, &numbers),
+            named(&[("Sheet 1", &csv)])
+        );
+        assert_eq!(losses, [""; 0]);
+        for (from, input, name) in [
+            (&ODS_TO_XLSX as &dyn Converter, ods, "Sheet1"),
+            (&NUMBERS_TO_XLSX, numbers, "Sheet 1"),
+        ] {
+            let (file, losses) = small_sheets(from, &input, 9, 9);
+            assert_eq!(sheets(&XLSX_TO_CSV, &file), named(&[(name, &held)]));
+            assert_eq!(losses, [said.replace("Sheet1", name)]);
+        }
+        // A header cut once is one cell, on however many sheets.
+        let tall = format!("{fits}b\nc\nd\ne\n");
+        let (_, losses) = small_sheets(&CSV_TO_XLSX, tall.as_bytes(), 2, 9);
+        assert!(losses[1].contains("text of 1 cell(s)"), "{losses:?}");
+        for (from, input) in [
+            (
+                &JSON_TO_XLSX as &dyn Converter,
+                format!(r#"[{{"a":"{fits}b"}}]"#),
+            ),
+            (&MARKDOWN_TO_XLSX, format!("| a |\n|---|\n| {fits}b |\n")),
+        ] {
+            let (_, losses) = small_sheets(from, input.as_bytes(), 9, 9);
+            assert!(losses[0].contains("text of 1 cell(s)"), "{losses:?}");
         }
     }
 

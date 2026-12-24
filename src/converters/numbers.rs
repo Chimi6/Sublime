@@ -69,7 +69,7 @@ pub static NUMBERS_TO_XLSX: NumbersTo = NumbersTo {
     name: "numbers-to-xlsx",
     to: &formats::XLSX,
     target: Target::Xlsx,
-    note: "each table a worksheet (or the one --sheet picks); numbers, dates, and booleans as cells of their type, everything else as text; merged cells kept; formatting, formulas, charts, and pictures are dropped",
+    note: "each table a worksheet (or the one --sheet picks); numbers, dates, and booleans as cells of their type, everything else as text; merged cells kept; formatting, formulas, charts, and pictures are dropped; text of more than 32,767 characters in a cell is cut there",
 };
 
 impl Converter for NumbersTo {
