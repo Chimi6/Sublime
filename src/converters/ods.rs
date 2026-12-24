@@ -817,7 +817,7 @@ fn elapsed_serial(text: &str) -> Option<f64> {
         seconds.parse::<f64>().ok()?,
     );
     (minutes < 60.0 && seconds < 60.0)
-        .then(|| (hours * 3600.0 + minutes * 60.0 + seconds) / 86_400.0)
+        .then_some((hours * 3600.0 + minutes * 60.0 + seconds) / 86_400.0)
 }
 
 /// A decimal as a workbook stores a number: an optional minus, digits
