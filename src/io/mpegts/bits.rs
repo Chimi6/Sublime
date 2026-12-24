@@ -3,19 +3,23 @@
 //! removed, and the Exp-Golomb codes of the parameter sets. Every read
 //! past the end is `None`: a parameter set is untrusted.
 
-use crate::io::scan::find_byte;
 use crate::media::stream::Colour;
 
 /// Where the next `00 00 01` starts at or after `from`.
 pub(super) fn find_start_code(data: &[u8], from: usize) -> Option<usize> {
     let mut index = from.checked_add(2)?;
-    loop {
-        index += find_byte(data.get(index..)?, 1)?;
-        if data[index - 1] == 0 && data[index - 2] == 0 {
+    while let Some(&byte) = data.get(index) {
+        if byte > 1 {
+            index += 3;
+        } else if byte == 0 {
+            index += 1;
+        } else if data[index - 1] == 0 && data[index - 2] == 0 {
             return Some(index - 2);
+        } else {
+            index += 3;
         }
-        index += 1;
     }
+    None
 }
 
 /// The NAL units of a byte stream (H.264 Annex B), without their start

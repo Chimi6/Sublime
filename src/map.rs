@@ -146,6 +146,22 @@ fn secret() -> u64 {
     *SECRET.get_or_init(|| RandomState::new().hash_one(0u64) | 1)
 }
 
+/// The product of two words, its upper half laid over its lower.
+#[cfg(not(target_pointer_width = "32"))]
+fn folded(left: u64, right: u64) -> u64 {
+    let product = u128::from(left) * u128::from(right);
+    product as u64 ^ (product >> 64) as u64
+}
+
+/// The same purpose served by two products of half words, crossed, where a
+/// product of two words takes a function.
+#[cfg(target_pointer_width = "32")]
+fn folded(left: u64, right: u64) -> u64 {
+    let low = (left & 0xFFFF_FFFF) * (right >> 32);
+    let high = (left >> 32) * (right & 0xFFFF_FFFF);
+    low ^ high.rotate_right(32)
+}
+
 /// A key's hash as it is made.
 struct Folded {
     state: u64,
@@ -154,8 +170,7 @@ struct Folded {
 
 impl Folded {
     fn add(&mut self, word: u64) {
-        let product = u128::from(self.state ^ word) * u128::from(self.secret);
-        self.state = product as u64 ^ (product >> 64) as u64;
+        self.state = folded(self.state ^ word, self.secret);
     }
 }
 
@@ -167,16 +182,14 @@ impl Hasher for Folded {
     fn write(&mut self, bytes: &[u8]) {
         let mut words = bytes.chunks_exact(8);
         for word in &mut words {
-            let mut whole = [0; 8];
-            whole.copy_from_slice(word);
-            self.add(u64::from_le_bytes(whole));
+            self.add(u64::from_le_bytes(word.try_into().unwrap_or([0; 8])));
         }
-        let rest = words.remainder();
         // What is left with its length, so that a zero byte more tells.
-        let mut last = [0; 8];
-        last[..rest.len()].copy_from_slice(rest);
-        last[7] = rest.len() as u8;
-        self.add(u64::from_le_bytes(last));
+        let rest = words.remainder();
+        let last = rest
+            .iter()
+            .fold(rest.len() as u64, |last, byte| last << 8 | u64::from(*byte));
+        self.add(last);
     }
 
     fn write_u8(&mut self, value: u8) {
