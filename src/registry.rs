@@ -944,8 +944,14 @@ fn codec_plan(
     Ok(None)
 }
 
-/// Every format referenced by a registered converter, unique, sorted by id.
+/// Every format referenced by a registered converter, unique, sorted by id;
+/// gathered once.
 pub fn all_formats() -> Vec<&'static Format> {
+    static FORMATS: std::sync::OnceLock<Vec<&'static Format>> = std::sync::OnceLock::new();
+    FORMATS.get_or_init(gathered_formats).clone()
+}
+
+fn gathered_formats() -> Vec<&'static Format> {
     let mut formats: Vec<&'static Format> = Vec::new();
     for converter in CONVERTERS {
         push_unique(&mut formats, converter.from);
