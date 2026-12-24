@@ -16,6 +16,7 @@ section under a version heading.
 - Text of more than 32,767 characters in a cell is cut there on every way into Excel (CSV, TSV, JSON, Markdown, OpenDocument, Numbers, NumPy, SQLite and what goes through them), and the cells cut are counted as a loss (exit code 2). Excel repairs or refuses a file with more, which was written without a word, or from SQLite with a warning and exit code 0. OpenDocument and Numbers files keep such text whole.
 - SubStation Alpha (`.ass`, `.ssa`, and such tracks in Matroska) into SubRip, WebVTT and the text tracks of videos keeps bold, italic, underline and colour, from the override tags (`{\i1}`) and from each line's style. They were dropped, while the report read as if they were kept. Drawings are reported by name.
 - `cues()` in the browser gives them too, in `markup`.
+- A CSV or TSV table with a full name and no name parts (`Name,Phone`) makes contacts whose `N` holds the name whole, as the given name (`N:;Yamada Taro;;;`), where it was empty and some address books showed no name. The name is not split: which word is the family's a table does not say (`DOCS/formats/vcf.md`). Such a name with a comma in it comes back from a table as it was.
 
 ## [1.10.0] - 2026-12-24
 

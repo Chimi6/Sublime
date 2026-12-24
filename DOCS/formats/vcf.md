@@ -47,7 +47,8 @@ writes them (not tried with an account):
 
 Two are ours and not in the template: `Full Name` (first) and `Role`. A
 card with a full name and no parts has it as its `First Name` too, since Google
-takes names from the parts; not when it is only the organization's name.
+takes names from the parts; not when it is only the organization's name, or
+the email or phone that stood in for a name.
 
 There are as many numbered groups as the card with the most needs (at least
 one email, phone and address; at most 32), a preferred one first. A label is
@@ -74,8 +75,36 @@ categories; Google's older names (`Given Name`, `E-mail 1 - Type`,
 `Job Title` too, as Outlook's has. A label of several words is written as an
 `X-ABLabel`; several values in one cell (` ::: `) become several properties.
 `FN` is made from the name parts, the organization, or the first email or
-phone. Other columns are dropped (reported). For Outlook, whose import asks for
+phone. A full name without parts (`Name,Phone`) goes into `N` whole, as the
+given name: see below. Other columns are dropped (reported). For Outlook, whose import asks for
 its own names, map the columns in its import dialog, or give it the `.vcf`.
+
+### A full name without its parts
+
+vCard 3.0 requires `N`, and `N:;;;;` beside a full `FN` is legal but poor.
+Android takes `FN` when it is there (its `VCardEntry`), so nothing is lost
+there. `vobject` reads the name as blank from `N`, and refuses to write a
+card that has no `N`. Google Contacts takes a name from its parts, and KDE's
+address book had the same complaint of Gmail and of phones: `FN` ignored, `N`
+shown. Apple's and Outlook's programs were not tried; what is written of them
+says the same (a contact that shows its number alone).
+
+So `Yamada Taro` is written as `N:;Yamada Taro;;;`, whole and in the given
+name:
+
+- Not split. Where the parts lie, and which is the family's, a column called
+  `Name` does not say: `Yamada Taro` is family first, `Maria del Carmen Ruiz`
+  has two or three words of each, `Acme Ltd` has neither. A wrong split is a
+  wrong fact, shown the wrong way round and sorted under the wrong word.
+- The given name, not the family name. Shown family first or given first, one
+  part is the same name; it sorts by its first letter either way. `vcf-to-csv`
+  puts such a name under `First Name` already, so a card comes back from a
+  table as it was.
+- The organization's name standing alone as the full name, and an email or
+  phone standing in for one, are no person's name: `N` stays empty.
+
+A comma in such a name is part of it (`N:;Lee\, Ann;;;`), also when the
+row has it as its first name too.
 
 ## Writing
 
