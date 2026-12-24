@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- A PDF page that is one scan keeps the scan's own pixels as a picture when the page or the scan on it is turned by quarters or mirrored, as an upright one did. It was drawn at 150 dots an inch, half of what most scans hold.
+
 ## [1.10.0] - 2026-12-24
 
 ### Added

@@ -23,7 +23,8 @@ drawn), into every image format and, in the browser, for a viewer.
   `--scale` ask; the first page, the one `--page N` names, or those
   `--pages 1-3,7,9-` (or `all`) name, a file each (`pages.png` becomes
   `pages/page-1.png` and on). A page that is one picture set over the
-  whole of it (a scan, or an image made a PDF) and nothing else keeps
+  whole of it (a scan, or an image made a PDF; upright, turned by
+  quarters or mirrored) and nothing else keeps
   that picture's own pixels when no size is asked, and into JPEG the
   bytes of a plain JPEG.
 - Encrypted files (the standard handler, RC4 and AES, 40 to 256 bits)
