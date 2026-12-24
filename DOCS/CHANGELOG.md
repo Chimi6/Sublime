@@ -10,6 +10,8 @@ section under a version heading.
 
 - An MP4 or MOV cut inside a subtitle cue (`--start`, `--end`) keeps that cue and the times of those after it in FFmpeg, mpv and what is built on them: they dropped it and showed the rest early, by as much as was cut off it. The text track's first sample is now as long as what is left of it, where the edit list started partway into it. The same goes for a cue the end falls in, for the text that names chapters (FFmpeg gave a chapter before zero), and for cues given to `createMuxer`, or put into an MP4, that start before the picture and the sound; one that is over by then is reported as left out.
 - A cut of the sound alone (`--no-video`, or a file without a picture) into Matroska or WebM kept all the sound from before the cut, at time zero, when a subtitle was on the screen there.
+- Subtitles in WebM and Matroska files are in the seek index (Cues), as FFmpeg writes them: after a seek into the middle of a caption mpv shows it, where nothing came until the next one.
+- A seek for sound in a Matroska or WebM file is not led astray by the seek index's entries for subtitles.
 
 ## [1.10.0] - 2026-12-24
 

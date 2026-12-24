@@ -157,7 +157,9 @@ A cluster starts at every video key frame, and after 5 seconds or
 5 MiB; blocks are SimpleBlocks, or BlockGroups where a duration
 (subtitles) or DiscardPadding (the cut end of an Opus stream) must be
 stated. Times are milliseconds. Cues hold every video key frame, or
-every cluster when there is no video. Nothing is laced.
+every cluster when there is no video. Every
+subtitle has an entry too, with its place in the cluster and its length
+(`DOCS/formats/subtitles.md`). Nothing is laced.
 
 Three things are known only at the end: the Segment's size, the
 position of the Cues (an entry of the SeekHead, for which a Void is

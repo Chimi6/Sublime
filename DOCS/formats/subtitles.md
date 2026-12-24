@@ -98,6 +98,16 @@ in the track's `udta` (`name`) and its handler, a language tag of more than
 three letters in `elng`, `default` is the track being enabled, `forced`
 the entry's display flags and, in MP4, a `kind` box with DASH's role.
 
+### Matroska's Cues
+
+Every subtitle block has an entry in the Cues, beside the key frames':
+its track, time, cluster, place in the cluster (`CueRelativePosition`) and
+length (`CueDuration`), as FFmpeg writes them. By the length a player that
+seeks into a cue knows to go back for it. The entries are in order of time,
+some 35 bytes each in the file and 40 in memory until it ends. Our own
+readers take a track's key frames from that track's entries alone, and
+never a subtitle's for a place to read sound from.
+
 ### Matroska's WebVTT
 
 `S_TEXT/WEBVTT` keeps a cue's settings and identifier beside its block

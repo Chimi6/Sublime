@@ -488,6 +488,117 @@ fn a_cut_shortens_webvtt_samples_too() {
     );
 }
 
+/// An entry of a Matroska file's Cues.
+#[derive(Debug)]
+struct Point {
+    track: u64,
+    /// Milliseconds.
+    time: u64,
+    relative: Option<u64>,
+    /// Milliseconds.
+    duration: Option<u64>,
+    /// What the block at `relative` holds.
+    block: Vec<u8>,
+}
+
+fn cue_points(bytes: &[u8]) -> Vec<Point> {
+    use sublime::io::ebml::{self, Elements};
+    use sublime::io::matroska::ids;
+    let at = |needle: &[u8]| {
+        bytes
+            .windows(needle.len())
+            .position(|found| found == needle)
+    };
+    let body = |place: usize| {
+        let (_, id) = ebml::read_id(&bytes[place..]).expect("an id");
+        let (_, size) = ebml::read_size(&bytes[place + id..]).expect("a size");
+        place + id + size
+    };
+    let segment = body(at(&ids::SEGMENT.to_be_bytes()).expect("a segment"));
+    let mut points = Vec::new();
+    for (id, element) in Elements::new(&bytes[segment..]) {
+        if id != ids::CUES {
+            continue;
+        }
+        for (_, point) in Elements::new(element) {
+            let field = |of: &[u8], wanted: u32| {
+                let mut fields = Elements::new(of);
+                let found = fields.find(|(id, _)| *id == wanted);
+                found.map(|(_, value)| value.to_vec())
+            };
+            let positions = field(point, ids::CUE_TRACK_POSITIONS).expect("positions");
+            let number = |id| field(&positions, id).map(|value| ebml::uint(&value));
+            let relative = number(ids::CUE_RELATIVE_POSITION);
+            let cluster = number(ids::CUE_CLUSTER_POSITION).expect("a cluster") as usize;
+            let block = relative.map_or(Vec::new(), |relative| {
+                let place = body(segment + cluster) + relative as usize;
+                let (id, group) = Elements::new(&bytes[place..]).next().expect("a block");
+                assert_eq!(id, ids::BLOCK_GROUP);
+                field(group, ids::BLOCK).expect("a block")[4..].to_vec()
+            });
+            points.push(Point {
+                track: number(ids::CUE_TRACK).expect("a track"),
+                time: ebml::uint(&field(point, ids::CUE_TIME).expect("a time")),
+                relative,
+                duration: number(ids::CUE_DURATION),
+                block,
+            });
+        }
+    }
+    points
+}
+
+/// A player that seeks into a cue finds it by the Cues, as ffmpeg writes
+/// them: the key frames' entries stay what they are.
+#[test]
+fn the_cues_of_matroska_name_every_subtitle() {
+    // The second is shown over many clusters' time; two start at once.
+    let cues = [
+        (100, 400, "a"),
+        (200, 900, "b"),
+        (600, 950, "c"),
+        (600, 800, "d"),
+    ];
+    let srt = subrip(&cues);
+    for (video, from, to) in [
+        ("mp4/h264-aac.mp4", "mp4", "mkv"),
+        ("containers/vp8-opus.webm", "webm", "webm"),
+        ("subtitle/ffmpeg-webvtt.webm", "webm", "webm"),
+    ] {
+        let what = format!("{video} to {to}");
+        let (made, _) = with_cues(video, from, to, &srt, CopyOptions::default());
+        let points = cue_points(&made);
+        assert!(
+            points.is_sorted_by_key(|point| point.time),
+            "{what}: {points:?}"
+        );
+        let texts: Vec<_> = points
+            .iter()
+            .filter(|point| point.relative.is_some())
+            .collect();
+        assert_eq!(texts.len(), cues.len(), "{what}: {points:?}");
+        for (found, (start, end, said)) in texts.iter().zip(cues) {
+            assert_eq!(found.time, start as u64, "{what}");
+            assert_eq!(found.duration, Some((end - start) as u64), "{what}");
+            assert!(
+                text(found.block.clone()).ends_with(said),
+                "{what}: {found:?}"
+            );
+        }
+        let without = CopyOptions {
+            no_subtitles: true,
+            ..CopyOptions::default()
+        };
+        let (alone, _) = convert(&fixture(video), from, to, without).expect("copied");
+        let times = |points: &[Point]| -> Vec<(u64, u64)> {
+            let keys = points.iter().filter(|point| point.relative.is_none());
+            keys.map(|point| (point.track, point.time)).collect()
+        };
+        assert_eq!(times(&points), times(&cue_points(&alone)), "{what}");
+        assert!(!times(&points).is_empty(), "{what}");
+    }
+}
+
 #[test]
 fn cues_shown_at_once_are_joined_in_mp4_and_said_to_be() {
     let srt = b"1\n00:00:00,000 --> 00:00:02,000\na\n\n2\n00:00:01,000 --> 00:00:03,000\nb\n";

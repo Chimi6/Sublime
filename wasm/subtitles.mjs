@@ -293,6 +293,23 @@ for (const [name, from, to] of [
   demuxer.close();
 }
 
+// Matroska's Cues name the subtitles too, and a file opened by them alone
+// takes none of those for the picture's key frames.
+for (const format of ["webm", "mkv"]) {
+  const keys = [];
+  for (const subtitles of [[], [{ cues: CUES }]]) {
+    const { bytes } = await mux(format, {}, subtitles);
+    const demuxer = await sublime.openDemuxer(new Blob([bytes]), { index: "lazy" });
+    keys.push([...(await demuxer.keyTimes(demuxer.tracks.find(({ kind }) => kind === "video").id)).pts].join());
+    if (subtitles.length > 0) {
+      const named = [...(await demuxer.keyTimes(demuxer.tracks.find(({ kind }) => kind === "subtitle").id)).pts];
+      check(named.join() === "100,1000,1200", `${format}: the Cues name the subtitles at ${named}`);
+    }
+    demuxer.close();
+  }
+  check(keys[0] === keys[1] && keys[0] !== "", `${format}: key times ${keys[0]} are ${keys[1]} with subtitles`);
+}
+
 // What is refused, and how.
 {
   const muxer = () => sublime.createMuxer("mp4", {});
