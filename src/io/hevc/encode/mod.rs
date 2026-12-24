@@ -201,8 +201,8 @@ struct Row<'p> {
     contexts: Contexts,
     encoder: Encoder,
     qp: search::QpState,
-    above: Option<std::sync::mpsc::Receiver<RowUpdate>>,
-    below: Option<std::sync::mpsc::Sender<RowUpdate>>,
+    above: Option<crate::channel::Receiver<RowUpdate>>,
+    below: Option<crate::channel::Sender<RowUpdate>>,
     /// CTBs of the row above heard of, and its contexts once sent.
     heard: usize,
     synced: Option<Contexts>,
@@ -215,7 +215,7 @@ impl Row<'_> {
         let Some(above) = &self.above else {
             return;
         };
-        while let Ok(update) = above.try_recv() {
+        while let Some(update) = above.try_recv() {
             match update {
                 RowUpdate::Ctb {
                     ctb_x,
@@ -275,8 +275,8 @@ struct Wavefront<'p> {
 }
 
 type RowLinks = (
-    Option<std::sync::mpsc::Receiver<RowUpdate>>,
-    Option<std::sync::mpsc::Sender<RowUpdate>>,
+    Option<crate::channel::Receiver<RowUpdate>>,
+    Option<crate::channel::Sender<RowUpdate>>,
 );
 
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -474,7 +474,7 @@ fn encode_with(settings: &Settings, planes: [Vec<u16>; 3], keep: bool) -> Encode
     // Row r tells row r + 1.
     let mut links: Vec<RowLinks> = (0..high).map(|_| (None, None)).collect();
     for row in 1..high {
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sender, receiver) = crate::channel::channel();
         links[row - 1].1 = Some(sender);
         links[row].0 = Some(receiver);
     }

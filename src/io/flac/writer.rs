@@ -309,16 +309,16 @@ mod pool {
     //! whichever worker is free and writes the frames as they come back,
     //! in order; when too many are in flight it waits for one first.
 
-    use std::collections::BTreeMap;
     use std::io::{self, Write};
-    use std::sync::mpsc::{Receiver, Sender, channel};
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
 
     use super::Sizes;
     use crate::audio::pcm::{self, Packing};
+    use crate::channel::{Receiver, Sender, channel};
     use crate::io::flac::encode::{FrameEncoder, Params, WindowCache, frame_room};
     use crate::io::flac::sign::{self, Signer};
+    use crate::map::HashMap;
 
     pub const MAX_THREADS: usize = 32;
 
@@ -368,7 +368,7 @@ mod pool {
         next_written: u64,
         /// Frames that came back before their turn, each with its
         /// samples packed for the signature.
-        early: BTreeMap<u64, (Vec<u8>, Vec<u8>)>,
+        early: HashMap<u64, (Vec<u8>, Vec<u8>)>,
         spare_samples: Vec<Vec<i32>>,
         spare_bytes: Vec<Vec<u8>>,
         spare_packed: Vec<Vec<u8>>,
@@ -407,7 +407,7 @@ mod pool {
                 workers: Vec::new(),
                 in_flight: 0,
                 next_written: 0,
-                early: BTreeMap::new(),
+                early: HashMap::new(),
                 spare_samples: Vec::new(),
                 spare_bytes: Vec::new(),
                 spare_packed: Vec::new(),

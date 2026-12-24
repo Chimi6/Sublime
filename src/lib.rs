@@ -7,6 +7,7 @@
 // share (`src/audio/mod.rs` says which).
 #[cfg(any(feature = "audio", feature = "media", not(feature = "trimmed")))]
 pub mod audio;
+pub mod channel;
 pub mod cli;
 pub mod converter;
 pub mod converters;
