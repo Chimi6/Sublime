@@ -9,7 +9,7 @@
 //! set as `?` and counted as a loss.
 
 use crate::io::scan::AsciiSearch;
-use std::collections::HashMap;
+use crate::map::HashMap;
 use std::io;
 use std::sync::{Arc, OnceLock};
 

@@ -1,7 +1,6 @@
 //! JSON -> CSV. Two passes: collect keys, then write rows. Runs in constant
 //! memory from a file; buffers once from a stream.
 
-use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 
 use crate::converter::{
@@ -12,6 +11,7 @@ use crate::format::Format;
 use crate::format::formats;
 use crate::io::csv::CsvWriter;
 use crate::io::json::{JsonTokenizer, JsonWriter, Token};
+use crate::map::{HashMap, HashSet};
 
 const PROGRESS_INTERVAL: u64 = 4096;
 const FIDELITY_NOTE: &str = "nested values are written as JSON text, non-string scalars are written as their JSON text, null becomes an empty cell, and objects with differing key sets get empty cells for missing keys";

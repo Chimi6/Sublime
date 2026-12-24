@@ -3,7 +3,7 @@
 //! table has claimed. Nothing is sized by what the header says: a page is
 //! there when the file, or the log, holds it.
 
-use std::collections::HashMap;
+use crate::map::HashMap;
 
 use super::{MAGIC, SqliteError, Wal};
 use crate::converter::RewindableRead;

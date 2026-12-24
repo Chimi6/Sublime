@@ -6,7 +6,7 @@
 //! short, is passed over, as SQLite's recovery does. The shared-memory
 //! index beside the log is not needed, and nothing is locked.
 
-use std::collections::HashMap;
+use crate::map::HashMap;
 use std::io::{BufReader, Read};
 
 use super::SqliteError;

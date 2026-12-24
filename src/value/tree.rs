@@ -5,7 +5,7 @@
 //! of `String`s and `Vec`s cost ten). Text is never freed or moved, so a
 //! span stays valid for the tree's life and subtrees copy by node alone.
 
-use std::collections::HashMap;
+use crate::map::HashMap;
 use std::io;
 
 use crate::document::left_out::{Item, LeftOut};
