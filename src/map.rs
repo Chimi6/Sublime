@@ -5,9 +5,13 @@
 //! the readers and writers of documents have some eighty of them. Here the
 //! entries are a vector in the order they were put in, and the table beside
 //! it holds only positions and pieces of hashes, so finding, growing and
-//! removing know nothing of the types. Hashing is the standard library's,
-//! under its random keys: names chosen to collide are no more use against
-//! this than against `std::collections::HashMap`.
+//! removing know nothing of the types. Growing moves only those, and hashes
+//! nothing again.
+//!
+//! The hash multiplies by a random number drawn once a run, and keeps both
+//! halves of the product: a few operations a word, where the standard one
+//! takes some forty. Without the number no file can be made whose names
+//! collide, and nothing a conversion writes tells it.
 //!
 //! The methods are those of the standard map that are used here, by the
 //! same names. The one difference that shows is the order of iteration:
@@ -16,7 +20,8 @@
 
 use std::borrow::Borrow;
 use std::fmt::{Debug, Formatter};
-use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
+use std::sync::OnceLock;
 
 /// The table of a map: where each entry is, by the hash of its key.
 #[derive(Clone, Default)]
@@ -33,21 +38,20 @@ struct Slot {
 }
 
 impl Slots {
-    /// The slot whose entry has this hash and, says `is_it` of its place,
-    /// this key.
-    #[inline(never)]
-    fn find(&self, hash: u32, is_it: &mut dyn FnMut(usize) -> bool) -> Option<usize> {
+    /// The next slot with this hash, from `at` on; none when an empty one
+    /// comes first.
+    fn next(&self, hash: u32, mut at: usize) -> Option<(usize, usize)> {
         let mask = self.slots.len().wrapping_sub(1);
-        let mut at = hash as usize & mask;
         loop {
+            at &= mask;
             let slot = self.slots.get(at)?;
             if slot.place == 0 {
                 return None;
             }
-            if slot.hash == hash && is_it(slot.place as usize - 1) {
-                return Some(at);
+            if slot.hash == hash {
+                return Some((at, slot.place as usize - 1));
             }
-            at = (at + 1) & mask;
+            at += 1;
         }
     }
 
@@ -114,28 +118,83 @@ impl Slots {
     }
 }
 
-/// The standard hasher, its two workings out of line.
-struct Shared(DefaultHasher);
+/// The number keys are hashed with: random, and odd, so that no word is lost
+/// to it.
+fn secret() -> u64 {
+    static SECRET: OnceLock<u64> = OnceLock::new();
+    *SECRET.get_or_init(|| RandomState::new().hash_one(0u64) | 1)
+}
 
-impl Hasher for Shared {
-    #[inline(never)]
-    fn finish(&self) -> u64 {
-        self.0.finish()
-    }
+/// A key's hash as it is made.
+struct Folded {
+    state: u64,
+    secret: u64,
+}
 
-    #[inline(never)]
-    fn write(&mut self, bytes: &[u8]) {
-        self.0.write(bytes);
+impl Folded {
+    fn add(&mut self, word: u64) {
+        let product = u128::from(self.state ^ word) * u128::from(self.secret);
+        self.state = product as u64 ^ (product >> 64) as u64;
     }
 }
 
-/// `std::collections::HashMap`, for maps no inner loop asks: finding a
-/// short key here takes some nanoseconds more.
+impl Hasher for Folded {
+    fn finish(&self) -> u64 {
+        self.state
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut words = bytes.chunks_exact(8);
+        for word in &mut words {
+            let mut whole = [0; 8];
+            whole.copy_from_slice(word);
+            self.add(u64::from_le_bytes(whole));
+        }
+        let rest = words.remainder();
+        // What is left with its length, so that a zero byte more tells.
+        let mut last = [0; 8];
+        last[..rest.len()].copy_from_slice(rest);
+        last[7] = rest.len() as u8;
+        self.add(u64::from_le_bytes(last));
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.add(u64::from(value));
+    }
+
+    fn write_u16(&mut self, value: u16) {
+        self.add(u64::from(value));
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.add(u64::from(value));
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.add(value);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.add(value as u64);
+    }
+}
+
+/// A key's hash.
+fn hash_of<Asked: Hash + ?Sized>(key: &Asked) -> u32 {
+    let secret = secret();
+    let mut hasher = Folded {
+        state: secret.rotate_left(32),
+        secret,
+    };
+    key.hash(&mut hasher);
+    hasher.finish() as u32
+}
+
+/// `std::collections::HashMap`, compiled once for the most part.
 #[derive(Clone)]
 pub struct HashMap<Key, Value> {
     entries: Vec<(Key, Value)>,
     slots: Slots,
-    keys: RandomState,
 }
 
 impl<Key, Value> Default for HashMap<Key, Value> {
@@ -150,7 +209,6 @@ impl<Key, Value> HashMap<Key, Value> {
         HashMap {
             entries: Vec::new(),
             slots: Slots::default(),
-            keys: RandomState::new(),
         }
     }
 
@@ -188,21 +246,20 @@ impl<Key: Hash + Eq, Value> HashMap<Key, Value> {
         map
     }
 
-    fn hash<Asked: Hash + ?Sized>(&self, key: &Asked) -> u32 {
-        let mut hasher = Shared(self.keys.build_hasher());
-        key.hash(&mut hasher);
-        hasher.finish() as u32
-    }
-
     /// The slot of a key.
     fn slot<Asked>(&self, hash: u32, key: &Asked) -> Option<usize>
     where
         Key: Borrow<Asked>,
         Asked: Hash + Eq + ?Sized,
     {
-        let entries = &self.entries;
-        self.slots
-            .find(hash, &mut |place| entries[place].0.borrow() == key)
+        let mut at = hash as usize;
+        loop {
+            let (slot, place) = self.slots.next(hash, at)?;
+            if self.entries[place].0.borrow() == key {
+                return Some(slot);
+            }
+            at = slot + 1;
+        }
     }
 
     /// Where the entry of a key is.
@@ -214,7 +271,7 @@ impl<Key: Hash + Eq, Value> HashMap<Key, Value> {
         if self.entries.is_empty() {
             return None;
         }
-        let slot = self.slot(self.hash(key), key)?;
+        let slot = self.slot(hash_of(key), key)?;
         Some(self.slots.slots[slot].place as usize - 1)
     }
 
@@ -282,11 +339,10 @@ impl<Key: Hash + Eq, Value> HashMap<Key, Value> {
         Key: Borrow<Asked>,
         Asked: Hash + Eq + ?Sized,
     {
-        let slot = self.slot(self.hash(key), key)?;
+        let slot = self.slot(hash_of(key), key)?;
         // The last entry takes the place of the one removed.
         let last = self.entries.len() - 1;
-        let moved = self.hash(&self.entries[last].0);
-        let moved = self.slots.find(moved, &mut |place| place == last);
+        let moved = self.slot::<Key>(hash_of(&self.entries[last].0), &self.entries[last].0);
         let place = self.slots.slots[slot].place;
         if let Some(moved) = moved {
             self.slots.slots[moved].place = place;
@@ -297,7 +353,7 @@ impl<Key: Hash + Eq, Value> HashMap<Key, Value> {
     }
 
     pub fn entry(&mut self, key: Key) -> Entry<'_, Key, Value> {
-        let hash = self.hash(&key);
+        let hash = hash_of(&key);
         match self.slot(hash, &key) {
             Some(slot) => {
                 let place = self.slots.slots[slot].place as usize - 1;
