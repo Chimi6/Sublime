@@ -186,6 +186,7 @@ impl<'a> Workbook<'a> {
         let readable = read_events(&self.archive, &sheet.part, &mut |event| {
             pass.event(self, event, on_row)
         });
+        pass.count_hidden_columns();
         if sheet.hidden {
             pass.left_out.add(Item::HiddenSheet);
         }
@@ -364,6 +365,10 @@ struct SheetPass {
     no_styles: Vec<Option<usize>>,
     no_texts: Vec<bool>,
     width: usize,
+    /// The most cells a row had: `dimension` may be absent, or wrong.
+    widest: usize,
+    /// The first and last of each run of hidden columns, from 1.
+    hidden_columns: Vec<(usize, usize)>,
     next_row: u64,
     in_sheet_data: bool,
     in_value: bool,
@@ -387,6 +392,8 @@ impl SheetPass {
             no_styles: Vec::new(),
             no_texts: Vec::new(),
             width: 0,
+            widest: 0,
+            hidden_columns: Vec::new(),
             next_row: 1,
             in_sheet_data: false,
             in_value: false,
@@ -508,14 +515,22 @@ impl SheetPass {
                         .and_then(|text| text.unsigned::<usize>())
                         .unwrap_or(0)
                 };
-                // Columns past the sheet's content hide nothing.
-                let past = (bound("max") + 1).min(self.width + 1);
-                let hidden = past.saturating_sub(bound("min").max(1));
-                self.left_out.add_many(Item::HiddenColumn, hidden);
+                self.hidden_columns
+                    .push((bound("min").max(1), bound("max")));
             }
             "cfRule" => self.left_out.add(Item::Conditional),
             "dataValidation" => self.left_out.add(Item::Validation),
             _ => {}
+        }
+    }
+
+    /// Counts the hidden columns, once the rows have said how far the
+    /// sheet goes: columns past its content hide nothing.
+    fn count_hidden_columns(&mut self) {
+        let width = self.width.max(self.widest);
+        for (first, last) in std::mem::take(&mut self.hidden_columns) {
+            let hidden = (last.min(width) + 1).saturating_sub(first);
+            self.left_out.add_many(Item::HiddenColumn, hidden);
         }
     }
 
@@ -524,6 +539,7 @@ impl SheetPass {
         while self.live < self.width {
             self.empty_cell();
         }
+        self.widest = self.widest.max(self.live);
         self.styles.resize(self.live, None);
         self.texts.resize(self.live, false);
         on_row(&self.cells[..self.live], &self.styles, &self.texts)

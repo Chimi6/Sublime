@@ -381,6 +381,27 @@ fn excel_says_what_cells_do_not_hold() {
 }
 
 #[test]
+fn hidden_columns_are_counted_whatever_the_dimension_says() {
+    let line = "loss: 1 hidden column is written like the others, no longer hidden";
+    // Left out, as many programs do, or not wide enough.
+    for dimension in [
+        "",
+        r#"<dimension ref="A1"/>"#,
+        r#"<dimension ref="A1:B1"/>"#,
+    ] {
+        let sheet = format!(
+            r#"<worksheet>{dimension}<cols><col min="2" max="2" hidden="true"/><col min="3" max="16384" hidden="1"/></cols><sheetData>
+            <row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c></row></sheetData></worksheet>"#
+        );
+        let told = said("xlsx", "csv", &workbook(&sheet));
+        assert!(
+            told.iter().any(|said| said == line),
+            "{dimension}: {told:?}"
+        );
+    }
+}
+
+#[test]
 fn ods_says_what_cells_do_not_hold() {
     let content = r#"<office:document-content><office:automatic-styles><style:style style:name="ta1" style:family="table"><style:table-properties table:display="true"/></style:style><style:style style:name="ta2" style:family="table"><style:table-properties table:display="false"/></style:style></office:automatic-styles><office:body><office:spreadsheet>
         <table:content-validations><table:content-validation table:name="v"/></table:content-validations>
