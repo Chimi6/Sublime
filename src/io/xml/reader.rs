@@ -94,7 +94,10 @@ impl<'a> Iterator for XmlReader<'a> {
                     return Some(XmlEvent::End { name: name.trim() });
                 }
                 let self_closing = tag.ends_with('/');
-                let tag = tag.trim_end_matches('/');
+                let mut tag = tag;
+                while let Some(shorter) = tag.strip_suffix('/') {
+                    tag = shorter;
+                }
                 let (name, attributes) = parse_tag(tag);
                 return Some(XmlEvent::Start {
                     name,

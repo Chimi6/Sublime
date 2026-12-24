@@ -973,14 +973,14 @@ pub fn all_formats() -> Vec<&'static Format> {
     for format in crate::converters::subtitles::formats() {
         push_unique(&mut formats, format);
     }
-    crate::order::sort_by(&mut formats, |left, right| left.id.cmp(right.id));
     formats
 }
 
+/// Adds a format in its place by id, unless it is there.
 fn push_unique(formats: &mut Vec<&'static Format>, format: &'static Format) {
-    let already_present = formats.iter().any(|existing| existing.id == format.id);
-    if !already_present {
-        formats.push(format);
+    let place = formats.binary_search_by(|existing| existing.id.cmp(format.id));
+    if let Err(place) = place {
+        formats.insert(place, format);
     }
 }
 

@@ -233,18 +233,16 @@ impl MessageRef {
 
     /// Slot and field of the field called `name`.
     pub fn slot_named(&self, name: &str) -> Option<(u16, Field)> {
-        self.records()
-            .iter()
-            .enumerate()
-            .map(|(slot, record)| (slot as u16, self.field_from(record)))
-            .find(|(_, field)| field.name == name)
+        let records = self.records();
+        let slot = records.iter().position(|record| {
+            usize::from(record.name_length) == name.len()
+                && self.schema.name_at(record.name_offset, record.name_length) == name
+        })?;
+        Some((slot as u16, self.field_from(&records[slot])))
     }
 
     pub fn field_named(&self, name: &str) -> Option<Field> {
-        self.records()
-            .iter()
-            .map(|record| self.field_from(record))
-            .find(|field| field.name == name)
+        self.slot_named(name).map(|(_, field)| field)
     }
 
     pub fn fields(&self) -> impl Iterator<Item = Field> + '_ {
