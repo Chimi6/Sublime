@@ -1744,7 +1744,7 @@ impl<'a> Reader<'a> {
                 chars.font = Some(value);
                 props.font = font_id;
             }
-            "fs" => props.size = (value > 0).then(|| value as f32 / 2.0),
+            "fs" => props.size = (value > 0).then_some(value as f32 / 2.0),
             "cf" => props.color = color,
             "cb" | "highlight" | "chcbpat" => props.highlight = color,
             "super" => props.baseline = Some(Baseline::Superscript),
@@ -1765,7 +1765,7 @@ impl<'a> Reader<'a> {
             "revdttmdel" => chars.deletion_date = Some(value),
             "chbrdr" => group.border_target = BorderTarget::Character,
             "expndtw" => props.letter_spacing = (value != 0).then(|| twips(value)),
-            "expnd" => props.letter_spacing = (value != 0).then(|| value as f32 / 4.0),
+            "expnd" => props.letter_spacing = (value != 0).then_some(value as f32 / 4.0),
             "charscalex" => {
                 props.width_scale = (value > 0 && value != 100).then_some(value as f32);
             }
