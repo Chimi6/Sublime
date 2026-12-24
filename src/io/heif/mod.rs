@@ -660,7 +660,7 @@ fn placement(meta: &Meta<'_>, item: &Item, width: usize, height: usize) -> Place
         match property {
             Property::CleanAperture(fractions) => {
                 let value = |(numerator, denominator): (i64, i64)| -> Option<f64> {
-                    (denominator != 0).then(|| numerator as f64 / denominator as f64)
+                    (denominator != 0).then_some(numerator as f64 / denominator as f64)
                 };
                 let (Some(clean_width), Some(clean_height), Some(horizontal), Some(vertical)) = (
                     value(fractions[0]),
