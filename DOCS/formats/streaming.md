@@ -82,8 +82,8 @@ moves the times on by the delay and the file gets an edit that skips it.
 | AC-3 | `A_AC3` | `ac-3` | none |
 | E-AC-3 | `A_EAC3` | `ec-3` | none |
 | ALAC | `A_ALAC` | `alac` | magic cookie |
-| SubRip | `S_TEXT/UTF8` | none | |
-| WebVTT | `S_TEXT/WEBVTT` | `wvtt` | |
+| SubRip | `S_TEXT/UTF8` | `tx3g` (rewritten) | |
+| WebVTT | `S_TEXT/WEBVTT`, in WebM `D_WEBVTT/SUBTITLES` | `wvtt` | the file header, not in WebM; packets are identifier, settings and text, a line end between |
 | ASS | `S_TEXT/ASS` | none | script header |
 
 Any other Matroska CodecID is `Other("A_DTS")` and is written back as
@@ -107,6 +107,8 @@ by `MediaOptions::from_copy`: the same fields, times in nanoseconds):
   that is sound alone leaves pictures and text out by its nature, and
   data tracks are left out, each with a loss. When no track is left the
   conversion fails.
+- Into WebM, a text subtitle track of any form becomes WebVTT here, a
+  packet at a time. A cut clips the cues at its two ends.
 - `--rotate` and `--layout` are not honoured: Matroska and Ogg have no
   turn to state and one place for the index, so these pairs do not
   claim them and the command line warns that the flag has no effect.

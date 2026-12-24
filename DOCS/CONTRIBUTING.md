@@ -120,7 +120,7 @@ switch the code reads.
 | `svg` | SVG, drawn by our own renderer, and pictures traced into it (turns `images` on; shares the font reader with `pdf`) |
 | `animation` | APNG, and GIF, WebP and PNG with every frame, read and written, the GIF writer among them (turns `images` on) |
 | `audio` | WAV, AIFF, FLAC, MP3, AAC (ADTS); and the ALAC, Vorbis and Opus decoders (no format of their own: they are the sound of M4A, Ogg and Matroska files, decoded when `media` is in the build too) |
-| `media` | The video and audio containers, copied stream for stream: MP4, MOV, M4A, 3GP, Matroska (mkv), WebM, Ogg, Opus, MPEG-TS; and FLAC files as streams (carried: `audio`'s format, no codec) |
+| `media` | The video and audio containers, copied stream for stream: MP4, MOV, M4A, 3GP, Matroska (mkv), WebM, Ogg, Opus, MPEG-TS; subtitle files (SubRip, WebVTT, SubStation Alpha read); and FLAC files as streams (carried: `audio`'s format, no codec) |
 | `wma` | Windows Media Audio 1 and 2 (`.wma`, and the sound of `.asf` and `.wmv`), read (turns `audio` and `media` on; see Leaving Windows Media Audio out) |
 | `game` | z64, v64, n64 |
 
@@ -200,7 +200,7 @@ it `converters/absent/audio.rs` stands in for the last, with what the
 WebAssembly module asks before it encodes samples.
 Media only (`any(feature = "media", not(feature = "trimmed"))`), and so
 not in an audio-only build: `src/media` but for `options`,
-`io::{ebml, matroska, ogg, mpegts}`, `io::isobmff::{demux, entry, index,
+`io::{ebml, matroska, ogg, mpegts, subtitle}`, `io::isobmff::{demux, entry, index,
 mux, remux, tags}`, `io::flac::stream` (a FLAC file as packets),
 `converters::{media, container}`.
 

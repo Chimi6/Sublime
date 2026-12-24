@@ -22,7 +22,9 @@ use std::io;
 
 use super::{Audio, Codec, Header, Kind, MediaError, MediaSink, Notes, Packet, Steps, Track};
 use crate::io::isobmff;
+use crate::io::isobmff::text::SampleReader;
 use crate::io::ogg::codecs::opus_samples;
+use crate::io::subtitle::{self, Cue, Lost};
 use crate::media::{self, Data, Demuxer, Edit, Media, TrackKind};
 
 /// The most packets, and bytes of them, `Pull` holds while a track has
@@ -251,6 +253,9 @@ pub fn shared_track(track: &Track, index: usize, presentation: Option<u64>) -> m
     // Matroska's default flag is a preference among tracks, not whether
     // a track plays at all: every track read is one to play.
     shared.enabled = true;
+    shared.default = track.default;
+    shared.forced = track.forced;
+    shared.added = track.added;
     shared.video = track.video.map(|video| media::Video {
         width: video.width,
         height: video.height,
@@ -350,6 +355,9 @@ pub struct Lane {
     /// last packet decodes past it.
     opus_end: Option<i64>,
     is_opus: bool,
+    /// Subtitles: the last tick shown, when an edit list ends before the
+    /// track's media does.
+    text_end: Option<i64>,
 }
 
 /// What a copy says when it leaves a Dolby Vision configuration behind.
@@ -373,20 +381,24 @@ fn entry_losses(entry: &[u8]) -> Vec<String> {
 
 /// The stream model's track for a shared one, and how its packets'
 /// times move (`Lane`, its `output` left at zero); `None` for a track
-/// that does not cross (subtitles, data, a codec neither Matroska nor
-/// Ogg names). `movie_timescale` is what the track's edits are counted
+/// that does not cross (data, chapters' names, a codec neither Matroska
+/// nor Ogg names). An MP4's `tx3g` samples cross as SubRip text, its
+/// `wvtt` ones as WebVTT cues (`Drain` reads them). `movie_timescale` is what the track's edits are counted
 /// in; what cannot be said on the other side is added to `losses`.
 pub fn stream_track(
     shared: &media::Track,
     movie_timescale: u32,
     losses: &mut Vec<String>,
 ) -> Option<(Track, Lane)> {
-    let crosses = matches!(shared.kind, TrackKind::Video | TrackKind::Audio);
-    let codec = stream_codec(&shared.codec).filter(|_| crosses)?;
     let kind = match shared.kind {
         TrackKind::Video => Kind::Video,
-        _ => Kind::Audio,
+        TrackKind::Audio => Kind::Audio,
+        TrackKind::Subtitle if shared.codec.dialect().is_some() && !shared.chapters => {
+            Kind::Subtitle
+        }
+        _ => return None,
     };
+    let codec = stream_codec(&shared.codec)?;
     let mut track = Track::new(shared.id, kind, codec, shared.timescale);
     track.private = match shared.codec {
         media::Codec::Vp9 => stream_vp9(&shared.config),
@@ -398,7 +410,11 @@ pub fn stream_track(
         track.language = shared.language.clone();
     }
     track.name = shared.name.clone();
-    track.default = shared.enabled;
+    track.default = match kind {
+        Kind::Subtitle => shared.default,
+        _ => shared.enabled,
+    };
+    track.forced = shared.forced;
     track.video = shared.video.map(|video| super::Video {
         width: video.width,
         height: video.height,
@@ -425,6 +441,7 @@ pub fn stream_track(
     // starts; anything more is not said in Matroska or Ogg.
     let mut gap = 0i64;
     let mut skipped = 0i64;
+    let mut text_end = None;
     let mut edits = shared.edits.iter();
     for edit in edits.by_ref() {
         match edit.media_time {
@@ -435,6 +452,11 @@ pub fn stream_track(
             }
             Some(media_time) => {
                 skipped = media_time.max(0);
+                if kind == Kind::Subtitle && edit.duration > 0 {
+                    let ticks = edit.duration.min(i64::MAX as u64) as i64;
+                    let ticks = media::rescale(ticks, movie_timescale, shared.timescale);
+                    text_end = Some(skipped.saturating_add(ticks));
+                }
                 break;
             }
         }
@@ -475,6 +497,7 @@ pub fn stream_track(
             .duration
             .map(|ticks| ticks.min(i64::MAX as u64) as i64),
         is_opus,
+        text_end,
     };
     Some((track, lane))
 }
@@ -496,12 +519,13 @@ pub fn stream_header(media: &Media) -> (Header, Vec<Option<Lane>>, Vec<String>) 
     let mut losses = Vec::new();
     for shared in &media.tracks {
         let Some((track, mut lane)) = stream_track(shared, media.timescale, &mut losses) else {
-            // Text and data tracks are described differently by every
-            // family; none crosses yet.
-            losses.push(media::said::left_out(
-                shared.kind.name(),
-                shared.codec.name(),
-            ));
+            // Data tracks are described differently by every family;
+            // none crosses.
+            losses.push(if shared.chapters {
+                media::said::CHAPTERS_LEFT_OUT.to_string()
+            } else {
+                media::said::left_out(shared.kind.name(), shared.codec.name())
+            });
             lanes.push(None);
             continue;
         };
@@ -516,8 +540,8 @@ pub fn stream_header(media: &Media) -> (Header, Vec<Option<Lane>>, Vec<String>) 
 /// any container of the shared model (MP4, MOV, M4A) into a muxer of
 /// the stream model, usually through `filter::Filter`, which carries
 /// out the stream-copy options. `source` is where packets that name a
-/// range are read. Subtitle and data tracks do not cross; what is left
-/// out is in the notes returned.
+/// range are read. Data tracks do not cross; what is left out is in the
+/// notes returned.
 pub fn drain(
     demuxer: &mut dyn Demuxer,
     source: &mut dyn media::Source,
@@ -545,9 +569,15 @@ pub struct Drain {
     /// only counts it, and never writes what it was given.
     blind: Option<u64>,
     /// For each track of the stream header, whether the sink drops its
-    /// packets unread (`ignore`): they are handed on without their
+    /// packets unread (`MediaSink::wants`): they are handed on without their
     /// bytes.
     ignored: Vec<bool>,
+    /// The subtitle tracks whose packets are an MP4's samples, by their
+    /// place in the source: read as cues, each of which goes on as a
+    /// packet of its own.
+    texts: Vec<Option<SampleReader>>,
+    cues: Vec<Cue>,
+    lost: Lost,
 }
 
 impl Drain {
@@ -558,12 +588,32 @@ impl Drain {
         for loss in losses {
             notes.lose(loss);
         }
+        Drain::over(media, header, lanes, notes, sink)
+    }
+
+    /// `start`, for a sink that takes one track of the file: what does
+    /// not reach it is not said.
+    pub fn quiet(media: &Media, sink: &mut dyn MediaSink) -> Result<Drain, MediaError> {
+        let (header, lanes, _) = stream_header(media);
+        Drain::over(media, header, lanes, Notes::default(), sink)
+    }
+
+    fn over(
+        media: &Media,
+        header: Header,
+        lanes: Vec<Option<Lane>>,
+        notes: Notes,
+        sink: &mut dyn MediaSink,
+    ) -> Result<Drain, MediaError> {
         if header.tracks.is_empty() {
             return Err(MediaError::unsupported(
                 "the file has no video or audio track to copy",
             ));
         }
         sink.start(&header)?;
+        let ignored = (0..header.tracks.len())
+            .map(|track| !sink.wants(track))
+            .collect();
         Ok(Drain {
             header,
             lanes,
@@ -571,16 +621,56 @@ impl Drain {
             buffer: Vec::new(),
             pending: None,
             blind: None,
-            ignored: Vec::new(),
+            ignored,
+            texts: media
+                .tracks
+                .iter()
+                .map(|track| match (track.kind, &track.native) {
+                    (TrackKind::Subtitle, Some(media::Native::SampleEntry(_))) => {
+                        SampleReader::new(track)
+                    }
+                    _ => None,
+                })
+                .collect(),
+            cues: Vec::new(),
+            lost: Lost::default(),
         })
     }
 
-    /// Hands the packets of the tracks the sink drops unread (`takes`
-    /// says no of a track of the stream header) on without their bytes.
-    pub fn ignore(&mut self, takes: impl Fn(usize) -> bool) {
-        self.ignored = (0..self.header.tracks.len())
-            .map(|track| !takes(track))
-            .collect();
+    fn is_text(&self, track: usize) -> bool {
+        self.texts.get(track).is_some_and(Option::is_some)
+    }
+
+    /// Hands the cues read on.
+    fn hand_cues(&mut self, lane: Lane, sink: &mut dyn MediaSink) -> Result<(), MediaError> {
+        let Some(out) = self.header.tracks.get(lane.output) else {
+            return Ok(());
+        };
+        let Some(dialect) = out.codec.dialect() else {
+            return Ok(());
+        };
+        for cue in self.cues.drain(..) {
+            // The reader's times are the track's ticks.
+            let end = lane.text_end.map_or(cue.end, |end| cue.end.min(end));
+            let start = cue.start.saturating_sub(lane.shift).max(0);
+            let end = end.saturating_sub(lane.shift);
+            if end <= start {
+                continue;
+            }
+            self.lost.next_cue();
+            let data = subtitle::encode(dialect, &cue, &mut self.lost);
+            sink.packet(&Packet {
+                track: lane.output,
+                pts: start,
+                dts: None,
+                duration: Some((end - start) as u64),
+                keyframe: true,
+                discard_end: 0,
+                data: &data,
+                origin: None,
+            })?;
+        }
+        Ok(())
     }
 
     /// Whether a packet of `length` bytes of the demuxer's track `track`
@@ -592,7 +682,7 @@ impl Drain {
         if self.ignored.get(lane.output).copied().unwrap_or(false) {
             return false;
         }
-        lane.is_opus || self.blind.is_none_or(|least| length < least)
+        lane.is_opus || self.is_text(track) || self.blind.is_none_or(|least| length < least)
     }
 
     /// Hands packets of `least` bytes and more on without reading them
@@ -649,6 +739,15 @@ impl Drain {
                 &self.buffer
             }
         };
+        if let Some(Some(reader)) = self.texts.get_mut(packet.track) {
+            let ignored = self.ignored.get(lane.output).copied().unwrap_or(false);
+            if !ignored {
+                let end = packet.pts.saturating_add(i64::from(packet.duration));
+                reader.sample(packet.pts, end, data, &mut self.cues);
+                self.hand_cues(lane, sink)?;
+            }
+            return Ok(true);
+        }
         let header = &self.header;
         // An Opus packet that decodes past the track's stated end: the
         // rest is to be discarded (the end of a stream cut mid-packet).
@@ -683,6 +782,19 @@ impl Drain {
     /// Finishes `sink` and says what was left out and what the sink
     /// said.
     pub fn finish(mut self, sink: &mut dyn MediaSink) -> Result<Notes, MediaError> {
+        for track in 0..self.texts.len() {
+            let Some(Some(reader)) = self.texts.get_mut(track) else {
+                continue;
+            };
+            reader.finish(&mut self.cues);
+            self.lost.append(&reader.lost);
+            if let Some(lane) = self.lanes.get(track).copied().flatten() {
+                self.hand_cues(lane, sink)?;
+            }
+        }
+        for loss in self.lost.sentences() {
+            self.notes.lose(loss);
+        }
         sink.finish()?;
         sink.notes(&mut self.notes);
         Ok(self.notes)
@@ -754,6 +866,8 @@ struct Queue {
     /// from the stream (AV1).
     wants_key: bool,
     key: Option<Vec<u8>>,
+    /// Subtitles: a cue is read by who takes it, never named as a range.
+    is_text: bool,
 }
 
 impl Queue {
@@ -801,6 +915,7 @@ impl Queue {
             sequences: VecDeque::new(),
             wants_key: track.codec == Codec::Av1 && track.private.is_empty(),
             key: None,
+            is_text: track.kind == Kind::Subtitle,
         }
     }
 
@@ -856,7 +971,7 @@ impl Queue {
             dts,
             duration,
             keyframe: packet.keyframe,
-            data: match (packet.origin, ranges) {
+            data: match (packet.origin, ranges.filter(|_| !self.is_text)) {
                 (Some(offset), Some(least))
                     if packet.data.len() >= least && !packet.data.is_empty() =>
                 {

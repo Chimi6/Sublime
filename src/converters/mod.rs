@@ -190,6 +190,8 @@ pub mod sound_copy;
 pub mod source;
 #[cfg(any(feature = "data-extra", not(feature = "trimmed")))]
 pub mod sqlite;
+#[cfg(any(feature = "media", not(feature = "trimmed")))]
+pub mod subtitles;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]
 pub mod text_to_docx;
 #[cfg(any(feature = "documents", not(feature = "trimmed")))]

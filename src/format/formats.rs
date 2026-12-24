@@ -739,8 +739,16 @@ const COPY_READ: &[Setting] = &[
 /// those containers have no turn to state and one place for the index.
 const STREAM_WRITE: &[Setting] = &[Setting::StripMetadata];
 
+/// The same for Matroska and WebM, which hold subtitles.
+const STREAM_WRITE_TEXT: &[Setting] = &[Setting::StripMetadata, Setting::Subtitles];
+
 /// And when it writes: what is carried beside the tracks, and how.
-const COPY_WRITE: &[Setting] = &[Setting::StripMetadata, Setting::Rotate, Setting::Layout];
+const COPY_WRITE: &[Setting] = &[
+    Setting::StripMetadata,
+    Setting::Subtitles,
+    Setting::Rotate,
+    Setting::Layout,
+];
 
 /// MP4 (ISO/IEC 14496-14). Files are branded many ways (`isom`, `mp42`,
 /// `avc1`, `dash`); the commonest is the magic and the rest go by
@@ -886,7 +894,7 @@ pub static MKV: Format = Format {
     category: Category::Video,
     also_pictures: false,
     read_options: COPY_READ,
-    write_options: STREAM_WRITE,
+    write_options: STREAM_WRITE_TEXT,
 };
 
 pub static WEBM: Format = Format {
@@ -897,7 +905,43 @@ pub static WEBM: Format = Format {
     category: Category::Video,
     also_pictures: false,
     read_options: COPY_READ,
-    write_options: STREAM_WRITE,
+    write_options: STREAM_WRITE_TEXT,
+};
+
+/// SubRip subtitles: numbered cues, their times and their text.
+pub static SRT: Format = Format {
+    id: "srt",
+    display_name: "SubRip subtitles",
+    extensions: &["srt"],
+    magic: None,
+    category: Category::Video,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[Setting::SubtitleTrack],
+};
+
+/// WebVTT subtitles, which browsers show beside a video (`<track>`).
+pub static VTT: Format = Format {
+    id: "vtt",
+    display_name: "WebVTT subtitles",
+    extensions: &["vtt"],
+    magic: Some(b"WEBVTT"),
+    category: Category::Video,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[Setting::SubtitleTrack],
+};
+
+/// SubStation Alpha scripts, read for their text and its times.
+pub static ASS: Format = Format {
+    id: "ass",
+    display_name: "SubStation Alpha subtitles",
+    extensions: &["ass", "ssa"],
+    magic: Some(b"[Script Info]"),
+    category: Category::Video,
+    also_pictures: false,
+    read_options: &[],
+    write_options: &[],
 };
 
 /// Ogg holding Vorbis, Opus, FLAC or Theora. An Opus file is Ogg too

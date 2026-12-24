@@ -171,6 +171,8 @@ pub struct Track {
     /// Whether a player picks this track when nothing else decides.
     pub default: bool,
     pub forced: bool,
+    /// Subtitles that are not the source's (`media::Track::added`).
+    pub added: bool,
     /// Tags of this track alone (Matroska tags aimed at a track, the
     /// comments of a second Ogg stream).
     pub tags: Vec<Tag>,
@@ -193,6 +195,7 @@ impl Track {
             seek_preroll: 0,
             default: true,
             forced: false,
+            added: false,
             tags: Vec::new(),
         }
     }
@@ -367,9 +370,20 @@ pub trait MediaSink {
     /// from to hand them over again. Said by the readers that can jump,
     /// for a sink that keeps an index of the file.
     fn unit(&mut self, _offset: u64) {}
+
+    /// Whether the sink, once started, takes the packets of `track`:
+    /// those of a track it drops need not be read.
+    fn wants(&self, track: usize) -> bool {
+        let _ = track;
+        true
+    }
 }
 
 impl<S: MediaSink + ?Sized> MediaSink for &mut S {
+    fn wants(&self, track: usize) -> bool {
+        (**self).wants(track)
+    }
+
     fn start(&mut self, header: &Header) -> io::Result<()> {
         (**self).start(header)
     }

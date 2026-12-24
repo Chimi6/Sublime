@@ -13,6 +13,7 @@
 pub mod carried;
 pub mod configs;
 pub mod index;
+pub mod language;
 pub mod options;
 pub mod params;
 pub mod said;
@@ -25,6 +26,7 @@ use std::io;
 
 use crate::audio::Metadata;
 use crate::converter::RewindableRead;
+use crate::io::subtitle::Dialect;
 
 /// What a track carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -101,10 +103,12 @@ pub enum Codec {
         big_endian: bool,
     },
     /// Timed text (3GPP `tx3g`, Matroska `S_TEXT/UTF8`): a packet is a
-    /// two-byte length and UTF-8 text in ISO BMFF, plain UTF-8 in
-    /// Matroska. The muxer converts between the two.
+    /// `tx3g` sample in ISO BMFF, SubRip text anywhere else.
+    /// `io::isobmff::text` converts between the two.
     Text,
-    /// WebVTT cues.
+    /// WebVTT. A packet is a sample of cue boxes in ISO BMFF, elsewhere
+    /// one cue (`io::subtitle::split_webvtt`); the configuration is the
+    /// file's header, with its style sheets, or empty.
     WebVtt,
     /// A codec the model has no name for, by the identifier of the
     /// container it came from (`mp4:tmcd`, `mkv:V_MPEG2`). It is carried
@@ -113,6 +117,19 @@ pub enum Codec {
 }
 
 impl Codec {
+    /// The form of text a packet of the codec holds, outside MP4;
+    /// `None` for what is not text.
+    pub fn dialect(&self) -> Option<Dialect> {
+        match self {
+            Codec::Text => Some(Dialect::SubRip),
+            Codec::WebVtt => Some(Dialect::WebVtt),
+            Codec::Unknown(id) if matches!(id.as_str(), "mkv:S_TEXT/ASS" | "mkv:S_TEXT/SSA") => {
+                Some(Dialect::Ass)
+            }
+            _ => None,
+        }
+    }
+
     /// The codec's short name, as `sublime` prints it.
     pub fn name(&self) -> &str {
         match self {
@@ -226,6 +243,16 @@ pub struct Track {
     pub name: String,
     /// Whether a player should play the track unasked.
     pub enabled: bool,
+    /// Of subtitles: whether a player shows this track when nothing else
+    /// decides, and whether it is one to show with subtitles off (what is
+    /// said in another language than the film's).
+    pub default: bool,
+    pub forced: bool,
+    /// The text track that names an MP4's chapters: not subtitles.
+    pub chapters: bool,
+    /// A subtitle file put in (`--subtitles`), which leaving the source's
+    /// own out does not leave out.
+    pub added: bool,
     pub video: Option<Video>,
     pub audio: Option<Audio>,
     /// The edit list; empty when the media plays from its start.
@@ -271,6 +298,10 @@ impl Track {
             language: "und".to_string(),
             name: String::new(),
             enabled: true,
+            default: true,
+            forced: false,
+            chapters: false,
+            added: false,
             video: None,
             audio: None,
             edits: Vec::new(),

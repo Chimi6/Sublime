@@ -10,6 +10,9 @@
 /// Tags, cover art, dates and names were removed (`--strip-metadata`).
 pub const TAGS_REMOVED: &str = "tags and other metadata were removed";
 
+/// The text track that names an MP4's chapters stayed behind.
+pub const CHAPTERS_LEFT_OUT: &str = "the chapters are left out: the target has no place for them";
+
 /// A track of `kind` (`video`, `audio`, `subtitle`) was left out
 /// because the copy was asked to (`--no-video`, `--no-audio`,
 /// `--no-subtitles`), or

@@ -268,6 +268,7 @@ fn fixtures() -> Vec<(String, &'static str, Vec<u8>)> {
         "tests/fixtures/ts",
         "tests/fixtures/mp4",
         "tests/fixtures/flac",
+        "tests/fixtures/subtitle",
     ] {
         let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         path.push(directory);

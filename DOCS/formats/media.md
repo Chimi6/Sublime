@@ -140,8 +140,8 @@ a timestamp offset and a first `media_time` into `CodecDelay` for audio.
 | `Ac3`, `Eac3` | sync frames | `dac3` / `dec3` payload, or empty |
 | `Vorbis` | Vorbis packets | the three headers, Xiph-laced |
 | `Pcm { bits, float, big_endian }` | whole frames, any number | empty; `Track::frame` gives a frame's size |
-| `Text` | UTF-8 (a 16-bit length first in ISO BMFF) | empty |
-| `WebVtt` | cues | the file header, or empty |
+| `Text` | SubRip text, a cue a packet; in ISO BMFF a `tx3g` sample | empty |
+| `WebVtt` | a cue: its identifier, settings and text, a line end between; in ISO BMFF a sample of cue boxes | the file header, or empty |
 | `Unknown(id)` | as the source has them | as the source has it; `id` is `mp4:<fourcc>` or `mkv:<CodecID>` |
 
 These are Matroska's `CodecPrivate` for `V_MPEG4/ISO/AVC`,
@@ -153,6 +153,20 @@ empty: the MP4 muxer writes a default record).
 
 An `Unknown` codec is carried to a container of the same family (through
 `native`) and refused by any other with `Unsupported`, naming the codec.
+
+**Text.** Subtitles are the one kind of track a copy rewrites, since no two
+families hold them alike (`DOCS/formats/subtitles.md`). `Codec::dialect`
+says what form of text a packet is, outside MP4; `io::subtitle::decode`
+reads it into a cue. Out of MP4, `bridge::Drain` reads samples as cues
+(`io::isobmff::text::SampleReader`) and hands each on as a packet; into
+MP4, `Mp4Writer` takes cues, or such packets, and makes the samples
+(`CueLane`); into WebM, the filter rewrites every packet as WebVTT; between
+MP4 and QuickTime `tx3g` is copied, and what the other does not know is
+rewritten before the copy is planned (`text::cross`, its samples in
+`Movie::made`). `Track::default` and `Track::forced` are of subtitles;
+`Track::chapters` marks the text track that names an MP4's chapters, which
+is none. Subtitle files put in (`--subtitles`) join a stream's packets by
+time (`converters::subtitles::WithText`, `WithCues`).
 
 ### `native`
 
@@ -176,6 +190,7 @@ for every container:
 | `--no-audio` | `no_audio` | leave the audio tracks out |
 | `--no-video` | `no_video` | leave the video tracks out |
 | `--no-subtitles` | `no_subtitles` | leave the subtitle tracks out; the text track that names an MP4's chapters is not one of them and stays, linked to the tracks kept |
+| `--subtitles <file>` | `subtitles` | put a subtitle file in as a track, for a target that holds them; the command line alone |
 | `--audio-track <n>` | `audio_track` | keep only the nth audio track, from 1 |
 | `--strip-metadata` | `strip_metadata` | no tags, cover art, dates, names, timed-metadata tracks |
 | `--rotate <90\|180\|270>` | `rotate` | turn the picture, on top of any turn it has (metadata only) |
@@ -438,7 +453,7 @@ codec delay has its first packet before zero.
   `OpusHead`, rewritten to match) and a shift for video, and an edit
   list of more pieces is flattened and reported. Chapters, attachments,
   tags of single tracks and display size have no place in
-  `Media`; rotation, subtitle and data tracks and whatever only `native`
+  `Media`; rotation, data tracks and whatever only `native`
   held have none in `Header`: each is reported as a loss by the pair
   that crosses. Not a loss, and not carried either way between the two
   models: the tags that describe the source file itself

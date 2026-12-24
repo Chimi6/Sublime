@@ -1,0 +1,17 @@
+WEBVTT
+
+STYLE
+::cue(b) { color: lime }
+
+NOTE a comment
+
+intro
+00:00:00.500 --> 00:00:01.250 line:0 align:start
+One <i>slanted</i> &amp; <b>bold</b>
+
+00:00:01.250 --> 00:00:02.000
+Two
+lines, größer 字幕
+
+00:00:03.000 --> 00:00:03.900
+<c.red>Red</c> after a gap

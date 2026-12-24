@@ -17,7 +17,7 @@ use super::mux::{
     Brand, Layout, Look, MovieOut, Mp4Writer, PacketTime, SampleTables, TrackOut, WriterOptions,
     build_moov, ftyp, handler_name, mdat_header,
 };
-use super::{entry, tags};
+use super::{entry, tags, text};
 
 /// What to change on the way.
 #[derive(Debug, Clone, PartialEq)]
@@ -148,6 +148,19 @@ fn references(tref: &[u8]) -> Vec<([u8; 4], Vec<u32>)> {
     found
 }
 
+/// The ids of the tracks that name the chapters of others, sorted.
+pub fn chapter_tracks(tracks: &[TrackTable]) -> Vec<u32> {
+    let mut found: Vec<u32> = tracks
+        .iter()
+        .filter_map(|table| table.tref.as_deref())
+        .flat_map(references)
+        .filter(|(kind, _)| kind == b"chap")
+        .flat_map(|(_, ids)| ids)
+        .collect();
+    crate::order::sort(&mut found);
+    found
+}
+
 /// A `tref` payload with only its references to the tracks `ids`
 /// (sorted), when it has any.
 fn referring(tref: &[u8], ids: &[u32]) -> Option<Vec<u8>> {
@@ -208,16 +221,6 @@ pub fn prepare(mut movie: Movie, options: &Options) -> Result<Prepared, MediaErr
         }
     }
 
-    let mut chapter_tracks: Vec<u32> = movie
-        .tracks
-        .iter()
-        .filter_map(|table| table.tref.as_deref())
-        .flat_map(references)
-        .filter(|(kind, _)| kind == b"chap")
-        .flat_map(|(_, ids)| ids)
-        .collect();
-    crate::order::sort(&mut chapter_tracks);
-
     // Which tracks stay.
     let every_track = movie.tracks.len();
     let mut audio_number = 0u32;
@@ -239,8 +242,15 @@ pub fn prepare(mut movie: Movie, options: &Options) -> Result<Prepared, MediaErr
             let known = same_flavor || !matches!(table.track.codec, Codec::Unknown(_));
             known && entry::write(&table.track, flavor, same_flavor).is_ok()
         } else {
-            // Text tracks do not cross between QuickTime and MP4.
-            same_flavor || table.track.kind != TrackKind::Subtitle
+            // Between QuickTime and MP4 cross `tx3g`, which both know,
+            // WebVTT into MP4, and the text that names chapters. What
+            // else is text was rewritten before (`text::cross`).
+            let known = match (text::entry_kind(&table.track), flavor) {
+                (Some(kind), _) if &kind == b"tx3g" => true,
+                (Some(kind), Flavor::Iso) if &kind == b"wvtt" => true,
+                _ => table.track.chapters,
+            };
+            same_flavor || table.track.kind != TrackKind::Subtitle || known
         };
         let asked = match table.track.kind {
             TrackKind::Video => {
@@ -277,11 +287,14 @@ pub fn prepare(mut movie: Movie, options: &Options) -> Result<Prepared, MediaErr
                     false
                 } else if table.track.kind == TrackKind::Subtitle
                     && !options.keep_subtitles
-                    && !(described && chapter_tracks.binary_search(&id).is_ok())
+                    && !table.track.chapters
+                    && !table.track.added
                 {
                     notes.losses.push(said::left_out("subtitle", &name));
                     false
-                } else if options.brand == Brand::M4a || (!same_flavor && described) {
+                } else if options.brand == Brand::M4a
+                    || (!same_flavor && table.track.kind == TrackKind::Other)
+                {
                     notes.losses.push(format!(
                         "track {id} ({name}) was left out: it does not carry over to this container"
                     ));
@@ -416,7 +429,12 @@ pub fn prepare(mut movie: Movie, options: &Options) -> Result<Prepared, MediaErr
             )));
         }
         let entry = entry::write(track, flavor, same_flavor)?;
-        let default = Look::of(track, flavor);
+        let subtitles = track.kind == TrackKind::Subtitle && !track.chapters;
+        let default = if subtitles && !same_flavor {
+            text::describe(track, None, flavor)?.1
+        } else {
+            Look::of(track, flavor)
+        };
         let look = Look {
             matrix: table.matrix,
             flags: table.flags,
@@ -428,19 +446,25 @@ pub fn prepare(mut movie: Movie, options: &Options) -> Result<Prepared, MediaErr
             handler: table.handler,
             handler_name: if same_flavor && !options.strip {
                 std::mem::take(&mut table.handler_name)
+            } else if subtitles && !options.strip {
+                default.handler_name
             } else {
                 let name = String::from_utf8_lossy(&default.handler_name).into_owned();
                 let name = name.trim_matches(|letter: char| letter.is_control());
                 handler_name(name, flavor)
             },
-            media_header: if same_flavor {
+            media_header: if same_flavor || track.chapters {
                 std::mem::take(&mut table.media_header)
             } else {
                 Vec::new()
             },
             creation: if options.strip { 0 } else { table.creation },
             modification: if options.strip { 0 } else { table.modification },
-            udta: table.udta.take().filter(|_| same_flavor && !options.strip),
+            udta: match same_flavor {
+                _ if options.strip => None,
+                true => table.udta.take(),
+                false => default.udta,
+            },
             tref: table.tref.take(),
         };
         outs.push((entry, look));
@@ -669,7 +693,13 @@ impl Prepared {
                 let Some(sample) = table.samples.get(cursors[index]) else {
                     continue;
                 };
-                if next.is_none_or(|(_, other)| sample.offset < other.offset) {
+                // Samples made here go first: text is small, and a player
+                // that streams the file has it from the start.
+                let place = (!table.made, sample.offset);
+                let sooner = next.is_none_or(|(other_index, other): (usize, &Sample)| {
+                    place < (!tracks[other_index].made, other.offset)
+                });
+                if sooner {
                     next = Some((index, sample));
                 }
             }
@@ -701,6 +731,17 @@ impl Prepared {
                 }
             }
             let length = u64::from(sample.size);
+            if tracks[index].made {
+                let start = sample.offset as usize;
+                let made = self.movie.made.get(start..start + sample.size as usize);
+                let made = made.unwrap_or_default();
+                match copies.last_mut() {
+                    Some(Piece::Bytes(bytes)) => bytes.extend_from_slice(made),
+                    _ => copies.push(Piece::Bytes(made.to_vec())),
+                }
+                at += length;
+                continue;
+            }
             match copies.last_mut() {
                 Some(Piece::Copy {
                     offset,
@@ -811,12 +852,14 @@ impl Prepared {
         let mut buffer = Vec::new();
         use crate::media::{Data, Demuxer};
         while let Some(packet) = demuxer.next_packet()? {
-            let Data::Range { offset, length } = packet.data else {
-                continue;
-            };
-            let length = crate::limits::bytes(length, 1)?;
-            buffer.resize(length, 0);
-            source.read_at(offset, &mut buffer)?;
+            match packet.data {
+                Data::Range { offset, length } => {
+                    let length = crate::limits::bytes(length, 1)?;
+                    buffer.resize(length, 0);
+                    source.read_at(offset, &mut buffer)?;
+                }
+                Data::Bytes(bytes) => buffer = bytes,
+            }
             let time = PacketTime {
                 dts: packet.dts,
                 pts: packet.pts,

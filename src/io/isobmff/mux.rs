@@ -20,12 +20,15 @@
 use std::io::Write;
 
 use crate::audio::Metadata;
+use crate::io::subtitle::{self, Cue, Dialect};
 use crate::media::index::gcd;
+use crate::media::language::{is_plain, three_letters};
 use crate::media::stream::Chapter;
 use crate::media::{Codec, Edit, MediaError, Packet, PacketSink, Track, TrackKind, rescale};
 
 use super::boxes::BoxWriter;
 use super::demux::{Flavor, IDENTITY, language_code};
+use super::text::{self, CueLane};
 use super::{chapters, entry, tags};
 
 /// Which file is written: they differ in brand, tags and descriptions.
@@ -380,7 +383,13 @@ impl Look {
         let video = track.video.unwrap_or_default();
         Look {
             matrix: super::demux::rotation_matrix(video.rotation, video.width, video.height),
-            flags: if track.enabled { 3 } else { 2 },
+            // Of several subtitle tracks a player shows one: those that
+            // are not it are turned off.
+            flags: if track.enabled && (track.default || track.kind != TrackKind::Subtitle) {
+                3
+            } else {
+                2
+            },
             layer: 0,
             alternate_group: 0,
             volume,
@@ -576,9 +585,17 @@ pub fn build_moov(movie: &MovieOut<'_>, base: u64, wide: bool) -> Vec<u8> {
         } else {
             time_box(&mut writer, b"mdhd", 0, times, mdhd);
         }
-        writer.u16(language_code(&track.language));
+        let language = three_letters(&track.language).unwrap_or("und");
+        writer.u16(language_code(language));
         writer.u16(0);
         writer.close();
+        // What three letters do not say has a box of its own.
+        if !is_plain(&track.language) && !track.language.is_empty() {
+            writer.open_full(b"elng", 0, 0);
+            writer.raw(track.language.as_bytes());
+            writer.u8(0);
+            writer.close();
+        }
         writer.open_full(b"hdlr", 0, 0);
         match movie.flavor {
             Flavor::QuickTime => writer.raw(b"mhlr"),
@@ -757,6 +774,8 @@ pub struct Finished {
     /// Its chunk offsets already count its own length.
     pub insert: Option<Patch>,
     pub warnings: Vec<String>,
+    /// What the subtitles lost on their way in.
+    pub losses: Vec<String>,
     /// Whether the index went after the media: the `End` layout, or a
     /// `Reserve` whose room was too small for it.
     pub index_last: bool,
@@ -828,6 +847,19 @@ struct WriterTrack {
     /// track's first packet is decoded, in its ticks, fixed with its
     /// first piece.
     late: Option<i64>,
+    /// A text track's cues, which are made into samples here.
+    cues: Option<Cues>,
+}
+
+/// A text track's cues on their way to being samples.
+struct Cues {
+    lane: CueLane,
+    /// What a packet given to `Mp4Writer::write` for the track is: a cue
+    /// in this form, its times in these ticks a second.
+    dialect: Dialect,
+    scale: u32,
+    /// What reading such packets lost.
+    lost: subtitle::Lost,
 }
 
 /// The most a chunk holds before the next begins.
@@ -879,20 +911,38 @@ pub struct Mp4Writer {
     /// decode time, its reordering cut by its edit's media time (a
     /// demuxer's packets, whose first decode time is where they start).
     shown_times: bool,
+    /// Whether any track's samples are made of cues.
+    has_cues: bool,
 }
 
 impl Mp4Writer {
     /// A muxer of `tracks`. A track's codec the container cannot hold is
-    /// refused here, before anything is written.
+    /// refused here, before anything is written. A subtitle track takes
+    /// cues (`cue`), or packets that hold one each (`write`), as `codec`
+    /// says: SubRip for `Text`, which is written as `tx3g`, and WebVTT.
     pub fn new(tracks: Vec<Track>, options: WriterOptions) -> Result<Mp4Writer, MediaError> {
         if tracks.is_empty() {
             return Err(MediaError::malformed("a file needs at least one track"));
         }
         let flavor = options.brand.flavor();
         let mut prepared = Vec::new();
+        let picture = tracks.iter().find_map(|track| track.video);
+        let mut texts = Vec::new();
         for (index, mut track) in tracks.into_iter().enumerate() {
             track.id = index as u32 + 1;
             track.edits.clear();
+            if track.kind == TrackKind::Subtitle {
+                if options.brand == Brand::M4a {
+                    return Err(MediaError::unsupported("an M4A file holds no subtitles"));
+                }
+                let dialect = track.codec.dialect().unwrap_or(Dialect::SubRip);
+                texts.push((index, dialect, track.timescale));
+                track.timescale = text::TIMESCALE;
+                track.native = None;
+                let (entry, look) = text::describe(&track, picture, flavor)?;
+                prepared.push((track, entry, look));
+                continue;
+            }
             // AV1 from an encoder comes without its record: it is read
             // from the first key frame (`set_config`), and the entry
             // made then.
@@ -909,7 +959,122 @@ impl Mp4Writer {
         let (udta, _) = tags::write(&options.metadata, flavor);
         let mut writer = Mp4Writer::prepared(prepared, options, udta, None, 1000)?;
         writer.own_timeline = true;
+        writer.has_cues = !texts.is_empty();
+        for (index, dialect, scale) in texts {
+            let found = &mut writer.tracks[index];
+            let webvtt = found.out.track.codec == Codec::WebVtt;
+            found.cues = Some(Cues {
+                lane: CueLane::new(webvtt, text::font_size(picture)),
+                dialect,
+                scale,
+                lost: subtitle::Lost::default(),
+            });
+        }
         Ok(writer)
+    }
+
+    /// Says that the packets `write` is given for subtitle track `track`
+    /// hold a cue each in `dialect`.
+    pub fn read_cues_as(&mut self, track: usize, dialect: Dialect) {
+        if let Some(cues) = self
+            .tracks
+            .get_mut(track)
+            .and_then(|found| found.cues.as_mut())
+        {
+            cues.dialect = dialect;
+        }
+    }
+
+    /// Takes a cue of subtitle track `track`, its times in microseconds
+    /// on the other tracks' clock. Cues come in order of their start,
+    /// ahead of the other tracks' packets of that time where the file is
+    /// to hold them side by side; what lies between them and what they
+    /// share is worked out here (`text::CueLane`). Nothing is written by
+    /// this: the samples go out with the packets of the other tracks.
+    pub fn cue(&mut self, track: usize, cue: Cue) -> Result<(), MediaError> {
+        let cues = self
+            .tracks
+            .get_mut(track)
+            .and_then(|found| found.cues.as_mut());
+        match cues {
+            Some(cues) => cues.lane.add(cue),
+            None => Err(MediaError::malformed(format!(
+                "there is no subtitle track {track}"
+            ))),
+        }
+    }
+
+    /// Takes a packet of a subtitle track; `false` for any other's.
+    fn take_cue(
+        &mut self,
+        track: usize,
+        time: &PacketTime,
+        data: &[u8],
+    ) -> Result<bool, MediaError> {
+        let cues = self
+            .tracks
+            .get_mut(track)
+            .and_then(|found| found.cues.as_mut());
+        let Some(cues) = cues else {
+            return Ok(false);
+        };
+        let micros = |ticks: i64| rescale(ticks, cues.scale, 1_000_000);
+        let end = time
+            .pts
+            .saturating_add(i64::from(time.duration.unwrap_or(0)));
+        let (start, end) = (micros(time.pts), micros(end));
+        let cue = subtitle::decode(cues.dialect, data, start, end, &mut cues.lost);
+        cues.lane.add_in_file_order(cue)?;
+        Ok(true)
+    }
+
+    /// Writes the text samples that are certain and start before `until`
+    /// (ticks, ticks a second); all there are at the end (`None`).
+    fn write_text(
+        &mut self,
+        until: Option<(i64, u32)>,
+        out: &mut dyn Write,
+    ) -> Result<(), MediaError> {
+        if !self.has_cues {
+            return Ok(());
+        }
+        for index in 0..self.tracks.len() {
+            loop {
+                let found = &mut self.tracks[index];
+                let Some(cues) = &mut found.cues else {
+                    break;
+                };
+                let until = until.map(|(ticks, scale)| rescale(ticks, scale, text::TIMESCALE));
+                let Some(sample) = cues.lane.settle(until) else {
+                    break;
+                };
+                let time = PacketTime {
+                    dts: sample.start,
+                    pts: sample.start,
+                    duration: Some(sample.duration),
+                    keyframe: true,
+                };
+                self.put(index, time, &sample.data, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `write_text` for the time of a packet of `track`.
+    fn text_before(
+        &mut self,
+        track: usize,
+        time: &PacketTime,
+        out: &mut dyn Write,
+    ) -> Result<(), MediaError> {
+        if !self.has_cues {
+            return Ok(());
+        }
+        let scale = self
+            .tracks
+            .get(track)
+            .map_or(1, |found| found.out.track.timescale);
+        self.write_text(Some((time.dts, scale)), out)
     }
 
     /// A muxer of tracks whose sample entries and headers are made
@@ -970,6 +1135,7 @@ impl Mp4Writer {
                 last_given: None,
                 reorder: 0,
                 late: None,
+                cues: None,
             });
         }
         Ok(Mp4Writer {
@@ -989,6 +1155,7 @@ impl Mp4Writer {
             timescale: timescale.max(1),
             own_timeline: false,
             shown_times: false,
+            has_cues: false,
         })
     }
 
@@ -1330,6 +1497,27 @@ impl Mp4Writer {
                 "a fragmented file's packets go through the muxer",
             ));
         }
+        if self
+            .tracks
+            .get(track)
+            .is_some_and(|found| found.cues.is_some())
+        {
+            return Err(MediaError::malformed(
+                "a subtitle track takes cues, not samples",
+            ));
+        }
+        self.text_before(track, &time, out)?;
+        self.count(track, time, length, out)
+    }
+
+    /// `account`, for a sample made here too.
+    fn count(
+        &mut self,
+        track: usize,
+        time: PacketTime,
+        length: u64,
+        out: &mut dyn Write,
+    ) -> Result<(), MediaError> {
         self.check(track, &time)?;
         let size = u32::try_from(length)
             .map_err(|_| MediaError::malformed("a packet larger than 4 GiB"))?;
@@ -1381,8 +1569,25 @@ impl Mp4Writer {
         data: &[u8],
         out: &mut dyn Write,
     ) -> Result<(), MediaError> {
+        if self.has_cues {
+            if self.take_cue(track, &time, data)? {
+                return Ok(());
+            }
+            self.text_before(track, &time, out)?;
+        }
+        self.put(track, time, data, out)
+    }
+
+    /// `write`, for a sample as the file holds it.
+    fn put(
+        &mut self,
+        track: usize,
+        time: PacketTime,
+        data: &[u8],
+        out: &mut dyn Write,
+    ) -> Result<(), MediaError> {
         let Layout::Fragmented(millis) = self.options.layout else {
-            self.account(track, time, data.len() as u64, out)?;
+            self.count(track, time, data.len() as u64, out)?;
             out.write_all(data)?;
             return Ok(());
         };
@@ -1457,7 +1662,16 @@ impl Mp4Writer {
     /// shown.
     fn earliest(&self, shown: bool) -> Option<(i64, u32)> {
         let mut earliest: Option<(i64, u32)> = None;
+        // Subtitles start when they do; the movie starts with its picture
+        // or its sound, where it has one.
+        let any_media = self
+            .tracks
+            .iter()
+            .any(|found| found.cues.is_none() && found.first.is_some());
         for found in &self.tracks {
+            if any_media && found.cues.is_some() {
+                continue;
+            }
             let Some((decoded, presented)) = found.first else {
                 continue;
             };
@@ -1498,9 +1712,10 @@ impl Mp4Writer {
             } else {
                 Some((0, 1))
             };
+            let origin = self.origin;
             for found in &mut self.tracks {
                 found.end_entry(false);
-                let offset = found.media_start();
+                let offset = found.media_start() + found.early(shown, origin);
                 if offset != 0 && own_timeline {
                     found.out.track.edits = vec![Edit {
                         duration: 0,
@@ -1632,6 +1847,14 @@ impl Mp4Writer {
         let mut finished = Finished::default();
         self.check_described()?;
         self.start(out)?;
+        self.write_text(None, out)?;
+        for found in &self.tracks {
+            if let Some(cues) = &found.cues {
+                let mut lost = cues.lost.clone();
+                lost.append(&cues.lane.lost);
+                finished.losses.extend(lost.sentences());
+            }
+        }
         if matches!(self.options.layout, Layout::Fragmented(_)) {
             finished.warnings = self.cut_last_fragment();
             self.flush(out)?;
@@ -1664,7 +1887,8 @@ impl Mp4Writer {
             let scale = found.out.track.timescale;
             let least = found.least_shown.unwrap_or(pts);
             let late = found.lead(shown) - rescale(origin, origin_scale, scale);
-            let offset = found.media_start();
+            let early = found.early(shown, earliest);
+            let offset = found.media_start() + early;
             if own_timeline {
                 found.end_entry(true);
                 if let Some(distance) = found.roll {
@@ -1692,7 +1916,7 @@ impl Mp4Writer {
                     latest + i64::from(found.out.tables.last_duration())
                 })
                 .max(media_end);
-            let mut shown = (shown_end - least - found.priming - found.padding).max(0);
+            let mut shown = (shown_end - least - found.priming - found.padding - early).max(0);
             if let Some(length) = found.length {
                 shown = shown.min(length);
             }
@@ -1988,6 +2212,18 @@ impl WriterTrack {
             Some((_, pts)) if shown => self.least_shown.unwrap_or(pts),
             Some((dts, _)) => dts,
             None => 0,
+        }
+    }
+
+    /// How much of a text track comes before the movie's `origin` (a
+    /// first cue ahead of the first picture): cut by its edit list.
+    fn early(&self, shown: bool, origin: Option<(i64, u32)>) -> i64 {
+        match (origin, &self.cues) {
+            (Some((origin, scale)), Some(_)) if self.first.is_some() => {
+                let origin = rescale(origin, scale, self.out.track.timescale);
+                (origin - self.lead(shown)).max(0)
+            }
+            _ => 0,
         }
     }
 

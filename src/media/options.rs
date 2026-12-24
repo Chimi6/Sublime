@@ -3,6 +3,8 @@
 //! stretch, and choose where the index goes. One struct for every
 //! container's converters, so a flag means the same for each.
 
+use super::language;
+
 /// Where a written file's index goes, for containers that have the
 /// choice (`--layout`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -93,6 +95,64 @@ pub struct CopyOptions {
     pub drop_unsupported: bool,
     /// What the sound of an M4A file is written as (`--codec`).
     pub codec: Option<AudioCodec>,
+    /// Which of a file's text subtitle tracks is taken out as a subtitle
+    /// file, counted from 1 (`--subtitle-track`).
+    pub subtitle_track: Option<u32>,
+    /// Subtitle files to put into the file written, a track each
+    /// (`--subtitles`).
+    pub subtitles: Vec<SubtitleFile>,
+}
+
+/// A subtitle file that becomes a track, and what is said of the track.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SubtitleFile {
+    /// The file's name, for messages and for its extension, which says
+    /// what it is.
+    pub file: String,
+    pub bytes: Vec<u8>,
+    /// ISO 639-2 or a BCP 47 tag.
+    pub language: Option<String>,
+    /// The track's title.
+    pub name: String,
+    pub default: bool,
+    pub forced: bool,
+}
+
+/// What `--subtitles` is given: a file's path, and behind it, each after
+/// a comma, what is said of its track: `language=`, `name=`, `default`,
+/// `forced`. Without a language the file's name gives it
+/// (`film.en.srt`, `film.pt-BR.vtt`). The bytes are the caller's to read.
+pub fn parse_subtitles(text: &str) -> Option<SubtitleFile> {
+    let mut found = SubtitleFile::default();
+    let mut rest = text;
+    while let Some((before, part)) = rest.rsplit_once(',') {
+        match part.split_once('=') {
+            Some(("language", tag)) => found.language = Some(language::tidy(tag)?),
+            Some(("name", name)) => found.name = name.to_string(),
+            None if part == "default" => found.default = true,
+            None if part == "forced" => found.forced = true,
+            // A comma of the path's own.
+            _ => break,
+        }
+        rest = before;
+    }
+    found.file = rest.to_string();
+    if found.language.is_none() {
+        let name = rest.rsplit(['/', '\\']).next().unwrap_or(rest);
+        let mut parts = name.rsplit('.').skip(1);
+        // `film.en.forced.srt`: the part before the last says it too.
+        let last = parts.next().unwrap_or("");
+        let tag = if matches!(last, "forced" | "sdh" | "cc" | "default") {
+            found.forced |= last == "forced";
+            parts.next().unwrap_or("")
+        } else {
+            last
+        };
+        // A file named by its language alone has no other part.
+        let named = parts.next().is_some() && language::three_letters(tag).is_some();
+        found.language = language::tidy(tag).filter(|_| named);
+    }
+    (!found.file.is_empty()).then_some(found)
 }
 
 /// A stream of the source that the target container cannot hold.

@@ -9,6 +9,8 @@ use std::io::{self, Write};
 
 use super::ids;
 use crate::io::ebml;
+use crate::io::subtitle::{decode_text, split_webvtt};
+use crate::media::language::{is_plain, three_letters};
 use crate::media::stream::slices::Claim;
 use crate::media::stream::{
     Codec, Header, Kind, MediaSink, Notes, Packet, TagKey, Track, Video, cannot_hold, rescale,
@@ -31,7 +33,7 @@ pub fn holds(track: &Track, webm: bool) -> bool {
     if webm {
         return matches!(
             track.codec,
-            Codec::Vp8 | Codec::Vp9 | Codec::Av1 | Codec::Opus | Codec::Vorbis
+            Codec::Vp8 | Codec::Vp9 | Codec::Av1 | Codec::Opus | Codec::Vorbis | Codec::WebVtt
         );
     }
     track.codec.matroska().is_some_and(|id| !id.is_empty())
@@ -46,6 +48,9 @@ struct TrackOut {
     /// Whether a block of this track adds a seek point when it is a key
     /// frame.
     cued: bool,
+    /// WebVTT in Matroska's own form: a cue's settings and identifier
+    /// beside its block, not in it.
+    beside: bool,
 }
 
 struct Cue {
@@ -261,14 +266,9 @@ impl MatroskaMuxer {
 /// A track's language as Matroska's two elements: the ISO 639-2 code
 /// every reader knows, and the BCP 47 tag when the language is one.
 fn languages(language: &str) -> (&str, Option<&str>) {
-    let plain = language.len() == 3 && language.bytes().all(|byte| byte.is_ascii_lowercase());
-    if plain {
-        return (language, None);
-    }
-    if language.is_empty() {
-        return ("und", None);
-    }
-    ("und", Some(language))
+    let letters = three_letters(language).unwrap_or("und");
+    let tag = !language.is_empty() && !is_plain(language);
+    (letters, tag.then_some(language))
 }
 
 /// The body of a track's Colour element: what is stated, and nothing
@@ -302,8 +302,14 @@ fn colour_fields(video: &Video) -> Vec<u8> {
     fields
 }
 
-fn track_entry(track: &Track, number: usize) -> io::Result<Vec<u8>> {
-    let Some(codec_id) = track.codec.matroska() else {
+fn track_entry(track: &Track, number: usize, webm: bool) -> io::Result<Vec<u8>> {
+    let webvtt = track.codec == Codec::WebVtt;
+    let codec_id = if webvtt && webm {
+        Some("D_WEBVTT/SUBTITLES")
+    } else {
+        track.codec.matroska()
+    };
+    let Some(codec_id) = codec_id else {
         return Err(cannot_hold(format!(
             "{}: Matroska has no name for the codec",
             track.describe()
@@ -335,7 +341,11 @@ fn track_entry(track: &Track, number: usize) -> io::Result<Vec<u8>> {
         ebml::text_element(&mut entry, ids::NAME, &track.name);
     }
     ebml::text_element(&mut entry, ids::CODEC_ID, codec_id);
-    if !track.private.is_empty() {
+    if webvtt && !webm {
+        ebml::uint_element(&mut entry, ids::MAX_BLOCK_ADDITION_ID, 1);
+    }
+    // WebM has no place for a WebVTT file's header.
+    if !track.private.is_empty() && !(webvtt && webm) {
         ebml::element(&mut entry, ids::CODEC_PRIVATE, &track.private);
     }
     if let Some(duration) = track.default_duration {
@@ -435,7 +445,13 @@ impl MatroskaMuxer {
             if track.video.is_some_and(|video| video.rotation != 0) {
                 self.notes.lose("the picture's rotation is left out");
             }
-            let entry = track_entry(track, index + 1)?;
+            if self.webm && track.codec == Codec::WebVtt && !track.private.trim_ascii().is_empty() {
+                let bare = track.private.trim_ascii() == b"WEBVTT";
+                if !bare {
+                    self.notes.lose("the style sheets and regions of the WebVTT subtitles are left out: WebM has no place for them");
+                }
+            }
+            let entry = track_entry(track, index + 1, self.webm)?;
             ebml::element(&mut entries, ids::TRACK_ENTRY, &entry);
             self.tracks.push(TrackOut {
                 timescale: track.timescale,
@@ -447,6 +463,7 @@ impl MatroskaMuxer {
                 } else {
                     index == 0
                 },
+                beside: track.codec == Codec::WebVtt && !self.webm,
             });
         }
 
@@ -627,6 +644,35 @@ impl MatroskaMuxer {
         let Some(track) = self.tracks.get(packet.track) else {
             return Ok(());
         };
+        if track.beside {
+            // The stream model's packet: identifier, settings, text.
+            let whole = decode_text(packet.data);
+            let (id, settings, text) = split_webvtt(&whole);
+            let addition = if id.is_empty() && settings.is_empty() {
+                String::new()
+            } else {
+                format!("{settings}\n{id}\n")
+            };
+            let block = Packet {
+                data: text.as_bytes(),
+                origin: None,
+                ..*packet
+            };
+            return self.block(output, &block, addition.as_bytes());
+        }
+        self.block(output, packet, &[])
+    }
+
+    /// Writes a packet as a block, with `addition` beside it.
+    fn block(
+        &mut self,
+        output: &mut dyn Write,
+        packet: &Packet<'_>,
+        addition: &[u8],
+    ) -> io::Result<()> {
+        let Some(track) = self.tracks.get(packet.track) else {
+            return Ok(());
+        };
         let presentation = rescale(packet.pts, 1_000_000_000, u64::from(track.timescale));
         let nanoseconds = presentation.saturating_add(track.delay);
         let mut time = rescale(nanoseconds, 1, super::TIMESTAMP_SCALE);
@@ -685,7 +731,7 @@ impl MatroskaMuxer {
         // the track's delay.
         let end = presentation.saturating_add(played.unwrap_or(0)) / super::TIMESTAMP_SCALE as i64;
         self.end = self.end.max(end);
-        let grouped = discard > 0 || (is_subtitle && duration.is_some());
+        let grouped = discard > 0 || (is_subtitle && duration.is_some()) || !addition.is_empty();
         if !grouped {
             block_head[3] = if packet.keyframe { 0x80 } else { 0 };
             ebml::write_id(&mut self.cluster, ids::SIMPLE_BLOCK);
@@ -713,6 +759,14 @@ impl MatroskaMuxer {
         }
         if discard > 0 {
             ebml::int_element(&mut group, ids::DISCARD_PADDING, discard);
+        }
+        if !addition.is_empty() {
+            let mut more = Vec::with_capacity(addition.len() + 16);
+            ebml::uint_element(&mut more, ids::BLOCK_ADD_ID, 1);
+            ebml::element(&mut more, ids::BLOCK_ADDITIONAL, addition);
+            let mut additions = Vec::with_capacity(more.len() + 8);
+            ebml::element(&mut additions, ids::BLOCK_MORE, &more);
+            ebml::element(&mut group, ids::BLOCK_ADDITIONS, &additions);
         }
         ebml::element(&mut self.cluster, ids::BLOCK_GROUP, &group);
         self.run(packet, group.len() - frame_end);

@@ -12,7 +12,7 @@ USAGE
   sublime convert <input> [output] [--to <format>] [--from <format>] [--strict] [--via <format>] [--sheet <name|number>] [--page <n>] [--pages <list>] [--dpi <n>] [--font <file.ttf>] [--quality <1-100>] [--bitrate <kbps>] [--effort <level>] [--dither <mode>] [--delimiter <char>]
                   [--width <px>] [--height <px>] [--fit <mode>] [--scale <factor>] [--sizes <list>]
                   [--no-audio] [--strip-metadata] [--start <time>] [--end <time>]
-                  [--track <audio|video|n>] [--no-audio] [--no-video] [--no-subtitles] [--audio-track <n>] [--drop-unsupported] [--strip-metadata] [--rotate <degrees>]
+                  [--track <audio|video|n>] [--no-audio] [--no-video] [--no-subtitles] [--subtitles <file>[,...]] [--subtitle-track <n>] [--audio-track <n>] [--drop-unsupported] [--strip-metadata] [--rotate <degrees>]
                   [--start <time>] [--end <time>] [--layout <where>] [--codec <codec>] [--adts-tags]
                   [--colors <n>] [--threshold <n>] [--smoothing <n>] [--corners <n>] [--despeckle <px>]
                   [--images <how>]
@@ -63,9 +63,14 @@ FLAGS
   --no-audio          Video (MP4, MOV, MKV, WebM, Ogg, MPEG-TS): leave the audio out (mute). Tracks are
                       copied, never re-encoded; a copy with a track the target cannot hold is refused.
   --drop-unsupported  Video and audio: drop each track the target cannot hold (H.264 into WebM, Vorbis or
-                      subtitles into MP4) and report it as a loss, instead of refusing the copy.
+                      subtitles that are pictures into MP4) and report it as a loss, instead of refusing the copy.
   --no-video          Video: leave the picture out and keep the audio (writing .m4a does this by itself).
   --no-subtitles      Video: leave the subtitle tracks out; chapters stay where the target holds them.
+  --subtitles <file>  Video (MP4, MOV, MKV, WebM): put a subtitle file (srt, vtt, ass) in as a track. Behind
+                      the file, each after a comma: language=en, name=English, default (shown unasked), forced.
+                      The language is read from a name like film.en.srt. Give it again for another track;
+                      with --no-subtitles the file's own are left out and these stay.
+  --subtitle-track <n>  Video to .srt or .vtt: which text subtitle track to take out (from 1; the first).
   --audio-track <n>   Video and audio: keep only the nth audio track (from 1).
   --strip-metadata    Video and audio: leave out tags, cover art, dates, track names and timed metadata
                       (where and on what it was recorded).
@@ -548,7 +553,21 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
                     return Err(ArgsError::InvalidValue { flag, value });
                 }
             }
-            "--audio-track" | "--rotate" | "--start" | "--end" | "--layout" | "--codec" => {
+            "--subtitles" => {
+                let value = take_value(&mut iterator, "--subtitles")?;
+                match crate::media::options::parse_subtitles(&value) {
+                    // The file itself is read when the conversion runs.
+                    Some(file) => copy.subtitles.push(file),
+                    None => {
+                        return Err(ArgsError::InvalidValue {
+                            flag: "--subtitles".to_string(),
+                            value,
+                        });
+                    }
+                }
+            }
+            "--audio-track" | "--subtitle-track" | "--rotate" | "--start" | "--end"
+            | "--layout" | "--codec" => {
                 let flag = arg;
                 let value = take_value(&mut iterator, &flag)?;
                 let parsed = parse_copy(&flag, &value, &mut copy);
@@ -668,6 +687,9 @@ fn parse_copy(
     match flag {
         "--audio-track" => {
             copy.audio_track = Some(value.parse::<u32>().ok().filter(|track| *track > 0)?);
+        }
+        "--subtitle-track" => {
+            copy.subtitle_track = Some(value.parse::<u32>().ok().filter(|track| *track > 0)?);
         }
         "--rotate" => copy.rotate = Some(options::parse_rotate(value)?),
         "--start" => copy.start = Some(options::parse_time(value)?),

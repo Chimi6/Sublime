@@ -76,6 +76,10 @@ struct TrackState {
     packing: Packing,
     /// How packets are counted, and the samples a second they count in.
     counting: Option<(Counting, u64)>,
+    /// WebVTT in Matroska's own form: a cue's settings and identifier
+    /// come beside its block (`BlockNotes::addition`), and go on in the
+    /// packet, as the stream model has them.
+    beside: bool,
 }
 
 /// Reads a Matroska or WebM file from `source` into `sink`.
@@ -287,6 +291,7 @@ impl MatroskaReader<'_, '_> {
                         keyframe: None,
                         duration: None,
                         discard: 0,
+                        addition: None,
                     };
                     self.frames(&block, at, &notes, sink)
                 } else {
@@ -338,7 +343,7 @@ impl MatroskaReader<'_, '_> {
 }
 
 /// What a block says of its frames beside the bytes.
-struct BlockNotes {
+struct BlockNotes<'b> {
     /// From a SimpleBlock's flag or a BlockGroup's lack of references;
     /// `None` reads the flag.
     keyframe: Option<bool>,
@@ -346,6 +351,8 @@ struct BlockNotes {
     duration: Option<u64>,
     /// Nanoseconds to drop from the end of what it decodes to.
     discard: i64,
+    /// What stands beside a WebVTT cue's block.
+    addition: Option<&'b [u8]>,
 }
 
 impl MatroskaReader<'_, '_> {
@@ -650,6 +657,7 @@ impl MatroskaReader<'_, '_> {
             default_duration: track.default_duration,
             packing,
             counting,
+            beside: codec_id == "S_TEXT/WEBVTT",
         });
         self.header.tracks.push(track);
     }
@@ -891,10 +899,12 @@ impl MatroskaReader<'_, '_> {
     /// `group` is a BlockGroup's body, which lies at `at` in the file.
     fn group(&mut self, group: &[u8], at: u64, sink: &mut dyn MediaSink) -> Result<(), MediaError> {
         let mut block = None;
+        let mut additions = None;
         let mut notes = BlockNotes {
             keyframe: Some(true),
             duration: None,
             discard: 0,
+            addition: None,
         };
         for (id, value) in Elements::new(group) {
             match id {
@@ -902,10 +912,26 @@ impl MatroskaReader<'_, '_> {
                 ids::BLOCK_DURATION => notes.duration = Some(ebml::uint(value)),
                 ids::REFERENCE_BLOCK => notes.keyframe = Some(false),
                 ids::DISCARD_PADDING => notes.discard = ebml::int(value),
-                ids::BLOCK_ADDITIONS => self.notes.lose(
-                    "data added to blocks (an alpha channel, HDR10+ or other side data) is dropped",
-                ),
+                ids::BLOCK_ADDITIONS => additions = Some(value),
                 _ => {}
+            }
+        }
+        if let Some(additions) = additions {
+            let number = block.and_then(ebml::read_size).map(|(number, _)| number);
+            let beside = self
+                .tracks
+                .iter()
+                .any(|state| state.beside && Some(state.number) == number);
+            if beside {
+                notes.addition = Elements::new(additions)
+                    .filter(|(id, _)| *id == ids::BLOCK_MORE)
+                    .flat_map(|(_, more)| Elements::new(more))
+                    .find(|(id, _)| *id == ids::BLOCK_ADDITIONAL)
+                    .map(|(_, addition)| addition);
+            } else {
+                self.notes.lose(
+                    "data added to blocks (an alpha channel, HDR10+ or other side data) is dropped",
+                );
             }
         }
         match block {
@@ -924,7 +950,7 @@ impl MatroskaReader<'_, '_> {
         &mut self,
         block: &[u8],
         at: u64,
-        notes: &BlockNotes,
+        notes: &BlockNotes<'_>,
         sink: &mut dyn MediaSink,
     ) -> Result<(), MediaError> {
         let damaged = "a block is damaged: it is passed over";
@@ -972,6 +998,7 @@ impl MatroskaReader<'_, '_> {
             (each, None) => each,
         };
         let packing = state.packing.clone();
+        let beside = state.beside;
         let mut scratch = std::mem::take(&mut self.scratch);
         let mut result = Ok(());
         let mut pts = time;
@@ -982,7 +1009,7 @@ impl MatroskaReader<'_, '_> {
             };
             // A frame stored plainly is a run of the file; one that is
             // unpacked here is not.
-            let origin = (packing == Packing::Plain).then_some(payload_at + at as u64);
+            let origin = (packing == Packing::Plain && !beside).then_some(payload_at + at as u64);
             at += size;
             let data = match &packing {
                 Packing::Plain => frame,
@@ -1003,6 +1030,13 @@ impl MatroskaReader<'_, '_> {
                     }
                     &scratch[..]
                 }
+            };
+            let joined;
+            let data = if beside {
+                joined = webvtt_packet(notes.addition, data);
+                &joined
+            } else {
+                data
             };
             // Every packet of a counted codec is counted, in order: a
             // Vorbis packet's length depends on the one before it.
@@ -1043,6 +1077,19 @@ impl MatroskaReader<'_, '_> {
         self.laces = laces;
         result
     }
+}
+
+/// The stream model's packet of a WebVTT cue: its identifier, its
+/// settings and its text, a line end between them. `addition` is what
+/// Matroska keeps beside the block: settings, identifier, comments.
+fn webvtt_packet(addition: Option<&[u8]>, text: &[u8]) -> Vec<u8> {
+    let mut lines = addition
+        .unwrap_or_default()
+        .split(|byte| *byte == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+    let settings = lines.next().unwrap_or_default();
+    let id = lines.next().unwrap_or_default();
+    [id, b"\n", settings, b"\n", text].concat()
 }
 
 /// The sizes of a laced block's frames into `sizes`; where the frames
