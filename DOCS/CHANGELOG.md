@@ -6,6 +6,8 @@ section under a version heading.
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-24
+
 ### Added
 
 - **Subtitles as tracks.** Text subtitles go with a video between MP4, MOV, Matroska and WebM, rewritten as each holds them (timed text, SubRip, WebVTT), with their times, names, languages, default and forced flags, bold, italic, underline and colour; what a target cannot keep is reported. A copy with such a track was refused, or needed `--drop-unsupported`. Subtitles that are pictures (PGS, VobSub) are still refused outside Matroska. See `DOCS/formats/subtitles.md`, which has what each player shows.
