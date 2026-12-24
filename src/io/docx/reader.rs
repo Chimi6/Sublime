@@ -4343,6 +4343,342 @@ fn plain_run(content: Inline) -> Run {
     }
 }
 
+/// A scheme colour being read: its name, its modifiers so far, and whether
+/// it belongs to the shape's style (fill reference) rather than its own fill.
+type PendingSchemeColor = (String, Vec<(String, f32)>, ColorTarget);
+
+/// Applies DrawingML colour modifiers: luminance scale and offset (in HSL),
+/// shade (toward black), and tint (toward white).
+fn apply_color_modifiers(color: Color, modifiers: &[(String, f32)]) -> Color {
+    let (mut hue, mut saturation, mut lightness) = rgb_to_hsl(color);
+    for (name, value) in modifiers {
+        match name.as_str() {
+            "lumMod" => lightness = (lightness * value).clamp(0.0, 1.0),
+            "lumOff" => lightness = (lightness + value).clamp(0.0, 1.0),
+            "shade" | "tint" => {
+                let current = hsl_to_rgb(hue, saturation, lightness);
+                let mut rgb = [
+                    current.red as f32,
+                    current.green as f32,
+                    current.blue as f32,
+                ];
+                for channel in &mut rgb {
+                    *channel = if name == "shade" {
+                        *channel * value
+                    } else {
+                        255.0 - (255.0 - *channel) * value
+                    };
+                }
+                let adjusted = Color {
+                    red: rgb[0].round().clamp(0.0, 255.0) as u8,
+                    green: rgb[1].round().clamp(0.0, 255.0) as u8,
+                    blue: rgb[2].round().clamp(0.0, 255.0) as u8,
+                };
+                (hue, saturation, lightness) = rgb_to_hsl(adjusted);
+            }
+            _ => {}
+        }
+    }
+    hsl_to_rgb(hue, saturation, lightness)
+}
+
+fn rgb_to_hsl(color: Color) -> (f32, f32, f32) {
+    let r = color.red as f32 / 255.0;
+    let g = color.green as f32 / 255.0;
+    let b = color.blue as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let lightness = (max + min) / 2.0;
+    if (max - min).abs() < f32::EPSILON {
+        return (0.0, 0.0, lightness);
+    }
+    let delta = max - min;
+    let saturation = if lightness > 0.5 {
+        delta / (2.0 - max - min)
+    } else {
+        delta / (max + min)
+    };
+    let hue = if (max - r).abs() < f32::EPSILON {
+        ((g - b) / delta).rem_euclid(6.0)
+    } else if (max - g).abs() < f32::EPSILON {
+        (b - r) / delta + 2.0
+    } else {
+        (r - g) / delta + 4.0
+    } / 6.0;
+    (hue, saturation, lightness)
+}
+
+fn hsl_to_rgb(hue: f32, saturation: f32, lightness: f32) -> Color {
+    let channel = |t: f32| {
+        let q = if lightness < 0.5 {
+            lightness * (1.0 + saturation)
+        } else {
+            lightness + saturation - lightness * saturation
+        };
+        let p = 2.0 * lightness - q;
+        let t = t.rem_euclid(1.0);
+        let value = if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        };
+        (value * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    if saturation == 0.0 {
+        let gray = (lightness * 255.0).round().clamp(0.0, 255.0) as u8;
+        return Color {
+            red: gray,
+            green: gray,
+            blue: gray,
+        };
+    }
+    Color {
+        red: channel(hue + 1.0 / 3.0),
+        green: channel(hue),
+        blue: channel(hue - 1.0 / 3.0),
+    }
+}
+
+/// A table's sides as read: each border unstated, stated as no line, or a
+/// line; and each cell margin (top, bottom, left, right) unstated or stated.
+#[derive(Debug, Clone, Copy, Default)]
+struct TableSides {
+    sides: [Option<Option<Border>>; 6],
+    margins: [Option<f32>; 4],
+    alignment: Option<Alignment>,
+    indent: Option<f32>,
+    /// The table's width as a share of the text width (`w:tblW` of type
+    /// `pct`), which Word lays the grid out to.
+    share: Option<f32>,
+}
+
+impl TableSides {
+    /// These sides, with unstated ones taken from `base`.
+    fn or(self, base: TableSides) -> TableSides {
+        let mut sides = self.sides;
+        for (side, fallback) in sides.iter_mut().zip(base.sides) {
+            if side.is_none() {
+                *side = fallback;
+            }
+        }
+        let mut margins = self.margins;
+        for (margin, fallback) in margins.iter_mut().zip(base.margins) {
+            if margin.is_none() {
+                *margin = fallback;
+            }
+        }
+        TableSides {
+            sides,
+            margins,
+            alignment: self.alignment.or(base.alignment),
+            indent: self.indent.or(base.indent),
+            share: self.share.or(base.share),
+        }
+    }
+
+    /// The cell margins, with Word's defaults where nothing states them
+    /// (none above and below, 0.075" at the sides).
+    fn cell_margins(self) -> CellMargins {
+        let [top, bottom, left, right] = self.margins;
+        CellMargins {
+            top: top.unwrap_or(0.0),
+            bottom: bottom.unwrap_or(0.0),
+            left: left.unwrap_or(5.4),
+            right: right.unwrap_or(5.4),
+        }
+    }
+
+    fn resolve(self) -> TableBorders {
+        let [top, bottom, left, right, inside_horizontal, inside_vertical] =
+            self.sides.map(Option::flatten);
+        TableBorders {
+            top,
+            bottom,
+            left,
+            right,
+            inside_horizontal,
+            inside_vertical,
+        }
+    }
+}
+
+/// A table's `w:tblPr`: its style id and its own borders.
+fn read_table_properties(reader: &mut XmlReader<'_>) -> (Option<String>, TableSides) {
+    let mut style = None;
+    let mut borders = TableSides::default();
+    let mut in_borders = false;
+    let mut in_margins = false;
+    while let Some(event) = reader.next() {
+        match event {
+            XmlEvent::Start {
+                name,
+                attributes,
+                self_closing,
+            } => match name {
+                "w:tblStyle" => style = hot_attribute(&attributes, "w:val").map(str::to_string),
+                "w:tblBorders" if !self_closing => in_borders = true,
+                "w:tblCellMar" if !self_closing => in_margins = true,
+                "w:jc" if !in_margins && !in_borders => {
+                    borders.alignment = match attribute(&attributes, "w:val") {
+                        Some("center") => Some(Alignment::Center),
+                        Some("right" | "end") => Some(Alignment::Right),
+                        Some("left" | "start") => Some(Alignment::Left),
+                        _ => None,
+                    };
+                }
+                "w:tblW" if hot_attribute(&attributes, "w:type") == Some("pct") => {
+                    // Fiftieths of a percent, or a percentage ("100%").
+                    borders.share = attribute(&attributes, "w:w").and_then(|value| {
+                        match value.strip_suffix('%') {
+                            Some(percent) => percent.parse::<f32>().ok().map(|share| share / 100.0),
+                            None => value.parse::<f32>().ok().map(|share| share / 5000.0),
+                        }
+                    });
+                }
+                "w:tblInd" if matches!(attribute(&attributes, "w:type"), None | Some("dxa")) => {
+                    borders.indent = attribute(&attributes, "w:w").and_then(twips_to_points);
+                }
+                side if in_margins => {
+                    let index = match side {
+                        "w:top" => 0,
+                        "w:bottom" => 1,
+                        "w:left" | "w:start" => 2,
+                        "w:right" | "w:end" => 3,
+                        _ => continue,
+                    };
+                    // Only absolute widths (dxa, the default) are margins Pages can take.
+                    if matches!(attribute(&attributes, "w:type"), None | Some("dxa")) {
+                        borders.margins[index] =
+                            attribute(&attributes, "w:w").and_then(twips_to_points);
+                    }
+                }
+                side if in_borders => {
+                    let index = match side {
+                        "w:top" => 0,
+                        "w:bottom" => 1,
+                        "w:left" | "w:start" => 2,
+                        "w:right" | "w:end" => 3,
+                        "w:insideH" => 4,
+                        "w:insideV" => 5,
+                        _ => continue,
+                    };
+                    borders.sides[index] = Some(border_line(&attributes));
+                }
+                _ => {}
+            },
+            XmlEvent::End {
+                name: "w:tblBorders",
+            } => in_borders = false,
+            XmlEvent::End {
+                name: "w:tblCellMar",
+            } => in_margins = false,
+            XmlEvent::End { name: "w:tblPr" } => break,
+            _ => {}
+        }
+    }
+    (style, borders)
+}
+
+/// A paragraph's `w:tabs`: its tab stops (a cleared one is left out).
+fn read_tabs(reader: &mut XmlReader<'_>) -> Vec<crate::document::TabStop> {
+    use crate::document::{TabAlignment, TabStop};
+    let mut tabs = Vec::new();
+    while let Some(event) = reader.next() {
+        match event {
+            XmlEvent::Start {
+                name: "w:tab",
+                attributes,
+                ..
+            } => {
+                let alignment = match attribute(&attributes, "w:val") {
+                    Some("clear") => continue,
+                    Some("center") => TabAlignment::Center,
+                    Some("right" | "end") => TabAlignment::Right,
+                    Some("decimal") => TabAlignment::Decimal,
+                    _ => TabAlignment::Left,
+                };
+                let Some(position) = attribute(&attributes, "w:pos").and_then(twips_to_points)
+                else {
+                    continue;
+                };
+                let leader = match attribute(&attributes, "w:leader") {
+                    Some("dot") => Some('.'),
+                    Some("hyphen") => Some('-'),
+                    Some("underscore" | "heavy") => Some('_'),
+                    Some("middleDot") => Some('·'),
+                    _ => None,
+                };
+                tabs.push(TabStop {
+                    position,
+                    alignment,
+                    leader,
+                });
+            }
+            XmlEvent::End { name: "w:tabs" } => break,
+            _ => {}
+        }
+    }
+    tabs
+}
+
+/// A paragraph's `w:pBdr`: the sides that draw a line, with the first
+/// line's look (Pages draws every side with one line).
+fn read_paragraph_border(reader: &mut XmlReader<'_>) -> Option<crate::document::ParagraphBorder> {
+    let mut border = crate::document::ParagraphBorder {
+        top: false,
+        bottom: false,
+        left: false,
+        right: false,
+        line: Border {
+            width: 0.5,
+            color: None,
+        },
+    };
+    let mut line: Option<Border> = None;
+    while let Some(event) = reader.next() {
+        match event {
+            XmlEvent::Start {
+                name, attributes, ..
+            } => {
+                let side = match name {
+                    "w:top" => &mut border.top,
+                    "w:bottom" => &mut border.bottom,
+                    "w:left" | "w:start" => &mut border.left,
+                    "w:right" | "w:end" => &mut border.right,
+                    _ => continue,
+                };
+                if let Some(drawn) = border_line(&attributes) {
+                    *side = true;
+                    line.get_or_insert(drawn);
+                }
+            }
+            XmlEvent::End { name: "w:pBdr" } => break,
+            _ => {}
+        }
+    }
+    border.line = line?;
+    Some(border)
+}
+
+/// A border element's line, or `None` for "no line" (nil/none).
+fn border_line(attributes: &[(&str, Cow<'_, str>)]) -> Option<Border> {
+    let kind = attribute(attributes, "w:val").unwrap_or("single");
+    if matches!(kind, "nil" | "none") {
+        return None;
+    }
+    let width = attribute(attributes, "w:sz")
+        .and_then(|size| size.parse::<f32>().ok())
+        .map_or(0.5, |eighths| (eighths / 8.0).max(0.25));
+    let color = attribute(attributes, "w:color")
+        .filter(|value| *value != "auto")
+        .and_then(parse_color);
+    Some(Border { width, color })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4851,340 +5187,4 @@ mod tests {
         );
         assert_eq!(table.rows[0].cells[1].vertical_alignment, None);
     }
-}
-
-/// A scheme colour being read: its name, its modifiers so far, and whether
-/// it belongs to the shape's style (fill reference) rather than its own fill.
-type PendingSchemeColor = (String, Vec<(String, f32)>, ColorTarget);
-
-/// Applies DrawingML colour modifiers: luminance scale and offset (in HSL),
-/// shade (toward black), and tint (toward white).
-fn apply_color_modifiers(color: Color, modifiers: &[(String, f32)]) -> Color {
-    let (mut hue, mut saturation, mut lightness) = rgb_to_hsl(color);
-    for (name, value) in modifiers {
-        match name.as_str() {
-            "lumMod" => lightness = (lightness * value).clamp(0.0, 1.0),
-            "lumOff" => lightness = (lightness + value).clamp(0.0, 1.0),
-            "shade" | "tint" => {
-                let current = hsl_to_rgb(hue, saturation, lightness);
-                let mut rgb = [
-                    current.red as f32,
-                    current.green as f32,
-                    current.blue as f32,
-                ];
-                for channel in &mut rgb {
-                    *channel = if name == "shade" {
-                        *channel * value
-                    } else {
-                        255.0 - (255.0 - *channel) * value
-                    };
-                }
-                let adjusted = Color {
-                    red: rgb[0].round().clamp(0.0, 255.0) as u8,
-                    green: rgb[1].round().clamp(0.0, 255.0) as u8,
-                    blue: rgb[2].round().clamp(0.0, 255.0) as u8,
-                };
-                (hue, saturation, lightness) = rgb_to_hsl(adjusted);
-            }
-            _ => {}
-        }
-    }
-    hsl_to_rgb(hue, saturation, lightness)
-}
-
-fn rgb_to_hsl(color: Color) -> (f32, f32, f32) {
-    let r = color.red as f32 / 255.0;
-    let g = color.green as f32 / 255.0;
-    let b = color.blue as f32 / 255.0;
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let lightness = (max + min) / 2.0;
-    if (max - min).abs() < f32::EPSILON {
-        return (0.0, 0.0, lightness);
-    }
-    let delta = max - min;
-    let saturation = if lightness > 0.5 {
-        delta / (2.0 - max - min)
-    } else {
-        delta / (max + min)
-    };
-    let hue = if (max - r).abs() < f32::EPSILON {
-        ((g - b) / delta).rem_euclid(6.0)
-    } else if (max - g).abs() < f32::EPSILON {
-        (b - r) / delta + 2.0
-    } else {
-        (r - g) / delta + 4.0
-    } / 6.0;
-    (hue, saturation, lightness)
-}
-
-fn hsl_to_rgb(hue: f32, saturation: f32, lightness: f32) -> Color {
-    let channel = |t: f32| {
-        let q = if lightness < 0.5 {
-            lightness * (1.0 + saturation)
-        } else {
-            lightness + saturation - lightness * saturation
-        };
-        let p = 2.0 * lightness - q;
-        let t = t.rem_euclid(1.0);
-        let value = if t < 1.0 / 6.0 {
-            p + (q - p) * 6.0 * t
-        } else if t < 0.5 {
-            q
-        } else if t < 2.0 / 3.0 {
-            p + (q - p) * (2.0 / 3.0 - t) * 6.0
-        } else {
-            p
-        };
-        (value * 255.0).round().clamp(0.0, 255.0) as u8
-    };
-    if saturation == 0.0 {
-        let gray = (lightness * 255.0).round().clamp(0.0, 255.0) as u8;
-        return Color {
-            red: gray,
-            green: gray,
-            blue: gray,
-        };
-    }
-    Color {
-        red: channel(hue + 1.0 / 3.0),
-        green: channel(hue),
-        blue: channel(hue - 1.0 / 3.0),
-    }
-}
-
-/// A table's sides as read: each border unstated, stated as no line, or a
-/// line; and each cell margin (top, bottom, left, right) unstated or stated.
-#[derive(Debug, Clone, Copy, Default)]
-struct TableSides {
-    sides: [Option<Option<Border>>; 6],
-    margins: [Option<f32>; 4],
-    alignment: Option<Alignment>,
-    indent: Option<f32>,
-    /// The table's width as a share of the text width (`w:tblW` of type
-    /// `pct`), which Word lays the grid out to.
-    share: Option<f32>,
-}
-
-impl TableSides {
-    /// These sides, with unstated ones taken from `base`.
-    fn or(self, base: TableSides) -> TableSides {
-        let mut sides = self.sides;
-        for (side, fallback) in sides.iter_mut().zip(base.sides) {
-            if side.is_none() {
-                *side = fallback;
-            }
-        }
-        let mut margins = self.margins;
-        for (margin, fallback) in margins.iter_mut().zip(base.margins) {
-            if margin.is_none() {
-                *margin = fallback;
-            }
-        }
-        TableSides {
-            sides,
-            margins,
-            alignment: self.alignment.or(base.alignment),
-            indent: self.indent.or(base.indent),
-            share: self.share.or(base.share),
-        }
-    }
-
-    /// The cell margins, with Word's defaults where nothing states them
-    /// (none above and below, 0.075" at the sides).
-    fn cell_margins(self) -> CellMargins {
-        let [top, bottom, left, right] = self.margins;
-        CellMargins {
-            top: top.unwrap_or(0.0),
-            bottom: bottom.unwrap_or(0.0),
-            left: left.unwrap_or(5.4),
-            right: right.unwrap_or(5.4),
-        }
-    }
-
-    fn resolve(self) -> TableBorders {
-        let [top, bottom, left, right, inside_horizontal, inside_vertical] =
-            self.sides.map(Option::flatten);
-        TableBorders {
-            top,
-            bottom,
-            left,
-            right,
-            inside_horizontal,
-            inside_vertical,
-        }
-    }
-}
-
-/// A table's `w:tblPr`: its style id and its own borders.
-fn read_table_properties(reader: &mut XmlReader<'_>) -> (Option<String>, TableSides) {
-    let mut style = None;
-    let mut borders = TableSides::default();
-    let mut in_borders = false;
-    let mut in_margins = false;
-    while let Some(event) = reader.next() {
-        match event {
-            XmlEvent::Start {
-                name,
-                attributes,
-                self_closing,
-            } => match name {
-                "w:tblStyle" => style = hot_attribute(&attributes, "w:val").map(str::to_string),
-                "w:tblBorders" if !self_closing => in_borders = true,
-                "w:tblCellMar" if !self_closing => in_margins = true,
-                "w:jc" if !in_margins && !in_borders => {
-                    borders.alignment = match attribute(&attributes, "w:val") {
-                        Some("center") => Some(Alignment::Center),
-                        Some("right" | "end") => Some(Alignment::Right),
-                        Some("left" | "start") => Some(Alignment::Left),
-                        _ => None,
-                    };
-                }
-                "w:tblW" if hot_attribute(&attributes, "w:type") == Some("pct") => {
-                    // Fiftieths of a percent, or a percentage ("100%").
-                    borders.share = attribute(&attributes, "w:w").and_then(|value| {
-                        match value.strip_suffix('%') {
-                            Some(percent) => percent.parse::<f32>().ok().map(|share| share / 100.0),
-                            None => value.parse::<f32>().ok().map(|share| share / 5000.0),
-                        }
-                    });
-                }
-                "w:tblInd" if matches!(attribute(&attributes, "w:type"), None | Some("dxa")) => {
-                    borders.indent = attribute(&attributes, "w:w").and_then(twips_to_points);
-                }
-                side if in_margins => {
-                    let index = match side {
-                        "w:top" => 0,
-                        "w:bottom" => 1,
-                        "w:left" | "w:start" => 2,
-                        "w:right" | "w:end" => 3,
-                        _ => continue,
-                    };
-                    // Only absolute widths (dxa, the default) are margins Pages can take.
-                    if matches!(attribute(&attributes, "w:type"), None | Some("dxa")) {
-                        borders.margins[index] =
-                            attribute(&attributes, "w:w").and_then(twips_to_points);
-                    }
-                }
-                side if in_borders => {
-                    let index = match side {
-                        "w:top" => 0,
-                        "w:bottom" => 1,
-                        "w:left" | "w:start" => 2,
-                        "w:right" | "w:end" => 3,
-                        "w:insideH" => 4,
-                        "w:insideV" => 5,
-                        _ => continue,
-                    };
-                    borders.sides[index] = Some(border_line(&attributes));
-                }
-                _ => {}
-            },
-            XmlEvent::End {
-                name: "w:tblBorders",
-            } => in_borders = false,
-            XmlEvent::End {
-                name: "w:tblCellMar",
-            } => in_margins = false,
-            XmlEvent::End { name: "w:tblPr" } => break,
-            _ => {}
-        }
-    }
-    (style, borders)
-}
-
-/// A paragraph's `w:tabs`: its tab stops (a cleared one is left out).
-fn read_tabs(reader: &mut XmlReader<'_>) -> Vec<crate::document::TabStop> {
-    use crate::document::{TabAlignment, TabStop};
-    let mut tabs = Vec::new();
-    while let Some(event) = reader.next() {
-        match event {
-            XmlEvent::Start {
-                name: "w:tab",
-                attributes,
-                ..
-            } => {
-                let alignment = match attribute(&attributes, "w:val") {
-                    Some("clear") => continue,
-                    Some("center") => TabAlignment::Center,
-                    Some("right" | "end") => TabAlignment::Right,
-                    Some("decimal") => TabAlignment::Decimal,
-                    _ => TabAlignment::Left,
-                };
-                let Some(position) = attribute(&attributes, "w:pos").and_then(twips_to_points)
-                else {
-                    continue;
-                };
-                let leader = match attribute(&attributes, "w:leader") {
-                    Some("dot") => Some('.'),
-                    Some("hyphen") => Some('-'),
-                    Some("underscore" | "heavy") => Some('_'),
-                    Some("middleDot") => Some('·'),
-                    _ => None,
-                };
-                tabs.push(TabStop {
-                    position,
-                    alignment,
-                    leader,
-                });
-            }
-            XmlEvent::End { name: "w:tabs" } => break,
-            _ => {}
-        }
-    }
-    tabs
-}
-
-/// A paragraph's `w:pBdr`: the sides that draw a line, with the first
-/// line's look (Pages draws every side with one line).
-fn read_paragraph_border(reader: &mut XmlReader<'_>) -> Option<crate::document::ParagraphBorder> {
-    let mut border = crate::document::ParagraphBorder {
-        top: false,
-        bottom: false,
-        left: false,
-        right: false,
-        line: Border {
-            width: 0.5,
-            color: None,
-        },
-    };
-    let mut line: Option<Border> = None;
-    while let Some(event) = reader.next() {
-        match event {
-            XmlEvent::Start {
-                name, attributes, ..
-            } => {
-                let side = match name {
-                    "w:top" => &mut border.top,
-                    "w:bottom" => &mut border.bottom,
-                    "w:left" | "w:start" => &mut border.left,
-                    "w:right" | "w:end" => &mut border.right,
-                    _ => continue,
-                };
-                if let Some(drawn) = border_line(&attributes) {
-                    *side = true;
-                    line.get_or_insert(drawn);
-                }
-            }
-            XmlEvent::End { name: "w:pBdr" } => break,
-            _ => {}
-        }
-    }
-    border.line = line?;
-    Some(border)
-}
-
-/// A border element's line, or `None` for "no line" (nil/none).
-fn border_line(attributes: &[(&str, Cow<'_, str>)]) -> Option<Border> {
-    let kind = attribute(attributes, "w:val").unwrap_or("single");
-    if matches!(kind, "nil" | "none") {
-        return None;
-    }
-    let width = attribute(attributes, "w:sz")
-        .and_then(|size| size.parse::<f32>().ok())
-        .map_or(0.5, |eighths| (eighths / 8.0).max(0.25));
-    let color = attribute(attributes, "w:color")
-        .filter(|value| *value != "auto")
-        .and_then(parse_color);
-    Some(Border { width, color })
 }
