@@ -50,9 +50,9 @@ a GIF's first frame), `animation` (GIF, APNG and WebP with every frame, read and
 `heic`, `svg` (SVG drawn to any image format, and any picture traced into SVG), `pdf-render` (PDF pages drawn to any image format), `audio` (WAV, AIFF, FLAC, MP3, AAC), `media` (the video and audio containers, copied without decoding: MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS; and subtitles, as their tracks and as SubRip and WebVTT files), `wma` (Windows Media Audio, read; with `audio` and `media`), and `game` (N64 ROMs). A conversion is in the build when both its
 formats' families are; `sublime formats` lists what the build converts
 and names what it leaves out, and a format left out is refused as "not in
-this build". On Linux the full binary is 10.4 MB; `images,data` is 1.8 MB,
-`images` 1.4 MB, `data,spreadsheets` 1.6 MB, and `documents,pdf,iwork`
-4.9 MB. `DOCS/CONTRIBUTING.md` lists every format's family.
+this build". On Linux the full binary is 9.8 MB; `images,data` is 1.8 MB,
+`images` 1.3 MB, `data,spreadsheets` 1.6 MB, and `documents,pdf,iwork`
+4.6 MB. `DOCS/CONTRIBUTING.md` lists every format's family.
 
 ## Binary or browser
 
@@ -74,7 +74,7 @@ publishes `sublime-<version>-wasm.zip` with `sublime.wasm`, a small
 the same zip is the same converter built for speed (about twice as fast
 on images, 60% larger, for browsers from 2021 on and Safari 16.4). Ten
 bundles beside them carry some formats only, for a page that needs no
-more: `sublime-images.wasm` (220 KB with brotli, against 2.1 MB for the
+more: `sublime-images.wasm` (197 KB with brotli, against 2.1 MB for the
 whole), `sublime-images-heic.wasm`, `sublime-images-svg.wasm`, `sublime-images-animation.wasm`, `sublime-pdf.wasm` (PDF pages drawn), `sublime-audio.wasm` (audio files and
 the containers), `sublime-media.wasm` (the video and audio containers
 alone, for a page that remuxes, cuts or muxes video),

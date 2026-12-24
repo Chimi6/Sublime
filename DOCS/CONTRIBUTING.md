@@ -420,6 +420,20 @@ Conventional commits: `feat:`, `fix:`, `docs:`, `ci:`, `test:`, `chore:`.
 No trailers. `CHANGELOG.md` and, when relevant, `STATE.md` change in the same
 commit as the code.
 
+## Size
+
+Code compiled for every type it meets is most of what can be saved for
+nothing (`DOCS/benchmarks/size.md`). So:
+
+- `crate::map::{HashMap, HashSet}`, not the standard library's; `crate::order`
+  for a sort that is not in a hot loop; `crate::channel` between threads.
+- A large helper used in several places that run once a file (a header, a
+  setup, an error) gets `#[inline(never)]`. A hot loop's never does.
+- `cargo fmt` first, then `scripts/check-size.sh`. A budget is about 1% over
+  the size; raise it in the commit that needs it, and say why.
+
+Size is never cut at the cost of speed: measure (`size.md`, Method).
+
 ## Docs
 
 - `DOCS/` is committed project documentation.
