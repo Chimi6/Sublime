@@ -25,6 +25,7 @@ section under a version heading.
 - A cut of the sound alone (`--no-video`, or a file without a picture) into Matroska or WebM kept all the sound from before the cut, at time zero, when a subtitle was on the screen there.
 - Subtitles in WebM and Matroska files are in the seek index (Cues), as FFmpeg writes them: after a seek into the middle of a caption mpv shows it, where nothing came until the next one.
 - A seek for sound in a Matroska or WebM file is not led astray by the seek index's entries for subtitles.
+- A PDF page that is one scan keeps the scan's own pixels as a picture when the page or the scan on it is turned by quarters or mirrored, as an upright one did. It was drawn at 150 dots an inch, half of what most scans hold.
 
 ## [1.10.0] - 2026-12-24
 

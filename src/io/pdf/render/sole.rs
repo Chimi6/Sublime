@@ -4,6 +4,7 @@
 use super::Sheet;
 use super::function::numbers;
 use crate::draw::geom::{Rect, Transform};
+use crate::io::orient::orientation_of;
 use crate::io::pdf::document::{Document, Page};
 use crate::io::pdf::lexer::{Lexer, Token};
 use crate::io::pdf::object::{Dictionary, Object};
@@ -11,8 +12,47 @@ use crate::io::pdf::object::{Dictionary, Object};
 pub struct OnlyPicture {
     pub dictionary: Dictionary,
     pub range: std::ops::Range<usize>,
+    /// The size its pixels are stored at.
     pub width: u32,
     pub height: u32,
+    /// How the page shows them turned or mirrored, as Exif names it.
+    pub orientation: u16,
+}
+
+impl OnlyPicture {
+    /// The size as the page shows it.
+    pub fn shown_size(&self) -> (u32, u32) {
+        if self.orientation >= 5 {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        }
+    }
+}
+
+/// How a picture set by `matrix` on a page that `to_device` shows is
+/// turned, when that is by quarters: `None` for one that slants.
+fn orientation(matrix: &Transform, to_device: &Transform) -> Option<u16> {
+    let placed = to_device.then(matrix);
+    let sign = |value: f64, beside: f64| {
+        // A quarter turn's cosine is seldom written as quite nothing.
+        if value.abs() <= 1e-6 * beside.abs() {
+            0
+        } else if value > 0.0 {
+            1
+        } else {
+            -1
+        }
+    };
+    let across = [sign(placed.a, placed.b), sign(placed.b, placed.a)];
+    // A picture's rows run down where its square's y runs up.
+    let down = [-sign(placed.c, placed.d), -sign(placed.d, placed.c)];
+    let is_square = across[0] * across[1] == 0
+        && down[0] * down[1] == 0
+        && across[0] * down[0] + across[1] * down[1] == 0
+        && across != [0, 0]
+        && down != [0, 0];
+    is_square.then(|| orientation_of(across, down))
 }
 
 /// The most content such a page has: scans carry their unseen text.
@@ -27,7 +67,7 @@ pub fn picture(document: &Document<'_>, page: &Page, sheet: &Sheet) -> Option<On
         .as_ref()
         .and_then(Object::as_array)
         .is_some_and(|items| !items.is_empty());
-    if sheet.turns != 0 || has_annotations {
+    if has_annotations {
         return None;
     }
     let content = super::page_content(document, page);
@@ -94,8 +134,8 @@ pub fn picture(document: &Document<'_>, page: &Page, sheet: &Sheet) -> Option<On
         u32::try_from(side).ok().filter(|side| *side > 0)
     };
     let (width, height) = (side(b"Width")?, side(b"Height")?);
-    // Upright, and over the whole page but for a hair.
-    let is_upright = matrix.a > 0.0 && matrix.d > 0.0 && matrix.b == 0.0 && matrix.c == 0.0;
+    let orientation = orientation(&matrix, &sheet.to_device(1.0, 1.0))?;
+    // Over the whole page but for a hair.
     let area = Rect::new(0.0, 0.0, 1.0, 1.0).transformed(&matrix);
     let sheet = sheet.area;
     let hair = 0.005 * sheet.width().max(sheet.height());
@@ -107,10 +147,11 @@ pub fn picture(document: &Document<'_>, page: &Page, sheet: &Sheet) -> Option<On
     ]
     .iter()
     .all(|gap| gap.abs() <= hair);
-    (is_upright && is_over).then_some(OnlyPicture {
+    is_over.then_some(OnlyPicture {
         dictionary,
         range,
         width,
         height,
+        orientation,
     })
 }

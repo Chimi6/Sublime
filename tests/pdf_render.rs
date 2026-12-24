@@ -639,6 +639,50 @@ fn a_page_that_is_one_scan_keeps_its_pixels() {
 }
 
 #[test]
+fn a_turned_scan_keeps_its_pixels_as_the_page_shows_them() {
+    // Three by two pixels, no two alike, over a page of 30 by 20 points.
+    let scan = stream(
+        "/Type/XObject/Subtype/Image/Width 3/Height 2/BitsPerComponent 8/ColorSpace/DeviceRGB/Filter/ASCIIHexDecode",
+        "ff0000 00ff00 0000ff ffff00 00ffff ff00ff>",
+    );
+    let upright = "/MediaBox[0 0 30 20]";
+    let tall = "/MediaBox[0 0 20 30]";
+    let placings = [
+        (upright, "30 0 0 20 0 0"),
+        (upright, "-30 0 0 -20 30 20"),
+        (upright, "-30 0 0 20 30 0"),
+        (upright, "30 0 0 -20 0 20"),
+        (tall, "0 30 -20 0 20 0"),
+        (tall, "0 -30 20 0 0 30"),
+        (tall, "0 30 20 0 0 0"),
+        // As programs write a quarter turn's cosine.
+        (tall, "0.0000000000000018 30 -20 0.0000000000000012 20 0"),
+    ];
+    for (page, matrix) in placings {
+        for turn in [0, 90, 180, 270] {
+            let page = format!("{page}/Rotate {turn}/Resources<</XObject<</Scan 5 0 R>>>>");
+            let bytes = pdf(&page, &format!("q {matrix} cm /Scan Do Q"), &[&scan]);
+            let told = format!("{matrix}, turned {turn}");
+            let (parts, _) = convert(&bytes, "png", &ConvertOptions::default()).unwrap();
+            let kept = read_png(&parts.parts[0].1).unwrap().0;
+            assert_eq!(kept.width * kept.height, 6, "{told}");
+            // Drawn ten times as large, each pixel is a square of its colour.
+            let drawn = draw(&bytes);
+            assert_eq!(
+                (drawn.width, drawn.height),
+                (kept.width * 10, kept.height * 10)
+            );
+            for y in 0..kept.height {
+                for x in 0..kept.width {
+                    let shown = pixel(&drawn, x * 10 + 5, y * 10 + 5);
+                    assert_eq!(pixel(&kept, x, y), shown, "{told}: ({x}, {y})");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn hostile_pages_are_refused_or_cut_short() {
     // A form that draws itself.
     let itself = stream(
