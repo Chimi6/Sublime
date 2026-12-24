@@ -1294,6 +1294,11 @@ file holds, for a page to show before it offers anything:
   tags: { TITLE: "...", LOCATION: "+48.8577+002.2950/", MAKE: "..." }, pictures: 0 }
 ```
 
+A track of `kind: "subtitle"` has `chapters` too: `true` for the text that
+names an MP4's or a MOV's chapters, which is no subtitles and which a
+list of them should leave out (`openDemuxer`'s tracks say the same), and
+`false` for subtitles.
+
 `codec` is one of `h264`, `hevc`, `av1`, `vp9`, `vp8`, `aac`, `opus`,
 `mp3`, `flac`, `alac`, `ac3`, `eac3`, `vorbis`, `pcm`, `text`, `webvtt`,
 or `mp4:<type>` or `mkv:<CodecID>` for one the module has no name for.
@@ -1305,7 +1310,7 @@ for MPEG-TS, until every stream has shown its configuration) and
 answers with what they state: `brand` is `"matroska"`, `"ogg"`,
 `"flac"` or `"mpegts"`; `duration` is the file's when it states one,
 else `null`; and a track has `id`, `kind`, `codec`, `language`,
-`enabled` and its size or rate and channels, but no `duration`,
+`enabled` and its size, its rate and channels or `chapters`, but no `duration`,
 `samples` or `keyframes` (those would take reading the whole file).
 It rejects for anything else.
 

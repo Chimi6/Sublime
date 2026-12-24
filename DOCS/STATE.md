@@ -6,6 +6,8 @@ describes.
 
 ## Now
 
+- 2026-12-24: Subtitles cut and sought (branch `fix/subtitle-cuts`; LimeKit's findings on 1.10.0). A cut shortens a text track's first and last samples and never starts an edit inside one; Matroska's Cues name every subtitle; `probe` says which text track names chapters. `DOCS/formats/subtitles.md` has the edit lists and what was tried in which player.
+  - **Found, not done.** A fragmented MP4 with a track that starts late *and* has an edit list (pictures with B-frames that start after the sound, as `createMuxer` writes them) loses the lateness when it is copied: `remux::prepare` says a late start with an edit list only where there is none yet. Nothing to do with subtitles.
 - 2026-12-23: Attacks in the AAC encoder (branch `fix/aac-transients`; `DOCS/benchmarks/wav-aac.md`, Clicks): short windows are grouped by what the groups cost, the loudest bands of a short block are held through the rate control, a frame's search goes on while it has bits to spare, and scale factors either side of an empty band stay within a step. Open: an attack in the first 64 samples of a block's first stretch still falls in the start block before it, a long one (it keeps its height, with some pre-echo); at 64 kbps over music the MP3 encoder thins one click in a thousand.
 - 2026-12-23: Subtitles as tracks and files (branch `feat/subtitle-tracks`; LimeKit's S9). `DOCS/formats/subtitles.md` has the model, what each container holds, and the players tried.
   - **What is where.** `io::subtitle` (cues, SRT, VTT, ASS, Matroska's packets), `io::isobmff::text` (samples of cues and back, `tx3g` and `wvtt`), `converters::subtitles` (files, tracks taken out, files put in), `wasm/src/text.rs` (cues to and from a page).

@@ -310,6 +310,17 @@ for (const format of ["webm", "mkv"]) {
   check(keys[0] === keys[1] && keys[0] !== "", `${format}: key times ${keys[0]} are ${keys[1]} with subtitles`);
 }
 
+// `probe` tells the text that names chapters from subtitles.
+{
+  const chapters = [{ atUs: 0, title: "One" }, { atUs: 500_000, title: "Two" }];
+  for (const [format, wanted] of [["mp4", "false,true"], ["mov", "false,true"], ["mkv", "false"]]) {
+    const { bytes } = await mux(format, { chapters }, [{ cues: CUES }]);
+    const { tracks } = await sublime.probe(new Blob([bytes]));
+    check(tracks.filter(({ kind }) => kind === "subtitle").map(({ chapters }) => chapters).join() === wanted, `probe ${format}: ${JSON.stringify(tracks)}`);
+    check(tracks.every((track) => track.kind === "subtitle" || !("chapters" in track)), `probe ${format}: only text has the field`);
+  }
+}
+
 // What is refused, and how.
 {
   const muxer = () => sublime.createMuxer("mp4", {});
