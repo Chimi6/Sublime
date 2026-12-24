@@ -6,7 +6,8 @@ describes.
 
 ## Now
 
-- 2026-12-23: Subtitles as tracks and files (branch `feat/subtitle-tracks`, after 1.9; LimeKit's S9). `DOCS/formats/subtitles.md` has the model, what each container holds, and the players tried.
+- 2026-12-23: Attacks in the AAC encoder (branch `fix/aac-transients`; `DOCS/benchmarks/wav-aac.md`, Clicks): short windows are grouped by what the groups cost, the loudest bands of a short block are held through the rate control, a frame's search goes on while it has bits to spare, and scale factors either side of an empty band stay within a step. Open: an attack in the first 64 samples of a block's first stretch still falls in the start block before it, a long one (it keeps its height, with some pre-echo); at 64 kbps over music the MP3 encoder thins one click in a thousand.
+- 2026-12-23: Subtitles as tracks and files (branch `feat/subtitle-tracks`; LimeKit's S9). `DOCS/formats/subtitles.md` has the model, what each container holds, and the players tried.
   - **What is where.** `io::subtitle` (cues, SRT, VTT, ASS, Matroska's packets), `io::isobmff::text` (samples of cues and back, `tx3g` and `wvtt`), `converters::subtitles` (files, tracks taken out, files put in), `wasm/src/text.rs` (cues to and from a page).
   - **Decisions.** Text is the one kind of track a copy rewrites: refusing it cost people their subtitles, and no two containers hold it alike. MP4 gets `tx3g` unless `createMuxer` is asked for `wvtt`, which ffmpeg and mpv do not read. `.vtt` into Matroska stays WebVTT, which mpv reads and ffmpeg 8 does not.
   - **Open.** Neither Chrome nor Firefox exposes a track inside a file, so LimeKit still burns captions in for a bare file that must show them there. Not tried: VLC, Apple's and Windows' players, phones. mpv shows no text from a fragmented MP4, ours or ffmpeg's. A subtitle file into a video from the module's `convert`; TTML; writing ASS.

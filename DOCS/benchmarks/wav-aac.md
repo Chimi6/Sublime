@@ -1,6 +1,6 @@
 # WAV -> AAC
 
-**Latest** (2026-12-19, `feat/aac-encode`, first run, on a loaded machine: over thirteen recordings, at 96, 128 and 192 kbps stereo our noise-to-mask score is 2.1, 2.6 and 3.9 dB better than ffmpeg's own AAC encoder (-21.96, -25.06 and -29.91 dB against -19.86, -22.47 and -25.97, at 1 to 2% fewer bits) and 0.8 and 0.7 dB better than libfdk_aac at 96 and 128 kbps, 0.5 dB worse at 192 (PASS against ffmpeg everywhere); our signal-to-noise ratio is 1.5 to 2.1 dB under ffmpeg's and 4.8 to 7.3 under libfdk_aac's. On one core we encode 1.8 times as fast as ffmpeg's encoder at 128 kbps, 4.4 times at 192 and 3.6 times at the default quality (PASS), in 7 MB of memory against its 72; `--effort max` is level with it. The score is a proxy written here, not a listening test: see The score.)
+**Latest** (2026-12-23, `fix/aac-transients`: clicks of a millisecond are no longer lost, the score is 0.03 to 0.04 dB better at the same bitrates, the speed the same; Clicks, below. Before that, 2026-12-19, `feat/aac-encode`, first run, on a loaded machine: over thirteen recordings, at 96, 128 and 192 kbps stereo our noise-to-mask score is 2.1, 2.6 and 3.9 dB better than ffmpeg's own AAC encoder (-21.96, -25.06 and -29.91 dB against -19.86, -22.47 and -25.97, at 1 to 2% fewer bits) and 0.8 and 0.7 dB better than libfdk_aac at 96 and 128 kbps, 0.5 dB worse at 192 (PASS against ffmpeg everywhere); our signal-to-noise ratio is 1.5 to 2.1 dB under ffmpeg's and 4.8 to 7.3 under libfdk_aac's. On one core we encode 1.8 times as fast as ffmpeg's encoder at 128 kbps, 4.4 times at 192 and 3.6 times at the default quality (PASS), in 7 MB of memory against its 72; `--effort max` is level with it. The score is a proxy written here, not a listening test: see The score.)
 
 ## Purpose
 
@@ -166,6 +166,83 @@ absolute numbers want a quiet machine (Tech Debt).
 `--effort fast` at 128 kbps scores -23.39 dB on the excerpts (balanced
 -25.00, ffmpeg -21.84 there); `max` scores what balanced does: it
 probes for the bits more closely and gains nothing the score sees.
+
+### Clicks, 2026-12-23, `fix/aac-transients`
+
+`python3 bench/pairs/clicks.py <recordings> <sublime>...`: 1024 clicks of
+a millisecond, one at every offset within a frame, over silence, noise at
+-60 dB and two recordings at a quarter of their level. Each cell is the
+height of the lowest click (1 is whole) and how many came back under
+half. ffmpeg 8.1.3's encoders beside ours, before (1.8.1) and after.
+
+| kHz | Channels | Over | Setting | Before | After | ffmpeg aac | libfdk_aac |
+|---|---|---|---|---|---|---|---|
+| 48 | alike | silence | 128 | 0.99, 0 | 0.99, 0 | 0.99, 0 | 0.99, 0 |
+| 48 | right 0.98 | silence | 128 | 0.79, 0 | 0.99, 0 | 0.99, 0 | 0.99, 0 |
+| 48 | right 0.9 | silence | 128 | 0.03, 66 | 0.99, 0 | 0.99, 0 | 0.99, 0 |
+| 48 | right 0.5 | silence | 128 | 0.03, 145 | 0.98, 0 | 0.99, 0 | 0.99, 0 |
+| 48 | inverted | silence | 128 | 0.99, 0 | 0.99, 0 | 0.99, 0 | 0.99, 0 |
+| 48 | left only | silence | 128 | 0.99, 0 | 1.00, 0 | 0.99, 0 | 0.99, 0 |
+| 48 | 5.1 | silence | 128 | 0.79, 0 | 0.99, 0 | 0.99, 0 | 0.99, 0 |
+| 48 | right 0.9 | silence | 64 | 0.03, 183 | 0.98, 0 | 0.98, 0 | 0.98, 0 |
+| 48 | right 0.9 | silence | 96 | 0.03, 178 | 0.98, 0 | 0.99, 0 | 0.98, 0 |
+| 48 | right 0.9 | silence | 192 | 0.90, 0 | 0.99, 0 | 1.00, 0 | 0.99, 0 |
+| 48 | right 0.9 | silence | 256 | 0.98, 0 | 1.00, 0 | 1.00, 0 | 0.99, 0 |
+| 48 | right 0.9 | silence | 128 fast | 0.03, 42 | 0.98, 0 |  |  |
+| 48 | right 0.9 | silence | 128 max | 0.03, 109 | 0.98, 0 |  |  |
+| 48 | right 0.9 | silence | q50 | 0.85, 0 | 0.85, 0 |  |  |
+| 48 | right 0.9 | silence | q80 | 0.90, 0 | 0.90, 0 |  |  |
+| 44.1 | right 0.9 | silence | 128 | 0.03, 1 | 0.99, 0 | 0.99, 0 | 0.99, 0 |
+| 44.1 | right 0.9 | noise | 64 | 0.25, 1 | 0.84, 0 | 0.91, 0 | 0.92, 0 |
+| 44.1 | right 0.9 | noise | 128 | 0.89, 0 | 0.87, 0 | 0.93, 0 | 0.98, 0 |
+| 44.1 | right 0.9 | classical-piano-1644 | 64 | -0.04, 89 | 0.72, 0 | 0.93, 0 | 0.93, 0 |
+| 44.1 | right 0.9 | classical-piano-1644 | 128 | -0.00, 4 | 0.82, 0 | 0.95, 0 | 0.98, 0 |
+| 44.1 | left only | classical-piano-1644 | 96 fast | -0.00, 42 | 0.89, 0 |  |  |
+| 44.1 | right 0.9 | rock-1644 | 64 | 0.01, 48 | 0.79, 0 | 0.86, 0 | 0.82, 0 |
+| 44.1 | right 0.9 | rock-1644 | 128 | 0.02, 2 | 0.85, 0 | 0.89, 0 | 0.94, 0 |
+| 44.1 | right 0.5 | rock-1644 | 96 fast | 0.01, 24 | 0.66, 0 |  |  |
+
+What was lost and why, read from the encoder's state at each click: the
+click's group of windows was written with every band empty, at a level
+about 11 dB over the model's thresholds; its energy stands 10 dB over
+its own. The level was that high because the window next to the click's
+held the click's first or last samples (15 to 25 dB under the click) and
+was grouped with silent windows, so it was coded to the threshold in
+quiet, about 40 dB under itself, and took nearly all of the frame's
+bits. A click that lay in the windows of attacks alone had an eightieth
+of the perceptual entropy and came back whole. With equal channels the side is
+nothing, half as many lines ask for bits, and the frame just fits.
+
+Three smaller faults showed behind it: a frame after a hard one ended
+its search for a level with a sixth of its bits used; at 64 kbps over
+music the level still passed an attack's 10 dB honestly; and two scale
+factors either side of an empty band could be further apart than a
+difference can say.
+
+The recordings score no worse. Whole, 96, 128 and 192 kbps: -21.99,
+-25.10 and -29.94 dB, against -21.96, -25.05 and -29.91 before, at the
+same bitrates (96.3, 128.3, 192.3). The thirty-second excerpts (bitrate
+and score, before and after):
+
+| Setting | Before | After |
+|---|---|---|
+| 32 kbps | 32.1, -14.37 | 32.1, -14.39 |
+| 64 kbps | 64.1, -18.20 | 64.1, -18.23 |
+| 128 kbps, `--effort fast` | 128.3, -23.38 | 128.3, -23.46 |
+| 128 kbps, `--effort max` | 128.2, -25.00 | 128.2, -25.03 |
+| `--quality 50` | 97.7, -22.18 | 97.4, -22.19 |
+| `--quality 80` | 160.4, -27.78 | 160.1, -27.78 |
+| `--quality 90` | 192.7, -30.24 | 192.4, -30.24 |
+
+Speed on `rock-1644` is unchanged: processor seconds, the least of three
+runs in turn (eight for `fast`), on a machine under load, before and
+after: 1.97 and 1.94 at 128 kbps, 1.99 and 1.98 at 192, 1.03 and 1.03 at
+quality 80, 1.24 and 1.11 at `--effort fast`, 2.75 and 2.40 at `max`.
+
+The MP3 encoder on the same clicks (`--mp3`, 1152 offsets) keeps every
+one above 0.85 at 128 kbps, and LAME above 0.80; at 64 kbps over the
+piano one of ours comes back at 0.35 (LAME's lowest is 0.80). Left as it
+is.
 
 ## What the numbers show
 

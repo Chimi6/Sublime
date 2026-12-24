@@ -13,11 +13,12 @@
 //!    three before it is an attack, and a block with an attack is coded
 //!    as eight short windows. The decision is made a block ahead, since
 //!    the long block before a short one must end in a short slope (a
-//!    start block). The short windows are grouped (a group shares its
-//!    scale factors): the attack's window alone, those before and after
-//!    it together.
+//!    start block).
 //! 2. The transform, and the psychoacoustic model (`psycho`) on its
-//!    lines: each band's energy and the noise it masks.
+//!    lines: each band's energy and the noise it masks. The short
+//!    windows are then grouped (a group shares its scale factors) the
+//!    way that takes fewest bits at those thresholds: a quiet window
+//!    beside a loud one is worth scale factors of its own.
 //! 3. Mid and side. In a channel pair each band is coded as left and
 //!    right or as their half sum and half difference, whichever the
 //!    perceptual entropy says needs fewer bits (the mid and side are
@@ -33,7 +34,9 @@
 //!    cost fewest bits (`huffman::choose_books`). At a variable rate the
 //!    level is the quality's; at a constant one it is searched for: the
 //!    lowest whose frame fits the bits it is given, probing where the
-//!    line through the last two probes says the bits are right.
+//!    line through the last two probes says the bits are right. Where a
+//!    short block is loudest the level does not take a band out: that is
+//!    the attack.
 //! 5. The bit reservoir (constant rate). A frame is given the mean
 //!    bits, more when its perceptual entropy is above the running mean,
 //!    less when below, from the bits earlier frames left; what the
@@ -69,6 +72,17 @@ const CHANNEL_BITS: usize = 6144;
 const ATTACK: f32 = 6.0;
 const ATTACK_FLOOR: f32 = 1.0e3;
 
+/// The share of its loudest window's energy a group's windows must hold
+/// in a band to be the loud part of the block there; the most noise such
+/// a band is allowed, as a share of its energy; and the gain past which
+/// even that rises.
+const LOUD: f32 = 0.25;
+const HELD: f32 = 0.06;
+const HELD_GAIN: f32 = 100.0;
+
+/// The bits a group's scale factors and sections take, a band.
+const GROUP_BAND_BITS: f32 = 14.0;
+
 /// What a step finer costs a band in bits, for each line that holds
 /// something: a little under the 3/16 of a bit the larger values take.
 const FINER_LINE_BITS: f32 = 0.06;
@@ -76,6 +90,11 @@ const FINER_LINE_BITS: f32 = 0.06;
 /// How fast a frame's bits fall as the level rises: their logarithm
 /// by about this much a decibel.
 const SLOPE: f32 = 0.07;
+
+/// The share of its bits a frame's best probe must fill for the search
+/// to end at the effort's probes, and the most probes it goes on for.
+const STARVED: f32 = 0.8;
+const MOST_PROBES: usize = 16;
 
 /// How a stream's bitrate is set.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -279,6 +298,9 @@ struct Analysed {
     threshold: Vec<f32>,
     form: Vec<f32>,
     peak: Vec<f32>,
+    /// Whether the band is where a short block is loudest: the level
+    /// does not take it out (`allowed_noise`).
+    loud: Vec<bool>,
     /// The perceptual entropy of the frame, in bits.
     entropy: f32,
 }
@@ -348,6 +370,13 @@ impl Coded {
     }
 }
 
+/// One channel's eight short windows: their lines, and what the model
+/// says of each.
+struct ShortWindows {
+    lines: [[f32; SHORT]; 8],
+    maskings: Vec<Masking>,
+}
+
 pub struct Encoder {
     setup: Setup,
     channels: Vec<Channel>,
@@ -356,6 +385,7 @@ pub struct Encoder {
     /// Scratch: a windowed block and a window's lines.
     windowed: Vec<f32>,
     transformed: Vec<f32>,
+    shorts: Vec<ShortWindows>,
     analysed: Vec<Analysed>,
     coded: Vec<Coded>,
     /// Bits the constant rate has saved, the fraction of a bit the mean
@@ -460,7 +490,14 @@ impl Encoder {
                 threshold: Vec::with_capacity(8 * 16),
                 form: Vec::with_capacity(8 * 16),
                 peak: Vec::with_capacity(8 * 16),
+                loud: Vec::with_capacity(8 * 16),
                 entropy: 0.0,
+            })
+            .collect();
+        let shorts = (0..channels)
+            .map(|_| ShortWindows {
+                lines: [[0.0; SHORT]; 8],
+                maskings: vec![Masking::new(setup.short_bands.count()); 8],
             })
             .collect();
         Ok(Encoder {
@@ -470,6 +507,7 @@ impl Encoder {
             short: Mdct::new(2 * SHORT),
             windowed: vec![0.0; 2 * FRAME],
             transformed: vec![0.0; FRAME],
+            shorts,
             analysed,
             coded: (0..channels).map(|_| Coded::new()).collect(),
             reservoir: 0.0,
@@ -577,23 +615,45 @@ impl Encoder {
             shapes.push(shape);
         }
         // Transform and model each channel.
-        for (element, shape) in setup.elements.iter().zip(&shapes) {
+        for (element, shape) in setup.elements.iter().zip(&mut shapes) {
             let members: &[usize] = match element {
                 Element::Single(channel) | Element::Lfe(channel) => &[*channel][..],
                 Element::Pair(left, right) => &[*left, *right][..],
             };
+            if shape.short() {
+                for &channel in members {
+                    transform_short(
+                        setup,
+                        &self.channels[channel],
+                        shape,
+                        &mut self.short,
+                        &mut self.windowed,
+                        &mut self.shorts[channel],
+                    );
+                }
+                group_windows(shape, &self.shorts, members, &setup.short_bands);
+            }
             for &channel in members {
                 let state = &mut self.channels[channel];
-                analyse_channel(
-                    setup,
-                    state,
-                    shape,
-                    &mut self.long,
-                    &mut self.short,
-                    &mut self.windowed,
-                    &mut self.transformed,
-                    &mut self.analysed[channel],
-                );
+                if shape.short() {
+                    gather_short(
+                        setup,
+                        state,
+                        shape,
+                        &self.shorts[channel],
+                        &mut self.analysed[channel],
+                    );
+                } else {
+                    analyse_long(
+                        setup,
+                        state,
+                        shape,
+                        &mut self.long,
+                        &mut self.windowed,
+                        &mut self.transformed,
+                        &mut self.analysed[channel],
+                    );
+                }
                 state.sequence = shape.sequence;
                 state.shape = shape.shape;
             }
@@ -698,6 +758,14 @@ impl Encoder {
             Effort::Max => (9, 0.99),
         };
         let available = available.max(1);
+        let thorough = self.setup.effort != Effort::Fast;
+        // Silence takes the same bits at any level, and says nothing of
+        // the level the sound after it wants.
+        let silent = |analysed: &Analysed| analysed.energy.iter().all(|energy| *energy <= 0.0);
+        if self.analysed.iter().all(silent) {
+            self.code_all(shapes, self.last_level, thorough);
+            return;
+        }
         // Probes cost the two smallest codebooks a band can use; the
         // coding kept tries every one, which is never more bits. The
         // bits fall about exponentially as the level rises: each probe
@@ -707,7 +775,14 @@ impl Encoder {
         let mut fits: Option<(f32, u32)> = None;
         let mut over: Option<(f32, u32)> = None;
         let mut settled = false;
-        for _ in 0..probes {
+        for probe in 0..MOST_PROBES {
+            // A frame unlike the one before it (a click after a pause)
+            // starts far from its level: it is not left with a fraction
+            // of its bits because the usual probes ran out.
+            let starved = fits.is_none_or(|(_, best)| (best as f32) < STARVED * available as f32);
+            if probe >= probes && !starved {
+                break;
+            }
             let bits = self.code_all(shapes, level, false);
             if bits <= available {
                 if fits.is_none_or(|(_, best)| bits > best) {
@@ -722,7 +797,7 @@ impl Encoder {
             }
             let log_of = |bits: u32| math::ln(f64::from(bits.max(1))) as f32;
             let target = log_of(available) + (math::ln(f64::from(close)) / 2.0) as f32;
-            level = match (fits, over) {
+            let next = match (fits, over) {
                 (Some((low_level, low_bits)), Some((high_level, high_bits))) => {
                     // Between a level that fits (more noise, fewer bits)
                     // and one that does not.
@@ -744,6 +819,11 @@ impl Encoder {
                     (level + step).clamp(-100.0, 100.0)
                 }
             };
+            if next == level {
+                // Nothing finer, or nothing coarser, to try.
+                break;
+            }
+            level = next;
         }
         // Coarser until something fits.
         let mut chosen = match fits {
@@ -759,7 +839,6 @@ impl Encoder {
                 }
             }
         };
-        let thorough = self.setup.effort != Effort::Fast;
         let bits = self.code_all(shapes, chosen, thorough);
         if bits > available {
             // Never so, but a frame must fit.
@@ -846,7 +925,7 @@ fn find_attacks(channel: &mut Channel, offset: usize) -> [bool; 8] {
     attacks
 }
 
-/// The window sequence and grouping of an element's block.
+/// The window sequence of an element's block.
 fn decide_shape(setup: &Setup, channels: &[Channel], members: &[usize], lfe: bool) -> Shape {
     let mut now = [false; 8];
     let mut next = false;
@@ -869,21 +948,6 @@ fn decide_shape(setup: &Setup, channels: &[Channel], members: &[usize], lfe: boo
     } else {
         Sequence::OnlyLong
     };
-    let mut group_lengths = [0u8; 8];
-    let mut groups = 0usize;
-    if sequence == Sequence::EightShort {
-        // A new group at an attack and after it.
-        for window in 0..8 {
-            let starts = window == 0 || now[window] || now[window - 1];
-            if starts {
-                groups += 1;
-            }
-            group_lengths[groups - 1] += 1;
-        }
-    } else {
-        group_lengths[0] = 1;
-        groups = 1;
-    }
     let max_sfb = if lfe {
         // The low-frequency channel: up to about 240 Hz.
         let offsets = setup.long_bands.offsets;
@@ -903,20 +967,150 @@ fn decide_shape(setup: &Setup, channels: &[Channel], members: &[usize], lfe: boo
     Shape {
         sequence,
         shape: 0,
-        group_lengths,
-        groups,
+        // A short block's groups are chosen by its windows' spectra
+        // (`group_windows`).
+        group_lengths: [1, 0, 0, 0, 0, 0, 0, 0],
+        groups: 1,
         max_sfb,
     }
 }
 
-/// Windows, transforms and models one channel's block.
-#[allow(clippy::too_many_arguments)]
-fn analyse_channel(
+/// Windows, transforms and models one channel's eight short windows.
+fn transform_short(
+    setup: &Setup,
+    state: &Channel,
+    shape: &Shape,
+    short: &mut Mdct,
+    windowed: &mut [f32],
+    windows: &mut ShortWindows,
+) {
+    let samples = &state.pending[..2 * FRAME];
+    let bands = &setup.short_bands;
+    let falling = &setup.windows.short[shape.shape];
+    let each = windows.lines.iter_mut().zip(&mut windows.maskings);
+    for (window, (lines, masking)) in each.enumerate() {
+        let start = 448 + window * SHORT;
+        let rising_shape = if window == 0 {
+            state.shape
+        } else {
+            shape.shape
+        };
+        let rising = &setup.windows.short[rising_shape];
+        for index in 0..SHORT {
+            windowed[index] = samples[start + index] * rising[index];
+            windowed[SHORT + index] = samples[start + SHORT + index] * falling[SHORT - 1 - index];
+        }
+        short.forward(&windowed[..2 * SHORT], lines);
+        psycho::analyse(bands, lines, shape.max_sfb, false, None, masking);
+    }
+}
+
+/// Groups a short block's windows the way that takes fewest bits, over
+/// all the `members` (they share their groups).
+///
+/// A group shares its scale factors, so all of it is coded as finely as
+/// its quietest window asks. The windows overlap: a sound that starts
+/// near the edge of its stretch is also in the window next to it, and
+/// that one, grouped with the silence beyond, is coded to the silence's
+/// threshold. Such a group takes the frame's bits, and the level at
+/// which it fits leaves nothing of the attack itself. So a run of
+/// windows costs what its lines need at the least threshold in it, and
+/// each group what its scale factors and sections take.
+fn group_windows(shape: &mut Shape, shorts: &[ShortWindows], members: &[usize], bands: &Bands) {
+    // The least cost of the windows before each, and the start of the
+    // last group in it.
+    let mut least_cost = [f32::MAX; 9];
+    let mut group_start = [0usize; 9];
+    least_cost[0] = 0.0;
+    let side = GROUP_BAND_BITS * (shape.max_sfb * members.len()) as f32;
+    for start in 0..8 {
+        let mut thresholds = [[f32::MAX; 16]; 2];
+        for end in start + 1..=8 {
+            let mut cost = least_cost[start] + side;
+            for (&member, thresholds) in members.iter().zip(&mut thresholds) {
+                let maskings = &shorts[member].maskings;
+                for band in 0..shape.max_sfb {
+                    thresholds[band] = thresholds[band].min(maskings[end - 1].threshold[band]);
+                    let lines = usize::from(bands.offsets[band + 1] - bands.offsets[band]);
+                    for masking in &maskings[start..end] {
+                        cost += band_entropy(masking.energy[band], thresholds[band], lines);
+                    }
+                }
+            }
+            if cost < least_cost[end] {
+                least_cost[end] = cost;
+                group_start[end] = start;
+            }
+        }
+    }
+    let mut lengths = [0u8; 8];
+    let mut groups = 0usize;
+    let mut end = 8usize;
+    while end > 0 {
+        let start = group_start[end];
+        lengths[groups] = (end - start) as u8;
+        groups += 1;
+        end = start;
+    }
+    lengths[..groups].reverse();
+    shape.group_lengths = lengths;
+    shape.groups = groups;
+}
+
+/// Puts one channel's short windows in coding order: by group, band,
+/// window.
+fn gather_short(
+    setup: &Setup,
+    state: &mut Channel,
+    shape: &Shape,
+    windows: &ShortWindows,
+    analysed: &mut Analysed,
+) {
+    let bands = &setup.short_bands;
+    analysed.starts.clear();
+    analysed.energy.clear();
+    analysed.threshold.clear();
+    analysed.loud.clear();
+    let mut place = 0usize;
+    let mut first_window = 0usize;
+    for group in 0..shape.groups {
+        let length = usize::from(shape.group_lengths[group]);
+        for band in 0..shape.max_sfb {
+            let start = usize::from(bands.offsets[band]);
+            let end = usize::from(bands.offsets[band + 1]);
+            analysed.starts.push(place);
+            let mut energy = 0.0f32;
+            let mut least = f32::MAX;
+            for window in first_window..first_window + length {
+                let lines = &windows.lines[window][start..end];
+                analysed.lines[place..place + lines.len()].copy_from_slice(lines);
+                place += lines.len();
+                energy += windows.maskings[window].energy[band];
+                least = least.min(windows.maskings[window].threshold[band]);
+            }
+            analysed.energy.push(energy);
+            analysed.threshold.push(least * length as f32);
+            let loudest = windows
+                .maskings
+                .iter()
+                .map(|masking| masking.energy[band])
+                .fold(0.0, f32::max);
+            analysed.loud.push(energy >= LOUD * loudest * length as f32);
+        }
+        first_window += length;
+    }
+    analysed.starts.push(place);
+    analysed.lines[place..].fill(0.0);
+    state.has_previous = false;
+    finish_analysis(analysed);
+}
+
+/// Windows, transforms and models one channel's long block.
+fn analyse_long(
     setup: &Setup,
     state: &mut Channel,
     shape: &Shape,
     long: &mut Mdct,
-    short: &mut Mdct,
     windowed: &mut [f32],
     transformed: &mut [f32],
     analysed: &mut Analysed,
@@ -928,123 +1122,67 @@ fn analyse_channel(
     analysed.starts.clear();
     analysed.energy.clear();
     analysed.threshold.clear();
-    analysed.form.clear();
-    analysed.peak.clear();
-    analysed.entropy = 0.0;
+    analysed.loud.clear();
     let bands_count = shape.max_sfb;
-    if shape.short() {
-        let bands = &setup.short_bands;
-        // Each window's lines and model.
-        let mut lines = [[0.0f32; SHORT]; 8];
-        let mut maskings: Vec<Masking> = Vec::with_capacity(8);
-        for window in 0..8 {
-            let start = 448 + window * SHORT;
-            let rising = &windows.short[if window == 0 { left_shape } else { right_shape }];
-            let falling = &windows.short[right_shape];
+    let long_rising = &windows.long;
+    let short_window = &windows.short;
+    let rising = &long_rising[left_shape];
+    let falling = &long_rising[right_shape];
+    match shape.sequence {
+        Sequence::LongStop => {
+            windowed[..448].fill(0.0);
+            let short_rising = &short_window[left_shape];
             for index in 0..SHORT {
-                windowed[index] = samples[start + index] * rising[index];
-                windowed[SHORT + index] =
-                    samples[start + SHORT + index] * falling[SHORT - 1 - index];
+                windowed[448 + index] = samples[448 + index] * short_rising[index];
             }
-            short.forward(&windowed[..2 * SHORT], &mut lines[window]);
-            let mut masking = Masking::new(bands.count());
-            psycho::analyse(
-                bands,
-                &lines[window],
-                bands_count,
-                false,
-                None,
-                &mut masking,
-            );
-            maskings.push(masking);
+            windowed[576..FRAME].copy_from_slice(&samples[576..FRAME]);
         }
-        // In coding order: by group, band, window.
-        let mut place = 0usize;
-        let mut first_window = 0usize;
-        for group in 0..shape.groups {
-            let length = usize::from(shape.group_lengths[group]);
-            for band in 0..bands_count {
-                let start = usize::from(bands.offsets[band]);
-                let end = usize::from(bands.offsets[band + 1]);
-                analysed.starts.push(place);
-                let mut energy = 0.0f32;
-                let mut least = f32::MAX;
-                for window in first_window..first_window + length {
-                    for line in start..end {
-                        analysed.lines[place] = lines[window][line];
-                        place += 1;
-                    }
-                    energy += maskings[window].energy[band];
-                    least = least.min(maskings[window].threshold[band]);
-                }
-                analysed.energy.push(energy);
-                analysed.threshold.push(least * length as f32);
-            }
-            first_window += length;
-        }
-        analysed.starts.push(place);
-        analysed.lines[place..].fill(0.0);
-        state.has_previous = false;
-    } else {
-        let long_rising = &windows.long;
-        let short_window = &windows.short;
-        let rising = &long_rising[left_shape];
-        let falling = &long_rising[right_shape];
-        match shape.sequence {
-            Sequence::LongStop => {
-                windowed[..448].fill(0.0);
-                let short_rising = &short_window[left_shape];
-                for index in 0..SHORT {
-                    windowed[448 + index] = samples[448 + index] * short_rising[index];
-                }
-                windowed[576..FRAME].copy_from_slice(&samples[576..FRAME]);
-            }
-            _ => {
-                for index in 0..FRAME {
-                    windowed[index] = samples[index] * rising[index];
-                }
+        _ => {
+            for index in 0..FRAME {
+                windowed[index] = samples[index] * rising[index];
             }
         }
-        match shape.sequence {
-            Sequence::LongStart => {
-                windowed[FRAME..FRAME + 448].copy_from_slice(&samples[FRAME..FRAME + 448]);
-                let short_falling = &short_window[right_shape];
-                for index in 0..SHORT {
-                    windowed[FRAME + 448 + index] =
-                        samples[FRAME + 448 + index] * short_falling[SHORT - 1 - index];
-                }
-                windowed[FRAME + 576..].fill(0.0);
-            }
-            _ => {
-                for index in 0..FRAME {
-                    windowed[FRAME + index] = samples[FRAME + index] * falling[FRAME - 1 - index];
-                }
-            }
-        }
-        long.forward(&windowed[..2 * FRAME], transformed);
-        analysed.lines.copy_from_slice(transformed);
-        let bands = &setup.long_bands;
-        let mut masking = Masking::new(bands.count());
-        let previous = state.has_previous.then_some(&state.previous[..]);
-        psycho::analyse(
-            bands,
-            transformed,
-            bands_count,
-            true,
-            previous,
-            &mut masking,
-        );
-        for band in 0..bands_count {
-            analysed.starts.push(usize::from(bands.offsets[band]));
-            analysed.energy.push(masking.energy[band]);
-            analysed.threshold.push(masking.threshold[band]);
-        }
-        let top = usize::from(bands.offsets[bands_count]);
-        analysed.starts.push(top);
-        analysed.lines[top..].fill(0.0);
-        state.previous[..bands_count].copy_from_slice(&masking.raw[..bands_count]);
-        state.has_previous = true;
     }
+    match shape.sequence {
+        Sequence::LongStart => {
+            windowed[FRAME..FRAME + 448].copy_from_slice(&samples[FRAME..FRAME + 448]);
+            let short_falling = &short_window[right_shape];
+            for index in 0..SHORT {
+                windowed[FRAME + 448 + index] =
+                    samples[FRAME + 448 + index] * short_falling[SHORT - 1 - index];
+            }
+            windowed[FRAME + 576..].fill(0.0);
+        }
+        _ => {
+            for index in 0..FRAME {
+                windowed[FRAME + index] = samples[FRAME + index] * falling[FRAME - 1 - index];
+            }
+        }
+    }
+    long.forward(&windowed[..2 * FRAME], transformed);
+    analysed.lines.copy_from_slice(transformed);
+    let bands = &setup.long_bands;
+    let mut masking = Masking::new(bands.count());
+    let previous = state.has_previous.then_some(&state.previous[..]);
+    psycho::analyse(
+        bands,
+        transformed,
+        bands_count,
+        true,
+        previous,
+        &mut masking,
+    );
+    for band in 0..bands_count {
+        analysed.starts.push(usize::from(bands.offsets[band]));
+        analysed.energy.push(masking.energy[band]);
+        analysed.threshold.push(masking.threshold[band]);
+        analysed.loud.push(false);
+    }
+    let top = usize::from(bands.offsets[bands_count]);
+    analysed.starts.push(top);
+    analysed.lines[top..].fill(0.0);
+    state.previous[..bands_count].copy_from_slice(&masking.raw[..bands_count]);
+    state.has_previous = true;
     finish_analysis(analysed);
 }
 
@@ -1145,6 +1283,22 @@ fn decide_mid_side(left: &mut Analysed, right: &mut Analysed, mask: &mut [bool])
     finish_analysis(right);
 }
 
+/// The noise a band is allowed at `gain`.
+///
+/// The threshold of noise is a few decibels under its energy, so a level
+/// that high takes a band out whole. Where a short block is loudest that
+/// is the attack itself, which nothing masks: its noise is held under
+/// the band's energy, and the quieter windows give the bits, up to a
+/// gain that only the lowest rates reach.
+fn allowed_noise(energy: f32, threshold: f32, gain: f32, loud: bool) -> f32 {
+    let allowed = threshold * gain;
+    if loud && energy > threshold {
+        let held = (energy * HELD).max(threshold) * (gain / HELD_GAIN).max(1.0);
+        return allowed.min(held);
+    }
+    allowed
+}
+
 /// Codes one channel's block with every band's allowed noise times
 /// `gain`, into `coded`; gives its bits (the channel stream without
 /// `ics_info`).
@@ -1157,12 +1311,11 @@ fn code_channel(
     coded: &mut Coded,
 ) -> u32 {
     let bands = shape.bands();
-    let mut highest = 0i32;
     for band in 0..bands {
         let start = analysed.starts[band];
         let end = analysed.starts[band + 1];
         let energy = analysed.energy[band];
-        let allowed = analysed.threshold[band] * gain;
+        let allowed = allowed_noise(energy, analysed.threshold[band], gain, analysed.loud[band]);
         coded.books[band] = BOOK_ZERO;
         coded.factors[band] = 0;
         if energy <= allowed || analysed.peak[band] <= 0.0 {
@@ -1198,55 +1351,33 @@ fn code_channel(
         coded.factors[band] = factor;
         // A provisional book: set when the band holds something.
         coded.books[band] = 1;
-        highest = highest.max(factor);
     }
     // Scale factors may differ by 60 from one coded band to the next at
     // most: a factor too far under its neighbour is raised (coarser
-    // never passes the largest value), forwards and then backwards.
-    let _ = highest;
-    let mut previous: Option<usize> = None;
+    // never passes the largest value).
+    let mut own = [false; 8 * 16];
     for band in 0..bands {
-        if coded.books[band] == BOOK_ZERO {
-            continue;
-        }
-        if let Some(before) = previous {
-            coded.factors[band] = coded.factors[band].max(coded.factors[before] - MAX_STEP);
-        }
-        previous = Some(band);
+        own[band] = coded.books[band] != BOOK_ZERO;
     }
-    let mut next: Option<usize> = None;
-    for band in (0..bands).rev() {
-        if coded.books[band] == BOOK_ZERO {
-            continue;
-        }
-        if let Some(after) = next {
-            coded.factors[band] = coded.factors[band].max(coded.factors[after] - MAX_STEP);
-        }
-        next = Some(band);
-    }
+    while too_far_under(&own[..bands], &mut coded.factors).is_some() {}
     if smooth {
         smooth_factors(analysed, bands, coded);
     }
-    let floor = 0;
     let mut costs = [[UNUSABLE; 12]; 8 * 16];
-    let mut own = [false; 8 * 16];
     for band in 0..bands {
-        let start = analysed.starts[band];
-        let end = analysed.starts[band + 1];
-        if coded.books[band] == BOOK_ZERO {
-            costs[band] = band_costs(&coded.values[start..end], thorough);
-            continue;
+        if own[band] {
+            own[band] = quantise_band(analysed, band, coded);
         }
-        let factor = coded.factors[band].max(floor);
-        coded.factors[band] = factor;
-        let (_, largest) = quantise(
-            &analysed.lines[start..end],
-            &analysed.compressed[start..end],
-            factor,
-            &mut coded.values[start..end],
-        );
-        own[band] = largest > 0;
-        costs[band] = band_costs(&coded.values[start..end], thorough);
+    }
+    // A band whose values all came out zero has no factor of its own, so
+    // the ones on either side of it may be further apart than a
+    // difference can say.
+    while let Some(band) = too_far_under(&own[..bands], &mut coded.factors) {
+        own[band] = quantise_band(analysed, band, coded);
+    }
+    for band in 0..bands {
+        let range = analysed.starts[band]..analysed.starts[band + 1];
+        costs[band] = band_costs(&coded.values[range], thorough);
     }
     // Books and sections, group by group.
     let max_sfb = shape.max_sfb;
@@ -1283,6 +1414,40 @@ fn code_channel(
     let bits = 8 + spectral + factor_bits + 3;
     coded.bits = bits;
     bits
+}
+
+/// Quantises a band at its factor, and says whether anything is left.
+fn quantise_band(analysed: &Analysed, band: usize, coded: &mut Coded) -> bool {
+    let range = analysed.starts[band]..analysed.starts[band + 1];
+    let (_, largest) = quantise(
+        &analysed.lines[range.clone()],
+        &analysed.compressed[range.clone()],
+        coded.factors[band],
+        &mut coded.values[range],
+    );
+    largest > 0
+}
+
+/// Raises the first factor found more than `MAX_STEP` under the one
+/// before or after it, of the bands that hold something (`own`), and
+/// gives its band.
+fn too_far_under(own: &[bool], factors: &mut [i32]) -> Option<usize> {
+    let mut previous: Option<usize> = None;
+    for band in (0..own.len()).filter(|band| own[*band]) {
+        if let Some(before) = previous {
+            let step = factors[band] - factors[before];
+            if step > MAX_STEP {
+                factors[before] = factors[band] - MAX_STEP;
+                return Some(before);
+            }
+            if step < -MAX_STEP {
+                factors[band] = factors[before] - MAX_STEP;
+                return Some(band);
+            }
+        }
+        previous = Some(band);
+    }
+    None
 }
 
 /// Lowers some bands' scale factors (finer, so their noise stays
@@ -1538,5 +1703,22 @@ fn write_fill(writer: &mut BitWriter, bytes: usize) {
         }
         let header = if count >= 15 { 2 } else { 1 };
         left = left.saturating_sub(count + header);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn factors_either_side_of_an_empty_band_are_brought_within_a_step() {
+        // The middle band holds nothing: 119 and 180 are 61 apart, and
+        // 180 and 100 are 80.
+        let own = [true, false, true, true];
+        let mut factors = [119, 125, 180, 100];
+        assert_eq!(too_far_under(&own, &mut factors), Some(0));
+        assert_eq!(too_far_under(&own, &mut factors), Some(3));
+        assert_eq!(too_far_under(&own, &mut factors), None);
+        assert_eq!(factors, [120, 125, 180, 120]);
     }
 }
