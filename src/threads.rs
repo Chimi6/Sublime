@@ -14,10 +14,8 @@ pub const AVAILABLE: bool = cfg!(any(not(target_family = "wasm"), feature = "was
 pub const NONE: bool = !AVAILABLE;
 
 /// How many threads may run at once: the machine's count, or one where
-/// that cannot be asked. A macro, not a function, so that a build without
-/// the feature compiles exactly the call it always made: the two
-/// unthreaded WebAssembly modules stay the bytes they were.
-#[cfg(not(feature = "wasm-threads"))]
+/// that cannot be asked.
+#[cfg(not(any(feature = "wasm-threads", target_family = "wasm")))]
 macro_rules! count {
     () => {
         std::thread::available_parallelism().map_or(1, |count| count.get())
@@ -33,11 +31,28 @@ macro_rules! count {
     };
 }
 
+/// How many threads may run at once: one, said as a number, so that a module
+/// without threads is built without what would start them.
+#[cfg(all(not(feature = "wasm-threads"), target_family = "wasm"))]
+macro_rules! count {
+    () => {
+        1usize
+    };
+}
+
 /// Whether more than one thread may run at once.
-#[cfg(not(feature = "wasm-threads"))]
+#[cfg(not(any(feature = "wasm-threads", target_family = "wasm")))]
 macro_rules! several {
     () => {
         std::thread::available_parallelism().is_ok_and(|count| count.get() > 1)
+    };
+}
+
+/// Whether more than one thread may run at once.
+#[cfg(all(not(feature = "wasm-threads"), target_family = "wasm"))]
+macro_rules! several {
+    () => {
+        false
     };
 }
 
