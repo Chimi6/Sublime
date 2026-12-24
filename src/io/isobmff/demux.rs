@@ -483,7 +483,7 @@ pub fn random_access(
         }
         // In order of time; a fragment listed twice (for two of its
         // sync samples) once.
-        entries.sort_unstable();
+        crate::order::sort(&mut entries);
         entries.dedup_by_key(|(_, offset)| *offset);
         return Ok((!entries.is_empty()).then_some(entries));
     }

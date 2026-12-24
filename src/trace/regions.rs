@@ -221,8 +221,10 @@ impl Regions {
         if least <= 1 || !(0..self.regions.len() as u32).any(small) {
             return false;
         }
-        // Every side a small area shares with another.
-        let mut sides: Vec<(u32, u32)> = Vec::new();
+        // Every side a small area shares with another,
+        // the small one's number above the other's in a word, which sorts
+        // as the two would.
+        let mut sides: Vec<u64> = Vec::new();
         for row in 0..self.height {
             for column in 0..self.width {
                 let index = row * self.width + column;
@@ -232,10 +234,10 @@ impl Regions {
                         return;
                     }
                     if small(own) {
-                        sides.push((own, other));
+                        sides.push(u64::from(own) << 32 | u64::from(other));
                     }
                     if small(other) {
-                        sides.push((other, own));
+                        sides.push(u64::from(other) << 32 | u64::from(own));
                     }
                 };
                 if column + 1 < self.width {
@@ -248,12 +250,12 @@ impl Regions {
         }
         sides.sort_unstable();
         let mut joins: Vec<(u32, u32, u32)> = Vec::new();
-        for piece in sides.chunk_by(|left, right| left.0 == right.0) {
-            let own = piece[0].0;
+        for piece in sides.chunk_by(|left, right| left >> 32 == right >> 32) {
+            let own = (piece[0] >> 32) as u32;
             let seen = labels.seen[usize::from(self.regions[own as usize].label)];
             let mut best: Option<(f32, u32)> = None;
-            for shared in piece.chunk_by(|left, right| left.1 == right.1) {
-                let other = shared[0].1;
+            for shared in piece.chunk_by(|left, right| left == right) {
+                let other = shared[0] as u32;
                 let color = labels.seen[usize::from(self.regions[other as usize].label)];
                 let mut score = shared.len() as f32 / (0.1 + seen.distance(color));
                 if small(other) {

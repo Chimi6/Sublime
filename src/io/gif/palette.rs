@@ -194,13 +194,21 @@ impl Quantizer {
         for _ in 0..rounds {
             settle(&samples, &mut colors);
         }
-        let mut palette: Vec<Rgb> = colors
+        // Sorted as words, the sort every list of numbers shares.
+        let mut palette: Vec<u32> = colors
             .iter()
             .map(|color| color.map(|value| value.round().clamp(0.0, 255.0) as u8))
+            .map(|[red, green, blue]| u32::from_be_bytes([0, red, green, blue]))
             .collect();
         palette.sort_unstable();
         palette.dedup();
         palette
+            .into_iter()
+            .map(|color| {
+                let [_, red, green, blue] = color.to_be_bytes();
+                [red, green, blue]
+            })
+            .collect()
     }
 }
 

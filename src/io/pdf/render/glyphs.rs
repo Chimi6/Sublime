@@ -655,7 +655,7 @@ fn embedded(document: &Document<'_>, descriptor: &Dictionary) -> Result<Option<P
         let font = Type1::read(&data).map_err(|_| ())?;
         let mut names: Vec<&str> = font.names().collect();
         // Plain names last, to stand over `a.sc` and the like.
-        names.sort_unstable_by_key(|name| (!name.contains('.'), *name));
+        crate::order::sort_by_key(&mut names, |name| (!name.contains('.'), *name));
         let by_character = names
             .into_iter()
             .filter_map(|name| Some((character_of(name)?, name.to_string())))

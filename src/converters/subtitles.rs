@@ -638,7 +638,7 @@ pub fn read_added(
                 "the file has no cues: its track is empty".to_string(),
             ));
         }
-        cues.sort_by_key(|cue| cue.start);
+        crate::order::sort_by_key(&mut cues, |cue| cue.start);
         added.push(Added {
             track,
             packets: cues.into(),

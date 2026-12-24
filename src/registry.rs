@@ -973,7 +973,7 @@ pub fn all_formats() -> Vec<&'static Format> {
     for format in crate::converters::subtitles::formats() {
         push_unique(&mut formats, format);
     }
-    formats.sort_by(|left, right| left.id.cmp(right.id));
+    crate::order::sort_by(&mut formats, |left, right| left.id.cmp(right.id));
     formats
 }
 

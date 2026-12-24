@@ -390,7 +390,7 @@ pub(super) fn convert(
             // for what a frame leaves as it is, when there is room.
             let mut palette: Vec<[u8; 4]> =
                 colors.iter().map(|color| color.to_le_bytes()).collect();
-            palette.sort_by_key(|color| color[3] == 255);
+            crate::order::sort_by_key(&mut palette, |color| color[3] == 255);
             if !palette.is_empty() && (has_transparent || palette.len() < 256) {
                 palette.insert(0, [0; 4]);
             }

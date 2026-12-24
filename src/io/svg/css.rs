@@ -136,7 +136,7 @@ impl Sheet {
         }
         // A rule several of whose selectors match counts once, with the
         // most specific: the later of its places overrides alike.
-        found.sort_unstable();
+        crate::order::sort(&mut found);
         for (_, rule) in &found {
             budget.take(self.rules[*rule].declarations.len() as u64)?;
         }

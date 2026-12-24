@@ -294,7 +294,7 @@ fn assign_codewords(lengths: &[u8]) -> Result<(Vec<u32>, Vec<Long>), AudioError>
             });
         }
     }
-    long.sort_unstable_by_key(|code| code.aligned);
+    crate::order::sort_by_key(&mut long, |code| code.aligned);
     Ok((fast, long))
 }
 

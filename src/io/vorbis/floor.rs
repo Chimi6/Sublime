@@ -135,7 +135,7 @@ impl Floor1 {
             return Err(damaged("a floor of more than 65 points"));
         }
         let mut sorted: Vec<u8> = (0..positions.len() as u8).collect();
-        sorted.sort_by_key(|point| positions[usize::from(*point)]);
+        crate::order::sort_by_key(&mut sorted, |point| positions[usize::from(*point)]);
         let repeated = sorted
             .windows(2)
             .any(|pair| positions[usize::from(pair[0])] == positions[usize::from(pair[1])]);

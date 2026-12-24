@@ -572,16 +572,17 @@ impl Distances {
         let mut costs = vec![compress::NEVER; 1 << 16];
         let mut near = Vec::with_capacity(table.colors.len() + 1);
         for (index, color) in table.colors.iter().enumerate() {
-            let mut row: Vec<(u32, u8)> = Vec::new();
+            // The distance above the index, which sorts as the two would.
+            let mut row: Vec<u32> = Vec::new();
             for (other_index, other) in (0u8..=255).zip(&table.colors) {
                 let apart = apart(*color, *other);
                 if *color != 0 && *other != 0 && apart <= limit {
                     costs[index * 256 + usize::from(other_index)] = apart as u16;
-                    row.push((apart, other_index));
+                    row.push(apart << 8 | u32::from(other_index));
                 }
             }
             row.sort_unstable();
-            near.push(row.into_iter().map(|(_, other)| other).collect());
+            near.push(row.into_iter().map(|packed| packed as u8).collect());
         }
         // The transparent index past the colours, which has no list.
         near.push(Vec::new());

@@ -1208,7 +1208,7 @@ fn win_ansi_reverse() -> &'static [(u16, u8)] {
             .filter(|(code, value)| **value >= 0x20 && *code >= 0x20)
             .map(|(code, value)| (*value, code as u8))
             .collect();
-        pairs.sort_unstable();
+        crate::order::sort(&mut pairs);
         pairs.dedup_by_key(|pair| pair.0);
         pairs
     })

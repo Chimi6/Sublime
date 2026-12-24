@@ -176,7 +176,7 @@ impl Uncovered {
     /// The scripts with the most characters first (ties as first met).
     pub fn ranked(&self) -> Vec<(&'static str, usize)> {
         let mut scripts = self.scripts.clone();
-        scripts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        crate::order::sort_by_key(&mut scripts, |(_, count)| std::cmp::Reverse(*count));
         scripts
     }
 

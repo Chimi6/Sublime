@@ -261,7 +261,7 @@ impl FontBook {
             .filter(|(_, entry)| entry.description.families.iter().any(|name| name == family))
             .map(|(index, entry)| (distance(&entry.description, style), index))
             .collect();
-        candidates.sort_unstable();
+        crate::order::sort(&mut candidates);
         candidates
             .into_iter()
             .find_map(|(_, index)| self.load(index))

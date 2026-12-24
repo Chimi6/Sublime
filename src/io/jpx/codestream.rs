@@ -954,19 +954,15 @@ fn read_packets(tile: &Tile, resolutions: &mut [Vec<Resolution>], blocks: &mut [
             }
         }
         let layers = progression.layers.min(settings.layers);
-        match progression.order {
-            0 | 1 => places
-                .sort_by_key(|((component, level, precinct), _)| (*level, *component, *precinct)),
-            2 => places.sort_by_key(|((component, level, precinct), corner)| {
-                (*level, *corner, *component, *precinct)
-            }),
-            3 => places.sort_by_key(|((component, level, precinct), corner)| {
-                (*corner, *component, *level, *precinct)
-            }),
-            _ => places.sort_by_key(|((component, level, precinct), corner)| {
-                (*component, *corner, *level, *precinct)
-            }),
-        }
+        crate::order::sort_by_key(&mut places, |place| {
+            let ((component, level, precinct), (down, across)) = *place;
+            match progression.order {
+                0 | 1 => [level, component, precinct, 0, 0],
+                2 => [level, down, across, component, precinct],
+                3 => [down, across, component, level, precinct],
+                _ => [component, down, across, level, precinct],
+            }
+        });
         let mut read = |layer: usize, (component, level, precinct): Place| {
             let resolution = &mut resolutions[component][level];
             if resolution.layers[precinct] != layer {

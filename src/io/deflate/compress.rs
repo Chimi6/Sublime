@@ -890,17 +890,19 @@ pub(crate) fn code_lengths(frequencies: &[u32], limit: u8) -> Vec<u8> {
 fn huffman_lengths(weights: &[u32]) -> Vec<u8> {
     let count = weights.len();
     let mut lengths = vec![0u8; count];
-    let mut leaves: Vec<(u64, usize)> = weights
+    // The weight above the symbol, which sorts as the two would.
+    let mut leaves: Vec<u64> = weights
         .iter()
         .enumerate()
         .filter(|(_, weight)| **weight > 0)
-        .map(|(symbol, weight)| (u64::from(*weight), symbol))
+        .map(|(symbol, weight)| u64::from(*weight) << 32 | symbol as u64)
         .collect();
+    let symbol_of = |leaf: u64| (leaf & 0xFFFF_FFFF) as usize;
     if leaves.is_empty() {
         return lengths;
     }
     if leaves.len() == 1 {
-        lengths[leaves[0].1] = 1;
+        lengths[symbol_of(leaves[0])] = 1;
         return lengths;
     }
     leaves.sort_unstable();
@@ -912,10 +914,10 @@ fn huffman_lengths(weights: &[u32]) -> Vec<u8> {
     for id in leaf_count..2 * leaf_count - 1 {
         let mut take = || {
             let leaf_first = next_merged >= merged.len()
-                || (next_leaf < leaf_count && leaves[next_leaf].0 <= merged[next_merged]);
+                || (next_leaf < leaf_count && leaves[next_leaf] >> 32 <= merged[next_merged]);
             if leaf_first {
                 next_leaf += 1;
-                (leaves[next_leaf - 1].0, next_leaf - 1)
+                (leaves[next_leaf - 1] >> 32, next_leaf - 1)
             } else {
                 next_merged += 1;
                 (merged[next_merged - 1], leaf_count + next_merged - 1)
@@ -933,8 +935,8 @@ fn huffman_lengths(weights: &[u32]) -> Vec<u8> {
     for id in (0..root).rev() {
         depths[id] = depths[parents[id]].saturating_add(1);
     }
-    for (index, (_, symbol)) in leaves.iter().enumerate() {
-        lengths[*symbol] = depths[index];
+    for (index, leaf) in leaves.iter().enumerate() {
+        lengths[symbol_of(*leaf)] = depths[index];
     }
     lengths
 }

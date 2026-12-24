@@ -1292,7 +1292,7 @@ impl Mp4Writer {
     /// Apple's read. A fragmented file, whose tracks are fixed before its
     /// length is known, has the list alone. Before the first packet.
     pub fn set_chapters(&mut self, mut chapters: Vec<Chapter>) {
-        chapters.sort_by_key(|chapter| chapter.start);
+        crate::order::sort_by_key(&mut chapters, |chapter| chapter.start);
         self.udta.extend_from_slice(&chapters::list(&chapters));
         self.chapters = chapters;
     }
@@ -2040,7 +2040,7 @@ fn derive_times(
     last: Option<u32>,
 ) -> Result<(i64, i64, SampleTimes), MediaError> {
     let mut sorted = shown.to_vec();
-    sorted.sort_unstable();
+    crate::order::sort(&mut sorted);
     let delay = delay.unwrap_or_else(|| {
         shown
             .iter()

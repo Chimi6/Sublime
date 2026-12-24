@@ -1023,7 +1023,7 @@ impl Queue {
             depth = depth.max(index.saturating_sub(rank));
         }
         let mut sorted = times;
-        sorted.sort_unstable();
+        crate::order::sort(&mut sorted);
         self.first = sorted.first().copied().unwrap_or(0);
         let smallest_step = sorted
             .windows(2)

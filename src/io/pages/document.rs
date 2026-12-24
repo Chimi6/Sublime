@@ -1827,8 +1827,9 @@ impl<'p> Reader<'p> {
                 self.comment_marks.push((end, Inline::CommentEnd(comment)));
             }
         }
-        self.comment_marks
-            .sort_by_key(|(unit, mark)| (*unit, matches!(mark, Inline::CommentStart(_))));
+        crate::order::sort_by_key(&mut self.comment_marks, |(unit, mark)| {
+            (*unit, matches!(mark, Inline::CommentStart(_)))
+        });
         self.comment_marks_done = 0;
         let data = paragraph_data(&storage);
         let starts = paragraph_starts(&storage);
@@ -2354,7 +2355,9 @@ impl<'p> Reader<'p> {
             marks.push((span.start as usize, Inline::CommentStart(comment)));
             marks.push((end, Inline::CommentEnd(comment)));
         }
-        marks.sort_by_key(|(unit, mark)| (*unit, matches!(mark, Inline::CommentStart(_))));
+        crate::order::sort_by_key(&mut marks, |(unit, mark)| {
+            (*unit, matches!(mark, Inline::CommentStart(_)))
+        });
         marks
     }
 
@@ -4540,7 +4543,7 @@ impl<'p> WorkbookReader<'p> {
                 }
             }
         }
-        tiles.sort_unstable();
+        crate::order::sort(&mut tiles);
         let empty = vec![WorkbookCell::default(); columns];
         let mut next = 0;
         let mut block: Vec<Vec<WorkbookCell>> = Vec::new();

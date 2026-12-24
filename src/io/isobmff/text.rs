@@ -417,7 +417,7 @@ fn timed_runs(data: &[u8], own: Style, own_colour: [u8; 3], lost: &mut Lost) -> 
         runs.push(&text, own);
         return runs.finish();
     }
-    records.sort_by_key(|(from, _, _)| *from);
+    crate::order::sort_by_key(&mut records, |(from, _, _)| *from);
     let mut records = records.into_iter().peekable();
     let mut start = 0;
     let mut current = own;
