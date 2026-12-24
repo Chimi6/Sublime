@@ -285,12 +285,10 @@ impl FilteredZlib {
                 scratch,
             })
             .enumerate();
-        let own = jobs.next();
-        if count == 1 {
-            if let Some((index, job)) = own {
-                work(index, job);
-            }
+        if count == 1 || crate::threads::NONE {
+            jobs.for_each(|(index, job)| work(index, job));
         } else {
+            let own = jobs.next();
             std::thread::scope(|scope| {
                 for (index, job) in jobs {
                     scope.spawn(move || work(index, job));
