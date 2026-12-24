@@ -473,7 +473,8 @@ pub fn text(handle: usize, track: usize, packets: &[u8]) -> Result<Vec<u8>, Stri
             return Some(text::cues(&table.track, true, packets));
         }
         let info = opened.scanned.as_ref()?.tracks.get(track)?;
-        let described = Track::new(info.id, info.kind, info.codec.clone(), 1000);
+        let mut described = Track::new(info.id, info.kind, info.codec.clone(), 1000);
+        described.config = info.description.clone();
         Some(text::cues(&described, false, packets))
     });
     found

@@ -11,7 +11,7 @@ use std::io;
 use super::bridge::shared_codec;
 use super::xiph;
 use super::{Codec, Header, Kind, MAX_PACKET_BYTES, MediaSink, Notes, Packet, Track, rescale};
-use crate::io::subtitle::{self, Dialect, Lost};
+use crate::io::subtitle::{self, Dialect, Form, Lost};
 use crate::media::options::CopyOptions;
 use crate::media::{carried, said};
 
@@ -139,7 +139,7 @@ pub struct Filter<'a> {
     ended: Vec<bool>,
     /// Per source track: the form its cues are in, where the target
     /// holds subtitles in another (WebM: as WebVTT alone).
-    rewritten: Vec<Option<Dialect>>,
+    rewritten: Vec<Option<Form>>,
     lost: Lost,
     /// Nanoseconds: the latest end of any packet seen before the cut.
     latest: i64,
@@ -336,8 +336,8 @@ impl<'a> Filter<'a> {
             packet.duration = ends.map(|ends| ends.saturating_sub(packet.pts).max(0) as u64);
         }
         let rewritten;
-        if let Some(dialect) = self.rewritten.get(packet.track).copied().flatten() {
-            let cue = subtitle::decode(dialect, packet.data, 0, 0, &mut self.lost);
+        if let Some(Some(form)) = self.rewritten.get(packet.track) {
+            let cue = form.decode(packet.data, 0, 0, &mut self.lost);
             if cue.runs.is_empty() {
                 return Ok(());
             }
@@ -538,7 +538,7 @@ impl MediaSink for Filter<'_> {
     fn start(&mut self, header: &Header) -> io::Result<()> {
         let mut tracks = Vec::new();
         self.map = Vec::with_capacity(header.tracks.len());
-        self.rewritten = vec![None; header.tracks.len()];
+        self.rewritten = header.tracks.iter().map(|_| None).collect();
         if let Some(conflict) = self.options.conflict() {
             return Err(super::cannot_hold(conflict));
         }
@@ -600,7 +600,10 @@ impl MediaSink for Filter<'_> {
                 && let Some(dialect) = track.codec.dialect()
                 && dialect != Dialect::WebVtt
             {
-                self.rewritten[place] = Some(dialect);
+                if dialect == Dialect::Ass {
+                    self.notes.lose(subtitle::STYLES_LOST);
+                }
+                self.rewritten[place] = Some(Form::new(dialect, &track.private));
                 track.codec = Codec::WebVtt;
                 track.private = Vec::new();
             }

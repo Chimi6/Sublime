@@ -15,7 +15,8 @@ use crate::event::Context;
 use crate::format::{Format, Setting, formats};
 use crate::io::isobmff::demux::Mp4Demuxer;
 use crate::io::subtitle::{
-    self, AssReader, Cue, Dialect, Lost, SrtReader, SrtWriter, VttReader, VttWriter, decode_text,
+    self, AssReader, Cue, Dialect, Form, Lost, SrtReader, SrtWriter, VttReader, VttWriter,
+    decode_text,
 };
 use crate::limits;
 use crate::media::options::SubtitleFile;
@@ -72,6 +73,9 @@ impl<'r> Reader<'r> {
         let mut losses = lost.sentences();
         if let Reader::WebVtt(reader) = self {
             losses.extend(reader.comments());
+        }
+        if let Reader::Ass(reader) = self {
+            losses.extend(reader.late_styles());
         }
         (losses, warnings)
     }
@@ -171,8 +175,7 @@ static FILES: [FilePair; 4] = [
     },
 ];
 
-const SCRIPT: &str =
-    "the text and its times alone are kept: styles, positions, effects and drawings are dropped";
+const SCRIPT: &str = "the text, its times and bold, italic, underline and colour are kept, from the override tags and from each line's style; fonts, sizes, outlines, positions, karaoke, effects and drawings are dropped";
 
 impl Converter for FilePair {
     fn convert(
@@ -294,7 +297,7 @@ struct TextOut<'o> {
     /// The one asked for, from 1.
     wanted: Option<u32>,
     /// Its place in the file, how it counts time, and its form.
-    taken: Option<(usize, Track, Dialect)>,
+    taken: Option<(usize, Track, Form)>,
     lost: Lost,
     notes: Notes,
 }
@@ -302,7 +305,9 @@ struct TextOut<'o> {
 impl TextOut<'_> {
     fn header(&self) -> String {
         match &self.taken {
-            Some((_, track, Dialect::WebVtt)) => decode_text(&track.private).into_owned(),
+            Some((_, track, form)) if form.dialect == Dialect::WebVtt => {
+                decode_text(&track.private).into_owned()
+            }
             _ => String::new(),
         }
     }
@@ -352,15 +357,17 @@ impl MediaSink for TextOut<'_> {
                 others.join(", ")
             ));
         }
-        if *dialect == Dialect::Ass
-            || (*dialect == Dialect::WebVtt && matches!(self.writer, Writer::SubRip(_)))
-        {
+        if *dialect == Dialect::Ass {
+            self.notes.lose(subtitle::STYLES_LOST);
+        }
+        if *dialect == Dialect::WebVtt && matches!(self.writer, Writer::SubRip(_)) {
             let private = decode_text(&track.private);
-            if *dialect == Dialect::Ass || private.contains("STYLE") || private.contains("REGION") {
+            if private.contains("STYLE") || private.contains("REGION") {
                 self.notes.lose("the track's style sheets were dropped");
             }
         }
-        self.taken = Some((*place, (*track).clone(), *dialect));
+        let form = Form::new(*dialect, &track.private);
+        self.taken = Some((*place, (*track).clone(), form));
         if let Writer::WebVtt(writer) = &mut self.writer {
             let private = match dialect {
                 Dialect::WebVtt => decode_text(&track.private).into_owned(),
@@ -372,7 +379,7 @@ impl MediaSink for TextOut<'_> {
     }
 
     fn packet(&mut self, packet: &Packet<'_>) -> io::Result<()> {
-        let Some((place, track, dialect)) = &self.taken else {
+        let Some((place, track, form)) = &self.taken else {
             return Ok(());
         };
         if packet.track != *place {
@@ -384,11 +391,11 @@ impl MediaSink for TextOut<'_> {
             .saturating_add(packet.duration.unwrap_or(0).min(i64::MAX as u64) as i64);
         let (start, end) = (micros(packet.pts).max(0), micros(end));
         // SubRip into SubRip is its text as it stands.
-        if let (Writer::SubRip(writer), Dialect::SubRip) = (&mut self.writer, dialect) {
+        if let (Writer::SubRip(writer), Dialect::SubRip) = (&mut self.writer, form.dialect) {
             let text = decode_text(packet.data);
             return writer.raw(start, end, &text, self.output);
         }
-        let cue = subtitle::decode(*dialect, packet.data, start, end, &mut self.lost);
+        let cue = form.decode(packet.data, start, end, &mut self.lost);
         self.writer.cue(&cue, self.output)
     }
 
@@ -656,9 +663,10 @@ impl Added {
     /// The cues, read from their packets.
     pub fn cues(self, lost: &mut Lost) -> Vec<Cue> {
         let dialect = self.track.codec.dialect().unwrap_or(Dialect::SubRip);
+        let form = Form::new(dialect, &self.track.private);
         self.packets
             .into_iter()
-            .map(|cue| subtitle::decode(dialect, &cue.data, cue.start, cue.end, lost))
+            .map(|cue| form.decode(&cue.data, cue.start, cue.end, lost))
             .collect()
     }
 }

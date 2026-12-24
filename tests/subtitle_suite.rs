@@ -79,7 +79,7 @@ fn text(bytes: Vec<u8>) -> String {
 const FIXTURES: [(&str, &str, Kept); 7] = [
     ("subtitle/mkvmerge-srt.mkv", "mkv", Kept::All),
     ("subtitle/mkvmerge-webvtt.mkv", "mkv", Kept::All),
-    ("subtitle/ffmpeg-ass.mkv", "mkv", Kept::Nothing),
+    ("subtitle/ffmpeg-ass.mkv", "mkv", Kept::All),
     ("subtitle/ffmpeg-webvtt.webm", "webm", Kept::NoColour),
     ("subtitle/mp4box-tx3g.mp4", "mp4", Kept::All),
     ("subtitle/mp4box-wvtt.mp4", "mp4", Kept::All),
@@ -204,7 +204,7 @@ fn files_are_put_into_videos() {
             let (made, _) =
                 convert(&bytes, from, to, copy).unwrap_or_else(|error| panic!("{what}: {error}"));
             let own = u32::from(name.contains("srt"));
-            for (place, kept) in [(1, Kept::All), (2, Kept::All), (3, Kept::Nothing)] {
+            for (place, kept) in [(1, Kept::All), (2, Kept::All), (3, Kept::All)] {
                 let nth = CopyOptions {
                     subtitle_track: Some(own + place),
                     ..CopyOptions::default()
@@ -230,6 +230,36 @@ fn files_are_put_into_videos() {
             assert!(texts.iter().all(|track| track.codec == Codec::Text));
         }
     }
+}
+
+/// A script's styling is kept as a file and as a track, and only what is
+/// dropped is said to be.
+#[test]
+fn a_scripts_styling_is_kept_into_files_and_tracks() {
+    let script = "[Script Info]\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, Bold, Italic, Underline\nStyle: Default,Arial,20,&H00FFFFFF,0,0,0\nStyle: Thought,Arial,20,&H00FFFFFF,0,-1,0\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\\i1}Hey{\\i0}, {\\c&H00FFFF&}you\nDialogue: 0,0:00:01.00,0:00:02.00,Thought,,0,0,0,,Hm\n";
+    let wanted = "1\n00:00:00,000 --> 00:00:01,000\n<i>Hey</i>, <font color=\"#ffff00\">you</font>\n\n2\n00:00:01,000 --> 00:00:02,000\n<i>Hm</i>\n\n";
+    let (srt, said) = plain(script.as_bytes(), "ass", "srt");
+    assert_eq!(text(srt), wanted);
+    assert_eq!(said.losses, [""; 0]);
+    let (vtt, said) = plain(script.as_bytes(), "ass", "vtt");
+    assert!(text(vtt).contains("<i>Hey</i>, <c.yellow>you</c>\n"));
+    assert_eq!(said.losses, [""; 0]);
+    let (_, said) = plain(&fixture("subtitle/ffmpeg-ass.mkv"), "mkv", "srt");
+    assert!(
+        said.losses
+            .iter()
+            .any(|loss| loss.contains("were kept; fonts")),
+        "{:?}",
+        said.losses
+    );
+    // A style that comes after the line that names it is not known there.
+    let late = "[Events]\nDialogue: 0,0:00:00.00,0:00:01.00,Thought,,0,0,0,,Hm\n[V4+ Styles]\nStyle: Thought,Arial,20,&H0,0,0,0,0,-1\n";
+    let (_, said) = plain(late.as_bytes(), "ass", "srt");
+    assert!(
+        said.losses[0].contains("1 style(s) stated after"),
+        "{:?}",
+        said.losses
+    );
 }
 
 /// Leaving the source's subtitles out leaves the files put in: they take

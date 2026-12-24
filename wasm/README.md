@@ -1651,7 +1651,7 @@ read of the source and cut apart.
   on the movie's clock. `text` is plain; `markup` is the same as WebVTT cue
   text, with its bold, italic, underlined and coloured parts; `id` and
   `settings` are WebVTT's, empty from anything else. Timed text (`tx3g`,
-  QuickTime's `text`), WebVTT, SubRip and, for its text, SubStation Alpha
+  QuickTime's `text`), WebVTT, SubRip and SubStation Alpha
   are read; a track of pictures rejects with `codec-unsupported`. They are
   what a muxer's `addCues` takes. `read` gives a track's packets as they are
   stored, but a Matroska WebVTT track's as WebM has them.

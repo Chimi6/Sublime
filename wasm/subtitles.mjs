@@ -190,6 +190,10 @@ for (const name of ["mkvmerge-srt.mkv", "mkvmerge-webvtt.mkv", "ffmpeg-ass.mkv",
   check(JSON.stringify(near) === JSON.stringify([
     [500_000, 1_250_000, "One slanted & bold"], [1_250_000, 2_000_000, "Two\nlines, größer 字幕"], [3_000_000, 3_900_000, "Red after a gap"],
   ]), `${name}: ${JSON.stringify(cues)}`);
+  if (name === "ffmpeg-ass.mkv") {
+    // A script's override tags, as markup.
+    check(cues[0].markup === "One <i>slanted</i> &amp; <b>bold</b>" && cues[2].markup === "<c.red>Red</c> after a gap", `${name}: ${JSON.stringify(cues)}`);
+  }
   check(await throws(() => demuxer.cues(demuxer.tracks.find((track) => track.kind === "audio").id), "not subtitles"), `${name}: sound has no cues`);
 }
 
@@ -197,7 +201,7 @@ for (const name of ["mkvmerge-srt.mkv", "mkvmerge-webvtt.mkv", "ffmpeg-ass.mkv",
 // samples it rewrites read from the source.
 for (const [name, from, to] of [
   ["ffmpeg-text.mov", "mov", "mp4"], ["mp4box-wvtt.mp4", "mp4", "mov"], ["mp4box-tx3g.mp4", "mp4", "mov"],
-  ["mp4box-tx3g.mp4", "mp4", "mkv"], ["mkvmerge-webvtt.mkv", "mkv", "mp4"], ["mkvmerge-srt.mkv", "mkv", "webm"],
+  ["mp4box-tx3g.mp4", "mp4", "mkv"], ["mkvmerge-webvtt.mkv", "mkv", "mp4"], ["mkvmerge-srt.mkv", "mkv", "webm"], ["ffmpeg-ass.mkv", "mkv", "mp4"], ["ffmpeg-ass.mkv", "mkv", "webm"],
 ]) {
   const bytes = fixture(`subtitle/${name}`);
   const whole = await sublime.convert(bytes, from, to);

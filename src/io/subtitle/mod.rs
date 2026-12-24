@@ -1,5 +1,5 @@
-//! Timed text: SubRip (`.srt`), WebVTT (`.vtt`) and, as far as its text
-//! and its times, SubStation Alpha (`.ass`, `.ssa`), as files and as the
+//! Timed text: SubRip (`.srt`), WebVTT (`.vtt`) and, read only,
+//! SubStation Alpha (`.ass`, `.ssa`), as files and as the
 //! packets a Matroska or WebM file holds them in. Every reader makes
 //! `Cue`s and every writer takes them; how MP4 stores them is
 //! `io::isobmff::text`'s.
@@ -12,10 +12,12 @@
 mod files;
 mod markup;
 mod packets;
+mod script;
 
 pub use files::{AssReader, SrtReader, SrtWriter, VttReader, VttWriter, decode_text};
-pub use markup::{ass_runs, srt_runs, srt_text, vtt_runs, vtt_text};
-pub use packets::{decode, encode, encode_webvtt, split_webvtt};
+pub use markup::{srt_runs, srt_text, vtt_runs, vtt_text};
+pub use packets::{Form, encode, encode_webvtt, split_webvtt};
+pub use script::{Styles, ass_runs};
 
 /// The most bytes of one cue's text a reader holds: a cue is a line or
 /// two, and an hour's speech in one is under 100 KB.
@@ -134,6 +136,8 @@ impl Runs {
 pub enum Loss {
     /// Fonts, sizes, effects, ruby, classes.
     Styling,
+    /// Shapes drawn with strokes (SubStation Alpha's `\p1`).
+    Drawings,
     /// Where on the picture a cue goes.
     Placement,
     /// Who speaks (`<v Name>`).
@@ -156,7 +160,7 @@ pub enum Loss {
     Moved,
 }
 
-const KINDS: usize = 11;
+const KINDS: usize = 12;
 
 /// How many cues lost each kind of thing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -198,6 +202,7 @@ impl Lost {
                 Loss::Styling,
                 "styling beyond bold, italic, underline and colour was dropped (fonts, sizes, classes, effects)",
             ),
+            (Loss::Drawings, "a drawing was dropped"),
             (Loss::Placement, "the place on the picture was dropped"),
             (Loss::Voices, "the name of who speaks was dropped"),
             (
@@ -241,6 +246,9 @@ impl Lost {
         said
     }
 }
+
+/// What a script's styles lose where its lines go into another format.
+pub const STYLES_LOST: &str = "of the subtitles' own styles, bold, italic, underline and colour were kept; fonts, sizes, outlines and places were dropped";
 
 /// A text format a packet or a file is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

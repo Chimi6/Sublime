@@ -20,7 +20,7 @@
 use std::io::Write;
 
 use crate::audio::Metadata;
-use crate::io::subtitle::{self, Cue, Dialect};
+use crate::io::subtitle::{self, Cue, Dialect, Form};
 use crate::media::index::gcd;
 use crate::media::language::{is_plain, three_letters};
 use crate::media::stream::Chapter;
@@ -856,7 +856,7 @@ struct Cues {
     lane: CueLane,
     /// What a packet given to `Mp4Writer::write` for the track is: a cue
     /// in this form, its times in these ticks a second.
-    dialect: Dialect,
+    form: Form,
     scale: u32,
     /// What reading such packets lost.
     lost: subtitle::Lost,
@@ -936,7 +936,8 @@ impl Mp4Writer {
                     return Err(MediaError::unsupported("an M4A file holds no subtitles"));
                 }
                 let dialect = track.codec.dialect().unwrap_or(Dialect::SubRip);
-                texts.push((index, dialect, track.timescale));
+                let form = Form::new(dialect, &track.config);
+                texts.push((index, form, track.timescale));
                 track.timescale = text::TIMESCALE;
                 track.native = None;
                 let (entry, look) = text::describe(&track, picture, flavor)?;
@@ -960,12 +961,12 @@ impl Mp4Writer {
         let mut writer = Mp4Writer::prepared(prepared, options, udta, None, 1000)?;
         writer.own_timeline = true;
         writer.has_cues = !texts.is_empty();
-        for (index, dialect, scale) in texts {
+        for (index, form, scale) in texts {
             let found = &mut writer.tracks[index];
             let webvtt = found.out.track.codec == Codec::WebVtt;
             found.cues = Some(Cues {
                 lane: CueLane::new(webvtt, text::font_size(picture)),
-                dialect,
+                form,
                 scale,
                 lost: subtitle::Lost::default(),
             });
@@ -974,14 +975,14 @@ impl Mp4Writer {
     }
 
     /// Says that the packets `write` is given for subtitle track `track`
-    /// hold a cue each in `dialect`.
-    pub fn read_cues_as(&mut self, track: usize, dialect: Dialect) {
+    /// hold a cue each in `form`.
+    pub fn read_cues_as(&mut self, track: usize, form: Form) {
         if let Some(cues) = self
             .tracks
             .get_mut(track)
             .and_then(|found| found.cues.as_mut())
         {
-            cues.dialect = dialect;
+            cues.form = form;
         }
     }
 
@@ -1023,7 +1024,7 @@ impl Mp4Writer {
             .pts
             .saturating_add(i64::from(time.duration.unwrap_or(0)));
         let (start, end) = (micros(time.pts), micros(end));
-        let cue = subtitle::decode(cues.dialect, data, start, end, &mut cues.lost);
+        let cue = cues.form.decode(data, start, end, &mut cues.lost);
         cues.lane.add_in_file_order(cue)?;
         Ok(true)
     }

@@ -191,7 +191,7 @@ formats.
 | Apple TextEdit RTFD | rtfd | [ ] | C | S | RTF plus attachments in a bundle. |
 | Email | eml, mbox | [ ] | A | S | RFC 5322 parsing; EML <-> MBOX, and to Markdown/HTML/JSON. |
 | Outlook message | msg | [ ] | B | M | OLE2 keystone; to EML. |
-| Subtitles | srt, vtt, ass, ssa, sbv, ttml, lrc | [~] | A | S | Shipped: SRT and VTT both ways, ASS and SSA read for text and times, and all of them out of and into videos (`DOCS/formats/subtitles.md`). Open: TTML, SBV, LRC, writing ASS. |
+| Subtitles | srt, vtt, ass, ssa, sbv, ttml, lrc | [~] | A | S | Shipped: SRT and VTT both ways, ASS and SSA read for text, times, bold, italic, underline and colour, and all of them out of and into videos (`DOCS/formats/subtitles.md`). Open: TTML, SBV, LRC, writing ASS. |
 
 ## Image
 

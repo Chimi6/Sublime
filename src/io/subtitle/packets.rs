@@ -6,7 +6,10 @@
 //! fields, the times left out.
 
 use super::files::one_line;
-use super::{CUE_BYTES, Cue, Dialect, Loss, Lost, decode_text, srt_text, vtt_text};
+use super::{
+    CUE_BYTES, Cue, Dialect, Loss, Lost, Styles, ass_runs, decode_text, srt_runs, srt_text,
+    vtt_runs, vtt_text,
+};
 
 /// The three parts of a WebVTT packet: identifier, settings, text.
 pub fn split_webvtt(packet: &str) -> (&str, &str, &str) {
@@ -19,36 +22,60 @@ pub fn split_webvtt(packet: &str) -> (&str, &str, &str) {
     )
 }
 
-/// The cue a packet of `dialect` holds, shown from `start` to `end`
-/// (microseconds).
-pub fn decode(dialect: Dialect, packet: &[u8], start: i64, end: i64, lost: &mut Lost) -> Cue {
-    lost.next_cue();
-    let packet = match packet.get(..CUE_BYTES) {
-        Some(head) => {
-            lost.mark(Loss::Cut);
-            head
-        }
-        None => packet,
-    };
-    let text = decode_text(packet);
-    let mut cue = Cue {
-        start,
-        end,
-        ..Cue::default()
-    };
-    let text = match dialect {
-        Dialect::SubRip => &text,
-        Dialect::WebVtt => {
-            let (id, settings, text) = split_webvtt(&text);
-            cue.id = id.to_string();
-            cue.settings = settings.to_string();
-            text
-        }
-        // ReadOrder, Layer, Style, Name, three margins, Effect, Text.
-        Dialect::Ass => text.splitn(9, ',').nth(8).unwrap_or(""),
-    };
-    cue.runs = dialect.runs(text, lost);
-    cue
+/// What the packets of a track are read with: the format they are in,
+/// and the styles SubStation Alpha states ahead of them.
+pub struct Form {
+    pub dialect: Dialect,
+    styles: Styles,
+}
+
+impl Form {
+    /// The form of a track whose private data (the start of the script or
+    /// the file) is `private`.
+    pub fn new(dialect: Dialect, private: &[u8]) -> Form {
+        let styles = match dialect {
+            Dialect::Ass => Styles::read(&decode_text(private)),
+            _ => Styles::default(),
+        };
+        Form { dialect, styles }
+    }
+
+    /// The cue a packet holds, shown from `start` to `end`
+    /// (microseconds).
+    pub fn decode(&self, packet: &[u8], start: i64, end: i64, lost: &mut Lost) -> Cue {
+        lost.next_cue();
+        let packet = match packet.get(..CUE_BYTES) {
+            Some(head) => {
+                lost.mark(Loss::Cut);
+                head
+            }
+            None => packet,
+        };
+        let text = decode_text(packet);
+        let mut cue = Cue {
+            start,
+            end,
+            ..Cue::default()
+        };
+        cue.runs = match self.dialect {
+            Dialect::SubRip => srt_runs(&text, lost),
+            Dialect::WebVtt => {
+                let (id, settings, text) = split_webvtt(&text);
+                cue.id = id.to_string();
+                cue.settings = settings.to_string();
+                vtt_runs(text, lost)
+            }
+            Dialect::Ass => {
+                // ReadOrder, Layer, Style, Name, three margins, Effect,
+                // Text.
+                let mut fields = text.splitn(9, ',');
+                let style = fields.nth(2).unwrap_or("");
+                let text = fields.nth(5).unwrap_or("");
+                ass_runs(text, style, &self.styles, lost)
+            }
+        };
+        cue
+    }
 }
 
 /// The packet of `cue` in SubRip or WebVTT (which SubStation Alpha is
@@ -83,13 +110,11 @@ mod tests {
     #[test]
     fn packets_cross_between_the_dialects() {
         let mut lost = Lost::default();
-        let cue = decode(
-            Dialect::WebVtt,
-            b"a\nline:0\n<i>x</i> &lt;",
-            1,
-            2,
-            &mut lost,
-        );
+        let read = |dialect, packet: &[u8], lost: &mut Lost| {
+            let head = b"Style: Loud,A,1,&HFFFFFF,0,0,0,1,0";
+            Form::new(dialect, head).decode(packet, 1, 2, lost)
+        };
+        let cue = read(Dialect::WebVtt, b"a\nline:0\n<i>x</i> &lt;", &mut lost);
         assert_eq!((cue.id.as_str(), cue.settings.as_str()), ("a", "line:0"));
         assert_eq!(
             encode(Dialect::WebVtt, &cue, &mut lost),
@@ -98,17 +123,18 @@ mod tests {
         assert_eq!(lost, Lost::default());
         assert_eq!(encode(Dialect::SubRip, &cue, &mut lost), b"<i>x</i> <");
         assert_eq!(lost.count(Loss::Placement), 1);
-        let ass = decode(
+        let ass = read(
             Dialect::Ass,
-            b"0,0,Default,,0,0,0,,Hi, {\\i1}you",
-            1,
-            2,
+            b"0,0,Loud,,0,0,0,,Hi, {\\b\\i1}you",
             &mut lost,
         );
-        assert_eq!(ass.text(), "Hi, you");
+        assert_eq!(
+            encode(Dialect::SubRip, &ass, &mut lost),
+            b"<b>Hi, </b><b><i>you</i></b>"
+        );
         for short in [&b""[..], b"\n", b"x", b"\xFF\xFE"] {
             for dialect in [Dialect::SubRip, Dialect::WebVtt, Dialect::Ass] {
-                decode(dialect, short, 0, 0, &mut lost);
+                read(dialect, short, &mut lost);
             }
         }
     }

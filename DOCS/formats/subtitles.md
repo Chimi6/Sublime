@@ -37,10 +37,35 @@ however many cues lose it.
 | SubRip | yes | yes (`<font color>`) | dropped (`{\an8}`, `X1:`) | - | dropped |
 | WebVTT | yes | its eight by class (`<c.yellow>`), others as `<c.colorRRGGBB>`, which players show only with a style sheet | yes, as settings | yes | dropped |
 | `tx3g` (MP4, MOV) | yes | yes | dropped | - | dropped |
-| SubStation Alpha (read) | dropped | dropped | dropped | - | dropped; drawings too |
+| SubStation Alpha (read) | yes, from tags and styles | yes, but white, which is none | dropped | - | dropped; drawings too |
 
 A track or file into its own format keeps more than that: SubRip out of
 Matroska into `.srt`, or a `.srt` into Matroska, is its text as it stands.
+
+### SubStation Alpha
+
+Read as libass reads it, which mpv, VLC and ffmpeg show scripts with. A line
+looks as its style says (`Style:`; the last of two of one name, `Default`
+where the name is unknown), then as its override tags turn it:
+
+| Tag | Read as |
+|---|---|
+| `\b1`, `\b0`, `\b700` | bold on, off, or a weight: bold from 600 |
+| `\i1`, `\i0`, `\u1`, `\u0` | italic, underline on and off |
+| `\c&HBBGGRR&`, `\1c` | the colour of the text; the outline's and shadow's are dropped |
+| each of them without a value | as the style has it |
+| `\r`, `\rName` | the line's own style again, or the one named |
+| `\t(...)` | an animation, dropped with the tags in it |
+
+The style's bold, italic, underline and colour are kept, not the tags'
+alone: scripts say who speaks, what is thought and what is sung with a style,
+and players show it so. White is what players draw subtitles in and is left
+unsaid, in a style or a tag, so that a plain script stays plain text; any
+other colour is written, a dark one too, though a player that draws black
+outlines shows black text badly. Drawings (`\p1`) are a loss of their own.
+From a container the styles are those of the track's private data. In a file,
+styles that come after the lines that name them are not applied (a loss).
+4,096 styles are held.
 
 ## What each container holds
 
@@ -132,7 +157,7 @@ Android, Windows, televisions, and the sites that take uploads.
 
 - A subtitle file into a video from the browser's `convert` and `remux`:
   `createMuxer` with `copySamples` does it there.
-- Writing SubStation Alpha; its styles; TTML, SBV and LRC.
+- Writing SubStation Alpha; TTML, SBV and LRC.
 - QuickTime `text` in MacRoman is read as Windows-1252.
 - Regions, vertical text and positions in `tx3g` (its `tbox`).
 - A video longer than its sound and pictures: a cue past their end makes
