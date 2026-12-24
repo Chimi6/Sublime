@@ -21,7 +21,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-NUMBERS_PARSER = "https://raw.githubusercontent.com/masaccio/numbers-parser/main/src/protos/"
+NUMBERS_PARSER = "https://raw.githubusercontent.com/masaccio/numbers-parser/877d57c250188ef4b6836a120b2a65ad01cb6fd7/src/protos/"
 SHARED = [
     "TSPMessages.proto", "TSPArchiveMessages.proto", "TSPDatabaseMessages.proto", "TSKArchives.proto",
     "TSSArchives.proto", "TSDArchives.proto", "TSWPArchives.proto", "TSTArchives.proto",
@@ -29,12 +29,12 @@ SHARED = [
     "TSCHArchives_Common.proto", "TSCHArchives_GEN.proto", "TSCH3DArchives.proto",
     "TSCHPreUFFArchives.proto", "TSAArchives.proto", "TSCKArchives.proto",
 ]
-PAGES = "https://raw.githubusercontent.com/orcastor/iwork-converter/master/proto/TPArchives.proto"
+PAGES = "https://raw.githubusercontent.com/orcastor/iwork-converter/82db32f4f846e330888d7bfcad9f11e09d8a6737/proto/TPArchives.proto"
 # Type registries: message type id -> message name, as the apps register them.
 REGISTRIES = {
-    "registry-pages.json": "https://raw.githubusercontent.com/dunhamsteve/iwork/master/codegen/Pages.json",
-    "registry-common.json": "https://raw.githubusercontent.com/dunhamsteve/iwork/master/codegen/Common.json",
-    "registry-numbers.py": "https://raw.githubusercontent.com/masaccio/numbers-parser/main/src/numbers_parser/generated/mapping.py",
+    "registry-pages.json": "https://raw.githubusercontent.com/dunhamsteve/iwork/ab23954ecee29d3afa3659a4d87635a64a7ef0b2/codegen/Pages.json",
+    "registry-common.json": "https://raw.githubusercontent.com/dunhamsteve/iwork/ab23954ecee29d3afa3659a4d87635a64a7ef0b2/codegen/Common.json",
+    "registry-numbers.py": "https://raw.githubusercontent.com/masaccio/numbers-parser/877d57c250188ef4b6836a120b2a65ad01cb6fd7/src/numbers_parser/generated/mapping.py",
 }
 # Ids the registries name wrongly or not at all, settled against the fixtures.
 REGISTRY_OVERRIDES = {10143: "TP.SectionTemplateArchive", 10016: "TP.UserDefinedGuideMapArchive"}
@@ -213,6 +213,51 @@ class Parser:
         return ("scalar", "Enum")
 
 
+def one_text(names):
+    """One text in which each of `names` is found: a name within another is
+    not written again, and one starts in the end of another where they
+    share letters, the longest shares first."""
+    whole = []
+    seen = ""
+    for name in sorted(names, key=lambda name: (-len(name), name)):
+        if name not in seen:
+            whole.append(name)
+            seen += name + "\n"
+    follows = {}    # place in whole -> (the one after it, letters shared)
+    led = set()     # places that come after another
+    chain = list(range(len(whole)))
+
+    def root(place):
+        while chain[place] != place:
+            chain[place] = chain[chain[place]]
+            place = chain[place]
+        return place
+
+    for shared in range(max(map(len, whole)) - 1, 0, -1):
+        starts = {}
+        for place, name in enumerate(whole):
+            if place not in led and len(name) > shared:
+                starts.setdefault(name[:shared], []).append(place)
+        for place, name in enumerate(whole):
+            if place in follows or len(name) <= shared:
+                continue
+            for other in starts.get(name[-shared:], []):
+                if other not in led and root(other) != root(place):
+                    follows[place] = (other, shared)
+                    led.add(other)
+                    chain[root(place)] = root(other)
+                    break
+    text = ""
+    for place, name in enumerate(whole):
+        if place in led:
+            continue
+        text += name
+        while place in follows:
+            place, shared = follows[place]
+            text += whole[place][shared:]
+    return text
+
+
 def main():
     cache = Path(sys.argv[1] if len(sys.argv) > 1 else "temp/iwork-protos")
     files = fetch(cache)
@@ -248,21 +293,9 @@ def main():
     order.sort()
     index = {name: position for position, name in enumerate(order)}
 
-    # Pack: one deduplicated name blob, fixed-size records.
+    # Pack: one text of names, fixed-size records.
     kind_codes = {"Int": 0, "Uint": 1, "Sint": 2, "Bool": 3, "Enum": 4, "Fixed32": 5, "Fixed64": 6,
                   "Float": 7, "Double": 8, "String": 9, "Bytes": 10, "Reference": 11}
-    blob = ""
-    offsets = {}
-
-    def intern(name):
-        nonlocal blob
-        if name not in offsets:
-            if len(name) > 255:
-                raise ValueError(f"name too long: {name}")
-            offsets[name] = len(blob)
-            blob += name
-        return offsets[name], len(name)
-
     message_records = []
     field_records = []
     field_count = 0
@@ -287,13 +320,16 @@ def main():
             else:
                 code, message_index = kind_codes[target], 0
             flags = (1 if label == "repeated" else 0) | (2 if packed else 0)
-            offset, length = intern(field_name)
             if number > 0xFFFF:
                 raise ValueError(f"field number {number} does not fit in 16 bits")
-            field_records.append((number, offset, length, code, flags, message_index))
+            field_records.append((number, field_name, code | flags << 4, message_index))
             field_count += 1
-        offset, length = intern(name)
-        message_records.append((offset, length, start, len(field_records) - start))
+        message_records.append((name, start, len(field_records) - start))
+
+    used = [name for _, name, _, _ in field_records] + order
+    blob = one_text(set(used))
+    if len(blob) > 0xFFFF or len(field_records) > 0xFFFF or max(map(len, used)) > 0xFF:
+        raise ValueError("the schema has outgrown its records")
 
     lines = [
         "//! Message schemas of Apple Pages documents, generated by",
@@ -318,14 +354,16 @@ def main():
     ]
     if lines[-4] is None:
         raise ValueError("a name contains a double quote")
-    for offset, length, start, count in message_records:
+    for name, start, count in message_records:
+        offset, length = blob.index(name), len(name)
         lines.append(f"    MessageRecord {{ name_offset: {offset}, name_length: {length}, fields_start: {start}, fields_length: {count} }},")
     lines.append("];")
     lines.append("")
-    lines.append("/// Per message, sorted by number: (number, name offset, name length, kind, flags, nested message).")
+    lines.append("/// Per message, sorted by number: (number, name offset, name length, kind and flags, nested message).")
     lines.append("const FIELDS: &[FieldRecord] = &[")
-    for number, offset, length, code, flags, message_index in field_records:
-        lines.append(f"    FieldRecord {{ number: {number}, name_offset: {offset}, name_length: {length}, kind: {code}, flags: {flags}, message_index: {message_index} }},")
+    for number, name, kind, message_index in field_records:
+        offset, length = blob.index(name), len(name)
+        lines.append(f"    FieldRecord {{ number: {number}, name_offset: {offset}, name_length: {length}, kind: {kind}, message_index: {message_index} }},")
     lines.append("];")
     lines.append("")
     lines.append("/// Messages named in the type registry but absent from the schema sources.")
