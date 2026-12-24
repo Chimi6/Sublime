@@ -206,7 +206,9 @@ often as the options change:
 const tracer = await sublime.openTracer(bytes, "png"); // or an ImageData alone
 slider.oninput = async () => {
   const drawn = await tracer.trace({ colors: 6, smoothing: Number(slider.value) });
-  if (drawn.status === "converted-with-loss") preview.innerHTML = drawn.svg;
+  if (drawn.status !== "converted-with-loss") return;
+  URL.revokeObjectURL(preview.src); // preview is an <img>: nothing in the SVG can run
+  preview.src = URL.createObjectURL(new Blob([drawn.svg], { type: "image/svg+xml" }));
 };
 // ... when the page is done with it
 tracer.close();
