@@ -9,7 +9,12 @@ section under a version heading.
 ### Changed
 
 - More of what a picture loses is reported as a loss (exit code 2, and `--strict` now refuses the conversion), each with its count. Warnings until now: the further pages of a TIFF, and the further pictures of a HEIC file. Not said at all until now: colours written to PGM, colours and grays written to PBM (a picture that is gray, or black and white, already loses nothing), a picture scaled down to fit an icon, 16-bit samples written to HEIC at 10 bits, the further pictures of a Netpbm file, a HEIC file's image sequence, and a TIFF's transparency masks, extra channels and 16-bit palette colours.
+- An `.npz` with an array that cannot be converted beside others that can (more than two dimensions into a table or a workbook, dates or Python objects into anything) is converted without it, and the array is reported as a loss with the reason. The whole file was refused. The array alone, or picked with `--sheet`, still is.
 - A TIFF's smaller copies of a page (thumbnails, a pyramid's levels) are told from its pages, and a HEIC file's depth maps, HDR gain maps and mattes are named: warnings, since the picture is whole without them.
+
+### Fixed
+
+- An `.npz` of several arrays into Markdown, HTML and other documents, which hold its first array only, reports the others as a loss. So do several arrays in one `.npy`. They were dropped without a word, or with a warning of some bytes.
 
 ## [1.10.1] - 2026-12-24
 
