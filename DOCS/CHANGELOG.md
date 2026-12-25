@@ -6,6 +6,8 @@ section under a version heading.
 
 ## [Unreleased]
 
+## [1.10.1] - 2026-12-24
+
 ### Added
 
 - In the browser, `probe` gives a subtitle track `chapters`: `true` for the text that names an MP4's or a MOV's chapters, which was listed like any subtitles (`openDemuxer`'s tracks had it).
