@@ -16,7 +16,7 @@
 
 use crate::io::digits::Digits;
 use crate::io::scan::AsciiSearch;
-use std::collections::HashMap;
+use crate::map::HashMap;
 
 use super::codepage;
 use super::lexer::{Lexer, Token};
@@ -2971,7 +2971,7 @@ fn build_table(builder: TableBuilder) -> Option<Table> {
         row_edges.push(edges);
     }
     let mut grid: Vec<i32> = row_edges.iter().flatten().copied().collect();
-    grid.sort_unstable();
+    crate::order::sort(&mut grid);
     // Edges a few twips apart are the same edge.
     let mut merged: Vec<i32> = Vec::new();
     for edge in grid {

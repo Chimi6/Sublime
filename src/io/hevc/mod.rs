@@ -20,7 +20,7 @@ pub use decode::{DoneBand, Picture, Workspace};
 pub use params::VuiColour;
 pub use sample::Samples;
 
-use std::collections::HashMap;
+use crate::map::HashMap;
 
 use bits::Nal;
 use params::{Pps, SliceHeader, Sps};

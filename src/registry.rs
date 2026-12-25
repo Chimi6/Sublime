@@ -944,8 +944,14 @@ fn codec_plan(
     Ok(None)
 }
 
-/// Every format referenced by a registered converter, unique, sorted by id.
+/// Every format referenced by a registered converter, unique, sorted by id;
+/// gathered once.
 pub fn all_formats() -> Vec<&'static Format> {
+    static FORMATS: std::sync::OnceLock<Vec<&'static Format>> = std::sync::OnceLock::new();
+    FORMATS.get_or_init(gathered_formats).clone()
+}
+
+fn gathered_formats() -> Vec<&'static Format> {
     let mut formats: Vec<&'static Format> = Vec::new();
     for converter in CONVERTERS {
         push_unique(&mut formats, converter.from);
@@ -973,14 +979,14 @@ pub fn all_formats() -> Vec<&'static Format> {
     for format in crate::converters::subtitles::formats() {
         push_unique(&mut formats, format);
     }
-    formats.sort_by(|left, right| left.id.cmp(right.id));
     formats
 }
 
+/// Adds a format in its place by id, unless it is there.
 fn push_unique(formats: &mut Vec<&'static Format>, format: &'static Format) {
-    let already_present = formats.iter().any(|existing| existing.id == format.id);
-    if !already_present {
-        formats.push(format);
+    let place = formats.binary_search_by(|existing| existing.id.cmp(format.id));
+    if let Err(place) = place {
+        formats.insert(place, format);
     }
 }
 

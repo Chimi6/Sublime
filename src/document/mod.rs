@@ -13,7 +13,7 @@
 //! Units: points for lengths and font sizes, sRGB bytes for colors.
 
 use crate::io::digits::Digits;
-use std::collections::HashMap;
+use crate::map::HashMap;
 
 pub mod from_events;
 pub mod left_out;

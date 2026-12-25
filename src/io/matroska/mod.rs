@@ -111,6 +111,8 @@ pub mod ids {
     pub const CUE_TRACK_POSITIONS: u32 = 0xB7;
     pub const CUE_TRACK: u32 = 0xF7;
     pub const CUE_CLUSTER_POSITION: u32 = 0xF1;
+    pub const CUE_RELATIVE_POSITION: u32 = 0xF0;
+    pub const CUE_DURATION: u32 = 0xB2;
 
     pub const ATTACHMENTS: u32 = 0x1941_A469;
     pub const ATTACHED_FILE: u32 = 0x61A7;

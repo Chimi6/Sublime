@@ -7,7 +7,7 @@
 //! back to a pool for a later band: a 48-megapixel photo holds a few
 //! bands, not its canvas, and allocates them once.
 
-use std::collections::HashMap;
+use crate::map::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
 use super::rgb::Converter;
@@ -84,8 +84,8 @@ pub(super) fn stream_grid(
             bands.tile = Some((tile.height, Planes::blank(0, 0, tile)));
         }
         let band = match bands.filling.entry(row) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
+            crate::map::Entry::Occupied(entry) => entry.into_mut(),
+            crate::map::Entry::Vacant(entry) => {
                 let rows = top + band_rows(grid, row, tile.height);
                 let planes = take_buffer(&mut bands.pool, grid.width, rows, tile);
                 entry.insert(Band { planes, tiles: 0 })

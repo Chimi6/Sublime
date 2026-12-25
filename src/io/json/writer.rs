@@ -19,6 +19,13 @@ pub struct JsonWriter<W: Write> {
     needs_comma: Vec<bool>,
 }
 
+impl<'w> JsonWriter<&'w mut dyn Write> {
+    /// A writer into anything, compiled once for all of them.
+    pub fn to(sink: &'w mut dyn Write) -> Self {
+        JsonWriter::new(sink)
+    }
+}
+
 impl<W: Write> JsonWriter<W> {
     pub fn new(sink: W) -> Self {
         JsonWriter {

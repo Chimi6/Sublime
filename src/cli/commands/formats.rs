@@ -55,7 +55,7 @@ fn render_human() -> String {
 fn render_json() -> String {
     let mut buffer: Vec<u8> = Vec::new();
     {
-        let mut writer = JsonWriter::new(&mut buffer);
+        let mut writer = JsonWriter::to(&mut buffer);
         let _ = writer.begin_array();
         for format in registry::all_formats() {
             let _ = writer.begin_object();

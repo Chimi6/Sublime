@@ -69,7 +69,7 @@ pub static NUMBERS_TO_XLSX: NumbersTo = NumbersTo {
     name: "numbers-to-xlsx",
     to: &formats::XLSX,
     target: Target::Xlsx,
-    note: "each table a worksheet (or the one --sheet picks); numbers, dates, and booleans as cells of their type, everything else as text; merged cells kept; formatting, formulas, charts, and pictures are dropped",
+    note: "each table a worksheet (or the one --sheet picks); numbers, dates, and booleans as cells of their type, everything else as text; merged cells kept; formatting, formulas, charts, and pictures are dropped; text of more than 32,767 characters in a cell is cut there",
 };
 
 impl Converter for NumbersTo {
@@ -193,7 +193,7 @@ impl NumbersTo {
 
 /// Each cell format's Excel form, worked out once per format.
 pub(crate) type ExcelCodes =
-    std::collections::HashMap<*const CellFormat, (Excel, Option<std::rc::Rc<str>>)>;
+    crate::map::HashMap<*const CellFormat, (Excel, Option<std::rc::Rc<str>>)>;
 
 /// Days from Excel's day zero (1899-12-30) to 2001-01-01, Numbers' epoch.
 const EXCEL_DAYS_TO_2001: f64 = 36_892.0;

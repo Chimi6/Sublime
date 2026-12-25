@@ -2,7 +2,7 @@
 //! lays it out: equal scalars are one object, and a dictionary's keys are
 //! numbered before its values.
 
-use std::collections::HashMap;
+use crate::map::HashMap;
 
 use crate::io::plist::{EPOCH_2001, uid};
 use crate::value::number::{Place, Tally, place};

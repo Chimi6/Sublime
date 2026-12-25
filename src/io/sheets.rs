@@ -8,7 +8,7 @@
 //! will be, and hand back what they did (`Overflows`), which the converter
 //! reports.
 
-use std::collections::HashSet;
+use crate::map::HashSet;
 
 /// A merged range as (row, column, rows, columns), from 0.
 pub type Merge = (usize, usize, usize, usize);
@@ -90,6 +90,11 @@ pub enum FirstRow {
 pub const EXCEL_ROWS: usize = 1_048_576;
 pub const EXCEL_COLUMNS: usize = 16_384;
 
+/// The most characters a cell of Excel's holds, counted as Excel does, in
+/// UTF-16 units: it repairs, or refuses, a file with more. Neither
+/// OpenDocument nor Numbers states such a limit.
+pub const EXCEL_CELL_UNITS: usize = 32_767;
+
 /// The furthest row a reader makes blank or repeated rows up to: past
 /// `EXCEL_ROWS`, so that a longer sheet reads as it is, and few enough
 /// that one row number or repeat in a damaged file does not make billions.
@@ -126,6 +131,8 @@ pub struct Overflow {
     /// columns a row has.
     pub left_out: u64,
     pub widest: usize,
+    /// Cells whose text was cut to what a cell holds.
+    pub cut_cells: u64,
     /// The sheet's most rows and columns.
     pub most_rows: usize,
     pub most_columns: usize,
@@ -189,7 +196,7 @@ impl Extent {
     #[inline(never)]
     fn end(&mut self) {
         let table = std::mem::take(&mut self.table);
-        if table.further > 0 || table.left_out > 0 {
+        if table.further > 0 || table.left_out > 0 || table.cut_cells > 0 {
             self.done.0.push(table);
         }
     }
@@ -218,6 +225,11 @@ impl Extent {
             self.has_typed |= !is_text;
         }
         true
+    }
+
+    /// The text of a cell was cut.
+    pub fn cut_cell(&mut self) {
+        self.table.cut_cells += 1;
     }
 
     /// Whether a further sheet starts with the first row again.

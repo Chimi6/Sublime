@@ -5,7 +5,7 @@
 //! page setup with its headers and footers), `meta.xml`, the pictures,
 //! and each formula as an embedded formula object.
 
-use std::collections::HashMap;
+use crate::map::HashMap;
 use std::fmt::Write as _;
 use std::io;
 
@@ -267,7 +267,7 @@ impl<'d> OdtWriter<'d> {
         let mut out = String::new();
         let document = self.document;
         // Floating objects no paragraph anchors sit on their pages.
-        let mut anchored = std::collections::HashSet::new();
+        let mut anchored = crate::map::HashSet::new();
         for section in &document.sections {
             collect_anchors(&section.blocks, &mut anchored);
         }
@@ -1489,7 +1489,7 @@ impl<'d> OdtWriter<'d> {
 }
 
 /// The floating objects anchored in `blocks`' runs.
-fn collect_anchors(blocks: &[Block], anchored: &mut std::collections::HashSet<u32>) {
+fn collect_anchors(blocks: &[Block], anchored: &mut crate::map::HashSet<u32>) {
     for block in blocks {
         match block {
             Block::Paragraph(paragraph) => {

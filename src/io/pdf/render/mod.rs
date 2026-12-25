@@ -33,6 +33,7 @@ use crate::draw::list::Item;
 use crate::image::ColorType;
 use crate::image::size::ResizeOptions;
 use crate::io::font::Font;
+use crate::io::orient::Oriented;
 use crate::io::pdf::PdfError;
 use crate::io::pdf::document::{Document, Index, Page};
 use crate::io::pdf::filter;
@@ -213,8 +214,9 @@ impl<B: AsRef<[u8]>> OpenPdf<B> {
     }
 
     /// The picture that is all a page shows, when it is one picture set
-    /// upright over the whole of it (a scan, or an image made a PDF), with
-    /// at most unseen text: its dictionary and where its data lies.
+    /// over the whole of it (a scan, or an image made a PDF), upright or
+    /// turned by quarters, with at most unseen text: its dictionary, where
+    /// its data lies and how it is turned.
     pub fn only_picture(&mut self, page: usize) -> Option<OnlyPicture> {
         self.with(|document, _, pages, _| {
             let page = chosen(pages, page).ok()?;
@@ -223,27 +225,31 @@ impl<B: AsRef<[u8]>> OpenPdf<B> {
         .ok()?
     }
 
-    /// Hands on the pixels of such a picture as the file has them.
+    /// Hands on the pixels of such a picture, upright: as the file has them,
+    /// moved to where the page shows them.
     pub fn picture_rows(
         &mut self,
         picture: &OnlyPicture,
         sink: &mut dyn RowSink,
     ) -> Result<PdfNotes, RowsError> {
+        let turned = Some(picture.orientation).filter(|orientation| *orientation != 1);
+        let mut upright = Oriented::new(sink, turned);
         let rows = self.with(|document, _, _, _| {
             crate::io::pdf::reader::picture_rows(
                 document,
                 &picture.dictionary,
                 picture.range.clone(),
-                sink,
+                &mut upright,
             )
         });
         rows.map_err(|error| RowsError::Png(PngError(error.0)))?
     }
 
-    /// Such a picture's own JPEG, when it is a plain one.
+    /// Such a picture's own JPEG, when it is a plain one and upright.
     pub fn picture_jpeg(&mut self, picture: &OnlyPicture) -> Option<Vec<u8>> {
         let dictionary = &picture.dictionary;
-        let is_plain = filter::filters(dictionary).len() == 1
+        let is_plain = picture.orientation == 1
+            && filter::filters(dictionary).len() == 1
             && filter::ends_in_dct(dictionary)
             && dictionary.get(b"SMask").is_none()
             && dictionary.get(b"Mask").is_none()

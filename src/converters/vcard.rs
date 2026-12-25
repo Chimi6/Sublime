@@ -316,7 +316,15 @@ impl Contacts<'_, '_> {
             }
         }
         let name = NAME_PARTS.iter().all(|part| self.cells[*part].is_empty());
-        if name && self.cells[FULL_NAME] != self.cells[ORGANIZATION] {
+        // The values of the emails and phones, which stand in for the full
+        // name of a card without one (`write_card`).
+        let reached = (self.counts[0] + self.counts[PHONES]) * 2;
+        let mut values = self.cells[SINGLE.len()..][..reached]
+            .iter()
+            .skip(1)
+            .step_by(2);
+        let stands_in = values.any(|value| *value == self.cells[FULL_NAME]);
+        if name && !stands_in && self.cells[FULL_NAME] != self.cells[ORGANIZATION] {
             // Google Contacts takes a name from its parts only.
             self.cells[FIRST_NAME] = owned(&self.cells[FULL_NAME]);
         }
@@ -577,6 +585,22 @@ fn push_list(out: &mut String, text: &str) {
     }
 }
 
+/// Whether `N` takes the full name whole, as its given name: the row has
+/// it and no parts of it, or has it as its first name too, as `vcf-to-csv`
+/// writes such a card. Address books that take names from `N` alone would
+/// show none otherwise. Where a name parts, and which part comes first, no
+/// table says ("Yamada Taro"), and one given part shows and sorts as
+/// written. A full name that is the organization's is no person's.
+fn is_whole_name(single: &[&str; SINGLE.len()]) -> bool {
+    let full = single[FULL_NAME];
+    let given = single[FIRST_NAME];
+    let others = [1, 3, 4, 5];
+    !trim(full).is_empty()
+        && full != single[ORGANIZATION]
+        && (given.is_empty() || given == full)
+        && others.iter().all(|part| single[*part].is_empty())
+}
+
 /// Writes a row as a 3.0 card, the version every address book reads.
 pub fn write_card(cells: &[(u16, &str)], writer: &mut Writer) {
     let mut single = [""; SINGLE.len()];
@@ -618,11 +642,21 @@ pub fn write_card(cells: &[(u16, &str)], writer: &mut Writer) {
     }
     writer.text("FN", &full);
     let mut value = String::new();
-    for (index, part) in NAME_PARTS.iter().enumerate() {
-        if index > 0 {
-            put(&mut value, ';');
+    // An email or phone that stood in for a name is none.
+    let stands_in = groups.iter().any(|(key, _, parts)| {
+        usize::from(key >> 12 & 7) <= PHONES && parts[0] == single[FULL_NAME]
+    });
+    if is_whole_name(&single) && !stands_in {
+        put(&mut value, ';');
+        push_escaped(&mut value, single[FULL_NAME]);
+        add(&mut value, ";;;");
+    } else {
+        for (index, part) in NAME_PARTS.iter().enumerate() {
+            if index > 0 {
+                put(&mut value, ';');
+            }
+            push_list(&mut value, single[*part]);
         }
-        push_list(&mut value, single[*part]);
     }
     writer.raw("N", &value);
     for (column, name) in [(NICKNAME, "NICKNAME"), (LABELS, "CATEGORIES")] {

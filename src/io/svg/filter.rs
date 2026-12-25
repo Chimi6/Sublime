@@ -2,7 +2,7 @@
 //! names, turned into the steps `draw::filter` runs, with every length in
 //! device pixels.
 
-use std::collections::HashMap;
+use crate::map::HashMap;
 
 use super::document::{Node, TEXT_NODE};
 use super::scene::Builder;
@@ -236,7 +236,14 @@ impl Builder<'_, '_> {
         content: impl FnOnce(&mut Self, &Context, &mut Vec<Item>),
     ) -> Vec<Item> {
         self.filters_open += 1;
-        let items = self.filtered_inside(value, index, context, content);
+        // Once: it is built where the filters want it, in one of two places.
+        let mut content = Some(content);
+        let mut content = |builder: &mut Self, context: &Context, items: &mut Vec<Item>| {
+            if let Some(content) = content.take() {
+                content(builder, context, items);
+            }
+        };
+        let items = self.filtered_inside(value, index, context, &mut content);
         self.filters_open -= 1;
         items
     }
@@ -246,7 +253,7 @@ impl Builder<'_, '_> {
         value: &str,
         index: usize,
         context: &Context,
-        content: impl FnOnce(&mut Self, &Context, &mut Vec<Item>),
+        content: &mut dyn FnMut(&mut Self, &Context, &mut Vec<Item>),
     ) -> Vec<Item> {
         let allowance = DRAW_FILTER >> (self.filters_open - 1).min(16);
         let mut parts = functions(value);

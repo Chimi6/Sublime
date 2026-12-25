@@ -8,14 +8,14 @@
 //! table is held.
 //!
 //! A table of more rows than a sheet holds continues on further sheets
-//! (`io::sheets`).
+//! (`io::sheets`); a text longer than a cell holds is cut.
 
-use std::collections::HashSet;
+use crate::map::HashSet;
 use std::io::{self, Write};
 
 use crate::io::deflate::Level;
 use crate::io::sheets::{
-    Extent, FirstRow, Merge, Overflows, SheetSize, clip_columns, split_merges,
+    EXCEL_CELL_UNITS, Extent, FirstRow, Merge, Overflows, SheetSize, clip_columns, split_merges,
 };
 use crate::io::xml::escape_text;
 use crate::io::zip::ZipWriter;
@@ -331,12 +331,29 @@ impl<W: Write> XlsxWriter<W> {
                 self.part.push_str("</v></c>");
             }
             Value::Text(text) => {
+                // A character is at least as many bytes as UTF-16 units.
+                let text = if text.len() > EXCEL_CELL_UNITS {
+                    self.cut_text(text)
+                } else {
+                    text
+                };
                 self.part
                     .push_str(" t=\"inlineStr\"><is><t xml:space=\"preserve\">");
                 escape_text(&mut self.part, &excel_escapes(text));
                 self.part.push_str("</t></is></c>");
             }
         }
+    }
+
+    /// As much of a long text as a cell holds.
+    #[cold]
+    #[inline(never)]
+    fn cut_text<'t>(&mut self, text: &'t str) -> &'t str {
+        let held = clip(text, EXCEL_CELL_UNITS);
+        if held.len() < text.len() {
+            self.extent.cut_cell();
+        }
+        held
     }
 
     /// Closes the last worksheet, writes the parts that list the sheets,

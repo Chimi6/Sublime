@@ -118,10 +118,11 @@ impl Signer {
 
 #[cfg(any(not(target_family = "wasm"), feature = "wasm-threads"))]
 mod thread {
-    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+
     use std::thread::JoinHandle;
 
     use super::Hasher;
+    use crate::channel::{Receiver, Sender, sync_channel};
 
     /// Blocks waiting to be hashed before the sender waits: memory stays
     /// bounded when the samples come faster than MD5 takes them.
@@ -134,7 +135,7 @@ mod thread {
     }
 
     pub struct Remote {
-        blocks: SyncSender<Block>,
+        blocks: Sender<Block>,
         /// Buffers the thread is done with, to be filled again.
         spare: Receiver<Block>,
         handle: JoinHandle<[u8; 16]>,
@@ -166,7 +167,7 @@ mod thread {
 
         pub fn send(&mut self, samples: &[i32]) {
             let mut block = match self.spare.try_recv() {
-                Ok(Block::Samples(block)) => block,
+                Some(Block::Samples(block)) => block,
                 _ => Vec::new(),
             };
             block.clear();
@@ -179,7 +180,7 @@ mod thread {
         pub fn send_packed(&mut self, packed: Vec<u8>) -> Vec<u8> {
             let _ = self.blocks.send(Block::Packed(packed));
             match self.spare.try_recv() {
-                Ok(Block::Packed(spare)) => spare,
+                Some(Block::Packed(spare)) => spare,
                 _ => Vec::new(),
             }
         }

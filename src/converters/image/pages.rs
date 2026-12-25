@@ -171,19 +171,15 @@ fn page_to(
                 // Its coding is one only drawing knows: at its own size, or
                 // the one asked for from that.
                 Err(_) => {
-                    let geometry = options.resize.geometry(picture.width, picture.height);
+                    let (shown_width, shown_height) = picture.shown_size();
+                    let geometry = options.resize.geometry(shown_width, shown_height);
                     let geometry = geometry.map_err(|error| malformed(PdfError(error)))?;
-                    let whole = [
-                        0.0,
-                        0.0,
-                        f64::from(picture.width),
-                        f64::from(picture.height),
-                    ];
+                    let whole = [0.0, 0.0, f64::from(shown_width), f64::from(shown_height)];
                     let (width, height) = match geometry {
                         // Cropped: the page's own shape says of what.
                         Some(geometry) if geometry.window != whole => (None, None),
                         Some(geometry) => (Some(geometry.width), Some(geometry.height)),
-                        None => (Some(picture.width), Some(picture.height)),
+                        None => (Some(shown_width), Some(shown_height)),
                     };
                     if width.is_some() {
                         size.resize = ResizeOptions {

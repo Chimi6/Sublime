@@ -96,6 +96,7 @@ struct Token<'a> {
 }
 
 impl Token<'_> {
+    #[inline(never)]
     fn is(&self, word: &str) -> bool {
         self.kind == Kind::Word && self.text.eq_ignore_ascii_case(word)
     }
@@ -535,7 +536,7 @@ fn key_parts(tokens: &[Token<'_>]) -> Vec<KeyPart> {
 fn placed(columns: Vec<Declared>, key: Key, without_rowid: bool) -> Definition {
     let mut places = vec![Place::Computed; columns.len()];
     let mut stored = 0;
-    let by_name: std::collections::HashMap<String, usize> = columns
+    let by_name: crate::map::HashMap<String, usize> = columns
         .iter()
         .enumerate()
         .rev()
@@ -546,7 +547,7 @@ fn placed(columns: Vec<Declared>, key: Key, without_rowid: bool) -> Definition {
     if without_rowid {
         // A column the key names twice is stored once, unless compared by
         // two collations.
-        let mut taken = std::collections::HashSet::new();
+        let mut taken = crate::map::HashSet::new();
         for part in &key.parts {
             let Some(index) = find(&part.name) else {
                 continue;

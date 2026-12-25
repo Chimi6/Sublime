@@ -144,6 +144,41 @@ fn outlooks_headers_are_understood() {
     assert!(convert(&vcard::CSV_TO_VCF, b"a,b\n1,2\n").is_err());
 }
 
+/// vCard 3.0 requires `N`, and some address books show and sort by it
+/// alone: a full name without parts goes there whole, as the given name.
+#[test]
+fn a_name_without_parts_is_the_given_name_whole() {
+    let table = "Name,Phone\nYamada Taro,1\n\"Lee, Ann\",2\nAcme;Sons,3\n,4\n";
+    let cards = text(&vcard::CSV_TO_VCF, table.as_bytes());
+    let names: Vec<&str> = cards.lines().filter(|line| line.starts_with('N')).collect();
+    assert_eq!(
+        names,
+        [
+            "N:;Yamada Taro;;;",
+            "N:;Lee\\, Ann;;;",
+            "N:;Acme\\;Sons;;;",
+            // No name: the number stands in for `FN` alone.
+            "N:;;;;"
+        ]
+    );
+    // There and back, the same card.
+    let rows = text(&vcard::VCF_TO_CSV, cards.as_bytes());
+    assert_eq!(text(&vcard::CSV_TO_VCF, rows.as_bytes()), cards);
+    let again = text(&vcard::VCF_TO_CSV, cards.as_bytes());
+    assert_eq!(again, rows);
+    // The organization's name is no person's, and parts are kept as given.
+    for (table, name) in [
+        ("Name,Company\nAcme,Acme\n", "N:;;;;"),
+        ("Name,Company\nAnn,Acme\n", "N:;Ann;;;"),
+        ("Name,Last Name\nAnn Lee,Lee\n", "N:Lee;;;;"),
+        ("Name,First Name\nAnn Lee,Ann\n", "N:;Ann;;;"),
+        ("First Name\n\"Ann,Mary\"\n", "N:;Ann,Mary;;;"),
+    ] {
+        let card = text(&vcard::CSV_TO_VCF, table.as_bytes());
+        assert!(card.contains(&format!("{name}\r\n")), "{table}: {card}");
+    }
+}
+
 #[test]
 fn escapes_as_address_books_write_them() {
     // Apple's and Google's exports escape the colon and the quote too.

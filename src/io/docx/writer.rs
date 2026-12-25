@@ -8,7 +8,7 @@
 //! indents, half-points for font sizes, and EMUs for drawings.
 
 use crate::io::scan::AsciiSearch;
-use std::collections::HashMap;
+use crate::map::HashMap;
 use std::fmt::Write as _;
 use std::io;
 

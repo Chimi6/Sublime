@@ -6,6 +6,28 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- In the browser, `probe` gives a subtitle track `chapters`: `true` for the text that names an MP4's or a MOV's chapters, which was listed like any subtitles (`openDemuxer`'s tracks had it).
+
+### Changed
+
+- Smaller downloads, with the same output and nothing slower: the command line is 7% smaller, `sublime.wasm` 6%, the fast and threaded modules 7% and 8%, and the bundles 3% to 8% (4% to 10% as a browser fetches them). Code that was compiled many times over is there once (`DOCS/benchmarks/size.md`).
+- Faster on the way: Pages, Numbers, and RTF read and write with 6% to 9% less work, Markdown and Word to PDF 10%, JSON to CSV 9%; in the browser a small file converts in 10% to 60% less time.
+
+### Fixed
+
+- Text of more than 32,767 characters in a cell is cut there on every way into Excel (CSV, TSV, JSON, Markdown, OpenDocument, Numbers, NumPy, SQLite and what goes through them), and the cells cut are counted as a loss (exit code 2). Excel repairs or refuses a file with more, which was written without a word, or from SQLite with a warning and exit code 0. OpenDocument and Numbers files keep such text whole.
+- SubStation Alpha (`.ass`, `.ssa`, and such tracks in Matroska) into SubRip, WebVTT and the text tracks of videos keeps bold, italic, underline and colour, from the override tags (`{\i1}`) and from each line's style. They were dropped, while the report read as if they were kept. Drawings are reported by name.
+- `cues()` in the browser gives them too, in `markup`.
+- A CSV or TSV table with a full name and no name parts (`Name,Phone`) makes contacts whose `N` holds the name whole, as the given name (`N:;Yamada Taro;;;`), where it was empty and some address books showed no name. The name is not split: which word is the family's a table does not say (`DOCS/formats/vcf.md`). Such a name with a comma in it comes back from a table as it was.
+- An MP4 or MOV cut inside a subtitle cue (`--start`, `--end`) keeps that cue and the times of those after it in FFmpeg, mpv and what is built on them: they dropped it and showed the rest early, by as much as was cut off it. The text track's first sample is now as long as what is left of it, where the edit list started partway into it. The same goes for a cue the end falls in, for the text that names chapters (FFmpeg gave a chapter before zero), and for cues given to `createMuxer`, or put into an MP4, that start before the picture and the sound; one that is over by then is reported as left out.
+- A cut of the sound alone (`--no-video`, or a file without a picture) into Matroska or WebM kept all the sound from before the cut, at time zero, when a subtitle was on the screen there.
+- Subtitles in WebM and Matroska files are in the seek index (Cues), as FFmpeg writes them: after a seek into the middle of a caption mpv shows it, where nothing came until the next one.
+- A seek for sound in a Matroska or WebM file is not led astray by the seek index's entries for subtitles.
+- A PDF page that is one scan keeps the scan's own pixels as a picture when the page or the scan on it is turned by quarters or mirrored, as an upright one did. It was drawn at 150 dots an inch, half of what most scans hold.
+- Hidden columns of an Excel file are reported (each is written like the others, no longer hidden) when the file does not say how far its sheet goes, as many programs leave out, or says too little. They came out without a word.
+
 ## [1.10.0] - 2026-12-24
 
 ### Added

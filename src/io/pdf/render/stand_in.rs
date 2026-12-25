@@ -6,8 +6,8 @@
 //! given and the machine's, and else drawn in the standard one most like
 //! it; a character those lack comes from any font that has it.
 
+use crate::map::HashMap;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 

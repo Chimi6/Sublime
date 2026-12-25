@@ -172,6 +172,7 @@ impl BoxWriter {
         BoxWriter::default()
     }
 
+    #[inline(never)]
     pub fn open(&mut self, kind: &[u8; 4]) {
         self.open.push(self.bytes.len());
         self.bytes.extend_from_slice(&[0; 4]);
@@ -179,6 +180,7 @@ impl BoxWriter {
     }
 
     /// Opens a full box: a version and 24 bits of flags after the type.
+    #[inline(never)]
     pub fn open_full(&mut self, kind: &[u8; 4], version: u8, flags: u32) {
         self.open(kind);
         self.u32(u32::from(version) << 24 | (flags & 0x00FF_FFFF));
@@ -188,6 +190,7 @@ impl BoxWriter {
     /// writer (it builds indexes, not media data) and is cut to the
     /// largest size, which no caller reaches: an index is bounded by the
     /// sample limit long before.
+    #[inline(never)]
     pub fn close(&mut self) {
         let Some(start) = self.open.pop() else {
             return;

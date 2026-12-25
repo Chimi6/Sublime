@@ -1,10 +1,14 @@
 //! Runs the built binary as a subprocess and checks stdout, stderr, and exit codes.
 #![cfg(not(feature = "trimmed"))]
 
+mod scratch;
+
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+
+use scratch::Scratch;
 
 fn binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_sublime"))
@@ -59,11 +63,8 @@ fn code(output: &Output) -> i32 {
     output.status.code().expect("exit code")
 }
 
-fn temp_path(name: &str) -> PathBuf {
-    let mut path = std::env::temp_dir();
-    let unique = format!("sublime-test-{}-{name}", std::process::id());
-    path.push(unique);
-    path
+fn temp_path(name: &str) -> Scratch {
+    Scratch::new(&format!("test-{name}"))
 }
 
 #[test]
@@ -494,7 +495,7 @@ fn pages_to_docx_via_extension() {
 
 // ---- batch conversion ----
 
-fn batch_dir(name: &str) -> PathBuf {
+fn batch_dir(name: &str) -> Scratch {
     let dir = temp_path(name);
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("in/sub")).unwrap();

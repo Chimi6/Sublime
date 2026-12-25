@@ -588,13 +588,13 @@ type Task<'a> = Box<dyn FnOnce() + Send + 'a>;
 /// each (a lone task starts none: the browser has none to start).
 /// Boxed, so the thread start is compiled once for them all.
 fn run_all(tasks: Vec<Task>) {
+    if tasks.len() <= 1 || crate::threads::NONE {
+        return tasks.into_iter().for_each(|task| task());
+    }
     let mut tasks = tasks.into_iter();
     let Some(first) = tasks.next() else {
         return;
     };
-    if tasks.len() == 0 {
-        return first();
-    }
     std::thread::scope(|scope| {
         for task in tasks {
             scope.spawn(task);

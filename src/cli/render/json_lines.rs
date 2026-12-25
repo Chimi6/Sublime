@@ -32,7 +32,7 @@ impl<W: Write> Sink for JsonLinesRenderer<W> {
 pub fn encode_event(event: &Event) -> String {
     let mut buffer: Vec<u8> = Vec::new();
     {
-        let mut writer = JsonWriter::new(&mut buffer);
+        let mut writer = JsonWriter::to(&mut buffer);
         // Writing to a Vec cannot fail; the results are ignored on purpose.
         let _ = write_event(&mut writer, event);
         let _ = writer.flush();
@@ -40,7 +40,10 @@ pub fn encode_event(event: &Event) -> String {
     String::from_utf8(buffer).unwrap_or_default()
 }
 
-fn write_event(writer: &mut JsonWriter<&mut Vec<u8>>, event: &Event) -> std::io::Result<()> {
+fn write_event(
+    writer: &mut JsonWriter<&mut dyn std::io::Write>,
+    event: &Event,
+) -> std::io::Result<()> {
     writer.begin_object()?;
     writer.key("event")?;
     match event {
@@ -204,7 +207,10 @@ fn write_event(writer: &mut JsonWriter<&mut Vec<u8>>, event: &Event) -> std::io:
     writer.end_object()
 }
 
-pub fn write_hop(writer: &mut JsonWriter<&mut Vec<u8>>, hop: &Hop) -> std::io::Result<()> {
+pub fn write_hop(
+    writer: &mut JsonWriter<&mut dyn std::io::Write>,
+    hop: &Hop,
+) -> std::io::Result<()> {
     writer.begin_object()?;
     writer.key("converter")?;
     writer.string(hop.converter)?;

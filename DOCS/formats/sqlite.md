@@ -106,8 +106,8 @@ damaged table fails the conversion, naming the table and the page;
 `--sheet` still reads the others.
 
 A table of more rows than a sheet holds continues on further sheets
-(`xlsx.md`, "Tables larger than a sheet"). A cell of more than 32,767
-characters is written with a warning that Excel does not open it.
+(`xlsx.md`, "Tables larger than a sheet"). Into Excel, text of more than
+32,767 characters is cut there, as from every other source.
 
 ## Tested
 

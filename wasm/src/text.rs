@@ -9,7 +9,7 @@
 //! start, end, identifier, settings, plain text, markup.
 
 use sublime::io::isobmff::text::SampleReader;
-use sublime::io::subtitle::{self, Cue, Dialect, Lost};
+use sublime::io::subtitle::{self, Cue, Form, Lost};
 use sublime::limits;
 use sublime::media::{Codec, Track, TrackKind, language};
 
@@ -132,7 +132,8 @@ pub fn cues(track: &Track, sampled: bool, packets: &[u8]) -> Result<Vec<u8>, Str
         true => Some(SampleReader::new(track).ok_or_else(no_text)?),
         false => None,
     };
-    let dialect: Dialect = track.codec.dialect().ok_or_else(no_text)?;
+    let dialect = track.codec.dialect().ok_or_else(no_text)?;
+    let form = Form::new(dialect, &track.config);
     for row in rows.chunks_exact(20) {
         let real = |at: usize| {
             let mut field = [0u8; 8];
@@ -148,13 +149,13 @@ pub fn cues(track: &Track, sampled: bool, packets: &[u8]) -> Result<Vec<u8>, Str
         data = after;
         match &mut reader {
             Some(reader) => reader.sample(start, end, packet, &mut found),
-            None => found.push(subtitle::decode(dialect, packet, start, end, &mut lost)),
+            None => found.push(form.decode(packet, start, end, &mut lost)),
         }
     }
     if let Some(reader) = &mut reader {
         reader.finish(&mut found);
     }
     found.retain(|cue| !cue.runs.is_empty() && cue.end > cue.start);
-    found.sort_by_key(|cue| cue.start);
+    sublime::order::sort_by_key(&mut found, |cue| cue.start);
     Ok(write(&found))
 }

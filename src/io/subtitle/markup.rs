@@ -1,6 +1,5 @@
-//! The markup inside a cue: SubRip's tags (HTML's, by custom), WebVTT's
-//! cue text, and SubStation Alpha's override blocks, read into runs and
-//! the first two written from them. Tags need not nest: each opens or
+//! The markup inside a cue: SubRip's tags (HTML's, by custom) and WebVTT's
+//! cue text, read into runs and written from them. Tags need not nest: each opens or
 //! closes one property, so the depth a file nests them to costs nothing.
 //! Every scan goes forward once.
 
@@ -454,75 +453,6 @@ pub fn vtt_text(runs: &[Run], lost: &mut Lost) -> String {
     without_empty_lines(out, "&nbsp;")
 }
 
-/// The text of a SubStation Alpha event: its override blocks left out,
-/// what is drawn (`\p1`) with them.
-pub fn ass_runs(text: &str, lost: &mut Lost) -> Vec<Run> {
-    let mut plain = String::with_capacity(text.len());
-    let mut drawing = false;
-    let mut rest = text;
-    loop {
-        let (before, block) = match rest.find('{') {
-            Some(at) => match rest[at..].split_once('}') {
-                Some((block, after)) => {
-                    let before = &rest[..at];
-                    rest = after;
-                    (before, Some(&block[1..]))
-                }
-                None => (std::mem::take(&mut rest), None),
-            },
-            None => (std::mem::take(&mut rest), None),
-        };
-        if !drawing {
-            ass_plain(before, &mut plain);
-        }
-        let Some(block) = block else {
-            break;
-        };
-        for tag in block.split('\\').skip(1) {
-            let places = ["an", "pos", "move", "a"].iter().any(|name| {
-                let value = tag.strip_prefix(name);
-                value.is_some_and(|value| {
-                    value.starts_with(|first: char| !first.is_ascii_alphabetic())
-                })
-            });
-            lost.mark(if tag.starts_with(['k', 'K']) {
-                Loss::Timing
-            } else if places {
-                Loss::Placement
-            } else {
-                Loss::Styling
-            });
-            if let Some(scale) = tag.strip_prefix('p')
-                && scale.starts_with(|first: char| first.is_ascii_digit())
-            {
-                drawing = !scale.starts_with('0');
-            }
-        }
-    }
-    let mut runs = Runs::default();
-    runs.push(&plain, Style::default());
-    runs.finish()
-}
-
-/// Text between override blocks, its escapes read.
-fn ass_plain(text: &str, out: &mut String) {
-    let mut letters = text.chars().peekable();
-    while let Some(letter) = letters.next() {
-        let escaped = match (letter, letters.peek()) {
-            ('\\', Some('N' | 'n')) => Some('\n'),
-            ('\\', Some('h')) => Some('\u{a0}'),
-            _ => None,
-        };
-        match escaped {
-            Some(meant) => {
-                letters.next();
-                out.push(meant);
-            }
-            None => out.push(letter),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,19 +518,6 @@ mod tests {
     }
 
     #[test]
-    fn substation_alpha_gives_its_text() {
-        let mut lost = Lost::default();
-        let runs = ass_runs(
-            "{\\an8\\fs20}One\\NTwo{\\p1}m 0 0 l 9 9{\\p0}\\h!",
-            &mut lost,
-        );
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].text, "One\nTwo\u{a0}!");
-        assert_eq!(lost.count(Loss::Placement), 1);
-        assert_eq!(lost.count(Loss::Styling), 1);
-    }
-
-    #[test]
     fn hostile_markup_is_read_in_one_pass() {
         // Quadratic scans over these would run for minutes.
         let mut lost = Lost::default();
@@ -617,7 +534,6 @@ mod tests {
             let text = piece.repeat((1 << 18) / piece.len());
             srt_runs(&text, &mut lost);
             vtt_runs(&text, &mut lost);
-            ass_runs(&text, &mut lost);
         }
     }
 }

@@ -165,6 +165,8 @@ impl fmt::Display for AudioError {
 impl std::error::Error for AudioError {}
 
 impl From<io::Error> for AudioError {
+    #[cold]
+    #[inline(never)]
     fn from(error: io::Error) -> AudioError {
         // A source that ends inside a structure is the file's fault.
         if error.kind() == io::ErrorKind::UnexpectedEof {

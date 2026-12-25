@@ -3,7 +3,7 @@
 //! containers, try new block starts, then add the line's text to the tip.
 //! Inline content stays as text here; `inline` parses it later.
 
-use std::collections::HashMap;
+use crate::map::HashMap;
 
 use super::Alignment;
 use crate::io::scan::{find_byte, find_line_ending};

@@ -199,7 +199,7 @@ fn report_error(error: &CliError, log_format: LogFormat) {
         LogFormat::Json => {
             let mut buffer: Vec<u8> = Vec::new();
             {
-                let mut writer = crate::io::json::JsonWriter::new(&mut buffer);
+                let mut writer = crate::io::json::JsonWriter::to(&mut buffer);
                 let _ = writer.begin_object();
                 let _ = writer.key("event");
                 let _ = writer.string("error");

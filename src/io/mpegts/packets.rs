@@ -140,6 +140,7 @@ impl PacketReader {
 
     /// Moves what is held to the window's front and reads more behind
     /// it.
+    #[inline(never)]
     fn refill(&mut self, source: &mut Source<'_>) -> Result<(), MediaError> {
         if self.at_end {
             return Ok(());

@@ -260,6 +260,7 @@ type Feed<'a> = dyn FnMut(&mut dyn RowSink, &mut Context<'_>) -> Result<(), Conv
 
 /// Makes the writer of `write` over `output`, with the options'
 /// quality and effort, and has `feed` fill it.
+#[inline(never)]
 fn write_rows(
     write: ImageFormat,
     output: &mut dyn Write,

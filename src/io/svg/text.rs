@@ -756,8 +756,8 @@ impl Builder<'_, '_> {
         // Marks go where the letters they are set on went.
         if glyphs.iter().any(|glyph| glyph.attached.is_some()) {
             let mut order: Vec<usize> = (0..glyphs.len()).collect();
-            order.sort_by_key(|at| glyphs[*at].first);
-            let mut places = std::collections::HashMap::new();
+            crate::order::sort_by_key(&mut order, |at| glyphs[*at].first);
+            let mut places = crate::map::HashMap::new();
             for at in order {
                 let glyph = &mut glyphs[at];
                 if let Some((base, dx, dy)) = glyph.attached

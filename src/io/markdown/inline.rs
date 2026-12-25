@@ -3,8 +3,8 @@
 //! stack for links), and emits the event stream.
 
 use crate::io::scan::AsciiSearch;
+use crate::map::HashMap;
 use std::borrow::Cow;
-use std::collections::HashMap;
 
 use super::block::{Cell, Document, Kind, Line, Node, Reference, join_lines, split_table_row_into};
 use crate::io::scan::find_any_of3;

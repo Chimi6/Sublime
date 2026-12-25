@@ -276,8 +276,10 @@ mod containers {
 
     /// A Matroska file of one MP3 track, a cluster every two seconds,
     /// its block times in milliseconds; with Cues named by a seek head
-    /// when `cued`.
-    fn matroska(frames: &[&[u8]], cued: bool) -> Vec<u8> {
+    /// when `cued`. With `texts` a subtitle track is there too, and the
+    /// Cues are as a video's: none of the sound's, those of a third track,
+    /// and one of the subtitles' at each time, whose cluster lies far on.
+    fn matroska(frames: &[&[u8]], cued: bool, texts: bool) -> Vec<u8> {
         let header = element(
             0x1A45_DFA3,
             &[element(0x4282, b"matroska"), unsigned(0x4287, 4)].concat(),
@@ -292,7 +294,17 @@ mod containers {
             element(0xE1, &audio),
         ]
         .concat();
-        let tracks = element(0x1654_AE6B, &element(0xAE, &entry));
+        let mut entries = element(0xAE, &entry);
+        if texts {
+            let entry = [
+                unsigned(0xD7, 2),
+                unsigned(0x73C5, 2),
+                unsigned(0x83, 0x11),
+                element(0x86, b"S_TEXT/UTF8"),
+            ];
+            entries.extend(element(0xAE, &entry.concat()));
+        }
+        let tracks = element(0x1654_AE6B, &entries);
         // The seek head is as long either way: its position takes
         // eight bytes.
         let seek_head = |cues: u64| {
@@ -320,9 +332,17 @@ mod containers {
                 body.extend(element(0xA3, &block));
             }
             clusters.extend(element(0x1F43_B675, &body));
-            let positions = [unsigned(0xF7, 1), unsigned(0xF1, position as u64)].concat();
-            let point = [unsigned(0xB3, time), element(0xB7, &positions)].concat();
-            cues.extend(element(0xBB, &point));
+            let mut point = |track: u64, position: u64| {
+                let positions = [unsigned(0xF7, track), unsigned(0xF1, position)].concat();
+                let point = [unsigned(0xB3, time), element(0xB7, &positions)].concat();
+                cues.extend(element(0xBB, &point));
+            };
+            if texts {
+                point(3, position as u64);
+                point(2, position as u64 + (4 << 20));
+            } else {
+                point(1, position as u64);
+            }
         }
         let mut segment = Vec::new();
         if cued {
@@ -341,10 +361,12 @@ mod containers {
     #[test]
     fn matroska_is_sought_by_its_cues_or_its_cluster_headers() {
         let frames = mp3_frames(constant_mp3());
-        let cued = matroska(&frames, true);
+        let cued = matroska(&frames, true, false);
         assert!(cued.len() > 5 << 20, "{}", cued.len());
         deep_span_is_cheap_and_exact("mp3 in matroska, cued", &cued, 44_100.0, 700 << 10);
-        let walked = matroska(&frames, false);
+        let texts = matroska(&frames, true, true);
+        deep_span_is_cheap_and_exact("mp3 beside subtitles", &texts, 44_100.0, 700 << 10);
+        let walked = matroska(&frames, false, false);
         deep_span_is_cheap_and_exact("mp3 in matroska, no cues", &walked, 44_100.0, 700 << 10);
     }
 

@@ -146,8 +146,14 @@ Numbers writers share one rule (`src/io/sheets.rs`), whatever the source.
   repeated with it, one row tall.
 - **Number formats** are each cell's own and go with it. Column widths and
   frozen panes are not read from any source, so there are none to carry.
-- **The report.** Both are losses (exit code 2). Rows are all there after a
+- **The report.** All are losses (exit code 2). Rows are all there after a
   split, but the file no longer says that its sheets are one table.
+- **Text.** A cell of Excel's holds 32,767 characters, counted in UTF-16
+  units, and a file with more in one is repaired or refused. A longer text
+  is cut there, never inside a character, and the cells cut are counted in
+  the report. OpenDocument's format and Numbers' state no limit to a
+  cell's text, and none is applied to them; Excel, opening an `.ods`, has
+  its own.
 - **Reading back** does not join the sheets: `Sales (2)` may as well be a
   sheet somebody named so, with its own header. To CSV they are a file each.
 - **Memory** is as for a small table in the streaming writers: the sheet is

@@ -134,7 +134,7 @@ fn master(rate: u32, spectrum: &Spectrum) -> Result<(i32, i32, Vec<i32>), Invali
     let mut k2 = match spectrum.stop {
         0..=13 => {
             let mut widths = log_bands(stop_min, 64, 13);
-            widths.sort_unstable();
+            crate::order::sort(&mut widths);
             stop_min + widths[..usize::from(spectrum.stop)].iter().sum::<i32>()
         }
         14 => 2 * k0,
@@ -186,7 +186,7 @@ fn master(rate: u32, spectrum: &Spectrum) -> Result<(i32, i32, Vec<i32>), Invali
             return Err(Invalid);
         }
         let mut low_widths = log_bands(k0, k1, first as usize);
-        low_widths.sort_unstable();
+        crate::order::sort(&mut low_widths);
         let widest_low = low_widths.last().copied().unwrap_or(0);
         let mut edges = accumulate(k0, &low_widths).ok_or(Invalid)?;
         if two_regions {
@@ -202,14 +202,14 @@ fn master(rate: u32, spectrum: &Spectrum) -> Result<(i32, i32, Vec<i32>), Invali
             let mut high_widths = log_bands(k1, k2, second as usize);
             let narrowest = high_widths.iter().copied().min().unwrap_or(0);
             if narrowest < widest_low {
-                high_widths.sort_unstable();
+                crate::order::sort(&mut high_widths);
                 let last = high_widths.len() - 1;
                 let change =
                     (widest_low - high_widths[0]).min((high_widths[last] - high_widths[0]) >> 1);
                 high_widths[0] += change;
                 high_widths[last] -= change;
             }
-            high_widths.sort_unstable();
+            crate::order::sort(&mut high_widths);
             let high = accumulate(k1, &high_widths).ok_or(Invalid)?;
             edges.extend_from_slice(&high[1..]);
         }

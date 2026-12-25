@@ -1,7 +1,6 @@
 //! JSON -> CSV. Two passes: collect keys, then write rows. Runs in constant
 //! memory from a file; buffers once from a stream.
 
-use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 
 use crate::converter::{
@@ -12,6 +11,7 @@ use crate::format::Format;
 use crate::format::formats;
 use crate::io::csv::CsvWriter;
 use crate::io::json::{JsonTokenizer, JsonWriter, Token};
+use crate::map::{HashMap, HashSet};
 
 const PROGRESS_INTERVAL: u64 = 4096;
 const FIDELITY_NOTE: &str = "nested values are written as JSON text, non-string scalars are written as their JSON text, null becomes an empty cell, and objects with differing key sets get empty cells for missing keys";
@@ -178,7 +178,7 @@ fn object_members(source: &mut dyn Read) -> Result<Vec<(String, Vec<u8>)>, Conve
                 }
                 let mut bytes = Vec::new();
                 {
-                    let mut writer = JsonWriter::new(&mut bytes);
+                    let mut writer = JsonWriter::to(&mut bytes);
                     crate::io::json::copy::copy_value(&mut tokens, value, &mut writer)?;
                     writer.flush()?;
                 }
@@ -195,7 +195,7 @@ fn object_members(source: &mut dyn Read) -> Result<Vec<(String, Vec<u8>)>, Conve
     Ok(members)
 }
 
-const JSON_TO_XLSX_NOTE: &str = crate::converters::sheets::sheet_note!(
+const JSON_TO_XLSX_NOTE: &str = crate::converters::sheets::workbook_note!(
     "an array of objects as one sheet, an object of such arrays as a sheet per member; keys become the header row, nested values JSON text, decimals numbers, ISO date strings dates (JSON true and false stay text: a workbook boolean reads back as TRUE), and objects with differing key sets get empty cells for missing keys"
 );
 
@@ -546,7 +546,7 @@ fn render_value<R: Read>(
     out: &mut String,
 ) -> Result<(), ConvertError> {
     let mut buffer: Vec<u8> = Vec::new();
-    let mut writer = JsonWriter::new(&mut buffer);
+    let mut writer = JsonWriter::to(&mut buffer);
     let mut frames: Vec<Frame> = Vec::new();
     let mut token = first;
     loop {

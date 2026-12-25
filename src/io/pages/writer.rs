@@ -5,8 +5,8 @@
 //! setting the text and one paragraph-style run per paragraph. Everything the
 //! template already holds (the named styles, page setup) is reused.
 
+use crate::map::{HashMap, HashSet};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 
 mod numbers;
 pub use numbers::{
@@ -666,7 +666,7 @@ fn rebuild_body(
     append_to_zorder(package, &anchored_shapes)?;
     move_behind_text(package, &behind)?;
     // Attachments anchor by ascending character offset in one table.
-    anchors.sort_by_key(|(offset, _)| *offset);
+    crate::order::sort_by_key(&mut anchors, |(offset, _)| *offset);
 
     // Comment and change authors, one annotation author per name.
     let author_names: Vec<&str> = document
@@ -1390,7 +1390,7 @@ fn reuse_table(
             })
             .collect();
         let mut distinct = looks.clone();
-        distinct.sort_by_key(|(fill, alignment, padding)| {
+        crate::order::sort_by_key(&mut distinct, |(fill, alignment, padding)| {
             (
                 fill.map(|color| (color.red, color.green, color.blue)),
                 *alignment,
@@ -2845,7 +2845,7 @@ fn rebuild_message(
             fields.push((*number, *node));
         }
     }
-    fields.sort_by_key(|(number, _)| *number);
+    crate::order::sort_by_key(&mut fields, |(number, _)| *number);
 
     let mut chain = Chain::new();
     for (number, value) in fields {
@@ -3595,7 +3595,7 @@ fn build_storage(
 /// the canonical order Pages writes.
 fn sorted_chain(tree: &mut Tree, message: MessageRef, first: u32) -> Result<u32, PackageError> {
     let mut entries: Vec<TreeEntry> = tree.chain(first).map(|(_, entry)| *entry).collect();
-    entries.sort_by_key(|entry| entry.number);
+    crate::order::sort_by_key(&mut entries, |entry| entry.number);
     let mut chain = Chain::new();
     for mut entry in entries {
         entry.next = NONE;
@@ -4063,8 +4063,8 @@ impl TableMark {
 
     /// Row-major indices of the cells merged regions cover (every cell of a
     /// region but its top-left origin).
-    fn covered(&self) -> std::collections::HashSet<usize> {
-        let mut covered = std::collections::HashSet::new();
+    fn covered(&self) -> crate::map::HashSet<usize> {
+        let mut covered = crate::map::HashSet::new();
         for &(row, column, rows, columns) in &self.merges {
             for r in row..row + rows {
                 for c in column..column + columns {
@@ -6670,6 +6670,8 @@ fn tree_error(error: TreeError) -> PackageError {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn malformed(what: &'static str) -> PackageError {
     PackageError::Malformed {
         stream: "writer".to_string(),
@@ -7388,7 +7390,7 @@ fn reconcile_components(package: &mut Package) -> Result<usize, PackageError> {
                 .ok_or_else(|| malformed("ComponentInfo has no object_uuid_map_entries"))?;
             fields.push((number, Node::Message(chain.first)));
         }
-        fields.sort_by_key(|(number, _)| *number);
+        crate::order::sort_by_key(&mut fields, |(number, _)| *number);
         let mut added_entries: Vec<(u32, u32)> = Vec::with_capacity(fields.len());
         for (number, value) in fields {
             let slot = component
@@ -9889,7 +9891,7 @@ fn register_in_stylesheet(
             }
         }
     }
-    fields.sort_by_key(|(number, _)| *number);
+    crate::order::sort_by_key(&mut fields, |(number, _)| *number);
     let mut chain = Chain::new();
     for (number, value) in fields {
         let slot = sheet_ref
@@ -10156,7 +10158,7 @@ fn write_text_boxes(
         .map(|text_box| shape_look(text_box.fill, text_box.line, text_box.ends))
         .filter(|look| look.0.is_some() || look.1.is_some())
         .collect();
-    looks.sort_by_key(|(fill, line, ends)| {
+    crate::order::sort_by_key(&mut looks, |(fill, line, ends)| {
         let color = |color: Option<crate::document::Color>| {
             color.map(|color| (color.red, color.green, color.blue))
         };
@@ -11060,7 +11062,7 @@ fn synthesize_list_styles(
         .filter_map(|mark| mark.list.as_ref().map(|item| (item, mark.list_indents)))
         .chain(nested.iter().map(|(item, indents)| (item, *indents)))
         .collect();
-    used.sort_by_key(|(item, indents)| (item.style, *indents));
+    crate::order::sort_by_key(&mut used, |(item, indents)| (item.style, *indents));
     used.dedup_by_key(|(item, indents)| (item.style, *indents));
     // The em the text gap is measured in: the body text's size.
     let em = default_font_size(document);
@@ -12628,7 +12630,7 @@ fn build_comment_objects(
         });
         entries.push((start, length, highlight_id));
     }
-    entries.sort_by_key(|(start, _, _)| *start);
+    crate::order::sort_by_key(&mut entries, |(start, _, _)| *start);
     Ok((objects, entries))
 }
 

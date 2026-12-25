@@ -315,13 +315,13 @@ impl ImageSource for FileImages {
 /// showing past them (a floating copy).
 struct ModelImages<'d> {
     document: &'d Document,
-    sizes: std::collections::HashMap<usize, (Vec<(f64, f64)>, usize)>,
+    sizes: crate::map::HashMap<usize, (Vec<(f64, f64)>, usize)>,
 }
 
 impl<'d> ModelImages<'d> {
     fn new(document: &'d Document) -> ModelImages<'d> {
-        let mut sizes: std::collections::HashMap<usize, (Vec<(f64, f64)>, usize)> =
-            std::collections::HashMap::new();
+        let mut sizes: crate::map::HashMap<usize, (Vec<(f64, f64)>, usize)> =
+            crate::map::HashMap::new();
         for image in &document.images {
             if image.width > 0.0 && image.height > 0.0 {
                 sizes

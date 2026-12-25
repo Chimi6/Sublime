@@ -5,7 +5,7 @@
 //! light screen would match, `@font-face` is kept for the text, and other
 //! pseudo-classes and at-rules match nothing.
 
-use std::collections::HashMap;
+use crate::map::HashMap;
 use std::rc::Rc;
 
 use crate::limits::{Budget, LimitError};
@@ -136,7 +136,7 @@ impl Sheet {
         }
         // A rule several of whose selectors match counts once, with the
         // most specific: the later of its places overrides alike.
-        found.sort_unstable();
+        crate::order::sort(&mut found);
         for (_, rule) in &found {
             budget.take(self.rules[*rule].declarations.len() as u64)?;
         }

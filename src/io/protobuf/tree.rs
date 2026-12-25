@@ -888,8 +888,7 @@ mod tests {
                 number: 1,
                 message_index: 0,
                 name_length: 5,
-                kind: 1,
-                flags: 3,
+                kind: 1 | 3 << 4,
             },
             FieldRecord {
                 name_offset: 5,
@@ -897,7 +896,6 @@ mod tests {
                 message_index: 0,
                 name_length: 4,
                 kind: 9,
-                flags: 0,
             },
             FieldRecord {
                 name_offset: 9,
@@ -905,7 +903,6 @@ mod tests {
                 message_index: 0,
                 name_length: 5,
                 kind: 12,
-                flags: 0,
             },
             FieldRecord {
                 name_offset: 14,
@@ -913,7 +910,6 @@ mod tests {
                 message_index: 0,
                 name_length: 6,
                 kind: 11,
-                flags: 0,
             },
             FieldRecord {
                 name_offset: 20,
@@ -921,7 +917,6 @@ mod tests {
                 message_index: 0,
                 name_length: 5,
                 kind: 2,
-                flags: 0,
             },
             FieldRecord {
                 name_offset: 25,
@@ -929,7 +924,6 @@ mod tests {
                 message_index: 0,
                 name_length: 5,
                 kind: 7,
-                flags: 0,
             },
         ],
     };

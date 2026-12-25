@@ -60,20 +60,20 @@ impl Residue {
                 ))
             }
         };
-        let kind = reader.read(16).ok_or_else(cut)?;
+        let kind = reader.field(16).ok_or_else(cut)?;
         if kind > 2 {
             return Err(damaged("a residue of an unknown type"));
         }
-        let begin = reader.read(24).ok_or_else(cut)? as usize;
-        let end = reader.read(24).ok_or_else(cut)? as usize;
-        let partition_size = reader.read(24).ok_or_else(cut)? as usize + 1;
-        let classifications = reader.read(6).ok_or_else(cut)? + 1;
-        let classbook = book(reader.read(8).ok_or_else(cut)?)?;
+        let begin = reader.field(24).ok_or_else(cut)? as usize;
+        let end = reader.field(24).ok_or_else(cut)? as usize;
+        let partition_size = reader.field(24).ok_or_else(cut)? as usize + 1;
+        let classifications = reader.field(6).ok_or_else(cut)? + 1;
+        let classbook = book(reader.field(8).ok_or_else(cut)?)?;
         let mut cascades = Vec::with_capacity(classifications as usize);
         for _ in 0..classifications {
-            let low = reader.read(3).ok_or_else(cut)?;
-            let high = if reader.flag().ok_or_else(cut)? {
-                reader.read(5).ok_or_else(cut)?
+            let low = reader.field(3).ok_or_else(cut)?;
+            let high = if reader.mark().ok_or_else(cut)? {
+                reader.field(5).ok_or_else(cut)?
             } else {
                 0
             };
@@ -85,7 +85,7 @@ impl Residue {
             let mut stage = [None; 8];
             for (pass, slot) in stage.iter_mut().enumerate() {
                 if cascade & 1 << pass != 0 {
-                    *slot = Some(book(reader.read(8).ok_or_else(cut)?)?);
+                    *slot = Some(book(reader.field(8).ok_or_else(cut)?)?);
                     passes = passes.max(pass + 1);
                 }
             }

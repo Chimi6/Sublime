@@ -163,6 +163,13 @@ pub fn entry_kind(track: &Track) -> Option<[u8; 4]> {
     }
 }
 
+/// Whether `track`'s samples are text that says nothing of when it is
+/// shown (`tx3g`, `text`, `wvtt`): one may be made shorter as it stands.
+pub fn is_rewritable(track: &Track) -> bool {
+    let kind = entry_kind(track);
+    kind.is_some_and(|kind| matches!(&kind, b"tx3g" | b"text" | b"wvtt"))
+}
+
 /// Whether a `tx3g` track's entry says its samples are forced.
 pub fn is_forced(track: &Track) -> bool {
     if entry_kind(track) != Some(*b"tx3g") {
@@ -417,7 +424,7 @@ fn timed_runs(data: &[u8], own: Style, own_colour: [u8; 3], lost: &mut Lost) -> 
         runs.push(&text, own);
         return runs.finish();
     }
-    records.sort_by_key(|(from, _, _)| *from);
+    crate::order::sort_by_key(&mut records, |(from, _, _)| *from);
     let mut records = records.into_iter().peekable();
     let mut start = 0;
     let mut current = own;
@@ -753,6 +760,12 @@ impl CueLane {
             repeated: 0,
             lost: Lost::default(),
         }
+    }
+
+    /// The bytes of a sample that shows nothing: a length of zero, or a
+    /// `vtte` box.
+    pub fn blank_size(&self) -> u32 {
+        if self.webvtt { 8 } else { 2 }
     }
 
     /// Takes the next cue (its times in microseconds). One with nothing

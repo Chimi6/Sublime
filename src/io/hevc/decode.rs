@@ -792,7 +792,7 @@ impl Decoder {
         let mut senders = Vec::new();
         let mut receivers = vec![None];
         for _ in 1..rows {
-            let (sender, receiver) = std::sync::mpsc::channel::<RowUpdate>();
+            let (sender, receiver) = crate::channel::channel::<RowUpdate>();
             senders.push(Some(sender));
             receivers.push(Some(receiver));
         }
@@ -861,8 +861,8 @@ fn decode_row(
     data: &[u8],
     start: usize,
     slice_qp: i32,
-    above: Option<std::sync::mpsc::Receiver<RowUpdate>>,
-    below: Option<std::sync::mpsc::Sender<RowUpdate>>,
+    above: Option<crate::channel::Receiver<RowUpdate>>,
+    below: Option<crate::channel::Sender<RowUpdate>>,
 ) -> Result<(), HevcError> {
     let row = parts.row;
     let width_ctbs = layout.width_ctbs;
@@ -1025,12 +1025,60 @@ struct RowRecords<'a> {
     unfiltered: bool,
 }
 
+/// What is held of some CTB rows, all near each other, by row.
+struct ByRow<Held> {
+    /// The row of the first in `held`.
+    first: usize,
+    held: std::collections::VecDeque<Option<Held>>,
+}
+
+impl<Held> ByRow<Held> {
+    fn new() -> ByRow<Held> {
+        ByRow {
+            first: 0,
+            held: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn get(&self, row: usize) -> Option<&Held> {
+        self.held.get(row.checked_sub(self.first)?)?.as_ref()
+    }
+
+    fn get_mut(&mut self, row: usize) -> Option<&mut Held> {
+        self.held.get_mut(row.checked_sub(self.first)?)?.as_mut()
+    }
+
+    fn insert(&mut self, row: usize, held: Held) {
+        if self.held.is_empty() {
+            self.first = row;
+        }
+        while row < self.first {
+            self.held.push_front(None);
+            self.first -= 1;
+        }
+        while self.held.len() <= row - self.first {
+            self.held.push_back(None);
+        }
+        self.held[row - self.first] = Some(held);
+    }
+
+    fn remove(&mut self, row: usize) -> Option<Held> {
+        let place = row.checked_sub(self.first)?;
+        let held = self.held.get_mut(place)?.take();
+        while let Some(None) = self.held.front() {
+            self.held.pop_front();
+            self.first += 1;
+        }
+        held
+    }
+}
+
 /// The rows the filters can read around a band: the picture's layout and
 /// slices, and the records of the decoded rows still held.
 struct Window<'w, 'a> {
     layout: &'a Layout,
     slices: &'a [SliceHeader],
-    rows: &'w std::collections::BTreeMap<usize, RowRecords<'a>>,
+    rows: &'w ByRow<RowRecords<'a>>,
 }
 
 impl Neighbourhood for Window<'_, '_> {
@@ -1041,7 +1089,7 @@ impl Neighbourhood for Window<'_, '_> {
     fn unit(&self, x: usize, y: usize) -> Unit {
         let row = y >> self.layout.ctb_log2;
         let top = (row << self.layout.ctb_log2) >> 2;
-        self.rows.get(&row).map_or(Unit::default(), |records| {
+        self.rows.get(row).map_or(Unit::default(), |records| {
             records.units[((y >> 2) - top) * self.layout.units_wide + (x >> 2)]
         })
     }
@@ -1049,7 +1097,7 @@ impl Neighbourhood for Window<'_, '_> {
     fn slice_index(&self, ctb: usize) -> usize {
         let width = self.layout.width_ctbs;
         self.rows
-            .get(&(ctb / width))
+            .get(ctb / width)
             .map_or(0, |records| records.slice_of[ctb % width])
     }
 
@@ -1060,7 +1108,7 @@ impl Neighbourhood for Window<'_, '_> {
     fn sao_params(&self, ctb: usize) -> [Sao; 3] {
         let width = self.layout.width_ctbs;
         self.rows
-            .get(&(ctb / width))
+            .get(ctb / width)
             .map_or([Sao::default(); 3], |records| records.sao[ctb % width])
     }
 }
@@ -1159,16 +1207,16 @@ impl Decoder {
         let next_row = AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
         // Row r tells row r + 1.
-        let mut senders: Vec<Mutex<Option<std::sync::mpsc::Sender<RowUpdate>>>> = Vec::new();
-        let mut receivers: Vec<Mutex<Option<std::sync::mpsc::Receiver<RowUpdate>>>> =
+        let mut senders: Vec<Mutex<Option<crate::channel::Sender<RowUpdate>>>> = Vec::new();
+        let mut receivers: Vec<Mutex<Option<crate::channel::Receiver<RowUpdate>>>> =
             vec![Mutex::new(None)];
         for _ in 1..rows {
-            let (sender, receiver) = std::sync::mpsc::channel::<RowUpdate>();
+            let (sender, receiver) = crate::channel::channel::<RowUpdate>();
             senders.push(Mutex::new(Some(sender)));
             receivers.push(Mutex::new(Some(receiver)));
         }
         senders.push(Mutex::new(None));
-        let (done_sender, done_receiver) = std::sync::mpsc::channel::<RowDone<'_>>();
+        let (done_sender, done_receiver) = crate::channel::channel::<RowDone<'_>>();
         let header = &header;
         fn lock(mutex: &Mutex<Vec<Vec<Samples>>>) -> std::sync::MutexGuard<'_, Vec<Vec<Samples>>> {
             mutex.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -1276,7 +1324,7 @@ impl Decoder {
                             Ok(()) => {
                                 // The deblocking inside the band reads only
                                 // the band: done here, on the row's thread.
-                                let mut own = std::collections::BTreeMap::new();
+                                let mut own = ByRow::new();
                                 own.insert(row, records);
                                 super::filter::deblock_inside(
                                     &Window {
@@ -1287,7 +1335,7 @@ impl Decoder {
                                     &mut planes,
                                     row,
                                 );
-                                let records = own.remove(&row).expect("inserted above");
+                                let records = own.remove(row).expect("inserted above");
                                 Ok((row, planes, records))
                             }
                             Err(error) => Err((row, error)),
@@ -1302,7 +1350,7 @@ impl Decoder {
             drop(done_sender);
             // The loop filters run on a thread of their own, a band ahead
             // of this one, which hands each band on.
-            let (band_sender, band_receiver) = std::sync::mpsc::sync_channel::<DoneBand>(1);
+            let (band_sender, mut band_receiver) = crate::channel::sync_channel::<DoneBand>(1);
             let (pool_free, stop, unit_pool) = (&pool_free, &stop, &unit_pool);
             let filtering = scope.spawn(move || {
                 let outcome = filter_bands(
@@ -1331,7 +1379,7 @@ impl Decoder {
                 outcome
             });
             let mut handed = Ok(());
-            for band in &band_receiver {
+            for band in band_receiver.by_ref() {
                 if let Err(error) = emit(&band) {
                     handed = Err(error);
                     stop.store(true, Ordering::Relaxed);
@@ -1359,14 +1407,13 @@ fn filter_bands<'a>(
     layout: &'a Layout,
     slices: &'a [SliceHeader],
     rows: usize,
-    done: &std::sync::mpsc::Receiver<RowDone<'a>>,
+    done: &crate::channel::Receiver<RowDone<'a>>,
     hand: &mut dyn FnMut(DoneBand) -> Result<(), HevcError>,
     recycle_units: &mut dyn FnMut(Units<'a>),
 ) -> Result<(), HevcError> {
-    use std::collections::BTreeMap;
     let ctb = 1usize << layout.ctb_log2;
-    let mut records: BTreeMap<usize, RowRecords<'a>> = BTreeMap::new();
-    let mut bands: BTreeMap<usize, Vec<Samples>> = BTreeMap::new();
+    let mut records: ByRow<RowRecords<'a>> = ByRow::new();
+    let mut bands: ByRow<Vec<Samples>> = ByRow::new();
     let mut next = 0;
     // The last row of the band handed on, as deblocked, for the next
     // band's offsets.
@@ -1375,8 +1422,8 @@ fn filter_bands<'a>(
         .iter()
         .any(|slice| slice.sao_luma || slice.sao_chroma);
     while next < rows {
-        let ready = |records: &BTreeMap<usize, RowRecords<'a>>| {
-            records.contains_key(&next) && (next + 1 == rows || records.contains_key(&(next + 1)))
+        let ready = |records: &ByRow<RowRecords<'a>>| {
+            records.get(next).is_some() && (next + 1 == rows || records.get(next + 1).is_some())
         };
         if !ready(&records) {
             match done.recv() {
@@ -1397,20 +1444,20 @@ fn filter_bands<'a>(
         // Each band comes deblocked within itself; the edge between this
         // band and the next is done here.
         if next + 1 < rows {
-            let mut lower = bands.remove(&(next + 1)).unwrap_or_default();
-            if let Some(upper) = bands.get_mut(&next) {
+            let mut lower = bands.remove(next + 1).unwrap_or_default();
+            if let Some(upper) = bands.get_mut(next) {
                 super::filter::deblock_between(&window, upper, &mut lower, next + 1);
             }
             bands.insert(next + 1, lower);
         }
         let band_rows = ctb.min(layout.height - next * ctb);
-        let mut planes = bands.remove(&next).unwrap_or_default();
+        let mut planes = bands.remove(next).unwrap_or_default();
         let last_row = layout_lines(layout, &planes, band_rows, LineOf::Last);
         if sao_on {
             let below = bands
-                .get(&(next + 1))
+                .get(next + 1)
                 .map(|lower| layout_lines(layout, lower, ctb, LineOf::First));
-            let unfiltered = records.get(&next).is_some_and(|records| records.unfiltered);
+            let unfiltered = records.get(next).is_some_and(|records| records.unfiltered);
             super::filter::sao_band_planes(
                 &window,
                 &mut planes,
@@ -1428,7 +1475,7 @@ fn filter_bands<'a>(
         };
         hand(band)?;
         // The records of the band above are read no more.
-        if let Some(done) = next.checked_sub(1).and_then(|above| records.remove(&above)) {
+        if let Some(done) = next.checked_sub(1).and_then(|above| records.remove(above)) {
             recycle_units(done.units);
         }
         next += 1;

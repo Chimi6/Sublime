@@ -89,12 +89,23 @@ pub static SQLITE_TO_MARKDOWN: SqliteTo = SqliteTo {
     note: "each table under a heading of its name (one table, the table alone), the column names as its header; NULL as an empty cell, binary as base64 text, line breaks inside cells as spaces; column types, keys, indexes, triggers, views, and virtual tables are dropped",
 };
 
+/// What a database keeps in a file of sheets, `$sheets` saying what sheets
+/// of that file hold.
+#[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
+macro_rules! tables_note {
+    ($sheets:ident) => {
+        crate::converters::sheets::$sheets!(
+            "each table a worksheet (or the one --sheet picks), the column names as its first row; numbers as numbers, integers of more than fifteen digits as text, text as text whatever it looks like, NULL as an empty cell, binary as base64 text; column types, keys, indexes, triggers, views, and virtual tables are dropped"
+        )
+    };
+}
+
 #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
 pub static SQLITE_TO_XLSX: SqliteTo = SqliteTo {
     name: "sqlite-to-xlsx",
     to: &formats::XLSX,
     target: Target::Xlsx,
-    note: WORKBOOK_NOTE,
+    note: tables_note!(workbook_note),
 };
 
 #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
@@ -102,13 +113,8 @@ pub static SQLITE_TO_ODS: SqliteTo = SqliteTo {
     name: "sqlite-to-ods",
     to: &formats::ODS,
     target: Target::Ods,
-    note: WORKBOOK_NOTE,
+    note: tables_note!(sheet_note),
 };
-
-#[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
-const WORKBOOK_NOTE: &str = crate::converters::sheets::sheet_note!(
-    "each table a worksheet (or the one --sheet picks), the column names as its first row; numbers as numbers, integers of more than fifteen digits as text, text as text whatever it looks like, NULL as an empty cell, binary as base64 text; column types, keys, indexes, triggers, views, and virtual tables are dropped"
-);
 
 #[cfg(any(feature = "iwork", not(feature = "trimmed")))]
 pub static SQLITE_TO_NUMBERS: SqliteTo = SqliteTo {
@@ -770,24 +776,13 @@ impl SqliteTo {
                 .map(|name| (XlsxCell::Text(name), None))
                 .collect();
             writer.write_cells(&header)?;
-            let mut long = 0u64;
             self.read(database, info, &table, context, &mut |row, lost| {
                 let held: Vec<Held<'_>> = held_cells(row, lost);
                 let cells: Vec<(XlsxCell<'_>, Option<&str>)> =
                     held.iter().map(|cell| (cell.cell(), None)).collect();
-                long += cells
-                    .iter()
-                    .filter(|(cell, _)| matches!(cell, XlsxCell::Text(text) if is_long(text)))
-                    .count() as u64;
                 writer.write_cells(&cells)?;
                 Ok(())
             })?;
-            if long > 0 {
-                context.warning(format!(
-                    "table '{}': {long} cell(s) are longer than the {LONGEST_CELL} characters Excel opens",
-                    info.name
-                ));
-            }
         }
         let (_, overflows) = writer.finish()?;
         crate::converters::sheets::report(self.name, overflows, context);
@@ -928,15 +923,6 @@ impl SqliteTo {
         crate::converters::sheets::report(self.name, overflows, context);
         Ok(())
     }
-}
-
-/// The most characters a cell of Excel's holds.
-#[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
-const LONGEST_CELL: usize = 32_767;
-
-#[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
-fn is_long(text: &str) -> bool {
-    text.len() > LONGEST_CELL && text.encode_utf16().count() > LONGEST_CELL
 }
 
 /// A value as a spreadsheet's cell holds it.

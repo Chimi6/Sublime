@@ -205,7 +205,7 @@ pub(super) fn sao_band_planes<N: Neighbourhood + ?Sized>(
 /// Runs `work` on every task, on up to `threads` threads.
 fn run_parallel<T: Send>(threads: usize, tasks: Vec<T>, work: impl Fn(T) + Sync) {
     let threads = threads.min(tasks.len());
-    if threads <= 1 {
+    if threads <= 1 || crate::threads::NONE {
         tasks.into_iter().for_each(work);
         return;
     }

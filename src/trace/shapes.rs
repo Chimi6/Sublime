@@ -137,7 +137,10 @@ impl Shapes<'_> {
     fn schedule(&self) -> Vec<(u8, Vec<u32>)> {
         let places = &self.order.places;
         let count = places.len();
-        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        // Each pair a word, the one below above the other: it sorts as the
+        // two would.
+        let word = |below: u32, above: u32| u64::from(below) << 32 | u64::from(above);
+        let mut pairs: Vec<u64> = Vec::new();
         for outline in &self.outlines.outlines {
             let own = outline.region;
             if places[own as usize] == NOT_PAINTED {
@@ -147,22 +150,22 @@ impl Shapes<'_> {
                 let other = side.other;
                 if other != OUTSIDE
                     && places[other as usize] > places[own as usize]
-                    && pairs.last() != Some(&(own, other))
+                    && pairs.last() != Some(&word(own, other))
                 {
-                    pairs.push((own, other));
+                    pairs.push(word(own, other));
                 }
             }
         }
         for (region, floor) in self.order.floors.iter().enumerate() {
             if *floor != OUTSIDE && places[region] != NOT_PAINTED {
-                pairs.push((*floor, region as u32));
+                pairs.push(word(*floor, region as u32));
             }
         }
         pairs.sort_unstable();
         pairs.dedup();
         let mut waits = vec![0u32; count];
-        for (_, above) in &pairs {
-            waits[*above as usize] += 1;
+        for pair in &pairs {
+            waits[*pair as u32 as usize] += 1;
         }
         let colors = self.labels.palette.len();
         let mut ready: Vec<Vec<u32>> = vec![Vec::new(); colors];
@@ -193,12 +196,12 @@ impl Shapes<'_> {
             let mut taken = Vec::new();
             while let Some(region) = ready[label].pop() {
                 taken.push(region);
-                let first = pairs.partition_point(|(below, _)| *below < region);
-                for (_, above) in pairs[first..]
+                let first = pairs.partition_point(|pair| *pair < word(region, 0));
+                for pair in pairs[first..]
                     .iter()
-                    .take_while(|(below, _)| *below == region)
+                    .take_while(|pair| **pair >> 32 == u64::from(region))
                 {
-                    let above = *above as usize;
+                    let above = *pair as u32 as usize;
                     waits[above] -= 1;
                     if waits[above] == 0 {
                         let label = usize::from(self.regions.regions[above].label);

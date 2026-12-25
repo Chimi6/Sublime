@@ -37,10 +37,35 @@ however many cues lose it.
 | SubRip | yes | yes (`<font color>`) | dropped (`{\an8}`, `X1:`) | - | dropped |
 | WebVTT | yes | its eight by class (`<c.yellow>`), others as `<c.colorRRGGBB>`, which players show only with a style sheet | yes, as settings | yes | dropped |
 | `tx3g` (MP4, MOV) | yes | yes | dropped | - | dropped |
-| SubStation Alpha (read) | dropped | dropped | dropped | - | dropped; drawings too |
+| SubStation Alpha (read) | yes, from tags and styles | yes, but white, which is none | dropped | - | dropped; drawings too |
 
 A track or file into its own format keeps more than that: SubRip out of
 Matroska into `.srt`, or a `.srt` into Matroska, is its text as it stands.
+
+### SubStation Alpha
+
+Read as libass reads it, which mpv, VLC and ffmpeg show scripts with. A line
+looks as its style says (`Style:`; the last of two of one name, `Default`
+where the name is unknown), then as its override tags turn it:
+
+| Tag | Read as |
+|---|---|
+| `\b1`, `\b0`, `\b700` | bold on, off, or a weight: bold from 600 |
+| `\i1`, `\i0`, `\u1`, `\u0` | italic, underline on and off |
+| `\c&HBBGGRR&`, `\1c` | the colour of the text; the outline's and shadow's are dropped |
+| each of them without a value | as the style has it |
+| `\r`, `\rName` | the line's own style again, or the one named |
+| `\t(...)` | an animation, dropped with the tags in it |
+
+The style's bold, italic, underline and colour are kept, not the tags'
+alone: scripts say who speaks, what is thought and what is sung with a style,
+and players show it so. White is what players draw subtitles in and is left
+unsaid, in a style or a tag, so that a plain script stays plain text; any
+other colour is written, a dark one too, though a player that draws black
+outlines shows black text badly. Drawings (`\p1`) are a loss of their own.
+From a container the styles are those of the track's private data. In a file,
+styles that come after the lines that name them are not applied (a loss).
+4,096 styles are held.
 
 ## What each container holds
 
@@ -73,11 +98,40 @@ in order of their start, and lets a sample go once no cue still to come
 can change it: the last cue given waits for the next or for the end.
 Times are milliseconds.
 
+**No edit starts inside a sample.** It may, by the format, but FFmpeg and
+mpv drop such a sample and show all after it early, by as much as the edit
+skips. So a cut (`remux::cut_text`) takes the samples before it out, makes
+the first one kept as long as what is left of it, and the last one end with
+the cut; the edit list then plays the track from media time 0:
+
+| The cut starts | Edit list | First sample |
+|---|---|---|
+| inside a cue | (length, 0) | the cue, as long as what is left of it |
+| on a cue's edge | (length, 0) | that cue, whole (or the gap, where one ended) |
+| in a gap between two cues | (length, 0) | the empty sample, as long as what is left of the gap |
+| in the gap ahead of the first cue, when an empty edit says it | (what is left of the gap, empty), (length, 0) | the first cue, whole |
+
+The text that names chapters is cut the same way. In `createMuxer`, and in
+an MP4 made of another container, the movie starts with its picture or its
+sound, and what of a cue lies before that is taken off its sample
+(`Mp4Writer`); such a track has no edit list, or an empty edit and
+(length, 0) when its first cue comes later.
+
 The entry is white text, centred, a twentieth of the picture's height, in
 a box over its lowest 15%, which is where QuickTime sets it. The name is
 in the track's `udta` (`name`) and its handler, a language tag of more than
 three letters in `elng`, `default` is the track being enabled, `forced`
 the entry's display flags and, in MP4, a `kind` box with DASH's role.
+
+### Matroska's Cues
+
+Every subtitle block has an entry in the Cues, beside the key frames':
+its track, time, cluster, place in the cluster (`CueRelativePosition`) and
+length (`CueDuration`), as FFmpeg writes them. By the length a player that
+seeks into a cue knows to go back for it. The entries are in order of time,
+some 35 bytes each in the file and 40 in memory until it ends. Our own
+readers take a track's key frames from that track's entries alone, and
+never a subtitle's for a place to read sound from.
 
 ### Matroska's WebVTT
 
@@ -118,6 +172,14 @@ Files from `createMuxer` (`wasm/subtitles.mjs` with
 | Chrome 158, `<video>` | plays, no `textTracks` | same | same | same | same | same | same |
 | Firefox 162, `<video>` | plays, no `textTracks` | same | same | same | same | same | same |
 
+Cuts and seeks, on 2026-12-24 with ffmpeg 8.1.3 and mpv 0.42.0 (Haruna's,
+run headless: `flatpak run --command=mpv org.kde.haruna --vo=null --ao=null
+--sid=1 --start=8 --term-status-msg='${=time-pos} [${sub-text}]' <file>`):
+ffmpeg reads the cues of a cut MP4 or MOV (`tx3g`) at their times to the
+millisecond, the first and all later ones, whichever layout and wherever
+the cut falls; mpv shows them so in files that are not fragmented; and a
+seek into a ten-second cue shows it in WebM and Matroska, as in FFmpeg's own.
+
 Neither browser shows or exposes a track inside a file, of any of these
 kinds. On a page subtitles are a file beside the video: `<track
 kind="subtitles" src="film.vtt">` with the `.vtt` that `convert` takes
@@ -132,8 +194,11 @@ Android, Windows, televisions, and the sites that take uploads.
 
 - A subtitle file into a video from the browser's `convert` and `remux`:
   `createMuxer` with `copySamples` does it there.
-- Writing SubStation Alpha; its styles; TTML, SBV and LRC.
+- Writing SubStation Alpha; TTML, SBV and LRC.
 - QuickTime `text` in MacRoman is read as Windows-1252.
 - Regions, vertical text and positions in `tx3g` (its `tbox`).
+- A text track whose edit list starts inside a sample, as a cut by 1.10.0
+  left it, is copied as it is into the same family; a cut of it puts it
+  right.
 - A video longer than its sound and pictures: a cue past their end makes
   the file as long as the cue.

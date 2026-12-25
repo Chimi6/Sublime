@@ -8,7 +8,7 @@
 //! the paragraph they are anchored in.
 
 use crate::io::digits::Digits;
-use std::collections::HashMap;
+use crate::map::HashMap;
 use std::fmt;
 
 use super::styles::{
@@ -74,7 +74,7 @@ pub fn read_odt(bytes: &[u8]) -> Result<Document, OdtError> {
         default_list: None,
         last_master: "Standard".to_string(),
         replies: Vec::new(),
-        reply_names: std::collections::HashSet::new(),
+        reply_names: crate::map::HashSet::new(),
         starts: HashMap::new(),
     };
     if let Some(styles) = &styles {
@@ -215,7 +215,7 @@ struct Reader<'z> {
     /// Replies and their parents' names, linked once all are read; and
     /// the replies' own range names.
     replies: Vec<(Id, String)>,
-    reply_names: std::collections::HashSet<String>,
+    reply_names: crate::map::HashSet<String>,
     /// Each list style's levels' first numbers.
     starts: HashMap<StyleId, Vec<u32>>,
 }

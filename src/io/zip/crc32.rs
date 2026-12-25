@@ -1,5 +1,7 @@
 //! CRC-32 (IEEE, reflected), as ZIP, PNG, and gzip use it.
 
+use crate::io::tables::table;
+
 const fn make_table() -> [u32; 256] {
     let mut table = [0u32; 256];
     let mut index = 0usize;
@@ -28,7 +30,7 @@ const SLICES: usize = 16;
 /// below it joining them costs more than the one chain's waiting.
 const SPLIT_AT: usize = 4096;
 
-const fn make_tables() -> [[u32; 256]; SLICES] {
+const fn make_tables() -> Tables {
     let mut tables = [[0u32; 256]; SLICES];
     tables[0] = make_table();
     let mut index = 0usize;
@@ -44,10 +46,12 @@ const fn make_tables() -> [[u32; 256]; SLICES] {
     tables
 }
 
-// A static, not a const: indexing a const at runtime copies the whole table
-// onto the stack in unoptimized builds (sixteen copies of 16 KB in one
-// function overflowed the 1 MB main-thread stack on Windows).
-static TABLES: [[u32; 256]; SLICES] = make_tables();
+type Tables = [[u32; 256]; SLICES];
+
+table! {
+    /// Slicing's tables.
+    fn tables() -> Tables = make_tables();
+}
 
 /// Continues a checksum: pass `0` to start, and the previous result to
 /// extend it over more bytes. A long input is checked as two halves in
@@ -64,6 +68,7 @@ pub fn crc32_update(previous: u32, bytes: &[u8]) -> u32 {
     let (stream_a, rest) = head.split_at(part);
     let (stream_b, rest) = rest.split_at(part);
     let (stream_c, stream_d) = rest.split_at(part);
+    let tables = tables();
     let mut value_a = !previous;
     let mut value_b = !0u32;
     let mut value_c = !0u32;
@@ -74,10 +79,10 @@ pub fn crc32_update(previous: u32, bytes: &[u8]) -> u32 {
         .zip(stream_c.chunks_exact(SLICES))
         .zip(stream_d.chunks_exact(SLICES));
     for (((piece_a, piece_b), piece_c), piece_d) in pieces {
-        value_a = fold_piece(value_a, piece_a);
-        value_b = fold_piece(value_b, piece_b);
-        value_c = fold_piece(value_c, piece_c);
-        value_d = fold_piece(value_d, piece_d);
+        value_a = fold_piece(tables, value_a, piece_a);
+        value_b = fold_piece(tables, value_b, piece_b);
+        value_c = fold_piece(tables, value_c, piece_c);
+        value_d = fold_piece(tables, value_d, piece_d);
     }
     // The three joins carry a checksum over the same length, so the
     // power for that length is worked out once and applied three times.
@@ -90,40 +95,41 @@ pub fn crc32_update(previous: u32, bytes: &[u8]) -> u32 {
 
 /// One chain over `bytes`, sixteen at a time.
 fn crc32_serial(previous: u32, bytes: &[u8]) -> u32 {
+    let tables = tables();
     let mut value = !previous;
     let mut pieces = bytes.chunks_exact(SLICES);
     for piece in &mut pieces {
-        value = fold_piece(value, piece);
+        value = fold_piece(tables, value, piece);
     }
     for byte in pieces.remainder() {
         let index = ((value ^ u32::from(*byte)) & 0xFF) as usize;
-        value = TABLES[0][index] ^ (value >> 8);
+        value = tables[0][index] ^ (value >> 8);
     }
     !value
 }
 
 /// Folds sixteen bytes into the running (inverted) value.
 #[inline(always)]
-fn fold_piece(value: u32, piece: &[u8]) -> u32 {
+fn fold_piece(tables: &Tables, value: u32, piece: &[u8]) -> u32 {
     let first = u32::from_le_bytes([piece[0], piece[1], piece[2], piece[3]]) ^ value;
     // Four independent chains of four, joined at the end; a single
     // chain of sixteen would wait a cycle per lookup.
-    let quarter_a = TABLES[15][(first & 0xFF) as usize]
-        ^ TABLES[14][((first >> 8) & 0xFF) as usize]
-        ^ TABLES[13][((first >> 16) & 0xFF) as usize]
-        ^ TABLES[12][(first >> 24) as usize];
-    let quarter_b = TABLES[11][usize::from(piece[4])]
-        ^ TABLES[10][usize::from(piece[5])]
-        ^ TABLES[9][usize::from(piece[6])]
-        ^ TABLES[8][usize::from(piece[7])];
-    let quarter_c = TABLES[7][usize::from(piece[8])]
-        ^ TABLES[6][usize::from(piece[9])]
-        ^ TABLES[5][usize::from(piece[10])]
-        ^ TABLES[4][usize::from(piece[11])];
-    let quarter_d = TABLES[3][usize::from(piece[12])]
-        ^ TABLES[2][usize::from(piece[13])]
-        ^ TABLES[1][usize::from(piece[14])]
-        ^ TABLES[0][usize::from(piece[15])];
+    let quarter_a = tables[15][(first & 0xFF) as usize]
+        ^ tables[14][((first >> 8) & 0xFF) as usize]
+        ^ tables[13][((first >> 16) & 0xFF) as usize]
+        ^ tables[12][(first >> 24) as usize];
+    let quarter_b = tables[11][usize::from(piece[4])]
+        ^ tables[10][usize::from(piece[5])]
+        ^ tables[9][usize::from(piece[6])]
+        ^ tables[8][usize::from(piece[7])];
+    let quarter_c = tables[7][usize::from(piece[8])]
+        ^ tables[6][usize::from(piece[9])]
+        ^ tables[5][usize::from(piece[10])]
+        ^ tables[4][usize::from(piece[11])];
+    let quarter_d = tables[3][usize::from(piece[12])]
+        ^ tables[2][usize::from(piece[13])]
+        ^ tables[1][usize::from(piece[14])]
+        ^ tables[0][usize::from(piece[15])];
     (quarter_a ^ quarter_b) ^ (quarter_c ^ quarter_d)
 }
 

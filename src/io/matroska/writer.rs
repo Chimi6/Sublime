@@ -1,5 +1,6 @@
 //! Writes Matroska and WebM front to back, a cluster at a time: what is
-//! held is one cluster and the list of seek points, whatever the length.
+//! held is one cluster and the list of seek points (the key frames, and
+//! every subtitle), whatever the length.
 //! Three things are known only at the end (the Segment's size, the
 //! length, where the Cues are); they are written as "not known" or as
 //! padding, which the format allows, and offered as amendments for an
@@ -60,6 +61,42 @@ struct Cue {
     cluster: u64,
 }
 
+/// A subtitle's entry of the Cues: a player that seeks into its time finds
+/// by it that something is on the screen, and where that lies.
+struct TextCue {
+    cue: Cue,
+    /// The block's start, from the cluster's body.
+    relative: u32,
+    /// Milliseconds; 0: not stated.
+    duration: u64,
+}
+
+impl Cue {
+    /// Adds the entry's point to the Cues' `body`, `more` after where its
+    /// cluster lies.
+    fn write(&self, body: &mut Vec<u8>, more: &[u8]) {
+        let mut positions = Vec::with_capacity(32);
+        ebml::uint_element(&mut positions, ids::CUE_TRACK, self.track as u64);
+        ebml::uint_element(&mut positions, ids::CUE_CLUSTER_POSITION, self.cluster);
+        positions.extend_from_slice(more);
+        let mut point = Vec::with_capacity(48);
+        ebml::uint_element(&mut point, ids::CUE_TIME, self.time);
+        ebml::element(&mut point, ids::CUE_TRACK_POSITIONS, &positions);
+        ebml::element(body, ids::CUE_POINT, &point);
+    }
+}
+
+impl TextCue {
+    fn write(&self, body: &mut Vec<u8>) {
+        let mut more = Vec::with_capacity(16);
+        ebml::uint_element(&mut more, ids::CUE_RELATIVE_POSITION, self.relative.into());
+        if self.duration > 0 {
+            ebml::uint_element(&mut more, ids::CUE_DURATION, self.duration);
+        }
+        self.cue.write(body, &more);
+    }
+}
+
 /// Writes a Matroska or WebM file a call at a time, to whatever output
 /// each call is given: the state of `MatroskaWriter`, and of a muxer a
 /// host pushes packets into and drains between calls.
@@ -83,6 +120,8 @@ pub struct MatroskaMuxer {
     cluster_time: i64,
     cluster_open: bool,
     cues: Vec<Cue>,
+    /// The subtitles' entries, 40 bytes each, apart from the key frames'.
+    text_cues: Vec<TextCue>,
     /// Milliseconds: the latest end of any block.
     end: i64,
     amendments: Vec<(u64, Vec<u8>, &'static str)>,
@@ -153,6 +192,7 @@ impl MatroskaMuxer {
             cluster_time: 0,
             cluster_open: false,
             cues: Vec::new(),
+            text_cues: Vec::new(),
             end: 0,
             amendments: Vec::new(),
             notes: Notes::default(),
@@ -222,14 +262,20 @@ impl MatroskaMuxer {
         out
     }
 
+    /// The element a cluster's body starts with, ahead of its blocks.
+    fn cluster_timestamp(&self) -> Vec<u8> {
+        let mut time = Vec::with_capacity(10);
+        ebml::uint_element(&mut time, ids::TIMESTAMP, self.cluster_time.max(0) as u64);
+        time
+    }
+
     fn flush_cluster(&mut self, output: &mut dyn Write) -> io::Result<()> {
         if !self.cluster_open {
             return Ok(());
         }
         let mut head = Vec::with_capacity(24);
         ebml::write_id(&mut head, ids::CLUSTER);
-        let mut time = Vec::with_capacity(10);
-        ebml::uint_element(&mut time, ids::TIMESTAMP, self.cluster_time.max(0) as u64);
+        let time = self.cluster_timestamp();
         ebml::write_size(&mut head, (time.len() + self.cluster.len()) as u64);
         head.extend_from_slice(&time);
         self.put(output, &head)?;
@@ -434,6 +480,12 @@ impl MatroskaMuxer {
         }
         let mut entries = Vec::new();
         let has_video = header.tracks.iter().any(|track| track.kind == Kind::Video);
+        // Without a picture the first track leads, one of sound if any is.
+        let leading = header
+            .tracks
+            .iter()
+            .position(|track| track.kind != Kind::Subtitle)
+            .unwrap_or(0);
         for (index, track) in header.tracks.iter().enumerate() {
             if !holds(track, self.webm) {
                 let container = if self.webm { "WebM" } else { "Matroska" };
@@ -461,7 +513,7 @@ impl MatroskaMuxer {
                 cued: if has_video {
                     track.kind == Kind::Video
                 } else {
-                    index == 0
+                    index == leading && track.kind != Kind::Subtitle
                 },
                 beside: track.codec == Codec::WebVtt && !self.webm,
             });
@@ -710,6 +762,19 @@ impl MatroskaMuxer {
                 cluster: self.position - self.segment_start,
             });
         }
+        if is_subtitle {
+            let before = self.cluster_timestamp().len() + self.cluster.len();
+            let length = duration.map_or(0, |length| rescale(length, 1, super::TIMESTAMP_SCALE));
+            self.text_cues.push(TextCue {
+                cue: Cue {
+                    time: time as u64,
+                    track: packet.track + 1,
+                    cluster: self.position - self.segment_start,
+                },
+                relative: u32::try_from(before).unwrap_or(u32::MAX),
+                duration: length.max(0) as u64,
+            });
+        }
         let relative = (time - self.cluster_time) as i16;
 
         // The block: track number, time in the cluster, flags, frame.
@@ -774,20 +839,30 @@ impl MatroskaMuxer {
         Ok(())
     }
 
+    /// The body of the Cues: the key frames' points, and among them the
+    /// subtitles', in order of time, which readers count on.
+    fn cue_points(&mut self) -> Vec<u8> {
+        // Two subtitles may come out of their order; key frames do not.
+        crate::order::sort_by_key(&mut self.text_cues, |text| text.cue.time);
+        let mut body = Vec::new();
+        let mut texts = self.text_cues.iter().peekable();
+        for cue in &self.cues {
+            while let Some(text) = texts.next_if(|text| text.cue.time < cue.time) {
+                text.write(&mut body);
+            }
+            cue.write(&mut body, &[]);
+        }
+        for text in texts {
+            text.write(&mut body);
+        }
+        body
+    }
+
     pub fn finish(&mut self, output: &mut dyn Write) -> io::Result<()> {
         self.flush_cluster(output)?;
         let mut seeks = self.seeks.clone();
-        if !self.cues.is_empty() {
-            let mut body = Vec::new();
-            for cue in &self.cues {
-                let mut positions = Vec::with_capacity(16);
-                ebml::uint_element(&mut positions, ids::CUE_TRACK, cue.track as u64);
-                ebml::uint_element(&mut positions, ids::CUE_CLUSTER_POSITION, cue.cluster);
-                let mut point = Vec::with_capacity(32);
-                ebml::uint_element(&mut point, ids::CUE_TIME, cue.time);
-                ebml::element(&mut point, ids::CUE_TRACK_POSITIONS, &positions);
-                ebml::element(&mut body, ids::CUE_POINT, &point);
-            }
+        if !self.cues.is_empty() || !self.text_cues.is_empty() {
+            let body = self.cue_points();
             let mut cues = Vec::with_capacity(body.len() + 12);
             ebml::element(&mut cues, ids::CUES, &body);
             seeks.push((ids::CUES, self.position - self.segment_start));

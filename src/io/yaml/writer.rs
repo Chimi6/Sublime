@@ -198,7 +198,8 @@ fn is_plain_safe(text: &str) -> bool {
     if text.ends_with([' ', '\t']) || text.ends_with(':') {
         return false;
     }
-    if text.contains(": ") || text.contains(" #") || text.contains('\t') {
+    // (A tab is a control character: the next test finds it.)
+    if text.contains(": ") || text.contains(" #") {
         return false;
     }
     if text.chars().any(|character| character.is_control()) {

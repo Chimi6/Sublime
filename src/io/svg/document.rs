@@ -3,8 +3,8 @@
 //! stylesheet's rules by specificity, then the `style` attribute, then
 //! `!important` rules. Names and values are borrowed from the file's text.
 
+use crate::map::HashMap;
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::css::{self, Declaration, Element, Sheet};

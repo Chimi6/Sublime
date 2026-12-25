@@ -5,9 +5,9 @@
 //! are kept as whole pixels (as other viewers keep them) and cost nothing;
 //! any other is a shape its items share.
 
+use crate::map::HashMap;
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::color::{Rgb, Space, Spaces};

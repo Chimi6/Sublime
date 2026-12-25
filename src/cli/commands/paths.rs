@@ -81,7 +81,7 @@ fn render_human() -> String {
 fn render_json() -> String {
     let mut buffer: Vec<u8> = Vec::new();
     {
-        let mut writer = JsonWriter::new(&mut buffer);
+        let mut writer = JsonWriter::to(&mut buffer);
         let _ = writer.begin_array();
         for plan in all_plans() {
             let _ = writer.begin_object();

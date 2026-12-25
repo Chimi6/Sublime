@@ -475,10 +475,12 @@ fn slice<'a>(
     length: usize,
     what: &'static str,
 ) -> Result<&'a [u8], ZipError> {
-    let end = start
-        .checked_add(length)
-        .ok_or(ZipError::Truncated { what })?;
-    bytes.get(start..end).ok_or(ZipError::Truncated { what })
+    // The error is made only when there is one: numbers are read in loops.
+    let end = start.checked_add(length);
+    match end.and_then(|end| bytes.get(start..end)) {
+        Some(slice) => Ok(slice),
+        None => Err(ZipError::Truncated { what }),
+    }
 }
 
 pub(super) fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, ZipError> {

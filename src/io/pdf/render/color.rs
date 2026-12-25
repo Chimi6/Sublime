@@ -163,7 +163,7 @@ pub fn cmyk(inks: [f32; 4]) -> Rgb {
 /// Colour spaces read so far, by the object that holds each.
 #[derive(Default)]
 pub struct Spaces {
-    known: std::collections::HashMap<u32, Option<Rc<Space>>>,
+    known: crate::map::HashMap<u32, Option<Rc<Space>>>,
 }
 
 impl Spaces {

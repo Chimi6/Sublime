@@ -17,7 +17,7 @@ use crate::io::isobmff::demux;
 use crate::io::isobmff::mux::Brand;
 use crate::io::isobmff::remux::{self, Notes, Options, Plan};
 use crate::io::isobmff::text;
-use crate::io::subtitle::{Dialect, Lost};
+use crate::io::subtitle::{self, Dialect, Form, Lost};
 use crate::media::options::{CopyOptions, Layout, StreamsUnsupported};
 use crate::media::{FileSource, MediaError, Source, said};
 
@@ -250,12 +250,12 @@ pub fn start_writer(
             .filter(|_| track.kind == TrackKind::Subtitle)
         {
             let private = String::from_utf8_lossy(&track.config);
-            let styled =
-                dialect == Dialect::Ass || private.contains("STYLE") || private.contains("REGION");
-            if styled {
+            if dialect == Dialect::Ass {
+                lose(subtitle::STYLES_LOST.to_string());
+            } else if private.contains("STYLE") || private.contains("REGION") {
                 lose("the style sheets of the subtitles are left out".to_string());
             }
-            texts.push((kept.len(), dialect));
+            texts.push((kept.len(), Form::new(dialect, &track.config)));
             track.codec = crate::media::Codec::Text;
             track.config = Vec::new();
             if copy.strip_metadata {
@@ -328,8 +328,8 @@ pub fn start_writer(
     for (track, ticks) in priming.into_iter().enumerate() {
         writer.set_priming(track, ticks);
     }
-    for (track, dialect) in texts {
-        writer.read_cues_as(track, dialect);
+    for (track, form) in texts {
+        writer.read_cues_as(track, form);
     }
     Ok((writer, places))
 }

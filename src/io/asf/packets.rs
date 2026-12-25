@@ -297,7 +297,7 @@ impl AsfPackets {
                 break;
             }
         }
-        numbers.sort_by_key(|number| !here[usize::from(*number)]);
+        crate::order::sort_by_key(&mut numbers, |number| !here[usize::from(*number)]);
         Ok(numbers)
     }
 

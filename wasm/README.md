@@ -206,7 +206,9 @@ often as the options change:
 const tracer = await sublime.openTracer(bytes, "png"); // or an ImageData alone
 slider.oninput = async () => {
   const drawn = await tracer.trace({ colors: 6, smoothing: Number(slider.value) });
-  if (drawn.status === "converted-with-loss") preview.innerHTML = drawn.svg;
+  if (drawn.status !== "converted-with-loss") return;
+  URL.revokeObjectURL(preview.src); // preview is an <img>: nothing in the SVG can run
+  preview.src = URL.createObjectURL(new Blob([drawn.svg], { type: "image/svg+xml" }));
 };
 // ... when the page is done with it
 tracer.close();
@@ -1294,6 +1296,11 @@ file holds, for a page to show before it offers anything:
   tags: { TITLE: "...", LOCATION: "+48.8577+002.2950/", MAKE: "..." }, pictures: 0 }
 ```
 
+A track of `kind: "subtitle"` has `chapters` too: `true` for the text that
+names an MP4's or a MOV's chapters, which is no subtitles and which a
+list of them should leave out (`openDemuxer`'s tracks say the same), and
+`false` for subtitles.
+
 `codec` is one of `h264`, `hevc`, `av1`, `vp9`, `vp8`, `aac`, `opus`,
 `mp3`, `flac`, `alac`, `ac3`, `eac3`, `vorbis`, `pcm`, `text`, `webvtt`,
 or `mp4:<type>` or `mkv:<CodecID>` for one the module has no name for.
@@ -1305,7 +1312,7 @@ for MPEG-TS, until every stream has shown its configuration) and
 answers with what they state: `brand` is `"matroska"`, `"ogg"`,
 `"flac"` or `"mpegts"`; `duration` is the file's when it states one,
 else `null`; and a track has `id`, `kind`, `codec`, `language`,
-`enabled` and its size or rate and channels, but no `duration`,
+`enabled` and its size, its rate and channels or `chapters`, but no `duration`,
 `samples` or `keyframes` (those would take reading the whole file).
 It rejects for anything else.
 
@@ -1651,7 +1658,7 @@ read of the source and cut apart.
   on the movie's clock. `text` is plain; `markup` is the same as WebVTT cue
   text, with its bold, italic, underlined and coloured parts; `id` and
   `settings` are WebVTT's, empty from anything else. Timed text (`tx3g`,
-  QuickTime's `text`), WebVTT, SubRip and, for its text, SubStation Alpha
+  QuickTime's `text`), WebVTT, SubRip and SubStation Alpha
   are read; a track of pictures rejects with `codec-unsupported`. They are
   what a muxer's `addCues` takes. `read` gives a track's packets as they are
   stored, but a Matroska WebVTT track's as WebM has them.
@@ -2039,7 +2046,10 @@ all at the start when they are known: they are written among the chunks,
 and the calls themselves write nothing. A cue that comes after its time has
 been written still goes in, further on in the file. `finish`'s `warnings`
 say what of the cues the file does not hold. A cue past the end of the
-picture and the sound makes the file that long.
+picture and the sound makes the file that long. In MP4 and MOV the file
+starts with its picture or its sound: a cue that starts before loses what
+is ahead of them, and one that is over by then is left out (`warnings` says
+so).
 
 A source's subtitles go along with `copySamples`: `mux.addCues(track,
 (await demuxer.cues(id)).map(...))`, moved to where the stretch lands.

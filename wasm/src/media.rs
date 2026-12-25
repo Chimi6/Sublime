@@ -493,7 +493,7 @@ fn stream_info(
 /// `describe`: `{"brand","fragmented","duration" (seconds, or null when
 /// the file does not state one),"tracks":[{"id","kind","codec",
 /// "enabled","language", and "width","height","rotation" or
-/// "sampleRate","channels"}],"tags":{...},"pictures":n}`. A track's
+/// "sampleRate","channels" or "chapters"}],"tags":{...},"pictures":n}`. A track's
 /// own duration and its sample and key frame counts are not here: they
 /// are known only by reading the whole file.
 fn describe_media(brand: &str, media: &sublime::media::Media) -> String {
@@ -526,9 +526,12 @@ fn describe_media(brand: &str, media: &sublime::media::Media) -> String {
     json
 }
 
-/// A track's picture or sound, as `describe` and `describe_media` say
-/// it.
+/// A track's picture or sound, or of a text track whether it names the
+/// file's chapters, as `describe` and `describe_media` say it.
 fn track_shape(json: &mut String, track: &Track) {
+    if track.kind == TrackKind::Subtitle {
+        json.push_str(&format!(",\"chapters\":{}", track.chapters));
+    }
     if let Some(video) = track.video {
         json.push_str(&format!(
             ",\"width\":{},\"height\":{},\"rotation\":{}",
@@ -581,7 +584,7 @@ pub fn json_text(out: &mut String, text: &str) {
 /// A movie as JSON for a page: `{"brand","fragmented","duration"
 /// (seconds),"tracks":[{"id","kind","codec","duration","samples",
 /// "keyframes","language","enabled", and "width","height","rotation" or
-/// "sampleRate","channels"}],"tags":{...},"pictures":n}`.
+/// "sampleRate","channels" or "chapters"}],"tags":{...},"pictures":n}`.
 fn describe(movie: &demux::Movie) -> String {
     let media = movie.media();
     let mut json = String::from("{\"brand\":");
@@ -963,7 +966,7 @@ pub fn mux_open(text: &str) -> Result<usize, String> {
             _ => return Err(format!("unknown muxer option '{key}'")),
         }
     }
-    chapters.sort_by_key(|chapter| chapter.start);
+    sublime::order::sort_by_key(&mut chapters, |chapter| chapter.start);
     let layout = match layout {
         "end" => Layout::End,
         "reserve" => Layout::Reserve(reserve),
@@ -1107,7 +1110,7 @@ pub fn mux_subtitles(handle: usize, text: &str) -> Result<usize, String> {
 /// the chunks of their time.
 pub fn mux_cues(handle: usize, track: usize, bytes: &[u8]) -> Result<(), String> {
     let mut cues = text::read(bytes)?;
-    cues.sort_by_key(|cue| cue.start);
+    sublime::order::sort_by_key(&mut cues, |cue| cue.start);
     with_muxer(handle, |muxer| {
         if !muxer.texts.contains(&track) {
             return Err(format!("track {track} is no subtitle track"));

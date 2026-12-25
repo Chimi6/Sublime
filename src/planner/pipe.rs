@@ -1,12 +1,13 @@
 //! In-memory pipe for chaining converters across threads.
 
 use std::io::{self, Read, Write};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+
+use crate::channel::{Receiver, Sender, sync_channel};
 
 const CHANNEL_DEPTH: usize = 4;
 
 pub struct PipeWriter {
-    sender: SyncSender<Vec<u8>>,
+    sender: Sender<Vec<u8>>,
 }
 
 pub struct PipeReader {

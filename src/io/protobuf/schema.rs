@@ -30,9 +30,9 @@ pub enum Kind {
 
 impl Kind {
     /// Decodes the generated record encoding: kinds 0 to 11 as listed, 12
-    /// for a message whose index is carried separately.
+    /// for a message whose index is carried separately; flags above.
     fn from_record(code: u8, message_index: u16) -> Kind {
-        match code {
+        match code & 0xF {
             0 => Kind::Int,
             1 => Kind::Uint,
             2 => Kind::Sint,
@@ -62,25 +62,27 @@ pub struct Field {
 }
 
 /// Generated per field: `number`, name as an offset and length into the
-/// blob, the kind code, flags (bit 0 repeated, bit 1 packed), and the
-/// nested message index for message kinds.
+/// text of names, the kind code with the flags above it (bit 4 repeated,
+/// bit 5 packed), and the nested message index for message kinds.
 #[derive(Debug, Clone, Copy)]
 pub struct FieldRecord {
-    pub name_offset: u32,
+    pub name_offset: u16,
     pub number: u16,
     pub message_index: u16,
     pub name_length: u8,
     pub kind: u8,
-    pub flags: u8,
 }
 
-/// Generated per message: name in the blob, and its fields as a range of
-/// the field records, sorted by number.
+const REPEATED: u8 = 1 << 4;
+const PACKED: u8 = 1 << 5;
+
+/// Generated per message: its name in the text of names, and its fields as a
+/// range of the field records, sorted by number.
 #[derive(Debug, Clone, Copy)]
 pub struct MessageRecord {
-    pub name_offset: u32,
+    pub name_offset: u16,
     pub name_length: u8,
-    pub fields_start: u32,
+    pub fields_start: u16,
     pub fields_length: u16,
 }
 
@@ -113,8 +115,8 @@ impl PartialEq for MessageRef {
 impl Eq for MessageRef {}
 
 impl Schema {
-    fn name_at(&'static self, offset: u32, length: u8) -> &'static str {
-        let start = offset as usize;
+    fn name_at(&'static self, offset: u16, length: u8) -> &'static str {
+        let start = usize::from(offset);
         &self.names[start..start + usize::from(length)]
     }
 
@@ -128,14 +130,14 @@ impl Schema {
         if slot >= record.fields_length {
             return false;
         }
-        let index = record.fields_start as usize + usize::from(slot);
+        let index = usize::from(record.fields_start) + usize::from(slot);
         let Some(field) = self.fields.get(index) else {
             return false;
         };
         if usize::from(field.name_length) != name.len() {
             return false;
         }
-        let start = field.name_offset as usize;
+        let start = usize::from(field.name_offset);
         let stored = self.names.as_bytes().get(start..start + name.len());
         stored == Some(name.as_bytes())
     }
@@ -175,7 +177,7 @@ impl MessageRef {
 
     fn records(&self) -> &'static [FieldRecord] {
         let record = &self.schema.messages[usize::from(self.index)];
-        let start = record.fields_start as usize;
+        let start = usize::from(record.fields_start);
         &self.schema.fields[start..start + usize::from(record.fields_length)]
     }
 
@@ -184,8 +186,8 @@ impl MessageRef {
             number: u32::from(record.number),
             name: self.schema.name_at(record.name_offset, record.name_length),
             kind: Kind::from_record(record.kind, record.message_index),
-            repeated: record.flags & 1 != 0,
-            packed: record.flags & 2 != 0,
+            repeated: record.kind & REPEATED != 0,
+            packed: record.kind & PACKED != 0,
         }
     }
 
@@ -218,8 +220,8 @@ impl MessageRef {
             number: u32::from(record.number),
             name: "",
             kind: Kind::from_record(record.kind, record.message_index),
-            repeated: record.flags & 1 != 0,
-            packed: record.flags & 2 != 0,
+            repeated: record.kind & REPEATED != 0,
+            packed: record.kind & PACKED != 0,
         })
     }
 
@@ -233,18 +235,16 @@ impl MessageRef {
 
     /// Slot and field of the field called `name`.
     pub fn slot_named(&self, name: &str) -> Option<(u16, Field)> {
-        self.records()
-            .iter()
-            .enumerate()
-            .map(|(slot, record)| (slot as u16, self.field_from(record)))
-            .find(|(_, field)| field.name == name)
+        let records = self.records();
+        let slot = records.iter().position(|record| {
+            usize::from(record.name_length) == name.len()
+                && self.schema.name_at(record.name_offset, record.name_length) == name
+        })?;
+        Some((slot as u16, self.field_from(&records[slot])))
     }
 
     pub fn field_named(&self, name: &str) -> Option<Field> {
-        self.records()
-            .iter()
-            .map(|record| self.field_from(record))
-            .find(|field| field.name == name)
+        self.slot_named(name).map(|(_, field)| field)
     }
 
     pub fn fields(&self) -> impl Iterator<Item = Field> + '_ {

@@ -12,7 +12,7 @@
 //! (`io::sheets`).
 
 use crate::io::scan::AsciiSearch;
-use std::collections::HashSet;
+use crate::map::HashSet;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 

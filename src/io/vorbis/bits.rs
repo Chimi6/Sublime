@@ -85,6 +85,18 @@ impl<'a> BitReader<'a> {
         self.read(1).map(|bit| bit != 0)
     }
 
+    /// `read`, for the headers: called, where a packet's reads are part of
+    /// the loops they are in.
+    #[inline(never)]
+    pub fn field(&mut self, count: u32) -> Option<u32> {
+        self.read(count)
+    }
+
+    /// `flag`, for the headers.
+    pub fn mark(&mut self) -> Option<bool> {
+        self.field(1).map(|bit| bit != 0)
+    }
+
     /// The next 32 bits without passing them; zeros past the end.
     #[inline]
     pub fn peek(&mut self) -> u32 {

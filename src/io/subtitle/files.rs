@@ -8,8 +8,9 @@
 use std::borrow::Cow;
 use std::io::{self, Read, Write};
 
+use super::script::{field_names, place};
 use super::{
-    CUE_BYTES, Cue, Dialect, LATEST, Loss, Lost, ass_runs, srt_runs, srt_text, vtt_runs, vtt_text,
+    CUE_BYTES, Cue, LATEST, Loss, Lost, Styles, ass_runs, srt_runs, srt_text, vtt_runs, vtt_text,
 };
 use crate::limits;
 
@@ -524,12 +525,23 @@ impl<'r> VttReader<'r> {
     }
 }
 
-/// Reads the events of a SubStation Alpha script, for their text and
-/// times.
+/// Which of an event's fields are which.
+struct EventFields {
+    count: usize,
+    start: usize,
+    end: usize,
+    style: Option<usize>,
+}
+
+/// Reads the events of a SubStation Alpha script.
 pub struct AssReader<'r> {
     lines: Lines<'r>,
-    /// How many fields an event has, and which are its start and end.
-    fields: (usize, usize, usize),
+    fields: EventFields,
+    styles: Styles,
+    /// Whether an event named a style that was not read by then, and the
+    /// styles that came after one did.
+    unknown: bool,
+    late: u64,
     pub lost: Lost,
     any: bool,
 }
@@ -538,7 +550,15 @@ impl<'r> AssReader<'r> {
     pub fn new(input: Box<dyn Read + 'r>) -> AssReader<'r> {
         AssReader {
             lines: Lines::new(input),
-            fields: (10, 1, 2),
+            fields: EventFields {
+                count: 10,
+                start: 1,
+                end: 2,
+                style: Some(3),
+            },
+            styles: Styles::default(),
+            unknown: false,
+            late: 0,
             lost: Lost::default(),
             any: false,
         }
@@ -551,35 +571,41 @@ impl<'r> AssReader<'r> {
                 self.any = true;
                 continue;
             }
+            if self.styles.line(line) {
+                self.late += u64::from(self.unknown);
+                continue;
+            }
             // The styles have a `Format` line too, without times.
             if let Some(format) = line.strip_prefix("Format:") {
-                let names: Vec<&str> = format.split(',').take(64).map(str::trim).collect();
-                let place = |wanted: &str| {
-                    names
-                        .iter()
-                        .position(|name| name.eq_ignore_ascii_case(wanted))
-                };
-                if let (Some(start), Some(end)) = (place("Start"), place("End")) {
-                    self.fields = (names.len(), start, end);
+                let names = field_names(format);
+                if let (Some(start), Some(end)) = (place(&names, "Start"), place(&names, "End")) {
+                    self.fields = EventFields {
+                        count: names.len(),
+                        start,
+                        end,
+                        style: place(&names, "Style"),
+                    };
                 }
                 continue;
             }
             let Some(event) = line.strip_prefix("Dialogue:") else {
                 continue;
             };
-            let (count, start, end) = self.fields;
+            let count = self.fields.count;
             let fields: Vec<&str> = event.splitn(count, ',').collect();
             let field = |at: usize| fields.get(at).and_then(|field| time(field.trim()));
-            let (Some(start), Some(end), Some(text)) =
-                (field(start), field(end), fields.get(count - 1))
-            else {
+            let (start, end) = (field(self.fields.start), field(self.fields.end));
+            let style = self.fields.style.and_then(|at| fields.get(at));
+            let style = style.copied().unwrap_or("");
+            let (Some(start), Some(end), Some(text)) = (start, end, fields.get(count - 1)) else {
                 continue;
             };
+            self.unknown |= !self.styles.has(style);
             self.lost.next_cue();
             return Ok(Some(Cue {
                 start,
                 end,
-                runs: ass_runs(text, &mut self.lost),
+                runs: ass_runs(text, style, &self.styles, &mut self.lost),
                 ..Cue::default()
             }));
         }
@@ -599,6 +625,16 @@ impl<'r> AssReader<'r> {
 
     pub fn warnings(&self) -> Vec<String> {
         self.lines.warnings()
+    }
+
+    /// The styles stated too late to be used, said as a loss.
+    pub fn late_styles(&self) -> Option<String> {
+        (self.late > 0).then(|| {
+            format!(
+                "{} style(s) stated after lines of text were not applied to the lines before them",
+                self.late
+            )
+        })
     }
 }
 
@@ -728,17 +764,6 @@ pub(super) fn one_line(text: &str) -> String {
         .replace("-->", "")
         .trim()
         .to_string()
-}
-
-impl Dialect {
-    /// The runs of text in this format.
-    pub fn runs(self, text: &str, lost: &mut Lost) -> Vec<super::Run> {
-        match self {
-            Dialect::SubRip => srt_runs(text, lost),
-            Dialect::WebVtt => vtt_runs(text, lost),
-            Dialect::Ass => ass_runs(text, lost),
-        }
-    }
 }
 
 #[cfg(test)]

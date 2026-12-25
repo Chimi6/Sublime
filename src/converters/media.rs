@@ -743,7 +743,7 @@ impl FromIso {
                 unheld.push((index, track.clone()));
             }
         }
-        unheld.sort_by_key(|(index, _)| *index);
+        crate::order::sort_by_key(&mut unheld, |(index, _)| *index);
         unheld
     }
 

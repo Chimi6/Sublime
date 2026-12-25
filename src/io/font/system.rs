@@ -6,7 +6,7 @@
 //! with TrueType outlines are chosen, since only those are subset.
 
 use crate::io::scan::AsciiSearch;
-use std::collections::HashMap;
+use crate::map::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
