@@ -1415,6 +1415,9 @@ pub struct Mp4Demuxer {
     media: Media,
     /// The next sample of each track and its decode time.
     cursors: Vec<(usize, i64)>,
+    /// How long each track waits before its media plays, in its ticks:
+    /// the gap its edit list starts with.
+    waits: Vec<i64>,
 }
 
 impl Mp4Demuxer {
@@ -1425,10 +1428,20 @@ impl Mp4Demuxer {
     pub fn new(movie: Movie) -> Mp4Demuxer {
         let media = movie.media();
         let cursors = movie.tracks.iter().map(|table| (0, table.start)).collect();
+        let wait = |table: &TrackTable| {
+            let edits = table.track.edits.iter();
+            let gap = edits
+                .take_while(|edit| edit.media_time.is_none())
+                .fold(0u64, |gap, edit| gap.saturating_add(edit.duration));
+            let gap = i64::try_from(gap).unwrap_or(i64::MAX);
+            crate::media::rescale(gap, movie.timescale, table.track.timescale)
+        };
+        let waits = movie.tracks.iter().map(wait).collect();
         Mp4Demuxer {
             movie,
             media,
             cursors,
+            waits,
         }
     }
 
@@ -1516,28 +1529,32 @@ impl Demuxer for Mp4Demuxer {
     }
 
     fn next_packet(&mut self) -> Result<Option<Packet>, MediaError> {
+        // In order of their times on the movie's clock: a track that waits
+        // does not run ahead of the others.
         let mut best: Option<(usize, &Sample, i64)> = None;
         for (index, table) in self.movie.tracks.iter().enumerate() {
             let (at, dts) = self.cursors[index];
             let Some(sample) = table.samples.get(at) else {
                 continue;
             };
+            let time = dts.saturating_add(self.waits[index]);
             let sooner = match best {
                 None => true,
-                Some((other, other_sample, other_dts)) => {
+                Some((other, other_sample, other_time)) => {
                     let other_scale = self.movie.tracks[other].track.timescale;
                     let order =
-                        crate::media::earlier(dts, table.track.timescale, other_dts, other_scale);
+                        crate::media::earlier(time, table.track.timescale, other_time, other_scale);
                     order.is_lt() || (order.is_eq() && sample.offset < other_sample.offset)
                 }
             };
             if sooner {
-                best = Some((index, sample, dts));
+                best = Some((index, sample, time));
             }
         }
-        let Some((index, sample, dts)) = best else {
+        let Some((index, sample, _)) = best else {
             return Ok(None);
         };
+        let dts = self.cursors[index].1;
         let packet = Packet {
             track: index,
             dts,

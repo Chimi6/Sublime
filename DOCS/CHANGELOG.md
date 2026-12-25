@@ -6,6 +6,11 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- A fragmented MP4 or MOV whose picture or sound starts later than the other keeps the delay when it is copied or cut into MP4, MOV or M4A. It was lost where the late track has an edit list too (pictures with B-frames, sound with an encoder's priming, as `createMuxer` writes them), so the picture came early, by 0.167 s in the file it was found with. The copy's edit lists also say how long each track plays, which a fragmented file leaves open.
+- A cut (`--start`) of an MP4 or MOV with a late track into Matroska or WebM keeps sound and picture together: sound from before the cut was kept beside the picture. Such a file copied whole into them is interleaved by time.
+
 ## [1.10.1] - 2026-12-24
 
 ### Added

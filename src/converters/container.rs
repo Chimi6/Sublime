@@ -148,6 +148,7 @@ pub fn plan(
         .into());
     }
     let mut movie = demux::read(source)?;
+    remux::settle_starts(&mut movie);
     let mut losses = cross_text(&mut movie, source, brand, copy)?;
     let mut prepared = prepared(movie, brand, copy)?;
     let plan = prepared.plan(copy.layout == Some(Layout::End));
@@ -439,6 +440,7 @@ impl Converter for ContainerPair {
         };
         let copy = context.options.copy.clone();
         let mut movie = demux::read(source)?;
+        remux::settle_starts(&mut movie);
         let mut losses = cross_text(&mut movie, source, self.brand, &copy)?;
         if !copy.subtitles.is_empty() && self.brand != Brand::M4a {
             let flavor = self.brand.flavor();
