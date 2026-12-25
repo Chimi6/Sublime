@@ -71,6 +71,11 @@ impl<'a> HeicRows<'a> {
         }
     }
 
+    /// What the file does not hold of the samples written.
+    pub fn loss(&self) -> Option<&'static str> {
+        self.deep.then_some("16-bit samples reduced to 10 bits")
+    }
+
     fn bit_depth(&self) -> u32 {
         if self.deep { 10 } else { 8 }
     }

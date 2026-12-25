@@ -6,6 +6,11 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Changed
+
+- More of what a picture loses is reported as a loss (exit code 2, and `--strict` now refuses the conversion), each with its count. Warnings until now: the further pages of a TIFF, and the further pictures of a HEIC file. Not said at all until now: colours written to PGM, colours and grays written to PBM (a picture that is gray, or black and white, already loses nothing), a picture scaled down to fit an icon, 16-bit samples written to HEIC at 10 bits, the further pictures of a Netpbm file, a HEIC file's image sequence, and a TIFF's transparency masks, extra channels and 16-bit palette colours.
+- A TIFF's smaller copies of a page (thumbnails, a pyramid's levels) are told from its pages, and a HEIC file's depth maps, HDR gain maps and mattes are named: warnings, since the picture is whole without them.
+
 ## [1.10.1] - 2026-12-24
 
 ### Added

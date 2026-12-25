@@ -224,8 +224,13 @@ times faster and 12 to 17% larger.
 - Cross-component prediction is implemented from the standard but no
   encoder at hand writes it (x265, Apple, and libde265 do not), so it is
   untested.
-- Only the primary image is read; others (bursts, depth maps, other
-  pictures in a collection) are reported as dropped. XMP is dropped.
+- Only the primary image is read. Other pictures (a burst, a collection)
+  and an image sequence beside the stills (`moov`) are reported as
+  losses. What belongs to the primary (depth maps, HDR gain maps, by
+  `auxl` or `tmap`, mattes) is a warning: nearly every phone's photograph
+  has one, and the picture is whole without it. Thumbnails show nothing
+  the picture does not, and nothing is said. XMP is dropped.
+- 16-bit samples written at 10 bits are reported as a loss.
 - WebP, TIFF, and the other formats drop the profile and Exif with a
   warning; their writers do not carry metadata yet.
 - A grid's tiles are each decoded whole on one thread: a 1024-pixel
