@@ -6,6 +6,16 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- Lossy WebP: `--quality 1` to `100` on anything that writes WebP, on libwebp's scale, with transparency kept exactly; without it WebP stays lossless. At the same measured quality (SSIMULACRA2) photographs come out 15% smaller than `cwebp`'s and screenshots about 7%. In the browser too (`{ quality: 80 }` with `convert`, `encodeRGBA` and `encodeRGB`), where Safari's canvas cannot write WebP.
+- Animated WebP with lossy frames: `--quality` on GIF, APNG and WebP animations, and `quality` for `createAnimationEncoder("webp", ...)`. Each frame of few colours is kept exact where that is smaller.
+
+### Changed
+
+- Lossless WebP at `--effort max` is a good deal smaller: about the size of `cwebp -lossless -z 9`, in a fraction of its time.
+- Lossless WebP of drawings and screenshots of text with at most 256 colours is much smaller at the default effort.
+
 ## [1.10.1] - 2026-12-24
 
 ### Added

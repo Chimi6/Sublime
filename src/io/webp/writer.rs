@@ -16,8 +16,9 @@
 
 use std::io::{self, Write};
 
+use super::dense::{self, DEEP};
 use super::encode::Planes;
-use super::{dense, transforms};
+use super::transforms;
 use crate::image::ColorType;
 use crate::io::deflate::compress::{canonical_codes, code_lengths};
 use crate::io::png::RowSink;
@@ -1402,7 +1403,7 @@ fn encode_indexed(
     width: usize,
     height: usize,
     has_alpha: bool,
-    is_dense: bool,
+    work: Option<dense::Work>,
     threads: usize,
 ) -> Vec<u8> {
     let mut bits = header(width, height, has_alpha);
@@ -1420,7 +1421,7 @@ fn encode_indexed(
     for index in (1..deltas.len()).rev() {
         deltas[index] = subtract_pixels(sorted[index], sorted[index - 1]);
     }
-    if is_dense {
+    if work.is_some() {
         dense::write_values(&mut bits, &deltas, deltas.len());
     } else {
         write_image(&mut bits, &deltas, deltas.len(), false, 0, 1);
@@ -1435,8 +1436,8 @@ fn encode_indexed(
     let mut packed = vec![0u32; packed_width * height];
     pack_indices(indices, width, width_bits, &remap, &mut packed);
     bits.put(0, 1);
-    if is_dense {
-        dense::write_picture(&mut bits, &packed, packed_width, threads);
+    if let Some(work) = work {
+        dense::write_picture(&mut bits, &packed, packed_width, work, threads);
     } else {
         write_image(&mut bits, &packed, packed_width, true, 0, threads);
     }
@@ -1456,7 +1457,7 @@ fn encode_dense(
     let mut plain = header(width, height, has_alpha);
     plain.put(0b101, 3);
     plain.put(0, 1);
-    dense::write_picture(&mut plain, pixels, width, threads);
+    dense::write_picture(&mut plain, pixels, width, DEEP, threads);
     let plain = plain.finish();
     let mut bits = header(width, height, has_alpha);
     bits.put(0b101, 3);
@@ -1466,9 +1467,7 @@ fn encode_dense(
         200_001..=1_000_000 => 1,
         _ => 2,
     };
-    let own = super::encode::knob;
-    let (predictor_bits, cross_bits) =
-        (own("pb", 2.0) as u32 + extra, own("cb", 3.0) as u32 + extra);
+    let (predictor_bits, cross_bits) = (2 + extra, 3 + extra);
     let modes = transforms::predict(pixels, width, predictor_bits, threads);
     bits.put(0b001, 3);
     bits.put(predictor_bits - 2, 3);
@@ -1479,7 +1478,7 @@ fn encode_dense(
         dense::write_values(&mut bits, &crossed, width.div_ceil(1 << cross_bits));
     }
     bits.put(0, 1);
-    dense::write_picture(&mut bits, pixels, width, threads);
+    dense::write_picture(&mut bits, pixels, width, DEEP, threads);
     let predicted = bits.finish();
     if plain.len() < predicted.len() {
         plain
@@ -1509,7 +1508,15 @@ pub(super) fn encode_plane(
     if colors.len() <= 16 {
         let place = |value: &u8| places[usize::from(*value)].unwrap_or(0);
         let indices: Vec<u8> = plane.iter().map(place).collect();
-        let mut stream = encode_indexed(&indices, &colors, width, height, false, is_dense, threads);
+        let mut stream = encode_indexed(
+            &indices,
+            &colors,
+            width,
+            height,
+            false,
+            is_dense.then_some(DEEP),
+            threads,
+        );
         // The header is five whole bytes.
         stream.drain(..5.min(stream.len()));
         return stream;
@@ -1519,7 +1526,7 @@ pub(super) fn encode_plane(
     let mut bits = BitWriter::new();
     bits.put(0, 1);
     if is_dense {
-        dense::write_picture(&mut bits, &pixels, width, threads);
+        dense::write_picture(&mut bits, &pixels, width, DEEP, threads);
     } else {
         write_image(&mut bits, &pixels, width, true, 0, threads);
     }
@@ -1617,16 +1624,26 @@ impl<'a> WebpRows<'a> {
 
     fn finish(&mut self) -> io::Result<()> {
         let threads = threads_for(self.width * self.height);
-        let is_dense =
-            matches!(self.effort, Effort::Max) || super::encode::knob("dense", 0.0) > 0.0;
+        let is_dense = self.effort == Effort::Max;
         let (width, height, has_alpha) = (self.width, self.height, self.has_alpha);
         let stream = match self.palette.take() {
             Some(palette) => {
                 let colors = &palette.colors;
                 let indices = std::mem::take(&mut self.indices);
-                let stream = encode_indexed(
-                    &indices, colors, width, height, has_alpha, is_dense, threads,
-                );
+                let work = is_dense.then_some(DEEP);
+                let indexed = |work| {
+                    encode_indexed(&indices, colors, width, height, has_alpha, work, threads)
+                };
+                let mut stream = indexed(work);
+                // Text and drawings repeat themselves from far above, which
+                // the quick way does not see. It pays where there is a good
+                // deal written of each pixel.
+                if self.effort == Effort::Balanced && stream.len() * 64 > width * height {
+                    let other = indexed(Some(dense::light()));
+                    if other.len() < stream.len() {
+                        stream = other;
+                    }
+                }
                 if is_dense && colors.len() > 16 {
                     // Few enough colors for a palette may still be smooth.
                     let color = |index: &u8| colors[usize::from(*index)];
@@ -1979,11 +1996,11 @@ mod tests {
                 .iter()
                 .map(|index| colors[usize::from(*index)])
                 .collect();
-            let alone = encode_indexed(&indices, &colors, WIDTH, HEIGHT, false, false, 1);
+            let alone = encode_indexed(&indices, &colors, WIDTH, HEIGHT, false, None, 1);
             assert_eq!(decoded(&container(&alone)), expected, "{count} colors");
             for threads in [2, 4] {
                 let together =
-                    encode_indexed(&indices, &colors, WIDTH, HEIGHT, false, false, threads);
+                    encode_indexed(&indices, &colors, WIDTH, HEIGHT, false, None, threads);
                 assert!(together == alone, "{count} colors, {threads} threads");
             }
         }

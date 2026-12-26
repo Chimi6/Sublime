@@ -9,7 +9,7 @@ use super::writer::{Task, run_all};
 /// How often each value of each channel is to be expected of a tile, by how
 /// often the residuals of the whole picture have it: as counts, in
 /// 1/`PART`, that the tile's own are added to.
-struct Model(Vec<[u32; 256]>, u32);
+struct Model(Vec<[u32; 256]>);
 
 /// Counts of the four channels, blue first.
 type Channels = [[u32; 256]; 4];
@@ -17,18 +17,16 @@ type Channels = [[u32; 256]; 4];
 const PART: u32 = 64;
 
 /// How many values the picture's expectation weighs as much as.
-fn weight() -> u32 {
-    super::encode::knob("w", 24.0) as u32
-}
+const WEIGHT: u32 = 96;
 
 impl Model {
     fn new(counts: &Channels) -> Model {
-        let weight = u64::from(weight() * PART);
+        let weight = u64::from(WEIGHT * PART);
         let table = |counts: &[u32; 256]| {
             let total = counts.iter().map(|count| u64::from(*count)).sum::<u64>() * 4 + 256;
             counts.map(|count| ((u64::from(count) * 4 + 1) * weight / total) as u32 + 1)
         };
-        Model(counts.iter().map(table).collect(), self::weight())
+        Model(counts.iter().map(table).collect())
     }
 
     /// About what a tile's `values` of one channel cost, in bits. `counts` is all zeros, before and after.
@@ -63,7 +61,7 @@ impl Model {
                 }
             }
         }
-        total as f32 * log2((total + self.1) * PART) - said
+        total as f32 * log2((total + WEIGHT) * PART) - said
     }
 }
 
@@ -186,7 +184,7 @@ pub(super) fn predict(pixels: &mut [u32], width: usize, bits: u32, threads: usiz
     let mut modes = vec![12u32; wide * height.div_ceil(size)];
     let source = pixels.to_vec();
     apply(&source, pixels, width, bits, &modes, threads);
-    for _ in 0..super::encode::knob("pp", 2.0) as usize {
+    for _ in 0..2 {
         let model = Model::new(&count(pixels));
         let rows: Vec<&mut [u32]> = modes.chunks_mut(wide).collect();
         each_band(rows, threads, |tile_row, modes| {
