@@ -90,7 +90,22 @@ pub(super) fn flatten(picture: &mut Picture, alpha: &[u8], width: usize, height:
     let hidden =
         |x: usize, y: usize| -> bool { alpha[y.min(height - 1) * width + x.min(width - 1)] == 0 };
     let fill = |plane: &mut [u8], stride: usize, size: usize, scale: usize| {
+        let paint = |lines: &mut [u8], first: usize, covered: u64, value: u8| {
+            for at in 0..size * size {
+                if (covered >> at) & 1 != 0 {
+                    lines[(at / size) * stride + first + at % size] = value;
+                }
+            }
+        };
         for (band, lines) in plane.chunks_exact_mut(stride * size).enumerate() {
+            let column = |lines: &[u8], x: usize| -> u8 {
+                let samples = lines.iter().skip(x).step_by(stride);
+                let sum: u32 = samples.map(|sample| u32::from(*sample)).sum();
+                ((sum + size as u32 / 2) / size as u32) as u8
+            };
+            // What is hidden beside a block goes on in the colour the block
+            // ends with, or the loop filter would draw another over the
+            // edge.
             let mut last = None;
             for first in (0..stride).step_by(size) {
                 let (mut sum, mut count) = (0u32, 0u32);
@@ -106,19 +121,29 @@ pub(super) fn flatten(picture: &mut Picture, alpha: &[u8], width: usize, height:
                         count += 1;
                     }
                 }
-                if covered == 0 {
-                    last = None;
-                    continue;
-                }
-                let own = lines[first];
-                let mean = (sum + count / 2).checked_div(count);
-                let value = mean.map_or(last.unwrap_or(own), |mean| mean as u8);
-                last = Some(value);
-                for at in 0..size * size {
-                    if (covered >> at) & 1 != 0 {
-                        lines[(at / size) * stride + first + at % size] = value;
+                let mean = (sum + count / 2).checked_div(count).map(|mean| mean as u8);
+                if last.is_none() {
+                    // The hidden ones before the first that is seen.
+                    let value = match mean {
+                        Some(_) if covered == 0 => column(lines, first),
+                        Some(mean) => mean,
+                        None => continue,
+                    };
+                    for first in (0..first).step_by(size) {
+                        paint(lines, first, u64::MAX, value);
                     }
                 }
+                last = if covered == 0 {
+                    Some(column(lines, first + size - 1))
+                } else {
+                    let value = mean.or(last);
+                    paint(lines, first, covered, value.unwrap_or(0));
+                    value
+                };
+            }
+            if last.is_none() {
+                // Nothing is seen in the whole band.
+                lines.fill(128);
             }
         }
     };

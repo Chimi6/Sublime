@@ -192,11 +192,11 @@ const FILTER_SHARPNESS: u32 = 0;
 
 /// The loop filter's level as a share of the step, and how much more of it
 /// a segment has for a step finer than the picture's.
-const FILTER_STRENGTH: f64 = 0.45;
-const FILTER_TILT: f64 = 0.5;
+const FILTER_STRENGTH: f64 = 0.46;
+const FILTER_TILT: f64 = 0.4;
 /// What it has besides for each step the picture's is above this one.
 const COARSE_STEP: f64 = 28.0;
-const FILTER_COARSE: f64 = 0.5;
+const FILTER_COARSE: f64 = 0.6;
 
 /// The length of the first partition is told in this many bits.
 const FIRST_BITS: u32 = 19;
