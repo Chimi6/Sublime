@@ -100,31 +100,32 @@ The ratio also rises when the inside of a block is smoother, which is no
 fault; the step at the edges alone (0.81 against 0.84 at 60) and the step of
 the error there say the same as it here.
 
-**Speed, lossy, quality 75.** Processor time of the whole command from PNG,
-median of 11 and of 3, held to one performance core. Another project's jobs
-were running (load average 25 to 30), so wall clock is given only as the
-least of five for the threads, and all of it is to be taken again on a quiet
-machine.
+**Speed, lossy, quality 75.** 2026-12-26, the release build of 1.11.0.
+Processor time of the whole command from PNG, held to one performance core,
+the least of 5 to 7 interleaved runs, in milliseconds. Other jobs were running
+(load average 25 to 35), so the ratios are worth more than the times, and the
+table is to be taken again on a quiet machine.
 
-| | 768x512, one core | 2048x1361, one core | the same, 16 threads, wall |
+| | 3 photographs, 768x512 | a photograph, 2048x1361 | 3 screenshots |
 |---|---|---|---|
-| `--effort fast` | 45 ms | 271 ms | 324 ms |
-| balanced | 68 ms | 442 ms | 307 ms |
-| `--effort max` | 183 ms | 1,218 ms | 1,217 ms |
-| `cwebp -m 4` | 40 ms | 354 ms | 419 ms (`-mt`) |
-| `cwebp -m 6` | 105 ms | 778 ms | 1,089 ms (`-mt`) |
+| `--effort fast` | 141 | 287 | 202 |
+| balanced | 184 | 518 | 287 |
+| `cwebp -m 4` | 112 | 371 | 175 |
+| lossless (no `--quality`), 1.10.1 | 39 to 41 | 76 to 81 | 43 to 45 |
+| lossless (no `--quality`), 1.11.0 | 42 | 76 | 47 |
 
-On one core the default takes 1.2 to 1.7 times what `cwebp`'s default does
-and less than `-m 6`; `fast` is about level with `-m 4` and already the
-smaller by SSIMULACRA2.
+On one core the default takes 1.4 to 1.65 times what `cwebp`'s default does.
+Lossless at the default effort is as fast as it was. In the browser's fast
+module (Node, one core, the same load) 12 megapixels at quality 80 take 3.1 s,
+2.2 s at `effort: "fast"`; in the small module, which has no SIMD, 17 s.
 
 **Animations** at quality 75, against `gif2webp -lossy -q 75` (mean squared
 error against the GIF's frames in brackets):
 
 | | ours | `gif2webp` | `gif2webp -mixed` |
 |---|---|---|---|
-| a zoom over a photograph, 24 frames of 480x320 | 807,864 (62.8) | 937,392 (55.8) | 937,392 |
-| a test chart, 20 frames of 320x240 | 48,928 (150.3) | 73,486 (187.5) | 56,470 |
+| a zoom over a photograph, 24 frames of 480x320 | 837,980 (60.8) | 937,392 (55.8) | 937,392 |
+| a test chart, 20 frames of 320x240 | 50,630 (204.1) | 73,486 (187.5) | 56,470 |
 
 Ours tries a lossless frame as well where there are few colours, and takes
 longer for it. `webpinfo` finds no error in them, and Pillow (libwebp's

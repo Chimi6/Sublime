@@ -22,6 +22,7 @@ section under a version heading.
 - An `.npz` with an array that cannot be converted beside others that can (more than two dimensions into a table or a workbook, dates or Python objects into anything) is converted without it, and the array is reported as a loss with the reason. The whole file was refused. The array alone, or picked with `--sheet`, still is.
 - A TIFF's smaller copies of a page (thumbnails, a pyramid's levels) are told from its pages, and a HEIC file's depth maps, HDR gain maps and mattes are named: warnings, since the picture is whole without them.
 - Lossless WebP at `--effort max` is a good deal smaller: about the size of `cwebp -lossless -z 9`, in a fraction of its time. The other efforts write the same bytes as before.
+- Size budgets raised, mostly for lossy WebP, each to about 1% over what is built: the binary to 10,305,000 bytes (it is 10,202,896), the full modules likewise. The image bundles grow most: `sublime-images-fast` is 1,028,968 bytes, 304 KB with brotli.
 
 ### Fixed
 

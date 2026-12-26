@@ -2480,8 +2480,8 @@ mux.setPadding(track, padding);                             // known only now
 ## The fast module
 
 The zip holds two builds of the same converter. `sublime.wasm` is built
-for size (3.1 MB, 1.3 MB gzipped) and runs wherever WebAssembly does.
-`sublime-fast.wasm` is built for speed, with 128-bit SIMD (5.0 MB, 1.8 MB
+for size (5.9 MB, 2.6 MB gzipped) and runs wherever WebAssembly does.
+`sublime-fast.wasm` is built for speed, with 128-bit SIMD (9.8 MB, 3.7 MB
 gzipped): it takes half to two thirds of the time on images (a quarter
 for lossless WebP, about half for HEIC encoding) and as little as a third
 on large workbooks and documents, and writes the same bytes. In Firefox
@@ -2535,17 +2535,17 @@ and `sublime-<bundle>-threads.wasm`:
 
 | Bundle | Families (formats) | Small: bytes, gzip, brotli | Fast | Threaded |
 |---|---|---|---|---|
-| `sublime` | every one | 6,041,137, 2,699,670, 2,139,663 | 10,189,643, 3,826,200, 2,885,820 | 9,509,467, 3,786,027, 2,866,294 |
-| `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF, and a GIF's first frame | 589,822, 259,411, 218,158 | 847,567, 330,158, 264,908 | 829,899, 339,724, 275,381 |
-| `sublime-images-heic` | images and heic: the same and HEIC | 896,573, 384,360, 316,472 | 1,389,204, 518,320, 406,670 | 1,461,935, 570,656, 445,536 |
-| `sublime-images-svg` | images and svg: the raster formats, SVG drawn into them, and pictures traced into SVG | 1,170,318, 509,790, 417,113 | 1,804,167, 693,125, 541,399 | 1,707,255, 690,686, 544,817 |
-| `sublime-images-animation` | images and animation: the same, and GIF, APNG and WebP with every frame, read and written (`openAnimation`, `createAnimationEncoder`) | 712,567, 311,316, 258,032 | 1,074,693, 412,609, 325,559 | 1,039,139, 419,903, 334,561 |
-| `sublime-pdf` | pdf-render, pdf and images: PDF pages drawn into the raster formats and, with `openPdf`, for a viewer; images set as PDFs | 1,507,162, 756,827, 640,915 | 2,232,240, 958,124, 775,778 | 2,105,060, 954,039, 781,713 |
-| `sublime-audio` | audio, media and wma: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), WMA (read), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and subtitle files | 1,761,714, 799,162, 646,935 | 3,064,102, 1,138,654, 871,489 | 2,963,772, 1,160,354, 890,821 |
-| `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, subtitle files (SubRip, WebVTT, SubStation Alpha read), and FLAC files as streams (of the audio codecs, only `createAudioEncoder`'s AAC encoder) | 953,161, 436,594, 357,985 | 1,628,310, 617,423, 475,430 | 1,513,932, 615,560, 476,620 |
-| `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists, Excel, OpenDocument spreadsheet | 697,871, 300,100, 247,934 | 1,121,975, 417,778, 325,274 | none |
-| `sublime-data-extra` | data-extra, data and spreadsheets: the same, and SQLite (read), NumPy, vCard, iCalendar | 862,050, 368,664, 302,750 | 1,405,925, 516,709, 398,505 | none |
-| `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,751,556, 1,190,498, 949,756 | 4,331,380, 1,619,067, 1,231,605 | none |
+| `sublime` | every one | 5,886,208, 2,635,388, 2,123,697 | 9,830,215, 3,743,477, 2,841,059 | 9,093,803, 3,684,573, 2,823,152 |
+| `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF, and a GIF's first frame | 684,903, 288,036, 239,742 | 1,028,968, 382,310, 303,725 | 1,028,606, 400,358, 319,605 |
+| `sublime-images-heic` | images and heic: the same and HEIC | 963,236, 399,950, 329,061 | 1,513,036, 552,147, 433,065 | 1,579,169, 603,026, 471,940 |
+| `sublime-images-svg` | images and svg: the raster formats, SVG drawn into them, and pictures traced into SVG | 1,263,785, 539,311, 441,315 | 1,977,384, 743,566, 580,049 | 1,889,039, 748,874, 589,617 |
+| `sublime-images-animation` | images and animation: the same, and GIF, APNG and WebP with every frame, read and written (`openAnimation`, `createAnimationEncoder`) | 799,227, 336,603, 278,362 | 1,227,340, 456,761, 358,737 | 1,208,260, 472,057, 372,956 |
+| `sublime-pdf` | pdf-render, pdf and images: PDF pages drawn into the raster formats and, with `openPdf`, for a viewer; images set as PDFs | 1,553,304, 769,500, 653,663 | 2,311,476, 983,448, 796,871 | 2,199,276, 987,664, 807,701 |
+| `sublime-audio` | audio, media and wma: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), WMA (read), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and subtitle files | 1,713,299, 760,349, 618,428 | 2,998,375, 1,104,635, 842,094 | 2,836,521, 1,106,356, 848,494 |
+| `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, subtitle files (SubRip, WebVTT, SubStation Alpha read), and FLAC files as streams (of the audio codecs, only `createAudioEncoder`'s AAC encoder) | 916,086, 402,367, 329,932 | 1,608,402, 594,018, 452,637 | 1,489,199, 590,526, 453,459 |
+| `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists, Excel, OpenDocument spreadsheet | 671,865, 278,230, 229,854 | 1,082,028, 393,704, 306,169 | none |
+| `sublime-data-extra` | data-extra, data and spreadsheets: the same, and SQLite (read), NumPy, vCard, iCalendar | 844,848, 349,771, 287,510 | 1,370,320, 494,873, 382,111 | none |
+| `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,685,673, 1,171,248, 950,072 | 4,222,142, 1,602,736, 1,231,641 | none |
 
 A bundle converts between its own formats exactly as the full module
 does, byte for byte, and loads the same way:
@@ -2705,7 +2705,7 @@ each to `wasm/size-budget-<bundle>`, `-fast` and `-threads`, and writes
 
 ## The threaded module
 
-A third build, `sublime-threads.wasm` (4.8 MB, 1.9 MB gzipped): the fast
+A third build, `sublime-threads.wasm` (9.1 MB, 3.7 MB gzipped): the fast
 module's code with the threads the command line has. The image readers
 and writers split their work across cores (PNG's deflate, JPEG's bands,
 lossless WebP's parts, HEIC's tiles and rows both ways) and write the
