@@ -58,12 +58,12 @@ libwebp's: the same number gives the same quantizer step (75 is index
 | File | What |
 |---|---|
 | `planes.rs`, `yuv.rs` | rows into 4:2:0 planes as they come, chroma averaged by how much of each pixel is seen |
-| `alpha.rs` | the `ALPH` chunk: the four filters, coded lossless; what is fully transparent gets a flat colour, which costs nothing |
+| `alpha.rs` | the `ALPH` chunk: the four filters, coded lossless; what is fully transparent goes on in the colour beside it, which costs next to nothing and leaves the loop filter no edge to smear |
 | `analysis.rs` | up to four segments by detail (the mean logarithm of the variance of each 8x8): coarser steps where there is texture to hide the loss, finer ones where there is none |
 | `search.rs` | the predictions of each macroblock, 16x16 against ten for each 4x4, by what they cost and lose; eight blocks at a time, in arrays a compiler makes vectors of |
 | `quant.rs` | steps, rounding, and the trellis: the levels with the least sum of cost and error, errors of high frequencies weighing less |
 | `tokens.rs`, `bits.rs` | what each level costs, the counts, the best probabilities for them, the boolean coder |
-| `mod.rs` | rows of macroblocks on every thread there is, each a little behind the one above; the header; the partitions |
+| `mod.rs` | the loop filter's levels: by the picture's step, and more where a segment is smooth, which is where the edges of blocks are seen; rows of macroblocks on every thread there is, each a little behind the one above; the header; the partitions |
 
 - `--effort fast` tries one prediction of each kind and rounds;
   `balanced` compares a few and runs the trellis on the one chosen;

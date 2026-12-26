@@ -8,7 +8,7 @@ section under a version heading.
 
 ### Added
 
-- Lossy WebP: `--quality 1` to `100` on anything that writes WebP, on libwebp's scale, with transparency kept exactly; without it WebP stays lossless. At the same measured quality (SSIMULACRA2) photographs come out 15% smaller than `cwebp`'s and screenshots about 7%. In the browser too (`{ quality: 80 }` with `convert`, `encodeRGBA` and `encodeRGB`), where Safari's canvas cannot write WebP.
+- Lossy WebP: `--quality 1` to `100` on anything that writes WebP, on libwebp's scale, with transparency kept exactly; without it WebP stays lossless. At the same measured quality (SSIMULACRA2) photographs and screenshots come out about 7% smaller than `cwebp`'s. In the browser too (`{ quality: 80 }` with `convert`, `encodeRGBA` and `encodeRGB`), where Safari's canvas cannot write WebP.
 - Animated WebP with lossy frames: `--quality` on GIF, APNG and WebP animations, and `quality` for `createAnimationEncoder("webp", ...)`. Each frame of few colours is kept exact where that is smaller.
 
 ### Changed

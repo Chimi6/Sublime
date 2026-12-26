@@ -74,14 +74,31 @@ CLIC photographs were held out.
 | | Kodak, 24 photographs | | | CLIC, 20 photographs | | | 17 screenshots and drawings | | |
 |---|---|---|---|---|---|---|---|---|---|
 | | SSIMULACRA2 | PSNR | SSIM | SSIMULACRA2 | PSNR | SSIM | SSIMULACRA2 | PSNR | SSIM |
-| `--effort fast` | -13.5% | +0.4% | +0.1% | -12.1% | +0.9% | +2.3% | -6.6% | +4.2% | +2.1% |
-| balanced | -15.1% | -1.4% | -0.1% | -13.8% | -0.8% | +1.8% | -7.7% | +2.6% | +1.4% |
-| `--effort max` | -15.3% | -3.0% | -2.9% | -14.5% | -2.3% | -1.2% | -9.0% | +0.8% | -0.6% |
+| `--effort fast` | -6.1% | +1.7% | +1.6% | -6.5% | +2.1% | +1.6% | -5.7% | +4.4% | -0.1% |
+| balanced | -7.1% | -0.6% | -0.1% | -7.6% | +0.1% | -0.2% | -6.7% | +2.5% | -1.9% |
+| `--effort max` | -7.5% | -1.6% | -2.8% | -8.3% | -0.8% | -3.1% | -7.8% | +1.3% | -4.0% |
 | `cwebp -m 6` | -5.0% | -2.4% | -0.5% | -5.3% | -2.6% | -1.0% | -2.3% | -1.3% | -0.1% |
 
 The gain is in what SSIMULACRA2 sees: errors in fine detail weigh less in
 the trellis, and steps are finer where a picture is smooth. By PSNR the two
 encoders are level, and on drawings `cwebp` is a little ahead.
+
+**Edges of blocks.** SSIMULACRA2 rates a weak loop filter up to 15% ahead of
+`cwebp`, with blocks plain to see on skin and in blurred backgrounds: it is
+not enough to tune by alone. So the filter is set by the step across the edges
+of macroblocks where the source is smooth (its own steps there average under
+3), over the step inside blocks, at the sizes of `cwebp -m 4` at each quality,
+both directions:
+
+| | 30 | 45 | 60 | 75 | 90 |
+|---|---|---|---|---|---|
+| Kodak 3, 7, 11, 15, 19, 23: ours | 1.64 | 1.63 | 1.59 | 1.49 | 1.32 |
+| the same, `cwebp` | 1.64 | 1.61 | 1.60 | 1.55 | 1.38 |
+| the same, ours with the weak filter | 2.56 | 2.75 | 2.74 | 2.48 | 2.03 |
+
+The ratio also rises when the inside of a block is smoother, which is no
+fault; the step at the edges alone (0.81 against 0.84 at 60) and the step of
+the error there say the same as it here.
 
 **Speed, lossy, quality 75.** Processor time of the whole command from PNG,
 median of 11 and of 3, held to one performance core. Another project's jobs
