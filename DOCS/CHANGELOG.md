@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- **Pixel art into SVG as it is** (`sublime convert sprite.png sprite.svg --shapes pixels`; `shapes: "pixels"` in the browser): every pixel a square in its own colour, equal neighbours joined into one outline, nothing smoothed and no colour lost, so that the drawing at its size is the picture. Art enlarged a whole number of times is drawn by its real pixels (`pixel_size` in the browser's result), also after a JPEG or WebP has been at it.
+
 ## [1.10.1] - 2026-12-24
 
 ### Added

@@ -6,6 +6,8 @@ describes.
 
 ## Now
 
+- 2026-12-25: Tracing by pixels, and pages in shadow (branch `feat/trace-modes`; both asked by LimeKit, which did them itself). `DOCS/formats/svg.md`, "Tracing a picture", has how.
+  - **Pixel art** (`--shapes pixels`, `src/trace/pixels.rs`): `Tracer::trace` and `step` give a `Result` now, since a picture with too many pixels is refused, not drawn in part. A `Tracer` keeps a busy picture over a megapixel whole beside its shrunk one (4 bytes a pixel) for it.
 - 2026-12-24: Long cells, script styling, whole names (branch `fix/cells-and-names`). `XlsxWriter` cuts text at Excel's 32,767 UTF-16 units for every source and `converters::sheets::report` says so; `io::subtitle::script` reads SubStation Alpha's styles and override tags (`Form` carries a track's styles to its packets); `csv-to-vcf` gives `N` the full name whole. Open: neither Excel, Outlook nor Apple's Contacts was at hand to try the files in.
 - 2026-12-24: Download size (branch `perf/size`; `DOCS/benchmarks/size.md`): the binary 7% smaller, the modules 3% to 8%, no conversion slower and every output the same. The owner's rule: size is never cut at the cost of speed or quality.
   - **What is where.** `src/map.rs` (the hash map and set every reader and writer uses; do not reach for `std::collections::HashMap`), `src/order.rs` (sorting off the hot paths), `src/channel.rs` (queues between threads, for `std::sync::mpsc`), `io::tables::table!` (tables a WebAssembly module works out on first use). `crate::threads::NONE` guards what starts threads, so that a module without them has none of it.

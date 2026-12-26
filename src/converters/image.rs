@@ -353,7 +353,9 @@ fn write_rows(
         ImageFormat::Svg => {
             let mut gather = Gather::default();
             feed(&mut gather, context)?;
-            let drawing = Tracer::new(gather).trace(&context.options.trace);
+            let drawing = Tracer::new(gather)
+                .trace(&context.options.trace)
+                .map_err(|refused| ConvertError::Unsupported(refused.to_string()))?;
             for warning in drawing.notes.warnings() {
                 context.warning(warning);
             }

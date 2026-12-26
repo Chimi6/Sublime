@@ -14,7 +14,7 @@ USAGE
                   [--no-audio] [--strip-metadata] [--start <time>] [--end <time>]
                   [--track <audio|video|n>] [--no-audio] [--no-video] [--no-subtitles] [--subtitles <file>[,...]] [--subtitle-track <n>] [--audio-track <n>] [--drop-unsupported] [--strip-metadata] [--rotate <degrees>]
                   [--start <time>] [--end <time>] [--layout <where>] [--codec <codec>] [--adts-tags]
-                  [--colors <n>] [--threshold <n>] [--smoothing <n>] [--corners <n>] [--despeckle <px>]
+                  [--shapes <kind>] [--colors <n>] [--threshold <n>] [--smoothing <n>] [--corners <n>] [--despeckle <px>]
                   [--images <how>]
   sublime convert <inputs...> [out-dir/] --to <format> [--out-dir <dir>] [-r] [--jobs <n>] [--dry-run]
   sublime convert <images...> <output.pdf>
@@ -86,8 +86,11 @@ FLAGS
                       encoded as FLAC), copy (the stream as it is, never encoded: a FLAC, MP3 or AAC file's
                       frames), or auto (the default: AAC encoded, an AAC file's frames copied, or with only
                       the media family a FLAC file's). Few players take MP3 in an M4A file.
-  --colors <n>        SVG from a picture (a logo, an icon, line art: its shapes are traced): how many
-                      colours, 2 to 64, auto (the default: as many as it has), or bw (black on white).
+  --shapes <kind>     SVG from a picture (a logo, an icon, line art: its shapes are traced): curves (the
+                      default), or pixels, for pixel art: every pixel a square in its own colour, equal
+                      ones joined, by its real pixels when it was enlarged. Takes none of the options below.
+  --colors <n>        SVG from a picture: how many colours, 2 to 64, auto (the default: as many as it
+                      has), or bw (black on white).
   --threshold <n>     With --colors bw: the lightness, 0 to 255, below which the picture is black.
   --smoothing <n>     SVG from a picture: 0 (every wobble of an edge kept) to 100 (the fewest curves); 50.
   --corners <n>       SVG from a picture: 0 (every corner rounded) to 100 (the most kept sharp); 50.
@@ -288,9 +291,8 @@ impl fmt::Display for ArgsError {
                     "--start" | "--end" => "seconds (12.5) or [hours:]minutes:seconds (1:30)",
                     "--layout" => "faststart, end, or fragmented",
                     "--codec" => "auto, copy, aac, or flac",
-                    "--colors" | "--threshold" | "--smoothing" | "--corners" | "--despeckle" => {
-                        TraceOptions::expected(flag.trim_start_matches('-'))
-                    }
+                    "--shapes" | "--colors" | "--threshold" | "--smoothing" | "--corners"
+                    | "--despeckle" => TraceOptions::expected(flag.trim_start_matches('-')),
                     "--width" | "--height" => "a whole number of pixels from 1 to 1048576",
                     "--fit" => "contain, cover, fill, or inside",
                     "--scale" => "a number above 0, such as 0.5",
@@ -575,7 +577,8 @@ fn parse_convert(rest: Vec<String>) -> Result<ConvertArgs, ArgsError> {
                     return Err(ArgsError::InvalidValue { flag, value });
                 }
             }
-            "--colors" | "--threshold" | "--smoothing" | "--corners" | "--despeckle" => {
+            "--shapes" | "--colors" | "--threshold" | "--smoothing" | "--corners"
+            | "--despeckle" => {
                 let flag = arg;
                 let value = take_value(&mut iterator, &flag)?;
                 if trace.set(flag.trim_start_matches('-'), &value).is_none() {

@@ -134,11 +134,42 @@ second drawing is taken when it is about as near to the picture, with a
 warning that a larger picture traces better. Transparency is an area like any
 other, not painted; areas that are see-through keep their opacity.
 
+### Pixel art
+
+`--shapes pixels` (`src/trace/pixels.rs`) draws the picture's own pixels
+instead: squares of one colour that share a side are one outline, with nothing
+but corners in it, a layer a colour, the commonest first. When nothing is
+transparent that one is a rectangle of the whole picture, as in any tracing;
+the others have holes where it shows. Drawn at its size the drawing is the
+picture, pixel for pixel, see-through pixels too (their colours are kept as
+they were read: multiplied by a small alpha they are not to be had back).
+Squares that touch at a corner only are two shapes.
+
+Every change of colour lies on a grid; its width is the greatest common
+divisor of their places and of the sides, and a unit of the drawing is a
+square of it. A picture cropped off its grid is drawn as exactly, by its
+pixels. `shape-rendering="crispEdges"` keeps browsers from letting what is
+behind show between two squares at other sizes; a program that does not heed it
+may show hairlines.
+
+Where there is no grid and there are more than 64 colours, one is looked for
+as compression leaves it: at least three quarters of the steps in lightness on it,
+by their height, and
+the middle of each square even. The squares get the middle value of that
+middle, and colours within 12 of a commoner one are that one. Taken only when
+there were over 256 colours or it makes them four times fewer, so that a
+palette is never touched, and reported.
+
+It takes none of the other options: every one of them would lose a pixel or a
+colour, so `--colors`, `--threshold`, `--smoothing`, `--corners` and
+`--despeckle` are refused beside it. So is a drawing of more than a million
+corners (a photo of half a megapixel; it would be over ten megabytes).
+
 What traces badly:
 
 - Gradients become bands of flat colour, and soft shadows bands of opacity.
-- Pixel art and sprites: round shapes in the right colours, but a guess;
-  details of a pixel or two are lost.
+- Pixel art and sprites, without `--shapes pixels`: round shapes in the right
+  colours, but a guess; details of a pixel or two are lost.
 - Thin coloured lines in a JPEG that keeps colours at half the resolution may
   come out in the colour of a darker line near them.
 - Text under about 12 pixels tall: strokes a pixel wide come out uneven.

@@ -231,7 +231,8 @@ export class Sublime {
    * `trace(options, { signal })` resolves with `status: "cancelled"` when
    * a later `trace` on the same tracer (or the signal) has made it stale,
    * so a slider can call it at every move. The options are `convert`'s
-   * into "svg": `colors` ("auto", 2 to 64, or "bw"), `threshold` (0 to
+   * into "svg": `shapes` ("curves", or "pixels" for pixel art, which
+   * takes none of the others), `colors` ("auto", 2 to 64, or "bw"), `threshold` (0 to
    * 255, with "bw"), `smoothing`, `corners` (0 to 100) and `despeckle`
    * (pixels). Rejects when the picture cannot be read. Comes with the
    * svg family.

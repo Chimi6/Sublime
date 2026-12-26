@@ -64,6 +64,10 @@ pub struct Gather {
     pub full: (usize, usize),
     /// How many of its pixels, each way, one held pixel is.
     pub factor: usize,
+    /// The colours of the see-through pixels as they were read, in the
+    /// order they came (of a picture held at its own size): multiplied by
+    /// a small alpha, a colour is not to be had back.
+    pub faint: Vec<[u8; 3]>,
     line: Vec<Pixel>,
     sums: Vec<[u32; 5]>,
     gathered: usize,
@@ -82,6 +86,7 @@ impl Gather {
             channels: 4,
             full: (width, height),
             factor,
+            faint: Vec::new(),
             line: Vec::with_capacity(width),
             gathered: 0,
         }
@@ -159,6 +164,9 @@ impl RowSink for Gather {
             1 => line.extend(pixels.iter().map(|gray| [*gray, *gray, *gray, 255])),
             2 => line.extend(pixels.chunks_exact(2).map(|pixel| {
                 let gray = multiplied(pixel[0], pixel[1]);
+                if self.factor == 1 && !matches!(pixel[1], 0 | 255) {
+                    self.faint.push([pixel[0]; 3]);
+                }
                 [gray, gray, gray, pixel[1]]
             })),
             3 => line.extend(
@@ -170,6 +178,9 @@ impl RowSink for Gather {
                 let alpha = pixel[3];
                 if alpha == 255 {
                     return [pixel[0], pixel[1], pixel[2], 255];
+                }
+                if self.factor == 1 && alpha > 0 {
+                    self.faint.push([pixel[0], pixel[1], pixel[2]]);
                 }
                 [
                     multiplied(pixel[0], alpha),
