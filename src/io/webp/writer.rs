@@ -1446,7 +1446,7 @@ fn encode_indexed(
 
 /// Whether a picture is drawn, not photographed: most of its pixels are the
 /// same as the one before them. Told by one row in eight.
-fn is_drawn(pixels: &[u32], width: usize) -> bool {
+fn is_drawn<Pixel: PartialEq>(pixels: &[Pixel], width: usize) -> bool {
     let mut same = 0;
     let mut seen = 0;
     for row in pixels.chunks_exact(width).step_by(8) {
@@ -1661,8 +1661,12 @@ impl<'a> WebpRows<'a> {
                 let mut stream = indexed(work);
                 // Text and drawings repeat themselves from far above, which
                 // the quick way does not see. It pays where there is a good
-                // deal written of each pixel.
-                if self.effort == Effort::Balanced && stream.len() * 64 > width * height {
+                // deal written of each pixel, and not in a dithered
+                // photograph, where it takes many times as long for a tenth.
+                if self.effort == Effort::Balanced
+                    && stream.len() * 64 > width * height
+                    && is_drawn(&indices, width)
+                {
                     let other = indexed(Some(LIGHT));
                     if other.len() < stream.len() {
                         stream = other;

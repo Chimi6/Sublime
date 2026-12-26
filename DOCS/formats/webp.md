@@ -93,8 +93,8 @@ libwebp's: the same number gives the same quantizer step (75 is index
   everywhere with no search; `balanced` (the default) scores four
   predictors on every other row by residual magnitude; `max` is a writer
   of its own (below).
-- At `balanced`, a palette picture, or one where most pixels equal the
-  one before them, is written a second time with copies from any distance
+- At `balanced`, a picture where most pixels equal the one before them
+  (a drawing or a screenshot, not a photograph, dithered or not) is written a second time with copies from any distance
   (`dense.rs` with its `LIGHT` settings, no predictor), and the smaller of
   the two is kept. A picture that came out under an eighth of a bit a pixel
   is not tried again. Text and drawings repeat themselves from far above.
