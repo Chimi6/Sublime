@@ -78,6 +78,13 @@ pub(super) struct Search {
     /// where a macroblock is always whole.
     pub(super) split: usize,
     pub(super) chroma: usize,
+    /// A whole prediction whose score is worth no more than this many bits
+    /// is taken without a look at the 4x4 ones, which cost about as much to
+    /// say alone.
+    pub(super) whole_enough: u32,
+    /// How much worse than the first, in 64ths, a whole prediction may look
+    /// and still be coded in full.
+    pub(super) whole_reach: i64,
     /// Whether the coefficients chosen go through the trellis.
     pub(super) trellis: bool,
     /// Whether every prediction tried does.
@@ -289,7 +296,8 @@ impl<'a> Row<'a> {
 
         let mut luma = self.whole_luma(segment, &source, &view(0), &above);
         let mut split = false;
-        if shared.search.split > 0 {
+        let enough = segment.lambda * i64::from(shared.search.whole_enough * 256);
+        if shared.search.split > 0 && luma.score > enough {
             let mut beyond = [ABOVE; 4];
             if self.row > 0 {
                 match self.above.get(column + 1) {
@@ -407,6 +415,12 @@ impl<'a> Row<'a> {
         let (mut order, mut count) = least(&rough, search.whole.max(1));
         if search.is_plain {
             (order, count) = ([0; 4], 1);
+        }
+        // One that looks a good deal worse than the first is not worth coding.
+        let first = rough[usize::from(order[0]) & 3];
+        let near = first + first * search.whole_reach / 64;
+        while count > 1 && rough[usize::from(order[count - 1]) & 3] > near {
+            count -= 1;
         }
         let mut best: Option<Luma> = None;
         for mode in &order[..count] {

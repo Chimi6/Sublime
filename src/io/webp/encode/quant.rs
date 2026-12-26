@@ -198,13 +198,13 @@ const fn weights() -> [i64; 16] {
 /// for the others, in 1/256, and how much less each step up in frequency
 /// has. Set by trial on photographs, as is `weights`.
 const LUMA_BIAS: [u32; 3] = [110, 98, 8];
-const WHOLE_BIAS: [u32; 3] = [110, 98, 0];
+const WHOLE_BIAS: [u32; 3] = [128, 128, 0];
 const CHROMA_BIAS: [u32; 3] = [120, 122, 0];
 
 /// What bits are worth beside errors, as shares of the squared step.
 const LUMA_RATE: f64 = 0.02;
 const CHROMA_RATE: f64 = 0.012;
-const TRELLIS_RATE: f64 = 0.0165;
+const TRELLIS_RATE: f64 = 0.012;
 const CHROMA_TRELLIS_RATE: f64 = 0.004;
 /// The same beside a sum of magnitudes, as a share of the step.
 const ROUGH_RATE: f64 = 0.6;

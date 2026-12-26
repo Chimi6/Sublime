@@ -144,6 +144,8 @@ fn search_for(effort: Effort) -> (Search, usize) {
         whole: 1,
         split: 2,
         chroma: 2,
+        whole_enough: 20,
+        whole_reach: 4,
         trellis: false,
         trellis_all: false,
         trellis_chroma: false,
@@ -166,6 +168,8 @@ fn search_for(effort: Effort) -> (Search, usize) {
                 whole: 4,
                 split: 4,
                 chroma: 4,
+                whole_enough: 0,
+                whole_reach: 1000,
                 trellis: true,
                 trellis_all: true,
                 trellis_chroma: true,
@@ -178,13 +182,21 @@ fn search_for(effort: Effort) -> (Search, usize) {
 
 /// How much more, as a power of two, the step grows for each doubling of a
 /// macroblock's detail.
-const SEGMENT_STRENGTH: f64 = 0.17;
+const SEGMENT_STRENGTH: f64 = 0.19;
 
 /// Chroma's DC is coded finer than the rest: a tint is seen over an area.
 const CHROMA_SHIFT: ChromaShift = ChromaShift { dc: -6, ac: 0 };
 
 /// How far the loop filter spares edges that are sharp, 0 to 7.
-const FILTER_SHARPNESS: u32 = 3;
+const FILTER_SHARPNESS: u32 = 0;
+
+/// The loop filter's level as a share of the step, and how much more of it
+/// a segment has for a step finer than the picture's.
+const FILTER_STRENGTH: f64 = 0.45;
+const FILTER_TILT: f64 = 0.5;
+/// What it has besides for each step the picture's is above this one.
+const COARSE_STEP: f64 = 28.0;
+const FILTER_COARSE: f64 = 0.5;
 
 /// The length of the first partition is told in this many bits.
 const FIRST_BITS: u32 = 19;
@@ -227,6 +239,7 @@ fn encode(
             .iter()
             .map(|factor| index_of_step(base_step * factor))
             .collect();
+        let filters = filter_levels(&indexes, base_step);
         let segments: Vec<Segment> = indexes
             .iter()
             .map(|index| Segment::new(*index, shift))
@@ -256,7 +269,14 @@ fn encode(
             start = counts.estimate(&COEFF_PROBS);
         }
         let probabilities = counts.probabilities(&bits);
-        let first = first_partition(&coded, &modes, &indexes, shift, &probabilities, macroblocks);
+        let first = first_partition(
+            &coded,
+            &modes,
+            (&indexes, &filters),
+            shift,
+            &probabilities,
+            macroblocks,
+        );
         if first.len() < 1 << FIRST_BITS {
             return frame((width, height), &first, &coded, &probabilities, threads);
         }
@@ -271,7 +291,7 @@ fn encode(
 fn first_partition(
     rows: &[CodedRow],
     modes: &Modes,
-    indexes: &[i32],
+    (indexes, filters): (&[i32], &[i32]),
     shift: ChromaShift,
     probabilities: &[u8; 1056],
     macroblocks: usize,
@@ -279,9 +299,9 @@ fn first_partition(
     let mut out = BoolEncoder::with_capacity(macroblocks * 4);
     out.put_flag(false);
     out.put_flag(false);
-    let segment_probabilities = write_segments(&mut out, rows, indexes);
+    let segment_probabilities = write_segments(&mut out, rows, indexes, filters);
     out.put_flag(false);
-    out.put_value(filter_level(indexes[0]) as u32, 6);
+    out.put_value(filters[0] as u32, 6);
     out.put_value(FILTER_SHARPNESS, 3);
     out.put_flag(false);
     out.put_value(partition_bits(macroblocks), 2);
@@ -394,15 +414,21 @@ fn frame(
     Ok(out)
 }
 
-/// How strongly the edges of blocks are smoothed at a quantizer.
-fn filter_level(index: i32) -> i32 {
-    let step = AC_QUANT[index.clamp(0, 127) as usize];
-    let level = f64::from(step) * 0.15;
-    if level < 2.0 {
-        0
-    } else {
-        (level as i32).min(63)
-    }
+/// How strongly the edges of blocks are smoothed in each segment: by the
+/// picture's step and against the segment's own, since a segment with finer
+/// steps is smooth, which is where edges are seen.
+fn filter_levels(indexes: &[i32], base_step: f64) -> Vec<i32> {
+    let level = |index: &i32| {
+        let step = f64::from(AC_QUANT[(*index).clamp(0, 127) as usize]);
+        let coarse = (base_step - COARSE_STEP).max(0.0) * FILTER_COARSE;
+        let level = (base_step + FILTER_TILT * (base_step - step)) * FILTER_STRENGTH + coarse;
+        if level < 1.0 {
+            0
+        } else {
+            (level as i32).min(63)
+        }
+    };
+    indexes.iter().map(level).collect()
 }
 
 /// How many bits the count of partitions is told in: more than one where
@@ -419,7 +445,12 @@ type CodedRow = (Vec<search::Choice>, tokens::Tokens);
 
 /// Writes the segments' quantizers and filters; the probabilities their
 /// map is under, when there is more than one.
-fn write_segments(out: &mut BoolEncoder, rows: &[CodedRow], indexes: &[i32]) -> Option<[u8; 3]> {
+fn write_segments(
+    out: &mut BoolEncoder,
+    rows: &[CodedRow],
+    indexes: &[i32],
+    filters: &[i32],
+) -> Option<[u8; 3]> {
     out.put_flag(indexes.len() > 1);
     if indexes.len() < 2 {
         return None;
@@ -447,8 +478,8 @@ fn write_segments(out: &mut BoolEncoder, rows: &[CodedRow], indexes: &[i32]) -> 
         out.put_optional_signed(index, 7);
     }
     for segment in 0..4 {
-        let index = indexes.get(segment).copied().unwrap_or(0);
-        out.put_optional_signed(filter_level(index), 6);
+        let level = filters.get(segment).copied().unwrap_or(0);
+        out.put_optional_signed(level, 6);
     }
     for probability in probabilities {
         out.put_flag(probability != 255);
