@@ -4,8 +4,9 @@ Google's web image format: a RIFF container around either a lossless
 bitstream (VP8L: prefix-coded ARGB pixels with LZ77 and four
 transforms) or a lossy one (a VP8 key frame, with an optional alpha
 plane). Sublime reads both into the image hub (`src/io/webp`) and
-writes both from it: lossless unless a `--quality` is given. This is the living map of what the
-reader and writer handle, tied to the tests that prove it.
+writes both from it: lossless unless a `--quality` is given. This is the
+living map of what the reader and writer handle, tied to the tests that
+prove it.
 
 ## Status
 
@@ -90,12 +91,23 @@ libwebp's: the same number gives the same quantizer step (75 is index
   length-limited to 15 bits.
 - `--effort` (the shared scale): `fast` writes the gradient predictor
   everywhere with no search; `balanced` (the default) scores four
-  predictors on every other row by residual magnitude; `max` chooses
-  each tile's predictor by an entropy estimate (the residuals priced by
-  what the tiles above chose) on every row. Until the effort scale,
-  `--quality` stood for this (50 and under fast, 90 and up max); it now
-  does nothing for WebP and says so.
-- Two passes: the first chooses and counts every symbol and records
+  predictors on every other row by residual magnitude; `max` is a writer
+  of its own (below).
+- At `balanced`, a palette picture, or one where most pixels equal the
+  one before them, is written a second time with copies from any distance
+  (`dense.rs` with its `LIGHT` settings, no predictor), and the smaller of
+  the two is kept. A picture that came out under an eighth of a bit a pixel
+  is not tried again. Text and drawings repeat themselves from far above.
+- `max`: every pixel's cheapest way is found by cost, among the longest
+  copies from anywhere before it (hash chains, in stretches of 512K
+  pixels, one to a thread), copies from the nearest distances, the colour
+  cache (the size that is smallest of eleven) and a literal; tiles share
+  sets of prefix codes, grouped by what joining them costs
+  (`dense.rs`). Before it, one of all 14 predictors and a cross-colour
+  transform is chosen for each tile by what its residuals cost under the
+  picture's own statistics (`transforms.rs`). It is written without the
+  predictors too, and the smaller is kept.
+- `fast` and `balanced` go in two passes: the first chooses and counts every symbol and records
   its choices in two bits per pixel (a cache hit, the start of a
   copy) with a list of copy lengths; the second replays them to write.
 
@@ -103,9 +115,10 @@ libwebp's: the same number gives the same quantizer step (75 is index
 
 - Not written: metadata; lossy alpha; anything like `cwebp`'s sharp
   chroma (`-sharp_yuv`) and near-lossless modes.
-- The writer uses no meta prefix codes, cross-color transform, or
-  general LZ77; libwebp at its default effort writes files about 6%
-  smaller on a real photograph (and takes about ten times longer).
+- Below `max` the lossless writer uses no meta prefix codes and no
+  cross-color transform: `cwebp -lossless -z 6` writes photographs about
+  7% smaller than `balanced`, and takes many times as long. `max` is
+  smaller than either.
 - VP8 inter frames do not occur in WebP and are refused.
 
 ## Orientation

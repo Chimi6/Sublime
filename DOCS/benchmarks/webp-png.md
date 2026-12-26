@@ -59,6 +59,46 @@ median wall clock of the whole process, peak resident memory from GNU
 
 ## Results
 
+### 2026-12-25, lossy WebP, and a smaller lossless one (not the standard rows)
+
+Branch `feat/webp-lossy`, Intel Core i7-13700K, against libwebp 1.6's
+`cwebp`. The pair was not rerun (other builds shared the machine).
+
+**Bytes at the same quality, lossy.** Each picture is written at qualities
+30, 50, 65, 75, 85 and 92 by both, decoded, and measured; the figure is the
+mean difference in size between the two curves where they overlap (BD-rate),
+averaged over the pictures. Negative is smaller than `cwebp`'s default,
+`-m 4`. The settings were tuned on the Kodak set and some screenshots; the
+CLIC photographs were held out.
+
+| | Kodak, 24 photographs | | | CLIC, 20 photographs | | | 17 screenshots and drawings | | |
+|---|---|---|---|---|---|---|---|---|---|
+| | SSIMULACRA2 | PSNR | SSIM | SSIMULACRA2 | PSNR | SSIM | SSIMULACRA2 | PSNR | SSIM |
+| `--effort fast` | -13.5% | +0.4% | +0.1% | -12.1% | +0.9% | +2.3% | -6.6% | +4.2% | +2.1% |
+| balanced | -15.1% | -1.4% | -0.1% | -13.8% | -0.8% | +1.8% | -7.7% | +2.6% | +1.4% |
+| `--effort max` | -15.3% | -3.0% | -2.9% | -14.5% | -2.3% | -1.2% | -9.0% | +0.8% | -0.6% |
+| `cwebp -m 6` | -5.0% | -2.4% | -0.5% | -5.3% | -2.6% | -1.0% | -2.3% | -1.3% | -0.1% |
+
+The gain is in what SSIMULACRA2 sees: errors in fine detail weigh less in
+the trellis, and steps are finer where a picture is smooth. By PSNR the two
+encoders are level, and on drawings `cwebp` is a little ahead.
+
+@SPEED@
+**Bytes, lossless.** Totals; every file was read back to the same pixels by
+our reader and by `dwebp`.
+
+| | 10 Kodak photographs | 17 screenshots and drawings |
+|---|---|---|
+| 1.10.1, balanced | 5,172,054 | 1,499,352 |
+| balanced | 5,172,054 | 1,235,012 (-17.6%) |
+| `--effort max` | 4,749,170 (-8.2%) | 1,068,532 (-28.7%) |
+| `cwebp -lossless -z 6` | 4,830,246 | 1,119,208 |
+| `cwebp -lossless -z 9` | 4,762,150 | 1,058,642 |
+
+At the default effort photographs are as they were: the denser search takes
+some 70 times as long on one for 8%. Screenshots and drawings stay 10%
+behind `-z 6` there.
+
 ### 2026-12-08, the encoder on threads (instruction counts, not the standard rows)
 
 The pair was not rerun: other builds were running on the machine (load
