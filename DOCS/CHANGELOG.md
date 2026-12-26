@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Fixed
+
+- AAC and M4A: a sharp sound that began just where two blocks of the encoder meet was heard as a hiss before it, worst at low bitrates.
+
 ## [1.10.1] - 2026-12-24
 
 ### Added

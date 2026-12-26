@@ -11,9 +11,10 @@
 //! 1. Block switching. Each channel's samples, high-passed, are cut
 //!    into stretches of 128; a stretch with six times the energy of the
 //!    three before it is an attack, and a block with an attack is coded
-//!    as eight short windows. The decision is made a block ahead, since
-//!    the long block before a short one must end in a short slope (a
-//!    start block).
+//!    as eight short windows, as is the block before it when that one's
+//!    window has yet to fall away where the attack is. The decision is
+//!    made a block ahead, since the long block before a short one must
+//!    end in a short slope (a start block).
 //! 2. The transform, and the psychoacoustic model (`psycho`) on its
 //!    lines: each band's energy and the noise it masks. The short
 //!    windows are then grouped (a group shares its scale factors) the
@@ -270,14 +271,11 @@ struct Channel {
     sequence: Sequence,
     /// The shape the last block ended with: 0 sine, 1 Kaiser.
     shape: usize,
-    /// Whether the current block and the next have an attack, and in
-    /// which of its stretches.
-    attacks_now: [bool; 8],
-    attacks_next: [bool; 8],
+    /// Whether the current block and the next have an attack.
+    attack_now: bool,
+    attack_next: bool,
     /// The energies of the last three stretches before the next block's.
     recent: [f32; 3],
-    /// The last high-passed sample's input.
-    last_input: f32,
     started: bool,
     /// The last long block's thresholds.
     previous: Vec<f32>,
@@ -472,10 +470,9 @@ impl Encoder {
                 pending: vec![0.0; FRAME],
                 sequence: Sequence::OnlyLong,
                 shape: 0,
-                attacks_now: [false; 8],
-                attacks_next: [false; 8],
+                attack_now: false,
+                attack_next: false,
                 recent: [0.0; 3],
-                last_input: 0.0,
                 started: false,
                 previous: vec![0.0; long_offsets.len()],
                 has_previous: false,
@@ -598,10 +595,10 @@ impl Encoder {
         for channel in &mut self.channels {
             if !channel.started {
                 channel.started = true;
-                channel.attacks_next = find_attacks(channel, 0);
+                channel.attack_next = find_attack(channel, 0);
             }
-            channel.attacks_now = channel.attacks_next;
-            channel.attacks_next = find_attacks(channel, FRAME);
+            channel.attack_now = channel.attack_next;
+            channel.attack_next = find_attack(channel, FRAME);
         }
         // Each element's window, shared by a pair.
         let mut shapes: Vec<Shape> = Vec::with_capacity(setup.elements.len());
@@ -738,10 +735,10 @@ impl Encoder {
         } else {
             1.0
         };
-        // More for more entropy, and a share of what the reservoir holds
+        // More for more entropy, and a tenth of what the reservoir holds
         // over half its capacity (less when under).
         let wanted =
-            mean * math::pow(ratio.clamp(0.5, 2.5), 0.6) + 0.25 * (self.reservoir - capacity / 2.0);
+            mean * math::pow(ratio.clamp(0.5, 2.5), 0.6) + 0.1 * (self.reservoir - capacity / 2.0);
         let floor = (mean * 0.5).max(mean + self.reservoir - capacity * 0.9);
         wanted
             .max(floor)
@@ -893,50 +890,51 @@ fn pair_mut(
     }
 }
 
-/// The attacks in the eight stretches of the block starting `offset`
-/// samples into the channel's samples (stretch `j` is its samples 512 +
-/// 128 j to 640 + 128 j, what short window `j` centres on).
-fn find_attacks(channel: &mut Channel, offset: usize) -> [bool; 8] {
-    let mut attacks = [false; 8];
+/// Whether the block starting `offset` samples into the channel's
+/// samples must be coded short: whether one of its eight stretches
+/// (stretch `j` is its samples 512 + 128 j to 640 + 128 j, what short
+/// window `j` centres on) is an attack, or the first half of the stretch
+/// after them is. That one is the next block's, but this block's window
+/// falls away over its first half: a long one would take the attack in
+/// and spread its noise over all that is before it.
+fn find_attack(channel: &mut Channel, offset: usize) -> bool {
     let start = offset + 512;
-    let Some(samples) = channel.pending.get(start..start + 8 * SHORT) else {
-        return attacks;
+    let Some(samples) = channel.pending.get(start..start + 9 * SHORT) else {
+        return false;
     };
-    let mut last = if start > 0 {
-        channel.pending.get(start - 1).copied().unwrap_or(0.0)
-    } else {
-        channel.last_input
-    };
+    let mut last = channel.pending.get(start - 1).copied().unwrap_or(0.0);
+    let mut attack = false;
     for (stretch, part) in samples.chunks_exact(SHORT).enumerate() {
-        let mut energy = 0.0f32;
-        for sample in part {
-            let high = sample - last;
-            last = *sample;
-            energy += high * high;
+        let mut halves = [0.0f32; 2];
+        for (half, samples) in halves.iter_mut().zip(part.chunks_exact(SHORT / 2)) {
+            for sample in samples {
+                let high = sample - last;
+                last = *sample;
+                *half += high * high;
+            }
         }
-        let energy = energy / SHORT as f32;
+        let energy = (halves[0] + halves[1]) / SHORT as f32;
         let before = channel.recent[0]
             .max(channel.recent[1])
             .max(channel.recent[2]);
-        attacks[stretch] = energy > ATTACK * before && energy > ATTACK_FLOOR;
+        let found = energy > ATTACK * before && energy > ATTACK_FLOOR;
+        if stretch == 8 {
+            // The next block's own look at it is still to come.
+            let early = halves[0] / (SHORT / 2) as f32 > ATTACK * before;
+            return attack || (found && early);
+        }
+        attack |= found;
         channel.recent = [energy, channel.recent[0], channel.recent[1]];
     }
-    channel.last_input = last;
-    attacks
+    attack
 }
 
 /// The window sequence of an element's block.
 fn decide_shape(setup: &Setup, channels: &[Channel], members: &[usize], lfe: bool) -> Shape {
-    let mut now = [false; 8];
-    let mut next = false;
-    for &member in members {
-        for (slot, attack) in now.iter_mut().zip(channels[member].attacks_now) {
-            *slot |= attack;
-        }
-        next |= channels[member].attacks_next.iter().any(|attack| *attack);
-    }
+    let now = members.iter().any(|member| channels[*member].attack_now);
+    let next = members.iter().any(|member| channels[*member].attack_next);
     let previous = channels[members[0]].sequence;
-    let short_now = now.iter().any(|attack| *attack) && !lfe;
+    let short_now = now && !lfe;
     let next = next && !lfe;
     let after_short = matches!(previous, Sequence::LongStart | Sequence::EightShort);
     let sequence = if short_now || (after_short && next) {
