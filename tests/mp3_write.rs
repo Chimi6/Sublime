@@ -230,3 +230,126 @@ fn other_decoders_read_what_is_written() {
     }
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+/// A stereo WAV of 16 bits at 44.1 kHz from the left channel's samples
+/// and the right one's level against it.
+fn stereo_wav(left: &[f64], right: f64) -> Vec<u8> {
+    let length = left.len() as u32 * 4;
+    let mut bytes = Vec::with_capacity(left.len() * 4 + 44);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(length + 36).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&44_100u32.to_le_bytes());
+    bytes.extend_from_slice(&176_400u32.to_le_bytes());
+    bytes.extend_from_slice(&4u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&length.to_le_bytes());
+    for sample in left {
+        for level in [1.0, right] {
+            bytes.extend_from_slice(&((sample * level * 32767.0) as i16).to_le_bytes());
+        }
+    }
+    bytes
+}
+
+/// Bursts of noise two milliseconds long, held under about 8 kHz, at
+/// places all over a granule: the samples of each and where they start.
+fn bursts(count: usize, apart: usize) -> Vec<(usize, Vec<f64>)> {
+    const LENGTH: usize = 88;
+    let mut seed = 11u32;
+    let mut noise = || {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        f64::from(seed >> 16) / 65_536.0 - 0.5
+    };
+    (1..=count)
+        .map(|burst| {
+            let raw: Vec<f64> = (0..LENGTH + 3).map(|_| noise()).collect();
+            let smooth = raw.windows(4).map(|four| four.iter().sum::<f64>() * 0.6);
+            (burst * apart, smooth.collect())
+        })
+        .collect()
+}
+
+/// A burst of noise over tones at a low bitrate keeps its shape and
+/// height: the frame's rationing took whole bands of it out, since a
+/// burst's lines are all small and a tone's few are large.
+#[test]
+fn a_burst_over_tones_is_not_rationed_away() {
+    const APART: usize = 6 * 1152 + 37;
+    let bursts = bursts(48, APART);
+    let mut left: Vec<f64> = (0..APART * 50)
+        .map(|at| {
+            let time = at as f64 / 44_100.0;
+            (1..12)
+                .map(|harmonic| f64::from(harmonic) * 196.0)
+                .map(|hertz| (std::f64::consts::TAU * hertz * time).sin() * 12.0 / hertz)
+                .sum()
+        })
+        .collect();
+    let tones = left.clone();
+    for (start, burst) in &bursts {
+        for (sample, value) in left[*start..].iter_mut().zip(burst) {
+            *sample += value;
+        }
+    }
+    let wav = stereo_wav(&left, 0.9);
+    for kilobits in [48, 64, 96] {
+        let options = Options {
+            rate: Rate::Constant(kilobits),
+            effort: Effort::Balanced,
+        };
+        let (decoded, _) = read(AudioFormat::Mp3, &encode(&wav, options));
+        for (start, burst) in &bursts {
+            let mut alike = 0.0;
+            let mut whole = 0.0;
+            for (at, value) in (*start..).zip(burst) {
+                alike += (f64::from(decoded.ints[at * 2]) / 32_768.0 - tones[at]) * value;
+                whole += value * value;
+            }
+            let height = alike / whole;
+            assert!(
+                height > 0.6,
+                "{kilobits} kbps: the burst at {} of a granule came back {height:.2} high",
+                start % 576
+            );
+        }
+    }
+}
+
+/// Bursts out of silence, at places all over a granule: little is heard
+/// before any. One that fell where a block's last short window ends was
+/// left to the block after it, a long one.
+#[test]
+fn an_attack_between_two_blocks_has_no_echo_before_it() {
+    const APART: usize = 7 * 576 + 13;
+    let bursts = bursts(45, APART);
+    let mut left = vec![0.0; APART * 47];
+    for (start, burst) in &bursts {
+        left[*start..start + burst.len()].copy_from_slice(burst);
+    }
+    let wav = stereo_wav(&left, 0.9);
+    for kilobits in [48, 64, 128] {
+        let options = Options {
+            rate: Rate::Constant(kilobits),
+            effort: Effort::Balanced,
+        };
+        let (decoded, _) = read(AudioFormat::Mp3, &encode(&wav, options));
+        let energy = |from: usize, to: usize| -> f64 {
+            let heard = decoded.ints[from * 2..to * 2].iter();
+            heard.map(|sample| f64::from(*sample).powi(2)).sum()
+        };
+        for (start, burst) in &bursts {
+            let before = energy(start - 900, start - 32);
+            let level = 10.0 * (before / energy(*start, start + burst.len())).log10();
+            assert!(
+                level < -13.0,
+                "{kilobits} kbps, the burst at {} of a granule: {level:.1} dB before it",
+                start % 576
+            );
+        }
+    }
+}

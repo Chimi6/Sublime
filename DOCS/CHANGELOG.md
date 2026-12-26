@@ -25,6 +25,8 @@ section under a version heading.
 - An `.npz` of several arrays into Markdown, HTML and other documents, which hold its first array only, reports the others as a loss. So do several arrays in one `.npy`. They were dropped without a word, or with a warning of some bytes.
 - A fragmented MP4 or MOV whose picture or sound starts later than the other keeps the delay when it is copied or cut into MP4, MOV or M4A. It was lost where the late track has an edit list too (pictures with B-frames, sound with an encoder's priming, as `createMuxer` writes them), so the picture came early, by 0.167 s in the file it was found with. The copy's edit lists also say how long each track plays, which a fragmented file leaves open.
 - A cut (`--start`) of an MP4 or MOV with a late track into Matroska or WebM keeps sound and picture together: sound from before the cut was kept beside the picture. Such a file copied whole into them is interleaved by time.
+- MP3 at 48 to 96 kbps keeps sharp sounds over music: bursts of noise (a snare, a consonant) came out thinned or not at all when the music around them was loud. Constant bitrates sound a little better throughout, at the same size.
+- AAC and M4A: a sharp sound that began just where two blocks of the encoder meet was heard as a hiss before it, worst at low bitrates.
 
 ## [1.10.1] - 2026-12-24
 

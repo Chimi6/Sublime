@@ -1,6 +1,6 @@
 # WAV -> MP3
 
-**Latest** (2026-12-10, `feat/mp3`, first run, on a loaded machine: over thirteen recordings, at LAME's bitrates to within 1%, our noise-to-mask score is level with LAME's at `-V5` (-21.49 dB against -21.51), 0.6 dB behind at `-V2` (-26.25 against -26.86), 1.0 dB behind at `-V0`, and 0.9 to 1.6 dB behind at 128, 192 and 320 kbps constant (FAIL on quality for size everywhere but `-V5`); on one core we encode at 0.8 times LAME's speed at a variable rate (18.3 against 22.9 MB/s at `-V2`; FAIL) and 0.6 times at a constant one, 1.1 times at `--effort fast`; on every core 3.4 times LAME, which has one thread; peak memory 6.3 to 6.7 MB against 5.5 (FAIL). The score is a proxy written here, not a listening test: see The score.)
+**Latest** (2026-12-25, `fix/low-bitrate-audio`: at constant rates the score is 0.05 to 0.19 dB better at the same bitrates, and far fewer attacks are lost at 48 to 96 kbps, though still more than with LAME; Attacks at low bitrates, below. Before that, 2026-12-10, `feat/mp3`, first run, on a loaded machine: over thirteen recordings, at LAME's bitrates to within 1%, our noise-to-mask score is level with LAME's at `-V5` (-21.49 dB against -21.51), 0.6 dB behind at `-V2` (-26.25 against -26.86), 1.0 dB behind at `-V0`, and 0.9 to 1.6 dB behind at 128, 192 and 320 kbps constant (FAIL on quality for size everywhere but `-V5`); on one core we encode at 0.8 times LAME's speed at a variable rate (18.3 against 22.9 MB/s at `-V2`; FAIL) and 0.6 times at a constant one, 1.1 times at `--effort fast`; on every core 3.4 times LAME, which has one thread; peak memory 6.3 to 6.7 MB against 5.5 (FAIL). The score is a proxy written here, not a listening test: see The score.)
 
 ## Purpose
 
@@ -170,6 +170,96 @@ at the default quality, the least of three runs:
 | `sublime-threads.wasm`, 8 threads | 1.10 s | 0.59 s | 0.4x and level |
 
 The three modules and the binary write the same 7,167,755 bytes.
+
+### Attacks at low bitrates, 2026-12-25, `fix/low-bitrate-audio`
+
+`python3 bench/pairs/attacks.py <recordings> <sublime>... --mp3 --over
+silence,classical-piano-1644,jazz-1644`: a click or a burst of noise, each
+of a millisecond, at every offset within a frame, over silence and two
+recordings at a quarter of their level, mono and stereo (the right channel
+at 0.9), 44.1 and 48 kHz, 48 to 128 kbps, all decoded by ffmpeg and
+measured under 7 kHz. A cell: the decibels an attack kept of its energy
+(least, mean), how many lost more than 3 dB; the pre-echo of the 20 ms
+before it, in decibels under it (mean, worst). Machine: Intel Core
+i7-13700K, Linux, under load (no matter to these); ffmpeg 8.1.3.
+
+| Sound | Over | Channels | kHz | kbps | Before (1.10.1) | After | LAME |
+|---|---|---|---|---|---|---|---|
+| click | classical-piano-1644 | stereo | 44.1 | 48 | -3.6 (-0.7), 3; -19 (-11) | -1.3 (-0.2), 0; -20 (-13) | -1.2 (-0.5), 0; -30 (-19) |
+| click | classical-piano-1644 | stereo | 44.1 | 64 | -1.6 (-0.3), 0; -23 (-11) | -1.1 (-0.2), 0; -23 (-14) | -1.4 (-0.5), 0; -31 (-20) |
+| click | classical-piano-1644 | stereo | 44.1 | 128 | -0.5 (-0.1), 0; -34 (-11) | -0.5 (-0.1), 0; -36 (-21) | -0.9 (-0.5), 0; -36 (-26) |
+| click | jazz-1644 | stereo | 44.1 | 48 | -6.9 (-0.9), 12; -14 (-7) | -4.0 (-0.4), 1; -16 (-9) | -1.7 (-0.5), 0; -21 (-11) |
+| click | jazz-1644 | stereo | 44.1 | 64 | -3.2 (-0.6), 1; -16 (-9) | -1.3 (-0.3), 0; -18 (-10) | -1.3 (-0.5), 0; -23 (-12) |
+| click | jazz-1644 | stereo | 44.1 | 128 | -0.9 (-0.2), 0; -23 (-15) | -0.7 (-0.1), 0; -24 (-11) | -1.1 (-0.5), 0; -28 (-17) |
+| burst | silence | mono | 44.1 | 48 | -1.4 (-0.1), 0; -34 (-11) | -0.9 (-0.1), 0; -35 (-11) | -3.0 (-0.5), 1; -28 (-14) |
+| burst | silence | mono | 44.1 | 64 | -0.8 (-0.1), 0; -39 (-11) | -0.8 (-0.0), 0; -39 (-11) | -2.7 (-0.6), 0; -26 (-13) |
+| burst | silence | mono | 44.1 | 128 | -0.8 (-0.0), 0; -41 (-11) | -0.8 (-0.0), 0; -41 (-11) | -2.0 (-0.5), 0; -39 (-21) |
+| burst | classical-piano-1644 | stereo | 44.1 | 48 | -60.0 (-5.8), 590; -9 (-2) | -11.3 (-0.0), 24; -10 (-3) | -2.3 (-0.7), 0; -19 (-11) |
+| burst | classical-piano-1644 | stereo | 44.1 | 64 | -18.5 (-0.3), 19; -11 (-3) | -3.2 (-0.0), 1; -13 (-6) | -2.9 (-0.7), 0; -19 (-11) |
+| burst | classical-piano-1644 | stereo | 44.1 | 128 | -4.0 (-0.4), 3; -21 (-4) | -1.4 (-0.3), 0; -24 (-9) | -1.1 (-0.5), 0; -24 (-16) |
+| burst | jazz-1644 | stereo | 44.1 | 48 | -60.0 (-11.9), 891; -2 (6) | -25.4 (-1.4), 206; -3 (6) | -9.2 (-0.8), 9; -8 (5) |
+| burst | jazz-1644 | stereo | 44.1 | 64 | -60.0 (-6.5), 702; -4 (5) | -11.6 (-0.8), 127; -5 (5) | -5.5 (-0.7), 7; -9 (3) |
+| burst | jazz-1644 | stereo | 44.1 | 128 | -2.8 (-0.6), 0; -9 (0) | -2.6 (-0.4), 0; -11 (-1) | -2.3 (-0.6), 0; -14 (-3) |
+
+Over all 96 cells, attacks that lost more than 3 dB: 6306 before, 1023
+after, 63 with LAME. By bitrate, bursts: 3797 to 651 at 48 kbps, 1552 to
+269 at 64, 877 to 101 at 96, 9 to 0 at 128; clicks: 70 to 2 at 48, 1 to
+none at 64. **LAME still keeps bursts better at 48 to 96 kbps** where the
+music is loud: nearly all that are left are over the jazz.
+
+The click that was thinned at 64 kbps over the piano (`clicks.py --mp3`,
+the full recording): the lowest of 1152 came back at 0.35 of its height, and
+does at 0.88 now, LAME's lowest at 0.80. `clicks.py` over the excerpts
+loses none at any setting, before or after, and no lowest click is lower
+than it was.
+
+Three things were wrong:
+
+- A constant rate fitted a frame to its bits by one global gain. A burst's
+  lines are all of a size, and whole bands of them went to nothing at a
+  gain that left the music's few high lines standing. A short block's
+  noise is now raised band by band, and where a band is loudest no
+  further than 9 dB under it, or what the model allows (`fit_attack`).
+- The reservoir ran dry in loud passages, so an attack there had nothing
+  to draw on. It is steered to three fifths full, and a short block gets a
+  quarter of what it can spare.
+- An attack in the last third of a granule made that granule's block
+  short, when it is the next one's that holds it.
+
+The steering helps everything else, too. The thirty-second excerpts
+(bitrate and score, before and after):
+
+| Setting | Before | After |
+|---|---|---|
+| 48 kbps | 48.1, -14.125 | 48.1, -14.312 |
+| 64 kbps | 64.1, -15.955 | 64.1, -16.130 |
+| 96 kbps | 96.1, -19.401 | 96.1, -19.565 |
+| 128 kbps | 128.1, -22.268 | 128.1, -22.425 |
+| 192 kbps | 192.2, -27.218 | 192.2, -27.327 |
+| 320 kbps | 320.4, -34.628 | 320.4, -34.674 |
+| 128 kbps, `--effort fast` | 128.1, -22.288 | 128.1, -22.417 |
+| `--quality 50` | 116.2, -21.550 | 116.0, -21.535 |
+| `--quality 80` | 176.1, -26.356 | 175.9, -26.349 |
+| `--quality 100` | 242.7, -30.382 | 242.5, -30.379 |
+| 48 kbps, mono | 48.1, -18.565 | 48.1, -18.755 |
+| 64 kbps, mono | 64.1, -21.392 | 64.1, -21.601 |
+| 96 kbps, mono | 96.1, -26.189 | 96.1, -26.398 |
+
+One excerpt of the thirteen, the German speech, is 0.01 to 0.05 dB worse
+at 48 to 128 kbps (0.03 to 0.10 mixed to mono); the English one is 0.05
+worse at 192, and two are 0.01 worse at 320. At a variable rate, where only the attacks' blocks changed,
+the files are 0.1 to 0.2 kbps smaller and the score up to 0.015 dB worse.
+
+Speed: no slowdown to be seen, on a machine too busy for a fine answer
+(load 9 to 37): processor seconds on one core for two and a half minutes of
+music, the least of 15 runs taken in turn, with the old binary measured
+twice. The two old ones are up to 9% apart, so less than that could hide.
+
+| Setting | Before | Before again | After |
+|---|---|---|---|
+| 64 kbps | 1.617 | 1.626 | 1.538 |
+| 128 kbps | 2.194 | 2.009 | 2.107 |
+| `--quality 80` | 1.591 | 1.534 | 1.509 |
 
 ## What the numbers show
 
