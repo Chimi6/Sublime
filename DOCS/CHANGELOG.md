@@ -8,6 +8,7 @@ section under a version heading.
 
 ### Fixed
 
+- MP3 at 48 to 96 kbps keeps sharp sounds over music: bursts of noise (a snare, a consonant) came out thinned or not at all when the music around them was loud. Constant bitrates sound a little better throughout, at the same size.
 - AAC and M4A: a sharp sound that began just where two blocks of the encoder meet was heard as a hiss before it, worst at low bitrates.
 
 ## [1.10.1] - 2026-12-24

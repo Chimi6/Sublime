@@ -126,6 +126,16 @@ impl Tools {
     }
 }
 
+/// The share of its loudest window's energy a band of a window must hold
+/// to be part of the attack; the most noise it is then allowed when bits
+/// are rationed, as a share of its own energy; and the furthest all
+/// bands' noise is lowered (where there are bits to spare) and raised, in
+/// steps of 1.5 dB.
+const LOUD: f32 = 0.25;
+const HELD: f32 = 0.12;
+const MOST_LOWERED: i32 = 16;
+const MOST_RAISED: i32 = 32;
+
 /// One channel of one granule to quantise: its lines in the order the
 /// bitstream holds them.
 pub struct Target<'a> {
@@ -736,6 +746,85 @@ pub fn fit(target: &Target<'_>, coded: &mut Coded, most: usize, finest: i32) {
         }
     }
     try_gain(coded, high);
+}
+
+/// The energy in each band of the lines `line` gives.
+pub fn band_energies(layout: &Layout, line: impl Fn(usize) -> f32) -> [f32; MAX_BANDS] {
+    let mut energies = [0f32; MAX_BANDS];
+    let mut offset = 0;
+    for (energy, width) in energies.iter_mut().zip(&layout.widths[..layout.bands]) {
+        let end = offset + usize::from(*width);
+        *energy = (offset..end).map(|at| line(at) * line(at)).sum();
+        offset = end;
+    }
+    energies
+}
+
+/// Rations a short block: finds the least all bands' noise must be
+/// raised by together (or the most it can be lowered), short of taking
+/// out the attack, for `coded` to take no more than `most` bits.
+///
+/// A coarser global gain (`fit`) coarsens every band alike, and the bands
+/// of a burst of noise, whose lines are all of a size, vanish whole while
+/// the few high lines of the music around it stay. An attack is masked
+/// by nothing: in the windows where a band is loudest its noise stays
+/// under a share of its energy (or what the model allows, if more), and
+/// the bits come from the rest.
+///
+/// `shared` is what the quieter of left and right holds in each band
+/// when the lines are their mid or side, and nothing otherwise: noise in
+/// a faint side is masked by what both ears hear, not by the side.
+pub fn fit_attack(
+    target: &Target<'_>,
+    shared: &[f32; MAX_BANDS],
+    coded: &mut Coded,
+    most: usize,
+    effort: Effort,
+) {
+    let bands = target.layout.bands;
+    let energy = band_energies(target.layout, |at| target.lines[at]);
+    // The most each band's noise may be raised to.
+    let mut held = [f32::MAX; MAX_BANDS];
+    for band in 0..bands {
+        let first = band - band % 3;
+        let loudest = energy[first..first + 3]
+            .iter()
+            .copied()
+            .fold(0f32, f32::max);
+        if energy[band] >= LOUD * loudest {
+            held[band] = (energy[band].max(shared[band]) * HELD).max(target.allowed[band]);
+        }
+    }
+    let mut code = |level: i32| {
+        let raise = tools().step(2 * level);
+        let mut allowed = *target.allowed;
+        for (allowed, held) in allowed.iter_mut().zip(&held) {
+            *allowed = (*allowed * raise).min(*held);
+        }
+        let raised = Target {
+            allowed: &allowed,
+            ..*target
+        };
+        assign(&raised, &band_steps(&raised, effort), coded);
+        let whole = quantise(&raised, coded);
+        count(&raised, coded);
+        whole && coded.bits() <= most
+    };
+    // Levels are of a decibel and a half.
+    let mut low = -MOST_LOWERED;
+    let mut high = MOST_RAISED;
+    while high - low > 1 {
+        let middle = (low + high) / 2;
+        if code(middle) {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    if !code(high) {
+        let finest = coded.global_gain;
+        fit(target, coded, most, finest);
+    }
 }
 
 #[cfg(test)]

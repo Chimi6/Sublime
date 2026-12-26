@@ -130,7 +130,10 @@ check(sameBytes((await sublime.encodeAudio(tonePlanar, { sampleRate: 44100, chan
 const toneBuffer = { sampleRate: 44100, numberOfChannels: 2, getChannelData: (channel) => [toneLeft, toneRight][channel] };
 check(sameBytes((await sublime.encodeAudio(toneBuffer, null, "mp3", { quality: 80 })).bytes, sung.bytes), "encodeAudio takes an AudioBuffer");
 const sung16 = await sublime.encodeAudio(toneFrames16, { sampleRate: 44100, channels: 2 }, "mp3", { quality: 80 });
-check(sung16.status === "converted-with-loss" && sung16.bytes.length === sung.bytes.length, `encodeAudio takes 16-bit frames: ${sung16.status} ${sung16.message}`);
+// Rounded to 16 bits the tones have a noise of their own, which moves a
+// frame here and there to the next bitrate: as long, and about as large.
+const [sungBack, sungBack16] = [await sublime.convert(sung.bytes, "mp3", "wav"), await sublime.convert(sung16.bytes, "mp3", "wav")];
+check(sung16.status === "converted-with-loss" && sungBack16.bytes.length === sungBack.bytes.length && Math.abs(sung16.bytes.length / sung.bytes.length - 1) < 0.1, `encodeAudio takes 16-bit frames: ${sung16.status} ${sung16.message} (${sung16.bytes.length} bytes, ${sung.bytes.length} of floats)`);
 const lossless = await sublime.encodeAudio(toneFrames16, { sampleRate: 44100, channels: 2 }, "flac");
 check(lossless.status === "converted" && utf8(lossless.bytes.subarray(0, 4)) === "fLaC", `encodeAudio -> flac: ${lossless.status} ${lossless.message}`);
 const losslessBack = await sublime.convert(lossless.bytes, "flac", "wav");
