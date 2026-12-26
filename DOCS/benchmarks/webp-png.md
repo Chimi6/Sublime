@@ -83,7 +83,36 @@ The gain is in what SSIMULACRA2 sees: errors in fine detail weigh less in
 the trellis, and steps are finer where a picture is smooth. By PSNR the two
 encoders are level, and on drawings `cwebp` is a little ahead.
 
-@SPEED@
+**Speed, lossy, quality 75.** Processor time of the whole command from PNG,
+median of 11 and of 3, held to one performance core. Another project's jobs
+were running (load average 25 to 30), so wall clock is given only as the
+least of five for the threads, and all of it is to be taken again on a quiet
+machine.
+
+| | 768x512, one core | 2048x1361, one core | the same, 16 threads, wall |
+|---|---|---|---|
+| `--effort fast` | 45 ms | 271 ms | 324 ms |
+| balanced | 68 ms | 442 ms | 307 ms |
+| `--effort max` | 183 ms | 1,218 ms | 1,217 ms |
+| `cwebp -m 4` | 40 ms | 354 ms | 419 ms (`-mt`) |
+| `cwebp -m 6` | 105 ms | 778 ms | 1,089 ms (`-mt`) |
+
+On one core the default takes 1.2 to 1.7 times what `cwebp`'s default does
+and less than `-m 6`; `fast` is about level with `-m 4` and already the
+smaller by SSIMULACRA2.
+
+**Animations** at quality 75, against `gif2webp -lossy -q 75` (mean squared
+error against the GIF's frames in brackets):
+
+| | ours | `gif2webp` | `gif2webp -mixed` |
+|---|---|---|---|
+| a zoom over a photograph, 24 frames of 480x320 | 807,864 (62.8) | 937,392 (55.8) | 937,392 |
+| a test chart, 20 frames of 320x240 | 48,928 (150.3) | 73,486 (187.5) | 56,470 |
+
+Ours tries a lossless frame as well where there are few colours, and takes
+longer for it. `webpinfo` finds no error in them, and Pillow (libwebp's
+animation decoder) composes the right number of frames with the same alpha.
+
 **Bytes, lossless.** Totals; every file was read back to the same pixels by
 our reader and by `dwebp`.
 
@@ -95,9 +124,13 @@ our reader and by `dwebp`.
 | `cwebp -lossless -z 6` | 4,830,246 | 1,119,208 |
 | `cwebp -lossless -z 9` | 4,762,150 | 1,058,642 |
 
-At the default effort photographs are as they were: the denser search takes
-some 70 times as long on one for 8%. Screenshots and drawings stay 10%
-behind `-z 6` there.
+At the default effort photographs are as they were, byte for byte: the denser
+search takes some 70 times as long on one for 8%. Drawings and screenshots
+are written a second time by the light search, which costs three to six times
+the processor time (a 1200 by 900 picture of code: 13 to 50 ms, and 76,124 to
+26,698 bytes; `cwebp -z 6`: 52 ms, 28,778) and more memory (a 4K desktop: 113
+to 349 MB in the measuring program). They stay 10% behind `-z 6` in total. On
+kodim05, `--effort max` took 1.0 s, `-z 6` 0.3 s and `-z 9` 5.7 s.
 
 ### 2026-12-08, the encoder on threads (instruction counts, not the standard rows)
 
