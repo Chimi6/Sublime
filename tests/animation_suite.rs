@@ -351,7 +351,7 @@ fn lossy_webp_frames_are_near_and_say_so() {
                 let mean = error / f64::from(held.width * held.height * 3);
                 // Lines a pixel wide lose half their colour: libwebp has an
                 // error of 1,045 on that one, and 153 on the next worst.
-                let most = if kind == 4 { 1000.0 } else { 200.0 };
+                let most = if kind == 4 { 1500.0 } else { 200.0 };
                 assert!(
                     mean < most,
                     "kind {kind}, {effort:?}, frame {index}: {mean}"

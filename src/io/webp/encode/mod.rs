@@ -11,7 +11,6 @@ mod planes;
 mod quant;
 mod search;
 mod tokens;
-mod tune;
 mod yuv;
 
 use std::io;
@@ -26,7 +25,6 @@ pub(crate) use planes::Planes;
 use quant::{ChromaShift, Segment};
 use search::{Edge, Picture, Row, Search, Shared};
 use tokens::{BitCosts, Costs, Counts, Modes};
-pub(super) use tune::knob;
 
 /// Macroblocks a row goes on before it tells the row below.
 const STRIDE: usize = 8;
@@ -512,29 +510,6 @@ pub(super) fn encode_file(
     let size = out.len() as u32 - 8;
     out[4..8].copy_from_slice(&size.to_le_bytes());
     Ok(out)
-}
-
-/// TEMPORARY entry point for the measuring program.
-pub fn lab_encode(
-    pixels: &[u8],
-    width: usize,
-    height: usize,
-    channels: usize,
-    quality: u8,
-    effort: Effort,
-    threads: usize,
-) -> Vec<u8> {
-    use crate::image::ColorType;
-    let color = if channels == 4 {
-        ColorType::Rgba
-    } else {
-        ColorType::Rgb
-    };
-    let mut planes = Planes::new(width, height, color);
-    for row in pixels.chunks_exact(width * channels) {
-        planes.row(row, threads);
-    }
-    encode_file(&mut planes, quality, effort, threads).unwrap_or_default()
 }
 
 #[cfg(test)]

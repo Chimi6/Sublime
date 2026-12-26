@@ -1,10 +1,12 @@
 //! WebP: a reader into the image hub (lossless and lossy, with alpha)
-//! and a lossless writer from it, and animations of either both ways. The RIFF container is parsed here; the
-//! bitstreams live in `lossless` (VP8L) and `lossy` (VP8).
+//! and a writer of both from it, and animations of either both ways. The
+//! RIFF container is parsed here. The bitstreams are read in `lossless`
+//! (VP8L) and `lossy` (VP8), and written in `writer` (VP8L, with `dense` and
+//! `transforms` for the smallest files) and `encode` (VP8).
 
 pub mod animation;
 mod dense;
-pub mod encode;
+mod encode;
 #[cfg(any(feature = "animation", not(feature = "trimmed")))]
 pub mod frames;
 pub(crate) mod lossless;

@@ -16,7 +16,7 @@
 
 use std::io::{self, Write};
 
-use super::dense::{self, DEEP};
+use super::dense::{self, DEEP, LIGHT};
 use super::encode::Planes;
 use super::transforms;
 use crate::image::ColorType;
@@ -1663,7 +1663,7 @@ impl<'a> WebpRows<'a> {
                 // the quick way does not see. It pays where there is a good
                 // deal written of each pixel.
                 if self.effort == Effort::Balanced && stream.len() * 64 > width * height {
-                    let other = indexed(Some(dense::light()));
+                    let other = indexed(Some(LIGHT));
                     if other.len() < stream.len() {
                         stream = other;
                     }
@@ -1694,7 +1694,7 @@ impl<'a> WebpRows<'a> {
                         encode(&mut pixels, width, height, has_alpha, self.effort, threads);
                     if is_drawn && stream.len() * 64 > width * height {
                         subtract_green(&mut copy);
-                        let work = dense::light();
+                        let work = LIGHT;
                         let other = encode_plain(&copy, width, height, has_alpha, work, threads);
                         if other.len() < stream.len() {
                             other
