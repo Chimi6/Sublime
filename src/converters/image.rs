@@ -256,6 +256,11 @@ impl ImagePair {
 #[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
 mod pages;
 
+/// What `--quality` costs a WebP, which is lossless without it.
+pub(super) fn lossy_webp(quality: u8) -> String {
+    format!("the picture is coded lossy at quality {quality}, its colour at half the resolution")
+}
+
 /// What fills a writer's sink with an image: a reader, or pixels in hand.
 type Feed<'a> = dyn FnMut(&mut dyn RowSink, &mut Context<'_>) -> Result<(), ConvertError> + 'a;
 
@@ -295,8 +300,14 @@ fn write_rows(
             feed(&mut rows, context)
         }
         ImageFormat::Webp => {
-            let mut rows = WebpRows::new(output).with_effort(effort);
-            feed(&mut rows, context)
+            let mut rows = WebpRows::new(output)
+                .with_effort(effort)
+                .with_quality(context.options.quality);
+            feed(&mut rows, context)?;
+            if let Some(quality) = context.options.quality {
+                context.loss("webp", Location::default(), lossy_webp(quality));
+            }
+            Ok(())
         }
         ImageFormat::Qoi => {
             let mut rows = QoiRows::new(output);

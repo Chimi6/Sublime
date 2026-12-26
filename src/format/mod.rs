@@ -125,7 +125,8 @@ impl Images {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Setting {
     /// `--quality`: the fidelity a lossy writer keeps, 1 to 100, and its
-    /// default.
+    /// default; a default of 0 is a writer that keeps everything unless
+    /// one is given (WebP).
     Quality { default: u8 },
     /// `--effort`: the work a writer spends on size (`Effort`).
     Effort,
@@ -251,6 +252,9 @@ impl Setting {
     /// What the option does, in a line.
     pub fn description(&self) -> &'static str {
         match self {
+            Setting::Quality { default: 0 } => {
+                "Writes a lossy picture that keeps this much of it: 1 (smallest) to 100 (best). Without it the picture is kept exactly."
+            }
             Setting::Quality { .. } => {
                 "How much of the picture or the sound a lossy writer keeps: 1 (smallest) to 100 (best)."
             }
@@ -363,6 +367,7 @@ impl Setting {
     /// The flag with its default, as the docs list it.
     pub fn label(&self) -> String {
         match self {
+            Setting::Quality { default: 0 } => "--quality (lossless when absent)".to_string(),
             Setting::Quality { default } => format!("--quality (default {default})"),
             Setting::Effort => "--effort (default balanced)".to_string(),
             Setting::Fit => "--fit (default contain)".to_string(),

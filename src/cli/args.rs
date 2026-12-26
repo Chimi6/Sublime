@@ -44,7 +44,7 @@ FLAGS
                       nor a size is given). A page that is one scan and nothing else keeps its own pixels.
   --font <file.ttf>   The font to set a written PDF's text in (the standard fonts,
                       with this machine's fonts for other scripts, when absent).
-  --quality <1-100>   The fidelity a lossy format keeps when written; each format's own default when absent.
+  --quality <1-100>   The fidelity a lossy format keeps when written; each format's own default when absent (WebP: lossless).
   --bitrate <kbps>    Audio: a constant bitrate in kilobits a second (MP3: 128, 192, 320 and others; AAC: any, 8 a channel and up) in place of a quality.
   --effort <level>    fast, balanced (the default), or max: how much work a writer spends on smaller output at the same fidelity.
                       A flag the conversion does not use is warned about, and refused under --strict;

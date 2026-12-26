@@ -132,7 +132,8 @@ Each entry of a format's `read_options` and `write_options`:
   `values`, the strings allowed), or `text` (`sizes` is sizes between
   commas; an array of numbers is joined so).
 - `default`: what is used when the option is absent, where that is one
-  fixed value (`quality` differs by format; `effort` is `balanced`).
+  fixed value (`quality` differs by format, and WebP has none: it is
+  lossless until a quality is given; `effort` is `balanced`).
   Absent otherwise: `sheet` and `page` then read the first or every
   part, and `delimiter` is detected when read and a comma when written.
 - `description`: one line for a label or tooltip.
@@ -415,9 +416,9 @@ const out = sublime.encodeRGBA(img.width, img.height, img.data, "png", { effort:
   bytes, or an `ArrayBuffer`. A view is read from its own offset and
   length. Anything else throws a `TypeError`.
 - **`to`** is any image format Sublime writes: `png`, `jpeg`, `webp`
-  (lossless), `heic`, `tiff`, `bmp`, `qoi`, `tga`, `ico`, `pdf`, `pam`,
+  (lossless, or lossy with a `quality`), `heic`, `tiff`, `bmp`, `qoi`, `tga`, `ico`, `pdf`, `pam`,
   `ppm`, `pgm`, `pbm`. `options` are the target's `write_options`
-  (`quality` for JPEG and HEIC, `effort` for PNG, WebP, HEIC and others,
+  (`quality` for JPEG, HEIC and WebP, `effort` for PNG, WebP, HEIC and others,
   and the resize options `width`, `height`, `fit`, `scale`, and for ICO
   `sizes`, which resize the pixels on their way to the writer as they do
   a file's: `encodeRGBA(w, h, img.data, "jpeg", { width: 320 })` is a
@@ -551,13 +552,14 @@ that rule applied. Play frames by `shownDelay`, write them with `delay` (or
 hand the frame over as it is, which keeps the fraction).
 
 **An encoder** is made by `createAnimationEncoder(format, options)`, `format`
-"gif", "apng" or "webp" (lossless):
+"gif", "apng" or "webp" (lossless, or lossy with a `quality`):
 
 | Option | Meaning |
 |---|---|
 | `width`, `height` | the canvas: every frame is this size |
 | `plays` | how often it plays; 0, the default, is without end |
 | `effort` | `"fast"`, `"balanced"` or `"max"`, as for `convert` |
+| `quality` | WebP: 1 to 100 codes the frames lossy, each lossless instead where that is smaller; exact without it |
 | `quality`, `dither` | GIF, for frames of more than 256 colours: 1 to 100 (default 90), and `"diffusion"`, `"ordered"` or `"none"` |
 | `colors` | GIF: the most colours of a palette, 2 to 256, transparency not counted |
 | `lossy` | GIF: 0 (none, the default) to 200: how much colours may change for a smaller file. 40 halves a film clip |
