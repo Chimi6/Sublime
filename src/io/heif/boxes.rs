@@ -63,7 +63,8 @@ impl<'f> Source<'f> {
 
 /// The boxes of a file a `meta` box needs (`ftyp` and `meta`), read
 /// from the file's top-level boxes and laid end to end; the rest (the
-/// media data) is skipped.
+/// media data) is skipped, but for an empty `moov` in place of the file's,
+/// which says that there is one.
 pub fn read_head(reader: &mut dyn RewindableRead) -> Result<Vec<u8>, super::HeifRowsError> {
     use std::io::Read;
     let mut head = Vec::new();
@@ -110,6 +111,8 @@ pub fn read_head(reader: &mut dyn RewindableRead) -> Result<Vec<u8>, super::Heif
             if (head.len() - start) as u64 != size {
                 return Err(HeifError::new("a box running past its container").into());
             }
+        } else if &kind == b"moov" {
+            head.extend_from_slice(b"\0\0\0\x08moov");
         }
         at = at
             .checked_add(size)
@@ -180,6 +183,8 @@ pub struct Meta<'a> {
     pub references: Vec<([u8; 4], u32, Vec<u32>)>,
     pub properties: Vec<Property>,
     pub item_data: &'a [u8],
+    /// The file holds an image sequence too (a `moov` box).
+    pub has_sequence: bool,
 }
 
 impl<'a> Meta<'a> {
@@ -281,6 +286,7 @@ pub fn read_meta(file: &[u8]) -> Result<Meta<'_>, HeifError> {
         references: Vec::new(),
         properties: Vec::new(),
         item_data: &[],
+        has_sequence: top.iter().any(|found| &found.kind == b"moov"),
     };
     for found in &inner {
         let mut reader = Reader::new(found.payload);

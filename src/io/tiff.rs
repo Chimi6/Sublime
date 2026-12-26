@@ -25,13 +25,27 @@ impl std::error::Error for TiffError {}
 /// What reading left out.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TiffNotes {
-    /// Pages after the first, not read.
-    pub other_pages: usize,
+    /// What comes after the first page, not read.
+    pub others: Others,
+    /// Channels beyond the colours and the alpha, not read.
+    pub extra_channels: usize,
     pub sixteen_bit: bool,
+    /// A palette of 16-bit colours that 8 bits do not hold.
+    pub fine_palette: bool,
     pub cmyk: bool,
     /// The Orientation tag (274) when it gives one from 1 to 8: the
     /// rows are turned upright.
     pub orientation: Option<u16>,
+}
+
+/// The directories after the first page's, by what they say they are.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Others {
+    pub pages: usize,
+    /// Another page at a smaller size (a thumbnail, a pyramid's levels).
+    pub copies: usize,
+    /// Another page's transparency.
+    pub masks: usize,
 }
 
 #[cold]
@@ -155,8 +169,41 @@ struct Tags {
     orientation: Option<u32>,
 }
 
+impl Others {
+    /// Counts the directory at `at`, of `entries` tags. They are in order,
+    /// so what the page is (tag 254, or 255 in old files) is at the front.
+    fn count(&mut self, file: &File<'_>, at: usize, entries: usize) {
+        let only_value = |entry: usize| {
+            // A list of them is no such tag, and may be as long as the file.
+            if file.u32(entry + 4) != Ok(1) {
+                return None;
+            }
+            file.values(entry).ok()?.pop()
+        };
+        let mut is_copy = false;
+        let mut is_mask = false;
+        for index in 0..entries.min(2) {
+            let entry = at + 2 + 12 * index;
+            match file.u16(entry) {
+                Ok(254) => {
+                    let flags = only_value(entry).unwrap_or(0);
+                    is_copy |= flags & 1 != 0;
+                    is_mask |= flags & 4 != 0;
+                }
+                Ok(255) => is_copy |= only_value(entry) == Some(2),
+                _ => {}
+            }
+        }
+        match (is_mask, is_copy) {
+            (true, _) => self.masks += 1,
+            (_, true) => self.copies += 1,
+            _ => self.pages += 1,
+        }
+    }
+}
+
 /// Reads the header and the first IFD; counts the pages after it.
-fn read_tags(bytes: &[u8]) -> Result<(File<'_>, Tags, usize), TiffError> {
+fn read_tags(bytes: &[u8]) -> Result<(File<'_>, Tags, Others), TiffError> {
     let big = match bytes.get(..2) {
         Some(b"II") => false,
         Some(b"MM") => true,
@@ -216,11 +263,13 @@ fn read_tags(bytes: &[u8]) -> Result<(File<'_>, Tags, usize), TiffError> {
         }
     }
     // The rest of the page chain, counted (with a guard against loops).
-    let mut others = 0usize;
+    let mut others = Others::default();
+    let mut seen = 0;
     let mut next = file.u32(first + 2 + 12 * count)? as usize;
-    while next != 0 && others < 65_536 {
-        others += 1;
+    while next != 0 && seen < 65_536 {
+        seen += 1;
         let entries = usize::from(file.u16(next)?);
+        others.count(&file, next, entries);
         next = file.u32(next + 2 + 12 * entries)? as usize;
     }
     Ok((file, tags, others))
@@ -338,6 +387,10 @@ struct Layout {
     associated: bool,
     photometric: u32,
     palette: Vec<[u8; 3]>,
+    /// The palette's 16-bit colours are more than their high bytes.
+    fine_palette: bool,
+    /// Samples a pixel that are neither colour nor alpha.
+    extra_channels: usize,
     color: ColorType,
     big: bool,
 }
@@ -396,6 +449,9 @@ fn layout(tags: &Tags, big: bool) -> Result<Layout, TiffError> {
     } else {
         Vec::new()
     };
+    // An 8-bit colour is written as itself twice, or with a zero after it.
+    let is_fine = |value: &u32| value & 255 != 0 && value & 255 != value >> 8;
+    let fine_palette = photometric == 3 && tags.color_map.iter().any(is_fine);
     let color = match (photometric, alpha.is_some()) {
         (0 | 1, false) => ColorType::Gray,
         (0 | 1, true) => ColorType::GrayAlpha,
@@ -419,6 +475,8 @@ fn layout(tags: &Tags, big: bool) -> Result<Layout, TiffError> {
         associated: tags.extra.first() == Some(&1),
         photometric,
         palette,
+        fine_palette,
+        extra_channels: samples - color_samples - usize::from(alpha.is_some()),
         color,
         big,
     })
@@ -543,7 +601,7 @@ fn convert_deep(layout: &Layout, stored: &[u8], row: &mut [u8]) {
 /// anywhere in it.
 fn decode(bytes: &[u8], sink: &mut dyn RowSink) -> Result<TiffNotes, RowsError> {
     let fail = |failure: TiffError| RowsError::Png(PngError(failure.0));
-    let (file, tags, other_pages) = read_tags(bytes).map_err(fail)?;
+    let (file, tags, others) = read_tags(bytes).map_err(fail)?;
     let layout = layout(&tags, file.big).map_err(fail)?;
     // The page's Orientation turns the rows upright on their way, as the
     // Exif of a JPEG does.
@@ -675,8 +733,10 @@ fn decode(bytes: &[u8], sink: &mut dyn RowSink) -> Result<TiffNotes, RowsError> 
         }
     }
     Ok(TiffNotes {
-        other_pages,
+        others,
+        extra_channels: layout.extra_channels,
         sixteen_bit: layout.bits == 16 && !deep,
+        fine_palette: layout.fine_palette,
         cmyk: layout.photometric == 5,
         orientation,
     })

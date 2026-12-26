@@ -38,21 +38,30 @@ calendar files have (neither tried with an account):
 
 Then come ours, which are not among theirs: `Type` (`Event` or `To-do`),
 `Due Date`, `Due Time`, `Time Zone`, `Status`, `URL`, `Recurrence Rule` (as
-written) and `UID`.
+written), `UID`, and the exceptions to a repeating event: `Exception Dates`
+(`EXDATE`: left out of it), `Recurrence Dates` (`RDATE`: added to it) and
+`Recurrence ID` (the date of the event with the same `UID` that this row takes
+the place of).
 
 Dates are `01/31/2024` and times `1:30 PM`, the only forms Google's page
 shows. Attendees are `Name <address>` joined by `; `, categories joined by
 `;`. `Private` is `True` for any `CLASS` but `PUBLIC`. An all-day event's
 `End Date` is its last day (the file's `DTEND` is the day after). A
-`DURATION` becomes an end. `Time Zone` is `UTC`, a `TZID`, or empty for local
+`DURATION` becomes an end. The exceptions' dates are joined by `; `, each with
+its time where it has one: `02/07/2024 1:30 PM; 02/14/2024 1:30 PM`. They are in
+the row's `Time Zone`; one in another has its zone behind it (`02/07/2024 12:30
+PM UTC`, `... America/New_York`, or `floating` for local time), and a date alone
+is an all-day value. An added period is `02/07/2024 1:30 PM to 02/07/2024 2:30
+PM`. `Time Zone` is `UTC`, a `TZID`, or empty for local
 time; **both apps read a table's times in the zone they are set to**, so times
 that name a zone bring a warning. Recurrence is not something a CSV import
-takes: the event arrives once.
+takes: the event arrives once, and a row with a `Recurrence ID` as an event of
+its own.
 
 Left out with a warning, since they are the file's own records: time zone
 definitions, `DTSTAMP`, `CREATED`, `LAST-MODIFIED`, `SEQUENCE`, `TRANSP`,
 `PRODID`. Lost, and reported by name: other components, a second
-alarm or one set by the clock, `EXDATE`, `RDATE`, `RECURRENCE-ID`, other
+alarm or one set by the clock, `RANGE=THISANDFUTURE` of a `RECURRENCE-ID`, other
 properties, parameters other than `TZID`, `CN` and an
 attendee's required or optional `ROLE`, a second zone on one row (its times are
 kept as written).
@@ -63,7 +72,10 @@ kept as written).
 `Subject`. Dates are month first or `2024-01-31`; times `1:30 PM` or `13:30`.
 An event needs a `Start Date`; without a `Start Time`, or with `All Day Event`
 true, it is all day (an end at midnight, as Outlook writes one, is the day
-before's). An end before its start is refused. `Priority` may be Outlook's
+before's). An end before its start is refused, as is an exception that is no
+date. Tables without the exceptions' columns (Google's, Outlook's, ours before
+1.11) are read as they were; `EXDATE`, `RDATE` and `RECURRENCE-ID` name the
+columns too, and a `Recurrence ID` with no `UID` is reported. `Priority` may be Outlook's
 `High`, `Normal` or `Low`. A person with a name and no address, which is how
 Outlook exports them, gets the address `invalid:nomail`, as Outlook itself
 writes it. A row with no `UID` gets one made from its content, `DTSTAMP` is the

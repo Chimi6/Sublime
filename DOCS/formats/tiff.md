@@ -8,7 +8,7 @@ the image hub and writes TIFF from it (`src/io/tiff.rs`).
 ## Status
 
 - `tiff` (`.tif`, `.tiff`) to and from every image format: shipped.
-  Reading takes the first page (reporting the others as dropped),
+  Reading takes the first page (the others are a loss, below),
   keeps 16-bit gray and RGB at 16 bits into PNG, TIFF, and Netpbm (and
   scales them to 8 elsewhere), converts CMYK to RGB without a profile,
   and drops metadata (resolution, EXIF, ICC, XMP). Writing is lossless.
@@ -28,6 +28,7 @@ pixels; all 6 corrupt and unsupported files are refused.
 | Compression | none, LZW (libtiff's form, codes growing one early), deflate (both tag values), PackBits |
 | Predictor | horizontal differencing at 8 and 16 bits |
 | Samples | 1, 2, 4, 8, and 16 bits unsigned; 16-bit gray and RGB go on whole to a 16-bit writer, else by their high byte, as for PNG; associated alpha is divided out at 16 bits too |
+| Left out | further pages, a page's transparency masks, channels beyond colour and alpha, and what 8 bits do not hold of a palette's 16-bit colours: losses, with their counts. A page that says it is a smaller copy of another (`NewSubfileType` bit 0, `SubfileType` 2: a thumbnail, a pyramid's levels) is the same picture again: a warning |
 | Color | min-is-white and min-is-black gray, palette (the color map's high bytes), RGB, CMYK (as Pillow converts it), with unassociated or associated (premultiplied, divided out) alpha |
 
 The file is held (its strips may lie anywhere in it); a band of rows,
@@ -52,6 +53,7 @@ Fast is the same as balanced (deflate's default is near the fast end already: a 
   floating-point predictor, BigTIFF, tiled or planar data under 8 bits,
   old-style LZW.
 - Only the first page is read; multi-page output is not written.
+- SubIFDs (tag 330) are not followed, nor counted.
 
 ## Orientation
 

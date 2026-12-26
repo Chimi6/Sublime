@@ -575,8 +575,13 @@ pub struct HeifNotes {
     pub profile_dropped: bool,
     /// Exif the sink could not keep.
     pub exif_dropped: bool,
-    /// Other images in the file (only the primary is read).
+    /// Other pictures in the file (only the primary is read).
     pub other_images: usize,
+    /// Images that belong to the primary and are not read: depth maps, HDR
+    /// gain maps, mattes.
+    pub auxiliary_images: usize,
+    /// An image sequence beside the still pictures, not read.
+    pub sequence: bool,
 }
 
 /// What can go wrong reading a HEIF image into a sink.
@@ -755,34 +760,52 @@ impl<'a> AlphaRows<'a> {
     }
 }
 
-/// Images in the file besides the primary, its tiles, alpha, and
-/// thumbnails: what reading the primary leaves out.
-fn other_images(meta: &Meta<'_>) -> usize {
-    meta.items
-        .iter()
-        .filter(|other| {
-            other.id != meta.primary
-                && matches!(
-                    &other.kind,
-                    b"hvc1" | b"grid" | b"av01" | b"jpeg" | b"iden" | b"iovl"
-                )
-                && meta
-                    .referenced(b"dimg", meta.primary)
-                    .iter()
-                    .all(|&tile| tile != other.id)
-                && meta
-                    .referring(b"auxl", meta.primary)
-                    .iter()
-                    .all(|&aux| aux != other.id)
-                && meta
-                    .referring(b"thmb", meta.primary)
-                    .iter()
-                    .all(|&thumb| thumb != other.id)
-                && !meta.items.iter().any(|grid| {
-                    &grid.kind == b"grid" && meta.referenced(b"dimg", grid.id).contains(&other.id)
-                })
-        })
-        .count()
+/// Images in the file besides the primary: pictures of their own, and what
+/// belongs to the primary (a depth map, an HDR gain map, a matte). Neither
+/// counts what a picture is made of (tiles), the alpha that is read, or
+/// thumbnails, which show nothing the picture does not.
+fn other_images(meta: &Meta<'_>) -> (usize, usize) {
+    let alpha = alpha_item(meta);
+    let mut parts = Vec::new();
+    let mut auxiliary = Vec::new();
+    for (kind, from, targets) in &meta.references {
+        match kind {
+            b"dimg" => {
+                parts.extend_from_slice(targets);
+                // A tone-mapped picture is the primary and its gain map.
+                let is_tone_map = meta.item(*from).is_some_and(|item| &item.kind == b"tmap");
+                if is_tone_map && targets.contains(&meta.primary) {
+                    auxiliary.extend_from_slice(targets);
+                }
+            }
+            b"auxl" | b"thmb" => {
+                parts.push(*from);
+                if kind == b"auxl" && targets.contains(&meta.primary) {
+                    auxiliary.push(*from);
+                }
+            }
+            _ => {}
+        }
+    }
+    parts.sort_unstable();
+    auxiliary.sort_unstable();
+    let mut pictures = 0;
+    let mut maps = 0;
+    for item in &meta.items {
+        let is_picture = matches!(
+            &item.kind,
+            b"hvc1" | b"grid" | b"av01" | b"jpeg" | b"iden" | b"iovl"
+        );
+        if !is_picture || item.id == meta.primary || Some(item.id) == alpha {
+            continue;
+        }
+        if auxiliary.binary_search(&item.id).is_ok() {
+            maps += 1;
+        } else if parts.binary_search(&item.id).is_err() {
+            pictures += 1;
+        }
+    }
+    (pictures, maps)
 }
 
 /// Whether the rows can go to a JPEG-like sink as the picture's own
@@ -946,7 +969,8 @@ fn read_meta_rows(
             [placed.y_from[0], placed.y_from[1]],
         ));
     }
-    notes.other_images = other_images(meta);
+    (notes.other_images, notes.auxiliary_images) = other_images(meta);
+    notes.sequence = meta.has_sequence;
     // A grid whose rows come out top to bottom streams a band of tiles at
     // a time; anything else is decoded whole first.
     if &item.kind == b"grid" && alpha_item(meta).is_none() {
@@ -1133,6 +1157,45 @@ fn read_meta_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_are_told_from_what_belongs_to_them() {
+        let item = |id: u32, kind: &[u8; 4]| Item {
+            id,
+            kind: *kind,
+            ..Item::default()
+        };
+        let mut meta = Meta {
+            primary: 1,
+            items: vec![
+                item(1, b"grid"),
+                item(2, b"hvc1"),
+                item(3, b"hvc1"),
+                item(4, b"hvc1"),
+                item(5, b"Exif"),
+                item(6, b"hvc1"),
+                item(7, b"tmap"),
+            ],
+            references: vec![
+                (*b"dimg", 1, vec![2]),
+                (*b"thmb", 3, vec![1]),
+                (*b"auxl", 4, vec![1]),
+                (*b"dimg", 7, vec![1, 6]),
+            ],
+            properties: Vec::new(),
+            item_data: &[],
+            has_sequence: false,
+        };
+        assert_eq!(other_images(&meta), (0, 2));
+        // A picture with a tile, a thumbnail and a map of its own is one.
+        for (id, kind) in [(8, b"grid"), (9, b"hvc1"), (10, b"hvc1"), (11, b"hvc1")] {
+            meta.items.push(item(id, kind));
+        }
+        meta.references.push((*b"dimg", 8, vec![9]));
+        meta.references.push((*b"thmb", 10, vec![8]));
+        meta.references.push((*b"auxl", 11, vec![8]));
+        assert_eq!(other_images(&meta), (1, 2));
+    }
 
     #[test]
     fn a_quarter_turn_puts_the_right_column_on_top() {

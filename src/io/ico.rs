@@ -313,6 +313,8 @@ pub struct IcoRows<'a> {
     effort: crate::format::Effort,
     /// The sizes named (`--sizes`); the standard ones that fit when absent.
     named: Option<Vec<u32>>,
+    /// The picture's size, when even the largest entry is smaller.
+    scaled_from: Option<(u32, u32)>,
 }
 
 impl<'a> IcoRows<'a> {
@@ -324,7 +326,17 @@ impl<'a> IcoRows<'a> {
             rows_left: 0,
             effort: crate::format::Effort::default(),
             named: None,
+            scaled_from: None,
         }
+    }
+
+    /// What the icon does not hold of the picture written.
+    pub fn loss(&self) -> Option<String> {
+        let (width, height) = self.scaled_from?;
+        let (largest_width, largest_height) = self.sizes.last()?;
+        Some(format!(
+            "the picture is scaled down from {width}x{height} to {largest_width}x{largest_height}, the icon's largest size"
+        ))
     }
 
     /// Names the sizes the icon holds, each a square from 1 to 256 the
@@ -417,6 +429,7 @@ impl RowSink for IcoRows<'_> {
         } else if (largest_width, largest_height) == (width, height) {
             Largest::Source(image)
         } else {
+            self.scaled_from = Some((width, height));
             let scale = Downscale::new(width, height, largest_width, largest_height, color);
             Largest::Scaled(scale, image)
         });

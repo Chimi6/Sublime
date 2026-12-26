@@ -27,12 +27,18 @@ A 1-D array is one column and a 2-D array a table, neither with a header
 row. A record array of one dimension is a table under a header of its field
 names; a field inside a field is `outer.inner`, a field's own array
 `name[0]`, `name[0][1]`. Unnamed void fields are padding and are skipped.
-More dimensions are refused for tables. In JSON dimensions nest as arrays
+More dimensions are refused for tables. Arrays put after the first in one
+`.npy` (`np.save` on an open file) are dropped, and counted as a loss. In JSON dimensions nest as arrays
 and records are objects; `nan` and infinities are strings (reported).
 
 An `.npz`'s arrays are treated as a workbook's sheets: one file each in CSV
 and TSV, one sheet each in a spreadsheet, a member each in JSON (one array
-alone is written as itself); `--sheet` picks one by name or number. Members
+alone is written as itself); `--sheet` picks one by name or number. An array
+that cannot be what the others become (more dimensions than a table has, a
+type that is not read) is left out and reported as a loss with the reason;
+it is refused when it is the one picked, or when no other is left. Into
+one table, and what goes through one (Markdown, HTML, documents), the first
+array that is a table goes, and the others are a loss. Members
 that are not `.npy` are left out (reported).
 
 In a spreadsheet an integer past 2^53 is written as text, with a warning.

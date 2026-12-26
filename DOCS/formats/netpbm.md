@@ -14,7 +14,9 @@ it (`src/io/netpbm.rs`), streaming rows both ways.
   scaled to 16 bits into PNG, TIFF, and Netpbm, and elsewhere to 8 bits
   and reported. Writing PAM loses nothing; PPM
   flattens alpha onto white; PGM also takes luma; PBM thresholds luma
-  at half, black below.
+  at half, black below. A picture with a colour into PGM, or with a
+  colour or a gray into PBM, is reported as a loss; one that is gray (or
+  black and white) already, whatever its channels, is not.
 
 Oracles (`tests/netpbm_suite.rs`, fixtures in `tests/fixtures/netpbm`):
 all 140 files (every form, maxvals 1, 15, 255, 1000, and 65535, ASCII
@@ -47,5 +49,6 @@ its byte for byte.
 
 ## Known deviations
 
-- Only the first image of a multi-image Netpbm stream is read.
+- Only the first image of a multi-image Netpbm stream is read; the others
+  are counted and reported as a loss.
 - PBM output thresholds; Pillow's default `convert("1")` dithers.

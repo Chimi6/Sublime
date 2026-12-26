@@ -14,7 +14,9 @@ image hub and writes icons from it (`src/io/ico.rs`).
   makes an icon of the standard sizes that fit (16, 24, 32, 48, 64,
   128, 256), the source fitted into each with its aspect kept, and the
   source itself as the largest when it is 256 pixels or less on a side;
-  every entry is a PNG.
+  every entry is a PNG. A picture scaled down even for the largest entry
+  is reported as a loss. The other sizes an icon is read without are the
+  same picture again: a warning.
 
 Oracles (`tests/ico_suite.rs`, fixtures in `tests/fixtures/ico`): all
 46 files open to their largest, deepest entry's pixels (Pillow's PNG
