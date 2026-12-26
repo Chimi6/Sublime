@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- iCalendar to and from tables keeps the exceptions to repeating events, in three new columns after the others: `Exception Dates` (`EXDATE`), `Recurrence Dates` (`RDATE`, periods too) and `Recurrence ID` (`RECURRENCE-ID`), with their time zones and all-day dates. They were reported as lost. Tables without the columns are read as before.
+
 ### Changed
 
 - More of what a picture loses is reported as a loss (exit code 2, and `--strict` now refuses the conversion), each with its count. Warnings until now: the further pages of a TIFF, and the further pictures of a HEIC file. Not said at all until now: colours written to PGM, colours and grays written to PBM (a picture that is gray, or black and white, already loses nothing), a picture scaled down to fit an icon, 16-bit samples written to HEIC at 10 bits, the further pictures of a Netpbm file, a HEIC file's image sequence, and a TIFF's transparency masks, extra channels and 16-bit palette colours.
