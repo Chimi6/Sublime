@@ -625,11 +625,14 @@ export class SublimeThreads {
   /** `convert` and the pixel encoders: bytes in, a result out. */
   async #converted(kind, input, fields, options) {
     // `copy` is `Sublime`'s; the result here is always a copy (see `convert`).
-    const { copy: _copy, onProgress, ...flags } = options;
+    const { copy: _copy, onProgress, subtitles, ...flags } = options;
     const progress = typeof onProgress === "function" ? onProgress : null;
     // A name goes as it was given: the module reads `noAudio` and
     // `"no-audio"` as the command line's `--no-audio` (see `Sublime`).
-    const optionText = Object.entries(flags).map(([key, value]) => `${key}=${value}`).join("\n");
+    const lines = Object.entries(flags).map(([key, value]) => `${key}=${value}`);
+    // As `Sublime.convert` puts subtitle files in.
+    const files = this.#mediaCode ? this.#mediaCode.subtitleLines(subtitles) : subtitles?.length > 0 && "subtitles=files";
+    const optionText = [...lines, files].filter(Boolean).join("\n");
     const run = async () => {
       let result;
       if (this.threaded) {

@@ -196,7 +196,11 @@ negative `ctts` version 1 with no edit is the alternative, and older
 players mishandle it. A fragmented file says the same: each piece's
 `tfdt` is its decode time on the track's own clock, put as late after
 the movie's start as the track's first shown frame, with the edit in the
-short index. `derive_decode_times(track)` is for packets that come in
+short index. Read back for a copy, `remux::settle_starts` turns the first
+`tfdt` of each track into an edit list as a plain file has it: the delay
+becomes a gap ahead of the edit, and an edit without a length (0: open, as
+fragmented files have it) gets the media's. A file whose every track starts
+late starts at its first. `derive_decode_times(track)` is for packets that come in
 decode order with only their shown times (a browser's WebCodecs encoder
 gives no `dts`): the shown times, sorted, become the decode times, moved
 back by the least delay that leaves no frame decoded after it is shown.

@@ -2,7 +2,7 @@
 //! into each other, SubStation Alpha into either, a video's text track
 //! taken out as one of the two (`--subtitle-track`), and subtitle files
 //! put into a video as tracks of it (`--subtitles`), whose cues join the
-//! packets of a stream copy on their way (`WithText`, `WithCues`).
+//! packets of a stream copy on their way (`Texts`, `Cueing`).
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -21,7 +21,7 @@ use crate::io::subtitle::{
 use crate::limits;
 use crate::media::options::SubtitleFile;
 use crate::media::stream::{Codec, Header, Kind, MediaSink, Notes, Packet, Track, bridge};
-use crate::media::{self, Demuxer, FileSource, Media, TrackKind};
+use crate::media::{self, Demuxer, FileSource, Media, MediaError, TrackKind};
 
 /// A subtitle file being read, whichever of the three it is.
 enum Reader<'r> {
@@ -556,11 +556,25 @@ pub fn read_added(
     converter: &'static str,
     context: &mut Context<'_>,
 ) -> Result<Vec<Added>, ConvertError> {
+    let mut notes = Notes::default();
+    let added = read_files(files, &mut notes);
+    for warning in notes.warnings {
+        context.warning(warning);
+    }
+    for loss in notes.losses {
+        context.loss(converter, Location::default(), loss);
+    }
+    Ok(added?)
+}
+
+/// `read_added` for a copy with no context to speak through: what reading
+/// the files tolerated and lost goes into `notes`.
+pub fn read_files(files: &[SubtitleFile], notes: &mut Notes) -> Result<Vec<Added>, MediaError> {
     let mut added = Vec::with_capacity(files.len());
     for file in files {
         let named = |message: String| format!("{}: {message}", file.file);
         let Some(dialect) = dialect_of(file) else {
-            return Err(ConvertError::Unsupported(named(
+            return Err(MediaError::Unsupported(named(
                 "not a subtitle file this reads (srt, vtt, ass)".to_string(),
             )));
         };
@@ -608,18 +622,17 @@ pub fn read_added(
                 Ok(Some(cue)) => cue,
                 Ok(None) => break,
                 Err(error) => {
-                    return Err(match read_error(error) {
-                        ConvertError::Malformed { location, message } => ConvertError::Malformed {
-                            location,
-                            message: named(message),
-                        },
-                        other => other,
+                    return Err(match error.kind() {
+                        io::ErrorKind::InvalidData => {
+                            MediaError::Malformed(named(error.to_string()))
+                        }
+                        _ => MediaError::Io(error),
                     });
                 }
             };
             held += cue.data.len() as u64 + 48;
             if held > limits::SUBTITLES_HELD {
-                return Err(ConvertError::Unsupported(named(
+                return Err(MediaError::Unsupported(named(
                     "too large to put into a video".to_string(),
                 )));
             }
@@ -635,13 +648,13 @@ pub fn read_added(
         }
         let (losses, warnings) = reader.notes();
         for warning in warnings {
-            context.warning(named(warning));
+            notes.warnings.push(named(warning));
         }
         for loss in losses.into_iter().chain(lost.sentences()) {
-            context.loss(converter, Location::default(), named(loss));
+            notes.losses.push(named(loss));
         }
         if cues.is_empty() {
-            context.warning(named(
+            notes.warnings.push(named(
                 "the file has no cues: its track is empty".to_string(),
             ));
         }
@@ -680,34 +693,48 @@ fn earliest(added: &[Added]) -> Option<(usize, i64)> {
         .min_by_key(|(_, start)| *start)
 }
 
-/// A sink that puts the cues of subtitle files among the packets that
-/// pass through it to `inner`, as tracks after the source's own.
-pub struct WithText<'a> {
-    inner: &'a mut dyn MediaSink,
+/// Subtitle files on their way into a file as tracks after the source's
+/// own, for a copy that pushes packets into a sink: `over` puts them
+/// before it, for as long as one step of the copy or all of it.
+#[derive(Default)]
+pub struct Texts {
     added: Vec<Added>,
     /// The source's tracks: how each counts time.
     tracks: Vec<Track>,
 }
 
-impl<'a> WithText<'a> {
-    pub fn new(inner: &'a mut dyn MediaSink, added: Vec<Added>) -> WithText<'a> {
-        WithText {
-            inner,
+impl Texts {
+    pub fn new(added: Vec<Added>) -> Texts {
+        Texts {
             added,
             tracks: Vec::new(),
         }
     }
 
+    /// `inner` with the files' cues among the packets it is given.
+    pub fn over<'a>(&'a mut self, inner: &'a mut dyn MediaSink) -> WithText<'a> {
+        WithText { inner, texts: self }
+    }
+}
+
+/// A sink that puts the cues of subtitle files among the packets that
+/// pass through it to `inner`.
+pub struct WithText<'a> {
+    inner: &'a mut dyn MediaSink,
+    texts: &'a mut Texts,
+}
+
+impl WithText<'_> {
     /// Hands on the cues that start at `until` (microseconds) or before.
     fn cues(&mut self, until: i64) -> io::Result<()> {
-        while let Some((index, start)) = earliest(&self.added)
+        while let Some((index, start)) = earliest(&self.texts.added)
             && start <= until
         {
-            let Some(cue) = self.added[index].packets.pop_front() else {
+            let Some(cue) = self.texts.added[index].packets.pop_front() else {
                 break;
             };
             self.inner.packet(&Packet {
-                track: self.tracks.len() + index,
+                track: self.texts.tracks.len() + index,
                 pts: cue.start,
                 dts: None,
                 duration: Some((cue.end - cue.start).max(0) as u64),
@@ -723,7 +750,7 @@ impl<'a> WithText<'a> {
 
 impl MediaSink for WithText<'_> {
     fn start(&mut self, header: &Header) -> io::Result<()> {
-        self.tracks = header.tracks.clone();
+        self.texts.tracks = header.tracks.clone();
         let mut header = header.clone();
         let next = header
             .tracks
@@ -731,7 +758,7 @@ impl MediaSink for WithText<'_> {
             .map(|track| track.id)
             .max()
             .unwrap_or(0);
-        for (index, file) in self.added.iter().enumerate() {
+        for (index, file) in self.texts.added.iter().enumerate() {
             let mut track = file.track.clone();
             track.id = next.saturating_add(index as u32 + 1);
             header.tracks.push(track);
@@ -740,8 +767,8 @@ impl MediaSink for WithText<'_> {
     }
 
     fn packet(&mut self, packet: &Packet<'_>) -> io::Result<()> {
-        if !self.added.is_empty()
-            && let Some(track) = self.tracks.get(packet.track)
+        if !self.texts.added.is_empty()
+            && let Some(track) = self.texts.tracks.get(packet.track)
         {
             let time = track.to_nanoseconds(packet.dts.unwrap_or(packet.pts)) / 1000;
             self.cues(time)?;
@@ -767,41 +794,42 @@ impl MediaSink for WithText<'_> {
     }
 }
 
-/// `WithText` for a demuxer of the shared model.
-pub struct WithCues<'d> {
-    inner: &'d mut dyn Demuxer,
+/// Subtitle files on their way into a file, for a copy that pulls packets
+/// from a demuxer of the shared model.
+pub struct Cueing {
+    /// The source with the files' tracks after its own.
     media: Media,
     added: Vec<Added>,
-    /// The packet of `inner` whose turn has not come.
+    /// The source's packet whose turn has not come.
     next: Option<media::Packet>,
 }
 
-impl<'d> WithCues<'d> {
-    pub fn new(inner: &'d mut dyn Demuxer, added: Vec<Added>) -> WithCues<'d> {
-        let mut media = inner.media().clone();
+impl Cueing {
+    pub fn new(mut media: Media, added: Vec<Added>) -> Cueing {
         let next = media.tracks.iter().map(|track| track.id).max().unwrap_or(0);
         for (index, file) in added.iter().enumerate() {
             let mut track = file.shared();
             track.id = next.saturating_add(index as u32 + 1);
             media.tracks.push(track);
         }
-        WithCues {
-            inner,
+        Cueing {
             media,
             added,
             next: None,
         }
     }
-}
 
-impl Demuxer for WithCues<'_> {
-    fn media(&self) -> &Media {
+    pub fn media(&self) -> &Media {
         &self.media
     }
 
-    fn next_packet(&mut self) -> Result<Option<media::Packet>, media::MediaError> {
+    /// The next packet of the source `inner` or of the files, by time.
+    pub fn next_packet(
+        &mut self,
+        inner: &mut dyn Demuxer,
+    ) -> Result<Option<media::Packet>, MediaError> {
         if self.next.is_none() {
-            self.next = self.inner.next_packet()?;
+            self.next = inner.next_packet()?;
         }
         let Some((index, start)) = earliest(&self.added) else {
             return Ok(self.next.take());
@@ -836,6 +864,29 @@ impl Demuxer for WithCues<'_> {
             keyframe: true,
             data: media::Data::Bytes(cue.data),
         }))
+    }
+}
+
+/// A demuxer with subtitle files among its packets (`Cueing`).
+pub struct WithCues<'d> {
+    inner: &'d mut dyn Demuxer,
+    cueing: Cueing,
+}
+
+impl<'d> WithCues<'d> {
+    pub fn new(inner: &'d mut dyn Demuxer, added: Vec<Added>) -> WithCues<'d> {
+        let cueing = Cueing::new(inner.media().clone(), added);
+        WithCues { inner, cueing }
+    }
+}
+
+impl Demuxer for WithCues<'_> {
+    fn media(&self) -> &Media {
+        self.cueing.media()
+    }
+
+    fn next_packet(&mut self) -> Result<Option<media::Packet>, MediaError> {
+        self.cueing.next_packet(self.inner)
     }
 }
 

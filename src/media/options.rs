@@ -137,22 +137,33 @@ pub fn parse_subtitles(text: &str) -> Option<SubtitleFile> {
         rest = before;
     }
     found.file = rest.to_string();
-    if found.language.is_none() {
-        let name = rest.rsplit(['/', '\\']).next().unwrap_or(rest);
+    found.read_name();
+    (!found.file.is_empty()).then_some(found)
+}
+
+impl SubtitleFile {
+    /// Takes from the file's name what was not said of its track: the
+    /// language (`film.en.srt`), and with it `forced`
+    /// (`film.en.forced.srt`).
+    pub fn read_name(&mut self) {
+        if self.language.is_some() {
+            return;
+        }
+        let path = self.file.as_str();
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
         let mut parts = name.rsplit('.').skip(1);
         // `film.en.forced.srt`: the part before the last says it too.
         let last = parts.next().unwrap_or("");
         let tag = if matches!(last, "forced" | "sdh" | "cc" | "default") {
-            found.forced |= last == "forced";
+            self.forced |= last == "forced";
             parts.next().unwrap_or("")
         } else {
             last
         };
         // A file named by its language alone has no other part.
         let named = parts.next().is_some() && language::three_letters(tag).is_some();
-        found.language = language::tidy(tag).filter(|_| named);
+        self.language = language::tidy(tag).filter(|_| named);
     }
-    (!found.file.is_empty()).then_some(found)
 }
 
 /// A stream of the source that the target container cannot hold.

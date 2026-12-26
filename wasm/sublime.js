@@ -557,6 +557,15 @@ export class Sublime {
    * out (`noVideo`, `noAudio`, `noSubtitles`), pass
    * `dropUnsupported: true` to drop each with a loss, or convert to one of `holdableIn`.
    *
+   * `subtitles` puts subtitle files (SubRip, WebVTT, SubStation Alpha)
+   * into a video ("mp4", "mov", "mkv", "webm"), a track each, as the
+   * command line's `--subtitles` does:
+   * `{ subtitles: [{ file: "film.en.srt", bytes, language, name, default, forced }] }`.
+   * `file` is the file's name, whose extension says what it is and which
+   * gives the language where `language` does not (`film.pt-BR.vtt`);
+   * `bytes` a typed array, an ArrayBuffer or the file's text. `remux`
+   * takes the same, and a `File` as `bytes`.
+   *
    * `input` is a Uint8Array, any other typed array or DataView, or an
    * ArrayBuffer. It is copied into the module's memory once and read
    * there; the array passed in is not kept.
@@ -577,11 +586,11 @@ export class Sublime {
     if (!this.exports) {
       return Sublime.#crashed("Sublime is reloading after a failed conversion; await ready() and retry");
     }
-    const { copy = true, ...flags } = options;
+    const { copy = true, subtitles, ...flags } = options;
     const source = Sublime.#bytes(input, "the input");
     const fromBytes = new TextEncoder().encode(from);
     const toBytes = new TextEncoder().encode(to);
-    const optionBytes = Sublime.#options(flags);
+    const optionBytes = Sublime.#options(flags, this.#subtitles(subtitles));
     const fromPtr = this.#place(fromBytes);
     const toPtr = this.#place(toBytes);
     const inputPtr = this.#place(source);
@@ -803,7 +812,9 @@ export class Sublime {
    * `{ rotate: 90 }`, `{ start: 12.5, end: "1:30" }` (a cut, from the key
    * frame before `start`), `{ layout: "end" }` (the index after the
    * media; the default puts it first, so the file plays while it
-   * downloads). `layout: "fragmented"` is not planned: use `convert`.
+   * downloads), `{ subtitles: [{ bytes: srtFile, language: "en" }] }`
+   * (subtitle files put in, as `convert` takes them; `bytes` may be a
+   * `File` too). `layout: "fragmented"` is not planned: use `convert`.
    *
    * Resolves to `{ status, message, warnings, losses, crashed, pieces,
    * size, blob, writeTo }`, statuses as `convert`'s. `pieces` is the new
@@ -1138,10 +1149,17 @@ export class Sublime {
    * (`remux`, `createMuxer`, the encoders), so there is one place that
    * knows the names.
    */
-  static #options(flags) {
-    return new TextEncoder().encode(
-      Object.entries(flags).map(([key, value]) => `${key}=${value}`).join("\n"),
-    );
+  static #options(flags, more = "") {
+    const lines = Object.entries(flags).map(([key, value]) => `${key}=${value}`);
+    return new TextEncoder().encode([...lines, more].filter(Boolean).join("\n"));
+  }
+
+  /** `convert`'s `subtitles` as option lines. Without the containers no conversion uses it, and the module says so. */
+  #subtitles(files) {
+    if (this.#mediaCode) {
+      return this.#mediaCode.subtitleLines(files);
+    }
+    return files?.length > 0 ? "subtitles=files" : "";
   }
 
   /** What a conversion left in the module, as `convert` returns it. */

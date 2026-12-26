@@ -11,6 +11,7 @@ section under a version heading.
 - iCalendar to and from tables keeps the exceptions to repeating events, in three new columns after the others: `Exception Dates` (`EXDATE`), `Recurrence Dates` (`RDATE`, periods too) and `Recurrence ID` (`RECURRENCE-ID`), with their time zones and all-day dates. They were reported as lost. Tables without the columns are read as before.
 - **Black and white tracing of paper with shadows** (`--colors bw`): photographed and scanned pages are traced by the paper around each place, so a hand's shadow or a dark corner stays white, thin lines and solid shapes stay whole, and paper texture makes no specks. It is done by itself when the picture is a page under uneven light; `--threshold local` asks for it, and `--threshold <n>` is one for the whole picture as before. Logos and drawings trace as they did.
 - **Pixel art into SVG as it is** (`sublime convert sprite.png sprite.svg --shapes pixels`; `shapes: "pixels"` in the browser): every pixel a square in its own colour, equal neighbours joined into one outline, nothing smoothed and no colour lost, so that the drawing at its size is the picture. Art enlarged a whole number of times is drawn by its real pixels (`pixel_size` in the browser's result), also after a JPEG or WebP has been at it.
+- In the browser, `convert` and `remux` put subtitle files into a video, as the command line's `--subtitles` does: `{ subtitles: [{ file: "film.en.srt", bytes, language, name, default, forced }] }`, any number of them, into MP4, MOV, Matroska and WebM (`wasm/README.md`, Subtitle files). `formats()` lists the option, with a type of its own, `files`.
 
 ### Changed
 
@@ -22,6 +23,8 @@ section under a version heading.
 ### Fixed
 
 - An `.npz` of several arrays into Markdown, HTML and other documents, which hold its first array only, reports the others as a loss. So do several arrays in one `.npy`. They were dropped without a word, or with a warning of some bytes.
+- A fragmented MP4 or MOV whose picture or sound starts later than the other keeps the delay when it is copied or cut into MP4, MOV or M4A. It was lost where the late track has an edit list too (pictures with B-frames, sound with an encoder's priming, as `createMuxer` writes them), so the picture came early, by 0.167 s in the file it was found with. The copy's edit lists also say how long each track plays, which a fragmented file leaves open.
+- A cut (`--start`) of an MP4 or MOV with a late track into Matroska or WebM keeps sound and picture together: sound from before the cut was kept beside the picture. Such a file copied whole into them is interleaved by time.
 
 ## [1.10.1] - 2026-12-24
 

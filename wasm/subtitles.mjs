@@ -363,10 +363,88 @@ for (const format of ["webm", "mkv"]) {
   check(none.status === "failed" && none.message.includes("no subtitle track"), `no track: ${none.status} ${none.message}`);
 }
 
+// Subtitle files put into a video, by `convert` and by `remux`.
+let putIn = 0;
+{
+  const srt = fixture("subtitle/cues.srt");
+  const vtt = fixture("subtitle/cues.vtt");
+  const ass = fixture("subtitle/cues.ass");
+  const files = [
+    { file: "film.en.srt", bytes: srt, name: "English, full", default: true },
+    { file: "film.vtt", bytes: new TextDecoder().decode(vtt), language: "pt-BR", forced: true },
+    { file: "film.fr.forced.ass", bytes: ass.buffer.slice(ass.byteOffset, ass.byteOffset + ass.length) },
+  ];
+  const videos = [
+    ["mp4/h264-aac.mp4", "mp4", ["mp4", "mov", "mkv"]],
+    ["mp4/h264-aac.mov", "mov", ["mp4", "mov", "mkv"]],
+    ["containers/vp8-opus.webm", "webm", ["mp4", "mkv", "webm"]],
+    ["containers/h264-aac-srt.mkv", "mkv", ["mp4", "mov", "mkv"]],
+  ];
+  for (const [name, from, targets] of videos) {
+    const video = fixture(name);
+    for (const to of targets) {
+      const what = `${name} -> ${to} with subtitle files`;
+      const options = { noSubtitles: true, subtitles: files };
+      const whole = await sublime.convert(video, from, to, options);
+      check(whole.status.startsWith("converted"), `${what}: ${whole.status} ${whole.message}`);
+      const asFiles = files.map(({ bytes, file, ...rest }, at) => (
+        at === 0 ? { bytes: new File([bytes], file), ...rest } : { bytes: new Blob([bytes]), file, ...rest }
+      ));
+      const sources = [["a File", new Blob([video])], ["read", { size: video.length, read: (offset, length) => video.subarray(offset, offset + length) }]];
+      for (const [how, source] of sources) {
+        const copied = await sublime.remux(source, from, to, { ...options, subtitles: asFiles });
+        const bytes = new Uint8Array(copied.size);
+        await copied.writeTo((piece, position) => { bytes.set(piece, position); });
+        check(copied.status === whole.status, `${what} (${how}): ${copied.status} ${copied.message}`);
+        check(Buffer.compare(bytes, whole.bytes) === 0, `${what} (${how}): remux wrote other bytes`);
+        check(JSON.stringify(copied.losses) === JSON.stringify(whole.losses), `${what} (${how}): losses ${copied.losses} are not ${whole.losses}`);
+        check(JSON.stringify(copied.warnings) === JSON.stringify(whole.warnings), `${what} (${how}): warnings ${copied.warnings} are not ${whole.warnings}`);
+      }
+      check(whole.losses.some((loss) => loss.startsWith("film.fr.forced.ass: ")), `${what}: the losses name the file: ${whole.losses}`);
+      const demuxer = await sublime.openDemuxer(new Blob([whole.bytes]));
+      const tracks = demuxer.tracks.filter(({ kind }) => kind === "subtitle");
+      const said = tracks.map(({ language, name: title, default: shown, forced }) => [language, title, shown, forced].join("|"));
+      check(tracks.length === 3 && said[0] === "eng|English, full|true|false" && /^(por|pt-BR)\|(SubtitleHandler)?\|false\|true$/.test(said[1]) && said[2].startsWith("fra|") && said[2].endsWith("|true"), `${what}: tracks ${said.join("; ")}`);
+      const cues = await demuxer.cues(tracks[0].id);
+      check(cues[0]?.startUs === 500_000 && cues[0]?.endUs === 1_250_000 && cues[0]?.text === "One slanted & bold", `${what}: cues ${JSON.stringify(cues[0])}`);
+      demuxer.close();
+      putIn += 1;
+    }
+  }
+  const film = fixture("mp4/h264-aac.mp4");
+  const refused = async (subtitles, words) => {
+    check(await throws(() => sublime.convert(film, "mp4", "mkv", { subtitles }), words), `convert says "${words}"`);
+    check(await throws(() => sublime.remux(new Blob([film]), "mp4", "mp4", { subtitles }), words), `remux says "${words}"`);
+  };
+  await refused({ file: "a.srt", bytes: srt }, "an array");
+  await refused([srt], "has no");
+  await refused([{ bytes: srt }], "subtitles[0] has no file");
+  await refused([files[0], { file: "b.srt" }], "subtitles[1] (b.srt) has no bytes");
+  await refused([{ file: "a.srt", bytes: srt, lang: "en" }], 'no option "lang"');
+  await refused([{ file: "a.srt", bytes: 7 }], "subtitles[0] (a.srt) must be");
+  check(await throws(() => sublime.convert(film, "mp4", "mkv", { subtitles: [{ file: "a.srt", bytes: new Blob([srt]) }] }), "only remux reads"), "convert of a Blob");
+  for (const [subtitles, words] of [
+    [[{ file: "a.srt", bytes: srt, language: "not a language" }], "a.srt: 'not a language' is not a language"],
+    [[{ file: "a.txt", bytes: srt }], "a.txt: not a subtitle file this reads"],
+  ]) {
+    for (const to of ["mp4", "mov", "mkv"]) {
+      for (const out of [await sublime.convert(film, "mp4", to, { subtitles }), await sublime.remux(new Blob([film]), "mp4", to, { subtitles })]) {
+        check(out.status === "failed" && out.message.includes(words), `${to}: ${out.status} ${out.message}`);
+      }
+    }
+  }
+  const sound = await sublime.remux(new Blob([film]), "mp4", "m4a", { subtitles: files });
+  check(sound.warnings.some((warning) => warning.startsWith("subtitles has no effect")), `into m4a: ${sound.warnings}`);
+  const none = await sublime.convert(film, "mp4", "mp4", { subtitles: [] });
+  check(none.status === "converted" && none.warnings.length === 0, `no files: ${none.status} ${none.message}`);
+  const offered = (await sublime.formats()).find(({ id }) => id === "mp4").write_options.find(({ name }) => name === "subtitles");
+  check(offered?.type === "files", `mp4 lists subtitles: ${JSON.stringify(offered)}`);
+}
+
 rmSync(work, { recursive: true });
 if (failures.length > 0) {
   console.error(`subtitles (${mode ?? "plain"}) FAILED:\n${failures.join("\n")}`);
   process.exit(1);
 }
-console.log(`subtitles (${mode ?? "plain"}): ${CASES.length} muxers, other programs' tracks, files${ffmpeg ? ", checked with ffmpeg" : ""}; passed`);
+console.log(`subtitles (${mode ?? "plain"}): ${CASES.length} muxers, other programs' tracks, files, ${putIn} videos given files${ffmpeg ? ", checked with ffmpeg" : ""}; passed`);
 process.exit(0);
