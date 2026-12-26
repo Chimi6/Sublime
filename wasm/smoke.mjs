@@ -321,6 +321,11 @@ const withAlpha = pixelsOf(sublime.encodeRGBA(side, side, translucent, "png", { 
 check(withAlpha.depth === 4 && sameBytes(withAlpha.pixels, translucent), "encodeRGBA keeps transparency in a PNG");
 const losslessWebp = pixelsOf(sublime.encodeRGBA(side, side, translucent, "webp").bytes, "webp");
 check(losslessWebp.depth === 4 && sameBytes(losslessWebp.pixels, translucent), "encodeRGBA -> webp is lossless");
+const lossyWebp = sublime.encodeRGBA(side, side, translucent, "webp", { quality: 80 });
+check(lossyWebp.status === "converted-with-loss" && lossyWebp.message.includes("lossy at quality 80"), `encodeRGBA -> webp at a quality: ${lossyWebp.status} ${lossyWebp.message}`);
+check(pixelsOf(lossyWebp.bytes, "webp").pixels.every((value, at) => at % 4 !== 3 || value === translucent[at]), "a lossy webp keeps its alpha exactly");
+const webpQuality = formats.find(f => f.id === "webp").write_options.find(option => option.name === "quality");
+check(webpQuality && !("default" in webpQuality), `webp's quality has no default: ${JSON.stringify(webpQuality)}`);
 const photo = sublime.encodeRGBA(side, side, translucent, "jpeg", { quality: 90 });
 check(photo.status === "converted-with-loss" && photo.bytes[0] === 0xff && photo.bytes[1] === 0xd8 && photo.message.includes("lossy"), `encodeRGBA -> jpeg: ${photo.status} ${photo.message}`);
 check(pixelsOf(photo.bytes, "jpeg").pixels[0] > 240, "encodeRGBA -> jpeg flattens transparency onto white");

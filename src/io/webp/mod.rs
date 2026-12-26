@@ -3,12 +3,15 @@
 //! bitstreams live in `lossless` (VP8L) and `lossy` (VP8).
 
 pub mod animation;
+mod dense;
+pub mod encode;
 #[cfg(any(feature = "animation", not(feature = "trimmed")))]
 pub mod frames;
 pub(crate) mod lossless;
 pub(crate) mod lossy;
 pub mod reader;
 mod tables;
+mod transforms;
 pub mod writer;
 
 pub use animation::{WebpReader, is_animated};

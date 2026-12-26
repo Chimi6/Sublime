@@ -1,5 +1,6 @@
-//! Writes an animated WebP, a lossless picture a frame (`animation.rs` has
-//! the format).
+//! Writes an animated WebP, a picture a frame, each lossless or, when a
+//! quality is given, lossy where that is smaller (`animation.rs` has the
+//! format).
 
 use std::io::{self, Write};
 
@@ -8,6 +9,7 @@ use crate::image::ColorType;
 use crate::image::animation::{Disposal, Frame, FrameSink, Patch};
 use crate::image::planner::{Clock, Piece, Planner, Rules, invalid};
 use crate::io::png::RowSink;
+use crate::map::HashSet;
 
 /// How an animated WebP is written.
 #[derive(Debug, Clone, Copy, Default)]
@@ -18,10 +20,13 @@ pub struct WebpOptions {
     /// Leaves out a frame the same as the one before it, which is then shown
     /// for the time of both.
     pub merges: bool,
+    /// Codes the frames lossy, at a quality of 1 to 100; without one they
+    /// are lossless.
+    pub quality: Option<u8>,
 }
 
-/// An animated WebP written a frame at a time, lossless; one frame is
-/// written as a still image. The file's size stands at its start and is
+/// An animated WebP written a frame at a time; one frame is written as a
+/// still image. The file's size stands at its start and is
 /// written over it at the end (`Patch`).
 pub struct WebpAnimationWriter<'a> {
     planner: Planner,
@@ -34,6 +39,7 @@ struct Out<'a> {
     height: u32,
     plays: u32,
     effort: Effort,
+    quality: Option<u8>,
     clock: Clock,
     /// Bytes written after the RIFF header's eight.
     size: u64,
@@ -59,6 +65,9 @@ impl<'a> WebpAnimationWriter<'a> {
         };
         let mut planner = Planner::new(width, height, rules)?;
         planner.merges = options.merges;
+        if options.quality.is_some() && (width > 16_383 || height > 16_383) {
+            return Err(invalid("a lossy WebP holds 1 to 16383 pixels on a side"));
+        }
         Ok(WebpAnimationWriter {
             planner,
             out: Out {
@@ -67,6 +76,7 @@ impl<'a> WebpAnimationWriter<'a> {
                 height,
                 plays: options.plays,
                 effort: options.effort,
+                quality: options.quality,
                 clock: Clock::new(1000, 0xff_ffff),
                 size: 0,
             },
@@ -104,19 +114,37 @@ impl Out<'_> {
             }
         }
         let mut blends = can_blend && left > 0;
-        let mut picture = if blends {
-            self.picture(piece, true)?
-        } else {
-            self.picture(piece, false)?
-        };
         // Which is smaller is told by trying: by itself a frame that mostly
         // changed is smaller as it is.
-        let tries = self.effort == Effort::Max || left < piece.rect.area() / 2;
-        if blends && tries && self.effort != Effort::Fast {
-            let plain = self.picture(piece, false)?;
-            if plain.len() <= picture.len() {
-                picture = plain;
-                blends = false;
+        let tries = self.effort != Effort::Fast
+            && (self.effort == Effort::Max || left < piece.rect.area() / 2);
+        let mut picture = Vec::new();
+        if let Some(quality) = self.quality {
+            let kept = if blends {
+                kept_blocks(piece)
+            } else {
+                Vec::new()
+            };
+            blends = kept.contains(&true);
+            picture = self.lossy(piece, &kept, quality)?;
+            if blends && tries {
+                let plain = self.lossy(piece, &[], quality)?;
+                if plain.len() <= picture.len() {
+                    picture = plain;
+                    blends = false;
+                }
+            }
+        }
+        if self.quality.is_none() || self.effort != Effort::Fast && has_few_colors(piece) {
+            for masks in [can_blend && left > 0, false] {
+                let exact = self.lossless(piece, masks)?;
+                if picture.is_empty() || exact.len() <= picture.len() {
+                    picture = exact;
+                    blends = masks;
+                }
+                if !(masks && tries) {
+                    break;
+                }
             }
         }
         let duration = self.clock.units(piece.delay);
@@ -139,7 +167,7 @@ impl Out<'_> {
     }
 
     /// The piece as a `VP8L` chunk.
-    fn picture(&self, piece: &Piece<'_>, blends: bool) -> io::Result<Vec<u8>> {
+    fn lossless(&self, piece: &Piece<'_>, blends: bool) -> io::Result<Vec<u8>> {
         let mut file = Vec::new();
         let mut rows = WebpRows::new(&mut file).with_effort(self.effort);
         rows.start(piece.rect.width, piece.rect.height, ColorType::Rgba)?;
@@ -158,15 +186,94 @@ impl Out<'_> {
         Ok(file)
     }
 
+    /// The piece as a `VP8 ` chunk, after an `ALPH` one when any of it is
+    /// not opaque; the blocks `kept` names are left as they were.
+    fn lossy(&self, piece: &Piece<'_>, kept: &[bool], quality: u8) -> io::Result<Vec<u8>> {
+        let mut file = Vec::new();
+        let mut rows = WebpRows::new(&mut file)
+            .with_effort(self.effort)
+            .with_quality(Some(quality));
+        rows.start(piece.rect.width, piece.rect.height, ColorType::Rgba)?;
+        let mut line = Vec::with_capacity(piece.rect.width as usize * 4);
+        let wide = (piece.rect.width as usize).div_ceil(BLOCK);
+        let kept_rows = kept.chunks(wide).flat_map(|row| [row; BLOCK]);
+        let mut kept_rows = kept_rows.chain(std::iter::repeat(&[][..]));
+        for (_, after) in piece.rows() {
+            line.clear();
+            for pixel in after {
+                line.extend_from_slice(&pixel.to_le_bytes());
+            }
+            let kept = kept_rows.next().unwrap_or_default();
+            for (cells, is_kept) in line.chunks_mut(BLOCK * 4).zip(kept) {
+                if *is_kept {
+                    cells.fill(0);
+                }
+            }
+            rows.row(&line)?;
+        }
+        drop(rows);
+        // Past the RIFF header, and the extended one that alpha brings, the
+        // file is the chunks.
+        let is_extended = file.get(12..16) == Some(b"VP8X");
+        let head = if is_extended { 30 } else { 12 };
+        file.drain(..head.min(file.len()));
+        Ok(file)
+    }
+
     /// The only frame, as a still image.
     fn still(&mut self, piece: &Piece<'_>) -> io::Result<()> {
-        let chunk = self.picture(piece, false)?;
-        self.sink.write_all(b"RIFF")?;
-        self.sink
-            .write_all(&(chunk.len() as u32 + 4).to_le_bytes())?;
-        self.sink.write_all(b"WEBP")?;
-        self.sink.write_all(&chunk)
+        let mut rows = WebpRows::new(&mut self.sink)
+            .with_effort(self.effort)
+            .with_quality(self.quality);
+        rows.start(piece.rect.width, piece.rect.height, ColorType::Rgba)?;
+        let mut line = Vec::with_capacity(piece.rect.width as usize * 4);
+        for (_, after) in piece.rows() {
+            line.clear();
+            for pixel in after {
+                line.extend_from_slice(&pixel.to_le_bytes());
+            }
+            rows.row(&line)?;
+        }
+        Ok(())
     }
+}
+
+/// What a lossy frame keeps or changes whole: the format codes blocks of
+/// 16x16 pixels, and one that is half kept would cost as much as another.
+const BLOCK: usize = 16;
+
+/// Which blocks of the piece, row by row, have nothing new in them.
+fn kept_blocks(piece: &Piece<'_>) -> Vec<bool> {
+    let wide = (piece.rect.width as usize).div_ceil(BLOCK);
+    let high = (piece.rect.height as usize).div_ceil(BLOCK);
+    let mut kept = vec![true; wide * high];
+    for (y, (before, after)) in piece.rows().enumerate() {
+        let row = &mut kept[y / BLOCK * wide..][..wide];
+        let blocks = before.chunks(BLOCK).zip(after.chunks(BLOCK));
+        for (is_kept, (old, new)) in row.iter_mut().zip(blocks) {
+            *is_kept &= old == new;
+        }
+    }
+    kept
+}
+
+/// Whether the piece has no more colors than a palette holds: drawn
+/// pictures, which may well be smaller lossless.
+fn has_few_colors(piece: &Piece<'_>) -> bool {
+    let mut seen = HashSet::new();
+    let mut last = None;
+    for (_, after) in piece.rows() {
+        for pixel in after {
+            if last != Some(*pixel) {
+                last = Some(*pixel);
+                seen.insert(*pixel);
+                if seen.len() > 256 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 impl FrameSink for WebpAnimationWriter<'_> {
@@ -201,6 +308,11 @@ impl FrameSink for WebpAnimationWriter<'_> {
 
     fn losses(&self) -> Vec<String> {
         let mut losses = Vec::new();
+        if let Some(quality) = self.out.quality {
+            losses.push(format!(
+                "the frames are coded lossy at quality {quality}, their colour at half the resolution"
+            ));
+        }
         if self.out.clock.is_rounded {
             losses.push("frame delays rounded to thousandths of a second".to_string());
         }

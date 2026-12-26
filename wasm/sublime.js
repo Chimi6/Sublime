@@ -332,7 +332,8 @@ export class Sublime {
 
   /**
    * An encoder that takes whole RGBA frames one at a time and writes
-   * `format`: "gif", "apng" or "webp" (lossless). `options`: `width` and
+   * `format`: "gif", "apng" or "webp" (lossless, or lossy
+   * with a `quality` of 1 to 100). `options`: `width` and
    * `height`; `plays` (0, the default, is without end); `effort`; for GIF
    * `quality` (1 to 100, default 90) and `dither` ("diffusion", "ordered",
    * "none"), `colors` (2 to 256) and `lossy` (0 to 200), with

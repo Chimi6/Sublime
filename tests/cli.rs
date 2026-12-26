@@ -889,9 +889,32 @@ fn effort_takes_three_levels() {
     let bad = run(&["convert", input, "--to", "heic", "--effort", "turbo"]);
     assert_eq!(code(&bad), 4);
     assert!(stderr(&bad).contains("fast, balanced, or max"));
-    // Lossless WebP takes effort, not quality.
-    let webp = run(&["convert", input, "--to", "webp", "--quality", "90"]);
-    assert!(stderr(&webp).contains("--quality has no effect on png -> webp"));
+    // Lossless PNG takes effort, not quality.
+    let png = run(&["convert", input, "--to", "tiff", "--quality", "90"]);
+    assert!(stderr(&png).contains("--quality has no effect on png -> tiff"));
+}
+
+#[test]
+fn a_webp_is_lossless_until_a_quality_is_given() {
+    let input = fixture("png/basn2c08.png");
+    let input = input.to_str().unwrap();
+    let plain = run(&["convert", input, "--to", "webp"]);
+    assert_eq!(&stdout_bytes(&plain)[12..16], b"VP8L");
+    assert!(!stderr(&plain).contains("lossy"), "{}", stderr(&plain));
+    let lossy = run(&["convert", input, "--to", "webp", "--quality", "60"]);
+    assert_eq!(&stdout_bytes(&lossy)[12..16], b"VP8 ");
+    assert!(
+        stderr(&lossy).contains("coded lossy at quality 60"),
+        "{}",
+        stderr(&lossy)
+    );
+    assert!(!stderr(&lossy).contains("no effect"));
+    let check = run(&["check", "png", "webp"]);
+    assert!(
+        stdout(&check).contains("--quality (lossless when absent)"),
+        "{}",
+        stdout(&check)
+    );
 }
 
 #[test]

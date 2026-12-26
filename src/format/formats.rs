@@ -139,6 +139,7 @@ pub static WEBP: Format = Format {
     also_pictures: false,
     read_options: &[],
     write_options: &[
+        Setting::Quality { default: 0 },
         Setting::Effort,
         Setting::Width,
         Setting::Height,

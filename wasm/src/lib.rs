@@ -3242,9 +3242,11 @@ fn option_json(json: &mut String, option: &Setting) {
     json_string(json, option.flag());
     match option {
         Setting::Quality { default } => {
-            json.push_str(&format!(
-                ",\"type\":\"integer\",\"min\":1,\"max\":100,\"default\":{default}"
-            ));
+            json.push_str(",\"type\":\"integer\",\"min\":1,\"max\":100");
+            // None where the writer is lossless without one.
+            if *default > 0 {
+                json.push_str(&format!(",\"default\":{default}"));
+            }
         }
         Setting::Effort => {
             json.push_str(",\"type\":\"choice\",\"values\":[");

@@ -291,6 +291,73 @@ fn made_animations_come_back_from_every_writer_at_every_effort() {
     }
 }
 
+/// Lossy frames: near what they were, transparency exact, and what did not
+/// change left alone.
+#[test]
+fn lossy_webp_frames_are_near_and_say_so() {
+    let (width, height) = (90, 70);
+    let mut animations: Vec<Held> = (0..5).map(made).collect();
+    for has_alpha in [false, true] {
+        animations.push(Held {
+            width,
+            height,
+            plays: 0,
+            frames: (0..5)
+                .map(|step| (photographic(width, height, step, has_alpha), 50.0))
+                .collect(),
+        });
+    }
+    // A photograph with something moving over it.
+    let still = photographic(width, height, 0, false);
+    animations.push(Held {
+        width,
+        height,
+        plays: 0,
+        frames: (0..6)
+            .map(|step| {
+                let mut pixels = still.clone();
+                for y in 20..40 {
+                    for x in step * 9..step * 9 + 20 {
+                        let at = (y * width as usize + x) * 4;
+                        pixels[at..at + 4].copy_from_slice(&[240, (x * 3) as u8, 30, 255]);
+                    }
+                }
+                (pixels, 40.0)
+            })
+            .collect(),
+    });
+    for (kind, held) in animations.iter().enumerate() {
+        for effort in [Effort::Fast, Effort::Balanced, Effort::Max] {
+            let options = FrameOptions {
+                effort,
+                quality: Some(80),
+                ..FrameOptions::default()
+            };
+            let (file, losses) = write("webp", held, &options);
+            assert_eq!(losses.len(), 1, "{losses:?}");
+            assert!(losses[0].contains("lossy at quality 80"), "{losses:?}");
+            let back = read(&file);
+            assert_eq!(back.frames.len(), held.frames.len());
+            for (index, (one, other)) in held.frames.iter().zip(&back.frames).enumerate() {
+                assert_eq!(one.1, other.1);
+                let mut error = 0.0;
+                for (one, other) in one.0.chunks_exact(4).zip(other.0.chunks_exact(4)) {
+                    assert_eq!(one[3], other[3], "kind {kind}, {effort:?}, frame {index}");
+                    for channel in 0..3 {
+                        let apart = f64::from(one[channel]) - f64::from(other[channel]);
+                        error += apart * apart * f64::from(one[3]) / 255.0;
+                    }
+                }
+                let mean = error / f64::from(held.width * held.height * 3);
+                assert!(
+                    mean < 130.0,
+                    "kind {kind}, {effort:?}, frame {index}: {mean}"
+                );
+            }
+        }
+    }
+}
+
 /// A frame of many colours that drifts, partly transparent when asked.
 fn photographic(width: u32, height: u32, step: u32, has_alpha: bool) -> Vec<u8> {
     let mut pixels = Vec::new();

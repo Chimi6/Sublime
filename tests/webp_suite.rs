@@ -205,3 +205,149 @@ fn every_image_survives_our_lossless_writer_and_reader() {
     }
     assert!(checked > 600);
 }
+
+/// A picture with smooth parts, edges and texture, in any kind of pixels.
+fn drawn(width: u32, height: u32, color: ColorType) -> Image {
+    let mut pixels = Vec::new();
+    let mut noise = 7u32;
+    for y in 0..height {
+        for x in 0..width {
+            noise = noise.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let grain = (noise >> 24) as i32 % 9 - 4;
+            let on_disc = (x as i32 - 40).pow(2) + (y as i32 - 30).pow(2) < 500;
+            let shade = (x * 2 + y) as i32 % 230 + 12;
+            let red = if on_disc { 200 } else { shade } + grain;
+            let green = if on_disc { 60 } else { 240 - shade / 2 } + grain;
+            let blue = if on_disc { 40 } else { 90 + y as i32 % 64 } + grain;
+            let alpha = if (x / 9 + y / 7) % 4 == 0 {
+                0
+            } else {
+                (x * 7 % 256) as u8
+            };
+            let rgb = [red, green, blue].map(|value| value.clamp(0, 255) as u8);
+            match color {
+                ColorType::Gray => pixels.push(rgb[0]),
+                ColorType::GrayAlpha => pixels.extend_from_slice(&[rgb[0], alpha]),
+                ColorType::Rgb => pixels.extend_from_slice(&rgb),
+                ColorType::Rgba => {
+                    pixels.extend_from_slice(&[rgb[0], rgb[1], rgb[2], alpha]);
+                }
+            }
+        }
+    }
+    Image {
+        width,
+        height,
+        color,
+        pixels,
+    }
+}
+
+/// Red, green, blue and alpha of a pixel, whatever it is held as.
+fn wide(pixel: &[u8]) -> [u8; 4] {
+    match *pixel {
+        [gray] => [gray, gray, gray, 255],
+        [gray, alpha] => [gray, gray, gray, alpha],
+        [red, green, blue] => [red, green, blue, 255],
+        [red, green, blue, alpha] => [red, green, blue, alpha],
+        _ => panic!("no such pixel"),
+    }
+}
+
+fn write_lossy(image: &Image, quality: u8, effort: sublime::io::webp::Effort) -> Vec<u8> {
+    use sublime::io::png::RowSink;
+    let mut out = Vec::new();
+    let mut rows = sublime::io::webp::WebpRows::new(&mut out)
+        .with_effort(effort)
+        .with_quality(Some(quality));
+    rows.start(image.width, image.height, image.color)
+        .expect("start");
+    for y in 0..image.height {
+        rows.row(image.row(y)).expect("row");
+    }
+    drop(rows);
+    out
+}
+
+/// The mean squared error of what is seen, and that alpha is the same.
+fn lossy_error(image: &Image, webp: &[u8], what: &str) -> f64 {
+    let (back, _) = read_webp(webp).unwrap_or_else(|error| panic!("{what}: {error}"));
+    assert_eq!(
+        (back.width, back.height),
+        (image.width, image.height),
+        "{what}"
+    );
+    let mut error = 0.0;
+    let before = image.pixels.chunks_exact(image.color.channels());
+    let after = back.pixels.chunks_exact(back.color.channels());
+    for (before, after) in before.zip(after) {
+        let (before, after) = (wide(before), wide(after));
+        assert_eq!(before[3], after[3], "{what}: alpha");
+        if before[3] > 0 {
+            for channel in 0..3 {
+                error += f64::from(before[channel].abs_diff(after[channel])).powi(2);
+            }
+        }
+    }
+    error / f64::from(image.width * image.height * 3)
+}
+
+#[test]
+fn lossy_pictures_of_every_kind_and_size_come_back_near() {
+    use sublime::io::webp::Effort;
+    let sizes = [
+        (1, 1),
+        (2, 3),
+        (15, 17),
+        (16, 16),
+        (17, 1),
+        (1, 33),
+        (100, 75),
+        (270, 180),
+    ];
+    let kinds = [
+        ColorType::Gray,
+        ColorType::GrayAlpha,
+        ColorType::Rgb,
+        ColorType::Rgba,
+    ];
+    for (width, height) in sizes {
+        for color in kinds {
+            let image = drawn(width, height, color);
+            for effort in [Effort::Fast, Effort::Balanced, Effort::Max] {
+                let mut last = f64::MAX;
+                for (quality, most) in [(1, 900.0), (50, 140.0), (75, 90.0), (100, 30.0)] {
+                    let what = format!("{width}x{height} {color:?} {effort:?} {quality}");
+                    let webp = write_lossy(&image, quality, effort);
+                    let error = lossy_error(&image, &webp, &what);
+                    assert!(error < most, "{what}: a mean squared error of {error}");
+                    if width >= 100 {
+                        assert!(error < last, "{what}: {error} after {last}");
+                    }
+                    last = error;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_flat_lossy_picture_is_tiny_and_hidden_colour_costs_nothing() {
+    use sublime::io::webp::Effort;
+    let flat = Image {
+        width: 640,
+        height: 480,
+        color: ColorType::Rgb,
+        pixels: [30, 90, 200].repeat(640 * 480),
+    };
+    let webp = write_lossy(&flat, 75, Effort::Balanced);
+    assert!(webp.len() < 700, "{} bytes", webp.len());
+    assert!(lossy_error(&flat, &webp, "flat") < 4.0);
+    // Noise under full transparency.
+    let mut hidden = drawn(320, 240, ColorType::Rgba);
+    for pixel in hidden.pixels.chunks_exact_mut(4) {
+        pixel[3] = 0;
+    }
+    let webp = write_lossy(&hidden, 75, Effort::Balanced);
+    assert!(webp.len() < 400, "{} bytes", webp.len());
+}
