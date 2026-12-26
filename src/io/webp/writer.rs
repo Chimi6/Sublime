@@ -1444,6 +1444,34 @@ fn encode_indexed(
     bits.finish()
 }
 
+/// Whether a picture is drawn, not photographed: most of its pixels are the
+/// same as the one before them. Told by one row in eight.
+fn is_drawn(pixels: &[u32], width: usize) -> bool {
+    let mut same = 0;
+    let mut seen = 0;
+    for row in pixels.chunks_exact(width).step_by(8) {
+        same += row.windows(2).filter(|pair| pair[0] == pair[1]).count();
+        seen += width;
+    }
+    same * 2 > seen
+}
+
+/// Encodes ARGB pixels, their green subtracted, without a prediction.
+fn encode_plain(
+    pixels: &[u32],
+    width: usize,
+    height: usize,
+    has_alpha: bool,
+    work: dense::Work,
+    threads: usize,
+) -> Vec<u8> {
+    let mut bits = header(width, height, has_alpha);
+    bits.put(0b101, 3);
+    bits.put(0, 1);
+    dense::write_picture(&mut bits, pixels, width, work, threads);
+    bits.finish()
+}
+
 /// Encodes ARGB pixels as small as this writer can: the predictors and the
 /// cross-color transform, or neither, whichever is smaller.
 fn encode_dense(
@@ -1454,11 +1482,7 @@ fn encode_dense(
     threads: usize,
 ) -> Vec<u8> {
     subtract_green(pixels);
-    let mut plain = header(width, height, has_alpha);
-    plain.put(0b101, 3);
-    plain.put(0, 1);
-    dense::write_picture(&mut plain, pixels, width, DEEP, threads);
-    let plain = plain.finish();
+    let plain = encode_plain(pixels, width, height, has_alpha, DEEP, threads);
     let mut bits = header(width, height, has_alpha);
     bits.put(0b101, 3);
     // The smaller the picture, the smaller the tiles.
@@ -1663,7 +1687,23 @@ impl<'a> WebpRows<'a> {
                 if is_dense {
                     encode_dense(&mut pixels, width, height, has_alpha, threads)
                 } else {
-                    encode(&mut pixels, width, height, has_alpha, self.effort, threads)
+                    // As above, for drawings of more colors than a palette's.
+                    let is_drawn = self.effort == Effort::Balanced && is_drawn(&pixels, width);
+                    let mut copy = if is_drawn { pixels.clone() } else { Vec::new() };
+                    let stream =
+                        encode(&mut pixels, width, height, has_alpha, self.effort, threads);
+                    if is_drawn && stream.len() * 64 > width * height {
+                        subtract_green(&mut copy);
+                        let work = dense::light();
+                        let other = encode_plain(&copy, width, height, has_alpha, work, threads);
+                        if other.len() < stream.len() {
+                            other
+                        } else {
+                            stream
+                        }
+                    } else {
+                        stream
+                    }
                 }
             }
         };
