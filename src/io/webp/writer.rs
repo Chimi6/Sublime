@@ -16,7 +16,7 @@
 
 use std::io::{self, Write};
 
-use super::dense::{self, DEEP, LIGHT};
+use super::dense;
 use super::encode::Planes;
 use super::transforms;
 use crate::image::ColorType;
@@ -1403,7 +1403,7 @@ fn encode_indexed(
     width: usize,
     height: usize,
     has_alpha: bool,
-    work: Option<dense::Work>,
+    is_dense: bool,
     threads: usize,
 ) -> Vec<u8> {
     let mut bits = header(width, height, has_alpha);
@@ -1421,7 +1421,7 @@ fn encode_indexed(
     for index in (1..deltas.len()).rev() {
         deltas[index] = subtract_pixels(sorted[index], sorted[index - 1]);
     }
-    if work.is_some() {
+    if is_dense {
         dense::write_values(&mut bits, &deltas, deltas.len());
     } else {
         write_image(&mut bits, &deltas, deltas.len(), false, 0, 1);
@@ -1436,24 +1436,12 @@ fn encode_indexed(
     let mut packed = vec![0u32; packed_width * height];
     pack_indices(indices, width, width_bits, &remap, &mut packed);
     bits.put(0, 1);
-    if let Some(work) = work {
-        dense::write_picture(&mut bits, &packed, packed_width, work, threads);
+    if is_dense {
+        dense::write_picture(&mut bits, &packed, packed_width, threads);
     } else {
         write_image(&mut bits, &packed, packed_width, true, 0, threads);
     }
     bits.finish()
-}
-
-/// Whether a picture is drawn, not photographed: most of its pixels are the
-/// same as the one before them. Told by one row in eight.
-fn is_drawn<Pixel: PartialEq>(pixels: &[Pixel], width: usize) -> bool {
-    let mut same = 0;
-    let mut seen = 0;
-    for row in pixels.chunks_exact(width).step_by(8) {
-        same += row.windows(2).filter(|pair| pair[0] == pair[1]).count();
-        seen += width;
-    }
-    same * 2 > seen
 }
 
 /// Encodes ARGB pixels, their green subtracted, without a prediction.
@@ -1462,13 +1450,12 @@ fn encode_plain(
     width: usize,
     height: usize,
     has_alpha: bool,
-    work: dense::Work,
     threads: usize,
 ) -> Vec<u8> {
     let mut bits = header(width, height, has_alpha);
     bits.put(0b101, 3);
     bits.put(0, 1);
-    dense::write_picture(&mut bits, pixels, width, work, threads);
+    dense::write_picture(&mut bits, pixels, width, threads);
     bits.finish()
 }
 
@@ -1482,7 +1469,7 @@ fn encode_dense(
     threads: usize,
 ) -> Vec<u8> {
     subtract_green(pixels);
-    let plain = encode_plain(pixels, width, height, has_alpha, DEEP, threads);
+    let plain = encode_plain(pixels, width, height, has_alpha, threads);
     let mut bits = header(width, height, has_alpha);
     bits.put(0b101, 3);
     // The smaller the picture, the smaller the tiles.
@@ -1502,7 +1489,7 @@ fn encode_dense(
         dense::write_values(&mut bits, &crossed, width.div_ceil(1 << cross_bits));
     }
     bits.put(0, 1);
-    dense::write_picture(&mut bits, pixels, width, DEEP, threads);
+    dense::write_picture(&mut bits, pixels, width, threads);
     let predicted = bits.finish();
     if plain.len() < predicted.len() {
         plain
@@ -1532,15 +1519,7 @@ pub(super) fn encode_plane(
     if colors.len() <= 16 {
         let place = |value: &u8| places[usize::from(*value)].unwrap_or(0);
         let indices: Vec<u8> = plane.iter().map(place).collect();
-        let mut stream = encode_indexed(
-            &indices,
-            &colors,
-            width,
-            height,
-            false,
-            is_dense.then_some(DEEP),
-            threads,
-        );
+        let mut stream = encode_indexed(&indices, &colors, width, height, false, is_dense, threads);
         // The header is five whole bytes.
         stream.drain(..5.min(stream.len()));
         return stream;
@@ -1550,7 +1529,7 @@ pub(super) fn encode_plane(
     let mut bits = BitWriter::new();
     bits.put(0, 1);
     if is_dense {
-        dense::write_picture(&mut bits, &pixels, width, DEEP, threads);
+        dense::write_picture(&mut bits, &pixels, width, threads);
     } else {
         write_image(&mut bits, &pixels, width, true, 0, threads);
     }
@@ -1654,24 +1633,9 @@ impl<'a> WebpRows<'a> {
             Some(palette) => {
                 let colors = &palette.colors;
                 let indices = std::mem::take(&mut self.indices);
-                let work = is_dense.then_some(DEEP);
-                let indexed = |work| {
-                    encode_indexed(&indices, colors, width, height, has_alpha, work, threads)
-                };
-                let mut stream = indexed(work);
-                // Text and drawings repeat themselves from far above, which
-                // the quick way does not see. It pays where there is a good
-                // deal written of each pixel, and not in a dithered
-                // photograph, where it takes many times as long for a tenth.
-                if self.effort == Effort::Balanced
-                    && stream.len() * 64 > width * height
-                    && is_drawn(&indices, width)
-                {
-                    let other = indexed(Some(LIGHT));
-                    if other.len() < stream.len() {
-                        stream = other;
-                    }
-                }
+                let stream = encode_indexed(
+                    &indices, colors, width, height, has_alpha, is_dense, threads,
+                );
                 if is_dense && colors.len() > 16 {
                     // Few enough colors for a palette may still be smooth.
                     let color = |index: &u8| colors[usize::from(*index)];
@@ -1691,23 +1655,7 @@ impl<'a> WebpRows<'a> {
                 if is_dense {
                     encode_dense(&mut pixels, width, height, has_alpha, threads)
                 } else {
-                    // As above, for drawings of more colors than a palette's.
-                    let is_drawn = self.effort == Effort::Balanced && is_drawn(&pixels, width);
-                    let mut copy = if is_drawn { pixels.clone() } else { Vec::new() };
-                    let stream =
-                        encode(&mut pixels, width, height, has_alpha, self.effort, threads);
-                    if is_drawn && stream.len() * 64 > width * height {
-                        subtract_green(&mut copy);
-                        let work = LIGHT;
-                        let other = encode_plain(&copy, width, height, has_alpha, work, threads);
-                        if other.len() < stream.len() {
-                            other
-                        } else {
-                            stream
-                        }
-                    } else {
-                        stream
-                    }
+                    encode(&mut pixels, width, height, has_alpha, self.effort, threads)
                 }
             }
         };
@@ -2040,11 +1988,11 @@ mod tests {
                 .iter()
                 .map(|index| colors[usize::from(*index)])
                 .collect();
-            let alone = encode_indexed(&indices, &colors, WIDTH, HEIGHT, false, None, 1);
+            let alone = encode_indexed(&indices, &colors, WIDTH, HEIGHT, false, false, 1);
             assert_eq!(decoded(&container(&alone)), expected, "{count} colors");
             for threads in [2, 4] {
                 let together =
-                    encode_indexed(&indices, &colors, WIDTH, HEIGHT, false, None, threads);
+                    encode_indexed(&indices, &colors, WIDTH, HEIGHT, false, false, threads);
                 assert!(together == alone, "{count} colors, {threads} threads");
             }
         }

@@ -93,11 +93,6 @@ libwebp's: the same number gives the same quantizer step (75 is index
   everywhere with no search; `balanced` (the default) scores four
   predictors on every other row by residual magnitude; `max` is a writer
   of its own (below).
-- At `balanced`, a picture where most pixels equal the one before them
-  (a drawing or a screenshot, not a photograph, dithered or not) is written a second time with copies from any distance
-  (`dense.rs` with its `LIGHT` settings, no predictor), and the smaller of
-  the two is kept. A picture that came out under an eighth of a bit a pixel
-  is not tried again. Text and drawings repeat themselves from far above.
 - `max`: every pixel's cheapest way is found by cost, among the longest
   copies from anywhere before it (hash chains, in stretches of 512K
   pixels, one to a thread), copies from the nearest distances, the colour

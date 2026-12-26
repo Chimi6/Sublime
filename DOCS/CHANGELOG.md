@@ -13,8 +13,7 @@ section under a version heading.
 
 ### Changed
 
-- Lossless WebP at `--effort max` is a good deal smaller: about the size of `cwebp -lossless -z 9`, in a fraction of its time.
-- Lossless WebP of drawings and screenshots is smaller at the default effort: 18% over a set of 17, up to two thirds for text; they take three to six times as long to write (50 ms for 1200 by 900 pixels on one core). Photographs are written as before.
+- Lossless WebP at `--effort max` is a good deal smaller: about the size of `cwebp -lossless -z 9`, in a fraction of its time. The other efforts write the same bytes as before.
 
 ## [1.10.1] - 2026-12-24
 

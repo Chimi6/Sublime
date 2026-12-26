@@ -21,44 +21,17 @@ const MOST_TILES: usize = 8192;
 /// Costs are in 1/256 of a bit.
 const BIT: f32 = 256.0;
 
-/// How much is tried.
-#[derive(Clone, Copy)]
-pub(super) struct Work {
-    /// How many earlier places are looked at for the longest copy.
-    tries: usize,
-    /// How many of the nearest distances are.
-    near: usize,
-    /// How many sizes of tile are tried for sets of codes of their own;
-    /// with none the picture has one set.
-    sizes: u32,
-    /// How often the picture is parsed again by what the parse before made
-    /// of the costs.
-    rounds: usize,
-    /// A copy at least this long is taken without a look at others.
-    greedy: u32,
-    /// The sizes of the color cache that are tried, in bits.
-    caches: &'static [u32],
-}
-
-/// For `--effort max`.
-pub(super) const DEEP: Work = Work {
-    tries: 96,
-    near: 24,
-    sizes: 2,
-    rounds: 2,
-    greedy: u32::MAX,
-    caches: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-};
-
-/// For drawings and text at the default effort.
-pub(super) const LIGHT: Work = Work {
-    tries: 16,
-    near: 8,
-    sizes: 0,
-    rounds: 0,
-    greedy: 64,
-    caches: &[0, 6, 10],
-};
+/// How many earlier places are looked at for the longest copy.
+const TRIES: usize = 96;
+/// How many of the nearest distances are.
+const NEAR: usize = 24;
+/// How many sizes of tile are tried for sets of codes of their own.
+const SIZES: u32 = 2;
+/// How often the picture is parsed again by what the parse before made of
+/// the costs.
+const ROUNDS: usize = 2;
+/// The most bits of a color cache's size.
+const MOST_CACHE: u32 = 10;
 
 /// Runs `work` on every index below `count` on up to `threads` threads and
 /// returns what it makes in order.
@@ -508,8 +481,6 @@ struct Input<'a> {
     pixels: &'a [u32],
     width: usize,
     nearby: Nearby,
-    /// A copy at least this long is taken without a look at others.
-    greedy: u32,
     /// Of each stretch, the longest copies and the best from nearby.
     copies: Vec<[Vec<Copy>; 2]>,
 }
@@ -571,20 +542,6 @@ fn parse(
             };
         }
         let (far, near) = (far[at], near[at]);
-        let longest = if near.length >= far.length { near } else { far };
-        if longest.length >= input.greedy {
-            // So long a copy is taken whole: nothing within it is looked at.
-            let length = longest.length as usize;
-            let said = costs.distance(input.nearby.code(longest.distance as usize));
-            let cost = before + said + lengths[length];
-            if cost < best[at + length] {
-                best[at + length] = cost;
-                steps[at + length] = longest;
-            }
-            at += length;
-            (x, y) = ((start + at) % input.width, (start + at) / input.width);
-            continue;
-        }
         for copy in [far, near] {
             let most = copy.length as usize;
             if most < 2 {
@@ -712,9 +669,9 @@ impl Coder<'_> {
 }
 
 /// The size of the color cache that suits the pixels no copy covers.
-fn best_cache(input: &Input, steps: &[Vec<Step>], caches: &[u32], threads: usize) -> u32 {
-    let sizes = map_all(caches.len(), threads, |place| {
-        let bits = caches[place];
+fn best_cache(input: &Input, steps: &[Vec<Step>], threads: usize) -> u32 {
+    let sizes = map_all(MOST_CACHE as usize + 1, threads, |bits| {
+        let bits = bits as u32;
         let hits = cache_hits(input.pixels, bits);
         let mut counts = Counts::new(bits);
         let greens = counts.greens;
@@ -738,9 +695,9 @@ fn best_cache(input: &Input, steps: &[Vec<Step>], caches: &[u32], threads: usize
         counts_bits(&counts)
     });
     let mut best = (f32::MAX, 0);
-    for (bits, size) in caches.iter().zip(&sizes) {
+    for (bits, size) in sizes.iter().enumerate() {
         if *size < best.0 {
-            best = (*size, *bits);
+            best = (*size, bits as u32);
         }
     }
     best.1
@@ -914,19 +871,18 @@ fn write_pixels(
     width: usize,
     is_main: bool,
     has_cache: bool,
-    work: Work,
     threads: usize,
 ) {
     let height = pixels.len() / width.max(1);
     let chain = chains(pixels);
     let nearby = Nearby::new(width);
-    let near = nearby.distances(if is_main { work.near } else { 12 });
+    let near = nearby.distances(if is_main { NEAR } else { 12 });
     let stretches = pixels.len().div_ceil(STRETCH);
     let copies = map_all(stretches, threads, |stretch| {
         let start = stretch * STRETCH;
         let end = (start + STRETCH).min(pixels.len());
         [
-            longest_copies(pixels, &chain, start, end, work.tries),
+            longest_copies(pixels, &chain, start, end, TRIES),
             near_copies(pixels, &near, start, end),
         ]
     });
@@ -936,7 +892,6 @@ fn write_pixels(
             pixels,
             width,
             nearby,
-            greedy: work.greedy,
             copies,
         },
         height,
@@ -968,12 +923,10 @@ fn write_pixels(
         *count = few >> (symbol / 4);
     }
     let mut steps = coder.parse_all(&[Costs::new(&guess)], &one);
-    if work.rounds > 0 {
-        let counts = coder.whole_counts(&steps);
-        steps = coder.parse_all(&[Costs::new(&counts)], &one);
-    }
+    let counts = coder.whole_counts(&steps);
+    steps = coder.parse_all(&[Costs::new(&counts)], &one);
     if has_cache {
-        coder.cache_bits = best_cache(&coder.input, &steps, work.caches, threads);
+        coder.cache_bits = best_cache(&coder.input, &steps, threads);
         coder.hits = cache_hits(pixels, coder.cache_bits);
     }
     let counts = coder.whole_counts(&steps);
@@ -981,7 +934,7 @@ fn write_pixels(
 
     let mut groups = one;
     let mut codes_of = vec![coder.whole_counts(&steps)];
-    if is_main && pixels.len() > 1024 && work.sizes > 0 {
+    if is_main && pixels.len() > 1024 {
         // Tiles as small as keeps their number in reach.
         let mut tile_bits = 3;
         while tile_bits < 9 {
@@ -992,7 +945,7 @@ fn write_pixels(
             tile_bits += 1;
         }
         let mut best: Option<(f32, Groups, Vec<Counts>)> = None;
-        for tile_bits in tile_bits..(tile_bits + work.sizes).min(10) {
+        for tile_bits in tile_bits..(tile_bits + SIZES).min(10) {
             let tiles = coder.tile_counts(&steps, tile_bits);
             let (of_tile, sets) = group(&tiles, threads);
             let (wide, _) = Groups::tiles(width, height, tile_bits);
@@ -1017,7 +970,7 @@ fn write_pixels(
             }
         }
     }
-    for _ in 0..work.rounds {
+    for _ in 0..ROUNDS {
         let costs: Vec<Costs> = codes_of.iter().map(Costs::new).collect();
         steps = coder.parse_all(&costs, &groups);
         let count = codes_of.len();
@@ -1045,7 +998,7 @@ fn write_pixels(
                 .iter()
                 .map(|group| 0xff00_0000 | (u32::from(*group) << 8))
                 .collect();
-            write_pixels(bits, &names, groups.wide, false, false, work, 1);
+            write_pixels(bits, &names, groups.wide, false, false, 1);
         }
     }
     let mut tables: Vec<Vec<u32>> = Vec::with_capacity(codes_of.len());
@@ -1096,17 +1049,11 @@ fn write_pixels(
 }
 
 /// Writes the pixels of a picture after its transforms.
-pub(super) fn write_picture(
-    bits: &mut BitWriter,
-    pixels: &[u32],
-    width: usize,
-    work: Work,
-    threads: usize,
-) {
-    write_pixels(bits, pixels, width, true, true, work, threads);
+pub(super) fn write_picture(bits: &mut BitWriter, pixels: &[u32], width: usize, threads: usize) {
+    write_pixels(bits, pixels, width, true, true, threads);
 }
 
 /// Writes a transform's image: its tiles' values, or a palette.
 pub(super) fn write_values(bits: &mut BitWriter, pixels: &[u32], width: usize) {
-    write_pixels(bits, pixels, width, false, false, DEEP, 1);
+    write_pixels(bits, pixels, width, false, false, 1);
 }

@@ -118,19 +118,14 @@ our reader and by `dwebp`.
 
 | | 10 Kodak photographs | 17 screenshots and drawings |
 |---|---|---|
-| 1.10.1, balanced | 5,172,054 | 1,499,352 |
-| balanced | 5,172,054 | 1,235,012 (-17.6%) |
+| balanced, as in 1.10.1 | 5,172,054 | 1,499,352 |
 | `--effort max` | 4,749,170 (-8.2%) | 1,068,532 (-28.7%) |
 | `cwebp -lossless -z 6` | 4,830,246 | 1,119,208 |
 | `cwebp -lossless -z 9` | 4,762,150 | 1,058,642 |
 
-At the default effort photographs are as they were, byte for byte: the denser
-search takes some 70 times as long on one for 8%. Drawings and screenshots
-are written a second time by the light search, which costs three to six times
-the processor time (a 1200 by 900 picture of code: 13 to 50 ms, and 76,124 to
-26,698 bytes; `cwebp -z 6`: 52 ms, 28,778) and more memory (a 4K desktop: 113
-to 349 MB in the measuring program). They stay 10% behind `-z 6` in total. On
-kodim05, `--effort max` took 1.0 s, `-z 6` 0.3 s and `-z 9` 5.7 s.
+The default effort writes the bytes 1.10.1 did. A light search with copies from
+any distance was tried there for drawings: 18% smaller, for three to six times
+the processor time, so it was taken out. On kodim05, `--effort max` took 1.0 s, `-z 6` 0.3 s and `-z 9` 5.7 s.
 
 ### 2026-12-08, the encoder on threads (instruction counts, not the standard rows)
 
