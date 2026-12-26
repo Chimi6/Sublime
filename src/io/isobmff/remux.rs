@@ -179,6 +179,106 @@ fn referring(tref: &[u8], ids: &[u32]) -> Option<Vec<u8>> {
     (!kept.is_empty()).then_some(kept)
 }
 
+/// Says with edit lists what a fragmented file says with decode times:
+/// when each track starts. Its first piece may state a time past zero,
+/// which delays the track beside the edit list it may have (the wait of
+/// reordered pictures, an encoder's priming), and that list may leave how
+/// long it plays open. Afterwards every track's media starts at zero, as
+/// in a file with one index, and is shown when it was; a file whose every
+/// track starts late (cut from a longer one) starts at its first. A movie
+/// already so is left as it is.
+pub fn settle_starts(movie: &mut Movie) {
+    let zero = movie
+        .tracks
+        .iter()
+        .map(|table| (counted_from(table), table.track.timescale))
+        .min_by(|left, right| earlier(left.0, left.1, right.0, right.1));
+    let Some((zero, zero_scale)) = zero else {
+        return;
+    };
+    let movie_scale = movie.timescale;
+    for table in &mut movie.tracks {
+        let late = table.start - rescale(zero, zero_scale, table.track.timescale);
+        let open = |edit: &Edit| edit.duration == 0 && edit.media_time.is_some();
+        if late > 0 || table.track.edits.iter().any(open) {
+            move_edits(table, movie_scale, late.max(0));
+        }
+        table.start = 0;
+    }
+}
+
+/// The time of the track's own clock that may be the movie's zero: its
+/// first sample's decode time, or zero itself when the edit list plays
+/// from that sample or a later one, and so counts from there.
+fn counted_from(table: &TrackTable) -> i64 {
+    let entered = table.track.edits.iter().find_map(|edit| edit.media_time);
+    match entered {
+        Some(time) if time >= table.start => 0,
+        _ => table.start,
+    }
+}
+
+/// Rewrites the track's edit list for media that starts at zero rather
+/// than `late` ticks after it: what the list plays of the time before the
+/// first sample becomes a gap. An edit without a length gets the media's.
+fn move_edits(table: &mut TrackTable, movie_scale: u32, late: i64) {
+    let scale = table.track.timescale;
+    let in_movie = |ticks: i64| rescale(ticks, scale, movie_scale).max(0) as u64;
+    // The stretch of the media its samples are shown in.
+    let mut dts = 0i64;
+    let mut shown: Option<(i64, i64)> = None;
+    for sample in &table.samples {
+        let pts = dts + i64::from(sample.composition);
+        let end = pts + i64::from(sample.duration);
+        shown = Some(shown.map_or((pts, end), |(least, most)| (least.min(pts), most.max(end))));
+        dts += i64::from(sample.duration);
+    }
+    let (least, end) = shown.unwrap_or((0, 0));
+    let mut old = std::mem::take(&mut table.track.edits);
+    if old.is_empty() {
+        old.push(Edit {
+            duration: 0,
+            media_time: Some(0),
+        });
+    }
+    let mut edits = Vec::with_capacity(old.len() + 1);
+    let gap = |duration: u64| Edit {
+        duration,
+        media_time: None,
+    };
+    for edit in old {
+        let Some(time) = edit.media_time else {
+            edits.push(edit);
+            continue;
+        };
+        let from = time - late;
+        // Sound skips its encoder's priming, however late it starts;
+        // anything else plays from its first sample on.
+        let priming = table.track.kind == TrackKind::Audio && from <= 0;
+        let enter = if priming {
+            time
+        } else {
+            from.max(least).max(0)
+        };
+        let wait = in_movie(enter - from);
+        let left = if edit.duration == 0 {
+            in_movie(end.saturating_sub(enter))
+        } else {
+            edit.duration.saturating_sub(wait)
+        };
+        if wait > 0 {
+            edits.push(gap(wait));
+        }
+        if left > 0 {
+            edits.push(Edit {
+                duration: left,
+                media_time: Some(enter),
+            });
+        }
+    }
+    table.track.edits = edits;
+}
+
 /// Applies `options` to `movie`: which tracks stay, where they are cut,
 /// how they are shown, and what is carried beside them.
 pub fn prepare(mut movie: Movie, options: &Options) -> Result<Prepared, MediaError> {
@@ -189,37 +289,7 @@ pub fn prepare(mut movie: Movie, options: &Options) -> Result<Prepared, MediaErr
     let flavor = options.brand.flavor();
     let same_flavor = movie.flavor == flavor;
 
-    // A fragmented file's tracks may start late: said with an edit.
-    let earliest = movie
-        .tracks
-        .iter()
-        .map(|table| (table.start, table.track.timescale))
-        .min_by(|left, right| earlier(left.0, left.1, right.0, right.1));
-    if let Some((earliest, earliest_scale)) = earliest {
-        let movie_scale = movie.timescale;
-        for table in &mut movie.tracks {
-            let scale = table.track.timescale;
-            let late = table.start - rescale(earliest, earliest_scale, scale);
-            table.start = 0;
-            if late > 0 && table.track.edits.is_empty() {
-                let media: u64 = table
-                    .samples
-                    .iter()
-                    .map(|sample| u64::from(sample.duration))
-                    .sum();
-                table.track.edits = vec![
-                    Edit {
-                        duration: rescale(late, scale, movie_scale) as u64,
-                        media_time: None,
-                    },
-                    Edit {
-                        duration: rescale(media as i64, scale, movie_scale) as u64,
-                        media_time: Some(0),
-                    },
-                ];
-            }
-        }
-    }
+    settle_starts(&mut movie);
 
     // Which tracks stay.
     let every_track = movie.tracks.len();

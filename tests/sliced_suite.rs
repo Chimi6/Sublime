@@ -344,7 +344,48 @@ fn options() -> Vec<(&'static str, CopyOptions)> {
                 copy.rotate = Some(90);
             }),
         ),
+        (
+            "with subtitle files",
+            with(|copy| copy.subtitles = subtitles()),
+        ),
+        (
+            "with subtitle files for its own, from 0.4 s",
+            with(|copy| {
+                copy.subtitles = subtitles();
+                copy.no_subtitles = true;
+                copy.start = Some(400_000);
+            }),
+        ),
+        (
+            "with a file that is no subtitles",
+            with(|copy| {
+                copy.subtitles = subtitles();
+                copy.subtitles[1].bytes = vec![0xFF; 40];
+                copy.subtitles[1].file = "film.txt".to_string();
+            }),
+        ),
     ]
+}
+
+/// A file of each kind there is.
+fn subtitles() -> Vec<sublime::media::options::SubtitleFile> {
+    [
+        "cues.en.srt,name=English,default",
+        "cues.fr.vtt,forced",
+        "cues.ass",
+    ]
+    .into_iter()
+    .map(|spec| {
+        let mut file = sublime::media::options::parse_subtitles(spec).expect("a file");
+        let kind = file.file.rsplit('.').next().expect("an extension");
+        let path = format!(
+            "{}/tests/fixtures/subtitle/cues.{kind}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        file.bytes = fs::read(path).expect("a fixture");
+        file
+    })
+    .collect()
 }
 
 /// Holds one copy run in slices to the conversion.

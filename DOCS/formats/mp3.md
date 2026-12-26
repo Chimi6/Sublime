@@ -257,12 +257,15 @@ standard) is generated: `scripts/gen-mp3-tables.py`.
 Three steps (`encoder.rs`):
 
 1. **The front**, in order: the analysis filter (32 subbands), a look
-   for attacks (the energy above 1.4 kHz in stretches of 4 ms: ten times
-   what came before is an attack), and each granule's block type, decided
-   one granule late: an attack makes its granule short (three transforms
-   of a third the length, so the noise cannot spread back before the
-   attack), the long block before it a start block, the one after a stop
-   block. Both channels take the same type.
+   for attacks (the energy above 1.4 kHz in stretches of 2 ms: ten times
+   any of the six before is an attack), and each granule's block type,
+   decided one granule late: an attack makes its block short (three
+   transforms of a third the length, so the noise cannot spread back
+   before the attack), the long block before it a start block, the one
+   after a stop block. A granule's own block has all but faded two thirds
+   of the way through it, so an attack in the last third makes the next
+   block short instead, and one just before that both. Both channels take
+   the same type.
 2. **Analysis**, a frame at a time and each frame on its own
    (`analyse`): the lapped transform (576 lines a granule), the
    psychoacoustic model (`psycho.rs`), the choice between left/right
@@ -274,9 +277,14 @@ Three steps (`encoder.rs`):
    frame takes the smallest bitrate that holds what its granules need,
    less what the frames before left over. At a constant rate each frame
    is rationed: one that needs more than frames usually do gets more,
-   from the reservoir; the global gain of each granule is moved until it
-   fits (finer too, when bits are to spare). Then side information and
-   Huffman codes.
+   from the reservoir, which is steered to three fifths full so that
+   there is something to draw on; the global gain of each granule is
+   moved until it fits (finer too, when bits are to spare). A short block
+   is given a quarter of what the reservoir can spare besides, and is not rationed by its
+   gain, which would take whole bands of a burst of noise out before the
+   few high lines of the music around it: the noise of all its bands is
+   raised together, but where a band is loudest no further than 9 dB
+   under it, or what the model allows (`fit_attack`). Then side information and Huffman codes.
 
 The psychoacoustic model is our own, from the textbook parts: a 1024
 point transform under each granule (256 for a short block's three), the

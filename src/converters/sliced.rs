@@ -32,6 +32,7 @@ use crate::audio::Source;
 use crate::converter::ConvertError;
 use crate::converters::container::{self, NotStarted};
 use crate::converters::media::{self as pairs, Container, FromIso, Route};
+use crate::converters::subtitles::{self, Added, Cueing, Texts};
 use crate::format::Format;
 use crate::io::flac::stream::{FlacPacketReader, FlacStreamWriter};
 use crate::io::isobmff::demux::Mp4Demuxer;
@@ -39,7 +40,7 @@ use crate::io::isobmff::mux::{Brand, Mp4Writer, PacketTime};
 use crate::io::matroska::{MatroskaMuxer, MatroskaReader};
 use crate::io::mpegts::MpegTsReader;
 use crate::io::ogg::{OggReader, OggWriter};
-use crate::media::options::{CopyOptions, Layout, StreamsUnsupported};
+use crate::media::options::{CopyOptions, Layout, StreamsUnsupported, SubtitleFile};
 use crate::media::stream::bridge::{Drain, Pull};
 use crate::media::stream::filter::{Filter, MediaOptions};
 use crate::media::stream::slices::{Front, Piece, Reach, Recorder, Tape, Window};
@@ -264,6 +265,7 @@ fn accepts(write: Container) -> &'static dyn Fn(&Track) -> bool {
 struct Passing {
     reader: Stepped,
     filter: Filter<'static>,
+    texts: Texts,
     amendments: Amendments,
     /// The id of the format written, for a refusal.
     target: &'static str,
@@ -292,6 +294,10 @@ struct Crossing {
     pull: Pull<'static>,
     /// What is said of the file once it is written, last.
     last: Vec<String>,
+    /// Subtitle files to put in, until the source's description is known;
+    /// then on their way among its packets.
+    added: Vec<Added>,
+    cueing: Option<Cueing>,
     writing: Option<Writing>,
 }
 
@@ -305,6 +311,7 @@ struct Draining {
     demuxer: Option<Mp4Demuxer>,
     drain: Option<Drain>,
     filter: Filter<'static>,
+    texts: Texts,
     amendments: Amendments,
     /// Packets of at least this many bytes are handed on unread
     /// (`Drain::blind`): the muxer names them as ranges or only counts
@@ -354,6 +361,10 @@ pub struct Sliced {
     recorder: Rc<RefCell<Recorder>>,
     stage: Stage,
     outcome: Option<Outcome>,
+    /// The subtitle files to put in, until the first step reads them, and
+    /// what reading them tolerated and lost.
+    files: Vec<SubtitleFile>,
+    said: Notes,
     /// What a finished copy of a sound file read (`read`), which keeps no
     /// window here.
     read_over: Option<(u64, u64)>,
@@ -389,6 +400,12 @@ fn tail(write: Container, recorder: &Rc<RefCell<Recorder>>, least: Option<usize>
         Container::Flac => Tail::Flac(FlacStreamWriter::owning(Box::new(tape()))),
         Container::MpegTs => return None,
     })
+}
+
+/// Puts what `said` holds before `warnings` and `losses`, once.
+fn put_before(said: &mut Notes, warnings: &mut Vec<String>, losses: &mut Vec<String>) {
+    warnings.splice(..0, said.warnings.drain(..));
+    losses.splice(..0, said.losses.drain(..));
 }
 
 fn waits(error: &media::MediaError) -> bool {
@@ -439,6 +456,8 @@ impl Sliced {
                 recorder,
                 stage: Stage::Sounding(Box::new(sounding)),
                 outcome: None,
+                files: Vec::new(),
+                said: Notes::default(),
                 read_over: None,
             });
         }
@@ -477,11 +496,23 @@ impl Sliced {
                 recorder,
                 stage: Stage::Cutting(Box::new(cutting)),
                 outcome: None,
+                files: Vec::new(),
+                said: Notes::default(),
                 read_over: None,
             });
         }
         // A frame is planned as a range only when the plan is kept.
         let least = Some(settings.least).filter(|least| settings.keep && *least > 0);
+        // Where the file written holds no subtitles, the option is none of
+        // the pair's.
+        let takes_text = match &route {
+            Route::Stream { write, .. } | Route::FromIso { write, .. } => pairs::holds_text(*write),
+            Route::Iso { brand, .. } => *brand != Brand::M4a,
+        };
+        let files = match takes_text {
+            true => copy.subtitles.clone(),
+            false => Vec::new(),
+        };
         let (name, stage) = match route {
             Route::Stream {
                 name,
@@ -515,6 +546,7 @@ impl Sliced {
                 let passing = Passing {
                     reader,
                     filter,
+                    texts: Texts::default(),
                     amendments,
                     target: id,
                     read_out: false,
@@ -550,6 +582,8 @@ impl Sliced {
                     foreign: pairs::leaves_matroska(read, None),
                     pull,
                     last,
+                    added: Vec::new(),
+                    cueing: None,
                     writing: None,
                 };
                 (name, Stage::Crossing(Box::new(crossing)))
@@ -593,6 +627,7 @@ impl Sliced {
                     demuxer: None,
                     drain: None,
                     filter,
+                    texts: Texts::default(),
                     amendments,
                     blind,
                     chunk: settings.chunk,
@@ -607,6 +642,8 @@ impl Sliced {
             recorder,
             stage,
             outcome: None,
+            files,
+            said: Notes::default(),
             read_over: None,
         })
     }
@@ -674,6 +711,48 @@ impl Sliced {
     /// Runs the copy until the source must be fed, the pieces should be
     /// taken, or it is done. After an error the copy is over.
     pub fn advance(&mut self) -> Result<Progress, Failed> {
+        self.read_files()?;
+        let mut result = self.run();
+        match &mut result {
+            Ok(Progress::Done) => {
+                if let Some(outcome) = &mut self.outcome {
+                    put_before(&mut self.said, &mut outcome.warnings, &mut outcome.losses);
+                }
+            }
+            Ok(_) => {}
+            Err(failed) => put_before(&mut self.said, &mut failed.warnings, &mut failed.losses),
+        }
+        result
+    }
+
+    /// Reads the subtitle files to put in, at the first step.
+    fn read_files(&mut self) -> Result<(), Failed> {
+        let files = std::mem::take(&mut self.files);
+        if files.is_empty() {
+            return Ok(());
+        }
+        let added = match subtitles::read_files(&files, &mut self.said) {
+            Ok(added) => added,
+            Err(error) => {
+                self.stage = Stage::Over;
+                let said = std::mem::take(&mut self.said);
+                return Err(Failed {
+                    warnings: said.warnings,
+                    losses: said.losses,
+                    ..Failed::plain(error.into())
+                });
+            }
+        };
+        match &mut self.stage {
+            Stage::Passing(passing) => passing.texts = Texts::new(added),
+            Stage::Draining(draining) => draining.texts = Texts::new(added),
+            Stage::Crossing(crossing) => crossing.added = added,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn run(&mut self) -> Result<Progress, Failed> {
         let stage = std::mem::replace(&mut self.stage, Stage::Over);
         let (stage, result) = match stage {
             Stage::Passing(mut passing) => {
@@ -713,11 +792,17 @@ impl Sliced {
                 return Ok(Progress::More);
             }
             let stepped = if passing.read_out {
-                passing.reader.end(&mut passing.filter).map(|()| None)
+                {
+                    let mut sink = passing.texts.over(&mut passing.filter);
+                    passing.reader.end(&mut sink).map(|()| None)
+                }
             } else if passing.filter.done() {
                 Ok(Some(false))
             } else {
-                passing.reader.step(&mut passing.filter).map(Some)
+                {
+                    let mut sink = passing.texts.over(&mut passing.filter);
+                    passing.reader.step(&mut sink).map(Some)
+                }
             };
             match stepped {
                 Ok(Some(more)) => passing.read_out = !more,
@@ -773,6 +858,11 @@ impl Sliced {
             if crossing.foreign {
                 media::carried::keep_what_crosses(&mut media.metadata);
             }
+            if !crossing.added.is_empty() {
+                let added = std::mem::take(&mut crossing.added);
+                let cueing = crossing.cueing.insert(Cueing::new(media, added));
+                media = cueing.media().clone();
+            }
             let mut losses = Vec::new();
             let started =
                 container::start_writer(&media, crossing.brand, &crossing.copy, &mut |loss| {
@@ -801,7 +891,11 @@ impl Sliced {
             if self.full() {
                 return Ok(Progress::More);
             }
-            let packet = match crossing.pull.next_packet() {
+            let packet = match &mut crossing.cueing {
+                Some(cueing) => cueing.next_packet(&mut crossing.pull),
+                None => crossing.pull.next_packet(),
+            };
+            let packet = match packet {
                 Ok(Some(packet)) => packet,
                 Ok(None) => break,
                 Err(error) => {
@@ -966,7 +1060,10 @@ impl Sliced {
                 let refusal = pairs::refusal(draining.pair.to.id, &unheld, flavor);
                 return Err(Failed::refused(refusal));
             }
-            let started = Drain::start(demuxer.media(), &mut draining.filter);
+            let started = Drain::start(
+                demuxer.media(),
+                &mut draining.texts.over(&mut draining.filter),
+            );
             let mut drain = match started {
                 Ok(drain) => drain,
                 Err(error) => {
@@ -994,7 +1091,11 @@ impl Sliced {
             let (Some(demuxer), Some(drain)) = (&mut draining.demuxer, &mut draining.drain) else {
                 return Ok(Progress::Done);
             };
-            let stepped = drain.step(demuxer, &mut draining.reach, &mut draining.filter);
+            let stepped = drain.step(
+                demuxer,
+                &mut draining.reach,
+                &mut draining.texts.over(&mut draining.filter),
+            );
             match stepped {
                 Ok(true) => self.window.borrow_mut().progress(),
                 Ok(false) => break,
@@ -1029,7 +1130,7 @@ impl Sliced {
         let Some(drain) = draining.drain.take() else {
             return Ok(Progress::Done);
         };
-        let finished = drain.finish(&mut draining.filter);
+        let finished = drain.finish(&mut draining.texts.over(&mut draining.filter));
         if let Some(failed) = Self::turned_down(draining) {
             return Err(failed);
         }

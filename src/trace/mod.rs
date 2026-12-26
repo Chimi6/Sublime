@@ -9,6 +9,9 @@
 //! a pixel by how far it covers the pixels it crosses (`edge`), and lines
 //! and curves are fitted to it (`fit`); `shapes` puts the paths together.
 //!
+//! For black and white of a page the light on it is divided out first
+//! (`light`). Pixel art can be drawn as it is instead, by its squares (`pixels`).
+//!
 //! `Tracer` holds a picture between runs, with what no change of an
 //! option undoes, so that a slider can be dragged. Nothing here knows
 //! SVG: `io::svg::write` writes the drawing.
@@ -17,9 +20,11 @@ pub mod color;
 pub mod edge;
 pub mod fit;
 pub mod labels;
+pub mod light;
 mod math;
 pub mod order;
 pub mod palette;
+pub mod pixels;
 pub mod raster;
 pub mod regions;
 pub mod shapes;
@@ -33,7 +38,7 @@ use crate::draw::list::{Fill, Item};
 use crate::draw::paint::Paint;
 use crate::draw::raster::FillRule;
 use crate::draw::shape::Shape;
-use crate::image::tracing::{Colors, DEFAULT_DESPECKLE, TraceOptions};
+use crate::image::tracing::{Colors, DEFAULT_DESPECKLE, Outline, Threshold, TraceOptions};
 
 use crate::limits::{Budget, DRAW_HELD, DRAW_WORK};
 
@@ -41,6 +46,7 @@ use edge::Crossing;
 use labels::Labels;
 use order::Order;
 use palette::Survey;
+use pixels::{Source, Squares};
 use raster::{Gather, Raster};
 use regions::{Outlines, Regions};
 use shapes::{Draft, Shapes};
@@ -81,6 +87,10 @@ pub struct Layer {
 pub struct Drawing {
     pub width: u32,
     pub height: u32,
+    /// How many of the picture's pixels one square is wide, in a drawing
+    /// of the picture's pixels (`Outline::Pixels`), whose paths count in
+    /// squares; the others' count in pixels.
+    pub pixel_size: Option<u32>,
     pub layers: Vec<Layer>,
     pub notes: Notes,
 }
@@ -109,7 +119,36 @@ pub struct Notes {
     pub fewer_colors: Option<(usize, u8)>,
     /// It is a small picture shaded pixel by pixel, its edges guessed.
     pub is_art: bool,
+    /// Its pixels were enlarged so many times and compressed since: their
+    /// colours are guessed.
+    pub guessed_pixels: Option<usize>,
+    /// Its pixels are drawn as they are, and it is no pixel art.
+    pub is_worn: bool,
 }
+
+/// Why a picture is not drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// Its pixels make more shapes than anything opens.
+    TooDetailed,
+    /// It is not held at its own size.
+    TooLarge,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Refused::TooDetailed => {
+                "the picture has too much detail to draw each pixel as a square: shapes pixels is for pixel art, small or enlarged without smoothing"
+            }
+            Refused::TooLarge => {
+                "the picture is too large to draw each pixel as a square: 16 megapixels at most"
+            }
+        })
+    }
+}
+
+impl std::error::Error for Refused {}
 
 impl Notes {
     /// The notes in words, for whoever asked for the drawing.
@@ -134,7 +173,18 @@ impl Notes {
         }
         if self.is_art {
             warnings.push(
-                "the picture is small and shaded pixel by pixel, which says little of where its edges run: they are rounded, and a larger picture traces better"
+                "the picture is small and shaded pixel by pixel, which says little of where its edges run: they are rounded, and a larger picture traces better (shapes pixels keeps pixel art as it is)"
+                    .to_string(),
+            );
+        }
+        if let Some(size) = self.guessed_pixels {
+            warnings.push(format!(
+                "the pixels were enlarged {size} times and compressed since: each is drawn in the colour found in its middle, colours nearly alike as one"
+            ));
+        }
+        if self.is_worn {
+            warnings.push(
+                "the picture has more colours than pixel art: it may have been smoothed, enlarged with blur or compressed, and every pixel is drawn as it is"
                     .to_string(),
             );
         }
@@ -151,7 +201,7 @@ impl Notes {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Palette {
     colors: Colors,
-    threshold: Option<u8>,
+    threshold: Threshold,
 }
 
 /// The picture's areas before any speck is left out.
@@ -242,6 +292,7 @@ const ROUNDED_OFF: f64 = 1.2;
 struct Run {
     options: TraceOptions,
     draft: Option<Draft>,
+    squares: Option<Squares>,
 }
 
 /// A picture held for tracing, with what the last run found that the next
@@ -249,6 +300,10 @@ struct Run {
 /// way, and the edges when only the curves are.
 pub struct Tracer {
     raster: Raster,
+    /// The picture before it was shrunk for its detail, for its pixels.
+    whole: Option<Raster>,
+    /// The colours of its see-through pixels (`Gather::faint`).
+    faint: Vec<[u8; 3]>,
     survey: Survey,
     full: (u32, u32),
     factor: usize,
@@ -256,25 +311,30 @@ pub struct Tracer {
     is_framed: bool,
     /// The picture in grays, for black and white, and the threshold it
     /// was made with.
-    toned: Option<(Option<u8>, Raster, Survey)>,
+    toned: Option<(Threshold, Raster, Survey)>,
     sorted: Option<Sorted>,
     outlined: Option<Outlined>,
     run: Option<Run>,
 }
 
 impl Tracer {
-    pub fn new(gathered: Gather) -> Tracer {
+    pub fn new(mut gathered: Gather) -> Tracer {
         let full = (gathered.full.0 as u32, gathered.full.1 as u32);
         let mut factor = gathered.factor.max(1);
+        let is_whole = factor == 1;
+        let faint = std::mem::take(&mut gathered.faint);
         let mut raster = gathered.finish();
         let mut survey = Survey::new(&raster);
+        let mut whole = None;
         let is_busy = raster.pixels.len() - survey.flat_count > MOST_EDGES;
         if is_busy && raster.pixels.len() > PHOTO_PIXELS {
             let mut shrink = 2;
             while raster.width.div_ceil(shrink) * raster.height.div_ceil(shrink) > PHOTO_PIXELS {
                 shrink += 1;
             }
-            raster = raster.shrunk(shrink);
+            let shrunk = raster.shrunk(shrink);
+            let before = std::mem::replace(&mut raster, shrunk);
+            whole = is_whole.then_some(before);
             factor *= shrink;
             survey = Survey::new(&raster);
         }
@@ -285,6 +345,8 @@ impl Tracer {
         }
         Tracer {
             raster,
+            whole,
+            faint,
             survey,
             full,
             factor,
@@ -296,8 +358,9 @@ impl Tracer {
         }
     }
 
-    /// Traces the picture.
-    pub fn trace(&mut self, options: &TraceOptions) -> Drawing {
+    /// Traces the picture; fails only when its pixels are asked for
+    /// (`Outline::Pixels`) and are too many.
+    pub fn trace(&mut self, options: &TraceOptions) -> Result<Drawing, Refused> {
         self.begin(options);
         loop {
             if let Some(drawing) = self.step() {
@@ -311,21 +374,57 @@ impl Tracer {
         self.run = Some(Run {
             options: options.clone(),
             draft: None,
+            squares: None,
         });
     }
 
     /// Carries the run on by some milliseconds' work: the drawing once it
     /// is done, an empty one when none was begun. A caller that no longer
     /// wants it stops calling, and may begin another.
-    pub fn step(&mut self) -> Option<Drawing> {
+    pub fn step(&mut self) -> Option<Result<Drawing, Refused>> {
         let Some(mut run) = self.run.take() else {
-            return Some(Drawing::default());
+            return Some(Ok(Drawing::default()));
         };
-        let drawing = self.advance(&mut run);
+        let drawing = match run.options.shapes {
+            Outline::Curves => self.advance(&mut run).map(Ok),
+            Outline::Pixels => self.squares(&mut run).transpose(),
+        };
         if drawing.is_none() {
             self.run = Some(run);
         }
         drawing
+    }
+
+    /// `advance` for the picture's own pixels.
+    fn squares(&self, run: &mut Run) -> Result<Option<Drawing>, Refused> {
+        let Some(squares) = &run.squares else {
+            let source = match &self.whole {
+                Some(whole) => Source {
+                    raster: whole,
+                    inset: 0,
+                    faint: &self.faint,
+                },
+                None if self.factor == 1 => Source {
+                    raster: &self.raster,
+                    inset: usize::from(self.is_framed),
+                    faint: &self.faint,
+                },
+                None => return Err(Refused::TooLarge),
+            };
+            run.squares = Some(Squares::new(&source).ok_or(Refused::TooDetailed)?);
+            return Ok(None);
+        };
+        Ok(Some(Drawing {
+            width: self.full.0,
+            height: self.full.1,
+            pixel_size: Some(squares.size as u32),
+            layers: squares.layers().ok_or(Refused::TooDetailed)?,
+            notes: Notes {
+                guessed_pixels: squares.is_guessed.then_some(squares.size),
+                is_worn: squares.is_photo(),
+                ..Notes::default()
+            },
+        }))
     }
 
     fn advance(&mut self, run: &mut Run) -> Option<Drawing> {
@@ -405,6 +504,7 @@ impl Tracer {
         Some(Drawing {
             width: self.full.0,
             height: self.full.1,
+            pixel_size: None,
             layers: std::mem::take(&mut draft.layers),
             notes: Notes {
                 is_photo: is_photo && palette.colors != Colors::BlackAndWhite,
@@ -416,6 +516,8 @@ impl Tracer {
                     _ => None,
                 },
                 is_art: outlined.enlarged.is_some(),
+                guessed_pixels: None,
+                is_worn: false,
             },
         })
     }

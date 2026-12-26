@@ -24,6 +24,10 @@ its extension gives it when it is a language (`film.en.srt`,
 cuts them too. With `--no-subtitles` the source's own tracks are left out
 and the files take their place. A comma that nothing known follows belongs to the path.
 
+In the browser `convert` and `remux` take the same as `subtitles: [{ file,
+bytes, language, name, default, forced }]` (`wasm/README.md`, Subtitle
+files), and write the same bytes with the same losses.
+
 ## The model
 
 `io::subtitle::Cue`: a start and an end in microseconds, WebVTT's
@@ -192,8 +196,6 @@ Android, Windows, televisions, and the sites that take uploads.
 
 ## Not done
 
-- A subtitle file into a video from the browser's `convert` and `remux`:
-  `createMuxer` with `copySamples` does it there.
 - Writing SubStation Alpha; TTML, SBV and LRC.
 - QuickTime `text` in MacRoman is read as Windows-1252.
 - Regions, vertical text and positions in `tx3g` (its `tbox`).

@@ -583,17 +583,47 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 options.copy.layout = Some(layout);
                 given.push(Setting::Layout);
             }
-            "colors" | "threshold" | "smoothing" | "corners" | "despeckle" => {
+            "shapes" | "colors" | "threshold" | "smoothing" | "corners" | "despeckle" => {
                 options
                     .trace
                     .set(key, value)
                     .ok_or_else(|| invalid(TraceOptions::expected(key)))?;
             }
             "subtitles" => {
-                return Err(
-                    "subtitles is not an option here: the module reads no files; createMuxer takes subtitle tracks and their cues"
-                        .to_string(),
-                );
+                if value.is_empty() {
+                    return Err(invalid("a subtitle file's name, such as film.en.srt"));
+                }
+                if options.copy.subtitles.is_empty() {
+                    given.push(Setting::Subtitles);
+                }
+                options.copy.subtitles.push(copy_options::SubtitleFile {
+                    file: value.to_string(),
+                    ..Default::default()
+                });
+            }
+            "subtitles-language" | "subtitles-name" | "subtitles-default" | "subtitles-forced"
+            | "subtitles-bytes" => {
+                let Some(file) = options.copy.subtitles.last_mut() else {
+                    return Err(format!("{key} is said of a file: subtitles comes first"));
+                };
+                match key {
+                    "subtitles-language" => {
+                        let tag = sublime::media::language::tidy(value).ok_or_else(|| {
+                            format!(
+                                "{}: '{value}' is not a language (en, eng, pt-BR)",
+                                file.file
+                            )
+                        })?;
+                        file.language = Some(tag);
+                    }
+                    "subtitles-name" => file.name = value.to_string(),
+                    "subtitles-default" => file.default = value == "true",
+                    "subtitles-forced" => file.forced = value == "true",
+                    _ => {
+                        sublime::io::base64::decode(value, &mut file.bytes)
+                            .ok_or_else(|| format!("{}: its bytes are not base64", file.file))?;
+                    }
+                }
             }
             "font" => {
                 return Err(
@@ -607,6 +637,9 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
     if let Some(conflict) = options.resize.conflict() {
         // The command line's words, without the dashes.
         return Err(conflict.replace("--", ""));
+    }
+    for file in &mut options.copy.subtitles {
+        file.read_name();
     }
     if let Some(conflict) = options.copy.conflict() {
         return Err(conflict.replace("--", ""));
@@ -3172,7 +3205,7 @@ fn tracer_number(opened: Result<sublime::trace::Tracer, String>) -> i32 {
 
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
 /// Starts a run of tracer `handle` with `options` as `convert_with` takes
-/// them (`colors`, `threshold`, `smoothing`, `corners`, `despeckle`), in
+/// them (`shapes`, `colors`, `threshold`, `smoothing`, `corners`, `despeckle`), in
 /// place of one under way. 0, or 1 and why not.
 ///
 /// # Safety
@@ -3233,7 +3266,7 @@ pub extern "C" fn trace_close(handle: u32) {
 /// An option as JSON, for a host to build its controls from: `name` (the
 /// key `convert_with` takes), `flag` (the command line's), `type`
 /// (`integer` with `min` and `max`, `number` with `min`, which it must be
-/// above, `choice` with `values`, or `text`),
+/// above, `choice` with `values`, `files`, or `text`),
 /// `default` where there is one, and `description`.
 fn option_json(json: &mut String, option: &Setting) {
     json.push_str("{\"name\":");
@@ -3242,9 +3275,11 @@ fn option_json(json: &mut String, option: &Setting) {
     json_string(json, option.flag());
     match option {
         Setting::Quality { default } => {
-            json.push_str(&format!(
-                ",\"type\":\"integer\",\"min\":1,\"max\":100,\"default\":{default}"
-            ));
+            json.push_str(",\"type\":\"integer\",\"min\":1,\"max\":100");
+            // None where the writer is lossless without one.
+            if *default > 0 {
+                json.push_str(&format!(",\"default\":{default}"));
+            }
         }
         Setting::Effort => {
             json.push_str(",\"type\":\"choice\",\"values\":[");
@@ -3296,10 +3331,11 @@ fn option_json(json: &mut String, option: &Setting) {
         | Setting::Delimiter
         | Setting::Font
         | Setting::Sizes
-        | Setting::Subtitles
         | Setting::Pages => {
             json.push_str(",\"type\":\"text\"")
         }
+        // An array of `{ file, bytes, language, name, default, forced }`.
+        Setting::Subtitles => json.push_str(",\"type\":\"files\""),
         Setting::NoAudio
         | Setting::NoVideo
         | Setting::NoSubtitles
@@ -3324,13 +3360,27 @@ fn option_json(json: &mut String, option: &Setting) {
             json.push_str("],\"default\":");
             json_string(json, copy_options::Layout::default().name());
         }
+        Setting::Shapes => {
+            json.push_str(",\"type\":\"choice\",\"values\":[");
+            for (index, shapes) in tracing::Outline::ALL.iter().enumerate() {
+                if index > 0 {
+                    json.push(',');
+                }
+                json_string(json, shapes.name());
+            }
+            json.push_str("],\"default\":");
+            json_string(json, tracing::Outline::default().name());
+        }
         // `auto`, `bw`, or a count from `min` to `max`.
         Setting::Colors => json.push_str(&format!(
             ",\"type\":\"integer\",\"min\":{},\"max\":{},\"values\":[\"auto\",\"bw\"],\"default\":\"auto\"",
             tracing::MIN_COLORS,
             tracing::MAX_COLORS
         )),
-        Setting::Threshold => json.push_str(",\"type\":\"integer\",\"min\":0,\"max\":255"),
+        // `auto`, `local`, or a lightness.
+        Setting::Threshold => json.push_str(
+            ",\"type\":\"integer\",\"min\":0,\"max\":255,\"values\":[\"auto\",\"local\"],\"default\":\"auto\"",
+        ),
         Setting::Smoothing => json.push_str(&format!(
             ",\"type\":\"integer\",\"min\":0,\"max\":100,\"default\":{}",
             tracing::DEFAULT_SMOOTHING
@@ -3397,10 +3447,10 @@ pub extern "C" fn formats() -> usize {
             ("write_options", format.write_options),
         ] {
             json.push_str(&format!(",\"{key}\":["));
-            // Both name a file on disk, which a page has none of.
+            // It names a file on disk, which a page has none of.
             let offered = options
                 .iter()
-                .filter(|option| !matches!(option, Setting::Font | Setting::Subtitles));
+                .filter(|option| !matches!(option, Setting::Font));
             for (position, option) in offered.enumerate() {
                 if position > 0 {
                     json.push(',');

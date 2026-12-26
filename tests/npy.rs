@@ -88,6 +88,137 @@ fn an_archive_picks_arrays_as_sheets() {
     assert!(message.contains("3-dimensional"), "{message}");
 }
 
+/// A 1-D array of the byte `7`, of the dtype and shape given.
+fn array(descr: &str, shape: &str) -> Vec<u8> {
+    let header = format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape}}}");
+    let mut file = b"\x93NUMPY\x01\0".to_vec();
+    file.extend((header.len() as u16).to_le_bytes());
+    file.extend(header.as_bytes());
+    file.extend([7; 8]);
+    file
+}
+
+fn archive(arrays: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut zip = sublime::io::zip::ZipWriter::new(Vec::new());
+    for (name, bytes) in arrays {
+        zip.add(&format!("{name}.npy"), bytes).expect("writes");
+    }
+    zip.finish().expect("writes")
+}
+
+const CUBE: &str = "'cube' (a 3-dimensional array of shape (2, 2, 2) is not a table; convert it to JSON, which nests it)";
+
+#[test]
+#[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
+fn an_array_that_is_no_table_is_left_out_of_a_workbook() {
+    let cube = ("cube", array("|u1", "(2, 2, 2)"));
+    let line = ("line", array("|u1", "(8,)"));
+    let table = ("table", array("|u1", "(2, 4)"));
+    let whole = archive(&[cube.clone(), line.clone(), table.clone()]);
+    let without = archive(&[line.clone(), table.clone()]);
+    for converter in [&npy::NPZ_TO_XLSX, &npy::NPZ_TO_ODS] {
+        let (book, losses) = convert(converter, &whole, None).expect("converts");
+        assert_eq!(losses, [format!("1 of 3 arrays left out: {CUBE}")]);
+        // Nothing else of the workbook knows of it.
+        let (expected, losses) = convert(converter, &without, None).expect("converts");
+        assert_eq!((book == expected, losses.len()), (true, 0));
+        // Asked for by name, or with no other, it is refused as it was.
+        let archives = [
+            (whole.clone(), Some("cube")),
+            (archive(std::slice::from_ref(&cube)), None),
+            (archive(&[cube.clone(), ("again", cube.1.clone())]), None),
+        ];
+        for (file, sheet) in archives {
+            let refused = convert(converter, &file, sheet).expect_err("no table");
+            assert!(refused.to_string().contains("3-dimensional"), "{refused}");
+        }
+        // A damaged one is the file's fault, whatever the others are.
+        let damaged = archive(&[line.clone(), ("bad", b"not one".to_vec())]);
+        assert!(convert(converter, &damaged, None).is_err());
+    }
+}
+
+#[test]
+fn an_array_that_is_no_table_is_left_out_of_the_files_of_rows() {
+    let whole = archive(&[
+        ("line", array("|u1", "(2,)")),
+        ("cube", array("|u1", "(2, 2, 2)")),
+        ("table", array("|u1", "(1, 2)")),
+        ("days", array("<M8[D]", "(1,)")),
+    ]);
+    let options = ConvertOptions::default();
+    let mut sink = CollectingSink::new();
+    let mut parts = sublime::converter::MemoryParts::default();
+    npy::NPZ_TO_CSV
+        .convert_parts(
+            Input::Stream(&mut whole.as_slice()),
+            &mut parts,
+            &mut Context::new(&mut sink, &options),
+        )
+        .expect("converts");
+    let expected = [("line", "7\n7\n"), ("table", "7,7\n")];
+    let written = parts
+        .parts
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), &bytes[..]));
+    assert!(written.eq(expected.map(|(name, text)| (name, text.as_bytes()))));
+    let said: Vec<String> = sink
+        .into_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::LossDetected { description, .. } => Some(description),
+            _ => None,
+        })
+        .collect();
+    let [said] = said.as_slice() else {
+        panic!("{said:?}");
+    };
+    assert!(
+        said.starts_with(&format!("2 of 4 arrays left out: {CUBE}, 'days' (")),
+        "{said}"
+    );
+
+    // As one file (on the way to Markdown), the first is all there is.
+    let (rows, losses) = convert(&npy::NPZ_TO_CSV, &whole, None).expect("converts");
+    assert_eq!(rows, b"7\n7\n");
+    assert_eq!(
+        losses,
+        ["the array 'line' is kept and 3 more are dropped (choose with --sheet)"]
+    );
+    // JSON holds any shape, but not every type.
+    let (json, losses) = convert(&npy::NPZ_TO_JSON, &whole, None).expect("converts");
+    let json = String::from_utf8(json).expect("utf-8");
+    assert!(json.contains("cube") && !json.contains("days"), "{json}");
+    assert_eq!(losses.len(), 1, "{losses:?}");
+    assert!(
+        losses[0].starts_with("1 of 4 arrays left out: 'days' ("),
+        "{losses:?}"
+    );
+}
+
+#[test]
+fn arrays_saved_after_the_first_in_one_file() {
+    let one = &fixture("c_order.npy")[..];
+    let object = b"\x93NUMPY\x01\0\0\0".as_slice();
+    for (rest, count) in [
+        (vec![one], 1),
+        (vec![one, one, one], 3),
+        (vec![one, object], 2),
+    ] {
+        let file = [one, &rest.concat()].concat();
+        let (rows, losses) = convert(&npy::NPY_TO_CSV, &file, None).expect("converts");
+        assert_eq!(rows, b"1,2,3\n4,5,6\n");
+        assert_eq!(
+            losses,
+            [format!(
+                "the first array is kept and {count} more are dropped"
+            )]
+        );
+    }
+    let (_, losses) = convert(&npy::NPY_TO_CSV, &[one, b"rest"].concat(), None).expect("reads");
+    assert_eq!(losses, [""; 0]);
+}
+
 #[test]
 fn a_numeric_table_round_trips() {
     for table in [

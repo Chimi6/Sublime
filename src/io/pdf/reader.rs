@@ -676,11 +676,14 @@ fn emit(
     Ok(())
 }
 
+/// A picture's own bytes, and what is left out beside it.
+pub type CopiedPicture<'a> = (Cow<'a, [u8]>, PdfNotes);
+
 /// The chosen page's image as a JPEG's own bytes, when it is a plain
 /// DCT image (no mask): PDF to JPEG copies it rather than re-encoding.
-pub fn page_jpeg(bytes: &[u8], page: Option<u32>) -> Result<Option<Cow<'_, [u8]>>, PdfError> {
+pub fn page_jpeg(bytes: &[u8], page: Option<u32>) -> Result<Option<CopiedPicture<'_>>, PdfError> {
     let document = Document::open(bytes)?;
-    let (found, _) = choose(&document, page)?;
+    let (found, notes) = choose(&document, page)?;
     let dictionary = &found.dictionary;
     let plain = filter::filters(dictionary).len() == 1
         && filter::ends_in_dct(dictionary)
@@ -689,7 +692,7 @@ pub fn page_jpeg(bytes: &[u8], page: Option<u32>) -> Result<Option<Cow<'_, [u8]>
     if !plain {
         return Ok(None);
     }
-    Ok(Some(found.raw))
+    Ok(Some((found.raw, notes)))
 }
 
 /// A page's image as a whole image.

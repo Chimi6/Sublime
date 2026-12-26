@@ -132,6 +132,27 @@ fn cross_text(
     text::cross(movie, brand.flavor(), source)
 }
 
+/// Puts subtitle files into `movie`, a track each, as a file of `brand`
+/// holds them: what that loses.
+fn put_in(
+    movie: &mut demux::Movie,
+    files: Vec<crate::converters::subtitles::Added>,
+    brand: Brand,
+) -> Result<Vec<String>, MediaError> {
+    let mut lost = Lost::default();
+    for file in files {
+        let mut track = file.shared();
+        track.codec = crate::media::Codec::Text;
+        track.config = Vec::new();
+        let last = movie.tracks.iter().map(|table| table.track.id).max();
+        track.id = last.unwrap_or(0).saturating_add(1);
+        let cues = file.cues(&mut lost);
+        let table = text::add_track(movie, track, cues, brand.flavor(), &mut lost)?;
+        movie.tracks.push(table);
+    }
+    Ok(lost.sentences())
+}
+
 /// The file to write for `source` copied into `brand` with `copy`'s
 /// options, as pieces (bytes made here and ranges of the source), and
 /// what the copy leaves out. For a host that does the copying itself:
@@ -148,11 +169,23 @@ pub fn plan(
         .into());
     }
     let mut movie = demux::read(source)?;
+    remux::settle_starts(&mut movie);
     let mut losses = cross_text(&mut movie, source, brand, copy)?;
+    let mut said = crate::media::stream::Notes::default();
+    if !copy.subtitles.is_empty() && brand != Brand::M4a {
+        let files = crate::converters::subtitles::read_files(&copy.subtitles, &mut said)?;
+        losses.extend(put_in(&mut movie, files, brand)?);
+    }
     let mut prepared = prepared(movie, brand, copy)?;
     let plan = prepared.plan(copy.layout == Some(Layout::End));
-    losses.append(&mut prepared.notes.losses);
-    prepared.notes.losses = losses;
+    // As a conversion says them: the subtitle files' first.
+    said.losses.append(&mut losses);
+    said.losses.append(&mut prepared.notes.losses);
+    said.warnings.append(&mut prepared.notes.warnings);
+    prepared.notes = Notes {
+        warnings: said.warnings,
+        losses: said.losses,
+    };
     Ok((plan, prepared.notes))
 }
 
@@ -357,13 +390,14 @@ pub fn write_from(
     use crate::media::Data;
     let copy = context.options.copy.clone();
     let mut with;
-    let demuxer: &mut dyn crate::media::Demuxer = if copy.subtitles.is_empty() {
-        demuxer
-    } else {
-        let added = crate::converters::subtitles::read_added(&copy.subtitles, name, context)?;
-        with = crate::converters::subtitles::WithCues::new(demuxer, added);
-        &mut with
-    };
+    let demuxer: &mut dyn crate::media::Demuxer =
+        if copy.subtitles.is_empty() || brand == Brand::M4a {
+            demuxer
+        } else {
+            let added = crate::converters::subtitles::read_added(&copy.subtitles, name, context)?;
+            with = crate::converters::subtitles::WithCues::new(demuxer, added);
+            &mut with
+        };
     let media = demuxer.media().clone();
     let started = start_writer(&media, brand, &copy, &mut |loss| {
         context.loss(name, Location::default(), loss);
@@ -439,23 +473,12 @@ impl Converter for ContainerPair {
         };
         let copy = context.options.copy.clone();
         let mut movie = demux::read(source)?;
+        remux::settle_starts(&mut movie);
         let mut losses = cross_text(&mut movie, source, self.brand, &copy)?;
         if !copy.subtitles.is_empty() && self.brand != Brand::M4a {
-            let flavor = self.brand.flavor();
-            let mut lost = Lost::default();
             let files =
                 crate::converters::subtitles::read_added(&copy.subtitles, self.name, context)?;
-            for file in files {
-                let mut track = file.shared();
-                track.codec = crate::media::Codec::Text;
-                track.config = Vec::new();
-                let last = movie.tracks.iter().map(|table| table.track.id).max();
-                track.id = last.unwrap_or(0).saturating_add(1);
-                let cues = file.cues(&mut lost);
-                let table = text::add_track(&mut movie, track, cues, flavor, &mut lost)?;
-                movie.tracks.push(table);
-            }
-            losses.extend(lost.sentences());
+            losses.extend(put_in(&mut movie, files, self.brand)?);
         }
         let copy = &copy;
         let prepared = match prepared(movie, self.brand, copy) {

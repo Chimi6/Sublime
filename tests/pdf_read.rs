@@ -128,7 +128,10 @@ fn a_jpeg_image_comes_out_as_its_own_bytes() {
     document.jpeg_page(&jpeg).unwrap();
     document.finish().unwrap();
     assert_eq!(
-        page_jpeg(&pdf, None).unwrap().as_deref(),
+        page_jpeg(&pdf, None)
+            .unwrap()
+            .map(|found| found.0)
+            .as_deref(),
         Some(jpeg.as_slice())
     );
     // A PNG page has no JPEG to copy.

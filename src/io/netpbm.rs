@@ -36,12 +36,15 @@ impl std::fmt::Display for NetpbmError {
 
 impl std::error::Error for NetpbmError {}
 
-/// What reading dropped: samples wider than 8 bits were scaled down.
+/// What reading dropped: samples wider than 8 bits were scaled down, and
+/// pictures after the first.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct NetpbmNotes {
     pub maxval: u32,
     /// Samples over 8 bits went on at 16 bits (the sink took them).
     pub deep: bool,
+    /// Pictures after the first, not read.
+    pub others: usize,
 }
 
 fn fail<T>(message: &str) -> Result<T, RowsError> {
@@ -94,6 +97,24 @@ impl Source<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Passes over `count` bytes; whether they were all there.
+    fn skip(&mut self, mut count: u64) -> bool {
+        loop {
+            let held = (self.end - self.at) as u64;
+            let taken = held.min(count);
+            self.at += taken as usize;
+            count -= taken;
+            if count == 0 {
+                return true;
+            }
+            // The buffer is empty: one byte of the next piece.
+            if !matches!(self.next(), Ok(Some(_))) {
+                return false;
+            }
+            count -= 1;
+        }
     }
 
     /// The next byte that is not whitespace or inside a `#` comment.
@@ -168,8 +189,44 @@ struct Layout {
     bits: bool,
 }
 
+impl Layout {
+    /// The bytes of a raw raster.
+    fn raster_bytes(&self) -> u64 {
+        let width = u64::from(self.width);
+        let row = match self.maxval {
+            _ if self.bits => width.div_ceil(8),
+            0..=255 => width * self.depth as u64,
+            _ => width * self.depth as u64 * 2,
+        };
+        row * u64::from(self.height)
+    }
+}
+
 fn read_header(source: &mut Source<'_>) -> Result<Layout, RowsError> {
-    let (Some(b'P'), Some(kind)) = (source.next()?, source.next()?) else {
+    let Some(b'P') = source.next()? else {
+        return fail("not a Netpbm file");
+    };
+    read_header_after_p(source)
+}
+
+/// How many pictures follow a raw one: a raw file may hold several, end to
+/// end. What follows and is no picture is passed over.
+fn count_further(source: &mut Source<'_>) -> usize {
+    let mut count = 0;
+    while let Ok(Some(b'P')) = source.token_start() {
+        let Ok(layout) = read_header_after_p(source) else {
+            break;
+        };
+        count += 1;
+        if layout.plain || !source.skip(layout.raster_bytes()) {
+            break;
+        }
+    }
+    count
+}
+
+fn read_header_after_p(source: &mut Source<'_>) -> Result<Layout, RowsError> {
+    let Some(kind) = source.next()? else {
         return fail("not a Netpbm file");
     };
     let layout = match kind {
@@ -247,7 +304,7 @@ fn read_pam_header(source: &mut Source<'_>) -> Result<Layout, RowsError> {
     })
 }
 
-/// Reads any Netpbm file into `sink` one row at a time.
+/// Reads any Netpbm file's first picture into `sink` one row at a time.
 pub fn read_netpbm_rows(
     reader: &mut dyn Read,
     sink: &mut dyn RowSink,
@@ -259,6 +316,18 @@ pub fn read_netpbm_rows(
         end: 0,
     };
     let layout = read_header(&mut source)?;
+    let mut notes = read_raster(&mut source, &layout, sink)?;
+    if !layout.plain {
+        notes.others = count_further(&mut source);
+    }
+    Ok(notes)
+}
+
+fn read_raster(
+    source: &mut Source<'_>,
+    layout: &Layout,
+    sink: &mut dyn RowSink,
+) -> Result<NetpbmNotes, RowsError> {
     let color = match layout.depth {
         1 => ColorType::Gray,
         2 => ColorType::GrayAlpha,
@@ -271,10 +340,11 @@ pub fn read_netpbm_rows(
         .map_err(RowsError::Io)?;
     let samples = layout.width as usize * layout.depth;
     if deep {
-        read_deep_rows(&mut source, &layout, samples, sink)?;
+        read_deep_rows(source, layout, samples, sink)?;
         return Ok(NetpbmNotes {
             maxval: layout.maxval,
             deep,
+            others: 0,
         });
     }
     let mut row = vec![0u8; samples];
@@ -340,6 +410,7 @@ pub fn read_netpbm_rows(
     Ok(NetpbmNotes {
         maxval,
         deep: false,
+        others: 0,
     })
 }
 
@@ -411,6 +482,8 @@ pub struct NetpbmRows<'a> {
     out: Vec<u8>,
     /// 16-bit samples, written as they come (maxval 65535 is big-endian).
     deep: bool,
+    /// A pixel's colour, or in a PBM its gray, was more than the file holds.
+    is_reduced: bool,
 }
 
 impl<'a> NetpbmRows<'a> {
@@ -422,20 +495,119 @@ impl<'a> NetpbmRows<'a> {
             rows_left: 0,
             out: Vec::with_capacity(PIECE + 1024),
             deep: false,
+            is_reduced: false,
         }
     }
 
-    /// A pixel's gray level over white (PGM and PBM).
-    fn gray(&self, cell: &[u8]) -> u8 {
-        match self.color {
-            ColorType::Gray => cell[0],
-            ColorType::GrayAlpha => flatten(cell[0], cell[1]),
-            ColorType::Rgb => luma_of(cell[0], cell[1], cell[2]),
-            ColorType::Rgba => luma_of(
-                flatten(cell[0], cell[3]),
-                flatten(cell[1], cell[3]),
-                flatten(cell[2], cell[3]),
-            ),
+    /// What the file does not hold of the pixels written.
+    pub fn loss(&self) -> Option<&'static str> {
+        match self.kind {
+            _ if !self.is_reduced => None,
+            Kind::Pbm => Some("colors and grays became black or white: PBM has no others"),
+            _ => Some("colors became shades of gray: PGM has no others"),
+        }
+    }
+
+    /// Whether a row has a pixel its kind of file cannot hold: one with a
+    /// colour, or for black and white one that is neither.
+    fn reduces(&self, pixels: &[u8]) -> bool {
+        let is_black_and_white = self.kind == Kind::Pbm;
+        match (self.kind, self.color) {
+            (Kind::Ppm | Kind::Pam, _) | (Kind::Pgm, ColorType::Gray | ColorType::GrayAlpha) => {
+                false
+            }
+            (_, ColorType::Gray) => has_shade(pixels),
+            (_, ColorType::GrayAlpha) => any_bits(pixels, |[gray, alpha]: [u8; 2]| {
+                shade(u32::from(gray)) * u32::from(alpha)
+            }),
+            (_, ColorType::Rgb) => has_color(pixels) || (is_black_and_white && has_shade(pixels)),
+            (_, ColorType::Rgba) => any_bits(pixels, |pixel: [u8; 4]| {
+                let word = u32::from_le_bytes(pixel);
+                let color = (word ^ (word >> 8)) & 0xffff;
+                let shade = if is_black_and_white {
+                    shade(word & 255)
+                } else {
+                    0
+                };
+                if word >> 24 == 0 { 0 } else { color | shade }
+            }),
+        }
+    }
+}
+
+/// Not zero for a level that is neither black nor white.
+#[inline(always)]
+fn shade(level: u32) -> u32 {
+    (level + 1) & 0xfe
+}
+
+/// Whether `bits` gives any for a pixel. A piece at a time, its answers
+/// folded together, so that the loop is vector code and ends early.
+fn any_bits<const N: usize>(pixels: &[u8], bits: impl Fn([u8; N]) -> u32) -> bool {
+    pixels.chunks(N * 1024).any(|piece| {
+        let found = piece.chunks_exact(N).fold(0, |found, cell| {
+            let mut pixel = [0u8; N];
+            pixel.copy_from_slice(cell);
+            found | bits(pixel)
+        });
+        found != 0
+    })
+}
+
+/// Whether a sample is neither 0 nor 255.
+fn has_shade(samples: &[u8]) -> bool {
+    samples.chunks(4096).any(|piece| {
+        let found = piece
+            .iter()
+            .fold(0, |found, sample| found | (sample.wrapping_add(1) & 0xfe));
+        found != 0
+    })
+}
+
+/// Whether an RGB pixel's samples differ. Every byte is held against the
+/// next, and what crosses into the next pixel is masked away: whole vectors,
+/// where taking pixels apart is a byte at a time.
+fn has_color(pixels: &[u8]) -> bool {
+    const BLOCK: usize = 48;
+    const WITHIN: [u8; BLOCK] = {
+        let mut mask = [255u8; BLOCK];
+        let mut at = 2;
+        while at < BLOCK {
+            mask[at] = 0;
+            at += 3;
+        }
+        mask
+    };
+    let differ = |left: &[u8], right: &[u8]| {
+        let pairs = left.iter().zip(right).zip(&WITHIN);
+        pairs.fold(0, |found, ((one, next), mask)| {
+            found | ((one ^ next) & mask)
+        })
+    };
+    let next = pixels.get(1..).unwrap_or_default();
+    let (left, right) = (pixels.chunks_exact(BLOCK), next.chunks_exact(BLOCK));
+    let whole = right.len();
+    if left
+        .zip(right)
+        .any(|(left, right)| differ(left, right) != 0)
+    {
+        return true;
+    }
+    let rest = &pixels[whole * BLOCK..];
+    rest.chunks_exact(3)
+        .any(|pixel| pixel[0] != pixel[1] || pixel[1] != pixel[2])
+}
+
+/// Appends a row of bits, the first pixel's highest, set where a pixel is
+/// black.
+fn pack<const N: usize>(out: &mut Vec<u8>, pixels: &[u8], is_black: impl Fn(&[u8; N]) -> bool) {
+    let start = out.len();
+    out.resize(start + (pixels.len() / N).div_ceil(8), 0);
+    for (target, eight) in out[start..].iter_mut().zip(pixels.chunks(8 * N)) {
+        for (at, cell) in eight.chunks_exact(N).enumerate() {
+            let mut pixel = [0u8; N];
+            pixel.copy_from_slice(cell);
+            *target |= u8::from(is_black(&pixel)) << (7 - at);
         }
     }
 }
@@ -501,7 +673,6 @@ impl RowSink for NetpbmRows<'_> {
     }
 
     fn row(&mut self, pixels: &[u8]) -> io::Result<()> {
-        let channels = self.color.channels();
         if self.deep {
             self.out.extend_from_slice(pixels);
             self.rows_left = self.rows_left.saturating_sub(1);
@@ -513,6 +684,9 @@ impl RowSink for NetpbmRows<'_> {
                 self.sink.flush()?;
             }
             return Ok(());
+        }
+        if !self.is_reduced {
+            self.is_reduced = self.reduces(pixels);
         }
         match self.kind {
             Kind::Pam => self.out.extend_from_slice(pixels),
@@ -540,6 +714,10 @@ impl RowSink for NetpbmRows<'_> {
                 ColorType::GrayAlpha => each_pixel(&mut self.out, pixels, |cell: &[u8; 2]| {
                     [flatten(cell[0], cell[1])]
                 }),
+                // The luma of a gray is that gray.
+                ColorType::Rgb if !self.is_reduced => {
+                    each_pixel(&mut self.out, pixels, |cell: &[u8; 3]| [cell[0]])
+                }
                 ColorType::Rgb => each_pixel(&mut self.out, pixels, |cell: &[u8; 3]| {
                     [luma_of(cell[0], cell[1], cell[2])]
                 }),
@@ -551,16 +729,26 @@ impl RowSink for NetpbmRows<'_> {
                     )]
                 }),
             },
-            Kind::Pbm => {
-                let width = pixels.len() / channels;
-                let start = self.out.len();
-                self.out.resize(start + width.div_ceil(8), 0);
-                for (x, cell) in pixels.chunks_exact(channels).enumerate() {
-                    if self.gray(cell) < 128 {
-                        self.out[start + x / 8] |= 0x80 >> (x % 8);
-                    }
+            Kind::Pbm => match self.color {
+                // Black and white so far: any sample says which.
+                ColorType::Rgb if !self.is_reduced => {
+                    pack(&mut self.out, pixels, |cell: &[u8; 3]| cell[0] == 0)
                 }
-            }
+                ColorType::Gray => pack(&mut self.out, pixels, |cell: &[u8; 1]| cell[0] < 128),
+                ColorType::GrayAlpha => pack(&mut self.out, pixels, |cell: &[u8; 2]| {
+                    flatten(cell[0], cell[1]) < 128
+                }),
+                ColorType::Rgb => pack(&mut self.out, pixels, |cell: &[u8; 3]| {
+                    luma_of(cell[0], cell[1], cell[2]) < 128
+                }),
+                ColorType::Rgba => pack(&mut self.out, pixels, |cell: &[u8; 4]| {
+                    luma_of(
+                        flatten(cell[0], cell[3]),
+                        flatten(cell[1], cell[3]),
+                        flatten(cell[2], cell[3]),
+                    ) < 128
+                }),
+            },
         }
         self.rows_left -= 1;
         if self.out.len() >= PIECE || self.rows_left == 0 {
@@ -582,4 +770,33 @@ pub fn write_netpbm(image: &Image, sink: &mut dyn Write, kind: Kind) -> io::Resu
         rows.row(image.row(y))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_luma_of_a_gray_is_that_gray() {
+        for level in 0..=255 {
+            assert_eq!(luma_of(level, level, level), level);
+        }
+    }
+
+    #[test]
+    fn a_color_is_found_wherever_it_is() {
+        for width in [1usize, 2, 15, 16, 17, 40] {
+            let grays: Vec<u8> = (0..width).flat_map(|x| [x as u8 * 5; 3]).collect();
+            assert!(!has_color(&grays), "{width}");
+            for at in 0..grays.len() {
+                let mut colored = grays.clone();
+                colored[at] ^= 1;
+                assert!(has_color(&colored), "{width} {at}");
+            }
+        }
+        assert!(!has_shade(&[0, 255, 255, 0]));
+        for level in 1..255 {
+            assert!(has_shade(&[0, 255, level]), "{level}");
+        }
+    }
 }

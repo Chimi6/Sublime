@@ -52,6 +52,10 @@ await same("apple-photo", png, "png", "heic", { quality: 80 });
 await same("apple-photo", png, "png", "tiff");
 await same("apple-photo", png, "png", "pdf");
 await same("apple-photo", png, "png", "webp");
+await same("apple-photo", png, "png", "webp", { effort: "max", width: 300 });
+for (const effort of ["fast", "balanced", "max"]) {
+  await same("apple-photo", png, "png", "webp", { quality: 75, effort });
+}
 // Curves are fitted with functions of our own, not a platform's.
 await same("apple-photo", png, "png", "svg");
 await same("apple-photo", jpeg, "jpeg", "svg", { colors: 8 });
@@ -73,7 +77,7 @@ await same("apple-photo", jpeg, "jpeg", "png", { effort: "fast" });
   }
   const cases = [
     ["encodeRGBA", rgba, "png", {}], ["encodeRGBA", rgba, "png", { effort: "fast" }],
-    ["encodeRGBA", rgba, "jpeg", { quality: 85 }], ["encodeRGBA", rgba, "webp", { effort: "fast" }],
+    ["encodeRGBA", rgba, "jpeg", { quality: 85 }], ["encodeRGBA", rgba, "webp", { effort: "fast" }], ["encodeRGBA", rgba, "webp", { quality: 60 }],
     ["encodeRGBA", rgba, "heic", { effort: "fast" }], ["encodeRGBA", rgba, "png", { width: 64 }],
     ["encodeRGB", rgb, "png", {}], ["encodeRGB", rgb, "jpeg", { quality: 85 }],
   ];
@@ -153,6 +157,7 @@ for (let y = 0; y < height; y += 1) {
 const largePng = await same("large", ppm, "ppm", "png");
 const largeJpeg = await same("large", ppm, "ppm", "jpeg", { quality: 85 });
 await same("large", ppm, "ppm", "webp", { effort: "fast" });
+await same("large", ppm, "ppm", "webp", { quality: 80 });
 const largeHeic = await same("large", ppm, "ppm", "heic", { effort: "fast" });
 await same("large", largePng, "png", "jpeg");
 await same("large", largePng, "png", "ppm");

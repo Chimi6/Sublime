@@ -341,7 +341,7 @@ struct Group {
 
 // ----------------------------------------------------------- image data
 
-const DISTANCE_MAP: [(i8, i8); 120] = [
+pub(super) const DISTANCE_MAP: [(i8, i8); 120] = [
     (0, 1),
     (1, 0),
     (1, 1),

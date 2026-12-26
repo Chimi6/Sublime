@@ -22,7 +22,7 @@ use crate::io::zip::crc32;
 use crate::value::Tree;
 use crate::value::time::civil_from_days;
 
-const WRITTEN_NOTE: &str = "a row an event or to-do, in the columns Google Calendar and Outlook import: subject, dates, times, one reminder, organizer, attendees, categories, description, location, priority, and privacy, then type, due date, time zone, status, URL, recurrence rule, and UID; time zone definitions, other components, other alarms, exceptions, other properties, and most parameters are dropped";
+const WRITTEN_NOTE: &str = "a row an event or to-do, in the columns Google Calendar and Outlook import: subject, dates, times, one reminder, organizer, attendees, categories, description, location, priority, and privacy, then type, due date, time zone, status, URL, recurrence rule, UID, and the dates a repeating event leaves out, adds, or replaces; time zone definitions, other components, other alarms, other properties, and most parameters are dropped";
 const READ_NOTE: &str = "an event or to-do a row, from the columns ics-to-csv writes, Google Calendar's or Outlook's; other columns are dropped";
 
 const WRITTEN: PropertyRows = PropertyRows {
@@ -64,7 +64,7 @@ pub static TSV_TO_ICS: PropertyRows = PropertyRows {
 };
 
 /// `Subject` to `Private` are Google Calendar's or Outlook's.
-const COLUMNS: [&str; 25] = [
+const COLUMNS: [&str; 28] = [
     "Subject",
     "Start Date",
     "Start Time",
@@ -90,6 +90,9 @@ const COLUMNS: [&str; 25] = [
     "URL",
     "Recurrence Rule",
     "UID",
+    "Exception Dates",
+    "Recurrence Dates",
+    "Recurrence ID",
 ];
 const SUBJECT: usize = 0;
 const START: usize = 1;
@@ -112,9 +115,12 @@ const STATUS: usize = 21;
 const URL: usize = 22;
 const RULE: usize = 23;
 const UID: usize = 24;
+const LEFT_OUT: usize = 25;
+const ADDED: usize = 26;
+const REPLACED: usize = 27;
 
 /// The properties that have a column.
-const PROPERTIES: [(&str, u8); 15] = [
+const PROPERTIES: [(&str, u8); 18] = [
     ("SUMMARY", SUBJECT as u8),
     ("LOCATION", LOCATION as u8),
     ("DESCRIPTION", DESCRIPTION as u8),
@@ -130,9 +136,14 @@ const PROPERTIES: [(&str, u8); 15] = [
     ("DTSTART", START as u8),
     ("DTEND", END as u8),
     ("DUE", DUE as u8),
+    ("EXDATE", LEFT_OUT as u8),
+    ("RDATE", ADDED as u8),
+    ("RECURRENCE-ID", REPLACED as u8),
 ];
 
 const DAY: i64 = 86_400;
+/// The first second after the year 9999, the last a date is read of.
+const LAST: i64 = 253_402_300_800;
 
 /// A date, and a time of day when there is one, from `20240131` or
 /// `20240131T133000[Z]`.
@@ -196,6 +207,136 @@ fn show(cells: &mut [String], column: usize, moment: Moment) {
     }
     add(&mut text, if hour < 12 { " AM" } else { " PM" });
     cells[column + 1] = text;
+}
+
+/// One time of a repeating event: a date it leaves out or adds, or the one
+/// that a row replaces.
+struct Occurrence {
+    column: usize,
+    moment: Moment,
+    /// An added one may have an end of its own.
+    end: Option<Moment>,
+    /// The name of its time zone; empty for local time and for a date.
+    zone: String,
+}
+
+/// What a cell says for local time where the row's zone is another.
+const FLOATING: &str = "floating";
+
+impl Occurrence {
+    /// Reads `20240131T133000`, or with an end `20240131T133000/PT1H`.
+    fn read(column: usize, value: &str, zone: &str) -> Option<Occurrence> {
+        let (start, end) = match cut(value, "/") {
+            Some((start, end)) if column == ADDED => (start, Some(end)),
+            _ => (value, None),
+        };
+        let (moment, utc) = moment(start)?;
+        let end = match end {
+            None => None,
+            Some(length) if length.contains('P') => {
+                let length = duration(length).filter(|seconds| *seconds >= 0)?;
+                Some(after(moment, length)).filter(|end| end.seconds < LAST)
+            }
+            Some(end) => Some(self::moment(end)?.0),
+        };
+        if value.contains('/') && !end.is_some_and(|end| end.timed && moment.timed) {
+            return None;
+        }
+        let zone = match (moment.timed, utc) {
+            (false, _) => "",
+            (true, true) => "UTC",
+            (true, false) => zone,
+        };
+        Some(Occurrence {
+            column,
+            moment,
+            end,
+            zone: owned(zone),
+        })
+    }
+
+    /// `01/31/2024 1:30 PM`, `... to 01/31/2024 2:30 PM`, and the time zone
+    /// when it is not the row's.
+    fn show(&self, row_zone: &str, lost: &mut Lost) -> String {
+        let mut text = String::new();
+        for moment in [Some(self.moment), self.end].into_iter().flatten() {
+            let mut cells = [String::new(), String::new()];
+            show(&mut cells, 0, moment);
+            add_after(&mut text, " to ", &cells[0]);
+            if moment.timed {
+                put(&mut text, ' ');
+                add(&mut text, &cells[1]);
+            }
+        }
+        if self.moment.timed && self.zone != row_zone {
+            put(&mut text, ' ');
+            // `;` parts the dates of a cell.
+            if self.zone.contains(';') {
+                lost.note("a ; in a time zone (a comma now)");
+            }
+            match self.zone.as_str() {
+                "" => add(&mut text, FLOATING),
+                zone => add(&mut text, &pieces(zone, ";").join(",")),
+            }
+        }
+        text
+    }
+
+    /// Reads what `show` writes, and dates and times in the other forms a
+    /// row may have them.
+    fn from_cell(column: usize, text: &str, row_zone: &str) -> Option<Occurrence> {
+        // A zone's name may have a ` to ` of its own: a date follows ours.
+        let parted = text.match_indices(" to ").find_map(|(at, word)| {
+            let end = dated(&text[at + word.len()..])?;
+            Some((&text[..at], end))
+        });
+        let (start, end) = match parted {
+            Some((start, end)) if column == ADDED => (start, Some(end)),
+            Some(_) => return None,
+            None => (text, None),
+        };
+        let (moment, start_zone) = dated(start)?;
+        let (end, end_zone) = match end {
+            Some((end, zone)) if end.timed && moment.timed && end.seconds >= moment.seconds => {
+                (Some(end), zone)
+            }
+            Some(_) => return None,
+            None => (None, ""),
+        };
+        // One zone holds for both.
+        let zone = match (start_zone, end_zone) {
+            ("", "") if moment.timed => row_zone,
+            ("", zone) | (zone, "") => zone,
+            (one, other) if same(one, other) => one,
+            _ => return None,
+        };
+        Some(Occurrence {
+            column,
+            moment,
+            end,
+            zone: owned(if same(zone, FLOATING) { "" } else { zone }),
+        })
+    }
+}
+
+/// `01/31/2024`, or with a time, or with a time and a zone.
+fn dated(text: &str) -> Option<(Moment, &str)> {
+    let (day, rest) = cut(trim(text), " ").unwrap_or((trim(text), ""));
+    let mut seconds = row_date(day)? * DAY;
+    let rest = trim(rest);
+    if rest.is_empty() {
+        let timed = false;
+        return Some((Moment { seconds, timed }, ""));
+    }
+    let (time, zone) = cut(rest, " ").unwrap_or((rest, ""));
+    let (half, after_half) = cut(trim(zone), " ").unwrap_or((trim(zone), ""));
+    let (time, zone) = match position(&["am", "pm"], half) {
+        Some(_) => (format!("{time} {half}"), after_half),
+        None => (owned(time), zone),
+    };
+    seconds += row_time(&time)?;
+    let timed = true;
+    Some((Moment { seconds, timed }, trim(zone)))
 }
 
 /// The seconds a `DURATION` is, its sign with it: `-P1DT2H`, `P2W`.
@@ -338,8 +479,13 @@ fn write_component(
     // The start, the end, and when a to-do is due.
     let mut moments: [Option<Moment>; 3] = [None; 3];
     let mut length: Option<i64> = None;
+    let mut occurrences = Vec::new();
     for node in children(tree, component, "properties") {
         if let Some(property) = property(tree, node) {
+            if let Some(column) = occurrence_column(property.name) {
+                read_occurrences(tree, &property, column, &mut occurrences, lost);
+                continue;
+            }
             read_property(tree, &property, cells, &mut moments, &mut length, lost);
         }
     }
@@ -387,8 +533,54 @@ fn write_component(
             show(cells, column, moment);
         }
     }
+    // Once the row's zone is known, whatever the properties' order.
+    for occurrence in &occurrences {
+        let text = occurrence.show(&cells[TIME_ZONE], lost);
+        add_after(&mut cells[occurrence.column], "; ", &text);
+    }
     write_row(writer, cells)?;
     Ok(!cells[TIME_ZONE].is_empty())
+}
+
+fn occurrence_column(name: &str) -> Option<usize> {
+    let column = usize::from(lookup(&PROPERTIES, name)?);
+    (column >= LEFT_OUT).then_some(column)
+}
+
+/// Reads an `EXDATE`, `RDATE` or `RECURRENCE-ID`.
+#[inline(never)]
+fn read_occurrences(
+    tree: &Tree,
+    property: &Property<'_>,
+    column: usize,
+    occurrences: &mut Vec<Occurrence>,
+    lost: &mut Lost,
+) {
+    let name = property.name;
+    let value = joined(tree, property.value, &[","]);
+    let params = params(tree, property);
+    let zone = param(&params, "TZID");
+    for piece in pieces(&value, ",") {
+        if trim(piece).is_empty() {
+            continue;
+        }
+        if column == REPLACED && occurrences.iter().any(|known| known.column == column) {
+            return lost.note_of("a further", name);
+        }
+        match Occurrence::read(column, trim(piece), zone) {
+            Some(occurrence) => occurrences.push(occurrence),
+            None => lost.note(&format!("a date of {name} that is not one")),
+        }
+    }
+    report_params(&params, &["TZID", "VALUE"], name, lost);
+}
+
+fn report_params(params: &[(String, String)], held: &[&str], name: &str, lost: &mut Lost) {
+    for (param, _) in params {
+        if !held.contains(&param.as_str()) {
+            lost.note(&format!("the {param} parameter of {name}"));
+        }
+    }
 }
 
 /// When an alarm goes off, if it says so by the start or the end.
@@ -489,11 +681,7 @@ fn read_property(
         _ if !cells[column].is_empty() => return lost.note_of("a further", name),
         _ => cells[column] = value,
     }
-    for (param, _) in &params {
-        if !held.contains(&param.as_str()) {
-            lost.note(&format!("the {param} parameter of {name}"));
-        }
-    }
+    report_params(&params, held, name, lost);
 }
 
 /// The column a header names, in any case; plain words for some too.
@@ -510,6 +698,9 @@ pub fn column_of(header: &str) -> Option<u16> {
             ("notes", DESCRIPTION as u8),
             ("organizer", ORGANIZER as u8),
             ("attendees", REQUIRED as u8),
+            ("exdate", LEFT_OUT as u8),
+            ("rdate", ADDED as u8),
+            ("recurrence-id", REPLACED as u8),
         ],
         header,
     );
@@ -583,11 +774,68 @@ impl Row<'_> {
     }
 }
 
+impl Row<'_> {
+    /// The dates of a cell, parted by `;`.
+    #[inline(never)]
+    fn occurrences(&self, column: usize) -> Result<Vec<Occurrence>, ConvertError> {
+        let mut occurrences = Vec::new();
+        for text in pieces(self.cells[column], ";") {
+            if trim(text).is_empty() {
+                continue;
+            }
+            let read = Occurrence::from_cell(column, trim(text), self.cells[TIME_ZONE]);
+            occurrences.push(read.ok_or_else(|| {
+                self.bad(column, "dates, each with or without a time, parted by ;")
+            })?);
+        }
+        if column == REPLACED && occurrences.len() > 1 {
+            return Err(self.bad(column, "one date"));
+        }
+        Ok(occurrences)
+    }
+}
+
+/// Writes dates as few properties: a run of one kind and zone is one.
 #[inline(never)]
+fn write_occurrences(writer: &mut Writer, name: &str, occurrences: &[Occurrence]) {
+    let mut line = (String::new(), String::new());
+    let mut zone = "";
+    for occurrence in occurrences {
+        let (params, mut value) = moment_parts(occurrence.moment, &occurrence.zone);
+        let mut head = format!("{name}{params}");
+        if let Some(end) = occurrence.end {
+            head = format!("{name};VALUE=PERIOD{params}");
+            put(&mut value, '/');
+            add(&mut value, &moment_parts(end, &occurrence.zone).1);
+        }
+        // UTC and local time have one head, and are kept apart all the same.
+        if line.0 == head && zone == occurrence.zone {
+            put(&mut line.1, ',');
+            add(&mut line.1, &value);
+            continue;
+        }
+        if !line.0.is_empty() {
+            writer.raw(&line.0, &line.1);
+        }
+        line = (head, value);
+        zone = &occurrence.zone;
+    }
+    if !line.0.is_empty() {
+        writer.raw(&line.0, &line.1);
+    }
+}
+
 fn write_moment(writer: &mut Writer, name: &str, moment: Moment, zone: &str) {
+    let (params, value) = moment_parts(moment, zone);
+    writer.raw(&format!("{name}{params}"), &value);
+}
+
+/// A moment's parameters, each after a `;`, and its value.
+#[inline(never)]
+fn moment_parts(moment: Moment, zone: &str) -> (String, String) {
     let (year, month, day) = civil_from_days(moment.seconds.div_euclid(DAY));
     let mut value = format!("{year:04}{month:02}{day:02}");
-    let mut head = name.to_string();
+    let mut head = String::new();
     if !moment.timed {
         add(&mut head, ";VALUE=DATE");
     } else {
@@ -603,7 +851,7 @@ fn write_moment(writer: &mut Writer, name: &str, moment: Moment, zone: &str) {
             push_param_value(&mut head, zone);
         }
     }
-    writer.raw(&head, &value);
+    (head, value)
 }
 
 /// `Ann Lee <ann@example.com>`, or an address or a name alone.
@@ -720,6 +968,24 @@ pub fn write_event(
             writer.raw(name, row.cells[column]);
         }
     }
+    let mut names_zone = false;
+    for (column, name) in [
+        (REPLACED, "RECURRENCE-ID"),
+        (LEFT_OUT, "EXDATE"),
+        (ADDED, "RDATE"),
+    ] {
+        let occurrences = row.occurrences(column)?;
+        write_occurrences(writer, name, &occurrences);
+        names_zone |= occurrences.iter().any(|occurrence| {
+            let zone = &occurrence.zone;
+            occurrence.moment.timed && !zone.is_empty() && !same(zone, "UTC")
+        });
+    }
+    if !row.cells[REPLACED].is_empty() && row.cells[UID].is_empty() {
+        writer.notes.push(format!(
+            "line {line}: a Recurrence ID with no UID names no event to replace a date of"
+        ));
+    }
     let mut categories = String::new();
     for category in pieces(row.cells[CATEGORIES], ";") {
         if !trim(category).is_empty() {
@@ -799,5 +1065,5 @@ pub fn write_event(
         .iter()
         .flatten()
         .any(|moment| moment.timed);
-    Ok(timed && !zone.is_empty() && !same(zone, "UTC"))
+    Ok(names_zone || (timed && !zone.is_empty() && !same(zone, "UTC")))
 }

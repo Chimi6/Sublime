@@ -47,9 +47,20 @@ const LEAD: usize = 576 + 737;
 /// what the quieter of left and right allows: each ear hears half of it.
 const MID_SIDE_NOISE: f32 = 3.5;
 
-/// How many times the energy before it a stretch of a granule must
-/// hold to count as an attack.
+/// How many times the energy before it a sixth of a granule must hold to
+/// be an attack, and the least energy that can be one.
 const ATTACK: f32 = 10.0;
+const QUIETEST_ATTACK: f32 = 5e-7;
+
+/// The share of the reservoir a constant rate keeps for the frames that
+/// need more than most, and how much of the way there each frame goes.
+const KEPT: f32 = 0.6;
+const TOWARDS_KEPT: f32 = 0.1;
+
+/// What an attack is given of the reservoir past the share of it that is
+/// left alone.
+const ATTACK_SHARE: f32 = 0.25;
+const ATTACK_LEAVES: f32 = 0.2;
 
 /// How a stream's bitrate is set.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -279,9 +290,11 @@ pub struct Front {
     filtered: usize,
     /// Subband samples from the granule before the next frame's first.
     subbands: [VecDeque<Subbands>; 2],
-    /// Whether each granule held has an attack, as `subbands` (the
-    /// first is the granule before the frame's).
+    /// Whether the block of each granule held must be short, as
+    /// `subbands` (the first is the granule before the frame's).
     attacks: VecDeque<bool>,
+    /// Whether the last granule filtered had an attack in its last third.
+    late: bool,
     /// The type of the block before the next to be decided.
     last_type: usize,
     /// The types decided for the next frame's blocks.
@@ -305,6 +318,7 @@ impl Front {
             filtered: LEAD,
             subbands: [silent(), silent()],
             attacks,
+            late: false,
             last_type: BLOCK_NORMAL,
             decided: Vec::new(),
         }
@@ -316,37 +330,40 @@ impl Front {
         self.samples[channel].extend(samples);
     }
 
-    /// Whether a granule's worth of energy jumps within the granule
-    /// just filtered: an attack a long block would smear backwards.
-    fn attack(before: &Subbands, now: &Subbands) -> bool {
-        let mut groups = [0f32; 6];
-        for (group, energy) in groups.iter_mut().enumerate() {
-            let steps = if group < 3 {
-                &before[group * 6..group * 6 + 6]
-            } else {
-                &now[(group - 3) * 6..(group - 3) * 6 + 6]
-            };
+    /// Whether the energy jumps within the granule just filtered (an
+    /// attack a long block would smear backwards): whether the granule's
+    /// own block must be short for it, and whether the next one's must.
+    ///
+    /// A granule's block reaches from the granule before into it, and its
+    /// short windows (as the slope of a start block) end two thirds of
+    /// the way through. An attack in the last third is the next block's;
+    /// one just before that is in both.
+    fn attack(before: &Subbands, now: &Subbands) -> [bool; 2] {
+        let mut parts = [0f32; 12];
+        let steps = before.chunks_exact(3).chain(now.chunks_exact(3));
+        for (part, steps) in parts.iter_mut().zip(steps) {
             for step in steps {
                 for sample in &step[2..] {
-                    *energy += sample * sample;
+                    *part += sample * sample;
                 }
             }
         }
-        let mut heard = groups[0].max(groups[1]).max(groups[2]);
-        for group in 3..6 {
-            if groups[group] > 1e-6 && groups[group] > ATTACK * heard.max(1e-9) {
-                return true;
+        let mut found = [false; 2];
+        for part in 6..12 {
+            let heard = parts[part - 6..part].iter().copied().fold(0f32, f32::max);
+            if parts[part] > QUIETEST_ATTACK && parts[part] > ATTACK * heard {
+                found[0] |= part < 10;
+                found[1] |= part >= 9;
             }
-            heard = heard.max(groups[group]);
         }
-        false
+        found
     }
 
     /// Filters every whole granule held and gives the frames that are
     /// ready.
     pub fn frames(&mut self, tables: &filter::Tables, ready: &mut Vec<FrameInput>) {
         while self.samples[0].len() - self.filtered >= 576 {
-            let mut attack = false;
+            let mut attack = std::mem::take(&mut self.late);
             for channel in 0..self.channels {
                 let mut granule = [[0f32; 32]; 18];
                 let from = self.filtered;
@@ -359,7 +376,9 @@ impl Front {
                 }
                 let held = &self.subbands[channel];
                 if let Some(before) = held.back() {
-                    attack |= Front::attack(before, &granule);
+                    let [early, late] = Front::attack(before, &granule);
+                    attack |= early;
+                    self.late |= late;
                 }
                 self.subbands[channel].push_back(granule);
             }
@@ -422,6 +441,33 @@ pub struct ChannelWork {
 pub struct GranuleWork {
     layout: Layout,
     pub channels: Vec<ChannelWork>,
+}
+
+impl GranuleWork {
+    /// Whether it is a short block: where an attack is.
+    fn short(&self) -> bool {
+        self.layout.long_bands == 0
+    }
+
+    /// What the quieter of left and right holds in each band of a short
+    /// block that is coded as mid and side; nothing for any other.
+    fn shared(&self, mid_side: bool) -> [f32; MAX_BANDS] {
+        let [mid, side] = &self.channels[..] else {
+            return [0.0; MAX_BANDS];
+        };
+        if !mid_side || !self.short() {
+            return [0.0; MAX_BANDS];
+        }
+        let scale = std::f32::consts::FRAC_1_SQRT_2;
+        let left = |at: usize| (mid.lines[at] + side.lines[at]) * scale;
+        let right = |at: usize| (mid.lines[at] - side.lines[at]) * scale;
+        let mut shared = quantize::band_energies(&self.layout, left);
+        let other = quantize::band_energies(&self.layout, right);
+        for (one, other) in shared.iter_mut().zip(other) {
+            *one = one.min(other);
+        }
+        shared
+    }
 }
 
 /// One frame, analysed and quantised so that its noise is masked.
@@ -710,11 +756,19 @@ impl Back {
     }
 
     /// Rations `work`'s granules to `most` bits in all, each in
-    /// proportion to what it took.
-    fn ration(setup: &Setup, work: &mut FrameWork, most: usize, needed: usize) {
+    /// proportion to what it took; short blocks share `extra` besides.
+    fn ration(setup: &Setup, work: &mut FrameWork, most: usize, needed: usize, extra: usize) {
+        let attack: usize = work
+            .granules
+            .iter()
+            .filter(|granule| granule.short())
+            .flat_map(|granule| &granule.channels)
+            .map(|channel| channel.coded.bits())
+            .sum();
         let table = setup.table();
         for granule in &mut work.granules {
             let layout = granule.layout;
+            let shared = granule.shared(work.mid_side);
             for channel in &mut granule.channels {
                 let share = channel.coded.bits() * most / needed.max(1);
                 let finest = if most < needed {
@@ -732,12 +786,14 @@ impl Back {
                     mpeg1: setup.mpeg1(),
                     table,
                 };
-                quantize::fit(
-                    &target,
-                    &mut channel.coded,
-                    share.min(MAX_PART_BITS),
-                    finest,
-                );
+                if target.block_type == BLOCK_SHORT {
+                    let more = channel.coded.bits() * extra / attack.max(1);
+                    let share = (share + more).min(MAX_PART_BITS);
+                    quantize::fit_attack(&target, &shared, &mut channel.coded, share, setup.effort);
+                } else {
+                    let share = share.min(MAX_PART_BITS);
+                    quantize::fit(&target, &mut channel.coded, share, finest);
+                }
                 if setup.effort != Effort::Fast {
                     quantize::divide(&target, &mut channel.coded);
                 }
@@ -782,13 +838,27 @@ impl Back {
                 // A frame that needs more than frames usually do gets
                 // more, from the reservoir; what the reservoir cannot
                 // keep is spent on the frame at hand.
-                let wanted = mean * (needed as f32 / self.usual).clamp(0.5, 3.0);
+                //
+                // The reservoir is steered to a level of its own: left to
+                // itself it ran dry in loud passages, and an attack there
+                // had nothing to draw on.
+                let held = (self.reservoir * 8) as f32;
+                let full = (limit * 8) as f32;
+                let wanted = mean * (needed as f32 / self.usual).clamp(0.5, 3.0)
+                    + TOWARDS_KEPT * (held - KEPT * full);
                 self.usual += 0.05 * (needed as f32 - self.usual);
                 let most = (space + self.reservoir * 9 / 10) * 8;
                 let least = (space + self.reservoir).saturating_sub(limit) * 8;
                 let aim = (wanted as usize).clamp(least.min(most), most);
-                if needed > aim || (needed as f32) < aim as f32 * 0.97 {
-                    Back::ration(setup, work, aim, needed);
+                let short = work.granules.iter().any(GranuleWork::short);
+                let spare = (held - ATTACK_LEAVES * full).max(0.0);
+                let extra = if short {
+                    ((ATTACK_SHARE * spare) as usize).min(most - aim)
+                } else {
+                    0
+                };
+                if short || needed > aim || (needed as f32) < aim as f32 * 0.97 {
+                    Back::ration(setup, work, aim, needed, extra);
                     needed = Back::needed(work);
                 }
                 (index, padding)
@@ -807,7 +877,7 @@ impl Back {
                         let header = setup.header(14, false, false);
                         let space = header.frame_bytes().unwrap_or(side_bytes) - side_bytes;
                         let most = (space + self.reservoir) * 8;
-                        Back::ration(setup, work, most, needed);
+                        Back::ration(setup, work, most, needed, 0);
                         needed = Back::needed(work);
                         14
                     }

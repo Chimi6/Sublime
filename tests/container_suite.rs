@@ -2088,3 +2088,278 @@ fn a_stream_the_target_cannot_hold_is_refused_unless_dropping_is_asked_for() {
         assert_eq!(losses, dropped, "{from} to {to}");
     }
 }
+
+/// A file of pictures with B-frames (two seconds, a key frame every
+/// half) and sound with an encoder's priming, one of them starting
+/// `late` microseconds after the other, as `createMuxer` writes it; and
+/// when each packet is shown, by its bytes, in microseconds.
+fn started_late(
+    brand: sublime::io::isobmff::mux::Brand,
+    layout: sublime::io::isobmff::mux::Layout,
+    late_picture: bool,
+    late: i64,
+    webm: bool,
+) -> (Vec<u8>, std::collections::HashMap<Vec<u8>, i64>) {
+    use sublime::io::isobmff::mux::{Mp4Writer, PacketTime, WriterOptions};
+    let described = mp4_fixture(if webm { "vp9-opus.mp4" } else { "h264-aac.mp4" });
+    let mut described: &[u8] = &described;
+    let demuxer = Mp4Demuxer::open(&mut described).expect("reads");
+    let mut tracks = demuxer.media().tracks.clone();
+    for track in &mut tracks {
+        track.native = None;
+        let video = track.kind == sublime::media::TrackKind::Video;
+        track.timescale = if video { 90_000 } else { 48_000 };
+    }
+    let picture = tracks
+        .iter()
+        .position(|track| track.kind == sublime::media::TrackKind::Video)
+        .expect("a picture");
+    let sound = 1 - picture;
+    // Each packet: its track, when it is decoded and shown in
+    // microseconds, its times in ticks, whether it is a key frame.
+    let mut packets = Vec::new();
+    let (picture_at, sound_at) = if late_picture { (late, 0) } else { (0, late) };
+    for group in 0..4i64 {
+        for (place, frame) in [0i64, 3, 1, 2, 6, 4, 5, 9, 7, 8, 12, 10, 11, 14, 13]
+            .into_iter()
+            .enumerate()
+        {
+            let at = picture_at * 90 / 1000;
+            let dts = at + (group * 15 + place as i64 - 2) * 3000;
+            let pts = at + (group * 15 + frame) * 3000;
+            packets.push((
+                picture,
+                dts * 100 / 9,
+                pts * 100 / 9,
+                dts,
+                pts,
+                3000,
+                place == 0,
+            ));
+        }
+    }
+    for number in 0..95i64 {
+        let ticks = sound_at * 48 / 1000 + number * 1024;
+        let shown = (ticks - 1024) * 1000 / 48;
+        packets.push((sound, shown, shown, ticks, ticks, 1024, true));
+    }
+    packets.sort_by_key(|packet| packet.1);
+    let options = WriterOptions {
+        brand,
+        layout,
+        metadata: Default::default(),
+    };
+    let mut writer = Mp4Writer::new(tracks, options).expect("a muxer");
+    writer.set_shown_times();
+    writer.set_priming(sound, 1024);
+    let mut out = Vec::new();
+    let mut shown = std::collections::HashMap::new();
+    for (number, (track, _, micros, dts, pts, duration, keyframe)) in
+        packets.into_iter().enumerate()
+    {
+        let mut data = vec![0u8; 24];
+        data[0] = track as u8;
+        data[8..16].copy_from_slice(&(number as u64).to_be_bytes());
+        let time = PacketTime {
+            dts,
+            pts,
+            duration: Some(duration),
+            keyframe,
+        };
+        writer.write(track, time, &data, &mut out).expect("written");
+        shown.insert(data, micros);
+    }
+    let finished = writer.finish(&mut out).expect("finished");
+    for patch in finished.patches {
+        let start = patch.offset as usize;
+        out[start..start + patch.bytes.len()].copy_from_slice(&patch.bytes);
+    }
+    if let Some(insert) = finished.insert {
+        let at = insert.offset as usize;
+        out.splice(at..at, insert.bytes);
+    }
+    (out, shown)
+}
+
+#[test]
+fn a_track_that_starts_late_stays_late_in_every_copy() {
+    use sublime::io::isobmff::mux::{Brand, Layout};
+    let mut wrong = Vec::new();
+    let mut held = 0;
+    let layouts = [
+        Layout::End,
+        Layout::Fragmented(200),
+        Layout::Fragmented(5000),
+    ];
+    let cuts = [
+        (None, None),
+        (Some(1_200_000), None),
+        (None, Some(1_500_000)),
+    ];
+    for (late_picture, late) in [
+        (true, 166_667),
+        (true, 700_000),
+        (false, 166_667),
+        (false, 700_000),
+    ] {
+        for layout in layouts {
+            for (from, brand, webm) in [
+                ("mp4", Brand::Mp4, false),
+                ("mov", Brand::Mov, false),
+                ("mp4", Brand::Mp4, true),
+            ] {
+                let (bytes, shown) = started_late(brand, layout, late_picture, late, webm);
+                let targets: &[&str] = if webm {
+                    &["mp4", "webm"]
+                } else {
+                    &["mp4", "mov", "mkv"]
+                };
+                let mut files = vec![("as written", None, from, bytes.clone())];
+                for to in targets {
+                    for (start, end) in cuts {
+                        for layout in [None, Some(sublime::media::options::Layout::Fragmented)] {
+                            if layout.is_some() && !matches!(*to, "mp4" | "mov") {
+                                continue;
+                            }
+                            let copy = CopyOptions {
+                                start,
+                                end,
+                                layout,
+                                ..CopyOptions::default()
+                            };
+                            let (output, _, _) = if from == *to {
+                                same(&bytes, from, copy)
+                            } else {
+                                cross(&bytes, from, to, copy)
+                            }
+                            .expect("copied");
+                            files.push(("copied", start, to, output));
+                        }
+                    }
+                }
+                for (step, start, to, output) in files {
+                    let lanes = match to {
+                        "mp4" | "mov" => lanes_of_mp4(&output),
+                        _ => lanes_of_stream(container_of(&format!("x.{to}")), &output),
+                    };
+                    assert_eq!(lanes.len(), 2, "{from} to {to}");
+                    // Every packet of both tracks moved alike: not at
+                    // all, or by where the cut starts.
+                    let moved: Vec<i64> = lanes
+                        .iter()
+                        .flat_map(|lane| &lane.packets)
+                        .map(|packet| shown[&packet.data] - packet.micros)
+                        .collect();
+                    if step == "copied" && !webm && start.is_none() && files_whole(&lanes, &shown) {
+                        assert_plays_whole(&output, to);
+                    }
+                    let least = moved.iter().min().copied().unwrap_or(0);
+                    let most = moved.iter().max().copied().unwrap_or(0);
+                    let whole = start.is_some() || (least.abs() <= 1500 && most.abs() <= 1500);
+                    held += 1;
+                    if most - least > 2000 || !whole {
+                        wrong.push(format!(
+                            "{from} {layout:?}, {} late {late}, {step} to {to}, from {start:?}: moved {least} to {most}",
+                            if late_picture { "picture" } else { "sound" }
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {held}:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// Whether every packet of `shown` is in `lanes`.
+fn files_whole(lanes: &[Lane], shown: &std::collections::HashMap<Vec<u8>, i64>) -> bool {
+    lanes.iter().map(|lane| lane.packets.len()).sum::<usize>() == shown.len()
+}
+
+/// Holds an MP4 or MOV to edit lists that say how long each track plays:
+/// two seconds of pictures, and the sound less its priming.
+fn assert_plays_whole(bytes: &[u8], format: &str) {
+    if !matches!(format, "mp4" | "mov") {
+        return;
+    }
+    let mut source: &[u8] = bytes;
+    let demuxer = Mp4Demuxer::open(&mut source).expect("reads");
+    let media = demuxer.media();
+    for track in &media.tracks {
+        let plays = track
+            .edits
+            .iter()
+            .filter(|edit| edit.media_time.is_some())
+            .map(|edit| edit.duration as f64 / f64::from(media.timescale))
+            .sum::<f64>();
+        let wanted = match track.kind {
+            sublime::media::TrackKind::Video => 2.0,
+            _ => 94.0 * 1024.0 / 48_000.0,
+        };
+        assert!((plays - wanted).abs() < 0.0021, "{format}: plays {plays} s");
+    }
+}
+
+#[test]
+fn a_fragmented_file_cut_from_a_longer_one_starts_at_its_first_track() {
+    use sublime::io::isobmff::demux;
+    use sublime::io::isobmff::mux::{Brand, Layout};
+    use sublime::io::isobmff::remux::settle_starts;
+    let (bytes, _) = started_late(Brand::Mp4, Layout::Fragmented(5000), true, 500_000, false);
+    let mut source: &[u8] = &bytes;
+    let movie = demux::read(&mut source).expect("reads");
+    let mut plain = movie.clone();
+    settle_starts(&mut plain);
+    let edits = |movie: &demux::Movie| -> Vec<_> {
+        let tables = movie.tracks.iter();
+        tables.map(|table| table.track.edits.clone()).collect()
+    };
+    // A movie settled stays as it is.
+    let mut again = plain.clone();
+    settle_starts(&mut again);
+    assert_eq!(edits(&again), edits(&plain));
+    // Every track ten seconds on, as in a piece of a longer file: the
+    // same presentation.
+    let mut moved = movie.clone();
+    for table in &mut moved.tracks {
+        table.start += 10 * i64::from(table.track.timescale);
+    }
+    settle_starts(&mut moved);
+    assert_eq!(edits(&moved), edits(&plain));
+    assert!(moved.tracks.iter().all(|table| table.start == 0));
+    // And with edit lists that count from there: nothing is skipped but
+    // the sound's priming, and the picture is as late.
+    let mut counted = movie.clone();
+    for table in &mut counted.tracks {
+        let ten = 10 * i64::from(table.track.timescale);
+        table.start += ten;
+        for edit in &mut table.track.edits {
+            edit.media_time = edit.media_time.map(|time| time + ten);
+        }
+    }
+    settle_starts(&mut counted);
+    assert_eq!(edits(&counted), edits(&plain));
+}
+
+/// `cross` for a format copied into itself.
+fn same(bytes: &[u8], id: &str, copy: CopyOptions) -> Result<Crossed, ConvertError> {
+    let known = sublime::registry::all_formats();
+    let format = sublime::format::find_by_id(id, &known).expect("a format");
+    let entry = sublime::converters::container::same_format(format).expect("copies itself");
+    let options = ConvertOptions {
+        copy,
+        ..ConvertOptions::default()
+    };
+    let mut sink = Gather::default();
+    let mut context = Context::new(&mut sink, &options);
+    let mut input = Cursor::new(bytes);
+    let mut output = Vec::new();
+    entry
+        .converter
+        .convert(Input::Rewindable(&mut input), &mut output, &mut context)?;
+    Ok((output, sink.losses, sink.warnings))
+}

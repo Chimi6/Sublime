@@ -210,4 +210,12 @@ under 8 bits: ffmpeg composes such files wrongly.
 ## WebP
 
 Read: lossy and lossless frames, blended with libwebp's integers. Written:
-lossless frames. Its delays are thousandths.
+lossless frames, or lossy ones with a `--quality` (`WebpOptions::quality`),
+which is reported as a loss. Its delays are thousandths.
+
+A lossy frame is the same rectangle a lossless one is. Blocks of 16x16 pixels
+in which nothing changed are left transparent and the frame is blended, when
+that is smaller than the whole rectangle; what shows through is the earlier
+frame as it was coded, so errors do not add up. A frame of at most 256 colours
+is coded lossless too, and the smaller of the two is kept (not at
+`--effort fast`): drawings often are both exact and smaller that way.

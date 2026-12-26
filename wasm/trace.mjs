@@ -63,6 +63,18 @@ check(asked.colors.length === 3, `colors: 3 gives ${asked.colors}`);
 check(asked.svg === text((await sublime.convert(png, "png", "svg", options)).bytes), "the options are convert's");
 const twoTone = await tracer.trace({ colors: "bw", threshold: 90 });
 check(twoTone.colors.join() === "#ffffff,#000000", `bw: ${twoTone.colors}`);
+const page = new Uint8ClampedArray(400 * 300 * 4).fill(255);
+for (let at = 0, state = 1; at < 400 * 300; at += 1) {
+  state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+  const [column, row] = [at % 400, Math.floor(at / 400)];
+  const light = (column > 220 ? 0.5 : 1) * (1 + 0.05 * (state / 2 ** 32 - 0.5));
+  page.fill((row % 60 < 5 && column > 40 && column < 360 ? 40 : 235) * light, 4 * at, 4 * at + 3);
+}
+const shaded = await sublime.openTracer({ width: 400, height: 300, data: page });
+const [found, local] = [await shaded.trace({ colors: "bw" }), await shaded.trace({ colors: "bw", threshold: "local" })];
+check(found.svg === local.svg && found.colors.length === 2 && found.nodes < 100, `a page in shadow: ${found.nodes} nodes`);
+check((await shaded.trace({ colors: "bw", threshold: 128 })).svg !== local.svg, "a number is for the whole page");
+shaded.close();
 const again = await tracer.trace();
 check(again.svg === first.svg, "a run does not depend on those before");
 
@@ -90,9 +102,27 @@ for (const [bytes, from] of [[png.subarray(0, 40), "png"], [new Uint8Array(conve
   check(await sublime.openTracer(bytes, from).then(() => false, (error) => error.message.length > 0), `${from} that cannot be traced is refused`);
 }
 
+// Pixel art: its own pixels, found again in an enlarged picture.
+const art = ["..kk..", ".krrk.", "krwrrk", "krrrrk", ".krrk.", "..kk.."];
+const inks = { ".": [0, 0, 0, 0], k: [20, 20, 40, 255], r: [210, 50, 60, 255], w: [255, 255, 255, 90] };
+const ART = 6 * 7;
+const sprite = new Uint8ClampedArray(ART * ART * 4);
+for (let at = 0; at < ART * ART; at += 1) {
+  sprite.set(inks[art[Math.floor(at / ART / 7)][Math.floor((at % ART) / 7)]], 4 * at);
+}
+const pixelTracer = await sublime.openTracer({ width: ART, height: ART, data: sprite });
+const squares = await pixelTracer.trace({ shapes: "pixels" });
+check(squares.pixel_size === 7 && squares.warnings.length === 0, `its grid: ${squares.pixel_size} ${squares.message}`);
+check(squares.svg.includes('width="42" height="42" viewBox="0 0 6 6"'), "a unit is a square");
+check(squares.colors.join() === "#141428,#d2323c,#ffffff5a", `its colours: ${squares.colors}`);
+const mixed = await pixelTracer.trace({ shapes: "pixels", smoothing: 5 });
+check(mixed.status === "failed" && mixed.message.includes("shapes"), `pixels take no smoothing: ${mixed.message}`);
+check((await pixelTracer.trace()).pixel_size === undefined, "curves have no pixel size");
+pixelTracer.close();
+
 const formats = await sublime.formats();
 const names = formats.find((format) => format.id === "svg").write_options.map((option) => option.name).join();
-check(names === "colors,threshold,smoothing,corners,despeckle", `svg's options: ${names}`);
+check(names === "shapes,colors,threshold,smoothing,corners,despeckle", `svg's options: ${names}`);
 const paths = await sublime.paths();
 check(paths.some((path) => path.from === "png" && path.to === "svg"), "png -> svg is a path");
 

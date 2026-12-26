@@ -231,8 +231,9 @@ export class Sublime {
    * `trace(options, { signal })` resolves with `status: "cancelled"` when
    * a later `trace` on the same tracer (or the signal) has made it stale,
    * so a slider can call it at every move. The options are `convert`'s
-   * into "svg": `colors` ("auto", 2 to 64, or "bw"), `threshold` (0 to
-   * 255, with "bw"), `smoothing`, `corners` (0 to 100) and `despeckle`
+   * into "svg": `shapes` ("curves", or "pixels" for pixel art, which
+   * takes none of the others), `colors` ("auto", 2 to 64, or "bw"), `threshold` (0 to
+   * 255, "local" or "auto", with "bw"), `smoothing`, `corners` (0 to 100) and `despeckle`
    * (pixels). Rejects when the picture cannot be read. Comes with the
    * svg family.
    */
@@ -332,7 +333,8 @@ export class Sublime {
 
   /**
    * An encoder that takes whole RGBA frames one at a time and writes
-   * `format`: "gif", "apng" or "webp" (lossless). `options`: `width` and
+   * `format`: "gif", "apng" or "webp" (lossless, or lossy
+   * with a `quality` of 1 to 100). `options`: `width` and
    * `height`; `plays` (0, the default, is without end); `effort`; for GIF
    * `quality` (1 to 100, default 90) and `dither` ("diffusion", "ordered",
    * "none"), `colors` (2 to 256) and `lossy` (0 to 200), with
@@ -556,6 +558,15 @@ export class Sublime {
    * out (`noVideo`, `noAudio`, `noSubtitles`), pass
    * `dropUnsupported: true` to drop each with a loss, or convert to one of `holdableIn`.
    *
+   * `subtitles` puts subtitle files (SubRip, WebVTT, SubStation Alpha)
+   * into a video ("mp4", "mov", "mkv", "webm"), a track each, as the
+   * command line's `--subtitles` does:
+   * `{ subtitles: [{ file: "film.en.srt", bytes, language, name, default, forced }] }`.
+   * `file` is the file's name, whose extension says what it is and which
+   * gives the language where `language` does not (`film.pt-BR.vtt`);
+   * `bytes` a typed array, an ArrayBuffer or the file's text. `remux`
+   * takes the same, and a `File` as `bytes`.
+   *
    * `input` is a Uint8Array, any other typed array or DataView, or an
    * ArrayBuffer. It is copied into the module's memory once and read
    * there; the array passed in is not kept.
@@ -576,11 +587,11 @@ export class Sublime {
     if (!this.exports) {
       return Sublime.#crashed("Sublime is reloading after a failed conversion; await ready() and retry");
     }
-    const { copy = true, ...flags } = options;
+    const { copy = true, subtitles, ...flags } = options;
     const source = Sublime.#bytes(input, "the input");
     const fromBytes = new TextEncoder().encode(from);
     const toBytes = new TextEncoder().encode(to);
-    const optionBytes = Sublime.#options(flags);
+    const optionBytes = Sublime.#options(flags, this.#subtitles(subtitles));
     const fromPtr = this.#place(fromBytes);
     const toPtr = this.#place(toBytes);
     const inputPtr = this.#place(source);
@@ -802,7 +813,9 @@ export class Sublime {
    * `{ rotate: 90 }`, `{ start: 12.5, end: "1:30" }` (a cut, from the key
    * frame before `start`), `{ layout: "end" }` (the index after the
    * media; the default puts it first, so the file plays while it
-   * downloads). `layout: "fragmented"` is not planned: use `convert`.
+   * downloads), `{ subtitles: [{ bytes: srtFile, language: "en" }] }`
+   * (subtitle files put in, as `convert` takes them; `bytes` may be a
+   * `File` too). `layout: "fragmented"` is not planned: use `convert`.
    *
    * Resolves to `{ status, message, warnings, losses, crashed, pieces,
    * size, blob, writeTo }`, statuses as `convert`'s. `pieces` is the new
@@ -1137,10 +1150,17 @@ export class Sublime {
    * (`remux`, `createMuxer`, the encoders), so there is one place that
    * knows the names.
    */
-  static #options(flags) {
-    return new TextEncoder().encode(
-      Object.entries(flags).map(([key, value]) => `${key}=${value}`).join("\n"),
-    );
+  static #options(flags, more = "") {
+    const lines = Object.entries(flags).map(([key, value]) => `${key}=${value}`);
+    return new TextEncoder().encode([...lines, more].filter(Boolean).join("\n"));
+  }
+
+  /** `convert`'s `subtitles` as option lines. Without the containers no conversion uses it, and the module says so. */
+  #subtitles(files) {
+    if (this.#mediaCode) {
+      return this.#mediaCode.subtitleLines(files);
+    }
+    return files?.length > 0 ? "subtitles=files" : "";
   }
 
   /** What a conversion left in the module, as `convert` returns it. */

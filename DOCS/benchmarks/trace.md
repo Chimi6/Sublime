@@ -1,6 +1,6 @@
 # Picture -> SVG (tracing)
 
-**Latest** (2026-12-23): closer to the drawing than potrace and vtracer at every size, in fewer nodes than vtracer's defaults on flat drawings; a slider's step at a megapixel in 5 to 20 ms
+**Latest** (2026-12-25): pages in shadow traced in black and white with nothing made up; closer to the drawing than potrace and vtracer at every size, in fewer nodes than vtracer's defaults on flat drawings; a slider's step at a megapixel in 5 to 20 ms
 
 ## Purpose
 
@@ -89,3 +89,34 @@ The first run of a page is some times that: the engine compiles the module's
 code as it is first used. Of the pictures made to be slow (random bits, noise
 at 64 colours with `--despeckle 0`, combs, zigzags and nested rings of 2.25
 megapixels) the slowest took 2.3 s on the command line and wrote 1.9 MB.
+
+## Paper under uneven light, 2026-12-25
+
+`scripts/trace-check/paper.py`: 21 pages of handwriting, print, pencil, a
+marker and a logo of large solid shapes, drawn, then lit as a photo has it (a
+soft or hard shadow that takes half the value, a fall of the light to 40%, both),
+with paper texture, noise and a blur, saved as JPEGs at quality 88 and traced
+with `--colors bw`. "Missed" and "made up" are pixels in percent of the page's
+ink, those at an edge not counted. These pages are made, not photographed.
+
+| Page | One threshold (1.10.1): missed, made up | Now | Shapes, before | Now |
+|---|---|---|---|---|
+| handwriting, soft shadow | 0.00, 639 | 0.00, 0.00 | 101 | 230 |
+| handwriting, shadow and falloff | 0.00, 645 | 0.00, 0.00 | 104 | 230 |
+| the same, rough paper and noise | 0.08, 639 | 0.08, 0.00 | 85 | 212 |
+| pencil, soft shadow | 0.00, 642 | 0.01, 0.00 | 96 | 231 |
+| marker, soft shadow | 0.00, 104 | 0.01, 0.00 | 59 | 139 |
+| print, falloff | 0.00, 906 | 0.00, 0.06 | 1,429 | 1,360 |
+| print 13 pixels tall, soft shadow | 0.04, 1,154 | 0.02, 0.00 | 939 | 1,312 |
+| logo, hard shadow | 0.00, 81 | 0.00, 0.00 | 36 | 9 |
+| 3600 by 2700, shadow and falloff | 0.04, 739 | 0.10, 0.01 | 100 | 230 |
+
+Pages under even light are traced to the same bytes as before. So are, with
+`--colors bw`, at `--threshold 90` and with no option, 900 pictures of 180
+Breeze icons (on white, on a gradient, and both as JPEGs), and with `bw`
+114 photos and wallpapers (Kodak's 24 among them): none is taken for a page.
+
+What it costs, in instructions (user space, the whole command, commit before
+against this): a drawing with `bw` 5% fewer, a page under even light 0.2% more,
+a page in shadow 1.5% to 8% more, a photo 3%; without `bw`, or at a threshold
+given, within 0.7%. Times could not be told apart, other work running beside.

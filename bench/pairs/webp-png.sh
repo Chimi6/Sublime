@@ -3,7 +3,8 @@
 # jpeg-png pair's 4000 by 4000 RGB photo and flat images; the WebP inputs
 # are libwebp's (through Pillow): lossless at its default effort, and
 # lossy at quality 80. Decode reads the WebP and writes PNG; encode reads
-# the PNG and writes lossless WebP. References: the image crate
+# the PNG and writes lossless WebP, and lossy at quality 80 when cwebp is
+# there to compare with (its default method, with threads). References: the image crate
 # (image-webp) with the png crate at its Default level. libwebp's own
 # lossless size is recorded as context for the encoder's ratio. A stock
 # image at bench/data/stock.webp (or $SUBLIME_STOCK_WEBP) adds [stock]
@@ -53,6 +54,14 @@ image.save('$data/w$shape-lossy.webp', quality=80)
     crates="$(time_cmd crates "$bench" webp-png crates-png-webp "$png" "$data/out-$shape-crates.webp")"
     row "png -> webp (lossless), ${shape} ($(mb "$png_bytes") MB in + $(mb "$pixels") MB of pixels): throughput (MB/s of input plus pixels)" "$(mbps "$handled" "$(seconds_of "$ours")")" "$(mbps "$handled" "$(seconds_of "$crates")") (png + image)" "$(pass "$(echo "$(seconds_of "$ours") <= $(seconds_of "$crates")" | bc -l)")"
     row "png -> webp (lossless), ${shape}: peak memory (MB)" "$(rss_mb "$(rss_of "$ours")")" "$(rss_mb "$(rss_of "$crates")") (png + image)" "$(pass "$(echo "$(rss_of "$ours") <= $(rss_of "$crates")" | bc -l)")"
+    if command -v cwebp >/dev/null; then
+      local lossy
+      ours="$(time_cmd ours "$sublime" -q convert "$png" "$data/out-$shape-ours-lossy.webp" --quality 80)"
+      lossy="$(time_cmd cwebp cwebp -quiet -mt -q 80 "$png" -o "$data/out-$shape-cwebp.webp")"
+      row "png -> webp (quality 80), ${shape}: throughput (MB/s of input plus pixels)" "$(mbps "$handled" "$(seconds_of "$ours")")" "$(mbps "$handled" "$(seconds_of "$lossy")") (cwebp -mt)" "$(pass "$(echo "$(seconds_of "$ours") <= $(seconds_of "$lossy")" | bc -l)")"
+      row "png -> webp (quality 80), ${shape}: peak memory (MB)" "$(rss_mb "$(rss_of "$ours")")" "$(rss_mb "$(rss_of "$lossy")") (cwebp -mt)" "$(pass "$(echo "$(rss_of "$ours") <= $(rss_of "$lossy")" | bc -l)")"
+      row "png -> webp (quality 80), ${shape}: output size (MB) [extra]" "$(mb "$(wc -c < "$data/out-$shape-ours-lossy.webp" | tr -d ' ')")" "$(mb "$(wc -c < "$data/out-$shape-cwebp.webp" | tr -d ' ')") (cwebp)" "n/a"
+    fi
     row "png -> webp (lossless), ${shape}: output size (MB) [extra]" "$(mb "$(wc -c < "$data/out-$shape-ours.webp" | tr -d ' ')")" "$(mb "$(wc -c < "$data/out-$shape-crates.webp" | tr -d ' ')") (image); $(mb "$(wc -c < "$data/w$shape-lossless.webp" | tr -d ' ')") (libwebp, default effort)" "n/a"
   done
 

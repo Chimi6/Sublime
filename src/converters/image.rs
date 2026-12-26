@@ -147,14 +147,15 @@ impl Converter for ImagePair {
             (ImageFormat::Pdf, ImageFormat::Jpeg, _) => {
                 let mut pdf = Vec::new();
                 input.read_to_end(&mut pdf)?;
-                let embedded = page_jpeg(&pdf, context.options.page).map_err(|failure| {
-                    ConvertError::Malformed {
+                let page = context.options.page;
+                let embedded =
+                    page_jpeg(&pdf, page).map_err(|failure| ConvertError::Malformed {
                         location: Location::default(),
                         message: failure.0,
-                    }
-                })?;
-                if let Some(jpeg) = embedded.filter(|_| !resizes) {
+                    })?;
+                if let Some((jpeg, notes)) = embedded.filter(|_| !resizes) {
                     output.write_all(&jpeg)?;
+                    report_pdf_notes(notes, self.name, context);
                     return Ok(());
                 }
                 let mut bytes = &pdf[..];
@@ -255,6 +256,11 @@ impl ImagePair {
 #[cfg(any(feature = "pdf-render", not(feature = "trimmed")))]
 mod pages;
 
+/// What `--quality` costs a WebP, which is lossless without it.
+pub(super) fn lossy_webp(quality: u8) -> String {
+    format!("the picture is coded lossy at quality {quality}, its colour at half the resolution")
+}
+
 /// What fills a writer's sink with an image: a reader, or pixels in hand.
 type Feed<'a> = dyn FnMut(&mut dyn RowSink, &mut Context<'_>) -> Result<(), ConvertError> + 'a;
 
@@ -294,8 +300,14 @@ fn write_rows(
             feed(&mut rows, context)
         }
         ImageFormat::Webp => {
-            let mut rows = WebpRows::new(output).with_effort(effort);
-            feed(&mut rows, context)
+            let mut rows = WebpRows::new(output)
+                .with_effort(effort)
+                .with_quality(context.options.quality);
+            feed(&mut rows, context)?;
+            if let Some(quality) = context.options.quality {
+                context.loss("webp", Location::default(), lossy_webp(quality));
+            }
+            Ok(())
         }
         ImageFormat::Qoi => {
             let mut rows = QoiRows::new(output);
@@ -303,7 +315,12 @@ fn write_rows(
         }
         ImageFormat::Netpbm(kind) => {
             let mut rows = NetpbmRows::new(output, kind);
-            feed(&mut rows, context)
+            feed(&mut rows, context)?;
+            if let Some(loss) = rows.loss() {
+                let name = if kind == Kind::Pbm { "pbm" } else { "pgm" };
+                context.loss(name, Location::default(), loss);
+            }
+            Ok(())
         }
         ImageFormat::Tga => {
             let mut rows = TgaRows::new(output);
@@ -313,7 +330,11 @@ fn write_rows(
             let mut rows = IcoRows::new(output)
                 .with_effort(effort)
                 .with_sizes(context.options.resize.sizes.clone());
-            feed(&mut rows, context)
+            feed(&mut rows, context)?;
+            if let Some(loss) = rows.loss() {
+                context.loss("ico", Location::default(), loss);
+            }
+            Ok(())
         }
         ImageFormat::Tiff => {
             let mut rows = TiffRows::new(output).with_effort(effort);
@@ -343,7 +364,11 @@ fn write_rows(
                 .unwrap_or(crate::io::heif::write::DEFAULT_QUALITY);
             let mut rows =
                 crate::io::heif::write::HeicRows::new(output, quality).with_effort(effort);
-            feed(&mut rows, context)
+            feed(&mut rows, context)?;
+            if let Some(loss) = rows.loss() {
+                context.loss("heic", Location::default(), loss);
+            }
+            Ok(())
         }
         #[cfg(not(any(feature = "svg", not(feature = "trimmed"))))]
         ImageFormat::Svg => Err(ConvertError::Unsupported(
@@ -353,7 +378,9 @@ fn write_rows(
         ImageFormat::Svg => {
             let mut gather = Gather::default();
             feed(&mut gather, context)?;
-            let drawing = Tracer::new(gather).trace(&context.options.trace);
+            let drawing = Tracer::new(gather)
+                .trace(&context.options.trace)
+                .map_err(|refused| ConvertError::Unsupported(refused.to_string()))?;
             for warning in drawing.notes.warnings() {
                 context.warning(warning);
             }
@@ -977,8 +1004,16 @@ fn report_netpbm_notes(notes: NetpbmNotes, name: &'static str, context: &mut Con
             "16-bit samples reduced to 8 bits",
         );
     }
+    if notes.others > 0 {
+        let what = format!(
+            "the first picture is kept and {} more are dropped",
+            notes.others
+        );
+        context.loss(name, Location::default(), what);
+    }
 }
 
+/// The other sizes are the same picture, so a warning.
 fn report_ico_notes(notes: IcoNotes, context: &mut Context<'_>) {
     if notes.others > 0 {
         context.warning(format!(
@@ -992,11 +1027,34 @@ fn report_ico_notes(notes: IcoNotes, context: &mut Context<'_>) {
 }
 
 fn report_tiff_notes(notes: TiffNotes, name: &'static str, context: &mut Context<'_>) {
-    if notes.other_pages > 0 {
-        context.warning(format!(
+    let others = &notes.others;
+    if others.pages > 0 {
+        let what = format!(
             "the first page is kept and {} more are dropped",
-            notes.other_pages
-        ));
+            others.pages
+        );
+        context.loss(name, Location::default(), what);
+    }
+    if others.masks > 0 {
+        let what = format!("{} transparency masks are not applied", others.masks);
+        context.loss(name, Location::default(), what);
+    }
+    if others.copies > 0 {
+        context.warning(format!("{} smaller copies are dropped", others.copies));
+    }
+    if notes.extra_channels > 0 {
+        let what = format!(
+            "{} channels beyond the colors are dropped",
+            notes.extra_channels
+        );
+        context.loss(name, Location::default(), what);
+    }
+    if notes.fine_palette {
+        context.loss(
+            name,
+            Location::default(),
+            "the palette's 16-bit colors reduced to 8 bits",
+        );
     }
     if notes.sixteen_bit {
         context.loss(
@@ -1066,9 +1124,25 @@ fn report_heif_notes(notes: HeifNotes, name: &'static str, context: &mut Context
         );
     }
     if notes.other_images > 0 {
-        context.warning(format!(
+        let what = format!(
             "the primary image is read and {} other images are dropped",
             notes.other_images
+        );
+        context.loss(name, Location::default(), what);
+    }
+    if notes.sequence {
+        context.loss(
+            name,
+            Location::default(),
+            "the still picture is read and the file's image sequence is dropped",
+        );
+    }
+    // Nearly every phone's photograph has one, and the picture is whole
+    // without it.
+    if notes.auxiliary_images > 0 {
+        context.warning(format!(
+            "{} images that belong to the picture are dropped (depth maps, HDR gain maps, mattes)",
+            notes.auxiliary_images
         ));
     }
 }
@@ -1286,7 +1360,9 @@ static CODECS: [Codec; CODEC_COUNT] = [
     Codec {
         format: &formats::PBM,
         kind: ImageFormat::Netpbm(Kind::Pbm),
-        read: Some(Fidelity::Lossless),
+        read: Some(Fidelity::Conditional(
+            "the first picture of a file that holds several is read",
+        )),
         read_frames: None,
         write: Some(Fidelity::Lossy(
             "black and white: color becomes luma, alpha is flattened onto white, and gray below half is black",
@@ -1333,7 +1409,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
         format: &formats::TIFF,
         kind: ImageFormat::Tiff,
         read: Some(Fidelity::Conditional(
-            "the first page is read, turned upright by its Orientation tag; 16-bit gray and RGB stay 16-bit into PNG, TIFF, and Netpbm and become 8-bit elsewhere; CMYK becomes RGB, and metadata (resolution, EXIF, ICC, XMP) is dropped",
+            "the first page is read, turned upright by its Orientation tag; 16-bit gray and RGB stay 16-bit into PNG, TIFF, and Netpbm and become 8-bit elsewhere, as a palette's colors do everywhere; CMYK becomes RGB; further pages, transparency masks, and channels beyond color and alpha are dropped, and metadata (resolution, EXIF, ICC, XMP) is dropped",
         )),
         read_frames: None,
         write: Some(Fidelity::Lossless),
@@ -1363,7 +1439,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
         format: &formats::HEIC,
         kind: ImageFormat::Heic,
         read: Some(Fidelity::Conditional(
-            "the primary image is read with its crop, rotation, mirroring, and alpha applied; 10-bit samples become 16-bit in PNG, TIFF, and Netpbm and 8-bit elsewhere; the color profile and Exif are carried into PNG, JPEG, and HEIC and dropped elsewhere",
+            "the primary image is read with its crop, rotation, mirroring, and alpha applied, and the file's other pictures, image sequence, depth maps, and HDR gain maps are dropped; 10-bit samples become 16-bit in PNG, TIFF, and Netpbm and 8-bit elsewhere; the color profile and Exif are carried into PNG, JPEG, and HEIC and dropped elsewhere",
         )),
         read_frames: None,
         write: Some(Fidelity::Lossy(
@@ -1390,7 +1466,7 @@ static CODECS: [Codec; CODEC_COUNT] = [
     },
 ];
 
-const NETPBM_READ: &str = "samples wider than 8 bits (maxval over 255) are scaled to 16 bits into PNG, TIFF, and Netpbm and to 8 bits elsewhere";
+const NETPBM_READ: &str = "the first picture of a file that holds several is read; samples wider than 8 bits (maxval over 255) are scaled to 16 bits into PNG, TIFF, and Netpbm and to 8 bits elsewhere";
 
 /// The worse of two fidelities, carrying both texts when both lose.
 fn combine(read: &Fidelity, write: &Fidelity) -> Fidelity {

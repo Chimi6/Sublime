@@ -226,6 +226,48 @@ fn a_click_keeps_its_height_wherever_it_falls() {
     }
 }
 
+/// Bursts of noise a millisecond long out of silence, one at every other
+/// place of the stretch between two blocks (512 to 576 samples into a
+/// frame), where the slope of a long block before the short one reached
+/// over them: nothing is heard before any of them but within the reach
+/// of a short window.
+#[test]
+fn an_attack_between_two_blocks_has_no_echo_before_it() {
+    const BURSTS: usize = 40;
+    const APART: usize = 6 * 1024 + 2;
+    const LENGTH: usize = 44;
+    const FIRST: usize = 2 * 1024 + 504;
+    let frames = (BURSTS + 1) * APART;
+    let starts = (0..BURSTS).map(|burst| FIRST + burst * APART);
+    let mut seed = 11u32;
+    let mut samples = vec![0.0f32; frames];
+    for sample in starts.clone().flat_map(|start| start..start + LENGTH) {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        samples[sample] = (seed >> 16) as f32 / 65_536.0 - 0.5;
+    }
+    for bitrate in [48, 64, 128] {
+        let options = options(None, Some(bitrate), Effort::Balanced);
+        let bytes = encode(&formats::AAC, 44_100, 1, &samples, &options).expect("it encodes");
+        let decoded = decode_adts(&bytes).ints;
+        let energy = |from: usize, to: usize| -> f64 {
+            let heard = decoded[from + 1024..to + 1024].iter();
+            heard
+                .map(|sample| (f64::from(*sample) / 32_768.0).powi(2))
+                .sum()
+        };
+        for start in starts.clone() {
+            let before = energy(start - 1000, start - 256);
+            let burst = energy(start, start + LENGTH);
+            let level = 10.0 * (before / burst).max(1e-12).log10();
+            assert!(
+                level < -60.0,
+                "{bitrate} kbps, the burst at {} of a frame: {level:.1} dB before it",
+                start % 1024
+            );
+        }
+    }
+}
+
 /// A constant rate is the rate asked for, through the reservoir.
 #[test]
 fn a_constant_rate_holds_its_rate() {

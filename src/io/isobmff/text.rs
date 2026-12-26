@@ -504,13 +504,12 @@ fn timed_sample<'c>(cues: impl Iterator<Item = &'c Cue>, size: u8, lost: &mut Lo
 }
 
 /// The cues of a text track of `movie`, on the movie's clock as its edit
-/// list places them, in order of their start; `None` for a track of no
+/// list places them (`remux::settle_starts`), in order of their start; `None` for a track of no
 /// text read here. Every sample is asked for before a read that failed is
 /// reported, so that a source fed by its reads learns of all it lacks.
 fn cues_of(
     table: &TrackTable,
     movie_timescale: u32,
-    base: (i64, u32),
     source: &mut dyn Source,
     lost: &mut Lost,
 ) -> Result<Option<Vec<Cue>>, MediaError> {
@@ -537,15 +536,7 @@ fn cues_of(
     let mut held = 0u64;
     let mut failed = None;
     let mut buffer = Vec::new();
-    // A track with an edit list counts from its first sample, one without
-    // from the movie's first (a fragmented file may start late).
-    let mut start = if track.edits.is_empty() {
-        table
-            .start
-            .saturating_sub(rescale(base.0, base.1, track.timescale))
-    } else {
-        0
-    };
+    let mut start = 0i64;
     for sample in &table.samples {
         let end = start.saturating_add(i64::from(sample.duration));
         held += u64::from(sample.size);
@@ -577,20 +568,10 @@ fn cues_of(
     Ok(Some(cues))
 }
 
-/// Where the movie's first track starts: not at zero in a fragmented file
-/// cut from a longer one.
-fn base_of(movie: &Movie) -> (i64, u32) {
-    movie
-        .tracks
-        .iter()
-        .map(|table| (table.start, table.track.timescale))
-        .min_by(|left, right| crate::media::earlier(left.0, left.1, right.0, right.1))
-        .unwrap_or((0, 1))
-}
-
 /// Puts a text track of `cues`, in order of their start on the movie's
 /// clock, into `movie` for a file of `flavor`, as `track` describes it:
-/// a table whose samples are in `Movie::made`.
+/// a table whose samples are in `Movie::made`. The movie's tracks count
+/// from its start (`remux::settle_starts`).
 pub fn add_track(
     movie: &mut Movie,
     mut track: Track,
@@ -624,7 +605,6 @@ pub fn add_track(
         movie.made.extend_from_slice(&sample.data);
     }
     lost.append(&lane.lost);
-    let base = base_of(movie);
     track.native = Some(Native::SampleEntry(entry));
     track.duration = Some(length);
     let in_movie = |ticks: i64| rescale(ticks, TIMESCALE, movie.timescale).max(0) as u64;
@@ -643,7 +623,7 @@ pub fn add_track(
     Ok(TrackTable {
         track,
         samples,
-        start: rescale(base.0, base.1, TIMESCALE),
+        start: 0,
         matrix: look.matrix,
         flags: look.flags,
         layer: look.layer,
@@ -667,7 +647,9 @@ pub fn add_track(
 
 /// Rewrites the text tracks of `movie` that a file of `flavor` has no
 /// description for as `tx3g`: QuickTime's own `text` into MP4, WebVTT into
-/// a QuickTime file. What that loses is said in the sentences returned.
+/// a QuickTime file. The movie's tracks count from its start
+/// (`remux::settle_starts`). What that loses is said in the sentences
+/// returned.
 pub fn cross(
     movie: &mut Movie,
     flavor: Flavor,
@@ -677,7 +659,6 @@ pub fn cross(
     if movie.flavor == flavor {
         return Ok(Vec::new());
     }
-    let base = base_of(movie);
     let mut failed = None;
     for index in 0..movie.tracks.len() {
         let table = &movie.tracks[index];
@@ -689,7 +670,7 @@ pub fn cross(
         if track.kind != TrackKind::Subtitle || track.chapters || !foreign {
             continue;
         }
-        let cues = match cues_of(table, movie.timescale, base, source, &mut lost) {
+        let cues = match cues_of(table, movie.timescale, source, &mut lost) {
             Ok(Some(cues)) => cues,
             Ok(None) => continue,
             Err(error) => {

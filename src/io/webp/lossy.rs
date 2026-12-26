@@ -20,7 +20,7 @@ fn fail<T>(message: &str) -> Result<T, WebpError> {
 /// The VP8 boolean entropy decoder, in libwebp's form: `range` holds the
 /// range minus one, `value` a window of up to 64 bits of which `bits`
 /// plus eight are valid.
-struct BoolDecoder<'a> {
+pub(super) struct BoolDecoder<'a> {
     data: &'a [u8],
     position: usize,
     value: u64,
@@ -30,7 +30,7 @@ struct BoolDecoder<'a> {
 }
 
 impl<'a> BoolDecoder<'a> {
-    fn new(data: &'a [u8]) -> BoolDecoder<'a> {
+    pub(super) fn new(data: &'a [u8]) -> BoolDecoder<'a> {
         let mut decoder = BoolDecoder {
             data,
             position: 0,
@@ -67,7 +67,7 @@ impl<'a> BoolDecoder<'a> {
         }
     }
 
-    fn bit(&mut self, probability: u8) -> bool {
+    pub(super) fn bit(&mut self, probability: u8) -> bool {
         self.token(probability)
     }
 
@@ -139,7 +139,7 @@ const B_HD_PRED: u8 = 8;
 const B_HU_PRED: u8 = 9;
 
 /// RFC 6386's `bmode_tree`: pairs of branches, leaves as negated modes.
-const BMODE_TREE: [i8; 18] = [
+pub(super) const BMODE_TREE: [i8; 18] = [
     -(B_DC_PRED as i8),
     2,
     -(B_TM_PRED as i8),
@@ -162,7 +162,7 @@ const BMODE_TREE: [i8; 18] = [
 
 /// A 16x16 or chroma mode's equivalent 4x4 mode, for the contexts of
 /// neighboring 4x4 blocks.
-fn as_bmode(mode: u8) -> u8 {
+pub(super) fn as_bmode(mode: u8) -> u8 {
     match mode {
         V_PRED => B_VE_PRED,
         H_PRED => B_HE_PRED,
@@ -171,12 +171,12 @@ fn as_bmode(mode: u8) -> u8 {
     }
 }
 
-const ZIGZAG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
-const BANDS: [usize; 17] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0];
-const CAT3: [u8; 3] = [173, 148, 140];
-const CAT4: [u8; 4] = [176, 155, 140, 135];
-const CAT5: [u8; 5] = [180, 157, 141, 134, 130];
-const CAT6: [u8; 11] = [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129];
+pub(super) const ZIGZAG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+pub(super) const BANDS: [usize; 17] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0];
+pub(super) const CAT3: [u8; 3] = [173, 148, 140];
+pub(super) const CAT4: [u8; 4] = [176, 155, 140, 135];
+pub(super) const CAT5: [u8; 5] = [180, 157, 141, 134, 130];
+pub(super) const CAT6: [u8; 11] = [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129];
 
 /// Dequantization factors of one segment: `[dc, ac]` for luma, the
 /// second-order luma block, and chroma.
@@ -457,7 +457,7 @@ fn large_value(tokens: &mut BoolDecoder<'_>, p: &[u8]) -> i32 {
 
 // ---------------------------------------------------------- transforms
 
-fn inverse_wht(input: &[i16; 16], out: &mut [i16]) {
+pub(super) fn inverse_wht(input: &[i16; 16], out: &mut [i16]) {
     let mut tmp = [0i32; 16];
     for i in 0..4 {
         let a0 = i32::from(input[i]) + i32::from(input[12 + i]);
@@ -495,7 +495,7 @@ fn mul2(a: i32) -> i32 {
 
 /// Adds the inverse DCT of `input` to the 4x4 block at `at` in `buffer`
 /// (libwebp's `TransformOne`, with its DC-only shortcut).
-fn add_idct(input: &[i16], buffer: &mut [u8], at: usize, stride: usize) {
+pub(super) fn add_idct(input: &[i16], buffer: &mut [u8], at: usize, stride: usize) {
     if input[1..16].iter().all(|coefficient| *coefficient == 0) {
         let dc = (i32::from(input[0]) + 4) >> 3;
         if dc != 0 {
@@ -545,12 +545,12 @@ const ORIGIN_LUMA: usize = LUMA_STRIDE + 1;
 const ORIGIN_CHROMA: usize = CHROMA_STRIDE + 1;
 
 #[inline(always)]
-fn avg3(a: u8, b: u8, c: u8) -> u8 {
+pub(super) fn avg3(a: u8, b: u8, c: u8) -> u8 {
     ((u32::from(a) + 2 * u32::from(b) + u32::from(c) + 2) >> 2) as u8
 }
 
 #[inline(always)]
-fn avg2(a: u8, b: u8) -> u8 {
+pub(super) fn avg2(a: u8, b: u8) -> u8 {
     ((u32::from(a) + u32::from(b) + 1) >> 1) as u8
 }
 
@@ -573,7 +573,7 @@ fn fill(buffer: &mut [u8], at: usize, stride: usize, size: usize, value: u8) {
 
 /// A 16x16 luma or 8x8 chroma prediction; DC takes the frame edges into
 /// account (libwebp's `CheckMode`).
-fn predict_block(
+pub(super) fn predict_block(
     buffer: &mut [u8],
     at: usize,
     stride: usize,
@@ -628,7 +628,7 @@ fn predict_block(
 }
 
 /// One 4x4 luma prediction at `at` in the luma work buffer.
-fn predict_4x4(buffer: &mut [u8], at: usize, mode: u8) {
+pub(super) fn predict_4x4(buffer: &mut [u8], at: usize, mode: u8) {
     let s = LUMA_STRIDE;
     let top = |i: usize| buffer[at - s + i];
     let left = |i: usize| buffer[at + i * s - 1];

@@ -59,6 +59,92 @@ median wall clock of the whole process, peak resident memory from GNU
 
 ## Results
 
+### 2026-12-25, lossy WebP, and a smaller lossless one (not the standard rows)
+
+Branch `feat/webp-lossy`, Intel Core i7-13700K, against libwebp 1.6's
+`cwebp`. The pair was not rerun (other builds shared the machine).
+
+**Bytes at the same quality, lossy.** Each picture is written at qualities
+30, 50, 65, 75, 85 and 92 by both, decoded, and measured; the figure is the
+mean difference in size between the two curves where they overlap (BD-rate),
+averaged over the pictures. Negative is smaller than `cwebp`'s default,
+`-m 4`. The settings were tuned on the Kodak set and some screenshots; the
+CLIC photographs were held out.
+
+| | Kodak, 24 photographs | | | CLIC, 20 photographs | | | 17 screenshots and drawings | | |
+|---|---|---|---|---|---|---|---|---|---|
+| | SSIMULACRA2 | PSNR | SSIM | SSIMULACRA2 | PSNR | SSIM | SSIMULACRA2 | PSNR | SSIM |
+| `--effort fast` | -6.1% | +1.7% | +1.6% | -6.5% | +2.1% | +1.6% | -5.7% | +4.4% | -0.1% |
+| balanced | -7.1% | -0.6% | -0.1% | -7.6% | +0.1% | -0.2% | -6.7% | +2.5% | -1.9% |
+| `--effort max` | -7.5% | -1.6% | -2.8% | -8.3% | -0.8% | -3.1% | -7.8% | +1.3% | -4.0% |
+| `cwebp -m 6` | -5.0% | -2.4% | -0.5% | -5.3% | -2.6% | -1.0% | -2.3% | -1.3% | -0.1% |
+
+The gain is in what SSIMULACRA2 sees: errors in fine detail weigh less in
+the trellis, and steps are finer where a picture is smooth. By PSNR the two
+encoders are level, and on drawings `cwebp` is a little ahead.
+
+**Edges of blocks.** SSIMULACRA2 rates a weak loop filter up to 15% ahead of
+`cwebp`, with blocks plain to see on skin and in blurred backgrounds: it is
+not enough to tune by alone. So the filter is set by the step across the edges
+of macroblocks where the source is smooth (its own steps there average under
+3), over the step inside blocks, at the sizes of `cwebp -m 4` at each quality,
+both directions:
+
+| | 30 | 45 | 60 | 75 | 90 |
+|---|---|---|---|---|---|
+| Kodak 3, 7, 11, 15, 19, 23: ours | 1.64 | 1.63 | 1.59 | 1.49 | 1.32 |
+| the same, `cwebp` | 1.64 | 1.61 | 1.60 | 1.55 | 1.38 |
+| the same, ours with the weak filter | 2.56 | 2.75 | 2.74 | 2.48 | 2.03 |
+
+The ratio also rises when the inside of a block is smoother, which is no
+fault; the step at the edges alone (0.81 against 0.84 at 60) and the step of
+the error there say the same as it here.
+
+**Speed, lossy, quality 75.** 2026-12-26, the release build of 1.11.0.
+Processor time of the whole command from PNG, held to one performance core,
+the least of 5 to 7 interleaved runs, in milliseconds. Other jobs were running
+(load average 25 to 35), so the ratios are worth more than the times, and the
+table is to be taken again on a quiet machine.
+
+| | 3 photographs, 768x512 | a photograph, 2048x1361 | 3 screenshots |
+|---|---|---|---|
+| `--effort fast` | 141 | 287 | 202 |
+| balanced | 184 | 518 | 287 |
+| `cwebp -m 4` | 112 | 371 | 175 |
+| lossless (no `--quality`), 1.10.1 | 39 to 41 | 76 to 81 | 43 to 45 |
+| lossless (no `--quality`), 1.11.0 | 42 | 76 | 47 |
+
+On one core the default takes 1.4 to 1.65 times what `cwebp`'s default does.
+Lossless at the default effort is as fast as it was. In the browser's fast
+module (Node, one core, the same load) 12 megapixels at quality 80 take 3.1 s,
+2.2 s at `effort: "fast"`; in the small module, which has no SIMD, 17 s.
+
+**Animations** at quality 75, against `gif2webp -lossy -q 75` (mean squared
+error against the GIF's frames in brackets):
+
+| | ours | `gif2webp` | `gif2webp -mixed` |
+|---|---|---|---|
+| a zoom over a photograph, 24 frames of 480x320 | 837,980 (60.8) | 937,392 (55.8) | 937,392 |
+| a test chart, 20 frames of 320x240 | 50,630 (204.1) | 73,486 (187.5) | 56,470 |
+
+Ours tries a lossless frame as well where there are few colours, and takes
+longer for it. `webpinfo` finds no error in them, and Pillow (libwebp's
+animation decoder) composes the right number of frames with the same alpha.
+
+**Bytes, lossless.** Totals; every file was read back to the same pixels by
+our reader and by `dwebp`.
+
+| | 10 Kodak photographs | 17 screenshots and drawings |
+|---|---|---|
+| balanced, as in 1.10.1 | 5,172,054 | 1,499,352 |
+| `--effort max` | 4,749,170 (-8.2%) | 1,068,532 (-28.7%) |
+| `cwebp -lossless -z 6` | 4,830,246 | 1,119,208 |
+| `cwebp -lossless -z 9` | 4,762,150 | 1,058,642 |
+
+The default effort writes the bytes 1.10.1 did. A light search with copies from
+any distance was tried there for drawings: 18% smaller, for three to six times
+the processor time, so it was taken out. On kodim05, `--effort max` took 1.0 s, `-z 6` 0.3 s and `-z 9` 5.7 s.
+
 ### 2026-12-08, the encoder on threads (instruction counts, not the standard rows)
 
 The pair was not rerun: other builds were running on the machine (load

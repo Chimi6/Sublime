@@ -132,7 +132,8 @@ Each entry of a format's `read_options` and `write_options`:
   `values`, the strings allowed), or `text` (`sizes` is sizes between
   commas; an array of numbers is joined so).
 - `default`: what is used when the option is absent, where that is one
-  fixed value (`quality` differs by format; `effort` is `balanced`).
+  fixed value (`quality` differs by format, and WebP has none: it is
+  lossless until a quality is given; `effort` is `balanced`).
   Absent otherwise: `sheet` and `page` then read the first or every
   part, and `delimiter` is detected when read and a comma when written.
 - `description`: one line for a label or tooltip.
@@ -143,9 +144,9 @@ the resize options every image writer takes: `width`, `height`,
 `fit` (`contain`, `cover`, `fill`, `inside`), `scale`, and for ICO
 `sizes` (see `DOCS/RESIZING.md`), and those of the media containers:
 `no-audio`, `no-video`, `no-subtitles`, `audio-track`, `strip-metadata`, `rotate`,
-`start`, `end`, `layout` and `drop-unsupported` (see Video and audio
-files below), ADTS's `adts-tags` and M4A's `codec` (see AAC and M4A), and
-SVG's `colors`, `threshold`, `smoothing`, `corners` and `despeckle` (see
+`start`, `end`, `layout`, `drop-unsupported` and `subtitles` (see Video and
+audio files below), ADTS's `adts-tags` and M4A's `codec` (see AAC and M4A), and
+SVG's `shapes`, `colors`, `threshold`, `smoothing`, `corners` and `despeckle` (see
 Tracing a picture into SVG), and
 HTML's `images`, for a document's pictures: `embed` puts them in the page
 as `data:` URIs, `names` makes each `src` the picture's path in the source
@@ -155,7 +156,8 @@ pictures are numbered), and says in `losses` that they are not carried. When
 absent, pictures are embedded, except from EPUB, where `src` is the file
 name alone: a picture book as one string takes far more memory. Two more
 types come with them: `boolean`, and `time` (seconds as a number, or
-`[hours:]minutes:seconds` as text).
+`[hours:]minutes:seconds` as text); and `files`, for `subtitles` alone: an
+array of `{ file, bytes, language, name, default, forced }`.
 For a conversion, offer the source format's `read_options` and the
 target's `write_options`; one that the path chosen does not use comes
 back in `warnings`.
@@ -220,14 +222,15 @@ the loader (`bundles.json` lists it in `files`, and says `tracing: true`).
 
 | Option | Values | Default | |
 |---|---|---|---|
+| `shapes` | `"curves"`, `"pixels"` | `"curves"` | `pixels` is for pixel art (below): every pixel a square in its own colour. It takes none of the options that follow (refused otherwise). |
 | `colors` | `"auto"`, 2 to 64, `"bw"` | `"auto"` | How many colours, transparency not counted; fewer, with a warning, when no more cover an area of their own. `auto`: as many as the picture is found to have, 24 at most by its flat areas. `bw`: black shapes on white. |
-| `threshold` | 0 to 255 | found from the picture | With `bw` only (refused otherwise): what is darker is black. |
+| `threshold` | `"auto"`, `"local"`, 0 to 255 | `"auto"` | With `bw` only (refused otherwise): what is darker is black. A number is for the whole picture; `local` is for each place by the paper around it, for photos and scans of paper with shadows; `auto` is `local` when the picture is a page under uneven light, and else one threshold found from the picture. |
 | `smoothing` | 0 to 100 | 50 | How far a curve may pass from the picture's edge. 0 keeps every wobble; 100 gives the fewest curves. |
 | `corners` | 0 to 100 | 50 | How readily a turn is a sharp corner. 0 rounds them all. |
 | `despeckle` | 0 to 10,000 | 4 | Areas of fewer pixels take the colour around them. |
 
-`formats()` lists them under `svg`'s `write_options` (`colors` as an
-`integer` with `values` for the two words it takes besides).
+`formats()` lists them under `svg`'s `write_options` (`colors` and
+`threshold` as an `integer` with `values` for the words they take besides).
 
 - **`trace(options, { signal })`** resolves to `{ status, svg, bytes,
   message, width, height, colors, nodes, warnings, losses }`: `svg` the
@@ -236,6 +239,16 @@ the loader (`bundles.json` lists it in `files`, and says `tracing: true`).
   `nodes` how many points its lines and curves join at. `status` is
   `"converted-with-loss"` (a tracing always is), `"failed"` with the reason
   in `message` for an option it does not take, or `"cancelled"`.
+- **Pixel art** (`shapes: "pixels"`): nothing is smoothed and no colour lost.
+  Equal pixels that share a side are one square-cornered outline, and the
+  drawing has the picture's own pixels when it is drawn at its size. Art that
+  was enlarged a whole number of times is found by its grid: `pixel_size` in
+  the result is how many of the picture's pixels one square is wide (1 when it
+  was not), and the drawing's units are squares (`viewBox="0 0 16 16"` for a
+  sprite of 16 by 16, whatever `width` is). Such art saved as a JPEG or a
+  lossy WebP is found too, each square in the colour of its middle and colours
+  nearly alike as one, with a warning. A picture whose pixels make over a
+  million corners, or of more than 16 megapixels, ends `"failed"`.
 - **Stale runs end by themselves.** A call to `trace` cancels the run
   before it on the same tracer; so do `close()` and an aborted `signal`.
   The cancelled call resolves with `status: "cancelled"`: nothing is
@@ -403,9 +416,9 @@ const out = sublime.encodeRGBA(img.width, img.height, img.data, "png", { effort:
   bytes, or an `ArrayBuffer`. A view is read from its own offset and
   length. Anything else throws a `TypeError`.
 - **`to`** is any image format Sublime writes: `png`, `jpeg`, `webp`
-  (lossless), `heic`, `tiff`, `bmp`, `qoi`, `tga`, `ico`, `pdf`, `pam`,
+  (lossless, or lossy with a `quality`), `heic`, `tiff`, `bmp`, `qoi`, `tga`, `ico`, `pdf`, `pam`,
   `ppm`, `pgm`, `pbm`. `options` are the target's `write_options`
-  (`quality` for JPEG and HEIC, `effort` for PNG, WebP, HEIC and others,
+  (`quality` for JPEG, HEIC and WebP, `effort` for PNG, WebP, HEIC and others,
   and the resize options `width`, `height`, `fit`, `scale`, and for ICO
   `sizes`, which resize the pixels on their way to the writer as they do
   a file's: `encodeRGBA(w, h, img.data, "jpeg", { width: 320 })` is a
@@ -539,13 +552,14 @@ that rule applied. Play frames by `shownDelay`, write them with `delay` (or
 hand the frame over as it is, which keeps the fraction).
 
 **An encoder** is made by `createAnimationEncoder(format, options)`, `format`
-"gif", "apng" or "webp" (lossless):
+"gif", "apng" or "webp" (lossless, or lossy with a `quality`):
 
 | Option | Meaning |
 |---|---|
 | `width`, `height` | the canvas: every frame is this size |
 | `plays` | how often it plays; 0, the default, is without end |
 | `effort` | `"fast"`, `"balanced"` or `"max"`, as for `convert` |
+| `quality` | WebP: 1 to 100 codes the frames lossy, each lossless instead where that is smaller; exact without it |
 | `quality`, `dither` | GIF, for frames of more than 256 colours: 1 to 100 (default 90), and `"diffusion"`, `"ordered"` or `"none"` |
 | `colors` | GIF: the most colours of a palette, 2 to 256, transparency not counted |
 | `lossy` | GIF: 0 (none, the default) to 200: how much colours may change for a smaller file. 40 halves a film clip |
@@ -1116,6 +1130,7 @@ sublime.convert(bytes, "mkv", "webm", { start: 12.5, end: "1:30" }); // cut, fro
 sublime.convert(bytes, "mov", "mp4", { layout: "fragmented" }); // for Media Source Extensions
 sublime.convert(bytes, "mkv", "vtt");                          // its subtitles, for a <track> beside the video
 sublime.convert(bytes, "srt", "vtt");                          // a subtitle file into the other kind
+sublime.convert(bytes, "mp4", "mp4", { subtitles: [{ file: "film.en.srt", bytes: srt }] }); // a subtitle file put in
 sublime.convert(recording, "webm", "webm");                    // a MediaRecorder file gets its index and length
 ```
 
@@ -1153,6 +1168,7 @@ each, as for any format; a name may be written `noAudio` or
 | `strip-metadata` | boolean | leaves out tags, cover art, creation dates, names, chapter titles, timed-metadata tracks | all |
 | `start`, `end` | time: seconds, or `"[h:]m:s"` | the stretch kept; the picture starts at the key frame at or before `start` (up to one group of pictures early), Opus is cut to the sample, and the output's times start at zero | all, but not into MP4, MOV or M4A from another family: convert first, then cut |
 | `rotate` | `90`, `180`, `270` | turns the picture clockwise, on top of any turn it has; no frame is touched | into MP4 and MOV |
+| `subtitles` | array of files, see Subtitle files below | puts each in as a subtitle track | into MP4, MOV, Matroska and WebM, from any container but an MP3 or ADTS file |
 | `layout` | `faststart`, `end`, `fragmented` | where the index goes: first (the default within MP4, MOV, M4A, so the file plays as it downloads), last, or in pieces | into MP4, MOV, M4A; from Matroska, WebM, Ogg or MPEG-TS the index is written last (or in pieces), and converting the result into its own format moves it to the front |
 
 An option a conversion does not use comes back as a warning (`rotate
@@ -1162,6 +1178,42 @@ come back in `losses` (the status is `converted-with-loss`), as a resize
 does. `DOCS/formats/mp4.md`, `matroska.md`, `ogg.md` and `mpegts.md`
 have what is read and written and what is not, and
 `DOCS/formats/media.md` how the containers meet.
+
+### Subtitle files
+
+`subtitles` puts subtitle files into the video written, a track each, in
+`convert` and `remux` alike, as the command line's `--subtitles` does:
+
+```js
+const out = await sublime.remux(film, "mov", "mp4", {
+  subtitles: [
+    { bytes: srtFile, language: "en", name: "English", default: true }, // a File: its name is known
+    { file: "film.pt-BR.vtt", bytes: vttBytes },                        // the language from the name
+  ],
+});
+```
+
+- `file`: the file's name. Its extension says what the file is (`srt`,
+  `vtt`, `ass`, `ssa`; WebVTT and SubStation Alpha are known by their first
+  bytes too), and messages, warnings and losses name it. A `File` given as
+  `bytes` has its own.
+- `bytes`: a typed array, an `ArrayBuffer`, or the file's text as a string;
+  in `remux` a `Blob` or a `File` as well, which `convert` does not wait for.
+- `language`, `name`, `default`, `forced`: what is said of the track, as
+  `createMuxer`'s `subtitles` take them. Without a `language` the part of
+  the name before the extension gives it when it is one (`film.en.srt`,
+  `film.en.forced.srt`).
+
+The files' tracks come after the source's own; `noSubtitles: true` leaves
+those out and keeps the files'. Times are the source's: a cut takes the cues
+with it. MP4 and MOV get timed text (`tx3g`), WebM WebVTT, Matroska each
+file's own kind (SubStation Alpha as SubRip). What a file loses on the way
+is in `losses`, after its name (`"film.ass: ..."`). An entry of the wrong
+shape throws a `TypeError` that names it (`remux` rejects); a file that is
+no subtitles, or a `language` that is none, is a `failed` result. A target
+without subtitles (`m4a`, `ogg`) takes none and says so in `warnings`. Cues
+made on a page rather than read from a file go in with `createMuxer` (see
+"Subtitle tracks").
 
 ### Errors
 
@@ -2428,8 +2480,8 @@ mux.setPadding(track, padding);                             // known only now
 ## The fast module
 
 The zip holds two builds of the same converter. `sublime.wasm` is built
-for size (3.1 MB, 1.3 MB gzipped) and runs wherever WebAssembly does.
-`sublime-fast.wasm` is built for speed, with 128-bit SIMD (5.0 MB, 1.8 MB
+for size (5.9 MB, 2.6 MB gzipped) and runs wherever WebAssembly does.
+`sublime-fast.wasm` is built for speed, with 128-bit SIMD (9.8 MB, 3.7 MB
 gzipped): it takes half to two thirds of the time on images (a quarter
 for lossless WebP, about half for HEIC encoding) and as little as a third
 on large workbooks and documents, and writes the same bytes. In Firefox
@@ -2483,17 +2535,17 @@ and `sublime-<bundle>-threads.wasm`:
 
 | Bundle | Families (formats) | Small: bytes, gzip, brotli | Fast | Threaded |
 |---|---|---|---|---|
-| `sublime` | every one | 6,041,137, 2,699,670, 2,139,663 | 10,189,643, 3,826,200, 2,885,820 | 9,509,467, 3,786,027, 2,866,294 |
-| `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF, and a GIF's first frame | 589,822, 259,411, 218,158 | 847,567, 330,158, 264,908 | 829,899, 339,724, 275,381 |
-| `sublime-images-heic` | images and heic: the same and HEIC | 896,573, 384,360, 316,472 | 1,389,204, 518,320, 406,670 | 1,461,935, 570,656, 445,536 |
-| `sublime-images-svg` | images and svg: the raster formats, SVG drawn into them, and pictures traced into SVG | 1,170,318, 509,790, 417,113 | 1,804,167, 693,125, 541,399 | 1,707,255, 690,686, 544,817 |
-| `sublime-images-animation` | images and animation: the same, and GIF, APNG and WebP with every frame, read and written (`openAnimation`, `createAnimationEncoder`) | 712,567, 311,316, 258,032 | 1,074,693, 412,609, 325,559 | 1,039,139, 419,903, 334,561 |
-| `sublime-pdf` | pdf-render, pdf and images: PDF pages drawn into the raster formats and, with `openPdf`, for a viewer; images set as PDFs | 1,507,162, 756,827, 640,915 | 2,232,240, 958,124, 775,778 | 2,105,060, 954,039, 781,713 |
-| `sublime-audio` | audio, media and wma: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), WMA (read), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and subtitle files | 1,761,714, 799,162, 646,935 | 3,064,102, 1,138,654, 871,489 | 2,963,772, 1,160,354, 890,821 |
-| `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, subtitle files (SubRip, WebVTT, SubStation Alpha read), and FLAC files as streams (of the audio codecs, only `createAudioEncoder`'s AAC encoder) | 953,161, 436,594, 357,985 | 1,628,310, 617,423, 475,430 | 1,513,932, 615,560, 476,620 |
-| `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists, Excel, OpenDocument spreadsheet | 697,871, 300,100, 247,934 | 1,121,975, 417,778, 325,274 | none |
-| `sublime-data-extra` | data-extra, data and spreadsheets: the same, and SQLite (read), NumPy, vCard, iCalendar | 862,050, 368,664, 302,750 | 1,405,925, 516,709, 398,505 | none |
-| `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,751,556, 1,190,498, 949,756 | 4,331,380, 1,619,067, 1,231,605 | none |
+| `sublime` | every one | 5,886,208, 2,635,388, 2,123,697 | 9,830,215, 3,743,477, 2,841,059 | 9,093,803, 3,684,573, 2,823,152 |
+| `sublime-images` | images: PNG, JPEG, WebP, BMP, TGA, QOI, Netpbm, ICO and CUR, TIFF, and a GIF's first frame | 684,903, 288,036, 239,742 | 1,028,968, 382,310, 303,725 | 1,028,606, 400,358, 319,605 |
+| `sublime-images-heic` | images and heic: the same and HEIC | 963,236, 399,950, 329,061 | 1,513,036, 552,147, 433,065 | 1,579,169, 603,026, 471,940 |
+| `sublime-images-svg` | images and svg: the raster formats, SVG drawn into them, and pictures traced into SVG | 1,263,785, 539,311, 441,315 | 1,977,384, 743,566, 580,049 | 1,889,039, 748,874, 589,617 |
+| `sublime-images-animation` | images and animation: the same, and GIF, APNG and WebP with every frame, read and written (`openAnimation`, `createAnimationEncoder`) | 799,227, 336,603, 278,362 | 1,227,340, 456,761, 358,737 | 1,208,260, 472,057, 372,956 |
+| `sublime-pdf` | pdf-render, pdf and images: PDF pages drawn into the raster formats and, with `openPdf`, for a viewer; images set as PDFs | 1,553,304, 769,500, 653,663 | 2,311,476, 983,448, 796,871 | 2,199,276, 987,664, 807,701 |
+| `sublime-audio` | audio, media and wma: WAV, AIFF, FLAC, MP3, AAC (read and written, ADTS and M4A), WMA (read), and the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, and subtitle files | 1,713,299, 760,349, 618,428 | 2,998,375, 1,104,635, 842,094 | 2,836,521, 1,106,356, 848,494 |
+| `sublime-media` | media: the containers MP4, MOV, M4A, 3GP, Matroska, WebM, Ogg, Opus, MPEG-TS, subtitle files (SubRip, WebVTT, SubStation Alpha read), and FLAC files as streams (of the audio codecs, only `createAudioEncoder`'s AAC encoder) | 916,086, 402,367, 329,932 | 1,608,402, 594,018, 452,637 | 1,489,199, 590,526, 453,459 |
+| `sublime-data` | data and spreadsheets: CSV, TSV, JSON, JSON Lines, YAML, TOML, XML, INI, MessagePack, CBOR, property lists, Excel, OpenDocument spreadsheet | 671,865, 278,230, 229,854 | 1,082,028, 393,704, 306,169 | none |
+| `sublime-data-extra` | data-extra, data and spreadsheets: the same, and SQLite (read), NumPy, vCard, iCalendar | 844,848, 349,771, 287,510 | 1,370,320, 494,873, 382,111 | none |
+| `sublime-documents` | documents, pdf and iwork: Markdown, HTML, text, Word, OpenDocument text, RTF, EPUB, PDF, Pages, Numbers | 2,685,673, 1,171,248, 950,072 | 4,222,142, 1,602,736, 1,231,641 | none |
 
 A bundle converts between its own formats exactly as the full module
 does, byte for byte, and loads the same way:
@@ -2653,7 +2705,7 @@ each to `wasm/size-budget-<bundle>`, `-fast` and `-threads`, and writes
 
 ## The threaded module
 
-A third build, `sublime-threads.wasm` (4.8 MB, 1.9 MB gzipped): the fast
+A third build, `sublime-threads.wasm` (9.1 MB, 3.7 MB gzipped): the fast
 module's code with the threads the command line has. The image readers
 and writers split their work across cores (PNG's deflate, JPEG's bands,
 lossless WebP's parts, HEIC's tiles and rows both ways) and write the

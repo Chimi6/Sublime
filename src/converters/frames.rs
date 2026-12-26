@@ -155,7 +155,8 @@ pub fn scan_frames(file: &[u8], most_pixels: u64) -> Result<Scan, FrameError> {
 pub struct FrameOptions {
     /// How many times the animation plays; 0 is without end.
     pub plays: u32,
-    /// GIF: 1 to 100 (`GifOptions::quality`).
+    /// GIF: 1 to 100 (`GifOptions::quality`). WebP: 1 to 100 for lossy
+    /// frames, which are lossless without it.
     pub quality: Option<u8>,
     pub dither: Dither,
     pub effort: Effort,
@@ -217,6 +218,7 @@ pub fn frame_sink<'a>(
                 plays: options.plays,
                 effort: options.effort,
                 merges: options.merges,
+                quality: options.quality,
             },
         )?),
         other => {
@@ -381,6 +383,7 @@ pub(super) fn convert(
                 plays: info.plays,
                 effort,
                 merges: false,
+                quality: options.quality,
             },
         )?),
         _ => {

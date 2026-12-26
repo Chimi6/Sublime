@@ -236,7 +236,9 @@ What it does, a block of 1024 samples a channel at a time
 - **Block switching.** The samples, high-passed, are cut into
   stretches of 128; one with six times the energy of the three before
   it is an attack, and its block is eight short windows. Decided a block
-  ahead, for the start block before. Sine windows only (the Kaiser shape
+  ahead, for the start block before. That block's slope falls over the
+  first half of the next one's first stretch, so an attack in that half
+  makes both blocks short. Sine windows only (the Kaiser shape
   measured no better).
 - **Grouping.** The short windows are grouped after the model has seen
   them, both channels of a pair at once, the way that takes fewest bits
@@ -273,8 +275,8 @@ What it does, a block of 1024 samples a channel at a time
   about their threshold whatever the level (`allowed_noise`), until 20
   dB: nothing masks an attack.
 - **Bit reservoir.** A constant rate's frame gets the mean, more when
-  its perceptual entropy is above the running mean, and a share of the
-  reservoir over half its capacity; what overflows is written as fill
+  its perceptual entropy is above the running mean, and a tenth of what
+  the reservoir holds over half its capacity; what overflows is written as fill
   elements, so the stream is the rate asked for.
 - **Not used:** TNS, PNS, intensity stereo, pulses, the Kaiser window,
   more than one thread. 4 and 7 channels and more than 6 are refused

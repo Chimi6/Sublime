@@ -144,9 +144,17 @@ fn every_image_format_takes_a_drawing() {
             });
         // What is not drawn is transparent, where the format can say so.
         let expected: &[&str] = match to {
-            "jpeg" | "ppm" | "pgm" | "pbm" => {
+            "jpeg" | "ppm" => {
                 &["transparent pixels are laid on white: the format has no transparency"]
             }
+            "pgm" => &[
+                "transparent pixels are laid on white: the format has no transparency",
+                "colors became shades of gray: PGM has no others",
+            ],
+            "pbm" => &[
+                "transparent pixels are laid on white: the format has no transparency",
+                "colors and grays became black or white: PBM has no others",
+            ],
             // Nor has a GIF partly transparent pixels for the circle's edge.
             "gif" => &["partly transparent pixels made opaque or fully transparent"],
             _ => &[],

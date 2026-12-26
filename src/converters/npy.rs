@@ -53,13 +53,13 @@ pub struct NpyTo {
 }
 
 const ROWS_NOTE: &str = "a 1-D array is one column, a 2-D array a table, a record array its fields as named columns; more dimensions are refused; the dtype is not kept";
-const NPZ_ROWS_NOTE: &str = "each array its own file (or the one --sheet picks); a 1-D array is one column, a 2-D array a table, a record array its fields as named columns; more dimensions are refused; the dtype is not kept";
+const NPZ_ROWS_NOTE: &str = "each array its own file (or the one --sheet picks); a 1-D array is one column, a 2-D array a table, a record array its fields as named columns; an array of more dimensions, or of a type that is not read, is left out, and refused when there is no other; the dtype is not kept";
 const JSON_NOTE: &str = "dimensions nest as arrays and records are objects; complex numbers, nan, and infinities become strings, untyped bytes base64; the dtype is not kept";
-const NPZ_JSON_NOTE: &str = "one array as itself, several an object keyed by array name; dimensions nest as arrays and records are objects; complex numbers, nan, and infinities become strings; the dtype is not kept";
+const NPZ_JSON_NOTE: &str = "one array as itself, several an object keyed by array name; dimensions nest as arrays and records are objects; complex numbers, nan, and infinities become strings; an array of a type that is not read is left out, and refused when there is no other; the dtype is not kept";
 #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
 macro_rules! arrays_note {
     () => {
-        "a sheet per array (or the one --sheet picks), named after it as far as a sheet can be; a 1-D array is one column, a 2-D array a table, a record array its fields under a header row; more dimensions are refused; the dtype is not kept; past 1,048,576 rows an array continues on further sheets (a record array's under its header row again)"
+        "a sheet per array (or the one --sheet picks), named after it as far as a sheet can be; a 1-D array is one column, a 2-D array a table, a record array its fields under a header row; an array of more dimensions, or of a type that is not read, is left out, and refused when there is no other; the dtype is not kept; past 1,048,576 rows an array continues on further sheets (a record array's under its header row again)"
     };
 }
 #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
@@ -338,11 +338,92 @@ impl<'a> Table<'a> {
     }
 }
 
+/// The arrays of an `.npz` that are left out because they cannot be what
+/// the others become: one of three dimensions among tables, one of Python
+/// objects. The first one's reason is the file's, when no array is left.
+#[derive(Default)]
+struct LeftOut {
+    names: String,
+    count: usize,
+    why: Option<ConvertError>,
+}
+
+impl LeftOut {
+    /// What was read, or `None` for an array to leave out. An array alone,
+    /// or a damaged one, is refused.
+    fn take<T>(
+        &mut self,
+        read: Result<T, ConvertError>,
+        arrays: &Arrays<'_>,
+        at: usize,
+    ) -> Result<Option<T>, ConvertError> {
+        let error = match read {
+            Ok(read) => return Ok(Some(read)),
+            Err(ConvertError::Unsupported(why)) if arrays.chosen.len() > 1 => why,
+            Err(error) => return Err(error),
+        };
+        self.count += 1;
+        // As many as a reader would go through.
+        if self.count <= 20 {
+            let named = format!("'{}' ({error})", arrays.chosen[at].0);
+            add_after(&mut self.names, ", ", &named);
+        }
+        if self.why.is_none() {
+            self.why = Some(ConvertError::Unsupported(error));
+        }
+        Ok(None)
+    }
+
+    /// Reports them, or refuses the file when they are all there was.
+    fn finish(
+        self,
+        arrays: &Arrays<'_>,
+        name: &'static str,
+        context: &mut Context<'_>,
+    ) -> Result<(), ConvertError> {
+        let Some(why) = self.why else {
+            return Ok(());
+        };
+        if self.count == arrays.chosen.len() {
+            return Err(why);
+        }
+        let more = if self.count > 20 { ", ..." } else { "" };
+        let description = format!(
+            "{} of {} arrays left out: {}{more}",
+            self.count,
+            arrays.chosen.len(),
+            self.names
+        );
+        context.loss(name, Location::default(), description);
+        Ok(())
+    }
+}
+
+/// How many arrays the bytes after one hold: `np.save` called again on an
+/// open file puts them end to end.
+fn count_further(mut rest: &[u8]) -> usize {
+    let mut count = 0;
+    while rest.starts_with(npy::MAGIC) {
+        count += 1;
+        let trailing = npy::parse(rest).map_or(0, |array| array.trailing);
+        rest = &rest[rest.len() - trailing..];
+    }
+    count
+}
+
 /// Reads the array, and says when bytes were left after it.
 #[inline(never)]
-fn open_array<'a>(bytes: &'a [u8], context: &mut Context<'_>) -> Result<Array<'a>, ConvertError> {
+fn open_array<'a>(
+    bytes: &'a [u8],
+    name: &'static str,
+    context: &mut Context<'_>,
+) -> Result<Array<'a>, ConvertError> {
     let array = npy::parse(bytes)?;
-    if array.trailing > 0 {
+    let further = count_further(&bytes[bytes.len() - array.trailing..]);
+    if further > 0 {
+        let description = format!("the first array is kept and {further} more are dropped");
+        context.loss(name, Location::default(), description);
+    } else if array.trailing > 0 {
         let message = format!(
             "{} byte(s) past the array's end were ignored",
             array.trailing
@@ -380,9 +461,13 @@ impl NpyTo {
             writer.begin_object()?;
         }
         let mut notes = Notes::default();
+        let mut left_out = LeftOut::default();
         for (at, (name, _)) in arrays.chosen.iter().enumerate() {
             let bytes = arrays.contents(at)?;
-            let array = open_array(&bytes, context)?;
+            let array = open_array(&bytes, self.name, context);
+            let Some(array) = left_out.take(array, arrays, at)? else {
+                continue;
+            };
             if several {
                 writer.key(name)?;
             }
@@ -400,25 +485,75 @@ impl NpyTo {
         }
         writer.flush()?;
         notes.report(self.name, context);
-        Ok(())
+        left_out.finish(arrays, self.name, context)
     }
 
-    /// Writes the tables of some arrays: a workbook's sheets, or one as
-    /// rows.
-    fn write_tables(
+    /// Writes an array as a file of rows.
+    fn write_rows(
         &self,
         arrays: &Arrays<'_>,
-        which: std::ops::Range<usize>,
+        at: usize,
+        table: &Table<'_>,
         output: &mut dyn Write,
         context: &mut Context<'_>,
     ) -> Result<(), ConvertError> {
+        let mut book = self.open(output, arrays, at, context)?;
+        let mut notes = Notes::default();
+        let mut exact = 0u64;
+        self.write_table(&mut book, table, &mut notes, &mut exact, context)?;
+        book.finish(self.name, context)?;
+        notes.report(self.name, context);
+        Ok(())
+    }
+
+    /// Writes the first array that is a table as rows, where the output is
+    /// one file, or a step on the way to one.
+    fn write_first(
+        &self,
+        arrays: &Arrays<'_>,
+        output: &mut dyn Write,
+        context: &mut Context<'_>,
+    ) -> Result<(), ConvertError> {
+        let mut left_out = LeftOut::default();
+        for at in 0..arrays.chosen.len() {
+            let bytes = arrays.contents(at)?;
+            let table = open_array(&bytes, self.name, context).and_then(Table::new);
+            let Some(table) = left_out.take(table, arrays, at)? else {
+                continue;
+            };
+            self.write_rows(arrays, at, &table, output, context)?;
+            let further = arrays.chosen.len() - at - 1;
+            if further > 0 {
+                let description = format!(
+                    "the array '{}' is kept and {further} more are dropped (choose with --sheet)",
+                    arrays.chosen[at].0
+                );
+                context.loss(self.name, Location::default(), description);
+            }
+            break;
+        }
+        left_out.finish(arrays, self.name, context)
+    }
+
+    /// Writes the arrays as a workbook's sheets.
+    #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
+    fn write_tables(
+        &self,
+        arrays: &Arrays<'_>,
+        output: &mut dyn Write,
+        context: &mut Context<'_>,
+    ) -> Result<(), ConvertError> {
+        let mut left_out = LeftOut::default();
         let mut sink = Some(output);
         let mut book = None;
         let mut notes = Notes::default();
         let mut exact = 0u64;
-        for at in which {
+        for at in 0..arrays.chosen.len() {
             let bytes = arrays.contents(at)?;
-            let table = Table::new(open_array(&bytes, context)?)?;
+            let table = open_array(&bytes, self.name, context).and_then(Table::new);
+            let Some(table) = left_out.take(table, arrays, at)? else {
+                continue;
+            };
             match sink.take() {
                 Some(output) => book = Some(self.open(output, arrays, at, context)?),
                 None => {
@@ -430,26 +565,8 @@ impl NpyTo {
             let Some(book) = &mut book else {
                 break;
             };
-            #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
             self.begin_sheet(book, &arrays.chosen[at].0, &table, context);
-            let mut texts = vec![String::new(); table.width];
-            let mut values = vec![Value::Text; table.width];
-            if let Dtype::Record(_) = table.array.dtype {
-                for (text, column) in texts.iter_mut().zip(&table.columns) {
-                    text.push_str(&column.name);
-                }
-                book.write_row(&texts, &values, &mut exact)?;
-            }
-            for row in 0..table.rows {
-                for (column, text) in texts.iter_mut().enumerate() {
-                    values[column] = table.cell(row, column, text);
-                    notes.value(values[column], false);
-                }
-                book.write_row(&texts, &values, &mut exact)?;
-                if row % PROGRESS_INTERVAL == PROGRESS_INTERVAL - 1 {
-                    context.progress(self.name, row as u64);
-                }
-            }
+            self.write_table(book, &table, &mut notes, &mut exact, context)?;
         }
         if let Some(book) = book {
             book.finish(self.name, context)?;
@@ -461,6 +578,35 @@ impl NpyTo {
             context.warning(message);
         }
         notes.report(self.name, context);
+        left_out.finish(arrays, self.name, context)
+    }
+
+    fn write_table(
+        &self,
+        book: &mut Book<'_>,
+        table: &Table<'_>,
+        notes: &mut Notes,
+        exact: &mut u64,
+        context: &mut Context<'_>,
+    ) -> Result<(), ConvertError> {
+        let mut texts = vec![String::new(); table.width];
+        let mut values = vec![Value::Text; table.width];
+        if let Dtype::Record(_) = table.array.dtype {
+            for (text, column) in texts.iter_mut().zip(&table.columns) {
+                text.push_str(&column.name);
+            }
+            book.write_row(&texts, &values, exact)?;
+        }
+        for row in 0..table.rows {
+            for (column, text) in texts.iter_mut().enumerate() {
+                values[column] = table.cell(row, column, text);
+                notes.value(values[column], false);
+            }
+            book.write_row(&texts, &values, exact)?;
+            if row % PROGRESS_INTERVAL == PROGRESS_INTERVAL - 1 {
+                context.progress(self.name, row as u64);
+            }
+        }
         Ok(())
     }
 
@@ -544,15 +690,12 @@ enum Book<'w> {
 }
 
 impl Book<'_> {
+    #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
     fn next_sheet(&mut self, title: &str) -> Result<(), ConvertError> {
         match self {
             // Each array is a file of its own.
-            Book::Rows(_) => {
-                let _ = title;
-            }
-            #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
+            Book::Rows(_) => {}
             Book::Xlsx(writer) => writer.next_sheet(title)?,
-            #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
             Book::Ods(writer) => writer.next_sheet(title)?,
         }
         Ok(())
@@ -744,12 +887,9 @@ impl Converter for NpyTo {
         let arrays = Arrays::open(&bytes, self.npz(), self.name, context)?;
         match self.target {
             Target::Json => self.write_json(&arrays, output, context),
-            Target::Rows(_) => self.write_tables(&arrays, 0..1, output, context),
+            Target::Rows(_) => self.write_first(&arrays, output, context),
             #[cfg(any(feature = "spreadsheets", not(feature = "trimmed")))]
-            Target::Xlsx | Target::Ods => {
-                let all = 0..arrays.chosen.len();
-                self.write_tables(&arrays, all, output, context)
-            }
+            Target::Xlsx | Target::Ods => self.write_tables(&arrays, output, context),
         }
     }
 
@@ -769,11 +909,17 @@ impl Converter for NpyTo {
         }
         let bytes = read_binary_document(&mut input)?;
         let arrays = Arrays::open(&bytes, true, self.name, context)?;
+        let mut left_out = LeftOut::default();
         for (at, (name, _)) in arrays.chosen.iter().enumerate() {
+            let bytes = arrays.contents(at)?;
+            let table = open_array(&bytes, self.name, context).and_then(Table::new);
+            let Some(table) = left_out.take(table, &arrays, at)? else {
+                continue;
+            };
             let output = parts.part(name)?;
-            self.write_tables(&arrays, at..at + 1, output, context)?;
+            self.write_rows(&arrays, at, &table, output, context)?;
         }
-        Ok(())
+        left_out.finish(&arrays, self.name, context)
     }
 }
 

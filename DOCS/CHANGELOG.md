@@ -6,6 +6,32 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- iCalendar to and from tables keeps the exceptions to repeating events, in three new columns after the others: `Exception Dates` (`EXDATE`), `Recurrence Dates` (`RDATE`, periods too) and `Recurrence ID` (`RECURRENCE-ID`), with their time zones and all-day dates. They were reported as lost. Tables without the columns are read as before.
+- **Black and white tracing of paper with shadows** (`--colors bw`): photographed and scanned pages are traced by the paper around each place, so a hand's shadow or a dark corner stays white, thin lines and solid shapes stay whole, and paper texture makes no specks. It is done by itself when the picture is a page under uneven light; `--threshold local` asks for it, and `--threshold <n>` is one for the whole picture as before. Logos and drawings trace as they did.
+- **Pixel art into SVG as it is** (`sublime convert sprite.png sprite.svg --shapes pixels`; `shapes: "pixels"` in the browser): every pixel a square in its own colour, equal neighbours joined into one outline, nothing smoothed and no colour lost, so that the drawing at its size is the picture. Art enlarged a whole number of times is drawn by its real pixels (`pixel_size` in the browser's result), also after a JPEG or WebP has been at it.
+- In the browser, `convert` and `remux` put subtitle files into a video, as the command line's `--subtitles` does: `{ subtitles: [{ file: "film.en.srt", bytes, language, name, default, forced }] }`, any number of them, into MP4, MOV, Matroska and WebM (`wasm/README.md`, Subtitle files). `formats()` lists the option, with a type of its own, `files`.
+- Lossy WebP: `--quality 1` to `100` on anything that writes WebP, on libwebp's scale, with transparency kept exactly; without it WebP stays lossless. At the same measured quality (SSIMULACRA2) photographs and screenshots come out about 7% smaller than `cwebp`'s. In the browser too (`{ quality: 80 }` with `convert`, `encodeRGBA` and `encodeRGB`), where Safari's canvas cannot write WebP.
+- Animated WebP with lossy frames: `--quality` on GIF, APNG and WebP animations, and `quality` for `createAnimationEncoder("webp", ...)`. Each frame of few colours is kept exact where that is smaller.
+
+### Changed
+
+- More of what a picture loses is reported as a loss (exit code 2), with its count where there is one. Warnings until now: the further pages of a TIFF, and the further pictures of a HEIC file. Not said at all until now: colours written to PGM, colours and grays written to PBM (a picture that is gray, or black and white, already loses nothing), a picture scaled down to fit an icon, 16-bit samples written to HEIC at 10 bits, the further pictures of a Netpbm file, a HEIC file's image sequence, and a TIFF's transparency masks, extra channels and 16-bit palette colours.
+- `--strict` goes by what a pair can lose. It refused these pairs before, but for one kind that it refuses now: PBM into APNG, BMP, PAM, PDF, PNG, QOI, TGA, TIFF and WebP. They were declared lossless, and a PBM file can hold several pictures, of which the first is read.
+- An `.npz` with an array that cannot be converted beside others that can (more than two dimensions into a table or a workbook, dates or Python objects into anything) is converted without it, and the array is reported as a loss with the reason. The whole file was refused. The array alone, or picked with `--sheet`, still is.
+- A TIFF's smaller copies of a page (thumbnails, a pyramid's levels) are told from its pages, and a HEIC file's depth maps, HDR gain maps and mattes are named: warnings, since the picture is whole without them.
+- Lossless WebP at `--effort max` is a good deal smaller: about the size of `cwebp -lossless -z 9`, in a fraction of its time. The other efforts write the same bytes as before.
+- Size budgets raised, mostly for lossy WebP, each to about 1% over what is built: the binary to 10,305,000 bytes (it is 10,202,896), the full modules likewise. The image bundles grow most: `sublime-images-fast` is 1,028,968 bytes, 304 KB with brotli.
+
+### Fixed
+
+- An `.npz` of several arrays into Markdown, HTML and other documents, which hold its first array only, reports the others as a loss. So do several arrays in one `.npy`. They were dropped without a word, or with a warning of some bytes.
+- A fragmented MP4 or MOV whose picture or sound starts later than the other keeps the delay when it is copied or cut into MP4, MOV or M4A. It was lost where the late track has an edit list too (pictures with B-frames, sound with an encoder's priming, as `createMuxer` writes them), so the picture came early, by 0.167 s in the file it was found with. The copy's edit lists also say how long each track plays, which a fragmented file leaves open.
+- A cut (`--start`) of an MP4 or MOV with a late track into Matroska or WebM keeps sound and picture together: sound from before the cut was kept beside the picture. Such a file copied whole into them is interleaved by time.
+- MP3 at 48 to 96 kbps keeps sharp sounds over music: bursts of noise (a snare, a consonant) came out thinned or not at all when the music around them was loud. Constant bitrates sound a little better throughout, at the same size.
+- AAC and M4A: a sharp sound that began just where two blocks of the encoder meet was heard as a hiss before it, worst at low bitrates.
+
 ## [1.10.1] - 2026-12-24
 
 ### Added
