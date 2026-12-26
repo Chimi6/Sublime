@@ -438,6 +438,12 @@ describes.
 
 ## Next
 
+- 2026-12-26: Paused after 1.11.0. In order, when the work is taken up again:
+  - A stable code and a count beside every loss (command line and JavaScript), so that a site need not match our wording (asked by LimeKit). It touches every converter: do it alone, on a quiet tree.
+  - Files of ours opened in the programs people have: Excel, Outlook, Apple's Contacts and Calendar, QuickTime, Safari (lossy WebP, subtitles).
+  - `--end` into Matroska can drop up to two B-frames just before the cut (43 of 45).
+  - Matroska into a fragmented MP4 comes out 34 ms late where frames are first reordered late in the stream.
+  - Sharp sounds at 48 to 96 kbps over loud music: MP3 still trails LAME there; AAC at 48 loses about one click in 4,000.
 - 2026-12-10: Audio, after `feat/audio-core`: the `audio` Cargo feature and the size budgets (above); resampling and channel mixing as `AudioSink` adapters; the decoders the hub was built for (MP3 on `io::id3`, then AAC, Vorbis and Opus) and the containers that hold them (ISO BMFF for M4A and ALAC, Ogg); ffmpeg in the External tier for what is not written yet, which this milestone left out by decision.
 - 2026-10-21: v1 is done (`ROADMAP.md`, v1) and released as 1.0.0. The next cycle is audio and video (`ROADMAP.md`, After v1): our own codecs first, judged against ffmpeg and each codec's reference tool, with an installed ffmpeg as the External-tier fallback for what is not written yet. In order: the containers (ISO BMFF, EBML, RIFF) and remuxing; WAV, AIFF, FLAC, and ALAC both ways; MP3, AAC, Vorbis, and Opus decoders; video decoders (H.264, HEVC video, VP9, AV1); then encoders one at a time.
 - 2026-10-21 (updated 2026-12-07): Rerun the failing bench lines (Tech Debt) on an idle machine. The v1.0.0 musl asset and gzipped module are recorded in `DOCS/benchmarks/binary.md`.
