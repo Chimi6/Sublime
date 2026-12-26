@@ -6,6 +6,8 @@ section under a version heading.
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-26
+
 ### Added
 
 - iCalendar to and from tables keeps the exceptions to repeating events, in three new columns after the others: `Exception Dates` (`EXDATE`), `Recurrence Dates` (`RDATE`, periods too) and `Recurrence ID` (`RECURRENCE-ID`), with their time zones and all-day dates. They were reported as lost. Tables without the columns are read as before.
