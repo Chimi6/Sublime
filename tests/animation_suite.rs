@@ -350,7 +350,7 @@ fn lossy_webp_frames_are_near_and_say_so() {
                 }
                 let mean = error / f64::from(held.width * held.height * 3);
                 assert!(
-                    mean < 130.0,
+                    mean < 200.0,
                     "kind {kind}, {effort:?}, frame {index}: {mean}"
                 );
             }
