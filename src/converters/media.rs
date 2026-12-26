@@ -24,7 +24,7 @@ use std::sync::OnceLock;
 use crate::audio::Source;
 use crate::converter::{ConvertError, Converter, Entry, Fidelity, Input, Location, Tier};
 use crate::converters::source::File;
-use crate::converters::subtitles::{self, Added, WithText};
+use crate::converters::subtitles::{self, Added, Texts};
 use crate::event::{Context, Event};
 use crate::format::formats;
 use crate::format::{Format, Setting};
@@ -176,7 +176,7 @@ fn added_into(
 }
 
 /// Whether a file of `write` holds subtitles.
-fn holds_text(write: Container) -> bool {
+pub(crate) fn holds_text(write: Container) -> bool {
     matches!(write, Container::Matroska | Container::WebM)
 }
 
@@ -371,18 +371,15 @@ fn remux_or_stop(
     source: &mut Source<'_>,
     output: &mut dyn Write,
     options: MediaOptions,
-    mut added: Vec<Added>,
+    added: Vec<Added>,
 ) -> Result<Remuxed, Stopped> {
+    let mut texts = Texts::new(added);
     // What a Matroska file says of itself has no place in an Ogg or a
     // FLAC file's comments.
     let matroska = |container| matches!(container, Container::Matroska | Container::WebM);
     let foreign = matroska(read) && !matroska(write);
     write_through(write, output, options, foreign, &mut |sink| {
-        read_media(
-            read,
-            source,
-            &mut WithText::new(sink, std::mem::take(&mut added)),
-        )
+        read_media(read, source, &mut texts.over(sink))
     })
 }
 
@@ -795,17 +792,16 @@ impl Converter for FromIso {
             }
         };
         let options = MediaOptions::from_copy(&context.options.copy);
+        let mut texts = Texts::new(added_into(self.write, self.name, context)?);
         let mut demuxer = Mp4Demuxer::open(source)?;
         let unheld = self.unheld(demuxer.media(), options);
         if !unheld.is_empty() {
             let refusal = refusal(self.to.id, &unheld, Some(self.flavor()));
             return Err(refuse(context, self.name, refusal));
         }
-        let mut added = added_into(self.write, self.name, context)?;
         // Out of the MP4 family: what the file says of itself stays.
         let remuxed = write_through(self.write, output, options, true, &mut |sink| {
-            let mut sink = WithText::new(sink, std::mem::take(&mut added));
-            bridge::drain(&mut demuxer, source, &mut sink)
+            bridge::drain(&mut demuxer, source, &mut texts.over(sink))
         });
         let remuxed = match remuxed {
             Ok(remuxed) => remuxed,

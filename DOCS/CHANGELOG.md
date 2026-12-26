@@ -6,6 +6,10 @@ section under a version heading.
 
 ## [Unreleased]
 
+### Added
+
+- In the browser, `convert` and `remux` put subtitle files into a video, as the command line's `--subtitles` does: `{ subtitles: [{ file: "film.en.srt", bytes, language, name, default, forced }] }`, any number of them, into MP4, MOV, Matroska and WebM (`wasm/README.md`, Subtitle files). `formats()` lists the option, with a type of its own, `files`.
+
 ### Fixed
 
 - A fragmented MP4 or MOV whose picture or sound starts later than the other keeps the delay when it is copied or cut into MP4, MOV or M4A. It was lost where the late track has an edit list too (pictures with B-frames, sound with an encoder's priming, as `createMuxer` writes them), so the picture came early, by 0.167 s in the file it was found with. The copy's edit lists also say how long each track plays, which a fragmented file leaves open.

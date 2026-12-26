@@ -73,6 +73,76 @@ const MUXER_OPTIONS = [
   "video", "audio", "tracks", "subtitles", "chapters", "cover",
 ];
 const SUBTITLE_OPTIONS = ["codec", "language", "name", "default", "forced", "cues"];
+const SUBTITLE_FILE_OPTIONS = ["file", "bytes", "language", "name", "default", "forced"];
+
+/** Each of a copy's `subtitles` with its options checked, or why it is none. */
+function subtitleFiles(files) {
+  if (!Array.isArray(files)) {
+    throw new TypeError("subtitles is an array of subtitle files: { file, bytes, language, name, default, forced } each");
+  }
+  return files.map((given, at) => {
+    const what = `subtitles[${at}]`;
+    if (given === null || typeof given !== "object") {
+      throw new TypeError(`${what} is not { file, bytes, language, name, default, forced }`);
+    }
+    const checkedFile = checked(given, SUBTITLE_FILE_OPTIONS, what);
+    const file = checkedFile.file ?? checkedFile.bytes?.name;
+    if (typeof file !== "string" || file === "") {
+      throw new TypeError(`${what} has no file: its name, such as "film.en.srt", says what it is`);
+    }
+    if (checkedFile.bytes === undefined || checkedFile.bytes === null) {
+      throw new TypeError(`${what} (${file}) has no bytes`);
+    }
+    return { ...checkedFile, file };
+  });
+}
+
+function base64(bytes) {
+  if (typeof bytes.toBase64 === "function") {
+    return bytes.toBase64();
+  }
+  let text = "";
+  for (let at = 0; at < bytes.length; at += 0x8000) {
+    text += String.fromCharCode.apply(null, bytes.subarray(at, at + 0x8000));
+  }
+  return btoa(text);
+}
+
+/**
+ * The option lines that put `files`, a copy's `subtitles` option, into
+ * the file written (`Sublime.convert`, `Sublime.remux`): "" for none.
+ */
+export function subtitleLines(files) {
+  if (files === undefined || files === null) {
+    return "";
+  }
+  return subtitleFiles(files).map(({ file, bytes, language, name, default: shown, forced }, at) => {
+    if (typeof Blob !== "undefined" && bytes instanceof Blob) {
+      throw new TypeError(`subtitles[${at}] (${file}) is a Blob, which only remux reads: give convert its bytes (await blob.arrayBuffer())`);
+    }
+    const held = typeof bytes === "string" ? new TextEncoder().encode(bytes) : view(bytes, `subtitles[${at}] (${file})`);
+    return lines({
+      subtitles: file,
+      "subtitles-language": language,
+      "subtitles-name": name,
+      "subtitles-default": Boolean(shown),
+      "subtitles-forced": Boolean(forced),
+      "subtitles-bytes": base64(held),
+    });
+  }).join("\n");
+}
+
+/** `files` with those that are a `Blob` (a `File`) read. */
+async function readSubtitles(files) {
+  if (files === undefined || files === null) {
+    return files;
+  }
+  return Promise.all(subtitleFiles(files).map(async (file) => (
+    typeof Blob !== "undefined" && file.bytes instanceof Blob
+      ? { ...file, bytes: new Uint8Array(await file.bytes.arrayBuffer()) }
+      : file
+  )));
+}
 const CUE_OPTIONS = ["startUs", "endUs", "text", "markup", "id", "settings"];
 const TRACK_OPTIONS = [
   "timescale", "language", "name", "rotation", "encoderDelay", "padding", "colorSpace", "hdr", "pixelAspect", "sampleEntry",
@@ -2539,10 +2609,10 @@ export async function remux(backend, source, from, to, options = {}, turn = (wor
   const read = reader(source);
   // `sliceBytes` and `blob` are this file's own, for a copy read through:
   // see `SLICE_LEAST`, and `blob: false` leaves the new file to `writeTo`.
-  const { sliceBytes, blob: wantsBlob } = named(options);
-  const copyOptions = Object.fromEntries(Object.entries(options).filter(([key]) => !["sliceBytes", "slice-bytes", "blob"].includes(key)));
+  const { sliceBytes, blob: wantsBlob, subtitles } = named(options);
+  const copyOptions = Object.fromEntries(Object.entries(options).filter(([key]) => !["sliceBytes", "slice-bytes", "blob", "subtitles"].includes(key)));
   const least = Math.max(0, Math.min(0xFFFFFFFF, Math.floor(Number(sliceBytes ?? SLICE_LEAST)) || 0));
-  const optionText = lines(copyOptions);
+  const optionText = [lines(copyOptions), subtitleLines(await readSubtitles(subtitles))].filter(Boolean).join("\n");
   const answer = await gather(backend, source, () => backend.planRun(from, to, optionText));
   if (answer.code === NO_PATH) {
     // No index to plan the copy from: read through, if the pair is one

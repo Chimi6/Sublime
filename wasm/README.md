@@ -143,8 +143,8 @@ the resize options every image writer takes: `width`, `height`,
 `fit` (`contain`, `cover`, `fill`, `inside`), `scale`, and for ICO
 `sizes` (see `DOCS/RESIZING.md`), and those of the media containers:
 `no-audio`, `no-video`, `no-subtitles`, `audio-track`, `strip-metadata`, `rotate`,
-`start`, `end`, `layout` and `drop-unsupported` (see Video and audio
-files below), ADTS's `adts-tags` and M4A's `codec` (see AAC and M4A), and
+`start`, `end`, `layout`, `drop-unsupported` and `subtitles` (see Video and
+audio files below), ADTS's `adts-tags` and M4A's `codec` (see AAC and M4A), and
 SVG's `colors`, `threshold`, `smoothing`, `corners` and `despeckle` (see
 Tracing a picture into SVG), and
 HTML's `images`, for a document's pictures: `embed` puts them in the page
@@ -155,7 +155,8 @@ pictures are numbered), and says in `losses` that they are not carried. When
 absent, pictures are embedded, except from EPUB, where `src` is the file
 name alone: a picture book as one string takes far more memory. Two more
 types come with them: `boolean`, and `time` (seconds as a number, or
-`[hours:]minutes:seconds` as text).
+`[hours:]minutes:seconds` as text); and `files`, for `subtitles` alone: an
+array of `{ file, bytes, language, name, default, forced }`.
 For a conversion, offer the source format's `read_options` and the
 target's `write_options`; one that the path chosen does not use comes
 back in `warnings`.
@@ -1116,6 +1117,7 @@ sublime.convert(bytes, "mkv", "webm", { start: 12.5, end: "1:30" }); // cut, fro
 sublime.convert(bytes, "mov", "mp4", { layout: "fragmented" }); // for Media Source Extensions
 sublime.convert(bytes, "mkv", "vtt");                          // its subtitles, for a <track> beside the video
 sublime.convert(bytes, "srt", "vtt");                          // a subtitle file into the other kind
+sublime.convert(bytes, "mp4", "mp4", { subtitles: [{ file: "film.en.srt", bytes: srt }] }); // a subtitle file put in
 sublime.convert(recording, "webm", "webm");                    // a MediaRecorder file gets its index and length
 ```
 
@@ -1153,6 +1155,7 @@ each, as for any format; a name may be written `noAudio` or
 | `strip-metadata` | boolean | leaves out tags, cover art, creation dates, names, chapter titles, timed-metadata tracks | all |
 | `start`, `end` | time: seconds, or `"[h:]m:s"` | the stretch kept; the picture starts at the key frame at or before `start` (up to one group of pictures early), Opus is cut to the sample, and the output's times start at zero | all, but not into MP4, MOV or M4A from another family: convert first, then cut |
 | `rotate` | `90`, `180`, `270` | turns the picture clockwise, on top of any turn it has; no frame is touched | into MP4 and MOV |
+| `subtitles` | array of files, see Subtitle files below | puts each in as a subtitle track | into MP4, MOV, Matroska and WebM, from any container but an MP3 or ADTS file |
 | `layout` | `faststart`, `end`, `fragmented` | where the index goes: first (the default within MP4, MOV, M4A, so the file plays as it downloads), last, or in pieces | into MP4, MOV, M4A; from Matroska, WebM, Ogg or MPEG-TS the index is written last (or in pieces), and converting the result into its own format moves it to the front |
 
 An option a conversion does not use comes back as a warning (`rotate
@@ -1162,6 +1165,42 @@ come back in `losses` (the status is `converted-with-loss`), as a resize
 does. `DOCS/formats/mp4.md`, `matroska.md`, `ogg.md` and `mpegts.md`
 have what is read and written and what is not, and
 `DOCS/formats/media.md` how the containers meet.
+
+### Subtitle files
+
+`subtitles` puts subtitle files into the video written, a track each, in
+`convert` and `remux` alike, as the command line's `--subtitles` does:
+
+```js
+const out = await sublime.remux(film, "mov", "mp4", {
+  subtitles: [
+    { bytes: srtFile, language: "en", name: "English", default: true }, // a File: its name is known
+    { file: "film.pt-BR.vtt", bytes: vttBytes },                        // the language from the name
+  ],
+});
+```
+
+- `file`: the file's name. Its extension says what the file is (`srt`,
+  `vtt`, `ass`, `ssa`; WebVTT and SubStation Alpha are known by their first
+  bytes too), and messages, warnings and losses name it. A `File` given as
+  `bytes` has its own.
+- `bytes`: a typed array, an `ArrayBuffer`, or the file's text as a string;
+  in `remux` a `Blob` or a `File` as well, which `convert` does not wait for.
+- `language`, `name`, `default`, `forced`: what is said of the track, as
+  `createMuxer`'s `subtitles` take them. Without a `language` the part of
+  the name before the extension gives it when it is one (`film.en.srt`,
+  `film.en.forced.srt`).
+
+The files' tracks come after the source's own; `noSubtitles: true` leaves
+those out and keeps the files'. Times are the source's: a cut takes the cues
+with it. MP4 and MOV get timed text (`tx3g`), WebM WebVTT, Matroska each
+file's own kind (SubStation Alpha as SubRip). What a file loses on the way
+is in `losses`, after its name (`"film.ass: ..."`). An entry of the wrong
+shape throws a `TypeError` that names it (`remux` rejects); a file that is
+no subtitles, or a `language` that is none, is a `failed` result. A target
+without subtitles (`m4a`, `ogg`) takes none and says so in `warnings`. Cues
+made on a page rather than read from a file go in with `createMuxer` (see
+"Subtitle tracks").
 
 ### Errors
 

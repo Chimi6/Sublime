@@ -63,7 +63,7 @@ const mp4 = formats.find((format) => format.id === "mp4");
 check(mp4 && mp4.category === "video" && mp4.extensions.includes("mp4"), "formats lists mp4 as video");
 const names = (options) => options.map((option) => option.name).join(",");
 check(mp4 && names(mp4.read_options) === "no-audio,no-video,no-subtitles,audio-track,start,end,drop-unsupported", `mp4 read options: ${mp4 && names(mp4.read_options)}`);
-check(mp4 && names(mp4.write_options) === "strip-metadata,rotate,layout", `mp4 write options: ${mp4 && names(mp4.write_options)}`);
+check(mp4 && names(mp4.write_options) === "strip-metadata,subtitles,rotate,layout", `mp4 write options: ${mp4 && names(mp4.write_options)}`);
 const layout = mp4 && mp4.write_options.find((option) => option.name === "layout");
 check(layout && layout.type === "choice" && layout.values.join(",") === "faststart,end,fragmented" && layout.default === "faststart", `the layout option: ${JSON.stringify(layout)}`);
 check(mp4 && mp4.read_options.find((option) => option.name === "no-audio").type === "boolean", "no-audio is a boolean");
